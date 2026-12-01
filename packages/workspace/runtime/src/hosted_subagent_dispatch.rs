@@ -1,0 +1,582 @@
+use std::collections::HashSet;
+use std::future::Future;
+use std::sync::Arc;
+use std::time::Duration;
+
+use centaeris_core::runtime::subagent::{
+    claim_subagent_run_job_async, run_claimed_subagent_job_with_panic_recovery_async,
+    subagent_resource_claim_can_join, subagent_resource_claim_for_job_async,
+    ClaimSubagentRunJobsRequest, RunClaimedSubagentJobRequest, SubagentResourceClaim,
+};
+use centaeris_core::runtime::{
+    persist_subagent_result_projection_from_scheduler_events, AgentRuntime,
+    QueryLifecycleSubagentObserver,
+};
+use centaeris_core::session::reliability::YieldRuntimeJobRequest;
+use centaeris_core::session::store::job::JobStoreError;
+use centaeris_core::session::store::RuntimeStoreActor;
+
+use crate::lifecycle_executor::{WorkWake, IDLE_RECHECK};
+use crate::postgres_store::hosted_subagent_dispatch::{
+    HostedSubagentCandidate, HostedSubagentParent,
+};
+use crate::postgres_store::PostgresRuntimeStore;
+use crate::{now_ms, HostedRuntimeContext, HostedSubagentRunner, ToolLayerRegistry};
+
+const MAX_PARALLELISM: usize = 3;
+const SCAN_LIMIT: usize = 64;
+const LEASE_MS: u64 = 120_000;
+const ACTIVE_RECHECK: Duration = Duration::from_millis(250);
+
+#[derive(Clone)]
+struct Slot {
+    session_id: String,
+    child_session_id: String,
+    resource: Option<SubagentResourceClaim>,
+}
+
+struct Dispatch {
+    candidate: HostedSubagentCandidate,
+    slot: Slot,
+}
+
+pub(super) async fn run_hosted_subagent_worker(
+    store: Arc<RuntimeStoreActor>,
+    job_store: Arc<PostgresRuntimeStore>,
+    contexts: ToolLayerRegistry,
+) {
+    run_worker(
+        &contexts.work_wake,
+        |active| admit_jobs(&store, &job_store, &contexts, active),
+        |dispatch| {
+            let store = store.clone();
+            let job_store = job_store.clone();
+            let contexts = contexts.clone();
+            async move { run_job(&store, job_store, &contexts, dispatch).await }
+        },
+    )
+    .await;
+}
+
+async fn run_worker<Plan, Planned, Run, Execution>(work_wake: &WorkWake, plan: Plan, run: Run)
+where
+    Plan: Fn(Vec<Slot>) -> Planned,
+    Planned: Future<Output = Result<Vec<Dispatch>, String>>,
+    Run: Fn(Dispatch) -> Execution,
+    Execution: Future<Output = Result<(), String>>,
+{
+    loop {
+        let mut ready = work_wake.subscribe();
+        let wait = match plan(Vec::new()).await {
+            Ok(dispatches) if dispatches.is_empty() => IDLE_RECHECK,
+            Ok(dispatches) => {
+                let executions = dispatches.into_iter().map(&run);
+                for result in futures::future::join_all(executions).await {
+                    if let Err(error) = result {
+                        eprintln!("hosted subagent job failed: {error}");
+                    }
+                }
+                ACTIVE_RECHECK
+            }
+            Err(error) => {
+                eprintln!("hosted subagent worker failed: {error}");
+                Duration::from_secs(1)
+            }
+        };
+        tokio::select! {
+            _ = ready.changed() => {}
+            _ = tokio::time::sleep(wait) => {}
+        }
+    }
+}
+
+async fn admit_jobs(
+    store: &RuntimeStoreActor,
+    job_store: &Arc<PostgresRuntimeStore>,
+    contexts: &ToolLayerRegistry,
+    mut active: Vec<Slot>,
+) -> Result<Vec<Dispatch>, String> {
+    if active.iter().any(|slot| slot.resource.is_none()) {
+        return Ok(Vec::new());
+    }
+    let parents: Arc<[HostedSubagentParent]> = contexts
+        .lock()
+        .map_err(|_| "hosted runtime context registry lock poisoned")?
+        .iter()
+        .map(|(session_id, context)| HostedSubagentParent {
+            agent_run_id: context.agent_run_id.clone(),
+            session_id: session_id.clone(),
+            lifecycle_job_id: context.lifecycle_lease.job_id.clone(),
+            lease_owner: context.lifecycle_lease.lease_owner.clone(),
+        })
+        .collect();
+    if parents.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    // Lifecycle owns global expired-lease recovery, including child jobs.
+    let now = now_ms()?;
+    let mut dispatches = Vec::with_capacity(MAX_PARALLELISM - active.len());
+    // Give a Session without a slot first access to the remaining capacity.
+    for prefer_unrepresented_sessions in [true, false] {
+        if prefer_unrepresented_sessions && parents.len() == 1 {
+            continue;
+        }
+        let excluded_children: Arc<[String]> = active
+            .iter()
+            .map(|slot| slot.child_session_id.clone())
+            .collect();
+        let mut seen_children = HashSet::new();
+        let mut after = None;
+        while active.len() < MAX_PARALLELISM {
+            let page_parents: Arc<[HostedSubagentParent]> = if prefer_unrepresented_sessions {
+                parents
+                    .iter()
+                    .filter(|parent| {
+                        !active
+                            .iter()
+                            .any(|slot| slot.session_id == parent.session_id)
+                    })
+                    .cloned()
+                    .collect()
+            } else {
+                parents.clone()
+            };
+            if page_parents.is_empty() {
+                break;
+            }
+            let candidates = tokio::task::spawn_blocking({
+                let job_store = job_store.clone();
+                let excluded_children = excluded_children.clone();
+                let after = after.take();
+                move || {
+                    job_store.list_due_hosted_subagent_jobs(
+                        &page_parents,
+                        &excluded_children,
+                        now,
+                        after.as_ref(),
+                        SCAN_LIMIT,
+                    )
+                }
+            })
+            .await
+            .map_err(|error| error.to_string())??;
+            let more = candidates.len() == SCAN_LIMIT;
+            after = candidates.last().filter(|_| more).cloned();
+            for candidate in candidates {
+                if active.len() == MAX_PARALLELISM {
+                    break;
+                }
+                let session_id = parent_session(&candidate)?;
+                if !seen_children.insert(candidate.child_session_id.clone()) {
+                    continue;
+                }
+                if prefer_unrepresented_sessions
+                    && active.iter().any(|slot| slot.session_id == session_id)
+                {
+                    continue;
+                }
+                let resource =
+                    match subagent_resource_claim_for_job_async(store, &candidate.job).await {
+                        Ok(resource) => Some(resource),
+                        Err(JobStoreError::Rejected(_)) => None,
+                        Err(error) => return Err(error.diagnostic_message()),
+                    };
+                if can_reserve_slot(&active, resource.as_ref()) {
+                    let slot = Slot {
+                        session_id: session_id.to_owned(),
+                        child_session_id: candidate.child_session_id.clone(),
+                        resource,
+                    };
+                    let requires_isolation = slot.resource.is_none();
+                    active.push(slot.clone());
+                    dispatches.push(Dispatch { candidate, slot });
+                    if requires_isolation {
+                        return Ok(dispatches);
+                    }
+                }
+            }
+            if !more {
+                break;
+            }
+        }
+        if active.is_empty() {
+            break;
+        }
+    }
+    Ok(dispatches)
+}
+
+fn can_reserve_slot(active: &[Slot], resource: Option<&SubagentResourceClaim>) -> bool {
+    let Some(resource) = resource else {
+        // Let Core settle a malformed packet in isolation.
+        return active.is_empty();
+    };
+    let active_claims: Option<Vec<_>> = active.iter().map(|slot| slot.resource.clone()).collect();
+    active_claims.is_some_and(|claims| subagent_resource_claim_can_join(&claims, resource))
+}
+
+fn parent_session(candidate: &HostedSubagentCandidate) -> Result<&str, String> {
+    candidate.job.session_id.as_deref().ok_or_else(|| {
+        format!(
+            "hosted subagent parent Session missing: {}",
+            candidate.job.job_id
+        )
+    })
+}
+
+fn registered_context(
+    contexts: &ToolLayerRegistry,
+    session_id: &str,
+    parent_agent_run_id: &str,
+) -> Result<Option<HostedRuntimeContext>, String> {
+    Ok(contexts
+        .lock()
+        .map_err(|_| "hosted runtime context registry lock poisoned")?
+        .get(session_id)
+        .filter(|context| context.agent_run_id == parent_agent_run_id)
+        .cloned())
+}
+
+async fn run_job(
+    store: &RuntimeStoreActor,
+    job_store: Arc<PostgresRuntimeStore>,
+    contexts: &ToolLayerRegistry,
+    dispatch: Dispatch,
+) -> Result<(), String> {
+    let Dispatch { candidate, slot } = dispatch;
+    let session_id = slot.session_id.as_str();
+    let Some(context) = registered_context(contexts, session_id, &candidate.parent_agent_run_id)?
+    else {
+        return Ok(());
+    };
+    let worker_id = format!("hosted-subagent-worker-{}", std::process::id());
+    let Some(claimed) = claim_subagent_run_job_async(
+        store,
+        &candidate.job.job_id,
+        ClaimSubagentRunJobsRequest {
+            now_ms: now_ms()?,
+            worker_id: worker_id.clone(),
+            session_id: Some(session_id.to_owned()),
+            limit: 1,
+            lease_ms: LEASE_MS,
+        },
+    )
+    .await
+    .map_err(|error| error.diagnostic_message())?
+    else {
+        return Ok(());
+    };
+    let parent_lease_current = tokio::task::spawn_blocking({
+        let job_store = job_store.clone();
+        let agent_run_id = context.agent_run_id.clone();
+        let lifecycle_lease = context.lifecycle_lease.clone();
+        move || {
+            job_store
+                .agent_run_execution_control_state(
+                    &agent_run_id,
+                    &lifecycle_lease.job_id,
+                    &lifecycle_lease.lease_owner,
+                    now_ms()?,
+                )
+                .map(|state| state.lifecycle_lease_current)
+        }
+    })
+    .await
+    .map_err(|error| error.to_string())??;
+    let same_activation = registered_context(contexts, session_id, &candidate.parent_agent_run_id)?
+        .is_some_and(|current| {
+            Arc::ptr_eq(&current.cancellation_probe, &context.cancellation_probe)
+        });
+    if !parent_lease_current || !same_activation {
+        let released_at_ms = now_ms()?;
+        let lease_owner = claimed.job.lease_owner.ok_or_else(|| {
+            format!(
+                "hosted subagent lease owner missing: {}",
+                candidate.job.job_id
+            )
+        })?;
+        return store
+            .yield_runtime_job(YieldRuntimeJobRequest {
+                job_id: claimed.job.job_id,
+                lease_owner,
+                yielded_at_ms: released_at_ms,
+                run_at_ms: released_at_ms,
+                transition_reason: "hosted_subagent_parent_context_changed".to_owned(),
+            })
+            .await;
+    }
+    let runner = HostedSubagentRunner {
+        job_store: job_store.clone(),
+        context: context.clone(),
+    };
+    let projection_store =
+        RuntimeStoreActor::start(job_store.subagent_terminal_projection_view(session_id)?)
+            .map_err(|error| error.to_string())?;
+    let observer_runtime = AgentRuntime::new(
+        Arc::new(projection_store.clone()),
+        projection_store.clone(),
+        context.tool_layer,
+        context.agent_runtime_config,
+        context.tool_concurrency,
+    );
+    let observer = QueryLifecycleSubagentObserver::new(&observer_runtime);
+    let started_at_ms = now_ms()?;
+    let result = run_claimed_subagent_job_with_panic_recovery_async(
+        store,
+        claimed,
+        &runner,
+        &observer,
+        RunClaimedSubagentJobRequest {
+            worker_id,
+            started_at_ms,
+            finished_at_ms: started_at_ms,
+        },
+    )
+    .await;
+    let projection = result
+        .map_err(|error| error.diagnostic_message())
+        .and_then(|result| {
+            persist_subagent_result_projection_from_scheduler_events(
+                &projection_store,
+                session_id,
+                &result.events,
+            )
+        });
+    projection_store
+        .close()
+        .await
+        .map_err(|error| error.to_string())?;
+    projection.map(|_| ())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn replacing_a_sessions_parent_does_not_activate_the_previous_run() {
+        let contexts = ToolLayerRegistry::default();
+        let current_session = "sess_1";
+        let mut context = crate::tests::hosted_context();
+        let previous_run = context.agent_run_id.clone();
+        context.agent_run_id = "agent_run_2".to_string();
+        contexts
+            .register(current_session.to_string(), context)
+            .expect("register the new parent Run");
+
+        assert!(
+            registered_context(&contexts, current_session, &previous_run)
+                .expect("look up previous parent")
+                .is_none()
+        );
+        assert_eq!(
+            registered_context(&contexts, current_session, "agent_run_2")
+                .expect("look up current parent")
+                .map(|context| context.agent_run_id)
+                .as_deref(),
+            Some("agent_run_2")
+        );
+    }
+    #[test]
+    #[ignore = "requires destructive dedicated Postgres test database"]
+    fn postgres_admission_prioritizes_new_sessions_and_preserves_child_resource_order() {
+        use crate::postgres_store::integration_tests::{reset_store, test_url, TEST_LOCK};
+        use centaeris_core::runtime::subagent::SubagentResourceAccessMode;
+        use centaeris_core::session::reliability::{
+            agent_run_lifecycle_job_id, RuntimeBackoffPolicy,
+        };
+        use centaeris_core::session::RuntimeJobLeaseFence;
+
+        let _guard = TEST_LOCK.lock().expect("own the Postgres fixture");
+        let url = test_url();
+        reset_store(&url);
+        let job_store = Arc::new(PostgresRuntimeStore::new(&url).expect("open test Postgres"));
+        let contexts = ToolLayerRegistry::default();
+        let now = now_ms().expect("fixture clock");
+        let policy =
+            serde_json::to_string(&RuntimeBackoffPolicy::default()).expect("fixture retry policy");
+        let activate_parent = |session_id: &str, run_id: &str| {
+            let mut context = crate::tests::hosted_context();
+            context.agent_run_id = run_id.to_owned();
+            context.agent_run_identity.agent_run_id = run_id.to_owned();
+            context.lifecycle_lease = RuntimeJobLeaseFence {
+                job_id: agent_run_lifecycle_job_id(run_id).expect("fixture lifecycle ID"),
+                job_kind: "agent_run.lifecycle".into(),
+                lease_owner: format!("lease-{run_id}"),
+            };
+            let lease = &context.lifecycle_lease;
+            job_store
+                .with_client(|client| {
+                    client.execute(
+                        "INSERT INTO runtime_jobs
+                          (job_id, job_kind, status, run_at_ms, lease_owner, lease_expires_at_ms,
+                           backoff_policy_json, idempotency_key, session_id, created_at_ms, updated_at_ms)
+                         VALUES ($1, $2, 'running', $3, $4, $5, $6, $1, $7, $3, $3)",
+                        &[&lease.job_id, &lease.job_kind, &now, &lease.lease_owner, &(now + 60_000), &policy, &session_id],
+                    ).map_err(|error| error.to_string())?;
+                    Ok(())
+                })
+                .expect("activate fixture lifecycle");
+            contexts
+                .register(session_id.to_owned(), context)
+                .expect("register fixture parent");
+            FixtureParent {
+                session_id: session_id.to_owned(),
+                run_id: run_id.to_owned(),
+                turn_id: format!("turn-{run_id}"),
+                created_at_ms: now - 100,
+            }
+        };
+        let busy = activate_parent("busy-session", "busy-run");
+        let fresh = activate_parent("fresh-session", "fresh-run");
+        let seed = |parent: &FixtureParent, child, seq, workspace, exclusive| {
+            seed_dispatch_job(&job_store, parent, child, seq, workspace, exclusive)
+        };
+        seed(&busy, "running-child-a", 1, "workspace-a", false);
+        seed(&busy, "blocked-child", 2, "workspace-a", true);
+        seed(&busy, "blocked-child", 3, "workspace-a", false);
+        let next_busy = seed(&busy, "ready-busy-child", 4, "workspace-a", false);
+        let next_fresh = seed(&fresh, "ready-fresh-child", 5, "workspace-b", false);
+        let active: Vec<Slot> = ["running-child-a", "running-child-b"]
+            .map(|child_session_id| Slot {
+                session_id: busy.session_id.clone(),
+                child_session_id: child_session_id.into(),
+                resource: Some(SubagentResourceClaim {
+                    resource_key: "workspace-a".into(),
+                    access_mode: SubagentResourceAccessMode::Shared,
+                }),
+            })
+            .into();
+        let runtime = tokio::runtime::Runtime::new().expect("test runtime");
+        runtime.block_on(async {
+            let actor =
+                RuntimeStoreActor::start(job_store.as_ref().clone()).expect("test Jobs actor");
+            let selected = admit_jobs(&actor, &job_store, &contexts, active.clone())
+                .await
+                .expect("select from both Sessions");
+            assert_eq!(selected.len(), 1);
+            assert_eq!(selected[0].candidate.job.job_id, next_fresh);
+
+            contexts
+                .lock()
+                .expect("fixture registry")
+                .remove(&fresh.session_id);
+            let selected = admit_jobs(&actor, &job_store, &contexts, active)
+                .await
+                .expect("select across busy Session's remaining children");
+            actor.close().await.expect("close test Jobs actor");
+            assert_eq!(selected.len(), 1);
+            assert_eq!(selected[0].candidate.job.job_id, next_busy);
+        });
+    }
+
+    struct FixtureParent {
+        session_id: String,
+        run_id: String,
+        turn_id: String,
+        created_at_ms: i64,
+    }
+
+    fn seed_dispatch_job(
+        store: &PostgresRuntimeStore,
+        parent: &FixtureParent,
+        child_session_id: &str,
+        seq: i64,
+        resource: &str,
+        exclusive: bool,
+    ) -> String {
+        use centaeris_core::runtime::keys::external_context::{
+            subagent_result_ref, subagent_work_packet_ref,
+        };
+        use centaeris_core::runtime::subagent::{
+            build_subagent_run_job, SubagentRunJobRequest, SUBAGENT_WORK_PACKET_METADATA_SCHEMA,
+        };
+        use centaeris_core::session::external_context::{
+            ExternalContextObject, EXTERNAL_CONTEXT_SCHEMA_VERSION,
+        };
+        use centaeris_core::session::store::{
+            RuntimeStoreTransactionPort, UpsertExternalContextAndScheduleJobRequest,
+        };
+
+        let tool_call_id = format!("tool-call-{seq}");
+        let child_turn_id = format!("child-turn-{seq}");
+        let packet_ref = subagent_work_packet_ref(&format!("{child_session_id}-{seq}"));
+        let at_ms = parent.created_at_ms + seq;
+        let job = build_subagent_run_job(SubagentRunJobRequest {
+            session_id: parent.session_id.clone(),
+            parent_turn_id: parent.turn_id.clone(),
+            tool_call_id: tool_call_id.clone(),
+            subagent_id: child_session_id.to_owned(),
+            work_packet_ref: packet_ref.clone(),
+            checkpoint_id: None,
+            run_at_ms: at_ms,
+            created_at_ms: at_ms,
+            max_retries: 0,
+        });
+        let tool = centaeris_core::tool::list_tool_contracts()
+            .into_iter()
+            .find(|contract| contract.name == "read")
+            .expect("read tool contract");
+        let job_id = job.job_id.clone();
+        let packet = serde_json::json!({
+            "run_context": {
+                "schema": "agent_run_context_v1",
+                "sessionId": parent.session_id,
+                "branchId": child_session_id,
+                "turnId": child_turn_id,
+                "agentRunId": job_id,
+                "agentRef": { "agentId": child_session_id, "agentRunId": job_id },
+                "parentAgentRef": { "agentId": "parent", "agentRunId": parent.run_id },
+                "parentTurnId": parent.turn_id,
+                "depth": 1,
+                "cwd": std::env::current_dir().expect("fixture workspace").display().to_string(),
+                "cancellationScopeId": format!("cancel:{job_id}"),
+                "parentCancellationScopeId": format!("cancel:{}", parent.run_id),
+                "cancelOnParentCancel": true,
+                "createdAtMs": at_ms
+            },
+            "task_brief": { "objective": "read fixture", "success_criteria": [], "constraints": [] },
+            "hot_view": { "summary": "", "recent_message_ids": [], "state_kv": { "subagentResourceKey": resource } },
+            "object_refs": [],
+            "allowedTools": ["read"],
+            "delegatedToolContracts": [{
+                "name": "read",
+                "providerId": tool.provider_id.as_deref().expect("read tool provider"),
+                "contractDigest": tool.contract_digest().expect("read tool digest"),
+                "concurrencySafe": tool.concurrency_safe,
+            }],
+            "writablePathPrefixes": if exclusive { vec!["workspace"] } else { vec![] },
+            "output_contract": { "response_mode": "summary", "expected_sections": [], "require_artifact_refs": false },
+            "parent_checkpoint_id": null,
+            "context_mode": "Borrow"
+        });
+        store
+            .upsert_external_context_and_schedule_job(UpsertExternalContextAndScheduleJobRequest {
+                object: ExternalContextObject {
+                    schema_version: EXTERNAL_CONTEXT_SCHEMA_VERSION.to_owned(),
+                    object_id: packet_ref,
+                    object_kind: "subagent_work_packet".into(),
+                    source_provider_id: "centaeris.core".into(),
+                    source_tool_name: "agent".into(),
+                    title: child_session_id.to_owned(),
+                    content: packet.to_string(),
+                    metadata: serde_json::json!({
+                        "schema": SUBAGENT_WORK_PACKET_METADATA_SCHEMA,
+                        "sessionId": parent.session_id,
+                        "parentTurnId": parent.turn_id,
+                        "childTurnId": child_turn_id,
+                        "toolCallId": tool_call_id,
+                        "subagentId": child_session_id,
+                        "runtimeJobId": job_id,
+                        "childSessionId": child_session_id,
+                        "resultRef": subagent_result_ref(&job_id),
+                    }),
+                    updated_at_ms: at_ms,
+                },
+                job,
+            })
+            .expect("schedule a fixture child with a canonical packet");
+        job_id
+    }
+}

@@ -727,11 +727,30 @@ pub async fn claim_subagent_run_jobs_async<S: AsyncJobStorePort + ?Sized>(
     store: &S,
     req: ClaimSubagentRunJobsRequest,
 ) -> Result<Vec<ClaimedSubagentRunJob>, JobStoreError> {
+    claim_subagent_run_jobs_matching_async(store, req, None).await
+}
+
+pub async fn claim_subagent_run_job_async<S: AsyncJobStorePort + ?Sized>(
+    store: &S,
+    job_id: &str,
+    req: ClaimSubagentRunJobsRequest,
+) -> Result<Option<ClaimedSubagentRunJob>, JobStoreError> {
+    let req = ClaimSubagentRunJobsRequest { limit: 1, ..req };
+    claim_subagent_run_jobs_matching_async(store, req, Some(job_id.to_string()))
+        .await
+        .map(|jobs| jobs.into_iter().next())
+}
+
+async fn claim_subagent_run_jobs_matching_async<S: AsyncJobStorePort + ?Sized>(
+    store: &S,
+    req: ClaimSubagentRunJobsRequest,
+    job_id: Option<String>,
+) -> Result<Vec<ClaimedSubagentRunJob>, JobStoreError> {
     let jobs = store
         .claim_due_runtime_jobs(ClaimDueRuntimeJobsRequest {
             now_ms: req.now_ms,
             worker_id: req.worker_id.clone(),
-            job_id: None,
+            job_id,
             job_kind: Some(SUBAGENT_RUN_JOB_KIND.to_string()),
             session_id: req.session_id.clone(),
             limit: req.limit,
@@ -1645,32 +1664,18 @@ where
                 let worker_id = req.worker_id.clone();
                 let finished_at_ms = req.finished_at_ms.max(started_at_ms);
                 async move {
-                    let result = match AssertUnwindSafe(run_claimed_subagent_job_async(
+                    let result = run_claimed_subagent_job_with_panic_recovery_async(
                         store,
-                        claimed_job.clone(),
+                        claimed_job,
                         runner,
                         observer,
                         RunClaimedSubagentJobRequest {
-                            worker_id: worker_id.clone(),
+                            worker_id,
                             started_at_ms,
                             finished_at_ms,
                         },
-                    ))
-                    .catch_unwind()
-                    .await
-                    {
-                        Ok(result) => result,
-                        Err(_) => {
-                            recover_panicked_subagent_job_async(
-                                store,
-                                observer,
-                                &claimed_job,
-                                worker_id.as_str(),
-                                finished_at_ms,
-                            )
-                            .await
-                        }
-                    };
+                    )
+                    .await;
                     (index, result)
                 }
             })
@@ -1871,11 +1876,43 @@ pub async fn load_subagent_work_packet_async<S: AsyncJobStorePort + ?Sized>(
     })
 }
 
+pub async fn run_claimed_subagent_job_with_panic_recovery_async<
+    S: AsyncJobStorePort + ?Sized,
+    R,
+    O,
+>(
+    store: &S,
+    claimed: ClaimedSubagentRunJob,
+    runner: &R,
+    observer: &O,
+    req: RunClaimedSubagentJobRequest,
+) -> Result<RunClaimedSubagentJobResult, JobStoreError>
+where
+    R: AsyncSubagentWorkerRunner,
+    O: AsyncSubagentLifecycleObserver,
+{
+    let failed_at_ms = req.finished_at_ms;
+    match AssertUnwindSafe(run_claimed_subagent_job_async(
+        store,
+        claimed.clone(),
+        runner,
+        observer,
+        req,
+    ))
+    .catch_unwind()
+    .await
+    {
+        Ok(result) => result,
+        Err(_) => {
+            recover_panicked_subagent_job_async(store, observer, &claimed, failed_at_ms).await
+        }
+    }
+}
+
 async fn recover_panicked_subagent_job_async<S: AsyncJobStorePort + ?Sized, O>(
     store: &S,
     observer: &O,
     claimed: &ClaimedSubagentRunJob,
-    _worker_id: &str,
     failed_at_ms: TimestampMs,
 ) -> Result<RunClaimedSubagentJobResult, JobStoreError>
 where
@@ -2192,7 +2229,7 @@ fn subagent_resource_claim_from_packet(
     }
 }
 
-fn subagent_resource_claim_can_join(
+pub fn subagent_resource_claim_can_join(
     active_claims: &[SubagentResourceClaim],
     candidate: &SubagentResourceClaim,
 ) -> bool {

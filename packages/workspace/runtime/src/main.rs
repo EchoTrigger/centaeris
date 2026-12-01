@@ -20,6 +20,7 @@ mod execution_recovery_schedule;
 mod failure_diagnostics;
 mod file_mutation_commit;
 mod host_retirement;
+mod hosted_subagent_dispatch;
 mod http;
 mod job_protocol;
 mod lifecycle_executor;
@@ -97,22 +98,19 @@ use centaeris_core::runtime::contracts::{
 };
 use centaeris_core::runtime::event::RuntimeEventProjection;
 use centaeris_core::runtime::subagent::{
-    run_due_subagent_jobs_with_worker_pool_async, subagent_work_packet_runtime_binding,
-    AsyncSubagentWorkerRunner, RunDueSubagentJobsRequest, SubagentWorkerPoolPolicy,
-    SubagentWorkerRunFuture, SubagentWorkerRunOutcome, SubagentWorkerRunRequest,
-    SUBAGENT_RUN_JOB_KIND,
+    subagent_work_packet_runtime_binding, AsyncSubagentWorkerRunner, SubagentWorkerRunFuture,
+    SubagentWorkerRunOutcome, SubagentWorkerRunRequest, SUBAGENT_RUN_JOB_KIND,
 };
 use centaeris_core::runtime::{
-    persist_subagent_result_projection_from_scheduler_events, AgentRunInitialInput,
-    AgentRunRequest, AgentRunResult, AgentRunStop, AgentRuntime, AgentRuntimeConfig,
-    AgentRuntimeSubagentRunnerConfig, DurableTurnControlBinding, ModelClientSubagentRunner,
-    ModelRequestPurposeV1, QueryLifecycleSubagentObserver, ToolConcurrencyCoordinator,
-    ToolSafePoint, ToolSafePointCommitPort, TurnStepResult, TurnUpdate,
+    AgentRunInitialInput, AgentRunRequest, AgentRunResult, AgentRunStop, AgentRuntime,
+    AgentRuntimeConfig, AgentRuntimeSubagentRunnerConfig, DurableTurnControlBinding,
+    ModelClientSubagentRunner, ModelRequestPurposeV1, ToolConcurrencyCoordinator, ToolSafePoint,
+    ToolSafePointCommitPort, TurnStepResult, TurnUpdate,
 };
 use centaeris_core::session::manager::SessionManager;
 use centaeris_core::session::reliability::{
-    agent_run_lifecycle_job_id, ListRuntimeJobsRequest, RuntimeJobRecord, RuntimeJobStatus,
-    RuntimeJobStorePort, AGENT_RUN_LIFECYCLE_JOB_KIND,
+    agent_run_lifecycle_job_id, RuntimeJobRecord, RuntimeJobStatus, RuntimeJobStorePort,
+    AGENT_RUN_LIFECYCLE_JOB_KIND,
 };
 use centaeris_core::session::state::CompletedTurnProjectionV1;
 use centaeris_core::session::store::{RuntimeStore, RuntimeStoreActor};
@@ -142,6 +140,7 @@ use docker_execution_host::{
     SessionWorkspaceResolution,
 };
 use file_mutation_commit::WorkspaceFileMutationCommitPort;
+use hosted_subagent_dispatch::run_hosted_subagent_worker;
 use http::router as http_router;
 use hyper::server::conn::http1;
 use hyper_util::rt::{TokioIo, TokioTimer};
@@ -179,7 +178,28 @@ use mcp::{
 use skill_projection::{workspace_skill_catalog_config, PLUGIN_CATALOG_ROOT};
 use transient_stream::{LiveTextError, TransientAgentRunStream};
 
-type ToolLayerRegistry = Arc<Mutex<HashMap<String, HostedRuntimeContext>>>;
+#[derive(Clone, Default)]
+struct ToolLayerRegistry {
+    by_session: Arc<Mutex<HashMap<String, HostedRuntimeContext>>>,
+    work_wake: lifecycle_executor::WorkWake,
+}
+
+impl ToolLayerRegistry {
+    fn lock(
+        &self,
+    ) -> std::sync::LockResult<std::sync::MutexGuard<'_, HashMap<String, HostedRuntimeContext>>>
+    {
+        self.by_session.lock()
+    }
+
+    fn register(&self, session_id: String, context: HostedRuntimeContext) -> Result<(), String> {
+        self.lock()
+            .map_err(|_| "hosted runtime context registry lock poisoned".to_string())?
+            .insert(session_id, context);
+        self.work_wake.notify();
+        Ok(())
+    }
+}
 
 struct AbortOnDrop<T>(Option<tokio::task::JoinHandle<T>>);
 
@@ -202,10 +222,6 @@ impl<T> Drop for AbortOnDrop<T> {
 }
 
 const EXECUTION_CONTROL_PROBE_CACHE_MS: u64 = 250;
-const HOSTED_SUBAGENT_IDLE_MS: u64 = 250;
-const HOSTED_SUBAGENT_LEASE_MS: u64 = 120_000;
-const HOSTED_SUBAGENT_MAX_PARALLELISM: usize = 3;
-const HOSTED_SUBAGENT_SCAN_LIMIT: usize = 64;
 const WORKSPACE_SKILL_CATALOG_SCHEMA: &str = "workspace.skill.catalog.v1";
 const WORKSPACE_SKILL_CATALOG_RESULT_SCHEMA: &str = "workspace.skill.catalog.result.v1";
 const WORKSPACE_SKILL_DETAIL_SCHEMA: &str = "workspace.skill.detail.v1";
@@ -300,6 +316,7 @@ fn inspect_plugin_package_at(
 #[derive(Clone)]
 struct HostedRuntimeContext {
     agent_run_id: String,
+    lifecycle_lease: RuntimeJobLeaseFence,
     agent_run_identity: RuntimeAgentRunIdentityV1,
     tool_layer: ToolLayer,
     model_client: ApiModelClient,
@@ -459,7 +476,7 @@ fn main() -> Result<(), String> {
     let job_store = Arc::new(job_store);
     docker_engine::bind_deployment(job_store.sandbox_deployment_id()?)?;
     DockerExecutionHostRunner::reconcile_residency(job_store.as_ref())?;
-    let tool_layers = Arc::new(Mutex::new(HashMap::<String, HostedRuntimeContext>::new()));
+    let tool_layers = ToolLayerRegistry::default();
     activate_hosted_workers(
         || {
             docker_engine::create_limit_from_env()?;
@@ -481,11 +498,7 @@ fn main() -> Result<(), String> {
             let resolver_layers = tool_layers.clone();
             let resolver_jobs = job_store.clone();
             let resolver: ProviderPollingToolLayerResolver = Arc::new(move |job| {
-                resolve_provider_polling_tool_layer(
-                    job,
-                    resolver_layers.as_ref(),
-                    resolver_jobs.as_ref(),
-                )
+                resolve_provider_polling_tool_layer(job, &resolver_layers, resolver_jobs.as_ref())
             });
             let provider_polling =
                 StoreBackedProviderPollingScheduler::new_with_tool_layer_resolver(
@@ -509,12 +522,12 @@ fn main() -> Result<(), String> {
         request_policy: request_policy::RequestPolicy::from_env()?,
         native_model,
     };
-    let mut lifecycle = lifecycle_executor::start(state.clone(), Default::default())?;
+    let mut lifecycle =
+        lifecycle_executor::start(state.clone(), state.tool_layers.work_wake.clone())?;
     runtime.spawn(run_hosted_subagent_worker(
         state.store.clone(),
         state.job_store.clone(),
         state.tool_layers.clone(),
-        lifecycle.work_wake.clone(),
     ));
     let result = runtime.block_on(serve_http(listener, state));
     runtime.block_on(lifecycle.shutdown());
@@ -532,7 +545,7 @@ fn activate_hosted_workers(
 
 fn resolve_provider_polling_tool_layer(
     job: &RuntimeJobRecord,
-    tool_layers: &Mutex<HashMap<String, HostedRuntimeContext>>,
+    tool_layers: &ToolLayerRegistry,
     jobs: &dyn RuntimeJobStorePort,
 ) -> ProviderPollingToolLayerResolution {
     let payload = match parse_provider_poll_payload_ref(job.payload_ref.as_deref()) {
@@ -757,220 +770,6 @@ fn positive_u64_env(name: &str, default: u64) -> Result<u64, String> {
         Err(env::VarError::NotPresent) => Ok(default),
         Err(env::VarError::NotUnicode(_)) => Err(format!("{name} must be a positive integer")),
     }
-}
-
-async fn run_hosted_subagent_worker(
-    store: Arc<RuntimeStoreActor>,
-    job_store: Arc<PostgresRuntimeStore>,
-    contexts: ToolLayerRegistry,
-    work_wake: lifecycle_executor::WorkWake,
-) {
-    loop {
-        let mut ready = work_wake.subscribe();
-        let wait = match run_next_hosted_subagent_batch(
-            store.as_ref(),
-            job_store.clone(),
-            contexts.clone(),
-        )
-        .await
-        {
-            Ok(wait) => wait,
-            Err(error) => {
-                eprintln!("hosted subagent worker failed: {error}");
-                Duration::from_secs(1)
-            }
-        };
-        tokio::select! {
-            _ = ready.changed() => {},
-            _ = tokio::time::sleep(wait) => {},
-        }
-    }
-}
-
-async fn run_next_hosted_subagent_batch(
-    store: &RuntimeStoreActor,
-    job_store: Arc<PostgresRuntimeStore>,
-    contexts: ToolLayerRegistry,
-) -> Result<Duration, String> {
-    let now = now_ms()?;
-    // Lifecycle owns global expired-lease recovery, including child jobs.
-    let jobs = store
-        .list_runtime_jobs(ListRuntimeJobsRequest {
-            statuses: vec![RuntimeJobStatus::Queued],
-            job_kind: Some(SUBAGENT_RUN_JOB_KIND.to_string()),
-            session_id: None,
-            branch_id: None,
-            limit: HOSTED_SUBAGENT_SCAN_LIMIT,
-            offset: 0,
-        })
-        .await?;
-    let wait = jobs
-        .iter()
-        .map(|job| {
-            Duration::from_millis(
-                job.run_at_ms
-                    .saturating_sub(now)
-                    .max(HOSTED_SUBAGENT_IDLE_MS as i64) as u64,
-            )
-        })
-        .min()
-        .unwrap_or(lifecycle_executor::IDLE_RECHECK)
-        .min(lifecycle_executor::IDLE_RECHECK);
-    let batches = hosted_subagent_batches(&jobs, &contexts, now)?;
-    run_hosted_subagent_batches(batches, |batch| {
-        run_hosted_subagent_batch(store, job_store.clone(), batch, now)
-    })
-    .await?;
-    Ok(wait)
-}
-
-struct HostedSubagentBatch {
-    session_id: String,
-    context: HostedRuntimeContext,
-    limit: usize,
-}
-
-async fn run_hosted_subagent_batches<T, Run, Execution>(
-    batches: Vec<T>,
-    run: Run,
-) -> Result<(), String>
-where
-    Run: Fn(T) -> Execution,
-    Execution: Future<Output = Result<(), String>>,
-{
-    // Keep every scoped pool alive through completion, including after a sibling
-    // fails. This is a bounded cross-Session batch, not rolling job admission.
-    let results = futures::future::join_all(batches.into_iter().map(run)).await;
-    for result in results {
-        result?;
-    }
-    Ok(())
-}
-
-async fn run_hosted_subagent_batch(
-    store: &RuntimeStoreActor,
-    job_store: Arc<PostgresRuntimeStore>,
-    batch: HostedSubagentBatch,
-    now: i64,
-) -> Result<(), String> {
-    let HostedSubagentBatch {
-        session_id,
-        context,
-        limit,
-    } = batch;
-    let worker_id = format!("hosted-subagent-worker-{}", std::process::id());
-    let runner = HostedSubagentRunner {
-        job_store: job_store.clone(),
-        context: context.clone(),
-    };
-    let projection_store =
-        RuntimeStoreActor::start(job_store.subagent_terminal_projection_view(&session_id)?)
-            .map_err(|error| error.to_string())?;
-    let observer_runtime = AgentRuntime::new(
-        Arc::new(projection_store.clone()),
-        projection_store.clone(),
-        context.tool_layer.clone(),
-        context.agent_runtime_config.clone(),
-        context.tool_concurrency.clone(),
-    );
-    let observer = QueryLifecycleSubagentObserver::new(&observer_runtime);
-    let result = run_due_subagent_jobs_with_worker_pool_async(
-        store,
-        &runner,
-        &observer,
-        RunDueSubagentJobsRequest {
-            now_ms: now,
-            worker_id,
-            session_id: Some(session_id.clone()),
-            limit,
-            lease_ms: HOSTED_SUBAGENT_LEASE_MS,
-            started_at_ms: now,
-            finished_at_ms: now_ms()?,
-        },
-        SubagentWorkerPoolPolicy {
-            max_parallelism: limit,
-        },
-    )
-    .await;
-    let projection = result
-        .map_err(|error| error.diagnostic_message())
-        .and_then(|result| {
-            persist_subagent_result_projection_from_scheduler_events(
-                &projection_store,
-                session_id.as_str(),
-                result.events.as_slice(),
-            )
-        });
-    projection_store
-        .close()
-        .await
-        .map_err(|error| error.to_string())?;
-    projection.map(|_| ())
-}
-
-fn hosted_subagent_batches(
-    jobs: &[RuntimeJobRecord],
-    contexts: &ToolLayerRegistry,
-    now: i64,
-) -> Result<Vec<HostedSubagentBatch>, String> {
-    let contexts = contexts
-        .lock()
-        .map_err(|_| "hosted subagent context registry lock poisoned".to_string())?;
-    let mut batches: Vec<HostedSubagentBatch> = Vec::new();
-    let mut queued_counts = Vec::new();
-    for job in jobs {
-        if job.job_kind != SUBAGENT_RUN_JOB_KIND || job.status != RuntimeJobStatus::Queued {
-            return Err(format!(
-                "hosted subagent scan returned unsupported job: {}",
-                job.job_id
-            ));
-        }
-        let session_id = job
-            .session_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .ok_or_else(|| format!("hosted subagent job session missing: {}", job.job_id))?;
-        if job.run_at_ms > now {
-            continue;
-        }
-        if let Some(context) = contexts.get(session_id) {
-            if let Some(index) = batches
-                .iter()
-                .position(|batch| batch.session_id == session_id)
-            {
-                queued_counts[index] += 1;
-            } else if batches.len() < HOSTED_SUBAGENT_MAX_PARALLELISM {
-                batches.push(HostedSubagentBatch {
-                    session_id: session_id.to_string(),
-                    context: context.clone(),
-                    limit: 1,
-                });
-                queued_counts.push(1);
-            }
-        }
-    }
-    // Give each selected Session one slot before expanding a scoped pool. The
-    // sum of claim limits bounds this process, while Core owns actual leases
-    // and same-Session resource conflicts.
-    let mut remaining = HOSTED_SUBAGENT_MAX_PARALLELISM - batches.len();
-    while remaining > 0 {
-        let mut assigned = false;
-        for (batch, queued) in batches.iter_mut().zip(&queued_counts) {
-            if batch.limit < *queued {
-                batch.limit += 1;
-                remaining -= 1;
-                assigned = true;
-                if remaining == 0 {
-                    break;
-                }
-            }
-        }
-        if !assigned {
-            break;
-        }
-    }
-    Ok(batches)
 }
 
 struct HostedSubagentRunner {
@@ -2764,21 +2563,19 @@ fn execute_agent_run(
         execution_id: execution_id.clone(),
         authorization_digest: agent_run_start.authorization_digest.clone(),
     };
-    tool_layers
-        .lock()
-        .map_err(|_| "provider poll tool layer registry lock poisoned".to_string())?
-        .insert(
-            agent_run_start.authorization.session_id.clone(),
-            HostedRuntimeContext {
-                agent_run_id: agent_run_start.agent_run_id.clone(),
-                agent_run_identity: agent_run_identity.clone(),
-                tool_layer: tool_layer.clone(),
-                model_client: model_client.clone(),
-                agent_runtime_config: agent_runtime_config.clone(),
-                tool_concurrency: tool_concurrency.clone(),
-                cancellation_probe: cancellation_probe.clone(),
-            },
-        );
+    tool_layers.register(
+        agent_run_start.authorization.session_id.clone(),
+        HostedRuntimeContext {
+            agent_run_id: agent_run_start.agent_run_id.clone(),
+            lifecycle_lease: terminal_lease_fence.clone(),
+            agent_run_identity: agent_run_identity.clone(),
+            tool_layer: tool_layer.clone(),
+            model_client: model_client.clone(),
+            agent_runtime_config: agent_runtime_config.clone(),
+            tool_concurrency: tool_concurrency.clone(),
+            cancellation_probe: cancellation_probe.clone(),
+        },
+    )?;
     let agent_runtime = AgentRuntime::new(
         std::sync::Arc::new((*store).clone()),
         (*store).clone(),
@@ -8062,6 +7859,11 @@ mod tests {
         );
         HostedRuntimeContext {
             agent_run_id: "agent_run_1".to_string(),
+            lifecycle_lease: RuntimeJobLeaseFence {
+                job_id: "agent_run.lifecycle:agent_run_1".to_string(),
+                job_kind: AGENT_RUN_LIFECYCLE_JOB_KIND.to_string(),
+                lease_owner: "parent-lease".to_string(),
+            },
             agent_run_identity: RuntimeAgentRunIdentityV1 {
                 agent_run_id: "agent_run_1".to_string(),
                 execution_id: "execution_1".to_string(),
@@ -8088,6 +7890,19 @@ mod tests {
         }
     }
 
+    #[test]
+    fn parent_context_registration_wakes_hosted_worker() {
+        let contexts = ToolLayerRegistry::default();
+        let wake = contexts.work_wake.subscribe();
+        assert!(!wake.has_changed().expect("wake channel open"));
+
+        contexts
+            .register("sess_1".to_string(), hosted_context())
+            .expect("register parent context");
+
+        assert!(wake.has_changed().expect("wake channel open"));
+    }
+
     fn queued_job(job_kind: &str) -> RuntimeJobRecord {
         RuntimeJobRecord {
             job_id: format!("{job_kind}:job-1"),
@@ -8109,191 +7924,6 @@ mod tests {
             last_error: None,
             created_at_ms: 1,
             updated_at_ms: 1,
-        }
-    }
-
-    #[test]
-    fn hosted_subagent_sessions_progress_while_other_session_is_blocked() {
-        tokio::runtime::Builder::new_current_thread()
-            .enable_time()
-            .build()
-            .expect("test runtime")
-            .block_on(async {
-                let first_context = hosted_context();
-                let mut second_context = hosted_context();
-                second_context.agent_run_id = "agent_run_2".to_string();
-                second_context.agent_run_identity.agent_run_id = "agent_run_2".to_string();
-                let contexts = Arc::new(Mutex::new(HashMap::from([
-                    ("sess_1".to_string(), first_context),
-                    ("sess_2".to_string(), second_context),
-                ])));
-                let first_job = queued_job(SUBAGENT_RUN_JOB_KIND);
-                let mut second_job = queued_job(SUBAGENT_RUN_JOB_KIND);
-                second_job.job_id = "subagent_2".to_string();
-                second_job.session_id = Some("sess_2".to_string());
-                let batches = hosted_subagent_batches(&[first_job, second_job], &contexts, 1)
-                    .expect("plan both ready Sessions");
-                let release_first = Arc::new(tokio::sync::Semaphore::new(0));
-                let release = release_first.clone();
-                let (started, mut observed) = tokio::sync::mpsc::unbounded_channel();
-                let execution = tokio::spawn(run_hosted_subagent_batches(batches, move |batch| {
-                    let started = started.clone();
-                    let release = release.clone();
-                    async move {
-                        started
-                            .send((batch.session_id.clone(), batch.context.agent_run_id))
-                            .expect("observe dispatched context");
-                        if batch.session_id == "sess_1" {
-                            let _permit = release.acquire().await.expect("release slow session");
-                        }
-                        Ok(())
-                    }
-                }));
-                assert_eq!(
-                    observed.recv().await,
-                    Some(("sess_1".to_string(), "agent_run_1".to_string()))
-                );
-                let second_before_release =
-                    tokio::time::timeout(Duration::from_millis(100), observed.recv()).await;
-                release_first.add_permits(1);
-                execution
-                    .await
-                    .expect("scheduler task")
-                    .expect("both batches");
-                assert_eq!(
-                    second_before_release.ok().flatten(),
-                    Some(("sess_2".to_string(), "agent_run_2".to_string())),
-                    "a ready second Session must progress before the slow Session completes"
-                );
-            });
-    }
-
-    #[test]
-    fn hosted_subagent_claim_budgets_preserve_one_pool_per_session_and_total_three() {
-        let contexts = Arc::new(Mutex::new(HashMap::from_iter(
-            (1..=4).map(|index| (format!("sess_{index}"), hosted_context())),
-        )));
-        for (sessions, expected) in [
-            (vec![1, 1, 1], vec![("sess_1", 3)]),
-            (vec![1, 1, 1, 2], vec![("sess_1", 2), ("sess_2", 1)]),
-            (
-                vec![1, 2, 3, 4],
-                vec![("sess_1", 1), ("sess_2", 1), ("sess_3", 1)],
-            ),
-            (vec![5, 1, 1], vec![("sess_1", 2)]),
-        ] {
-            let jobs: Vec<_> = sessions
-                .iter()
-                .enumerate()
-                .map(|(index, session)| {
-                    let mut job = queued_job(SUBAGENT_RUN_JOB_KIND);
-                    job.job_id = format!("subagent_{index}");
-                    job.session_id = Some(format!("sess_{session}"));
-                    job
-                })
-                .collect();
-            let batches = hosted_subagent_batches(&jobs, &contexts, 1).expect("bounded claims");
-            let actual: Vec<_> = batches
-                .iter()
-                .map(|batch| (batch.session_id.as_str(), batch.limit))
-                .collect();
-            assert_eq!(actual, expected, "queued Sessions: {sessions:?}");
-            assert!(batches.iter().map(|batch| batch.limit).sum::<usize>() <= 3);
-            let sessions: HashSet<_> = batches.iter().map(|batch| &batch.session_id).collect();
-            assert_eq!(sessions.len(), batches.len());
-        }
-    }
-
-    #[test]
-    fn hosted_subagent_future_retry_does_not_take_a_due_sessions_claim_budget() {
-        let contexts = Arc::new(Mutex::new(HashMap::from([
-            ("sess_1".to_string(), hosted_context()),
-            ("sess_2".to_string(), hosted_context()),
-        ])));
-        let mut jobs: Vec<_> = (0..3)
-            .map(|index| {
-                let mut job = queued_job(SUBAGENT_RUN_JOB_KIND);
-                job.job_id = format!("due_{index}");
-                job
-            })
-            .collect();
-        let mut future = queued_job(SUBAGENT_RUN_JOB_KIND);
-        future.job_id = "future_retry".to_string();
-        future.session_id = Some("sess_2".to_string());
-        future.run_at_ms = i64::MAX;
-        jobs.push(future);
-        let batches = hosted_subagent_batches(&jobs, &contexts, 1).expect("plan due jobs");
-        assert_eq!(
-            batches.len(),
-            1,
-            "future retry cannot reserve a scoped pool"
-        );
-        assert_eq!(batches[0].session_id, "sess_1");
-        assert_eq!(batches[0].limit, 3);
-    }
-
-    #[test]
-    fn hosted_subagent_fast_failure_keeps_slow_sibling_alive_until_completion() {
-        tokio::runtime::Builder::new_current_thread()
-            .enable_time()
-            .build()
-            .expect("test runtime")
-            .block_on(async {
-                let release_slow = Arc::new(tokio::sync::Semaphore::new(0));
-                let release = release_slow.clone();
-                let (started, mut observed) = tokio::sync::mpsc::unbounded_channel();
-                let finished_slow = Arc::new(AtomicBool::new(false));
-                let finished = finished_slow.clone();
-                let execution = tokio::spawn(run_hosted_subagent_batches(
-                    vec!["fast-error", "slow-success"],
-                    move |session| {
-                        let release = release.clone();
-                        let started = started.clone();
-                        let finished = finished.clone();
-                        async move {
-                            if session == "fast-error" {
-                                return Err("scoped batch failure".to_string());
-                            }
-                            started.send(()).expect("observe slow sibling");
-                            let _permit = release.acquire().await.expect("release slow sibling");
-                            finished.store(true, Ordering::SeqCst);
-                            Ok(())
-                        }
-                    },
-                ));
-                let slow_started =
-                    tokio::time::timeout(Duration::from_millis(100), observed.recv())
-                        .await
-                        .expect("a failed sibling must not suppress another scoped pool");
-                assert_eq!(slow_started, Some(()));
-                assert!(
-                    !execution.is_finished(),
-                    "the current batch still awaits its slow pool"
-                );
-                release_slow.add_permits(1);
-                assert_eq!(
-                    execution.await.expect("scheduler task"),
-                    Err("scoped batch failure".to_string())
-                );
-                assert!(finished_slow.load(Ordering::SeqCst));
-            });
-    }
-
-    #[test]
-    fn hosted_worker_selects_only_exact_subagent_jobs_with_active_context() {
-        let contexts = Arc::new(Mutex::new(HashMap::from([(
-            "sess_1".to_string(),
-            hosted_context(),
-        )])));
-        let selected = hosted_subagent_batches(&[queued_job(SUBAGENT_RUN_JOB_KIND)], &contexts, 1)
-            .expect("select hosted subagent");
-        assert_eq!(selected.len(), 1);
-        assert_eq!(selected[0].session_id, "sess_1");
-        assert_eq!(selected[0].context.agent_run_id, "agent_run_1");
-        assert_eq!(selected[0].limit, 1);
-        match hosted_subagent_batches(&[queued_job("provider.poll")], &contexts, 1) {
-            Err(error) => assert!(error.contains("unsupported job")),
-            Ok(_) => panic!("provider jobs belong to the Core provider scheduler"),
         }
     }
 
