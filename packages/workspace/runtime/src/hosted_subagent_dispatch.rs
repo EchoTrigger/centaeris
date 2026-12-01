@@ -579,4 +579,134 @@ mod tests {
             .expect("schedule a fixture child with a canonical packet");
         job_id
     }
+
+    #[tokio::test]
+    async fn fourth_session_starts_when_one_slot_frees_before_slow_siblings_finish() {
+        use centaeris_core::runtime::subagent::{
+            build_subagent_run_job, SubagentResourceAccessMode, SubagentRunJobRequest,
+        };
+        use std::collections::VecDeque;
+        use std::sync::Mutex;
+        use tokio::sync::{mpsc, Semaphore};
+
+        let dispatches: VecDeque<_> = (1..=4)
+            .map(|index| {
+                let session_id = format!("session_{index}");
+                let child_session_id = format!("child_{index}");
+                let parent_agent_run_id = format!("run_{index}");
+                Dispatch {
+                    candidate: HostedSubagentCandidate {
+                        job: build_subagent_run_job(SubagentRunJobRequest {
+                            session_id: session_id.clone(),
+                            parent_turn_id: format!("turn_{index}"),
+                            tool_call_id: format!("call_{index}"),
+                            subagent_id: format!("agent_{index}"),
+                            work_packet_ref: format!("work_packet_{index}"),
+                            checkpoint_id: None,
+                            run_at_ms: 1,
+                            created_at_ms: 1,
+                            max_retries: 0,
+                        }),
+                        parent_agent_run_id,
+                        child_session_id: child_session_id.clone(),
+                        due_at_ms: 1,
+                    },
+                    slot: Slot {
+                        resource: Some(SubagentResourceClaim {
+                            resource_key: session_id.clone(),
+                            access_mode: SubagentResourceAccessMode::Shared,
+                        }),
+                        session_id,
+                        child_session_id,
+                    },
+                }
+            })
+            .collect();
+        let pending = Mutex::new(dispatches);
+        let release_fast = Arc::new(Semaphore::new(0));
+        let release_slow = Arc::new(Semaphore::new(0));
+        let (started, mut starts) = mpsc::unbounded_channel();
+        let (finished, mut finishes) = mpsc::unbounded_channel();
+        let task = tokio::spawn({
+            let release_fast = release_fast.clone();
+            let release_slow = release_slow.clone();
+            async move {
+                let wake = WorkWake::default();
+                run_worker(
+                    &wake,
+                    |active| {
+                        let mut pending = pending.lock().expect("fixture queue");
+                        let count = pending.len().min(MAX_PARALLELISM - active.len());
+                        std::future::ready(Ok(pending.drain(..count).collect()))
+                    },
+                    |dispatch| {
+                        let release_fast = release_fast.clone();
+                        let release_slow = release_slow.clone();
+                        let started = started.clone();
+                        let finished = finished.clone();
+                        async move {
+                            let session = dispatch.slot.session_id;
+                            started.send(session.clone()).expect("observe started job");
+                            if session == "session_1" {
+                                release_fast
+                                    .acquire()
+                                    .await
+                                    .expect("release fast job")
+                                    .forget();
+                                return Err("expected fast job failure".to_owned());
+                            }
+                            if session != "session_4" {
+                                release_slow
+                                    .acquire()
+                                    .await
+                                    .expect("release slow job")
+                                    .forget();
+                                finished.send(session).expect("observe finished sibling");
+                            }
+                            Ok(())
+                        }
+                    },
+                )
+                .await;
+            }
+        });
+        let max_wait = Duration::from_secs(2);
+        let initial = tokio::time::timeout(max_wait, async {
+            let mut sessions = HashSet::new();
+            for _ in 0..3 {
+                sessions.insert(starts.recv().await.expect("started job"));
+            }
+            sessions
+        })
+        .await
+        .expect("start the three initial Sessions");
+        assert_eq!(
+            initial,
+            HashSet::from_iter(["session_1", "session_2", "session_3"].map(str::to_owned))
+        );
+
+        release_fast.add_permits(1);
+        let fourth_before_release = tokio::time::timeout(max_wait, starts.recv()).await;
+        release_slow.add_permits(2);
+        let completed = tokio::time::timeout(max_wait, async {
+            let mut sessions = HashSet::new();
+            for _ in 0..2 {
+                sessions.insert(finishes.recv().await.expect("finished sibling"));
+            }
+            sessions
+        })
+        .await
+        .expect("the failed job must leave both running siblings alive");
+        task.abort();
+
+        assert_eq!(
+            completed,
+            HashSet::from_iter(["session_2", "session_3"].map(str::to_owned))
+        );
+        assert_eq!(
+            fourth_before_release.ok().flatten().as_deref(),
+            Some("session_4"),
+            "a free slot should admit the fourth Session while both slow siblings are blocked"
+        );
+    }
 }
