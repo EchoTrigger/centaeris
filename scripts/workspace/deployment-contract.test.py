@@ -18,6 +18,8 @@ RETIRED = {
 REQUIRED_TEST_SECRETS = {
     "DJANGO_SECRET_KEY", "INTERNAL_API_TOKEN", "AGENT_RUN_AUTHORIZATION_SIGNING_KEY",
     "CREDENTIAL_ENCRYPTION_KEY", "POSTGRES_PASSWORD", "BOOTSTRAP_SUPERADMIN_PASSWORD",
+    "ARTIFACT_S3_ACCESS_KEY_ID", "ARTIFACT_S3_SECRET_ACCESS_KEY",
+    "RUSTFS_ROOT_ACCESS_KEY", "RUSTFS_ROOT_SECRET_KEY",
 }
 REQUIRED_TEST_UPLOAD_LIMITS = {
     # Synthetic gate inputs, never production defaults.
@@ -295,8 +297,8 @@ sys.stdout.write(re.sub(pattern,replace,text))
         self.assertEqual(len(urls), 1)
         self.assertEqual(urlsplit(urls.pop()).hostname, "material-broker")
 
-    def test_rustfs_override_scopes_private_storage_to_artifact_consumers(self):
-        self.assertNotIn("rustfs", compose_config()["services"])
+    def test_default_rustfs_scopes_private_storage_to_artifact_consumers(self):
+        self.assertIn("rustfs", compose_config()["services"])
         service_values = {
             "ARTIFACT_S3_BUCKET": "artifact-test",
             "ARTIFACT_S3_ACCESS_KEY_ID": "artifact-test-service",
@@ -304,7 +306,7 @@ sys.stdout.write(re.sub(pattern,replace,text))
             "RUSTFS_ROOT_ACCESS_KEY": "artifact-test-administrator",
             "RUSTFS_ROOT_SECRET_KEY": "administrator-synthetic-secret",
         }
-        overlays = ("docker-compose.prod.yml", "docker-compose.rustfs.yml")
+        overlays = ("docker-compose.prod.yml",)
         config = compose_config(overlays=overlays, **service_values)
         services = config["services"]
         self.assertTrue(config["networks"]["artifact-storage"]["internal"])
@@ -314,7 +316,7 @@ sys.stdout.write(re.sub(pattern,replace,text))
         self.assertEqual(rustfs["environment"]["RUSTFS_CONSOLE_ENABLE"], "false")
         self.assertEqual(rustfs["volumes"][0]["source"], "artifact-data")
         self.assertEqual(rustfs["volumes"][0]["target"], "/data")
-        consumers = {"api", "material-worker", "gc"}
+        consumers = {"api", "api-init", "material-worker", "gc"}
         self.assertEqual(
             {name for name, service in services.items() if "ARTIFACT_S3_BUCKET" in service.get("environment", {})},
             consumers,
@@ -323,14 +325,11 @@ sys.stdout.write(re.sub(pattern,replace,text))
             with self.subTest(service=name):
                 self.assertEqual(set(services[name]["networks"]), {"default", "artifact-storage"})
                 environment = services[name]["environment"]
-                self.assertEqual(environment["ARTIFACT_STORAGE_BACKEND"], "rustfs-primary")
                 self.assertEqual(environment["ARTIFACT_S3_ENDPOINT_URL"], "http://rustfs:9000")
                 self.assertEqual(environment["ARTIFACT_S3_ACCESS_KEY_ID"], service_values["ARTIFACT_S3_ACCESS_KEY_ID"])
                 self.assertNotIn("RUSTFS_SECRET_KEY", environment)
         self.assertEqual(services["api"]["depends_on"]["api-init"]["condition"], "service_completed_successfully")
-        paused = compose_config(overlays=overlays, ARTIFACT_STORAGE_BACKEND="local", **service_values)
-        self.assertEqual(paused["services"]["api"]["environment"]["ARTIFACT_STORAGE_BACKEND"], "local")
-        self.assertEqual(paused["services"]["api"]["environment"]["ARTIFACT_S3_BUCKET"], "artifact-test")
+        self.assertEqual(services["api-init"]["depends_on"]["rustfs"]["condition"], "service_started")
 
     def test_runtime_compose_starts_without_a_cli_preflight(self):
         runtime = compose_config()["services"]["runtime"]

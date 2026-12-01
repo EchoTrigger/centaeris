@@ -96,6 +96,11 @@ values = {
     "UPLOAD_TEMP_MAX_BYTES": "4194304",
     "UPLOAD_MAX_CONCURRENT": "2",
     "WORK_RETURN_AUDIT_INTERVAL_SECONDS": "3600",
+    "ARTIFACT_S3_BUCKET": "centaeris-artifact-fixture",
+    "ARTIFACT_S3_ACCESS_KEY_ID": "artifact-fixture-access",
+    "ARTIFACT_S3_SECRET_ACCESS_KEY": "artifact-fixture-secret",
+    "RUSTFS_ROOT_ACCESS_KEY": "artifact-fixture-access",
+    "RUSTFS_ROOT_SECRET_KEY": "artifact-fixture-secret",
     "ENVIRONMENT_EXECUTION_HELPER": sys.argv[3],
     "ENVIRONMENT_HOST_SOCKET_DIRECTORY": sys.argv[4],
 }
@@ -163,9 +168,11 @@ values = {"ENVIRONMENT_EXECUTION_HELPER": str(root / "execution_agent"),
 path.write_text("\n".join(f"{key}={values[key]}" if (key := line.partition("=")[0]) in values else line
                           for line in path.read_text().splitlines()) + "\n")
 PY
-"${compose[@]}" up -d --no-build --wait --wait-timeout 420 postgres redis api runtime platform-reconciler material-worker material-scheduler title-worker web
+"${compose[@]}" up -d --no-build rustfs
+"${compose[@]}" run --rm --no-deps --entrypoint python api-init /app/scripts/workspace/verify-api-deployment.py prepare-artifact-bucket
+"${compose[@]}" up -d --no-build --wait --wait-timeout 420 postgres redis rustfs api runtime platform-reconciler material-worker material-scheduler title-worker web
 
-for service in postgres redis api runtime platform-reconciler material-broker material-worker material-scheduler title-worker web; do
+for service in postgres redis rustfs api runtime platform-reconciler material-broker material-worker material-scheduler title-worker web; do
   "${compose[@]}" ps --status running --services | grep -Fx "$service" >/dev/null
 done
 

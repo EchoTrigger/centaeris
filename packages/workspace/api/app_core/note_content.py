@@ -8,7 +8,7 @@ from django.core.files.storage import default_storage
 from django.db import connection
 
 from .artifact_storage import ArtifactLocator, ArtifactObjectMissing
-from .models import Artifact, ArtifactStorageBackend, UserLibraryObject
+from .models import Artifact, UserLibraryObject
 
 
 @dataclass(frozen=True)
@@ -69,7 +69,7 @@ def content_source(owner, *, include_note_body=True) -> ContentSource | None:
             raise ValueError("note_revision_identity_mismatch")
         # Capture the bytes before returning: later history GC cannot truncate a read.
         return NoteRevision(revision.id, body)
-    if isinstance(owner, Artifact) and owner.storageBackendId == ArtifactStorageBackend.RUSTFS_PRIMARY:
+    if isinstance(owner, Artifact):
         return ArtifactContents(ArtifactLocator.from_artifact(owner), owner.sizeBytes)
     if not owner.storageKey or not default_storage.exists(owner.storageKey):
         raise FileNotFoundError("content_not_available")

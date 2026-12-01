@@ -5,9 +5,24 @@ from django.db import migrations, models
 from django.db.migrations.exceptions import IrreversibleError
 
 
+def artifact_records_exist(apps, schema_editor):
+    alias = schema_editor.connection.alias
+    return any(
+        apps.get_model("app_core", model).objects.using(alias).exists()
+        for model in ("Artifact", "ArtifactPublication")
+    )
+
+
+def guard_legacy_artifacts(apps, schema_editor):
+    if artifact_records_exist(apps, schema_editor):
+        raise RuntimeError(
+            "RustFS Artifact storage requires a fresh development database. "
+            "Existing Artifact or ArtifactPublication records cannot be migrated."
+        )
+
+
 def guard_locator_downgrade(apps, schema_editor):
-    artifacts = apps.get_model("app_core", "Artifact").objects.using(schema_editor.connection.alias)
-    if artifacts.exclude(storageBackendId="local").exists():
+    if artifact_records_exist(apps, schema_editor):
         raise IrreversibleError("Cannot remove Artifact storage locators while RustFS reservations exist.")
 
 
@@ -19,11 +34,7 @@ class Migration(migrations.Migration):
     ]
 
     operations = [
-        migrations.AddField(
-            model_name='artifact',
-            name='storageBackendId',
-            field=models.CharField(choices=[('local', 'Local'), ('rustfs-primary', 'RustFS primary')], default='local', max_length=32),
-        ),
+        migrations.RunPython(guard_legacy_artifacts, migrations.RunPython.noop),
         migrations.AddField(
             model_name='artifact',
             name='storageVersionId',
@@ -40,7 +51,16 @@ class Migration(migrations.Migration):
         ),
         migrations.AddConstraint(
             model_name='artifact',
-            constraint=models.CheckConstraint(condition=models.Q(models.Q(('storageBackendId', 'local'), ('storageVersionId__isnull', True), ('storageWriteStarted', False)), models.Q(('storageBackendId', 'rustfs-primary'), models.Q(models.Q(('storageVersionId__isnull', True), models.Q(('status', 'published'), _negated=True)), models.Q(('storageVersionId__isnull', False), ('storageWriteStarted', True), models.Q(('storageVersionId__in', ['', 'null']), _negated=True)), _connector='OR')), _connector='OR'), name='artifact_storage_locator'),
+            constraint=models.CheckConstraint(
+                name="artifact_storage_locator",
+                condition=(
+                    (models.Q(storageVersionId__isnull=True) & ~models.Q(status="published"))
+                    | (
+                        models.Q(storageVersionId__isnull=False, storageWriteStarted=True)
+                        & ~models.Q(storageVersionId__in=["", "null"])
+                    )
+                ),
+            ),
         ),
         migrations.AddConstraint(
             model_name='artifactpublication',

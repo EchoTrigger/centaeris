@@ -114,32 +114,11 @@ USE_TZ = True
 
 STATIC_URL = "static/"
 MEDIA_ROOT = required_env("STORAGE_ROOT")
-ARTIFACT_STORAGE_BACKEND = os.environ.get("ARTIFACT_STORAGE_BACKEND", "local")
-if ARTIFACT_STORAGE_BACKEND not in {"local", "rustfs-primary"}:
-    raise RuntimeError("ARTIFACT_STORAGE_BACKEND must be local or rustfs-primary")
-
 ARTIFACT_S3_ENDPOINT_URL = os.environ.get("ARTIFACT_S3_ENDPOINT_URL", "")
 ARTIFACT_S3_BUCKET = os.environ.get("ARTIFACT_S3_BUCKET", "")
 ARTIFACT_S3_REGION = os.environ.get("ARTIFACT_S3_REGION", "us-east-1")
 ARTIFACT_S3_ACCESS_KEY_ID = os.environ.get("ARTIFACT_S3_ACCESS_KEY_ID", "")
 ARTIFACT_S3_SECRET_ACCESS_KEY = os.environ.get("ARTIFACT_S3_SECRET_ACCESS_KEY", "")
-_artifact_s3_settings = (
-    ARTIFACT_S3_ENDPOINT_URL, ARTIFACT_S3_BUCKET, ARTIFACT_S3_ACCESS_KEY_ID, ARTIFACT_S3_SECRET_ACCESS_KEY,
-)
-if ARTIFACT_STORAGE_BACKEND == "rustfs-primary" or any(_artifact_s3_settings):
-    if not all(_artifact_s3_settings) or not ARTIFACT_S3_REGION:
-        raise RuntimeError("Artifact S3 storage requires endpoint, bucket, region, and both credentials")
-    _artifact_s3_endpoint = urlsplit(ARTIFACT_S3_ENDPOINT_URL)
-    if (
-        _artifact_s3_endpoint.scheme not in {"http", "https"}
-        or not _artifact_s3_endpoint.hostname
-        or _artifact_s3_endpoint.username is not None
-        or _artifact_s3_endpoint.password is not None
-        or _artifact_s3_endpoint.path not in {"", "/"}
-        or _artifact_s3_endpoint.query
-        or _artifact_s3_endpoint.fragment
-    ):
-        raise RuntimeError("ARTIFACT_S3_ENDPOINT_URL must be an HTTP or HTTPS origin")
 NOTE_MAX_BYTES = int(os.environ.get("NOTE_MAX_BYTES", 1024 * 1024))
 NOTE_HISTORY_MAX_BYTES = int(os.environ.get("NOTE_HISTORY_MAX_BYTES", 16 * 1024 * 1024))
 NOTE_HISTORY_MAX_VERSIONS = positive_capacity_env("NOTE_HISTORY_MAX_VERSIONS", 128)

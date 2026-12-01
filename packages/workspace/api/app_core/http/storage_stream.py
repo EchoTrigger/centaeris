@@ -11,7 +11,6 @@ from django.http import JsonResponse
 from django.utils.http import content_disposition_header
 
 from ..artifact_storage import ArtifactLocator, ArtifactStorageError
-from ..models import ArtifactStorageBackend
 from .stream_response import OwnedAsyncStreamingHttpResponse
 
 
@@ -163,8 +162,6 @@ async def open_storage_stream(
     content_length: int | None = None,
     authorized_open: Callable[[], Awaitable[BinaryIO]] | None = None,
 ) -> AsyncStorageStream:
-    if isinstance(storage_key, ArtifactLocator) and storage_key.backend == ArtifactStorageBackend.LOCAL:
-        storage_key = storage_key.key
     lane = _lane_pool.acquire()
 
     def open_handle() -> BinaryIO:

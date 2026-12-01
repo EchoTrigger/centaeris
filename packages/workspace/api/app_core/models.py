@@ -2082,11 +2082,6 @@ class UserLibraryLink(models.Model):
         return super().save(*args, **kwargs)
 
 
-class ArtifactStorageBackend(models.TextChoices):
-    LOCAL = "local", "Local"
-    RUSTFS_PRIMARY = "rustfs-primary", "RustFS primary"
-
-
 class Artifact(models.Model):
     id = models.CharField(primary_key=True, max_length=64, default=new_artifact_id)
     workspace = models.ForeignKey(Workspace, on_delete=models.PROTECT)
@@ -2101,9 +2096,6 @@ class Artifact(models.Model):
     sizeBytes = models.BigIntegerField()
     sha256 = models.CharField(max_length=71)
     contentGeneration = models.PositiveBigIntegerField(default=1)
-    storageBackendId = models.CharField(
-        max_length=32, choices=ArtifactStorageBackend.choices, default=ArtifactStorageBackend.LOCAL,
-    )
     storageVersionId = models.TextField(null=True, blank=True)
     storageWriteStarted = models.BooleanField(default=False)
     storageKey = models.CharField(max_length=1000)
@@ -2123,15 +2115,10 @@ class Artifact(models.Model):
             models.CheckConstraint(
                 name="artifact_storage_locator",
                 condition=(
-                    models.Q(storageBackendId="local", storageVersionId__isnull=True, storageWriteStarted=False)
+                    (models.Q(storageVersionId__isnull=True) & ~models.Q(status="published"))
                     | (
-                        models.Q(storageBackendId="rustfs-primary") & (
-                            (models.Q(storageVersionId__isnull=True) & ~models.Q(status="published"))
-                            | (
-                                models.Q(storageVersionId__isnull=False, storageWriteStarted=True)
-                                & ~models.Q(storageVersionId__in=["", "null"])
-                            )
-                        )
+                        models.Q(storageVersionId__isnull=False, storageWriteStarted=True)
+                        & ~models.Q(storageVersionId__in=["", "null"])
                     )
                 ),
             ),

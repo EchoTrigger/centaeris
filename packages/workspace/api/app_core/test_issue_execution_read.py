@@ -50,6 +50,8 @@ class IssueExecutionReadTests(SessionRecordFixture, TestCase):
 
     def test_published_artifacts_are_run_scoped_and_deleted_or_staging_are_hidden(self):
         def artifact(run, **changes):
+            if changes.get("status") == "published":
+                changes.update(storageWriteStarted=True, storageVersionId="fixture-version")
             return Artifact.objects.create(workspace=self.workspace, session=run.session, agent_run=run,
                 createdBy=self.user, displayName="result.txt", safeFilename="result.txt", sizeBytes=1,
                 sha256="sha256:" + "a" * 64, storageKey="synthetic-result", **changes)

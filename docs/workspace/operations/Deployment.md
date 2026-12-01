@@ -22,7 +22,7 @@ Execution and document processing are normal runtime dependencies.
 
 ```powershell
 Copy-Item .env.example .env
-# Fill every blank secret.
+# Fill every blank secret and provision the Artifact bucket below.
 pwsh -File scripts/workspace/start-local.ps1
 ```
 
@@ -174,54 +174,46 @@ injection remain deployment responsibilities.
 
 ## Artifact storage on the single host
 
-The base Compose file writes Artifacts to the local XFS-backed storage volume.
-Add `docker-compose.rustfs.yml` on the target runtime daemon to write new
-Artifacts to RustFS. The override pins the Linux AMD64 image used in the
-[Artifact storage experiment](../architecture/ArtifactObjectStorage.md).
-RustFS uses its own persistent `artifact-data` volume and a private Docker
-network shared with the API, material worker and garbage collector.
-The container publishes no host ports and disables the console.
+The default Compose project runs RustFS on a private Docker network. Its
+persistent `artifact-data` volume belongs to the target XFS daemon. The API,
+material worker and garbage collector use a dedicated versioned bucket for every
+Artifact. Library copies, material outputs and Session snapshots continue to
+use the local storage volume.
 
-1. Set the RustFS and Artifact settings listed in `.env.example` in the
-   deployment environment. Give the server its own administrator credentials
-   and configure a separate Artifact service identity.
-2. Verify the runtime socket and that Docker's named volumes are backed by the
-   target XFS mount. Size the Artifact volume along with PostgreSQL, Library
-   copies and Sandbox storage. An individual Sandbox quota applies only to
-   writes in that Sandbox.
-3. Render the override alongside the base configuration and, for production,
-   `docker-compose.prod.yml`. Start the `rustfs` service first. From a trusted
-   administration client on the private Docker network, create the configured
-   bucket, enable versioning and verify it reports `Enabled`. Give the Artifact
-   identity read, conditional-create and exact-version deletion access to this
-   bucket, with bucket metadata access for reconciliation. Verify the identity's
-   access before starting Artifact publishers. See the
+1. Set the settings in `.env.example`. Use separate RustFS administrator and
+   Artifact service credentials. Give the Artifact identity access to read
+   bucket versioning, read objects and exact versions, conditionally create
+   objects, and delete exact versions in the dedicated bucket.
+2. Verify the runtime socket and the XFS backing of Docker's persistent volumes.
+   Reserve disk capacity for PostgreSQL, the Artifact volume, local files, and
+   Sandbox storage. Sandbox quotas apply to Sandbox writes.
+3. Start RustFS alone. From a trusted administration client attached to the
+   private Compose network, create the configured bucket, enable versioning,
+   and configure the Artifact service identity. See the
    [RustFS IAM instructions](https://docs.rustfs.com/en/security-compliance/iam).
-4. Run the normal API initialization and start the stack with the same Compose
-   files. Verify an old local Artifact, a newly published RustFS Artifact, a
-   material preview and an Agent Run API cleanup.
+4. Start the stack. `api-init` verifies bucket versioning with the configured
+   service credentials before running database migrations. Check Artifact
+   publication, download, preview and cleanup.
 
-For the production port layout, run these commands on the verified XFS runtime
-daemon after building or loading the Centaeris images. Use the candidate source
-revision and the deployment's private environment file.
+After building or loading the candidate images, use the base file and the
+production port override on the verified runtime daemon.
 
 ```sh
 export CENTAERIS_SOURCE_REVISION="$(git rev-parse HEAD)"
-docker compose -f docker-compose.yml -f docker-compose.prod.yml -f docker-compose.rustfs.yml config --quiet
-docker compose -f docker-compose.yml -f docker-compose.prod.yml -f docker-compose.rustfs.yml up -d rustfs
-# Provision and verify the versioned bucket and Artifact identity.
-docker compose -f docker-compose.yml -f docker-compose.prod.yml -f docker-compose.rustfs.yml up -d
+docker compose -f docker-compose.yml -f docker-compose.prod.yml config --quiet
+docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d rustfs
+# Create the bucket, enable versioning and provision the Artifact identity.
+docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d
 ```
 
-An Artifact retains the backend selected when it was reserved. Older local
-Artifacts and Library copies remain on `storage-data`. To pause new RustFS
-writes, keep the override and RustFS credentials configured and set
-`ARTIFACT_STORAGE_BACKEND=local`. Existing RustFS references still require the
-original bucket and exact object versions. Keep versioning enabled and avoid
-independent expiry of versions referenced by PostgreSQL. Back up PostgreSQL
-and both file volumes together, retaining object versions and the mapping of
-the backend to its bucket. Restore and verify a matching set from independent
-storage.
+Initialize an unreleased development installation with a fresh database and
+bucket. The forward migration stops if it encounters earlier local Artifact
+metadata. A fresh installation can use separate volumes and a separate project.
+
+Keep bucket versioning enabled for the installation's lifetime. Back up the
+database, the exact object versions it references, and the local file volumes
+as a matching set. Verify that a restore can read the recorded versions.
+
 
 ## Update
 

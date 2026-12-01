@@ -2,16 +2,15 @@
 
 import base64
 import hashlib
-import os
 from dataclasses import dataclass
 from functools import lru_cache
+from urllib.parse import urlsplit
 
 from django.conf import settings
-from django.core.files.storage import default_storage
 from django.db import connection, transaction
 from django.db.models import Q
 
-from .models import Artifact, ArtifactStorageBackend
+from .models import Artifact
 from .resource_commit import require_durable_commit
 
 
@@ -21,6 +20,10 @@ MAX_ARTIFACT_BYTES = 64 * 1024 * 1024
 
 
 class ArtifactStorageError(RuntimeError):
+    pass
+
+
+class ArtifactStorageUnavailable(ArtifactStorageError):
     pass
 
 
@@ -44,38 +47,24 @@ class _ConditionalWriteConflict(ArtifactStorageError):
     pass
 
 
-def _require_version(version):
-    if not isinstance(version, str) or not version or version == "null":
-        raise ArtifactStorageError("artifact_storage_version_missing")
-    return version
-
-
 @dataclass(frozen=True)
 class ArtifactLocator:
-    backend: ArtifactStorageBackend
     key: str
-    version_id: str | None = None
+    version_id: str
+
+    def __post_init__(self):
+        if not isinstance(self.version_id, str) or not self.version_id or self.version_id == "null":
+            raise ArtifactStorageError("artifact_storage_version_missing")
 
     @classmethod
     def from_artifact(cls, artifact: Artifact):
-        backend = ArtifactStorageBackend(artifact.storageBackendId)
-        version = _require_version(artifact.storageVersionId) if backend == ArtifactStorageBackend.RUSTFS_PRIMARY else None
-        return cls(backend, artifact.storageKey, version)
+        return cls(artifact.storageKey, artifact.storageVersionId)
 
     def open(self, size_bytes: int):
-        if self.backend == ArtifactStorageBackend.LOCAL:
-            try:
-                return default_storage.open(self.key, "rb")
-            except FileNotFoundError as error:
-                raise ArtifactObjectMissing("artifact_storage_missing") from error
         return rustfs_store().open(self, size_bytes)
 
     def delete(self):
-        if self.backend == ArtifactStorageBackend.LOCAL:
-            from .assets import delete_stored_object_for_gc
-            delete_stored_object_for_gc(self.key)
-        else:
-            rustfs_store().delete(self)
+        rustfs_store().delete(self)
 
 
 class _S3Body:
@@ -122,18 +111,24 @@ class RustFSArtifactStore:
                 raise ArtifactObjectMissing("artifact_storage_missing") from error
             if method == "put_object" and http_status in {409, 412}:
                 raise _ConditionalWriteConflict("artifact_storage_create_conflict") from error
+            if method == "get_bucket_versioning" and http_status == 404:
+                raise ArtifactStorageError("artifact_storage_bucket_missing") from error
             if http_status in {401, 403}:
                 raise ArtifactStorageError("artifact_storage_denied") from error
             if (method == "put_object" and http_status == 400
                     and code in {"BadDigest", "EntityTooLarge", "InvalidDigest"}):
                 raise ArtifactWriteRejected("artifact_storage_write_rejected") from error
-            raise ArtifactStorageError("artifact_storage_unavailable") from error
+            raise ArtifactStorageUnavailable("artifact_storage_unavailable") from error
         except (ConnectTimeoutError, EndpointConnectionError, NoCredentialsError, ParamValidationError) as error:
             if method == "put_object":
                 raise ArtifactWriteRejected("artifact_storage_unavailable") from error
-            raise ArtifactStorageError("artifact_storage_unavailable") from error
+            raise ArtifactStorageUnavailable("artifact_storage_unavailable") from error
         except (BotoCoreError, OSError) as error:
-            raise ArtifactStorageError("artifact_storage_unavailable") from error
+            raise ArtifactStorageUnavailable("artifact_storage_unavailable") from error
+
+    def check_bucket_versioning(self):
+        if self._call("get_bucket_versioning").get("Status") != "Enabled":
+            raise ArtifactStorageError("artifact_storage_versioning_required")
 
     def put(self, artifact: Artifact, source):
         checksum = base64.b64encode(bytes.fromhex(artifact.sha256.removeprefix("sha256:"))).decode("ascii")
@@ -161,10 +156,10 @@ class RustFSArtifactStore:
         return self._locator(artifact.storageKey, result)
 
     def _locator(self, key, result):
-        return ArtifactLocator(ArtifactStorageBackend.RUSTFS_PRIMARY, key, _require_version(result.get("VersionId")))
+        return ArtifactLocator(key, result.get("VersionId"))
 
     def open(self, locator, size_bytes):
-        result = self._call("get_object", Key=locator.key, VersionId=_require_version(locator.version_id))
+        result = self._call("get_object", Key=locator.key, VersionId=locator.version_id)
         body = result["Body"]
         if result.get("VersionId") != locator.version_id or result.get("ContentLength") != size_bytes:
             body.close()
@@ -173,20 +168,20 @@ class RustFSArtifactStore:
 
     def delete(self, locator):
         try:
-            self._call("delete_object", Key=locator.key, VersionId=_require_version(locator.version_id))
+            self._call("delete_object", Key=locator.key, VersionId=locator.version_id)
         except ArtifactObjectMissing:
             # Only an explicit missing object/version response confirms absence.
             pass
 
 
-def _end_put_attempt(response, caught_exception, **kwargs):
-    # S3 has a region-redirect handler independent of standard SDK retries.
-    # End the exact write attempt before that handler can resend it.
+def _end_single_request_attempt(response, caught_exception, operation, **kwargs):
+    # The S3 region redirect handler can send requests even with SDK retries disabled.
+    # Keep PUT at one attempt and the startup probe limited to GetBucketVersioning.
     if caught_exception is not None:
         raise caught_exception
     if response is not None and response[0].status_code >= 300:
         from botocore.exceptions import ClientError
-        raise ClientError(response[1], "PutObject")
+        raise ClientError(response[1], operation.name)
 
 
 @lru_cache
@@ -206,36 +201,49 @@ def _s3_client(endpoint, region, access_key, secret_key):
             s3={"addressing_style": "path"},
         ),
     )
-    client.meta.events.register_first("needs-retry.s3.PutObject", _end_put_attempt)
+    for operation in ("PutObject", "GetBucketVersioning"):
+        client.meta.events.register_first(f"needs-retry.s3.{operation}", _end_single_request_attempt)
     return client
 
 
 def rustfs_store():
-    if not settings.ARTIFACT_S3_BUCKET:
+    endpoint = settings.ARTIFACT_S3_ENDPOINT_URL
+    bucket = settings.ARTIFACT_S3_BUCKET
+    region = settings.ARTIFACT_S3_REGION
+    access_key = settings.ARTIFACT_S3_ACCESS_KEY_ID
+    secret_key = settings.ARTIFACT_S3_SECRET_ACCESS_KEY
+    if not all((endpoint, bucket, region, access_key, secret_key)):
         raise ArtifactStorageError("artifact_storage_unconfigured")
-    return RustFSArtifactStore(
-        _s3_client(
-            settings.ARTIFACT_S3_ENDPOINT_URL, settings.ARTIFACT_S3_REGION,
-            settings.ARTIFACT_S3_ACCESS_KEY_ID, settings.ARTIFACT_S3_SECRET_ACCESS_KEY,
-        ),
-        settings.ARTIFACT_S3_BUCKET,
-    )
+    try:
+        parsed = urlsplit(endpoint)
+        port = parsed.port
+    except ValueError as error:
+        raise ArtifactStorageError("artifact_storage_invalid_endpoint") from error
+    if (
+        parsed.scheme not in {"http", "https"}
+        or not parsed.hostname
+        or port == 0
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.path not in {"", "/"}
+        or parsed.query
+        or parsed.fragment
+    ):
+        raise ArtifactStorageError("artifact_storage_invalid_endpoint")
+    from botocore.exceptions import BotoCoreError
+    try:
+        client = _s3_client(endpoint, region, access_key, secret_key)
+    except (BotoCoreError, ValueError) as error:
+        raise ArtifactStorageError("artifact_storage_invalid_configuration") from error
+    return RustFSArtifactStore(client, bucket)
 
 
-def verify_artifact_bytes(locator, expected_size, expected_hash, *, copy_to=None, durable=False):
+def verify_artifact_bytes(locator, expected_size, expected_hash, *, copy_to=None):
     """Check bounded bytes at the storage boundary and optionally capture them."""
 
-    if durable:
-        # Local recovery fsyncs the existing inode before publication.
-        try:
-            source = default_storage.open(locator.key, "r+b")
-        except FileNotFoundError as error:
-            raise ArtifactObjectMissing("artifact_storage_missing") from error
-    else:
-        source = locator.open(expected_size)
     digest = hashlib.sha256()
     size = 0
-    with source:
+    with locator.open(expected_size) as source:
         while chunk := source.read(ARTIFACT_CHUNK_BYTES):
             size += len(chunk)
             if size > min(expected_size, MAX_ARTIFACT_BYTES):
@@ -245,8 +253,6 @@ def verify_artifact_bytes(locator, expected_size, expected_hash, *, copy_to=None
                 copy_to.write(chunk)
         if size != expected_size or f"sha256:{digest.hexdigest()}" != expected_hash:
             raise ArtifactStorageIntegrityError("artifact_storage_integrity_mismatch")
-        if durable:
-            os.fsync(source.fileno())
     if copy_to is not None:
         copy_to.seek(0)
 
@@ -258,13 +264,12 @@ def bind_verified_version(artifact: Artifact, locator: ArtifactLocator) -> bool:
         require_durable_commit(connection, ArtifactStorageError("artifact_storage_durability_required"))
         return Artifact.objects.filter(
             pk=artifact.pk,
-            storageBackendId=locator.backend,
             storageKey=locator.key,
             storageWriteStarted=True,
             contentGeneration=artifact.contentGeneration,
         ).filter(
             Q(storageVersionId__isnull=True) | Q(storageVersionId=locator.version_id)
-        ).update(storageVersionId=_require_version(locator.version_id)) == 1
+        ).update(storageVersionId=locator.version_id) == 1
 
 
 def reconcile_artifact_write(artifact: Artifact) -> ArtifactLocator:

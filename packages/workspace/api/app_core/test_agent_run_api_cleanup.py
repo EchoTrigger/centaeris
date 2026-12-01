@@ -17,7 +17,8 @@ from django.utils import timezone
 
 from . import models
 from .artifact_publish import ArtifactPublishError, publish_artifact
-from .artifact_storage import ARTIFACT_WRITE_METADATA_KEY, RustFSArtifactStore
+from .artifact_storage import ARTIFACT_WRITE_METADATA_KEY, ArtifactLocator, ArtifactObjectMissing
+from .artifact_storage_test_fixtures import ARTIFACT_TEST_BUCKET, install_artifact_client
 from .http.agent_run_api import CreateRunRequest
 from .agent_run_api_cleanup import collect_agent_run_api_cleanup
 from .agent_run_api_credentials import create_credential
@@ -80,9 +81,12 @@ class AgentRunApiCleanupTests(TransactionTestCase):
                     b"workspace:environment-controller-lease:v1\0fixture-cleanup").hexdigest())
 
     def test_payload_and_unregistered_temp_cleanup_preserves_only_receipt_and_shared_bytes(self):
+        install_artifact_client(self)
         private = self.publish("private.docx", b"private bytes")
         shared = self.publish("shared.docx", b"shared bytes", "publish-2")
         self.assertFalse(models.UserLibraryObject.objects.exists())
+        # The same key string in the local Library names a separate object.
+        default_storage.save(shared.storageKey, ContentFile(b"shared bytes"))
         library = models.UserLibraryObject.objects.create(owner=self.run.user, displayName="Saved",
             objectKind="file", contentType=shared.contentType, sizeBytes=shared.sizeBytes,
             sha256=shared.sha256, storageKey=shared.storageKey, status="ready", contentGeneration=1)
@@ -95,7 +99,9 @@ class AgentRunApiCleanupTests(TransactionTestCase):
         self.assertFalse(models.Session.objects.filter(pk=self.run.session_id).exists())
         self.assertFalse(models.AgentRun.objects.filter(pk=self.run.pk).exists())
         self.assertFalse(models.AgentRunAuthorization.objects.filter(agent_run_id=self.run.pk).exists())
-        self.assertFalse(default_storage.exists(private.storageKey))
+        for artifact in (private, shared):
+            with self.assertRaises(ArtifactObjectMissing):
+                ArtifactLocator.from_artifact(artifact).open(artifact.sizeBytes)
         self.assertFalse(default_storage.exists(orphan))
         with default_storage.open(shared.storageKey, "rb") as source:
             self.assertEqual(source.read(), b"shared bytes")
@@ -129,24 +135,21 @@ class AgentRunApiCleanupTests(TransactionTestCase):
         self.assertFalse(models.AgentRunEnvironmentRelease.objects.exists())
 
     def test_failed_storage_delete_retains_owner_for_retry(self):
+        client = install_artifact_client(self)
         artifact = self.publish("result.docx", b"bytes")
+        locator = ArtifactLocator.from_artifact(artifact)
         self.settle()
-        with patch("app_core.assets.delete_stored_object_for_gc", side_effect=OSError("unavailable")):
+        with patch.object(client, "delete_object", side_effect=OSError("unavailable")):
             self.assertEqual(collect_agent_run_api_cleanup().failures, [self.run.pk])
         self.assertTrue(models.Session.objects.filter(pk=self.run.session_id).exists())
-        self.assertTrue(default_storage.exists(artifact.storageKey))
+        with locator.open(artifact.sizeBytes) as stored:
+            self.assertEqual(stored.read(), b"bytes")
         self.assertEqual(collect_agent_run_api_cleanup().cleaned, [self.run.pk])
-
-    def rustfs(self):
-        client = Mock()
-        store = RustFSArtifactStore(client, "artifacts")
-        self.enterContext(override_settings(ARTIFACT_STORAGE_BACKEND="rustfs-primary"))
-        self.enterContext(patch("app_core.artifact_publish.rustfs_store", return_value=store))
-        self.enterContext(patch("app_core.artifact_storage.rustfs_store", return_value=store))
-        return client
+        with self.assertRaises(ArtifactObjectMissing):
+            locator.open(artifact.sizeBytes)
 
     def test_cleanup_waits_for_late_put_and_erases_its_exact_version(self):
-        client = self.rustfs()
+        client = install_artifact_client(self, Mock())
         client.head_object.side_effect = ClientError({
             "Error": {"Code": "NoSuchKey"}, "ResponseMetadata": {"HTTPStatusCode": 404},
         }, "HeadObject")
@@ -171,11 +174,11 @@ class AgentRunApiCleanupTests(TransactionTestCase):
         row = models.Artifact.objects.get(agent_run=self.run)
         self.assertEqual((row.status, row.storageVersionId), ("staging", "late-version"))
         self.assertEqual(collect_agent_run_api_cleanup().cleaned, [self.run.pk])
-        client.delete_object.assert_called_once_with(Bucket="artifacts", Key=row.storageKey, VersionId="late-version")
+        client.delete_object.assert_called_once_with(Bucket=ARTIFACT_TEST_BUCKET, Key=row.storageKey, VersionId="late-version")
         self.assertFalse(models.Artifact.objects.filter(pk=row.pk).exists())
 
     def test_cleanup_commit_failure_keeps_reconciled_locator_after_exact_delete(self):
-        client = self.rustfs()
+        client = install_artifact_client(self, Mock())
         client.put_object.side_effect = ReadTimeoutError(endpoint_url="http://rustfs")
         with self.assertRaisesRegex(ArtifactPublishError, "artifact_storage_unavailable"):
             self.publish("unknown.bin", b"bytes")
@@ -197,8 +200,8 @@ class AgentRunApiCleanupTests(TransactionTestCase):
         self.assertEqual(collect_agent_run_api_cleanup().cleaned, [self.run.pk])
         client.head_object.assert_called_once()
         self.assertEqual(client.delete_object.call_args_list, [
-            call(Bucket="artifacts", Key=row.storageKey, VersionId="reconciled"),
-            call(Bucket="artifacts", Key=row.storageKey, VersionId="reconciled"),
+            call(Bucket=ARTIFACT_TEST_BUCKET, Key=row.storageKey, VersionId="reconciled"),
+            call(Bucket=ARTIFACT_TEST_BUCKET, Key=row.storageKey, VersionId="reconciled"),
         ])
 
     def test_interactive_environment_and_release_remain_immutable(self):

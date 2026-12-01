@@ -3,7 +3,7 @@ import json
 import mimetypes
 import os
 import unicodedata
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack
 from tempfile import TemporaryFile
 
 from django.conf import settings
@@ -25,11 +25,10 @@ from .artifact_storage import (
     rustfs_store,
     verify_artifact_bytes,
 )
-from .assets import _sync_directory, delete_stored_object, safe_filename
+from .assets import delete_stored_object, safe_filename
 from .models import (
     Artifact,
     ArtifactPublication,
-    ArtifactStorageBackend,
     AgentRunAuthorization,
     AgentRun,
     Session,
@@ -75,7 +74,7 @@ class ArtifactPublishError(Exception):
         self.status = status
 
 
-def _ingest_artifact_library_copy(artifact: Artifact, user, *, verified_source=None) -> None:
+def _ingest_artifact_library_copy(artifact: Artifact, user, *, verified_source) -> None:
     """Copy published artifact bytes into the user library as a durable savedArtifact.
 
     Idempotent on (sourceKind=artifact, sourceRefId=artifact.id): if a provenance
@@ -97,15 +96,10 @@ def _ingest_artifact_library_copy(artifact: Artifact, user, *, verified_source=N
         return
     library_id = new_library_object_id()
     storage_key = f"users/{user.id}/library/{library_id}/{artifact.safeFilename}"
-    with ExitStack() as files:
-        if verified_source is None:
-            if not artifact.storageKey or not default_storage.exists(artifact.storageKey):
-                raise ArtifactPublishError("stored_object_not_available", 409)
-            verified_source = files.enter_context(default_storage.open(artifact.storageKey, "rb"))
-        stored_key = default_storage.save(
-            storage_key,
-            File(verified_source, name=artifact.safeFilename),
-        )
+    stored_key = default_storage.save(
+        storage_key,
+        File(verified_source, name=artifact.safeFilename),
+    )
     if stored_key != storage_key:
         delete_stored_object(stored_key)
         raise ArtifactPublishError("library_storage_key_conflict", 409)
@@ -142,13 +136,7 @@ def publish_artifact(request) -> tuple[ArtifactPublication, Artifact]:
         _verify_publication_artifact(artifact)
         return publication, artifact
 
-    if artifact.storageBackendId == ArtifactStorageBackend.RUSTFS_PRIMARY:
-        return _publish_rustfs_artifact(request, agent_run, metadata, artifact)
-    with _stage_artifact(request, artifact) as (final_path, temporary):
-        with transaction.atomic():
-            publication, locked = _lock_publication(agent_run, metadata, artifact)
-            _install_staged_artifact(locked, final_path, temporary)
-            return _finish_publication(publication, locked, agent_run)
+    return _store_and_publish_artifact(request, agent_run, metadata, artifact)
 
 
 def _lock_publication(agent_run, metadata, expected):
@@ -156,12 +144,8 @@ def _lock_publication(agent_run, metadata, expected):
     if membership is None or membership.pk != agent_run.membership_ref:
         raise ArtifactPublishError("artifact_scope_mismatch", 403)
     api_run = agent_run.session.purpose == "agentRunApi"
-    remote = expected.storageBackendId == ArtifactStorageBackend.RUSTFS_PRIMARY
     try:
-        session = (
-            Session.objects.select_for_update(no_key=not api_run).get(pk=agent_run.session_id)
-            if api_run or remote else agent_run.session
-        )
+        session = Session.objects.select_for_update(no_key=not api_run).get(pk=agent_run.session_id)
         run = AgentRun.objects.select_for_update().get(pk=agent_run.pk)
         publication = ArtifactPublication.objects.select_for_update().get(
             publicationId=metadata["publicationId"]
@@ -180,7 +164,6 @@ def _lock_publication(agent_run, metadata, expected):
         or session.pk != run.session_id
         or artifact.createdBy_id != run.user_id
         or artifact.storageKey != expected.storageKey
-        or artifact.storageBackendId != expected.storageBackendId
         or artifact.contentGeneration != expected.contentGeneration
         or artifact.deletionGeneration != expected.deletionGeneration
     ):
@@ -194,14 +177,14 @@ def _lock_publication(agent_run, metadata, expected):
         raise ArtifactPublishError("artifact_publication_state_conflict")
     _require_agent_run_api_authority(run)
     if artifact.status == "staging":
-        if (api_run or remote) and run.status not in {"queued", "running"}:
+        if run.status not in {"queued", "running"}:
             raise ArtifactPublishError("artifact_run_terminal")
-        if remote and (session.deletedAt is not None or session.purgedAt is not None):
+        if session.deletedAt is not None or session.purgedAt is not None:
             raise ArtifactPublishError("artifact_publish_state_conflict")
     return publication, artifact
 
 
-def _finish_publication(publication, artifact, agent_run, *, verified_source=None):
+def _finish_publication(publication, artifact, agent_run, *, verified_source):
     if publication.status == "published":
         return publication, artifact
     if artifact.status == "staging":
@@ -217,7 +200,7 @@ def _finish_publication(publication, artifact, agent_run, *, verified_source=Non
     return publication, artifact
 
 
-def _publish_rustfs_artifact(request, agent_run, metadata, artifact):
+def _store_and_publish_artifact(request, agent_run, metadata, artifact):
     try:
         store = rustfs_store()
     except ArtifactStorageError as error:
@@ -276,57 +259,6 @@ def _write_verified_upload(request, artifact, destination):
     while chunk := reader.read(ARTIFACT_CHUNK_BYTES):
         destination.write(chunk)
     reader.require_complete(artifact.sha256)
-
-
-@contextmanager
-def _stage_artifact(request, artifact):
-    """Check the exact stored winner or hash an exclusively owned local stage."""
-    storage_key = artifact.storageKey
-    final_path = default_storage.path(storage_key)
-    if artifact.status == "published" or default_storage.exists(storage_key):
-        verify_stored_object(storage_key, artifact.sizeBytes, artifact.sha256, durable=True)
-        yield final_path, None
-        return
-    parent = os.path.dirname(final_path)
-    os.makedirs(parent, exist_ok=True)
-    # Closing the unnamed inode also reclaims bytes on abrupt process exit.
-    descriptor = os.open(parent, os.O_TMPFILE | os.O_WRONLY, 0o600)
-    with os.fdopen(descriptor, "wb") as temporary:
-        _write_verified_upload(request, artifact, temporary)
-        temporary.flush()
-        os.fsync(temporary.fileno())
-        yield final_path, temporary
-
-
-def _link_artifact_stage(temporary, final_path):
-    parent = os.open(os.path.dirname(final_path), os.O_RDONLY | os.O_DIRECTORY)
-    try:
-        # A directory fd selects linkat. Follow the procfs descriptor link to
-        # publish the still-open inode, with exclusive destination semantics.
-        os.link(f"/proc/self/fd/{temporary.fileno()}", os.path.basename(final_path),
-                dst_dir_fd=parent, follow_symlinks=True)
-    finally:
-        os.close(parent)
-
-
-def _install_staged_artifact(artifact, final_path, temporary):
-    """Install verified bytes without replacing a winner, under the state locks."""
-    if temporary is None:
-        # Existing bytes were already verified outside these locks. Deletion can
-        # race that read, so check their exact bound key is still present.
-        if not default_storage.exists(artifact.storageKey):
-            raise ArtifactPublishError("artifact_storage_missing")
-    else:
-        installed = False
-        if artifact.status == "staging":
-            try:
-                _link_artifact_stage(temporary, final_path)
-                installed = True
-            except FileExistsError:
-                pass
-        if not installed:
-            verify_stored_object(artifact.storageKey, artifact.sizeBytes, artifact.sha256, durable=True)
-    _sync_directory(os.path.dirname(final_path))
 
 
 def published_artifact(body: dict) -> tuple[ArtifactPublication, Artifact] | None:
@@ -552,7 +484,6 @@ def _prepare_publication(
                     f"{artifact_id}/{stored_filename}"
                 ),
                 status="staging",
-                storageBackendId=ArtifactStorageBackend(settings.ARTIFACT_STORAGE_BACKEND),
             )
         publication = ArtifactPublication.objects.create(
             publicationId=metadata["publicationId"],
@@ -639,9 +570,6 @@ class _HashingReader:
 def _verify_publication_artifact(artifact):
     if artifact.status != "published" or artifact.deletedAt is not None:
         raise ArtifactPublishError("artifact_publish_state_conflict")
-    if artifact.storageBackendId == ArtifactStorageBackend.LOCAL:
-        verify_stored_object(artifact.storageKey, artifact.sizeBytes, artifact.sha256)
-        return
     try:
         locator = ArtifactLocator.from_artifact(artifact)
         verify_artifact_bytes(locator, artifact.sizeBytes, artifact.sha256)
@@ -654,14 +582,3 @@ def _publication_storage_error(error):
         return ArtifactPublishError(str(error))
     # Existing Host retries publication/status server errors.
     return ArtifactPublishError(str(error), 500)
-
-
-def verify_stored_object(storage_key: str, expected_size: int, expected_hash: str, *, durable=False) -> None:
-    try:
-        if not storage_key:
-            raise ArtifactStorageError("artifact_storage_missing")
-        verify_artifact_bytes(
-            ArtifactLocator(ArtifactStorageBackend.LOCAL, storage_key), expected_size, expected_hash, durable=durable,
-        )
-    except ArtifactStorageError as error:
-        raise ArtifactPublishError(str(error)) from error

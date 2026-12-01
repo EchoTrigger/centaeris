@@ -12,6 +12,7 @@ from unittest.mock import AsyncMock, Mock, patch
 
 import httpx
 from asgiref.sync import async_to_sync
+from botocore.exceptions import EndpointConnectionError
 from openai import AuthenticationError, InternalServerError, OpenAI, RateLimitError
 from django.conf import settings
 from django.contrib.auth.models import User
@@ -31,6 +32,8 @@ from .assets import (
     source_object_is_granted,
     tombstone_stored_object,
 )
+from .artifact_storage import ArtifactLocator, ArtifactObjectMissing
+from .artifact_storage_test_fixtures import install_artifact_client
 from .http.serialization import serialize_artifact as serializeArtifact
 from .http.serialization import serialize_session
 from .model_adapter import (
@@ -3507,7 +3510,8 @@ class ApiVerticalSliceTests(TransactionTestCase):
         append_completed(run)
         artifact = Artifact.objects.create(workspace=workspace, session=session, agent_run=run,
             createdBy=owner, displayName="Report", safeFilename="report.docx", sizeBytes=4,
-            sha256="sha256:" + "a" * 64, storageKey="report", status="published", publishedAt=timezone.now())
+            sha256="sha256:" + "a" * 64, storageKey="report", status="published", publishedAt=timezone.now(),
+            storageWriteStarted=True, storageVersionId="fixture-version")
         self.client.force_login(owner)
         url = f"/api/sessions/{session.id}/transcript/turn-metadata"
         response = self.client.get(url, {"sequence": ["2", "3"]})
@@ -3596,6 +3600,7 @@ class ApiVerticalSliceTests(TransactionTestCase):
 
 
     def test_artifact_publisher_streams_bytes_and_is_publication_idempotent(self):
+        s3 = install_artifact_client(self)
         user = User.objects.create_user(
             username="admin@example.com", password="password"
         )
@@ -3648,11 +3653,10 @@ class ApiVerticalSliceTests(TransactionTestCase):
         self.assertEqual(corrupt.json()["error"], "artifact_integrity_mismatch")
         staging = Artifact.objects.get()
         self.assertEqual(staging.status, "staging")
-        self.assertFalse(default_storage.exists(staging.storageKey))
+        self.assertNotIn(staging.storageKey, s3.objects)
         self.assertFalse(UserLibraryObject.objects.exists())
 
-        # Fresh publication only reads stored bytes to make the durable library copy.
-        with patch.object(default_storage, "open", wraps=default_storage.open) as opened:
+        with patch.object(s3, "get_object", wraps=s3.get_object) as opened:
             first = self.client.post(
                 "/internal/artifacts/publish",
                 data=body,
@@ -3664,6 +3668,7 @@ class ApiVerticalSliceTests(TransactionTestCase):
         artifactRef = first.json()["artifactRef"]
         self.assertEqual(first.json()["publicationId"], metadata["publicationId"])
         self.assertNotIn("storageKey", first.json())
+        self.assertNotIn("storageVersionId", first.json())
         self.assertNotIn("path", first.json())
 
         repeated = self.client.post(
@@ -3758,6 +3763,7 @@ class ApiVerticalSliceTests(TransactionTestCase):
         )
 
     def test_artifact_publisher_reuses_existing_library_copy_on_replay(self):
+        install_artifact_client(self)
         user = User.objects.create_user(
             username="admin@example.com", password="password"
         )
@@ -3844,6 +3850,7 @@ class ApiVerticalSliceTests(TransactionTestCase):
         self.assertEqual(status.status_code, 200)
 
     def test_artifact_publisher_leaves_transient_storage_failure_retryable(self):
+        s3 = install_artifact_client(self)
         user = User.objects.create_user(
             username="admin@example.com", password="password"
         )
@@ -3880,10 +3887,7 @@ class ApiVerticalSliceTests(TransactionTestCase):
         }
         encoded = json.dumps(metadata, separators=(",", ":")).encode()
         body = len(encoded).to_bytes(4, "big") + encoded + content
-        with patch(
-            "app_core.artifact_publish.os.fsync",
-            side_effect=OSError("disk failed"),
-        ):
+        with patch.object(s3, "put_object", side_effect=EndpointConnectionError(endpoint_url="http://rustfs")):
             response = self.client.post(
                 "/internal/artifacts/publish",
                 data=body,
@@ -3893,7 +3897,7 @@ class ApiVerticalSliceTests(TransactionTestCase):
         self.assertEqual(response.status_code, 500)
         artifact = Artifact.objects.get(agent_run=agent_run)
         self.assertEqual(artifact.status, "staging")
-        self.assertFalse(default_storage.exists(artifact.storageKey))
+        self.assertNotIn(artifact.storageKey, s3.objects)
         self.assertEqual(
             ArtifactPublication.objects.get(publicationId=publicationId).status,
             "staging",
@@ -3921,6 +3925,7 @@ class ApiVerticalSliceTests(TransactionTestCase):
         )
 
     def test_artifact_publish_leaves_publication_staging_when_library_copy_fails(self):
+        install_artifact_client(self)
         user = User.objects.create_user(
             username="admin@example.com", password="password"
         )
@@ -3968,7 +3973,8 @@ class ApiVerticalSliceTests(TransactionTestCase):
         self.assertEqual(response.status_code, 500)
         artifact = Artifact.objects.get(agent_run=agent_run)
         self.assertEqual(artifact.status, "staging")
-        self.assertTrue(default_storage.exists(artifact.storageKey))
+        with ArtifactLocator.from_artifact(artifact).open(len(content)) as staged:
+            self.assertEqual(staged.read(), content)
         self.assertEqual(
             ArtifactPublication.objects.get(publicationId=publicationId).status,
             "staging",
@@ -7843,7 +7849,7 @@ class WorkspaceAssetAcceptanceTests(TestCase):
         self.assertEqual(asset["asset"]["id"], item.id)
         self.assertEqual(asset["asset"]["status"], "deleted")
 
-    def test_staging_artifact_has_no_download_and_published_artifact_uses_storage(self):
+    def test_staging_artifact_has_no_download(self):
         agent_run = AgentRun.objects.create(
             workspace=self.workspace,
             session=self.session,
@@ -7880,7 +7886,9 @@ class WorkspaceAssetAcceptanceTests(TestCase):
         )
         create_agent_run_authorization(agent_run)
         content = bytes([0, 159, 146, 150])
-        storageKey, sizeBytes, sha256 = self.store_bytes("artifacts/report.bin", content)
+        s3 = install_artifact_client(self)
+        locator = s3.seed("artifacts/report.bin", content)
+        s3.seed(locator.key, b"newer version must not be downloaded")
         artifact = Artifact.objects.create(
             workspace=self.workspace,
             session=self.session,
@@ -7889,9 +7897,11 @@ class WorkspaceAssetAcceptanceTests(TestCase):
             displayName="report.bin",
             safeFilename="report.bin",
             contentType="application/octet-stream",
-            sizeBytes=sizeBytes,
-            sha256=sha256,
-            storageKey=storageKey,
+            sizeBytes=len(content),
+            sha256=f"sha256:{hashlib.sha256(content).hexdigest()}",
+            storageKey=locator.key,
+            storageVersionId=locator.version_id,
+            storageWriteStarted=True,
             status="published",
             publishedAt=timezone.now(),
         )
@@ -8004,10 +8014,15 @@ class WorkspaceAssetAcceptanceTests(TestCase):
 
         producer = AgentRun.objects.create(workspace=self.workspace, session=self.session, user=self.member, modelConfig=self.model, prompt="produce")
         create_agent_run_authorization(producer)
-        key, size, digest = self.store_bytes("platform-artifact.txt", b"artifact material")
+        content = b"artifact material"
+        s3 = install_artifact_client(self)
+        locator = s3.seed("platform-artifact.txt", content)
+        s3.seed(locator.key, b"newer artifact material")
         artifact = Artifact.objects.create(workspace=self.workspace, session=self.session, agent_run=producer,
             createdBy=self.member, displayName="artifact.txt", safeFilename="artifact.txt", contentType="text/plain",
-            sizeBytes=size, sha256=digest, storageKey=key, status="published", publishedAt=timezone.now())
+            sizeBytes=len(content), sha256=f"sha256:{hashlib.sha256(content).hexdigest()}",
+            storageKey=locator.key, storageVersionId=locator.version_id, storageWriteStarted=True,
+            status="published", publishedAt=timezone.now())
         link = SessionAssetLink.objects.create(workspace=self.workspace, session=self.session, artifact=artifact,
             attachedBy=self.member, capturedDisplayName=artifact.displayName, capturedContentType=artifact.contentType,
             **captured_input_fields(artifact))
@@ -8018,10 +8033,40 @@ class WorkspaceAssetAcceptanceTests(TestCase):
         access = authorize_context(MaterialAccessContext(reader.id, auth.digest, spec, spec_digest))
         identity = auth.payload["assetRefs"][0]["inputIdentity"]
         task = admit_task(access, {"inputRef": link.id, "representationId": representation_id(identity, spec_digest)})
-        self.assertEqual(resolve_task_source(task).owner.pk, artifact.pk)
+        source = resolve_task_source(task)
+        self.assertEqual(source.owner.pk, artifact.pk)
+        with source.content_source.open() as body:
+            self.assertEqual(body.read(), content)
         tombstone_stored_object(artifact)
         with self.assertRaisesRegex(KnowledgeError, "material_source_unavailable"):
             resolve_task_source(task)
+
+    def test_deleted_artifact_gc_erases_only_the_tombstoned_version(self):
+        producer = AgentRun.objects.create(
+            workspace=self.workspace, session=self.session, user=self.member,
+            modelConfig=self.model, prompt="produce",
+        )
+        s3 = install_artifact_client(self)
+        content = b"deleted artifact"
+        locator = s3.seed("artifacts/retired.txt", content)
+        newer = s3.seed(locator.key, b"newer bytes")
+        default_storage.save(locator.key, ContentFile(b"independent local object"))
+        artifact = Artifact.objects.create(
+            workspace=self.workspace, session=self.session, agent_run=producer, createdBy=self.member,
+            displayName="retired.txt", safeFilename="retired.txt", contentType="text/plain",
+            sizeBytes=len(content), sha256=f"sha256:{hashlib.sha256(content).hexdigest()}",
+            storageKey=locator.key, storageVersionId=locator.version_id, storageWriteStarted=True,
+            status="published", publishedAt=timezone.now(),
+        )
+        tombstone_stored_object(artifact, deleted_at=timezone.now() - timedelta(seconds=1))
+        call_command("gc_deleted_resources", older_than_seconds=0, stdout=io.StringIO())
+        self.assertEqual(DerivedResource.objects.get(ownerKind="artifact", ownerId=artifact.pk).state, "cleaned")
+        with self.assertRaises(ArtifactObjectMissing):
+            locator.open(len(content))
+        with newer.open(len(b"newer bytes")) as stored:
+            self.assertEqual(stored.read(), b"newer bytes")
+        with default_storage.open(locator.key, "rb") as stored:
+            self.assertEqual(stored.read(), b"independent local object")
 
     def test_material_operations_are_durable_scoped_and_cancel_only_one_waiter(self):
         from asgiref.sync import async_to_sync

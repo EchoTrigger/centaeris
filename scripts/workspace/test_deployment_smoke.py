@@ -27,12 +27,12 @@ class DeploymentSmokeTests(unittest.TestCase):
     def test_cleanup_failure_after_success_still_fails_the_smoke(self):
         cleanup_error = subprocess.CalledProcessError(18, ["docker", "compose", "down"])
         with patch("subprocess.check_output", return_value="a" * 40), \
-                patch("subprocess.run", side_effect=[None] * 5 + [cleanup_error, None]) as run:
+                patch("subprocess.run", side_effect=[None] * 7 + [cleanup_error, None]) as run:
             with contextlib.redirect_stderr(io.StringIO()):
                 with self.assertRaises(subprocess.CalledProcessError) as raised:
                     runpy.run_path(str(SCRIPT), run_name="__main__")
         self.assertIs(raised.exception, cleanup_error)
-        self.assertEqual(run.call_count, 7)
+        self.assertEqual(run.call_count, 9)
 
     def test_build_provenance_comes_from_the_actual_checkout_head(self):
         revision = "b" * 40

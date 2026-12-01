@@ -14,6 +14,7 @@ from django.utils import timezone
 
 from . import models
 from .artifact_storage import ArtifactLocator, ArtifactWriteUnresolved, reconcile_artifact_write
+from .assets import delete_stored_object_for_gc
 from .runtime_client import build_agent_run_control
 from .runtime_http import request_json
 from .workspace_snapshot_gc import (
@@ -83,25 +84,21 @@ def _owned_rows(session):
 
 
 def _storage_objects(session, artifact_ids):
-    backend = models.ArtifactStorageBackend
-    remote_artifacts = {}
+    artifact_keys = {}
     artifacts = set()
     keys = {session.workspaceStorageKey}
     for row in models.Artifact.objects.filter(pk__in=artifact_ids):
-        if row.storageBackendId == backend.LOCAL:
-            keys.add(row.storageKey)
-        else:
-            remote_artifacts[row.pk] = row.storageKey
-            if row.storageWriteStarted:
-                if row.storageVersionId is None:
-                    raise ArtifactWriteUnresolved("artifact_storage_write_unresolved")
-                artifacts.add(ArtifactLocator.from_artifact(row))
+        artifact_keys[row.pk] = row.storageKey
+        if row.storageWriteStarted:
+            if row.storageVersionId is None:
+                raise ArtifactWriteUnresolved("artifact_storage_write_unresolved")
+            artifacts.add(ArtifactLocator.from_artifact(row))
     keys.update(models.WorkspaceSnapshotObject.objects.filter(session=session).values_list("storageKey", flat=True))
     keys.update(models.SessionWorkspacePreservation.objects.filter(session=session).values_list("storage_key", flat=True))
     for owner_id, key in models.DerivedResource.objects.filter(
         ownerKind="artifact", ownerId__in=artifact_ids,
     ).values_list("ownerId", "resourceKey"):
-        if remote_artifacts.get(owner_id) != key:
+        if artifact_keys.get(owner_id) != key:
             keys.add(key)
     for row in models.DerivedRepresentation.objects.filter(ownerKind="artifact", ownerId__in=artifact_ids):
         keys.update((row.canonicalTextKey, row.previewPdfKey, row.workbookPreviewKey))
@@ -114,17 +111,10 @@ def _storage_objects(session, artifact_ids):
         keys.add(key)
     if report.failures or report.blocked:
         raise ValueError("agent_run_api_workspace_storage_unsettled")
-    return artifacts | {ArtifactLocator(backend.LOCAL, key) for key in keys if key}
+    return artifacts, {key for key in keys if key}
 
 
-def _shared_storage_object(locator, session, artifact_ids):
-    key = locator.key
-    if models.Artifact.objects.filter(
-        storageBackendId=locator.backend, storageKey=key, storageVersionId=locator.version_id,
-    ).exclude(pk__in=artifact_ids).exists():
-        return True
-    if locator.backend != models.ArtifactStorageBackend.LOCAL:
-        return False
+def _shared_local_storage_key(key, session, artifact_ids):
     if models.SourceObject.objects.filter(storageKey=key).exists():
         return True
     if models.UserLibraryObject.objects.filter(storageKey=key).exists():
@@ -148,9 +138,14 @@ def _shared_storage_object(locator, session, artifact_ids):
 def _purge_payloads(operations, session):
     doomed = _owned_rows(session)
     artifact_ids = doomed.get(models.Artifact, set())
-    objects = _storage_objects(session, artifact_ids)
-    for locator in sorted(objects, key=lambda item: (item.backend, item.key, item.version_id or "")):
-        if not _shared_storage_object(locator, session, artifact_ids):
+    artifacts, local_keys = _storage_objects(session, artifact_ids)
+    for key in sorted(local_keys):
+        if not _shared_local_storage_key(key, session, artifact_ids):
+            delete_stored_object_for_gc(key)
+    for locator in sorted(artifacts, key=lambda item: (item.key, item.version_id)):
+        if not models.Artifact.objects.filter(
+            storageKey=locator.key, storageVersionId=locator.version_id,
+        ).exclude(pk__in=artifact_ids).exists():
             # Locators remain recoverable from their owners if this transaction aborts.
             locator.delete()
     transient = redis.Redis.from_url(settings.REDIS_URL, socket_timeout=5, socket_connect_timeout=5)
@@ -177,7 +172,6 @@ def _purge_payloads(operations, session):
     models.PresentationChangeOutbox.objects.filter(key__in=change_keys).delete()
     models.PresentationChange.objects.filter(key__in=change_keys).delete()
     # Remove only successfully erased exact-key ledger entries from this owner.
-    local_keys = [item.key for item in objects if item.backend == models.ArtifactStorageBackend.LOCAL]
     models.StorageCleanupRetry.objects.filter(storageKey__in=local_keys, state="cleaned").delete()
 
 
@@ -208,7 +202,6 @@ def _collect_operation(operation_id, dry_run):
     try:
         for row in models.Artifact.objects.filter(
             session_id=run.session_id,
-            storageBackendId=models.ArtifactStorageBackend.RUSTFS_PRIMARY,
             storageWriteStarted=True,
             storageVersionId__isnull=True,
         ):

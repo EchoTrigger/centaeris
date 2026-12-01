@@ -15,7 +15,6 @@ from .storage_gc_retry import clean_storage_key, cleanup_attempt_limit, next_cle
 from .resource_commit import require_durable_commit
 from .models import (
     Artifact,
-    ArtifactStorageBackend,
     DerivedRepresentation,
     DerivedResource,
     Session,
@@ -252,7 +251,7 @@ def _verify_deleted_owner(resource: DerivedResource):
     }[resource.ownerKind]
     fields = ["status", "contentGeneration", "deletionGeneration", "deletedAt"]
     if resource.ownerKind == "artifact":
-        fields.extend(["storageBackendId", "storageKey", "storageVersionId", "storageWriteStarted", "sizeBytes", "sha256"])
+        fields.extend(["storageKey", "storageVersionId", "storageWriteStarted", "sizeBytes", "sha256"])
     if resource.ownerKind == "userLibraryObject":
         fields.extend(["purgedAt", "noteHead", "storageKey", "objectKind"])
     owner = model.objects.filter(id=resource.ownerId).only(*fields).first()
@@ -282,15 +281,14 @@ def _verify_deleted_owner(resource: DerivedResource):
 def _clean_resource(resource: DerivedResource, owner) -> None:
     if resource.resourceKind != "storageObject":
         raise ValueError("unsupported derived resource kind")
-    if (isinstance(owner, Artifact) and owner.storageBackendId == ArtifactStorageBackend.RUSTFS_PRIMARY
-            and resource.resourceKey == owner.storageKey):
+    if isinstance(owner, Artifact) and resource.resourceKey == owner.storageKey:
         if owner.status != "deleted" or resource.ownerContentGeneration != owner.contentGeneration:
             raise ValueError("artifact storage generation is no longer reclaimable")
         if owner.storageWriteStarted:
             locator = (ArtifactLocator.from_artifact(owner) if owner.storageVersionId is not None
                        else reconcile_artifact_write(owner))
             if Artifact.objects.filter(
-                storageBackendId=locator.backend, storageKey=locator.key, storageVersionId=locator.version_id,
+                storageKey=locator.key, storageVersionId=locator.version_id,
             ).exclude(pk=owner.pk).exists():
                 raise ValueError("artifact storage version is still referenced")
             locator.delete()
@@ -366,8 +364,6 @@ def retired_storage_key_is_referenced(key):
                          WorkspaceSnapshotObject)
     if any(model.objects.filter(storageKey=key).exists()
            for model in (SourceObject, UserLibraryObject, WorkspaceSnapshotObject)):
-        return True
-    if Artifact.objects.filter(storageKey=key, storageBackendId=ArtifactStorageBackend.LOCAL).exists():
         return True
     if Session.objects.filter(workspaceStorageKey=key).exists():
         return True

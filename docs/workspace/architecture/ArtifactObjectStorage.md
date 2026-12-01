@@ -1,9 +1,8 @@
 # Artifact storage contract and isolated validation
 
-Hosted publication defaults to local storage. The single-host
-[RustFS Compose override](../operations/Deployment.md#artifact-storage-on-the-single-host)
-selects RustFS for new Artifacts. Every read and cleanup uses the locator on
-the existing Artifact.
+Hosted publication stores every Artifact in a versioned
+[RustFS bucket](../operations/Deployment.md#artifact-storage-on-the-single-host).
+Each published Artifact records the exact stored version.
 
 ## Hosted publication
 
@@ -14,14 +13,9 @@ verifies the successful Host result into a private temporary file and streams
 that same file to Django. An uncertain upload response triggers a lookup under
 the original publication identity before any retransmission.
 
-Django reserves publication metadata before writing bytes. The local backend
-validates incoming bytes in an unnamed
-file on the same Linux filesystem as the final artifact. The filesystem must
-support `O_TMPFILE` and hard links, and the API container uses `/proc/self/fd`
-to install the verified inode at its exact storage key. Process exit before
-installation releases the unlinked bytes. Installation never replaces a
-concurrent winner. Django commits the published state under current authority.
-The interactive Library copy has its own storage key and deletion lifecycle.
+Django reserves publication metadata before writing bytes. The interactive
+Library copy uses the verified source and has an independent storage key and
+deletion lifecycle.
 
 The RustFS backend verifies the request in a bounded private spool. It commits
 a write intent on the Artifact before issuing a conditional PUT and records
@@ -38,12 +32,12 @@ Paths below are relative to `packages/workspace/api/`.
 
 | Path / symbol | Current behavior | Artifact slice consequence |
 | --- | --- | --- |
-| `app_core/artifact_publish.py::publish_artifact` | Bounded hashing (64 MiB maximum), create-or-verify and transactional publication | Django owns publication and records the backend and exact RustFS version |
+| `app_core/artifact_publish.py::publish_artifact` | Bounded hashing (64 MiB maximum), create-or-verify and transactional publication | Django owns publication and records the exact RustFS version |
 | `artifact_publish.py::_ingest_artifact_library_copy` | Saves a separate local copy in the interactive user's Library | The copy uses the verified source and has its own deletion lifecycle |
 | `app_core/http/downloads.py::_select_artifact_download` | Resolves published Artifact and rechecks user/Session access | Authorize before opening bytes; bucket prefixes do not confer access |
 | `app_core/http/storage_stream.py` | Bounded lanes, 64 KiB chunks, cancellation closes handles, missing storage currently returns 409 | Preserve streaming and cleanup; existing public download does **not** implement HTTP Range |
 | `app_core/deleted_resource_gc.py` | Ownership/generation/lease checks before deletion; library orphan cleanup also lists directories | Delete recorded resources only after eligibility checks; bucket listing is not a business-fact reconstruction mechanism |
-| `app_core/assets.py::store_immutable_bytes_at_key` | Local path, temporary file, fsync and exclusive hard link | Evidence and snapshots use this helper. Artifact publication uses a streaming local stage with the same exclusive installation semantics |
+| `app_core/assets.py::store_immutable_bytes_at_key` | Local path, temporary file, fsync and exclusive hard link | Evidence and snapshots continue to use this local helper |
 | `app_core/http/internal.py` | Snapshot local paths and hard links | Outside the Artifact slice |
 | Plugin installation | Filesystem paths and rename/replace | Executable installation remains a filesystem concern |
 | Hosted transcript captures/chunks | Fixed event association and bytes in PostgreSQL | The Artifact backend has no role in transcript persistence |
@@ -53,8 +47,8 @@ conflicting bytes, storage identity, and truncated or hash-invalid uploads.
 
 ## Storage contract
 
-The Artifact stores the backend ID, key, byte length, application SHA-256 and,
-for RustFS, the exact object version. Bucket configuration and credentials
+The Artifact stores the key, byte length, application SHA-256 and exact object
+version. Bucket configuration and credentials
 stay server-side. The public APIs continue to address an Artifact by ID.
 
 1. **Create or verify:** use a stable application upload/publication identity.
@@ -147,10 +141,8 @@ Vendor compatibility claims do not replace the pinned-image experiment.
 
 ## Rollout boundaries
 
-The forward migration records local backend identity for existing rows.
-The RustFS override changes the backend selected for new reservations.
-Existing-object migration would copy, verify and switch locators with
-rollback records. Enable RustFS on the deployment host after validating its
-mount and capacity, outage recovery and the restoration of a matching
-PostgreSQL backup and versioned object store. Assess other file types on
-their own lifecycle and retention requirements.
+The initial installation uses a fresh database and versioned bucket. The
+forward migration detects earlier local Artifact records before adding version
+constraints. Validate the target XFS mount and capacity, outage recovery, and
+restoration of a matching PostgreSQL backup and versioned object store. Other
+file types retain their own lifecycle and retention requirements.

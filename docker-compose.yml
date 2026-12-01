@@ -30,6 +30,66 @@ x-postgres-build: &postgres-build
   dockerfile: packages/workspace/postgres/Dockerfile
   labels: *release-image-labels
 
+x-artifact-storage-environment: &artifact-storage-environment
+  ARTIFACT_S3_ENDPOINT_URL: http://rustfs:9000
+  ARTIFACT_S3_BUCKET: ${ARTIFACT_S3_BUCKET-centaeris-artifacts}
+  ARTIFACT_S3_REGION: ${ARTIFACT_S3_REGION-us-east-1}
+  ARTIFACT_S3_ACCESS_KEY_ID: ${ARTIFACT_S3_ACCESS_KEY_ID-}
+  ARTIFACT_S3_SECRET_ACCESS_KEY: ${ARTIFACT_S3_SECRET_ACCESS_KEY-}
+
+x-artifact-networks: &artifact-networks
+  - default
+  - artifact-storage
+
+x-api-environment: &api-environment
+  DJANGO_SECRET_KEY: ${DJANGO_SECRET_KEY}
+  DJANGO_ALLOWED_HOSTS: ${DJANGO_ALLOWED_HOSTS}
+  # MCP validates Host separately; Runtime connects through the Compose service name.
+  PLATFORM_MCP_ALLOWED_HOSTS: localhost,127.0.0.1,api
+  DJANGO_DEBUG: ${DJANGO_DEBUG}
+  API_WORKERS: ${API_WORKERS}
+  POSTGRES_DB: ${POSTGRES_DB}
+  POSTGRES_USER: ${POSTGRES_USER}
+  POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+  POSTGRES_HOST: postgres
+  POSTGRES_PORT: "5432"
+  POSTGRES_APPLICATION_NAME: centaeris-api
+  STORAGE_ROOT: *storage-root
+  UPLOAD_TEMP_ROOT: *upload-temp-root
+  UPLOAD_FILE_MAX_BYTES: ${UPLOAD_FILE_MAX_BYTES-67108864}
+  UPLOAD_BODY_MAX_BYTES: ${UPLOAD_BODY_MAX_BYTES:?UPLOAD_BODY_MAX_BYTES is required}
+  UPLOAD_TEMP_MAX_BYTES: ${UPLOAD_TEMP_MAX_BYTES:?UPLOAD_TEMP_MAX_BYTES is required}
+  UPLOAD_MAX_CONCURRENT: ${UPLOAD_MAX_CONCURRENT:?UPLOAD_MAX_CONCURRENT is required}
+  STORAGE_STREAM_LANES: ${STORAGE_STREAM_LANES}
+  STORAGE_STREAM_CHUNK_BYTES: ${STORAGE_STREAM_CHUNK_BYTES}
+  GC_MAX_CLEANUP_ATTEMPTS: ${GC_MAX_CLEANUP_ATTEMPTS-5}
+  GC_RETRY_BASE_SECONDS: ${GC_RETRY_BASE_SECONDS-86400}
+  GC_RETRY_MAX_SECONDS: ${GC_RETRY_MAX_SECONDS-604800}
+  REDIS_BROWSER_MAX_CONNECTIONS: ${REDIS_BROWSER_MAX_CONNECTIONS}
+  RUNTIME_URL: http://runtime:${RUNTIME_PORT}
+  RUNTIME_START_TIMEOUT_SECONDS: ${RUNTIME_START_TIMEOUT_SECONDS}
+  EXECUTION_QUEUE_WAIT_SECONDS: ${EXECUTION_QUEUE_WAIT_SECONDS-300}
+  RUNTIME_HTTP_CONTROL_TIMEOUT_SECONDS: ${RUNTIME_HTTP_CONTROL_TIMEOUT_SECONDS-5}
+  WORK_RETURN_AUDIT_INTERVAL_SECONDS: ${WORK_RETURN_AUDIT_INTERVAL_SECONDS:?Set the shared work-return audit page interval}
+  WEB_ORIGIN: ${WEB_ORIGIN}
+  SSO_PROVIDERS_JSON: ${SSO_PROVIDERS_JSON:-[]}
+  SSO_ALLOW_INSECURE_HTTP: ${SSO_ALLOW_INSECURE_HTTP:-0}
+  WEB_EXTRA_ORIGINS: ${WEB_EXTRA_ORIGINS:-}
+  PASSWORD_RESET_ENABLED: ${PASSWORD_RESET_ENABLED:-0}
+  PASSWORD_RESET_TIMEOUT_SECONDS: ${PASSWORD_RESET_TIMEOUT_SECONDS:-86400}
+  PASSWORD_RESET_MAIL_SENDER: "0"
+  INTERNAL_API_TOKEN: ${INTERNAL_API_TOKEN}
+  AGENT_RUN_AUTHORIZATION_SIGNING_KEY: ${AGENT_RUN_AUTHORIZATION_SIGNING_KEY}
+  SANDBOX_MEMORY_BYTES: ${SANDBOX_MEMORY_BYTES}
+  SANDBOX_CPU_MILLI: ${SANDBOX_CPU_MILLI}
+  SANDBOX_PIDS_LIMIT: ${SANDBOX_PIDS_LIMIT}
+  SANDBOX_WORKSPACE_BYTES: ${SANDBOX_WORKSPACE_BYTES}
+  CREDENTIAL_ENCRYPTION_KEY: ${CREDENTIAL_ENCRYPTION_KEY}
+  MODEL_PROVIDER_TIMEOUT_SECONDS: ${MODEL_PROVIDER_TIMEOUT_SECONDS}
+  PLUGIN_CATALOG_ROOT: *plugin-root
+  REDIS_URL: *redis-url
+  MATERIAL_BROKER_URL: *material-broker-url
+
 services:
   postgres:
     restart: unless-stopped
@@ -98,6 +158,31 @@ services:
       retries: 20
     volumes:
       - material-broker-data:/data
+
+  rustfs:
+    image: rustfs/rustfs@sha256:ba0a1b53e36f321c0d46f3867104abef169f7bc59c467c664ddac87e7ddc9a8b
+    platform: linux/amd64
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    entrypoint:
+      - /bin/sh
+      - -ec
+      - |
+        : "$${RUSTFS_ACCESS_KEY:?Set RUSTFS_ROOT_ACCESS_KEY}"
+        : "$${RUSTFS_SECRET_KEY:?Set RUSTFS_ROOT_SECRET_KEY}"
+        exec /entrypoint.sh rustfs
+    environment:
+      RUSTFS_ADDRESS: ":9000"
+      RUSTFS_CONSOLE_ENABLE: "false"
+      RUSTFS_VOLUMES: /data
+      RUSTFS_REGION: ${ARTIFACT_S3_REGION-us-east-1}
+      RUSTFS_ACCESS_KEY: ${RUSTFS_ROOT_ACCESS_KEY-}
+      RUSTFS_SECRET_KEY: ${RUSTFS_ROOT_SECRET_KEY-}
+    volumes:
+      - artifact-data:/data
+    networks:
+      - artifact-storage
 
   document-processor:
     image: *document-processor-image
@@ -246,59 +331,15 @@ services:
     build: *api-build
     entrypoint: ["sh", "/app/packages/workspace/api/init-entrypoint.sh"]
     restart: "no"
+    networks: *artifact-networks
     environment:
-      <<: &api-environment
-        DJANGO_SECRET_KEY: ${DJANGO_SECRET_KEY}
-        DJANGO_ALLOWED_HOSTS: ${DJANGO_ALLOWED_HOSTS}
-        # MCP validates Host separately; Runtime connects through the Compose service name.
-        PLATFORM_MCP_ALLOWED_HOSTS: localhost,127.0.0.1,api
-        DJANGO_DEBUG: ${DJANGO_DEBUG}
-        API_WORKERS: ${API_WORKERS}
-        POSTGRES_DB: ${POSTGRES_DB}
-        POSTGRES_USER: ${POSTGRES_USER}
-        POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
-        POSTGRES_HOST: postgres
-        POSTGRES_PORT: "5432"
-        POSTGRES_APPLICATION_NAME: centaeris-api
-        STORAGE_ROOT: *storage-root
-        UPLOAD_TEMP_ROOT: *upload-temp-root
-        UPLOAD_FILE_MAX_BYTES: ${UPLOAD_FILE_MAX_BYTES-67108864}
-        UPLOAD_BODY_MAX_BYTES: ${UPLOAD_BODY_MAX_BYTES:?UPLOAD_BODY_MAX_BYTES is required}
-        UPLOAD_TEMP_MAX_BYTES: ${UPLOAD_TEMP_MAX_BYTES:?UPLOAD_TEMP_MAX_BYTES is required}
-        UPLOAD_MAX_CONCURRENT: ${UPLOAD_MAX_CONCURRENT:?UPLOAD_MAX_CONCURRENT is required}
-        STORAGE_STREAM_LANES: ${STORAGE_STREAM_LANES}
-        STORAGE_STREAM_CHUNK_BYTES: ${STORAGE_STREAM_CHUNK_BYTES}
-        GC_MAX_CLEANUP_ATTEMPTS: ${GC_MAX_CLEANUP_ATTEMPTS-5}
-        GC_RETRY_BASE_SECONDS: ${GC_RETRY_BASE_SECONDS-86400}
-        GC_RETRY_MAX_SECONDS: ${GC_RETRY_MAX_SECONDS-604800}
-        REDIS_BROWSER_MAX_CONNECTIONS: ${REDIS_BROWSER_MAX_CONNECTIONS}
-        RUNTIME_URL: http://runtime:${RUNTIME_PORT}
-        RUNTIME_START_TIMEOUT_SECONDS: ${RUNTIME_START_TIMEOUT_SECONDS}
-        EXECUTION_QUEUE_WAIT_SECONDS: ${EXECUTION_QUEUE_WAIT_SECONDS-300}
-        RUNTIME_HTTP_CONTROL_TIMEOUT_SECONDS: ${RUNTIME_HTTP_CONTROL_TIMEOUT_SECONDS-5}
-        WORK_RETURN_AUDIT_INTERVAL_SECONDS: ${WORK_RETURN_AUDIT_INTERVAL_SECONDS:?Set the shared work-return audit page interval}
-        WEB_ORIGIN: ${WEB_ORIGIN}
-        SSO_PROVIDERS_JSON: ${SSO_PROVIDERS_JSON:-[]}
-        SSO_ALLOW_INSECURE_HTTP: ${SSO_ALLOW_INSECURE_HTTP:-0}
-        WEB_EXTRA_ORIGINS: ${WEB_EXTRA_ORIGINS:-}
-        PASSWORD_RESET_ENABLED: ${PASSWORD_RESET_ENABLED:-0}
-        PASSWORD_RESET_TIMEOUT_SECONDS: ${PASSWORD_RESET_TIMEOUT_SECONDS:-86400}
-        PASSWORD_RESET_MAIL_SENDER: "0"
-        INTERNAL_API_TOKEN: ${INTERNAL_API_TOKEN}
-        AGENT_RUN_AUTHORIZATION_SIGNING_KEY: ${AGENT_RUN_AUTHORIZATION_SIGNING_KEY}
-        SANDBOX_MEMORY_BYTES: ${SANDBOX_MEMORY_BYTES}
-        SANDBOX_CPU_MILLI: ${SANDBOX_CPU_MILLI}
-        SANDBOX_PIDS_LIMIT: ${SANDBOX_PIDS_LIMIT}
-        SANDBOX_WORKSPACE_BYTES: ${SANDBOX_WORKSPACE_BYTES}
-        CREDENTIAL_ENCRYPTION_KEY: ${CREDENTIAL_ENCRYPTION_KEY}
-        MODEL_PROVIDER_TIMEOUT_SECONDS: ${MODEL_PROVIDER_TIMEOUT_SECONDS}
-        PLUGIN_CATALOG_ROOT: *plugin-root
-        REDIS_URL: *redis-url
-        MATERIAL_BROKER_URL: *material-broker-url
+      <<: [*api-environment, *artifact-storage-environment]
       BOOTSTRAP_SUPERADMIN_EMAIL: ${BOOTSTRAP_SUPERADMIN_EMAIL}
       BOOTSTRAP_SUPERADMIN_PASSWORD: ${BOOTSTRAP_SUPERADMIN_PASSWORD}
       POSTGRES_APPLICATION_NAME: centaeris-api-init
     depends_on:
+      rustfs:
+        condition: service_started
       postgres:
         condition: service_healthy
     volumes:
@@ -315,8 +356,9 @@ services:
       - no-new-privileges:true
     cap_drop:
       - ALL
+    networks: *artifact-networks
     environment:
-      <<: *api-environment
+      <<: [*api-environment, *artifact-storage-environment]
       API_POSTGRES_POOL_MAX_SIZE: ${API_POSTGRES_POOL_MAX_SIZE:-10}
       CENTAERIS_SOURCE_REVISION: ${CENTAERIS_SOURCE_REVISION:?Use scripts/workspace/build.py to set the checkout SHA}
       MALLOC_ARENA_MAX: "${API_MALLOC_ARENA_MAX-8}"
@@ -377,8 +419,9 @@ services:
     image: centaeris-workspace-agent-api
     entrypoint: ["celery", "-A", "api.material_queue:app", "worker", "--concurrency=1", "--loglevel=WARNING"]
     restart: unless-stopped
+    networks: *artifact-networks
     environment:
-      <<: *api-environment
+      <<: [*api-environment, *artifact-storage-environment]
       POSTGRES_APPLICATION_NAME: centaeris-material-worker
       MATERIAL_PROCESSOR_NAMESPACE: ${COMPOSE_PROJECT_NAME:-centaeris-workspace}
       MATERIAL_PROCESSOR_IMAGE: *document-processor-image
@@ -443,8 +486,9 @@ services:
     image: centaeris-workspace-agent-api
     entrypoint: ["sh", "/app/packages/workspace/api/gc-entrypoint.sh"]
     restart: unless-stopped
+    networks: *artifact-networks
     environment:
-      <<: *api-environment
+      <<: [*api-environment, *artifact-storage-environment]
       POSTGRES_APPLICATION_NAME: centaeris-gc
     volumes:
       - *upload-temp-mount
@@ -475,7 +519,12 @@ services:
       api:
         condition: service_healthy
 
+networks:
+  artifact-storage:
+    internal: true
+
 volumes:
+  artifact-data:
   postgres-data:
   postgres-test-data:
   material-broker-data:
