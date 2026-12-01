@@ -232,10 +232,17 @@ impl MemoryMount {
         request: SandboxFileSystemRequest,
     ) -> Result<ExecutionFileSystemOutput, ExecutionFileSystemError> {
         prepare_memory_scope_at(volume_root, self).map_err(filesystem_unavailable)?;
-        hosted_execution::memory::run_memory_file_system_operation_at(
+        let mut result = hosted_execution::memory::run_memory_file_system_operation_at(
             &volume_root.join(&self.scope_key),
             request,
-        )
+        )?;
+        if let ExecutionFileSystemOutput::InspectMutationPath(inspection) = &mut result {
+            inspection.identity.key = scoped_file_write_key(
+                &["docker-memory", &self.volume_name, &self.scope_key],
+                &inspection.identity.key,
+            );
+        }
+        Ok(result)
     }
 }
 
@@ -2289,9 +2296,23 @@ impl DockerExecutionHostRunner {
         &self,
         output: &[u8],
     ) -> Result<ExecutionFileSystemOutput, ExecutionFileSystemError> {
-        hosted_execution::protocol::read_filesystem_result(&mut Cursor::new(output))
-            .map_err(filesystem_unavailable)?
-            .into_result()
+        let mut result =
+            hosted_execution::protocol::read_filesystem_result(&mut Cursor::new(output))
+                .map_err(filesystem_unavailable)?
+                .into_result()?;
+        if let ExecutionFileSystemOutput::InspectMutationPath(inspection) = &mut result {
+            // Helper dispatch pins the allocation to this exact Docker container.
+            let container_id = self
+                .retained_allocation
+                .as_ref()
+                .and_then(|allocation| allocation.container_id.as_deref())
+                .ok_or_else(|| filesystem_unavailable("sandbox container identity unavailable"))?;
+            inspection.identity.key = scoped_file_write_key(
+                &["docker-workspace", container_id],
+                &inspection.identity.key,
+            );
+        }
+        Ok(result)
     }
 
     fn helper_for_consumer(
@@ -3473,6 +3494,16 @@ fn normalize_model_path_at(
         ));
     }
     Ok(path.to_string())
+}
+
+fn scoped_file_write_key(scope: &[&str], canonical_path: &str) -> String {
+    let mut digest = Sha256::new();
+    for component in scope {
+        digest.update(component.as_bytes());
+        digest.update([0]);
+    }
+    digest.update(canonical_path.as_bytes());
+    format!("hosted-file:sha256:{:x}", digest.finalize())
 }
 
 fn filesystem_unavailable(message: impl Into<String>) -> ExecutionFileSystemError {
