@@ -8,7 +8,6 @@ from .migration_testing import isolated_migration_database
 
 class EnvironmentIssueMigrationTests(TransactionTestCase):
     serialized_rollback = True
-    merged = [("app_core", "0065_self_deliverable_receipts")]
 
     def test_each_source_path_preserves_its_records_and_gains_the_other_capability(self):
         for source in ("0056_workspace_environment_resources", "0063_issue_deliverables_and_templates"):
@@ -32,9 +31,10 @@ class EnvironmentIssueMigrationTests(TransactionTestCase):
                 before = {name: list(manager(name).order_by("pk").values()) for name in names}
 
                 executor = MigrationExecutor(database)
-                executor.migrate(self.merged)
-                apps = executor.loader.project_state(self.merged).apps
-                self.assertEqual(executor.loader.graph.leaf_nodes("app_core"), self.merged)
+                targets = executor.loader.graph.leaf_nodes("app_core")
+                self.assertEqual(len(targets), 1)
+                executor.migrate(targets)
+                apps = executor.loader.project_state(targets).apps
                 for name, rows in before.items():
                     fields = tuple(rows[0])
                     self.assertEqual(list(manager(name).order_by("pk").values(*fields)), rows)
