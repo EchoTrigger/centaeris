@@ -1,3 +1,6 @@
+use centaeris_core::runtime::subagent::{
+    SubagentJobBinding, SUBAGENT_RUN_JOB_KIND, SUBAGENT_WORK_PACKET_METADATA_SCHEMA,
+};
 use rusqlite::{params, Connection, OptionalExtension};
 
 use super::STORE_SCHEMA_VERSION;
@@ -54,8 +57,81 @@ pub(super) fn ensure_schema(conn: &Connection) -> Result<(), String> {
     upgrade_model_input_images(conn)?;
     upgrade_session_working_set(conn)?;
     upgrade_prompt_usage_anchors(conn)?;
+    upgrade_subagent_job_bindings(conn)?;
     validate_schema_history(conn)?;
     validate_schema_shape(conn)
+}
+
+const SUBAGENT_JOB_BINDINGS_SQL: &str = "
+CREATE TABLE subagent_job_bindings (
+    job_id TEXT PRIMARY KEY NOT NULL REFERENCES runtime_jobs(job_id) ON DELETE CASCADE,
+    parent_agent_run_id TEXT NOT NULL,
+    child_session_id TEXT NOT NULL,
+    cancel_on_parent_cancel INTEGER NOT NULL CHECK (cancel_on_parent_cancel IN (0,1))
+)";
+const SUBAGENT_JOB_PARENT_RUN_INDEX: &str =
+    "CREATE INDEX idx_subagent_job_bindings_parent_run ON subagent_job_bindings(parent_agent_run_id)";
+const SUBAGENT_JOB_CHILD_SESSION_INDEX: &str =
+    "CREATE INDEX idx_subagent_job_bindings_child_session ON subagent_job_bindings(child_session_id)";
+
+fn upgrade_subagent_job_bindings(conn: &Connection) -> Result<(), String> {
+    let previous = (1..=8).collect::<Vec<_>>();
+    if object_sql(conn, "table", "schema_migrations")?.is_none()
+        || schema_versions(conn)? != previous
+    {
+        return Ok(());
+    }
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)
+        .map_err(|error| format!("begin subagent Job binding migration failed: {error}"))?;
+    if schema_versions(&tx)? != previous {
+        return Ok(());
+    }
+    validate_schema_shape(&tx)?;
+    tx.execute_batch(&format!(
+        "{SUBAGENT_JOB_BINDINGS_SQL};{SUBAGENT_JOB_PARENT_RUN_INDEX};{SUBAGENT_JOB_CHILD_SESSION_INDEX};"
+    ))
+    .map_err(|error| format!("create subagent Job binding schema failed: {error}"))?;
+    {
+        let mut statement = tx.prepare(
+            "SELECT j.job_id,j.job_kind,j.status,j.run_at_ms,j.lease_owner,j.lease_expires_at_ms,
+                    j.retry_count,j.max_retries,j.backoff_policy_json,j.idempotency_key,j.session_id,
+                    j.branch_id,j.checkpoint_id,j.payload_ref,j.output_refs_json,j.last_error,
+                    j.created_at_ms,j.updated_at_ms,j.heartbeat_at_ms,
+                    w.schema_version,w.object_id,w.object_kind,w.source_provider_id,w.source_tool_name,
+                    w.title,w.content,w.content_codec,w.content_uncompressed_bytes,w.content_sha256,
+                    w.metadata_json,w.updated_at_ms
+             FROM runtime_jobs AS j JOIN external_context_objects AS w ON w.object_id=j.payload_ref
+             WHERE j.job_kind=?1
+               AND CASE WHEN json_valid(w.metadata_json)
+                        THEN json_extract(w.metadata_json,'$.schema')=?2 END",
+        ).map_err(|error| format!("prepare historical subagent Job selection failed: {error}"))?;
+        let mut rows = statement
+            .query(params![
+                SUBAGENT_RUN_JOB_KIND,
+                SUBAGENT_WORK_PACKET_METADATA_SCHEMA
+            ])
+            .map_err(|error| format!("select historical subagent Jobs failed: {error}"))?;
+        while let Some(row) = rows.next().map_err(|error| error.to_string())? {
+            let job = super::sqlite_reliability::row_to_runtime_job(row)
+                .map_err(|error| error.to_string())?;
+            let object =
+                super::sqlite_external_context::decode_external_context_object_row(row, 19)
+                    .map_err(|error| error.to_string())?;
+            let binding =
+                SubagentJobBinding::from_work_packet(&job, &object)?.ok_or_else(|| {
+                    format!("historical subagent Job binding missing: {}", job.job_id)
+                })?;
+            super::sqlite_reliability::record_subagent_job_binding(&tx, &binding)?;
+        }
+    }
+    tx.execute(
+        "INSERT INTO schema_migrations VALUES(9,CAST(strftime('%s','now') AS INTEGER)*1000)",
+        [],
+    )
+    .map_err(|error| format!("record subagent Job binding migration failed: {error}"))?;
+    validate_schema_shape(&tx)?;
+    tx.commit()
+        .map_err(|error| format!("commit subagent Job binding migration failed: {error}"))
 }
 
 fn upgrade_prompt_usage_anchors(conn: &Connection) -> Result<(), String> {
@@ -361,6 +437,10 @@ const REQUIRED_TABLES: &[RequiredObject] = &[
         ",
     },
     RequiredObject {
+        name: "subagent_job_bindings",
+        sql: SUBAGENT_JOB_BINDINGS_SQL,
+    },
+    RequiredObject {
         name: "runtime_job_outbox",
         sql: "
         CREATE TABLE runtime_job_outbox (
@@ -645,6 +725,14 @@ const REQUIRED_INDEXES: &[RequiredObject] = &[
         sql: "CREATE INDEX idx_runtime_jobs_lease_expiry ON runtime_jobs(lease_expires_at_ms ASC, job_id ASC)",
     },
     RequiredObject {
+        name: "idx_subagent_job_bindings_parent_run",
+        sql: SUBAGENT_JOB_PARENT_RUN_INDEX,
+    },
+    RequiredObject {
+        name: "idx_subagent_job_bindings_child_session",
+        sql: SUBAGENT_JOB_CHILD_SESSION_INDEX,
+    },
+    RequiredObject {
         name: "idx_runtime_job_outbox_pending",
         sql: "CREATE INDEX idx_runtime_job_outbox_pending ON runtime_job_outbox(published_at_ms ASC, job_id ASC, event_type ASC)",
     },
@@ -745,13 +833,15 @@ fn validate_schema_shape_with_reclaim_budget(
             return Err(format!("runtime sqlite unknown index: {index_name}"));
         }
     }
+    let versions = schema_versions(conn)?;
     for table in REQUIRED_TABLES.iter().chain(TRANSCRIPT_TABLES) {
-        if table.name.starts_with("session_message_history_")
-            && !schema_versions(conn)?.contains(&7)
-        {
+        if table.name == "subagent_job_bindings" && !versions.contains(&9) {
             continue;
         }
-        if table.name == "session_model_input_images" && !schema_versions(conn)?.contains(&6) {
+        if table.name.starts_with("session_message_history_") && !versions.contains(&7) {
+            continue;
+        }
+        if table.name == "session_model_input_images" && !versions.contains(&6) {
             continue;
         }
         let expected_sql = if table.name == "runtime_jobs" && !reclaim_budget {
@@ -762,14 +852,15 @@ fn validate_schema_shape_with_reclaim_budget(
         validate_object_sql(conn, "table", table.name, &expected_sql)?;
     }
     for index in REQUIRED_INDEXES.iter().chain(TRANSCRIPT_INDEXES) {
-        if index.name == "idx_session_message_history_recent_user"
-            && !schema_versions(conn)?.contains(&7)
-        {
+        if index.name.starts_with("idx_subagent_job_bindings_") && !versions.contains(&9) {
+            continue;
+        }
+        if index.name == "idx_session_message_history_recent_user" && !versions.contains(&7) {
             continue;
         }
         validate_object_sql(conn, "index", index.name, index.sql)?;
     }
-    if schema_versions(conn)?.contains(&6) {
+    if versions.contains(&6) {
         validate_object_sql(
             conn,
             "trigger",
@@ -777,7 +868,7 @@ fn validate_schema_shape_with_reclaim_budget(
             MODEL_INPUT_IMAGES_TRIGGER,
         )?;
     }
-    if schema_versions(conn)?.contains(&7) {
+    if versions.contains(&7) {
         validate_object_sql(
             conn,
             "trigger",
@@ -905,8 +996,10 @@ mod tests {
 
     fn previous_schema(conn: &Connection) {
         for table in REQUIRED_TABLES.iter().chain(TRANSCRIPT_TABLES) {
-            if table.name == "session_model_input_images"
-                || table.name.starts_with("session_message_history_")
+            if matches!(
+                table.name,
+                "session_model_input_images" | "subagent_job_bindings"
+            ) || table.name.starts_with("session_message_history_")
             {
                 continue;
             }
@@ -918,7 +1011,9 @@ mod tests {
             conn.execute_batch(&sql).unwrap();
         }
         for index in REQUIRED_INDEXES.iter().chain(TRANSCRIPT_INDEXES) {
-            if index.name == "idx_session_message_history_recent_user" {
+            if index.name == "idx_session_message_history_recent_user"
+                || index.name.starts_with("idx_subagent_job_bindings_")
+            {
                 continue;
             }
             conn.execute_batch(index.sql).unwrap();
@@ -960,11 +1055,96 @@ mod tests {
             .unwrap(),
             4
         );
-        assert_eq!(schema_versions(&conn).unwrap(), [1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(
+            schema_versions(&conn).unwrap(),
+            (1..=STORE_SCHEMA_VERSION).collect::<Vec<_>>()
+        );
         ensure_schema(&conn).unwrap();
         assert!(conn
             .execute("UPDATE runtime_jobs SET lease_reclaim_count=-1", [])
             .is_err());
+    }
+
+    #[test]
+    fn subagent_job_binding_upgrade_recovers_exact_parent_run_from_historical_work_packet() {
+        use centaeris_core::runtime::subagent::{build_subagent_run_job, SubagentRunJobRequest};
+        use centaeris_core::session::external_context::{
+            ExternalContextObject, EXTERNAL_CONTEXT_SCHEMA_VERSION,
+        };
+        use centaeris_core::session::reliability::ParentRunSubagentScope;
+        use serde_json::json;
+
+        let conn = Connection::open_in_memory().unwrap();
+        create_schema(&conn).unwrap();
+        conn.execute_batch(
+            "DROP TABLE subagent_job_bindings; DELETE FROM schema_migrations WHERE version=9;",
+        )
+        .unwrap();
+        let job = build_subagent_run_job(SubagentRunJobRequest {
+            session_id: "parent-session".into(),
+            parent_turn_id: "earlier-turn".into(),
+            tool_call_id: "agent-call".into(),
+            subagent_id: "agent".into(),
+            work_packet_ref: "work-packet".into(),
+            checkpoint_id: None,
+            run_at_ms: 1,
+            created_at_ms: 1,
+            max_retries: 0,
+        });
+        let cwd = std::env::current_dir().unwrap();
+        let content = json!({
+            "workPacket": {
+                "run_context": {
+                    "schema":"agent_run_context_v1","sessionId":"parent-session","branchId":"child-session",
+                    "turnId":"child-turn","agentRunId":job.job_id,
+                    "agentRef":{"agentId":"agent","agentRunId":job.job_id},
+                    "parentAgentRef":{"agentId":"main","agentRunId":"parent-run"},"parentTurnId":"earlier-turn",
+                    "depth":1,"cwd":cwd,"cancellationScopeId":"child-scope",
+                    "parentCancellationScopeId":"parent-scope","cancelOnParentCancel":true,"createdAtMs":1
+                },
+                "task_brief":{"task_id":null,"objective":"Read a file","success_criteria":[],"constraints":[],"output_hint":null},
+                "hot_view":{"summary":"","recent_message_ids":[],"state_kv":{}},"object_refs":[],
+                "allowedTools":["read"],
+                "delegatedToolContracts":[{"name":"read","providerId":"centaeris.core",
+                    "contractDigest":format!("sha256:{}", "0".repeat(64)),"concurrencySafe":true}],
+                "writablePathPrefixes":[],
+                "output_contract":{"response_mode":"summary","expected_sections":[],
+                    "require_artifact_refs":false,"max_summary_chars":null},
+                "parent_checkpoint_id":null,"context_mode":"Borrow"
+            }
+        });
+        let object = ExternalContextObject {
+            schema_version: EXTERNAL_CONTEXT_SCHEMA_VERSION.into(),
+            object_id: "work-packet".into(),
+            object_kind: "subagent_work_packet".into(),
+            source_provider_id: "centaeris.core".into(),
+            source_tool_name: "agent".into(),
+            title: "Read a file".into(),
+            content: content.to_string(),
+            metadata: json!({"schema":SUBAGENT_WORK_PACKET_METADATA_SCHEMA,
+                "sessionId":"parent-session","parentTurnId":"earlier-turn","childTurnId":"child-turn",
+                "toolCallId":"agent-call","childSessionId":"child-session","subagentId":"agent",
+                "runtimeJobId":job.job_id}),
+            updated_at_ms: 1,
+        };
+        super::super::sqlite_external_context::upsert_external_context_object_conn(&conn, &object)
+            .unwrap();
+        super::super::sqlite_reliability::insert_runtime_job(&conn, &job).unwrap();
+
+        ensure_schema(&conn).unwrap();
+        ensure_schema(&conn).unwrap();
+        let cancellable = |agent_run_id: &str| {
+            super::super::sqlite_reliability::list_cancellable_subagent_job_ids_conn(
+                &conn,
+                &ParentRunSubagentScope {
+                    session_id: "parent-session".into(),
+                    agent_run_id: agent_run_id.into(),
+                },
+            )
+            .unwrap()
+        };
+        assert_eq!(cancellable("parent-run"), [job.job_id]);
+        assert!(cancellable("another-run").is_empty());
     }
 
     #[test]

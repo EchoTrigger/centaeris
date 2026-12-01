@@ -220,7 +220,7 @@ fn session_history_is_immutable_bounded_and_paged_with_stable_latest_revisions()
 fn make_legacy_store(path: &std::path::Path, raw: &str) {
     drop(SqliteRuntimeStore::new(path).unwrap());
     let conn = rusqlite::Connection::open(path).unwrap();
-    conn.execute_batch("DROP TABLE session_message_history_heads; DROP TABLE session_message_history_entries; DELETE FROM schema_migrations WHERE version>=7;").unwrap();
+    conn.execute_batch("DROP TABLE session_message_history_heads; DROP TABLE session_message_history_entries; DROP TABLE subagent_job_bindings; DELETE FROM schema_migrations WHERE version>=7;").unwrap();
     conn.execute("INSERT INTO session_runtime_snapshots(session_id,snapshot_json,updated_at_ms) VALUES('history-session',?1,1)", [raw]).unwrap();
 }
 
@@ -367,8 +367,10 @@ fn input_usage_anchor_upgrade_preserves_history_and_timestamps_on_reopen() {
         [previous.to_string()],
     )
     .unwrap();
-    conn.execute("DELETE FROM schema_migrations WHERE version=8", [])
-        .unwrap();
+    conn.execute_batch(
+        "DROP TABLE subagent_job_bindings; DELETE FROM schema_migrations WHERE version>=8;",
+    )
+    .unwrap();
     drop(conn);
     let store = SqliteRuntimeStore::new(&path).unwrap();
     let upgraded = store
@@ -390,7 +392,7 @@ fn input_usage_anchor_upgrade_preserves_history_and_timestamps_on_reopen() {
         .collect::<Result<Vec<_>, _>>()
         .unwrap();
     assert_eq!(&versions[..7], previous_versions.as_slice());
-    assert_eq!(versions.last().unwrap().0, 8);
+    assert_eq!(versions.last().unwrap().0, crate::STORE_SCHEMA_VERSION);
     assert_eq!(
         conn.query_row(
             "SELECT updated_at_ms FROM session_runtime_snapshots",
@@ -460,8 +462,10 @@ fn damaged_input_usage_anchor_rolls_back_snapshot_upgrade() {
         [&damaged],
     )
     .unwrap();
-    conn.execute("DELETE FROM schema_migrations WHERE version=8", [])
-        .unwrap();
+    conn.execute_batch(
+        "DROP TABLE subagent_job_bindings; DELETE FROM schema_migrations WHERE version>=8;",
+    )
+    .unwrap();
     drop(conn);
     assert!(SqliteRuntimeStore::new(&path)
         .unwrap_err()

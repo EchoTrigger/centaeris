@@ -1,8 +1,21 @@
 use std::collections::BTreeSet;
 
+use centaeris_core::runtime::subagent::{
+    SubagentJobBinding, SUBAGENT_RUN_JOB_KIND, SUBAGENT_WORK_PACKET_METADATA_SCHEMA,
+};
 use postgres::{Client, GenericClient};
 
-pub(super) const STORE_SCHEMA_VERSION: i64 = 25;
+pub(super) const STORE_SCHEMA_VERSION: i64 = 26;
+const SUBAGENT_JOB_BINDINGS_DDL: &str = "
+CREATE TABLE runtime.subagent_job_bindings (
+    job_id text PRIMARY KEY REFERENCES runtime.runtime_jobs(job_id) ON DELETE CASCADE,
+    parent_agent_run_id text NOT NULL,
+    child_session_id text NOT NULL,
+    cancel_on_parent_cancel boolean NOT NULL
+);
+CREATE INDEX idx_subagent_job_bindings_parent_run ON runtime.subagent_job_bindings(parent_agent_run_id);
+CREATE INDEX idx_subagent_job_bindings_child_session ON runtime.subagent_job_bindings(child_session_id);
+";
 const SESSION_HISTORY_DDL: &str = r#"
 CREATE TABLE runtime.session_message_history_entries(
  session_id text NOT NULL,record_id text NOT NULL,message_id text NOT NULL,entry_json text NOT NULL,
@@ -94,6 +107,7 @@ pub(super) const RUNTIME_TABLES: &[&str] = &[
     "resident_sandboxes",
     "runtime_events",
     "runtime_jobs",
+    "subagent_job_bindings",
     "runtime_job_outbox",
     "runtime_job_waiters",
     "runtime_turn_supplement_queues",
@@ -131,6 +145,8 @@ const RUNTIME_INDEXES: &[&str] = &[
     "idx_runtime_jobs_session_branch_run_at",
     "idx_runtime_jobs_status_run_at",
     "idx_runtime_job_outbox_pending",
+    "idx_subagent_job_bindings_parent_run",
+    "idx_subagent_job_bindings_child_session",
     "idx_session_runtime_snapshots_updated",
     "idx_transcript_block_identities_page",
     "idx_transcript_block_versions_latest",
@@ -138,6 +154,10 @@ const RUNTIME_INDEXES: &[&str] = &[
 ];
 
 const TABLE_SHAPES: &[(&str, &str)] = &[
+    (
+        "subagent_job_bindings",
+        "job_id:text:NO,parent_agent_run_id:text:NO,child_session_id:text:NO,cancel_on_parent_cancel:boolean:NO",
+    ),
     (
         "session_message_history_entries",
         "session_id:text:NO,record_id:text:NO,message_id:text:NO,entry_json:text:NO",
@@ -290,6 +310,8 @@ const TABLE_SHAPES: &[(&str, &str)] = &[
 ];
 
 const INDEX_SHAPES: &[(&str, &str)] = &[
+    ("idx_subagent_job_bindings_parent_run", "(parent_agent_run_id)"),
+    ("idx_subagent_job_bindings_child_session", "(child_session_id)"),
     (
         "idx_checkpoints_wait_handoff",
         "((wait_handoff_json::jsonb ->> 'handoffKey'::text)) WHERE (wait_handoff_json IS NOT NULL)",
@@ -399,11 +421,76 @@ pub(super) fn ensure_schema(client: &mut Client) -> Result<(), String> {
         upgrade_session_history(client)?;
         upgrade_session_source_checkpoints(client)?;
         upgrade_prompt_usage_anchors(client)?;
+        upgrade_subagent_job_bindings(client)?;
     } else {
         create_schema(client)?;
     }
     validate_schema_version(client)?;
     validate_schema(client, CURRENT_OBSERVATION_KINDS)
+}
+
+fn upgrade_subagent_job_bindings(client: &mut Client) -> Result<(), String> {
+    let previous = (1..=25).collect::<Vec<_>>();
+    if schema_versions(client)? != previous {
+        return Ok(());
+    }
+    let mut tx = client.transaction().map_err(|error| error.to_string())?;
+    super::resource_commit::require_durable_resource_commit(&mut tx)?;
+    tx.batch_execute("LOCK TABLE runtime.schema_migrations IN ACCESS EXCLUSIVE MODE")
+        .map_err(|error| error.to_string())?;
+    if schema_versions(&mut tx)? != previous {
+        return Ok(());
+    }
+    validate_schema(&mut tx, CURRENT_OBSERVATION_KINDS)?;
+    tx.batch_execute("LOCK TABLE runtime.external_context_objects IN SHARE MODE")
+        .map_err(|error| error.to_string())?;
+    tx.batch_execute(SUBAGENT_JOB_BINDINGS_DDL)
+        .map_err(|error| format!("create Postgres subagent Job bindings failed: {error}"))?;
+    let columns = super::reliability::JOB_COLUMNS;
+    let packet_offset = columns.split(',').count();
+    let job_columns = columns.replace(',', ",j.");
+    let query = format!(
+        "SELECT j.{job_columns}, w.schema_version,w.object_id,w.object_kind,w.source_provider_id,
+                w.source_tool_name,w.title,w.content,w.metadata_json,w.updated_at_ms
+         FROM runtime.runtime_jobs AS j JOIN runtime.external_context_objects AS w ON w.object_id=j.payload_ref
+         WHERE j.job_kind=$1 AND w.metadata_json::jsonb->>'schema'=$2
+           AND ($3::text IS NULL OR j.job_id>$3)
+         ORDER BY j.job_id LIMIT 128"
+    );
+    let mut after = None::<String>;
+    loop {
+        let rows = tx
+            .query(
+                &query,
+                &[
+                    &SUBAGENT_RUN_JOB_KIND,
+                    &SUBAGENT_WORK_PACKET_METADATA_SCHEMA,
+                    &after,
+                ],
+            )
+            .map_err(|error| format!("select historical Postgres subagent Jobs failed: {error}"))?;
+        if rows.is_empty() {
+            break;
+        }
+        for row in rows {
+            let job = super::reliability::row_job(&row)?;
+            let object = super::external_context::row_to_object(&row, packet_offset)?;
+            let binding =
+                SubagentJobBinding::from_work_packet(&job, &object)?.ok_or_else(|| {
+                    format!("historical subagent Job binding missing: {}", job.job_id)
+                })?;
+            super::reliability::record_subagent_job_binding(&mut tx, &binding)?;
+            after = Some(job.job_id);
+        }
+    }
+    tx.execute(
+        "INSERT INTO runtime.schema_migrations(version,applied_at_ms) VALUES(26,$1)",
+        &[&now_ms()?],
+    )
+    .map_err(|error| error.to_string())?;
+    validate_schema(&mut tx, CURRENT_OBSERVATION_KINDS)?;
+    tx.commit()
+        .map_err(|error| format!("commit Postgres subagent Job binding migration failed: {error}"))
 }
 
 fn upgrade_prompt_usage_anchors(client: &mut Client) -> Result<(), String> {
@@ -1093,6 +1180,8 @@ fn create_schema(client: &mut Client) -> Result<(), String> {
     tx.batch_execute(SESSION_HISTORY_DDL)
         .map_err(|e| e.to_string())?;
     create_source_checkpoint_schema(&mut tx)?;
+    tx.batch_execute(SUBAGENT_JOB_BINDINGS_DDL)
+        .map_err(|error| format!("create Postgres subagent Job bindings failed: {error}"))?;
     for version in 1..=STORE_SCHEMA_VERSION {
         tx.execute(
             "INSERT INTO runtime.schema_migrations(version, applied_at_ms) VALUES($1, $2)",
@@ -1168,6 +1257,8 @@ pub(super) fn restore_session_history_fixture(client: &mut Client) {
         .transaction()
         .expect("begin history fixture downgrade");
     if schema_versions(&mut tx).unwrap().contains(&24) {
+        tx.batch_execute("DROP TABLE IF EXISTS runtime.subagent_job_bindings;")
+            .unwrap();
         tx.batch_execute("DO $$ BEGIN IF to_regclass('public.app_core_sessionevent') IS NOT NULL THEN DROP TRIGGER IF EXISTS session_event_source_mutation ON public.app_core_sessionevent; END IF; END $$; DROP INDEX IF EXISTS public.session_tool_call_origins; DROP TRIGGER model_observation_content_source_mutation ON runtime.model_observation_contents; DROP TRIGGER model_observation_manifest_source_mutation ON runtime.model_observation_manifests; DROP TRIGGER model_input_image_source_mutation ON runtime.session_model_input_images; DROP TABLE runtime.session_source_checkpoints; DROP TABLE runtime.session_source_mutations; DROP FUNCTION runtime.record_session_source_mutation(); DELETE FROM runtime.schema_migrations WHERE version>=24;").unwrap();
     }
     let rows = tx.query("SELECT session_id,snapshot_json FROM runtime.session_runtime_snapshots ORDER BY session_id", &[]).unwrap();
@@ -1223,12 +1314,14 @@ fn validate_schema_with_resource_budgets(
     let model_input_images = versions.contains(&22);
     let session_history = versions.contains(&23);
     let source_checkpoints = versions.contains(&24);
+    let subagent_job_bindings = versions.contains(&26);
     let tables = object_names(client, "BASE TABLE")?;
     let expected_tables = RUNTIME_TABLES
         .iter()
         .copied()
         .filter(|table| {
             (sandbox_deployment || *table != "sandbox_deployment")
+                && (subagent_job_bindings || *table != "subagent_job_bindings")
                 && (source_checkpoints
                     || !matches!(
                         *table,
@@ -1270,6 +1363,7 @@ fn validate_schema_with_resource_budgets(
                     *table,
                     "session_message_history_entries" | "session_message_history_heads"
                 ))
+            || (*table == "subagent_job_bindings" && !subagent_job_bindings)
             || (*table == "session_model_input_images" && !model_input_images)
             || (*table == "sandbox_deployment" && !sandbox_deployment)
             || (*table == "runsc_environment_power" && !runsc_rotation)
@@ -1531,6 +1625,19 @@ fn validate_schema_with_resource_budgets(
     if tenant_constraints.get::<_, i64>(0) != 1 || tenant_constraints.get::<_, i64>(1) != 1 {
         return Err("Postgres execution tenant constraint mismatch".to_string());
     }
+    if subagent_job_bindings {
+        let binding_constraints = client.query_one(
+            "SELECT COUNT(*) FILTER (WHERE contype='p' AND conkey=ARRAY[1]::smallint[]),
+                    COUNT(*) FILTER (WHERE contype='f' AND confrelid='runtime.runtime_jobs'::regclass
+                                     AND confdeltype='c' AND conkey=ARRAY[1]::smallint[]
+                                     AND confkey=ARRAY[1]::smallint[])
+             FROM pg_constraint WHERE conrelid='runtime.subagent_job_bindings'::regclass",
+            &[],
+        ).map_err(|error| format!("query subagent Job binding constraints failed: {error}"))?;
+        if binding_constraints.get::<_, i64>(0) != 1 || binding_constraints.get::<_, i64>(1) != 1 {
+            return Err("Postgres subagent Job binding constraint mismatch".to_string());
+        }
+    }
     let indexes = client
         .query(
             "SELECT indexname FROM pg_indexes WHERE schemaname = 'runtime' ORDER BY indexname",
@@ -1544,12 +1651,16 @@ fn validate_schema_with_resource_budgets(
     let expected_indexes = RUNTIME_INDEXES
         .iter()
         .copied()
+        .filter(|name| subagent_job_bindings || !name.starts_with("idx_subagent_job_bindings_"))
         .map(str::to_string)
         .collect();
     if indexes != expected_indexes {
         return Err(format!("Postgres runtime index set mismatch: {indexes:?}"));
     }
     for (name, expected_fragment) in INDEX_SHAPES {
+        if !subagent_job_bindings && name.starts_with("idx_subagent_job_bindings_") {
+            continue;
+        }
         if *name == "idx_checkpoints_wait_handoff" {
             let shape = client.query_one(
                 "SELECT indisunique, indnkeyatts, pg_get_expr(indexprs,indrelid), pg_get_expr(indpred,indrelid) FROM pg_index WHERE indexrelid='runtime.idx_checkpoints_wait_handoff'::regclass",
@@ -2003,13 +2114,13 @@ CREATE INDEX idx_transcript_resume_cursors_latest ON runtime.transcript_resume_c
 mod tests {
     use super::{
         INDEX_SHAPES, RUNTIME_DDL, RUNTIME_INDEXES, RUNTIME_TABLES, STORE_SCHEMA_VERSION,
-        TRANSCRIPT_DDL,
+        SUBAGENT_JOB_BINDINGS_DDL, TRANSCRIPT_DDL,
     };
     use std::collections::BTreeSet;
 
     #[test]
     fn runtime_index_ddl_and_validation_contracts_match() {
-        let declared: Vec<_> = [RUNTIME_DDL, TRANSCRIPT_DDL]
+        let declared: Vec<_> = [RUNTIME_DDL, TRANSCRIPT_DDL, SUBAGENT_JOB_BINDINGS_DDL]
             .into_iter()
             .flat_map(str::lines)
             .filter_map(|line| {
@@ -2047,7 +2158,7 @@ mod tests {
 
     #[test]
     fn transcript_read_model_and_wait_handoff_have_explicit_store_schema() {
-        assert_eq!(STORE_SCHEMA_VERSION, 25);
+        assert_eq!(STORE_SCHEMA_VERSION, 26);
         for table in [
             "transcript_projection_heads",
             "transcript_projection_current_generations",

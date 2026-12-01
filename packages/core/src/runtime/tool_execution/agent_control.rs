@@ -4,6 +4,7 @@ use crate::runtime::keys::runtime_job as runtime_job_keys;
 use crate::runtime::subagent::{
     delegated_agent_retired, delegation_id_suffix, load_subagent_work_packet_async,
     request_subagent_task_cancellation, subagent_id_from_job, SubagentWorkPacketEnvelope,
+    SUBAGENT_WORK_PACKET_METADATA_SCHEMA,
 };
 use crate::session::reliability::{ListRuntimeJobsRequest, RequestSubagentJobCancellation};
 use crate::session::store::job::JobStoreError;
@@ -389,7 +390,7 @@ impl<
             content: serde_json::to_string(&json!({ "workPacket": packet }))
                 .map_err(|err| format!("serialize Agent work packet failed: {err}"))?,
             metadata: json!({
-                "schema": "agent_tool_work_packet_v1",
+                "schema": SUBAGENT_WORK_PACKET_METADATA_SCHEMA,
                 "sessionId": session_id,
                 "parentTurnId": turn_id,
                 "childTurnId": child_turn_id.clone(),

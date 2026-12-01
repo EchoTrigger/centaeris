@@ -348,6 +348,12 @@ pub struct CancelRuntimeJobRequest {
     pub expected_status: Option<RuntimeJobStatus>,
 }
 
+#[derive(Debug, Clone)]
+pub struct ParentRunSubagentScope {
+    pub session_id: String,
+    pub agent_run_id: String,
+}
+
 #[derive(Debug)]
 pub struct RequestSubagentJobCancellation {
     pub job_id: String,
@@ -384,6 +390,12 @@ pub trait RuntimeJobStorePort {
         &self,
         req: ListRuntimeJobsRequest,
     ) -> Result<Vec<RuntimeJobRecord>, String>;
+    fn list_cancellable_subagent_job_ids(
+        &self,
+        _scope: ParentRunSubagentScope,
+    ) -> Result<Vec<String>, String> {
+        Err("parent Run subagent selection is unsupported".into())
+    }
     /// Every successful claim must mint a fresh lease_owner, including a reclaim
     /// by the same worker. Renewal retains the token. Subsequent worker writes
     /// compare the returned token and unexpired lease atomically.

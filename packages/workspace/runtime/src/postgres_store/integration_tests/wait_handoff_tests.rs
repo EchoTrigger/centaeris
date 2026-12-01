@@ -641,7 +641,7 @@ fn previous_input_usage_fixture() -> (Fixture, String) {
         tx.execute("UPDATE runtime.session_runtime_snapshots SET snapshot_json=$1 WHERE session_id=$2", &[&f.handoff.snapshot_json, &SESSION]).map_err(|error| error.to_string())?;
         tx.execute("INSERT INTO runtime.session_source_checkpoints(session_id,source_sequence,mutation_revision,snapshot_json,observations_json) VALUES($1,9,COALESCE((SELECT revision FROM runtime.session_source_mutations WHERE session_id=$1),0),$2,$3)", &[&SESSION, &f.handoff.snapshot_json, &observations]).map_err(|error| error.to_string())?;
         tx.execute("UPDATE runtime.checkpoints SET wait_handoff_json=$2 WHERE checkpoint_id=$1", &[&f.checkpoint.checkpoint_id,&serde_json::to_string(&f.handoff).unwrap()]).map_err(|error| error.to_string())?;
-        tx.execute("DELETE FROM runtime.schema_migrations WHERE version=25", &[]).map_err(|error| error.to_string())?;
+        tx.batch_execute("DROP TABLE runtime.subagent_job_bindings; DELETE FROM runtime.schema_migrations WHERE version>=25;").map_err(|error| error.to_string())?;
         tx.commit().map_err(|error| error.to_string())
     }).unwrap();
     (f, expected)
@@ -718,7 +718,10 @@ fn postgres_input_usage_anchor_upgrade_preserves_sealed_receipts_and_all_snapsho
                 let value: serde_json::Value = serde_json::from_str(raw).unwrap();
                 value.get("snapshot_json").is_none()
                     && value.get("wait_handoff_json").is_none()
-                    && value.get("version").and_then(serde_json::Value::as_i64) != Some(25)
+                    && value
+                        .get("version")
+                        .and_then(serde_json::Value::as_i64)
+                        .is_none_or(|version| version < 25)
             })
             .cloned()
             .collect::<Vec<_>>()
@@ -1180,7 +1183,7 @@ fn postgres_completion_delivery_upgrade_preserves_records_and_accepts_core_obser
     ).map_err(|error| error.to_string())).unwrap();
     let before = legacy_retained_rows(&f);
     let upgraded = PostgresRuntimeStore::new(&test_url()).unwrap();
-    assert_eq!(observation_versions(&f), (1..=25).collect::<Vec<_>>());
+    assert_eq!(observation_versions(&f), (1..=26).collect::<Vec<_>>());
     assert_eq!(legacy_retained_rows(&f), before);
     upgraded.with_client(|db| db.execute(
         "INSERT INTO runtime.model_observation_contents VALUES($1,$2,'required_completion_delivery','{}',2,1)",
@@ -1224,7 +1227,7 @@ fn postgres_current_schema_reopen_retains_sealed_wait_handoff() {
     append(&mut f).unwrap();
     let before = retained_rows(&f);
     let reopened = PostgresRuntimeStore::new(&test_url()).unwrap();
-    assert_eq!(observation_versions(&f), (1..=25).collect::<Vec<_>>());
+    assert_eq!(observation_versions(&f), (1..=26).collect::<Vec<_>>());
     assert_eq!(retained_rows(&f), before);
     assert_eq!(
         reopened
@@ -1252,6 +1255,9 @@ fn legacy_retained_rows(f: &Fixture) -> std::collections::BTreeMap<String, Strin
     let mut rows = retained_rows(f);
     rows.remove("runtime.session_message_history_entries");
     rows.remove("runtime.session_message_history_heads");
+    if let Some(bindings) = rows.remove("runtime.subagent_job_bindings") {
+        assert_eq!(bindings, "[]");
+    }
     for table in [
         "runtime.session_source_mutations",
         "runtime.session_source_checkpoints",

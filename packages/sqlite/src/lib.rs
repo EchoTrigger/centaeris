@@ -31,7 +31,7 @@ mod sqlite_turn_supplement;
 pub mod job_store;
 mod sqlite_job_connection;
 
-pub const STORE_SCHEMA_VERSION: i64 = 8;
+pub const STORE_SCHEMA_VERSION: i64 = 9;
 
 #[derive(Debug, Clone)]
 pub struct SqliteRuntimeStore {
@@ -1652,7 +1652,7 @@ mod tests {
         let conn = Connection::open(&path).unwrap();
         conn.execute_batch(
             "DROP TABLE session_message_history_heads; DROP TABLE session_message_history_entries;
-             DROP TABLE session_model_input_images; DELETE FROM schema_migrations WHERE version>=6;",
+             DROP TABLE subagent_job_bindings; DROP TABLE session_model_input_images; DELETE FROM schema_migrations WHERE version>=6;",
         )
         .unwrap();
         let mut legacy = serde_json::to_value(&snapshot).unwrap();

@@ -1,6 +1,6 @@
 use super::*;
 use centaeris_core::runtime::contracts::{EventVisibility, RuntimeEvent};
-use centaeris_core::runtime::subagent::SUBAGENT_RUN_JOB_KIND;
+use centaeris_core::runtime::subagent::{SubagentJobBinding, SUBAGENT_RUN_JOB_KIND};
 use centaeris_core::session::reliability::{
     subagent_cancel_request_id, AcquireResourceClaimDisposition, AcquireResourceClaimRequest,
     AcquireResourceClaimResult, CancelRuntimeJobRequest, ClaimDueRuntimeJobsRequest,
@@ -8,15 +8,16 @@ use centaeris_core::session::reliability::{
     CreateDeadLetterResult, DeadLetterRecord, DeadLetterReplayPolicy, DeadLetterStatus,
     DeadLetterStorePort, DismissDeadLetterRequest, FailRuntimeJobRequest, ListDeadLettersRequest,
     ListRuntimeJobsRequest, MarkDeadLetterReplayedRequest, MarkDeadLetterReplayingRequest,
-    ReleaseResourceClaimRequest, RenewRuntimeJobLeaseRequest, ReplayDeadLetterRequest,
-    ReplayDeadLetterResult, RequestSubagentJobCancellation, ResourceClaimRecord,
-    ResourceClaimStorePort, RuntimeBackoffPolicy, RuntimeJobFailureDisposition,
-    RuntimeJobLeaseReclaimPolicy, RuntimeJobOutboxPort, RuntimeJobOutboxPublishDisposition,
-    RuntimeJobOutboxRecord, RuntimeJobRecord, RuntimeJobStatus, RuntimeJobStorePort,
-    ScheduleRuntimeJobDisposition, ScheduleRuntimeJobRequest, ScheduleRuntimeJobResult,
-    StartRuntimeJobRequest, SubagentJobCancellationReceipt, WakeRuntimeJobDisposition,
-    WakeRuntimeJobRequest, YieldRuntimeJobRequest, RUNTIME_JOB_LEASE_RECLAIM_BATCH_LIMIT,
-    RUNTIME_JOB_TERMINAL_EVENT, SUBAGENT_CANCEL_REASON, SUBAGENT_CANCEL_REQUESTED_EVENT,
+    ParentRunSubagentScope, ReleaseResourceClaimRequest, RenewRuntimeJobLeaseRequest,
+    ReplayDeadLetterRequest, ReplayDeadLetterResult, RequestSubagentJobCancellation,
+    ResourceClaimRecord, ResourceClaimStorePort, RuntimeBackoffPolicy,
+    RuntimeJobFailureDisposition, RuntimeJobLeaseReclaimPolicy, RuntimeJobOutboxPort,
+    RuntimeJobOutboxPublishDisposition, RuntimeJobOutboxRecord, RuntimeJobRecord, RuntimeJobStatus,
+    RuntimeJobStorePort, ScheduleRuntimeJobDisposition, ScheduleRuntimeJobRequest,
+    ScheduleRuntimeJobResult, StartRuntimeJobRequest, SubagentJobCancellationReceipt,
+    WakeRuntimeJobDisposition, WakeRuntimeJobRequest, YieldRuntimeJobRequest,
+    RUNTIME_JOB_LEASE_RECLAIM_BATCH_LIMIT, RUNTIME_JOB_TERMINAL_EVENT, SUBAGENT_CANCEL_REASON,
+    SUBAGENT_CANCEL_REQUESTED_EVENT,
 };
 use rusqlite::types::Value as SqlValue;
 use rusqlite::{params, params_from_iter, OptionalExtension};
@@ -68,6 +69,13 @@ impl RuntimeJobStorePort for SqliteRuntimeStore {
         req: ListRuntimeJobsRequest,
     ) -> Result<Vec<RuntimeJobRecord>, String> {
         self.with_conn(|conn| list_runtime_jobs_with_filters(conn, req))
+    }
+
+    fn list_cancellable_subagent_job_ids(
+        &self,
+        scope: ParentRunSubagentScope,
+    ) -> Result<Vec<String>, String> {
+        self.with_conn(|conn| list_cancellable_subagent_job_ids_conn(conn, &scope))
     }
 
     fn claim_due_runtime_jobs(
@@ -772,6 +780,52 @@ pub(super) fn upsert_runtime_job_outbox_event(
     )
     .map(|_| ())
     .map_err(|error| format!("upsert runtime job outbox failed: {error}"))
+}
+
+pub(super) fn record_subagent_job_binding(
+    conn: &Connection,
+    binding: &SubagentJobBinding,
+) -> Result<(), String> {
+    let bound = conn.execute(
+        "INSERT INTO subagent_job_bindings(job_id,parent_agent_run_id,child_session_id,cancel_on_parent_cancel)
+         VALUES(?1,?2,?3,?4)
+         ON CONFLICT(job_id) DO UPDATE SET job_id=excluded.job_id
+         WHERE subagent_job_bindings.parent_agent_run_id=excluded.parent_agent_run_id
+           AND subagent_job_bindings.child_session_id=excluded.child_session_id
+           AND subagent_job_bindings.cancel_on_parent_cancel=excluded.cancel_on_parent_cancel",
+        params![
+            binding.job_id,
+            binding.parent_agent_run_id,
+            binding.child_session_id,
+            binding.cancel_on_parent_cancel,
+        ],
+    ).map_err(|error| format!("record subagent Job binding failed: {error}"))?;
+    if bound != 1 {
+        return Err(format!("subagent Job binding conflict: {}", binding.job_id));
+    }
+    Ok(())
+}
+
+pub(super) fn list_cancellable_subagent_job_ids_conn(
+    conn: &Connection,
+    scope: &ParentRunSubagentScope,
+) -> Result<Vec<String>, String> {
+    let mut statement = conn
+        .prepare(
+            "SELECT j.job_id
+         FROM subagent_job_bindings AS b JOIN runtime_jobs AS j USING(job_id)
+         WHERE b.parent_agent_run_id=?1 AND j.session_id=?2
+           AND b.cancel_on_parent_cancel=1 AND j.status IN ('queued','leased','running')
+         ORDER BY j.created_at_ms,j.job_id",
+        )
+        .map_err(|error| format!("prepare parent Run subagent Job selection failed: {error}"))?;
+    let ids = statement
+        .query_map(params![scope.agent_run_id, scope.session_id], |row| {
+            row.get(0)
+        })
+        .map_err(|error| format!("select parent Run subagent Jobs failed: {error}"))?;
+    ids.collect::<Result<_, _>>()
+        .map_err(|error| format!("decode parent Run subagent Job ID failed: {error}"))
 }
 
 pub(super) fn insert_runtime_job(

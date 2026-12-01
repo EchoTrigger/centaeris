@@ -108,7 +108,7 @@ fn postgres_subagent_presentation_migrates_nineteen_forward_and_rejects_trigger_
         .map(|row| (row.get::<_, i64>(0), row.get::<_, i64>(1)))
         .collect::<Vec<_>>();
     assert_eq!(&after[..19], before.as_slice());
-    assert_eq!(after.len(), 25);
+    assert_eq!(after.len(), 26);
     assert_eq!(after[19].0, 20);
     assert_eq!(reopened.get_runtime_job(&job.job_id).unwrap().unwrap(), job);
     db.batch_execute(
@@ -118,6 +118,79 @@ fn postgres_subagent_presentation_migrates_nineteen_forward_and_rejects_trigger_
     assert!(
         PostgresRuntimeStore::new(&url).is_err(),
         "disabled source trigger must fail strict schema validation"
+    );
+}
+
+#[test]
+#[ignore = "requires destructive dedicated Postgres test database"]
+fn postgres_subagent_binding_backfills_historical_work_packet_and_rejects_lineage_changes() {
+    use crate::postgres_store::integration_tests::{retained_instance_tests, TEST_LOCK};
+    use centaeris_core::session::reliability::ParentRunSubagentScope;
+    use centaeris_core::session::store::{
+        RuntimeStoreTransactionPort, UpsertExternalContextAndScheduleJobRequest,
+    };
+
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    let (url, store, mut db) = retained_instance_tests::setup();
+    let (job, metadata) = job_and_metadata();
+    let mut content = packet();
+    content["run_context"]["agentRunId"] = json!(&job.job_id);
+    content["run_context"]["agentRef"]["agentRunId"] = json!(&job.job_id);
+    let object = ExternalContextObject {
+        schema_version: "external_context.v1".into(),
+        object_id: job.payload_ref.clone().unwrap(),
+        object_kind: "subagent_work_packet".into(),
+        source_provider_id: "centaeris.core".into(),
+        source_tool_name: "agent".into(),
+        title: "Read the source".into(),
+        content: content.to_string(),
+        metadata,
+        updated_at_ms: 1,
+    };
+    store
+        .upsert_external_context_and_schedule_job(UpsertExternalContextAndScheduleJobRequest {
+            object: object.clone(),
+            job: job.clone(),
+        })
+        .unwrap();
+    let cancellable = |store: &PostgresRuntimeStore, agent_run_id: &str| {
+        store
+            .list_cancellable_subagent_job_ids(ParentRunSubagentScope {
+                session_id: "sess_1".into(),
+                agent_run_id: agent_run_id.into(),
+            })
+            .unwrap()
+    };
+    assert_eq!(cancellable(&store, "parent-run"), [job.job_id.clone()]);
+    drop(store);
+
+    crate::postgres_store::integration_tests::require_owned_migration_fixture(&mut db);
+    db.batch_execute(
+        "DROP TABLE runtime.subagent_job_bindings; DELETE FROM runtime.schema_migrations WHERE version=26;",
+    ).unwrap();
+    let reopened = PostgresRuntimeStore::new(&url).unwrap();
+    assert_eq!(cancellable(&reopened, "parent-run"), [job.job_id.clone()]);
+    assert!(cancellable(&reopened, "another-run").is_empty());
+
+    content["run_context"]["parentAgentRef"]["agentRunId"] = json!("another-run");
+    let changed = ExternalContextObject {
+        content: content.to_string(),
+        ..object.clone()
+    };
+    assert!(reopened
+        .upsert_external_context_and_schedule_job(UpsertExternalContextAndScheduleJobRequest {
+            object: changed,
+            job: job.clone()
+        },)
+        .unwrap_err()
+        .contains("subagent Job binding conflict"));
+    assert_eq!(cancellable(&reopened, "parent-run"), [job.job_id.clone()]);
+    assert_eq!(reopened.get_runtime_job(&job.job_id).unwrap(), Some(job));
+    assert_eq!(
+        reopened
+            .load_external_context_object(&object.object_id)
+            .unwrap(),
+        Some(object),
     );
 }
 
