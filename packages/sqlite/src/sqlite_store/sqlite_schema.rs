@@ -102,8 +102,18 @@ fn upgrade_subagent_job_bindings(conn: &Connection) -> Result<(), String> {
                     w.metadata_json,w.updated_at_ms
              FROM runtime_jobs AS j JOIN external_context_objects AS w ON w.object_id=j.payload_ref
              WHERE j.job_kind=?1
-               AND CASE WHEN json_valid(w.metadata_json)
-                        THEN json_extract(w.metadata_json,'$.schema')=?2 END",
+               AND CASE WHEN json_valid(w.metadata_json) THEN
+                   json_extract(w.metadata_json,'$.schema')=?2
+                   AND NOT EXISTS (
+                       SELECT 1 FROM dead_letters AS dl
+                       WHERE dl.original_job_id=json_extract(w.metadata_json,'$.runtimeJobId')
+                         AND dl.original_job_id<>j.job_id AND dl.replayed_job_id=j.job_id
+                         AND dl.status='replayed' AND dl.job_kind=j.job_kind
+                         AND dl.payload_ref=j.payload_ref AND dl.session_id IS j.session_id
+                         AND dl.branch_id IS j.branch_id AND dl.checkpoint_id IS j.checkpoint_id
+                         AND dl.idempotency_key<>j.idempotency_key
+                   )
+               END",
         ).map_err(|error| format!("prepare historical subagent Job selection failed: {error}"))?;
         let mut rows = statement
             .query(params![
@@ -1130,9 +1140,44 @@ mod tests {
         super::super::sqlite_external_context::upsert_external_context_object_conn(&conn, &object)
             .unwrap();
         super::super::sqlite_reliability::insert_runtime_job(&conn, &job).unwrap();
+        let replay = centaeris_core::session::reliability::RuntimeJobRecord {
+            job_id: "runtime_job_replay:letter:manual".into(),
+            idempotency_key: "dlq_replay:letter:manual".into(),
+            ..job.clone()
+        };
+        super::super::sqlite_reliability::insert_runtime_job(&conn, &replay).unwrap();
+        conn.execute(
+            r#"INSERT INTO dead_letters(
+                dead_letter_id,original_job_id,job_kind,status,session_id,branch_id,checkpoint_id,
+                payload_ref,idempotency_key,failure_reason,last_error,attempts,first_failed_at_ms,
+                last_failed_at_ms,replay_policy_json,replayed_job_id,updated_at_ms)
+               SELECT 'letter',job_id,job_kind,'replayed',session_id,branch_id,checkpoint_id,
+                      payload_ref,idempotency_key,'exhausted','timed out',1,2,2,
+                      '{"maxReplays":1,"reuseIdempotencyKey":false,"forkOnConflict":false}',
+                      'unrelated-replay',3
+               FROM runtime_jobs WHERE job_id=?1"#,
+            [&job.job_id],
+        )
+        .unwrap();
 
+        assert!(ensure_schema(&conn)
+            .unwrap_err()
+            .contains("WorkPacket Run scope mismatch"));
+        assert!(object_sql(&conn, "table", "subagent_job_bindings")
+            .unwrap()
+            .is_none());
+        conn.execute(
+            "UPDATE dead_letters SET replayed_job_id=?1 WHERE dead_letter_id='letter'",
+            [&replay.job_id],
+        )
+        .unwrap();
         ensure_schema(&conn).unwrap();
         ensure_schema(&conn).unwrap();
+        assert_eq!(
+            super::super::sqlite_reliability::load_runtime_job_by_id(&conn, &replay.job_id)
+                .unwrap(),
+            Some(replay),
+        );
         let cancellable = |agent_run_id: &str| {
             super::super::sqlite_reliability::list_cancellable_subagent_job_ids_conn(
                 &conn,

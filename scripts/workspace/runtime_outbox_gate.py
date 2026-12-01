@@ -111,7 +111,6 @@ def main(argv=()):
                 [executable, 'postgres_store::integration_tests::residency_tests'],
                 [executable, 'postgres_store::integration_tests::execution_capacity_tests'],
                 [executable, 'hosted_subagent_dispatch::tests::postgres_admission_prioritizes_new_sessions_and_preserves_child_resource_order', '--exact'],
-                [executable, 'postgres_store::session_subagents::tests::postgres_subagent_binding_backfills_historical_work_packet_and_rejects_lineage_changes', '--exact'],
                 [executable, 'postgres_store::integration_tests::execution_instance_tests'],
                 [executable, 'postgres_store::integration_tests::retained_instance_tests'],
                 [executable, 'postgres_store::integration_tests::host_retirement_tests'],

@@ -7,6 +7,7 @@ use centaeris_core::runtime::contracts::{
     current_timestamp_ms, CheckpointRecord, ProviderTokenUsageV1, RuntimeAwaitJobCheckpointV1,
     RuntimeAwaitQuestionCheckpointV1,
 };
+use centaeris_core::runtime::subagent::SUBAGENT_RUN_JOB_KIND;
 use centaeris_core::session::reliability::{
     DeadLetterRecord, DeadLetterStatus, DismissDeadLetterRequest, ListDeadLettersRequest,
     ListRuntimeJobsRequest, ReplayDeadLetterRequest, ReplayDeadLetterResult, RuntimeBackoffPolicy,
@@ -329,6 +330,9 @@ pub(crate) async fn dead_letter_replay(
         .get_dead_letter(dead_letter_id.as_str())
         .await?
         .ok_or_else(|| format!("deadLetterId not found: {dead_letter_id}"))?;
+    if dead_letter.job_kind == SUBAGENT_RUN_JOB_KIND {
+        return Err("subagent replay requires a new delegation WorkPacket".into());
+    }
     let now_ms = current_timestamp_ms();
     let replay_job = build_dead_letter_replay_runtime_job(&dead_letter, &request, now_ms);
     store
@@ -806,6 +810,73 @@ fn sanitize_runtime_identifier_segment(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn subagent_dead_letter_replay_requires_a_new_delegation() {
+        use crate::subagent_scheduler::queue_tests::Profile;
+        use centaeris_core::session::reliability::CreateDeadLetterRequest;
+
+        let _guard = message_log::test_env_mutex()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let _profile = Profile::new();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            let store = agent_runtime::agent_runtime_store_actor().unwrap();
+            let letter = DeadLetterRecord {
+                dead_letter_id: "letter".into(),
+                original_job_id: "original-job".into(),
+                job_kind: SUBAGENT_RUN_JOB_KIND.into(),
+                status: DeadLetterStatus::Open,
+                session_id: Some("session".into()),
+                branch_id: Some("turn".into()),
+                checkpoint_id: None,
+                payload_ref: Some("original-work-packet".into()),
+                idempotency_key: "original-key".into(),
+                failure_reason: "exhausted".into(),
+                last_error: "timed out".into(),
+                attempts: 1,
+                first_failed_at_ms: 1,
+                last_failed_at_ms: 1,
+                replay_policy: Default::default(),
+                replayed_job_id: None,
+                dismissed_by: None,
+                dismissed_reason: None,
+                updated_at_ms: 1,
+            };
+            store
+                .create_dead_letter(CreateDeadLetterRequest {
+                    dead_letter: letter.clone(),
+                })
+                .await
+                .unwrap();
+
+            let error = dead_letter_replay(AgentDeadLetterReplayRequest {
+                dead_letter_id: letter.dead_letter_id.clone(),
+                replay_key: None,
+                job_id: Some("requested-replay".into()),
+                idempotency_key: None,
+                run_at_ms: None,
+                max_retries: None,
+            })
+            .await
+            .unwrap_err();
+            assert_eq!(
+                error,
+                "subagent replay requires a new delegation WorkPacket"
+            );
+            assert_eq!(
+                store.get_dead_letter(&letter.dead_letter_id).await.unwrap(),
+                Some(letter)
+            );
+            assert!(store
+                .get_runtime_job("requested-replay")
+                .await
+                .unwrap()
+                .is_none());
+            agent_runtime::close_storage_owners().await.unwrap();
+        });
+    }
 
     #[test]
     fn runtime_job_status_parser_accepts_only_canonical_values() {

@@ -454,6 +454,16 @@ fn upgrade_subagent_job_bindings(client: &mut Client) -> Result<(), String> {
                 w.source_tool_name,w.title,w.content,w.metadata_json,w.updated_at_ms
          FROM runtime.runtime_jobs AS j JOIN runtime.external_context_objects AS w ON w.object_id=j.payload_ref
          WHERE j.job_kind=$1 AND w.metadata_json::jsonb->>'schema'=$2
+           AND NOT EXISTS (
+               SELECT 1 FROM runtime.dead_letters AS dl
+               WHERE dl.original_job_id=w.metadata_json::jsonb->>'runtimeJobId'
+                 AND dl.original_job_id<>j.job_id AND dl.replayed_job_id=j.job_id
+                 AND dl.status='replayed' AND dl.job_kind=j.job_kind
+                 AND dl.payload_ref=j.payload_ref AND dl.session_id IS NOT DISTINCT FROM j.session_id
+                 AND dl.branch_id IS NOT DISTINCT FROM j.branch_id
+                 AND dl.checkpoint_id IS NOT DISTINCT FROM j.checkpoint_id
+                 AND dl.idempotency_key<>j.idempotency_key
+           )
            AND ($3::text IS NULL OR j.job_id>$3)
          ORDER BY j.job_id LIMIT 128"
     );

@@ -162,15 +162,48 @@ fn postgres_subagent_binding_backfills_historical_work_packet_and_rejects_lineag
             .unwrap()
     };
     assert_eq!(cancellable(&store, "parent-run"), [job.job_id.clone()]);
+    let replay = RuntimeJobRecord {
+        job_id: "runtime_job_replay:letter:manual".into(),
+        idempotency_key: "dlq_replay:letter:manual".into(),
+        status: RuntimeJobStatus::Failed,
+        ..job.clone()
+    };
+    store
+        .schedule_runtime_job(ScheduleRuntimeJobRequest {
+            job: replay.clone(),
+        })
+        .unwrap();
     drop(store);
 
     crate::postgres_store::integration_tests::require_owned_migration_fixture(&mut db);
+    db.execute(
+        r#"INSERT INTO runtime.dead_letters(
+            dead_letter_id,original_job_id,job_kind,status,session_id,branch_id,checkpoint_id,
+            payload_ref,idempotency_key,failure_reason,last_error,attempts,first_failed_at_ms,
+            last_failed_at_ms,replay_policy_json,replayed_job_id,updated_at_ms)
+           SELECT 'letter',job_id,job_kind,'replayed',session_id,branch_id,checkpoint_id,
+                  payload_ref,idempotency_key,'exhausted','timed out',1,2,2,
+                  '{"maxReplays":1,"reuseIdempotencyKey":false,"forkOnConflict":false}',$2,3
+           FROM runtime.runtime_jobs WHERE job_id=$1"#,
+        &[&job.job_id, &replay.job_id],
+    )
+    .unwrap();
     db.batch_execute(
         "DROP TABLE runtime.subagent_job_bindings; DELETE FROM runtime.schema_migrations WHERE version=26;",
     ).unwrap();
     let reopened = PostgresRuntimeStore::new(&url).unwrap();
     assert_eq!(cancellable(&reopened, "parent-run"), [job.job_id.clone()]);
     assert!(cancellable(&reopened, "another-run").is_empty());
+    assert_eq!(
+        reopened.get_runtime_job(&replay.job_id).unwrap(),
+        Some(replay)
+    );
+    assert_eq!(
+        db.query_one("SELECT count(*) FROM runtime.subagent_job_bindings", &[])
+            .unwrap()
+            .get::<_, i64>(0),
+        1,
+    );
 
     content["run_context"]["parentAgentRef"]["agentRunId"] = json!("another-run");
     let changed = ExternalContextObject {
