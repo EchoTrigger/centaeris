@@ -41,6 +41,8 @@ fn postgres_subagent_ready_selection_applies_authority_and_due_before_limit() {
                              ('future', 'ready-run', 'ready-session', 'future-child', 3000, NULL),
                              ('in-backoff', 'ready-run', 'ready-session', 'backoff-child', 10, 3000),
                              ('excluded', 'ready-run', 'ready-session', 'active-child', 10, NULL),
+                             ('durable-child-owner', 'ready-run', 'ready-session', 'durable-child', 0, NULL),
+                             ('durable-child-successor', 'ready-run', 'ready-session', 'durable-child', 10, NULL),
                              ('ready-first', 'ready-run', 'ready-session', 'first-child', 20, NULL),
                              ('ready-second', 'ready-run', 'ready-session', 'second-child', 10, 30)
                      ), jobs AS (
@@ -57,6 +59,13 @@ fn postgres_subagent_ready_selection_applies_authority_and_due_before_limit() {
                      SELECT jobs.job_id, candidates.parent_run, candidates.child_session, TRUE
                      FROM jobs JOIN candidates ON candidates.id = jobs.job_id",
                     &[&policy],
+                )
+                .map_err(|error| error.to_string())?;
+            client
+                .execute(
+                    "UPDATE runtime_jobs SET status='running', lease_owner='child-owner',
+                         lease_expires_at_ms=2500 WHERE job_id='durable-child-owner'",
+                    &[],
                 )
                 .map_err(|error| error.to_string())?;
             Ok(())
@@ -95,4 +104,37 @@ fn postgres_subagent_ready_selection_applies_authority_and_due_before_limit() {
         .unwrap();
     assert_eq!(next.len(), 1);
     assert_eq!(next[0].job.job_id, "ready-second");
+
+    let excluded = [
+        "active-child".into(),
+        "first-child".into(),
+        "second-child".into(),
+    ];
+    assert_eq!(
+        store
+            .next_hosted_subagent_due(&parents, &excluded, 2000)
+            .unwrap(),
+        Some(3000),
+    );
+    assert_eq!(
+        store.next_hosted_subagent_due(&[], &[], 2000).unwrap(),
+        None
+    );
+
+    store
+        .with_client(|client| {
+            client
+                .execute(
+                    "UPDATE runtime_jobs SET status='succeeded', lease_owner=NULL,
+                         lease_expires_at_ms=NULL WHERE job_id='durable-child-owner'",
+                    &[],
+                )
+                .map_err(|error| error.to_string())?;
+            Ok(())
+        })
+        .unwrap();
+    let successor = store
+        .list_due_hosted_subagent_jobs(&parents, &excluded, 2000, None, 1)
+        .unwrap();
+    assert_eq!(successor[0].job.job_id, "durable-child-successor");
 }

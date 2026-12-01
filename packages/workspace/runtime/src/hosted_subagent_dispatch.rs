@@ -1,7 +1,10 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
+
+use tokio::task::{Id, JoinSet};
+use tokio::time::Instant;
 
 use centaeris_core::runtime::subagent::{
     claim_subagent_run_job_async, run_claimed_subagent_job_with_panic_recovery_async,
@@ -40,6 +43,20 @@ struct Dispatch {
     slot: Slot,
 }
 
+struct Admission {
+    dispatches: Vec<Dispatch>,
+    recheck_after: Duration,
+}
+
+impl Default for Admission {
+    fn default() -> Self {
+        Self {
+            dispatches: Vec::new(),
+            recheck_after: IDLE_RECHECK,
+        }
+    }
+}
+
 pub(super) async fn run_hosted_subagent_worker(
     store: Arc<RuntimeStoreActor>,
     job_store: Arc<PostgresRuntimeStore>,
@@ -61,31 +78,51 @@ pub(super) async fn run_hosted_subagent_worker(
 async fn run_worker<Plan, Planned, Run, Execution>(work_wake: &WorkWake, plan: Plan, run: Run)
 where
     Plan: Fn(Vec<Slot>) -> Planned,
-    Planned: Future<Output = Result<Vec<Dispatch>, String>>,
+    Planned: Future<Output = Result<Admission, String>>,
     Run: Fn(Dispatch) -> Execution,
-    Execution: Future<Output = Result<(), String>>,
+    Execution: Future<Output = Result<(), String>> + Send + 'static,
 {
+    let mut ready = work_wake.subscribe();
+    let mut next_scan = Instant::now();
+    let mut tasks = JoinSet::new();
+    let mut active = HashMap::<Id, Slot>::new();
     loop {
-        let mut ready = work_wake.subscribe();
-        let wait = match plan(Vec::new()).await {
-            Ok(dispatches) if dispatches.is_empty() => IDLE_RECHECK,
-            Ok(dispatches) => {
-                let executions = dispatches.into_iter().map(&run);
-                for result in futures::future::join_all(executions).await {
-                    if let Err(error) = result {
-                        eprintln!("hosted subagent job failed: {error}");
-                    }
-                }
-                ACTIVE_RECHECK
-            }
-            Err(error) => {
-                eprintln!("hosted subagent worker failed: {error}");
-                Duration::from_secs(1)
-            }
-        };
+        let has_capacity = active.len() < MAX_PARALLELISM;
         tokio::select! {
-            _ = ready.changed() => {}
-            _ = tokio::time::sleep(wait) => {}
+            Some(completed) = tasks.join_next_with_id(), if !tasks.is_empty() => {
+                let (task_id, result) = match completed {
+                    Ok((task_id, result)) => (task_id, result),
+                    Err(error) => (error.id(), Err(error.to_string())),
+                };
+                active.remove(&task_id);
+                if let Err(error) = result {
+                    eprintln!("hosted subagent job failed: {error}");
+                }
+                next_scan = Instant::now();
+            }
+            result = async {
+                tokio::select! {
+                    _ = ready.changed() => {}
+                    _ = tokio::time::sleep_until(next_scan) => {}
+                }
+                plan(active.values().cloned().collect()).await
+            }, if has_capacity => {
+                let wait = match result {
+                    Ok(admission) => {
+                        for dispatch in admission.dispatches {
+                            let slot = dispatch.slot.clone();
+                            let task = tasks.spawn(run(dispatch));
+                            active.insert(task.id(), slot);
+                        }
+                        admission.recheck_after
+                    }
+                    Err(error) => {
+                        eprintln!("hosted subagent worker failed: {error}");
+                        Duration::from_secs(1)
+                    }
+                };
+                next_scan = Instant::now() + wait;
+            }
         }
     }
 }
@@ -95,9 +132,9 @@ async fn admit_jobs(
     job_store: &Arc<PostgresRuntimeStore>,
     contexts: &ToolLayerRegistry,
     mut active: Vec<Slot>,
-) -> Result<Vec<Dispatch>, String> {
+) -> Result<Admission, String> {
     if active.iter().any(|slot| slot.resource.is_none()) {
-        return Ok(Vec::new());
+        return Ok(Admission::default());
     }
     let parents: Arc<[HostedSubagentParent]> = contexts
         .lock()
@@ -111,7 +148,7 @@ async fn admit_jobs(
         })
         .collect();
     if parents.is_empty() {
-        return Ok(Vec::new());
+        return Ok(Admission::default());
     }
 
     // Lifecycle owns global expired-lease recovery, including child jobs.
@@ -192,7 +229,10 @@ async fn admit_jobs(
                     active.push(slot.clone());
                     dispatches.push(Dispatch { candidate, slot });
                     if requires_isolation {
-                        return Ok(dispatches);
+                        return Ok(Admission {
+                            dispatches,
+                            recheck_after: ACTIVE_RECHECK,
+                        });
                     }
                 }
             }
@@ -204,7 +244,32 @@ async fn admit_jobs(
             break;
         }
     }
-    Ok(dispatches)
+    let recheck_after = if dispatches.is_empty() {
+        let excluded_children: Vec<_> = active
+            .into_iter()
+            .map(|slot| slot.child_session_id)
+            .collect();
+        let job_store = job_store.clone();
+        let next_due = tokio::task::spawn_blocking(move || {
+            job_store.next_hosted_subagent_due(&parents, &excluded_children, now)
+        })
+        .await
+        .map_err(|error| error.to_string())??;
+        due_recheck_delay(now_ms()?, next_due)
+    } else {
+        ACTIVE_RECHECK
+    };
+    Ok(Admission {
+        dispatches,
+        recheck_after,
+    })
+}
+
+fn due_recheck_delay(now: i64, next_due: Option<i64>) -> Duration {
+    next_due.map_or(IDLE_RECHECK, |due_at| {
+        let delay_ms = u64::try_from(due_at.saturating_sub(now)).unwrap_or_default();
+        Duration::from_millis(delay_ms).clamp(ACTIVE_RECHECK, IDLE_RECHECK)
+    })
 }
 
 fn can_reserve_slot(active: &[Slot], resource: Option<&SubagentResourceClaim>) -> bool {
@@ -454,7 +519,8 @@ mod tests {
                 RuntimeStoreActor::start(job_store.as_ref().clone()).expect("test Jobs actor");
             let selected = admit_jobs(&actor, &job_store, &contexts, active.clone())
                 .await
-                .expect("select from both Sessions");
+                .expect("select from both Sessions")
+                .dispatches;
             assert_eq!(selected.len(), 1);
             assert_eq!(selected[0].candidate.job.job_id, next_fresh);
 
@@ -464,7 +530,8 @@ mod tests {
                 .remove(&fresh.session_id);
             let selected = admit_jobs(&actor, &job_store, &contexts, active)
                 .await
-                .expect("select across busy Session's remaining children");
+                .expect("select across busy Session's remaining children")
+                .dispatches;
             actor.close().await.expect("close test Jobs actor");
             assert_eq!(selected.len(), 1);
             assert_eq!(selected[0].candidate.job.job_id, next_busy);
@@ -637,7 +704,10 @@ mod tests {
                     |active| {
                         let mut pending = pending.lock().expect("fixture queue");
                         let count = pending.len().min(MAX_PARALLELISM - active.len());
-                        std::future::ready(Ok(pending.drain(..count).collect()))
+                        std::future::ready(Ok(Admission {
+                            dispatches: pending.drain(..count).collect(),
+                            recheck_after: ACTIVE_RECHECK,
+                        }))
                     },
                     |dispatch| {
                         let release_fast = release_fast.clone();
@@ -708,5 +778,35 @@ mod tests {
             Some("session_4"),
             "a free slot should admit the fourth Session while both slow siblings are blocked"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn worker_rechecks_empty_admission_at_next_due_time() {
+        let (scanned, mut scans) = tokio::sync::mpsc::unbounded_channel();
+        let task = tokio::spawn(async move {
+            run_worker(
+                &WorkWake::default(),
+                |_| {
+                    scanned.send(Instant::now()).expect("observe queue scan");
+                    std::future::ready(Ok(Admission {
+                        dispatches: Vec::new(),
+                        recheck_after: due_recheck_delay(1000, Some(1750)),
+                    }))
+                },
+                |_| std::future::ready(Ok(())),
+            )
+            .await;
+        });
+        let first = scans.recv().await.expect("initial scan");
+        tokio::time::advance(Duration::from_millis(749)).await;
+        assert!(scans.try_recv().is_err(), "the job is still in backoff");
+        tokio::time::advance(Duration::from_millis(1)).await;
+        let second = scans.recv().await.expect("scan when backoff expires");
+        task.abort();
+
+        assert_eq!(second - first, Duration::from_millis(750));
+        assert_eq!(due_recheck_delay(1000, Some(999)), ACTIVE_RECHECK);
+        assert_eq!(due_recheck_delay(1000, Some(11_000)), IDLE_RECHECK);
+        assert_eq!(due_recheck_delay(1000, None), IDLE_RECHECK);
     }
 }

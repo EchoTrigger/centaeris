@@ -30,6 +30,42 @@ impl PostgresRuntimeStore {
         after: Option<&HostedSubagentCandidate>,
         limit: usize,
     ) -> Result<Vec<HostedSubagentCandidate>, String> {
+        self.list_hosted_subagent_jobs_until(
+            parents,
+            excluded_child_session_ids,
+            now_ms,
+            now_ms,
+            after,
+            limit,
+        )
+    }
+
+    pub(crate) fn next_hosted_subagent_due(
+        &self,
+        parents: &[HostedSubagentParent],
+        excluded_child_session_ids: &[String],
+        now_ms: i64,
+    ) -> Result<Option<i64>, String> {
+        self.list_hosted_subagent_jobs_until(
+            parents,
+            excluded_child_session_ids,
+            now_ms,
+            i64::MAX,
+            None,
+            1,
+        )
+        .map(|jobs| jobs.first().map(|candidate| candidate.due_at_ms))
+    }
+
+    fn list_hosted_subagent_jobs_until(
+        &self,
+        parents: &[HostedSubagentParent],
+        excluded_child_session_ids: &[String],
+        now_ms: i64,
+        max_due_at_ms: i64,
+        after: Option<&HostedSubagentCandidate>,
+        limit: usize,
+    ) -> Result<Vec<HostedSubagentCandidate>, String> {
         if parents.is_empty() || limit == 0 {
             return Ok(Vec::new());
         }
@@ -64,7 +100,13 @@ impl PostgresRuntimeStore {
                          ) timing
                          WHERE job.job_kind = $1 AND job.status = 'queued'
                            AND binding.child_session_id <> ALL($6::text[])
-                           AND timing.due_at_ms <= $7
+                           AND timing.due_at_ms <= $13
+                           AND NOT EXISTS (
+                               SELECT 1 FROM subagent_job_bindings sibling
+                               JOIN runtime_jobs occupied ON occupied.job_id = sibling.job_id
+                               WHERE sibling.child_session_id = binding.child_session_id
+                                 AND occupied.status IN ('leased', 'running')
+                           )
                            AND EXISTS (
                                SELECT 1 FROM runtime_jobs parent
                                WHERE parent.job_id = ready.ready_lifecycle
@@ -92,6 +134,7 @@ impl PostgresRuntimeStore {
                         &after_created,
                         &after_id,
                         &limit,
+                        &max_due_at_ms,
                     ],
                 )
                 .map_err(|error| format!("select due hosted subagent jobs failed: {error}"))?
