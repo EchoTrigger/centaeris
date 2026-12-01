@@ -15,6 +15,7 @@ from django.utils import timezone
 
 from . import agent_run_api_stream as stream
 from .artifact_publish import ArtifactPublishError, _require_agent_run_api_artifact_budget
+from .models import Artifact
 
 
 class AgentRunApiStreamTests(SimpleTestCase):
@@ -63,7 +64,7 @@ class AgentRunApiStreamTests(SimpleTestCase):
     async def test_original_response_delivers_verified_bytes_and_only_final_committed_text(self):
         content = b"PK\x03\x04word-document"
         key = default_storage.save("private/report.docx", ContentFile(content))
-        artifact = SimpleNamespace(
+        artifact = Artifact(
             id="artifact", safeFilename="report.docx", contentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
             sizeBytes=len(content), sha256="sha256:" + hashlib.sha256(content).hexdigest(), storageKey=key,
         )
@@ -90,7 +91,7 @@ class AgentRunApiStreamTests(SimpleTestCase):
 
     async def test_corrupt_artifact_reports_delivery_failure_separately_from_run_success(self):
         key = default_storage.save("private/corrupt.bin", ContentFile(b"wrong"))
-        stream._artifacts.return_value = [SimpleNamespace(
+        stream._artifacts.return_value = [Artifact(
             id="artifact", safeFilename="report.bin", contentType="application/octet-stream",
             sizeBytes=5, sha256="sha256:" + "0" * 64, storageKey=key,
         )]

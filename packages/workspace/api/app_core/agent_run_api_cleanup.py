@@ -13,7 +13,7 @@ from django.db.models import OuterRef, Q, Subquery
 from django.utils import timezone
 
 from . import models
-from .assets import delete_stored_object_for_gc
+from .artifact_storage import ArtifactLocator, ArtifactWriteUnresolved, reconcile_artifact_write
 from .runtime_client import build_agent_run_control
 from .runtime_http import request_json
 from .workspace_snapshot_gc import (
@@ -82,14 +82,27 @@ def _owned_rows(session):
     return doomed
 
 
-def _storage_keys(session, artifact_ids):
+def _storage_objects(session, artifact_ids):
+    backend = models.ArtifactStorageBackend
+    remote_artifacts = {}
+    artifacts = set()
     keys = {session.workspaceStorageKey}
-    keys.update(models.Artifact.objects.filter(pk__in=artifact_ids).values_list("storageKey", flat=True))
+    for row in models.Artifact.objects.filter(pk__in=artifact_ids):
+        if row.storageBackendId == backend.LOCAL:
+            keys.add(row.storageKey)
+        else:
+            remote_artifacts[row.pk] = row.storageKey
+            if row.storageWriteStarted:
+                if row.storageVersionId is None:
+                    raise ArtifactWriteUnresolved("artifact_storage_write_unresolved")
+                artifacts.add(ArtifactLocator.from_artifact(row))
     keys.update(models.WorkspaceSnapshotObject.objects.filter(session=session).values_list("storageKey", flat=True))
     keys.update(models.SessionWorkspacePreservation.objects.filter(session=session).values_list("storage_key", flat=True))
-    keys.update(models.DerivedResource.objects.filter(
+    for owner_id, key in models.DerivedResource.objects.filter(
         ownerKind="artifact", ownerId__in=artifact_ids,
-    ).values_list("resourceKey", flat=True))
+    ).values_list("ownerId", "resourceKey"):
+        if remote_artifacts.get(owner_id) != key:
+            keys.add(key)
     for row in models.DerivedRepresentation.objects.filter(ownerKind="artifact", ownerId__in=artifact_ids):
         keys.update((row.canonicalTextKey, row.previewPdfKey, row.workbookPreviewKey))
     root = _local_storage_root()
@@ -101,15 +114,20 @@ def _storage_keys(session, artifact_ids):
         keys.add(key)
     if report.failures or report.blocked:
         raise ValueError("agent_run_api_workspace_storage_unsettled")
-    return keys - {""}
+    return artifacts | {ArtifactLocator(backend.LOCAL, key) for key in keys if key}
 
 
-def _shared_storage_key(key, session, artifact_ids):
+def _shared_storage_object(locator, session, artifact_ids):
+    key = locator.key
+    if models.Artifact.objects.filter(
+        storageBackendId=locator.backend, storageKey=key, storageVersionId=locator.version_id,
+    ).exclude(pk__in=artifact_ids).exists():
+        return True
+    if locator.backend != models.ArtifactStorageBackend.LOCAL:
+        return False
     if models.SourceObject.objects.filter(storageKey=key).exists():
         return True
     if models.UserLibraryObject.objects.filter(storageKey=key).exists():
-        return True
-    if models.Artifact.objects.filter(storageKey=key).exclude(pk__in=artifact_ids).exists():
         return True
     if models.Session.objects.filter(workspaceStorageKey=key).exclude(pk=session.pk).exists():
         return True
@@ -130,11 +148,11 @@ def _shared_storage_key(key, session, artifact_ids):
 def _purge_payloads(operations, session):
     doomed = _owned_rows(session)
     artifact_ids = doomed.get(models.Artifact, set())
-    keys = _storage_keys(session, artifact_ids)
-    for key in sorted(keys):
-        if not _shared_storage_key(key, session, artifact_ids):
-            # Keys remain recoverable from their owners if this transaction aborts.
-            delete_stored_object_for_gc(key)
+    objects = _storage_objects(session, artifact_ids)
+    for locator in sorted(objects, key=lambda item: (item.backend, item.key, item.version_id or "")):
+        if not _shared_storage_object(locator, session, artifact_ids):
+            # Locators remain recoverable from their owners if this transaction aborts.
+            locator.delete()
     transient = redis.Redis.from_url(settings.REDIS_URL, socket_timeout=5, socket_connect_timeout=5)
     try:
         for operation in operations:
@@ -159,7 +177,8 @@ def _purge_payloads(operations, session):
     models.PresentationChangeOutbox.objects.filter(key__in=change_keys).delete()
     models.PresentationChange.objects.filter(key__in=change_keys).delete()
     # Remove only successfully erased exact-key ledger entries from this owner.
-    models.StorageCleanupRetry.objects.filter(storageKey__in=keys, state="cleaned").delete()
+    local_keys = [item.key for item in objects if item.backend == models.ArtifactStorageBackend.LOCAL]
+    models.StorageCleanupRetry.objects.filter(storageKey__in=local_keys, state="cleaned").delete()
 
 
 def _collect_operation(operation_id, dry_run):
@@ -184,12 +203,28 @@ def _collect_operation(operation_id, dry_run):
         if status == 409:
             return "blocked"
         raise
+    # Pin a reconciled version in a separate commit so a later failed transaction
+    # can retry the exact deletion even if remote bytes have already disappeared.
+    try:
+        for row in models.Artifact.objects.filter(
+            session_id=run.session_id,
+            storageBackendId=models.ArtifactStorageBackend.RUSTFS_PRIMARY,
+            storageWriteStarted=True,
+            storageVersionId__isnull=True,
+        ):
+            reconcile_artifact_write(row)
+    except ArtifactWriteUnresolved:
+        return "blocked"
     with transaction.atomic():
         operation = models.AgentRunApiOperation.objects.select_for_update(skip_locked=True).filter(pk=operation_id).first()
         if operation is None or operation.cleanupStatus == "completed":
             return "blocked"
         session = models.Session.objects.select_for_update().get(pk=operation.sessionId, purpose="agentRunApi")
         if not _session_ready(session.pk):
+            return "blocked"
+        if models.Artifact.objects.filter(
+            session=session, storageWriteStarted=True, storageVersionId__isnull=True,
+        ).exists():
             return "blocked"
         operations = list(models.AgentRunApiOperation.objects.filter(sessionId=session.pk))
         terminal = {item.pk: (item.status, item.transitionReason) for item in session.agent_runs.all()}

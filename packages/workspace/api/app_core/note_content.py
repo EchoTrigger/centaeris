@@ -7,7 +7,8 @@ from io import BytesIO
 from django.core.files.storage import default_storage
 from django.db import connection
 
-from .models import UserLibraryObject
+from .artifact_storage import ArtifactLocator, ArtifactObjectMissing
+from .models import Artifact, ArtifactStorageBackend, UserLibraryObject
 
 
 @dataclass(frozen=True)
@@ -27,7 +28,19 @@ class NoteRevision:
         return BytesIO(self.body)
 
 
-ContentSource = StoredObject | NoteRevision
+@dataclass(frozen=True)
+class ArtifactContents:
+    locator: ArtifactLocator
+    size_bytes: int
+
+    def open(self):
+        try:
+            return self.locator.open(self.size_bytes)
+        except ArtifactObjectMissing as error:
+            raise FileNotFoundError("content_not_available") from error
+
+
+ContentSource = StoredObject | NoteRevision | ArtifactContents
 
 
 def note_revision_body_identity_is_enforced() -> bool:
@@ -56,6 +69,8 @@ def content_source(owner, *, include_note_body=True) -> ContentSource | None:
             raise ValueError("note_revision_identity_mismatch")
         # Capture the bytes before returning: later history GC cannot truncate a read.
         return NoteRevision(revision.id, body)
+    if isinstance(owner, Artifact) and owner.storageBackendId == ArtifactStorageBackend.RUSTFS_PRIMARY:
+        return ArtifactContents(ArtifactLocator.from_artifact(owner), owner.sizeBytes)
     if not owner.storageKey or not default_storage.exists(owner.storageKey):
         raise FileNotFoundError("content_not_available")
     return StoredObject(owner.storageKey)
@@ -68,6 +83,13 @@ async def content_response(source, content_type, filename, *, as_attachment, con
     if isinstance(source, StoredObject):
         return await stored_file_response(source.storage_key, content_type, filename,
                                           as_attachment=as_attachment, content_length=content_length)
+    if isinstance(source, ArtifactContents):
+        content_length = source.size_bytes
+        source = source.locator
+    if isinstance(source, ArtifactLocator):
+        return await stored_file_response(source, content_type, filename,
+                                          as_attachment=as_attachment, content_length=content_length)
+
     async def selected_open():
         return source.open()
     return await stored_file_response("", content_type, filename, as_attachment=as_attachment,

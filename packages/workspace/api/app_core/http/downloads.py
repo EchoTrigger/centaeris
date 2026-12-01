@@ -6,6 +6,7 @@ from asgiref.sync import sync_to_async
 from django.http import JsonResponse
 from ninja import Router
 
+from app_core.artifact_storage import ArtifactLocator
 from app_core.models import (
     Artifact,
     DerivedRepresentation,
@@ -166,7 +167,7 @@ def _select_artifact_download(user_id: int, artifact_id: str):
     if workspace_membership_for(user, artifact.workspace_id) is None:
         return JsonResponse({"error": "artifact_not_found"}, status=404)
     return (
-        artifact.storageKey,
+        ArtifactLocator.from_artifact(artifact),
         artifact.contentType,
         artifact.safeFilename,
         True,

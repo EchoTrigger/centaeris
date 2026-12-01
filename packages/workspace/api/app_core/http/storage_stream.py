@@ -10,6 +10,8 @@ from django.core.files.storage import default_storage
 from django.http import JsonResponse
 from django.utils.http import content_disposition_header
 
+from ..artifact_storage import ArtifactLocator, ArtifactStorageError
+from ..models import ArtifactStorageBackend
 from .stream_response import OwnedAsyncStreamingHttpResponse
 
 
@@ -156,13 +158,23 @@ class AsyncStorageStream:
 
 
 async def open_storage_stream(
-    storage_key: str,
+    storage_key: str | ArtifactLocator,
     *,
+    content_length: int | None = None,
     authorized_open: Callable[[], Awaitable[BinaryIO]] | None = None,
 ) -> AsyncStorageStream:
+    if isinstance(storage_key, ArtifactLocator) and storage_key.backend == ArtifactStorageBackend.LOCAL:
+        storage_key = storage_key.key
     lane = _lane_pool.acquire()
 
     def open_handle() -> BinaryIO:
+        if isinstance(storage_key, ArtifactLocator):
+            if content_length is None:
+                raise ValueError("artifact stream requires its stored content length")
+            try:
+                return storage_key.open(content_length)
+            except ArtifactStorageError as error:
+                raise StoredObjectUnavailable("stored_object_not_available") from error
         if not storage_key or not default_storage.exists(storage_key):
             raise StoredObjectUnavailable("stored_object_not_available")
         try:
@@ -205,7 +217,7 @@ async def open_storage_stream(
 
 
 async def stored_file_response(
-    storage_key: str,
+    storage_key: str | ArtifactLocator,
     content_type: str,
     filename: str,
     *,
@@ -216,7 +228,9 @@ async def stored_file_response(
     if content_length is not None and content_length < 0:
         raise ValueError("storage stream content length must be non-negative")
     try:
-        stream = await open_storage_stream(storage_key, authorized_open=authorized_open)
+        stream = await open_storage_stream(
+            storage_key, content_length=content_length, authorized_open=authorized_open,
+        )
     except StorageStreamCapacityExhausted:
         return JsonResponse(
             {"error": "storage_stream_capacity_exhausted"},

@@ -3,9 +3,11 @@ import hashlib
 import json
 import tempfile
 import time
-from unittest.mock import patch
+from io import BytesIO
+from unittest.mock import Mock, call, patch
 import uuid
 
+from botocore.exceptions import ClientError, ReadTimeoutError
 from django.contrib.auth.models import User
 from django.core.files.base import ContentFile
 from django.core.files.storage import default_storage
@@ -14,7 +16,8 @@ from django.test import RequestFactory, TransactionTestCase, override_settings
 from django.utils import timezone
 
 from . import models
-from .artifact_publish import publish_artifact
+from .artifact_publish import ArtifactPublishError, publish_artifact
+from .artifact_storage import ARTIFACT_WRITE_METADATA_KEY, RustFSArtifactStore
 from .http.agent_run_api import CreateRunRequest
 from .agent_run_api_cleanup import collect_agent_run_api_cleanup
 from .agent_run_api_credentials import create_credential
@@ -128,11 +131,75 @@ class AgentRunApiCleanupTests(TransactionTestCase):
     def test_failed_storage_delete_retains_owner_for_retry(self):
         artifact = self.publish("result.docx", b"bytes")
         self.settle()
-        with patch("app_core.agent_run_api_cleanup.delete_stored_object_for_gc", side_effect=OSError("unavailable")):
+        with patch("app_core.assets.delete_stored_object_for_gc", side_effect=OSError("unavailable")):
             self.assertEqual(collect_agent_run_api_cleanup().failures, [self.run.pk])
         self.assertTrue(models.Session.objects.filter(pk=self.run.session_id).exists())
         self.assertTrue(default_storage.exists(artifact.storageKey))
         self.assertEqual(collect_agent_run_api_cleanup().cleaned, [self.run.pk])
+
+    def rustfs(self):
+        client = Mock()
+        store = RustFSArtifactStore(client, "artifacts")
+        self.enterContext(override_settings(ARTIFACT_STORAGE_BACKEND="rustfs-primary"))
+        self.enterContext(patch("app_core.artifact_publish.rustfs_store", return_value=store))
+        self.enterContext(patch("app_core.artifact_storage.rustfs_store", return_value=store))
+        return client
+
+    def test_cleanup_waits_for_late_put_and_erases_its_exact_version(self):
+        client = self.rustfs()
+        client.head_object.side_effect = ClientError({
+            "Error": {"Code": "NoSuchKey"}, "ResponseMetadata": {"HTTPStatusCode": 404},
+        }, "HeadObject")
+
+        def late_put(**fields):
+            row = models.Artifact.objects.get(agent_run=self.run)
+            self.assertTrue(row.storageWriteStarted)
+            self.assertFalse(connection.in_atomic_block)
+            self.settle()
+            report = collect_agent_run_api_cleanup()
+            self.assertEqual(report.blocked, [self.run.pk])
+            self.assertTrue(models.Artifact.objects.filter(pk=row.pk).exists())
+            client.delete_object.assert_not_called()
+            return {"VersionId": "late-version"}
+
+        client.put_object.side_effect = late_put
+        client.get_object.return_value = {
+            "Body": BytesIO(b"bytes"), "ContentLength": 5, "VersionId": "late-version",
+        }
+        with self.assertRaisesRegex(ArtifactPublishError, "artifact_run_terminal"):
+            self.publish("late.bin", b"bytes")
+        row = models.Artifact.objects.get(agent_run=self.run)
+        self.assertEqual((row.status, row.storageVersionId), ("staging", "late-version"))
+        self.assertEqual(collect_agent_run_api_cleanup().cleaned, [self.run.pk])
+        client.delete_object.assert_called_once_with(Bucket="artifacts", Key=row.storageKey, VersionId="late-version")
+        self.assertFalse(models.Artifact.objects.filter(pk=row.pk).exists())
+
+    def test_cleanup_commit_failure_keeps_reconciled_locator_after_exact_delete(self):
+        client = self.rustfs()
+        client.put_object.side_effect = ReadTimeoutError(endpoint_url="http://rustfs")
+        with self.assertRaisesRegex(ArtifactPublishError, "artifact_storage_unavailable"):
+            self.publish("unknown.bin", b"bytes")
+        row = models.Artifact.objects.get(agent_run=self.run)
+        self.assertTrue(row.storageWriteStarted)
+        self.assertIsNone(row.storageVersionId)
+        self.settle()
+        client.head_object.return_value = {
+            "VersionId": "reconciled", "Metadata": {ARTIFACT_WRITE_METADATA_KEY: row.pk},
+        }
+        client.get_object.return_value = {
+            "Body": BytesIO(b"bytes"), "ContentLength": 5, "VersionId": "reconciled",
+        }
+        self.redis.return_value.delete.side_effect = OSError("failure after exact delete")
+        self.assertEqual(collect_agent_run_api_cleanup().failures, [self.run.pk])
+        row.refresh_from_db()
+        self.assertEqual(row.storageVersionId, "reconciled")
+        self.redis.return_value.delete.side_effect = None
+        self.assertEqual(collect_agent_run_api_cleanup().cleaned, [self.run.pk])
+        client.head_object.assert_called_once()
+        self.assertEqual(client.delete_object.call_args_list, [
+            call(Bucket="artifacts", Key=row.storageKey, VersionId="reconciled"),
+            call(Bucket="artifacts", Key=row.storageKey, VersionId="reconciled"),
+        ])
 
     def test_interactive_environment_and_release_remain_immutable(self):
         self.settle()

@@ -2,6 +2,7 @@
 from django.db.models import Max, Q
 from django.utils import timezone
 
+from .artifact_storage import ArtifactLocator
 from .hosted_operations import HostedOperationError
 from .issue_access import issue_visible_to
 from .models import (Artifact, Issue, IssueDeliverable, IssueDeliverableResponse, IssueEvent,
@@ -129,4 +130,4 @@ def select_deliverable_artifact(user, workspace_id, issue_id, deliverable_id, ar
         contentGeneration=frozen["contentGeneration"], sizeBytes=frozen["sizeBytes"], sha256=frozen["sha256"]).first()
     if artifact is None:
         raise HostedOperationError(404, "deliverable_artifact_unavailable")
-    return artifact.storageKey, frozen["contentType"], artifact.safeFilename, artifact.sizeBytes
+    return ArtifactLocator.from_artifact(artifact), frozen["contentType"], artifact.safeFilename, artifact.sizeBytes
