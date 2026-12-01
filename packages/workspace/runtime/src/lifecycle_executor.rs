@@ -24,7 +24,7 @@ impl WorkWake {
     pub(crate) fn subscribe(&self) -> watch::Receiver<()> {
         self.0.subscribe()
     }
-    fn notify(&self) {
+    pub(crate) fn notify(&self) {
         self.0.send_replace(());
     }
 }

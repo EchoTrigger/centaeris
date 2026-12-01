@@ -284,21 +284,31 @@ pub(super) fn link_external_context_object_conn(
 
 fn row_to_stored_external_context_object(
     row: &rusqlite::Row<'_>,
+    start: usize,
 ) -> rusqlite::Result<StoredExternalContextObject> {
     Ok(StoredExternalContextObject {
-        schema_version: row.get(0)?,
-        object_id: row.get(1)?,
-        object_kind: row.get(2)?,
-        source_provider_id: row.get(3)?,
-        source_tool_name: row.get(4)?,
-        title: row.get(5)?,
-        content: row.get(6)?,
-        content_codec: row.get(7)?,
-        content_uncompressed_bytes: row.get(8)?,
-        content_sha256: row.get(9)?,
-        metadata_json: row.get(10)?,
-        updated_at_ms: row.get(11)?,
+        schema_version: row.get(start)?,
+        object_id: row.get(start + 1)?,
+        object_kind: row.get(start + 2)?,
+        source_provider_id: row.get(start + 3)?,
+        source_tool_name: row.get(start + 4)?,
+        title: row.get(start + 5)?,
+        content: row.get(start + 6)?,
+        content_codec: row.get(start + 7)?,
+        content_uncompressed_bytes: row.get(start + 8)?,
+        content_sha256: row.get(start + 9)?,
+        metadata_json: row.get(start + 10)?,
+        updated_at_ms: row.get(start + 11)?,
     })
+}
+
+pub(super) fn decode_external_context_object_row(
+    row: &rusqlite::Row<'_>,
+    start: usize,
+) -> Result<ExternalContextObject, ObjectLoadError> {
+    let stored =
+        row_to_stored_external_context_object(row, start).map_err(ObjectLoadError::Query)?;
+    decode_stored_external_context_object(stored).map_err(ObjectLoadError::Decode)
 }
 
 fn decode_stored_external_context_object(
@@ -451,7 +461,7 @@ pub(super) fn load_external_context_object_conn(
                 WHERE object_id = ?1
                 ",
             params![object_id],
-            row_to_stored_external_context_object,
+            |row| row_to_stored_external_context_object(row, 0),
         )
         .optional()
         .map_err(ObjectLoadError::Query)?;

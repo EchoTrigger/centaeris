@@ -1,4 +1,5 @@
 use super::*;
+use centaeris_core::runtime::subagent::SubagentJobBinding;
 use centaeris_core::session::reliability::{
     RuntimeJobFailureDisposition, ScheduleRuntimeJobDisposition, ScheduleRuntimeJobResult,
     RUNTIME_JOB_TERMINAL_EVENT,
@@ -287,6 +288,9 @@ pub(super) fn upsert_external_context_and_schedule_job_conn(
                     job,
                 }
             };
+            if let Some(binding) = SubagentJobBinding::from_work_packet(&result.job, &req.object)? {
+                super::sqlite_reliability::record_subagent_job_binding(tx, &binding)?;
+            }
             Ok(result)
         },
     )

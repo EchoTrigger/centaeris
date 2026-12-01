@@ -379,6 +379,15 @@ impl AsyncJobStorePort for SqliteJobStore {
         })
         .await
     }
+    async fn list_cancellable_subagent_job_ids(
+        &self,
+        scope: ParentRunSubagentScope,
+    ) -> Result<Vec<String>, JobStoreError> {
+        self.execute(JobStoreOperation::Read, move |conn, _| {
+            sqlite_reliability::list_cancellable_subagent_job_ids_conn(conn, &scope)
+        })
+        .await
+    }
     async fn claim_due_runtime_jobs(
         &self,
         req: ClaimDueRuntimeJobsRequest,

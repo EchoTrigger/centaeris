@@ -92,6 +92,13 @@ the creation transaction.
 Cancelled/stopped authoritative parent Runs suppress recovered delegation;
 successful parent Runs retain normal asynchronous child execution.
 
+The creation transaction derives the child Job's parent Run and child Session
+binding from the WorkPacket. CLI cancellation selects inheriting Jobs by that
+parent Run, including Jobs created in an earlier Turn of the same Run. Manual
+`agent_dead_letter_replay` rejects `subagent.run` because a replay Job identity
+cannot use another Job's WorkPacket. Storage upgrades preserve historical replay
+records identified by their dead-letter receipts.
+
 Trusted service stop provenance commits with fenced cancellation. An arbitrary
 reason cannot impersonate shutdown. Recovery preserves stopped status/shutdown
 reason versus user cancelled.

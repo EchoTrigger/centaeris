@@ -98,6 +98,7 @@ mod execution_capacity;
 pub(crate) mod execution_instances;
 mod external_context;
 mod host_retirement;
+pub(crate) mod hosted_subagent_dispatch;
 pub(crate) mod lease_renewal;
 pub(crate) mod lifecycle_control;
 pub(crate) mod maintenance;

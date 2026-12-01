@@ -1,0 +1,153 @@
+use centaeris_core::runtime::subagent::SUBAGENT_RUN_JOB_KIND;
+use centaeris_core::session::reliability::{RuntimeJobRecord, AGENT_RUN_LIFECYCLE_JOB_KIND};
+
+use super::reliability::{row_job, JOB_COLUMNS};
+use super::runtime::to_i64;
+use super::PostgresRuntimeStore;
+
+#[derive(Clone)]
+pub(crate) struct HostedSubagentParent {
+    pub(crate) agent_run_id: String,
+    pub(crate) session_id: String,
+    pub(crate) lifecycle_job_id: String,
+    pub(crate) lease_owner: String,
+}
+
+#[derive(Clone)]
+pub(crate) struct HostedSubagentCandidate {
+    pub(crate) job: RuntimeJobRecord,
+    pub(crate) parent_agent_run_id: String,
+    pub(crate) child_session_id: String,
+    pub(crate) due_at_ms: i64,
+}
+
+impl PostgresRuntimeStore {
+    pub(crate) fn list_due_hosted_subagent_jobs(
+        &self,
+        parents: &[HostedSubagentParent],
+        excluded_child_session_ids: &[String],
+        now_ms: i64,
+        after: Option<&HostedSubagentCandidate>,
+        limit: usize,
+    ) -> Result<Vec<HostedSubagentCandidate>, String> {
+        self.list_hosted_subagent_jobs_until(
+            parents,
+            excluded_child_session_ids,
+            now_ms,
+            now_ms,
+            after,
+            limit,
+        )
+    }
+
+    pub(crate) fn next_hosted_subagent_due(
+        &self,
+        parents: &[HostedSubagentParent],
+        excluded_child_session_ids: &[String],
+        now_ms: i64,
+    ) -> Result<Option<i64>, String> {
+        self.list_hosted_subagent_jobs_until(
+            parents,
+            excluded_child_session_ids,
+            now_ms,
+            i64::MAX,
+            None,
+            1,
+        )
+        .map(|jobs| jobs.first().map(|candidate| candidate.due_at_ms))
+    }
+
+    fn list_hosted_subagent_jobs_until(
+        &self,
+        parents: &[HostedSubagentParent],
+        excluded_child_session_ids: &[String],
+        now_ms: i64,
+        max_due_at_ms: i64,
+        after: Option<&HostedSubagentCandidate>,
+        limit: usize,
+    ) -> Result<Vec<HostedSubagentCandidate>, String> {
+        if parents.is_empty() || limit == 0 {
+            return Ok(Vec::new());
+        }
+        let mut run_ids = Vec::with_capacity(parents.len());
+        let mut session_ids = Vec::with_capacity(parents.len());
+        let mut lifecycle_ids = Vec::with_capacity(parents.len());
+        let mut lease_owners = Vec::with_capacity(parents.len());
+        for parent in parents {
+            run_ids.push(parent.agent_run_id.as_str());
+            session_ids.push(parent.session_id.as_str());
+            lifecycle_ids.push(parent.lifecycle_job_id.as_str());
+            lease_owners.push(parent.lease_owner.as_str());
+        }
+        let after_due = after.map(|candidate| candidate.due_at_ms);
+        let after_created = after.map(|candidate| candidate.job.created_at_ms);
+        let after_id = after.map(|candidate| candidate.job.job_id.as_str());
+        let limit = to_i64(limit)?;
+        self.with_client(|client| {
+            client
+                .query(
+                    &format!(
+                        "SELECT {JOB_COLUMNS}, binding.parent_agent_run_id,
+                            binding.child_session_id, timing.due_at_ms
+                         FROM subagent_job_bindings binding
+                         JOIN runtime_jobs job USING (job_id)
+                         JOIN unnest($2::text[], $3::text[], $4::text[], $5::text[])
+                             AS ready(ready_run, ready_session, ready_lifecycle, ready_owner)
+                           ON ready.ready_run = binding.parent_agent_run_id
+                          AND ready.ready_session = job.session_id
+                         CROSS JOIN LATERAL (
+                             SELECT GREATEST(job.run_at_ms, job.lease_reclaim_not_before_ms) AS due_at_ms
+                         ) timing
+                         WHERE job.job_kind = $1 AND job.status = 'queued'
+                           AND binding.child_session_id <> ALL($6::text[])
+                           AND timing.due_at_ms <= $13
+                           AND NOT EXISTS (
+                               SELECT 1 FROM subagent_job_bindings sibling
+                               JOIN runtime_jobs occupied ON occupied.job_id = sibling.job_id
+                               WHERE sibling.child_session_id = binding.child_session_id
+                                 AND occupied.status IN ('leased', 'running')
+                           )
+                           AND EXISTS (
+                               SELECT 1 FROM runtime_jobs parent
+                               WHERE parent.job_id = ready.ready_lifecycle
+                                 AND parent.session_id = ready.ready_session
+                                 AND parent.job_kind = $8
+                                 AND parent.status = 'running'
+                                 AND parent.lease_owner = ready.ready_owner
+                                 AND parent.lease_expires_at_ms > $7
+                           )
+                           AND ($9::bigint IS NULL OR
+                               (timing.due_at_ms, job.created_at_ms, job.job_id) > ($9, $10, $11))
+                         ORDER BY timing.due_at_ms, job.created_at_ms, job.job_id
+                         LIMIT $12"
+                    ),
+                    &[
+                        &SUBAGENT_RUN_JOB_KIND,
+                        &run_ids,
+                        &session_ids,
+                        &lifecycle_ids,
+                        &lease_owners,
+                        &excluded_child_session_ids,
+                        &now_ms,
+                        &AGENT_RUN_LIFECYCLE_JOB_KIND,
+                        &after_due,
+                        &after_created,
+                        &after_id,
+                        &limit,
+                        &max_due_at_ms,
+                    ],
+                )
+                .map_err(|error| format!("select due hosted subagent jobs failed: {error}"))?
+                .iter()
+                .map(|row| {
+                    Ok(HostedSubagentCandidate {
+                        job: row_job(row)?,
+                        parent_agent_run_id: row.get("parent_agent_run_id"),
+                        child_session_id: row.get("child_session_id"),
+                        due_at_ms: row.get("due_at_ms"),
+                    })
+                })
+                .collect()
+        })
+    }
+}

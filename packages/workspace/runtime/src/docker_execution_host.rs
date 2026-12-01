@@ -225,6 +225,27 @@ struct MemoryMount {
     scope_key: String,
 }
 
+impl MemoryMount {
+    fn run_file_system_operation_at(
+        &self,
+        volume_root: &Path,
+        request: SandboxFileSystemRequest,
+    ) -> Result<ExecutionFileSystemOutput, ExecutionFileSystemError> {
+        prepare_memory_scope_at(volume_root, self).map_err(filesystem_unavailable)?;
+        let mut result = hosted_execution::memory::run_memory_file_system_operation_at(
+            &volume_root.join(&self.scope_key),
+            request,
+        )?;
+        if let ExecutionFileSystemOutput::InspectMutationPath(inspection) = &mut result {
+            inspection.identity.key = scoped_file_write_key(
+                &["docker-memory", &self.volume_name, &self.scope_key],
+                &inspection.identity.key,
+            );
+        }
+        Ok(result)
+    }
+}
+
 fn memory_mount(
     user_id: &str,
     workspace_id: &str,
@@ -2271,6 +2292,29 @@ impl DockerExecutionHostRunner {
         self.helper_for_consumer(mode, user, input, output_limit, None)
     }
 
+    fn decode_filesystem_result(
+        &self,
+        output: &[u8],
+    ) -> Result<ExecutionFileSystemOutput, ExecutionFileSystemError> {
+        let mut result =
+            hosted_execution::protocol::read_filesystem_result(&mut Cursor::new(output))
+                .map_err(filesystem_unavailable)?
+                .into_result()?;
+        if let ExecutionFileSystemOutput::InspectMutationPath(inspection) = &mut result {
+            // Helper dispatch pins the allocation to this exact Docker container.
+            let container_id = self
+                .retained_allocation
+                .as_ref()
+                .and_then(|allocation| allocation.container_id.as_deref())
+                .ok_or_else(|| filesystem_unavailable("sandbox container identity unavailable"))?;
+            inspection.identity.key = scoped_file_write_key(
+                &["docker-workspace", container_id],
+                &inspection.identity.key,
+            );
+        }
+        Ok(result)
+    }
+
     fn helper_for_consumer(
         &self,
         mode: &str,
@@ -2533,9 +2577,8 @@ impl ExecutionHostRunner for DockerExecutionHostRunner {
             }
         }
         if memory_path {
-            prepare_memory_scope(&self.memory_mount).map_err(filesystem_unavailable)?;
-            return hosted_execution::memory::run_memory_file_system_operation_at(
-                &Path::new(MEMORY_RUNTIME_VOLUME_ROOT).join(&self.memory_mount.scope_key),
+            return self.memory_mount.run_file_system_operation_at(
+                Path::new(MEMORY_RUNTIME_VOLUME_ROOT),
                 SandboxFileSystemRequest {
                     path: request.model_path,
                     operation: request.operation,
@@ -2567,10 +2610,7 @@ impl ExecutionHostRunner for DockerExecutionHostRunner {
                 self.helper_for_consumer("filesystem-once", None, &body, output_limit, consumer_id)
             })
             .map_err(filesystem_unavailable)?;
-        let mut result =
-            hosted_execution::protocol::read_filesystem_result(&mut Cursor::new(output))
-                .map_err(filesystem_unavailable)?
-                .into_result()?;
+        let mut result = self.decode_filesystem_result(&output)?;
         if !memory_path && !read_only_path {
             if let Ok(mut buffer) = self.transcript_capture.lock() {
                 buffer.observe_write(
@@ -3454,6 +3494,16 @@ fn normalize_model_path_at(
         ));
     }
     Ok(path.to_string())
+}
+
+fn scoped_file_write_key(scope: &[&str], canonical_path: &str) -> String {
+    let mut digest = Sha256::new();
+    for component in scope {
+        digest.update(component.as_bytes());
+        digest.update([0]);
+    }
+    digest.update(canonical_path.as_bytes());
+    format!("hosted-file:sha256:{:x}", digest.finalize())
 }
 
 fn filesystem_unavailable(message: impl Into<String>) -> ExecutionFileSystemError {
@@ -6373,6 +6423,89 @@ mod tests {
         assert_eq!(output.status, "ok", "{output:#?}");
         assert!(output.content.contains("Banana Skill"));
         assert_eq!(runner.reads.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn docker_workspace_file_identity_follows_the_physical_container() {
+        use centaeris_core::execution::ExecutionPathInspectionOutput;
+
+        let inspect = |runner: &DockerExecutionHostRunner, path: &str| {
+            let mut frame = Vec::new();
+            let result =
+                ExecutionFileSystemOutput::InspectMutationPath(ExecutionPathInspectionOutput {
+                    identity: ExecutionFileIdentity {
+                        key: format!("{WORKSPACE_DATA_ROOT}/{path}"),
+                        display_path: path.into(),
+                    },
+                    exists: false,
+                    kind: None,
+                });
+            hosted_execution::protocol::write_filesystem_result(
+                &mut frame,
+                SandboxFileSystemResult::from(Ok(result)),
+            )
+            .unwrap();
+            let ExecutionFileSystemOutput::InspectMutationPath(inspection) =
+                runner.decode_filesystem_result(&frame).unwrap()
+            else {
+                panic!("expected a file mutation inspection");
+            };
+            assert_eq!(inspection.identity.display_path, path);
+            inspection.identity.key
+        };
+        let original = retained_test_runner();
+        let mut successor = retained_test_runner();
+        successor.agent_run_id = "next-run".into();
+        successor.execution_id = "next-execution".into();
+        let original_key = inspect(&original, "report.md");
+        assert_eq!(original_key, inspect(&successor, "report.md"));
+        assert_ne!(original_key, inspect(&successor, "other.md"));
+
+        successor.retained_allocation.as_mut().unwrap().container_id =
+            Some("replacement-container".into());
+        assert_ne!(original_key, inspect(&successor, "report.md"));
+    }
+
+    #[test]
+    fn docker_memory_file_identity_follows_the_volume_and_scope() {
+        const PATH: &str = "plastic-memories://self/MEMORY.md";
+
+        let root = tempfile::tempdir().unwrap();
+        let other_root = tempfile::tempdir().unwrap();
+        let inspect = |root: &Path, user, workspace, volume: &str| {
+            let mount = memory_mount(user, workspace, volume.into()).unwrap();
+            let ExecutionFileSystemOutput::InspectMutationPath(inspection) = mount
+                .run_file_system_operation_at(
+                    root,
+                    SandboxFileSystemRequest {
+                        path: PATH.into(),
+                        operation: ExecutionFileSystemOperation::InspectMutationPath,
+                    },
+                )
+                .unwrap()
+            else {
+                panic!("expected a Memory mutation inspection");
+            };
+            assert_eq!(inspection.identity.display_path, PATH);
+            inspection.identity.key
+        };
+        let key = inspect(root.path(), "user-a", "workspace-a", "memory-a");
+        assert_eq!(
+            key,
+            inspect(root.path(), "user-a", "workspace-a", "memory-a")
+        );
+        assert_ne!(
+            key,
+            inspect(root.path(), "user-b", "workspace-a", "memory-a")
+        );
+        assert_ne!(
+            key,
+            inspect(root.path(), "user-a", "workspace-b", "memory-a")
+        );
+        assert_ne!(
+            key,
+            inspect(other_root.path(), "user-a", "workspace-a", "memory-b"),
+        );
     }
 
     #[test]

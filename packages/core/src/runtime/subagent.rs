@@ -20,10 +20,10 @@ use crate::session::external_context::{
 };
 use crate::session::reliability::{
     CancelRuntimeJobRequest, ClaimDueRuntimeJobsRequest, CompleteRuntimeJobRequest,
-    FailRuntimeJobRequest, ListRuntimeJobsRequest, RenewRuntimeJobLeaseRequest,
-    RuntimeBackoffPolicy, RuntimeJobFailureDisposition, RuntimeJobRecord, RuntimeJobStatus,
-    RuntimeJobStorePort, ScheduleRuntimeJobRequest, ScheduleRuntimeJobResult,
-    StartRuntimeJobRequest,
+    FailRuntimeJobRequest, ListRuntimeJobsRequest, ParentRunSubagentScope,
+    RenewRuntimeJobLeaseRequest, RequestSubagentJobCancellation, RuntimeBackoffPolicy,
+    RuntimeJobFailureDisposition, RuntimeJobRecord, RuntimeJobStatus, RuntimeJobStorePort,
+    ScheduleRuntimeJobRequest, ScheduleRuntimeJobResult, StartRuntimeJobRequest,
 };
 use crate::session::store::job::JobStoreError;
 use crate::session::store::{AsyncJobStorePort, UpsertExternalContextLinkAndCompleteJobRequest};
@@ -37,6 +37,7 @@ pub use task_control::{
 };
 
 pub const SUBAGENT_RUN_JOB_KIND: &str = runtime_job_keys::SUBAGENT_RUN;
+pub const SUBAGENT_WORK_PACKET_METADATA_SCHEMA: &str = "agent_tool_work_packet_v1";
 const SUBAGENT_AGENT_RUN_IDENTITY_SCHEMA: &str = "subagent_agent_run_identity_v1";
 
 pub(crate) fn delegation_id_suffix<'a>(value: &'a str, prefix: &str) -> Option<&'a str> {
@@ -467,11 +468,100 @@ fn required_non_empty(field: &str, raw: &str) -> Result<String, String> {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub struct SubagentJobBinding {
+    pub job_id: String,
+    pub parent_agent_run_id: String,
+    pub child_session_id: String,
+    pub cancel_on_parent_cancel: bool,
+}
+
+impl SubagentJobBinding {
+    /// Projects the canonical Core WorkPacket used by Agent creation.
+    pub fn from_work_packet(
+        job: &RuntimeJobRecord,
+        object: &ExternalContextObject,
+    ) -> Result<Option<Self>, String> {
+        if job.job_kind != SUBAGENT_RUN_JOB_KIND
+            || object.metadata["schema"].as_str() != Some(SUBAGENT_WORK_PACKET_METADATA_SCHEMA)
+        {
+            return Ok(None);
+        }
+        if object.schema_version != EXTERNAL_CONTEXT_SCHEMA_VERSION
+            || object.object_kind != "subagent_work_packet"
+            || object.source_provider_id != "centaeris.core"
+            || !matches!(
+                object.source_tool_name.as_str(),
+                "agent" | "spawn_agent" | "followup_task"
+            )
+            || object.object_id != subagent_job_work_packet_ref(job)?
+        {
+            return Err(format!(
+                "invalid subagent WorkPacket source: {}",
+                job.job_id
+            ));
+        }
+
+        let content = serde_json::from_str(&object.content)
+            .map_err(|error| format!("decode subagent WorkPacket {}: {error}", object.object_id))?;
+        let packet = decode_work_packet_for_resource_claim(&content)?;
+        let parent_session_id = subagent_job_session_id(job)?;
+        if packet.run_context.session_id != parent_session_id
+            || packet.run_context.agent_run_id != job.job_id
+        {
+            return Err(format!(
+                "subagent WorkPacket Run scope mismatch: {}",
+                job.job_id
+            ));
+        }
+        let binding = runtime_binding_from_packet(packet, job)?;
+        if binding.child_session_id == parent_session_id
+            || binding.parent_agent_run_id == job.job_id
+            || binding.subagent_id != subagent_id_from_job(job)?
+        {
+            return Err(format!(
+                "subagent WorkPacket lineage mismatch: {}",
+                job.job_id
+            ));
+        }
+        for (field, expected) in [
+            ("sessionId", parent_session_id),
+            ("parentTurnId", binding.parent_turn_id.as_str()),
+            ("childTurnId", binding.child_turn_id.as_str()),
+            ("childSessionId", binding.child_session_id.as_str()),
+            ("subagentId", binding.subagent_id.as_str()),
+            ("runtimeJobId", job.job_id.as_str()),
+        ] {
+            if object.metadata[field].as_str() != Some(expected) {
+                return Err(format!(
+                    "subagent WorkPacket metadata {field} mismatch: {}",
+                    job.job_id
+                ));
+            }
+        }
+        Ok(Some(Self {
+            job_id: job.job_id.clone(),
+            parent_agent_run_id: binding.parent_agent_run_id,
+            child_session_id: binding.child_session_id,
+            cancel_on_parent_cancel: binding.cancel_on_parent_cancel,
+        }))
+    }
+}
+
 pub fn subagent_work_packet_runtime_binding(
     envelope: &SubagentWorkPacketEnvelope,
     job: &RuntimeJobRecord,
 ) -> Result<SubagentWorkPacketRuntimeBindingV1, String> {
-    let mut packet = decode_work_packet_for_resource_claim(&envelope.content_json)?;
+    runtime_binding_from_packet(
+        decode_work_packet_for_resource_claim(&envelope.content_json)?,
+        job,
+    )
+}
+
+fn runtime_binding_from_packet(
+    mut packet: SubAgentWorkPacket,
+    job: &RuntimeJobRecord,
+) -> Result<SubagentWorkPacketRuntimeBindingV1, String> {
     for contract in &mut packet.delegated_tool_contracts {
         let migrated = crate::tool::migrate_recorded_tool_digest(
             &contract.name,
@@ -637,11 +727,30 @@ pub async fn claim_subagent_run_jobs_async<S: AsyncJobStorePort + ?Sized>(
     store: &S,
     req: ClaimSubagentRunJobsRequest,
 ) -> Result<Vec<ClaimedSubagentRunJob>, JobStoreError> {
+    claim_subagent_run_jobs_matching_async(store, req, None).await
+}
+
+pub async fn claim_subagent_run_job_async<S: AsyncJobStorePort + ?Sized>(
+    store: &S,
+    job_id: &str,
+    req: ClaimSubagentRunJobsRequest,
+) -> Result<Option<ClaimedSubagentRunJob>, JobStoreError> {
+    let req = ClaimSubagentRunJobsRequest { limit: 1, ..req };
+    claim_subagent_run_jobs_matching_async(store, req, Some(job_id.to_string()))
+        .await
+        .map(|jobs| jobs.into_iter().next())
+}
+
+async fn claim_subagent_run_jobs_matching_async<S: AsyncJobStorePort + ?Sized>(
+    store: &S,
+    req: ClaimSubagentRunJobsRequest,
+    job_id: Option<String>,
+) -> Result<Vec<ClaimedSubagentRunJob>, JobStoreError> {
     let jobs = store
         .claim_due_runtime_jobs(ClaimDueRuntimeJobsRequest {
             now_ms: req.now_ms,
             worker_id: req.worker_id.clone(),
-            job_id: None,
+            job_id,
             job_kind: Some(SUBAGENT_RUN_JOB_KIND.to_string()),
             session_id: req.session_id.clone(),
             limit: req.limit,
@@ -970,68 +1079,43 @@ pub fn cancel_subagent_run_jobs<S: RuntimeJobStorePort>(
     })
 }
 
-pub async fn cancel_subagent_run_jobs_async<S: AsyncJobStorePort + ?Sized>(
-    store: &S,
-    req: CancelSubagentRunJobsRequest,
-) -> Result<CancelSubagentRunJobsResult, JobStoreError> {
-    let mut statuses = vec![RuntimeJobStatus::Queued, RuntimeJobStatus::Leased];
-    if req.include_running {
-        statuses.push(RuntimeJobStatus::Running);
-    }
+pub async fn cancel_inheriting_subagent_jobs_async(
+    store: &dyn AsyncJobStorePort,
+    scope: ParentRunSubagentScope,
+    requested_at_ms: TimestampMs,
+) -> Result<Vec<SubagentSchedulerEvent>, JobStoreError> {
     let jobs = store
-        .list_runtime_jobs(ListRuntimeJobsRequest {
-            statuses,
-            job_kind: Some(SUBAGENT_RUN_JOB_KIND.to_string()),
-            session_id: req.session_id.clone(),
-            branch_id: req.parent_turn_id.clone(),
-            limit: req.limit.max(1),
-            offset: 0,
-        })
+        .list_cancellable_subagent_job_ids(scope.clone())
         .await?;
-    let subagent_id_filter = req
-        .subagent_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(str::to_string);
-    let mut cancelled = 0usize;
-    let mut skipped = 0usize;
     let mut events = Vec::new();
-    for job in jobs {
-        if let Some(subagent_id) = subagent_id_filter.as_deref() {
-            if subagent_id_from_job(&job)? != subagent_id {
-                skipped = skipped.saturating_add(1);
-                continue;
-            }
-        }
-        match cancel_subagent_run_job_async(
+    for job_id in jobs {
+        let receipt = request_subagent_task_cancellation(
             store,
-            CancelSubagentRunJobRequest {
-                job_id: job.job_id.clone(),
-                reason: req.reason.clone(),
-                cancelled_at_ms: req.cancelled_at_ms,
+            RequestSubagentJobCancellation {
+                job_id: job_id.clone(),
+                session_id: scope.session_id.clone(),
+                requested_at_ms,
             },
         )
-        .await
-        {
-            Ok(event) => {
-                cancelled = cancelled.saturating_add(1);
-                events.push(event);
-            }
-            Err(error) => {
-                let message = format!(
-                    "cancel subagent runtime job failed: job_id={} error={error}",
-                    job.job_id
-                );
-                return Err(error.with_message(message));
-            }
+        .await?;
+        if receipt.accepted && receipt.status == RuntimeJobStatus::Cancelled {
+            let job = store.get_runtime_job(&job_id).await?.ok_or_else(|| {
+                JobStoreError::committed(
+                    crate::session::store::job::JobStoreOperation::Cancel,
+                    format!("subagent runtime job not found after cancellation: {job_id}"),
+                )
+            })?;
+            events.push(scheduler_event_from_job(
+                &job,
+                SubagentSchedulerEventKind::Cancelled,
+                SubagentLifecycleStatus::Cancelled,
+                None,
+                "Subagent job cancelled.",
+                job.updated_at_ms,
+            )?);
         }
     }
-    Ok(CancelSubagentRunJobsResult {
-        cancelled,
-        skipped,
-        events,
-    })
+    Ok(events)
 }
 
 pub fn lifecycle_record_from_job(
@@ -1580,32 +1664,18 @@ where
                 let worker_id = req.worker_id.clone();
                 let finished_at_ms = req.finished_at_ms.max(started_at_ms);
                 async move {
-                    let result = match AssertUnwindSafe(run_claimed_subagent_job_async(
+                    let result = run_claimed_subagent_job_with_panic_recovery_async(
                         store,
-                        claimed_job.clone(),
+                        claimed_job,
                         runner,
                         observer,
                         RunClaimedSubagentJobRequest {
-                            worker_id: worker_id.clone(),
+                            worker_id,
                             started_at_ms,
                             finished_at_ms,
                         },
-                    ))
-                    .catch_unwind()
-                    .await
-                    {
-                        Ok(result) => result,
-                        Err(_) => {
-                            recover_panicked_subagent_job_async(
-                                store,
-                                observer,
-                                &claimed_job,
-                                worker_id.as_str(),
-                                finished_at_ms,
-                            )
-                            .await
-                        }
-                    };
+                    )
+                    .await;
                     (index, result)
                 }
             })
@@ -1806,11 +1876,43 @@ pub async fn load_subagent_work_packet_async<S: AsyncJobStorePort + ?Sized>(
     })
 }
 
+pub async fn run_claimed_subagent_job_with_panic_recovery_async<
+    S: AsyncJobStorePort + ?Sized,
+    R,
+    O,
+>(
+    store: &S,
+    claimed: ClaimedSubagentRunJob,
+    runner: &R,
+    observer: &O,
+    req: RunClaimedSubagentJobRequest,
+) -> Result<RunClaimedSubagentJobResult, JobStoreError>
+where
+    R: AsyncSubagentWorkerRunner,
+    O: AsyncSubagentLifecycleObserver,
+{
+    let failed_at_ms = req.finished_at_ms;
+    match AssertUnwindSafe(run_claimed_subagent_job_async(
+        store,
+        claimed.clone(),
+        runner,
+        observer,
+        req,
+    ))
+    .catch_unwind()
+    .await
+    {
+        Ok(result) => result,
+        Err(_) => {
+            recover_panicked_subagent_job_async(store, observer, &claimed, failed_at_ms).await
+        }
+    }
+}
+
 async fn recover_panicked_subagent_job_async<S: AsyncJobStorePort + ?Sized, O>(
     store: &S,
     observer: &O,
     claimed: &ClaimedSubagentRunJob,
-    _worker_id: &str,
     failed_at_ms: TimestampMs,
 ) -> Result<RunClaimedSubagentJobResult, JobStoreError>
 where
@@ -2127,7 +2229,7 @@ fn subagent_resource_claim_from_packet(
     }
 }
 
-fn subagent_resource_claim_can_join(
+pub fn subagent_resource_claim_can_join(
     active_claims: &[SubagentResourceClaim],
     candidate: &SubagentResourceClaim,
 ) -> bool {

@@ -7,9 +7,9 @@ use crate::runtime::contracts::TimestampMs;
 use crate::session::external_context::ExternalContextObject;
 use crate::session::reliability::{
     CancelRuntimeJobRequest, ClaimDueRuntimeJobsRequest, CompleteRuntimeJobRequest,
-    FailRuntimeJobRequest, ListRuntimeJobsRequest, RenewRuntimeJobLeaseRequest,
-    RequestSubagentJobCancellation, RuntimeJobRecord, ScheduleRuntimeJobResult,
-    StartRuntimeJobRequest, SubagentJobCancellationReceipt,
+    FailRuntimeJobRequest, ListRuntimeJobsRequest, ParentRunSubagentScope,
+    RenewRuntimeJobLeaseRequest, RequestSubagentJobCancellation, RuntimeJobRecord,
+    ScheduleRuntimeJobResult, StartRuntimeJobRequest, SubagentJobCancellationReceipt,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -142,6 +142,14 @@ pub trait AsyncJobStorePort: Send + Sync {
         &self,
         req: ListRuntimeJobsRequest,
     ) -> Result<Vec<RuntimeJobRecord>, JobStoreError>;
+    async fn list_cancellable_subagent_job_ids(
+        &self,
+        _scope: ParentRunSubagentScope,
+    ) -> Result<Vec<String>, JobStoreError> {
+        Err(JobStoreError::Rejected(
+            "parent Run subagent selection is unsupported".into(),
+        ))
+    }
     async fn claim_due_runtime_jobs(
         &self,
         req: ClaimDueRuntimeJobsRequest,

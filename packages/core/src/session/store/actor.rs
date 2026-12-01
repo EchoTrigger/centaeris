@@ -24,12 +24,12 @@ use crate::session::reliability::{
     ClaimDueRuntimeJobsRequest, CompleteRuntimeJobRequest, CreateDeadLetterRequest,
     CreateDeadLetterResult, DeadLetterRecord, DeadLetterStorePort, DismissDeadLetterRequest,
     FailRuntimeJobRequest, ListDeadLettersRequest, ListRuntimeJobsRequest,
-    MarkDeadLetterReplayedRequest, MarkDeadLetterReplayingRequest, ReleaseResourceClaimRequest,
-    RenewRuntimeJobLeaseRequest, ReplayDeadLetterRequest, ReplayDeadLetterResult,
-    RequestSubagentJobCancellation, ResourceClaimRecord, ResourceClaimStorePort, RuntimeJobRecord,
-    RuntimeJobStorePort, ScheduleRuntimeJobRequest, ScheduleRuntimeJobResult,
-    StartRuntimeJobRequest, SubagentJobCancellationReceipt, WakeRuntimeJobDisposition,
-    WakeRuntimeJobRequest, YieldRuntimeJobRequest,
+    MarkDeadLetterReplayedRequest, MarkDeadLetterReplayingRequest, ParentRunSubagentScope,
+    ReleaseResourceClaimRequest, RenewRuntimeJobLeaseRequest, ReplayDeadLetterRequest,
+    ReplayDeadLetterResult, RequestSubagentJobCancellation, ResourceClaimRecord,
+    ResourceClaimStorePort, RuntimeJobRecord, RuntimeJobStorePort, ScheduleRuntimeJobRequest,
+    ScheduleRuntimeJobResult, StartRuntimeJobRequest, SubagentJobCancellationReceipt,
+    WakeRuntimeJobDisposition, WakeRuntimeJobRequest, YieldRuntimeJobRequest,
 };
 use crate::session::transcript::{
     TranscriptPageReadRequestV1, TranscriptPageReadResultV1, TranscriptPatchReadRequestV1,
@@ -1095,6 +1095,15 @@ impl RuntimeJobStorePort for RuntimeStoreActor {
         self.send_blocking(|reply| RuntimeStoreActorCommand::ListRuntimeJobs { req, reply })
     }
 
+    fn list_cancellable_subagent_job_ids(
+        &self,
+        scope: ParentRunSubagentScope,
+    ) -> Result<Vec<String>, String> {
+        self.send_blocking(
+            |reply| RuntimeStoreActorCommand::ListCancellableSubagentJobs { scope, reply },
+        )
+    }
+
     fn claim_due_runtime_jobs(
         &self,
         req: ClaimDueRuntimeJobsRequest,
@@ -1505,6 +1514,21 @@ impl RuntimeStoreActor {
         .await
     }
 
+    async fn list_cancellable_subagent_job_ids(
+        &self,
+        scope: ParentRunSubagentScope,
+    ) -> Result<Vec<String>, String> {
+        let (reply, receiver) = oneshot::channel();
+        self.send(
+            RuntimeStoreActorCommand::ListCancellableSubagentJobs {
+                scope,
+                reply: RuntimeStoreActorReply::Async(reply),
+            },
+            receiver,
+        )
+        .await
+    }
+
     pub async fn claim_due_runtime_jobs(
         &self,
         req: ClaimDueRuntimeJobsRequest,
@@ -1877,6 +1901,10 @@ enum RuntimeStoreActorCommand {
         req: ListRuntimeJobsRequest,
         reply: RuntimeStoreActorReply<Vec<RuntimeJobRecord>>,
     },
+    ListCancellableSubagentJobs {
+        scope: ParentRunSubagentScope,
+        reply: RuntimeStoreActorReply<Vec<String>>,
+    },
     ClaimDueRuntimeJobs {
         req: ClaimDueRuntimeJobsRequest,
         reply: RuntimeStoreActorReply<Vec<RuntimeJobRecord>>,
@@ -2096,6 +2124,7 @@ impl RuntimeStoreActorCommand {
             Self::ScheduleRuntimeJob { .. } => "schedule_runtime_job",
             Self::GetRuntimeJob { .. } => "get_runtime_job",
             Self::ListRuntimeJobs { .. } => "list_runtime_jobs",
+            Self::ListCancellableSubagentJobs { .. } => "list_cancellable_subagent_job_ids",
             Self::ClaimDueRuntimeJobs { .. } => "claim_due_runtime_jobs",
             Self::StartRuntimeJob { .. } => "start_runtime_job",
             Self::RenewRuntimeJobLease { .. } => "renew_runtime_job_lease",
@@ -2324,6 +2353,14 @@ async fn run_runtime_store_actor<S>(
                     reply.send(
                         run_store_operation(store.clone(), admission, move |store| {
                             store.list_runtime_jobs(req)
+                        })
+                        .await,
+                    );
+                }
+                RuntimeStoreActorCommand::ListCancellableSubagentJobs { scope, reply } => {
+                    reply.send(
+                        run_store_operation(store.clone(), admission, move |store| {
+                            store.list_cancellable_subagent_job_ids(scope)
                         })
                         .await,
                     );
@@ -2898,6 +2935,16 @@ impl super::AsyncJobStorePort for RuntimeStoreActor {
         req: ListRuntimeJobsRequest,
     ) -> Result<Vec<RuntimeJobRecord>, super::job::JobStoreError> {
         RuntimeStoreActor::list_runtime_jobs(self, req)
+            .await
+            .map_err(|error| {
+                super::job::JobStoreError::unconfirmed(super::job::JobStoreOperation::Read, error)
+            })
+    }
+    async fn list_cancellable_subagent_job_ids(
+        &self,
+        scope: ParentRunSubagentScope,
+    ) -> Result<Vec<String>, super::job::JobStoreError> {
+        RuntimeStoreActor::list_cancellable_subagent_job_ids(self, scope)
             .await
             .map_err(|error| {
                 super::job::JobStoreError::unconfirmed(super::job::JobStoreOperation::Read, error)

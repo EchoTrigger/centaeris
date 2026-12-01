@@ -1,4 +1,5 @@
 use centaeris_core::runtime::contracts::{CheckpointKindV1, CheckpointRecord};
+use centaeris_core::runtime::subagent::SubagentJobBinding;
 use centaeris_core::session::reliability::{
     CreateDeadLetterDisposition, CreateDeadLetterResult, RuntimeJobFailureDisposition,
     ScheduleRuntimeJobDisposition, ScheduleRuntimeJobResult, RUNTIME_JOB_TERMINAL_EVENT,
@@ -12,7 +13,7 @@ use centaeris_core::session::store::{
 use super::external_context::{link_object, upsert_object};
 use super::reliability::{
     insert_dead_letter, insert_job, load_dead_letter_by_original, load_job_by_key,
-    upsert_job_outbox,
+    record_subagent_job_binding, upsert_job_outbox,
 };
 use super::runtime::{append_runtime_event_idempotent, load_checkpoint, save_checkpoint};
 use super::PostgresRuntimeStore;
@@ -112,6 +113,9 @@ impl RuntimeStoreTransactionPort for PostgresRuntimeStore {
                 load_job_by_key(&mut tx, &req.job.job_kind, &req.job.idempotency_key)?
                     .ok_or("existing scheduled job missing")?
             };
+            if let Some(binding) = SubagentJobBinding::from_work_packet(&job, &req.object)? {
+                record_subagent_job_binding(&mut tx, &binding)?;
+            }
             tx.commit()
                 .map_err(|e| format!("commit Postgres external schedule failed: {e}"))?;
             Ok(ScheduleRuntimeJobResult {

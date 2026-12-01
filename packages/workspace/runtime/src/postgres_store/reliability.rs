@@ -3,10 +3,11 @@ use std::time::{Duration, Instant};
 use postgres::fallible_iterator::FallibleIterator;
 use postgres::{Client, GenericClient, Row};
 
-use centaeris_core::runtime::subagent::SUBAGENT_RUN_JOB_KIND;
+use centaeris_core::runtime::subagent::{SubagentJobBinding, SUBAGENT_RUN_JOB_KIND};
 use centaeris_core::session::reliability::{
-    subagent_cancel_request_id, RequestSubagentJobCancellation, SubagentJobCancellationReceipt,
-    SUBAGENT_CANCEL_REASON, SUBAGENT_CANCEL_REQUESTED_EVENT, SUBAGENT_CANCEL_UNCONFIRMED,
+    subagent_cancel_request_id, ParentRunSubagentScope, RequestSubagentJobCancellation,
+    SubagentJobCancellationReceipt, SUBAGENT_CANCEL_REASON, SUBAGENT_CANCEL_REQUESTED_EVENT,
+    SUBAGENT_CANCEL_UNCONFIRMED,
 };
 use centaeris_core::session::reliability::{
     AcquireResourceClaimDisposition, AcquireResourceClaimRequest, AcquireResourceClaimResult,
@@ -27,7 +28,7 @@ use centaeris_core::session::reliability::{
 use super::runtime::to_i64;
 use super::PostgresRuntimeStore;
 
-const JOB_COLUMNS: &str = "job_id,job_kind,status,run_at_ms,lease_owner,lease_expires_at_ms,retry_count,max_retries,backoff_policy_json,idempotency_key,session_id,branch_id,checkpoint_id,payload_ref,output_refs_json,last_error,created_at_ms,updated_at_ms,heartbeat_at_ms";
+pub(super) const JOB_COLUMNS: &str = "job_id,job_kind,status,run_at_ms,lease_owner,lease_expires_at_ms,retry_count,max_retries,backoff_policy_json,idempotency_key,session_id,branch_id,checkpoint_id,payload_ref,output_refs_json,last_error,created_at_ms,updated_at_ms,heartbeat_at_ms";
 const DL_COLUMNS: &str = "dead_letter_id,original_job_id,job_kind,status,session_id,branch_id,checkpoint_id,payload_ref,idempotency_key,failure_reason,last_error,attempts,first_failed_at_ms,last_failed_at_ms,replay_policy_json,replayed_job_id,dismissed_by,dismissed_reason,updated_at_ms";
 
 pub(crate) struct RuntimeJobWaitResult {
@@ -277,6 +278,22 @@ impl RuntimeJobStorePort for PostgresRuntimeStore {
             )
         };
         self.with_client(|c|c.query(format!("SELECT {JOB_COLUMNS} FROM runtime_jobs WHERE ($1::text[] IS NULL OR status=ANY($1)) AND ($2::text IS NULL OR job_kind=$2) AND ($3::text IS NULL OR session_id=$3) AND ($4::text IS NULL OR branch_id=$4) ORDER BY run_at_ms,created_at_ms,job_id LIMIT $5 OFFSET $6").as_str(), &[&statuses,&req.job_kind,&req.session_id,&req.branch_id,&to_i64(req.limit)?,&to_i64(req.offset)?]).map_err(|e|format!("list Postgres runtime jobs failed: {e}"))?.iter().map(row_job).collect())
+    }
+    fn list_cancellable_subagent_job_ids(
+        &self,
+        scope: ParentRunSubagentScope,
+    ) -> Result<Vec<String>, String> {
+        self.with_client(|client| {
+            client.query(
+                "SELECT j.job_id
+                 FROM runtime.subagent_job_bindings AS b JOIN runtime.runtime_jobs AS j USING(job_id)
+                 WHERE b.parent_agent_run_id=$1 AND j.session_id=$2
+                   AND b.cancel_on_parent_cancel AND j.status IN ('queued','leased','running')
+                 ORDER BY j.created_at_ms,j.job_id",
+                &[&scope.agent_run_id, &scope.session_id],
+            ).map(|rows| rows.into_iter().map(|row| row.get(0)).collect())
+             .map_err(|error| format!("select Postgres parent Run subagent Jobs failed: {error}"))
+        })
     }
     fn claim_due_runtime_jobs(
         &self,
@@ -769,6 +786,30 @@ pub(super) fn insert_dead_letter<C: GenericClient>(
     let policy = serde_json::to_string(&d.replay_policy).map_err(|e| e.to_string())?;
     c.execute("INSERT INTO dead_letters(dead_letter_id,original_job_id,job_kind,status,session_id,branch_id,checkpoint_id,payload_ref,idempotency_key,failure_reason,last_error,attempts,first_failed_at_ms,last_failed_at_ms,replay_policy_json,replayed_job_id,dismissed_by,dismissed_reason,updated_at_ms) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19) ON CONFLICT DO NOTHING", &[&d.dead_letter_id,&d.original_job_id,&d.job_kind,&dl_status(&d.status),&d.session_id,&d.branch_id,&d.checkpoint_id,&d.payload_ref,&d.idempotency_key,&d.failure_reason,&d.last_error,&i64::from(d.attempts),&d.first_failed_at_ms,&d.last_failed_at_ms,&policy,&d.replayed_job_id,&d.dismissed_by,&d.dismissed_reason,&d.updated_at_ms]).map(|n|n>0).map_err(|e|format!("insert Postgres dead letter failed: {e}"))
 }
+pub(super) fn record_subagent_job_binding(
+    client: &mut impl GenericClient,
+    binding: &SubagentJobBinding,
+) -> Result<(), String> {
+    let bound = client.execute(
+        "INSERT INTO runtime.subagent_job_bindings(job_id,parent_agent_run_id,child_session_id,cancel_on_parent_cancel)
+         VALUES($1,$2,$3,$4)
+         ON CONFLICT(job_id) DO UPDATE SET job_id=excluded.job_id
+         WHERE subagent_job_bindings.parent_agent_run_id=excluded.parent_agent_run_id
+           AND subagent_job_bindings.child_session_id=excluded.child_session_id
+           AND subagent_job_bindings.cancel_on_parent_cancel=excluded.cancel_on_parent_cancel",
+        &[
+            &binding.job_id,
+            &binding.parent_agent_run_id,
+            &binding.child_session_id,
+            &binding.cancel_on_parent_cancel,
+        ],
+    ).map_err(|error| format!("record Postgres subagent Job binding failed: {error}"))?;
+    if bound != 1 {
+        return Err(format!("subagent Job binding conflict: {}", binding.job_id));
+    }
+    Ok(())
+}
+
 pub(super) fn load_job<C: GenericClient>(
     c: &mut C,
     id: &str,
@@ -839,7 +880,7 @@ pub(super) fn load_dead_letter_by_original<C: GenericClient>(
     .map(|r| row_dead_letter(&r))
     .transpose()
 }
-fn row_job(r: &Row) -> Result<RuntimeJobRecord, String> {
+pub(super) fn row_job(r: &Row) -> Result<RuntimeJobRecord, String> {
     let retries: i64 = r.get(6);
     let max: i64 = r.get(7);
     Ok(RuntimeJobRecord {

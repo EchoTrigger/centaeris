@@ -66,7 +66,7 @@ fn environment_runtime_server() {
         runtime: runtime.clone(),
         store: store.clone(),
         job_store: backend.clone(),
-        tool_layers: Arc::new(Mutex::new(HashMap::new())),
+        tool_layers: ToolLayerRegistry::default(),
         tool_concurrency_registry: Default::default(),
         execution_profile: Arc::new(RuntimeExecutionProfile {
             schema: RUNTIME_EXECUTION_PROFILE_SCHEMA,
@@ -77,7 +77,7 @@ fn environment_runtime_server() {
     };
     let server = runtime.spawn(serve_http(listener, state.clone()));
     let mut lifecycle: Option<crate::lifecycle_executor::Executor> = None;
-    let work_wake = crate::lifecycle_executor::WorkWake::default();
+    let work_wake = state.tool_layers.work_wake.clone();
     let mut subagent_worker: Option<tokio::task::JoinHandle<()>> = None;
     let mut physical_pin = None;
     println!("environment-runtime-ready:http://{address}");
@@ -101,7 +101,6 @@ fn environment_runtime_server() {
                 store.clone(),
                 backend.clone(),
                 state.tool_layers.clone(),
-                work_wake.clone(),
             )));
             println!(
                 "environment-runtime-subagent-worker:{}",

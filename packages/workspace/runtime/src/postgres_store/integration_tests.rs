@@ -35,7 +35,7 @@ use std::time::Duration;
 use super::PostgresRuntimeStore;
 use centaeris_runtime_sqlite::SqliteRuntimeStore;
 
-pub(super) static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+pub(crate) static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn session_snapshot_fixture(session_id: &str, marker: &str) -> String {
     let mut snapshot =
@@ -62,6 +62,7 @@ mod environment_observation_tests;
 mod environment_owner_schema_tests;
 mod execution_instance_tests;
 mod host_retirement_tests;
+mod hosted_dispatch_tests;
 mod lease_renewal_tests;
 mod maintenance_authority_tests;
 mod maintenance_completion_schema_tests;
@@ -475,7 +476,7 @@ fn postgres_outbox_wake_during_active_waiter_survives_yield() {
         .is_empty());
 }
 
-fn test_url() -> String {
+pub(crate) fn test_url() -> String {
     assert_eq!(
         std::env::var("CENTAERIS_ALLOW_POSTGRES_TEST_RESET").as_deref(),
         Ok("1")
@@ -483,7 +484,7 @@ fn test_url() -> String {
     std::env::var("CENTAERIS_TEST_POSTGRES_URL").expect("CENTAERIS_TEST_POSTGRES_URL is required")
 }
 
-fn reset_store(url: &str) {
+pub(crate) fn reset_store(url: &str) {
     let mut client = Client::connect(url, NoTls).expect("connect test Postgres");
     owned_database::require_owned_database(&mut client);
     client.batch_execute("CREATE TABLE IF NOT EXISTS public.app_core_agentrun(id text PRIMARY KEY, session_id text NOT NULL, \"preAdmissionCancelledAt\" timestamptz); ALTER TABLE public.app_core_agentrun ADD COLUMN IF NOT EXISTS environment_id text; DELETE FROM public.app_core_agentrun;").expect("reset hosted run receipts");

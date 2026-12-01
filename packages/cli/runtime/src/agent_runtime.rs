@@ -38,9 +38,9 @@ use centaeris_core::runtime::projection::{
     headless_transcript_lines_from_stream_items, project_turn_update, HeadlessTranscriptLine,
 };
 use centaeris_core::runtime::subagent::{
-    cancel_subagent_run_job_async, cancel_subagent_run_jobs_async, load_subagent_work_packet_async,
-    subagent_work_packet_runtime_binding, CancelSubagentRunJobRequest,
-    CancelSubagentRunJobsRequest, SubagentWorkPacketRuntimeBindingV1,
+    cancel_inheriting_subagent_jobs_async, cancel_subagent_run_job_async,
+    load_subagent_work_packet_async, subagent_work_packet_runtime_binding,
+    CancelSubagentRunJobRequest, SubagentWorkPacketRuntimeBindingV1,
 };
 use centaeris_core::runtime::{
     build_subagent_scheduler_runtime_event, completed_turn_projection_from_result,
@@ -51,6 +51,7 @@ use centaeris_core::runtime::{
     ToolConcurrencyCoordinator, ToolSafePoint, TurnCommitReceipt, TurnControl, TurnUpdate,
 };
 use centaeris_core::session::manager::SessionManager;
+use centaeris_core::session::reliability::ParentRunSubagentScope;
 use centaeris_core::session::store::RuntimeStoreActor;
 use centaeris_core::tool::layer::{FileMutationCommitPort, FileMutationCommitRequest, ToolLayer};
 use centaeris_core::tool::{DynamicToolRegistry, ModelToolChoice};
@@ -474,12 +475,6 @@ fn cancel_agent_run_with_children(
     cancel_children: bool,
 ) -> Result<agent_runs::AgentRunCancelResponse, String> {
     let active = active_agent_run_for_cancel(&event_writer, &request)?;
-    let session_id = active
-        .as_ref()
-        .map(|turn| turn.lease.session_id.clone())
-        .or_else(|| request.session_id.clone())
-        .map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty());
     let reason = request
         .reason
         .as_deref()
@@ -494,19 +489,20 @@ fn cancel_agent_run_with_children(
         cancel_agent_run_after_tool_closure(request)?
     };
     if response.cancel_accepted {
+        let agent_run = response
+            .agent_run
+            .as_ref()
+            .ok_or_else(|| "accepted AgentRun cancellation has no Run identity".to_string())?;
         if terminal_was_committed {
-            let agent_run = response
-                .agent_run
-                .as_ref()
-                .ok_or_else(|| "cancelled agent run is missing its terminal summary".to_string())?;
             emit_agent_run_terminal_payload(&event_writer, agent_run)?;
         }
-        if let Some(session_id) = session_id.filter(|_| cancel_children) {
-            let run_id = response
-                .agent_run
-                .as_ref()
-                .map(|run| run.agent_run_id.clone());
-            schedule_child_job_cancellation(event_writer, session_id, run_id, reason)?;
+        if cancel_children {
+            schedule_child_job_cancellation(
+                event_writer,
+                agent_run.session_id.clone(),
+                agent_run.agent_run_id.clone(),
+                reason,
+            )?;
         }
     }
     Ok(response)
@@ -651,7 +647,7 @@ pub(crate) fn close_incomplete_tool_calls_for_agent_run(
 fn schedule_child_job_cancellation(
     event_writer: EventWriter,
     session_id: String,
-    agent_run_id: Option<String>,
+    agent_run_id: String,
     reason: String,
 ) -> Result<(), String> {
     let binding = sessions::agent_runtime_binding(session_id.as_str())?;
@@ -672,12 +668,10 @@ fn schedule_child_job_cancellation(
             let cancellation = async {
                 let (parent_session_id, events) =
                     if let Some((parent_session_id, _origin_job_id)) = binding {
-                        let runtime_job_id =
-                            agent_run_id.ok_or("Agent cancellation has no Run identity")?;
                         let event = cancel_subagent_run_job_async(
                             store.as_ref(),
                             CancelSubagentRunJobRequest {
-                                job_id: runtime_job_id,
+                                job_id: agent_run_id,
                                 reason,
                                 cancelled_at_ms: current_timestamp_ms(),
                             },
@@ -686,21 +680,17 @@ fn schedule_child_job_cancellation(
                         .map_err(|error| error.diagnostic_message())?;
                         (parent_session_id, vec![event])
                     } else {
-                        let result = cancel_subagent_run_jobs_async(
+                        let events = cancel_inheriting_subagent_jobs_async(
                             store.as_ref(),
-                            CancelSubagentRunJobsRequest {
-                                session_id: Some(session_id.clone()),
-                                parent_turn_id: None,
-                                subagent_id: None,
-                                reason,
-                                cancelled_at_ms: current_timestamp_ms(),
-                                limit: 1_024,
-                                include_running: true,
+                            ParentRunSubagentScope {
+                                session_id: session_id.clone(),
+                                agent_run_id,
                             },
+                            current_timestamp_ms(),
                         )
                         .await
                         .map_err(|error| error.diagnostic_message())?;
-                        (session_id.clone(), result.events)
+                        (session_id, events)
                     };
                 persist_subagent_result_projection_from_scheduler_events_async(
                     &snapshots,
@@ -4990,6 +4980,160 @@ mod tests {
         fs::remove_dir_all(root).ok();
         drop(guard);
         result.expect("AgentRun final identity");
+    }
+
+    #[cfg(feature = "native-job-store")]
+    #[test]
+    fn cancelling_root_run_only_cancels_its_inheriting_child_jobs_across_turns() {
+        use crate::runtime_rpc_transport::RuntimeServerClientHub;
+        use crate::subagent_scheduler::queue_tests::{object, packet, Profile};
+        use centaeris_core::runtime::subagent::{build_subagent_run_job, SubagentRunJobRequest};
+        use centaeris_core::session::reliability::RuntimeJobStatus;
+        use centaeris_core::session::store::UpsertExternalContextAndScheduleJobRequest;
+
+        let _guard = message_log::test_env_mutex()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let profile = Profile::new();
+        let runtime = tokio::runtime::Runtime::new().expect("storage runtime");
+        let result = runtime.block_on(async {
+            let cwd = profile
+                .root
+                .join("workspace")
+                .to_string_lossy()
+                .into_owned();
+            let parent = sessions::create(sessions::SessionCreateRequest {
+                title: Some("parent".into()),
+                cwd: cwd.clone(),
+            })?;
+            let writer = Arc::new(RuntimeServerClientHub::default()).broadcaster();
+            let store = agent_runtime_job_store()?;
+            message_log::append_agent_run_started(&parent.id, "turn-a", "run-a", "start", 1)?;
+            message_log::append_assistant_message(
+                &parent.id,
+                "turn-a",
+                Some("run-a"),
+                "finished",
+                "done",
+                2,
+            )?;
+            agent_runs::finish_agent_run("run-a", &parent.id, "turn-a")?;
+            message_log::append_agent_run_started(&parent.id, "turn-b-2", "run-b", "start", 2)?;
+
+            let mut expected_statuses = Vec::new();
+            for (name, parent_run, parent_turn, inherits, initial, expected) in [
+                (
+                    "child-a",
+                    "run-a",
+                    "turn-a",
+                    true,
+                    RuntimeJobStatus::Queued,
+                    RuntimeJobStatus::Queued,
+                ),
+                (
+                    "child-b-1",
+                    "run-b",
+                    "turn-b-1",
+                    true,
+                    RuntimeJobStatus::Queued,
+                    RuntimeJobStatus::Cancelled,
+                ),
+                (
+                    "child-b-2",
+                    "run-b",
+                    "turn-b-2",
+                    true,
+                    RuntimeJobStatus::Queued,
+                    RuntimeJobStatus::Cancelled,
+                ),
+                (
+                    "child-b-detached",
+                    "run-b",
+                    "turn-b-2",
+                    false,
+                    RuntimeJobStatus::Queued,
+                    RuntimeJobStatus::Queued,
+                ),
+                (
+                    "child-b-completed",
+                    "run-b",
+                    "turn-b-1",
+                    true,
+                    RuntimeJobStatus::Succeeded,
+                    RuntimeJobStatus::Succeeded,
+                ),
+            ] {
+                let packet_ref = format!("packet:{name}");
+                let mut job = build_subagent_run_job(SubagentRunJobRequest {
+                    session_id: parent.id.clone(),
+                    parent_turn_id: parent_turn.into(),
+                    tool_call_id: name.into(),
+                    subagent_id: name.into(),
+                    work_packet_ref: packet_ref.clone(),
+                    checkpoint_id: None,
+                    run_at_ms: 3,
+                    created_at_ms: 3,
+                    max_retries: 0,
+                });
+                job.status = initial;
+                let mut content = packet(&parent.id, name, &job, &cwd);
+                let run_context = &mut content["workPacket"]["run_context"];
+                run_context["parentAgentRef"]["agentRunId"] = parent_run.into();
+                run_context["parentTurnId"] = parent_turn.into();
+                run_context["agentRef"]["agentId"] = name.into();
+                run_context["cancelOnParentCancel"] = inherits.into();
+                let mut work_packet = object(&packet_ref, content.to_string());
+                work_packet.metadata = serde_json::json!({
+                    "schema": "agent_tool_work_packet_v1",
+                    "sessionId": parent.id,
+                    "parentTurnId": parent_turn,
+                    "childTurnId": "child-turn",
+                    "toolCallId": name,
+                    "childSessionId": name,
+                    "subagentId": name,
+                    "runtimeJobId": job.job_id,
+                });
+                expected_statuses.push((name, job.job_id.clone(), expected));
+                store
+                    .upsert_external_context_and_schedule_job(
+                        UpsertExternalContextAndScheduleJobRequest {
+                            object: work_packet,
+                            job,
+                        },
+                    )
+                    .await
+                    .map_err(|error| error.diagnostic_message())?;
+            }
+            let response = cancel_agent_run(
+                writer.clone(),
+                agent_runs::AgentRunCancelRequest {
+                    agent_run_id: Some("run-b".into()),
+                    session_id: Some(parent.id.clone()),
+                    reason: None,
+                },
+            )?;
+            assert!(response.cancel_accepted);
+            let sessions = [parent.id];
+            let registration = writer.begin_session_deletion(&sessions)?;
+            writer.wait_for_background_work(&sessions).await?;
+            drop(registration);
+            for (name, job_id, expected) in expected_statuses {
+                let job = store
+                    .get_runtime_job(&job_id)
+                    .await
+                    .map_err(|error| error.diagnostic_message())?
+                    .expect("child runtime Job");
+                if job.status != expected {
+                    return Err(format!(
+                        "{name}: expected {expected:?}, got {:?}",
+                        job.status
+                    ));
+                }
+            }
+            Ok::<(), String>(())
+        });
+        runtime.block_on(close_storage_owners()).unwrap();
+        result.expect("parent cancellation must follow exact Run lineage");
     }
 
     #[test]

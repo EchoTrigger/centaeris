@@ -24,7 +24,15 @@ impl ExternalContextStorePort for PostgresRuntimeStore {
         if object_id.trim().is_empty() {
             return Err("external context object_id is required".to_string());
         }
-        self.with_client(|client| client.query_opt("SELECT schema_version,object_id,object_kind,source_provider_id,source_tool_name,title,content,metadata_json,updated_at_ms FROM external_context_objects WHERE object_id=$1", &[&object_id]).map_err(|error| format!("load Postgres external context object failed: {error}"))?.map(|row| row_to_object(&row)).transpose())
+        self.with_client(|client| {
+            client.query_opt(
+                "SELECT schema_version,object_id,object_kind,source_provider_id,source_tool_name,
+                        title,content,metadata_json,updated_at_ms
+                 FROM runtime.external_context_objects WHERE object_id=$1",
+                &[&object_id],
+            ).map_err(|error| format!("load Postgres external context object failed: {error}"))?
+             .as_ref().map(|row| row_to_object(row, 0)).transpose()
+        })
     }
 
     fn link_external_context_object(&self, link: ExternalContextObjectLink) -> Result<(), String> {
@@ -119,20 +127,20 @@ pub(super) fn link_object<C: GenericClient>(
     client.execute("INSERT INTO external_context_links(session_id,object_id,turn_id,tool_call_id,source_provider_id,source_tool_name,linked_at_ms) VALUES($1,$2,$3,$4,$5,$6,$7) ON CONFLICT(session_id,object_id,turn_id,tool_call_id) DO UPDATE SET source_provider_id=excluded.source_provider_id,source_tool_name=excluded.source_tool_name,linked_at_ms=excluded.linked_at_ms", &[&link.session_id,&link.object_id,&link.turn_id.clone().unwrap_or_default(),&link.tool_call_id.clone().unwrap_or_default(),&link.source_provider_id,&link.source_tool_name,&link.linked_at_ms]).map(|_| ()).map_err(|error| format!("link Postgres external context object failed: {error}"))
 }
 
-fn row_to_object(row: &Row) -> Result<ExternalContextObject, String> {
-    let mut metadata = serde_json::from_str(row.get::<_, String>(7).as_str())
+pub(super) fn row_to_object(row: &Row, start: usize) -> Result<ExternalContextObject, String> {
+    let mut metadata = serde_json::from_str(row.get::<_, String>(start + 7).as_str())
         .map_err(|error| format!("decode external metadata failed: {error}"))?;
     crate::source_reconstruction::external_facts(&mut metadata)?;
     Ok(ExternalContextObject {
-        schema_version: row.get(0),
-        object_id: row.get(1),
-        object_kind: row.get(2),
-        source_provider_id: row.get(3),
-        source_tool_name: row.get(4),
-        title: row.get(5),
-        content: row.get(6),
+        schema_version: row.get(start),
+        object_id: row.get(start + 1),
+        object_kind: row.get(start + 2),
+        source_provider_id: row.get(start + 3),
+        source_tool_name: row.get(start + 4),
+        title: row.get(start + 5),
+        content: row.get(start + 6),
         metadata,
-        updated_at_ms: row.get(8),
+        updated_at_ms: row.get(start + 8),
     })
 }
 fn row_to_index(row: &Row) -> Result<ExternalContextObjectIndexEntry, String> {
