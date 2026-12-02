@@ -20,6 +20,7 @@ def select_products(paths):
         (("packages/model-http/",), ("coreRust", "workspaceRust", "workspacePython", "docker")),
         (("scripts/harbor/workspace", "scripts/harbor/test_workspace", "scripts/harbor/benchmark-transport.json",
           "scripts/harbor/full-tasks.json"), ("coreRust", "localNode", "workspacePython")),
+        (("system-skills/inline-visualizations/",), ("coreRust", "localNode", "docker")),
         (("packages/agent/", "packages/cli/", "system-skills/", "scripts/harbor/"), ("coreRust", "localNode")),
         (("packages/visuals/",), ("localNode", "web", "docker")),
         (("packages/ui/",), ("localNode", "web", "docker")),

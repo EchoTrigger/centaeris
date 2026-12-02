@@ -55,6 +55,14 @@ class ScopeTests(unittest.TestCase):
         self.assertEqual({key for key, value in selected.items() if value},
                          {"localNode", "web", "docker"})
 
+    def test_inline_visualization_skill_changes_check_local_gates_and_docker(self):
+        for path in ("system-skills/inline-visualizations/SKILL.md",
+                     "system-skills/inline-visualizations/references/catalog.md"):
+            with self.subTest(path=path):
+                selected = select_products([path])
+                self.assertEqual({key for key, value in selected.items() if value},
+                                 {"coreRust", "localNode", "docker"})
+
     def test_shared_ui_checks_both_consumers_and_web_image(self):
         for path in ("packages/ui/src/theme-store.ts",
                      "packages/ui/src/components/dialog.tsx"):
