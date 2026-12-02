@@ -1,4 +1,4 @@
-import { validateTranscriptPatchPage, type TranscriptPage } from './transcriptContract.ts';
+import type { TranscriptPage } from './transcriptContract.ts';
 import type { TranscriptViewStore } from './transcriptViewStore.ts';
 import { validatePresentationFrame, PresentationProtocolError, type PresentationIdentity, type PresentationEntry, type PresentationCheckpoint, type PresentationSession, type PresentationOperation, type PresentationViewRevision, type PresentationActivity, type PresentationQuestion, type PresentationLive, type PresentationLiveDelta } from './workspacePresentationProtocol.ts';
 
@@ -141,14 +141,7 @@ export class WorkspacePresentationController {
           const snapshot = this.store.getListSnapshot();
           if (snapshot.viewEpoch !== this.viewEpoch) return;
           if (snapshot.sessionId === null || snapshot.projectionVersion === null || snapshot.projectionGeneration === null) throw new PresentationProtocolError('patch requires an initial snapshot');
-          const page = validateTranscriptPatchPage(item.page, {
-            sessionId: snapshot.sessionId, projectionVersion: snapshot.projectionVersion,
-            projectionGeneration: snapshot.projectionGeneration, sourceHighWater: snapshot.sourceHighWater,
-            afterSourceHighWater: this.acknowledgedSourceHighWater,
-          });
-          this.store.preparePresentationContent(page.patches.flatMap(patch => [...patch.upserts]), this.viewEpoch);
-          if (!this.store.applyPatchPage(page, this.viewEpoch, true, this.acknowledgedSourceHighWater)) return;
-          this.store.reservePresentationContent(this.viewEpoch);
+          if (!this.store.applyPatchPage(item.page, this.viewEpoch, true, this.acknowledgedSourceHighWater)) return;
           break;
         }
         case 'content':
