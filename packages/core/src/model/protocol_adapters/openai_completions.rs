@@ -268,6 +268,7 @@ impl<T: JsonHttpTransport> ModelClient for OpenAiCompatibleModelClient<T> {
                             return SseAttemptProgress {
                                 terminal: true,
                                 terminal_error: Some(error),
+                                ..Default::default()
                             };
                         }
                     };

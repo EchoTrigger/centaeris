@@ -289,6 +289,7 @@ impl<T: JsonHttpTransport> ModelClient for OpenAiResponsesModelClient<T> {
                             return SseAttemptProgress {
                                 terminal: true,
                                 terminal_error: Some(error),
+                                ..Default::default()
                             };
                         }
                     };
@@ -332,7 +333,10 @@ impl<T: JsonHttpTransport> ModelClient for OpenAiResponsesModelClient<T> {
                                     args_preview,
                                 },
                             ),
-                            OpenAiResponsesStreamUpdate::Done { finish_reason } => {
+                            OpenAiResponsesStreamUpdate::Done {
+                                finish_reason,
+                                authoritative_completion,
+                            } => {
                                 progress.terminal = true;
                                 progress.terminal_error =
                                     reject_openai_responses_finish_reason(finish_reason.as_deref())
@@ -351,6 +355,7 @@ impl<T: JsonHttpTransport> ModelClient for OpenAiResponsesModelClient<T> {
                                         .or_else(|| {
                                             stream_state.validate_terminal_tool_calls().err()
                                         });
+                                progress.stop_after_frame = authoritative_completion;
                                 pending_completion_events
                                     .push(ModelClientStreamEvent::Done { finish_reason });
                             }
@@ -520,6 +525,24 @@ pub(super) struct OpenAiResponsesResponse {
     usage: Option<OpenAiResponsesUsage>,
 }
 
+impl OpenAiResponsesResponse {
+    fn is_authoritative_completion(&self, expected_id: Option<&str>) -> bool {
+        self.status.as_deref() == Some("completed")
+            && self.id.as_deref().is_some_and(|id| {
+                !id.trim().is_empty() && expected_id.is_none_or(|expected| id == expected)
+            })
+            && self.incomplete_details.is_none()
+            && match self.output.as_deref() {
+                Some(output) => output.iter().all(|item| {
+                    item.get("type")
+                        .and_then(Value::as_str)
+                        .is_some_and(|item_type| !item_type.trim().is_empty())
+                }),
+                None => self.output_text.is_some(),
+            }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(super) struct OpenAiResponsesIncompleteDetails {
     reason: Option<String>,
@@ -610,6 +633,7 @@ pub(super) enum OpenAiResponsesStreamUpdate {
     },
     Done {
         finish_reason: Option<String>,
+        authoritative_completion: bool,
     },
 }
 
@@ -990,6 +1014,7 @@ impl OpenAiResponsesStreamState {
                 vec![]
             }
             "response.completed" => {
+                let mut authoritative_completion = false;
                 if let Some(response) = parsed.get("response") {
                     if let Some(text) = extract_openai_responses_reasoning(
                         response
@@ -1000,16 +1025,16 @@ impl OpenAiResponsesStreamState {
                         self.reasoning_parts.clear();
                         self.reasoning_parts.insert((0, 0), text);
                     }
-                }
-                if let Some(response) = parsed.get("response").cloned() {
-                    if let Ok(completed) =
-                        serde_json::from_value::<OpenAiResponsesResponse>(response)
-                    {
+                    if let Ok(completed) = OpenAiResponsesResponse::deserialize(response) {
+                        authoritative_completion = completed
+                            .is_authoritative_completion(self.provider_request_id.as_deref())
+                            && response.get("error").is_none_or(Value::is_null);
                         self.completed_response = Some(completed);
                     }
                 }
                 vec![OpenAiResponsesStreamUpdate::Done {
                     finish_reason: Some("completed".to_string()),
+                    authoritative_completion,
                 }]
             }
             "response.incomplete" => {
@@ -1031,6 +1056,7 @@ impl OpenAiResponsesStreamState {
                 }
                 vec![OpenAiResponsesStreamUpdate::Done {
                     finish_reason: Some(finish_reason),
+                    authoritative_completion: false,
                 }]
             }
             _ => vec![],

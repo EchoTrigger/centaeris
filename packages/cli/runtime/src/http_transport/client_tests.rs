@@ -2,6 +2,7 @@ use super::*;
 use crate::runtime_rpc_transport::RuntimeServerClientHub;
 use centaeris_core::model::{JsonHttpRequest, JsonHttpTransport};
 use std::collections::HashMap;
+use std::ops::ControlFlow;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, oneshot};
@@ -135,7 +136,10 @@ async fn send(
     if streaming {
         let mut events = Vec::new();
         transport
-            .execute_sse(&request, &mut |event| events.push(event))
+            .execute_sse(&request, &mut |event| {
+                events.push(event);
+                ControlFlow::Continue(())
+            })
             .await
             .unwrap();
         assert_eq!(events, ["hello"]);

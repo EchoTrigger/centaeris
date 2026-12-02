@@ -60,6 +60,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::fmt::{Display, Formatter};
+use std::ops::ControlFlow;
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -3779,7 +3780,7 @@ impl JsonHttpTransport for ModelTestTransport {
     fn execute_sse<'a>(
         &'a self,
         request: &'a JsonHttpRequest,
-        on_data: &'a mut (dyn FnMut(String) + Send),
+        on_data: &'a mut (dyn FnMut(String) -> ControlFlow<()> + Send),
     ) -> JsonHttpFuture<'a> {
         Box::pin(async move {
             let response = self.inner.execute_sse(request, on_data).await;

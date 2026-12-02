@@ -7,6 +7,7 @@ use centaeris_core::runtime::AgentRuntimeConfig;
 use std::ffi::OsStr;
 use std::future::Future;
 use std::num::NonZeroU64;
+use std::ops::ControlFlow;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -170,7 +171,7 @@ impl<T: JsonHttpTransport> JsonHttpTransport for ProfileTransport<T> {
     fn execute_sse<'a>(
         &'a self,
         request: &'a JsonHttpRequest,
-        on_data: &'a mut (dyn FnMut(String) + Send),
+        on_data: &'a mut (dyn FnMut(String) -> ControlFlow<()> + Send),
     ) -> JsonHttpFuture<'a> {
         if !self.profile.is_single() {
             return self.inner.execute_sse(request, on_data);

@@ -8,6 +8,7 @@ use super::{
     OpenAiResponsesModelClient, WireApi,
 };
 use std::collections::{HashMap, VecDeque};
+use std::ops::ControlFlow;
 use std::sync::Mutex;
 
 use crate::model::prepared_prompt::{
@@ -312,7 +313,7 @@ impl JsonHttpTransport for MockJsonHttpTransport {
     fn execute_sse<'a>(
         &'a self,
         request: &'a JsonHttpRequest,
-        on_data: &'a mut (dyn FnMut(String) + Send),
+        on_data: &'a mut (dyn FnMut(String) -> ControlFlow<()> + Send),
     ) -> JsonHttpFuture<'a> {
         Box::pin(async move {
             self.requests
@@ -325,8 +326,10 @@ impl JsonHttpTransport for MockJsonHttpTransport {
                 .expect("sse chunks lock")
                 .pop_front()
                 .unwrap_or_default();
-            for chunk in chunks.iter() {
-                on_data(chunk.clone());
+            for chunk in chunks {
+                if on_data(chunk).is_break() {
+                    break;
+                }
             }
             self.next_responses
                 .lock()
@@ -345,7 +348,7 @@ impl JsonHttpTransport for &MockJsonHttpTransport {
     fn execute_sse<'a>(
         &'a self,
         request: &'a JsonHttpRequest,
-        on_data: &'a mut (dyn FnMut(String) + Send),
+        on_data: &'a mut (dyn FnMut(String) -> ControlFlow<()> + Send),
     ) -> JsonHttpFuture<'a> {
         (**self).execute_sse(request, on_data)
     }
@@ -2922,8 +2925,8 @@ async fn openai_compatible_client_projects_completed_tool_call_only() {
             "{\"id\":\"chatcmpl_1\",\"choices\":[{\"delta\":{\"reasoning\":\"inspect the manifest\",\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"bash\",\"arguments\":\"\"}}]}}]}",
             "{\"id\":\"chatcmpl_1\",\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"{\\\"command\\\":\"}}]}}]}",
             "{\"id\":\"chatcmpl_1\",\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"rg --files -g README.md\\\"}\"}}]}}]}",
-            "{\"id\":\"chatcmpl_1\",\"choices\":[],\"usage\":{\"prompt_tokens\":42,\"total_tokens\":50,\"prompt_cache_hit_tokens\":40,\"prompt_cache_miss_tokens\":2}}",
             "{\"id\":\"chatcmpl_1\",\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}",
+            "{\"id\":\"chatcmpl_1\",\"choices\":[],\"usage\":{\"prompt_tokens\":42,\"total_tokens\":50,\"prompt_cache_hit_tokens\":40,\"prompt_cache_miss_tokens\":2}}",
         ],
     );
     let client = OpenAiCompatibleModelClient::new(ModelProviderRegistry::new(), transport);
@@ -4091,6 +4094,47 @@ async fn openai_responses_client_streams_text_deltas() {
         ModelClientStreamEvent::Token { ref content } if content == " world"
     ));
     assert!(matches!(events[3], ModelClientStreamEvent::Done { .. }));
+}
+
+#[tokio::test]
+async fn openai_responses_requires_authoritative_completion_to_stop_the_stream() {
+    let transport = MockJsonHttpTransport::with_sse(
+        Ok(JsonHttpResponse {
+            timings: None,
+            status_code: 200,
+            headers: HashMap::new(),
+            body_json: String::new(),
+        }),
+        vec![
+            r#"{"type":"response.created","response":{"id":"expected"}}"#,
+            r#"{"type":"response.completed"}"#,
+            r#"{"type":"response.completed","response":{}}"#,
+            r#"{"type":"response.completed","response":{"id":"expected","output":[]}}"#,
+            r#"{"type":"response.completed","response":{"status":"completed","id":" ","output":[]}}"#,
+            r#"{"type":"response.completed","response":{"status":"completed","id":"wrong","output":[]}}"#,
+            r#"{"type":"response.completed","response":{"status":"completed","id":"expected"}}"#,
+            r#"{"type":"response.completed","response":{"status":"completed","id":"expected","output":{}}}"#,
+            r#"{"type":"response.completed","response":{"status":"completed","id":"expected","output":[7]}}"#,
+            r#"{"type":"response.completed","response":{"status":"completed","id":"expected","output":[{}],"output_text":"ignored"}}"#,
+            r#"{"type":"response.completed","response":{"status":"completed","id":"expected","output":[{"type":" "}]}}"#,
+            r#"{"type":"response.completed","response":{"status":"completed","id":"expected","output":[],"error":{"message":"error"}}}"#,
+            r#"{"type":"response.completed","response":{"status":"completed","id":"expected","output":[],"incomplete_details":{"reason":"max_output_tokens"}}}"#,
+            r#"{"type":"response.completed","response":{"status":"completed","id":"expected","output":[],"usage":{"input_tokens":3,"output_tokens":1}}}"#,
+            r#"{"malformed":"#,
+        ],
+    );
+    let client = OpenAiResponsesModelClient::new(ModelProviderRegistry::new(), transport);
+    std::env::set_var("OPENAI_API_KEY", "test-openai-key");
+
+    let response = client
+        .generate_stream(&build_model_request("openai.default"), &mut |_| {})
+        .await
+        .expect("only the authoritative completed response should stop reads");
+
+    assert_eq!(response.provider_request_id.as_deref(), Some("expected"));
+    assert_eq!(response.provider_attempts, 1);
+    assert!(response.generate_result.content.is_empty());
+    assert_eq!(response.generate_result.total_tokens, Some(4));
 }
 
 #[tokio::test]
