@@ -923,6 +923,117 @@ fn postgres_transcript_purge_rejects_projection_from_previously_read_content() {
 
 #[test]
 #[ignore = "requires destructive dedicated Postgres test database"]
+fn postgres_transcript_patch_budget_resumes_after_byte_truncation() {
+    use centaeris_core::session::transcript::{
+        transcript_patch_read_result_serialized_bytes, TranscriptBlockBodyV1, TranscriptBlockV1,
+        TranscriptCommittedBlockV1, TranscriptOrderKeyV1, TranscriptProjectionCommitV1,
+        TranscriptResumeCursorV1, TranscriptTextContentV1,
+        TRANSCRIPT_PATCH_READ_SERIALIZED_MAX_BYTES,
+    };
+
+    let _guard = TEST_LOCK.lock().expect("Postgres test lock");
+    let url = test_url();
+    reset_store(&url);
+    let store = PostgresRuntimeStore::new(&url).expect("open owned test store");
+    let session = "session_patch_budget";
+    let generation = "generation_patch_budget";
+    let mut setup = Client::connect(&url, NoTls).expect("connect transcript setup");
+    setup
+        .batch_execute(
+            "DROP TABLE IF EXISTS public.app_core_session CASCADE;
+         CREATE TABLE public.app_core_session (
+             id text PRIMARY KEY,
+             workspace_id text NOT NULL,
+             status text NOT NULL DEFAULT 'active',
+             \"purgedAt\" timestamptz
+         )",
+        )
+        .expect("install owned Session fixture");
+    setup
+        .execute(
+            "INSERT INTO public.app_core_session(id,workspace_id) VALUES ($1,$2)",
+            &[&session, &"workspace_patch_budget"],
+        )
+        .expect("create Session for projection commits");
+    drop(setup);
+    let text = format!("\u{6d4b}{}", "\"".repeat(20 * 1024));
+
+    for sequence in 1..=20 {
+        let water = sequence.to_string();
+        store
+            .commit_transcript_projection(TranscriptProjectionCommitV1 {
+                commit_id: format!("patch-budget-{sequence}"),
+                session_id: session.to_owned(),
+                projection_version: TRANSCRIPT_PROJECTION_VERSION_V1.to_owned(),
+                projection_generation: generation.to_owned(),
+                expected_source_high_water: (sequence - 1).to_string(),
+                source_high_water: water.clone(),
+                upserts: vec![TranscriptCommittedBlockV1 {
+                    applied_source_sequence: water.clone(),
+                    block: TranscriptBlockV1 {
+                        block_id: format!("message-{sequence}"),
+                        block_revision: "1".to_owned(),
+                        presentation: None,
+                        order_key: TranscriptOrderKeyV1 {
+                            source_sequence: water.clone(),
+                            ordinal: 0,
+                        },
+                        body: TranscriptBlockBodyV1::UserText {
+                            content: TranscriptTextContentV1::inline(text.clone()),
+                        },
+                    },
+                }],
+                resume_cursors: vec![TranscriptResumeCursorV1 {
+                    stream_id: "workspace-transcript.v1".to_owned(),
+                    cursor: water,
+                }],
+                checkpoint: None,
+                frontier: None,
+                invalidation_reason: None,
+            })
+            .expect("commit a large patch");
+    }
+
+    let read = |after: &str| {
+        store
+            .load_transcript_patches(TranscriptPatchReadRequestV1 {
+                session_id: session.to_owned(),
+                projection_version: TRANSCRIPT_PROJECTION_VERSION_V1.to_owned(),
+                projection_generation: generation.to_owned(),
+                after_source_high_water: after.to_owned(),
+                through_source_high_water: "20".to_owned(),
+            })
+            .expect("load bounded patch page")
+    };
+    let first = read("0");
+    assert!(first.has_more);
+    assert_eq!(first.next_source_high_water, "12");
+    assert_eq!(first.work.commit_rows_read, 13);
+
+    let last = read(&first.next_source_high_water);
+    assert!(!last.has_more);
+    assert_eq!(last.next_source_high_water, "20");
+    assert_eq!(last.work.commit_rows_read, 8);
+
+    let mut observed = Vec::new();
+    for page in [first, last] {
+        let bytes = transcript_patch_read_result_serialized_bytes(&page).unwrap();
+        assert!(bytes <= TRANSCRIPT_PATCH_READ_SERIALIZED_MAX_BYTES);
+        for patch in page.patches {
+            assert_eq!(
+                patch.upserts[0].body,
+                TranscriptBlockBodyV1::UserText {
+                    content: TranscriptTextContentV1::inline(text.clone()),
+                }
+            );
+            observed.push(patch.source_high_water.parse::<u64>().unwrap());
+        }
+    }
+    assert_eq!(observed, (1..=20).collect::<Vec<_>>());
+}
+
+#[test]
+#[ignore = "requires destructive dedicated Postgres test database"]
 fn postgres_transcript_producer_serves_versioned_page_patch_and_deletes_derived_state() {
     let _guard = TEST_LOCK.lock().expect("Postgres test lock");
     let url = test_url();
