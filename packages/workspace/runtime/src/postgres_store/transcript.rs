@@ -988,12 +988,12 @@ impl<C: GenericClient> TranscriptProjectionStorePort for PostgresTranscriptStore
                 let patch = commit_row_to_patch(&row)?;
                 let candidate_has_more = index + 1 < row_count
                     || patch.source_high_water != request.through_source_high_water;
-                let work = TranscriptPersistentPatchQueryWorkV1 {
-                    commit_rows_read: rows_read,
+                let budget_work = TranscriptPersistentPatchQueryWorkV1 {
+                    commit_rows_read: rows_read + usize::from(candidate_has_more),
                     raw_event_visits: 0,
                 };
                 if patches.len() >= TRANSCRIPT_PATCH_READ_MAX_PATCHES
-                    || !byte_budget.try_push(&patch, candidate_has_more, work)?
+                    || !byte_budget.try_push(&patch, candidate_has_more, budget_work)?
                 {
                     has_more = true;
                     break;
