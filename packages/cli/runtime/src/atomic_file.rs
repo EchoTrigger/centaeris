@@ -59,6 +59,120 @@ fn write_file_with_temporary(
     Ok(())
 }
 
+/// Publishes a synced temporary file and returns its still-open writer.
+pub(crate) fn publish_open_temporary(
+    temporary: NamedTempFile,
+    target: &Path,
+    mode: OpenFilePublication,
+) -> std::io::Result<fs::File> {
+    #[cfg(not(windows))]
+    {
+        match mode {
+            OpenFilePublication::Create => temporary.persist_noclobber(target),
+            OpenFilePublication::Replace => temporary.persist(target),
+        }
+        .map_err(|error| error.error)
+    }
+    #[cfg(windows)]
+    {
+        rename_open_file(temporary.as_file(), target, mode)?;
+        let (file, mut path) = temporary.into_parts();
+        path.disable_cleanup(true);
+        Ok(file)
+    }
+}
+
+pub(crate) enum OpenFilePublication {
+    Create,
+    Replace,
+}
+
+#[cfg(windows)]
+fn rename_open_file(
+    file: &fs::File,
+    target: &Path,
+    mode: OpenFilePublication,
+) -> std::io::Result<()> {
+    use std::io;
+    use std::mem::{offset_of, size_of};
+    use std::os::windows::io::{AsRawHandle, FromRawHandle};
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FileRenameInfo, FileRenameInfoEx, ReOpenFile, SetFileInformationByHandle, DELETE,
+        FILE_RENAME_INFO, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+
+    // Limit DELETE access to this operation so the returned writer keeps its original sharing.
+    // SAFETY: The writer owns a valid handle opened for all three sharing modes.
+    let rename_handle = unsafe {
+        ReOpenFile(
+            file.as_raw_handle(),
+            DELETE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            0,
+        )
+    };
+    if rename_handle == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: ReOpenFile returned a new owned handle to the same file.
+    let rename_file = unsafe { fs::File::from_raw_handle(rename_handle) };
+
+    // POSIX replacement allows existing readers to finish against the previous file.
+    const FILE_RENAME_REPLACE_IF_EXISTS: u32 = 1;
+    const FILE_RENAME_POSIX_SEMANTICS: u32 = 2;
+    let (class, flags) = match mode {
+        OpenFilePublication::Create => (FileRenameInfo, 0),
+        OpenFilePublication::Replace => (
+            FileRenameInfoEx,
+            FILE_RENAME_REPLACE_IF_EXISTS | FILE_RENAME_POSIX_SEMANTICS,
+        ),
+    };
+    let name = windows_file_path(target)?
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect::<Vec<_>>();
+    let name_offset = offset_of!(FILE_RENAME_INFO, FileName);
+    let buffer_size =
+        (name_offset + size_of::<u16>() * name.len()).max(size_of::<FILE_RENAME_INFO>());
+    let mut buffer = vec![0usize; buffer_size.div_ceil(size_of::<usize>())];
+    let buffer_size = u32::try_from(buffer_size).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "rename target path is too long",
+        )
+    })?;
+    let name_length = (name.len() - 1) * size_of::<u16>();
+    // SAFETY: The zeroed word buffer aligns FILE_RENAME_INFO and fits its header
+    // and the full UTF-16 path, including the NUL required by the Win32 wrapper.
+    let result = unsafe {
+        let header = buffer.as_mut_ptr().cast::<FILE_RENAME_INFO>();
+        (*header).Anonymous.Flags = flags;
+        (*header).FileNameLength = name_length as u32;
+        std::ptr::copy_nonoverlapping(
+            name.as_ptr(),
+            buffer
+                .as_mut_ptr()
+                .cast::<u8>()
+                .add(name_offset)
+                .cast::<u16>(),
+            name.len(),
+        );
+        SetFileInformationByHandle(
+            rename_file.as_raw_handle(),
+            class,
+            buffer.as_ptr().cast(),
+            buffer_size,
+        )
+    };
+    if result == 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
 #[cfg(not(windows))]
 fn replace_file(source: &Path, target: &Path) -> std::io::Result<()> {
     fs::rename(source, target)
