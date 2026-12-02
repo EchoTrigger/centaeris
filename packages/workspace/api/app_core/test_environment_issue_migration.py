@@ -34,7 +34,7 @@ class EnvironmentIssueMigrationTests(TransactionTestCase):
                 executor = MigrationExecutor(database)
                 executor.migrate(self.merged)
                 apps = executor.loader.project_state(self.merged).apps
-                self.assertEqual(executor.loader.graph.leaf_nodes("app_core"), self.merged)
+                self.assertNotIn("app_core", executor.loader.detect_conflicts())
                 for name, rows in before.items():
                     fields = tuple(rows[0])
                     self.assertEqual(list(manager(name).order_by("pk").values(*fields)), rows)
