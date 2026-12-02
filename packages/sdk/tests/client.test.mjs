@@ -873,6 +873,56 @@ test("typed receipts bind the exact sent state, finite schema and raw usage", as
   assert.deepEqual(await pending, reordered);
 });
 
+function typedOperationWithInstructions(instructions) {
+  const ids = { operationId: "typed-whitespace", sessionId: "typed-session" };
+  const attempt = { ...ids, attemptId: "attempt-1", requestId: "cet-1", recordPath: "/profile/runtime/typed-model/record-1" };
+  const request = {
+    model: "jev-fixture", state: null,
+    questions: { relation: { type: "choice", instructions, criteria: { match: "Matches" } } },
+  };
+  const receipt = {
+    ...attempt, request, upstreamRequestId: null, responseId: null, usage: null,
+    response: { model: request.model, answers: { relation: { type: "choice", choice: "match" } } },
+  };
+  return { ids, receipt, operation: { ...attempt, request, rawResponse: null, failure: null, receipt } };
+}
+
+test("typed RPCs accept U+FEFF instructions and keep pending calls connected", async (t) => {
+  const fixture = await connected(t);
+  const { ids, receipt, operation } = typedOperationWithInstructions("\uFEFF");
+  const evaluation = fixture.client.evaluateTyped({ ...ids, ...receipt.request });
+  fixture.respond(await fixture.next(), receipt);
+  assert.deepEqual(await evaluation, receipt);
+
+  const reading = fixture.client.readTypedOperation(ids);
+  const readRpc = await fixture.next();
+  const loading = fixture.client.load({ sessionId: ids.sessionId });
+  const loadRpc = await fixture.next();
+  const results = Promise.all([reading, loading]);
+  const loaded = sessionData(ids.sessionId);
+  fixture.respond(readRpc, operation);
+  fixture.respond(loadRpc, loaded);
+  assert.deepEqual(await results, [operation, loaded]);
+});
+
+test("typed RPCs reject instructions containing only Unicode whitespace", async (t) => {
+  for (const [name, instructions] of [["ASCII spaces", "   "], ["U+0085", "\u0085"]]) {
+    const { ids, receipt, operation } = typedOperationWithInstructions(instructions);
+    await t.test(name + " in an evaluation receipt", async (t) => {
+      const fixture = await connected(t);
+      const rejected = assert.rejects(fixture.client.evaluateTyped({ ...ids, ...receipt.request }), RpcProtocolError);
+      fixture.respond(await fixture.next(), receipt);
+      await rejected;
+    });
+    await t.test(name + " in a stored operation", async (t) => {
+      const fixture = await connected(t);
+      const rejected = assert.rejects(fixture.client.readTypedOperation(ids), RpcProtocolError);
+      fixture.respond(await fixture.next(), operation);
+      await rejected;
+    });
+  }
+});
+
 test("typed operation lookup preserves failed finite-answer HTTP evidence and raw usage", async (t) => {
   const fixture = await connected(t);
   const request = { operationId: "typed-failed", sessionId: "typed-session" };
