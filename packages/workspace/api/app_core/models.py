@@ -1559,6 +1559,7 @@ class AgentRunApiOperation(models.Model):
     expiresAt = models.DateTimeField()
     runStatus = models.CharField(max_length=16, default="queued")
     cleanupStatus = models.CharField(max_length=16, default="pending")
+    nextCleanupAt = models.DateTimeField(null=True, blank=True)
     reasonCode = models.CharField(max_length=160, blank=True, default="")
     deliveryLeaseUntil = models.DateTimeField(null=True, blank=True)
     deliveryClosedAt = models.DateTimeField(null=True, blank=True)

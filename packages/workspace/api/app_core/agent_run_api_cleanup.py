@@ -10,6 +10,7 @@ from django.apps import apps
 from django.conf import settings
 from django.db import connection, transaction
 from django.db.models import OuterRef, Q, Subquery
+from django.db.models.functions import Coalesce
 from django.utils import timezone
 
 from . import models
@@ -23,6 +24,7 @@ from .workspace_snapshot_gc import (
 
 logger = logging.getLogger(__name__)
 TERMINAL_STATUSES = {"completed", "failed", "cancelled"}
+CLEANUP_RETRY_DELAY = timedelta(seconds=60)
 
 
 @dataclass
@@ -211,7 +213,20 @@ def _collect_operation(operation_id, dry_run):
         return "cleaned"
 
 
+def _claim_due_operations(due, limit):
+    for _ in range(limit):
+        with transaction.atomic():
+            operation = due.select_for_update(skip_locked=True).first()
+            if operation is None:
+                return
+            operation.nextCleanupAt = timezone.now() + CLEANUP_RETRY_DELAY
+            operation.save(update_fields=["nextCleanupAt"])
+        # Commit the retry time and release the lock before calling Runtime.
+        yield operation
+
+
 def collect_agent_run_api_cleanup(dry_run=False, *, limit=64):
+    started_at = timezone.now()
     report = AgentRunApiCleanupReport([], [], [], [])
     retired = models.AgentRunApiConversation.objects.filter(
         Q(credential__isnull=True) | ~Q(supersededById=""), purgedAt__isnull=True,
@@ -220,13 +235,21 @@ def collect_agent_run_api_cleanup(dry_run=False, *, limit=64):
     due = models.AgentRunApiOperation.objects.exclude(cleanupStatus="completed").filter(
         Q(conversationId="") | Q(sessionId__in=retired.values("sessionId"), pk=Subquery(latest)),
         agentRunId__in=models.AgentRun.objects.filter(status__in=TERMINAL_STATUSES).values("pk"),
-    ).filter(Q(deliveryClosedAt__isnull=False) | Q(deliveryLeaseUntil__lte=timezone.now())).order_by("acceptedAt")
-    for operation in due[:limit]:
+    ).filter(
+        Q(deliveryClosedAt__isnull=False) | Q(deliveryLeaseUntil__lte=started_at),
+    ).alias(
+        cleanupDueAt=Coalesce("nextCleanupAt", "acceptedAt"),
+    ).filter(cleanupDueAt__lte=started_at).order_by("cleanupDueAt", "pk")
+    operations = due[:limit] if dry_run else _claim_due_operations(due, limit)
+    for operation in operations:
         try:
             state = _collect_operation(operation.pk, dry_run)
             getattr(report, state).append(operation.agentRunId)
         except Exception as error:
-            models.AgentRunApiOperation.objects.filter(pk=operation.pk).exclude(cleanupStatus="completed").update(cleanupStatus="failed")
+            if not dry_run:
+                models.AgentRunApiOperation.objects.filter(pk=operation.pk).exclude(
+                    cleanupStatus="completed",
+                ).update(cleanupStatus="failed")
             report.failures.append(operation.agentRunId)
             logger.exception("Agent Run API cleanup failed", extra={"agentRunId": operation.agentRunId, "exceptionType": type(error).__name__})
     if not dry_run:

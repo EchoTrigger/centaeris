@@ -1,20 +1,24 @@
+from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 import hashlib
 import json
 import tempfile
+from threading import get_ident
 import time
 from unittest.mock import patch
+from urllib.error import HTTPError
 import uuid
 
 from django.contrib.auth.models import User
 from django.core.files.base import ContentFile
 from django.core.files.storage import default_storage
-from django.db import connection, IntegrityError, transaction
+from django.db import connection, connections, IntegrityError, transaction
 from django.test import RequestFactory, TransactionTestCase, override_settings
 from django.utils import timezone
 
 from . import models
 from .artifact_publish import publish_artifact
+from .assets import delete_stored_object_for_gc
 from .http.agent_run_api import CreateRunRequest
 from .agent_run_api_cleanup import collect_agent_run_api_cleanup
 from .agent_run_api_credentials import create_credential
@@ -33,46 +37,51 @@ class AgentRunApiCleanupTests(TransactionTestCase):
         workspace = models.Workspace.objects.create(name="API", createdBy=user)
         models.WorkspaceMembership.objects.create(workspace=workspace, user=user, role="owner")
         model = models.ModelConfig.objects.create(displayName="Model")
-        credential, _ = create_credential(user, workspace.pk, model.pk, name="Backend")
-        with patch("app_core.agent_run_api_runs.request_execution_profile", return_value={
-            "schema": "runtime.execution_profile.v1", "imageDigest": "sha256:" + "a" * 64,
-        }), patch("app_core.agent_run_api_runs.schedule_agent_run_lifecycle", return_value="inserted"):
-            self.operation, self.run = accept_run(credential, f"{int(time.time())}.{uuid.uuid4()}",
-                CreateRunRequest(prompt="private input"))
+        self.credential, _ = create_credential(user, workspace.pk, model.pk, name="Backend")
+        self.operation, self.run = self.accept()
         self.runtime = patch("app_core.agent_run_api_cleanup._purge_runtime", side_effect=self.purge_runtime).start()
         self.addCleanup(patch.stopall)
         self.redis = patch("app_core.agent_run_api_cleanup.redis.Redis.from_url").start()
 
+    def accept(self):
+        with patch("app_core.agent_run_api_runs.request_execution_profile", return_value={
+            "schema": "runtime.execution_profile.v1", "imageDigest": "sha256:" + "a" * 64,
+        }), patch("app_core.agent_run_api_runs.schedule_agent_run_lifecycle", return_value="inserted"):
+            return accept_run(self.credential, f"{int(time.time())}.{uuid.uuid4()}",
+                CreateRunRequest(prompt="private input"))
+
     def purge_runtime(self, run):
         self.assertFalse(connection.in_atomic_block, "Runtime must acquire the same Session on its own connection")
 
-    def publish(self, name, content, call="publish-1"):
+    def publish(self, name, content, call="publish-1", *, run=None):
+        run = run if run is not None else self.run
         digest = "sha256:" + hashlib.sha256(content).hexdigest()
-        identity = "pub_" + hashlib.sha256(json.dumps([self.run.pk, call], separators=(",", ":")).encode()).hexdigest()
+        identity = "pub_" + hashlib.sha256(json.dumps([run.pk, call], separators=(",", ":")).encode()).hexdigest()
         body = {"schema": "artifact.publication.v1", "publicationId": identity,
-            "agentRunId": self.run.pk, "authorizationDigest": self.run.authorization.digest,
+            "agentRunId": run.pk, "authorizationDigest": run.authorization.digest,
             "toolCallId": call, "filename": name, "sizeBytes": len(content), "sha256": digest}
         metadata = json.dumps(body, separators=(",", ":")).encode()
         request = RequestFactory().post("/internal/artifacts/publish",
             len(metadata).to_bytes(4, "big") + metadata + content, content_type="application/octet-stream")
         return publish_artifact(request)[1]
 
-    def settle(self, *, no_allocation=False):
+    def settle(self, *, no_allocation=False, accepted_run=None):
+        operation, run = accepted_run if accepted_run is not None else (self.operation, self.run)
         now = timezone.now()
-        models.AgentRun.objects.filter(pk=self.run.pk).update(
+        models.AgentRun.objects.filter(pk=run.pk).update(
             status="cancelled" if no_allocation else "completed", completedAt=now,
             transitionReason="agent_run_cancelled" if no_allocation else "agent_run_completed",
             preAdmissionCancelledAt=now if no_allocation else None,
         )
-        self.operation.deliveryClosedAt = now
-        self.operation.save(update_fields=["deliveryClosedAt"])
+        operation.deliveryClosedAt = now
+        operation.save(update_fields=["deliveryClosedAt"])
         if not no_allocation:
-            models.SessionEnvironment.objects.filter(pk=self.run.environment_id).update(
-                controller_epoch=1, controller_run=self.run, controller_lease_owner="fixture-cleanup",
+            models.SessionEnvironment.objects.filter(pk=run.environment_id).update(
+                controller_epoch=1, controller_run=run, controller_lease_owner="fixture-cleanup",
                 controller_released=True, controller_purpose="cleanup",
             )
-            models.AgentRunEnvironmentRelease.objects.create(agent_run=self.run, environment=self.run.environment,
-                authorization_digest=self.run.authorization.digest, controller_epoch=1,
+            models.AgentRunEnvironmentRelease.objects.create(agent_run=run, environment=run.environment,
+                authorization_digest=run.authorization.digest, controller_epoch=1,
                 controller_lease_digest="sha256:" + hashlib.sha256(
                     b"workspace:environment-controller-lease:v1\0fixture-cleanup").hexdigest())
 
@@ -128,10 +137,91 @@ class AgentRunApiCleanupTests(TransactionTestCase):
     def test_failed_storage_delete_retains_owner_for_retry(self):
         artifact = self.publish("result.docx", b"bytes")
         self.settle()
-        with patch("app_core.agent_run_api_cleanup.delete_stored_object_for_gc", side_effect=OSError("unavailable")):
-            self.assertEqual(collect_agent_run_api_cleanup().failures, [self.run.pk])
+        now = timezone.now()
+        with patch("django.utils.timezone.now", return_value=now):
+            with patch("app_core.agent_run_api_cleanup.delete_stored_object_for_gc", side_effect=OSError("unavailable")):
+                self.assertEqual(collect_agent_run_api_cleanup().failures, [self.run.pk])
+            self.assertEqual(collect_agent_run_api_cleanup().cleaned, [])
         self.assertTrue(models.Session.objects.filter(pk=self.run.session_id).exists())
         self.assertTrue(default_storage.exists(artifact.storageKey))
+        with patch("django.utils.timezone.now", return_value=now + timedelta(seconds=60)):
+            self.assertEqual(collect_agent_run_api_cleanup().cleaned, [self.run.pk])
+
+    def test_bounded_cleanup_advances_past_runtime_refusal_and_storage_failure(self):
+        second = self.accept()
+        third = self.accept()
+        artifact = self.publish("result.docx", b"bytes", run=second[1])
+        self.settle(no_allocation=True)
+        self.settle(accepted_run=second)
+        self.settle(accepted_run=third, no_allocation=True)
+        first_id, second_id, third_id = self.run.pk, second[1].pk, third[1].pk
+        now = timezone.now()
+
+        def runtime_refuses_first(run):
+            self.purge_runtime(run)
+            if run.pk == first_id:
+                raise HTTPError("/internal/agent-runs/api-run-purge", 409, "conflict", None, None)
+
+        def storage_fails_for_second(key):
+            if key == artifact.storageKey:
+                raise OSError("unavailable")
+            delete_stored_object_for_gc(key)
+
+        self.runtime.side_effect = runtime_refuses_first
+        with patch("django.utils.timezone.now", return_value=now), patch(
+            "app_core.agent_run_api_cleanup.delete_stored_object_for_gc", side_effect=storage_fails_for_second,
+        ):
+            self.assertEqual(collect_agent_run_api_cleanup(dry_run=True).planned, [first_id, second_id, third_id])
+            self.runtime.assert_not_called()
+            self.assertEqual(collect_agent_run_api_cleanup(limit=1).blocked, [first_id])
+            self.assertEqual(collect_agent_run_api_cleanup(limit=1).failures, [second_id])
+            self.assertEqual(collect_agent_run_api_cleanup(limit=1).cleaned, [third_id])
+            self.assertEqual(collect_agent_run_api_cleanup(dry_run=True).planned, [])
+        self.assertTrue(default_storage.exists(artifact.storageKey))
+
+        self.runtime.side_effect = self.purge_runtime
+        with patch("django.utils.timezone.now", return_value=now + timedelta(seconds=60)):
+            self.assertEqual(collect_agent_run_api_cleanup(limit=1).cleaned, [first_id])
+            self.assertEqual(collect_agent_run_api_cleanup(limit=1).cleaned, [second_id])
+        self.assertFalse(default_storage.exists(artifact.storageKey))
+        self.assertEqual(
+            [attempt.args[0].pk for attempt in self.runtime.call_args_list],
+            [first_id, second_id, third_id, first_id, second_id],
+        )
+
+    def test_concurrent_collector_does_not_purge_a_reserved_run(self):
+        self.settle(no_allocation=True)
+        primary_thread = get_ident()
+        concurrent_reports = []
+
+        def collect_on_second_connection():
+            try:
+                return collect_agent_run_api_cleanup(limit=1)
+            finally:
+                connections.close_all()
+
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            def purge_runtime(run):
+                self.purge_runtime(run)
+                if get_ident() == primary_thread:
+                    concurrent_reports.append(executor.submit(collect_on_second_connection).result(timeout=10))
+
+            self.runtime.side_effect = purge_runtime
+            report = collect_agent_run_api_cleanup(limit=1)
+
+        self.assertEqual(len(concurrent_reports), 1)
+        concurrent = concurrent_reports[0]
+        self.assertEqual((concurrent.cleaned, concurrent.blocked, concurrent.failures), ([], [], []))
+        self.assertEqual(report.cleaned, [self.run.pk])
+        self.runtime.assert_called_once()
+
+    def test_dry_run_reports_failure_without_updating_operation(self):
+        self.settle(no_allocation=True)
+        with patch("app_core.agent_run_api_cleanup._session_ready", side_effect=OSError("unavailable")):
+            self.assertEqual(collect_agent_run_api_cleanup(dry_run=True).failures, [self.run.pk])
+        self.operation.refresh_from_db()
+        self.assertEqual(self.operation.cleanupStatus, "pending")
+        self.runtime.assert_not_called()
         self.assertEqual(collect_agent_run_api_cleanup().cleaned, [self.run.pk])
 
     def test_interactive_environment_and_release_remain_immutable(self):
