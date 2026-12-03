@@ -87,11 +87,13 @@ if args[0] == "compose":
             services["workspace-general"]["image"] = "built-workspace-general"
             services["runtime"]["depends_on"] = {"workspace-general": {}}
             services["material-worker"] = {"depends_on": {"document-processor": {}}}
-            volumes = {name: {"name": "centaeris-workspace_" + name} for name in ["agent-memory", "material-broker-data", "plugin-data", "postgres-data", "runtime-data", "storage-data", "upload-temp"]}
+            services["rustfs"] = {}
+            services["api-init"] = {"depends_on": {"rustfs": {"condition": "service_started"}}}
+            volumes = {name: {"name": "centaeris-workspace_" + name} for name in ["agent-memory", "artifact-data", "material-broker-data", "plugin-data", "postgres-data", "runtime-data", "storage-data", "upload-temp"]}
             print(json.dumps({"name": "centaeris-workspace", "services": services, "volumes": volumes}))
     elif args[0] == "images":
         print("built-" + args[-1])
-    elif args[0] == "up":
+    elif args[0] == "up" and args[-1] != "rustfs":
         assert helper.is_file(), "startup must use the extracted helper"
         assert helper.read_bytes() == bytes.fromhex(os.environ["GATE_HELPER_HEX"]), "startup must use the helper from the built image"
         assert pathlib.Path(event["socket"]).is_dir()
@@ -107,7 +109,7 @@ if args[0] == "compose":
     elif args[0] == "build" and args[-1] == os.environ["GATE_FAIL"]:
         raise SystemExit(23)
     elif args[0] == "ps" and "--status" in args:
-        print("postgres\nredis\napi\nruntime\nplatform-reconciler\nmaterial-broker\nmaterial-worker\nmaterial-scheduler\ntitle-worker\nweb")
+        print("postgres\nredis\nrustfs\napi\nruntime\nplatform-reconciler\nmaterial-broker\nmaterial-worker\nmaterial-scheduler\ntitle-worker\nweb")
 else:
     event["action"] = args[0]
     record()
@@ -206,7 +208,14 @@ node() { printf '%s\\n' fixture-revision; }
         self.assertLess(actions.index("config"), actions.index("build"))
         self.assertLess(max(i for i, action in enumerate(actions) if action == "build"), actions.index("create"))
         self.assertLess(actions.index("cp"), actions.index("up"))
-        started = next(event for event in events if event["action"] == "up")
+        rustfs_started, started, *_ = [event for event in events if event["action"] == "up"]
+        bucket_init = next(event for event in events if event["action"] == "run")
+        self.assertEqual(rustfs_started["args"][-1], "rustfs")
+        self.assertEqual(bucket_init["args"][-3:], [
+            "api-init", "/app/scripts/workspace/verify-api-deployment.py", "prepare-artifact-bucket",
+        ])
+        self.assertLess(events.index(rustfs_started), events.index(bucket_init))
+        self.assertLess(events.index(bucket_init), events.index(started))
         self.assertIn("--no-build", started["args"])
         self.assertIn("material-worker", started["args"])
         self.assertTrue(any(event["action"] == "ps" and "--status" in event["args"] for event in events))
