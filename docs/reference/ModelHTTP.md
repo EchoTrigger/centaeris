@@ -78,8 +78,15 @@ LF, CRLF and bare CR delimiters, multiline data, split UTF-8, comments mapped to
 provider-waiting events, and errors for incomplete EOF remain covered by tests.
 `[DONE]` is suppressed as data but does not terminate the generic transport:
 providers have different completion protocols. A stream sending `[DONE]` without
-EOF still reaches the existing idle timeout. Protocol-specific early termination
-requires a separate explicit contract change.
+EOF still reaches the existing idle timeout. The OpenAI Responses adapter can
+stop reading after a complete `response.completed` frame supplies a decoded
+response with status `completed`, a nonblank ID matching any previously
+announced response ID, and output. Each item in an output array must have a
+nonblank type. The response must pass the adapter's terminal tool checks and
+carry no incomplete details or error. The transport stops at
+that frame, and normal HTTP status handling, final response validation, usage,
+and timing still apply. Chat Completions continues reading to EOF so usage sent
+after a finish reason is captured.
 
 The parser-only candidate `tokio_sse_codec` 0.0.2 was inspected against these
 contracts. Its field decoder searches for LF, accepts CRLF, but does not accept

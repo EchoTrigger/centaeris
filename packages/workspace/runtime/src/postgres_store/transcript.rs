@@ -2,13 +2,12 @@ use centaeris_core::session::transcript::{
     assemble_transcript_page_from_newest, parse_transcript_projection_source_envelope,
     parse_transcript_rebuild_ledger_fact, rebuild_transcript_generation_v1,
     transcript_event_content_prefix, transcript_event_content_range, transcript_page_before_order,
-    transcript_page_cursor_after_order, transcript_patch_read_result_serialized_bytes,
-    validate_transcript_resume_cursor_read, TranscriptBlockV1, TranscriptCheckpointRefsV1,
-    TranscriptContentRangeReadRequestV1, TranscriptContentRangeV1,
+    transcript_page_cursor_after_order, validate_transcript_resume_cursor_read, TranscriptBlockV1,
+    TranscriptCheckpointRefsV1, TranscriptContentRangeReadRequestV1, TranscriptContentRangeV1,
     TranscriptGenerationRebuildRequestV1, TranscriptGenerationRebuildSourcePortV1,
     TranscriptOrderKeyV1, TranscriptPageReadRequestV1, TranscriptPageReadResultV1,
-    TranscriptPatchReadRequestV1, TranscriptPatchReadResultV1, TranscriptPatchV1,
-    TranscriptPersistentPageQueryWorkV1, TranscriptPersistentPatchQueryWorkV1,
+    TranscriptPatchReadByteBudget, TranscriptPatchReadRequestV1, TranscriptPatchReadResultV1,
+    TranscriptPatchV1, TranscriptPersistentPageQueryWorkV1, TranscriptPersistentPatchQueryWorkV1,
     TranscriptProjectionCheckpointV1, TranscriptProjectionCommitDispositionV1,
     TranscriptProjectionCommitV1, TranscriptProjectionCurrentGenerationV1,
     TranscriptProjectionFrontierV1, TranscriptProjectionGenerationRotationDispositionV1,
@@ -18,9 +17,8 @@ use centaeris_core::session::transcript::{
     TranscriptProjectionStorePort, TranscriptProjectorV1, TranscriptRebuildLedgerFactV1,
     TranscriptRebuildProjectionFactV1, TranscriptResumeCursorV1,
     TRANSCRIPT_PAGE_RESUME_CURSOR_MAX_COUNT, TRANSCRIPT_PATCH_READ_MAX_PATCHES,
-    TRANSCRIPT_PATCH_READ_SERIALIZED_MAX_BYTES, TRANSCRIPT_PATCH_SCHEMA_V1,
-    TRANSCRIPT_PROJECTION_SLICE_MAX_BYTES, TRANSCRIPT_PROJECTION_SLICE_MAX_EVENTS,
-    TRANSCRIPT_PROJECTION_VERSION_V1,
+    TRANSCRIPT_PATCH_SCHEMA_V1, TRANSCRIPT_PROJECTION_SLICE_MAX_BYTES,
+    TRANSCRIPT_PROJECTION_SLICE_MAX_EVENTS, TRANSCRIPT_PROJECTION_VERSION_V1,
 };
 use centaeris_core::session::{parse_wire_record, SequencedSessionRecord};
 use postgres::{GenericClient, Row};
@@ -981,29 +979,21 @@ impl<C: GenericClient> TranscriptProjectionStorePort for PostgresTranscriptStore
                 )
                 .map_err(|error| format!("query transcript projection patches failed: {error}"))?;
             let mut patches = Vec::new();
+            let mut byte_budget = TranscriptPatchReadByteBudget::default();
             let mut rows_read = 0usize;
             let mut has_more = false;
             let row_count = rows.len();
             for (index, row) in rows.into_iter().enumerate() {
                 rows_read = rows_read.saturating_add(1);
                 let patch = commit_row_to_patch(&row)?;
-                let candidate_next = patch.source_high_water.clone();
                 let candidate_has_more = index + 1 < row_count
-                    || candidate_next != request.through_source_high_water;
-                let mut candidate_patches = patches.clone();
-                candidate_patches.push(patch.clone());
-                let candidate = TranscriptPatchReadResultV1 {
-                    patches: candidate_patches,
-                    next_source_high_water: candidate_next,
-                    has_more: candidate_has_more,
-                    work: TranscriptPersistentPatchQueryWorkV1 {
-                        commit_rows_read: rows_read,
-                        raw_event_visits: 0,
-                    },
+                    || patch.source_high_water != request.through_source_high_water;
+                let budget_work = TranscriptPersistentPatchQueryWorkV1 {
+                    commit_rows_read: rows_read + usize::from(candidate_has_more),
+                    raw_event_visits: 0,
                 };
                 if patches.len() >= TRANSCRIPT_PATCH_READ_MAX_PATCHES
-                    || transcript_patch_read_result_serialized_bytes(&candidate)?
-                        > TRANSCRIPT_PATCH_READ_SERIALIZED_MAX_BYTES
+                    || !byte_budget.try_push(&patch, candidate_has_more, budget_work)?
                 {
                     has_more = true;
                     break;

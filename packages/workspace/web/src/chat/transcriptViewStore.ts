@@ -294,6 +294,8 @@ export function createTranscriptViewStore() {
     });
     const stagedBlocks = new Map<string, TranscriptBlock | null>();
     const stagedRevisions = new Map<string, string>();
+    const stagedOverrideIds = new Set<string>();
+    const pushedBlocks = new Map<string, TranscriptBlock>();
     const changed = new Set<string>();
     let nextLive = liveSnapshot;
     let nextLiveTextReplacementBlockId = liveTextReplacementBlockId;
@@ -315,6 +317,7 @@ export function createTranscriptViewStore() {
             if (previous === undefined || previous === null || canonical(previous) !== canonical(item)) {
               throw new Error("conflicting transcript block revision");
             }
+            if (retainPendingLive) pushedBlocks.set(item.blockId, previous);
             continue;
           }
         }
@@ -323,9 +326,9 @@ export function createTranscriptViewStore() {
           throw new Error("transcript block revision changed orderKey");
         }
         if (previous?.body.kind === "notice" || item.body.kind === "notice") noticeAffected = true;
-        if (blocks.has(item.blockId)
+        if (original !== undefined
           && BigInt(item.orderKey.sourceSequence) <= BigInt(identity.sourceHighWater)) {
-          postBaseOverrideIds.add(item.blockId);
+          stagedOverrideIds.add(item.blockId);
         }
         stagedBlocks.set(item.blockId, clone(item));
         stagedRevisions.set(item.blockId, item.blockRevision);
@@ -414,8 +417,16 @@ export function createTranscriptViewStore() {
       if (item === null) {
         blocks.delete(blockId);
         postBaseOverrideIds.delete(blockId);
+        pushedBlocks.delete(blockId);
+      } else {
+        blocks.set(blockId, item);
+        if (stagedOverrideIds.has(blockId)) postBaseOverrideIds.add(blockId);
+        if (retainPendingLive) pushedBlocks.set(blockId, item);
       }
-      else blocks.set(blockId, item);
+    }
+    if (retainPendingLive) {
+      presentationContent.reserve(transcriptNormalContentReferences([...pushedBlocks.values()]));
+      presentationContent.retain(transcriptNormalContentReferences([...blocks.values()]));
     }
     for (const [blockId, revision] of stagedRevisions) revisions.set(blockId, revision);
     blockIds = nextIds;
@@ -574,11 +585,6 @@ export function createTranscriptViewStore() {
       if (expectedEpoch !== viewEpoch) return false;
       presentationContent.reserve(transcriptNormalContentReferences(pushedBlocks));
       presentationContent.retain(transcriptNormalContentReferences([...blocks.values()]));
-      return true;
-    },
-    preparePresentationContent(items: readonly TranscriptBlock[], expectedEpoch: number) {
-      if (expectedEpoch !== viewEpoch) return false;
-      presentationContent.reserve(transcriptNormalContentReferences(items));
       return true;
     },
     applyPresentationContentRange(range: import('./transcriptContract.ts').TranscriptContentRange, expectedEpoch: number) {

@@ -377,6 +377,40 @@ impl TranscriptPatchReadResultV1 {
     }
 }
 
+/// Tracks the compact JSON bytes between the brackets of an accepted patch array.
+#[derive(Default)]
+pub struct TranscriptPatchReadByteBudget {
+    array_content_bytes: usize,
+}
+
+impl TranscriptPatchReadByteBudget {
+    /// Records the patch only if the resulting page fits the serialized byte limit.
+    pub fn try_push(
+        &mut self,
+        patch: &TranscriptPatchV1,
+        has_more: bool,
+        work: TranscriptPersistentPatchQueryWorkV1,
+    ) -> Result<bool, String> {
+        let envelope_bytes =
+            transcript_patch_read_result_serialized_bytes(&TranscriptPatchReadResultV1 {
+                patches: Vec::new(),
+                next_source_high_water: patch.source_high_water.clone(),
+                has_more,
+                work,
+            })?;
+        let patch_bytes = serde_json::to_vec(patch)
+            .map_err(|error| format!("serialize transcript patch read failed: {error}"))?
+            .len();
+        let comma_bytes = usize::from(self.array_content_bytes != 0);
+        let array_content_bytes = self.array_content_bytes + comma_bytes + patch_bytes;
+        if envelope_bytes + array_content_bytes > TRANSCRIPT_PATCH_READ_SERIALIZED_MAX_BYTES {
+            return Ok(false);
+        }
+        self.array_content_bytes = array_content_bytes;
+        Ok(true)
+    }
+}
+
 pub fn transcript_patch_read_result_serialized_bytes(
     result: &TranscriptPatchReadResultV1,
 ) -> Result<usize, String> {

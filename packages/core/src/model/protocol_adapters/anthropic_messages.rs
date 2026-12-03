@@ -252,6 +252,7 @@ impl<T: JsonHttpTransport> ModelClient for AnthropicMessagesModelClient<T> {
                             return SseAttemptProgress {
                                 terminal: true,
                                 terminal_error: Some(error),
+                                ..Default::default()
                             };
                         }
                     };

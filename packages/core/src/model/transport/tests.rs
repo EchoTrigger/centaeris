@@ -169,12 +169,12 @@ async fn logical_request_timings_include_failed_attempts_and_retry_waits() {
         fn execute_sse<'a>(
             &'a self,
             request: &'a JsonHttpRequest,
-            on_data: &'a mut (dyn FnMut(String) + Send),
+            on_data: &'a mut (dyn FnMut(String) -> ControlFlow<()> + Send),
         ) -> JsonHttpFuture<'a> {
             Box::pin(async move {
                 let result = self.execute_json(request).await;
                 if result.is_ok() {
-                    on_data("terminal".into());
+                    let _ = on_data("terminal".into());
                 }
                 result
             })
@@ -195,7 +195,7 @@ async fn logical_request_timings_include_failed_attempts_and_retry_waits() {
                 match execute_sse_with_retries(&transport, &request, started, &mut |_| {
                     SseAttemptProgress {
                         terminal: true,
-                        terminal_error: None,
+                        ..Default::default()
                     }
                 })
                 .await

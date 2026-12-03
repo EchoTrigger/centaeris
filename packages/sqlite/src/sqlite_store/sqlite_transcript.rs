@@ -1,17 +1,16 @@
 use super::*;
 use centaeris_core::session::transcript::{
     assemble_transcript_page_from_newest, transcript_page_before_order,
-    transcript_patch_read_result_serialized_bytes, validate_transcript_resume_cursor_read,
-    TranscriptBlockV1, TranscriptPageReadRequestV1, TranscriptPageReadResultV1,
-    TranscriptPatchReadRequestV1, TranscriptPatchReadResultV1, TranscriptPatchV1,
-    TranscriptPersistentPageQueryWorkV1, TranscriptPersistentPatchQueryWorkV1,
-    TranscriptProjectionCheckpointV1, TranscriptProjectionCommitDispositionV1,
-    TranscriptProjectionCommitV1, TranscriptProjectionCurrentGenerationV1,
-    TranscriptProjectionFrontierV1, TranscriptProjectionGenerationRotationDispositionV1,
-    TranscriptProjectionGenerationRotationV1, TranscriptProjectionGenerationStorePortV1,
-    TranscriptProjectionHeadV1, TranscriptProjectionRecoveryV1, TranscriptProjectionStorePort,
-    TranscriptResumeCursorV1, TRANSCRIPT_PAGE_RESUME_CURSOR_MAX_COUNT,
-    TRANSCRIPT_PATCH_READ_MAX_PATCHES, TRANSCRIPT_PATCH_READ_SERIALIZED_MAX_BYTES,
+    validate_transcript_resume_cursor_read, TranscriptBlockV1, TranscriptPageReadRequestV1,
+    TranscriptPageReadResultV1, TranscriptPatchReadByteBudget, TranscriptPatchReadRequestV1,
+    TranscriptPatchReadResultV1, TranscriptPatchV1, TranscriptPersistentPageQueryWorkV1,
+    TranscriptPersistentPatchQueryWorkV1, TranscriptProjectionCheckpointV1,
+    TranscriptProjectionCommitDispositionV1, TranscriptProjectionCommitV1,
+    TranscriptProjectionCurrentGenerationV1, TranscriptProjectionFrontierV1,
+    TranscriptProjectionGenerationRotationDispositionV1, TranscriptProjectionGenerationRotationV1,
+    TranscriptProjectionGenerationStorePortV1, TranscriptProjectionHeadV1,
+    TranscriptProjectionRecoveryV1, TranscriptProjectionStorePort, TranscriptResumeCursorV1,
+    TRANSCRIPT_PAGE_RESUME_CURSOR_MAX_COUNT, TRANSCRIPT_PATCH_READ_MAX_PATCHES,
     TRANSCRIPT_PATCH_SCHEMA_V1, TRANSCRIPT_PROJECTION_VERSION_V1,
 };
 use rusqlite::{params, OptionalExtension, TransactionBehavior};
@@ -459,6 +458,7 @@ impl TranscriptProjectionStorePort for SqliteRuntimeStore {
                 .map_err(|error| format!("query transcript projection commits failed: {error}"))?;
 
             let mut patches = Vec::new();
+            let mut byte_budget = TranscriptPatchReadByteBudget::default();
             let mut commit_rows_read = 0usize;
             let mut has_more = false;
             for row in rows {
@@ -490,26 +490,16 @@ impl TranscriptProjectionStorePort for SqliteRuntimeStore {
                     removals: Vec::new(),
                 };
                 patch.validate()?;
-                let mut candidate_patches = patches.clone();
-                candidate_patches.push(patch.clone());
-                let candidate = TranscriptPatchReadResultV1 {
-                    next_source_high_water: patch.source_high_water.clone(),
-                    patches: candidate_patches,
-                    has_more: false,
-                    work: TranscriptPersistentPatchQueryWorkV1 {
-                        commit_rows_read,
-                        raw_event_visits: 0,
-                    },
+                let work = TranscriptPersistentPatchQueryWorkV1 {
+                    commit_rows_read,
+                    raw_event_visits: 0,
                 };
-                let candidate_bytes = transcript_patch_read_result_serialized_bytes(&candidate)?;
-                if candidate_bytes > TRANSCRIPT_PATCH_READ_SERIALIZED_MAX_BYTES
-                    && patches.is_empty()
-                {
-                    return Err("transcript patch cannot fit the patch read budget".to_string());
-                }
                 if patches.len() == TRANSCRIPT_PATCH_READ_MAX_PATCHES
-                    || candidate_bytes > TRANSCRIPT_PATCH_READ_SERIALIZED_MAX_BYTES
+                    || !byte_budget.try_push(&patch, false, work)?
                 {
+                    if patches.is_empty() {
+                        return Err("transcript patch cannot fit the patch read budget".to_string());
+                    }
                     has_more = true;
                     break;
                 }

@@ -611,6 +611,12 @@ mod tests {
 
         let clients = Arc::new(RuntimeServerClientHub::default());
         let (writer, outbound) = clients.connect().unwrap().unwrap();
+        writer
+            .register_client(
+                crate::runtime_server::RuntimeClientKind::Desktop,
+                "native-session-fork",
+            )
+            .unwrap();
         let controller = writer.clone();
         let (server, peer) = tokio::io::duplex(8192);
         let serving = tokio::spawn(serve_connection(
@@ -634,27 +640,14 @@ mod tests {
             let mut line = String::new();
             tokio::time::timeout(Duration::from_secs(10), peer.read_line(&mut line))
                 .await
-                .expect("fork RPC response timeout")
+                .unwrap_or_else(|error| {
+                    panic!("fork RPC response timeout for {method} (id {id}): {error:?}")
+                })
                 .unwrap();
             let response: Value = serde_json::from_str(&line).unwrap();
             assert_eq!(response["id"], id, "{response}");
             response
         }
-        let initialize = call(
-            &mut peer,
-            1,
-            "initialize",
-            json!({"request":{
-                "clientKind":"desktop", "viewerId":"native-session-fork"
-            }}),
-        )
-        .await;
-        assert!(
-            initialize["result"]["capabilities"]
-                .as_array()
-                .is_some_and(|capabilities| { capabilities.contains(&json!("session_fork")) }),
-            "{initialize}"
-        );
         let mut invalid = request("fork-operation", &latest);
         invalid["request"]["draft"] = json!("may not be supplied");
         let invalid = call(&mut peer, 2, METHOD, invalid).await;

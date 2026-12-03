@@ -6,6 +6,7 @@ use centaeris_core::model::{
 };
 use futures::StreamExt;
 use std::collections::HashMap;
+use std::ops::ControlFlow;
 use std::time::Duration;
 
 // Wire-buffer safety ceilings, independently bounded per response/line/event.
@@ -55,7 +56,7 @@ impl JsonHttpTransport for ReqwestJsonHttpTransport {
     fn execute_sse<'a>(
         &'a self,
         request: &'a JsonHttpRequest,
-        on_data: &'a mut (dyn FnMut(String) + Send),
+        on_data: &'a mut (dyn FnMut(String) -> ControlFlow<()> + Send),
     ) -> JsonHttpFuture<'a> {
         self.inner.execute_sse(request, on_data)
     }
@@ -107,7 +108,7 @@ impl JsonHttpTransport for ReqwestHttpClient {
     fn execute_sse<'a>(
         &'a self,
         request: &'a JsonHttpRequest,
-        on_data: &'a mut (dyn FnMut(String) + Send),
+        on_data: &'a mut (dyn FnMut(String) -> ControlFlow<()> + Send),
     ) -> JsonHttpFuture<'a> {
         Box::pin(execute_sse_async(
             self.client.clone(),
@@ -142,7 +143,7 @@ async fn execute_json_async(
 async fn execute_sse_async(
     client: reqwest::Client,
     request: JsonHttpRequest,
-    on_data: &mut (dyn FnMut(String) + Send),
+    on_data: &mut (dyn FnMut(String) -> ControlFlow<()> + Send),
 ) -> Result<JsonHttpResponse, TransportError> {
     let started = tokio::time::Instant::now();
     let sse_idle_timeout_ms = request.sse_idle_timeout_ms.max(1);
@@ -196,7 +197,7 @@ async fn execute_sse_async(
         sse_idle_timeout_ms,
         &mut |event| {
             first_event_ms.get_or_insert_with(|| elapsed_ms(started));
-            on_data(event);
+            on_data(event)
         },
     )
     .await?;
@@ -218,7 +219,7 @@ async fn execute_sse_async(
 async fn read_sse_chunks<B: AsRef<[u8]>>(
     chunks: impl futures::Stream<Item = Result<B, TransportError>>,
     sse_idle_timeout_ms: u64,
-    on_data: &mut (dyn FnMut(String) + Send),
+    on_data: &mut (dyn FnMut(String) -> ControlFlow<()> + Send),
 ) -> Result<(), TransportError> {
     let mut decoder = SseDecoder::default();
     futures::pin_mut!(chunks);
@@ -235,9 +236,11 @@ async fn read_sse_chunks<B: AsRef<[u8]>>(
         let Some(bytes) = next_chunk else {
             break;
         };
-        decoder.push(bytes?.as_ref(), on_data)?;
+        if decoder.push(bytes?.as_ref(), on_data)?.is_break() {
+            return Ok(());
+        }
     }
-    decoder.finish(on_data)
+    decoder.finish()
 }
 
 async fn send_with_total_timeout(
@@ -343,6 +346,7 @@ fn response_headers(response: &reqwest::Response) -> HashMap<String, String> {
 struct SseDecoder {
     pending: Vec<u8>,
     scan_from: usize,
+    skip_lf_after_cr: bool,
     data: String,
     has_data: bool,
     read_first_line: bool,
@@ -352,25 +356,30 @@ impl SseDecoder {
     fn push(
         &mut self,
         bytes: &[u8],
-        on_data: &mut (dyn FnMut(String) + Send),
-    ) -> Result<(), TransportError> {
+        on_data: &mut (dyn FnMut(String) -> ControlFlow<()> + Send),
+    ) -> Result<ControlFlow<()>, TransportError> {
         // Drain incrementally: a large network chunk must not create an unbounded
         // pending buffer before the line limit is checked.
         for chunk in bytes.chunks(8192) {
+            let chunk = if std::mem::take(&mut self.skip_lf_after_cr) {
+                chunk.strip_prefix(b"\n").unwrap_or(chunk)
+            } else {
+                chunk
+            };
             self.pending.extend_from_slice(chunk);
-            self.drain(false, on_data)?;
-            let trailing_cr = usize::from(self.pending.last() == Some(&b'\r'));
-            if self.pending.len() > SSE_LINE_MAX_BYTES + trailing_cr {
+            if self.drain(on_data)?.is_break() {
+                return Ok(ControlFlow::Break(()));
+            }
+            if self.pending.len() > SSE_LINE_MAX_BYTES {
                 return Err(TransportError::ResponseTooLarge {
                     max_bytes: SSE_LINE_MAX_BYTES,
                 });
             }
         }
-        Ok(())
+        Ok(ControlFlow::Continue(()))
     }
 
-    fn finish(&mut self, on_data: &mut (dyn FnMut(String) + Send)) -> Result<(), TransportError> {
-        self.drain(true, on_data)?;
+    fn finish(&self) -> Result<(), TransportError> {
         if self.pending.is_empty() && !self.has_data {
             Ok(())
         } else {
@@ -382,9 +391,8 @@ impl SseDecoder {
 
     fn drain(
         &mut self,
-        end_of_stream: bool,
-        on_data: &mut (dyn FnMut(String) + Send),
-    ) -> Result<(), TransportError> {
+        on_data: &mut (dyn FnMut(String) -> ControlFlow<()> + Send),
+    ) -> Result<ControlFlow<()>, TransportError> {
         loop {
             let Some(index) = self
                 .pending
@@ -395,18 +403,22 @@ impl SseDecoder {
                 .map(|offset| self.scan_from + offset)
             else {
                 self.scan_from = self.pending.len();
-                return Ok(());
+                return Ok(ControlFlow::Continue(()));
             };
-            if self.pending[index] == b'\r' && index + 1 == self.pending.len() && !end_of_stream {
-                self.scan_from = index;
-                return Ok(());
-            }
-            let delimiter_bytes =
-                if self.pending[index] == b'\r' && self.pending.get(index + 1) == Some(&b'\n') {
-                    2
-                } else {
-                    1
-                };
+            // CR itself ends the line. Consume an optional paired LF, even if it
+            // arrives in the next chunk.
+            let delimiter_bytes = if self.pending[index] == b'\r' {
+                match self.pending.get(index + 1) {
+                    Some(b'\n') => 2,
+                    Some(_) => 1,
+                    None => {
+                        self.skip_lf_after_cr = true;
+                        1
+                    }
+                }
+            } else {
+                1
+            };
             if index > SSE_LINE_MAX_BYTES {
                 return Err(TransportError::ResponseTooLarge {
                     max_bytes: SSE_LINE_MAX_BYTES,
@@ -415,15 +427,17 @@ impl SseDecoder {
             let line = self.pending[..index].to_vec();
             self.pending.drain(..index + delimiter_bytes);
             self.scan_from = 0;
-            self.process_line(line.as_slice(), on_data)?;
+            if self.process_line(line.as_slice(), on_data)?.is_break() {
+                return Ok(ControlFlow::Break(()));
+            }
         }
     }
 
     fn process_line(
         &mut self,
         line: &[u8],
-        on_data: &mut (dyn FnMut(String) + Send),
-    ) -> Result<(), TransportError> {
+        on_data: &mut (dyn FnMut(String) -> ControlFlow<()> + Send),
+    ) -> Result<ControlFlow<()>, TransportError> {
         let line = if !self.read_first_line {
             self.read_first_line = true;
             line.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(line)
@@ -438,14 +452,13 @@ impl SseDecoder {
                 let data = std::mem::take(&mut self.data);
                 self.has_data = false;
                 if !data.is_empty() && data != "[DONE]" {
-                    on_data(data);
+                    return Ok(on_data(data));
                 }
             }
-            return Ok(());
+            return Ok(ControlFlow::Continue(()));
         }
         if line.starts_with(':') {
-            on_data(provider_waiting_chunk());
-            return Ok(());
+            return Ok(on_data(provider_waiting_chunk()));
         }
         let (field, value) = line.split_once(':').unwrap_or((line, ""));
         if field == "data" {
@@ -462,7 +475,7 @@ impl SseDecoder {
             self.data.push_str(value);
             self.has_data = true;
         }
-        Ok(())
+        Ok(ControlFlow::Continue(()))
     }
 }
 
@@ -557,7 +570,9 @@ mod tests {
                 )
                 .unwrap();
                 let response = if streaming {
-                    client.execute_sse(&request, &mut |_| {}).await
+                    client
+                        .execute_sse(&request, &mut |_| ControlFlow::Continue(()))
+                        .await
                 } else {
                     client.execute_json(&request).await
                 }
@@ -711,13 +726,17 @@ mod tests {
         let mut events = Vec::new();
         let mut decoder = SseDecoder::default();
 
-        decoder
+        assert!(decoder
             .push(
                 b": keep-alive\n\ndata:\n\ndata: {\"id\":\"completion\",\"choices\":[]}\n\ndata: [DONE]\n\n",
-                &mut |event| events.push(event),
+                &mut |event| {
+                    events.push(event);
+                    ControlFlow::Continue(())
+                },
             )
-            .expect("decode SSE events");
-        decoder.finish(&mut |event| events.push(event)).unwrap();
+            .expect("decode SSE events")
+            .is_continue());
+        decoder.finish().unwrap();
 
         assert_eq!(events.len(), 2);
         assert!(events[0].contains(MODEL_PROVIDER_WAITING_STREAM_EVENT_TYPE));
@@ -733,17 +752,21 @@ mod tests {
             for boundary in 0..=wire.len() {
                 let mut events = Vec::new();
                 let mut decoder = SseDecoder::default();
-                decoder
+                assert!(decoder
                     .push(&wire.as_bytes()[..boundary], &mut |event| {
-                        events.push(event)
+                        events.push(event);
+                        ControlFlow::Continue(())
                     })
-                    .expect("decode first byte segment");
-                decoder
+                    .expect("decode first byte segment")
+                    .is_continue());
+                assert!(decoder
                     .push(&wire.as_bytes()[boundary..], &mut |event| {
-                        events.push(event)
+                        events.push(event);
+                        ControlFlow::Continue(())
                     })
-                    .expect("decode second byte segment");
-                decoder.finish(&mut |event| events.push(event)).unwrap();
+                    .expect("decode second byte segment")
+                    .is_continue());
+                decoder.finish().unwrap();
                 assert_eq!(
                     events,
                     vec![format!("{{\"text\":\"你\",\n\"next\":\"好\"}}")],
@@ -756,11 +779,16 @@ mod tests {
     #[test]
     fn sse_decoder_rejects_invalid_utf8_and_incomplete_event() {
         let mut decoder = SseDecoder::default();
-        assert!(decoder.push(b"data: \xff\n\n", &mut |_| {}).is_err());
+        assert!(decoder
+            .push(b"data: \xff\n\n", &mut |_| ControlFlow::Continue(()))
+            .is_err());
 
         let mut decoder = SseDecoder::default();
-        decoder.push(b"data: {}", &mut |_| {}).unwrap();
-        assert!(decoder.finish(&mut |_| {}).is_err());
+        assert!(decoder
+            .push(b"data: {}", &mut |_| ControlFlow::Continue(()))
+            .unwrap()
+            .is_continue());
+        assert!(decoder.finish().is_err());
     }
 
     #[tokio::test(start_paused = true)]
@@ -780,7 +808,10 @@ mod tests {
                 Some((Ok(next), chunks))
             }),
             150,
-            &mut |event| events.push(event),
+            &mut |event| {
+                events.push(event);
+                ControlFlow::Continue(())
+            },
         )
         .await
         .expect("each chunk resets the idle timeout");
@@ -804,7 +835,7 @@ mod tests {
                 Ok("data: late\n\n")
             }),
             150,
-            &mut |_| {},
+            &mut |_| ControlFlow::Continue(()),
         )
         .await
         .expect_err("an idle stream must time out");
@@ -858,7 +889,8 @@ mod tests {
         let mut events = Vec::new();
 
         let response = execute_sse_async(reqwest::Client::new(), request, &mut |event| {
-            events.push(event)
+            events.push(event);
+            ControlFlow::Continue(())
         })
         .await
         .expect("deliver keep-alive and terminal events over HTTP");
