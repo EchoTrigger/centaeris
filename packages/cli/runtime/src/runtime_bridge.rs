@@ -208,6 +208,7 @@ mod tests {
         assert_eq!(response.runtime, "centaeris-runtime");
         assert_eq!(response.protocol, "centaeris.runtime");
         assert_eq!(response.protocol_version, 1);
+        assert!(response.capabilities.contains(&"session_fork"));
         assert!(response.projections.contains(&"session_event"));
         assert_eq!(response.build_id, format!("sha256:{}", "a".repeat(64)));
         assert_eq!(
