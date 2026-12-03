@@ -12,6 +12,7 @@ use centaeris_model_http::{build_model_http_client, ReqwestJsonHttpTransport};
 use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::ops::ControlFlow;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc, Mutex, OnceLock,
@@ -448,7 +449,7 @@ impl JsonHttpTransport for FencedTransport<'_> {
     fn execute_sse<'a>(
         &'a self,
         request: &'a JsonHttpRequest,
-        on_data: &'a mut (dyn FnMut(String) + Send),
+        on_data: &'a mut (dyn FnMut(String) -> ControlFlow<()> + Send),
     ) -> JsonHttpFuture<'a> {
         Box::pin(async move {
             let request = self.authorize(request).await?;

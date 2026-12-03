@@ -401,3 +401,29 @@ class AgentRunApiCredentialUpgradeTests(TransactionTestCase):
             pending = upgraded.get_model("app_core", "OneShotOperation").objects.using(alias).get()
             self.assertEqual(pending.cleanupStatus, "pending")
             self.assertIsNone(pending.credential_id)
+
+
+class AgentRunApiCleanupUpgradeTests(TransactionTestCase):
+    serialized_rollback = True
+
+    def test_existing_cleanup_receipt_has_no_retry_delay_after_upgrade(self):
+        previous = [("app_core", "0065_self_deliverable_receipts")]
+        target = [("app_core", "0066_agent_run_api_next_cleanup_at")]
+        now = timezone.now()
+        with isolated_migration_database(previous) as database:
+            alias = database.alias
+            executor = MigrationExecutor(database)
+            old = executor.loader.project_state(previous).apps.get_model("app_core", "AgentRunApiOperation")
+            operation = old.objects.using(alias).create(
+                operationId="cleanup", requestDigest="b" * 64, agentRunId="run_before_upgrade",
+                sessionId="session_before_upgrade", deadlineAt=now, expiresAt=now + timedelta(hours=24),
+                cleanupStatus="failed", deliveryClosedAt=now,
+            )
+
+            executor.migrate(target)
+            upgraded = executor.loader.project_state(target).apps.get_model("app_core", "AgentRunApiOperation")
+            receipt = upgraded.objects.using(alias).get(pk=operation.pk)
+            self.assertIsNone(receipt.nextCleanupAt)
+            self.assertEqual(receipt.acceptedAt, operation.acceptedAt)
+            self.assertEqual(receipt.cleanupStatus, "failed")
+            self.assertEqual(receipt.deliveryClosedAt, now)

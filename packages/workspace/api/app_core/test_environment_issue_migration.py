@@ -31,6 +31,7 @@ class EnvironmentIssueMigrationTests(TransactionTestCase):
                 before = {name: list(manager(name).order_by("pk").values()) for name in names}
 
                 executor = MigrationExecutor(database)
+                self.assertNotIn("app_core", executor.loader.detect_conflicts())
                 targets = executor.loader.graph.leaf_nodes("app_core")
                 self.assertEqual(len(targets), 1)
                 executor.migrate(targets)

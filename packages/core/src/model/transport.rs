@@ -1,4 +1,5 @@
 use super::*;
+use std::ops::ControlFlow;
 use std::sync::Arc;
 
 /// A JSON document encoded once; clones share the same owned text allocation.
@@ -188,10 +189,12 @@ pub type JsonHttpFuture<'a> =
 pub trait JsonHttpTransport: Send + Sync {
     fn execute_json<'a>(&'a self, request: &'a JsonHttpRequest) -> JsonHttpFuture<'a>;
 
+    /// Streams SSE frames until EOF or the callback returns `ControlFlow::Break(())`.
+    /// A callback-directed stop completes the HTTP attempt with its observed response.
     fn execute_sse<'a>(
         &'a self,
         request: &'a JsonHttpRequest,
-        _on_data: &'a mut (dyn FnMut(String) + Send),
+        _on_data: &'a mut (dyn FnMut(String) -> ControlFlow<()> + Send),
     ) -> JsonHttpFuture<'a> {
         self.execute_json(request)
     }
@@ -380,6 +383,7 @@ pub(super) enum SseAttemptEvent {
 pub(super) struct SseAttemptProgress {
     pub(super) terminal: bool,
     pub(super) terminal_error: Option<ModelClientError>,
+    pub(super) stop_after_frame: bool,
 }
 
 pub(super) async fn execute_sse_with_retries<T: JsonHttpTransport>(
@@ -398,15 +402,18 @@ pub(super) async fn execute_sse_with_retries<T: JsonHttpTransport>(
         let result = transport
             .execute_sse(request, &mut |chunk| {
                 if terminal_error.is_some() {
-                    return;
+                    return ControlFlow::Continue(());
                 }
                 let progress = on_event(SseAttemptEvent::Data {
                     attempt: attempt.saturating_add(1),
                     frame: chunk,
                 });
                 terminal |= progress.terminal;
-                if terminal_error.is_none() && progress.terminal_error.is_some() {
-                    terminal_error = progress.terminal_error;
+                terminal_error = progress.terminal_error;
+                if progress.stop_after_frame && terminal_error.is_none() {
+                    ControlFlow::Break(())
+                } else {
+                    ControlFlow::Continue(())
                 }
             })
             .await;

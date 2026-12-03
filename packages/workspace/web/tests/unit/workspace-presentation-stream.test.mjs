@@ -19,11 +19,11 @@ const block = (text = 'Committed answer', content = { inlineContent: text, sourc
   blockId: 'answer', blockRevision: '1', orderKey: { sourceSequence: '1', ordinal: 0 },
   body: { kind: 'assistantText', content, status: 'completed' },
 });
-const patches = (blocks, generation = 'generation') => ({
+const patches = (blocks, water = '1', generation = 'generation') => ({
   schema: 'transcript.patch.page.v1', sessionId: 'session', projectionVersion: 'transcript.projection.v1',
-  projectionGeneration: generation, throughSourceHighWater: '1', nextSourceHighWater: '1', hasMore: false,
+  projectionGeneration: generation, throughSourceHighWater: water, nextSourceHighWater: water, hasMore: false,
   patches: [{ schema: 'transcript.patch.v1', sessionId: 'session', projectionVersion: 'transcript.projection.v1',
-    projectionGeneration: generation, sourceHighWater: '1', streamId: 'workspace-transcript.v1', appliedCursor: '1',
+    projectionGeneration: generation, sourceHighWater: water, streamId: 'workspace-transcript.v1', appliedCursor: water,
     upserts: blocks, removals: [] }],
 });
 const checkpoint = (water = '0', generation = 'generation', status = 'running') => ({
@@ -163,10 +163,92 @@ test('failed application never advances the resume cursor and replay remains ide
   await controller.acceptWithBackpressure(entry('patches', { page: patches([block()]) }));
   await controller.acceptWithBackpressure(entry('checkpoint', checkpoint('1'), 'applied:1'));
   await controller.whenIdle();
-  const conflict = entry('patches', { page: { ...patches([block('Conflicting same revision')]), throughSourceHighWater: '2', nextSourceHighWater: '2', patches: [{ ...patches([block()]).patches[0], sourceHighWater: '2', appliedCursor: '2', upserts: [block('Conflicting same revision')] }] } });
+  const conflict = entry('patches', { page: patches([block('Conflicting same revision')], '2') });
   await assert.rejects(controller.acceptWithBackpressure(conflict));
   assert.equal(controller.lastCursor, 'applied:1');
   assert.equal(store.getBlockSnapshot('answer').body.content.inlineContent, 'Committed answer');
+});
+
+async function rejectedPatchWithLoadedHistory() {
+  const { store, controller } = fixture();
+  const older = { ...block('Older answer'), blockId: 'older' };
+  const tail = { ...block(), orderKey: { sourceSequence: '2', ordinal: 0 } };
+  await controller.acceptWithBackpressure(entry('snapshot', {
+    page: { ...page([tail], '2'), olderCursor: 'older-page', hasOlder: true },
+  }));
+  store.prependPage(page([older], '2'), store.getListSnapshot().viewEpoch);
+  const applied = entry('checkpoint', checkpoint('2'), 'applied:2');
+  await controller.acceptWithBackpressure(applied);
+
+  const reference = { refId: 'session-event:older', revision: '2', byteLength: '3' };
+  const replacement = {
+    ...older, blockRevision: '2',
+    body: { ...older.body, content: { inlineContent: null, sourceRef: reference } },
+  };
+  const conflict = entry('patches', { page: patches([replacement, { ...tail, blockId: 'collision' }], '3') });
+  await assert.rejects(controller.acceptWithBackpressure(readPresentationSseBlock(wire([conflict]), identity)),
+    /conflicting transcript block orderKey/);
+  assert.deepEqual(store.getBlockSnapshot(older.blockId), older);
+  assert.deepEqual(store.getListSnapshot().blockIds, ['older', 'answer']);
+  assert.equal(store.getListSnapshot().appliedSourceHighWater, '2');
+  assert.equal(controller.lastCursor, 'applied:2');
+  return { store, controller, applied, reference, replacement };
+}
+
+test('a rejected patch leaves the acknowledged view ready and allows a valid retry', async () => {
+  const { store, controller, applied, reference, replacement } = await rejectedPatchWithLoadedHistory();
+  assert.equal(store.presentationContentReady(), true);
+  assert.equal(store.getPresentationContentSnapshot(reference), null);
+  await controller.acceptWithBackpressure(applied);
+
+  const content = entry('content', { range: {
+    schema: 'transcript.content.range.v1', sessionId: 'session', projectionVersion: 'transcript.projection.v1',
+    projectionGeneration: 'generation', ...reference, startOffset: '0', endOffset: '3', content: 'new', hasMore: false,
+  } });
+  await assert.rejects(controller.acceptWithBackpressure(content), /no owning block/);
+
+  const contentOnPublication = [];
+  const unsubscribe = store.subscribeBlock(replacement.blockId, () => {
+    contentOnPublication.push(store.getPresentationContentSnapshot(reference));
+  });
+  await controller.acceptWithBackpressure(entry('patches', { page: patches([replacement], '3') }));
+  unsubscribe();
+  assert.deepEqual(contentOnPublication, [{ content: '', complete: false, limited: false }]);
+  await assert.rejects(controller.acceptWithBackpressure(entry('checkpoint', checkpoint('3'), 'applied:3')),
+    /checkpoint content is not applied/);
+  assert.equal(controller.lastCursor, 'applied:2');
+  await controller.acceptWithBackpressure(content);
+  await controller.acceptWithBackpressure(entry('checkpoint', checkpoint('3'), 'applied:3'));
+  assert.equal(store.getPresentationContentSnapshot(reference).content, 'new');
+  assert.equal(controller.lastCursor, 'applied:3');
+
+  store.releaseLoadedHistory();
+  assert.deepEqual(store.getBlockSnapshot(replacement.blockId), replacement);
+});
+
+test('a rejected patch does not prevent releasing loaded history', async () => {
+  const { store } = await rejectedPatchWithLoadedHistory();
+  store.releaseLoadedHistory();
+  assert.deepEqual(store.getListSnapshot().blockIds, ['answer']);
+  assert.equal(store.getBlockSnapshot('older'), null);
+});
+
+test('an exact patch replay can deliver referenced content for an already loaded block', async () => {
+  const store = createTranscriptViewStore();
+  const reference = { refId: 'session-event:answer', revision: '1', byteLength: '3' };
+  const answer = block('', { inlineContent: null, sourceRef: reference });
+  store.openTail({ ...page([answer], '1'), resumeCursors: [{ streamId: 'workspace-transcript.v1', cursor: '0' }] });
+  const controller = new WorkspacePresentationController({ ...identity, store });
+  assert.equal(store.getPresentationContentSnapshot(reference), null);
+
+  await controller.acceptWithBackpressure(entry('patches', { page: patches([answer]) }));
+  await controller.acceptWithBackpressure(entry('content', { range: {
+    schema: 'transcript.content.range.v1', sessionId: 'session', projectionVersion: 'transcript.projection.v1',
+    projectionGeneration: 'generation', ...reference, startOffset: '0', endOffset: '3', content: 'abc', hasMore: false,
+  } }));
+  await controller.acceptWithBackpressure(entry('checkpoint', checkpoint('1'), 'applied:1'));
+  assert.equal(store.getPresentationContentSnapshot(reference).content, 'abc');
+  assert.equal(controller.lastCursor, 'applied:1');
 });
 
 test('reset preserves readable history until a valid replacement snapshot applies', async () => {

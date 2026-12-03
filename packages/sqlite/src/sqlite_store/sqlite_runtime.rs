@@ -315,15 +315,21 @@ impl AgentRuntimeSnapshotStorePort for SqliteRuntimeStore {
             .map_err(|_| "session_history_cursor_out_of_range".to_string())?
             .unwrap_or(i64::MAX);
         self.with_conn(|conn| {
-            let mut statement = conn.prepare(
-                "SELECT h.position,e.entry_json FROM session_message_history_heads h
-                 JOIN session_message_history_entries e ON e.session_id=h.session_id AND e.record_id=h.current_record_id
-                 WHERE h.session_id=?1 AND h.position<?2 AND h.retired=0
-                 AND (?3=0 OR h.is_original_user_request=1)
-                 ORDER BY h.position DESC LIMIT ?4"
-            ).map_err(|error| error.to_string())?;
-            let rows = statement.query_map(params![session_id, before,
-                i64::from(selection == SessionHistorySelectionV1::OriginalUserRequests), limit as i64],
+            let sql = match selection {
+                SessionHistorySelectionV1::All =>
+                    "SELECT h.position,e.entry_json FROM session_message_history_heads h
+                     JOIN session_message_history_entries e ON e.session_id=h.session_id AND e.record_id=h.current_record_id
+                     WHERE h.session_id=?1 AND h.position<?2 AND h.retired=0
+                     ORDER BY h.position DESC LIMIT ?3",
+                SessionHistorySelectionV1::OriginalUserRequests =>
+                    "SELECT h.position,e.entry_json FROM session_message_history_heads h
+                     JOIN session_message_history_entries e ON e.session_id=h.session_id AND e.record_id=h.current_record_id
+                     WHERE h.session_id=?1 AND h.position<?2 AND h.retired=0
+                     AND h.is_original_user_request=1
+                     ORDER BY h.position DESC LIMIT ?3",
+            };
+            let mut statement = conn.prepare(sql).map_err(|error| error.to_string())?;
+            let rows = statement.query_map(params![session_id, before, limit as i64],
                 |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)))
                 .map_err(|error| error.to_string())?;
             rows.map(|row| {

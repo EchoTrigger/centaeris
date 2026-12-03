@@ -21,33 +21,8 @@ async fn response_server(status: u16, content_type: &str, body: String, extra: S
     let content_type = content_type.to_string();
     tokio::spawn(async move {
         let (mut socket, _) = listener.accept().await.unwrap();
-        let mut wire = Vec::new();
-        while !wire.windows(4).any(|bytes| bytes == b"\r\n\r\n") {
-            let mut chunk = [0; 1024];
-            let count = socket.read(&mut chunk).await.unwrap();
-            if count == 0 {
-                return;
-            }
-            wire.extend_from_slice(&chunk[..count]);
-        }
-        let header_end = wire
-            .windows(4)
-            .position(|bytes| bytes == b"\r\n\r\n")
-            .unwrap()
-            + 4;
-        let content_length = String::from_utf8_lossy(&wire[..header_end])
-            .lines()
-            .filter_map(|line| line.split_once(':'))
-            .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
-            .map(|(_, value)| value.trim().parse::<usize>().unwrap())
-            .unwrap_or(0);
-        while wire.len() < header_end + content_length {
-            let mut chunk = [0; 1024];
-            let count = socket.read(&mut chunk).await.unwrap();
-            if count == 0 {
-                return;
-            }
-            wire.extend_from_slice(&chunk[..count]);
+        if !read_model_request(&mut socket).await {
+            return;
         }
         let headers = format!("HTTP/1.1 {status} test\r\nContent-Type: {content_type}\r\nConnection: close\r\n{extra}\r\n");
         if socket.write_all(headers.as_bytes()).await.is_ok() {
@@ -57,8 +32,40 @@ async fn response_server(status: u16, content_type: &str, body: String, extra: S
     format!("http://{address}/model")
 }
 
+async fn read_model_request(socket: &mut tokio::net::TcpStream) -> bool {
+    let mut wire = Vec::new();
+    while !wire.windows(4).any(|bytes| bytes == b"\r\n\r\n") {
+        let mut chunk = [0; 1024];
+        let count = socket.read(&mut chunk).await.unwrap();
+        if count == 0 {
+            return false;
+        }
+        wire.extend_from_slice(&chunk[..count]);
+    }
+    let header_end = wire
+        .windows(4)
+        .position(|bytes| bytes == b"\r\n\r\n")
+        .unwrap()
+        + 4;
+    let content_length = String::from_utf8_lossy(&wire[..header_end])
+        .lines()
+        .filter_map(|line| line.split_once(':'))
+        .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+        .map(|(_, value)| value.trim().parse::<usize>().unwrap())
+        .unwrap_or(0);
+    while wire.len() < header_end + content_length {
+        let mut chunk = [0; 1024];
+        let count = socket.read(&mut chunk).await.unwrap();
+        if count == 0 {
+            return false;
+        }
+        wire.extend_from_slice(&chunk[..count]);
+    }
+    true
+}
+
 #[tokio::test]
-async fn responses_adapter_streams_directly_over_the_shared_transport() {
+async fn responses_adapter_completes_without_http_body_eof() {
     use centaeris_core::model::prepared_prompt::{
         ModelMessageRoleV1, ModelMessageV1, PreparedPromptV1,
     };
@@ -68,19 +75,30 @@ async fn responses_adapter_streams_directly_over_the_shared_transport() {
     };
     use centaeris_core::tool::ModelToolChoice;
 
-    let endpoint = response_server(
-        200,
-        "text/event-stream",
-        concat!(
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}/model", listener.local_addr().unwrap());
+    let (release, released) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        assert!(read_model_request(&mut socket).await);
+        let body = concat!(
             "data: {\"type\":\"response.output_text.delta\",\"delta\":\"ok\"}\n\n",
             "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"direct-fixture\",",
             "\"status\":\"completed\",\"output_text\":\"ok\",\"usage\":{\"input_tokens\":8,",
             "\"output_tokens\":2,\"total_tokens\":10}}}\n\n",
-        )
-        .into(),
-        String::new(),
-    )
-    .await;
+        );
+        let wire = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{body}\r\n",
+            body.len()
+        );
+        socket.write_all(wire.as_bytes()).await.unwrap();
+        // Hold the socket open without the terminating HTTP chunk until the client returns.
+        tokio::select! {
+            biased;
+            second = listener.accept() => panic!("unexpected second dispatch: {second:?}"),
+            _ = released => {}
+        }
+    });
     let mut providers = ModelProviderRegistry::new();
     let mut fixture = providers.get("openai.default").unwrap().clone();
     fixture.provider_key = "fixture.responses".into();
@@ -92,9 +110,13 @@ async fn responses_adapter_streams_directly_over_the_shared_transport() {
     providers.insert_user_defined(fixture);
 
     let session_id = "direct-session";
-    let transport =
-        ReqwestJsonHttpTransport::for_session(session_id, &provider_id, build_model_http_client)
-            .expect("construct direct model transport");
+    let transport = ReqwestJsonHttpTransport::for_session(session_id, &provider_id, || {
+        reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .map_err(|error| error.to_string())
+    })
+    .expect("construct direct model transport");
     let request = ModelClientRequest {
         session_id: session_id.into(),
         turn_id: "direct-turn".into(),
@@ -129,9 +151,18 @@ async fn responses_adapter_streams_directly_over_the_shared_transport() {
     };
     let client = OpenAiResponsesModelClient::new(providers, transport);
     let mut events = Vec::new();
-    let response = client
-        .generate_stream(&request, &mut |event| events.push(event))
+    let result = tokio::time::timeout(
+        Duration::from_secs(2),
+        client.generate_stream(&request, &mut |event| events.push(event)),
+    )
+    .await;
+    drop(release);
+    tokio::time::timeout(Duration::from_secs(2), server)
         .await
+        .expect("loopback response server did not finish")
+        .unwrap();
+    let response = result
+        .expect("completed SSE frame must return while the HTTP body is open")
         .expect("stream from the local provider fixture");
 
     assert_eq!(
@@ -140,10 +171,30 @@ async fn responses_adapter_streams_directly_over_the_shared_transport() {
     );
     assert_eq!(response.provider_attempts, 1);
     assert_eq!(response.generate_result.content, "ok");
+    assert_eq!(response.generate_result.input_tokens, Some(8));
     assert_eq!(response.generate_result.total_tokens, Some(10));
-    assert!(events.iter().any(
-        |event| matches!(event, ModelClientStreamEvent::Token { content } if content == "ok")
-    ));
+    let timings = response.request_timings.unwrap();
+    assert_eq!(timings.attempts.len(), 1);
+    assert_eq!(timings.attempts[0].status_code, Some(200));
+    let transport_timings = timings.attempts[0].transport.unwrap();
+    let first_event_ms = transport_timings.first_event_ms.unwrap();
+    assert!(transport_timings.headers_wait_ms <= first_event_ms);
+    assert!(first_event_ms <= transport_timings.total_ms);
+    let text: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            ModelClientStreamEvent::Token { content } => Some(content.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(text, ["ok"]);
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(event, ModelClientStreamEvent::Done { .. }))
+            .count(),
+        1,
+    );
 }
 
 #[tokio::test]
@@ -170,7 +221,9 @@ async fn redirects_never_reach_another_server_with_model_credentials() {
             // from a short response deadline (which can include admission wait).
             let exchange = async {
                 if streaming {
-                    transport.execute_sse(&req, &mut |_| {}).await
+                    transport
+                        .execute_sse(&req, &mut |_| ControlFlow::Continue(()))
+                        .await
                 } else {
                     transport.execute_json(&req).await
                 }
@@ -219,11 +272,13 @@ async fn sse_success_requires_event_stream_media_type() {
     for content_type in ["text/html", "application/json", "text/event-streamish"] {
         let url = response_server(200, content_type, "data: bad\n\n".into(), String::new()).await;
         assert!(
-            execute_sse_async(reqwest::Client::new(), request(url), &mut |_| {})
-                .await
-                .unwrap_err()
-                .to_string()
-                .contains("Content-Type")
+            execute_sse_async(reqwest::Client::new(), request(url), &mut |_| {
+                ControlFlow::Continue(())
+            })
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("Content-Type")
         );
     }
     let url = response_server(
@@ -235,7 +290,8 @@ async fn sse_success_requires_event_stream_media_type() {
     .await;
     let mut events = Vec::new();
     execute_sse_async(reqwest::Client::new(), request(url), &mut |event| {
-        events.push(event)
+        events.push(event);
+        ControlFlow::Continue(())
     })
     .await
     .unwrap();
@@ -254,7 +310,10 @@ async fn model_json_and_sse_error_bodies_are_bounded() {
             )
             .await;
             let result = if streaming {
-                execute_sse_async(reqwest::Client::new(), request(url), &mut |_| {}).await
+                execute_sse_async(reqwest::Client::new(), request(url), &mut |_| {
+                    ControlFlow::Continue(())
+                })
+                .await
             } else {
                 execute_json_async(reqwest::Client::new(), request(url)).await
             };
@@ -290,7 +349,9 @@ async fn declared_oversized_body_is_rejected_without_waiting_for_body_bytes() {
 fn sse_limits_unterminated_lines() {
     let mut decoder = SseDecoder::default();
     assert!(decoder
-        .push(&vec![b'x'; 16 * 1024 * 1024 + 1], &mut |_| {})
+        .push(&vec![b'x'; 16 * 1024 * 1024 + 1], &mut |_| {
+            ControlFlow::Continue(())
+        })
         .unwrap_err()
         .to_string()
         .contains("body exceeds"));
@@ -300,9 +361,9 @@ fn sse_limits_unterminated_lines() {
 fn sse_limits_multiline_event_without_blank_delimiter() {
     let mut decoder = SseDecoder::default();
     let line = format!("data: {}\n", "x".repeat(64 * 1024));
-    let mut result = Ok(());
+    let mut result = Ok(ControlFlow::Continue(()));
     for _ in 0..257 {
-        result = decoder.push(line.as_bytes(), &mut |_| {});
+        result = decoder.push(line.as_bytes(), &mut |_| ControlFlow::Continue(()));
         if result.is_err() {
             break;
         }
@@ -316,13 +377,19 @@ fn sse_ignores_one_leading_bom_at_every_byte_split() {
     for split in 0..=wire.len() {
         let mut decoder = SseDecoder::default();
         let mut events = Vec::new();
-        decoder
-            .push(&wire[..split], &mut |event| events.push(event))
-            .unwrap();
-        decoder
-            .push(&wire[split..], &mut |event| events.push(event))
-            .unwrap();
-        decoder.finish(&mut |event| events.push(event)).unwrap();
+        let mut on_data = |event| {
+            events.push(event);
+            ControlFlow::Continue(())
+        };
+        assert!(decoder
+            .push(&wire[..split], &mut on_data)
+            .unwrap()
+            .is_continue());
+        assert!(decoder
+            .push(&wire[split..], &mut on_data)
+            .unwrap()
+            .is_continue());
+        decoder.finish().unwrap();
         assert_eq!(events, ["hello"], "split={split}");
     }
 }
@@ -331,13 +398,15 @@ fn push_line_with_split_delimiters(
     decoder: &mut SseDecoder,
     line: &[u8],
     delimiter: &str,
-    on_data: &mut (dyn FnMut(String) + Send),
+    on_data: &mut (dyn FnMut(String) -> ControlFlow<()> + Send),
 ) -> Result<(), TransportError> {
     for chunk in line.chunks(4093) {
-        decoder.push(chunk, on_data)?;
+        assert!(decoder.push(chunk, on_data)?.is_continue());
     }
     for byte in delimiter.as_bytes() {
-        decoder.push(std::slice::from_ref(byte), on_data)?;
+        assert!(decoder
+            .push(std::slice::from_ref(byte), on_data)?
+            .is_continue());
     }
     Ok(())
 }
@@ -352,6 +421,7 @@ fn sse_accepts_exact_line_budget_and_rejects_overflow_with_split_delimiters() {
             let mut on_data = |event: String| {
                 assert_eq!(event.len(), line_bytes - "data: ".len());
                 delivered += 1;
+                ControlFlow::Continue(())
             };
             let result = push_line_with_split_delimiters(
                 &mut decoder,
@@ -362,7 +432,7 @@ fn sse_accepts_exact_line_budget_and_rejects_overflow_with_split_delimiters() {
             .and_then(|()| {
                 push_line_with_split_delimiters(&mut decoder, b"", delimiter, &mut on_data)
             })
-            .and_then(|()| decoder.finish(&mut on_data));
+            .and_then(|()| decoder.finish());
             if line_bytes == BODY_LIMIT_BYTES {
                 result.unwrap();
                 assert_eq!(delivered, 1, "delimiter={delimiter:?}");
@@ -388,6 +458,7 @@ fn sse_accepts_exact_multiline_event_budget_and_rejects_overflow_before_delivery
                 assert_eq!(event.len(), event_bytes);
                 assert_eq!(event.as_bytes()[first_data_bytes], b'\n');
                 delivered += 1;
+                ControlFlow::Continue(())
             };
             let result = push_line_with_split_delimiters(
                 &mut decoder,
@@ -406,7 +477,7 @@ fn sse_accepts_exact_multiline_event_budget_and_rejects_overflow_before_delivery
             .and_then(|()| {
                 push_line_with_split_delimiters(&mut decoder, b"", delimiter, &mut on_data)
             })
-            .and_then(|()| decoder.finish(&mut on_data));
+            .and_then(|()| decoder.finish());
             if event_bytes == BODY_LIMIT_BYTES {
                 result.unwrap();
                 assert_eq!(delivered, 1, "delimiter={delimiter:?}");
@@ -430,18 +501,45 @@ fn sse_allows_cumulative_stream_larger_than_individual_event_budget() {
             assert_eq!(event.len(), event_bytes);
             delivered_bytes += event.len();
             delivered_events += 1;
+            ControlFlow::Continue(())
         };
         push_line_with_split_delimiters(&mut decoder, line.as_bytes(), "\r\n", &mut on_data)
             .unwrap();
         push_line_with_split_delimiters(&mut decoder, b"", "\r\n", &mut on_data).unwrap();
     }
-    decoder
-        .finish(&mut |_| panic!("all complete events already delivered"))
-        .unwrap();
+    decoder.finish().unwrap();
     assert_eq!(delivered_events, 4);
     assert_eq!(delivered_bytes, 20 * 1024 * 1024);
     assert!(delivered_bytes > BODY_LIMIT_BYTES);
 }
+#[tokio::test(start_paused = true)]
+async fn callback_stop_skips_remaining_bytes_in_the_same_sse_chunk() {
+    let chunks = futures::stream::once(async { Ok(b"data: complete\n\ndata: \xff\n\n") })
+        .chain(futures::stream::pending());
+    let mut events = Vec::new();
+    read_sse_chunks(chunks, 150, &mut |event| {
+        events.push(event);
+        ControlFlow::Break(())
+    })
+    .await
+    .expect("a callback stop skips malformed data after the accepted event");
+    assert_eq!(events, ["complete"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn callback_stop_does_not_wait_for_an_optional_lf_after_cr() {
+    let chunks =
+        futures::stream::iter([Ok("data: complete\r"), Ok("\r")]).chain(futures::stream::pending());
+    let mut events = Vec::new();
+    read_sse_chunks(chunks, 150, &mut |event| {
+        events.push(event);
+        ControlFlow::Break(())
+    })
+    .await
+    .expect("bare CR completes the frame before the next body read");
+    assert_eq!(events, ["complete"]);
+}
+
 #[tokio::test(start_paused = true)]
 async fn done_without_eof_keeps_existing_idle_timeout_contract() {
     let chunks =
@@ -465,7 +563,10 @@ async fn transport_timings_distinguish_headers_sse_events_and_body_completion() 
     let response = execute_sse_async(
         reqwest::Client::builder().no_proxy().build().unwrap(),
         request(url),
-        &mut |event| events.push(event),
+        &mut |event| {
+            events.push(event);
+            ControlFlow::Continue(())
+        },
     )
     .await
     .unwrap();

@@ -60,6 +60,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::fmt::{Display, Formatter};
+use std::ops::ControlFlow;
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -209,7 +210,6 @@ struct LiveTextAccumulator {
     journal_root: PathBuf,
     journal: Option<LiveTextJournal>,
     pending_operations: Vec<LiveTextOperation>,
-    pending_payloads: Vec<serde_json::Value>,
     content: String,
     last_flush: Option<Instant>,
 }
@@ -227,7 +227,6 @@ impl LiveTextAccumulator {
             journal_root: user_data_layout::runtime_live_text_journal_dir_path(),
             journal: None,
             pending_operations: Vec::new(),
-            pending_payloads: Vec::new(),
             content: String::new(),
             last_flush: None,
         }
@@ -245,7 +244,6 @@ impl LiveTextAccumulator {
                 self.reasoning = (!value.is_null()).then_some(value);
                 self.pending_operations
                     .push(LiveTextOperation::Reasoning { text });
-                self.pending_payloads.push(payload);
             }
             LiveTextOperation::Append { text } => {
                 self.content.push_str(text.as_str());
@@ -255,39 +253,18 @@ impl LiveTextAccumulator {
                     pending.push_str(text.as_str());
                 } else {
                     self.pending_operations
-                        .push(LiveTextOperation::Append { text: text.clone() });
-                }
-                if let Some(last_payload) = self.pending_payloads.last_mut() {
-                    if is_model_text_delta_payload(last_payload) {
-                        let pending = last_payload
-                            .get_mut("event")
-                            .and_then(|event| event.get_mut("payload"))
-                            .and_then(|body| body.get_mut("delta"))
-                            .and_then(|delta| delta.as_str())
-                            .ok_or_else(|| {
-                                "queued ModelTextDelta payload is missing payload.delta".to_string()
-                            })?
-                            .to_string();
-                        last_payload["event"]["payload"]["delta"] =
-                            serde_json::Value::String(format!("{pending}{text}"));
-                    } else {
-                        self.pending_payloads.push(payload);
-                    }
-                } else {
-                    self.pending_payloads.push(payload);
+                        .push(LiveTextOperation::Append { text });
                 }
             }
             LiveTextOperation::Replace { text } => {
                 self.content = text.clone();
                 self.pending_operations.clear();
-                self.pending_payloads.clear();
                 self.pending_operations
                     .push(LiveTextOperation::Replace { text });
                 self.pending_operations.push(LiveTextOperation::Reasoning {
                     text: serde_json::to_string(&self.reasoning)
                         .map_err(|error| error.to_string())?,
                 });
-                self.pending_payloads.push(payload);
             }
         }
         if self.last_flush.is_none_or(|last_flush| {
@@ -311,15 +288,32 @@ impl LiveTextAccumulator {
             return Ok(Vec::new());
         }
         let payloads = self.flush()?;
-        self.seal()?;
-        self.key.turn_id = turn_id;
+        let key = LiveTextJournalKey {
+            turn_id,
+            ..self.key.clone()
+        };
+        if initial_content.is_empty() {
+            self.seal()?;
+        } else {
+            let revision = self
+                .revision
+                .checked_add(1)
+                .ok_or_else(|| "live revision exhausted".to_string())?;
+            if let Some(journal) = &mut self.journal {
+                journal.rollover(&key.turn_id, initial_content, revision)?;
+            } else {
+                self.journal = Some(LiveTextJournal::create_seeded(
+                    &self.journal_root,
+                    key.clone(),
+                    initial_content,
+                    revision,
+                )?);
+            }
+            self.revision = revision;
+        }
+        self.key = key;
         self.reasoning = None;
         self.content = initial_content.to_string();
-        if !initial_content.is_empty() {
-            self.pending_operations.push(LiveTextOperation::Replace {
-                text: initial_content.to_string(),
-            });
-        }
         self.last_flush = None;
         Ok(payloads)
     }
@@ -347,10 +341,6 @@ impl LiveTextAccumulator {
             .append(self.pending_operations.as_slice())?;
         self.pending_operations.clear();
         self.last_flush = Some(Instant::now());
-        let mut payloads = std::mem::take(&mut self.pending_payloads);
-        let Some(_payload) = payloads.pop() else {
-            return Ok(Vec::new());
-        };
         Ok(vec![
             centaeris_core::runtime::projection::project_live_model_snapshot(
                 self.key.session_id.clone(),
@@ -376,14 +366,6 @@ impl LiveTextAccumulator {
         }
         Ok(())
     }
-}
-
-fn is_model_text_delta_payload(payload: &serde_json::Value) -> bool {
-    payload
-        .get("event")
-        .and_then(|event| event.get("type"))
-        .and_then(serde_json::Value::as_str)
-        == Some("ModelTextDelta")
 }
 
 fn is_live_text_payload(payload: &serde_json::Value) -> bool {
@@ -3798,7 +3780,7 @@ impl JsonHttpTransport for ModelTestTransport {
     fn execute_sse<'a>(
         &'a self,
         request: &'a JsonHttpRequest,
-        on_data: &'a mut (dyn FnMut(String) + Send),
+        on_data: &'a mut (dyn FnMut(String) -> ControlFlow<()> + Send),
     ) -> JsonHttpFuture<'a> {
         Box::pin(async move {
             let response = self.inner.execute_sse(request, on_data).await;
@@ -4521,11 +4503,13 @@ mod tests {
 
     #[test]
     fn live_text_recovery_request_starts_from_the_preserved_prefix() {
+        let root = tempfile::tempdir().expect("create live text test root");
         let mut live_text = LiveTextAccumulator::new(
             "session_1".to_string(),
             "turn_1".to_string(),
             "run_1".to_string(),
         );
+        live_text.journal_root = root.path().to_path_buf();
 
         let payloads = live_text
             .begin_model_request("turn_1:2", "partial")
@@ -4533,10 +4517,121 @@ mod tests {
 
         assert!(payloads.is_empty());
         assert_eq!(live_text.content(), "partial");
-        assert!(matches!(
-            live_text.pending_operations.as_slice(),
-            [LiveTextOperation::Replace { text }] if text == "partial"
-        ));
+        let retained = LiveTextJournal::read_snapshot(root.path(), "run_1")
+            .expect("read seeded journal")
+            .expect("retained prefix is committed at request start");
+        assert_eq!(retained.key.turn_id, "turn_1:2");
+        assert_eq!(retained.revision, 1);
+        assert_eq!(retained.content, "partial");
+    }
+
+    #[test]
+    fn live_text_rollover_publishes_retained_prefix_at_request_start() {
+        let _guard = message_log::test_env_mutex()
+            .lock()
+            .expect("test environment lock");
+        let _environment = PromptTestEnvironment::new("live-text-rollover");
+        let mut accumulator =
+            LiveTextAccumulator::new("session_1".into(), "turn_1".into(), "run_1".into());
+        let first = accumulator
+            .push(serde_json::json!({
+                "event": {"type": "ModelTextDelta", "payload": {"delta": "旧🦀"}}
+            }))
+            .expect("publish first snapshot");
+        assert_eq!(first.len(), 1);
+
+        let rollover = accumulator
+            .begin_model_request("turn_2", "保留🦀")
+            .expect("roll over journal");
+        assert!(rollover.is_empty());
+        let retained = LiveTextJournal::read_snapshot(&accumulator.journal_root, "run_1")
+            .expect("read rolled-over journal")
+            .expect("rollover keeps the journal visible");
+        assert_eq!(retained.key.turn_id, "turn_2");
+        assert_eq!(retained.revision, 2);
+        assert_eq!(retained.content, "保留🦀");
+
+        assert!(accumulator
+            .begin_model_request("turn_3", "")
+            .expect("start an empty turn")
+            .is_empty());
+        assert!(
+            LiveTextJournal::read_snapshot(&accumulator.journal_root, "run_1")
+                .expect("check empty turn journal")
+                .is_none()
+        );
+        let response = agent_runs::live_snapshot(agent_runs::AgentRunLiveSnapshotRequest {
+            agent_run_id: "run_1".to_string(),
+        })
+        .expect("read empty turn via live snapshot RPC");
+        assert!(response.live_snapshot.is_none());
+
+        let next = accumulator
+            .push(serde_json::json!({
+                "event": {"type": "ModelTextDelta", "payload": {"delta": "新 turn"}}
+            }))
+            .expect("publish next turn's first snapshot");
+        assert_eq!(next.len(), 1);
+        assert_eq!(next[0]["event"]["payload"]["revision"], 3);
+        assert_eq!(next[0]["event"]["payload"]["text"], "新 turn");
+    }
+
+    #[test]
+    fn live_text_journal_only_prefix_preserves_first_visible_flush() {
+        let root = tempfile::tempdir().expect("create live text test root");
+        let mut accumulator =
+            LiveTextAccumulator::new("session_1".into(), "turn_1".into(), "run_1".into());
+        accumulator.journal_root = root.path().to_path_buf();
+        assert!(accumulator
+            .begin_model_request("turn_2", "前缀🦀")
+            .expect("start recovery request")
+            .is_empty());
+        assert!(accumulator
+            .flush()
+            .expect("flush after retained prefix")
+            .is_empty());
+
+        let first = accumulator
+            .push(serde_json::json!({
+                "event": {"type": "ModelTextDelta", "payload": {"delta": "续写"}}
+            }))
+            .expect("publish first visible snapshot");
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0]["event"]["payload"]["revision"], 2);
+        assert_eq!(first[0]["event"]["payload"]["text"], "前缀🦀续写");
+
+        // Keep subsequent updates in the same batch without a wall-clock race.
+        accumulator.last_flush = Some(Instant::now() + std::time::Duration::from_secs(60));
+        let reasoning = serde_json::json!({
+            "blockId": "reasoning:request_1",
+            "requestId": "request_1",
+            "text": "推理🧠"
+        });
+        for event in [
+            serde_json::json!({"type": "ModelTextDelta", "payload": {"delta": "丢弃"}}),
+            serde_json::json!({"type": "Reasoning", "status": "streaming", "payload": reasoning}),
+            serde_json::json!({"type": "ModelTextReplace", "payload": {"content": "更正🍊"}}),
+            serde_json::json!({"type": "ModelTextDelta", "payload": {"delta": "续"}}),
+            serde_json::json!({"type": "ModelTextDelta", "payload": {"delta": "é"}}),
+        ] {
+            assert!(accumulator
+                .push(serde_json::json!({"event": event}))
+                .expect("buffer live update")
+                .is_empty());
+        }
+        let second = accumulator.flush().expect("publish one buffered snapshot");
+        assert_eq!(second.len(), 1);
+        assert_eq!(
+            second[0]["event"]["payload"],
+            serde_json::json!({"revision": 3, "text": "更正🍊续é", "reasoning": reasoning})
+        );
+        let persisted = LiveTextJournal::read_snapshot(root.path(), "run_1")
+            .expect("read committed journal")
+            .expect("journal remains visible");
+        assert_eq!(persisted.revision, 3);
+        assert_eq!(persisted.content, "更正🍊续é");
+        assert_eq!(persisted.reasoning, Some(reasoning));
+        assert!(accumulator.flush().expect("flush empty batch").is_empty());
     }
 
     #[tokio::test(flavor = "multi_thread")]

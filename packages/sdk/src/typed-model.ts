@@ -39,10 +39,8 @@ export function decodeTypedModelReceipt(value: unknown, expected: EvaluateTypedR
     || !json(value.usage)) return bad();
   const request = value.request;
   const response = value.response;
-  if (!record(request) || !exact(request, ["model", "state", "questions"])
-    || typeof request.model !== "string" || !request.model
+  if (!nativeRequest(request)
     || (expected.model !== undefined && request.model !== expected.model)
-    || !json(request.state) || !record(request.questions)
     || !record(response) || !exact(response, ["model", "answers"], ["id", "usage"])
     || response.model !== request.model || !record(response.answers)
     || (response.id !== undefined && typeof response.id !== "string")
@@ -51,43 +49,40 @@ export function decodeTypedModelReceipt(value: unknown, expected: EvaluateTypedR
     || !sameJson(value.usage, response.usage ?? null)) return bad();
   const questions = request.questions;
   const answers = response.answers;
-  if (Object.keys(questions).length === 0 || Object.keys(answers).length !== Object.keys(questions).length
-    || Object.keys(questions).length !== Object.keys(expected.questions).length) return bad();
+  if (Object.keys(answers).length !== Object.keys(questions).length) return bad();
   for (const [id, question] of Object.entries(questions)) {
-    if (!Object.hasOwn(expected.questions, id) || !record(question)
-      || !exact(question, ["type", "instructions", "criteria"])
-      || !(typeof question.instructions === "string" || record(question.instructions))
-      || !json(question.instructions) || !record(question.criteria)
-      || Object.keys(question.criteria).length === 0
-      || !Object.values(question.criteria).every((description) => typeof description === "string" && description.trim().length > 0)) return bad();
     const criteria = question.criteria;
     const answer = answers[id];
     if (!record(answer)) return bad();
     if (question.type === "choice") {
       if (!exact(answer, ["type", "choice"], ["confidence", "probabilities"])
-        || answer.type !== "choice" || typeof answer.choice !== "string" || !Object.hasOwn(question.criteria, answer.choice)
+        || answer.type !== "choice" || typeof answer.choice !== "string" || !Object.hasOwn(criteria, answer.choice)
         || (answer.confidence !== undefined && !probability(answer.confidence))) return bad();
       if (answer.probabilities !== undefined && (!record(answer.probabilities)
-        || Object.keys(answer.probabilities).length !== Object.keys(question.criteria).length
+        || Object.keys(answer.probabilities).length !== Object.keys(criteria).length
         || Object.entries(answer.probabilities).some(([key, p]) => !Object.hasOwn(criteria, key) || !probability(p)))) return bad();
-    } else if (question.type === "noul") {
-      if (!exact(question.criteria, ["true", "false"]) || !exact(answer, ["type", "noul"])
-        || answer.type !== "noul" || !probability(answer.noul)) return bad();
-    } else return bad();
+    } else if (!exact(answer, ["type", "noul"]) || answer.type !== "noul" || !probability(answer.noul)) {
+      return bad();
+    }
   }
   if (value.responseId !== (response.id ?? null)) return bad();
   return value as unknown as TypedModelReceipt;
 }
 
+function nonBlankString(value: unknown): value is string {
+  // Core uses Unicode White_Space for its native request fields.
+  return typeof value === "string" && /\P{White_Space}/u.test(value);
+}
+
 function nativeRequest(value: unknown): value is TypedModelRequest {
   if (!record(value) || !exact(value, ["model", "state", "questions"])
-    || typeof value.model !== "string" || !value.model.trim() || !json(value.state)
+    || !nonBlankString(value.model) || !json(value.state)
     || !record(value.questions) || Object.keys(value.questions).length === 0) return false;
   return Object.entries(value.questions).every(([id, question]) => {
-    if (!id.trim() || !record(question) || !exact(question, ["type", "instructions", "criteria"])
-      || !(record(question.instructions) || (typeof question.instructions === "string" && question.instructions.trim()))
-      || !json(question.instructions) || !record(question.criteria) || Object.keys(question.criteria).length === 0
-      || Object.entries(question.criteria).some(([key, description]) => !key.trim() || typeof description !== "string" || !description.trim())) return false;
+    if (!nonBlankString(id) || !record(question) || !exact(question, ["type", "instructions", "criteria"])
+      || !(nonBlankString(question.instructions) || (record(question.instructions) && json(question.instructions)))
+      || !record(question.criteria) || Object.keys(question.criteria).length === 0
+      || Object.entries(question.criteria).some(([key, description]) => !nonBlankString(key) || !nonBlankString(description))) return false;
     return question.type === "choice" || (question.type === "noul" && exact(question.criteria, ["true", "false"]));
   });
 }

@@ -21,8 +21,12 @@ use centaeris_core::session::supplement::{
     EnqueueTurnSupplementRequest, TurnSupplementStoreError, TurnSupplementStorePort,
 };
 use centaeris_core::session::transcript::{
-    TranscriptPagePolicyV1, TranscriptPageReadRequestV1, TranscriptPatchReadRequestV1,
-    TranscriptProjectionStorePort, TRANSCRIPT_PROJECTION_VERSION_V1,
+    transcript_patch_read_result_serialized_bytes, TranscriptBlockBodyV1, TranscriptBlockV1,
+    TranscriptOrderKeyV1, TranscriptPagePolicyV1, TranscriptPageReadRequestV1,
+    TranscriptPatchReadRequestV1, TranscriptPatchReadResultV1, TranscriptPatchV1,
+    TranscriptPersistentPatchQueryWorkV1, TranscriptProjectionStorePort, TranscriptTextContentV1,
+    TRANSCRIPT_PATCH_READ_SERIALIZED_MAX_BYTES, TRANSCRIPT_PATCH_SCHEMA_V1,
+    TRANSCRIPT_PROJECTION_VERSION_V1,
 };
 use centaeris_core::session::{
     RuntimeJobLeaseFence, SequencedSessionRecord, SessionLogPort, SessionLogRecord,
@@ -918,6 +922,220 @@ fn postgres_transcript_purge_rejects_projection_from_previously_read_content() {
             .unwrap()
             .get(0);
         assert_eq!(count, 0, "purged content reappeared in {table}");
+    }
+}
+
+const PATCH_BUDGET_SESSION: &str = "session_patch_budget";
+const PATCH_BUDGET_GENERATION: &str = "generation_patch_budget";
+
+fn transcript_patch_budget_patch(sequence: usize, text: String) -> TranscriptPatchV1 {
+    let water = sequence.to_string();
+    TranscriptPatchV1 {
+        schema: TRANSCRIPT_PATCH_SCHEMA_V1.to_owned(),
+        session_id: PATCH_BUDGET_SESSION.to_owned(),
+        projection_version: TRANSCRIPT_PROJECTION_VERSION_V1.to_owned(),
+        projection_generation: PATCH_BUDGET_GENERATION.to_owned(),
+        source_high_water: water.clone(),
+        stream_id: "workspace-transcript.v1".to_owned(),
+        applied_cursor: water.clone(),
+        upserts: vec![TranscriptBlockV1 {
+            block_id: format!("message-{sequence}"),
+            block_revision: "1".to_owned(),
+            presentation: None,
+            order_key: TranscriptOrderKeyV1 {
+                source_sequence: water,
+                ordinal: 0,
+            },
+            body: TranscriptBlockBodyV1::UserText {
+                content: TranscriptTextContentV1::inline(text),
+            },
+        }],
+        removals: Vec::new(),
+    }
+}
+
+fn transcript_patch_budget_store(patches: &[TranscriptPatchV1]) -> PostgresRuntimeStore {
+    use centaeris_core::session::transcript::{
+        TranscriptCommittedBlockV1, TranscriptProjectionCommitV1, TranscriptResumeCursorV1,
+    };
+
+    let url = test_url();
+    reset_store(&url);
+    let store = PostgresRuntimeStore::new(&url).expect("open owned test store");
+    let mut setup = Client::connect(&url, NoTls).expect("connect transcript setup");
+    setup
+        .batch_execute(
+            "DROP TABLE IF EXISTS public.app_core_session CASCADE;
+         CREATE TABLE public.app_core_session (
+             id text PRIMARY KEY,
+             workspace_id text NOT NULL,
+             status text NOT NULL DEFAULT 'active',
+             \"purgedAt\" timestamptz
+         )",
+        )
+        .expect("install owned Session fixture");
+    setup
+        .execute(
+            "INSERT INTO public.app_core_session(id,workspace_id) VALUES ($1,$2)",
+            &[&PATCH_BUDGET_SESSION, &"workspace_patch_budget"],
+        )
+        .expect("create Session for projection commits");
+    drop(setup);
+
+    let mut previous = "0";
+    for patch in patches {
+        store
+            .commit_transcript_projection(TranscriptProjectionCommitV1 {
+                commit_id: format!("patch-budget-{}", patch.source_high_water),
+                session_id: patch.session_id.clone(),
+                projection_version: patch.projection_version.clone(),
+                projection_generation: patch.projection_generation.clone(),
+                expected_source_high_water: previous.to_owned(),
+                source_high_water: patch.source_high_water.clone(),
+                upserts: vec![TranscriptCommittedBlockV1 {
+                    applied_source_sequence: patch.source_high_water.clone(),
+                    block: patch.upserts[0].clone(),
+                }],
+                resume_cursors: vec![TranscriptResumeCursorV1 {
+                    stream_id: patch.stream_id.clone(),
+                    cursor: patch.applied_cursor.clone(),
+                }],
+                checkpoint: None,
+                frontier: None,
+                invalidation_reason: None,
+            })
+            .expect("commit patch budget fixture");
+        previous = &patch.source_high_water;
+    }
+    store
+}
+
+fn read_transcript_patch_budget_page(
+    store: &PostgresRuntimeStore,
+    after: &str,
+    through: usize,
+) -> Result<TranscriptPatchReadResultV1, String> {
+    store.load_transcript_patches(TranscriptPatchReadRequestV1 {
+        session_id: PATCH_BUDGET_SESSION.to_owned(),
+        projection_version: TRANSCRIPT_PROJECTION_VERSION_V1.to_owned(),
+        projection_generation: PATCH_BUDGET_GENERATION.to_owned(),
+        after_source_high_water: after.to_owned(),
+        through_source_high_water: through.to_string(),
+    })
+}
+
+#[test]
+#[ignore = "requires destructive dedicated Postgres test database"]
+fn postgres_transcript_patch_budget_resumes_after_byte_truncation() {
+    let _guard = TEST_LOCK.lock().expect("Postgres test lock");
+    let text = format!("\u{6d4b}{}", "\"".repeat(20 * 1024));
+    let expected: Vec<_> = (1..=20)
+        .map(|sequence| transcript_patch_budget_patch(sequence, text.clone()))
+        .collect();
+    let store = transcript_patch_budget_store(&expected);
+
+    let first = read_transcript_patch_budget_page(&store, "0", expected.len())
+        .expect("load bounded first patch page");
+    assert!(first.has_more);
+    assert_eq!(first.next_source_high_water, "12");
+    assert_eq!(first.work.commit_rows_read, 13);
+    assert_eq!(first.patches.as_slice(), &expected[..12]);
+
+    let last =
+        read_transcript_patch_budget_page(&store, &first.next_source_high_water, expected.len())
+            .expect("load bounded final patch page");
+    assert!(!last.has_more);
+    assert_eq!(last.next_source_high_water, "20");
+    assert_eq!(last.work.commit_rows_read, 8);
+    assert_eq!(last.patches.as_slice(), &expected[12..]);
+
+    for page in [first, last] {
+        let bytes = transcript_patch_read_result_serialized_bytes(&page).unwrap();
+        assert!(bytes <= TRANSCRIPT_PATCH_READ_SERIALIZED_MAX_BYTES);
+    }
+}
+
+#[test]
+#[ignore = "requires destructive dedicated Postgres test database"]
+fn postgres_transcript_patch_budget_accounts_for_lookahead_from_nine_to_ten() {
+    assert_transcript_patch_budget_at_lookahead_digit_boundary(9);
+}
+
+#[test]
+#[ignore = "requires destructive dedicated Postgres test database"]
+fn postgres_transcript_patch_budget_accounts_for_lookahead_from_ninety_nine_to_one_hundred() {
+    assert_transcript_patch_budget_at_lookahead_digit_boundary(99);
+}
+
+fn assert_transcript_patch_budget_at_lookahead_digit_boundary(candidate_count: usize) {
+    let limit = TRANSCRIPT_PATCH_READ_SERIALIZED_MAX_BYTES;
+    let mut candidate = TranscriptPatchReadResultV1 {
+        patches: (1..=candidate_count)
+            .map(|sequence| transcript_patch_budget_patch(sequence, String::new()))
+            .collect(),
+        next_source_high_water: candidate_count.to_string(),
+        has_more: true,
+        work: TranscriptPersistentPatchQueryWorkV1 {
+            commit_rows_read: candidate_count,
+            raw_event_visits: 0,
+        },
+    };
+    let overhead = transcript_patch_read_result_serialized_bytes(&candidate).unwrap();
+    let payload_bytes = limit - overhead;
+    candidate.patches = (1..=candidate_count)
+        .map(|sequence| {
+            let length = payload_bytes / candidate_count
+                + usize::from(sequence <= payload_bytes % candidate_count);
+            transcript_patch_budget_patch(sequence, "x".repeat(length))
+        })
+        .collect();
+    assert_eq!(
+        transcript_patch_read_result_serialized_bytes(&candidate).unwrap(),
+        limit
+    );
+
+    let final_sequence = candidate_count + 1;
+    candidate.work.commit_rows_read = final_sequence;
+    assert_eq!(
+        transcript_patch_read_result_serialized_bytes(&candidate).unwrap(),
+        limit + 1,
+    );
+    let mut expected = candidate.patches;
+    expected.push(transcript_patch_budget_patch(
+        final_sequence,
+        "tail".to_owned(),
+    ));
+
+    let pages = {
+        let _guard = TEST_LOCK.lock().expect("Postgres test lock");
+        let store = transcript_patch_budget_store(&expected);
+        read_transcript_patch_budget_page(&store, "0", final_sequence).and_then(|first| {
+            let last = read_transcript_patch_budget_page(
+                &store,
+                &first.next_source_high_water,
+                final_sequence,
+            )?;
+            Ok([first, last])
+        })
+    };
+    let [first, last] = pages.unwrap_or_else(|error| {
+        panic!("load bounded patch pages at {candidate_count} to {final_sequence} rows: {error}")
+    });
+    let split = candidate_count - 1;
+    assert!(first.has_more);
+    assert_eq!(first.next_source_high_water, split.to_string());
+    assert_eq!(first.work.commit_rows_read, candidate_count);
+    assert_eq!(first.patches.as_slice(), &expected[..split]);
+
+    assert!(!last.has_more);
+    assert_eq!(last.next_source_high_water, final_sequence.to_string());
+    assert_eq!(last.work.commit_rows_read, 2);
+    assert_eq!(last.patches.as_slice(), &expected[split..]);
+
+    for page in [first, last] {
+        let bytes = transcript_patch_read_result_serialized_bytes(&page).unwrap();
+        assert!(bytes <= limit, "returned patch page has {bytes} bytes");
+        assert_eq!(page.work.raw_event_visits, 0);
     }
 }
 

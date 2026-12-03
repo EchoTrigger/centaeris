@@ -4,7 +4,7 @@
   "private": true,
   "license": "AGPL-3.0-only",
   "scripts": {
-    "baseline:transcript": "node --test tests/unit/transcript-baseline.test.mjs",
+    "baseline:transcript": "node ../../../perf/harness/presentation_delivery.mjs --live-replay",
     "build": "pnpm run lint && pnpm run typecheck && vite build",
     "dev": "vite --host 0.0.0.0 --port 3000",
     "lint": "pnpm -w run lint:web",
