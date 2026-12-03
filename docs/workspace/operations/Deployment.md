@@ -22,7 +22,7 @@ Execution and document processing are normal runtime dependencies.
 
 ```powershell
 Copy-Item .env.example .env
-# Fill every blank secret.
+# Fill every blank secret and provision the Artifact bucket below.
 pwsh -File scripts/workspace/start-local.ps1
 ```
 
@@ -171,6 +171,49 @@ remain on internal networks.
 The production override is a topology baseline, not a complete infrastructure
 product. TLS certificates, host firewall, backups, monitoring, and secret
 injection remain deployment responsibilities.
+
+## Artifact storage on the single host
+
+The default Compose project runs RustFS on a private Docker network. Its
+persistent `artifact-data` volume belongs to the target XFS daemon. The API,
+material worker and garbage collector use a dedicated versioned bucket for every
+Artifact. Library copies, material outputs and Session snapshots continue to
+use the local storage volume.
+
+1. Set the settings in `.env.example`. Use separate RustFS administrator and
+   Artifact service credentials. Give the Artifact identity access to read
+   bucket versioning, read objects and exact versions, conditionally create
+   objects, and delete exact versions in the dedicated bucket.
+2. Verify the runtime socket and the XFS backing of Docker's persistent volumes.
+   Reserve disk capacity for PostgreSQL, the Artifact volume, local files, and
+   Sandbox storage. Sandbox quotas apply to Sandbox writes.
+3. Start RustFS alone. From a trusted administration client attached to the
+   private Compose network, create the configured bucket, enable versioning,
+   and configure the Artifact service identity. See the
+   [RustFS IAM instructions](https://docs.rustfs.com/en/security-compliance/iam).
+4. Start the stack. `api-init` verifies bucket versioning with the configured
+   service credentials before running database migrations. Check Artifact
+   publication, download, preview and cleanup.
+
+After building or loading the candidate images, use the base file and the
+production port override on the verified runtime daemon.
+
+```sh
+export CENTAERIS_SOURCE_REVISION="$(git rev-parse HEAD)"
+docker compose -f docker-compose.yml -f docker-compose.prod.yml config --quiet
+docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d rustfs
+# Create the bucket, enable versioning and provision the Artifact identity.
+docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d
+```
+
+Initialize an unreleased development installation with a fresh database and
+bucket. The forward migration stops if it encounters earlier local Artifact
+metadata. A fresh installation can use separate volumes and a separate project.
+
+Keep bucket versioning enabled for the installation's lifetime. Back up the
+database, the exact object versions it references, and the local file volumes
+as a matching set. Verify that a restore can read the recorded versions.
+
 
 ## Update
 

@@ -24,6 +24,11 @@ values.update({
     # Synthetic fixture capacity; production still requires explicit inputs.
     "UPLOAD_BODY_MAX_BYTES": "1048576", "UPLOAD_TEMP_MAX_BYTES": "4194304", "UPLOAD_MAX_CONCURRENT": "2",
     "WORK_RETURN_AUDIT_INTERVAL_SECONDS": "3600",
+    "ARTIFACT_S3_BUCKET": "centaeris-artifact-fixture",
+    "ARTIFACT_S3_ACCESS_KEY_ID": "artifact-fixture-access",
+    "ARTIFACT_S3_SECRET_ACCESS_KEY": "artifact-fixture-secret",
+    "RUSTFS_ROOT_ACCESS_KEY": "artifact-fixture-access",
+    "RUSTFS_ROOT_SECRET_KEY": "artifact-fixture-secret",
 })
 env = {k: v for k, v in os.environ.items() if k not in values}
 env["CENTAERIS_SOURCE_REVISION"] = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
@@ -42,6 +47,9 @@ with tempfile.TemporaryDirectory(prefix=project) as temporary:
 
     try:
         run("build", "api")
+        run("up", "--detach", "--no-build", "rustfs")
+        run("run", "--rm", "--no-deps", "--entrypoint", "python", "api-init",
+            "/app/scripts/workspace/verify-api-deployment.py", "prepare-artifact-bucket")
         run("up", "--detach", "--no-build", "--wait", "--wait-timeout", "180", "api")
         run("exec", "-T", "api", "python", "/app/scripts/workspace/verify-api-deployment.py", "write")
         run("up", "--detach", "--no-build", "--no-deps", "--force-recreate", "--wait", "api")

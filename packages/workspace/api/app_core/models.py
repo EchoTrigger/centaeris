@@ -2097,6 +2097,8 @@ class Artifact(models.Model):
     sizeBytes = models.BigIntegerField()
     sha256 = models.CharField(max_length=71)
     contentGeneration = models.PositiveBigIntegerField(default=1)
+    storageVersionId = models.TextField(null=True, blank=True)
+    storageWriteStarted = models.BooleanField(default=False)
     storageKey = models.CharField(max_length=1000)
     status = models.CharField(max_length=32, default="staging")
     publishedAt = models.DateTimeField(null=True, blank=True)
@@ -2104,6 +2106,24 @@ class Artifact(models.Model):
     deletedAt = models.DateTimeField(null=True, blank=True)
     deletionGeneration = models.PositiveIntegerField(default=0)
     createdAt = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        constraints = [
+            models.CheckConstraint(
+                name="artifact_published_timestamp",
+                condition=~models.Q(status="published") | models.Q(publishedAt__isnull=False),
+            ),
+            models.CheckConstraint(
+                name="artifact_storage_locator",
+                condition=(
+                    (models.Q(storageVersionId__isnull=True) & ~models.Q(status="published"))
+                    | (
+                        models.Q(storageVersionId__isnull=False, storageWriteStarted=True)
+                        & ~models.Q(storageVersionId__in=["", "null"])
+                    )
+                ),
+            ),
+        ]
 
     def save(self, *args, **kwargs):
         require_enum(
@@ -2147,6 +2167,13 @@ class ArtifactPublication(models.Model):
 
     class Meta:
         constraints = [
+            models.CheckConstraint(
+                name="artifact_publication_published_binding",
+                condition=(
+                    ~models.Q(status="published")
+                    | models.Q(artifact__isnull=False, publishedAt__isnull=False)
+                ),
+            ),
             models.UniqueConstraint(
                 fields=["agent_run", "toolCallId"],
                 name="unique_artifact_publication_agent_run_tool_call",

@@ -3,14 +3,29 @@ import json
 import mimetypes
 import os
 import unicodedata
-from contextlib import contextmanager
+from contextlib import ExitStack
+from tempfile import TemporaryFile
+
+from django.conf import settings
 
 from django.core.files import File
 from django.core.files.storage import default_storage
-from django.db import transaction
+from django.db import connection, transaction
 from django.utils import timezone
 
-from .assets import _sync_directory, delete_stored_object, safe_filename
+from .artifact_storage import (
+    ARTIFACT_CHUNK_BYTES,
+    MAX_ARTIFACT_BYTES,
+    ArtifactLocator,
+    ArtifactObjectMissing,
+    ArtifactStorageError,
+    ArtifactStorageIntegrityError,
+    ArtifactWriteRejected,
+    bind_verified_version,
+    rustfs_store,
+    verify_artifact_bytes,
+)
+from .assets import delete_stored_object, safe_filename
 from .models import (
     Artifact,
     ArtifactPublication,
@@ -22,6 +37,7 @@ from .models import (
     new_artifact_id,
     new_library_object_id,
 )
+from .resource_commit import require_durable_commit
 from .runtime_contract import authorization_digest
 from .workspace_access import agent_run_membership_is_current, shared_submission_membership_for
 
@@ -45,7 +61,6 @@ ARTIFACT_PUBLICATION_STATUS_FIELDS = {
     "authorizationDigest",
     "toolCallId",
 }
-MAX_ARTIFACT_BYTES = 64 * 1024 * 1024
 MAX_METADATA_BYTES = 64 * 1024
 AGENT_RUN_API_ARTIFACT_BYTES = 8 * 1024 * 1024
 AGENT_RUN_API_TOTAL_ARTIFACT_BYTES = 16 * 1024 * 1024
@@ -59,7 +74,7 @@ class ArtifactPublishError(Exception):
         self.status = status
 
 
-def _ingest_artifact_library_copy(artifact: Artifact, user) -> None:
+def _ingest_artifact_library_copy(artifact: Artifact, user, *, verified_source) -> None:
     """Copy published artifact bytes into the user library as a durable savedArtifact.
 
     Idempotent on (sourceKind=artifact, sourceRefId=artifact.id): if a provenance
@@ -79,15 +94,12 @@ def _ingest_artifact_library_copy(artifact: Artifact, user) -> None:
     )
     if existing_link is not None:
         return
-    if not artifact.storageKey or not default_storage.exists(artifact.storageKey):
-        raise ArtifactPublishError("stored_object_not_available", 409)
     library_id = new_library_object_id()
     storage_key = f"users/{user.id}/library/{library_id}/{artifact.safeFilename}"
-    with default_storage.open(artifact.storageKey, "rb") as source:
-        stored_key = default_storage.save(
-            storage_key,
-            File(source, name=artifact.safeFilename),
-        )
+    stored_key = default_storage.save(
+        storage_key,
+        File(verified_source, name=artifact.safeFilename),
+    )
     if stored_key != storage_key:
         delete_stored_object(stored_key)
         raise ArtifactPublishError("library_storage_key_conflict", 409)
@@ -121,101 +133,132 @@ def publish_artifact(request) -> tuple[ArtifactPublication, Artifact]:
     agent_run = _bound_agent_run(metadata)
     publication, artifact = _prepare_publication(agent_run, metadata)
     if publication.status == "published":
-        verify_stored_object(artifact.storageKey, artifact.sizeBytes, artifact.sha256)
+        _verify_publication_artifact(artifact)
         return publication, artifact
 
-    artifact_id = artifact.id
-    storage_key = artifact.storageKey
-    with _stage_artifact(request, artifact) as (final_path, temporary):
-        with transaction.atomic():
-            membership = shared_submission_membership_for(agent_run.user, agent_run.workspace_id)
-            if membership is None or membership.pk != agent_run.membership_ref:
-                raise ArtifactPublishError("artifact_scope_mismatch", 403)
-            if agent_run.session.purpose == "agentRunApi":
-                Session.objects.select_for_update().get(pk=agent_run.session_id)
-            publication = ArtifactPublication.objects.select_for_update().get(
-                publicationId=metadata["publicationId"]
-            )
-            _require_idempotent_publication(publication, agent_run, metadata)
-            if publication.artifact_id != artifact_id:
-                raise ArtifactPublishError("artifact_publication_state_conflict")
-            artifact = Artifact.objects.select_for_update().get(id=artifact_id)
-            if artifact.storageKey != storage_key:
-                raise ArtifactPublishError("artifact_publication_state_conflict")
-            _require_artifact_bytes(artifact, metadata)
-            if publication.status not in {"staging", "published"}:
-                raise ArtifactPublishError("artifact_publication_state_conflict")
-            if artifact.status not in {"staging", "published"}:
-                raise ArtifactPublishError("artifact_publish_state_conflict")
-            _require_agent_run_api_authority(agent_run)
-            _install_staged_artifact(artifact, final_path, temporary)
-            if publication.status == "published":
-                return publication, artifact
-            if artifact.status == "staging":
-                if agent_run.session.purpose != "agentRunApi":
-                    _ingest_artifact_library_copy(artifact, agent_run.user)
-                artifact.status = "published"
-                artifact.publishedAt = timezone.now()
-                artifact.failureReason = ""
-                artifact.save(update_fields=["status", "publishedAt", "failureReason"])
-            publication.status = "published"
-            publication.publishedAt = timezone.now()
-            publication.save(update_fields=["status", "publishedAt"])
+    return _store_and_publish_artifact(request, agent_run, metadata, artifact)
+
+
+def _lock_publication(agent_run, metadata, expected):
+    membership = shared_submission_membership_for(agent_run.user, agent_run.workspace_id)
+    if membership is None or membership.pk != agent_run.membership_ref:
+        raise ArtifactPublishError("artifact_scope_mismatch", 403)
+    api_run = agent_run.session.purpose == "agentRunApi"
+    try:
+        session = Session.objects.select_for_update(no_key=not api_run).get(pk=agent_run.session_id)
+        run = AgentRun.objects.select_for_update().get(pk=agent_run.pk)
+        publication = ArtifactPublication.objects.select_for_update().get(
+            publicationId=metadata["publicationId"]
+        )
+        artifact = Artifact.objects.select_for_update().get(pk=expected.pk)
+    except (Session.DoesNotExist, AgentRun.DoesNotExist, ArtifactPublication.DoesNotExist, Artifact.DoesNotExist) as error:
+        raise ArtifactPublishError("artifact_publication_state_conflict") from error
+    if run.membership_ref != membership.pk:
+        raise ArtifactPublishError("artifact_scope_mismatch", 403)
+    _require_idempotent_publication(publication, run, metadata)
+    if (
+        publication.artifact_id != artifact.pk
+        or artifact.agent_run_id != run.pk
+        or artifact.workspace_id != run.workspace_id
+        or artifact.session_id != run.session_id
+        or session.pk != run.session_id
+        or artifact.createdBy_id != run.user_id
+        or artifact.storageKey != expected.storageKey
+        or artifact.contentGeneration != expected.contentGeneration
+        or artifact.deletionGeneration != expected.deletionGeneration
+    ):
+        raise ArtifactPublishError("artifact_publication_state_conflict")
+    _require_artifact_bytes(artifact, metadata)
+    if publication.status not in {"staging", "published"}:
+        raise ArtifactPublishError("artifact_publication_state_conflict")
+    if artifact.status not in {"staging", "published"} or artifact.deletedAt is not None:
+        raise ArtifactPublishError("artifact_publish_state_conflict")
+    if artifact.status == "staging" and publication.status == "published":
+        raise ArtifactPublishError("artifact_publication_state_conflict")
+    _require_agent_run_api_authority(run)
+    if artifact.status == "staging":
+        if run.status not in {"queued", "running"}:
+            raise ArtifactPublishError("artifact_run_terminal")
+        if session.deletedAt is not None or session.purgedAt is not None:
+            raise ArtifactPublishError("artifact_publish_state_conflict")
     return publication, artifact
 
 
-@contextmanager
-def _stage_artifact(request, artifact):
-    """Check the exact stored winner or hash an exclusively owned local stage."""
-    storage_key = artifact.storageKey
-    final_path = default_storage.path(storage_key)
-    if artifact.status == "published" or default_storage.exists(storage_key):
-        verify_stored_object(storage_key, artifact.sizeBytes, artifact.sha256, durable=True)
-        yield final_path, None
-        return
-    parent = os.path.dirname(final_path)
-    os.makedirs(parent, exist_ok=True)
-    # Closing the unnamed inode also reclaims bytes on abrupt process exit.
-    descriptor = os.open(parent, os.O_TMPFILE | os.O_WRONLY, 0o600)
-    with os.fdopen(descriptor, "wb") as temporary:
-        reader = _HashingReader(request, artifact.sizeBytes)
-        while chunk := reader.read(64 * 1024):
-            temporary.write(chunk)
-        reader.require_complete(artifact.sha256)
-        temporary.flush()
-        os.fsync(temporary.fileno())
-        yield final_path, temporary
+def _finish_publication(publication, artifact, agent_run, *, verified_source):
+    if publication.status == "published":
+        return publication, artifact
+    if artifact.status == "staging":
+        if agent_run.session.purpose != "agentRunApi":
+            _ingest_artifact_library_copy(artifact, agent_run.user, verified_source=verified_source)
+        artifact.status = "published"
+        artifact.publishedAt = timezone.now()
+        artifact.failureReason = ""
+        artifact.save(update_fields=["status", "publishedAt", "failureReason"])
+    publication.status = "published"
+    publication.publishedAt = timezone.now()
+    publication.save(update_fields=["status", "publishedAt"])
+    return publication, artifact
 
 
-def _link_artifact_stage(temporary, final_path):
-    parent = os.open(os.path.dirname(final_path), os.O_RDONLY | os.O_DIRECTORY)
+def _store_and_publish_artifact(request, agent_run, metadata, artifact):
     try:
-        # A directory fd selects linkat. Follow the procfs descriptor link to
-        # publish the still-open inode, with exclusive destination semantics.
-        os.link(f"/proc/self/fd/{temporary.fileno()}", os.path.basename(final_path),
-                dst_dir_fd=parent, follow_symlinks=True)
-    finally:
-        os.close(parent)
+        store = rustfs_store()
+    except ArtifactStorageError as error:
+        raise _publication_storage_error(error) from error
+    with ExitStack() as files:
+        source = None
+        dispatch = False
+        if not artifact.storageWriteStarted:
+            os.makedirs(settings.MEDIA_ROOT, exist_ok=True)
+            source = files.enter_context(TemporaryFile(dir=settings.MEDIA_ROOT))
+            _write_verified_upload(request, artifact, source)
+            source.seek(0)
+            with transaction.atomic(durable=True):
+                _, artifact = _lock_publication(agent_run, metadata, artifact)
+                if not artifact.storageWriteStarted:
+                    require_durable_commit(connection, ArtifactPublishError("artifact_storage_durability_required"))
+                    artifact.storageWriteStarted = True
+                    artifact.save(update_fields=["storageWriteStarted"])
+                    dispatch = True
+        try:
+            if dispatch:
+                locator = store.put(artifact, source)
+                source.seek(0)
+            elif artifact.storageVersionId is not None:
+                locator = ArtifactLocator.from_artifact(artifact)
+            else:
+                # An earlier request may still be reaching RustFS. Observe its
+                # winner without dispatching a second conditional write.
+                locator = store.find_version(artifact)
+            recovered_copy = None
+            if source is None and artifact.status == "staging" and agent_run.session.purpose != "agentRunApi":
+                os.makedirs(settings.MEDIA_ROOT, exist_ok=True)
+                recovered_copy = files.enter_context(TemporaryFile(dir=settings.MEDIA_ROOT))
+            verify_artifact_bytes(locator, artifact.sizeBytes, artifact.sha256, copy_to=recovered_copy)
+        except ArtifactWriteRejected as error:
+            # Only the dispatch owner can clear a known unsuccessful attempt.
+            Artifact.objects.filter(
+                pk=artifact.pk, storageVersionId__isnull=True, storageWriteStarted=True,
+                contentGeneration=artifact.contentGeneration,
+            ).update(storageWriteStarted=False)
+            raise ArtifactPublishError(str(error), 500) from error
+        except ArtifactStorageError as error:
+            raise _publication_storage_error(error) from error
+
+        if artifact.storageVersionId is None and not bind_verified_version(artifact, locator):
+            raise ArtifactPublishError("artifact_publication_state_conflict")
+        with transaction.atomic():
+            publication, locked = _lock_publication(agent_run, metadata, artifact)
+            if locked.storageVersionId != locator.version_id:
+                raise ArtifactPublishError("artifact_publication_state_conflict")
+            return _finish_publication(publication, locked, agent_run, verified_source=source or recovered_copy)
 
 
-def _install_staged_artifact(artifact, final_path, temporary):
-    """Install verified bytes without replacing a winner, under the state locks."""
-    if temporary is None:
-        # Existing bytes were already verified outside these locks. Deletion can
-        # race that read, so check their exact bound key is still present.
-        if not default_storage.exists(artifact.storageKey):
-            raise ArtifactPublishError("artifact_storage_missing")
-    else:
-        installed = False
-        if artifact.status == "staging":
-            try:
-                _link_artifact_stage(temporary, final_path)
-                installed = True
-            except FileExistsError:
-                pass
-        if not installed:
-            verify_stored_object(artifact.storageKey, artifact.sizeBytes, artifact.sha256, durable=True)
-    _sync_directory(os.path.dirname(final_path))
+def _write_verified_upload(request, artifact, destination):
+    reader = _HashingReader(request, artifact.sizeBytes)
+    while chunk := reader.read(ARTIFACT_CHUNK_BYTES):
+        destination.write(chunk)
+    reader.require_complete(artifact.sha256)
 
 
 def published_artifact(body: dict) -> tuple[ArtifactPublication, Artifact] | None:
@@ -232,7 +275,7 @@ def published_artifact(body: dict) -> tuple[ArtifactPublication, Artifact] | Non
     if publication.status != "published" or publication.artifact is None:
         return None
     artifact = publication.artifact
-    verify_stored_object(artifact.storageKey, artifact.sizeBytes, artifact.sha256)
+    _verify_publication_artifact(artifact)
     return publication, artifact
 
 
@@ -524,18 +567,18 @@ class _HashingReader:
             raise ArtifactPublishError("artifact_publication_content_length_mismatch", 400)
 
 
-def verify_stored_object(storage_key: str, expected_size: int, expected_hash: str, *, durable=False) -> None:
-    if not storage_key or not default_storage.exists(storage_key):
-        raise ArtifactPublishError("artifact_storage_missing")
-    digest = hashlib.sha256()
-    size = 0
-    with default_storage.open(storage_key, "r+b" if durable else "rb") as source:
-        while chunk := source.read(64 * 1024):
-            size += len(chunk)
-            if size > min(expected_size, MAX_ARTIFACT_BYTES):
-                raise ArtifactPublishError("artifact_storage_integrity_mismatch")
-            digest.update(chunk)
-        if size != expected_size or f"sha256:{digest.hexdigest()}" != expected_hash:
-            raise ArtifactPublishError("artifact_storage_integrity_mismatch")
-        if durable:
-            os.fsync(source.fileno())
+def _verify_publication_artifact(artifact):
+    if artifact.status != "published" or artifact.deletedAt is not None:
+        raise ArtifactPublishError("artifact_publish_state_conflict")
+    try:
+        locator = ArtifactLocator.from_artifact(artifact)
+        verify_artifact_bytes(locator, artifact.sizeBytes, artifact.sha256)
+    except ArtifactStorageError as error:
+        raise _publication_storage_error(error) from error
+
+
+def _publication_storage_error(error):
+    if isinstance(error, (ArtifactObjectMissing, ArtifactStorageIntegrityError)):
+        return ArtifactPublishError(str(error))
+    # Existing Host retries publication/status server errors.
+    return ArtifactPublishError(str(error), 500)

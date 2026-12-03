@@ -30,6 +30,7 @@ from .models import (
     Workspace,
     WorkspaceMembership,
 )
+from .artifact_storage_test_fixtures import install_artifact_client
 from .testing import create_session
 
 
@@ -502,15 +503,15 @@ class WorkspaceSnapshotGcTests(TestCase):
     def test_snapshot_gc_preserves_artifacts_library_and_durable_history(self):
         snapshot_key = self.snapshot(current=True)
         artifact_content = b"published artifact"
-        artifact_key = self.store(
-            f"artifacts/{self.workspace.id}/{self.session.id}/result.bin", artifact_content,
-        )
+        s3 = install_artifact_client(self)
+        locator = s3.seed(f"artifacts/{self.workspace.id}/{self.session.id}/result.bin", artifact_content)
         artifact = Artifact.objects.create(
             workspace=self.workspace, session=self.session, agent_run=self.run,
             createdBy=self.owner, displayName="result.bin", safeFilename="result.bin",
             contentType="application/octet-stream", sizeBytes=len(artifact_content),
             sha256="sha256:" + hashlib.sha256(artifact_content).hexdigest(),
-            storageKey=artifact_key, status="published", publishedAt=self.old,
+            storageKey=locator.key, storageVersionId=locator.version_id, storageWriteStarted=True,
+            status="published", publishedAt=self.old,
         )
         library_key = self.store(f"users/{self.owner.id}/library/saved/result.bin", artifact_content)
         library = UserLibraryObject.objects.create(
@@ -545,7 +546,8 @@ class WorkspaceSnapshotGcTests(TestCase):
 
         self.assertFalse(default_storage.exists(snapshot_key))
         self.assertTrue(default_storage.exists(retained_key))
-        self.assertEqual((self.root / artifact_key).read_bytes(), artifact_content)
+        with locator.open(len(artifact_content)) as stored:
+            self.assertEqual(stored.read(), artifact_content)
         self.assertEqual((self.root / library_key).read_bytes(), artifact_content)
         self.assertEqual(Artifact.objects.values().get(id=artifact.id), before_artifact)
         self.assertEqual(UserLibraryObject.objects.values().get(id=library.id), before_library)

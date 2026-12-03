@@ -11,7 +11,7 @@ def verify_compose(config, workspace):
     required = {"api", "document-processor", "postgres", "runtime", "web", "workspace-general"}
     if not required <= {name for name, service in services.items() if "build" in service}:
         raise ValueError("deployment build is incomplete")
-    for name, consumer in (("document-processor", "material-worker"), ("workspace-general", "runtime")):
+    for name, consumer in (("document-processor", "material-worker"), ("workspace-general", "runtime"), ("rustfs", "api-init")):
         if services[name].get("profiles") or name not in services[consumer]["depends_on"]:
             raise ValueError(f"{consumer}: missing required {name} ownership")
     for name in required:
@@ -22,7 +22,7 @@ def verify_compose(config, workspace):
     for name in ("runtime", "workspace-general"):
         if services[name]["build"].get("additional_contexts"):
             raise ValueError(f"{name}: unexpected additional build context")
-    expected = {"agent-memory", "material-broker-data", "plugin-data", "postgres-data", "runtime-data", "storage-data", "upload-temp"}
+    expected = {"agent-memory", "artifact-data", "material-broker-data", "plugin-data", "postgres-data", "runtime-data", "storage-data", "upload-temp"}
     if set(config["volumes"]) != expected:
         raise ValueError("deployment volume ownership differs")
     for name, volume in config["volumes"].items():

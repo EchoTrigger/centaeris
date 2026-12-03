@@ -18,6 +18,8 @@ RETIRED = {
 REQUIRED_TEST_SECRETS = {
     "DJANGO_SECRET_KEY", "INTERNAL_API_TOKEN", "AGENT_RUN_AUTHORIZATION_SIGNING_KEY",
     "CREDENTIAL_ENCRYPTION_KEY", "POSTGRES_PASSWORD", "BOOTSTRAP_SUPERADMIN_PASSWORD",
+    "ARTIFACT_S3_ACCESS_KEY_ID", "ARTIFACT_S3_SECRET_ACCESS_KEY",
+    "RUSTFS_ROOT_ACCESS_KEY", "RUSTFS_ROOT_SECRET_KEY",
 }
 REQUIRED_TEST_UPLOAD_LIMITS = {
     # Synthetic gate inputs, never production defaults.
@@ -41,7 +43,7 @@ RESIDENT_HEADROOM_VARIABLES = (
 )
 
 
-def compose_config(**overrides):
+def compose_config(*, overlays=(), **overrides):
     values = {}
     for line in (ROOT / ".env.example").read_text().splitlines():
         key, separator, value = line.partition("=")
@@ -51,11 +53,12 @@ def compose_config(**overrides):
     values.update(overrides)
     env = {k: v for k, v in os.environ.items()
            if k not in values and k not in RETIRED and k not in RESIDENT_HEADROOM_VARIABLES and k not in RESIDENT_COUNT_VARIABLES and k != "RUNTIME_RUNSC_MAX_RUNNING_ENVIRONMENTS"}
+    files = [flag for filename in ("docker-compose.yml", *overlays) for flag in ("-f", str(ROOT / filename))]
     with tempfile.TemporaryDirectory(prefix="centaeris-compose-contract-") as temp:
         path = Path(temp) / "synthetic.env"
         path.write_text("\n".join(f"{k}={v}" for k, v in values.items() if v is not None), encoding="utf-8")
         result = subprocess.run(
-            ["docker", "compose", "--env-file", str(path), "-f", str(ROOT / "docker-compose.yml"),
+            ["docker", "compose", "--env-file", str(path), *files,
              "config", "--format", "json"],
             cwd=ROOT, env=env, capture_output=True, text=True, check=True,
         )
@@ -293,6 +296,40 @@ sys.stdout.write(re.sub(pattern,replace,text))
                 for name in ("api", "material-worker", "material-scheduler")}
         self.assertEqual(len(urls), 1)
         self.assertEqual(urlsplit(urls.pop()).hostname, "material-broker")
+
+    def test_default_rustfs_scopes_private_storage_to_artifact_consumers(self):
+        self.assertIn("rustfs", compose_config()["services"])
+        service_values = {
+            "ARTIFACT_S3_BUCKET": "artifact-test",
+            "ARTIFACT_S3_ACCESS_KEY_ID": "artifact-test-service",
+            "ARTIFACT_S3_SECRET_ACCESS_KEY": "artifact-synthetic-secret",
+            "RUSTFS_ROOT_ACCESS_KEY": "artifact-test-administrator",
+            "RUSTFS_ROOT_SECRET_KEY": "administrator-synthetic-secret",
+        }
+        overlays = ("docker-compose.prod.yml",)
+        config = compose_config(overlays=overlays, **service_values)
+        services = config["services"]
+        self.assertTrue(config["networks"]["artifact-storage"]["internal"])
+        rustfs = services["rustfs"]
+        self.assertEqual(set(rustfs["networks"]), {"artifact-storage"})
+        self.assertFalse(rustfs.get("ports"))
+        self.assertEqual(rustfs["environment"]["RUSTFS_CONSOLE_ENABLE"], "false")
+        self.assertEqual(rustfs["volumes"][0]["source"], "artifact-data")
+        self.assertEqual(rustfs["volumes"][0]["target"], "/data")
+        consumers = {"api", "api-init", "material-worker", "gc"}
+        self.assertEqual(
+            {name for name, service in services.items() if "ARTIFACT_S3_BUCKET" in service.get("environment", {})},
+            consumers,
+        )
+        for name in consumers:
+            with self.subTest(service=name):
+                self.assertEqual(set(services[name]["networks"]), {"default", "artifact-storage"})
+                environment = services[name]["environment"]
+                self.assertEqual(environment["ARTIFACT_S3_ENDPOINT_URL"], "http://rustfs:9000")
+                self.assertEqual(environment["ARTIFACT_S3_ACCESS_KEY_ID"], service_values["ARTIFACT_S3_ACCESS_KEY_ID"])
+                self.assertNotIn("RUSTFS_SECRET_KEY", environment)
+        self.assertEqual(services["api"]["depends_on"]["api-init"]["condition"], "service_completed_successfully")
+        self.assertEqual(services["api-init"]["depends_on"]["rustfs"]["condition"], "service_started")
 
     def test_runtime_compose_starts_without_a_cli_preflight(self):
         runtime = compose_config()["services"]["runtime"]

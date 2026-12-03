@@ -8,13 +8,14 @@ import tempfile
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
-from django.core.files.base import ContentFile
 from django.core.files.storage import default_storage
 from django.test import SimpleTestCase, override_settings
 from django.utils import timezone
 
 from . import agent_run_api_stream as stream
 from .artifact_publish import ArtifactPublishError, _require_agent_run_api_artifact_budget
+from .artifact_storage_test_fixtures import install_artifact_client
+from .models import Artifact
 
 
 class AgentRunApiStreamTests(SimpleTestCase):
@@ -24,6 +25,7 @@ class AgentRunApiStreamTests(SimpleTestCase):
         settings = override_settings(MEDIA_ROOT=directory.name)
         settings.enable()
         self.addCleanup(settings.disable)
+        self.s3 = install_artifact_client(self)
         self.now = timezone.now()
         self.operation = SimpleNamespace(
             pk=1, operationId="operation", agentRunId="run", acceptedAt=self.now,
@@ -62,10 +64,12 @@ class AgentRunApiStreamTests(SimpleTestCase):
 
     async def test_original_response_delivers_verified_bytes_and_only_final_committed_text(self):
         content = b"PK\x03\x04word-document"
-        key = default_storage.save("private/report.docx", ContentFile(content))
-        artifact = SimpleNamespace(
+        locator = self.s3.seed("private/report.docx", content)
+        self.s3.seed(locator.key, b"newer version must not be delivered")
+        artifact = Artifact(
             id="artifact", safeFilename="report.docx", contentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-            sizeBytes=len(content), sha256="sha256:" + hashlib.sha256(content).hexdigest(), storageKey=key,
+            sizeBytes=len(content), sha256="sha256:" + hashlib.sha256(content).hexdigest(),
+            storageKey=locator.key, storageVersionId=locator.version_id, storageWriteStarted=True,
         )
         stream._artifacts.return_value = [artifact]
         stream._load_postgres_page.return_value = ([
@@ -89,10 +93,11 @@ class AgentRunApiStreamTests(SimpleTestCase):
         stream._close_delivery.assert_awaited_once_with(1)
 
     async def test_corrupt_artifact_reports_delivery_failure_separately_from_run_success(self):
-        key = default_storage.save("private/corrupt.bin", ContentFile(b"wrong"))
-        stream._artifacts.return_value = [SimpleNamespace(
+        locator = self.s3.seed("private/corrupt.bin", b"wrong")
+        stream._artifacts.return_value = [Artifact(
             id="artifact", safeFilename="report.bin", contentType="application/octet-stream",
-            sizeBytes=5, sha256="sha256:" + "0" * 64, storageKey=key,
+            sizeBytes=5, sha256="sha256:" + "0" * 64,
+            storageKey=locator.key, storageVersionId=locator.version_id, storageWriteStarted=True,
         )]
         frames = self.frames([frame async for frame in stream.stream_agent_run_api(self.operation, self.run, self.check)])
         self.assertEqual([event for event, _ in frames].count("artifactFailed"), 1)

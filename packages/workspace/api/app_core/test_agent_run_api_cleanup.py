@@ -5,10 +5,12 @@ import json
 import tempfile
 from threading import get_ident
 import time
-from unittest.mock import patch
+from io import BytesIO
+from unittest.mock import Mock, call, patch
 from urllib.error import HTTPError
 import uuid
 
+from botocore.exceptions import ClientError, ReadTimeoutError
 from django.contrib.auth.models import User
 from django.core.files.base import ContentFile
 from django.core.files.storage import default_storage
@@ -17,8 +19,9 @@ from django.test import RequestFactory, TransactionTestCase, override_settings
 from django.utils import timezone
 
 from . import models
-from .artifact_publish import publish_artifact
-from .assets import delete_stored_object_for_gc
+from .artifact_publish import ArtifactPublishError, publish_artifact
+from .artifact_storage import ARTIFACT_WRITE_METADATA_KEY, ArtifactLocator, ArtifactObjectMissing
+from .artifact_storage_test_fixtures import ARTIFACT_TEST_BUCKET, install_artifact_client
 from .http.agent_run_api import CreateRunRequest
 from .agent_run_api_cleanup import collect_agent_run_api_cleanup
 from .agent_run_api_credentials import create_credential
@@ -86,9 +89,12 @@ class AgentRunApiCleanupTests(TransactionTestCase):
                     b"workspace:environment-controller-lease:v1\0fixture-cleanup").hexdigest())
 
     def test_payload_and_unregistered_temp_cleanup_preserves_only_receipt_and_shared_bytes(self):
+        install_artifact_client(self)
         private = self.publish("private.docx", b"private bytes")
         shared = self.publish("shared.docx", b"shared bytes", "publish-2")
         self.assertFalse(models.UserLibraryObject.objects.exists())
+        # The same key string in the local Library names a separate object.
+        default_storage.save(shared.storageKey, ContentFile(b"shared bytes"))
         library = models.UserLibraryObject.objects.create(owner=self.run.user, displayName="Saved",
             objectKind="file", contentType=shared.contentType, sizeBytes=shared.sizeBytes,
             sha256=shared.sha256, storageKey=shared.storageKey, status="ready", contentGeneration=1)
@@ -101,7 +107,9 @@ class AgentRunApiCleanupTests(TransactionTestCase):
         self.assertFalse(models.Session.objects.filter(pk=self.run.session_id).exists())
         self.assertFalse(models.AgentRun.objects.filter(pk=self.run.pk).exists())
         self.assertFalse(models.AgentRunAuthorization.objects.filter(agent_run_id=self.run.pk).exists())
-        self.assertFalse(default_storage.exists(private.storageKey))
+        for artifact in (private, shared):
+            with self.assertRaises(ArtifactObjectMissing):
+                ArtifactLocator.from_artifact(artifact).open(artifact.sizeBytes)
         self.assertFalse(default_storage.exists(orphan))
         with default_storage.open(shared.storageKey, "rb") as source:
             self.assertEqual(source.read(), b"shared bytes")
@@ -135,22 +143,30 @@ class AgentRunApiCleanupTests(TransactionTestCase):
         self.assertFalse(models.AgentRunEnvironmentRelease.objects.exists())
 
     def test_failed_storage_delete_retains_owner_for_retry(self):
+        client = install_artifact_client(self)
         artifact = self.publish("result.docx", b"bytes")
+        locator = ArtifactLocator.from_artifact(artifact)
         self.settle()
         now = timezone.now()
         with patch("django.utils.timezone.now", return_value=now):
-            with patch("app_core.agent_run_api_cleanup.delete_stored_object_for_gc", side_effect=OSError("unavailable")):
+            with patch.object(client, "delete_object", side_effect=OSError("unavailable")) as delete:
                 self.assertEqual(collect_agent_run_api_cleanup().failures, [self.run.pk])
+                delete.assert_called_once_with(Bucket=ARTIFACT_TEST_BUCKET, Key=locator.key, VersionId=locator.version_id)
             self.assertEqual(collect_agent_run_api_cleanup().cleaned, [])
         self.assertTrue(models.Session.objects.filter(pk=self.run.session_id).exists())
-        self.assertTrue(default_storage.exists(artifact.storageKey))
+        with locator.open(artifact.sizeBytes) as stored:
+            self.assertEqual(stored.read(), b"bytes")
         with patch("django.utils.timezone.now", return_value=now + timedelta(seconds=60)):
             self.assertEqual(collect_agent_run_api_cleanup().cleaned, [self.run.pk])
+        with self.assertRaises(ArtifactObjectMissing):
+            locator.open(artifact.sizeBytes)
 
     def test_bounded_cleanup_advances_past_runtime_refusal_and_storage_failure(self):
+        client = install_artifact_client(self)
         second = self.accept()
         third = self.accept()
         artifact = self.publish("result.docx", b"bytes", run=second[1])
+        locator = ArtifactLocator.from_artifact(artifact)
         self.settle(no_allocation=True)
         self.settle(accepted_run=second)
         self.settle(accepted_run=third, no_allocation=True)
@@ -162,14 +178,10 @@ class AgentRunApiCleanupTests(TransactionTestCase):
             if run.pk == first_id:
                 raise HTTPError("/internal/agent-runs/api-run-purge", 409, "conflict", None, None)
 
-        def storage_fails_for_second(key):
-            if key == artifact.storageKey:
-                raise OSError("unavailable")
-            delete_stored_object_for_gc(key)
-
         self.runtime.side_effect = runtime_refuses_first
-        with patch("django.utils.timezone.now", return_value=now), patch(
-            "app_core.agent_run_api_cleanup.delete_stored_object_for_gc", side_effect=storage_fails_for_second,
+        with (
+            patch("django.utils.timezone.now", return_value=now),
+            patch.object(client, "delete_object", side_effect=OSError("unavailable")),
         ):
             self.assertEqual(collect_agent_run_api_cleanup(dry_run=True).planned, [first_id, second_id, third_id])
             self.runtime.assert_not_called()
@@ -177,13 +189,15 @@ class AgentRunApiCleanupTests(TransactionTestCase):
             self.assertEqual(collect_agent_run_api_cleanup(limit=1).failures, [second_id])
             self.assertEqual(collect_agent_run_api_cleanup(limit=1).cleaned, [third_id])
             self.assertEqual(collect_agent_run_api_cleanup(dry_run=True).planned, [])
-        self.assertTrue(default_storage.exists(artifact.storageKey))
+        with locator.open(artifact.sizeBytes) as stored:
+            self.assertEqual(stored.read(), b"bytes")
 
         self.runtime.side_effect = self.purge_runtime
         with patch("django.utils.timezone.now", return_value=now + timedelta(seconds=60)):
             self.assertEqual(collect_agent_run_api_cleanup(limit=1).cleaned, [first_id])
             self.assertEqual(collect_agent_run_api_cleanup(limit=1).cleaned, [second_id])
-        self.assertFalse(default_storage.exists(artifact.storageKey))
+        with self.assertRaises(ArtifactObjectMissing):
+            locator.open(artifact.sizeBytes)
         self.assertEqual(
             [attempt.args[0].pk for attempt in self.runtime.call_args_list],
             [first_id, second_id, third_id, first_id, second_id],
@@ -222,7 +236,68 @@ class AgentRunApiCleanupTests(TransactionTestCase):
         self.operation.refresh_from_db()
         self.assertEqual(self.operation.cleanupStatus, "pending")
         self.runtime.assert_not_called()
-        self.assertEqual(collect_agent_run_api_cleanup().cleaned, [self.run.pk])
+
+    def test_cleanup_waits_for_late_put_and_erases_its_exact_version(self):
+        client = install_artifact_client(self, Mock())
+        client.head_object.side_effect = ClientError({
+            "Error": {"Code": "NoSuchKey"}, "ResponseMetadata": {"HTTPStatusCode": 404},
+        }, "HeadObject")
+
+        def late_put(**fields):
+            row = models.Artifact.objects.get(agent_run=self.run)
+            self.assertTrue(row.storageWriteStarted)
+            self.assertFalse(connection.in_atomic_block)
+            self.settle()
+            report = collect_agent_run_api_cleanup()
+            self.assertEqual(report.blocked, [self.run.pk])
+            self.assertTrue(models.Artifact.objects.filter(pk=row.pk).exists())
+            client.delete_object.assert_not_called()
+            return {"VersionId": "late-version"}
+
+        client.put_object.side_effect = late_put
+        client.get_object.return_value = {
+            "Body": BytesIO(b"bytes"), "ContentLength": 5, "VersionId": "late-version",
+        }
+        now = timezone.now()
+        with patch("django.utils.timezone.now", return_value=now):
+            with self.assertRaisesRegex(ArtifactPublishError, "artifact_run_terminal"):
+                self.publish("late.bin", b"bytes")
+        row = models.Artifact.objects.get(agent_run=self.run)
+        self.assertEqual((row.status, row.storageVersionId), ("staging", "late-version"))
+        with patch("django.utils.timezone.now", return_value=now + timedelta(seconds=60)):
+            self.assertEqual(collect_agent_run_api_cleanup().cleaned, [self.run.pk])
+        client.delete_object.assert_called_once_with(Bucket=ARTIFACT_TEST_BUCKET, Key=row.storageKey, VersionId="late-version")
+        self.assertFalse(models.Artifact.objects.filter(pk=row.pk).exists())
+
+    def test_cleanup_commit_failure_keeps_reconciled_locator_after_exact_delete(self):
+        client = install_artifact_client(self, Mock())
+        client.put_object.side_effect = ReadTimeoutError(endpoint_url="http://rustfs")
+        with self.assertRaisesRegex(ArtifactPublishError, "artifact_storage_unavailable"):
+            self.publish("unknown.bin", b"bytes")
+        row = models.Artifact.objects.get(agent_run=self.run)
+        self.assertTrue(row.storageWriteStarted)
+        self.assertIsNone(row.storageVersionId)
+        self.settle()
+        client.head_object.return_value = {
+            "VersionId": "reconciled", "Metadata": {ARTIFACT_WRITE_METADATA_KEY: row.pk},
+        }
+        client.get_object.return_value = {
+            "Body": BytesIO(b"bytes"), "ContentLength": 5, "VersionId": "reconciled",
+        }
+        now = timezone.now()
+        self.redis.return_value.delete.side_effect = OSError("failure after exact delete")
+        with patch("django.utils.timezone.now", return_value=now):
+            self.assertEqual(collect_agent_run_api_cleanup().failures, [self.run.pk])
+        row.refresh_from_db()
+        self.assertEqual(row.storageVersionId, "reconciled")
+        self.redis.return_value.delete.side_effect = None
+        with patch("django.utils.timezone.now", return_value=now + timedelta(seconds=60)):
+            self.assertEqual(collect_agent_run_api_cleanup().cleaned, [self.run.pk])
+        client.head_object.assert_called_once()
+        self.assertEqual(client.delete_object.call_args_list, [
+            call(Bucket=ARTIFACT_TEST_BUCKET, Key=row.storageKey, VersionId="reconciled"),
+            call(Bucket=ARTIFACT_TEST_BUCKET, Key=row.storageKey, VersionId="reconciled"),
+        ])
 
     def test_interactive_environment_and_release_remain_immutable(self):
         self.settle()

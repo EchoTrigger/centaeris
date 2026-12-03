@@ -1,16 +1,14 @@
 import hashlib
 import json
-from tempfile import TemporaryDirectory
 
 from asgiref.sync import async_to_sync
 from django.contrib.auth import get_user_model
-from django.core.files.base import ContentFile
-from django.core.files.storage import default_storage
 from django.db import transaction
 from django.db.migrations.executor import MigrationExecutor
-from django.test import Client, TestCase, TransactionTestCase, override_settings
+from django.test import Client, TestCase, TransactionTestCase
 from django.utils import timezone
 
+from .artifact_storage_test_fixtures import install_artifact_client
 from .migration_testing import isolated_migration_database
 from .models import (Artifact, Issue, IssueDeliverable, IssueDeliverableResponse, IssueEvent,
     IssueExecution, IssueNotification, Workspace, WorkspaceMembership)
@@ -20,11 +18,7 @@ from .session_record_test_fixtures import SessionRecordFixture
 class IssueDeliverableTests(SessionRecordFixture, TestCase):
     def setUp(self):
         super().setUp()
-        temp = TemporaryDirectory()
-        self.addCleanup(temp.cleanup)
-        settings = override_settings(MEDIA_ROOT=temp.name)
-        settings.enable()
-        self.addCleanup(settings.disable)
+        s3 = install_artifact_client(self)
         self.third = get_user_model().objects.create_user(username="unselected-member")
         WorkspaceMembership.objects.create(workspace=self.workspace, user=self.third, role="member")
         self.issue = Issue.objects.create(workspace=self.workspace, creator=self.user,
@@ -34,10 +28,12 @@ class IssueDeliverableTests(SessionRecordFixture, TestCase):
             session=self.session, agent_run=self.run, issueVersion=1,
             issueTitle=self.issue.title, issueDescription="")
         body = b"published report"
-        key = default_storage.save("deliverables/report.txt", ContentFile(body))
+        locator = s3.seed("deliverables/report.txt", body)
+        s3.seed(locator.key, b"newer version must not reach the deliverable recipient")
         self.artifact = Artifact.objects.create(workspace=self.workspace, session=self.session,
             agent_run=self.run, createdBy=self.user, displayName="report.txt", safeFilename="report.txt",
-            contentType="text/plain", storageKey=key, sizeBytes=len(body),
+            contentType="text/plain", storageKey=locator.key, sizeBytes=len(body),
+            storageVersionId=locator.version_id, storageWriteStarted=True,
             sha256="sha256:" + hashlib.sha256(body).hexdigest(), status="published", publishedAt=timezone.now())
         self.url = f"/api/workspaces/{self.workspace.pk}/issues/{self.issue.pk}/deliverables"
 

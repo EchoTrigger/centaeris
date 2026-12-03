@@ -9,6 +9,7 @@ from datetime import timedelta
 from django.utils import timezone
 
 from .agent_run_stream import _committed_item, _load_postgres_page, _load_terminal_sequence, POSTGRES_BATCH_SIZE
+from .artifact_storage import ArtifactLocator
 from .http.storage_stream import open_storage_stream
 from .http.stream_response import stream_database_call
 from .models import AgentRun, Artifact, AgentRunApiOperation
@@ -97,7 +98,9 @@ async def _deliver_artifact(artifact):
     digest = hashlib.sha256()
     index = 0
     try:
-        source = await open_storage_stream(artifact.storageKey)
+        source = await open_storage_stream(
+            ArtifactLocator.from_artifact(artifact), content_length=artifact.sizeBytes,
+        )
         async for chunk in source:
             size += len(chunk)
             if size > artifact.sizeBytes:

@@ -185,7 +185,8 @@ class AgentRunApiCredentialAuthorityTests(TransactionTestCase):
         run = self.create_run(credential)
         artifact = Artifact.objects.create(workspace=self.workspace, session=run.session, agent_run=run,
             createdBy=self.user, displayName="result.docx", safeFilename="result.docx", sizeBytes=1,
-            sha256="sha256:" + "a" * 64, storageKey="temporary-result", status="published", publishedAt=timezone.now())
+            sha256="sha256:" + "a" * 64, storageKey="temporary-result", status="published", publishedAt=timezone.now(),
+            storageWriteStarted=True, storageVersionId="fixture-version")
         interactive = Session.objects.create(workspace=self.workspace, owner=self.user)
         self.client.force_login(self.user)
         listing = self.client.get(f"/api/workspaces/{self.workspace.pk}/sessions")

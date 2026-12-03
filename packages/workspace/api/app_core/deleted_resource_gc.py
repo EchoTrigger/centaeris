@@ -7,6 +7,7 @@ from django.core.files.storage import default_storage
 from django.db import connection, models, transaction
 from django.utils import timezone
 
+from .artifact_storage import ArtifactLocator, reconcile_artifact_write
 from .assets import delete_stored_object_for_gc
 from .assets import tombstone_stored_object
 from .transcript_output import purge_session_outputs
@@ -189,8 +190,8 @@ def collect_deleted_resource_gc(cutoff, dry_run: bool) -> DeletedResourceGcRepor
             blocked.append(resource)
             continue
         try:
-            _verify_deleted_owner(claimed)
-            _clean_resource(claimed)
+            owner = _verify_deleted_owner(claimed)
+            _clean_resource(claimed, owner)
         except Exception as error:
             _mark_failed(claimed.id, lease_owner, str(error))
             failures.append(claimed)
@@ -242,13 +243,15 @@ def _claim_resource(resource_id: str, lease_owner: str) -> DerivedResource | Non
         return resource
 
 
-def _verify_deleted_owner(resource: DerivedResource) -> None:
+def _verify_deleted_owner(resource: DerivedResource):
     model = {
         "sourceObject": SourceObject,
         "userLibraryObject": UserLibraryObject,
         "artifact": Artifact,
     }[resource.ownerKind]
     fields = ["status", "contentGeneration", "deletionGeneration", "deletedAt"]
+    if resource.ownerKind == "artifact":
+        fields.extend(["storageKey", "storageVersionId", "storageWriteStarted", "sizeBytes", "sha256"])
     if resource.ownerKind == "userLibraryObject":
         fields.extend(["purgedAt", "noteHead", "storageKey", "objectKind"])
     owner = model.objects.filter(id=resource.ownerId).only(*fields).first()
@@ -272,13 +275,25 @@ def _verify_deleted_owner(resource: DerivedResource) -> None:
                      and resource.resourceKind == "storageObject")
     if not (deleted or stale or migrated_note):
         raise ValueError("derived resource owner generation is no longer reclaimable")
+    return owner
 
 
-def _clean_resource(resource: DerivedResource) -> None:
-    if resource.resourceKind == "storageObject":
-        delete_stored_object_for_gc(resource.resourceKey)
+def _clean_resource(resource: DerivedResource, owner) -> None:
+    if resource.resourceKind != "storageObject":
+        raise ValueError("unsupported derived resource kind")
+    if isinstance(owner, Artifact) and resource.resourceKey == owner.storageKey:
+        if owner.status != "deleted" or resource.ownerContentGeneration != owner.contentGeneration:
+            raise ValueError("artifact storage generation is no longer reclaimable")
+        if owner.storageWriteStarted:
+            locator = (ArtifactLocator.from_artifact(owner) if owner.storageVersionId is not None
+                       else reconcile_artifact_write(owner))
+            if Artifact.objects.filter(
+                storageKey=locator.key, storageVersionId=locator.version_id,
+            ).exclude(pk=owner.pk).exists():
+                raise ValueError("artifact storage version is still referenced")
+            locator.delete()
         return
-    raise ValueError("unsupported derived resource kind")
+    delete_stored_object_for_gc(resource.resourceKey)
 
 
 def _mark_cleaned(resource_id: str, lease_owner: str) -> None:
@@ -348,7 +363,7 @@ def retired_storage_key_is_referenced(key):
     from .models import (DerivedRepresentation, SessionWorkspacePreservation,
                          WorkspaceSnapshotObject)
     if any(model.objects.filter(storageKey=key).exists()
-           for model in (SourceObject, UserLibraryObject, Artifact, WorkspaceSnapshotObject)):
+           for model in (SourceObject, UserLibraryObject, WorkspaceSnapshotObject)):
         return True
     if Session.objects.filter(workspaceStorageKey=key).exists():
         return True
