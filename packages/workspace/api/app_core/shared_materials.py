@@ -81,13 +81,19 @@ def is_shared_citation(citation):
     return citation.ownerKind == "sourceObject" and citation.inputRef.startswith(SHARED_REF_PREFIX)
 
 
-def shared_citation_matches(citation, owner):
-    return (owner.pk == citation.ownerRef and owner.contentGeneration == citation.ownerGeneration
-            and owner.sha256 == citation.ownerSha256 and shared_descriptor(owner)["inputRef"] == citation.inputRef)
+def _shared_citation_matches(citation, owner):
+    return (owner.contentGeneration == citation.ownerGeneration and owner.sha256 == citation.ownerSha256
+            and (not is_shared_citation(citation) or shared_descriptor(owner)["inputRef"] == citation.inputRef))
 
 
 def visible_citations(run, citations):
-    shared_ids = {citation.ownerRef for citation in citations if is_shared_citation(citation)}
+    source_citations = [citation for citation in citations if citation.ownerKind == "sourceObject"]
+    shared_ids = {citation.ownerRef for citation in source_citations if is_shared_citation(citation)}
+    attached_ids = {citation.ownerRef for citation in source_citations} - shared_ids
+    if attached_ids and (selected_source_ids := shared_source_ids_for_run(run)):
+        ordinary_attached_ids = SourceObject.objects.filter(pk__in=attached_ids, workspace_id=run.workspace_id
+            ).exclude(source_id__in=selected_source_ids).values_list("pk", flat=True)
+        shared_ids.update(attached_ids.difference(ordinary_attached_ids))
     if not shared_ids:
         return citations
     try:
@@ -95,5 +101,6 @@ def visible_citations(run, citations):
         owners = shared_material_objects(run).in_bulk(shared_ids)
     except DeferredInputBindingError:
         owners = {}
-    return [citation for citation in citations if not is_shared_citation(citation)
-            or (citation.ownerRef in owners and shared_citation_matches(citation, owners[citation.ownerRef]))]
+    return [citation for citation in citations
+            if citation.ownerKind != "sourceObject" or citation.ownerRef not in shared_ids
+            or (citation.ownerRef in owners and _shared_citation_matches(citation, owners[citation.ownerRef]))]

@@ -222,6 +222,26 @@ class SharedMaterialRetrievalTests(PersonalLibraryMaterialFixture, TestCase):
         self.assertEqual(self.client.get(transcript_url).json()["bindings"][0]["snapshot"]["citations"], [])
         self.assertEqual(len(rebuild_agent_run_citation_projection(self.run)), 1)
 
+    def test_citation_rechecks_shared_access_when_search_returns_the_attachment_alias(self):
+        owner = self.file("Shared attachment.txt")
+        self.index(owner)
+        link = self.attach_source(owner)
+        self.run = self.shared_run(self.source)
+        args = {"query": "共享", "scope": "all"}
+        result, call_id = self.tool("search_materials", args, save=True)
+        self.assertEqual(result["hits"][0]["inputRef"], link.pk)
+        self.event(self.run, "tool_result", {"toolName": "search_materials", "callId": call_id,
+            "resultState": "successWithOutput", "outputComplete": True, "modelContent": json.dumps(result)})
+        citation_id = result["citationIds"][0]
+        detail_url = f"/api/citations/{citation_id}"
+        snapshot_url = f"/api/sessions/{self.session.pk}/agent-runs/{self.run.pk}/citations"
+        self.client.force_login(self.user)
+        self.assertEqual(self.client.get(snapshot_url).json()["citations"][0]["citationId"], citation_id)
+        self.assertEqual(self.client.get(detail_url).status_code, 200)
+        self.grant.delete()
+        self.assertEqual(self.client.get(snapshot_url).json()["citations"], [])
+        self.assertEqual(self.client.get(detail_url).status_code, 404)
+
     def test_revocation_refreshes_search_cursor_and_denies_saved_empty_metadata(self):
         files = [self.file(f"Shared {index}.txt") for index in range(2)]
         for owner in files:

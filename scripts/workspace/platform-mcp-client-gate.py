@@ -235,10 +235,12 @@ def verify_shared_source(address, run, authorization_digest, spec_digest, specif
     import httpx
     from django.core.files.base import ContentFile
     from django.core.files.storage import default_storage
+    from app_core.agent_run_authorization_factory import create_agent_run_authorization
     from app_core.material_access import MaterialAccessContext
     from app_core.material_contract import sha256_bytes
-    from app_core.models import MaterialOperation, SourceObject
+    from app_core.models import AgentRun, MaterialOperation, SourceObject, Workspace, WorkspaceMembership
     from app_core.platform_mcp_auth import issue_credential
+    from app_core.testing import create_session
 
     tools = {citation.sourceToolName: citation for citation in citations}
     assert {"search_materials", "read_material"} <= tools.keys()
@@ -250,20 +252,30 @@ def verify_shared_source(address, run, authorization_digest, spec_digest, specif
 
     with httpx.Client(base_url=address, headers={"Authorization": f"Bearer {token}",
           "Accept": "application/json, text/event-stream", "MCP-Protocol-Version": "2025-11-25"}) as client:
-        def call(name, **arguments):
-            response = client.post("/internal/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "tools/call",
-                                                        "params": {"name": name, "arguments": arguments}})
+        def call(name, *, credential=token, **arguments):
+            response = client.post("/internal/mcp", headers={"Authorization": f"Bearer {credential}"},
+                                   json={"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                                         "params": {"name": name, "arguments": arguments}})
             response.raise_for_status()
             return response.json()["result"]
 
+        other = Workspace.objects.create(name="Independent workspace", createdBy=run.user)
+        WorkspaceMembership.objects.create(workspace=other, user=run.user, role="owner")
+        other_run = AgentRun.objects.create(workspace=other, session=create_session(workspace=other, owner=run.user),
+                                          user=run.user, modelConfig=run.modelConfig, prompt="Find shared material")
+        other_auth = create_agent_run_authorization(other_run, image_digest="sha256:" + "a" * 64)
+        other_context = MaterialAccessContext(other_run.pk, other_auth.digest, specification, spec_digest)
+        other_token = issue_credential(other_context)["accessToken"]
+        isolated = call("search_materials", credential=other_token, query="A731")["structuredContent"]
+        assert isolated["hits"] == [] and isolated["coverage"]["totalMaterials"] == 0
+        assert call("read_material", credential=other_token, input_ref=first.inputRef, delivery="content")["isError"] is True
+
         assert call("get_operation", operation_id=operation.pk)["structuredContent"]["status"] in {"pending", "queued"}
         no_hits = "Z092nevermatch"
-        # The shared run uses a persisted authorization while an unindexed file is queued.
         initial = call("search_materials", query=no_hits)["structuredContent"]
         assert initial["disposition"] == "pending" and initial["hits"] == []
         assert initial["coverage"]["unprocessedMaterials"] == 1 and not initial["coverage"]["complete"]
 
-        # Seed a published representation to separate search coverage from worker execution.
         store_representation({"ownerKind": "sourceObject", "ownerId": pending.id, "generation": 1,
                               "sha256": pending.sha256}, content, key)
         complete = call("search_materials", query=no_hits)["structuredContent"]
@@ -293,7 +305,7 @@ def verify_shared_source(address, run, authorization_digest, spec_digest, specif
         after_revoke = call("search_materials", query="B214")["structuredContent"]
         assert after_revoke["hits"] == [] and after_revoke["coverage"]["totalMaterials"] == 0
 
-    print("Shared Source gate: indexed and pending coverage, complete miss, version change, and revocation passed")
+    print("Shared Source gate: workspace isolation, indexed and pending coverage, complete miss, version change, and revocation passed")
 
 
 if __name__ == "__main__":
