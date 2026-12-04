@@ -7,17 +7,18 @@ import re
 from django.core import signing
 from django.db import connection
 from django.db.models import (BigIntegerField, Case, DateTimeField, Exists, F, Func, JSONField,
-                             OuterRef, Q, Subquery, TextField, Value, When)
+                             OuterRef, Q, QuerySet, Subquery, TextField, Value, When)
 from django.db.models.functions import Collate
 from django.utils.dateparse import parse_datetime
 
 from . import material_access, material_evidence
-from .assets import DeferredInputResolutionError
 from .library_materials import library_descriptor, personal_library_allowed
-from .material_contract import KnowledgeError
+from .material_contract import BoundInput, KnowledgeError
 from .material_identity import representation_id, require_representation_input
 from .material_operations import create_operations
 from .models import DerivedRepresentation, KnowledgeSegment, MaterialProcessingTask, UserLibraryObject
+from .shared_materials import (current_shared_source_ids, shared_descriptor, shared_material_objects,
+                               shared_materials_changed, shared_source_digest)
 
 
 PROCESSING_PAGE_SIZE = 20
@@ -49,8 +50,9 @@ class TermOccurrences(Func):
 
 @dataclass
 class SearchScope:
-    library: object
-    attachments: dict
+    owners: dict[str, tuple[str, QuerySet]]
+    attachments: dict[str, BoundInput]
+    shared_source_ids: tuple[str, ...] = ()
 
 
 def _selection_digest(access, scope, refs, query, ranking):
@@ -65,7 +67,8 @@ def _decode_cursor(token, schema, selection):
         return None
     try:
         value = signing.loads(token, salt=CURSOR_SALT, fallback_keys=[])
-        if (not isinstance(value, dict) or set(value) != {"schema", "selection", "asOf", "after"}
+        fields = {"schema", "selection", "asOf", "after"}
+        if (not isinstance(value, dict) or set(value) not in (fields, fields | {"sharedScope"})
                 or value["schema"] != schema or value["selection"] != selection):
             raise ValueError
         timestamp = parse_datetime(value["asOf"]) if isinstance(value["asOf"], str) else None
@@ -88,28 +91,17 @@ def _decode_cursor(token, schema, selection):
         raise KnowledgeError("material_search_cursor_invalid", 400) from None
 
 
-def _cursor(schema, selection, as_of, after):
-    return signing.dumps({"schema": schema, "selection": selection, "asOf": as_of.isoformat(), "after": after},
-                         salt=CURSOR_SALT, compress=True)
+def _cursor(schema, selection, as_of, after, shared_digest=None):
+    payload = {"schema": schema, "selection": selection, "asOf": as_of.isoformat(), "after": after}
+    if shared_digest is not None:
+        payload["sharedScope"] = shared_digest
+    return signing.dumps(payload, salt=CURSOR_SALT, compress=True)
 
 
-def _bindings(access, refs):
-    from .library_materials import resolve_library_input, input_identity
-    declared = material_access.declared_inputs_for_run(access.agent_run)
-    requests = []
-    for ref in refs:
-        if ref in declared:
-            identity = declared[ref]["inputIdentity"]
-        else:
-            try:
-                library = resolve_library_input(access.agent_run, ref, include_content=False)
-            except DeferredInputResolutionError as error:
-                raise KnowledgeError(error.errorCode, 403) from error
-            if library is None:
-                raise KnowledgeError("knowledge_input_not_authorized", 403)
-            identity = input_identity(library[0])
-        requests.append({"inputRef": ref, "representationId": representation_id(identity, access.spec_digest)})
-    return material_access.bind_inputs(access.agent_run, access.authorization_digest, requests, access.spec_digest)
+def _bindings(access, refs, *, skip_unavailable_shared_attachments=False):
+    requests = material_access.binding_requests_for_refs(access, refs)
+    return material_access.bind_inputs(access.agent_run, access.authorization_digest, requests, access.spec_digest,
+                                       skip_unavailable_shared_attachments=skip_unavailable_shared_attachments)
 
 
 def _scope(access, scope, refs):
@@ -128,23 +120,38 @@ def _scope(access, scope, refs):
         selected = _bindings(access, refs)
         if scope == "library" and any(item.input_identity["ownerKind"] != "userLibraryObject" for item in selected):
             raise KnowledgeError("knowledge_input_not_authorized", 403)
-        return SearchScope(None, {item.representation_id: item for item in selected})
-    library = UserLibraryObject.objects.filter(owner_id=access.agent_run.user_id, status="ready").exclude(objectKind="folder") if personal and scope != "attached" else None
+        bindings = {}
+        for item in selected:
+            if item.representation_id not in bindings or item.resolved["inputRef"] in declared:
+                bindings[item.representation_id] = item
+        return SearchScope({}, bindings)
+    owners = {}
+    if personal and scope != "attached":
+        owners["userLibraryObject"] = ("library", UserLibraryObject.objects.filter(
+            owner_id=access.agent_run.user_id, status="ready").exclude(objectKind="folder"))
     attached_refs = [ref for ref, item in declared.items() if scope != "library"
-                     and not (library is not None and item["inputIdentity"]["ownerKind"] == "userLibraryObject")]
-    return SearchScope(library, {item.representation_id: item for item in _bindings(access, attached_refs)})
+                     and item["inputIdentity"]["ownerKind"] not in owners]
+    attachments = {item.representation_id: item for item in _bindings(
+        access, attached_refs, skip_unavailable_shared_attachments=scope == "all")}
+    source_ids = current_shared_source_ids(access.agent_run) if scope == "all" else ()
+    if source_ids:
+        attached_source_objects = [item.owner.pk for item in attachments.values()
+                                   if item.input_identity["ownerKind"] == "sourceObject"]
+        shared = shared_material_objects(access.agent_run).filter(source_id__in=source_ids)
+        owners["sourceObject"] = ("shared", shared.exclude(pk__in=attached_source_objects))
+    return SearchScope(owners, attachments, source_ids)
 
 
-def _owner_representations(access):
-    return DerivedRepresentation.objects.filter(ownerKind="userLibraryObject", ownerId=OuterRef("pk"),
+def _owner_representations(access, owner_kind):
+    return DerivedRepresentation.objects.filter(ownerKind=owner_kind, ownerId=OuterRef("pk"),
         ownerContentGeneration=OuterRef("contentGeneration"), ownerSha256=OuterRef("sha256"),
         processingSpecification_id=access.spec_digest)
 
 
-def _task_failure_query(access):
+def _task_failure_query(access, owner_kind):
     as_json = lambda field: Func(OuterRef(field), function="to_jsonb", output_field=JSONField())
     return MaterialProcessingTask.objects.filter(payload__specDigest=access.spec_digest,
-        payload__inputIdentity__ownerKind="userLibraryObject", payload__inputIdentity__ownerId=as_json("pk"),
+        payload__inputIdentity__ownerKind=owner_kind, payload__inputIdentity__ownerId=as_json("pk"),
         payload__inputIdentity__generation=as_json("contentGeneration"), payload__inputIdentity__sha256=as_json("sha256")).filter(
             Q(status__in=["failed", "completed"]) | ~Q(executionBackend="platform"))
 
@@ -174,26 +181,26 @@ def _task_error(task):
 
 
 def _representations(access, scope):
-    library_match = Q(pk__in=[])
-    updated = Value(None, output_field=DateTimeField())
-    if scope.library is not None:
-        owner = scope.library.filter(pk=OuterRef("ownerId"), contentGeneration=OuterRef("ownerContentGeneration"), sha256=OuterRef("ownerSha256"))
-        library_match = Q(ownerKind="userLibraryObject") & Q(Exists(owner))
-        updated = Subquery(owner.values("updatedAt")[:1], output_field=DateTimeField())
-    cases = [When(pk=key, then=Value(material_evidence.owner_updated_at(item.owner))) for key, item in scope.attachments.items()]
-    if cases:
-        updated = Case(*cases, default=updated, output_field=DateTimeField())
-    return DerivedRepresentation.objects.filter(processingSpecification_id=access.spec_digest).filter(
-        library_match | Q(pk__in=list(scope.attachments))).annotate(_source_updated_at=updated)
+    matches = Q(pk__in=list(scope.attachments))
+    updated = [When(pk=key, then=Value(material_evidence.owner_updated_at(item.owner)))
+               for key, item in scope.attachments.items()]
+    for owner_kind, (_position, queryset) in scope.owners.items():
+        owner = queryset.filter(pk=OuterRef("ownerId"), contentGeneration=OuterRef("ownerContentGeneration"),
+                                sha256=OuterRef("ownerSha256"))
+        matches |= Q(ownerKind=owner_kind) & Q(Exists(owner))
+        updated.append(When(ownerKind=owner_kind, then=Subquery(owner.values("updatedAt")[:1])))
+    return DerivedRepresentation.objects.filter(processingSpecification_id=access.spec_digest).filter(matches).annotate(
+        _source_updated_at=Case(*updated, output_field=DateTimeField()))
 
 
-def _coverage(access, scope, representations, as_of):
+def _coverage(access, scope, representations, as_of, shared_changed):
     max_bytes = access.processing_specification["options"]["maxInputBytes"]
     indexed = representations.count()
     searched = representations.filter(createdAt__lte=as_of, _source_updated_at__lte=as_of).count()
     failed = unsupported = unprocessed = total = 0
-    if scope.library is not None:
-        sources = scope.library.annotate(_indexed=Exists(_owner_representations(access)), _failed=Exists(_task_failure_query(access)))
+    for owner_kind, (_position, queryset) in scope.owners.items():
+        sources = queryset.annotate(_indexed=Exists(_owner_representations(access, owner_kind)),
+                                    _failed=Exists(_task_failure_query(access, owner_kind)))
         total += sources.count()
         missing = sources.filter(_indexed=False)
         unsupported += missing.exclude(_eligible_q(max_bytes)).count()
@@ -212,8 +219,8 @@ def _coverage(access, scope, representations, as_of):
             failed += 1
         else:
             unprocessed += 1
-    changed = representations.filter(Q(createdAt__gt=as_of) | Q(_source_updated_at__gt=as_of)).exists()
-    if scope.library is not None:
+    changed = shared_changed or representations.filter(Q(createdAt__gt=as_of) | Q(_source_updated_at__gt=as_of)).exists()
+    if "userLibraryObject" in scope.owners:
         # Include tombstones: a source removed during a sweep must require refresh too.
         changed = changed or UserLibraryObject.objects.filter(owner_id=access.agent_run.user_id, updatedAt__gt=as_of).exclude(objectKind="folder").exists()
     complete = not (unprocessed or failed or unsupported or changed) and searched == total
@@ -222,7 +229,11 @@ def _coverage(access, scope, representations, as_of):
             "complete": complete, "refreshRequired": changed}
 
 
-def _processing_page(access, scope, after, selection, as_of):
+def _owner_descriptor(run, owner_kind, owner):
+    return shared_descriptor(owner) if owner_kind == "sourceObject" else library_descriptor(run, owner)
+
+
+def _processing_page(access, scope, after, selection, as_of, shared_digest):
     max_bytes = access.processing_specification["options"]["maxInputBytes"]
     candidates = []
     present = set(DerivedRepresentation.objects.filter(pk__in=scope.attachments, processingSpecification_id=access.spec_digest).values_list("pk", flat=True))
@@ -230,14 +241,17 @@ def _processing_page(access, scope, after, selection, as_of):
         position = "attached|" + item.resolved["inputRef"]
         if key not in present and position > after:
             candidates.append((position, item.resolved["inputRef"], key, item.owner))
-    if scope.library is not None:
-        missing = scope.library.annotate(_indexed=Exists(_owner_representations(access))).filter(_indexed=False)
-        if after.startswith("library|"):
+    for owner_kind, (position, queryset) in scope.owners.items():
+        prefix = position + "|"
+        if after and after.split("|", 1)[0] > position:
+            continue
+        missing = queryset.annotate(_indexed=Exists(_owner_representations(access, owner_kind))).filter(_indexed=False)
+        if after.startswith(prefix):
             missing = missing.filter(pk__gt=after.split("|", 1)[1])
         for owner in missing.order_by("pk")[:PROCESSING_PAGE_SIZE + 1]:
-            resolved = library_descriptor(access.agent_run, owner)
-            identity = {"ownerKind": "userLibraryObject", "ownerId": owner.pk, "generation": owner.contentGeneration, "sha256": owner.sha256}
-            candidates.append(("library|" + owner.pk, resolved["inputRef"], representation_id(identity, access.spec_digest), owner))
+            resolved = _owner_descriptor(access.agent_run, owner_kind, owner)
+            identity = {"ownerKind": owner_kind, "ownerId": owner.pk, "generation": owner.contentGeneration, "sha256": owner.sha256}
+            candidates.append((prefix + owner.pk, resolved["inputRef"], representation_id(identity, access.spec_digest), owner))
     candidates.sort(key=lambda value: value[0])
     page = candidates[:PROCESSING_PAGE_SIZE]
     tasks = MaterialProcessingTask.objects.in_bulk([value[2] for value in page])
@@ -249,17 +263,26 @@ def _processing_page(access, scope, after, selection, as_of):
         else:
             missing.append({"inputRef": ref, "representationId": identity})
     operations = create_operations(access, missing) if missing else []
-    cursor = _cursor(PROCESSING_CURSOR_SCHEMA, selection, as_of, page[-1][0]) if len(candidates) > PROCESSING_PAGE_SIZE else None
+    cursor = (_cursor(PROCESSING_CURSOR_SCHEMA, selection, as_of, page[-1][0], shared_digest)
+              if len(candidates) > PROCESSING_PAGE_SIZE else None)
     return operations, failures, cursor
 
 
+def _fold_material_text(expression):
+    return Collate(Func(Collate(expression, "pg_unicode_fast"), function="casefold", output_field=TextField()), "C")
+
+
 def _ranked_segments(representations, query):
-    folded = Collate(Func(Collate(F("boundedText"), "pg_unicode_fast"), function="casefold", output_field=TextField()), "C")
+    folded = _fold_material_text(F("boundedText"))
     folded_query = query.casefold()
-    phrase = Collate(Func(Collate(Value(folded_query), "pg_unicode_fast"), function="casefold", output_field=TextField()), "C")
+    phrase = _fold_material_text(Value(folded_query))
     terms = list(dict.fromkeys(re.findall(r"\w+", folded_query))) or [folded_query]
+    candidates = Q()
+    for literal in dict.fromkeys([*terms, folded_query]):
+        candidates |= Q(_folded__contains=_fold_material_text(Value(literal)))
     current = representations.filter(pk=OuterRef("representation_id"))
-    return KnowledgeSegment.objects.filter(representation_id__in=representations.values("pk")).alias(_folded=folded).annotate(
+    authorized = KnowledgeSegment.objects.filter(representation_id__in=representations.values("pk"))
+    return authorized.alias(_folded=folded).filter(candidates).annotate(
         _source_updated_at=Subquery(current.values("_source_updated_at")[:1], output_field=DateTimeField()),
         _score=TermOccurrences(F("_folded"), terms) + Case(
             When(condition=Q(_folded__contains=phrase), then=Value(2)), default=Value(0), output_field=BigIntegerField()),
@@ -275,7 +298,9 @@ def search_library_materials(access, *, query, scope="all", input_refs=None, ran
     selection = _selection_digest(access, scope, input_refs, query, ranking)
     search_position = _decode_cursor(cursor, SEARCH_CURSOR_SCHEMA, selection)
     processing_position = _decode_cursor(processing_cursor, PROCESSING_CURSOR_SCHEMA, selection)
-    if search_position and processing_position and search_position["asOf"] != processing_position["asOf"]:
+    if search_position and processing_position and (
+        search_position["asOf"], search_position.get("sharedScope")
+    ) != (processing_position["asOf"], processing_position.get("sharedScope")):
         raise KnowledgeError("material_search_cursor_invalid", 400)
     position = search_position or processing_position
     if position:
@@ -284,6 +309,10 @@ def search_library_materials(access, *, query, scope="all", input_refs=None, ran
         with connection.cursor() as db:
             db.execute("SELECT statement_timestamp()")
             as_of = db.fetchone()[0]
+    shared_digest = shared_source_digest(sources.shared_source_ids)
+    cursor_shared_digest = position.get("sharedScope") if position else shared_digest
+    shared_changed = cursor_shared_digest != shared_digest or shared_materials_changed(
+        access.agent_run, sources.shared_source_ids, as_of)
     representations = _representations(access, sources)
     searchable = representations.filter(createdAt__lte=as_of, _source_updated_at__lte=as_of)
     matches = _ranked_segments(searchable, query)
@@ -306,9 +335,14 @@ def search_library_materials(access, *, query, scope="all", input_refs=None, ran
         representation = selected_representations[segment.representation_id]
         bound = bindings.get(representation.pk)
         if bound is None:
-            owner = UserLibraryObject.objects.get(pk=representation.ownerId, owner_id=access.agent_run.user_id)
-            ref = library_descriptor(access.agent_run, owner)["inputRef"]
-            bound = _bindings(access, [ref])[0]
+            _position, queryset = sources.owners[representation.ownerKind]
+            owner = queryset.filter(pk=representation.ownerId, contentGeneration=representation.ownerContentGeneration,
+                                    sha256=representation.ownerSha256).first()
+            if owner is None:
+                raise KnowledgeError("material_search_refresh_required", 409)
+            ref = _owner_descriptor(access.agent_run, representation.ownerKind, owner)["inputRef"]
+            bound = material_access.bind_inputs(access.agent_run, access.authorization_digest,
+                [{"inputRef": ref, "representationId": representation.pk}], access.spec_digest)[0]
             bindings[representation.pk] = bound
         require_representation_input(representation, bound)
         hits.append(material_evidence.search_evidence(segment, bound, representation, segment._score, full_window=True))
@@ -316,12 +350,19 @@ def search_library_materials(access, *, query, scope="all", input_refs=None, ran
     if len(window) > limit:
         last = selected[-1]
         next_search = _cursor(SEARCH_CURSOR_SCHEMA, selection, as_of,
-                              [last._score, last._source_updated_at.isoformat(), last.pk])
+                              [last._score, last._source_updated_at.isoformat(), last.pk], cursor_shared_digest)
     operations, failures, next_processing = _processing_page(access, sources,
-        processing_position["after"] if processing_position else "", selection, as_of)
-    coverage = _coverage(access, sources, representations, as_of)
+        processing_position["after"] if processing_position else "", selection, as_of, cursor_shared_digest)
+    coverage = _coverage(access, sources, representations, as_of, shared_changed)
+    if scope == "all" and input_refs is None and current_shared_source_ids(access.agent_run) != sources.shared_source_ids:
+        raise KnowledgeError("material_search_refresh_required", 409)
     pending = coverage["unprocessedMaterials"] > 0 and not hits
-    return {"disposition": "pending" if pending else "ready", "query": query, "ranking": ranking, "hits": hits,
-            "processingSpecification": access.processing_specification, "coverage": coverage,
-            "nextSearchCursor": next_search, "processingCursor": next_processing,
-            "operations": operations, "processingFailures": failures}
+    result = {"disposition": "pending" if pending else "ready", "query": query, "ranking": ranking, "hits": hits,
+              "processingSpecification": access.processing_specification, "coverage": coverage,
+              "nextSearchCursor": next_search, "processingCursor": next_processing,
+              "operations": operations, "processingFailures": failures}
+    source_refs = sorted(item.resolved["inputRef"] for item in sources.attachments.values()
+                         if item.input_identity["ownerKind"] == "sourceObject")
+    if sources.shared_source_ids or source_refs:
+        result["_sharedMaterialScope"] = {"sourceIds": list(sources.shared_source_ids), "inputRefs": source_refs}
+    return result

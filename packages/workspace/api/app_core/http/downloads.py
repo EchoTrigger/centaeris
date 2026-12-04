@@ -7,6 +7,9 @@ from django.http import JsonResponse
 from ninja import Router
 
 from app_core.artifact_storage import ArtifactLocator
+from app_core.assets import DeferredInputResolutionError
+from app_core.deferred_input import DeferredInputBindingError
+from app_core.shared_materials import is_shared_citation, resolve_shared_input
 from app_core.models import (
     Artifact,
     DerivedRepresentation,
@@ -249,7 +252,19 @@ def _select_citation_preview(user_id: int, citation_id: str):
     if membership is None:
         return JsonResponse({"error": "citation_not_found"}, status=404)
 
-    if citation.ownerKind == "sourceObject":
+    if is_shared_citation(citation):
+        run = citation.agent_run
+        try:
+            _, _, item = resolve_shared_input(run, run.authorization.digest, citation.inputRef, include_content=False)
+        except DeferredInputResolutionError as error:
+            if error.errorCode == "stale_generation":
+                return JsonResponse({"error": "citation_source_stale"}, status=409)
+            return JsonResponse({"error": "citation_source_not_available"}, status=404)
+        except DeferredInputBindingError:
+            return JsonResponse({"error": "citation_source_not_available"}, status=404)
+        if item.pk != citation.ownerRef or item.contentGeneration != citation.ownerGeneration:
+            return JsonResponse({"error": "citation_source_stale"}, status=409)
+    elif citation.ownerKind == "sourceObject":
         try:
             item = SourceObject.objects.select_related("source").get(
                 id=citation.ownerRef,

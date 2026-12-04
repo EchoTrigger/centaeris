@@ -2,7 +2,7 @@ import json
 import logging
 import re
 from app_core.transcript_output import read_output_range
-from typing import Literal
+from typing import Annotated, Literal
 
 from django.db import transaction
 from django.http import HttpResponse, JsonResponse
@@ -45,6 +45,7 @@ from app_core.plugin_catalog import (
 )
 from app_core.agent_run_authorization_factory import create_agent_run_authorization
 from app_core.session_model_settings import selected_session_model, SessionModelSettingsError
+from app_core.shared_source_scope import can_select_shared_sources
 from app_core.session_deletion import purge_session_runtime, record_session_purge_intent
 from app_core.agent_run_stream import encode_stream_cursor
 from app_core.presentation_activity import pending_agent_run_supplements
@@ -146,6 +147,9 @@ class RewriteLastUserTailRequest(StrictSchema):
     expected_tail_message_id: str = Field(min_length=1, max_length=160)
 
 
+SourceId = Annotated[str, Field(min_length=36, max_length=36, pattern=r"^src_[0-9a-f]{32}$")]
+
+
 class SessionMessageRequest(StrictSchema):
     operation_id: str = Field(pattern=OPERATION_ID_PATTERN)
     text: str = ""
@@ -154,6 +158,17 @@ class SessionMessageRequest(StrictSchema):
     thinking_mode: str | None = Field(default=None)
     attachment_refs: list[str] = Field(default_factory=list)
     tail_action: RewriteLastUserTailRequest | None = Field(default=None)
+    source_ids: list[SourceId] = Field(
+        default_factory=list, max_length=16, json_schema_extra={"uniqueItems": True},
+        description="Shared Sources to make available to this Run.",
+    )
+
+    @field_validator("source_ids")
+    @classmethod
+    def canonical_source_ids(cls, value: list[str]) -> list[str]:
+        if len(set(value)) != len(value):
+            raise ValueError("invalid_source_ids")
+        return sorted(value)
 
 
 class SessionCreateRequest(StrictSchema):
@@ -1247,7 +1262,8 @@ def _canonical_waterline(value: str) -> bool:
 
 
 def _accept_session_message(request, workspace, session, payload, prompt, attachment_refs,
-                            execution_profile, digest, *, grant=None, initial_title=None):
+                            execution_profile, digest, *, grant=None, initial_title=None,
+                            shared_source_ids: tuple[str, ...] = ()):
     """Accept a message in the caller's transaction after authority/session locks."""
     try:
         model, thinking_mode = selected_session_model(workspace.id, payload.model_config_ref, payload.thinking_mode)
@@ -1272,6 +1288,7 @@ def _accept_session_message(request, workspace, session, payload, prompt, attach
         message_asset_refs=attachment_refs,
         image_digest=execution_profile["imageDigest"],
         personal_library=True,
+        shared_source_ids=shared_source_ids,
     )
     from app_core.material_files import check_original_budget
     from app_core.material_contract import KnowledgeError
@@ -1306,9 +1323,32 @@ def _schedule_accepted_agent_run(agent_run):
         )
 
 
+MESSAGE_FORM_REQUIRED_FIELDS = ("operationId", "text", "modelConfigRef")
+MESSAGE_FORM_FIELDS = {*MESSAGE_FORM_REQUIRED_FIELDS, "projectId", "thinkingMode", "sourceIds"}
+
+
+def _session_message_openapi():
+    json_schema = SessionMessageRequest.model_json_schema()
+    tail_schema = json_schema.pop("$defs")["RewriteLastUserTailRequest"]
+    json_schema["properties"]["tailAction"]["anyOf"][0] = tail_schema
+    return {"requestBody": {"required": True, "content": {
+        "application/json": {"schema": json_schema},
+        "multipart/form-data": {"schema": {
+            "type": "object",
+            "additionalProperties": False,
+            "required": [*MESSAGE_FORM_REQUIRED_FIELDS, "files"],
+            "properties": {
+                **{name: json_schema["properties"][name] for name in sorted(MESSAGE_FORM_FIELDS)},
+                "files": {"type": "array", "items": {"type": "string", "format": "binary"}},
+            },
+        }},
+    }}}
+
+
 @router.post(
     "/workspaces/{workspace_id}/sessions/{session_id}/messages",
     auth=usage_auth("messages:submit"),
+    openapi_extra=_session_message_openapi(),
     response={
         202: HostedOperationResponse,
         codes_4xx: ErrorResponse,
@@ -1477,9 +1517,16 @@ def create_session_message(
                 )
                 if linked_attachment_refs != set(attachment_refs):
                     return Status(403, {"error": "attachment_not_accessible"})
+            shared_source_ids = tuple(payload.source_ids)
+            if shared_source_ids and grant is not None:
+                raise AgentSessionCreationError(403, "shared_source_scope_forbidden")
+            # Source, grant and group writers take Workspace UPDATE. The
+            # submission's Workspace SHARE pin keeps this check valid through commit.
+            if not can_select_shared_sources(membership, shared_source_ids):
+                raise AgentSessionCreationError(404, "source_not_found")
             agent_run, receipt = _accept_session_message(
                 request, workspace, session, payload, prompt, attachment_refs,
-                execution_profile, digest, grant=grant,
+                execution_profile, digest, grant=grant, shared_source_ids=shared_source_ids,
             )
     except AcceptedOperationReplay as replay:
         _delete_stored_upload_batch(stored)
@@ -1516,20 +1563,11 @@ def _parse_session_message_request(request):
             return None, uploads, "invalid_json"
     elif request.content_type == "multipart/form-data":
         try:
-            uploads = _require_uploads(
-                request,
-                {"operationId", "text", "modelConfigRef", "projectId", "thinkingMode"},
-            )
+            uploads = _require_uploads(request, MESSAGE_FORM_FIELDS)
         except ValueError as error:
             return None, uploads, str(error)
         if (
-            not {"operationId", "text", "modelConfigRef"}.issubset(request.POST)
-            or not set(request.POST).issubset(
-                {"operationId", "text", "modelConfigRef", "projectId", "thinkingMode"}
-            )
-            or len(request.POST.getlist("operationId")) != 1
-            or len(request.POST.getlist("text")) != 1
-            or len(request.POST.getlist("modelConfigRef")) != 1
+            any(len(request.POST.getlist(name)) != 1 for name in MESSAGE_FORM_REQUIRED_FIELDS)
             or len(request.POST.getlist("projectId")) > 1
             or len(request.POST.getlist("thinkingMode")) > 1
         ):
@@ -1538,6 +1576,7 @@ def _parse_session_message_request(request):
             "operationId": request.POST["operationId"],
             "text": request.POST["text"],
             "modelConfigRef": request.POST["modelConfigRef"],
+            "sourceIds": request.POST.getlist("sourceIds"),
         }
         if "thinkingMode" in request.POST:
             value["thinkingMode"] = request.POST["thinkingMode"]
@@ -1548,12 +1587,12 @@ def _parse_session_message_request(request):
     try:
         return SessionMessageRequest.model_validate(value), uploads, None
     except ValidationError as error:
-        code = (
-            "invalid_attachment_refs"
-            if any("attachmentRefs" in item["loc"] for item in error.errors())
-            else "request_invalid"
-        )
-        return None, uploads, code
+        fields = {item["loc"][0] for item in error.errors() if item["loc"]}
+        if "attachmentRefs" in fields:
+            return None, uploads, "invalid_attachment_refs"
+        if "sourceIds" in fields:
+            return None, uploads, "invalid_source_ids"
+        return None, uploads, "request_invalid"
 
 
 @router.post(

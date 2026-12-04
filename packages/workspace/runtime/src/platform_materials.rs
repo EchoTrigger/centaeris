@@ -423,7 +423,13 @@ mod tests {
             database.execute("INSERT INTO app_core_sessionevent (\"eventId\",workspace_id,session_id,agent_run_id,sequence,agent_run_sequence,projects_to_agent_run_stream,payload,\"createdAtMs\",\"insertedAt\") VALUES ($1,$2,$3,$4,$5,$5,true,$6::text::jsonb,1,now())",
                 &[&event["eventId"].as_str().unwrap(), &text("workspaceId"), &text("sessionId"), &text("runId"), &sequence, &event.to_string()]).unwrap();
         };
-        let mut next = json!({"tool":"read_material", "arguments":{"input_ref":text("inputRef"),"delivery":"content","limit":10}});
+        let shared = fixture["sharedSource"].as_bool().unwrap_or(false);
+        let read = |input_ref: &str| json!({"tool":"read_material", "arguments":{"input_ref":input_ref,"delivery":"content","limit":10}});
+        let mut next = if shared {
+            json!({"tool":"search_materials","arguments":{"query":"资料证据编号","limit":1}})
+        } else {
+            read(&text("inputRef"))
+        };
         let mut collected = String::new();
         for index in 0..100 {
             let reject = next.is_null();
@@ -470,8 +476,18 @@ mod tests {
                 );
                 let page: Value = serde_json::from_str(&result.content).unwrap();
                 assert!(page["message"].as_str().unwrap().contains("Showing"));
-                collected.push_str(page["items"][0]["content"].as_str().unwrap());
-                next = page["continuation"].clone();
+                if call.name == "search_materials" {
+                    let hit = &page["hits"][0];
+                    assert_eq!(hit["ownerKind"], "sourceObject");
+                    assert!(hit["content"].as_str().unwrap().contains("资料证据编号"));
+                    assert_eq!(page["coverage"]["unprocessedMaterials"], 1);
+                    assert_eq!(page["coverage"]["complete"], false);
+                    assert!(page["citationIds"][0].is_string());
+                    next = read(hit["inputRef"].as_str().unwrap());
+                } else {
+                    collected.push_str(page["items"][0]["content"].as_str().unwrap());
+                    next = page["continuation"].clone();
+                }
             }
             assert!(result.facts.is_empty());
             append(

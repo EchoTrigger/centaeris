@@ -27,6 +27,9 @@ def request_digest(payload, *, session_id=None, uploads=(), target=None):
     if target is not None:
         value["target"] = target
     if session_id is not None:
+        if value.get("sourceIds") == []:
+            # Keep the digest of previously accepted messages with empty shared scope.
+            del value["sourceIds"]
         value["sessionId"] = session_id
         value["text"] = value["text"].strip()
         value["uploads"] = []

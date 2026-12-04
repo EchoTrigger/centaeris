@@ -162,6 +162,19 @@ class PersonalLibrarySearchTests(PersonalLibraryMaterialFixture, TestCase):
             hit = next(item for item in result["hits"] if item["ownerRef"] == owner.pk)
             self.assertEqual((hit["content"], hit["score"]), (content, score))
 
+    def test_literal_symbols_preserve_matches_and_phrase_boost(self):
+        exact_text = "合同进度 100% \\ 确认"
+        other_text = "合同进度 100X \\ 确认"
+        exact = self.new_note("Literal", exact_text)
+        other = self.new_note("Lookalike", other_text)
+        self.index(exact, [exact_text])
+        self.index(other, [other_text])
+
+        phrase = self.query("100% \\ 确认")["hits"]
+        self.assertEqual([(hit["ownerRef"], hit["score"]) for hit in phrase], [(exact.pk, 4), (other.pk, 2)])
+        percent = self.query("%")["hits"]
+        self.assertEqual([(hit["ownerRef"], hit["score"]) for hit in percent], [(exact.pk, 3)])
+
     def test_ranked_pages_preserve_full_evidence_and_recent_order(self):
         older_text = "policy policy\n" + "😀" * 3000
         newer_text = "policy\n" + "😀" * 3000
