@@ -20,6 +20,7 @@ def serialize_workspace(workspace: Workspace, role: str) -> dict:
         "description": workspace.description,
         "status": workspace.status,
         "role": role,
+        "navigationItems": workspace.navigation_items,
     }
 
 
