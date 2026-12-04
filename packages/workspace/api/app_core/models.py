@@ -9,6 +9,7 @@ from django.contrib.postgres.indexes import GinIndex, OpClass
 from django.core.exceptions import ValidationError
 from django.core.validators import validate_email
 from django.db import IntegrityError, models, router, transaction
+from django.db.models.expressions import RawSQL
 from django.db.models.functions import Lower
 from .session_payload import SessionPayloadField
 from .environment_resources import default_environment_resources, validate_environment_resources
@@ -2363,6 +2364,13 @@ class KnowledgeSegment(models.Model):
                 fields=["representation", "ordinal"],
                 name="unique_knowledge_segment_ordinal",
             )
+        ]
+        indexes = [
+            GinIndex(
+                OpClass(RawSQL('casefold("boundedText" COLLATE "pg_unicode_fast") COLLATE "C"', ()),
+                        name="gin_bigm_ops"),
+                name="knowledge_segment_search_bigm",
+            ),
         ]
 
 

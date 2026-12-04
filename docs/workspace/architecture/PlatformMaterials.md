@@ -121,11 +121,12 @@ formats retain their existing processing routes. A processor image change alters
 the processing specification digest, so new processing does not reuse an older
 image's representation identity or rewrite the original material.
 
-Implicit Library search is bounded by database queries over current authorized
-owner, generation, hash and processing specification. Its scope is not the
-128-version explicit selection or the protected execution-file inventory.
-PostgreSQL 18 performs Unicode case folding and keyword ranking before fetching
-the bounded hit window. Returned evidence is rebound to current permissions.
+Implicit search uses current authorized owners, generations, content hashes
+and processing specifications. PostgreSQL 18 uses an existing pg_bigm extension
+and a GIN index to select segments containing a case-folded literal term or the
+full query. The existing occurrence score and tie-breakers rank those candidates
+before the bounded hit window is fetched. Each hit is rebound to current
+permissions before it is returned.
 
 Unprocessed materials are admitted through the existing shared processing tasks
 and Run-owned operation handles, at most 20 materials per preparation page.

@@ -268,13 +268,21 @@ def _processing_page(access, scope, after, selection, as_of, shared_digest):
     return operations, failures, cursor
 
 
+def _fold_material_text(expression):
+    return Collate(Func(Collate(expression, "pg_unicode_fast"), function="casefold", output_field=TextField()), "C")
+
+
 def _ranked_segments(representations, query):
-    folded = Collate(Func(Collate(F("boundedText"), "pg_unicode_fast"), function="casefold", output_field=TextField()), "C")
+    folded = _fold_material_text(F("boundedText"))
     folded_query = query.casefold()
-    phrase = Collate(Func(Collate(Value(folded_query), "pg_unicode_fast"), function="casefold", output_field=TextField()), "C")
+    phrase = _fold_material_text(Value(folded_query))
     terms = list(dict.fromkeys(re.findall(r"\w+", folded_query))) or [folded_query]
+    candidates = Q()
+    for literal in dict.fromkeys([*terms, folded_query]):
+        candidates |= Q(_folded__contains=_fold_material_text(Value(literal)))
     current = representations.filter(pk=OuterRef("representation_id"))
-    return KnowledgeSegment.objects.filter(representation_id__in=representations.values("pk")).alias(_folded=folded).annotate(
+    authorized = KnowledgeSegment.objects.filter(representation_id__in=representations.values("pk"))
+    return authorized.alias(_folded=folded).filter(candidates).annotate(
         _source_updated_at=Subquery(current.values("_source_updated_at")[:1], output_field=DateTimeField()),
         _score=TermOccurrences(F("_folded"), terms) + Case(
             When(condition=Q(_folded__contains=phrase), then=Value(2)), default=Value(0), output_field=BigIntegerField()),
