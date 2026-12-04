@@ -122,6 +122,7 @@ class MaterialReadContractTests(SimpleTestCase):
     def test_search_snippet_is_utf8_bounded_and_keeps_source_identity(self):
         segment = SimpleNamespace(
             boundedText="😀" * 3_000,
+            canonicalSpanText=None,
             segmentId="segment_1",
             representation_id=self.bound.representation_id,
             locator={"kind": "textSpan", "startByte": 10, "endByte": 12_010,

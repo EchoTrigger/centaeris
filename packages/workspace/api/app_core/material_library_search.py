@@ -2,11 +2,8 @@
 import hashlib
 import json
 from dataclasses import dataclass
-import re
 
-import jieba
 from django.core import signing
-from django.db import connection
 from django.db.models import (BigIntegerField, Case, DateTimeField, Exists, F, Func, JSONField,
                              OuterRef, Q, QuerySet, Subquery, TextField, Value, When)
 from django.db.models.functions import Collate
@@ -17,6 +14,8 @@ from .library_materials import library_descriptor, personal_library_allowed
 from .material_contract import BoundInput, KnowledgeError
 from .material_identity import representation_id, require_representation_input
 from .material_operations import create_operations
+from .material_query_terms import query_terms as _query_terms
+from .material_search_index import search_snapshot_time
 from .models import DerivedRepresentation, KnowledgeSegment, MaterialProcessingTask, UserLibraryObject
 from .shared_materials import (current_shared_source_ids, shared_descriptor, shared_material_objects,
                                shared_materials_changed, shared_source_digest)
@@ -24,15 +23,11 @@ from .shared_materials import (current_shared_source_ids, shared_descriptor, sha
 
 PROCESSING_PAGE_SIZE = 20
 CURSOR_SALT = "workspace.material.search.v1"
-SEARCH_CURSOR_SCHEMA = "workspace.material.search.cursor.v2"
+SEARCH_CURSOR_SCHEMA = "workspace.material.search.cursor.v3"
 PROCESSING_CURSOR_SCHEMA = "workspace.material.processing.cursor.v1"
 # Only the explicit generic archive MIME has a known unsupported content route.
 # All other formats are left to the existing processor and its durable failure.
 UNSUPPORTED_TYPES = {"application/zip"}
-_HAN_RUN = re.compile(
-    r"([\u3007\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff"
-    r"\U00020000-\U0002ee5f\U0002f800-\U0002fa1f\U00030000-\U000323af]+)"
-)
 
 
 class TermOccurrences(Func):
@@ -198,10 +193,16 @@ def _representations(access, scope):
         _source_updated_at=Case(*updated, output_field=DateTimeField()))
 
 
+def _searchable_representations(representations, as_of):
+    return representations.filter(createdAt__lte=as_of, _source_updated_at__lte=as_of).filter(
+        Q(searchChunkedAt__isnull=True) | Q(searchChunkedAt__lte=as_of),
+    )
+
+
 def _coverage(access, scope, representations, as_of, shared_changed):
     max_bytes = access.processing_specification["options"]["maxInputBytes"]
     indexed = representations.count()
-    searched = representations.filter(createdAt__lte=as_of, _source_updated_at__lte=as_of).count()
+    searched = _searchable_representations(representations, as_of).count()
     failed = unsupported = unprocessed = total = 0
     for owner_kind, (_position, queryset) in scope.owners.items():
         sources = queryset.annotate(_indexed=Exists(_owner_representations(access, owner_kind)),
@@ -224,7 +225,9 @@ def _coverage(access, scope, representations, as_of, shared_changed):
             failed += 1
         else:
             unprocessed += 1
-    changed = shared_changed or representations.filter(Q(createdAt__gt=as_of) | Q(_source_updated_at__gt=as_of)).exists()
+    changed = shared_changed or representations.filter(
+        Q(createdAt__gt=as_of) | Q(_source_updated_at__gt=as_of) | Q(searchChunkedAt__gt=as_of),
+    ).exists()
     if "userLibraryObject" in scope.owners:
         # Include tombstones: a source removed during a sweep must require refresh too.
         changed = changed or UserLibraryObject.objects.filter(owner_id=access.agent_run.user_id, updatedAt__gt=as_of).exclude(objectKind="folder").exists()
@@ -277,17 +280,6 @@ def _fold_material_text(expression):
     return Collate(Func(Collate(expression, "pg_unicode_fast"), function="casefold", output_field=TextField()), "C")
 
 
-def _query_terms(folded_query: str) -> list[str]:
-    terms = []
-    for span in re.findall(r"\w+", folded_query):
-        for part in _HAN_RUN.split(span):
-            if _HAN_RUN.fullmatch(part):
-                terms.extend(term for term in jieba.cut_for_search(part) if term)
-            elif part:
-                terms.append(part)
-    return list(dict.fromkeys(terms)) or [folded_query]
-
-
 def _ranked_segments(representations, query):
     folded = _fold_material_text(F("boundedText"))
     folded_query = query.casefold()
@@ -322,15 +314,13 @@ def search_library_materials(access, *, query, scope="all", input_refs=None, ran
     if position:
         as_of = position["asOf"]
     else:
-        with connection.cursor() as db:
-            db.execute("SELECT statement_timestamp()")
-            as_of = db.fetchone()[0]
+        as_of = search_snapshot_time()
     shared_digest = shared_source_digest(sources.shared_source_ids)
     cursor_shared_digest = position.get("sharedScope") if position else shared_digest
     shared_changed = cursor_shared_digest != shared_digest or shared_materials_changed(
         access.agent_run, sources.shared_source_ids, as_of)
     representations = _representations(access, sources)
-    searchable = representations.filter(createdAt__lte=as_of, _source_updated_at__lte=as_of)
+    searchable = _searchable_representations(representations, as_of)
     matches = _ranked_segments(searchable, query)
     if search_position:
         score, updated, segment_id = search_position["after"]
@@ -341,7 +331,9 @@ def search_library_materials(access, *, query, scope="all", input_refs=None, ran
             matches = matches.filter(Q(_score__lt=score) | Q(_score=score, _source_updated_at__lt=updated)
                                      | Q(_score=score, _source_updated_at=updated, segmentId__gt=segment_id))
     order = ("-_source_updated_at", "-_score", "segmentId") if ranking == "recent" else ("-_score", "-_source_updated_at", "segmentId")
-    window = list(matches.order_by(*order).only("segmentId", "representation", "ordinal", "boundedText", "locator", "textSha256")[:limit + 1])
+    window = list(matches.order_by(*order).only(
+        "segmentId", "representation", "ordinal", "boundedText", "canonicalSpanText", "locator", "textSha256",
+    )[:limit + 1])
     selected = window[:limit]
     selected_representations = DerivedRepresentation.objects.only("representationId", "ownerKind", "ownerId",
         "ownerContentGeneration", "ownerSha256", "processingSpecification").in_bulk({item.representation_id for item in selected})

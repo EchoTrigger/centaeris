@@ -1,8 +1,10 @@
+from io import StringIO
 import json
 from uuid import uuid4
 from unittest.mock import patch
 
 from asgiref.sync import async_to_sync
+from django.core.management import call_command
 from django.db import transaction
 from django.test import TestCase
 
@@ -106,6 +108,110 @@ class SharedMaterialRetrievalTests(PersonalLibraryMaterialFixture, TestCase):
             agent_run=run, sequence=sequence, agent_run_sequence=sequence,
             projects_to_agent_run_stream=True, createdAtMs=sequence,
             payload={"type": event_type, "turnId": run.turn_id, "payload": payload})
+
+    def test_reindex_keeps_old_citations_and_publishes_exact_cross_page_evidence(self):
+        owner = self.file("Cross-page source.txt")
+        first, second = "共同段首甲", "乙共同段尾。"
+        representation = self.index(owner, first)
+        initial_segment = representation.segments.get()
+        canonical = b"# Cross-page source\n\n"
+        pages = []
+        for page, body in enumerate((first, second), 1):
+            canonical += f"## Page {page}\n\n".encode()
+            encoded = body.encode()
+            start, line = len(canonical), canonical.count(b"\n") + 1
+            canonical += encoded
+            pages.append({
+                "canonicalStartByte": start, "canonicalEndByte": len(canonical),
+                "canonicalStartLine": line, "canonicalEndLine": line,
+                "pageText": {"schema": "knowledge.page_text.v1", "page": page, "route": "nativeText",
+                             "widthMillipoints": 1000, "heightMillipoints": 1000, "text": body,
+                             "textSha256": sha256_bytes(encoded), "spans": [{"text": body, "bbox": [0, 0, 10000, 10000]}]},
+            })
+            canonical += b"\n\n"
+        stored = store_bytes(canonical, "test-canonical", "cross-page.md", "text/markdown")
+        representation.canonicalTextKey = stored["storageKey"]
+        representation.canonicalTextSha256 = stored["sha256"]
+        representation.canonicalTextSizeBytes = stored["sizeBytes"]
+        representation.pageCount = 2
+        representation.manifest = {"schema": "knowledge.derived_manifest.v1", "pageCount": 2, "pages": pages}
+        representation.save()
+        identity_fields = ["ownerKind", "ownerId", "ownerContentGeneration", "ownerSha256",
+                           "processingSpecification_id", "canonicalTextKey", "canonicalTextSha256", "manifest"]
+        before_identity = tuple(getattr(representation, field) for field in identity_fields)
+
+        def locator(page):
+            number = page["pageText"]["page"]
+            return {"kind": "textSpan", "startByte": page["canonicalStartByte"], "endByte": page["canonicalEndByte"],
+                    "startLine": page["canonicalStartLine"], "endLine": page["canonicalEndLine"],
+                    "pageStart": number, "pageEnd": number}
+
+        initial_segment.locator = locator(pages[0])
+        initial_segment.save()
+        second_segment = KnowledgeSegment.objects.create(
+            representation=representation, ordinal=1, boundedText=second,
+            segmentId="segment:sha256:" + "f" * 64, textSha256=sha256_bytes(second.encode()), locator=locator(pages[1]),
+        )
+        query = {"query": "共同", "limit": 1}
+        before, call_id = self.tool("search_materials", query, save=True)
+        self.assertIsNotNone(before["nextSearchCursor"])
+        self.event(self.run, "tool_result", {"toolName": "search_materials", "callId": call_id,
+            "resultState": "successWithOutput", "outputComplete": True, "modelContent": json.dumps(before)})
+        self.assertEqual(len(rebuild_agent_run_citation_projection(self.run)), 1)
+        old_result_args = {"result_ref": before["resultRef"], "cursor": "0:0"}
+
+        with patch.object(KnowledgeSegment.objects, "bulk_create", side_effect=RuntimeError("insert interrupted")):
+            with self.assertRaisesRegex(RuntimeError, "insert interrupted"):
+                call_command("reindex_material_search", representation_ids=[representation.pk], stdout=StringIO())
+        representation.refresh_from_db()
+        self.assertIsNone(representation.searchChunkedAt)
+        self.assertCountEqual(representation.segments.values_list("pk", flat=True), [initial_segment.pk, second_segment.pk])
+
+        output = StringIO()
+        call_command("reindex_material_search", representation_ids=[representation.pk], stdout=output)
+        self.assertIn("rebuilt=1 failed=0 remaining=0", output.getvalue())
+        representation.refresh_from_db()
+        self.assertIsNotNone(representation.searchChunkedAt)
+        self.assertEqual(tuple(getattr(representation, field) for field in identity_fields), before_identity)
+        segment = representation.segments.get()
+        self.assertEqual(segment.boundedText, f"{first}\n{second}")
+        self.assertNotIn(segment.pk, (initial_segment.pk, second_segment.pk))
+        output = StringIO()
+        call_command("reindex_material_search", representation_ids=[representation.pk], stdout=output)
+        self.assertIn("rebuilt=0 failed=0 remaining=0", output.getvalue())
+
+        stale, _ = self.tool("search_materials", {**query, "cursor": before["nextSearchCursor"]})
+        self.assertTrue(stale["coverage"]["refreshRequired"])
+        self.assertEqual(stale["hits"], [])
+
+        replay, _ = self.tool("read_material_result", old_result_args)
+        self.assertEqual(replay["hits"], before["hits"])
+        self.assertEqual(len(rebuild_agent_run_citation_projection(self.run)), 1)
+        result, new_call_id = self.tool("search_materials", query, save=True)
+        hit, = result["hits"]
+        where = hit["locator"]
+        delivered = canonical[where["startByte"]:where["endByte"]]
+        self.assertEqual(where, {"kind": "textSpan", "pageStart": 1, "pageEnd": 2,
+                                 "startByte": pages[0]["canonicalStartByte"], "endByte": pages[1]["canonicalEndByte"],
+                                 "startLine": pages[0]["canonicalStartLine"], "endLine": pages[1]["canonicalEndLine"]})
+        self.assertEqual(hit["content"].encode(), delivered)
+        self.assertEqual(hit["evidenceSha256"], sha256_bytes(delivered))
+        self.assertEqual((hit["representationId"], hit["specDigest"], hit["ownerGeneration"]),
+                         (representation.pk, self.spec.pk, owner.contentGeneration))
+        self.assertTrue(hit["citationAllowed"])
+        self.event(self.run, "tool_result", {"toolName": "search_materials", "callId": new_call_id,
+            "resultState": "successWithOutput", "outputComplete": True, "modelContent": json.dumps(result)})
+        projections = rebuild_agent_run_citation_projection(self.run)
+        self.assertEqual(len(projections), 2)
+        new_citation = next(row for row in projections if row.sourceToolCallId == new_call_id)
+        self.assertEqual((new_citation.locator, new_citation.evidenceSha256), (where, sha256_bytes(delivered)))
+        read, _ = self.tool("read_material", {"input_ref": hit["inputRef"], "delivery": "content"})
+        self.assertEqual(read["items"][0]["content"].encode(), canonical)
+        self.client.force_login(self.user)
+        self.assertEqual(self.client.get(f"/api/citations/{before['citationIds'][0]}/preview").status_code, 200)
+        self.grant.delete()
+        with self.assertRaises(KnowledgeError):
+            self.tool("read_material_result", old_result_args)
 
     def test_all_is_explicit_and_reuses_a_captured_attachment_ref(self):
         attached = self.file("Already attached.txt")

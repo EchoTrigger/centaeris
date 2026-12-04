@@ -2345,6 +2345,7 @@ class DerivedRepresentation(models.Model):
     workbookPreviewSizeBytes = models.PositiveBigIntegerField(default=0)
     workbookPreviewSha256 = models.CharField(max_length=71, blank=True, default="")
     manifest = models.JSONField()
+    searchChunkedAt = models.DateTimeField(null=True)
     createdAt = models.DateTimeField(auto_now_add=True)
 
     class Meta:
@@ -2375,6 +2376,7 @@ class KnowledgeSegment(models.Model):
     )
     ordinal = models.PositiveIntegerField()
     boundedText = models.TextField()
+    canonicalSpanText = models.TextField(null=True)
     textSha256 = models.CharField(max_length=71)
     locator = models.JSONField()
     createdAt = models.DateTimeField(auto_now_add=True)

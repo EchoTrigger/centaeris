@@ -88,10 +88,13 @@ def read_evidence(content: str, bound: BoundInput, representation, offset: int, 
 
 
 def search_evidence(segment, bound: BoundInput, representation, score: int, *, full_window=False) -> dict:
-    content = segment.boundedText if full_window else _bounded_utf8_prefix(segment.boundedText, MAX_SEARCH_SNIPPET_BYTES)
+    canonical_text = segment.canonicalSpanText if segment.canonicalSpanText is not None else segment.boundedText
+    content = canonical_text if full_window else _bounded_utf8_prefix(canonical_text, MAX_SEARCH_SNIPPET_BYTES)
     locator = dict(segment.locator)
     locator["endByte"] = locator["startByte"] + len(content.encode("utf-8"))
     locator["endLine"] = locator["startLine"] + content.count("\n")
+    if len(content) < len(canonical_text) and locator["pageStart"] != locator["pageEnd"]:
+        locator["pageStart"], locator["pageEnd"] = _locator_pages(representation.manifest, locator)
     return {
         "segmentId": segment.segmentId,
         "inputRef": bound.resolved["inputRef"],
@@ -134,14 +137,15 @@ def _bounded_utf8_prefix(value: str, maximum_bytes: int) -> str:
     return encoded[:end].decode("utf-8")
 
 
-def _locator_pages(manifest: dict, locator: dict):
-    pages = [
-        page["pageText"]["page"]
-        for page in manifest["pages"]
-        if page["canonicalStartByte"] < locator["endByte"]
-        and page["canonicalEndByte"] > locator["startByte"]
-    ]
+def pages_for_span(page_ranges, start_byte, end_byte):
+    pages = [number for start, end, number in page_ranges if max(start, start_byte) < min(end, end_byte)]
     return (min(pages), max(pages)) if pages else (None, None)
+
+
+def _locator_pages(manifest: dict, locator: dict):
+    ranges = ((page["canonicalStartByte"], page["canonicalEndByte"], page["pageText"]["page"])
+              for page in manifest["pages"])
+    return pages_for_span(ranges, locator["startByte"], locator["endByte"])
 
 
 def owner_updated_at(owner) -> datetime:

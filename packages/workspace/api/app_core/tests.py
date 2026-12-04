@@ -8234,7 +8234,9 @@ class WorkspaceAssetAcceptanceTests(TestCase):
                                   0, None, manifest)
         commit_processing_output(lease, output, BytesIO(canonical))
         self.assertEqual(DerivedRepresentation.objects.count(), 1)
-        self.assertEqual(KnowledgeSegment.objects.count(), 2)
+        segment = KnowledgeSegment.objects.select_related("representation").get(representation_id=representation)
+        self.assertEqual(segment.boundedText, pageText + "\n" + secondPageText)
+        self.assertIsNotNone(segment.representation.searchChunkedAt)
         from .material_operations import operation_result
         self.assertEqual(operation_result(operation_access, pending_operation["operationId"])["status"], "completed")
 
@@ -8252,6 +8254,12 @@ class WorkspaceAssetAcceptanceTests(TestCase):
         self.assertEqual(len(searched["hits"]), 1)
         self.assertNotIn("storageKey", json.dumps(searched))
         hit = searched["hits"][0]
+        endByte = secondStartByte + len(secondPageText.encode())
+        self.assertEqual(hit["content"], canonical[startByte:endByte].decode())
+        self.assertEqual(hit["locator"], {
+            "kind": "textSpan", "startByte": startByte, "endByte": endByte,
+            "startLine": 5, "endLine": 9, "pageStart": 1, "pageEnd": 2,
+        })
         # The real MCP transport must produce exactly the shared service evidence.
         from asgiref.sync import async_to_sync
         from .material_access import MaterialAccessContext

@@ -46,11 +46,12 @@ class PersonalLibrarySearchCursorTests(SimpleTestCase):
             search._decode_cursor(token, search.SEARCH_CURSOR_SCHEMA,
                                   search._selection_digest(changed, "all", None, "query", "relevance"))
 
-    def test_search_cursor_rejects_scores_from_the_previous_query_tokenizer(self):
-        token = search._cursor("workspace.material.search.cursor.v1", self.selection, self.as_of,
-                               [5, self.as_of.isoformat(), "segment:one"])
-        with self.assertRaisesRegex(KnowledgeError, "material_search_cursor_invalid"):
-            search._decode_cursor(token, search.SEARCH_CURSOR_SCHEMA, self.selection)
+    def test_search_cursor_rejects_scores_from_older_query_policies(self):
+        for version in ("v1", "v2"):
+            token = search._cursor(f"workspace.material.search.cursor.{version}", self.selection, self.as_of,
+                                   [5, self.as_of.isoformat(), "segment:one"])
+            with self.subTest(version=version), self.assertRaisesRegex(KnowledgeError, "material_search_cursor_invalid"):
+                search._decode_cursor(token, search.SEARCH_CURSOR_SCHEMA, self.selection)
 
     def test_processing_and_search_cursors_are_distinct_and_tampering_fails(self):
         token = search._cursor("workspace.material.processing.cursor.v1", self.selection, self.as_of, "library|object-a")
@@ -68,6 +69,29 @@ class PersonalLibrarySearchCursorTests(SimpleTestCase):
             owner = SimpleNamespace(displayName=name, contentType=mime, sizeBytes=1)
             with self.subTest(name=name):
                 self.assertEqual(search._preparation_error(owner, 64 * 1024 * 1024), expected)
+
+
+class MaterialQueryTermsTests(SimpleTestCase):
+    def test_removes_only_unprotected_single_han_and_independent_decimal_terms(self):
+        for query, expected in [
+            ("检索 0x2a 0x-2b 55 ４２", ["检索", "0x2a", "0x", "2b"]),
+            ("“𠮷” 检索 鹿 「٤٢」 ٤٣", ["𠮷", "检索", "٤٢"]),
+            ("检索 17−19 419 41", ["检索", "17", "19"]),
+            ("检索 09:30 第12章 +３.５ 2至4 6公斤 ٧٨ 3-7 07mg",
+             ["检索", "09", "30", "12", "３", "５", "2", "4", "6", "公斤", "3", "7", "07mg"]),
+        ]:
+            with self.subTest(query=query):
+                self.assertEqual(search._query_terms(query.casefold()), expected)
+
+    def test_preserves_short_han_queries_non_han_queries_and_empty_filter_fallback(self):
+        for query, expected in [
+            ("甲、乙 丙", ["甲", "乙", "丙"]),
+            ("𠮷 禾 鹿 竹", ["𠮷", "禾", "鹿", "竹"]),
+            ("δ 9.31", ["δ", "9", "31"]),
+            ("%\\", ["%\\"]),
+        ]:
+            with self.subTest(query=query):
+                self.assertEqual(search._query_terms(query.casefold()), expected)
 
 
 class PersonalLibrarySearchArgumentTests(SimpleTestCase):
@@ -184,10 +208,11 @@ class PersonalLibrarySearchTests(PersonalLibraryMaterialFixture, TestCase):
         self.index(owner, [content])
         self.index(lookalike, ["М foo ١"])
 
-        for query in ("中文Москва", "中文foo_bar", "中文١٢٣"):
+        for query in ("中文Москва", "中文foo_bar", "中文١٢٣%"):
             with self.subTest(query=query):
                 hits = self.query(query)["hits"]
                 self.assertEqual([(hit["ownerRef"], hit["content"]) for hit in hits], [(owner.pk, content)])
+        self.assertEqual(self.query("中文١٢٣")["hits"], [])
 
     def test_literal_symbols_preserve_matches_and_phrase_boost(self):
         exact_text = "合同进度 100% \\ 确认"
@@ -197,8 +222,8 @@ class PersonalLibrarySearchTests(PersonalLibraryMaterialFixture, TestCase):
         self.index(exact, [exact_text])
         self.index(other, [other_text])
 
-        phrase = self.query("100% \\ 确认")["hits"]
-        self.assertEqual([(hit["ownerRef"], hit["score"]) for hit in phrase], [(exact.pk, 4), (other.pk, 2)])
+        phrase = self.query("100% \\ 确")["hits"]
+        self.assertEqual([(hit["ownerRef"], hit["score"]) for hit in phrase], [(exact.pk, 3), (other.pk, 1)])
         percent = self.query("%")["hits"]
         self.assertEqual([(hit["ownerRef"], hit["score"]) for hit in percent], [(exact.pk, 3)])
 

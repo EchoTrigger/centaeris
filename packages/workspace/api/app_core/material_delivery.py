@@ -4,6 +4,7 @@ import json
 import re
 
 from .material_contract import KnowledgeError, sha256_bytes
+from .material_evidence import pages_for_span
 
 # Leave room for the receipt and citation IDs added after page construction.
 PAGE_BUDGET = 48 * 1024
@@ -70,10 +71,9 @@ def _single_page(snapshot, result_ref, cursor):
             locator["endLine"] = locator["startLine"] + text.count("\n") - int(text.endswith("\n"))
             ranges = snapshot.get("_pageRanges", {}).get(original.get("representationId"), [])
             if ranges:
-                pages = [page for start, stop, page in ranges
-                         if start < locator["endByte"] and stop > locator["startByte"]]
-                locator["pageStart"] = min(pages) if pages else None
-                locator["pageEnd"] = max(pages) if pages else None
+                locator["pageStart"], locator["pageEnd"] = pages_for_span(
+                    ranges, locator["startByte"], locator["endByte"],
+                )
         item["locator"] = locator if text else None
         if key == "items":
             item.update(outputBytes=len(text.encode("utf-8")),

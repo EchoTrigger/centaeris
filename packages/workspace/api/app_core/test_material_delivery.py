@@ -42,6 +42,26 @@ class MaterialDeliveryTests(SimpleTestCase):
         self.assertEqual(list(collected), ['0', '1', '2'])
         self.assertEqual(list(collected.values()), ['x' * 90000] * 3)
 
+    def test_cross_page_search_continuation_does_not_count_an_empty_page(self):
+        content = "甲\n\n## Page 2\n\n\n\n## Page 3\n\n乙"
+        raw = content.encode()
+        empty_page_start = raw.index(b"## Page 2") + len(b"## Page 2\n\n")
+        last_body_start = raw.index("乙".encode())
+        hit = {"content": content, "segmentId": "cross-page", "representationId": "representation",
+               "citationAllowed": True,
+               "locator": {"kind": "textSpan", "startByte": 0, "endByte": len(raw),
+                           "startLine": 1, "endLine": content.count("\n") + 1, "pageStart": 1, "pageEnd": 3}}
+        snapshot = {"disposition": "ready", "hits": [hit],
+                    "_pageRanges": {"representation": [
+                        [0, len("甲".encode()), 1], [empty_page_start, empty_page_start, 2],
+                        [last_body_start, len(raw), 3],
+                    ]}}
+        offset = len("甲\n".encode())
+        delivered = delivery.render_page(snapshot, "result_cross_page", f"0:{offset}")["hits"][0]
+        self.assertEqual(delivered["content"].encode(), raw[offset:])
+        self.assertEqual(delivered["evidenceSha256"], sha256_bytes(raw[offset:]))
+        self.assertEqual((delivered["locator"]["pageStart"], delivered["locator"]["pageEnd"]), (3, 3))
+
     def test_small_search_hits_share_one_page(self):
         hits = [{"content": "small result", "segmentId": str(n), "citationAllowed": False,
                  "locator": {"kind": "textSpan", "startByte": 0, "endByte": 12,
