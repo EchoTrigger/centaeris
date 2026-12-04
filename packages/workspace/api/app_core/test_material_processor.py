@@ -5,10 +5,13 @@ from pathlib import Path
 from datetime import timedelta
 from unittest.mock import Mock, patch
 
-from django.test import SimpleTestCase
+from django.test import SimpleTestCase, TestCase
 from django.utils import timezone
 
 from . import material_processor
+from .material_contract import KnowledgeError
+from .material_leases import MAX_ATTEMPTS
+from .models import MaterialProcessingTask
 
 
 class ProcessorArchiveTests(SimpleTestCase):
@@ -92,3 +95,31 @@ class ProcessorArchiveTests(SimpleTestCase):
             self.assertEqual((root / "canonical.md").read_bytes(), b"text")
             with self.assertRaises(ValueError):
                 material_processor.unpack_outputs([self.archive("output/canonical.md", b"x" * 1001)], root, 1000)
+
+
+class MaterialWorkerFailureTests(TestCase):
+    def test_failed_document_attempts_retain_the_safe_terminal_reason(self):
+        worker = object.__new__(material_processor.MaterialWorker)
+        worker.owner = "word-worker"
+        worker.digest = "sha256:" + "a" * 64
+        task = MaterialProcessingTask.objects.create(
+            representationId="representation:sha256:" + "b" * 64,
+            processingSpecification={}, payload={"specDigest": worker.digest},
+        )
+        container = Mock()
+        container.logs.return_value = b"LibreOffice conversion failed\n"
+        with patch.object(worker, "process", side_effect=material_processor._processor_exit_error(container)):
+            for attempt in range(1, MAX_ATTEMPTS + 1):
+                with self.assertRaisesRegex(KnowledgeError, "material_office_conversion_failed"):
+                    worker.process_one(task.pk)
+                task.refresh_from_db()
+                self.assertEqual(task.attemptCount, attempt)
+                self.assertEqual(task.status, "failed" if attempt == MAX_ATTEMPTS else "pending")
+                self.assertEqual(task.errorCode, "material_office_conversion_failed")
+                self.assertIsNone(task.leaseExpiresAt)
+            self.assertFalse(worker.process_one(task.pk))
+
+    def test_unknown_processor_stderr_is_not_used_as_the_error_code(self):
+        container = Mock()
+        container.logs.return_value = b"secret: LibreOffice conversion failed\n"
+        self.assertEqual(material_processor._processor_exit_error(container).code, "material_processor_failed")
