@@ -9,7 +9,7 @@ export function ModelDefaults({ workspaceId, models }) {
   const [pending, setPending] = useState(false);
   const [error, setError] = useState(null);
   const [revision, setRevision] = useState(0);
-  // biome-ignore lint/correctness/useExhaustiveDependencies: Revision reloads acknowledged settings on explicit retry.
+  // biome-ignore lint/correctness/useExhaustiveDependencies(revision): Retry reloads the settings.
   useEffect(() => {
     const controller = new AbortController();
     setDefaults(null); setError(null);

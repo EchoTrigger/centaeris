@@ -1020,9 +1020,8 @@ fn sync_directory(path: &Path, label: &str) -> Result<(), String> {
         .map_err(|error| format!("open {label} failed for {}: {error}", path.display()))?;
     match directory.sync_all() {
         Ok(()) => Ok(()),
-        // Windows FlushFileBuffers rejects directory handles. CAS installs use
-        // MoveFileExW(MOVEFILE_WRITE_THROUGH), the platform write-through
-        // equivalent for the directory entry created by the atomic rename.
+        // FlushFileBuffers requires write access. CAS installs separately use
+        // a write-through rename.
         Err(error) if error.raw_os_error() == Some(5) => Ok(()),
         Err(error) => Err(format!(
             "sync {label} failed for {}: {error}",

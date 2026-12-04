@@ -39,7 +39,6 @@ def validate_providers(values, *, allow_insecure_http=False):
             if (not provider.display_name.strip() or not provider.client_secret.get_secret_value()
                     or provider.token_endpoint_auth_method not in {"client_secret_basic", "client_secret_post"}
                     or "openid" in provider.scope.split()):
-                # OIDC identity validation will be added and accepted as a separate boundary.
                 raise ValueError
             for field in [provider.subject_field, provider.display_name_field]:
                 if not field or any(not part for part in field.split(".")):
