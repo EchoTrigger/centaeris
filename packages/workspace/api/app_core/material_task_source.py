@@ -30,18 +30,29 @@ class ProcessingSource:
 def admit_task(access, request):
     """Admit a platform task using fresh authorization, without retaining it."""
     bound = bind_inputs(access.agent_run, access.authorization_digest, [request], access.spec_digest)[0]
-    payload = {"schema": "workspace.material.processing.v1",
-               "inputIdentity": bound.input_identity, "specDigest": access.spec_digest,
-               "sizeBytes": bound.resolved["sizeBytes"]}
+    return enqueue_platform_task(
+        bound.representation_id, bound.input_identity, bound.resolved["sizeBytes"],
+        access.processing_specification, access.spec_digest,
+    )
+
+
+def enqueue_platform_task(identity, input_identity, size_bytes, specification, spec_digest):
+    """Persist work for an input authorized by the caller at its admission boundary."""
+    payload = {
+        "schema": "workspace.material.processing.v1",
+        "inputIdentity": input_identity,
+        "specDigest": spec_digest,
+        "sizeBytes": size_bytes,
+    }
     with transaction.atomic():
         task, created = MaterialProcessingTask.objects.get_or_create(
-            representationId=bound.representation_id,
-            defaults={"executionBackend": "platform", "processingSpecification": access.processing_specification,
+            representationId=identity,
+            defaults={"executionBackend": "platform", "processingSpecification": specification,
                       "payload": payload},
         )
         if task.executionBackend != "platform":
             raise KnowledgeError("material_task_backend_conflict", 409)
-        if task.payload != payload or task.processingSpecification != access.processing_specification:
+        if task.payload != payload or task.processingSpecification != specification:
             raise KnowledgeError("material_task_identity_mismatch", 409)
         resolve_task_source(task)
         if created:

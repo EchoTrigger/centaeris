@@ -12,16 +12,31 @@ from app_core.assets import (
     normalize_display_path,
     store_upload,
 )
+from app_core.material_contract import KnowledgeError
 from app_core.models import (
     Source,
     SourceGrant,
     SourceObject,
+    WORKSPACE_ROLES,
     WorkspaceGroup,
+    WorkspaceMembership,
+)
+from app_core.source_material_ingestion import (
+    MAX_WORD_IMPORT_FILES,
+    document_specification,
+    import_word_objects,
+    lock_word_index_task,
+    retry_word_index,
+    staged_word_uploads,
+    word_import_parts,
+    word_source_index,
+    word_source_objects,
 )
 from app_core.trash_retention import trash_is_restorable
 from app_core.workspace_access import (
     WORKSPACE_ADMIN_ROLES,
     locked_workspace_membership_for,
+    readable_sources_for_memberships,
     source_access_is_at_least,
     source_access_map_for_workspace_member,
     workspace_membership_for,
@@ -34,6 +49,9 @@ from .response_schema import (
     SourceGrantsEnvelope,
     SourceObjectEnvelope,
     SourceObjectsEnvelope,
+    SourceWordImportEnvelope,
+    SourceWordIndexEnvelope,
+    SourceWordRetryEnvelope,
     SourcesEnvelope,
 )
 from .schema import OkResponse, StrictSchema
@@ -362,6 +380,146 @@ def upload_source_object(request, workspace_id: str, source_id: str):
         delete_stored_object(metadata["storageKey"])
         raise
     return Status(201, {"object": serialize_source_object(item)})
+
+
+@router.post(
+    "/workspaces/{workspace_id}/sources/{source_id}/objects/import",
+    auth=session_auth,
+    response={202: SourceWordImportEnvelope} | COMMON_ERROR_RESPONSES,
+    openapi_extra={
+        "requestBody": {
+            "required": True,
+            "content": {
+                "multipart/form-data": {
+                    "schema": {
+                        "type": "object",
+                        "additionalProperties": False,
+                        "required": ["files", "displayPaths"],
+                        "properties": {
+                            "files": {
+                                "type": "array", "minItems": 1, "maxItems": MAX_WORD_IMPORT_FILES,
+                                "items": {"type": "string", "format": "binary"},
+                            },
+                            "displayPaths": {
+                                "type": "array", "minItems": 1, "maxItems": MAX_WORD_IMPORT_FILES,
+                                "items": {"type": "string", "maxLength": 1000},
+                            },
+                        },
+                    },
+                },
+            },
+        },
+    },
+)
+def import_source_word_objects(request, workspace_id: str, source_id: str):
+    selected = _source_for_access(request.user, workspace_id, source_id, "write")
+    if selected is None:
+        return Status(404, {"error": "source_not_found"})
+    _, source = selected
+    unavailable = _source_content_unavailable(source)
+    if unavailable is not None:
+        return unavailable
+    try:
+        if (
+            request.content_type != "multipart/form-data"
+            or set(request.FILES) - {"files"}
+            or set(request.POST) - {"displayPaths"}
+        ):
+            raise KnowledgeError("source_import_fields_invalid", 400)
+        parts = word_import_parts(request.FILES.getlist("files"), request.POST.getlist("displayPaths"))
+        specification = document_specification()
+        if specification is None:
+            raise KnowledgeError("material_processor_unavailable", 503)
+        with staged_word_uploads(source, parts, specification.payload["options"]["maxInputBytes"]) as stored:
+            with transaction.atomic():
+                locked = _locked_source_for_access(request.user, workspace_id, source_id, "write")
+                if locked is None:
+                    raise KnowledgeError("source_not_found", 404)
+                _, source = locked
+                if source.status == "deleted":
+                    raise KnowledgeError("source_deleted", 410)
+                specification = document_specification()
+                if specification is None:
+                    raise KnowledgeError("material_processor_unavailable", 503)
+                objects = import_word_objects(source, stored, specification)
+    except KnowledgeError as error:
+        return Status(error.status, {"error": error.code})
+    return Status(202, {"objects": objects, "processingSpecDigest": specification.pk})
+
+
+@router.get(
+    "/workspaces/{workspace_id}/sources/{source_id}/objects/index",
+    auth=session_auth,
+    response={200: SourceWordIndexEnvelope} | COMMON_ERROR_RESPONSES,
+)
+def list_source_word_index(request, workspace_id: str, source_id: str, cursor: str | None = None):
+    selected = _source_for_access(request.user, workspace_id, source_id, "read")
+    if selected is None:
+        return Status(404, {"error": "source_not_found"})
+    membership, source = selected
+    unavailable = _source_content_unavailable(source)
+    if unavailable is not None:
+        return unavailable
+    if cursor is not None and (not cursor or len(cursor) > 64 or "\0" in cursor):
+        return Status(400, {"error": "source_index_cursor_invalid"})
+    specification = document_specification()
+    current_membership = WorkspaceMembership.objects.filter(
+        pk=membership.pk, user=request.user, workspace_id=workspace_id,
+        workspace__status="active", role__in=WORKSPACE_ROLES,
+    )
+    readable = readable_sources_for_memberships(workspace_id, current_membership).filter(status="ready")
+    objects = word_source_objects(source).filter(source_id__in=readable.values("pk"))
+    return {
+        **word_source_index(objects, specification, cursor),
+        "processingSpecDigest": specification.pk if specification is not None else None,
+    }
+
+
+@router.post(
+    "/workspaces/{workspace_id}/sources/{source_id}/objects/{object_id}/index/retry",
+    auth=session_auth,
+    response={202: SourceWordRetryEnvelope} | COMMON_ERROR_RESPONSES,
+)
+def retry_source_word_index(request, workspace_id: str, source_id: str, object_id: str):
+    selected = _source_for_access(request.user, workspace_id, source_id, "write")
+    if selected is None:
+        return Status(404, {"error": "source_not_found"})
+    _, source = selected
+    unavailable = _source_content_unavailable(source)
+    if unavailable is not None:
+        return unavailable
+    item = word_source_objects(source).filter(pk=object_id).first()
+    if item is None or not item.sha256:
+        return Status(404, {"error": "source_object_not_found"})
+    specification = document_specification()
+    if specification is None:
+        return Status(503, {"error": "material_processor_unavailable"})
+    try:
+        with transaction.atomic():
+            # Platform publication locks the task before the Source and its object.
+            task = lock_word_index_task(item, specification)
+            locked = _locked_source_for_access(request.user, workspace_id, source_id, "write")
+            if locked is None:
+                raise KnowledgeError("source_not_found", 404)
+            _, source = locked
+            if source.status == "deleted":
+                raise KnowledgeError("source_deleted", 410)
+            current = word_source_objects(source).filter(pk=object_id).first()
+            if current is None:
+                raise KnowledgeError("source_object_not_found", 404)
+            current_specification = document_specification()
+            if (
+                source.status != "ready"
+                or current.contentGeneration != item.contentGeneration
+                or current.sha256 != item.sha256
+                or current_specification is None
+                or current_specification.pk != specification.pk
+            ):
+                raise KnowledgeError("source_index_changed", 409)
+            result = retry_word_index(current, specification, task)
+    except KnowledgeError as error:
+        return Status(error.status, {"error": error.code})
+    return Status(202, {"object": result, "processingSpecDigest": specification.pk})
 
 
 @router.get(

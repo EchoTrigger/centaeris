@@ -15,6 +15,7 @@ from app_core.trash_retention import trash_cutoff
 from app_core.workspace_snapshot_gc import collect_workspace_snapshot_gc
 from app_core.note_history import collect_note_history_gc
 from app_core.agent_run_api_cleanup import collect_agent_run_api_cleanup
+from app_core.source_word_upload_cleanup import collect_source_word_uploads
 
 
 class Command(BaseCommand):
@@ -41,6 +42,7 @@ class Command(BaseCommand):
             ("Note history GC", lambda: self.note_history(dry_run)),
             ("Retired Session storage GC", lambda: self.retired(dry_run)),
             ("Deleted resource GC", lambda: self.deleted(cutoff, dry_run)),
+            ("Abandoned Word imports", lambda: self.word_uploads(cutoff, dry_run)),
             ("Workspace snapshot GC", lambda: self.snapshots(cutoff, dry_run)),
             ("Presentation invalidation relay", lambda: self.presentation(dry_run)),
         ]
@@ -91,6 +93,11 @@ class Command(BaseCommand):
         report = collect_retired_session_gc(dry_run)
         self.stdout.write(f"Retired Session storage: {len(report.planned)} planned, {len(report.cleaned)} cleaned, {len(report.blocked)} referenced")
         return len(report.failures)
+
+    def word_uploads(self, cutoff, dry_run):
+        planned, cleaned, failed = collect_source_word_uploads(cutoff, dry_run)
+        self.stdout.write(f"Abandoned Word imports: {planned} planned, {cleaned} cleaned, {failed} failed")
+        return failed
 
     def note_history(self, dry_run):
         count, failures = collect_note_history_gc(dry_run)

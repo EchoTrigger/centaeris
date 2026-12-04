@@ -114,7 +114,7 @@ def granted_source_objects(user, source):
     return list(source.sourceObjects.exclude(status="deleted").order_by("displayPath"))
 
 
-def store_upload(upload, area: str) -> dict:
+def store_upload(upload, area: str, *, storage_key: str | None = None) -> dict:
     display_name = unicodedata.normalize("NFC", upload.name)
     filename = safe_filename(display_name)
     digest = hashlib.sha256()
@@ -125,9 +125,12 @@ def store_upload(upload, area: str) -> dict:
         if size_bytes > settings.UPLOAD_FILE_MAX_BYTES:
             raise ValueError("upload_file_too_large")
     upload.seek(0)
-    requested_storage_key = f"{area}/{uuid.uuid4().hex}/{filename}"
+    requested_storage_key = storage_key or f"{area}/{uuid.uuid4().hex}/{filename}"
     try:
-        storage_key = default_storage.save(requested_storage_key, upload)
+        stored_key = default_storage.save(requested_storage_key, upload)
+        if storage_key is not None and stored_key != requested_storage_key:
+            delete_stored_object_for_gc(stored_key)
+            raise RuntimeError("upload_storage_key_changed")
     except Exception:
         try:
             delete_stored_object_for_gc(requested_storage_key)
@@ -140,7 +143,7 @@ def store_upload(upload, area: str) -> dict:
         "contentType": upload.content_type or "application/octet-stream",
         "sizeBytes": size_bytes,
         "sha256": f"sha256:{digest.hexdigest()}",
-        "storageKey": storage_key,
+        "storageKey": stored_key,
     }
 
 
@@ -304,14 +307,16 @@ def captured_input_fields(owner) -> dict:
 
 
 def register_derived_resource(
-    owner, resource_kind: str, resource_key: str
+    owner, resource_kind: str, resource_key: str, *, content_generation: int | None = None
 ) -> DerivedResource:
     owner_kind, owner_id = stored_object_identity(owner)
     state = "pending" if owner.status == "deleted" else "active"
     resource, _created = DerivedResource.objects.get_or_create(
         ownerKind=owner_kind,
         ownerId=owner_id,
-        ownerContentGeneration=owner.contentGeneration,
+        ownerContentGeneration=(
+            owner.contentGeneration if content_generation is None else content_generation
+        ),
         deletionGeneration=owner.deletionGeneration,
         resourceKind=resource_kind,
         resourceKey=resource_key,
@@ -376,6 +381,12 @@ def tombstone_stored_object(owner, deleted_at=None, deleted_by=None) -> None:
     )
     if owner.storageKey:
         register_derived_resource(owner, "storageObject", owner.storageKey)
+    if isinstance(owner, SourceObject):
+        for revision in owner.revisions.all():
+            register_derived_resource(
+                owner, "storageObject", revision.storageKey,
+                content_generation=revision.contentGeneration,
+            )
 
 
 class DeferredInputResolutionError(RuntimeError):

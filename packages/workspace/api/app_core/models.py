@@ -1926,6 +1926,27 @@ class SourceObject(models.Model):
         return super().save(*args, **kwargs)
 
 
+class SourceObjectRevision(models.Model):
+    sourceObject = models.ForeignKey(
+        SourceObject, on_delete=models.PROTECT, related_name="revisions"
+    )
+    contentGeneration = models.PositiveBigIntegerField()
+    storageKey = models.CharField(max_length=1000)
+    sha256 = models.CharField(max_length=71)
+    sizeBytes = models.BigIntegerField()
+    displayName = models.CharField(max_length=255)
+    contentType = models.CharField(max_length=160)
+    sourceVersion = models.CharField(max_length=160)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=["sourceObject", "contentGeneration"],
+                name="unique_source_object_revision",
+            )
+        ]
+
+
 class SourceGrant(models.Model):
     id = models.CharField(primary_key=True, max_length=64, default=new_source_grant_id)
     workspace = models.ForeignKey(Workspace, on_delete=models.PROTECT)
@@ -2760,7 +2781,8 @@ class StorageCleanupRetry(models.Model):
     updatedAt = models.DateTimeField(auto_now=True)
 
     def save(self, *args, **kwargs):
-        require_enum("StorageCleanupRetry.collector", self.collector, {"workspaceSnapshot", "orphanedLibrary", "retiredSession"})
+        require_enum("StorageCleanupRetry.collector", self.collector,
+                     {"workspaceSnapshot", "orphanedLibrary", "retiredSession", "sourceWordUpload"})
         require_enum("StorageCleanupRetry.state", self.state, {"pending", "cleaning", "failed", "cleaned", "quarantined"})
         return super().save(*args, **kwargs)
 

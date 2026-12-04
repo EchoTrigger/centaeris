@@ -20,4 +20,4 @@ def _publish(identity):
 
 def dispatch_after_commit(task):
     if task.status == "pending" and os.environ.get("MATERIAL_BROKER_URL"):
-        transaction.on_commit(partial(_publish, task.pk))
+        transaction.on_commit(partial(_publish, task.pk), robust=True)

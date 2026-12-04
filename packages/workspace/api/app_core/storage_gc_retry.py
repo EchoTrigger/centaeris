@@ -52,16 +52,19 @@ def rearm_storage_key(storage_key, collector, publication_token):
         "leaseExpiresAt","cleanedAt","leaseOwner","lastFailure","updatedAt"])
 
 
-def claim_storage_key(storage_key, collector, *, publication_token=None):
+def claim_storage_key(storage_key, collector, *, publication_token=None, existing_only=False):
     digest = hashlib.sha256(storage_key.encode("utf-8")).hexdigest()
     lease_owner = f"gc_{uuid.uuid4().hex}"
     now = timezone.now()
     with transaction.atomic():
         require_durable_commit(connection, RuntimeError("storage_cleanup_durability_required"))
-        StorageCleanupRetry.objects.get_or_create(
-            keyDigest=digest, defaults={"storageKey": storage_key, "collector": collector},
-        )
-        retry = StorageCleanupRetry.objects.select_for_update().get(pk=digest)
+        if not existing_only:
+            StorageCleanupRetry.objects.get_or_create(
+                keyDigest=digest, defaults={"storageKey": storage_key, "collector": collector},
+            )
+        retry = StorageCleanupRetry.objects.select_for_update().filter(pk=digest).first()
+        if retry is None:
+            return None
         if retry.storageKey != storage_key or retry.collector != collector:
             raise RuntimeError("storage_cleanup_identity_conflict")
         if publication_token is not None:

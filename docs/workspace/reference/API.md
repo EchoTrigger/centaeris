@@ -276,6 +276,57 @@ order of IDs does not affect operation replay. A different selection under the
 same operation ID conflicts. An unreadable, foreign or unready Source returns
 `404 source_not_found`. App-delegated submission cannot select shared Sources.
 
+### Import and index Word files
+
+| Action | Method and path | Source access |
+| --- | --- | --- |
+| Import Word files | `POST /api/workspaces/{workspaceId}/sources/{sourceId}/objects/import` | Write |
+| Read Word index status | `GET /api/workspaces/{workspaceId}/sources/{sourceId}/objects/index` | Read |
+| Start or retry Word indexing | `POST /api/workspaces/{workspaceId}/sources/{sourceId}/objects/{objectId}/index/retry` | Write |
+
+Import accepts `multipart/form-data` with one to 50 repeated `files` parts
+and an equal number of repeated `displayPaths` parts in the same order.
+Each path is relative, uses POSIX separators, and is unique in the request.
+The filename and path must use matching `.doc` or `.docx` extensions. Case
+is ignored for the extension check. The server selects the content type
+from the extension. The Workspace upload and document processor size
+limits apply.
+
+HTTP 202 returns `{objects, processingSpecDigest}` when the Source objects
+and durable indexing tasks commit. The background worker processes those
+tasks independently of any Run. A missing document processor registration
+returns HTTP 503 `material_processor_unavailable`. A registered processor can
+accept work while its worker is offline.
+
+A repeated Word upload to the same path with the same digest reuses the
+object, version, and current-specification task. Changes to bytes or to
+processor routing metadata keep the object ID and advance the content
+generation and Source version.
+The current version is the version exposed through Source reads. The earlier
+original remains in storage until Source trash cleanup. A failed batch
+leaves existing Source objects and tasks intact. The existing deleted-resource
+maintenance command reclaims abandoned upload keys after its configured age
+cutoff.
+
+The index list returns `{objects, processingSpecDigest, nextCursor}`.
+Each object contains `objectId`, `displayPath`, `sourceVersion`,
+`contentGeneration`, `state`, `attemptCount`, and a nullable `errorCode`.
+The `state` is `unindexed`, `pending`, `running`, `failed`, or `indexed`.
+`indexed` requires a published representation for that exact content
+generation and processing specification. Pass the returned `nextCursor`
+as `cursor` to read the next page of up to 100 files. A null cursor marks
+the end. The specification digest is null when no document processor is
+registered.
+
+Retry uses the current version and processing specification. An `unindexed`
+Word file can start indexing without another upload. A `failed` task resets
+to `pending` with zero attempts. Both return HTTP 202 with
+`{object, processingSpecDigest}`. A pending, running, or indexed file
+returns HTTP 409 `source_index_not_failed`. Reimport a legacy file with
+incompatible Word metadata before starting indexing.
+
+### Workspace presentation
+
 Workspace presentation uses
 `GET /api/workspaces/{workspaceId}/presentation/events`, with only optional
 `sessionId` and `Last-Event-ID` for recovery. Its frame identity is
