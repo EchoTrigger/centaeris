@@ -4,6 +4,7 @@ import json
 from dataclasses import dataclass
 import re
 
+import jieba
 from django.core import signing
 from django.db import connection
 from django.db.models import (BigIntegerField, Case, DateTimeField, Exists, F, Func, JSONField,
@@ -23,11 +24,15 @@ from .shared_materials import (current_shared_source_ids, shared_descriptor, sha
 
 PROCESSING_PAGE_SIZE = 20
 CURSOR_SALT = "workspace.material.search.v1"
-SEARCH_CURSOR_SCHEMA = "workspace.material.search.cursor.v1"
+SEARCH_CURSOR_SCHEMA = "workspace.material.search.cursor.v2"
 PROCESSING_CURSOR_SCHEMA = "workspace.material.processing.cursor.v1"
 # Only the explicit generic archive MIME has a known unsupported content route.
 # All other formats are left to the existing processor and its durable failure.
 UNSUPPORTED_TYPES = {"application/zip"}
+_HAN_RUN = re.compile(
+    r"([\u3007\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff"
+    r"\U00020000-\U0002ee5f\U0002f800-\U0002fa1f\U00030000-\U000323af]+)"
+)
 
 
 class TermOccurrences(Func):
@@ -272,11 +277,22 @@ def _fold_material_text(expression):
     return Collate(Func(Collate(expression, "pg_unicode_fast"), function="casefold", output_field=TextField()), "C")
 
 
+def _query_terms(folded_query: str) -> list[str]:
+    terms = []
+    for span in re.findall(r"\w+", folded_query):
+        for part in _HAN_RUN.split(span):
+            if _HAN_RUN.fullmatch(part):
+                terms.extend(term for term in jieba.cut_for_search(part) if term)
+            elif part:
+                terms.append(part)
+    return list(dict.fromkeys(terms)) or [folded_query]
+
+
 def _ranked_segments(representations, query):
     folded = _fold_material_text(F("boundedText"))
     folded_query = query.casefold()
     phrase = _fold_material_text(Value(folded_query))
-    terms = list(dict.fromkeys(re.findall(r"\w+", folded_query))) or [folded_query]
+    terms = _query_terms(folded_query)
     candidates = Q()
     for literal in dict.fromkeys([*terms, folded_query]):
         candidates |= Q(_folded__contains=_fold_material_text(Value(literal)))

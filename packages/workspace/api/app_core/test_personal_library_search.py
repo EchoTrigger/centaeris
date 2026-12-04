@@ -46,8 +46,14 @@ class PersonalLibrarySearchCursorTests(SimpleTestCase):
             search._decode_cursor(token, search.SEARCH_CURSOR_SCHEMA,
                                   search._selection_digest(changed, "all", None, "query", "relevance"))
 
+    def test_search_cursor_rejects_scores_from_the_previous_query_tokenizer(self):
+        token = search._cursor("workspace.material.search.cursor.v1", self.selection, self.as_of,
+                               [5, self.as_of.isoformat(), "segment:one"])
+        with self.assertRaisesRegex(KnowledgeError, "material_search_cursor_invalid"):
+            search._decode_cursor(token, search.SEARCH_CURSOR_SCHEMA, self.selection)
+
     def test_processing_and_search_cursors_are_distinct_and_tampering_fails(self):
-        token = search._cursor(search.PROCESSING_CURSOR_SCHEMA, self.selection, self.as_of, "library|object-a")
+        token = search._cursor("workspace.material.processing.cursor.v1", self.selection, self.as_of, "library|object-a")
         self.assertEqual(search._decode_cursor(token, search.PROCESSING_CURSOR_SCHEMA, self.selection)["after"], "library|object-a")
         for altered, schema in [(token, search.SEARCH_CURSOR_SCHEMA), (token + "tampered", search.PROCESSING_CURSOR_SCHEMA)]:
             with self.subTest(schema=schema), self.assertRaises(KnowledgeError):
@@ -161,6 +167,27 @@ class PersonalLibrarySearchTests(PersonalLibraryMaterialFixture, TestCase):
             result = self.query(query)
             hit = next(item for item in result["hits"] if item["ownerRef"] == owner.pk)
             self.assertEqual((hit["content"], hit["score"]), (content, score))
+
+    def test_continuous_chinese_question_matches_evidence_with_a_short_query_term(self):
+        content = "科学院公告：周五发布。"
+        owner = self.new_note("Science bulletin", content)
+        self.index(owner, [content])
+
+        result = self.query("中国科学院的研究成果何时公布？")
+
+        self.assertEqual([(hit["ownerRef"], hit["content"]) for hit in result["hits"]], [(owner.pk, content)])
+
+    def test_mixed_chinese_query_matches_adjacent_non_han_terms_whole(self):
+        content = "Москва foo_bar ١٢٣"
+        owner = self.new_note("Matching terms", content)
+        lookalike = self.new_note("Partial terms", "М foo ١")
+        self.index(owner, [content])
+        self.index(lookalike, ["М foo ١"])
+
+        for query in ("中文Москва", "中文foo_bar", "中文١٢٣"):
+            with self.subTest(query=query):
+                hits = self.query(query)["hits"]
+                self.assertEqual([(hit["ownerRef"], hit["content"]) for hit in hits], [(owner.pk, content)])
 
     def test_literal_symbols_preserve_matches_and_phrase_boost(self):
         exact_text = "合同进度 100% \\ 确认"
