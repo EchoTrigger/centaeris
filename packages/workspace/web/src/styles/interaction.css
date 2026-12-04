@@ -1,3 +1,24 @@
+:where(
+  button, summary, [data-slot="button"], [role="button"],
+  nav, [role="navigation"], [role="toolbar"], [role="tablist"], [role="tab"],
+  [role="menuitem"], [role="menuitemradio"], [role="menuitemcheckbox"], [role="option"],
+  .workspaceSidebar, .workspaceSettingsNav, .workspaceTopbar, .workspaceComposerFooter,
+  .markdownCodeToolbar, .managementToolbar, .shDeletedTopbar > :is(a, span),
+  .activityDiffLineNumber
+) {
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+:where(
+  input:read-write, input[readonly], textarea, [contenteditable]:not([contenteditable="false"]),
+  pre, .workspaceUserMessage, .workspaceTerminalAnswer, .workspaceStageSummary,
+  .workspaceAnswerText, .workspaceReasoningBody, .workspaceContextUsagePanel
+) {
+  -webkit-user-select: text;
+  user-select: text;
+}
+
 /* Web interaction states use text, checks and thin focus lines, never a fill. */
 :root [data-slot="button"] {
   --web-control-fill: transparent;

@@ -23,6 +23,23 @@ test("shared controls retain Web composer proportions, floating menus, draft and
           await frame();
         };
         await waitFor(() => evaluate("Boolean(document.querySelector('.workspaceComposerThinking button'))"), "composer controls");
+        assert.deepEqual(await evaluate(() => {
+          const selectionStyle = selector => getComputedStyle(document.querySelector(selector)).userSelect;
+          return {
+            topbar: selectionStyle(".workspaceTopbar"),
+            toolbar: selectionStyle(".workspaceComposerFooter"),
+            model: selectionStyle(".workspaceComposerModel button"),
+            sharedButton: selectionStyle('[data-action="confirm"]'),
+            draft: selectionStyle(".workspaceComposer textarea"),
+          };
+        }), { topbar: "none", toolbar: "none", model: "none", sharedButton: "none", draft: "text" });
+        await evaluate(() => document.querySelector(".workspaceComposer textarea").focus());
+        await press("Home");
+        await press("End", "End", 8);
+        assert.equal(await evaluate(() => {
+          const draft = document.activeElement;
+          return draft.value.slice(draft.selectionStart, draft.selectionEnd);
+        }), "Retained Web draft", "the draft remains selectable with the keyboard");
         if (scenario.floating) {
           const originalHeight = await evaluate("document.querySelector('.workspaceChatColumn').getBoundingClientRect().height");
           await click('[data-action="toggle-empty"]');

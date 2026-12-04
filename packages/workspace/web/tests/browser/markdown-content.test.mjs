@@ -105,6 +105,27 @@ for (const scenario of scenarios.filter(value => !longOnly || (value.width === 1
       }), "actual static code syntax colors");
       assert.equal(await evaluate(() => document.querySelector('[aria-label="Code example"] pre code').textContent), 'const message = "流式🙂";\nconsole.log(message);');
       assert.equal(await evaluate(() => [...document.querySelectorAll('[aria-label="Code example"] mark')].map(mark => mark.textContent).join("")), "message =");
+      if (scenario.theme === "light") {
+        const dragText = async selector => {
+          const { left, right, y } = await evaluate(`(() => {
+            const element = document.querySelector(${JSON.stringify(selector)});
+            element.scrollIntoView({ block: "center" });
+            getSelection().removeAllRanges();
+            const range = document.createRange();
+            range.selectNodeContents(element);
+            const rect = range.getBoundingClientRect();
+            return { left: rect.left + 1, right: rect.right - 1, y: rect.top + rect.height / 2 };
+          })()`);
+          await send("Input.dispatchMouseEvent", { type: "mousePressed", button: "left", clickCount: 1, x: left, y });
+          await send("Input.dispatchMouseEvent", { type: "mouseMoved", button: "left", buttons: 1, x: right, y });
+          await send("Input.dispatchMouseEvent", { type: "mouseReleased", button: "left", clickCount: 1, x: right, y });
+          return evaluate(() => getSelection().toString());
+        };
+        const codeExample = '[aria-label="Code example"]';
+        assert.equal(await dragText(`${codeExample} .markdownCodeLanguage`), "", "dragging a code toolbar label leaves no selection");
+        assert.equal(await dragText(`${codeExample} pre mark`), "message", "dragging across code selects the text");
+        assert.equal(await evaluate(() => getComputedStyle(document.querySelector('[aria-label="Code example"] button')).userSelect), "none", "the copy button is non-selectable");
+      }
       await click("document.querySelector('[aria-label=\"Code example\"] button[aria-label]')");
       assert.equal(await evaluate("window.markdownFixture.copied.at(-1)"), 'const message = "流式🙂";\nconsole.log(message);');
       assert.deepEqual(await evaluate(() => [...document.querySelectorAll('[aria-label="Math example"] math annotation')].map(node => node.textContent)), ["E=mc^2", "\\frac{a}{b}"]);
