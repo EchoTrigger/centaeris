@@ -15,9 +15,8 @@ from starlette.applications import Starlette
 from starlette.responses import JSONResponse
 from starlette.routing import Mount
 
-from .material_access import bind_inputs, declared_inputs_for_run
+from .material_access import binding_requests_for_refs
 from .material_contract import KnowledgeError
-from .material_identity import representation_id
 from .material_tool_catalog import TOOLS, VALIDATORS
 from .material_reads import read_materials
 from .material_delivery import save_result, read_result
@@ -77,28 +76,13 @@ def execute_tool(context, name, arguments):
             limit=arguments.get("limit", 10), cursor=arguments.get("cursor"), processing_cursor=arguments.get("processing_cursor"))
         if call is not None and result["disposition"] == "ready":
             result = save_result(access, call, result)
-        return persist_receipt(access, call, name, result) if call is not None else result
-    declared = declared_inputs_for_run(access.agent_run)
-    refs = [arguments["input_ref"]] if name == "read_material" else arguments.get("input_refs", list(declared))
-    bindings = []
-    for ref in refs:
-        if ref in declared:
-            identity = declared[ref]["inputIdentity"]
         else:
-            from .library_materials import resolve_library_input, input_identity
-            from .assets import DeferredInputResolutionError
-            try:
-                library = resolve_library_input(access.agent_run, ref)
-            except DeferredInputResolutionError as error:
-                raise KnowledgeError(error.errorCode, 403) from error
-            if library is None:
-                raise KnowledgeError("knowledge_input_not_authorized", 403)
-            identity = input_identity(library[0])
-        bindings.append({"inputRef": ref, "representationId": representation_id(identity, access.spec_digest)})
-    if name == "read_material":
-        result = read_materials(access, bindings, offset=arguments.get("offset"), limit=arguments.get("limit"), full_window=True)
-    else:
+            result.pop("_sharedMaterialScope", None)
+        return persist_receipt(access, call, name, result) if call is not None else result
+    if name != "read_material":
         raise ValueError("unknown_tool")
+    bindings = binding_requests_for_refs(access, [arguments["input_ref"]])
+    result = read_materials(access, bindings, offset=arguments.get("offset"), limit=arguments.get("limit"), full_window=True)
     if result.get("disposition") == "pending":
         result["operations"] = create_operations(access, result["missing"])
     if call is not None and result.get("disposition") == "ready":

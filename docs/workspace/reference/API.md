@@ -232,7 +232,7 @@ Sessions are not entry points for ordinary Session work.
 | Read a Session | `GET /api/sessions/{sessionId}` | No Agent selector |
 | Update Session metadata | `PATCH /api/sessions/{sessionId}` | One or more of `title`, `isPinned`, `isUnread` |
 | Create a Session project | `POST /api/workspaces/{workspaceId}/session-projects` | `name` |
-| Submit a message | `POST /api/workspaces/{workspaceId}/sessions/{sessionId}/messages` | `operationId`, `modelConfigRef`; optional `text`, `thinkingMode`, `attachmentRefs`, `projectId`, `tailAction` |
+| Submit a message | `POST /api/workspaces/{workspaceId}/sessions/{sessionId}/messages` | `operationId`, `modelConfigRef`; optional `text`, `thinkingMode`, `attachmentRefs`, `sourceIds`, `projectId`, `tailAction` |
 
 Workspace profile updates require a trimmed, non-empty `name` of at most 160
 characters. Omitting `avatarDataUrl` keeps the avatar; `null` removes it.
@@ -266,6 +266,15 @@ use explicit `attachmentRefs`; new-Session multipart messages can upload their
 initial files. Existing upload, transcript, cancellation, operation recovery and
 file access contracts continue to use Session ownership and current resource
 authorization. Creating or selecting a Session does not mount an entire Library.
+
+Native interactive message submission can select up to 16 distinct Workspace
+Sources with `sourceIds`. Use an array in JSON or repeat the form field for each
+Source in a multipart upload. The accepting transaction verifies current read
+access and stores the selection for that Run. Subsequent messages select their
+own Sources. An empty or omitted selection preserves the default scope. The
+order of IDs does not affect operation replay. A different selection under the
+same operation ID conflicts. An unreadable, foreign or unready Source returns
+`404 source_not_found`. App-delegated submission cannot select shared Sources.
 
 Workspace presentation uses
 `GET /api/workspaces/{workspaceId}/presentation/events`, with only optional

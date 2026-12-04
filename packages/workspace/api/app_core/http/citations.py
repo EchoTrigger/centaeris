@@ -3,6 +3,7 @@ from django.http import HttpResponse
 
 from app_core.models import AgentRun, SessionCitationProjection, SessionEvent
 from app_core.session_event import citation_snapshot
+from app_core.shared_materials import visible_citations
 from app_core.workspace_access import workspace_membership_for
 
 from .response_schema import CitationEnvelope, CitationSnapshotResponse, TranscriptCitationsResponse, COMMON_ERROR_RESPONSES
@@ -71,6 +72,8 @@ def citation_detail(request, citation_id: str):
     except SessionCitationProjection.DoesNotExist:
         return Status(404, {"error": "citation_not_found"})
     if workspace_membership_for(request.user, citation.workspace_id) is None:
+        return Status(404, {"error": "citation_not_found"})
+    if not visible_citations(citation.agent_run, [citation]):
         return Status(404, {"error": "citation_not_found"})
     download_path = {
         "sourceObject": "source-objects",

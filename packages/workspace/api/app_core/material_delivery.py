@@ -19,7 +19,7 @@ def _search_progress(snapshot):
         return ""
     progress = (" Search coverage: " + json.dumps(coverage, sort_keys=True, separators=(",", ":")) + ".")
     if not coverage["complete"]:
-        progress += " Search is incomplete; an empty hit window does not establish that the Library has no matches."
+        progress += " Search is incomplete; an empty hit window does not establish that authorized materials have no matches."
     if snapshot.get("nextSearchCursor"):
         progress += " Continue matching hits with search_materials using the same arguments and cursor=nextSearchCursor."
     if snapshot.get("processingCursor"):
@@ -166,8 +166,9 @@ def save_result(access, call, result):
 
 
 def read_result(access, result_ref, cursor):
-    from .material_access import bind_inputs
+    from .material_access import bind_inputs, binding_requests_for_refs
     from .models import MaterialResultSnapshot
+    from .shared_materials import SHARED_REF_PREFIX, current_shared_source_ids
     try:
         stored = MaterialResultSnapshot.objects.get(pk=result_ref, call__session=access.agent_run.session,
                                                     call__workspace=access.agent_run.workspace)
@@ -176,9 +177,20 @@ def read_result(access, result_ref, cursor):
     payload = copy.deepcopy(stored.payload)
     if sha256_bytes(json.dumps(payload, ensure_ascii=False, sort_keys=True).encode()) != stored.sha256:
         raise KnowledgeError("material_result_integrity_failed")
+    shared_scope = payload.get("_sharedMaterialScope", {})
+    source_ids = shared_scope.get("sourceIds")
+    if source_ids and not set(source_ids).issubset(current_shared_source_ids(access.agent_run)):
+        raise KnowledgeError("material_result_not_authorized", 403)
     values = payload["items" if "items" in payload else "hits"]
     bindings = {item["inputRef"]: {"inputRef": item["inputRef"], "representationId": item["representationId"]}
                 for item in values}
     bind_inputs(access.agent_run, access.authorization_digest, list(bindings.values()), access.spec_digest)
+    metadata_refs = {item["inputRef"] for key in ("operations", "processingFailures") for item in payload.get(key, [])
+                     if item["inputRef"].startswith(SHARED_REF_PREFIX)}
+    metadata_refs.update(shared_scope.get("inputRefs", []))
+    metadata_refs.difference_update(bindings)
+    if metadata_refs:
+        requests = binding_requests_for_refs(access, sorted(metadata_refs))
+        bind_inputs(access.agent_run, access.authorization_digest, requests, access.spec_digest)
     payload["_digest"] = stored.sha256
     return render_page(payload, stored.pk, cursor)

@@ -2,10 +2,10 @@
 
 Workspace owns material authorization, document processing, search, evidence
 receipts and citation presentation. Core owns generic runtime and tool semantics.
-Material scope combines signed attached inputs with an immutable per-Run
-personal-library grant. Native Session submissions receive that grant; existing
-accepted Runs keep their original attached-input scope. Every access still checks
-current membership, ownership, lifecycle and content identity.
+A Run can read its signed attached inputs. Native Session submissions also
+receive a personal Library grant and can select shared Sources for that Run.
+Existing Runs keep their accepted scope. Every access checks current membership,
+ownership or Source grants, lifecycle, and content identity.
 
 ## Responsibilities and execution
 
@@ -15,7 +15,8 @@ platform publication.
 
 Model access follows Runtime's generic MCP client -> Workspace material MCP
 tools. Runtime registers the first-party provider when the Run has attached
-inputs or its accepted personal-library grant. Normal sandbox file reads,
+inputs or its accepted personal-library grant. The native Run path already
+registers it when a shared Source is selected. Normal sandbox file reads,
 image inputs and artifact publication use their respective execution contracts.
 
 The API owns access decisions, task admission, material storage and database
@@ -81,7 +82,7 @@ validation.
 
 | Tool | Behavior |
 | --- | --- |
-| `list_materials` | Discover authorized metadata with `scope` (`all`, `library`, `attached`), name `query`, `folder`, opaque `cursor` and `limit` up to 100. Default `all` means the Run's authorized set; it does not grant access. |
+| `list_materials` | Discover authorized metadata with `scope` (`all`, `library`, `attached`), name `query`, `folder`, opaque `cursor` and `limit` up to 100. `all` includes currently readable files under the Run's selected shared Sources. |
 | `read_material` | Read one `input_ref` with an explicit `delivery`. `content` supports line `offset` and `limit` up to 2,000; `execution_file` installs the original for Python/Skills and rejects content pagination arguments. |
 | `search_materials` | Search authorized content in `all` (default), `library`, or `attached` scope. Optional `input_refs` explicitly select at most 128 versions; an empty array selects nothing. `ranking` is `relevance` or `recent`, and `limit` is at most 20. `cursor` continues ranked hits; `processing_cursor` advances bounded material preparation. |
 | `read_material_result` | Continue an immutable saved content result using `result_ref` and its opaque `cursor`. |
@@ -101,7 +102,17 @@ The Runtime provider rejects results exceeding Core's inline output budget
 instead of committing a clipped success with unusable evidence. Callers can
 request smaller read/search windows.
 
-## Personal Library content and search coverage
+## Personal Library and shared Source search
+
+A native message supplies Source IDs through the [message API](../reference/API.md#workspace-and-session-resources).
+The immutable Run selection is intersected with current Workspace Source grants
+at each call. `library` still selects personal items and `attached` selects
+declared attachments. `all` combines them with the selected shared Sources.
+A shared file already attached by the same version uses its attached reference.
+Other shared files return an opaque, version-bound `inputRef` usable by
+`read_material(delivery="content")`. Their list items report `sources: ["shared"]`
+and `canFetchOriginal: false`. The Host original-file installation remains
+available through an authorized attachment.
 
 Library notes retain their original titles, including titles without a filename
 extension. The document processor accepts exact `text/markdown` and `text/plain`
@@ -276,7 +287,9 @@ Run the [release gate](../eval/ReleaseGate.md) for integration validation.
 The audited API suite covers authorization, cancellation, leases, lifecycle
 locks, storage recovery and successful-call binding.
 `scripts/workspace/platform-mcp-client-gate.py` exercises real Rust/Python transport and
-citation contracts against an isolated database.
+citation contracts against an isolated database. Its `--shared-source` option
+exercises Search and content reads without attachments, including incomplete
+coverage, a complete miss, version changes and revocation.
 
 The opt-in isolated Docker probes are
 `scripts/workspace/platform-material-processing-gate.py`,
@@ -289,8 +302,8 @@ arguments. These probes are not ordinary CI model calls.
 
 ## Capability boundaries
 
-The current server implements the six material tools above with owner-scoped
-Library discovery and original-file delivery. It does not expose arbitrary host
+The six tools above support owner-scoped Library discovery, selected shared
+Source discovery, and authorized original-file delivery. It does not expose arbitrary host
 paths or a vector knowledge-base service. Source authorization, processing,
 search and evidence policy belong to Workspace. Additional material
 backends using the same contracts are platform work; adding or changing tool

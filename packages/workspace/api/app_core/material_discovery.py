@@ -1,11 +1,15 @@
 """Bounded metadata discovery; does not process or search document bodies."""
 from django.core import signing
+from django.utils import timezone
+from django.utils.dateparse import parse_datetime
 
 from .assets import MAX_DIRECT_INPUT_BYTES, DeferredInputResolutionError, resolved_input_for_link, allocated_virtual_paths
 from .library_materials import library_descriptor, personal_library_allowed, resolve_library_input, input_identity
 from .material_access import declared_inputs_for_run
 from .material_contract import KnowledgeError
 from .models import UserLibraryObject, SessionAssetLink
+from .shared_materials import (current_shared_source_ids, shared_descriptor, shared_material_objects,
+                               shared_materials_changed, shared_source_digest, is_unavailable_attachment_from_selected_source)
 
 
 def _attached_metadata(run, ref, declared):
@@ -36,24 +40,53 @@ def list_materials(access, *, scope="all", query=None, folder=None, cursor=None,
         raise KnowledgeError("knowledge_input_not_authorized", 403)
     selection = {"run": run.pk, "scope": scope, "query": query, "folder": folder}
     after = ""
+    as_of = timezone.now()
+    shared_enabled = scope == "all" and not folder
+    source_ids = current_shared_source_ids(run) if shared_enabled else ()
+    shared_digest = shared_source_digest(source_ids)
     if cursor is not None:
         try:
             decoded = signing.loads(cursor, salt="workspace.material.list.v1", fallback_keys=[])
-            if set(decoded) != {"selection", "after"} or decoded["selection"] != selection or not isinstance(decoded["after"], str):
+            fields = {"selection", "after"}
+            if (not isinstance(decoded, dict) or set(decoded) not in (fields, fields | {"sharedScope", "asOf"})
+                    or decoded["selection"] != selection or not isinstance(decoded["after"], str)):
                 raise ValueError
             after = decoded["after"]
+            as_of = parse_datetime(decoded["asOf"]) if "asOf" in decoded else as_of
+            if as_of is None or as_of.utcoffset() is None:
+                raise ValueError
         except (signing.BadSignature, ValueError, TypeError):
             raise KnowledgeError("material_list_cursor_invalid", 400) from None
+        if decoded.get("sharedScope") != shared_digest or shared_materials_changed(run, source_ids, as_of):
+            raise KnowledgeError("material_list_refresh_required", 409)
+
     items = {}
     declared = declared_inputs_for_run(run)
+    shared = shared_material_objects(run).filter(source_id__in=source_ids) if source_ids else None
+    captured_source_versions = {
+        (identity["ownerId"], identity["generation"], identity["sha256"], item["sizeBytes"])
+        for item in declared.values() if (identity := item["inputIdentity"])["ownerKind"] == "sourceObject"
+    }
+    shared_attachments = set()
+    if shared is not None and captured_source_versions:
+        captured_ids = {version[0] for version in captured_source_versions}
+        shared_attachments = {version[0] for version in shared.filter(pk__in=captured_ids).values_list(
+            "pk", "contentGeneration", "sha256", "sizeBytes") if version in captured_source_versions}
     if scope in {"attached", "all"}:
         for ref, item in declared.items():
             if query and query.casefold() not in item["displayName"].casefold():
                 continue
-            _resolved, owner = _attached_metadata(run, ref, item)
+            try:
+                _resolved, owner = _attached_metadata(run, ref, item)
+            except KnowledgeError as error:
+                if scope == "all" and is_unavailable_attachment_from_selected_source(run, item, error.code):
+                    continue
+                raise
             if folder is not None and getattr(owner, "parentFolder_id", None) != (folder or None):
                 continue
             sources = ["attached", "library"] if scope == "all" and personal and item["inputIdentity"]["ownerKind"] == "userLibraryObject" else ["attached"]
+            if item["inputIdentity"]["ownerId"] in shared_attachments:
+                sources.append("shared")
             items[ref] = {"inputRef": ref, "displayName": item["displayName"], "contentType": item["contentType"],
                           "sizeBytes": item["sizeBytes"], "objectRef": item["inputIdentity"]["ownerId"],
                           "ownerKind": item["inputIdentity"]["ownerKind"], "sources": sources,
@@ -86,9 +119,35 @@ def list_materials(access, *, scope="all", query=None, folder=None, cursor=None,
                 "parentFolderId": owner.parentFolder_id, "sources": sources,
                 "canFetchOriginal": owner.objectKind != "folder" and (owner.sizeBytes or 0) <= MAX_DIRECT_INPUT_BYTES,
                 "contentState": "not_applicable" if owner.objectKind == "folder" else "unknown"}
-    ordered = sorted(items.values(), key=lambda item: ("library|" + item["objectRef"] if "library" in item["sources"] else "attached|" + item["inputRef"]))
-    remaining = [("library|" + item["objectRef"] if "library" in item["sources"] else "attached|" + item["inputRef"], item) for item in ordered]
-    remaining = [(key, item) for key, item in remaining if key > after]
+    if shared is not None:
+        shared = shared.exclude(pk__in=shared_attachments)
+        if query:
+            shared = shared.filter(displayName__icontains=query)
+        if after.startswith("shared|"):
+            shared = shared.filter(pk__gt=after.split("|", 1)[1])
+        for owner in shared.order_by("pk")[:limit + 1]:
+            resolved = shared_descriptor(owner)
+            items[resolved["inputRef"]] = {
+                **{key: resolved[key] for key in ("inputRef", "displayName", "contentType", "sizeBytes")},
+                "objectRef": owner.pk, "ownerKind": "sourceObject", "objectKind": "file",
+                "sources": ["shared"], "canFetchOriginal": False, "contentState": "unknown",
+            }
+        if current_shared_source_ids(run) != source_ids:
+            raise KnowledgeError("material_list_refresh_required", 409)
+
+    def position(item):
+        if "library" in item["sources"]:
+            return "library|" + item["objectRef"]
+        if "attached" in item["sources"]:
+            return "attached|" + item["inputRef"]
+        return "shared|" + item["objectRef"]
+
+    remaining = sorted((position(item), item) for item in items.values() if position(item) > after)
     page = remaining[:limit]
-    next_cursor = signing.dumps({"selection": selection, "after": page[-1][0]}, salt="workspace.material.list.v1") if len(remaining) > limit else None
+    next_cursor = None
+    if len(remaining) > limit:
+        payload = {"selection": selection, "after": page[-1][0]}
+        if shared_digest is not None:
+            payload.update(sharedScope=shared_digest, asOf=as_of.isoformat())
+        next_cursor = signing.dumps(payload, salt="workspace.material.list.v1")
     return {"scope": scope, "items": [item for _key, item in page], "nextCursor": next_cursor}
