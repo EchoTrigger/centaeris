@@ -126,17 +126,20 @@ def store_upload(upload, area: str, *, storage_key: str | None = None) -> dict:
             raise ValueError("upload_file_too_large")
     upload.seek(0)
     requested_storage_key = storage_key or f"{area}/{uuid.uuid4().hex}/{filename}"
+    if storage_key is not None and default_storage.exists(requested_storage_key):
+        raise RuntimeError("upload_storage_key_exists")
     try:
         stored_key = default_storage.save(requested_storage_key, upload)
-        if storage_key is not None and stored_key != requested_storage_key:
-            delete_stored_object_for_gc(stored_key)
-            raise RuntimeError("upload_storage_key_changed")
     except Exception:
-        try:
-            delete_stored_object_for_gc(requested_storage_key)
-        except Exception as cleanup_error:
-            raise RuntimeError("upload_storage_cleanup_failed") from cleanup_error
+        if storage_key is None:
+            try:
+                delete_stored_object_for_gc(requested_storage_key)
+            except Exception as cleanup_error:
+                raise RuntimeError("upload_storage_cleanup_failed") from cleanup_error
         raise
+    if storage_key is not None and stored_key != requested_storage_key:
+        delete_stored_object_for_gc(stored_key)
+        raise RuntimeError("upload_storage_key_changed")
     return {
         "displayName": display_name,
         "safeFilename": filename,
