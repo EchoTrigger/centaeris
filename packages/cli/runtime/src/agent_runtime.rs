@@ -2800,11 +2800,26 @@ async fn run_session_agent_run(
     }
 }
 
+pub(crate) fn configured_agent_prompt() -> Result<String, String> {
+    match std::env::var("CENTAERIS_AGENT_PROMPT") {
+        Ok(raw) => centaeris_core::model::prompt::system::normalize_agent_instructions(&raw)
+            .map_err(|_| "CENTAERIS_AGENT_PROMPT is invalid".to_string()),
+        Err(std::env::VarError::NotPresent) => Ok(String::new()),
+        Err(std::env::VarError::NotUnicode(_)) => {
+            Err("CENTAERIS_AGENT_PROMPT must be Unicode".into())
+        }
+    }
+}
+
 fn agent_runtime_config(
     runtime_config: &runtime_config::AgentRuntimeConfigResponse,
     auto_continue_after_resume_wait: Option<bool>,
 ) -> Result<AgentRuntimeConfig, String> {
+    let profile = ProcessProfile::from_env()?;
     let mut config = AgentRuntimeConfig::default();
+    if !profile.is_single() {
+        config.agent_instructions = configured_agent_prompt()?;
+    }
     config.host_prompt = match std::env::var("CENTAERIS_HOST_PROMPT") {
         Ok(raw) => Some(centaeris_core::runtime::HostPrompt::from_json(&raw)?),
         Err(std::env::VarError::NotPresent) => None,
@@ -2832,7 +2847,7 @@ fn agent_runtime_config(
             return Err("CENTAERIS_ALLOWED_TOOLS must be Unicode".into());
         }
     };
-    ProcessProfile::from_env()?.configure_engine(&mut config);
+    profile.configure_engine(&mut config);
     Ok(config)
 }
 
@@ -4134,6 +4149,7 @@ mod tests {
         previous_data_dir: Option<std::ffi::OsString>,
         previous_log_dir: Option<std::ffi::OsString>,
         previous_db_path: Option<std::ffi::OsString>,
+        previous_agent_prompt: Option<std::ffi::OsString>,
     }
 
     impl PromptTestEnvironment {
@@ -4144,6 +4160,7 @@ mod tests {
             let previous_data_dir = std::env::var_os("CENTAERIS_DESKTOP_DATA_DIR");
             let previous_log_dir = std::env::var_os("CENTAERIS_MESSAGE_LOG_SESSIONS_DIR");
             let previous_db_path = std::env::var_os("CENTAERIS_AGENT_RUNTIME_DB_PATH");
+            let previous_agent_prompt = std::env::var_os("CENTAERIS_AGENT_PROMPT");
             std::env::set_var("CENTAERIS_DESKTOP_DATA_DIR", &root);
             std::env::set_var("CENTAERIS_MESSAGE_LOG_SESSIONS_DIR", root.join("sessions"));
             std::env::set_var(
@@ -4156,6 +4173,7 @@ mod tests {
                 previous_data_dir,
                 previous_log_dir,
                 previous_db_path,
+                previous_agent_prompt,
             }
         }
 
@@ -4180,6 +4198,10 @@ mod tests {
             match self.previous_db_path.take() {
                 Some(value) => std::env::set_var("CENTAERIS_AGENT_RUNTIME_DB_PATH", value),
                 None => std::env::remove_var("CENTAERIS_AGENT_RUNTIME_DB_PATH"),
+            }
+            match self.previous_agent_prompt.take() {
+                Some(value) => std::env::set_var("CENTAERIS_AGENT_PROMPT", value),
+                None => std::env::remove_var("CENTAERIS_AGENT_PROMPT"),
             }
             fs::remove_dir_all(self.root.as_path()).ok();
         }
@@ -4405,10 +4427,12 @@ mod tests {
             .lock()
             .expect("test environment lock");
         let environment = PromptTestEnvironment::new("warm-source-checkpoint");
+        std::env::remove_var("CENTAERIS_AGENT_PROMPT");
         let runtime = tokio::runtime::Runtime::new().expect("prompt test runtime");
         let result = runtime.block_on(async {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
             let address = listener.local_addr()?;
+            let (requests, mut captured_requests) = tokio::sync::mpsc::channel(2);
             let model = tokio::spawn(async move {
                 for _ in 0..2 {
                     let (mut stream, _) = listener.accept().await.expect("fixture connection");
@@ -4432,6 +4456,9 @@ mod tests {
                         assert!(count > 0, "request ended before body");
                         request.extend_from_slice(&buffer[..count]);
                     }
+                    let body: serde_json::Value = serde_json::from_slice(&request[header_end..header_end + length])
+                        .expect("model request JSON");
+                    requests.send(body).await.expect("capture model request");
                     let body = concat!(
                         "data: {\"id\":\"fixture\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"verified final\"},\"finish_reason\":null}]}\n\n",
                         "data: {\"id\":\"fixture\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
@@ -4456,8 +4483,11 @@ mod tests {
                 }))?)?;
                 let session = environment.create_session("warm source checkpoint")?;
                 let (_clients, writer, _outbound) = prompt_event_writer("warm-source-viewer");
+                let default_prompt = "Help the user accomplish their objective using the available tools.";
+                let custom_prompt = "Use primary sources.\nReport conflicting evidence.";
                 for index in 0..2 {
                     if index == 1 {
+                        std::env::set_var("CENTAERIS_AGENT_PROMPT", "\r\nUse primary sources.\r\nReport conflicting evidence.\r\n");
                         message_log::TEST_DOCUMENT_READS.with(|reads| reads.borrow_mut().clear());
                     }
                     let response = input(writer.clone(), prompt_request(
@@ -4475,6 +4505,22 @@ mod tests {
                     }).await??;
                     let completed = message_log::project_agent_run(&response.agent_run_id)?.ok_or("completed Run missing")?;
                     assert_eq!(completed.status, "succeeded");
+                    let request = captured_requests.recv().await.ok_or("model request was not captured")?;
+                    let messages = request["messages"].as_array().ok_or("model messages missing")?;
+                    let system = messages.first().filter(|message| message["role"] == "system")
+                        .and_then(|message| message["content"].as_str()).ok_or("system prompt missing")?;
+                    assert!(system.starts_with("# Harness\n\nYou are running inside Centaeris"));
+                    if index == 0 {
+                        assert!(system.contains(default_prompt));
+                    } else {
+                        assert_eq!(system.matches(custom_prompt).count(), 1);
+                        assert!(messages.iter().all(|message| {
+                            !message["content"].as_str().is_some_and(|text| text.contains(default_prompt))
+                        }));
+                        assert!(messages.iter().any(|message| {
+                            message["role"] == "assistant" && message["content"] == "verified final"
+                        }));
+                    }
                 }
                 Ok::<(), Box<dyn std::error::Error>>(())
             }.await;

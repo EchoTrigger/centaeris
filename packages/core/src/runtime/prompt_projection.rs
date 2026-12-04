@@ -1,13 +1,75 @@
 use super::*;
 use crate::extension::skills::{render_available_skills, SkillIndex};
 use crate::model::prepared_prompt::{ModelMessageRoleV1, ModelMessageV1};
-use crate::model::prompt::system::render_system_prompt;
+use crate::model::prompt::system::{
+    render_prompt_sections, render_system_prompt, SystemPromptRenderResult,
+};
 use std::path::Path;
-use unicode_normalization::UnicodeNormalization;
 
-pub(super) fn render_system_prompt_artifacts(stage: &str) -> Result<(String, String), String> {
-    let render_result = render_system_prompt()?;
-    let content = render_result.content.clone();
+const RELEASED_HARNESS_ONLY_DIGESTS: [&str; 2] = [
+    "sha256:69123cb183cc848365bfdeb9b7b86cd2bfdbdffa08078db824b299b886c7411e",
+    "sha256:97a317fca95c38e01687b7cfae01124109a322df1ef93fdf4d9dc6e097857397",
+];
+
+/// A Harness-only prompt recovered from an existing Run's durable request.
+#[derive(Debug, Clone)]
+pub struct RecoveredLegacyAgentPrompt {
+    harness_body: String,
+}
+
+impl RecoveredLegacyAgentPrompt {
+    pub(crate) fn from_first_main_request(payload: &Value) -> Result<Option<Self>, String> {
+        let Some(digest) = payload
+            .pointer("/agentComposition/promptDigest")
+            .and_then(Value::as_str)
+        else {
+            return Ok(None);
+        };
+        if !RELEASED_HARNESS_ONLY_DIGESTS.contains(&digest) {
+            return Ok(None);
+        }
+        let content = payload
+            .pointer("/observations/0")
+            .filter(|observation| observation["kind"] == "system_prompt")
+            .and_then(|observation| observation["content"].as_str())
+            .ok_or("legacy AgentRun system prompt observation is missing")?;
+        if canonical_json::sha256("centaeris.agent_prompt.v1", &content)? != digest {
+            return Err(
+                "legacy AgentRun system prompt observation does not match its composition".into(),
+            );
+        }
+        let harness_body = content
+            .strip_prefix("# Harness\n\n")
+            .ok_or("legacy AgentRun Harness heading is missing")?;
+        Ok(Some(Self {
+            harness_body: harness_body.to_owned(),
+        }))
+    }
+
+    pub(super) fn render(&self) -> Result<SystemPromptArtifacts, String> {
+        render_artifacts(
+            render_prompt_sections(&[("Harness", &self.harness_body)]),
+            true,
+        )
+    }
+}
+
+pub(super) struct SystemPromptArtifacts {
+    pub(super) content: String,
+    pub(super) manifest_json: String,
+    pub(super) legacy: bool,
+}
+
+pub(super) fn render_system_prompt_artifacts(
+    instructions: &str,
+) -> Result<SystemPromptArtifacts, String> {
+    render_artifacts(render_system_prompt(instructions)?, false)
+}
+
+fn render_artifacts(
+    render_result: SystemPromptRenderResult,
+    legacy: bool,
+) -> Result<SystemPromptArtifacts, String> {
     let manifest_json = serde_json::to_string(&json!({
         "schema": "system_prompt_manifest_v1",
         "promptSchema": render_result.schema,
@@ -15,10 +77,14 @@ pub(super) fn render_system_prompt_artifacts(stage: &str) -> Result<(String, Str
         "sectionCount": render_result.section_count,
         "includedSections": render_result.included_sections,
         "sectionMetadata": render_result.section_metadata,
-        "stage": stage,
+        "stage": "generate",
     }))
     .map_err(|error| format!("serialize system prompt manifest failed: {error}"))?;
-    Ok((content, manifest_json))
+    Ok(SystemPromptArtifacts {
+        content: render_result.content,
+        manifest_json,
+        legacy,
+    })
 }
 
 pub(super) fn with_host_system_instructions(
@@ -126,24 +192,12 @@ pub(super) fn build_execution_context_message(
     }
 }
 
-pub(super) fn build_agent_instructions_message(
+pub(super) fn build_legacy_agent_instructions_message(
     session_id: &str,
     turn_id: &str,
     instructions: &str,
-) -> Result<Option<ModelMessageV1>, String> {
-    if instructions.is_empty() {
-        return Ok(None);
-    }
-    if instructions != instructions.trim()
-        || instructions.chars().count() > 16_000
-        || instructions.nfc().ne(instructions.chars())
-        || instructions
-            .chars()
-            .any(|character| character.is_control() && character != '\n' && character != '\t')
-    {
-        return Err("agent_instructions_invalid".to_string());
-    }
-    Ok(Some(ModelMessageV1 {
+) -> Option<ModelMessageV1> {
+    (!instructions.is_empty()).then(|| ModelMessageV1 {
         message_id: format!("msg:{session_id}:{turn_id}:agent_instructions"),
         role: ModelMessageRoleV1::User,
         content: format!(
@@ -152,7 +206,7 @@ pub(super) fn build_agent_instructions_message(
         tool_calls: Vec::new(),
         tool_call_id: None,
         reasoning_content: None,
-    }))
+    })
 }
 
 pub(super) fn build_agents_context_message(
@@ -233,9 +287,12 @@ mod tests {
 
     #[test]
     fn prompt_manifest_describes_only_the_compiled_prompt() {
-        let compiled_prompt = render_system_prompt().expect("compile prompt");
-        let (content, manifest_json) =
-            render_system_prompt_artifacts("generate").expect("render prompt");
+        let compiled_prompt = render_system_prompt("").expect("compile prompt");
+        let SystemPromptArtifacts {
+            content,
+            manifest_json,
+            ..
+        } = render_system_prompt_artifacts("").expect("render prompt");
         assert_eq!(content, compiled_prompt.content);
         assert!(content.starts_with("# Harness\n"));
         let manifest = serde_json::from_str::<Value>(&manifest_json).expect("parse manifest");
@@ -253,12 +310,15 @@ mod tests {
         );
         assert_eq!(
             manifest.get("sectionCount").and_then(Value::as_u64),
-            Some(1)
+            Some(2)
         );
-        assert_eq!(manifest["includedSections"], json!(["Harness"]));
+        assert_eq!(
+            manifest["includedSections"],
+            json!(["Harness", "Agent Prompt"])
+        );
         assert_eq!(
             manifest["sectionMetadata"].as_array().map(Vec::len),
-            Some(1)
+            Some(2)
         );
         let keys = manifest
             .as_object()
@@ -409,30 +469,6 @@ mod tests {
         assert!(message.tool_calls.is_empty());
         assert!(message.tool_call_id.is_none());
         assert!(message.reasoning_content.is_none());
-    }
-
-    #[test]
-    fn agent_instructions_are_canonical_user_context() {
-        let message = build_agent_instructions_message(
-            "chat-1",
-            "turn-1",
-            "Be concise.\n\nPrefer primary sources.",
-        )
-        .expect("build Agent instructions")
-        .expect("non-empty Agent instructions");
-        assert_eq!(message.role, ModelMessageRoleV1::User);
-        assert_eq!(
-            message.content,
-            "# Instructions for this Agent\n\n<INSTRUCTIONS>\nBe concise.\n\nPrefer primary sources.\n</INSTRUCTIONS>"
-        );
-        assert!(build_agent_instructions_message("chat-1", "turn-1", "")
-            .unwrap()
-            .is_none());
-        assert_eq!(
-            build_agent_instructions_message("chat-1", "turn-1", " trailing ")
-                .expect_err("non-canonical instructions must fail"),
-            "agent_instructions_invalid"
-        );
     }
 
     #[test]

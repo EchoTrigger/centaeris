@@ -713,9 +713,15 @@ pub(crate) fn plan_prompt_compaction(
 }
 
 fn compactable_active_messages(session: &SessionStateSnapshot) -> Result<Vec<ChatMessage>, String> {
-    let materialized =
-        crate::runtime::context_window::materialize_context_window(session.messages.as_slice());
+    use crate::runtime::context_window::{
+        is_replaced_runtime_prompt_context, materialize_context_window,
+    };
+
+    let mut materialized = materialize_context_window(&session.messages);
     materialized.ensure_valid()?;
+    materialized
+        .messages
+        .retain(|message| !is_replaced_runtime_prompt_context(message));
     Ok(materialized.messages)
 }
 

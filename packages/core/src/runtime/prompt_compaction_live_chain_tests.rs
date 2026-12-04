@@ -106,7 +106,7 @@ fn continuous_tool_chain(session_id: &str, semantic_kind: &str) -> SessionStateS
     for call in ["closed-older-a", "closed-older-b"] {
         append_prompt_test_tool_group(&handler, &mut session, &[call]);
         session.messages.last_mut().unwrap().content =
-            format!("confirmed result {call} ").repeat(200);
+            format!("confirmed result {call} ").repeat(225);
     }
     append_prompt_test_tool_group(&handler, &mut session, &["latest-a", "latest-b"]);
     handler.refresh_context_window(&mut session);
