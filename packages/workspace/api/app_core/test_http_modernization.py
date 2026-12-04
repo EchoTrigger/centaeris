@@ -427,6 +427,7 @@ class NinjaContractTests(TestCase):
             "description": "",
             "status": "active",
             "role": "member",
+            "navigationItems": None,
             "banana": "must-not-cross-the-transport-boundary",
         }
         with patch(

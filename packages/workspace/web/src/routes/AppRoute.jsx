@@ -261,8 +261,8 @@ export function AppPageContent({ initialSession = null, dockContainer = null, do
   useWorkbenchProgress(workbenchRef, "--workspace-preview-progress", contextPanelAvailable && filePreviewOpen,
     { initial: 0, duration: 0.24, immediate: !contextPanelAvailable });
   useLayoutEffect(() => {
-    if (!compactLayout) return;
     const drawer = sidebarRef.current;
+    if (!compactLayout || !drawer) return;
     if (drawerOpen && !drawer.open) drawer.showModal();
     else if (!drawerOpen && drawer.open) drawer.close();
   }, [compactLayout, drawerOpen]);
