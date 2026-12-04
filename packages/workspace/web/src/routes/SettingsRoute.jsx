@@ -1,7 +1,7 @@
 import { animate } from "@centaeris/ui/motion";
 import { useTranslation } from "../i18n";
 import { useLayoutEffect, useRef, useState } from "react";
-import { Archive, ArrowLeft, Building2, Cpu, Network, Server, Settings, ShieldCheck, SlidersHorizontal, Terminal, Users } from "lucide-react";
+import { Archive, ArrowLeft, Building2, Cpu, List, Network, Server, Settings, ShieldCheck, SlidersHorizontal, Terminal, Users } from "lucide-react";
 import { Link, Navigate, useLoaderData, useLocation, useNavigate, useOutletContext, useRouteLoaderData } from "react-router";
 import { ApiError, apiJson, jsonOptions } from "../api";
 import { LanguageSelector } from "../components/LanguageSelector";
@@ -14,9 +14,11 @@ import WorkspaceGroupsRoute from "./WorkspaceGroupsRoute";
 import WorkspaceMembersRoute from "./WorkspaceMembersRoute";
 import EnvironmentSettings from "./EnvironmentSettings";
 import WorkspaceProfileSettings from "./WorkspaceProfileSettings";
+import WorkspaceNavigationSettings from "./WorkspaceNavigationSettings";
 import { SessionArchive } from "./SessionArchive";
 import { DEVELOPER_DOC_GROUPS, developerDocSearch, developerTopic, DeveloperSettings } from "./DeveloperSettings";
 import { useNavigationScroll, useWorkspaceNavigation } from "../shell/workspaceNavigationState";
+import { EXTENSIONS_NAVIGATION_ITEM, workspaceAgentPath } from "../shell/workspaceNavigationItems";
 
 const ADMIN_ROLES = new Set(["owner", "admin"]);
 const SECTIONS = (t) => ({
@@ -24,6 +26,11 @@ const SECTIONS = (t) => ({
   general: { label: t("pluginSettings.general"), title: t("pluginSettings.general"), icon: Settings, group: t("settingsRoute.personal"), account: true },
   security: { label: t("settingsRoute.security"), title: t("settingsRoute.security"), icon: ShieldCheck, group: t("settingsRoute.personal"), account: true },
   "workspace-profile": { label: t("workspaceProfile.title"), title: t("workspaceProfile.title"), icon: Building2, group: t("settingsRoute.workspace") },
+  navigation: { label: t("workspaceNavigation.title"), title: t("workspaceNavigation.title"), icon: List, group: t("settingsRoute.workspace") },
+  extensions: {
+    label: t(EXTENSIONS_NAVIGATION_ITEM.label), icon: EXTENSIONS_NAVIGATION_ITEM.icon,
+    group: t("settingsRoute.workspace"), workspaceMember: true, workspacePath: EXTENSIONS_NAVIGATION_ITEM.path,
+  },
   members: { label: t("invitationActivationRoute.member"), title: t("settingsRoute.membersAndPermissions"), icon: Users, group: t("settingsRoute.workspace") },
   environment: { label: t("environmentSettings.title"), title: t("environmentSettings.title"), icon: Server, group: t("settingsRoute.workspace") },
   archive: { label: t("archive.title"), title: t("archive.title"), icon: Archive, workspaceMember: true },
@@ -178,7 +185,7 @@ export default function SettingsPage() {
   const workspace = workspaceData?.workspace || (isAccountRoute ? accountData?.workspace : null);
   const navigation = useWorkspaceNavigation(user.id, workspace?.id ?? null);
   useNavigationScroll(navigationRef, navigation, showingDocs ? "developerDocs" : "settings");
-  const home = workspace ? `/w/${encodeURIComponent(workspace.id)}/app` : "/";
+  const home = workspace ? workspaceAgentPath(workspace.id) : "/";
   const closeTo = safeReturnTo(location.state?.returnTo, workspace) || safeReturnTo(chat?.returnTo, workspace) || home;
   const lastDocTopic = docTopic || developerTopic(location.state?.developerTopic);
   const developerNavigation = { returnTo: closeTo, developerTopic: lastDocTopic };
@@ -204,12 +211,14 @@ export default function SettingsPage() {
     if (!workspaceData && sections[key].account) {
       return `/settings/${key}${workspace ? `?${new URLSearchParams({ workspaceId: workspace.id })}` : ""}`;
     }
-    return `/w/${encodeURIComponent(workspace.id)}/settings/${key}`;
+    const path = sections[key].workspacePath || `/settings/${key}`;
+    return `/w/${encodeURIComponent(workspace.id)}${path}`;
   }
 
   const body = section === "preferences" ? <Preferences userId={user.id} />
     : section === "security" ? <AccountSecurity />
     : section === "workspace-profile" ? <WorkspaceProfileSettings key={workspace.id} workspace={workspace} />
+    : section === "navigation" ? <WorkspaceNavigationSettings key={workspace.id} workspace={workspace} />
     : section === "members" ? <WorkspaceMembersRoute embedded />
     : section === "archive" ? <SessionArchive key={workspace.id} workspace={workspace} returnTo={closeTo} />
     : section === "developer" ? <DeveloperSettings key={workspace.id} workspaceId={workspace.id} canManage={canManageWorkspace}

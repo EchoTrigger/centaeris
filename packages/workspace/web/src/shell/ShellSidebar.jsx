@@ -3,29 +3,15 @@ import { useTranslation } from "../i18n";
 import { memo, useId, useState } from "react";
 import { AnimatePresence, motion, useReducedMotion } from "@centaeris/ui/motion-react";
 import { Link, useLocation, useNavigate, useRouteLoaderData } from "react-router";
-import {
-  ChevronDown,
-  ChevronRight,
-  Blocks,
-  Box,
-  LibraryBig,
-  PanelLeft,
-  Search,
-  SquarePen,
-  Inbox,
-  Focus,
-  GitPullRequest,
-  House,
-  Copy,
-  Layers2,
-  Infinity,
-  MousePointer2,
-} from "lucide-react";
+import { ChevronDown, ChevronRight, PanelLeft, Search, SquarePen } from "lucide-react";
 import { apiResponse, clearCsrfToken } from "../api";
 import { WorkspaceAvatar } from "../components/WorkspaceAvatar";
 import { useCollapsedNavigation, useWorkspaceNavigation } from "./workspaceNavigationState";
 import { sessionChatPath } from "./sessionNavigation.mjs";
 import { clearWorkspaceIdentityCache } from "./workspaceIdentityCache";
+import {
+  DEFAULT_NAVIGATION_ITEMS, FAVORITES_NAVIGATION_ITEM, PRIMARY_NAVIGATION_ITEMS, TEAM_NAVIGATION_ITEMS, workspaceAgentPath,
+} from "./workspaceNavigationItems";
 
 function WorkspaceHeader({ onNewConversation, workspace, workspaces, logoutBusy, logoutError, onLogout, onCollapse, search, returnTo, menuContainer }) {
   const { t } = useTranslation();
@@ -54,7 +40,7 @@ function WorkspaceHeader({ onNewConversation, workspace, workspaces, logoutBusy,
                   <Menu.Positioner side="right" align="start" sideOffset={7} alignOffset={-5} className="shWsMenuPositioner">
                     <Menu.Popup className="shWsMenuPopover shWsMenuWorkspaces" aria-label={t("shellSidebar.switchWorkspace")}>
                       {otherWorkspaces.map(item => <Menu.LinkItem key={item.id} className="shWsMenuItem shWsMenuWorkspace" closeOnClick
-                        render={<Link to={`/w/${encodeURIComponent(item.id)}/work`} />}>
+                        render={<Link to={workspaceAgentPath(item.id)} />}>
                         <WorkspaceAvatar workspace={item} />
                         <span>{item.name}</span>
                       </Menu.LinkItem>)}
@@ -96,11 +82,13 @@ export const ShellSidebar = memo(function ShellSidebar({ workspace, agentPath, o
   const base = `/w/${encodeURIComponent(workspace.id)}`;
   const inSettings = location.pathname.startsWith(`${base}/settings/`);
   const isHome = location.pathname === `${base}/app`;
-  const inLibrary = location.pathname === `${base}/library` || location.pathname.startsWith(`${base}/library/`);
-
-  const favoriteSessions = (sessionProps?.sessions || []).filter(session => session.isPinned);
-
-  const inExtensions = location.pathname === base + "/extensions";
+  const items = workspace.navigationItems ?? DEFAULT_NAVIGATION_ITEMS;
+  const primaryItems = PRIMARY_NAVIGATION_ITEMS.filter(({ id }) => items.includes(id));
+  const teamItems = TEAM_NAVIGATION_ITEMS.filter(({ id }) => items.includes(id));
+  const favoriteSessions = items.includes(FAVORITES_NAVIGATION_ITEM.id)
+    ? (sessionProps?.sessions || []).filter(session => session.isPinned)
+    : [];
+  const showNavigation = primaryItems.length > 0 || teamItems.length > 0 || favoriteSessions.length > 0;
 
   function newConversation() {
     if (isHome) {
@@ -138,19 +126,14 @@ export const ShellSidebar = memo(function ShellSidebar({ workspace, agentPath, o
     <aside className="workspaceSidebar shSidebar" aria-label={t("shellSidebar.conversationNavigation")}>
       <WorkspaceHeader onNewConversation={newConversation} workspace={workspace} workspaces={workspaces} logoutBusy={logoutBusy} logoutError={logoutError} onLogout={logout} menuContainer={menuContainer}
         search={search} onCollapse={onCollapse} returnTo={location.pathname + location.search + location.hash} />
-      <nav className="shPrimaryNav workPrimaryNav" aria-label={t("shellSidebar.mainView")}>
-        <div className="shNavGroup">
-          <Link className="shRow" to={`${base}/work/inbox`} aria-current={location.pathname === `${base}/work/inbox` ? "page" : undefined}><Inbox aria-hidden="true" /><span>{t("work.inbox")}</span></Link>
-          <Link className="shRow" to={`${base}/work`} aria-current={location.pathname === `${base}/work` ? "page" : undefined}><Focus aria-hidden="true" /><span>{t("work.myIssues")}</span></Link>
-          <Link className="shRow" to={`${base}/work/reviews`} aria-current={location.pathname === `${base}/work/reviews` ? "page" : undefined}><GitPullRequest aria-hidden="true" /><span>{t("work.reviews")}</span></Link>
-          <Link className="shRow" to={base + "/library"} aria-current={inLibrary ? "page" : undefined}><LibraryBig aria-hidden="true" /><span>{t("libraryObjectRoute.library")}</span></Link>
-          <Link className="shRow" to={base + "/extensions"} aria-current={inExtensions ? "page" : undefined}><Blocks aria-hidden="true" /><span>{t("extensions.title")}</span></Link>
-          <Link className="shRow" to={agentPath || `${base}/app`} aria-current={isHome || location.pathname.startsWith(`${base}/sessions/`) ? "page" : undefined}><MousePointer2 aria-hidden="true" /><span>Agent</span></Link>
-        </div>
+      {showNavigation ? <nav className="shPrimaryNav workPrimaryNav" aria-label={t("shellSidebar.mainView")}>
+        {primaryItems.length ? <div className="shNavGroup">
+          <SidebarLinks items={primaryItems} base={base} pathname={location.pathname} agentPath={agentPath} />
+        </div> : null}
         <AnimatePresence initial={false}>
         {favoriteSessions.length ? <motion.section key="favorites" className="workRailViews shFavorites"
           initial={{ height: 0, opacity: 0, marginTop: 0 }} animate={{ height: "auto", opacity: 1, marginTop: 18 }} exit={{ height: 0, opacity: 0, marginTop: 0 }} transition={favoritesTransition}>
-          <SidebarGroup label={t("work.favorites")} open={favoritesOpen} onToggle={() => navigation.setCollapsed("favorites", favoritesOpen)} transition={favoritesTransition}>
+          <SidebarGroup label={t(FAVORITES_NAVIGATION_ITEM.label)} open={favoritesOpen} onToggle={() => navigation.setCollapsed("favorites", favoritesOpen)} transition={favoritesTransition}>
             {favoriteSessions.map(session => <Link className="shRow" key={session.id} to={sessionChatPath(workspace.id, session.id)} aria-current={location.pathname === sessionChatPath(workspace.id, session.id) ? "page" : undefined} title={session.title}
               onClick={event => {
                 if (sessionProps?.onOpenSession && event.button === 0 && !event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey) {
@@ -161,20 +144,29 @@ export const ShellSidebar = memo(function ShellSidebar({ workspace, agentPath, o
           </SidebarGroup>
         </motion.section> : null}
         </AnimatePresence>
-        <section className="shTeams">
+        {teamItems.length ? <section className="shTeams">
           <SidebarGroup label={t("work.yourTeams")} open={teamsOpen} onToggle={() => navigation.setCollapsed("teams", teamsOpen)} transition={favoritesTransition}>
-          <Link className="shRow" to={`${base}/work/home`} aria-current={location.pathname === `${base}/work/home` ? "page" : undefined}><House aria-hidden="true" /><span>{t("work.home")}</span></Link>
-          <Link className="shRow" to={`${base}/work/tasks`} aria-current={location.pathname.startsWith(`${base}/work/tasks`) ? "page" : undefined}><Copy aria-hidden="true" /><span>{t("work.issues")}</span></Link>
-          <Link className="shRow" to={`${base}/work/projects`} aria-current={location.pathname.startsWith(`${base}/work/projects`) ? "page" : undefined}><Box aria-hidden="true" /><span>{t("work.projects")}</span></Link>
-          <Link className="shRow" to={`${base}/work/views`} aria-current={location.pathname === `${base}/work/views` ? "page" : undefined}><Layers2 aria-hidden="true" /><span>{t("work.views")}</span></Link>
-          <Link className="shRow" to={`${base}/work/loops`} aria-current={location.pathname === `${base}/work/loops` ? "page" : undefined}><Infinity aria-hidden="true" /><span>{t("work.loops")}</span></Link>
+            <SidebarLinks items={teamItems} base={base} pathname={location.pathname} />
           </SidebarGroup>
-        </section>
-      </nav>
+        </section> : null}
+      </nav> : null}
 
     </aside>
   );
 });
+
+
+function SidebarLinks({ items, base, pathname, agentPath }) {
+  const { t } = useTranslation();
+  return items.map(({ id, label, icon: Icon, path, descendants, activeBelow }) => {
+    const href = base + path;
+    const active = pathname === href || (descendants && pathname.startsWith(href + "/"))
+      || (activeBelow && pathname.startsWith(base + activeBelow));
+    return <Link key={id} className="shRow" to={id === "agent" && agentPath ? agentPath : href} aria-current={active ? "page" : undefined}>
+      <Icon aria-hidden="true" /><span>{t(label)}</span>
+    </Link>;
+  });
+}
 
 
 function SidebarGroup({ label, open, onToggle, transition, children }) {

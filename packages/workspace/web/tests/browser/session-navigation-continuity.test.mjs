@@ -336,7 +336,7 @@ test('navigation groups keep favorites between personal and workspace entries an
       await evaluate('sessionNavigationFixture.task()');
       await waitFor(() => evaluate("Boolean(document.querySelector('.workPrototype'))"), 'work page');
       const labels = await evaluate("Array.from(document.querySelector('.workPrimaryNav').querySelectorAll('a,.shNavGroupToggle')).map(el=>el.textContent.trim())");
-      assert.deepEqual(labels, ['Inbox', 'My issues', 'Reviews', 'Space', 'Plugins', 'Agent', 'Favorites', 'Conversation 4', 'Your teams', 'Home', 'Issues', 'Projects', 'Views']);
+      assert.deepEqual(labels, ['Inbox', 'My issues', 'Reviews', 'Agent', 'Space', 'Plugins', 'Favorites', 'Conversation 4', 'Your teams', 'Home', 'Issues', 'Projects', 'Views']);
       assert(await evaluate("(() => {const nav=document.querySelector('.workPrimaryNav'); return nav.scrollWidth <= nav.clientWidth;})()"), 'long favorite titles fit the navigation');
       const favoriteVisible = () => evaluate("(() => {const content=document.querySelector('.shFavorites .shNavGroupContent');return Boolean(content && content.getAttribute('aria-hidden')==='false' && content.getBoundingClientRect().height>0);})()");
       assert(await favoriteVisible());

@@ -11,7 +11,7 @@ const fixture = vi.hoisted(() => ({ request: vi.fn(), revalidate: vi.fn() }));
 vi.mock("../../src/api", async original => ({ ...await original<object>(), apiJson: (...args: unknown[]) => fixture.request(...args) }));
 vi.mock("react-router", async original => ({ ...await original<object>(), useRevalidator: () => ({ revalidate: fixture.revalidate }) }));
 vi.mock("../../src/i18n", () => ({ useTranslation: () => ({ t: (key: string, options?: { setting: string }) => options?.setting ? `${key} ${options.setting}` : key }) }));
-const workspace = { id: "workspace", name: "Research", role: "owner", avatarUrl: null };
+const workspace = { id: "workspace", name: "Research", role: "owner", avatarUrl: null, navigationItems: null };
 const customAvatar = `/api/workspaces/workspace/avatar/${"a".repeat(64)}`;
 beforeEach(() => {
   configureApi({ apiBaseUrl: window.location.origin });

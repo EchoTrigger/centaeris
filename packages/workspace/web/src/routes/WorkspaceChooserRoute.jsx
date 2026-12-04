@@ -4,6 +4,7 @@ import { useEffect, useState } from "react";
 import { Link, useLoaderData, useLocation, useNavigate } from "react-router";
 import { WorkspaceAvatar } from "../components/WorkspaceAvatar";
 import { OnboardingUtilities } from "../components/OnboardingUtilities";
+import { workspaceAgentPath } from "../shell/workspaceNavigationItems";
 
 const WORKSPACE_ROLE_LABELS = () => ({ owner: t("workspaceChooserRoute.owner"), admin: t("invitationActivationRoute.administrator"), member: t("invitationActivationRoute.member") });
 
@@ -31,7 +32,7 @@ export default function WorkspaceChooserRoute() {
         {!workspaces.length ? <p>{t("workspaceChooserRoute.yourAccountDoesNotHaveAccessToAnyWorkspaces")}</p> : null}
         <nav aria-label={t("workspaceChooserRoute.workspace")}>
           {workspaces.map((workspace) => (
-            <Link to={`/w/${encodeURIComponent(workspace.id)}/work`} key={workspace.id}>
+            <Link to={workspaceAgentPath(workspace.id)} key={workspace.id}>
               <WorkspaceAvatar workspace={workspace} />
               <strong>{workspace.name}</strong>
               <small>{WORKSPACE_ROLE_LABELS()[workspace.role]}</small>
