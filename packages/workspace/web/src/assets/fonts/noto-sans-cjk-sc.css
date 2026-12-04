@@ -205,7 +205,7 @@
   unicode-range: U+F900-FAFF,U+FE10-FFEF;
 }
 
-/* Generated UI-label subsets; rebuild with build-ui-font-subsets.py. */
+/* Generated UI-label subsets. */
 @font-face {
   font-family: "Noto Sans CJK SC";
   src: url("./NotoSansCJKsc-ui-cjk-00.woff2") format("woff2");

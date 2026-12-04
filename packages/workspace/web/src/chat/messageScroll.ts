@@ -9,7 +9,7 @@ type Port = {
   onFollowingChange(value: boolean): void;
 };
 
-// Both clients use this controller. Geometry comes from actual visible content,
+// Geometry comes from actual visible content,
 // including measured virtual rows, never from the height of hidden process text.
 export function createMessageScroll(port: Port) {
   let following = true;

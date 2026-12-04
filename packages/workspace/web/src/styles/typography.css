@@ -1,4 +1,3 @@
-/* Keep the Desktop and Web copies identical; verify with check-typography-parity.mjs. */
 :root {
   --font-family: "Noto Sans CJK SC", "Segoe UI Variable", "Segoe UI", system-ui, sans-serif;
   --font-content: var(--font-family);
