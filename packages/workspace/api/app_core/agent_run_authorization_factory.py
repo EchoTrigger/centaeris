@@ -1,6 +1,6 @@
 from django.conf import settings
 
-from .models import AgentRunAuthorization, AgentRun, new_agent_run_authorization_id
+from .models import AgentRunAuthorization, AgentRun, RunMaterialScope, new_agent_run_authorization_id
 from .plugin_catalog import plugin_lifecycle_lock
 from .runtime_contract import (
     build_agent_run_authorization_payload,
@@ -18,11 +18,14 @@ def create_agent_run_authorization(
     image_digest: str,
     declared_inputs: list[dict] | None = None,
     personal_library: bool = False,
+    shared_source_ids: tuple[str, ...] = (),
     execution_policy: dict | None = None,
 ) -> AgentRunAuthorization:
     with plugin_lifecycle_lock():
         if agent_run.session.purpose == "agentRunApi" and personal_library:
             raise ValueError("agent_run_api_personal_library_forbidden")
+        if shared_source_ids and (agent_run.session.purpose != "interactive" or agent_run.app_delegation_id):
+            raise ValueError("shared_source_scope_forbidden")
         if not agent_run_membership_is_current(agent_run):
             raise ValueError("AgentRun WorkspaceMembership is no longer current")
         if not agent_run_environment_matches(agent_run):
@@ -31,8 +34,9 @@ def create_agent_run_authorization(
             raise ValueError("session_workspace_baseline_unavailable")
         from .environment_profile import freeze_run_environment_profile
         freeze_run_environment_profile(agent_run, image_digest)
-        from .models import RunMaterialScope
-        RunMaterialScope.objects.create(agent_run=agent_run, personal_library=personal_library)
+        RunMaterialScope.objects.create(
+            agent_run=agent_run, personal_library=personal_library, shared_source_ids=list(shared_source_ids),
+        )
         authorization_id = new_agent_run_authorization_id()
         payload = build_agent_run_authorization_payload(
             agent_run,

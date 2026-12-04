@@ -2474,6 +2474,7 @@ class SessionAssetLink(models.Model):
 class RunMaterialScope(models.Model):
     agent_run = models.OneToOneField(AgentRun, on_delete=models.CASCADE, primary_key=True)
     personal_library = models.BooleanField(default=False)
+    shared_source_ids = models.JSONField(default=list)
 
     def save(self, *args, **kwargs):
         if not self._state.adding:
