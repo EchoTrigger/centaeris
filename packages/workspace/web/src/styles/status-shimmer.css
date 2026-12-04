@@ -1,4 +1,3 @@
-/* Keep both client copies identical; check-typography-parity.mjs verifies them. */
 :root {
   --status-shimmer-base: #6b6b6b;
   --status-shimmer-peak: var(--on-surface);

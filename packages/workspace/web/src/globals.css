@@ -1332,7 +1332,6 @@ button.activityOperationSummary:hover { color: var(--on-surface); }
 .workspaceSupplementHeading svg { width:14px; height:14px; stroke-width:1.8; }
 .workspaceSupplement > .workspaceUserMessage { max-width:min(620px,82%); overflow-wrap:anywhere; }
 
-/* The light surface needs a distinct message background without altering dark mode. */
 :root:not([data-theme="dark"]) .workspaceUserMessage { background: #eceff0; }
 
 /* Floating positioning belongs to the shared primitive; Web retains its visual controls. */
