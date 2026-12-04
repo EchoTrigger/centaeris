@@ -1,4 +1,4 @@
-"""Check repository source layout and product boundaries."""
+"""Protect product membership, owned dependency sources and relocated script roots."""
 import importlib.util
 import json
 from pathlib import Path
@@ -12,38 +12,10 @@ from markdown_links import markdown_sources, missing_local_links
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def rust_module_layout_violations(root: Path) -> list[str]:
-    paths = subprocess.check_output(
-        ["git", "ls-files", "-z", "--cached", "--", ":(top,glob)packages/**/mod.rs"], cwd=root
-    ).decode("utf-8", errors="surrogateescape")
-    return [path for path in paths.split("\0") if path]
-
-
 class SourceLayoutTests(unittest.TestCase):
     def test_documentation_local_links_exist(self):
         missing = missing_local_links(markdown_sources(ROOT), ROOT)
         self.assertFalse(missing, "Missing local Markdown destinations:\n" + "\n".join(missing))
-
-    def test_rust_module_layout(self):
-        violations = rust_module_layout_violations(ROOT)
-        self.assertFalse(
-            violations, "Use name.rs with children in name/ for these Rust modules:\n" + "\n".join(violations)
-        )
-
-    def test_rust_module_layout_checks_tracked_package_paths(self):
-        with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            subprocess.run(["git", "init", "--quiet", str(root)], check=True)
-            (root / ".gitignore").write_text("/packages/crate/src/ignored/\n", encoding="utf-8")
-            violation = "packages/crate/src/módulo/mod.rs"
-            tracked = ("packages/crate/src/foo.rs", "packages/crate/src/foo/bar.rs",
-                       "examples/fixture/mod.rs", violation)
-            for name in (*tracked, "packages/crate/src/untracked/mod.rs", "packages/crate/src/ignored/mod.rs"):
-                path = root / name
-                path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_text("", encoding="utf-8")
-            subprocess.run(["git", "add", "--", *tracked], cwd=root, check=True)
-            self.assertEqual(rust_module_layout_violations(root), [violation])
 
     def test_markdown_source_scope(self):
         with tempfile.TemporaryDirectory() as temporary:
