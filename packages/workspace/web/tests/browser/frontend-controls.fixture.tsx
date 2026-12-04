@@ -1,6 +1,7 @@
 import { createRoot } from "react-dom/client";
 import { useRef, useState } from "react";
 import { FrontendProvider } from "@centaeris/ui/provider";
+import { Button } from "@centaeris/ui/button";
 import { WorkspaceComposer } from "../../src/chat/WorkspaceComposer";
 import { ChatTitle } from "../../src/shell/ChatTitle";
 import "../../src/shell/conversation-dock.css";
@@ -36,7 +37,7 @@ function Fixture() {
     <main className={`workspaceWorkbench withoutSidebar${floating ? " isBrowsing isChatFloating" : ""}`}>
       <header className="workspaceTopbar"><div className="workspaceTopbarStart"><ChatTitle session={{ id: "test", workspaceId: "synthetic", title: longTitle }} actions={{ onTogglePin: noop }} titleControl={<button className="conversationSwitcher"><span title={longTitle}>{longTitle}</span></button>} /></div><div className="conversationWindowActions"><button className="workspacePanelToggle" aria-label="Expand chat">↗</button></div></header>
       <section className="workspaceChatColumn"><div className={`workspaceConversationPlane${empty ? " isEmpty" : ""}`}>
-      <div className="workspaceMessages"><button type="button" data-action="confirm" onClick={() => setConfirm(true)}>Open confirmation</button><button type="button" data-action="toggle-empty" onClick={() => setEmpty(value => !value)}>Toggle empty conversation</button></div>
+      <div className="workspaceMessages"><Button type="button" data-action="confirm" onClick={() => setConfirm(true)}>Open confirmation</Button><button type="button" data-action="toggle-empty" onClick={() => setEmpty(value => !value)}>Toggle empty conversation</button></div>
       <WorkspaceComposer fileInputRef={input} isHome={false} onSubmit={event => event.preventDefault()}
         pendingAttachments={[]} pendingUploadFiles={[]} draft={draft} onDraftChange={setDraft} enterStartsNewLine={false}
         workspaceName="Synthetic workspace" workspaceAvailable sending={false} loadingHistory={false} hasActiveAgentRun={false}

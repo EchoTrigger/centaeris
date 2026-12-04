@@ -677,7 +677,7 @@ button.activityOperationSummary:hover { color: var(--on-surface); }
 .activityOperationOutput.isDiff { white-space: pre; overflow-wrap: normal; }
 .activityOperationOutput.isDiff code, .activityOperationOutput.isDiff code > span { display: block; }
 .activityDiffLine { display: grid !important; grid-template-columns: 3.5em minmax(max-content, 1fr); }
-.activityDiffLineNumber { color: var(--process-text); padding-right: 12px; text-align: right; user-select: none; }
+.activityDiffLineNumber { color: var(--process-text); padding-right: 12px; text-align: right; }
 .activityOperationOutput.isDiff .isAdded { background: var(--surface-variant); color: var(--success); }
 .activityOperationOutput.isDiff .isRemoved { background: var(--surface-variant); color: var(--error); }
 .activityOperationOutput.isDiff .isHunk { color: var(--primary-color); }
