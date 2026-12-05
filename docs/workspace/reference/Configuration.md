@@ -42,6 +42,26 @@ session-specific expiry and anonymous sessions remain finite. Browser sessions d
 not determine business application grant expiry or the lifetime of Agents and
 accepted work.
 
+## Workspace Sessions and Runs
+
+Each interactive Session belongs to one user and one Workspace. A project groups
+that owner's Sessions within the Workspace. Session history, files, child work,
+and receipts stay within their ownership scope. Archiving keeps the Session and
+its history. Deleting an interactive Session requests permanent purge. Trash
+retention applies to soft-deleted Sessions. See
+[data and recovery](../operations/Data.md#session-ownership-migration).
+
+Users select a Workspace model and can select its thinking mode for the next
+submitted Run. Each accepted Run freezes those choices. The Run's signed
+authorization supplies its allowed capabilities. Ordinary native Runs inherit
+the Workspace's enabled Plugins and freeze the activation in that authorization.
+Workspace-scoped MCP credentials resolve within the same Workspace against
+current enablement and credential bindings. The
+[Agent Run API](../architecture/AgentRunAPI.md) applies its credential's scope.
+
+Before an upgrade that changes the resource contract, follow the writer and Run
+drain procedure in [Sandbox execution profile](#sandbox-execution-profile).
+
 ## Agent prompt
 
 Set `CENTAERIS_AGENT_PROMPT` in `.env` for Compose, or in the API process
@@ -60,10 +80,6 @@ On upgrade, a Run that already committed a request with a released Harness-only
 prompt continues with that recorded system prompt and its saved instructions.
 Runs that have yet to send a model request use the current assembly. Existing
 Run snapshots and request records require no database rewrite.
-
-The Run's signed authorization supplies the allowed capabilities and Workspace
-Plugin activation. Session history, files, child work, and receipts remain bound
-to the Session's user and Workspace.
 
 ## External OAuth sign-in
 
