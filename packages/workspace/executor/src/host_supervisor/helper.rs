@@ -51,6 +51,15 @@ impl TrustedHelperKind {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) fn supervised_generation_entrypoint(self) -> Option<&'static str> {
+        match self {
+            Self::WorkspaceGeneration => Some("workspace-generation-supervised"),
+            Self::WorkspaceGenerationRpc => Some("workspace-generation-rpc-supervised"),
+            _ => None,
+        }
+    }
+
     pub fn input_limit(self) -> u64 {
         match self {
             Self::PrepareWorkspace

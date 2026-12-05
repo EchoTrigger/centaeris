@@ -19,6 +19,10 @@ pub const SANDBOX_WORKSPACE_SNAPSHOT_SCHEMA_V1: &str = "workspace.snapshot.v1";
 pub const SANDBOX_WORKSPACE_SNAPSHOT_SCHEMA: &str = "workspace.snapshot.v2";
 pub const SANDBOX_SNAPSHOT_CAPTURE_SCHEMA: &str = "workspace.snapshot.capture.v1";
 pub const SANDBOX_WORKSPACE_GENERATION_SCHEMA: &str = "workspace.generation.v1";
+#[cfg(target_os = "linux")]
+pub(crate) const WORKSPACE_WATCH_READY_PREFIX: &[u8] = b"ready ";
+#[cfg(target_os = "linux")]
+pub(crate) const WORKSPACE_WATCH_EXPECTED_EPOCH: &str = "CENTAERIS_WORKSPACE_WATCH_EXPECTED_EPOCH";
 pub const SANDBOX_WORKSPACE_GENERATION_QUERY_LINE: &[u8] =
     b"{\"schema\":\"workspace.generation.query.v1\"}\n";
 

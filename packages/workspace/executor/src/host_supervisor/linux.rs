@@ -899,6 +899,16 @@ fn exchange(host: &Arc<Host>, mut stream: UnixStream, accepted_at: Instant) -> R
         } else if let HostSupervisorRequest::HelperOutput { helper, task_id } = envelope.request {
             let manager = host.existing(&helper.fence.environment_instance_id)?;
             let mut output = manager.helper_output(&helper, &task_id)?;
+            if matches!(
+                helper.kind,
+                TrustedHelperKind::PrepareWorkspace
+                    | TrustedHelperKind::PrepareWorkspaceWithInputInventory
+            ) && output.task.exit_code == Some(0)
+            {
+                if let Err(reason) = manager.ensure_workspace_watcher() {
+                    eprintln!("workspace generation watcher startup failed: {reason}");
+                }
+            }
             stream
                 .set_write_timeout(Some(Duration::from_secs(30)))
                 .map_err(|_| "host_socket_failed")?;

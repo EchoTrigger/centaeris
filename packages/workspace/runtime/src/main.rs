@@ -5419,15 +5419,21 @@ fn stable_workspace_generation(
     before_collect: &ExecutionWorkspaceGeneration,
     after_collect: ExecutionWorkspaceGeneration,
 ) -> ExecutionWorkspaceGeneration {
-    if workspace_generations_match(before_collect, &after_collect) {
-        after_collect
-    } else {
-        let reason = "workspace generation changed while collecting a recovery snapshot";
-        eprintln!(
-            "Workspace generation changed while collecting a recovery snapshot; transitionReason=workspace_generation_unstable; forceCollect=true"
-        );
-        ExecutionWorkspaceGeneration::Unknown {
-            reason: reason.to_string(),
+    match (before_collect, &after_collect) {
+        (_, ExecutionWorkspaceGeneration::Unknown { .. }) => after_collect,
+        (ExecutionWorkspaceGeneration::Unknown { .. }, _) => before_collect.clone(),
+        (
+            ExecutionWorkspaceGeneration::Known { token: before },
+            ExecutionWorkspaceGeneration::Known { token: after },
+        ) if before == after => after_collect,
+        _ => {
+            let reason = "workspace generation changed while collecting a recovery snapshot";
+            eprintln!(
+                "{reason}; transitionReason=workspace_generation_unstable; forceCollect=true"
+            );
+            ExecutionWorkspaceGeneration::Unknown {
+                reason: reason.to_string(),
+            }
         }
     }
 }
@@ -9111,9 +9117,24 @@ mod tests {
             },
         };
         assert!(!workspace_generations_match(&baseline, &restarted));
-        assert!(stable_workspace_generation(&baseline, restarted)
-            .token()
-            .is_none());
+        assert_eq!(
+            stable_workspace_generation(&baseline, restarted),
+            ExecutionWorkspaceGeneration::Unknown {
+                reason: "workspace generation changed while collecting a recovery snapshot".into(),
+            }
+        );
+        assert_eq!(
+            stable_workspace_generation(&baseline, unavailable.clone()),
+            unavailable,
+        );
+        assert_eq!(
+            stable_workspace_generation(&unavailable, baseline),
+            unavailable,
+        );
+        assert_eq!(
+            stable_workspace_generation(&unavailable, unavailable.clone()),
+            unavailable,
+        );
     }
 
     #[test]

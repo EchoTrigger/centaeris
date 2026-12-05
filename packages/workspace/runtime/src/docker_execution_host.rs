@@ -2464,23 +2464,14 @@ impl ExecutionHostRunner for DockerExecutionHostRunner {
             .and_then(|bytes| decode_workspace_generation(&bytes));
         match generation {
             Ok(generation) => match generation.generation {
-                Some(generation) => ExecutionWorkspaceGeneration::Known { token: generation },
-                None => {
-                    let reason = generation
+                Some(token) => ExecutionWorkspaceGeneration::Known { token },
+                None => ExecutionWorkspaceGeneration::Unknown {
+                    reason: generation
                         .diagnostic
-                        .unwrap_or_else(|| "workspace generation is unknown".to_string());
-                    eprintln!(
-                        "Workspace generation unavailable: {reason}; transitionReason=workspace_generation_unknown; forceCollect=true"
-                    );
-                    ExecutionWorkspaceGeneration::Unknown { reason }
-                }
+                        .unwrap_or_else(|| "workspace generation is unknown".into()),
+                },
             },
-            Err(reason) => {
-                eprintln!(
-                    "Workspace generation unavailable: {reason}; transitionReason=workspace_generation_unknown; forceCollect=true"
-                );
-                ExecutionWorkspaceGeneration::Unknown { reason }
-            }
+            Err(reason) => ExecutionWorkspaceGeneration::Unknown { reason },
         }
     }
 

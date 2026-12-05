@@ -90,6 +90,7 @@ mod domains;
 pub(crate) mod launcher;
 mod runsc;
 mod trusted;
+mod watcher;
 use launcher::{OciTarget, Spawned, TaskChild};
 pub(crate) use trusted::HelperBinary;
 use trusted::{HelperCapture, ReservedInput, TrustedLaunch};
@@ -1508,6 +1509,7 @@ pub(crate) struct NativeManager {
     workspace_root: String,
     helper_admission: Mutex<()>,
     reaper: Mutex<Option<thread::JoinHandle<()>>>,
+    watcher: Mutex<Option<watcher::WorkspaceWatcher>>,
 }
 impl NativeManager {
     #[cfg(test)]
@@ -1529,6 +1531,7 @@ impl NativeManager {
             helper_binary: None,
             workspace_root: "/".into(),
             helper_admission: Mutex::new(()),
+            watcher: Mutex::new(None),
             reaper: Mutex::new(None),
         })
     }
@@ -1559,6 +1562,7 @@ impl NativeManager {
             helper_binary,
             workspace_root,
             helper_admission: Mutex::new(()),
+            watcher: Mutex::new(None),
             reaper: Mutex::new(Some(reaper)),
         })
     }
@@ -1648,9 +1652,42 @@ impl NativeManager {
         let _guard = self.manager.lock().map_err(|_| "task_service_failed")?;
         store::inspection(&self.control, &self.output)
     }
+    /// A successful workspace preparation establishes the roots the watcher needs.
+    pub(crate) fn ensure_workspace_watcher(&self) -> Result<(), String> {
+        let _admission = self
+            .helper_admission
+            .lock()
+            .map_err(|_| "task_service_failed")?;
+        let launcher = self
+            .manager
+            .lock()
+            .map_err(|_| "task_service_failed")?
+            .launcher
+            .clone()
+            .ok_or("host_target_unknown")?;
+        if launcher.process["user"]["uid"] == 0 {
+            return Ok(());
+        }
+        let mut watcher = self.watcher.lock().map_err(|_| "task_service_failed")?;
+        if watcher
+            .as_mut()
+            .and_then(watcher::WorkspaceWatcher::live_epoch)
+            .is_some()
+        {
+            return Ok(());
+        }
+        *watcher = None;
+        *watcher = Some(watcher::WorkspaceWatcher::start(&launcher)?);
+        Ok(())
+    }
+
     /// Called only after the host independently proves this exact Docker ID absent.
     /// It never translates physical container absence into a successful task exit.
     pub(crate) fn retire_after_absence(&self) -> Result<(), String> {
+        self.watcher
+            .lock()
+            .map_err(|_| "task_service_failed")?
+            .take();
         let ready = retire_manager(&self.manager)?;
         let mut reaper = self.reaper.lock().map_err(|_| "task_service_failed")?;
         if reaper.as_ref().is_some_and(|worker| worker.is_finished()) {

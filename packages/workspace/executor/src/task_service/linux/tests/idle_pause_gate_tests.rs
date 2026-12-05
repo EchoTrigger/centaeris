@@ -13,6 +13,7 @@ fn native_view(f: &Fixture) -> NativeManager {
         workspace_root: "/mnt/data".into(),
         helper_admission: Mutex::new(()),
         reaper: Mutex::new(None),
+        watcher: Mutex::new(None),
     }
 }
 
