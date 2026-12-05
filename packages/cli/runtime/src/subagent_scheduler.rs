@@ -1052,7 +1052,10 @@ fn subagent_engine_config(
     runtime_config: &runtime_config::AgentRuntimeConfigResponse,
     allowed_tools: Option<Vec<String>>,
 ) -> Result<AgentRuntimeConfig, String> {
-    let mut engine_config = AgentRuntimeConfig::default();
+    let mut engine_config = AgentRuntimeConfig {
+        agent_instructions: agent_runtime::configured_agent_prompt()?,
+        ..AgentRuntimeConfig::default()
+    };
     engine_config.auto_continue_after_resume_wait = runtime_config.auto_continue_after_resume_wait;
     engine_config.model_context_tokens = runtime_config
         .model_context_tokens
@@ -1162,7 +1165,7 @@ mod tests {
     }
 
     #[test]
-    fn subagent_prompt_preparation_uses_process_scoped_model_budgets() {
+    fn subagent_prompt_preparation_uses_process_scoped_prompt_and_budgets() {
         let _guard = message_log::test_env_mutex()
             .lock()
             .unwrap_or_else(|error| error.into_inner());
@@ -1178,6 +1181,7 @@ mod tests {
                 "500000".to_string(),
             ),
             ("CENTAERIS_MODEL_OUTPUT_BUDGET_TOKENS", "64000".to_string()),
+            ("CENTAERIS_AGENT_PROMPT", "Use primary sources.".to_string()),
         ]
         .into_iter()
         .map(|(name, value)| {
@@ -1186,12 +1190,11 @@ mod tests {
             (name, previous)
         })
         .collect::<Vec<_>>();
-        let result = (|| -> Result<(u32, u32), String> {
+        let result = (|| -> Result<AgentRuntimeConfig, String> {
             let mut config = runtime_config::get(runtime_config::AgentRuntimeConfigGetRequest {})?;
             config.model_context_tokens = Some(1_000_000);
             config.model_max_output_tokens = Some(384_000);
-            let engine = subagent_engine_config(&config, Some(vec!["process_start".to_string()]))?;
-            Ok((engine.model_context_tokens, engine.model_max_output_tokens))
+            subagent_engine_config(&config, Some(vec!["process_start".to_string()]))
         })();
         for (name, value) in previous {
             match value {
@@ -1200,7 +1203,10 @@ mod tests {
             }
         }
         let _ = std::fs::remove_dir_all(&root);
-        assert_eq!(result.unwrap(), (500_000, 64_000));
+        let engine = result.unwrap();
+        assert_eq!(engine.agent_instructions, "Use primary sources.");
+        assert_eq!(engine.model_context_tokens, 500_000);
+        assert_eq!(engine.model_max_output_tokens, 64_000);
     }
 
     #[test]

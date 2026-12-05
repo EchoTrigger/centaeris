@@ -4,6 +4,8 @@ from urllib.parse import urlsplit
 
 from cryptography.fernet import Fernet
 
+from app_core.agent_identity import normalize_agent_instructions
+
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 
@@ -177,6 +179,10 @@ CORS_ALLOW_METHODS = ["DELETE", "GET", "PATCH", "POST", "PUT", "OPTIONS"]
 INTERNAL_API_TOKEN = required_env("INTERNAL_API_TOKEN")
 PLATFORM_MCP_ALLOWED_HOSTS = os.environ.get("PLATFORM_MCP_ALLOWED_HOSTS", "localhost,127.0.0.1").split(",")
 AGENT_RUN_AUTHORIZATION_SIGNING_KEY = required_env("AGENT_RUN_AUTHORIZATION_SIGNING_KEY")
+try:
+    AGENT_PROMPT = normalize_agent_instructions(os.environ.get("CENTAERIS_AGENT_PROMPT", ""))
+except ValueError as error:
+    raise RuntimeError("CENTAERIS_AGENT_PROMPT is invalid") from error
 SANDBOX_MEMORY_BYTES = int(required_env("SANDBOX_MEMORY_BYTES"))
 SANDBOX_CPU_MILLI = int(required_env("SANDBOX_CPU_MILLI"))
 SANDBOX_PIDS_LIMIT = int(required_env("SANDBOX_PIDS_LIMIT"))

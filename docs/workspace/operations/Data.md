@@ -15,6 +15,10 @@ interrupt a live connection but must not erase durable history or jobs.
 
 ## Session ownership migration
 
+`0037_merge_workspace_resources_and_agents` joins the released resource and Agent
+migration paths. It depends on `0036_workspace_file_objects` and
+`0036_workspace_navigation_changes` under their original migration names.
+
 `0038_session_ownership` removes Agent profiles, definitions, branches and their
 dedicated coordination Sessions. Ordinary Sessions, including former dispatched
 work Sessions, keep their identities, events, files, artifacts and project
@@ -38,8 +42,9 @@ file deletion. Cross-Session references into retiring records require resolution
 before cutover rather than deletion of the surviving Session's data.
 
 `0039_remove_session_instructions` removes the Session configuration field and
-its metadata API exposure. New Runs use an empty technical instruction snapshot;
-existing Run instruction snapshots remain unchanged.
+its metadata API exposure. It preserves existing Run instruction snapshots.
+See [Agent prompt](../reference/Configuration.md#agent-prompt) for how the
+current release chooses the prompt for newly accepted Runs.
 
 Memory now shares one namespace per user and Workspace, across Sessions. Its
 existing Markdown protocol and `plastic-memories://self/` URI remain. The new

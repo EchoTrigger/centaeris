@@ -2591,6 +2591,13 @@ fn execute_agent_run(
         agent_run_start.agent_run_id.clone(),
         agent_run_start.authorization_digest.clone(),
     )?));
+    let legacy_prompt = sequence_guard(&session_record_sequence)?
+        .recovered_legacy_agent_prompt()
+        .cloned();
+    let agent_runtime = match legacy_prompt.as_ref() {
+        Some(prompt) => agent_runtime.with_recovered_legacy_agent_prompt(prompt)?,
+        None => agent_runtime,
+    };
     let agent_runtime = if observations::enabled() {
         let timings = run_timings.clone();
         agent_runtime.with_request_preparation_observer(Arc::new(move |timing| {
@@ -7785,54 +7792,82 @@ mod tests {
                 .clone();
             let store = SqliteRuntimeStore::new(root.join("runtime.sqlite")).expect("store");
             let jobs = Arc::new(store.job_store(129).expect("native test Job store"));
-            let engine = AgentRuntime::new(
-                jobs.clone(),
-                store,
-                layer,
-                AgentRuntimeConfig {
-                    enable_prompt_compaction: false,
-                    ..Default::default()
-                },
-                ToolConcurrencyCoordinator::new(1),
-            );
-            let capture = Capture::default();
-            let result = tokio::runtime::Runtime::new().expect("runtime").block_on(
-                engine.process_turn_loop_online_with_model_client_stream_cancellable_and_tool_safe_point_async(
-                    AgentRunRequest {
-                        session_id: "memory-discovery".to_string(), initial_turn_id: "turn-memory".to_string(),
-                        initial_input: AgentRunInitialInput::UserMessage(
-                            "Remember my synthetic preference: use green headings.".to_string(),
-                        ),
-                        agent_run_identity: None,
-                        runtime_scope: centaeris_core::model::prompt::PromptCompactionScopeV1::main(),
-                        resume_from_turn_id: None, auto_continue_after_resume_wait: None,
-                    }, &capture, &EmptyModelSessionConfigStore::new(), &mut |_| {},
-                    &|| Ok(None), &mut |_| Ok(()),
-                )
-            );
-            assert!(result.is_err(), "offline provider stops after capture");
-            let requests = capture.0.lock().expect("requests");
-            assert_eq!(
-                requests.len(),
-                1,
-                "exactly one offline model request: {result:?}"
-            );
-            let prompt = &requests[0].prepared_prompt;
-            let context = prompt
-                .messages
-                .iter()
-                .map(|message| message.content.as_str())
-                .collect::<Vec<_>>()
-                .join("\n");
-            assert!(context.contains("<name>memory</name>"));
-            assert!(context.contains("remember, update, correct, or forget"));
-            assert!(context.contains(location.as_str()));
-            assert!(!context.contains("Keep `plastic-memories://self/MEMORY.md` as a short index"));
-            for name in ["read", "edit", "write"] {
-                assert!(
-                    prompt.tool_definitions.iter().any(|tool| tool.name == name),
-                    "{name}"
+            let runtime = tokio::runtime::Runtime::new().expect("runtime");
+            let mut start = agent_run_start();
+            for (session, instructions, expected) in [
+                (
+                    "memory-default",
+                    "",
+                    "Help the user accomplish their objective using the available tools.",
+                ),
+                (
+                    "memory-custom",
+                    "# Custom persona\nUse green headings.",
+                    "# Custom persona\nUse green headings.",
+                ),
+            ] {
+                start.session_instructions = instructions.into();
+                let mut config = hosted_agent_runtime_config(&start);
+                config.enable_prompt_compaction = false;
+                let engine = AgentRuntime::new(
+                    jobs.clone(),
+                    store.clone(),
+                    layer.clone(),
+                    config,
+                    ToolConcurrencyCoordinator::new(1),
                 );
+                let capture = Capture::default();
+                let result = runtime.block_on(
+                    engine.process_turn_loop_online_with_model_client_stream_cancellable_and_tool_safe_point_async(
+                        AgentRunRequest {
+                            session_id: session.to_string(), initial_turn_id: "turn-memory".to_string(),
+                            initial_input: AgentRunInitialInput::UserMessage(
+                                "Remember my synthetic preference: use green headings.".to_string(),
+                            ),
+                            agent_run_identity: None,
+                            runtime_scope: centaeris_core::model::prompt::PromptCompactionScopeV1::main(),
+                            resume_from_turn_id: None, auto_continue_after_resume_wait: None,
+                        }, &capture, &EmptyModelSessionConfigStore::new(), &mut |_| {},
+                        &|| Ok(None), &mut |_| Ok(()),
+                    )
+                );
+                assert!(result.is_err(), "offline provider stops after capture");
+                let requests = capture.0.lock().expect("requests");
+                assert_eq!(
+                    requests.len(),
+                    1,
+                    "exactly one offline model request: {result:?}"
+                );
+                let prompt = &requests[0].prepared_prompt;
+                let system = prompt.system_prompt.as_deref().expect("system prompt");
+                assert!(system.starts_with("# Harness\n"));
+                assert_eq!(system.matches("# Agent Prompt").count(), 1);
+                assert!(system.contains(&format!("# Agent Prompt\n\n{expected}")));
+                if !instructions.is_empty() {
+                    assert!(!system.contains("Help the user accomplish their objective"));
+                    assert!(!prompt
+                        .messages
+                        .iter()
+                        .any(|message| message.content.contains(instructions)));
+                }
+                let context = prompt
+                    .messages
+                    .iter()
+                    .map(|message| message.content.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                assert!(context.contains("<name>memory</name>"));
+                assert!(context.contains("remember, update, correct, or forget"));
+                assert!(context.contains(location.as_str()));
+                assert!(
+                    !context.contains("Keep `plastic-memories://self/MEMORY.md` as a short index")
+                );
+                for name in ["read", "edit", "write"] {
+                    assert!(
+                        prompt.tool_definitions.iter().any(|tool| tool.name == name),
+                        "{name}"
+                    );
+                }
             }
             // DiscoveryHost allows only the ordinary AGENTS.md probe; private
             // Memory and skill bodies are not read during prompt construction.

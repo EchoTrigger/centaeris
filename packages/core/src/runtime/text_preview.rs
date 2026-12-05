@@ -1,4 +1,4 @@
-pub(super) fn stable_text_hash(value: &str) -> String {
+pub(crate) fn stable_text_hash(value: &str) -> String {
     let mut hash = 1469598103934665603u64;
     for byte in value.as_bytes() {
         hash ^= u64::from(*byte);

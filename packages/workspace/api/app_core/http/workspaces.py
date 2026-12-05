@@ -4,6 +4,7 @@ import re
 from app_core.transcript_output import read_output_range
 from typing import Annotated, Literal
 
+from django.conf import settings
 from django.db import transaction
 from django.http import HttpResponse, JsonResponse
 from django.db.models import Max
@@ -1278,7 +1279,7 @@ def _accept_session_message(request, workspace, session, payload, prompt, attach
         modelConfig=model,
         thinkingMode=thinking_mode,
         prompt=prompt,
-        agent_instructions="",
+        agent_instructions=settings.AGENT_PROMPT,
         tailPolicy=("rewriteLastUser" if payload.tail_action else "append"),
         rewriteTargetMessageId=(payload.tail_action.target_message_id if payload.tail_action else ""),
         rewriteExpectedTailMessageId=(payload.tail_action.expected_tail_message_id if payload.tail_action else ""),
