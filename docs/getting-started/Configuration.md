@@ -27,6 +27,18 @@ Model configuration is managed through the client and Local Runtime. Secrets
 must not be placed in a Plugin manifest, Skill, Session, or source repository.
 A missing or invalid credential prevents the affected model from running.
 
+## Agent prompt
+
+Set `CENTAERIS_AGENT_PROMPT` before starting `cet` to replace the default Agent
+Prompt for TUI, headless, and RPC sessions. Leave it empty for the built-in
+prompt. The value applies to local subagents as well. The Runtime normalizes
+line endings and Unicode, trims outer whitespace, and accepts up to 16,000
+Unicode characters.
+
+Core assembles the prompt with the fixed Harness, Host Instructions supplied
+through `CENTAERIS_HOST_PROMPT`, and the current Session's runtime context. The
+`single_response` process profile ignores `CENTAERIS_AGENT_PROMPT`.
+
 ## Single-response process profile
 
 When `CENTAERIS_PROCESS_PROFILE=single_response`, the generation deadline

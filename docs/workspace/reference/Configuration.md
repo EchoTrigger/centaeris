@@ -42,43 +42,44 @@ session-specific expiry and anonymous sessions remain finite. Browser sessions d
 not determine business application grant expiry or the lifetime of Agents and
 accepted work.
 
-## Workspace Agents and independent Sessions
+## Workspace Sessions and Runs
 
-Ordinary Agent configuration is shared within a Workspace. Owners and
-administrators publish its instructions, default model and thinking mode, avatar
-and Plugin activation through the existing Agent settings. Members use the same
-published definition. Ordinary conversations can select a model and thinking mode
-for the next submitted Run; each accepted Run freezes its selected configuration.
-Ordinary native Runs inherit the Workspace enabled Plugin set directly, independently
-of the Agent definition Plugin selection. Their signed Run authorization freezes
-that set. Workspace-scoped MCP credentials resolve within the same Workspace;
-explicit approvals and application-delegated capability boundaries remain enforced.
+Each interactive Session belongs to one user and one Workspace. A project groups
+that owner's Sessions within the Workspace. Session history, files, child work,
+and receipts stay within their ownership scope. Archiving keeps the Session and
+its history. Deleting an interactive Session requests permanent purge. Trash
+retention applies to soft-deleted Sessions. See
+[data and recovery](../operations/Data.md#session-ownership-migration).
 
-Shared configuration does not share user execution data. Coordination Sessions,
-child work, files and return receipts remain bound to the initiating user and
-Workspace. Native work dispatch and follow-up Runs freeze their published
-configuration without granting access to another member's Sessions or work.
+Users select a Workspace model and can select its thinking mode for the next
+submitted Run. Each accepted Run freezes those choices. The Run's signed
+authorization supplies its allowed capabilities. Ordinary native Runs inherit
+the Workspace's enabled Plugins and freeze the activation in that authorization.
+Workspace-scoped MCP credentials resolve within the same Workspace against
+current enablement and credential bindings. The
+[Agent Run API](../architecture/AgentRunAPI.md) applies its credential's scope.
 
-`0035_workspace_shared_agents` adds the shared configuration and Workspace default binding.
-For an existing Workspace, an administrator explicitly promotes the chosen
-existing Agent through its settings. Explicitly binding additional legacy
-personal identities uses the promotion API's `bindAgentIds` list. Migration and
-bootstrap do not guess which legacy
-configuration should become the default. A Workspace without a selected default
-requires an administrator to select it before ordinary execution.
+Before an upgrade that changes the resource contract, follow the writer and Run
+drain procedure in [Sandbox execution profile](#sandbox-execution-profile).
 
-Sessions retain their own history and files when an Agent is deleted. Their
-historical Agent identity and old Run authorizations remain unchanged. New Runs
-use the Workspace default if the former Agent configuration is unavailable.
-Deleting the selected default restores the built-in appearance and instructions,
-retaining the selected default's model configuration. Session deletion and
-retention, rather than parent Agent deletion, govern file reclamation.
-`0036_workspace_navigation_changes` wakes the Workspace Session list across Agent
-identities. `0037_merge_workspace_resources_and_agents` joins this released branch
-with `0036_workspace_file_objects` without renaming applied migrations. Both
-upgrade paths retain the original Agent, Session and accepted Run identities.
-The resource-contract migration still requires application writers and Workers
-to be stopped and environment responsibilities drained before upgrading.
+## Agent prompt
+
+Set `CENTAERIS_AGENT_PROMPT` in `.env` for Compose, or in the API process
+environment, to replace the default Agent Prompt for newly accepted Runs. The
+setting applies to Workspace conversations and the Agent Run API. Leave it
+empty for the built-in prompt. The API normalizes line endings and Unicode,
+trims outer whitespace, and accepts up to 16,000 Unicode characters.
+
+The API stores the selected text in the existing `AgentRun.agent_instructions`
+snapshot and sends it as `sessionInstructions` to Runtime. An operation retry
+uses the snapshot it accepted. A nonempty snapshot supplies the replacement and
+an empty snapshot selects the default. A new Run in the same Session can use
+updated deployment configuration.
+
+On upgrade, a Run that already committed a request with a released Harness-only
+prompt continues with that recorded system prompt and its saved instructions.
+Runs that have yet to send a model request use the current assembly. Existing
+Run snapshots and request records require no database rewrite.
 
 ## External OAuth sign-in
 

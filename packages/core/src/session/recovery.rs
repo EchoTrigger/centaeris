@@ -7,6 +7,7 @@ use super::*;
 use crate::runtime::prompt_compaction_commit::{
     reconstructed_source_request, CompactionSourceRequest,
 };
+use crate::runtime::{build_provider_prompt_cache_key, stable_text_hash};
 
 /// First-pass tombstone decisions. This intentionally does not validate external
 /// CAS bodies: all records must still pass full validation in the second pass.
@@ -250,6 +251,8 @@ pub(super) struct ModelControlFacts {
     by_turn: HashMap<(String, String), Vec<String>>,
     delivery: Option<(crate::runtime::RequiredCompletionDeliveryV1, String, String)>,
     pub(super) legacy_fork_user_inputs: HashMap<String, String>,
+    pub(super) replaced_fork_prompt_context: HashSet<String>,
+    fork_supplement_drivers: HashMap<String, String>,
 }
 impl ModelControlFacts {
     fn apply(
@@ -267,8 +270,10 @@ impl ModelControlFacts {
         let observations: Vec<ModelObservationV1> =
             serde_json::from_value(record.payload["observations"].clone())
                 .map_err(|error| format!("decode Session model observations failed: {error}"))?;
-        if let Some(projection) = projection {
-            self.capture_legacy_fork_user_input(record, &run, &turn, projection, &observations);
+        if let Some(projection) =
+            projection.filter(|_| super::fork::is_fork_inherited_event_id(&record.event_id))
+        {
+            self.capture_fork_observation_origins(record, &run, &turn, projection, &observations);
         }
         for observation in observations {
             match observation {
@@ -302,7 +307,7 @@ impl ModelControlFacts {
         Ok(())
     }
 
-    fn capture_legacy_fork_user_input(
+    fn capture_fork_observation_origins(
         &mut self,
         record: &SessionLogRecord,
         run: &str,
@@ -310,10 +315,93 @@ impl ModelControlFacts {
         projection: &SessionProjection,
         observations: &[ModelObservationV1],
     ) {
-        // A fork used to hash an unbound driver message ID. The first main
-        // request of that run still records its opening input at the tail.
-        if !record.event_id.starts_with("evt_v1_fork_event:sha256:")
-            || record.payload["loopIndex"] != 0
+        let mut messages = observations
+            .iter()
+            .rev()
+            .filter_map(|item| match item {
+                ModelObservationV1::ContextMessage { message } => Some(message),
+                _ => None,
+            })
+            .peekable();
+        let Some(tail) = messages.peek().copied() else {
+            return;
+        };
+        if record.payload["loopIndex"] == 0 {
+            self.bind_fork_opening_driver(run, turn, projection, tail);
+        }
+
+        if tail.role == ModelMessageRoleV1::User
+            && tail.message_id.starts_with("evt_v1_message:sha256:")
+            && !self.legacy_fork_user_inputs.contains_key(&tail.message_id)
+            && projection.messages.values().any(|source| {
+                source.role == ReducedMessageRole::User
+                    && source.agent_run_id.as_deref() == Some(run)
+                    && source.turn_id.as_deref() == Some(turn)
+                    && source
+                        .message_id
+                        .starts_with(&format!("message:{turn}:supplement:"))
+                    && matches_projected_input(tail, source)
+            })
+        {
+            self.fork_supplement_drivers
+                .insert(tail.message_id.clone(), run.to_owned());
+        }
+        if tail.role == ModelMessageRoleV1::User {
+            messages.next();
+            let follows_provisional_output = !self.is_fork_input_anchor(tail, run, projection)
+                && messages.peek().is_some_and(|message| {
+                    matches!(
+                        message.role,
+                        ModelMessageRoleV1::Assistant | ModelMessageRoleV1::Tool
+                    )
+                });
+            if follows_provisional_output
+                && !skip_fork_provisional_output(&mut messages, projection)
+            {
+                return;
+            }
+        } else if messages
+            .find(|message| self.is_fork_input_anchor(message, run, projection))
+            .is_none()
+        {
+            return;
+        }
+        self.capture_fork_prompt_context(record, observations, messages, projection);
+    }
+
+    fn is_fork_input_anchor(
+        &self,
+        message: &ModelMessageV1,
+        run: &str,
+        projection: &SessionProjection,
+    ) -> bool {
+        if message.role != ModelMessageRoleV1::User {
+            return false;
+        }
+        let id = &message.message_id;
+        let source_id = self.legacy_fork_user_inputs.get(id).unwrap_or(id);
+        self.fork_supplement_drivers
+            .get(id)
+            .is_some_and(|owner| owner == run)
+            || projection
+                .host_event_owning_runs
+                .get(id)
+                .is_some_and(|owner| owner == run)
+            || projection.messages.get(source_id).is_some_and(|source| {
+                source.role == ReducedMessageRole::User
+                    && source.agent_run_id.as_deref() == Some(run)
+            })
+    }
+
+    fn bind_fork_opening_driver(
+        &mut self,
+        run: &str,
+        turn: &str,
+        projection: &SessionProjection,
+        driver: &ModelMessageV1,
+    ) {
+        if driver.role != ModelMessageRoleV1::User
+            || !driver.message_id.starts_with("evt_v1_message:sha256:")
             || projection
                 .agent_runs
                 .get(run)
@@ -322,30 +410,116 @@ impl ModelControlFacts {
             return;
         }
         let source_id = format!("message:{turn}:user");
-        let Some(source) = projection.messages.get(&source_id).filter(|source| {
+        if projection.messages.get(&source_id).is_some_and(|source| {
             source.role == ReducedMessageRole::User
                 && source.agent_run_id.as_deref() == Some(run)
                 && source.turn_id.as_deref() == Some(turn)
-        }) else {
-            return;
-        };
-        let Some(driver) = observations.iter().rev().find_map(|item| match item {
-            ModelObservationV1::ContextMessage { message } => Some(message),
-            _ => None,
-        }) else {
-            return;
-        };
-        if driver.role == ModelMessageRoleV1::User
-            && driver.message_id.starts_with("evt_v1_message:sha256:")
-            && (driver.content == source.text.trim()
-                || driver.content == source.text
-                || driver
-                    .content
-                    .strip_prefix(&source.text)
-                    .is_some_and(|suffix| suffix.starts_with("\n\n")))
-        {
+                && matches_projected_input(driver, source)
+        }) {
             self.legacy_fork_user_inputs
                 .insert(driver.message_id.clone(), source_id);
+        }
+    }
+
+    fn capture_fork_prompt_context<'a>(
+        &mut self,
+        record: &SessionLogRecord,
+        observations: &[ModelObservationV1],
+        messages_before_anchor: impl Iterator<Item = &'a ModelMessageV1>,
+        projection: &SessionProjection,
+    ) {
+        let Some(recorded_cache_key) = record.payload["promptCacheKey"].as_str() else {
+            return;
+        };
+        let recorded_skill_hash = record.payload["agentComposition"]["skillCatalogDigest"]
+            .as_str()
+            .and_then(|digest| digest.strip_prefix("sha256:"))
+            .filter(|_| {
+                record.payload["contextTokenBreakdown"]["skillsTokens"]
+                    .as_u64()
+                    .is_some_and(|tokens| tokens != 0)
+            });
+        let system = match observations.first() {
+            Some(ModelObservationV1::SystemPrompt { content }) => Some(content.as_str()),
+            _ => None,
+        };
+        let tools = observations
+            .iter()
+            .rev()
+            .find_map(|observation| match observation {
+                ModelObservationV1::ToolCatalog { tool_definitions } => {
+                    Some(tool_definitions.as_slice())
+                }
+                _ => None,
+            })
+            .unwrap_or(&[]);
+
+        let adjacent = messages_before_anchor.take_while(|message| {
+            message.role == ModelMessageRoleV1::User
+                && message.message_id.starts_with("evt_v1_message:sha256:")
+                && !projection.messages.contains_key(&message.message_id)
+                && !projection
+                    .host_event_inputs
+                    .contains_key(&message.message_id)
+                && !self
+                    .fork_supplement_drivers
+                    .contains_key(&message.message_id)
+                && !self
+                    .legacy_fork_user_inputs
+                    .contains_key(&message.message_id)
+        });
+        let (mut skill_catalog, mut agents, mut instructions) = (None, None, None);
+        for message in adjacent {
+            let content = message.content.as_str();
+            if skill_catalog.is_none() && agents.is_none() && instructions.is_none()
+                && recorded_skill_hash.is_some()
+                && content.starts_with("<available_skills>\n  <instructions>Use a skill when its description matches the task.")
+                && content.ends_with("</available_skills>")
+            {
+                skill_catalog = Some(message);
+            } else if agents.is_none() && instructions.is_none()
+                && content.starts_with("# AGENTS.md instructions for ")
+                && content.ends_with("\n</INSTRUCTIONS>")
+            {
+                agents = Some(message);
+            } else if instructions.is_none() && content
+                .strip_prefix("# Instructions for this Agent\n\n<INSTRUCTIONS>\n")
+                .and_then(|text| text.strip_suffix("\n</INSTRUCTIONS>"))
+                .is_some_and(|instructions| {
+                    !instructions.is_empty()
+                        && crate::model::prompt::system::validate_agent_instructions(instructions).is_ok()
+                })
+            {
+                instructions = Some(message);
+            } else {
+                break;
+            }
+
+            if skill_catalog.is_none() && instructions.is_none() {
+                continue;
+            }
+            let agents_hash = agents.map(|message| stable_text_hash(&message.content));
+            let instructions_hash = instructions.map(|message| stable_text_hash(&message.content));
+            let matches_key = [true, false].into_iter().any(|template_enabled| {
+                build_provider_prompt_cache_key(
+                    system,
+                    tools,
+                    skill_catalog.and(recorded_skill_hash),
+                    agents_hash.as_deref(),
+                    instructions_hash.as_deref(),
+                    template_enabled,
+                )
+                .is_ok_and(|key| key.as_deref() == Some(recorded_cache_key))
+            });
+            if matches_key {
+                self.replaced_fork_prompt_context.extend(
+                    [instructions, skill_catalog]
+                        .into_iter()
+                        .flatten()
+                        .map(|message| message.message_id.clone()),
+                );
+                break;
+            }
         }
     }
 
@@ -376,6 +550,43 @@ impl ModelControlFacts {
         Ok(())
     }
 }
+fn skip_fork_provisional_output<'a>(
+    messages: &mut impl Iterator<Item = &'a ModelMessageV1>,
+    projection: &SessionProjection,
+) -> bool {
+    let mut provisional_calls = Vec::new();
+    for message in messages {
+        match message.role {
+            ModelMessageRoleV1::Tool => match message.tool_call_id.as_deref() {
+                Some(id) if !projection.tool_calls.contains_key(id) => provisional_calls.push(id),
+                _ => return false,
+            },
+            ModelMessageRoleV1::Assistant => {
+                return message.message_id.starts_with("evt_v1_message:sha256:")
+                    && !projection.messages.contains_key(&message.message_id)
+                    && message.tool_calls.len() == provisional_calls.len()
+                    && message
+                        .tool_calls
+                        .iter()
+                        .rev()
+                        .zip(provisional_calls)
+                        .all(|(call, id)| call.id == id);
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
+fn matches_projected_input(message: &ModelMessageV1, source: &ReducedMessage) -> bool {
+    message.content == source.text.trim()
+        || (!source.text.is_empty()
+            && message
+                .content
+                .strip_prefix(&source.text)
+                .is_some_and(|suffix| suffix.is_empty() || suffix.starts_with("\n\n")))
+}
+
 #[cfg(test)]
 pub(super) fn control_facts(records: &[SessionLogRecord]) -> Result<ModelControlFacts, String> {
     let mut facts = ModelControlFacts::default();
@@ -545,5 +756,153 @@ impl SessionRecoveryAccumulator {
             retired_message_ids,
             tool_call_origins: self.tool_call_origins,
         })
+    }
+}
+
+#[cfg(test)]
+mod fork_prompt_context_tests {
+    use super::*;
+    use crate::model::prepared_prompt::ModelToolCallV1;
+    use serde_json::json;
+
+    #[test]
+    fn forked_prompt_context_uses_the_current_request_boundary_and_cache_key() {
+        let session_id = "forked-session";
+        let run = "forked-run";
+        let initial_turn = "opening-turn";
+        let records =
+            started_agent_run_records(session_id, initial_turn, run, "Original question", 1)
+                .unwrap();
+        let projection = reduce_events(session_id, records.iter()).unwrap();
+        let opening_id = format!("message:{initial_turn}:user");
+        let hashed_id = |character: &str| format!("evt_v1_message:sha256:{}", character.repeat(64));
+        let user = |id: String, content: &str| ModelMessageV1 {
+            message_id: id,
+            role: ModelMessageRoleV1::User,
+            content: content.into(),
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+            reasoning_content: None,
+        };
+        let prompt = user(
+            hashed_id("a"),
+            "# Instructions for this Agent\n\n<INSTRUCTIONS>\nUse the old persona.\n</INSTRUCTIONS>",
+        );
+        let agents_quote = user(
+            hashed_id("b"),
+            "# AGENTS.md instructions for /old\n\n<INSTRUCTIONS>\nQuoted project text.\n</INSTRUCTIONS>",
+        );
+        let catalog = user(
+            hashed_id("c"),
+            "<available_skills>\n  <instructions>Use a skill when its description matches the task.</instructions>\n</available_skills>",
+        );
+        let skill_digest = "d".repeat(64);
+        let system = "# Harness\n\nOld system rules.";
+
+        for (name, legacy, provisional_output, rejected_call, durable_tail) in [
+            ("answer-now", &prompt, false, false, false),
+            ("partial output", &catalog, true, false, false),
+            ("truncated tool call", &catalog, true, true, false),
+            ("admitted input", &catalog, false, false, true),
+        ] {
+            let expected_id = legacy.message_id.clone();
+            let mut messages = Vec::new();
+            let opening = user(opening_id.clone(), "Original question");
+            if !durable_tail {
+                messages.push(opening.clone());
+            }
+            messages.extend([agents_quote.clone(), legacy.clone()]);
+            if provisional_output {
+                let tool_calls = rejected_call
+                    .then(|| ModelToolCallV1 {
+                        id: "rejected-read".into(),
+                        name: "read".into(),
+                        args_json: "{}".into(),
+                    })
+                    .into_iter()
+                    .collect();
+                messages.push(ModelMessageV1 {
+                    message_id: hashed_id("e"),
+                    role: ModelMessageRoleV1::Assistant,
+                    content: "Unfinished output".into(),
+                    tool_calls,
+                    tool_call_id: None,
+                    reasoning_content: None,
+                });
+                if rejected_call {
+                    messages.push(ModelMessageV1 {
+                        message_id: hashed_id("f"),
+                        role: ModelMessageRoleV1::Tool,
+                        content: "The provider truncated this unexecuted tool call.".into(),
+                        tool_calls: Vec::new(),
+                        tool_call_id: Some("rejected-read".into()),
+                        reasoning_content: None,
+                    });
+                }
+            }
+            messages.push(if durable_tail {
+                opening
+            } else {
+                user(hashed_id("1"), "Continue or give the answer now.")
+            });
+
+            let has_catalog = legacy.message_id == catalog.message_id;
+            let instruction_hash = (!has_catalog).then(|| stable_text_hash(&legacy.content));
+            let key = build_provider_prompt_cache_key(
+                Some(system),
+                &[],
+                has_catalog.then_some(skill_digest.as_str()),
+                None,
+                instruction_hash.as_deref(),
+                true,
+            )
+            .unwrap();
+            let mut observations = vec![ModelObservationV1::SystemPrompt {
+                content: system.into(),
+            }];
+            observations.extend(
+                messages
+                    .into_iter()
+                    .map(|message| ModelObservationV1::ContextMessage { message }),
+            );
+            let mut record = SessionLogRecord {
+                schema_version: SESSION_EVENT_SCHEMA_VERSION.into(),
+                event_version: SESSION_EVENT_VERSION,
+                event_type: SessionRecordType::ModelRequestStarted,
+                event_id: format!("evt_v1_fork_event:sha256:{}", "4".repeat(64)),
+                session_id: session_id.into(),
+                turn_id: Some(
+                    if durable_tail {
+                        initial_turn
+                    } else {
+                        "retry-turn"
+                    }
+                    .into(),
+                ),
+                agent_run_id: Some(run.into()),
+                created_at_ms: 2,
+                payload: json!({
+                    "purpose": "main",
+                    "loopIndex": 1,
+                    "promptCacheKey": key,
+                    "contextTokenBreakdown": { "skillsTokens": u32::from(has_catalog) },
+                    "agentComposition": { "skillCatalogDigest": format!("sha256:{skill_digest}") },
+                    "observations": observations,
+                }),
+            };
+
+            let mut facts = ModelControlFacts::default();
+            facts.apply(&record, Some(&projection)).unwrap();
+            assert_eq!(
+                facts.replaced_fork_prompt_context,
+                HashSet::from([expected_id]),
+                "{name}"
+            );
+
+            record.payload["promptCacheKey"] = json!("another request's key");
+            let mut unverified = ModelControlFacts::default();
+            unverified.apply(&record, Some(&projection)).unwrap();
+            assert!(unverified.replaced_fork_prompt_context.is_empty(), "{name}");
+        }
     }
 }

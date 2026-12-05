@@ -12,7 +12,7 @@ pub fn render_available_skills(
         return Ok(None);
     }
     let mut output = String::from(
-        "<available_skills>\n  <instructions>Use a skill when its description matches the task. Read its SKILL.md before following it. If read returns a continuation, continue until the complete file is loaded. Resolve relative paths from the directory containing SKILL.md.</instructions>\n",
+        "<available_skills>\n  <instructions>Use a skill when its description matches the task. Use the read tool to open its SKILL.md before following it. Follow any continuation until the complete file is loaded. Resolve relative paths from the directory containing SKILL.md.</instructions>\n",
     );
     for item in items {
         output.push_str("  <skill>\n");

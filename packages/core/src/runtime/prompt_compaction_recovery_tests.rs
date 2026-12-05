@@ -818,7 +818,22 @@ async fn query_loop_manual_compaction_preserves_its_bool_contract_without_automa
     let session_id = "manual-summary-followed-by-new-run";
     let store = AgentRuntimeTestStore::new();
     let manager = SessionManager::new(store.clone());
-    let original = model_prompt_compaction_session(session_id);
+    let mut original = model_prompt_compaction_session(session_id);
+    let old_prompt_body = "Superseded Agent Prompt instructions.";
+    let legacy = ChatMessage {
+        message_id: format!("msg:{session_id}:old-turn:agent_instructions"),
+        role: MessageRole::User,
+        content: format!(
+            "# Instructions for this Agent\n\n<INSTRUCTIONS>\n{old_prompt_body}\n</INSTRUCTIONS>"
+        ),
+        created_at_ms: 1,
+        metadata: JsonMap::new(),
+    };
+    original
+        .model_semantics
+        .insert(legacy.message_id.clone(), ModelMessageSemanticsV1::Plain);
+    original.messages.insert(0, legacy);
+    refresh_session_context_window(&mut original);
     manager.save_session(&original).unwrap();
     let engine = AgentRuntime::new_for_test(
         store,
@@ -849,6 +864,11 @@ async fn query_loop_manual_compaction_preserves_its_bool_contract_without_automa
                     return Err("unexpected manual safe point".into());
                 };
                 assert_eq!(started.purpose(), ModelRequestPurposeV1::Compaction);
+                assert!(started.observations.iter().all(|observation| !matches!(
+                    observation,
+                    ModelObservationV1::CompactionPrompt { message }
+                        if message.content.contains(old_prompt_body)
+                )));
                 records.lock().unwrap().extend(
                     old_run
                         .lock()

@@ -53,7 +53,7 @@ impl<
 
         let submitted_user_message = req.input.user_message();
         let message_semantic_kind = req.input.semantic_kind();
-        let effective_user_message = update_active_objective_for_message(
+        update_active_objective_for_message(
             &mut session,
             message_semantic_kind,
             req.turn_id.as_str(),
@@ -132,12 +132,7 @@ impl<
             &effective_generate_result,
             execution_tools,
         )?;
-        let system_prompt_manifest_json = self.apply_system_prompt_template(
-            &mut session,
-            &req,
-            effective_user_message.as_str(),
-            compression_stats_json.as_deref(),
-        )?;
+        let system_prompt_manifest_json = self.apply_system_prompt_template(&mut session)?;
 
         let tool_permission_preview = self.build_tool_permission_preview(
             &session,

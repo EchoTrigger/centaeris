@@ -651,6 +651,25 @@ class ApiVerticalSliceTests(TransactionTestCase):
         self.assertTrue(AgentRunAuthorization.objects.filter(agent_run=agent_run).exists())
         self.assertFalse(SessionEvent.objects.filter(agent_run=agent_run).exists())
 
+    @override_settings(AGENT_PROMPT="Use primary sources.")
+    def test_workspace_message_snapshots_the_agent_prompt_for_runtime(self):
+        user = User.objects.create_user(username="agent-prompt@example.com", password="password")
+        workspace = Workspace.objects.create(name="Agent prompt", createdBy=user)
+        workspace.members.add(user)
+        model = ModelConfig.objects.create(id="agent-prompt-model", displayName="Fake")
+        self.client.force_login(user)
+
+        with patch("app_core.http.workspaces.schedule_agent_run_lifecycle"):
+            response = self.client.post(
+                f"/api/workspaces/{workspace.id}/sessions/new/messages",
+                data=json.dumps({"operationId": "agent-prompt-test", "text": "hello", "modelConfigRef": model.id}),
+                content_type="application/json",
+            )
+
+        self.assertEqual(response.status_code, 202)
+        run = AgentRun.objects.get(workspace=workspace)
+        self.assertEqual(fenced_start_fixture(run)["sessionInstructions"], "Use primary sources.")
+
 
     def test_active_transcript_run_projects_committed_terminal_before_worker_transition(self):
         user = User.objects.create_user(

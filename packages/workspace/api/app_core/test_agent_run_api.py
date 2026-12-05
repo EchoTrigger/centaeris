@@ -12,7 +12,7 @@ from asgiref.sync import async_to_sync
 from django.contrib.auth.models import User
 from django.db import close_old_connections
 from django.db.migrations.executor import MigrationExecutor
-from django.test import Client, TransactionTestCase
+from django.test import Client, TransactionTestCase, override_settings
 from django.utils import timezone
 
 from .http.agent_run_api import CreateRunRequest
@@ -106,6 +106,21 @@ class AgentRunApiApiTests(TransactionTestCase):
         self.assertEqual(replay.json()["runId"], first.agentRunId)
         self.assertEqual(self.post().status_code, 409)
         self.assertEqual(AgentRun.objects.count(), 2)
+
+    def test_message_replay_keeps_the_accepted_agent_prompt(self):
+        with override_settings(AGENT_PROMPT="Use primary sources."):
+            _, first = self.message(key=self.operation_id)
+        self.settle_message(first)
+
+        with override_settings(AGENT_PROMPT="Report conflicting evidence."):
+            replay, _ = self.message(key=self.operation_id)
+            _, second = self.message(first.conversationId)
+
+        self.assertEqual(replay.json()["runId"], first.agentRunId)
+        self.assertEqual(AgentRun.objects.get(pk=first.agentRunId).agent_instructions,
+                         "Use primary sources.")
+        self.assertEqual(AgentRun.objects.get(pk=second.agentRunId).agent_instructions,
+                         "Report conflicting evidence.")
 
     def test_close_is_scoped_and_idempotent(self):
         _, operation = self.message()
