@@ -300,7 +300,7 @@ arguments. These probes are not ordinary CI model calls.
 
 ## Capability boundaries
 
-The six tools above support owner-scoped Library discovery, selected shared
+The five tools above support owner-scoped Library discovery, selected shared
 Source discovery, and authorized original-file delivery. It does not expose arbitrary host
 paths or a vector knowledge-base service. Source authorization, processing,
 search and evidence policy belong to Workspace. Additional material
