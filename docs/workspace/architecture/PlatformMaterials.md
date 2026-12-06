@@ -76,16 +76,15 @@ Exact HTTP fields and citation response schemas are documented in
 
 ## Material tools
 
-The current catalog contains six tools. Names and model parameters use
+The current catalog contains five tools. Names and model parameters use
 `lower_snake_case`; public JSON fields use `camelCase`. Unknown arguments fail
 validation.
 
 | Tool | Behavior |
 | --- | --- |
 | `list_materials` | Discover authorized metadata with `scope` (`all`, `library`, `attached`), name `query`, `folder`, opaque `cursor` and `limit` up to 100. `all` includes currently readable files under the Run's selected shared Sources. |
-| `read_material` | Read one `input_ref` with an explicit `delivery`. `content` supports line `offset` and `limit` up to 2,000; `execution_file` installs the original for Python/Skills and rejects content pagination arguments. |
-| `search_materials` | Search authorized content in `all` (default), `library`, or `attached` scope. Optional `input_refs` explicitly select at most 128 versions; an empty array selects nothing. `ranking` is `relevance` or `recent`, and `limit` is at most 20. `cursor` continues ranked hits; `processing_cursor` advances bounded material preparation. |
-| `read_material_result` | Continue an immutable saved content result using `result_ref` and its opaque `cursor`. |
+| `read_material` | Read canonical text by `input_ref`, with optional `representation_id`, `start_line` (one-based), and `max_lines` (up to 2,000). Pass only `cursor` to continue. Set `delivery: "execution_file"` with `input_ref` to install the original for Python or Skills. |
+| `search_materials` | Search authorized content in `all` (default), `library`, `attached`, or `shared` scope. Use `input_refs` as an alternative to explicit scope to select at most 128 versions. Ranking is `relevance` or `recent`, and `limit` is at most 20. Pass only `cursor` for ranked hits or only `processing_cursor` for preparation. |
 | `get_operation` | Read the status of an `operation_id` owned by this run. |
 | `cancel_operation` | Detach this run's operation without stopping shared processing or deleting its result. |
 
@@ -110,7 +109,7 @@ at each call. `library` still selects personal items and `attached` selects
 declared attachments. `all` combines them with the selected shared Sources.
 A shared file already attached by the same version uses its attached reference.
 Other shared files return an opaque, version-bound `inputRef` usable by
-`read_material(delivery="content")`. Their list items report `sources: ["shared"]`
+`read_material`. Their list items report `sources: ["shared"]`
 and `canFetchOriginal: false`. The Host original-file installation remains
 available through an authorized attachment.
 
@@ -134,20 +133,18 @@ Unsupported formats such as ZIP remain available as originals. Failed and
 unsupported materials are reported separately and do not prevent indexed
 materials from returning hits.
 
-Search responses include `coverage`, `operations`, `processingFailures`,
-`nextSearchCursor` and `processingCursor`. `coverage.complete` remains false while
-any scoped material is unprocessed, failed, unsupported, or requires a refreshed
-search window. An empty incomplete window is not proof that the Library has no
-matching content. Ranked cursors retain their search time boundary; changed
-sources or newly processed content set `refreshRequired`, requiring a new search
-without the ranked cursor.
+A search page reports `status`, `effectiveScope`, `coverage` and the hits
+delivered within its model byte budget. `page.nextCursor` points past the
+last delivered hit. Coverage counts the material versions searched at
+the query's time boundary. A `no_hits` result with incomplete coverage
+answers only for the indexed subset. Start a new search when
+`coverage.refreshRequired` is true to include the current versions.
 
-`save_result` preserves one immutable hit window, including its coverage and
-preparation status. `read_material_result` only pages that window's content;
-its cursor is not a ranked-search or material-preparation cursor. Every page
-retains coverage and both search cursors within the model output budget.
-Repeating a committed call reuses its saved window and rechecks current source
-access. New calls can obtain refreshed search and processing status.
+The first search can prepare a bounded page of missing documents. Its
+`preparation` section includes operation handles, failures and a separate
+cursor. Advancing preparation schedules work without rerunning ranking.
+Ranked continuations do not schedule more work. A committed call can
+replay its immutable result after a fresh authorization check.
 
 ## Original files and Session continuity
 

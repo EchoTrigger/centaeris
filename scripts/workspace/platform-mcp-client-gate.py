@@ -22,6 +22,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--shared-source", action="store_true",
                         help="Search a group-granted Source without attaching any file.")
+    parser.add_argument("--runtime-test-executable", type=Path,
+                        help="Use the runtime_server test binary built from this source tree.")
     arguments = parser.parse_args()
     root = Path(__file__).resolve().parents[2]
     sys.path.insert(0, str(root / "packages/workspace/api"))
@@ -182,9 +184,12 @@ def main():
                 "sharedSource": arguments.shared_source,
                 "database": {key: database[key] for key in ("HOST", "PORT", "NAME", "USER", "PASSWORD")}}
             environment = {**os.environ, "PLATFORM_MCP_CLIENT_FIXTURE": json.dumps(fixture)}
-            subprocess.run(["cargo", "test", "--locked", "-p", "runtime_server",
-                "platform_materials::tests::python_http_interoperability", "--", "--ignored", "--exact", "--nocapture"],
-                cwd=root, env=environment, check=True, timeout=180)
+            fixture_name = "platform_materials::tests::python_http_interoperability"
+            test_args = ["--ignored", "--exact", "--nocapture"]
+            command = ([str(arguments.runtime_test_executable.resolve()), fixture_name, *test_args]
+                       if arguments.runtime_test_executable else
+                       ["cargo", "test", "--locked", "-p", "runtime_server", fixture_name, "--", *test_args])
+            subprocess.run(command, cwd=root, env=environment, check=True, timeout=180)
             count = MaterialEvidenceReceipt.objects.count()
             assert requests.count("/internal/mcp/credential") == count + 3, requests
             method_counts = Counter(methods)
@@ -262,6 +267,10 @@ def verify_shared_source(address, run, authorization_digest, spec_digest, specif
             response.raise_for_status()
             return response.json()["result"]
 
+        def assert_tool_error(result, code):
+            assert result.get("isError") is True, result
+            assert [item["text"] for item in result["content"]] == [code], result
+
         other = Workspace.objects.create(name="Independent workspace", createdBy=run.user)
         WorkspaceMembership.objects.create(workspace=other, user=run.user, role="owner")
         other_run = AgentRun.objects.create(workspace=other, session=create_session(workspace=other, owner=run.user),
@@ -270,27 +279,29 @@ def verify_shared_source(address, run, authorization_digest, spec_digest, specif
         other_context = MaterialAccessContext(other_run.pk, other_auth.digest, specification, spec_digest)
         other_token = issue_credential(other_context)["accessToken"]
         isolated = call("search_materials", credential=other_token, query="A731")["structuredContent"]
-        assert isolated["hits"] == [] and isolated["coverage"]["totalMaterials"] == 0
-        assert call("read_material", credential=other_token, input_ref=first.inputRef, delivery="content")["isError"] is True
+        assert isolated["status"] == "not_searchable" and isolated["hits"] == []
+        assert isolated["coverage"]["totalMaterials"] == 0
+        assert_tool_error(call("read_material", credential=other_token, input_ref=first.inputRef),
+                          "asset_unavailable")
 
         assert call("get_operation", operation_id=operation.pk)["structuredContent"]["status"] in {"pending", "queued"}
         no_hits = "Z092nevermatch"
         initial = call("search_materials", query=no_hits)["structuredContent"]
-        assert initial["disposition"] == "pending" and initial["hits"] == []
+        assert initial["status"] == "no_hits" and initial["hits"] == []
         assert initial["coverage"]["unprocessedMaterials"] == 1 and not initial["coverage"]["complete"]
 
         store_representation({"ownerKind": "sourceObject", "ownerId": pending.id, "generation": 1,
                               "sha256": pending.sha256}, content, key)
         complete = call("search_materials", query=no_hits)["structuredContent"]
-        assert complete["disposition"] == "ready" and complete["hits"] == [] and complete["coverage"]["complete"]
+        assert complete["status"] == "no_hits" and complete["hits"] == [] and complete["coverage"]["complete"]
 
         changed = "资料新版编号 B214。\n".encode("utf-8")
         updated_key = default_storage.save("test/updated-material.md", ContentFile(changed))
         current_sha = sha256_bytes(changed)
         SourceObject.objects.filter(pk=item.pk).update(contentGeneration=2, sourceVersion="original-2",
                                                       storageKey=updated_key, sizeBytes=len(changed), sha256=current_sha)
-        stale = call("read_material", input_ref=first.inputRef, delivery="content")
-        assert stale["isError"] is True
+        stale = call("read_material", input_ref=first.inputRef, representation_id=first.representationId)
+        assert_tool_error(stale, "stale_generation")
         assert browser.get(f"/api/citations/{first.citationId}/preview").status_code == 409
         after_edit = call("search_materials", query="B214")["structuredContent"]
         assert after_edit["hits"] == [] and not after_edit["coverage"]["complete"]
@@ -302,8 +313,8 @@ def verify_shared_source(address, run, authorization_digest, spec_digest, specif
         assert updated["inputRef"] != first.inputRef and updated["content"] == changed.decode("utf-8")
 
         grant.delete()
-        denied = call("read_material", input_ref=updated["inputRef"], delivery="content")
-        assert denied["isError"] is True
+        denied = call("read_material", **updated["readMaterial"])
+        assert_tool_error(denied, "asset_unavailable")
         assert browser.get(f"/api/citations/{first.citationId}/preview").status_code == 404
         after_revoke = call("search_materials", query="B214")["structuredContent"]
         assert after_revoke["hits"] == [] and after_revoke["coverage"]["totalMaterials"] == 0

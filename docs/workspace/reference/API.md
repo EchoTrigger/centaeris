@@ -1049,11 +1049,40 @@ through their existing authenticated download endpoints.
 
 ### Bounded material tool results
 
-`read_material` and `search_materials` preserve each completed request as an immutable, session-owned result snapshot before returning a bounded page. The model receives one structured result, without a duplicated text projection. English `message` text reports delivered line and UTF-8 byte ranges; byte-range ends are exclusive. `completeResultSaved` describes storage completeness, not model reading coverage.
+`read_material` reads an authorized document from `input_ref`. Callers can
+specify the expected `representation_id`, a one-based `start_line`, and
+`max_lines`. A ready result includes the delivered text and locator.
+Pass `page.nextCursor` as the only `cursor` argument to read the next page
+of that representation. A pending response includes Run-owned processing
+operations. The `delivery: "execution_file"` form accepts only an
+`input_ref` and opens the original through the execution Host.
 
-The response carries `resultRef`, `resultSha256`, and `continuation` (either null or an exact `tool` / `arguments` pair). `read_material_result(result_ref, cursor)` retrieves the next page of the same saved result. Treat its cursor as opaque. It does not rerun a search. When a document window is exhausted, continuation can point to `read_material` with the next zero-based line offset. Single long lines are paged at UTF-8 character boundaries. Only the returned content is eligible for a citation.
+`search_materials` returns `hits`, `no_hits`, or `not_searchable`
+alongside `effectiveScope` and `coverage`. Pass only `page.nextCursor`
+as `cursor` for the next ranked page. Pass only `preparation.nextCursor`
+as `processing_cursor` to enqueue more missing representations. Use each
+hit's `readMaterial` arguments to open the same representation in context.
+Locators use UTF-8 byte ranges with an exclusive end. Only returned
+content can support a citation.
 
-Snapshots remain with the source SessionEvent and survive API/runtime restarts. Every continuation rechecks the current run's source permissions, generation, processing identity, and session ownership. Corrupt snapshots, revoked access, and invalid cursors fail explicitly; they are not reported as a successful partial result. Existing citation projections are retained during the schema migration. Roll out API migrations and the matching Runtime tool catalog together, after active runs drain.
+The platform retains result snapshots with the source SessionEvent.
+Continuations recheck current source permissions, generation, processing
+identity and their session bindings. A catalog rollout should deploy the
+matching API and Runtime together after active Runs drain.
+
+### Artifact publication tool
+
+`publish_artifact` accepts one completed file by its absolute `path` under
+`/mnt/data`. The tool returns a structured publication result. `published`
+includes the verified artifact reference, filename, content type, size and
+digest. The Runtime attaches the corresponding publication to the final reply.
+
+`failed` includes a `reasonCode`, `nextAction` and a short explanation.
+`unconfirmed` includes the original `publicationId` and means that Runtime
+could not establish delivery. Runtime reconciles ambiguous responses under
+that original identity using the existing status endpoint. A new tool call
+has a different publication identity. Only a verified receipt yields an
+`artifact_published` event.
 
 ## Workspace guide
 
