@@ -3661,6 +3661,24 @@ class ApiVerticalSliceTests(TransactionTestCase):
 
         metadata, body = payload()
         headers = {"HTTP_X_INTERNAL_TOKEN": "test-internal-token"}
+
+        def publication_status(authorization_digest=authorization.digest):
+            return self.client.post(
+                "/internal/artifacts/status",
+                data=json.dumps({
+                    "schema": "artifact.publication.status.v1",
+                    **{key: metadata[key] for key in (
+                        "publicationId", "agentRunId", "toolCallId",
+                    )},
+                    "authorizationDigest": authorization_digest,
+                }),
+                content_type="application/json",
+                **headers,
+            )
+
+        absent = publication_status()
+        self.assertEqual(absent.status_code, 404, absent.content)
+        self.assertEqual(absent.json(), {"error": "artifact_publication_not_found"})
         # A rejected upload must remain retryable and must never reach the library.
         corrupt = self.client.post(
             "/internal/artifacts/publish",
@@ -3674,6 +3692,12 @@ class ApiVerticalSliceTests(TransactionTestCase):
         self.assertEqual(staging.status, "staging")
         self.assertNotIn(staging.storageKey, s3.objects)
         self.assertFalse(UserLibraryObject.objects.exists())
+        staged = publication_status()
+        self.assertEqual(staged.status_code, 202, staged.content)
+        self.assertEqual(staged.json(), {
+            "schema": "artifact.publication.staging.v1",
+            "publicationId": metadata["publicationId"],
+        })
 
         with patch.object(s3, "get_object", wraps=s3.get_object) as opened:
             first = self.client.post(
@@ -3698,22 +3722,18 @@ class ApiVerticalSliceTests(TransactionTestCase):
         )
         self.assertEqual(repeated.status_code, 201)
         self.assertEqual(repeated.json()["artifactRef"], artifactRef)
-        status = self.client.post(
-            "/internal/artifacts/status",
-            data=json.dumps(
-                {
-                    "schema": "artifact.publication.status.v1",
-                    "publicationId": metadata["publicationId"],
-                    "agentRunId": firstRun.id,
-                    "authorizationDigest": authorization.digest,
-                    "toolCallId": "call_1",
-                }
-            ),
-            content_type="application/json",
-            **headers,
-        )
-        self.assertEqual(status.status_code, 200)
-        self.assertEqual(status.json()["artifactRef"], artifactRef)
+        status = publication_status()
+        self.assertEqual(status.status_code, 200, status.content)
+        self.assertEqual(status.json(), first.json())
+        from .artifact_storage import ArtifactStorageIntegrityError
+
+        with patch(
+            "app_core.artifact_publish.verify_artifact_bytes",
+            side_effect=ArtifactStorageIntegrityError("artifact_storage_integrity_mismatch"),
+        ):
+            corrupt_receipt = publication_status()
+        self.assertEqual(corrupt_receipt.status_code, 409, corrupt_receipt.content)
+        self.assertEqual(corrupt_receipt.json(), {"error": "artifact_storage_integrity_mismatch"})
 
         duplicateMetadata, duplicateBody = payload("call_2")
         duplicate = self.client.post(
@@ -3754,6 +3774,9 @@ class ApiVerticalSliceTests(TransactionTestCase):
             **headers,
         )
         self.assertEqual(denied.status_code, 403)
+        denied_status = publication_status(wrongDigest["authorizationDigest"])
+        self.assertEqual(denied_status.status_code, 403, denied_status.content)
+        self.assertEqual(denied_status.json(), {"error": "artifact_scope_mismatch"})
 
         artifact_id = artifactRef.split(":", 1)[1]
         libraries = UserLibraryObject.objects.filter(
@@ -3914,6 +3937,7 @@ class ApiVerticalSliceTests(TransactionTestCase):
                 HTTP_X_INTERNAL_TOKEN="test-internal-token",
             )
         self.assertEqual(response.status_code, 500)
+        self.assertEqual(response.json(), {"error": "artifact_storage_unavailable_before_dispatch"})
         artifact = Artifact.objects.get(agent_run=agent_run)
         self.assertEqual(artifact.status, "staging")
         self.assertNotIn(artifact.storageKey, s3.objects)

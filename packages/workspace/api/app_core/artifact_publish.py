@@ -1,5 +1,6 @@
 import hashlib
 import json
+import logging
 import mimetypes
 import os
 import unicodedata
@@ -21,6 +22,7 @@ from .artifact_storage import (
     ArtifactStorageError,
     ArtifactStorageIntegrityError,
     ArtifactWriteRejected,
+    ArtifactWriteUnavailable,
     bind_verified_version,
     rustfs_store,
     verify_artifact_bytes,
@@ -41,6 +43,8 @@ from .resource_commit import require_durable_commit
 from .runtime_contract import authorization_digest
 from .workspace_access import agent_run_membership_is_current, shared_submission_membership_for
 
+
+logger = logging.getLogger(__name__)
 
 ARTIFACT_PUBLICATION_SCHEMA = "artifact.publication.v1"
 ARTIFACT_PUBLICATION_STATUS_SCHEMA = "artifact.publication.status.v1"
@@ -204,7 +208,10 @@ def _store_and_publish_artifact(request, agent_run, metadata, artifact):
     try:
         store = rustfs_store()
     except ArtifactStorageError as error:
-        raise _publication_storage_error(error) from error
+        if artifact.storageWriteStarted:
+            raise _publication_storage_error(error) from error
+        logger.warning("Artifact storage configuration rejected before dispatch")
+        raise ArtifactPublishError("artifact_storage_misconfigured", 500) from error
     with ExitStack() as files:
         source = None
         dispatch = False
@@ -241,7 +248,12 @@ def _store_and_publish_artifact(request, agent_run, metadata, artifact):
                 pk=artifact.pk, storageVersionId__isnull=True, storageWriteStarted=True,
                 contentGeneration=artifact.contentGeneration,
             ).update(storageWriteStarted=False)
-            raise ArtifactPublishError(str(error), 500) from error
+            code = (
+                "artifact_storage_unavailable_before_dispatch"
+                if isinstance(error, ArtifactWriteUnavailable)
+                else "artifact_storage_write_rejected"
+            )
+            raise ArtifactPublishError(code, 500) from error
         except ArtifactStorageError as error:
             raise _publication_storage_error(error) from error
 
@@ -261,7 +273,7 @@ def _write_verified_upload(request, artifact, destination):
     reader.require_complete(artifact.sha256)
 
 
-def published_artifact(body: dict) -> tuple[ArtifactPublication, Artifact] | None:
+def publication_status(body: dict) -> tuple[int, dict]:
     metadata = _validate_status_request(body)
     agent_run = _bound_agent_run(metadata)
     publication = (
@@ -270,13 +282,29 @@ def published_artifact(body: dict) -> tuple[ArtifactPublication, Artifact] | Non
         .first()
     )
     if publication is None:
-        return None
+        raise ArtifactPublishError("artifact_publication_not_found", 404)
     _require_idempotent_publication(publication, agent_run, metadata)
-    if publication.status != "published" or publication.artifact is None:
-        return None
     artifact = publication.artifact
+    if (
+        artifact is None
+        or artifact.agent_run_id != agent_run.id
+        or artifact.workspace_id != agent_run.workspace_id
+        or artifact.session_id != agent_run.session_id
+        or artifact.createdBy_id != agent_run.user_id
+        or artifact.deletedAt is not None
+        or artifact.status not in {"staging", "published"}
+    ):
+        raise ArtifactPublishError("artifact_publication_state_conflict")
+    _require_artifact_bytes(artifact, {"sizeBytes": publication.sizeBytes, "sha256": publication.sha256})
+    if publication.status == "staging":
+        return 202, {
+            "schema": "artifact.publication.staging.v1",
+            "publicationId": publication.publicationId,
+        }
+    if publication.status != "published":
+        raise ArtifactPublishError("artifact_publication_state_conflict")
     _verify_publication_artifact(artifact)
-    return publication, artifact
+    return 200, publication_response(publication, artifact)
 
 
 def publication_response(publication: ArtifactPublication, artifact: Artifact) -> dict:
@@ -578,7 +606,21 @@ def _verify_publication_artifact(artifact):
 
 
 def _publication_storage_error(error):
-    if isinstance(error, (ArtifactObjectMissing, ArtifactStorageIntegrityError)):
-        return ArtifactPublishError(str(error))
-    # Existing Host retries publication/status server errors.
-    return ArtifactPublishError(str(error), 500)
+    code = str(error)
+    if code not in {
+        "artifact_storage_bucket_missing",
+        "artifact_storage_denied",
+        "artifact_storage_integrity_mismatch",
+        "artifact_storage_invalid_configuration",
+        "artifact_storage_invalid_endpoint",
+        "artifact_storage_missing",
+        "artifact_storage_read_failed",
+        "artifact_storage_unavailable",
+        "artifact_storage_unconfigured",
+        "artifact_storage_version_missing",
+        "artifact_storage_write_unresolved",
+    }:
+        logger.warning("Unclassified artifact storage error", extra={"errorType": type(error).__name__})
+        code = "artifact_storage_failed"
+    status = 409 if isinstance(error, (ArtifactObjectMissing, ArtifactStorageIntegrityError)) else 500
+    return ArtifactPublishError(code, status)

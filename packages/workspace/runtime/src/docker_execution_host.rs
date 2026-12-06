@@ -18,7 +18,6 @@ mod stopped_workspace;
 mod workspace_files;
 mod workspace_resolution;
 mod workspace_restore;
-pub(crate) use artifact::PreparedArtifact;
 pub(crate) use maintenance::{
     maintenance_helper, maintenance_task, observe_environment, provision_environment,
     remove_cleaned_environment,
