@@ -70,20 +70,33 @@ pub(crate) fn select_tool_contracts_by_names(names: &[String], limit: usize) -> 
         .collect()
 }
 
-pub(super) fn image_reference_read_contract(material_reader: &str) -> ToolContract {
+pub(super) fn host_file_read_contract(material_reader: Option<&str>) -> ToolContract {
     let mut contract = build_tool_contract("read");
-    contract.summary = format!(
-        "Read an execution file or list a directory. Use input_ref for an admitted PNG, JPEG, or WebP image. Use {material_reader} for document text from a managed input reference. Follow the returned offset to continue a file."
-    );
+    contract.summary = "Read an execution file or list a directory. Follow the returned offset to continue a file.".into();
     let properties = contract.input_schema["properties"]
         .as_object_mut()
         .expect("built-in read properties");
     properties.remove("input_refs");
-    properties["path"]["description"] =
-        json!("An execution file or directory path. Provide exactly one of path or input_ref.");
-    properties["input_ref"]["description"] =
-        json!("An admitted PNG, JPEG, or WebP image input reference. Omit offset and limit.");
-    contract.input_schema["oneOf"] = json!([{"required": ["path"]}, {"required": ["input_ref"]}]);
+    if let Some(material_reader) = material_reader {
+        contract.summary.push_str(&format!(
+            " Use input_ref for an admitted PNG, JPEG, or WebP image. Use {material_reader} for document text from a managed input reference."
+        ));
+        properties["path"]["description"] =
+            json!("An execution file or directory path. Provide exactly one of path or input_ref.");
+        properties["input_ref"]["description"] =
+            json!("An admitted PNG, JPEG, or WebP image input reference. Omit offset and limit.");
+        contract.input_schema["oneOf"] =
+            json!([{"required": ["path"]}, {"required": ["input_ref"]}]);
+    } else {
+        properties.remove("input_ref");
+        properties["path"]["description"] = json!("An execution file or directory path.");
+        let schema = contract
+            .input_schema
+            .as_object_mut()
+            .expect("built-in read schema");
+        schema.remove("oneOf");
+        schema.insert("required".into(), json!(["path"]));
+    }
     contract.schema_hash = None;
     contract.schema_hash = Some(
         contract

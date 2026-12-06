@@ -9,10 +9,10 @@ pub(super) fn build_generate_tool_projection(
     _session: &SessionStateSnapshot,
     dynamic_registry: &DynamicToolRegistry,
     allowed_tools: Option<&[String]>,
-    image_reference_read: Option<&ToolContract>,
+    host_file_read: Option<&ToolContract>,
 ) -> Result<(Vec<ModelToolDefinition>, String), String> {
     let definitions =
-        build_generate_tool_contracts(dynamic_registry, allowed_tools, image_reference_read)?
+        build_generate_tool_contracts(dynamic_registry, allowed_tools, host_file_read)?
             .into_iter()
             .map(|contract| ModelToolDefinition {
                 name: contract.name,
@@ -26,10 +26,10 @@ pub(super) fn build_generate_tool_projection(
 pub(super) fn build_generate_tool_contracts(
     dynamic_registry: &DynamicToolRegistry,
     allowed_tools: Option<&[String]>,
-    image_reference_read: Option<&ToolContract>,
+    host_file_read: Option<&ToolContract>,
 ) -> Result<Vec<ToolContract>, String> {
     let mut all_contracts = list_tool_contracts_with_dynamic(dynamic_registry);
-    if let Some(read) = image_reference_read {
+    if let Some(read) = host_file_read {
         if let Some(contract) = all_contracts
             .iter_mut()
             .find(|contract| contract.name == "read")
@@ -89,12 +89,30 @@ mod tests {
     use crate::tool::{DynamicToolContract, ToolTurnBehavior};
 
     #[test]
-    fn model_and_execution_use_the_same_image_reference_read_contract() {
-        let layer = ToolLayer::new().with_image_reference_reads("read_material");
+    fn model_and_execution_use_the_same_host_file_read_contract() {
+        struct UnusedImageResolver;
+        impl crate::model::prepared_prompt::ModelInputImageResolverPort for UnusedImageResolver {
+            fn resolve(&self, _: &str, _: &str) -> Result<Vec<u8>, String> {
+                unreachable!("projection does not fetch image bytes")
+            }
+        }
+        let layer = ToolLayer::new()
+            .with_host_file_reads(Some(("read_material", Arc::new(UnusedImageResolver))));
+        let path_only = ToolLayer::new()
+            .with_host_file_reads(None)
+            .tool_contract("read")
+            .unwrap();
+        assert!(path_only.input_schema["properties"]
+            .get("input_ref")
+            .is_none());
+        assert_eq!(
+            path_only.input_schema["required"],
+            serde_json::json!(["path"])
+        );
         let projected = build_generate_tool_contracts(
             &DynamicToolRegistry::empty(),
             None,
-            layer.image_reference_read_contract(),
+            layer.host_file_read_contract(),
         )
         .unwrap()
         .into_iter()

@@ -2523,6 +2523,18 @@ fn execute_agent_run(
         }
         Err(error) => return Err(error),
     };
+    let image_resolver = Arc::new(ApiModelInputImageResolver::new(
+        resolved_inputs.clone(),
+        api_url.clone(),
+        token.clone(),
+        agent_run_start.agent_run_id.clone(),
+        agent_run_start.authorization_digest.clone(),
+    )?);
+    let material_reader = platform_materials.as_ref().map(|_| {
+        let images: centaeris_core::model::prepared_prompt::SharedModelInputImageResolver =
+            image_resolver.clone();
+        ("read_material", images)
+    });
     let mut tool_layer = workspace_tool_layer(
         workspace_skill_catalog_config,
         execution_host_binding,
@@ -2532,7 +2544,8 @@ fn execute_agent_run(
     .with_session_id(agent_run_start.authorization.session_id.clone())
     .with_execution_owner(agent_run_start.agent_run_id.clone())
     .with_resource_claim_store(job_store.clone())
-    .with_resolved_input_manifest(resolved_inputs.clone());
+    .with_resolved_input_manifest(resolved_inputs.clone())
+    .with_host_file_reads(material_reader);
     tool_layer.register_dynamic_tool_provider(Arc::new(WorkspaceArtifactToolProvider::new(
         artifact_publication,
     )))?;
@@ -2542,7 +2555,6 @@ fn execute_agent_run(
     }
     if let Some(provider) = platform_materials {
         tool_layer.register_dynamic_tool_provider(provider)?;
-        tool_layer = tool_layer.with_image_reference_reads("read_material");
     }
     let tool_layer =
         tool_layer.with_file_mutation_commit_port(Arc::new(WorkspaceFileMutationCommitPort::new(
@@ -2585,13 +2597,7 @@ fn execute_agent_run(
         tool_concurrency,
     )
     .with_lifecycle_hooks(lifecycle_hooks)
-    .with_model_input_image_resolver(Arc::new(ApiModelInputImageResolver::new(
-        resolved_inputs.clone(),
-        api_url.clone(),
-        token.clone(),
-        agent_run_start.agent_run_id.clone(),
-        agent_run_start.authorization_digest.clone(),
-    )?));
+    .with_model_input_image_resolver(image_resolver);
     let legacy_prompt = sequence_guard(&session_record_sequence)?
         .recovered_legacy_agent_prompt()
         .cloned();
@@ -5272,8 +5278,12 @@ fn model_user_message(
                         reference.input_ref
                     )
                 })?;
+            let guidance = match reference.content_type.as_str() {
+                "image/png" | "image/jpeg" | "image/webp" => "Use read(input_ref) to inspect the image.",
+                _ => "Use read_material(input_ref) or search_materials; if pending use get_operation. Cite only citationIds returned by a successful material read.",
+            };
             Ok(format!(
-                "- {} (inputRef: {}; contentType: {}). Use read_material(input_ref) or search_materials; if pending use get_operation. Cite only citationIds returned by a successful material read.",
+                "- {} (inputRef: {}; contentType: {}). {guidance}",
                 reference.display_name, reference.input_ref, reference.content_type
             ))
         })

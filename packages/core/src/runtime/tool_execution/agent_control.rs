@@ -251,7 +251,7 @@ impl<
         let parent_tool_contracts = build_generate_tool_contracts(
             execution_tools.dynamic_tool_registry().as_ref(),
             self.config.allowed_tools.as_deref(),
-            execution_tools.image_reference_read_contract(),
+            execution_tools.host_file_read_contract(),
         )?;
         let delegated_tool_contracts = parent_tool_contracts
             .iter()

@@ -723,7 +723,7 @@ impl<
         let mut contracts = tool_projection::build_generate_tool_contracts(
             tools.dynamic_tool_registry().as_ref(),
             self.config.allowed_tools.as_deref(),
-            tools.image_reference_read_contract(),
+            tools.host_file_read_contract(),
         )?;
         if self.config.question_input == question::QuestionInputCapability::PersistentResponses
             && self.config.allowed_tools.is_none()

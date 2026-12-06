@@ -127,7 +127,13 @@ pub struct ToolRuntimeContext {
     pub sandbox_policy: ExecutionPolicy,
     pub resolved_input_manifest: Option<Arc<ResolvedInputState>>,
     pub resolved_input_root: Option<PathBuf>,
-    image_reference_read: Option<ToolContract>,
+    host_file_read: Option<HostFileRead>,
+}
+
+#[derive(Clone)]
+struct HostFileRead {
+    contract: ToolContract,
+    images: Option<crate::model::prepared_prompt::SharedModelInputImageResolver>,
 }
 
 impl Default for ToolRuntimeContext {
@@ -147,7 +153,7 @@ impl Default for ToolRuntimeContext {
             sandbox_policy: ExecutionPolicy::workspace_write_no_network("/workspace"),
             resolved_input_manifest: None,
             resolved_input_root: None,
-            image_reference_read: None,
+            host_file_read: None,
         }
     }
 }
@@ -1015,16 +1021,29 @@ impl ToolLayer {
         is_tool_concurrency_safe(canonical)
     }
 
-    /// Restrict direct input-reference reads to images when a Host supplies a document reader.
-    pub fn with_image_reference_reads(mut self, material_reader: &str) -> Self {
-        self.runtime_context.image_reference_read = Some(
-            super::catalog::image_reference_read_contract(material_reader),
-        );
+    /// Configure file reads for a Host with separate managed document access.
+    /// A Host can also supply an authorized reader for admitted images.
+    pub fn with_host_file_reads(
+        mut self,
+        materials: Option<(
+            &str,
+            crate::model::prepared_prompt::SharedModelInputImageResolver,
+        )>,
+    ) -> Self {
+        self.runtime_context.host_file_read = Some(HostFileRead {
+            contract: super::catalog::host_file_read_contract(
+                materials.as_ref().map(|binding| binding.0),
+            ),
+            images: materials.map(|binding| binding.1),
+        });
         self
     }
 
-    pub(crate) fn image_reference_read_contract(&self) -> Option<&ToolContract> {
-        self.runtime_context.image_reference_read.as_ref()
+    pub(crate) fn host_file_read_contract(&self) -> Option<&ToolContract> {
+        self.runtime_context
+            .host_file_read
+            .as_ref()
+            .map(|read| &read.contract)
     }
 
     pub fn tool_contract(&self, tool_name: &str) -> Result<ToolContract, String> {
@@ -1033,7 +1052,7 @@ impl ToolLayer {
             return Ok(contract);
         }
         if canonical == "read" {
-            if let Some(contract) = self.image_reference_read_contract() {
+            if let Some(contract) = self.host_file_read_contract() {
                 return Ok(contract.clone());
             }
         }
