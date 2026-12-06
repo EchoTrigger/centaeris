@@ -19,6 +19,7 @@ import { SessionArchive } from "./SessionArchive";
 import { DEVELOPER_DOC_GROUPS, developerDocSearch, developerTopic, DeveloperSettings } from "./DeveloperSettings";
 import { useNavigationScroll, useWorkspaceNavigation } from "../shell/workspaceNavigationState";
 import { EXTENSIONS_NAVIGATION_ITEM, workspaceAgentPath } from "../shell/workspaceNavigationItems";
+import { WORKSPACE_NAVIGATION_ICONS } from "../shell/workspaceNavigationIcons";
 
 const ADMIN_ROLES = new Set(["owner", "admin"]);
 const SECTIONS = (t) => ({
@@ -28,7 +29,7 @@ const SECTIONS = (t) => ({
   "workspace-profile": { label: t("workspaceProfile.title"), title: t("workspaceProfile.title"), icon: Building2, group: t("settingsRoute.workspace") },
   navigation: { label: t("workspaceNavigation.title"), title: t("workspaceNavigation.title"), icon: List, group: t("settingsRoute.workspace") },
   extensions: {
-    label: t(EXTENSIONS_NAVIGATION_ITEM.label), icon: EXTENSIONS_NAVIGATION_ITEM.icon,
+    label: t(EXTENSIONS_NAVIGATION_ITEM.label), icon: WORKSPACE_NAVIGATION_ICONS[EXTENSIONS_NAVIGATION_ITEM.id],
     group: t("settingsRoute.workspace"), workspaceMember: true, workspacePath: EXTENSIONS_NAVIGATION_ITEM.path,
   },
   members: { label: t("invitationActivationRoute.member"), title: t("settingsRoute.membersAndPermissions"), icon: Users, group: t("settingsRoute.workspace") },

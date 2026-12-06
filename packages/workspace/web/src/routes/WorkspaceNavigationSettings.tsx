@@ -2,6 +2,7 @@ import { useState, type FormEvent } from "react";
 import { useRevalidator } from "react-router";
 import { apiJson, jsonOptions, requireWorkspaces, type WorkspaceSummary } from "../api";
 import { useTranslation } from "../i18n";
+import { WORKSPACE_NAVIGATION_ICONS } from "../shell/workspaceNavigationIcons";
 import {
   DEFAULT_NAVIGATION_ITEMS, NAVIGATION_SETTINGS_GROUPS, type WorkspaceNavigationItemId,
 } from "../shell/workspaceNavigationItems";
@@ -65,11 +66,14 @@ export default function WorkspaceNavigationSettings({ workspace }: { workspace: 
         aria-label={t(label)}
       >
         <h2>{t(label)}</h2>
-        {options.map(({ id, label: itemLabel, icon: Icon }) => <label key={id} className="settingsEditRow">
-          <span><Icon aria-hidden="true" />{t(itemLabel)}</span>
-          <input type="checkbox" checked={items.includes(id)} disabled={saving}
-            onChange={(event) => toggleItem(id, event.currentTarget.checked)} />
-        </label>)}
+        {options.map(({ id, label: itemLabel }) => {
+          const Icon = WORKSPACE_NAVIGATION_ICONS[id];
+          return <label key={id} className="settingsEditRow">
+            <span><Icon aria-hidden="true" />{t(itemLabel)}</span>
+            <input type="checkbox" checked={items.includes(id)} disabled={saving}
+              onChange={(event) => toggleItem(id, event.currentTarget.checked)} />
+          </label>;
+        })}
       </section>)}
       <footer className="workspaceNavigationActions">
         <button className="secondary" type="button" disabled={saving || selection === null} onClick={() => changeSelection(null)}>

@@ -12,6 +12,7 @@ import { clearWorkspaceIdentityCache } from "./workspaceIdentityCache";
 import {
   DEFAULT_NAVIGATION_ITEMS, FAVORITES_NAVIGATION_ITEM, PRIMARY_NAVIGATION_ITEMS, TEAM_NAVIGATION_ITEMS, workspaceAgentPath,
 } from "./workspaceNavigationItems";
+import { WORKSPACE_NAVIGATION_ICONS } from "./workspaceNavigationIcons";
 
 function WorkspaceHeader({ onNewConversation, workspace, workspaces, logoutBusy, logoutError, onLogout, onCollapse, search, returnTo, menuContainer }) {
   const { t } = useTranslation();
@@ -158,7 +159,8 @@ export const ShellSidebar = memo(function ShellSidebar({ workspace, agentPath, o
 
 function SidebarLinks({ items, base, pathname, agentPath }) {
   const { t } = useTranslation();
-  return items.map(({ id, label, icon: Icon, path, descendants, activeBelow }) => {
+  return items.map(({ id, label, path, descendants, activeBelow }) => {
+    const Icon = WORKSPACE_NAVIGATION_ICONS[id];
     const href = base + path;
     const active = pathname === href || (descendants && pathname.startsWith(href + "/"))
       || (activeBelow && pathname.startsWith(base + activeBelow));
