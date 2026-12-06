@@ -19,7 +19,9 @@ from .material_access import binding_requests_for_refs
 from .material_contract import KnowledgeError, MAX_READ_LINES
 from .material_tool_catalog import TOOLS, VALIDATORS
 from .material_reads import bind_read_window, read_bound_window
-from .material_delivery import continue_read, replay_response, save_read_response, save_search_response
+from .material_delivery import (
+    continue_read, replay_response, save_pending_read_response, save_read_response, save_search_response,
+)
 from .material_operations import create_operations, operation_result
 from .material_receipts import authorize_call, persist_receipt
 from .platform_mcp_auth import CredentialRejected, authorize_context, verify_credential
@@ -82,7 +84,7 @@ def _read_material(access, call, arguments):
     bound, representation = bind_read_window(access, binding)
     if representation is None:
         missing = [binding]
-        return {"disposition": "pending", "missing": missing, "operations": create_operations(access, missing)}
+        return save_pending_read_response(access, call, missing, create_operations(access, missing))
     window = read_bound_window(access, bound, representation, arguments.get("start_line", 1) - 1,
                                arguments.get("max_lines", MAX_READ_LINES))
     return save_read_response(access, call, window)

@@ -104,13 +104,17 @@ class PersonalLibraryContentTests(PersonalLibraryMaterialFixture, TestCase):
         operation_id = pending["operations"][0]["operationId"]
         self.assertEqual(MaterialProcessingTask.objects.count(), 1)
         self.assertEqual(MaterialOperation.objects.get(pk=operation_id).agent_run_id, run.pk)
-        self.assertFalse(MaterialResultSnapshot.objects.exists())
+        stored_pending = MaterialResultSnapshot.objects.get(call=pending_call)
+        self.assertEqual(stored_pending.payload["response"], pending)
+        self.assertNotIn("readWindow", stored_pending.payload)
         self.assertFalse(MaterialEvidenceReceipt.objects.exists())
         self.finish(run, pending_call, pending)
         status, status_call = self.invoke(run, "get_operation", {"operation_id": operation_id})
         self.assertEqual(status["status"], "pending")
         self.finish(run, status_call, status)
         representation = self.publish(operation_id, content)
+        self.assertEqual(self.execute(run, pending_call), pending)
+        self.assertFalse(MaterialEvidenceReceipt.objects.filter(call=pending_call).exists())
         status, status_call = self.invoke(run, "get_operation", {"operation_id": operation_id})
         self.assertEqual(status["status"], "completed")
         self.finish(run, status_call, status)
@@ -167,6 +171,17 @@ class PersonalLibraryContentTests(PersonalLibraryMaterialFixture, TestCase):
             return b"".join([chunk async for chunk in preview.streaming_content])
 
         self.assertEqual(async_to_sync(read_preview)().decode("utf-8"), content)
+
+    def test_pending_read_replay_rechecks_the_original_version(self):
+        note = self.new_note("Pending version", "original")
+        run = self.new_run()
+        pending, call = self.invoke(run, "read_material", {"input_ref": library_descriptor(run, note)["inputRef"]})
+        self.assertEqual(pending["disposition"], "pending")
+        self.assertEqual(self.execute(run, call), pending)
+        save_note(self.user, note.pk, save_id=uuid4().hex, base_generation=note.contentGeneration,
+                  display_name=note.displayName, markdown="updated")
+        with self.assertRaisesRegex(KnowledgeError, "stale_generation"):
+            self.execute(run, call)
 
     def test_read_cursor_moves_to_the_next_line_window_and_pins_the_representation(self):
         content = "first line\nsecond line\nthird"

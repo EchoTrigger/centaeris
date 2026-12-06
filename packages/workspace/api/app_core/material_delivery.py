@@ -84,6 +84,8 @@ def replay_response(access, call):
     if "items" in response:
         item, = response["items"]
         _verify_read_item(access, item)
+    elif response.get("disposition") == "pending":
+        _evidence_bindings(access, response["missing"])
     elif "searchScope" in payload:
         scope = payload["searchScope"]
         source_ids = scope.get("sharedSourceIds")
@@ -158,6 +160,10 @@ def _read_window_page(window, result_ref, offset):
     if not low:
         raise KnowledgeError("material_result_metadata_exceeds_budget")
     return candidate(low)
+
+
+def save_pending_read_response(access, call, missing, operations):
+    return _save_response(access, call, {"disposition": "pending", "missing": missing, "operations": operations})
 
 
 def save_read_response(access, call, window):
