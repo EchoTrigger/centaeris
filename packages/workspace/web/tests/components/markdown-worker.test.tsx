@@ -77,8 +77,10 @@ test("worker failure preserves the current escaped source and reports a local re
   expect(view.container.querySelector('[aria-busy="true"]')).toBeNull();
   expect(ParserWorker.instances[0].terminate).toHaveBeenCalledOnce();
   view.rerender(<MarkdownContent text={source + "\nA later update"} isStreaming />);
-  await waitFor(() => expect(view.container.textContent?.includes("A later update")).toBe(true));
-  expect(view.container.querySelector('[aria-busy="true"]')).toBeNull();
+  await waitFor(() => {
+    expect(view.container.textContent?.includes("A later update")).toBe(true);
+    expect(view.container.querySelector('[aria-busy="true"]')).toBeNull();
+  });
   expect(screen.getByRole("status").textContent).toBe("markdown.renderError");
   expect(ParserWorker.instances).toHaveLength(1);
   expect(ParserWorker.instances[0].requests).toHaveLength(1);
