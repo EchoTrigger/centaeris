@@ -85,6 +85,13 @@ impl LocalToolHandler for ReadToolHandler {
         let args: ReadRequest = serde_json::from_value(poll_args.clone())
             .map_err(|error| FileToolError::new(FileToolErrorKind::InvalidInput, error.to_string()))
             .map_err(|error| error.to_local_error(self.name()))?;
+        if runtime_context.image_reference_read.is_some() && args.input_refs.is_some() {
+            return Err(FileToolError::new(
+                FileToolErrorKind::InvalidInput,
+                "read accepts only one image input_ref in this environment",
+            )
+            .to_local_error(self.name()));
+        }
         let operation = args.operation.unwrap_or(ReadOperation::Read);
         if operation == ReadOperation::List {
             let path = match (args.path, args.input_ref, args.input_refs) {
@@ -361,6 +368,25 @@ fn execute_read(
             ))
         }
     };
+    let image_reference_read = input_ref.zip(runtime_context.image_reference_read.as_ref());
+    if let Some((input_ref, contract)) = image_reference_read {
+        let is_image = runtime_context
+            .resolved_input_manifest
+            .as_deref()
+            .and_then(|manifest| manifest.declared_input_by_ref(input_ref))
+            .is_some_and(|input| {
+                matches!(
+                    input.content_type.as_str(),
+                    "image/png" | "image/jpeg" | "image/webp"
+                )
+            });
+        if !is_image {
+            return Err(FileToolError::new(
+                FileToolErrorKind::InvalidInput,
+                contract.summary.as_str(),
+            ));
+        }
+    }
     let resolved_input = resolve_manifest_input(runtime_context, input_ref, path)?;
     let lookup_path = resolved_input
         .as_ref()
@@ -418,10 +444,14 @@ fn execute_read(
             )? {
                 return Ok(outcome);
             }
-            if output.bytes.contains(&0) {
+            if image_reference_read.is_some() || output.bytes.contains(&0) {
                 return Err(FileToolError::new(
                     FileToolErrorKind::InvalidInput,
-                    "binary file is not directly readable",
+                    if image_reference_read.is_some() {
+                        "Input reference did not resolve to a supported image"
+                    } else {
+                        "binary file is not directly readable"
+                    },
                 )
                 .with_model_path(lookup_path));
             }
@@ -475,10 +505,14 @@ fn execute_read(
                     format!("Read {display_path} exceeds the bounded direct-read limit"),
                 ));
             }
-            if bytes.contains(&0) {
+            if image_reference_read.is_some() || bytes.contains(&0) {
                 return Err(FileToolError::new(
                     FileToolErrorKind::InvalidInput,
-                    format!("binary file not supported: {display_path}"),
+                    if image_reference_read.is_some() {
+                        "Input reference did not resolve to a supported image".to_string()
+                    } else {
+                        format!("binary file not supported: {display_path}")
+                    },
                 ));
             }
             (display_path, file_hash, bytes)
@@ -1436,6 +1470,15 @@ mod tests {
         );
         assert_eq!(first["sourceIdentity"]["sourceRef"], "srcobj_1");
 
+        let mut managed_context = context.clone();
+        managed_context.image_reference_read = Some(
+            crate::tool::catalog::image_reference_read_contract("read_material"),
+        );
+        let rejected = input_handler
+            .invoke(r#"{"input_ref":"input_1"}"#, &managed_context)
+            .expect_err("managed document input must use the material reader");
+        assert!(rejected.content.contains("read_material"));
+
         let mut user_input = test_input(bytes);
         user_input.source_ref = "library_1".to_string();
         let user_context = ToolRuntimeContext::with_cwd(inputs.clone())
@@ -1524,6 +1567,50 @@ mod tests {
         assert!(stale.details.to_string().contains("stale_input"));
 
         std::fs::remove_dir_all(root).expect("cleanup read test");
+    }
+
+    #[test]
+    fn image_reference_reads_keep_file_paths_and_verified_admitted_images() {
+        let root = read_limit_test_root("managed-image");
+        let png = {
+            let mut data = std::io::Cursor::new(Vec::new());
+            image::DynamicImage::new_rgb8(2, 2)
+                .write_to(&mut data, image::ImageFormat::Png)
+                .unwrap();
+            data.into_inner()
+        };
+        let mut input = test_input(&png);
+        input.display_name = "photo.png".into();
+        input.virtual_path = "sources/srcobj_1/photo.png".into();
+        input.content_type = "image/png".into();
+        std::fs::create_dir_all(root.join("sources/srcobj_1")).unwrap();
+        std::fs::write(root.join(&input.virtual_path), png).unwrap();
+        std::fs::write(root.join("notes.txt"), "sandbox note").unwrap();
+        let mut context = ToolRuntimeContext::with_cwd(root.clone())
+            .unwrap()
+            .with_resolved_input_manifest(manifest_state(
+                input.clone(),
+                "agent_run_1",
+                None,
+                vec![input],
+            ))
+            .with_resolved_input_root(root.clone())
+            .unwrap()
+            .with_tool_invocation("call_read", "read");
+        context.image_reference_read = Some(crate::tool::catalog::image_reference_read_contract(
+            "read_material",
+        ));
+        let handler = test_handler();
+        let image = handler
+            .invoke(r#"{"input_ref":"input_1"}"#, &context)
+            .unwrap();
+        assert_eq!(image.details["contentType"], "image/png");
+        let file = handler.invoke(r#"{"path":"notes.txt"}"#, &context).unwrap();
+        assert_eq!(file.details["content"], "sandbox note");
+        assert!(handler
+            .invoke(r#"{"input_refs":["input_1"]}"#, &context)
+            .is_err());
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

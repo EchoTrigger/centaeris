@@ -2542,6 +2542,7 @@ fn execute_agent_run(
     }
     if let Some(provider) = platform_materials {
         tool_layer.register_dynamic_tool_provider(provider)?;
+        tool_layer = tool_layer.with_image_reference_reads("read_material");
     }
     let tool_layer =
         tool_layer.with_file_mutation_commit_port(Arc::new(WorkspaceFileMutationCommitPort::new(

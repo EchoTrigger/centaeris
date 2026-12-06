@@ -127,6 +127,7 @@ pub struct ToolRuntimeContext {
     pub sandbox_policy: ExecutionPolicy,
     pub resolved_input_manifest: Option<Arc<ResolvedInputState>>,
     pub resolved_input_root: Option<PathBuf>,
+    image_reference_read: Option<ToolContract>,
 }
 
 impl Default for ToolRuntimeContext {
@@ -146,6 +147,7 @@ impl Default for ToolRuntimeContext {
             sandbox_policy: ExecutionPolicy::workspace_write_no_network("/workspace"),
             resolved_input_manifest: None,
             resolved_input_root: None,
+            image_reference_read: None,
         }
     }
 }
@@ -1013,10 +1015,27 @@ impl ToolLayer {
         is_tool_concurrency_safe(canonical)
     }
 
+    /// Restrict direct input-reference reads to images when a Host supplies a document reader.
+    pub fn with_image_reference_reads(mut self, material_reader: &str) -> Self {
+        self.runtime_context.image_reference_read = Some(
+            super::catalog::image_reference_read_contract(material_reader),
+        );
+        self
+    }
+
+    pub(crate) fn image_reference_read_contract(&self) -> Option<&ToolContract> {
+        self.runtime_context.image_reference_read.as_ref()
+    }
+
     pub fn tool_contract(&self, tool_name: &str) -> Result<ToolContract, String> {
         let canonical = canonicalize_tool_name(tool_name).unwrap_or(tool_name);
         if let Some(contract) = self.dynamic_tool_registry().find_contract(canonical) {
             return Ok(contract);
+        }
+        if canonical == "read" {
+            if let Some(contract) = self.image_reference_read_contract() {
+                return Ok(contract.clone());
+            }
         }
         list_tool_contracts()
             .into_iter()

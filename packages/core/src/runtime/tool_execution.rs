@@ -2164,7 +2164,7 @@ impl<
             session,
             self.tools_port.dynamic_tool_registry().as_ref(),
             self.config.allowed_tools.as_deref(),
-            self.tools_port.execution_host_kind(),
+            self.tools_port.image_reference_read_contract(),
         )?
         .0;
         let definition = definitions

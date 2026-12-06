@@ -297,7 +297,7 @@ impl<
             session,
             tools.dynamic_tool_registry().as_ref(),
             self.config.allowed_tools.as_deref(),
-            self.tools_port.execution_host_kind(),
+            tools.image_reference_read_contract(),
         )?;
         if self.config.question_input == question::QuestionInputCapability::PersistentResponses
             && self.config.allowed_tools.is_none()

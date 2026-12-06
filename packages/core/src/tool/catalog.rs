@@ -70,6 +70,29 @@ pub(crate) fn select_tool_contracts_by_names(names: &[String], limit: usize) -> 
         .collect()
 }
 
+pub(super) fn image_reference_read_contract(material_reader: &str) -> ToolContract {
+    let mut contract = build_tool_contract("read");
+    contract.summary = format!(
+        "Read an execution file or list a directory. Use input_ref for an admitted PNG, JPEG, or WebP image. Use {material_reader} for document text from a managed input reference. Follow the returned offset to continue a file."
+    );
+    let properties = contract.input_schema["properties"]
+        .as_object_mut()
+        .expect("built-in read properties");
+    properties.remove("input_refs");
+    properties["path"]["description"] =
+        json!("An execution file or directory path. Provide exactly one of path or input_ref.");
+    properties["input_ref"]["description"] =
+        json!("An admitted PNG, JPEG, or WebP image input reference. Omit offset and limit.");
+    contract.input_schema["oneOf"] = json!([{"required": ["path"]}, {"required": ["input_ref"]}]);
+    contract.schema_hash = None;
+    contract.schema_hash = Some(
+        contract
+            .contract_digest()
+            .expect("built-in image reference read contract must serialize"),
+    );
+    contract
+}
+
 fn build_tool_contract(name: &str) -> ToolContract {
     let (category, summary, input_schema, concurrency_safe) = tool_contract(name);
     let mut contract = ToolContract {
