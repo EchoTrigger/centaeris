@@ -277,7 +277,7 @@ impl ArtifactPublicationApi {
                 }
             };
             let body = Cursor::new(prefix.clone()).chain(reader);
-            let result = match self
+            let error = match self
                 .client
                 .post(format!("{}/internal/artifacts/publish", self.api_url))
                 .header("X-Internal-Token", self.api_token.as_str())
@@ -287,24 +287,39 @@ impl ArtifactPublicationApi {
                 .send()
             {
                 Ok(response) if response.status() == StatusCode::CREATED => {
-                    decode_receipt(response, publication_id, Some(metadata))
+                    if let Ok(receipt) = decode_receipt(response, publication_id, Some(metadata)) {
+                        return ArtifactPublicationOutcome::Published(receipt);
+                    }
+                    // The API acknowledged a commit. Resolve an invalid receipt
+                    // through status only, because another upload cannot verify it.
+                    let reason =
+                        match self.status(publication_id, metadata.tool_call_id, Some(metadata)) {
+                            Ok(PublicationStatus::Published(receipt)) => {
+                                return ArtifactPublicationOutcome::Published(receipt);
+                            }
+                            Ok(PublicationStatus::Staging) => PublicationUncertainty::Staging,
+                            Ok(PublicationStatus::Absent) => {
+                                PublicationUncertainty::AcknowledgementLost
+                            }
+                            Err(_) => PublicationUncertainty::StatusUnavailable,
+                        };
+                    return unconfirmed(reason);
                 }
                 Ok(response) => {
                     let status = response.status();
                     let code = decode_error_code(response);
-                    Err(classify_api_error(status, code.as_deref()))
+                    classify_api_error(status, code.as_deref())
                 }
                 Err(error) if error.is_connect() => {
-                    Err(ApiError::Rejected(PublicationFailure::StorageUnavailable))
+                    ApiError::Rejected(PublicationFailure::StorageUnavailable)
                 }
                 Err(error) if error.is_builder() => {
-                    Err(ApiError::Rejected(PublicationFailure::StorageMisconfigured))
+                    ApiError::Rejected(PublicationFailure::StorageMisconfigured)
                 }
-                Err(_) => Err(ApiError::Unavailable),
+                Err(_) => ApiError::Unavailable,
             };
-            match result {
-                Ok(receipt) => return ArtifactPublicationOutcome::Published(receipt),
-                Err(ApiError::Rejected(reason)) => {
+            match error {
+                ApiError::Rejected(reason) => {
                     log_publication_issue(publication_id, "upload", reason.code());
                     match reason {
                         PublicationFailure::StorageUnavailable if uncertainty.is_none() => continue,
@@ -314,7 +329,7 @@ impl ArtifactPublicationApi {
                         _ => return failed(reason),
                     }
                 }
-                Err(ApiError::Unavailable) => {
+                ApiError::Unavailable => {
                     log_publication_issue(publication_id, "upload", "acknowledgement_unavailable");
                 }
             }
@@ -559,6 +574,7 @@ fn log_publication_issue(publication_id: &str, operation: &str, reason_code: &st
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
     use std::io::{BufRead, BufReader, Write};
     use std::net::TcpListener;
     use std::thread::{self, JoinHandle};
@@ -638,8 +654,15 @@ mod tests {
     }
 
     fn upload_fixture(api: &ArtifactPublicationApi) -> ArtifactPublicationOutcome {
+        upload_fixture_with_attempt_count(api).0
+    }
+
+    fn upload_fixture_with_attempt_count(
+        api: &ArtifactPublicationApi,
+    ) -> (ArtifactPublicationOutcome, usize) {
         let publication_id = stable_artifact_publication_id(&api.agent_run_id, TOOL_CALL_ID);
-        api.upload(
+        let attempts = Cell::new(0);
+        let outcome = api.upload(
             &ApiPublicationMetadata {
                 schema: API_METADATA_SCHEMA,
                 publication_id: &publication_id,
@@ -650,9 +673,25 @@ mod tests {
                 size_bytes: BYTES.len() as u64,
                 sha256: SHA256,
             },
-            || Ok(Cursor::new(BYTES)),
+            || {
+                attempts.set(attempts.get() + 1);
+                Ok(Cursor::new(BYTES))
+            },
             None,
-        )
+        );
+        (outcome, attempts.get())
+    }
+
+    fn fixture_receipt(publication_id: &str) -> Value {
+        json!({
+            "schema": ARTIFACT_PUBLICATION_RESULT_SCHEMA,
+            "publicationId": publication_id,
+            "artifactRef": "artifact:report",
+            "filename": "report.txt",
+            "contentType": "text/plain",
+            "sizeBytes": BYTES.len(),
+            "sha256": SHA256,
+        })
     }
 
     #[test]
@@ -665,18 +704,7 @@ mod tests {
             },
             Reply {
                 path: "status",
-                response: Some((
-                    200,
-                    json!({
-                        "schema": ARTIFACT_PUBLICATION_RESULT_SCHEMA,
-                        "publicationId": publication_id,
-                        "artifactRef": "artifact:report",
-                        "filename": "report.txt",
-                        "contentType": "text/plain",
-                        "sizeBytes": BYTES.len(),
-                        "sha256": SHA256,
-                    }),
-                )),
+                response: Some((200, fixture_receipt(&publication_id))),
             },
         ]);
         let ArtifactPublicationOutcome::Published(receipt) = upload_fixture(&api) else {
@@ -684,6 +712,64 @@ mod tests {
         };
         assert_eq!(receipt.publication_id, publication_id);
         assert_eq!(receipt.content_type, "text/plain");
+        observed.join().unwrap();
+    }
+
+    #[test]
+    fn mismatched_upload_receipt_recovers_only_the_original_publication() {
+        let publication_id = stable_artifact_publication_id("run-fixture", TOOL_CALL_ID);
+        let foreign_id = stable_artifact_publication_id("another-run", TOOL_CALL_ID);
+        let (api, observed) = scripted_api(vec![
+            Reply {
+                path: "publish",
+                response: Some((201, fixture_receipt(&foreign_id))),
+            },
+            Reply {
+                path: "status",
+                response: Some((200, fixture_receipt(&publication_id))),
+            },
+        ]);
+        let (outcome, attempts) = upload_fixture_with_attempt_count(&api);
+        let ArtifactPublicationOutcome::Published(receipt) = outcome else {
+            panic!("expected the verified receipt from the original publication status");
+        };
+        assert_eq!(attempts, 1, "the original bytes must be uploaded only once");
+        assert_eq!(receipt.publication_id, publication_id);
+        assert_eq!(receipt.size_bytes, BYTES.len() as u64);
+        assert_eq!(receipt.sha256, SHA256);
+        observed.join().unwrap();
+    }
+
+    #[test]
+    fn unverified_upload_receipt_stays_unconfirmed_when_status_is_staging() {
+        let publication_id = stable_artifact_publication_id("run-fixture", TOOL_CALL_ID);
+        let mut wrong_receipt = fixture_receipt(&publication_id);
+        wrong_receipt["sizeBytes"] = json!(BYTES.len() + 1);
+        let (api, observed) = scripted_api(vec![
+            Reply {
+                path: "publish",
+                response: Some((201, wrong_receipt)),
+            },
+            Reply {
+                path: "status",
+                response: Some((
+                    202,
+                    json!({"schema": API_STAGING_SCHEMA, "publicationId": publication_id}),
+                )),
+            },
+        ]);
+        let (outcome, attempts) = upload_fixture_with_attempt_count(&api);
+        assert!(matches!(
+            outcome,
+            ArtifactPublicationOutcome::Unconfirmed {
+                publication_id: id,
+                reason: PublicationUncertainty::Staging,
+            } if id == publication_id
+        ));
+        assert_eq!(
+            attempts, 1,
+            "an invalid receipt must only trigger a status check"
+        );
         observed.join().unwrap();
     }
 
