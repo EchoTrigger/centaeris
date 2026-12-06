@@ -59,7 +59,7 @@ function firstPrompt() {
 }
 function secondPrompt(path) {
   return 'Continue in this same Session. Reuse the already delivered original ZIP at the same path. '
-    + 'Do not call list_materials, search_materials, read_material or read_material_result; do not publish again. '
+    + 'Do not call list_materials, search_materials or read_material. Do not publish again. '
     + 'Additional skill read calls are permitted. Run this exact bash command once, then reply exactly ' + reuseMarker + '.\n'
     + pythonCommand(path, true);
 }

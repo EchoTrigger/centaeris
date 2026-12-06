@@ -22,7 +22,12 @@ _CURSOR = {"type": "string", "minLength": 1, "maxLength": 32768}
 
 
 TOOLS = (
-    types.Tool(name="list_materials", description="Discover authorized material metadata in library, attached, or all scope. query filters names, not body text. Use nextCursor to continue.", inputSchema=_schema({
+    types.Tool(name="list_materials", description=(
+        "List authorized material metadata. The default scope (all) includes attachments, personal library items "
+        "and readable files from shared sources selected for this run. Omit folder to discover shared files. "
+        "Use scope=library or scope=attached to narrow the list. query filters names only. "
+        "Pass nextCursor as cursor with the same filters to continue."
+    ), inputSchema=_schema({
         "scope": {"enum": ["library", "attached", "all"]},
         "query": {"type": "string", "minLength": 1, "maxLength": 2048},
         "folder": {"type": "string", "maxLength": 64},
