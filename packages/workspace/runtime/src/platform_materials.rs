@@ -356,7 +356,6 @@ fn validate_tool_names(names: &[String]) -> Result<(), String> {
         "list_materials",
         "read_material",
         "search_materials",
-        "read_material_result",
         "get_operation",
         "cancel_operation",
     ]);
@@ -424,7 +423,7 @@ mod tests {
                 &[&event["eventId"].as_str().unwrap(), &text("workspaceId"), &text("sessionId"), &text("runId"), &sequence, &event.to_string()]).unwrap();
         };
         let shared = fixture["sharedSource"].as_bool().unwrap_or(false);
-        let read = |input_ref: &str| json!({"tool":"read_material", "arguments":{"input_ref":input_ref,"delivery":"content","limit":10}});
+        let read = |input_ref: &str| json!({"tool":"read_material", "arguments":{"input_ref":input_ref,"max_lines":10}});
         let mut next = if shared {
             json!({"tool":"search_materials","arguments":{"query":"资料证据编号","limit":1}})
         } else {
@@ -434,7 +433,7 @@ mod tests {
         for index in 0..100 {
             let reject = next.is_null();
             if reject {
-                next = json!({"tool":"read_material", "arguments":{"input_ref":"not-authorized","delivery":"content"}});
+                next = json!({"tool":"read_material", "arguments":{"input_ref":"not-authorized"}});
             }
             let call = ToolCallEnvelope {
                 id: format!("material-client-{index}"),
@@ -475,8 +474,8 @@ mod tests {
                         <= centaeris_core::tool::layer::MODEL_TOOL_RESULT_MAX_BYTES
                 );
                 let page: Value = serde_json::from_str(&result.content).unwrap();
-                assert!(page["message"].as_str().unwrap().contains("Showing"));
                 if call.name == "search_materials" {
+                    assert_eq!(page["status"], "hits");
                     let hit = &page["hits"][0];
                     assert_eq!(hit["ownerKind"], "sourceObject");
                     assert!(hit["content"].as_str().unwrap().contains("资料证据编号"));
@@ -486,7 +485,12 @@ mod tests {
                     next = read(hit["inputRef"].as_str().unwrap());
                 } else {
                     collected.push_str(page["items"][0]["content"].as_str().unwrap());
-                    next = page["continuation"].clone();
+                    next = page["page"]["nextCursor"]
+                        .as_str()
+                        .map(
+                            |cursor| json!({"tool":"read_material", "arguments":{"cursor":cursor}}),
+                        )
+                        .unwrap_or(Value::Null);
                 }
             }
             assert!(result.facts.is_empty());
@@ -528,7 +532,6 @@ mod tests {
             "list_materials",
             "read_material",
             "search_materials",
-            "read_material_result",
             "get_operation",
             "cancel_operation",
         ]

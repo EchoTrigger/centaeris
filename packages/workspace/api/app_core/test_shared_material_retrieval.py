@@ -86,12 +86,11 @@ class SharedMaterialRetrievalTests(PersonalLibraryMaterialFixture, TestCase):
                      "startLine": 1, "endLine": 1, "pageStart": 1, "pageEnd": 1})
         return representation
 
-    def tool(self, name, args=None, *, run=None, save=False):
+    def tool(self, name, args=None, *, run=None, save=False, call_id=None):
         run = run or self.run
         access = self.access(run)
         context = MaterialAccessContext(run.pk, access.authorization_digest, access.processing_specification, access.spec_digest)
         args = args or {}
-        call_id = None
         if save:
             call_id = uuid4().hex
             self.event(run, "tool_call", {"providerId": "workspace.materials", "toolName": name,
@@ -154,11 +153,10 @@ class SharedMaterialRetrievalTests(PersonalLibraryMaterialFixture, TestCase):
         )
         query = {"query": "共同", "limit": 1}
         before, call_id = self.tool("search_materials", query, save=True)
-        self.assertIsNotNone(before["nextSearchCursor"])
+        self.assertIsNotNone(before["page"]["nextCursor"])
         self.event(self.run, "tool_result", {"toolName": "search_materials", "callId": call_id,
             "resultState": "successWithOutput", "outputComplete": True, "modelContent": json.dumps(before)})
         self.assertEqual(len(rebuild_agent_run_citation_projection(self.run)), 1)
-        old_result_args = {"result_ref": before["resultRef"], "cursor": "0:0"}
 
         with patch.object(KnowledgeSegment.objects, "bulk_create", side_effect=RuntimeError("insert interrupted")):
             with self.assertRaisesRegex(RuntimeError, "insert interrupted"):
@@ -180,11 +178,11 @@ class SharedMaterialRetrievalTests(PersonalLibraryMaterialFixture, TestCase):
         call_command("reindex_material_search", representation_ids=[representation.pk], stdout=output)
         self.assertIn("rebuilt=0 failed=0 remaining=0", output.getvalue())
 
-        stale, _ = self.tool("search_materials", {**query, "cursor": before["nextSearchCursor"]})
+        stale, _ = self.tool("search_materials", {"cursor": before["page"]["nextCursor"]})
         self.assertTrue(stale["coverage"]["refreshRequired"])
         self.assertEqual(stale["hits"], [])
 
-        replay, _ = self.tool("read_material_result", old_result_args)
+        replay, _ = self.tool("search_materials", query, call_id=call_id)
         self.assertEqual(replay["hits"], before["hits"])
         self.assertEqual(len(rebuild_agent_run_citation_projection(self.run)), 1)
         result, new_call_id = self.tool("search_materials", query, save=True)
@@ -205,13 +203,13 @@ class SharedMaterialRetrievalTests(PersonalLibraryMaterialFixture, TestCase):
         self.assertEqual(len(projections), 2)
         new_citation = next(row for row in projections if row.sourceToolCallId == new_call_id)
         self.assertEqual((new_citation.locator, new_citation.evidenceSha256), (where, sha256_bytes(delivered)))
-        read, _ = self.tool("read_material", {"input_ref": hit["inputRef"], "delivery": "content"})
-        self.assertEqual(read["items"][0]["content"].encode(), canonical)
+        read, _ = self.tool("read_material", hit["readMaterial"])
+        self.assertEqual(read["items"][0]["content"].encode(), canonical[where["startByte"]:])
         self.client.force_login(self.user)
         self.assertEqual(self.client.get(f"/api/citations/{before['citationIds'][0]}/preview").status_code, 200)
         self.grant.delete()
         with self.assertRaises(KnowledgeError):
-            self.tool("read_material_result", old_result_args)
+            self.tool("search_materials", query, call_id=call_id)
 
     def test_all_is_explicit_and_reuses_a_captured_attachment_ref(self):
         attached = self.file("Already attached.txt")
@@ -232,6 +230,9 @@ class SharedMaterialRetrievalTests(PersonalLibraryMaterialFixture, TestCase):
         self.assertTrue(search["coverage"]["complete"])
         self.assertCountEqual([(hit["ownerRef"], hit["inputRef"] == link.pk) for hit in search["hits"]],
                               [(attached.pk, True), (ordinary.pk, False)])
+        shared, _ = self.tool("search_materials", {"query": "共享", "scope": "shared"}, run=run)
+        self.assertEqual(shared["effectiveScope"], {"selection": "shared", "sources": ["shared"]})
+        self.assertCountEqual([hit["ownerRef"] for hit in shared["hits"]], [attached.pk, ordinary.pk])
         only_attachment, _ = self.tool("search_materials", {"query": "共享", "scope": "attached"}, run=run)
         self.assertEqual([hit["inputRef"] for hit in only_attachment["hits"]], [link.pk])
         historical, _ = self.tool("list_materials", run=self.new_run(personal=False))
@@ -254,10 +255,10 @@ class SharedMaterialRetrievalTests(PersonalLibraryMaterialFixture, TestCase):
         self.assertNotEqual(current, old.pk)
         results, _ = self.tool("search_materials", {"query": "after"}, run=run)
         self.assertEqual([hit["inputRef"] for hit in results["hits"]], [current])
-        read, _ = self.tool("read_material", {"input_ref": current, "delivery": "content"}, run=run)
+        read, _ = self.tool("read_material", {"input_ref": current}, run=run)
         self.assertEqual(read["items"][0]["content"], "after change")
         for tool, arguments in (
-            ("read_material", {"input_ref": old.pk, "delivery": "content"}),
+            ("read_material", {"input_ref": old.pk}),
             ("list_materials", {"scope": "attached"}),
             ("search_materials", {"query": "before", "input_refs": [old.pk]}),
         ):
@@ -269,29 +270,47 @@ class SharedMaterialRetrievalTests(PersonalLibraryMaterialFixture, TestCase):
             with self.subTest(tool=tool), self.assertRaisesRegex(KnowledgeError, "stale_generation"):
                 self.tool(tool, arguments, run=run)
 
-    def test_exact_version_and_permission_are_required_for_content_and_replay(self):
-        owner = self.file("Shared")
-        self.index(owner)
+    def test_exact_version_and_permission_are_required_for_content_and_cursor(self):
+        content = "共享材料\n后续"
+        owner = self.file("Shared", content)
+        representation = self.index(owner, content)
         listed, _ = self.tool("list_materials", {"query": "Shared"})
         ref = listed["items"][0]["inputRef"]
         self.assertFalse(listed["items"][0]["canFetchOriginal"])
-        args = {"input_ref": ref, "delivery": "content"}
+        args = {"input_ref": ref, "representation_id": representation.pk, "max_lines": 1}
         read, _ = self.tool("read_material", args, save=True)
         item = read["items"][0]
         self.assertEqual((item["content"], item["ownerRef"], item["evidenceKind"], item["citationAllowed"]),
-                         ("共享材料", owner.pk, "workspaceSource", True))
-        replay = {"result_ref": read["resultRef"], "cursor": "0:0"}
-        self.assertEqual(self.tool("read_material_result", replay)[0]["items"], read["items"])
+                         ("共享材料\n", owner.pk, "workspaceSource", True))
+        continuation = {"cursor": read["page"]["nextCursor"]}
+        self.assertEqual(self.tool("read_material", continuation)[0]["items"][0]["content"], "后续")
         with self.assertRaises(KnowledgeError):
-            self.tool("read_material_result", replay, run=self.new_run())
+            self.tool("read_material", continuation, run=self.new_run())
         SourceObject.objects.filter(pk=owner.pk).update(sizeBytes=owner.sizeBytes + 1)
         with self.assertRaises(KnowledgeError):
             self.tool("read_material", args)
         SourceObject.objects.filter(pk=owner.pk).update(sizeBytes=owner.sizeBytes)
         self.grant.delete()
-        for name, arguments in (("read_material", args), ("read_material_result", replay)):
-            with self.subTest(tool=name), self.assertRaises(KnowledgeError):
-                self.tool(name, arguments)
+        for arguments in (args, continuation):
+            with self.subTest(arguments=arguments), self.assertRaises(KnowledgeError):
+                self.tool("read_material", arguments)
+
+    def test_search_hit_cannot_read_a_revised_original(self):
+        owner = self.file("Replaced", "before version")
+        previous = self.index(owner, "before version")
+        found, _ = self.tool("search_materials", {"query": "before", "scope": "shared"})
+        old_hit, = found["hits"]
+        self.assertEqual(old_hit["readMaterial"]["representation_id"], previous.pk)
+
+        self.update_file(owner, "new version")
+        with self.assertRaisesRegex(KnowledgeError, "stale_generation"):
+            self.tool("read_material", old_hit["readMaterial"])
+        current, _ = self.tool("search_materials", {"query": "new", "scope": "shared"})
+        hit, = current["hits"]
+        with self.assertRaisesRegex(KnowledgeError, "knowledge_representation_binding_mismatch"):
+            self.tool("read_material", {**hit["readMaterial"], "representation_id": previous.pk})
+        read, _ = self.tool("read_material", hit["readMaterial"])
+        self.assertEqual(read["items"][0]["content"], "new version")
 
     def test_citation_preview_rechecks_the_shared_ref_and_original_run_authority(self):
         text = "共享引用"
@@ -354,36 +373,38 @@ class SharedMaterialRetrievalTests(PersonalLibraryMaterialFixture, TestCase):
             self.index(owner)
         self.run = self.shared_run(self.source, personal=False)
         first, _ = self.tool("search_materials", {"query": "共享", "limit": 1})
-        self.assertIsNotNone(first["nextSearchCursor"])
-        empty, _ = self.tool("search_materials", {"query": "nothing"}, save=True)
+        self.assertIsNotNone(first["page"]["nextCursor"])
+        empty, empty_call = self.tool("search_materials", {"query": "nothing"}, save=True)
         self.assertEqual((empty["hits"], empty["coverage"]["totalMaterials"]), ([], 2))
         listed, _ = self.tool("list_materials", {"query": "Shared", "limit": 1})
         self.assertIsNotNone(listed["nextCursor"])
         ref = listed["items"][0]["inputRef"]
-        selected_empty, _ = self.tool("search_materials", {"query": "nothing", "input_refs": [ref]}, save=True)
+        explicit_query = {"query": "nothing", "input_refs": [ref]}
+        selected_empty, selected_call = self.tool("search_materials", explicit_query, save=True)
         self.assertEqual((selected_empty["hits"], selected_empty["coverage"]["totalMaterials"]), ([], 1))
         self.grant.delete()
         with self.assertRaisesRegex(KnowledgeError, "material_list_refresh_required"):
             self.tool("list_materials", {"query": "Shared", "limit": 1, "cursor": listed["nextCursor"]})
-        second, _ = self.tool("search_materials", {"query": "共享", "limit": 1, "cursor": first["nextSearchCursor"]})
-        self.assertEqual((second["hits"], second["coverage"]["totalMaterials"]), ([], 0))
-        self.assertTrue(second["coverage"]["refreshRequired"])
-        for saved in (empty, selected_empty):
-            with self.subTest(result=saved["resultRef"]), self.assertRaises(KnowledgeError):
-                self.tool("read_material_result", {"result_ref": saved["resultRef"], "cursor": "0:0"})
+        with self.assertRaisesRegex(KnowledgeError, "material_search_refresh_required"):
+            self.tool("search_materials", {"cursor": first["page"]["nextCursor"]})
+        refreshed, _ = self.tool("search_materials", {"query": "共享"})
+        self.assertEqual((refreshed["hits"], refreshed["coverage"]["totalMaterials"]), ([], 0))
+        for args, call in (({"query": "nothing"}, empty_call), (explicit_query, selected_call)):
+            with self.subTest(args=args), self.assertRaises(KnowledgeError):
+                self.tool("search_materials", args, call_id=call)
 
     def test_revocation_denies_the_replay_of_empty_search_through_an_attachment_ref(self):
         owner = self.file("Also attached.txt")
         self.index(owner)
         link = self.attach_source(owner)
         self.run = self.shared_run(self.source)
-        saved, _ = self.tool("search_materials", {"query": "nothing", "input_refs": [link.pk]}, save=True)
+        args = {"query": "nothing", "input_refs": [link.pk]}
+        saved, call = self.tool("search_materials", args, save=True)
         self.assertEqual((saved["hits"], saved["coverage"]["totalMaterials"]), ([], 1))
-        replay = {"result_ref": saved["resultRef"], "cursor": "0:0"}
-        self.assertEqual(self.tool("read_material_result", replay)[0]["coverage"], saved["coverage"])
+        self.assertEqual(self.tool("search_materials", args, call_id=call)[0]["coverage"], saved["coverage"])
         self.grant.delete()
         with self.assertRaisesRegex(KnowledgeError, "access_revoked"):
-            self.tool("read_material_result", replay)
+            self.tool("search_materials", args, call_id=call)
 
     def test_deleted_shared_file_refreshes_cursor_and_cannot_be_relisted_or_read(self):
         for index in range(2):
@@ -394,12 +415,12 @@ class SharedMaterialRetrievalTests(PersonalLibraryMaterialFixture, TestCase):
         listed, _ = self.tool("list_materials", {"query": "To delete"})
         ref = listed["items"][0]["inputRef"]
         tombstone_stored_object(file, deleted_by=self.user)
-        second, _ = self.tool("search_materials", {"query": "共享", "limit": 10, "cursor": first["nextSearchCursor"]})
+        second, _ = self.tool("search_materials", {"cursor": first["page"]["nextCursor"]})
         self.assertNotIn(file.pk, [hit["ownerRef"] for hit in second["hits"]])
         self.assertEqual(second["coverage"]["totalMaterials"], 3)
         self.assertTrue(second["coverage"]["refreshRequired"])
         with self.assertRaises(KnowledgeError):
-            self.tool("read_material", {"input_ref": ref, "delivery": "content"})
+            self.tool("read_material", {"input_ref": ref})
 
     def test_current_processing_failures_and_unsupported_inputs_keep_search_incomplete(self):
         self.run = self.shared_run(self.source, personal=False)
@@ -422,8 +443,8 @@ class SharedMaterialRetrievalTests(PersonalLibraryMaterialFixture, TestCase):
         self.assertEqual(results["coverage"], {"totalMaterials": 4, "indexedMaterials": 1,
             "searchedMaterials": 1, "unprocessedMaterials": 0, "failedMaterials": 1,
             "unsupportedMaterials": 2, "complete": False, "refreshRequired": False})
-        self.assertEqual(results["operations"], [])
-        self.assertCountEqual([item["errorCode"] for item in results["processingFailures"]],
+        self.assertEqual(results["preparation"]["operations"], [])
+        self.assertCountEqual([item["errorCode"] for item in results["preparation"]["failures"]],
             ["material_input_too_large", "material_format_unsupported", "material_processor_failed"])
 
     def test_preparation_is_bounded_and_operation_uses_current_grant(self):
@@ -435,13 +456,13 @@ class SharedMaterialRetrievalTests(PersonalLibraryMaterialFixture, TestCase):
         with patch("app_core.note_content.StoredObject.open", side_effect=AssertionError("read original")):
             first, _ = self.tool("search_materials", {"query": "共享"})
             self.assertEqual(first["coverage"]["unprocessedMaterials"], 22)
-            self.assertEqual(len(first["operations"]), 20)
-            self.assertIsNotNone(first["processingCursor"])
-            second, _ = self.tool("search_materials", {"query": "共享", "processing_cursor": first["processingCursor"]})
-            self.assertEqual(len(second["operations"]), 2)
-            self.assertIsNone(second["processingCursor"])
+            self.assertEqual(len(first["preparation"]["operations"]), 20)
+            self.assertIsNotNone(first["preparation"]["nextCursor"])
+            second, _ = self.tool("search_materials", {"processing_cursor": first["preparation"]["nextCursor"]})
+            self.assertEqual(len(second["preparation"]["operations"]), 2)
+            self.assertIsNone(second["preparation"]["nextCursor"])
         self.assertEqual(MaterialProcessingTask.objects.count(), 22)
-        operation = next(item for item in second["operations"] if item["inputRef"].startswith("shared:"))
+        operation = next(item for item in second["preparation"]["operations"] if item["inputRef"].startswith("shared:"))
         args = {"operation_id": operation["operationId"]}
         self.assertEqual(self.tool("get_operation", args)[0], operation)
         self.grant.delete()

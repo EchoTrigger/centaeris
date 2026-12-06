@@ -8000,9 +8000,9 @@ class WorkspaceAssetAcceptanceTests(TestCase):
         listed = async_to_sync(call_material_tool)(token, "list_materials", {})
         self.assertEqual(listed.status_code, 200, listed.text)
         self.assertEqual([item["inputRef"] for item in listed.json()["result"]["structuredContent"]["items"]], [link.id])
-        pending = async_to_sync(call_material_tool)(token, "read_material", {"input_ref": link.id, "delivery": "content"})
+        pending = async_to_sync(call_material_tool)(token, "read_material", {"input_ref": link.id})
         self.assertEqual(pending.json()["result"]["structuredContent"]["disposition"], "pending")
-        denied = async_to_sync(call_material_tool)(token, "read_material", {"input_ref": "foreign", "delivery": "content"})
+        denied = async_to_sync(call_material_tool)(token, "read_material", {"input_ref": "foreign"})
         self.assertTrue(denied.json()["result"]["isError"])
         self.assertEqual(denied.json()["result"]["content"][0]["text"], "knowledge_input_not_authorized")
         SourceGrant.objects.filter(source=self.source).delete()
@@ -8130,9 +8130,9 @@ class WorkspaceAssetAcceptanceTests(TestCase):
             response = async_to_sync(call_material_tool)(token, name, args)
             self.assertEqual(response.status_code, 200, response.text)
             return response.json()["result"]
-        first = call(tokens[0], "read_material", {"input_ref": link.id, "delivery": "content"})["structuredContent"]["operations"][0]
-        replay = call(tokens[0], "read_material", {"input_ref": link.id, "delivery": "content"})["structuredContent"]["operations"][0]
-        second = call(tokens[1], "read_material", {"input_ref": link.id, "delivery": "content"})["structuredContent"]["operations"][0]
+        first = call(tokens[0], "read_material", {"input_ref": link.id})["structuredContent"]["operations"][0]
+        replay = call(tokens[0], "read_material", {"input_ref": link.id})["structuredContent"]["operations"][0]
+        second = call(tokens[1], "read_material", {"input_ref": link.id})["structuredContent"]["operations"][0]
         self.assertEqual(first, replay)
         self.assertNotEqual(first["operationId"], second["operationId"])
         self.assertEqual(MaterialProcessingTask.objects.count(), 1)
@@ -8292,7 +8292,7 @@ class WorkspaceAssetAcceptanceTests(TestCase):
         self.assertEqual(locator["pageEnd"], 2)
         self.assertNotIn("page", locator)
 
-        searched = search_library_materials(operation_access, scope="attached", input_refs=[link.id],
+        searched = search_library_materials(operation_access, input_refs=[link.id],
                                             query="policy", ranking="relevance", limit=8)
         self.assertEqual(len(searched["hits"]), 1)
         self.assertNotIn("storageKey", json.dumps(searched))
@@ -8309,8 +8309,10 @@ class WorkspaceAssetAcceptanceTests(TestCase):
         from .platform_mcp_auth import issue_credential
         from .test_platform_mcp import call_material_tool
         token = issue_credential(MaterialAccessContext(agent_run.id, authorization.digest, specification, specDigest))["accessToken"]
-        mcp_read = async_to_sync(call_material_tool)(token, "read_material", {"input_ref": link.id, "delivery": "content", "offset": 0, "limit": 20})
-        self.assertEqual(mcp_read.json()["result"]["structuredContent"]["items"], ready["items"])
+        mcp_read = async_to_sync(call_material_tool)(token, "read_material", {"input_ref": link.id, "start_line": 1, "max_lines": 20})
+        item, = mcp_read.json()["result"]["structuredContent"]["items"]
+        for key in ("content", "representationId", "locator", "evidenceSha256", "citationAllowed"):
+            self.assertEqual(item[key], ready["items"][0][key])
         mcp_search = async_to_sync(call_material_tool)(token, "search_materials", {"query": "policy", "limit": 8})
         self.assertEqual(mcp_search.json()["result"]["structuredContent"]["hits"], searched["hits"])
         self.assertEqual(

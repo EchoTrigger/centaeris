@@ -128,7 +128,9 @@ class MaterialReadContractTests(SimpleTestCase):
             locator={"kind": "textSpan", "startByte": 10, "endByte": 12_010,
                      "startLine": 2, "endLine": 2, "pageStart": 2, "pageEnd": 2},
         )
-        representation = SimpleNamespace(processingSpecification_id="sha256:" + "c" * 64)
+        representation = SimpleNamespace(processingSpecification_id="sha256:" + "c" * 64, manifest={
+            "pages": [{"canonicalStartByte": 10, "canonicalEndByte": 12_010, "pageText": {"page": 2}}],
+        })
         result = material_evidence.search_evidence(segment, self.bound, representation, 3)
         self.assertLessEqual(len(result["content"].encode()), material_contract.MAX_SEARCH_SNIPPET_BYTES)
         self.assertEqual(result["locator"]["endByte"], 10 + len(result["content"].encode()))

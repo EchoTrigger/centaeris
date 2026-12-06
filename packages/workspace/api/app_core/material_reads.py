@@ -26,7 +26,7 @@ def read_materials(access: MaterialAccess, input_bindings: list, *, offset=None,
         isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= MAX_READ_LINES
     ):
         raise KnowledgeError("knowledge_read_limit_invalid", 400)
-    representations, missing = _representations(inputs)
+    representations, missing = _representations(inputs, access.spec_digest)
     if missing:
         return {"disposition": "pending", "missing": missing}
     items = [
@@ -40,8 +40,8 @@ def read_materials(access: MaterialAccess, input_bindings: list, *, offset=None,
     }
 
 
-def _representations(inputs: list[BoundInput]):
-    by_id = DerivedRepresentation.objects.in_bulk(
+def _representations(inputs: list[BoundInput], spec_digest: str):
+    by_id = DerivedRepresentation.objects.filter(processingSpecification_id=spec_digest).in_bulk(
         [item.representation_id for item in inputs], field_name="representationId"
     )
     representations = []
@@ -56,6 +56,20 @@ def _representations(inputs: list[BoundInput]):
             require_representation_input(representation, item)
         representations.append(representation)
     return representations, missing
+
+
+def bind_read_window(access, binding):
+    bound, = material_access.bind_inputs(access.agent_run, access.authorization_digest, [binding], access.spec_digest)
+    representation, = _representations([bound], access.spec_digest)[0]
+    return bound, representation
+
+
+def read_bound_window(access, bound, representation, offset, limit):
+    item = _read_representation(bound, representation, offset, limit, full_window=True)
+    return {"item": item, "specification": access.processing_specification, "pageRanges": [
+        [page["canonicalStartByte"], page["canonicalEndByte"], page["pageText"]["page"]]
+        for page in representation.manifest["pages"]
+    ]}
 
 
 def _read_representation(bound: BoundInput, representation, offset: int, limit: int, *, full_window=False) -> dict:
