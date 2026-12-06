@@ -55,14 +55,16 @@ async fn query_loop_prepared_attachment_recovery_retains_initial_and_supplement_
             Arc::new(move |turn, items| materializer.materialize(turn, items, None)),
         )
         .unwrap();
-        let engine = AgentRuntime::new_for_test(
+        let host_tools =
+            ToolLayer::new().with_host_file_reads(Some(("read_material", Arc::new(ImageResolver))));
+        let engine = AgentRuntime::new_for_test_with_tools(
             store.clone(),
+            host_tools,
             AgentRuntimeConfig {
                 enable_prompt_compaction: false,
                 ..Default::default()
             },
-        )
-        .with_model_input_image_resolver(Arc::new(ImageResolver));
+        );
         let mut request = input_run("active-input");
         request.agent_run_identity = Some(input_identity());
         request.initial_input = AgentRunInitialInput::UserInput {

@@ -1039,6 +1039,12 @@ impl ToolLayer {
         self
     }
 
+    pub(crate) fn host_input_image_resolver(
+        &self,
+    ) -> Option<crate::model::prepared_prompt::SharedModelInputImageResolver> {
+        self.runtime_context.host_file_read.as_ref()?.images.clone()
+    }
+
     pub(crate) fn host_file_read_contract(&self) -> Option<&ToolContract> {
         self.runtime_context
             .host_file_read

@@ -341,6 +341,7 @@ impl<
         let tools_port = tools_port
             .with_external_context_store(Arc::new(store.clone()))
             .with_model_input_image_store(Arc::new(store.clone()));
+        let model_input_image_resolver = tools_port.host_input_image_resolver();
         let prompt_compaction_config = PromptCompactionConfig {
             model_context_tokens: config.model_context_tokens,
             model_max_output_tokens: config.model_max_output_tokens,
@@ -363,7 +364,7 @@ impl<
             prompt_compaction_config,
             active_agent_run_sessions: Mutex::new(HashSet::new()),
             lifecycle_hooks: QueryLifecycleHookRuntime::empty(),
-            model_input_image_resolver: None,
+            model_input_image_resolver,
             request_preparation_observer: None,
             config,
             system_prompt,
