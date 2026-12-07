@@ -93,6 +93,9 @@ from .response_schema import (
     ActiveTranscriptAgentRunEnvelope,
     SessionsEnvelope,
     SessionSearchEnvelope,
+    WorkspaceEnvelope,
+    WorkspaceNavigationItem,
+    WorkspaceNavigationItems,
     WorkspacesEnvelope,
     WorkspacePluginEnvelope,
     WorkspacePluginResponse,
@@ -238,6 +241,17 @@ class SessionMetadataRequest(StrictSchema):
     is_unread: bool | None = Field(default=None)
 
 
+class WorkspaceNavigationRequest(StrictSchema):
+    navigation_items: WorkspaceNavigationItems
+
+    @field_validator("navigation_items")
+    @classmethod
+    def unique_navigation_items(cls, value: list[WorkspaceNavigationItem] | None) -> list[WorkspaceNavigationItem] | None:
+        if value is not None and len(value) != len(set(value)):
+            raise ValueError("duplicate_navigation_item")
+        return value
+
+
 class PluginEnablementRequest(StrictSchema):
     enabled: bool
 
@@ -255,6 +269,22 @@ def list_workspaces(request):
         ).filter(workspace__status="active")
     ]
     return {"workspaces": workspaces}
+
+
+@router.patch(
+    "/workspaces/{workspace_id}/navigation",
+    auth=session_auth,
+    response={200: WorkspaceEnvelope} | COMMON_ERROR_RESPONSES,
+)
+def update_workspace_navigation(request, workspace_id: str, payload: WorkspaceNavigationRequest):
+    with transaction.atomic():
+        membership = locked_workspace_membership_for(request.user, workspace_id, allowed_roles=WORKSPACE_ADMIN_ROLES)
+        if membership is None:
+            return Status(403, {"error": "workspace_navigation_forbidden"})
+        workspace = membership.workspace
+        workspace.navigation_items = payload.navigation_items
+        workspace.save(update_fields=["navigation_items", "updatedAt"])
+        return {"workspace": serialize_workspace(workspace, membership.role)}
 
 
 @router.get(

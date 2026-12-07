@@ -13,7 +13,10 @@ import '../../src/globals.css';
 configureApi({ apiBaseUrl: location.origin });
 document.documentElement.dataset.theme = new URLSearchParams(location.search).get('theme') ?? 'light';
 await i18n.changeLanguage('en');
-const workspace = { id: 'workspace', name: 'Navigation fixture', role: 'owner', avatarUrl: null };
+const workspace = {
+  id: 'workspace', name: 'Navigation fixture', role: 'owner', avatarUrl: null,
+  navigationItems: ['inbox', 'myIssues', 'reviews', 'agent', 'library', 'extensions', 'favorites', 'teamHome', 'teamIssues', 'teamProjects', 'teamViews'],
+};
 const user = { id: 'user', email: 'synthetic@example.invalid' };
 const rows = Array.from({ length: 48 }, (_, index) => ({ id: `session-${index}`, workspaceId: workspace.id,
   projectId: index < 4 ? 'project' : null, currentEnvironmentId: null, executionMode: null, title: index === 5 ? `Conversation 5 ${"long title ".repeat(20)}`.trim() : `Conversation ${index}`,

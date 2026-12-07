@@ -321,6 +321,7 @@ class Workspace(models.Model):
     avatar_image = models.BinaryField(null=True, blank=True)
     avatar_digest = models.CharField(max_length=64, blank=True, default="")
     description = models.TextField(blank=True, default="")
+    navigation_items = models.JSONField(null=True, blank=True)
     execution_network = models.CharField(max_length=14, default="disabled",
         choices=[("disabled", "Disabled"), ("publicInternet", "Internet")])
     execution_resources = models.JSONField(default=default_environment_resources)

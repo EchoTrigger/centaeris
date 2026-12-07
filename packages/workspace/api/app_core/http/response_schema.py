@@ -1,4 +1,4 @@
-from typing import Literal
+from typing import Annotated, Literal
 
 from ninja.responses import codes_4xx, codes_5xx
 from pydantic import Field, JsonValue
@@ -12,6 +12,15 @@ COMMON_ERROR_RESPONSES = {
 }
 
 
+WorkspaceNavigationItem = Literal[
+    "inbox", "myIssues", "reviews", "agent", "library", "extensions", "favorites",
+    "teamHome", "teamIssues", "teamProjects", "teamViews", "teamLoops",
+]
+WorkspaceNavigationItems = Annotated[
+    list[WorkspaceNavigationItem], Field(json_schema_extra={"uniqueItems": True})
+] | None
+
+
 class WorkspaceResponse(StrictSchema):
     id: str
     name: str
@@ -19,6 +28,7 @@ class WorkspaceResponse(StrictSchema):
     description: str
     status: str
     role: Literal["owner", "admin", "member"]
+    navigation_items: WorkspaceNavigationItems
 
 
 class WorkspacesEnvelope(StrictSchema):
