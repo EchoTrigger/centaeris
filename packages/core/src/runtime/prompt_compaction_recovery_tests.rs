@@ -1061,8 +1061,8 @@ async fn recovered_compacted_user_replay_keeps_shared_context_beside_its_origina
             session_id,
             "earlier-turn",
             "earlier-run",
-            "message:earlier-turn:assistant",
             "Answer",
+            "done",
             2,
         )
         .unwrap(),
