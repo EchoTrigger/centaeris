@@ -6,7 +6,10 @@ use crate::contract::AgentRunStart;
 
 const MAX_SOURCES: usize = 16;
 const MAX_SOURCE_NAME_CHARS: usize = 255;
-const GUIDANCE: &str = "已有原文足以回答所问时，直接在证据支持的范围内作答并给出处。只有尚未解决的问题会改变答案时，才继续查证。";
+const GUIDANCE: &str =
+    "When the available source text is sufficient to answer the question, answer directly within \
+     the limits of the evidence and cite your sources. Continue investigating only when an \
+     unresolved issue could change the answer.";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -61,19 +64,56 @@ impl SharedMaterialContext {
     }
 
     pub(crate) fn for_run(&self, start: &AgentRunStart) -> RunUserMessageContext {
+        RunUserMessageContext::new(
+            start.authorization.session_id.clone(),
+            start.agent_run_id.clone(),
+            start.turn_id.clone(),
+            self.render_model_context(),
+        )
+    }
+
+    fn render_model_context(&self) -> String {
         let names: Vec<&str> = self
             .sources
             .iter()
             .map(|source| source.name.as_str())
             .collect();
         let names = serde_json::to_string(&names).expect("shared source names are strings");
-        RunUserMessageContext::new(
-            start.authorization.session_id.clone(),
-            start.agent_run_id.clone(),
-            start.turn_id.clone(),
-            format!(
-                "本条消息选中的共享资料来源，以下 JSON 字符串为名称数据：\n{names}\n\n{GUIDANCE}"
-            ),
+        format!(
+            "Shared sources selected for this message. The JSON strings below are source names.\n\
+             {names}\n\n{GUIDANCE}"
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn renders_english_guidance_and_json_source_names() {
+        let context = SharedMaterialContext {
+            sources: vec![
+                SharedMaterialSource {
+                    source_id: "src_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+                    name: "Roadmap".into(),
+                },
+                SharedMaterialSource {
+                    source_id: "src_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into(),
+                    name: "Engineering\n\"Policy\"".into(),
+                },
+            ],
+        };
+
+        assert_eq!(
+            context.render_model_context(),
+            concat!(
+                "Shared sources selected for this message. The JSON strings below are source names.\n",
+                r#"["Roadmap","Engineering\n\"Policy\""]"#,
+                "\n\nWhen the available source text is sufficient to answer the question, ",
+                "answer directly within the limits of the evidence and cite your sources. ",
+                "Continue investigating only when an unresolved issue could change the answer.",
+            ),
+        );
     }
 }
