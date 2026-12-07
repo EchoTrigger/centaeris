@@ -77,6 +77,7 @@ class AuthorizationFlowTests(SimpleTestCase):
         from .runtime_client import build_agent_run_start, build_agent_run_cleanup
         self.run.pk = self.run.id
         self.run.session.purpose = "agentRunApi"
+        self.run.membership_ref = "membership-test"
         self.run.turn_id = "turn-test"
         self.run.prompt = "Generate a document"
         self.run.agent_instructions = ""
@@ -90,8 +91,10 @@ class AuthorizationFlowTests(SimpleTestCase):
         authority = {"environmentId": self.run.environment_id, "controllerId": self.run.id,
             "controllerEpoch": 1, "controllerLeaseDigest": "sha256:" + "a" * 64,
             "controllerPurpose": "execute"}
-        start = build_agent_run_start(self.run, controller_authority=authority, execution_mode="retained")
+        with patch("app_core.shared_source_scope.shared_source_ids_for_run", return_value=()):
+            start = build_agent_run_start(self.run, controller_authority=authority, execution_mode="retained")
         self.assertEqual(start["environmentAuthorization"]["payload"]["executionMode"], "perRun")
+        self.assertNotIn("sharedMaterialContext", start)
         authority["controllerPurpose"] = "cleanup"
         cleanup = build_agent_run_cleanup(self.run, authority, execution_mode="retained")
         self.assertEqual(cleanup["environmentAuthorization"]["payload"]["executionMode"], "perRun")
