@@ -2721,6 +2721,7 @@ fn restore_active_runtime_snapshot(
     }
 
     let mut admitted_driver_ids = HashSet::new();
+    let mut admitted_user_ids = Vec::new();
     for event in active.iter().filter(|event| {
         matches!(
             event.event_type,
@@ -2735,6 +2736,7 @@ fn restore_active_runtime_snapshot(
                 expected_session_id,
                 &required_event_turn_id(event)?,
             ));
+            admitted_user_ids.push(message_id.clone());
         }
         if let Some(message) = snapshot
             .messages
@@ -2796,6 +2798,14 @@ fn restore_active_runtime_snapshot(
             );
         }
     }
+    crate::model::prompt::compaction::restore_user_replay_lineage(
+        expected_session_id,
+        &mut snapshot.messages,
+        admitted_driver_ids
+            .iter()
+            .chain(&admitted_user_ids)
+            .map(String::as_str),
+    );
     host_event_input::restore_origins(
         &mut snapshot,
         &projection.host_event_inputs,

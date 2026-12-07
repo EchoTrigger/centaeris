@@ -86,10 +86,61 @@ pub struct ApiModelClient {
     shared_material_context: Option<SharedMaterialDispatch>,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
 struct SharedMaterialDispatch {
     context_digest: String,
     lease_owner: String,
+}
+
+pub(crate) const SHARED_MATERIAL_CONTEXT_AUTHORITY_DENIED: &str =
+    "shared_material_context_authority_denied";
+
+#[derive(Clone, Copy)]
+pub(crate) struct SharedMaterialCheck<'a> {
+    client: &'a ApiModelClient,
+    dispatch: &'a SharedMaterialDispatch,
+}
+
+impl SharedMaterialCheck<'_> {
+    pub(crate) async fn authorize(self) -> bool {
+        let client = self.client;
+        let url = format!(
+            "{}/internal/model-runs/shared-material-context/validate",
+            client.api_internal_url.trim_end_matches('/')
+        );
+        client
+            .client
+            .post(url)
+            .header("X-Internal-Token", &client.internal_api_token)
+            .timeout(std::time::Duration::from_secs(10))
+            .json(&serde_json::json!({
+                "schema": "runtime.shared_material_context.validate.v1",
+                "agentRunId": client.agent_run_id,
+                "authorizationRef": client.authorization_ref,
+                "authorizationDigest": client.authorization_digest,
+                "leaseOwner": self.dispatch.lease_owner,
+                "contextDigest": self.dispatch.context_digest,
+            }))
+            .send()
+            .await
+            .is_ok_and(|response| response.status() == reqwest::StatusCode::NO_CONTENT)
+    }
+}
+
+pub(crate) fn shared_material_context_denied(provider_attempts: u32) -> ModelClientError {
+    let failure = HostedModelFailure {
+        schema: "hosted.model.failure.v1".into(),
+        reason_type: SHARED_MATERIAL_CONTEXT_AUTHORITY_DENIED.into(),
+        http_status: None,
+        provider_attempts,
+        retry_exhausted: false,
+    };
+    let mut error =
+        ModelClientError::new(ModelClientErrorKind::AuthFailed, failure.encoded(), false)
+            .with_provider_attempts(provider_attempts);
+    error.provider_code = Some(failure.reason_type);
+    error
 }
 
 pub struct ApiModelClientConfig {
@@ -148,69 +199,25 @@ impl ApiModelClient {
     fn shared_material_dispatch(
         &self,
         request: &ModelClientRequest,
-    ) -> Result<Option<&SharedMaterialDispatch>, ModelClientError> {
-        if !request
-            .prepared_prompt
-            .messages
-            .iter()
-            .any(|message| RunUserMessageContext::is_context_message_id(&message.message_id))
-        {
-            return Ok(None);
+    ) -> Result<Option<SharedMaterialCheck<'_>>, ModelClientError> {
+        let mut reserved =
+            request.prepared_prompt.messages.iter().filter(|message| {
+                RunUserMessageContext::is_context_message_id(&message.message_id)
+            });
+        match (reserved.next(), reserved.next()) {
+            (None, _) => Ok(None),
+            (Some(_), None) => self
+                .shared_material_context
+                .as_ref()
+                .map(|dispatch| {
+                    Some(SharedMaterialCheck {
+                        client: self,
+                        dispatch,
+                    })
+                })
+                .ok_or_else(|| shared_material_context_denied(0)),
+            (Some(_), Some(_)) => Err(shared_material_context_denied(0)),
         }
-        self.shared_material_context
-            .as_ref()
-            .map(Some)
-            .ok_or_else(|| {
-                ModelClientError::new(
-                    ModelClientErrorKind::AuthFailed,
-                    "shared material context is unbound",
-                    false,
-                )
-            })
-    }
-
-    async fn validate_shared_material_dispatch(
-        &self,
-        dispatch: Option<&SharedMaterialDispatch>,
-        provider_attempts: u32,
-    ) -> Result<(), ModelClientError> {
-        let Some(dispatch) = dispatch else {
-            return Ok(());
-        };
-        let url = format!(
-            "{}/internal/model-runs/shared-material-context/validate",
-            self.api_internal_url.trim_end_matches('/')
-        );
-        let result = self
-            .client
-            .post(url)
-            .header("X-Internal-Token", &self.internal_api_token)
-            .timeout(std::time::Duration::from_secs(10))
-            .json(&serde_json::json!({
-                "schema": "runtime.shared_material_context.validate.v1",
-                "agentRunId": self.agent_run_id,
-                "authorizationRef": self.authorization_ref,
-                "authorizationDigest": self.authorization_digest,
-                "leaseOwner": dispatch.lease_owner,
-                "contextDigest": dispatch.context_digest,
-            }))
-            .send()
-            .await;
-        if result.is_ok_and(|response| response.status() == reqwest::StatusCode::NO_CONTENT) {
-            return Ok(());
-        }
-        let failure = HostedModelFailure {
-            schema: "hosted.model.failure.v1".to_string(),
-            reason_type: "shared_material_context_authority_denied".to_string(),
-            http_status: None,
-            provider_attempts,
-            retry_exhausted: false,
-        };
-        let mut error =
-            ModelClientError::new(ModelClientErrorKind::AuthFailed, failure.encoded(), false)
-                .with_provider_attempts(provider_attempts);
-        error.provider_code = Some(failure.reason_type);
-        Err(error)
     }
 
     fn retry_limit(&self, request: &ModelClientRequest) -> u32 {
@@ -253,6 +260,7 @@ impl ApiModelClient {
     fn model_run_request<'a>(
         &'a self,
         request: &'a ModelClientRequest,
+        dispatch: Option<SharedMaterialCheck<'a>>,
     ) -> Result<ModelRunRequest<'a>, ModelClientError> {
         Ok(ModelRunRequest {
             schema: "api.model.run.v1",
@@ -263,6 +271,7 @@ impl ApiModelClient {
             thinking_mode: self.thinking_mode.as_deref(),
             max_output_tokens: self.prepared_prompt_max_output_tokens(request)?,
             prepared_prompt: &request.prepared_prompt,
+            shared_material_context: dispatch.map(|binding| binding.dispatch),
         })
     }
 
@@ -270,8 +279,9 @@ impl ApiModelClient {
         &self,
         request: &ModelClientRequest,
         attempt: u32,
+        dispatch: Option<SharedMaterialCheck<'_>>,
     ) -> Result<ModelClientResponse, ModelClientError> {
-        let model_run_request = self.model_run_request(request)?;
+        let model_run_request = self.model_run_request(request, dispatch)?;
         let mut observation = self.timings.model_http(&request.turn_id, attempt, false);
         let result = self
             .call_api_response(model_run_request, &mut observation)
@@ -352,11 +362,12 @@ impl ApiModelClient {
         let dispatch = self.shared_material_dispatch(request)?;
         let max_retries = self.retry_limit(request);
         for retry in 0..=max_retries {
-            self.validate_shared_material_dispatch(dispatch, retry)
-                .await?;
             let result = match &self.native {
-                Some(client) => client.generate(request).await,
-                None => self.call_api(request, retry.saturating_add(1)).await,
+                Some(client) => client.generate(request, dispatch).await,
+                None => {
+                    self.call_api(request, retry.saturating_add(1), dispatch)
+                        .await
+                }
             };
             match result {
                 Ok(mut response) => {
@@ -364,6 +375,11 @@ impl ApiModelClient {
                     return Ok(response);
                 }
                 Err(mut error) => {
+                    if error.provider_code.as_deref()
+                        == Some(SHARED_MATERIAL_CONTEXT_AUTHORITY_DENIED)
+                    {
+                        return Err(shared_material_context_denied(retry));
+                    }
                     error.provider_attempts = retry.saturating_add(1);
                     if !error.retryable || retry == max_retries {
                         finish_hosted_failure(&mut error, retry == max_retries);
@@ -389,8 +405,9 @@ impl ApiModelClient {
         request: &ModelClientRequest,
         sink: &mut (dyn FnMut(ModelClientStreamEvent) + Send),
         attempt: u32,
+        dispatch: Option<SharedMaterialCheck<'_>>,
     ) -> Result<ModelClientResponse, ModelClientError> {
-        let model_run_request = self.model_run_request(request)?;
+        let model_run_request = self.model_run_request(request, dispatch)?;
         let mut observation = self.timings.model_http(&request.turn_id, attempt, true);
         let result = self
             .call_api_stream_response(
@@ -634,8 +651,6 @@ impl ApiModelClient {
         let dispatch = self.shared_material_dispatch(request)?;
         let max_retries = self.retry_limit(request);
         for retry in 0..=max_retries {
-            self.validate_shared_material_dispatch(dispatch, retry)
-                .await?;
             let mut attempt_has_visible_content = false;
             let mut attempt_has_reasoning = false;
             let result = {
@@ -651,10 +666,19 @@ impl ApiModelClient {
                     sink(event);
                 };
                 match &self.native {
-                    Some(client) => client.generate_stream(request, &mut attempt_sink).await,
-                    None => {
-                        self.call_api_stream(request, &mut attempt_sink, retry.saturating_add(1))
+                    Some(client) => {
+                        client
+                            .generate_stream(request, &mut attempt_sink, dispatch)
                             .await
+                    }
+                    None => {
+                        self.call_api_stream(
+                            request,
+                            &mut attempt_sink,
+                            retry.saturating_add(1),
+                            dispatch,
+                        )
+                        .await
                     }
                 }
             };
@@ -664,6 +688,11 @@ impl ApiModelClient {
                     return Ok(response);
                 }
                 Err(mut error) => {
+                    if error.provider_code.as_deref()
+                        == Some(SHARED_MATERIAL_CONTEXT_AUTHORITY_DENIED)
+                    {
+                        return Err(shared_material_context_denied(retry));
+                    }
                     error.provider_attempts = retry.saturating_add(1);
                     if !error.retryable || retry == max_retries {
                         finish_hosted_failure(&mut error, retry == max_retries);
@@ -899,7 +928,10 @@ pub(super) fn hosted_model_failure(error: &str) -> Option<HostedModelFailure> {
     let failure: HostedModelFailure = serde_json::from_str(json).ok()?;
     (failure.schema == "hosted.model.failure.v1"
         && canonical_failure_reason(&failure.reason_type)
-        && failure.provider_attempts > 0
+        && (failure.provider_attempts > 0
+            || (failure.reason_type == SHARED_MATERIAL_CONTEXT_AUTHORITY_DENIED
+                && failure.http_status.is_none()
+                && !failure.retry_exhausted))
         && failure
             .http_status
             .is_none_or(|status| (400..=599).contains(&status)))
@@ -986,6 +1018,9 @@ fn hosted_model_error(failure: ModelStreamFailure) -> Result<ModelClientError, M
             "invalid api model failure",
             false,
         ));
+    }
+    if failure.reason_type == SHARED_MATERIAL_CONTEXT_AUTHORITY_DENIED {
+        return Ok(shared_material_context_denied(0));
     }
     let (kind, retryable) = match failure.reason_type.as_str() {
         "incomplete_output_token_limit" | "incomplete_response" => {
@@ -1092,6 +1127,8 @@ struct ModelRunRequest<'a> {
     thinking_mode: Option<&'a str>,
     max_output_tokens: u32,
     prepared_prompt: &'a PreparedPromptV1,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    shared_material_context: Option<&'a SharedMaterialDispatch>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1802,7 +1839,7 @@ mod tests {
         let request = model_request();
         let value = serde_json::to_value(
             client
-                .model_run_request(&request)
+                .model_run_request(&request, None)
                 .expect("model run request"),
         )
         .expect("serialize model run request");
@@ -1828,7 +1865,7 @@ mod tests {
         );
         let model_request = model_request();
         let request = client
-            .model_run_request(&model_request)
+            .model_run_request(&model_request, None)
             .expect("request-local output limit below model capability is valid");
         assert_eq!(request.max_output_tokens, 1_024);
         assert_eq!(request.thinking_mode, Some("high"));
@@ -1838,7 +1875,7 @@ mod tests {
     fn model_run_wire_body_rejects_output_limit_above_model_capability() {
         let client = model_client("http://localhost".to_string(), None, 512);
         let error = client
-            .model_run_request(&model_request())
+            .model_run_request(&model_request(), None)
             .expect_err("output limit above model capability must fail");
         assert_eq!(error.kind, ModelClientErrorKind::InvalidRequest);
         assert!(error.message.contains("output limit exceeded"));
@@ -2150,61 +2187,45 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn shared_material_dispatch_revalidates_before_each_provider_attempt() {
-        for streaming in [false, true] {
+    async fn relay_shared_material_dispatch_carries_the_binding_and_counts_only_provider_attempts()
+    {
+        for (streaming, provider_attempts) in [(false, 0), (true, 0), (false, 1), (true, 1)] {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let address = listener.local_addr().unwrap();
             let server = tokio::spawn(async move {
-                for (schema, status, body) in [
-                    (
-                        "runtime.shared_material_context.validate.v1",
-                        "204 No Content",
-                        String::new(),
-                    ),
-                    (
-                        "api.model.run.v1",
-                        if streaming {
-                            "200 OK"
-                        } else {
-                            "502 Bad Gateway"
-                        },
-                        {
-                            let body = serde_json::json!({
-                                "schema": "api.model.stream.v1", "type": "error",
-                                "reasonType": "provider_rate_limited", "httpStatus": 429,
-                            });
-                            if streaming {
-                                format!("data: {body}\n\n")
-                            } else {
-                                serde_json::json!({
-                                "error": "model_run_failed", "reasonType": "provider_rate_limited",
-                                "httpStatus": 429,
-                            }).to_string()
-                            }
-                        },
-                    ),
-                    (
-                        "runtime.shared_material_context.validate.v1",
-                        "409 Conflict",
-                        String::new(),
-                    ),
-                ] {
+                for attempt in 0..=provider_attempts {
                     let (mut stream, _) =
                         tokio::time::timeout(std::time::Duration::from_secs(5), listener.accept())
                             .await
                             .unwrap()
                             .unwrap();
                     let request = read_http_request(&mut stream).await;
-                    assert_eq!(request["schema"], schema);
-                    if schema == "runtime.shared_material_context.validate.v1" {
-                        assert_eq!(request["contextDigest"], "sha256:projection");
-                        assert_eq!(request["authorizationRef"], "authorization-1");
-                        assert_eq!(request["leaseOwner"], "worker:current:owner");
-                    }
-                    let content_type = if streaming {
-                        "text/event-stream"
+                    assert_eq!(request["schema"], "api.model.run.v1");
+                    assert_eq!(
+                        request["sharedMaterialContext"]["contextDigest"],
+                        "sha256:projection"
+                    );
+                    assert_eq!(request["authorizationRef"], "authorization-1");
+                    assert_eq!(
+                        request["sharedMaterialContext"]["leaseOwner"],
+                        "worker:current:owner"
+                    );
+                    let (reason, http_status) = if attempt == provider_attempts {
+                        (SHARED_MATERIAL_CONTEXT_AUTHORITY_DENIED, None)
                     } else {
-                        "application/json"
+                        ("provider_rate_limited", Some(429))
+                    };
+                    let (status, content_type, body) = if streaming {
+                        let event = serde_json::json!({
+                            "schema": "api.model.stream.v1", "type": "error",
+                            "reasonType": reason, "httpStatus": http_status,
+                        });
+                        ("200 OK", "text/event-stream", format!("data: {event}\n\n"))
+                    } else {
+                        let failure = serde_json::json!({
+                            "error": "model_run_failed", "reasonType": reason, "httpStatus": http_status,
+                        });
+                        ("502 Bad Gateway", "application/json", failure.to_string())
                     };
                     let response = format!(
                         "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -2235,11 +2256,13 @@ mod tests {
             };
             let error = result.unwrap_err();
             assert_eq!(error.kind, ModelClientErrorKind::AuthFailed);
-            assert_eq!(error.provider_attempts, 1);
+            assert_eq!(error.provider_attempts, provider_attempts);
             assert!(!error.retryable);
+            let failure = hosted_model_failure(&error.message).unwrap();
+            assert_eq!(failure.provider_attempts, provider_attempts);
             assert_eq!(
-                hosted_model_failure(&error.message).unwrap().reason_type,
-                "shared_material_context_authority_denied"
+                failure.reason_type,
+                SHARED_MATERIAL_CONTEXT_AUTHORITY_DENIED
             );
             server.await.unwrap();
         }

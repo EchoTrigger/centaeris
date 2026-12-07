@@ -32,7 +32,7 @@ from app_core.models import (
     validate_model_endpoint,
 )
 from app_core.model_adapter.common import PREPARED_PROMPT_FIELDS
-from app_core.model_adapter.common import model_database_call
+from app_core.model_adapter.common import model_database_call, model_database_operation
 from app_core.runtime_contract import (
     MODEL_RUN_SCHEMA,
     agent_run_binding_matches,
@@ -52,6 +52,8 @@ from .stream_response import OwnedAsyncStreamingHttpResponse
 
 router = Router(tags=["internal"], by_alias=True)
 MODEL_RUN_MAX_BODY_BYTES = 128 * 1024 * 1024
+SHARED_MATERIAL_CONTEXT_MESSAGE_ID = re.compile(r"evt_v1_run-user-message-context:sha256:[0-9a-f]{64}")
+SHARED_MATERIAL_CONTEXT_AUTHORITY_DENIED = "shared_material_context_authority_denied"
 NATIVE_MODEL_GRANT_FIELDS = (
     "agentRunId", "authorizationRef", "authorizationDigest", "leaseOwner", "providerId",
 )
@@ -86,7 +88,6 @@ def _active_model_execution_lease(run, digest, lease_owner):
     include_in_schema=False,
 )
 def validate_shared_material_context(request):
-    denied = {"error": "shared_material_context_authority_denied"}
     fields = {"schema", "agentRunId", "authorizationRef", "authorizationDigest", "leaseOwner", "contextDigest"}
     try:
         raw = request.read(4097)
@@ -105,21 +106,32 @@ def validate_shared_material_context(request):
     except ValueError:
         return JsonResponse({"error": "shared_material_context_request_invalid"}, status=400)
 
+    if not _shared_material_context_is_authorized(
+        body["agentRunId"], body["authorizationRef"], body["authorizationDigest"],
+        body["leaseOwner"], body["contextDigest"],
+    ):
+        return JsonResponse({"error": SHARED_MATERIAL_CONTEXT_AUTHORITY_DENIED}, status=409)
+    return HttpResponse(status=204, headers={"Cache-Control": "no-store"})
+
+
+def _shared_material_context_is_authorized(
+    agent_run_id, authorization_ref, authorization_digest, lease_owner, context_digest,
+):
     authorization = AgentRunAuthorization.objects.select_related(
         "agent_run__session", "agent_run__environment",
-    ).filter(id=body["authorizationRef"], agent_run_id=body["agentRunId"],
-             digest=body["authorizationDigest"]).first()
+    ).filter(id=authorization_ref, agent_run_id=agent_run_id,
+             digest=authorization_digest).first()
     if authorization is None:
-        return JsonResponse(denied, status=409)
+        return False
     run = authorization.agent_run
     environment = run.environment
     if (run.session.purpose != "interactive" or run.app_delegation_id
             or run.status not in {"queued", "running"} or run.preAdmissionCancelledAt is not None
             or run.session.deletedAt is not None or run.session.current_environment_id != environment.pk
             or environment.controller_run_id != run.pk or environment.controller_purpose != "execute"
-            or environment.controller_released or environment.controller_lease_owner != body["leaseOwner"]
+            or environment.controller_released or environment.controller_lease_owner != lease_owner
             or authorization.payload.get("id") != authorization.pk):
-        return JsonResponse(denied, status=409)
+        return False
     try:
         _validate_agent_run_binding(run)
         _verify_authorization_digest_signature(
@@ -127,12 +139,42 @@ def validate_shared_material_context(request):
             authorization.signature, schema=authorization.payload["schema"],
         )
     except (RuntimeError, ValueError):
-        return JsonResponse(denied, status=409)
+        return False
     context = shared_material_context(run)
-    if (context is None or shared_material_context_digest(context) != body["contextDigest"]
-            or not _active_model_execution_lease(run, authorization.digest, body["leaseOwner"])):
-        return JsonResponse(denied, status=409)
-    return HttpResponse(status=204, headers={"Cache-Control": "no-store"})
+    if (context is None or shared_material_context_digest(context) != context_digest
+            or not _active_model_execution_lease(run, authorization.digest, lease_owner)):
+        return False
+    return True
+
+
+def _shared_material_dispatch(model_run, binding):
+    @model_database_operation
+    def authorize():
+        if not _shared_material_context_is_authorized(
+            model_run["agentRunId"], model_run["authorizationRef"], model_run["authorizationDigest"],
+            binding["leaseOwner"], binding["contextDigest"],
+        ):
+            raise ModelProviderError(SHARED_MATERIAL_CONTEXT_AUTHORITY_DENIED)
+    return authorize
+
+
+def _valid_shared_material_binding(body, messages):
+    contexts = [
+        message for message in messages if isinstance(message, dict)
+        and isinstance(message.get("messageId"), str)
+        and SHARED_MATERIAL_CONTEXT_MESSAGE_ID.fullmatch(message["messageId"])
+    ]
+    if not contexts:
+        return "sharedMaterialContext" not in body
+    binding = body.get("sharedMaterialContext")
+    if (len(contexts) != 1 or contexts[0].get("role") != "user"
+            or not isinstance(binding, dict) or set(binding) != {"leaseOwner", "contextDigest"}):
+        return False
+    try:
+        require_sha256("contextDigest", binding["contextDigest"])
+        return _valid_execution_lease_owner(binding["leaseOwner"])
+    except ValueError:
+        return False
 
 
 def _native_model_grant_request(raw_body):
@@ -316,9 +358,11 @@ async def model_runs(request):
     model_config_ref = prepared
     agent_run_id = str(body["agentRunId"])
     bind_agent_run(agent_run_id)
+    binding = body.pop("sharedMaterialContext", None)
+    dispatch = {"before_dispatch": _shared_material_dispatch(body, binding)} if binding else {}
     if request.headers.get("Accept") == "text/event-stream":
         response = OwnedAsyncStreamingHttpResponse(
-            _model_stream_response(stream_model_async(agent_run_id, model_config_ref, body)),
+            _model_stream_response(stream_model_async(agent_run_id, model_config_ref, body, **dispatch)),
             content_type="text/event-stream",
         )
         response["Cache-Control"] = "no-cache"
@@ -331,6 +375,7 @@ async def model_runs(request):
             model_config_ref=model_config_ref,
             request_body=body,
             cancel_event=cancel_event,
+            **dispatch,
         )
     except ModelConfig.DoesNotExist:
         return JsonResponse({"error": "model_not_found"}, status=404)
@@ -368,6 +413,7 @@ def _validate_model_run(body):
         "authorizationDigest",
         "maxOutputTokens",
         "preparedPrompt",
+        "sharedMaterialContext",
     }
     unexpected_model_run_fields = sorted(set(body) - allowed_model_run_fields)
     if unexpected_model_run_fields:
@@ -465,6 +511,8 @@ def _validate_model_run(body):
             {"error": "prepared_prompt_messages_invalid"},
             status=400,
         )
+    if not _valid_shared_material_binding(body, prepared_prompt["messages"]):
+        return JsonResponse({"error": "shared_material_context_binding_invalid"}, status=400)
     if prepared_prompt.get("maxOutputTokens") != max_output_tokens:
         return JsonResponse(
             {"error": "prepared_prompt_output_limit_mismatch"},

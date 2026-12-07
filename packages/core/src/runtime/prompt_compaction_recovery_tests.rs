@@ -1019,3 +1019,206 @@ async fn query_loop_manual_compaction_preserves_its_bool_contract_without_automa
         "manual compaction must preserve a newer snapshot written after its fact commit",
     );
 }
+
+#[tokio::test]
+async fn recovered_compacted_user_replay_keeps_shared_context_beside_its_original() {
+    struct RunReplayDriver;
+
+    impl AsyncGenerateDriver for RunReplayDriver {
+        fn durable_agent_run_id(&self) -> Option<&str> {
+            Some("current-run")
+        }
+
+        fn generate_next_async<'a>(
+            &'a self,
+            request: &'a GenerateDriverRequest,
+        ) -> GenerateDriverFuture<'a, GenerateDriverOutcome> {
+            TestPromptCompactionAsyncDriver.generate_next_async(request)
+        }
+
+        fn generate_prompt_compaction_summary_async<'a>(
+            &'a self,
+            request: &'a ModelCompactionSummaryCandidateRequest,
+        ) -> GenerateDriverPromptCompactionFuture<'a> {
+            TestPromptCompactionAsyncDriver.generate_prompt_compaction_summary_async(request)
+        }
+    }
+
+    let (session_id, run, turn) = ("replayed-material", "current-run", "initial-turn");
+    let user = "Repeat exactly this question.";
+    let context = "Source selected for the current opening question.";
+    let mut records = crate::session::started_agent_run_records(
+        session_id,
+        "earlier-turn",
+        "earlier-run",
+        user,
+        1,
+    )
+    .unwrap()
+    .to_vec();
+    records.push(
+        crate::session::sealed_assistant_message_record(
+            session_id,
+            "earlier-turn",
+            "earlier-run",
+            "message:earlier-turn:assistant",
+            "Answer",
+            2,
+        )
+        .unwrap(),
+    );
+    records.push(
+        crate::session::completed_agent_run_record(
+            session_id,
+            "earlier-turn",
+            "earlier-run",
+            "final_response",
+            3,
+        )
+        .unwrap(),
+    );
+    records
+        .extend(crate::session::started_agent_run_records(session_id, turn, run, user, 4).unwrap());
+    records.push(
+        crate::session::turn_supplement_record(
+            session_id,
+            "steer-turn",
+            run,
+            "steer-1",
+            "Follow this later clarification.",
+            5,
+        )
+        .unwrap(),
+    );
+    let mut session = restore_runtime_snapshot_from_session_records(session_id, &records).unwrap();
+    let handler = MessageHandler::new(MessageHandlerConfig::default());
+    for call in ["large-old-a", "large-old-b"] {
+        append_prompt_test_tool_group(&handler, &mut session, &[call]);
+        session.messages.last_mut().unwrap().content =
+            "confirmed closed historical evidence ".repeat(700);
+    }
+    append_prompt_test_tool_group(&handler, &mut session, &["latest"]);
+    records.extend(recovery_tool_facts(&session, run));
+    handler.refresh_context_window(&mut session);
+    let store = AgentRuntimeTestStore::new();
+    let manager = SessionManager::new(store.clone());
+    manager.save_session(&session).unwrap();
+
+    let mut config = large_context_compaction_config();
+    config.run_user_message_context = Some(RunUserMessageContext::new(
+        session_id.into(),
+        run.into(),
+        turn.into(),
+        context.into(),
+    ));
+    let engine = AgentRuntime::new_for_test(store, config.clone());
+    let mut continuation = TurnInput::ToolContinuation {
+        objective: "continue".into(),
+    };
+    let prepared = engine
+        .build_generate_driver_request_with_async_driver_and_runtime_scope(
+            session_id,
+            "compacted-turn",
+            &mut continuation,
+            10,
+            PromptCompactionScopeV1::main(),
+            None,
+            None,
+            &RunReplayDriver,
+            None,
+        )
+        .await
+        .unwrap();
+    let saved = manager.load_or_create_session(session_id).unwrap();
+    let replay_for = |source_id: &str| {
+        saved
+            .context_window
+            .iter()
+            .find(|message| {
+                crate::model::prompt::compaction::user_replay_source(message) == Some(source_id)
+            })
+            .expect("compaction kept the source only as a replay")
+            .message_id
+            .as_str()
+    };
+    let earlier_replay = replay_for("message:earlier-turn:user");
+    let current_replay = replay_for("message:initial-turn:user");
+    let messages = &prepared.prepared_prompt.messages;
+    assert!(messages
+        .iter()
+        .all(|message| message.message_id != "message:initial-turn:user"));
+    assert!(messages
+        .iter()
+        .any(|message| message.message_id == earlier_replay && message.content == user));
+    let current = messages
+        .iter()
+        .position(|message| message.message_id == current_replay)
+        .unwrap();
+    assert_eq!(messages[current - 1].content, context);
+    assert_eq!(messages[current].content, user);
+    let request = ModelClientRequest {
+        session_id: prepared.session_id.clone(),
+        turn_id: prepared.turn_id.clone(),
+        loop_index: prepared.loop_index,
+        provider_prompt_cache_key: prepared.provider_prompt_cache_key.clone(),
+        provider_prompt_cache_retention: prepared.provider_prompt_cache_retention.clone(),
+        system_prompt_manifest_json: prepared.system_prompt_manifest_json.clone(),
+        compression_stats_json: prepared.compression_stats_json.clone(),
+        context_token_estimate: prepared.context_token_estimate,
+        prepared_prompt: prepared.prepared_prompt,
+        session_config: ModelSessionConfig::default(),
+    };
+    let started = ModelRequestStartedV1::from_request(
+        ModelRequestPurposeV1::Main,
+        &request,
+        prepared.observations,
+        engine
+            .agent_composition_environment()
+            .unwrap()
+            .resolve_request(&request)
+            .unwrap(),
+    )
+    .unwrap();
+    records.extend(canonical_model_request_started_records(run, &started, 100).unwrap());
+    let recovered =
+        crate::session::recovery::recover_session_records(session_id, &records).unwrap();
+    assert!(recovered
+        .snapshot
+        .messages
+        .iter()
+        .all(|message| message.content != context));
+    let reopened_store = AgentRuntimeTestStore::new();
+    SessionManager::new(reopened_store.clone())
+        .save_session(&recovered.snapshot)
+        .unwrap();
+    config.enable_prompt_compaction = false;
+    let reopened = AgentRuntime::new_for_test(reopened_store, config);
+    let continued = reopened
+        .build_generate_driver_request_with_async_driver_and_runtime_scope(
+            session_id,
+            "recovered-turn",
+            &mut continuation,
+            11,
+            PromptCompactionScopeV1::main(),
+            None,
+            None,
+            &RunReplayDriver,
+            None,
+        )
+        .await
+        .unwrap();
+    let messages = continued.prepared_prompt.messages;
+    let current = messages
+        .iter()
+        .position(|message| message.message_id == current_replay)
+        .unwrap();
+    assert_eq!(messages[current - 1].content, context);
+    assert_eq!(messages[current].content, user);
+    assert_eq!(
+        messages
+            .iter()
+            .filter(|message| message.content == context)
+            .count(),
+        1
+    );
+}

@@ -1,8 +1,9 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 use crate::model::prepared_prompt::{estimate_projected_message_tokens, estimate_text_tokens};
 use crate::model::{
@@ -1202,6 +1203,68 @@ pub(crate) fn user_replay_source(message: &ChatMessage) -> Option<&str> {
         .map(String::as_str)
 }
 
+const USER_REPLAY_ID_MARKER: &str = ":user_replay:";
+
+fn user_replay_source_digest(source_id: &str) -> String {
+    format!("{:x}", Sha256::digest(source_id.as_bytes()))
+}
+
+fn user_replay_metadata(compaction_id: String, source_id: String) -> JsonMap {
+    JsonMap::from([
+        ("kind".into(), USER_REPLAY_KIND.into()),
+        ("schema".into(), USER_REPLAY_SCHEMA.into()),
+        ("compaction_id".into(), compaction_id),
+        ("source_message_id".into(), source_id),
+        (
+            runtime_metadata_keys::MESSAGE_SEMANTIC_KIND.into(),
+            "user_request".into(),
+        ),
+    ])
+}
+
+pub(crate) fn restore_user_replay_lineage<'a>(
+    session_id: &str,
+    messages: &mut [ChatMessage],
+    original_ids: impl Iterator<Item = &'a str>,
+) {
+    let session_prefix = format!("msg:{session_id}:");
+    let mut replays = messages
+        .iter_mut()
+        .filter_map(|message| {
+            if message.role != MessageRole::User {
+                return None;
+            }
+            let (suffix, digest) = message
+                .message_id
+                .strip_prefix(&session_prefix)?
+                .rsplit_once(USER_REPLAY_ID_MARKER)?;
+            let (turn, recorded_at) = suffix.rsplit_once(':')?;
+            if turn.is_empty() || recorded_at.parse::<TimestampMs>().is_err() || digest.len() != 64
+            {
+                return None;
+            }
+            Some((
+                format!("prompt_compaction:{suffix}"),
+                digest.to_owned(),
+                message,
+            ))
+        })
+        .peekable();
+    if replays.peek().is_none() {
+        return;
+    }
+    let admitted = original_ids
+        .map(|id| (user_replay_source_digest(id), id))
+        .collect::<HashMap<_, _>>();
+    for (compaction_id, digest, message) in replays {
+        if let Some(source_id) = admitted.get(&digest) {
+            message
+                .metadata
+                .extend(user_replay_metadata(compaction_id, (*source_id).to_owned()));
+        }
+    }
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "replay selection keeps source and identity inputs explicit"
@@ -1239,23 +1302,16 @@ fn select_user_replay_messages(
     selected.reverse();
     let replay_messages = selected
         .into_iter()
-        .enumerate()
-        .map(|(index, (source, _))| {
-            let mut metadata = JsonMap::new();
-            metadata.insert("kind".to_string(), USER_REPLAY_KIND.to_string());
-            metadata.insert("schema".to_string(), USER_REPLAY_SCHEMA.to_string());
-            metadata.insert("compaction_id".to_string(), compaction_id.to_string());
-            metadata.insert("source_message_id".to_string(), source.message_id.clone());
-            metadata.insert(
-                runtime_metadata_keys::MESSAGE_SEMANTIC_KIND.to_string(),
-                "user_request".to_string(),
-            );
+        .map(|(source, _)| {
+            let digest = user_replay_source_digest(&source.message_id);
             ChatMessage {
-                message_id: format!("msg:{session_id}:{compaction_id_suffix}:user_replay:{index}"),
+                message_id: format!(
+                    "msg:{session_id}:{compaction_id_suffix}{USER_REPLAY_ID_MARKER}{digest}"
+                ),
                 role: MessageRole::User,
                 content: source.content.clone(),
                 created_at_ms: recorded_at_ms,
-                metadata,
+                metadata: user_replay_metadata(compaction_id.to_owned(), source.message_id.clone()),
             }
         })
         .collect();

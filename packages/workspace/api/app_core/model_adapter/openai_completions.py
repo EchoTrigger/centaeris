@@ -129,10 +129,12 @@ def _completion_request(model, request_body):
     return payload, _is_gemini(model)
 
 
-def call_open_ai_completions(model: ModelConfig, request_body: dict) -> dict:
+def call_open_ai_completions(model: ModelConfig, request_body: dict, *, before_dispatch=None) -> dict:
     client = open_ai_completions_client(model, request_body)
     try:
         request, gemini = _completion_request(model, request_body)
+        if before_dispatch is not None:
+            before_dispatch()
         return parse_open_ai_completions_response(
             model_payload(
                 client.chat.completions.create(**request)
@@ -153,6 +155,8 @@ async def stream_open_ai_completions(
     request_body: dict,
     result_holder: dict,
     encode_event,
+    *,
+    before_dispatch=None,
 ):
     text_parts = []
     reasoning_parts = []
@@ -165,6 +169,8 @@ async def stream_open_ai_completions(
         request, gemini = await sync_to_async(_completion_request, thread_sensitive=True)(model, request_body)
         request = request | {"stream": True}
         request["stream_options"] = {"include_usage": True}
+        if before_dispatch is not None:
+            await sync_to_async(before_dispatch, thread_sensitive=True)()
         stream = await client.chat.completions.create(**request)
         async for raw_chunk in stream:
             chunk = model_payload(raw_chunk)

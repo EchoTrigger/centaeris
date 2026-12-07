@@ -59,25 +59,29 @@ def encode_model_stream_event(event_type: str, payload: dict) -> bytes:
     return f"event: {event_type}\ndata: {body}\n\n".encode("utf-8")
 
 
-def call_model(model: ModelConfig, request_body: dict, cancel_event=None) -> dict:
+def call_model(model: ModelConfig, request_body: dict, cancel_event=None, *, before_dispatch=None) -> dict:
     if model.provider_id is None:
+        if before_dispatch is not None:
+            before_dispatch()
         return fake_model_response(model, request_body)
     if cancel_event is not None and cancel_event.is_set():
         raise ModelProviderError("model_run_cancelled")
     api, _ = model_database_operation(resolve_model_route)(model)
+    dispatch = {'before_dispatch': before_dispatch} if before_dispatch is not None else {}
     if api == "openai-completions":
-        return call_open_ai_completions(model, request_body)
+        return call_open_ai_completions(model, request_body, **dispatch)
     if api == "openai-responses":
-        return call_open_ai_responses(model, request_body)
+        return call_open_ai_responses(model, request_body, **dispatch)
     if api == "anthropic-messages":
-        return call_anthropic_messages(model, request_body)
+        return call_anthropic_messages(model, request_body, **dispatch)
     raise ModelProviderError("provider_api_unsupported")
 
 
-def run_model(agent_run_id: str, model_config_ref: str, request_body: dict, cancel_event=None) -> dict:
+def run_model(agent_run_id: str, model_config_ref: str, request_body: dict, cancel_event=None, *, before_dispatch=None) -> dict:
     model = _load_model_config(model_config_ref)
     try:
-        result = call_model(model, request_body, cancel_event)
+        dispatch = {'before_dispatch': before_dispatch} if before_dispatch is not None else {}
+        result = call_model(model, request_body, cancel_event, **dispatch)
         usage = validated_usage(result.get("usage"))
         _record_model_log(
             agentRunId=agent_run_id,
@@ -107,12 +111,14 @@ def run_model(agent_run_id: str, model_config_ref: str, request_body: dict, canc
         raise
 
 
-async def stream_model_async(agent_run_id: str, model_config_ref: str, request_body: dict):
+async def stream_model_async(agent_run_id: str, model_config_ref: str, request_body: dict, *, before_dispatch=None):
     model = await sync_to_async(_load_model_config, thread_sensitive=True)(model_config_ref)
     terminal_delivered = False
     provider_stream = None
     try:
         if model.provider_id is None:
+            if before_dispatch is not None:
+                await sync_to_async(before_dispatch, thread_sensitive=True)()
             result = await sync_to_async(fake_model_response, thread_sensitive=True)(model, request_body)
             text = result["text"]
             for index in range(0, len(text), 4):
@@ -123,12 +129,13 @@ async def stream_model_async(agent_run_id: str, model_config_ref: str, request_b
                 model_database_operation(resolve_model_route), thread_sensitive=True,
             )(model)
             result_holder = {}
+            dispatch = {'before_dispatch': before_dispatch} if before_dispatch is not None else {}
             if api == "openai-completions":
-                provider_stream = stream_open_ai_completions(model, request_body, result_holder, encode_model_stream_event)
+                provider_stream = stream_open_ai_completions(model, request_body, result_holder, encode_model_stream_event, **dispatch)
             elif api == "openai-responses":
-                provider_stream = stream_open_ai_responses(model, request_body, result_holder, encode_model_stream_event)
+                provider_stream = stream_open_ai_responses(model, request_body, result_holder, encode_model_stream_event, **dispatch)
             elif api == "anthropic-messages":
-                provider_stream = stream_anthropic_messages(model, request_body, result_holder, encode_model_stream_event)
+                provider_stream = stream_anthropic_messages(model, request_body, result_holder, encode_model_stream_event, **dispatch)
             else:
                 raise ModelProviderError("provider_api_unsupported")
             try:

@@ -131,12 +131,13 @@ def anthropic_tool_choice(choice: str | dict) -> dict:
     raise ModelProviderError("prepared_prompt_tool_choice_invalid")
 
 
-def call_anthropic_messages(model: ModelConfig, request_body: dict) -> dict:
+def call_anthropic_messages(model: ModelConfig, request_body: dict, *, before_dispatch=None) -> dict:
     client = anthropic_messages_client(model, request_body)
     try:
-        return parse_anthropic_message(
-            model_payload(client.messages.create(**build_anthropic_messages_request(model, request_body)))
-        )
+        request = build_anthropic_messages_request(model, request_body)
+        if before_dispatch is not None:
+            before_dispatch()
+        return parse_anthropic_message(model_payload(client.messages.create(**request)))
     except Exception as error:
         mapped = provider_error(error)
         if mapped is not None:
@@ -151,6 +152,8 @@ async def stream_anthropic_messages(
     request_body: dict,
     result_holder: dict,
     encode_event,
+    *,
+    before_dispatch=None,
 ):
     text_parts = []
     reasoning_blocks = {}
@@ -159,9 +162,10 @@ async def stream_anthropic_messages(
     saw_stop = False
     client = await async_anthropic_messages_client(model, request_body)
     try:
-        stream = await client.messages.create(
-            **(build_anthropic_messages_request(model, request_body) | {"stream": True})
-        )
+        request = build_anthropic_messages_request(model, request_body) | {"stream": True}
+        if before_dispatch is not None:
+            await sync_to_async(before_dispatch, thread_sensitive=True)()
+        stream = await client.messages.create(**request)
         async for raw_event in stream:
             event = model_payload(raw_event)
             event_type = event.get("type")

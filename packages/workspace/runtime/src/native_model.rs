@@ -1,4 +1,7 @@
-use crate::api_model_client::set_native_failure;
+use crate::api_model_client::{
+    set_native_failure, shared_material_context_denied, SharedMaterialCheck,
+    SHARED_MATERIAL_CONTEXT_AUTHORITY_DENIED,
+};
 use crate::contract::AgentRunStart;
 use crate::postgres_store::PostgresRuntimeStore;
 use base64::Engine as _;
@@ -334,8 +337,9 @@ impl NativeResponsesClient {
     pub(crate) async fn generate(
         &self,
         request: &ModelClientRequest,
+        shared_material: Option<SharedMaterialCheck<'_>>,
     ) -> Result<ModelClientResponse, ModelClientError> {
-        let attempt = Attempt::new(&self.0.authority);
+        let attempt = Attempt::new(&self.0.authority, shared_material);
         let result = self.client(&attempt).generate(request).await;
         attempt.finish(result).await
     }
@@ -344,8 +348,9 @@ impl NativeResponsesClient {
         &self,
         request: &ModelClientRequest,
         sink: &mut (dyn FnMut(ModelClientStreamEvent) + Send),
+        shared_material: Option<SharedMaterialCheck<'_>>,
     ) -> Result<ModelClientResponse, ModelClientError> {
-        let attempt = Attempt::new(&self.0.authority);
+        let attempt = Attempt::new(&self.0.authority, shared_material);
         let mut completion = Vec::new();
         let result = self
             .client(&attempt)
@@ -408,6 +413,16 @@ impl FencedTransport<'_> {
         request
             .headers
             .insert("authorization".into(), self.run.bearer.clone());
+        if let Some(check) = self.attempt.shared_material {
+            if !check.authorize().await {
+                self.attempt
+                    .shared_material_denied
+                    .store(true, Ordering::Relaxed);
+                return Err(TransportError::Build(
+                    SHARED_MATERIAL_CONTEXT_AUTHORITY_DENIED.into(),
+                ));
+            }
+        }
         self.attempt.dispatched.store(true, Ordering::Relaxed);
         Ok(request)
     }
@@ -461,15 +476,19 @@ impl JsonHttpTransport for FencedTransport<'_> {
 struct Attempt<'a> {
     authority: &'a Authority,
     dispatched: AtomicBool,
+    shared_material: Option<SharedMaterialCheck<'a>>,
+    shared_material_denied: AtomicBool,
     http: Mutex<Option<(u16, Option<RetryAfter>)>>,
     output_tokens: Arc<OnceLock<i64>>,
 }
 
 impl<'a> Attempt<'a> {
-    fn new(authority: &'a Authority) -> Self {
+    fn new(authority: &'a Authority, shared_material: Option<SharedMaterialCheck<'a>>) -> Self {
         Self {
             authority,
             dispatched: AtomicBool::new(false),
+            shared_material,
+            shared_material_denied: AtomicBool::new(false),
             http: Mutex::new(None),
             output_tokens: Arc::new(OnceLock::new()),
         }
@@ -479,6 +498,9 @@ impl<'a> Attempt<'a> {
         self,
         result: Result<ModelClientResponse, ModelClientError>,
     ) -> Result<ModelClientResponse, ModelClientError> {
+        if self.shared_material_denied.load(Ordering::Relaxed) {
+            return Err(shared_material_context_denied(0));
+        }
         let result = result.and_then(|response| {
             let log = AttemptOutcome::success(&response, self.output_tokens.get().copied())
                 .ok_or_else(|| {

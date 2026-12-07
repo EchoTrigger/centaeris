@@ -823,6 +823,10 @@ impl<
         Ok(request)
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "prompt preparation keeps session state and execution-only inputs explicit"
+    )]
     fn prepare_generate_prompt(
         &self,
         session: &SessionStateSnapshot,
@@ -866,6 +870,10 @@ impl<
         result
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "prompt preparation keeps session state and execution-only inputs explicit"
+    )]
     fn project_generate_prompt_from_session(
         &self,
         session: &SessionStateSnapshot,

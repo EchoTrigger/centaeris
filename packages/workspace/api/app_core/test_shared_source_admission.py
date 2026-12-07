@@ -1,5 +1,8 @@
 import hashlib
 import json
+from unittest.mock import patch
+
+from asgiref.sync import async_to_sync, sync_to_async
 
 from django.conf import settings
 from django.contrib.auth.models import User
@@ -93,6 +96,81 @@ class SharedMaterialDispatchTests(OperationFixture, TransactionTestCase):
         grant.delete()
         self.assertEqual(validate(contextDigest=renamed_digest), 409)
         self.assertNotIn("sharedMaterialContext", fenced_start_fixture(run))
+
+
+    def test_model_bridge_revalidates_after_full_request_admission(self):
+        from .http import internal_model
+
+        source = Source.objects.create(
+            workspace=self.workspace, sourceType="fileTree", name="Original name",
+            status="ready", createdBy=self.user,
+        )
+        group = WorkspaceGroup.objects.create(
+            workspace=self.workspace, name="All", kind="all_members", createdBy=self.user,
+        )
+        SourceGrant.objects.create(
+            workspace=self.workspace, source=source, workspaceGroup=group, accessLevel="read", createdBy=self.user,
+        )
+        receipt = self.post(sourceIds=[source.pk])
+        self.assertEqual(receipt.status_code, 202, receipt.content)
+        run = AgentRun.objects.get(pk=receipt.json()["agentRunId"])
+        owner = leased_lifecycle_job_fixture(self, run)
+        acquire_environment_controller(run.pk, owner)
+        context = fenced_start_fixture(run)["sharedMaterialContext"]
+        digest = shared_material_context_digest(context)
+        prepared = {
+            "schema": "prepared_prompt.v1",
+            "systemPrompt": None,
+            "messages": [
+                {"messageId": "evt_v1_run-user-message-context:sha256:" + "a" * 64,
+                 "role": "user", "content": "Original name"},
+                {"messageId": "user", "role": "user", "content": "Original question"},
+            ],
+            "toolDefinitions": [],
+            "toolChoice": {"type": "none"},
+            "maxOutputTokens": 64,
+        }
+        body = {
+            "schema": "api.model.run.v1", "agentRunId": run.pk,
+            "modelConfigRef": run.modelConfig_id, "authorizationRef": run.authorization.pk,
+            "authorizationDigest": run.authorization.digest, "maxOutputTokens": 64,
+            "preparedPrompt": prepared,
+        }
+        binding = {"leaseOwner": owner, "contextDigest": digest}
+
+        def send(payload, accept="application/json"):
+            return self.client.post(
+                "/internal/model-runs", json.dumps(payload), content_type="application/json",
+                HTTP_X_INTERNAL_TOKEN=settings.INTERNAL_API_TOKEN, HTTP_ACCEPT=accept,
+            )
+
+        self.assertEqual(send(body).status_code, 400)
+        without_context = prepared | {"messages": prepared["messages"][1:]}
+        self.assertEqual(send(body | {"preparedPrompt": without_context, "sharedMaterialContext": binding}).status_code, 400)
+        authorized = internal_model._validate_model_run
+
+        async def admit_then_rename(payload):
+            model_ref = await authorized(payload)
+            self.assertEqual(model_ref, run.modelConfig_id)
+            await sync_to_async(Source.objects.filter(pk=source.pk).update)(name="Renamed during dispatch")
+            return model_ref
+
+        async def stream_frames(response):
+            return b"".join([frame async for frame in response.streaming_content])
+
+        with (
+            patch.object(internal_model, "_validate_model_run", admit_then_rename),
+            patch("app_core.model_adapter.fake_model_response") as fake,
+        ):
+            request = body | {"sharedMaterialContext": binding}
+            result = send(request)
+            self.assertEqual(result.status_code, 502, result.content)
+            self.assertEqual(result.json()["reasonType"], "shared_material_context_authority_denied")
+            Source.objects.filter(pk=source.pk).update(name=source.name)
+            stream = send(request, accept="text/event-stream")
+            self.assertEqual(stream.status_code, 200)
+            self.assertIn(b"shared_material_context_authority_denied", async_to_sync(stream_frames)(stream))
+            fake.assert_not_called()
 
 
 class SharedSourceAdmissionTests(OperationFixture, TestCase):
