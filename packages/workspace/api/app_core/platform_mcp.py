@@ -15,12 +15,13 @@ from starlette.applications import Starlette
 from starlette.responses import JSONResponse
 from starlette.routing import Mount
 
-from .material_access import bind_inputs, declared_inputs_for_run
-from .material_contract import KnowledgeError
-from .material_identity import representation_id
+from .material_access import binding_requests_for_refs
+from .material_contract import KnowledgeError, MAX_READ_LINES
 from .material_tool_catalog import TOOLS, VALIDATORS
-from .material_reads import read_materials
-from .material_delivery import save_result, read_result
+from .material_reads import bind_read_window, read_bound_window
+from .material_delivery import (
+    continue_read, replay_response, save_pending_read_response, save_read_response, save_search_response,
+)
 from .material_operations import create_operations, operation_result
 from .material_receipts import authorize_call, persist_receipt
 from .platform_mcp_auth import CredentialRejected, authorize_context, verify_credential
@@ -54,58 +55,39 @@ def execute_tool(context, name, arguments):
     call = authorize_call(access, call_id, name, arguments) if call_id is not None else None
     if name in {"get_operation", "cancel_operation"}:
         return operation_result(access, arguments["operation_id"], cancel=name == "cancel_operation")
-    if name == "read_material_result":
-        result = read_result(access, arguments["result_ref"], arguments["cursor"])
-        return persist_receipt(access, call, name, result) if call is not None else result
     if name == "list_materials":
         from .material_discovery import list_materials
         return list_materials(access, scope=arguments.get("scope", "all"), query=arguments.get("query"),
                               folder=arguments.get("folder"), cursor=arguments.get("cursor"), limit=arguments.get("limit", 50))
     if name == "read_material" and arguments.get("delivery") == "execution_file":
-        # Only the Host can report successful installation into the execution environment.
+        # Only the Host can confirm installation in the execution environment.
         raise KnowledgeError("material_execution_delivery_requires_host", 409)
-    if name == "search_materials":
-        if call is not None:
-            from .models import MaterialResultSnapshot
-            stored = MaterialResultSnapshot.objects.filter(call=call).first()
-            if stored is not None:
-                result = read_result(access, stored.pk, "0:0")
-                return persist_receipt(access, call, name, result)
-        from .material_library_search import search_library_materials
-        result = search_library_materials(access, query=arguments["query"], scope=arguments.get("scope", "all"),
-            input_refs=arguments.get("input_refs"), ranking=arguments.get("ranking", "relevance"),
-            limit=arguments.get("limit", 10), cursor=arguments.get("cursor"), processing_cursor=arguments.get("processing_cursor"))
-        if call is not None and result["disposition"] == "ready":
-            result = save_result(access, call, result)
-        return persist_receipt(access, call, name, result) if call is not None else result
-    declared = declared_inputs_for_run(access.agent_run)
-    refs = [arguments["input_ref"]] if name == "read_material" else arguments.get("input_refs", list(declared))
-    bindings = []
-    for ref in refs:
-        if ref in declared:
-            identity = declared[ref]["inputIdentity"]
+    result = replay_response(access, call)
+    if result is None:
+        if name == "search_materials":
+            from .material_library_search import search_library_materials
+            result = save_search_response(access, call, search_library_materials(access, **arguments))
+        elif name == "read_material":
+            result = _read_material(access, call, arguments)
         else:
-            from .library_materials import resolve_library_input, input_identity
-            from .assets import DeferredInputResolutionError
-            try:
-                library = resolve_library_input(access.agent_run, ref)
-            except DeferredInputResolutionError as error:
-                raise KnowledgeError(error.errorCode, 403) from error
-            if library is None:
-                raise KnowledgeError("knowledge_input_not_authorized", 403)
-            identity = input_identity(library[0])
-        bindings.append({"inputRef": ref, "representationId": representation_id(identity, access.spec_digest)})
-    if name == "read_material":
-        result = read_materials(access, bindings, offset=arguments.get("offset"), limit=arguments.get("limit"), full_window=True)
-    else:
-        raise ValueError("unknown_tool")
-    if result.get("disposition") == "pending":
-        result["operations"] = create_operations(access, result["missing"])
-    if call is not None and result.get("disposition") == "ready":
-        result = save_result(access, call, result)
-    if call is not None:
-        result = persist_receipt(access, call, name, result)
-    return result
+            raise ValueError("unknown_tool")
+    return persist_receipt(access, call, name, result) if call is not None else result
+
+
+def _read_material(access, call, arguments):
+    if "cursor" in arguments:
+        return continue_read(access, call, arguments["cursor"])
+    ref = arguments["input_ref"]
+    representation = arguments.get("representation_id")
+    binding = ({"inputRef": ref, "representationId": representation} if representation is not None
+               else binding_requests_for_refs(access, [ref])[0])
+    bound, representation = bind_read_window(access, binding)
+    if representation is None:
+        missing = [binding]
+        return save_pending_read_response(access, call, missing, create_operations(access, missing))
+    window = read_bound_window(access, bound, representation, arguments.get("start_line", 1) - 1,
+                               arguments.get("max_lines", MAX_READ_LINES))
+    return save_read_response(access, call, window)
 
 
 async def _list_tools(context, params):

@@ -18,8 +18,9 @@ from django.db.models.functions import Now
 from django.utils import timezone
 from django.utils.dateparse import parse_datetime
 
+from .material_contract import KnowledgeError
 from .material_identity import processing_spec_digest
-from .material_leases import claim, fenced_task, renew, LeaseLost
+from .material_leases import MAX_ATTEMPTS, LeaseLost, claim, fenced_task, renew
 from .material_task_source import resolve_task_source
 from .models import MaterialProcessor, MaterialProcessingTask, ProcessingSpecification
 from .platform_material_commit import ProcessingOutput, commit_processing_output
@@ -66,6 +67,16 @@ def unpack_outputs(chunks, root, maximum):
                 with archive.extractfile(entry) as source, (root / entry.name.split("/")[-1]).open("wb") as target:
                     while chunk := source.read(64 * 1024):
                         target.write(chunk)
+
+
+def _processor_exit_error(container):
+    try:
+        last_error = container.logs(stdout=False, stderr=True, tail=1).strip()
+    except docker.errors.DockerException:
+        last_error = b""
+    if last_error == b"LibreOffice conversion failed":
+        return KnowledgeError("material_office_conversion_failed")
+    return KnowledgeError("material_processor_failed")
 
 
 def container_options(runtime, device):
@@ -181,12 +192,12 @@ class MaterialWorker:
             return False
         try:
             self.process(lease)
-        except Exception:
-            # Unknown processor outcomes are read-only and fenced; never
-            # acknowledge success without the atomic representation commit.
+        except Exception as error:
+            # Only the holder of the current fence can record the outcome.
             try:
                 with fenced_task(lease) as task:
-                    task.status, task.errorCode = "pending", "material_processor_attempt_failed"
+                    task.status = "failed" if task.attemptCount >= MAX_ATTEMPTS else "pending"
+                    task.errorCode = error.code if isinstance(error, KnowledgeError) else "material_processor_attempt_failed"
                     task.leaseOwner, task.leaseExpiresAt = "", None
                     task.save(update_fields=["status", "errorCode", "leaseOwner", "leaseExpiresAt", "updatedAt"])
             except LeaseLost:
@@ -210,11 +221,11 @@ class MaterialWorker:
                         while chunk := stored.read(65536):
                             size += len(chunk)
                             if size > source.size_bytes:
-                                raise ValueError("material_source_integrity_mismatch")
+                                raise KnowledgeError("material_source_integrity_mismatch")
                             digest.update(chunk)
                             original.write(chunk)
                         if size != source.size_bytes or "sha256:" + digest.hexdigest() != source.input_identity["sha256"]:
-                            raise ValueError("material_source_integrity_mismatch")
+                            raise KnowledgeError("material_source_integrity_mismatch")
                         original.seek(0)
                         entry = tarfile.TarInfo("source")
                         entry.size, entry.mode = size, 0o444
@@ -234,13 +245,13 @@ class MaterialWorker:
                     deadline = time.monotonic() + PROCESS_SECONDS
                     while True:
                         if time.monotonic() >= deadline:
-                            raise RuntimeError("material_processor_interrupted")
+                            raise KnowledgeError("material_processor_interrupted")
                         renew(lease, LEASE_SECONDS)
                         resolve_task_source(task)
                         container.reload()
                         if container.status == "exited":
                             if container.attrs["State"]["ExitCode"] != 0:
-                                raise ValueError("material_processor_failed")
+                                raise _processor_exit_error(container)
                             break
                         time.sleep(2)
                     chunks, _ = container.get_archive("/data/output")

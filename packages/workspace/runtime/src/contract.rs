@@ -1,6 +1,6 @@
+use centaeris_core::model::prompt::system::validate_agent_instructions;
 use centaeris_core::session::host_event_input::HostEventInput;
 use serde::{Deserialize, Serialize};
-use unicode_normalization::UnicodeNormalization;
 
 use crate::agent_run_authorization::WorkspaceAgentRunAuthorization;
 
@@ -141,7 +141,8 @@ impl AgentRunStart {
         if self.turn_id == self.agent_run_id {
             return Err("turnId must differ from agentRunId".to_string());
         }
-        validate_session_instructions(self.session_instructions.as_str())?;
+        validate_agent_instructions(&self.session_instructions)
+            .map_err(|_| "sessionInstructions is invalid".to_string())?;
         let authorization = self
             .authorization
             .checked_binding(self.agent_run_id.as_str())?;
@@ -175,19 +176,6 @@ impl AgentRunStart {
         }
         Ok(self)
     }
-}
-
-fn validate_session_instructions(value: &str) -> Result<(), String> {
-    if value != value.trim()
-        || value.chars().count() > 16_000
-        || value.nfc().ne(value.chars())
-        || value
-            .chars()
-            .any(|character| character.is_control() && character != '\n' && character != '\t')
-    {
-        return Err("sessionInstructions is invalid".to_string());
-    }
-    Ok(())
 }
 
 #[derive(Debug, Clone, Deserialize)]

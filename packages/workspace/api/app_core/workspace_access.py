@@ -1,7 +1,7 @@
 from collections.abc import Collection
 
 from django.db import connection
-from django.db.models import Q
+from django.db.models import Exists, Q
 
 from app_core.models import (
     SOURCE_ACCESS_LEVELS,
@@ -101,14 +101,26 @@ def agent_run_membership_is_current(agent_run) -> bool:
     return credential is not None and authority_is_current(credential)
 
 
-def source_grants_for_membership(membership: WorkspaceMembership):
+def _workspace_source_grants(workspace_id, membership_ids):
     return (
-        SourceGrant.objects.filter(workspace_id=membership.workspace_id)
+        SourceGrant.objects.filter(workspace_id=workspace_id)
         .filter(
             Q(workspaceGroup__kind="all_members")
-            | Q(workspaceGroup__members=membership)
+            | Q(workspaceGroup__members__in=membership_ids)
         )
         .distinct()
+    )
+
+
+def source_grants_for_membership(membership: WorkspaceMembership):
+    return _workspace_source_grants(membership.workspace_id, [membership.pk])
+
+
+def readable_sources_for_memberships(workspace_id, memberships):
+    grants = _workspace_source_grants(workspace_id, memberships.values("pk"))
+    return Source.objects.filter(workspace_id=workspace_id).filter(
+        Exists(memberships),
+        Exists(memberships.filter(role__in=WORKSPACE_ADMIN_ROLES)) | Q(pk__in=grants.values("source_id")),
     )
 
 

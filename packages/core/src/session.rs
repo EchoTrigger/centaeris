@@ -29,7 +29,7 @@ use crate::runtime::contracts::{
 use crate::runtime::event::{
     RuntimeEventProjection, RuntimeEventVisibility, RUNTIME_EVENT_VERSION,
 };
-use crate::runtime::{ContextTokenBreakdownV1, ModelObservationV1};
+use crate::runtime::{ContextTokenBreakdownV1, ModelObservationV1, RecoveredLegacyAgentPrompt};
 use crate::session::state::{
     ChatMessage, MessageRole, ModelMessageSemanticsV1, ModelToolCallStateV1, SessionStateSnapshot,
 };
@@ -343,6 +343,7 @@ pub struct AgentRunSessionState {
     committed_phase_turn_ids: HashSet<String>,
     model_process_states: HashMap<String, RuntimeProcessState>,
     agent_composition_digest: Option<String>,
+    recovered_legacy_agent_prompt: Option<RecoveredLegacyAgentPrompt>,
     compaction_request_identities: HashMap<String, (String, String)>,
     compaction_record_digests: HashMap<String, String>,
     provider_usages: HashMap<String, Value>,
@@ -390,6 +391,7 @@ impl AgentRunSessionState {
             committed_phase_turn_ids: HashSet::new(),
             model_process_states: HashMap::new(),
             agent_composition_digest: None,
+            recovered_legacy_agent_prompt: None,
             compaction_request_identities: HashMap::new(),
             compaction_record_digests: HashMap::new(),
             provider_usages: HashMap::new(),
@@ -543,6 +545,11 @@ impl AgentRunSessionState {
 
     pub fn has_model_request_without_recovery_checkpoint(&self) -> bool {
         self.agent_composition_digest.is_some() && self.latest_recovery_checkpoint_id.is_none()
+    }
+
+    /// Returns a verified Harness-only prompt from this Run's first main request.
+    pub fn recovered_legacy_agent_prompt(&self) -> Option<&RecoveredLegacyAgentPrompt> {
+        self.recovered_legacy_agent_prompt.as_ref()
     }
 
     /// Reserve an attempt before preparing a replacement environment. The host
@@ -1294,7 +1301,11 @@ impl AgentRunSessionState {
                         )
                     }
                     Some(_) => {}
-                    None => self.agent_composition_digest = Some(digest.to_string()),
+                    None => {
+                        self.recovered_legacy_agent_prompt =
+                            RecoveredLegacyAgentPrompt::from_first_main_request(&event.payload)?;
+                        self.agent_composition_digest = Some(digest.to_string());
+                    }
                 }
             }
             SessionRecordType::ProviderUsage => {
@@ -2758,6 +2769,15 @@ fn restore_active_runtime_snapshot(
         .iter_mut()
         .filter(|m| m.role == MessageRole::User)
     {
+        if controls
+            .replaced_fork_prompt_context
+            .contains(&message.message_id)
+        {
+            message.metadata.insert(
+                crate::runtime::keys::metadata::REPLACED_FORK_PROMPT_CONTEXT.into(),
+                "true".into(),
+            );
+        }
         let legacy_source = controls.legacy_fork_user_inputs.get(&message.message_id);
         if let Some(source_id) = legacy_source {
             message.metadata.insert(

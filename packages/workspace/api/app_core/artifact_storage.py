@@ -39,6 +39,10 @@ class ArtifactWriteRejected(ArtifactStorageError):
     pass
 
 
+class ArtifactWriteUnavailable(ArtifactWriteRejected):
+    pass
+
+
 class ArtifactWriteUnresolved(ArtifactStorageError):
     pass
 
@@ -121,7 +125,7 @@ class RustFSArtifactStore:
             raise ArtifactStorageUnavailable("artifact_storage_unavailable") from error
         except (ConnectTimeoutError, EndpointConnectionError, NoCredentialsError, ParamValidationError) as error:
             if method == "put_object":
-                raise ArtifactWriteRejected("artifact_storage_unavailable") from error
+                raise ArtifactWriteUnavailable("artifact_storage_unavailable") from error
             raise ArtifactStorageUnavailable("artifact_storage_unavailable") from error
         except (BotoCoreError, OSError) as error:
             raise ArtifactStorageUnavailable("artifact_storage_unavailable") from error

@@ -21,7 +21,7 @@ from app_core.artifact_publish import (
     ArtifactPublishError,
     publication_response,
     publish_artifact as publish_artifact_operation,
-    published_artifact,
+    publication_status,
 )
 from app_core.assets import DeferredInputResolutionError, _sync_directory
 from app_core.deferred_input import (
@@ -1082,7 +1082,7 @@ def publish_artifact(request):
 @_internal_post("/artifacts/status")
 def artifact_status(request):
     try:
-        result = published_artifact(decode_json_object(request))
+        status, result = publication_status(decode_json_object(request))
     except ValueError:
         return JsonResponse({"error": "invalid_json"}, status=400)
     except ArtifactPublishError as error:
@@ -1090,10 +1090,7 @@ def artifact_status(request):
     except Exception:
         logger.exception("Artifact publication status failed")
         return JsonResponse({"error": "artifact_publication_status_failed"}, status=500)
-    if result is None:
-        return JsonResponse({"error": "artifact_publication_not_found"}, status=404)
-    publication, artifact = result
-    return JsonResponse(publication_response(publication, artifact))
+    return JsonResponse(result, status=status)
 
 
 

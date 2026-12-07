@@ -232,7 +232,7 @@ Sessions are not entry points for ordinary Session work.
 | Read a Session | `GET /api/sessions/{sessionId}` | No Agent selector |
 | Update Session metadata | `PATCH /api/sessions/{sessionId}` | One or more of `title`, `isPinned`, `isUnread` |
 | Create a Session project | `POST /api/workspaces/{workspaceId}/session-projects` | `name` |
-| Submit a message | `POST /api/workspaces/{workspaceId}/sessions/{sessionId}/messages` | `operationId`, `modelConfigRef`; optional `text`, `thinkingMode`, `attachmentRefs`, `projectId`, `tailAction` |
+| Submit a message | `POST /api/workspaces/{workspaceId}/sessions/{sessionId}/messages` | `operationId`, `modelConfigRef`; optional `text`, `thinkingMode`, `attachmentRefs`, `sourceIds`, `projectId`, `tailAction` |
 
 Workspace profile updates require a trimmed, non-empty `name` of at most 160
 characters. Omitting `avatarDataUrl` keeps the avatar; `null` removes it.
@@ -266,6 +266,66 @@ use explicit `attachmentRefs`; new-Session multipart messages can upload their
 initial files. Existing upload, transcript, cancellation, operation recovery and
 file access contracts continue to use Session ownership and current resource
 authorization. Creating or selecting a Session does not mount an entire Library.
+
+Native interactive message submission can select up to 16 distinct Workspace
+Sources with `sourceIds`. Use an array in JSON or repeat the form field for each
+Source in a multipart upload. The accepting transaction verifies current read
+access and stores the selection for that Run. Subsequent messages select their
+own Sources. An empty or omitted selection preserves the default scope. The
+order of IDs does not affect operation replay. A different selection under the
+same operation ID conflicts. An unreadable, foreign or unready Source returns
+`404 source_not_found`. App-delegated submission cannot select shared Sources.
+
+### Import and index Word files
+
+| Action | Method and path | Source access |
+| --- | --- | --- |
+| Import Word files | `POST /api/workspaces/{workspaceId}/sources/{sourceId}/objects/import` | Write |
+| Read Word index status | `GET /api/workspaces/{workspaceId}/sources/{sourceId}/objects/index` | Read |
+| Start or retry Word indexing | `POST /api/workspaces/{workspaceId}/sources/{sourceId}/objects/{objectId}/index/retry` | Write |
+
+Import accepts `multipart/form-data` with one to 50 repeated `files` parts
+and an equal number of repeated `displayPaths` parts in the same order.
+Each path is relative, uses POSIX separators, and is unique in the request.
+The filename and path must use matching `.doc` or `.docx` extensions. Case
+is ignored for the extension check. The server selects the content type
+from the extension. The Workspace upload and document processor size
+limits apply.
+
+HTTP 202 returns `{objects, processingSpecDigest}` when the Source objects
+and durable indexing tasks commit. The background worker processes those
+tasks independently of any Run. A missing document processor registration
+returns HTTP 503 `material_processor_unavailable`. A registered processor can
+accept work while its worker is offline.
+
+A repeated Word upload to the same path with the same digest reuses the
+object, version, and current-specification task. Changes to bytes or to
+processor routing metadata keep the object ID and advance the content
+generation and Source version.
+The current version is the version exposed through Source reads. The earlier
+original remains in storage until Source trash cleanup. A failed batch
+leaves existing Source objects and tasks intact. The existing deleted-resource
+maintenance command reclaims abandoned upload keys after its configured age
+cutoff.
+
+The index list returns `{objects, processingSpecDigest, nextCursor}`.
+Each object contains `objectId`, `displayPath`, `sourceVersion`,
+`contentGeneration`, `state`, `attemptCount`, and a nullable `errorCode`.
+The `state` is `unindexed`, `pending`, `running`, `failed`, or `indexed`.
+`indexed` requires a published representation for that exact content
+generation and processing specification. Pass the returned `nextCursor`
+as `cursor` to read the next page of up to 100 files. A null cursor marks
+the end. The specification digest is null when no document processor is
+registered.
+
+Retry uses the current version and processing specification. An `unindexed`
+Word file can start indexing without another upload. A `failed` task resets
+to `pending` with zero attempts. Both return HTTP 202 with
+`{object, processingSpecDigest}`. A pending, running, or indexed file
+returns HTTP 409 `source_index_not_failed`. Reimport a legacy file with
+incompatible Word metadata before starting indexing.
+
+### Workspace presentation
 
 Workspace presentation uses
 `GET /api/workspaces/{workspaceId}/presentation/events`, with only optional
@@ -989,11 +1049,40 @@ through their existing authenticated download endpoints.
 
 ### Bounded material tool results
 
-`read_material` and `search_materials` preserve each completed request as an immutable, session-owned result snapshot before returning a bounded page. The model receives one structured result, without a duplicated text projection. English `message` text reports delivered line and UTF-8 byte ranges; byte-range ends are exclusive. `completeResultSaved` describes storage completeness, not model reading coverage.
+`read_material` reads an authorized document from `input_ref`. Callers can
+specify the expected `representation_id`, a one-based `start_line`, and
+`max_lines`. A ready result includes the delivered text and locator.
+Pass `page.nextCursor` as the only `cursor` argument to read the next page
+of that representation. A pending response includes Run-owned processing
+operations. The `delivery: "execution_file"` form accepts only an
+`input_ref` and opens the original through the execution Host.
 
-The response carries `resultRef`, `resultSha256`, and `continuation` (either null or an exact `tool` / `arguments` pair). `read_material_result(result_ref, cursor)` retrieves the next page of the same saved result. Treat its cursor as opaque. It does not rerun a search. When a document window is exhausted, continuation can point to `read_material` with the next zero-based line offset. Single long lines are paged at UTF-8 character boundaries. Only the returned content is eligible for a citation.
+`search_materials` returns `hits`, `no_hits`, or `not_searchable`
+alongside `effectiveScope` and `coverage`. Pass only `page.nextCursor`
+as `cursor` for the next ranked page. Pass only `preparation.nextCursor`
+as `processing_cursor` to enqueue more missing representations. Use each
+hit's `readMaterial` arguments to open the same representation in context.
+Locators use UTF-8 byte ranges with an exclusive end. Only returned
+content can support a citation.
 
-Snapshots remain with the source SessionEvent and survive API/runtime restarts. Every continuation rechecks the current run's source permissions, generation, processing identity, and session ownership. Corrupt snapshots, revoked access, and invalid cursors fail explicitly; they are not reported as a successful partial result. Existing citation projections are retained during the schema migration. Roll out API migrations and the matching Runtime tool catalog together, after active runs drain.
+The platform retains result snapshots with the source SessionEvent.
+Continuations recheck current source permissions, generation, processing
+identity and their session bindings. A catalog rollout should deploy the
+matching API and Runtime together after active Runs drain.
+
+### Artifact publication tool
+
+`publish_artifact` accepts one completed file by its absolute `path` under
+`/mnt/data`. The tool returns a structured publication result. `published`
+includes the verified artifact reference, filename, content type, size and
+digest. The Runtime attaches the corresponding publication to the final reply.
+
+`failed` includes a `reasonCode`, `nextAction` and a short explanation.
+`unconfirmed` includes the original `publicationId` and means that Runtime
+could not establish delivery. Runtime reconciles ambiguous responses under
+that original identity using the existing status endpoint. A new tool call
+has a different publication identity. Only a verified receipt yields an
+`artifact_published` event.
 
 ## Workspace guide
 

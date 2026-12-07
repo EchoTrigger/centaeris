@@ -17,7 +17,18 @@ fn main() {
         Some("snapshot-collect") => hosted_execution::agent::run_snapshot_collect_once(),
         Some("snapshot-capture") => hosted_execution::agent::run_snapshot_capture_once(),
         Some("snapshot-restore") => hosted_execution::agent::run_snapshot_restore_once(),
+        Some("workspace-watch-supervised") => {
+            hosted_execution::agent::run_supervised_workspace_watch()
+        }
         Some("workspace-watch") => hosted_execution::agent::run_workspace_watch(),
+        #[cfg(target_os = "linux")]
+        Some("workspace-generation-supervised") => {
+            hosted_execution::agent::run_supervised_workspace_generation_once()
+        }
+        #[cfg(target_os = "linux")]
+        Some("workspace-generation-rpc-supervised") => {
+            hosted_execution::agent::run_supervised_workspace_generation_rpc()
+        }
         Some("workspace-generation") => {
             hosted_execution::agent::run_workspace_generation_once()
         }

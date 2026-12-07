@@ -4,6 +4,7 @@ import logging
 import re
 import uuid
 
+from django.conf import settings
 from django.db import transaction
 from django.utils import timezone
 
@@ -99,6 +100,7 @@ def accept_run(credential, operation_id, payload, *, message=False):
         run = AgentRun.objects.create(
             workspace=current.workspace, session=session, user=current.user,
             modelConfig=model, thinkingMode=thinking_mode, prompt=payload.prompt,
+            agent_instructions=settings.AGENT_PROMPT,
         )
         deadline = timezone.now() + RUN_LIFETIME
         operation = AgentRunApiOperation.objects.create(

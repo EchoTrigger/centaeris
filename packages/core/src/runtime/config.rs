@@ -34,6 +34,7 @@ impl HostPrompt {
 
 #[derive(Debug, Clone)]
 pub struct AgentRuntimeConfig {
+    /// Trusted Agent Prompt override. An empty string selects the built-in prompt.
     pub agent_instructions: String,
     pub host_prompt: Option<HostPrompt>,
     pub max_message_chars: usize,

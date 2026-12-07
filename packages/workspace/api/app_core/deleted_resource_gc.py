@@ -361,9 +361,9 @@ class RetiredSessionGcReport:
 def retired_storage_key_is_referenced(key):
     """Exact current owners protect shared bytes; never scan an unknown prefix."""
     from .models import (DerivedRepresentation, SessionWorkspacePreservation,
-                         WorkspaceSnapshotObject)
+                         SourceObjectRevision, WorkspaceSnapshotObject)
     if any(model.objects.filter(storageKey=key).exists()
-           for model in (SourceObject, UserLibraryObject, WorkspaceSnapshotObject)):
+           for model in (SourceObject, SourceObjectRevision, UserLibraryObject, WorkspaceSnapshotObject)):
         return True
     if Session.objects.filter(workspaceStorageKey=key).exists():
         return True

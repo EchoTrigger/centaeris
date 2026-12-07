@@ -19,7 +19,7 @@ from django.db import connection
 from django.test import RequestFactory, SimpleTestCase, TransactionTestCase, override_settings
 
 from .agent_run_authorization_factory import create_agent_run_authorization
-from .artifact_publish import ArtifactPublishError, publication_response, publish_artifact, published_artifact
+from .artifact_publish import ArtifactPublishError, publication_response, publication_status, publish_artifact
 from .artifact_storage import (
     ARTIFACT_CHUNK_BYTES, ARTIFACT_WRITE_METADATA_KEY, ArtifactLocator, ArtifactStorageError,
     ArtifactWriteRejected, ArtifactWriteUnresolved, RustFSArtifactStore, _s3_client, verify_artifact_bytes,
@@ -280,7 +280,9 @@ class ArtifactRustFSWorkflowTests(TransactionTestCase):
         self.assertEqual(unavailable.exception.status, 500)
         self.assertTrue(self.row().storageWriteStarted)
         self.assertIsNone(self.row().storageVersionId)
-        self.assertIsNone(published_artifact({"schema": "artifact.publication.status.v1", **self.identity}))
+        status, staged = publication_status({"schema": "artifact.publication.status.v1", **self.identity})
+        self.assertEqual(status, 202)
+        self.assertEqual(staged["publicationId"], self.identity["publicationId"])
         publication, artifact = publish_artifact(self.request())
         self.assertEqual(artifact.storageVersionId, VERSION)
         self.assertEqual(artifact.status, "published")
@@ -289,11 +291,12 @@ class ArtifactRustFSWorkflowTests(TransactionTestCase):
         self.assertFalse(default_storage.exists(artifact.storageKey))
         with default_storage.open(UserLibraryObject.objects.get(owner=self.user).storageKey, "rb") as saved:
             self.assertEqual(saved.read(), DATA)
-        receipt = published_artifact({"schema": "artifact.publication.status.v1", **self.identity})
+        status, receipt = publication_status({"schema": "artifact.publication.status.v1", **self.identity})
+        self.assertEqual(status, 200)
         with content_source(artifact).open() as stored:
             self.assertEqual(stored.read(len(DATA)), DATA)
-        self.assertEqual(publication_response(*receipt), publication_response(publication, artifact))
-        self.assertNotIn("storageVersionId", publication_response(*receipt))
+        self.assertEqual(receipt, publication_response(publication, artifact))
+        self.assertNotIn("storageVersionId", receipt)
 
     def test_publication_rollback_keeps_exact_verified_stage_for_retry(self):
         with patch("app_core.artifact_publish._ingest_artifact_library_copy", side_effect=OSError("fixture rollback")):

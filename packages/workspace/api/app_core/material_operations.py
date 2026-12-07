@@ -8,6 +8,7 @@ from django.utils import timezone
 from .material_access import bind_inputs
 from .material_contract import KnowledgeError, sha256_bytes
 from .models import MaterialOperation
+from .shared_materials import SHARED_REF_PREFIX
 
 
 ACTIVE = {"pending", "queued", "running"}
@@ -46,11 +47,10 @@ def operation_result(access, operation_id, *, cancel=False):
             )
         except MaterialOperation.DoesNotExist:
             raise KnowledgeError("material_operation_not_found", 404) from None
-        if cancel:
-            if operation.cancelledAt is None and operation.task.status in ACTIVE:
-                operation.cancelledAt = timezone.now()
-                operation.save(update_fields=["cancelledAt"])
-        else:
+        if not cancel or operation.inputRef.startswith(SHARED_REF_PREFIX):
             bind_inputs(access.agent_run, access.authorization_digest,
                         [{"inputRef": operation.inputRef, "representationId": operation.task_id}], access.spec_digest)
+        if cancel and operation.cancelledAt is None and operation.task.status in ACTIVE:
+            operation.cancelledAt = timezone.now()
+            operation.save(update_fields=["cancelledAt"])
         return _result(operation)

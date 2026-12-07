@@ -617,7 +617,14 @@ fn restore_snapshot_contents(
 pub fn run_workspace_watch() -> Result<(), String> {
     require_root()?;
     secure_roots()?;
-    workspace_watch_loop()
+    workspace_watch_loop(None)
+}
+
+/// Serve the private watcher socket while the supervisor holds the startup pipe.
+pub fn run_supervised_workspace_watch() -> Result<(), String> {
+    require_root()?;
+    secure_roots()?;
+    workspace_watch_loop(Some(std::io::stdin()))
 }
 
 pub fn run_workspace_generation_once() -> Result<(), String> {
@@ -635,6 +642,27 @@ pub fn run_workspace_generation_rpc() -> Result<(), String> {
         std::io::stdout(),
         query_workspace_generation,
     )
+}
+
+/// Query the watcher epoch supplied by the Host Supervisor for this instance.
+#[cfg(target_os = "linux")]
+pub fn run_supervised_workspace_generation_once() -> Result<(), String> {
+    require_workspace_generation_expectation()?;
+    run_workspace_generation_once()
+}
+
+/// Serve generation queries bound to the epoch supplied by the Host Supervisor.
+#[cfg(target_os = "linux")]
+pub fn run_supervised_workspace_generation_rpc() -> Result<(), String> {
+    require_workspace_generation_expectation()?;
+    run_workspace_generation_rpc()
+}
+
+#[cfg(target_os = "linux")]
+fn require_workspace_generation_expectation() -> Result<(), String> {
+    std::env::var_os(crate::protocol::WORKSPACE_WATCH_EXPECTED_EPOCH)
+        .map(|_| ())
+        .ok_or_else(|| "workspace generation watcher expectation is missing".into())
 }
 
 fn workspace_generation_rpc_loop(
@@ -1439,11 +1467,12 @@ impl WorkspaceWatchState {
 }
 
 #[cfg(target_os = "linux")]
-fn workspace_watch_loop() -> Result<(), String> {
+fn workspace_watch_loop(supervisor: Option<std::io::Stdin>) -> Result<(), String> {
     use std::os::fd::{AsRawFd, FromRawFd};
-    use std::os::unix::fs::PermissionsExt;
-    use std::os::unix::net::UnixListener;
 
+    if workspace::context()?.uid == 0 {
+        return Err(ROOT_WORKLOAD_WATCH_DISABLED.into());
+    }
     let descriptor = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
     if descriptor < 0 {
         return Err(format!(
@@ -1479,16 +1508,15 @@ fn workspace_watch_loop() -> Result<(), String> {
         diagnostic: None,
     };
 
-    let listener = UnixListener::bind(WORKSPACE_GENERATION_SOCKET)
-        .map_err(|error| format!("bind workspace generation socket failed: {error}"))?;
-    fs::set_permissions(
-        WORKSPACE_GENERATION_SOCKET,
-        fs::Permissions::from_mode(0o600),
-    )
-    .map_err(|error| format!("protect workspace generation socket failed: {error}"))?;
-    listener
-        .set_nonblocking(true)
-        .map_err(|error| format!("configure workspace generation socket failed: {error}"))?;
+    let socket = WorkspaceWatchSocket::bind()?;
+    if supervisor.is_some() {
+        let mut stdout = std::io::stdout().lock();
+        stdout
+            .write_all(crate::protocol::WORKSPACE_WATCH_READY_PREFIX)
+            .and_then(|_| writeln!(stdout, "{}", state.instance_epoch))
+            .and_then(|_| stdout.flush())
+            .map_err(|error| format!("acknowledge workspace watcher startup failed: {error}"))?;
+    }
 
     let mut watching = true;
     loop {
@@ -1499,7 +1527,12 @@ fn workspace_watch_loop() -> Result<(), String> {
                 revents: 0,
             },
             libc::pollfd {
-                fd: listener.as_raw_fd(),
+                fd: socket.listener.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: supervisor.as_ref().map_or(-1, AsRawFd::as_raw_fd),
                 events: libc::POLLIN,
                 revents: 0,
             },
@@ -1514,6 +1547,11 @@ fn workspace_watch_loop() -> Result<(), String> {
             watching = false;
             continue;
         }
+        // The pipe carries no requests. Its closure (even on supervisor crash)
+        // revokes the watch before any queued query can receive a token.
+        if descriptors[2].revents != 0 {
+            return Ok(());
+        }
         if descriptors[0].revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
             state.mark_unknown("workspace watcher descriptor failed");
             watching = false;
@@ -1524,7 +1562,7 @@ fn workspace_watch_loop() -> Result<(), String> {
             continue;
         }
         loop {
-            let (mut stream, _) = match listener.accept() {
+            let (mut stream, _) = match socket.listener.accept() {
                 Ok(stream) => stream,
                 Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
                 Err(error) => {
@@ -1545,8 +1583,82 @@ fn workspace_watch_loop() -> Result<(), String> {
     }
 }
 
+#[cfg(target_os = "linux")]
+struct WorkspaceWatchSocket {
+    listener: std::os::unix::net::UnixListener,
+    _lease: File,
+}
+
+#[cfg(target_os = "linux")]
+impl WorkspaceWatchSocket {
+    fn bind() -> Result<Self, String> {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::{FileTypeExt, OpenOptionsExt, PermissionsExt};
+        use std::os::unix::net::{UnixListener, UnixStream};
+
+        let lease = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(Path::new(STATE_ROOT).join("workspace-generation.lock"))
+            .map_err(|error| format!("open workspace watcher lease failed: {error}"))?;
+        // SAFETY: this protected file descriptor remains open for the socket's lifetime.
+        if unsafe { libc::flock(lease.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            return Err("workspace watcher lease unavailable".into());
+        }
+        match fs::symlink_metadata(WORKSPACE_GENERATION_SOCKET) {
+            Ok(metadata) if metadata.file_type().is_socket() => {
+                // Never unlink a live socket, including one from a prior helper
+                // that predates the lease.
+                match UnixStream::connect(WORKSPACE_GENERATION_SOCKET) {
+                    Err(error) if error.kind() == std::io::ErrorKind::ConnectionRefused => {
+                        fs::remove_file(WORKSPACE_GENERATION_SOCKET).map_err(|error| {
+                            format!("remove stale workspace watcher socket failed: {error}")
+                        })?;
+                    }
+                    _ => {
+                        return Err(
+                            "existing workspace watcher socket is active or inaccessible".into(),
+                        )
+                    }
+                }
+            }
+            Ok(_) => return Err("workspace watcher socket path is occupied".into()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(format!("inspect workspace watcher socket failed: {error}")),
+        }
+
+        let listener = UnixListener::bind(WORKSPACE_GENERATION_SOCKET)
+            .map_err(|error| format!("bind workspace generation socket failed: {error}"))?;
+        let socket = Self {
+            listener,
+            _lease: lease,
+        };
+        fs::set_permissions(
+            WORKSPACE_GENERATION_SOCKET,
+            fs::Permissions::from_mode(0o600),
+        )
+        .map_err(|error| format!("protect workspace generation socket failed: {error}"))?;
+        socket
+            .listener
+            .set_nonblocking(true)
+            .map_err(|error| format!("configure workspace generation socket failed: {error}"))?;
+        Ok(socket)
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for WorkspaceWatchSocket {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(WORKSPACE_GENERATION_SOCKET);
+    }
+}
+
 #[cfg(not(target_os = "linux"))]
-fn workspace_watch_loop() -> Result<(), String> {
+fn workspace_watch_loop(_supervisor: Option<std::io::Stdin>) -> Result<(), String> {
     Err("workspace generation watcher requires Linux".to_string())
 }
 
@@ -1692,7 +1804,26 @@ fn drain_workspace_events(
 }
 
 #[cfg(target_os = "linux")]
+const ROOT_WORKLOAD_WATCH_DISABLED: &str =
+    "workspace generation watcher disabled for root workloads";
+
+#[cfg(target_os = "linux")]
 fn query_workspace_generation() -> Result<SandboxWorkspaceGeneration, String> {
+    if workspace::context()?.uid == 0 {
+        return Ok(unknown_workspace_generation(
+            ROOT_WORKLOAD_WATCH_DISABLED.into(),
+        ));
+    }
+    let expected_epoch = match std::env::var(crate::protocol::WORKSPACE_WATCH_EXPECTED_EPOCH) {
+        Ok(epoch) if epoch.is_empty() => {
+            return Ok(unknown_workspace_generation(
+                "workspace generation watcher is unavailable or unowned".into(),
+            ));
+        }
+        Ok(epoch) => Some(epoch),
+        Err(std::env::VarError::NotPresent) => None,
+        Err(_) => return Err("workspace generation watcher epoch is invalid".into()),
+    };
     query_workspace_generation_when_quiescent(
         || {
             let processes = agent_process_ids()
@@ -1703,7 +1834,12 @@ fn query_workspace_generation() -> Result<SandboxWorkspaceGeneration, String> {
                 Err("workspace has active agent processes; collect must quiesce them".to_string())
             }
         },
-        read_workspace_generation,
+        || {
+            read_workspace_generation(
+                Path::new(WORKSPACE_GENERATION_SOCKET),
+                expected_epoch.as_deref(),
+            )
+        },
     )
 }
 
@@ -1712,43 +1848,91 @@ fn query_workspace_generation_when_quiescent(
     mut require_quiescent: impl FnMut() -> Result<(), String>,
     read_generation: impl FnOnce() -> Result<SandboxWorkspaceGeneration, String>,
 ) -> Result<SandboxWorkspaceGeneration, String> {
-    let unknown = |reason| SandboxWorkspaceGeneration {
-        schema: SANDBOX_WORKSPACE_GENERATION_SCHEMA.to_string(),
-        generation: None,
-        diagnostic: Some(reason),
-    };
     // inotify does not observe writes through a live MAP_SHARED mapping.
     // A user process must finish (and close its writable files) before its
     // generation can justify reusing a snapshot. Unknown remains query-local.
     if let Err(reason) = require_quiescent() {
-        return Ok(unknown(reason));
+        return Ok(unknown_workspace_generation(reason));
     }
     let generation = read_generation()?;
     if let Err(reason) = require_quiescent() {
-        return Ok(unknown(reason));
+        return Ok(unknown_workspace_generation(reason));
     }
     Ok(generation)
 }
 
+#[cfg(any(target_os = "linux", test))]
+fn unknown_workspace_generation(reason: String) -> SandboxWorkspaceGeneration {
+    SandboxWorkspaceGeneration {
+        schema: SANDBOX_WORKSPACE_GENERATION_SCHEMA.to_string(),
+        generation: None,
+        diagnostic: Some(reason),
+    }
+}
+
 #[cfg(target_os = "linux")]
-fn read_workspace_generation() -> Result<SandboxWorkspaceGeneration, String> {
+fn read_workspace_generation(
+    socket: &Path,
+    expected_epoch: Option<&str>,
+) -> Result<SandboxWorkspaceGeneration, String> {
+    use std::io::ErrorKind;
     use std::os::unix::net::UnixStream;
 
-    let stream = UnixStream::connect(WORKSPACE_GENERATION_SOCKET)
-        .map_err(|error| format!("connect workspace generation watcher failed: {error}"))?;
+    let stream = match UnixStream::connect(socket) {
+        Ok(stream) => stream,
+        Err(error) => {
+            let reason = format!("connect workspace generation watcher failed: {error}");
+            return match error.kind() {
+                ErrorKind::NotFound | ErrorKind::ConnectionRefused => {
+                    Ok(unknown_workspace_generation(reason))
+                }
+                _ => Err(reason),
+            };
+        }
+    };
     stream
         .set_read_timeout(Some(std::time::Duration::from_secs(2)))
         .map_err(|error| format!("configure workspace generation query failed: {error}"))?;
     let mut bytes = Vec::new();
-    stream
+    if let Err(error) = stream
         .take(MAX_JSON_BYTES as u64 + 1)
         .read_to_end(&mut bytes)
-        .map_err(|error| format!("read workspace generation failed: {error}"))?;
+    {
+        let reason = format!("read workspace generation failed: {error}");
+        return match error.kind() {
+            ErrorKind::TimedOut | ErrorKind::WouldBlock | ErrorKind::ConnectionReset => {
+                Ok(unknown_workspace_generation(reason))
+            }
+            _ => Err(reason),
+        };
+    }
+    if bytes.is_empty() {
+        return Ok(unknown_workspace_generation(
+            "workspace generation watcher closed without a response".into(),
+        ));
+    }
     if bytes.len() > MAX_JSON_BYTES {
         return Err("workspace generation exceeds its bounded size".to_string());
     }
-    serde_json::from_slice(bytes.as_slice())
-        .map_err(|error| format!("decode workspace generation failed: {error}"))
+    let response: SandboxWorkspaceGeneration = serde_json::from_slice(bytes.as_slice())
+        .map_err(|error| format!("decode workspace generation failed: {error}"))?;
+    response.validate()?;
+    Ok(confirm_workspace_watcher(response, expected_epoch))
+}
+
+#[cfg(target_os = "linux")]
+fn confirm_workspace_watcher(
+    response: SandboxWorkspaceGeneration,
+    expected_epoch: Option<&str>,
+) -> SandboxWorkspaceGeneration {
+    if let (Some(expected), Some(actual)) = (expected_epoch, &response.generation) {
+        if expected != actual.instance_epoch {
+            return unknown_workspace_generation(
+                "workspace generation watcher epoch does not match the supervisor".into(),
+            );
+        }
+    }
+    response
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -3474,6 +3658,49 @@ mod tests {
         );
         state.mark_change();
         assert!(state.response().generation.is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn missing_workspace_watcher_preserves_its_diagnostic() {
+        let socket = std::env::temp_dir().join(format!(
+            "centaeris-missing-watcher-{}-{}.sock",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let response = read_workspace_generation(&socket, None).unwrap();
+        response.validate().unwrap();
+        assert!(response.generation.is_none());
+        assert!(response
+            .diagnostic
+            .unwrap()
+            .starts_with("connect workspace generation watcher failed:"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn managed_generation_accepts_only_the_supervisor_watcher_epoch() {
+        let response = WorkspaceWatchState {
+            instance_epoch: "current".into(),
+            generation: 5,
+            diagnostic: None,
+        }
+        .response();
+        assert_eq!(
+            confirm_workspace_watcher(response.clone(), Some("current")),
+            response
+        );
+        assert_eq!(confirm_workspace_watcher(response.clone(), None), response);
+
+        let unowned = confirm_workspace_watcher(response, Some("previous"));
+        assert!(unowned.generation.is_none());
+        assert_eq!(
+            unowned.diagnostic.as_deref(),
+            Some("workspace generation watcher epoch does not match the supervisor"),
+        );
     }
 
     #[test]

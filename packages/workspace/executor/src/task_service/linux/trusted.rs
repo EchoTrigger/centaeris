@@ -250,6 +250,7 @@ pub(super) struct TrustedLaunch {
     pub input: File,
     pub capture: Arc<Mutex<HelperCapture>>,
     pub input_guard: Option<Arc<dyn Send + Sync>>,
+    watcher_epoch: Option<String>,
 }
 pub(super) struct ReservedInput {
     send: Option<mpsc::Sender<ChildStdin>>,
@@ -306,31 +307,58 @@ impl TrustedLaunch {
         &self,
         baseline: &serde_json::Value,
     ) -> Result<serde_json::Value, String> {
-        let mut process = crate::host_supervisor::task_process(
+        let supervised = self.request.kind.supervised_generation_entrypoint();
+        let entrypoint = supervised.unwrap_or_else(|| self.request.kind.entrypoint());
+        let mut process = helper_process(
             baseline,
-            "/proc/self/fd/3",
-            &[self.request.kind.entrypoint().into()],
-            baseline["cwd"].as_str().ok_or("host_process_invalid")?,
-            &BTreeMap::new(),
+            &[entrypoint.into()],
+            !matches!(
+                self.request.kind,
+                TrustedHelperKind::QuiesceAgentProcesses | TrustedHelperKind::FileSystem
+            ),
         )?;
-        let (root, user) = crate::host_supervisor::workspace_context(baseline)?;
-        process["env"] = serde_json::json!([
-            "PATH=/usr/sbin:/usr/bin:/sbin:/bin",
-            "LANG=C.UTF-8",
-            format!("CENTAERIS_WORKSPACE_ROOT={root}"),
-            format!("CENTAERIS_WORKSPACE_USER={user}")
-        ]);
-        if !matches!(
-            self.request.kind,
-            TrustedHelperKind::QuiesceAgentProcesses | TrustedHelperKind::FileSystem
-        ) {
-            process["user"] = serde_json::json!({"uid":0,"gid":0,"additionalGids":[]});
-            let caps =
-                serde_json::json!(["CAP_CHOWN", "CAP_DAC_OVERRIDE", "CAP_FOWNER", "CAP_KILL"]);
-            process["capabilities"] = serde_json::json!({"bounding":caps,"permitted":caps,"effective":caps,"inheritable":[],"ambient":[]});
+        if supervised.is_some() {
+            let epoch = self.watcher_epoch.as_deref().unwrap_or_default();
+            process["env"]
+                .as_array_mut()
+                .ok_or("host_process_invalid")?
+                .push(
+                    format!(
+                        "{}={epoch}",
+                        crate::protocol::WORKSPACE_WATCH_EXPECTED_EPOCH
+                    )
+                    .into(),
+                );
         }
         Ok(process)
     }
+}
+
+pub(super) fn helper_process(
+    baseline: &serde_json::Value,
+    args: &[String],
+    privileged: bool,
+) -> Result<serde_json::Value, String> {
+    let mut process = crate::host_supervisor::task_process(
+        baseline,
+        "/proc/self/fd/3",
+        args,
+        baseline["cwd"].as_str().ok_or("host_process_invalid")?,
+        &BTreeMap::new(),
+    )?;
+    let (root, user) = crate::host_supervisor::workspace_context(baseline)?;
+    process["env"] = serde_json::json!([
+        "PATH=/usr/sbin:/usr/bin:/sbin:/bin",
+        "LANG=C.UTF-8",
+        format!("CENTAERIS_WORKSPACE_ROOT={root}"),
+        format!("CENTAERIS_WORKSPACE_USER={user}")
+    ]);
+    if privileged {
+        process["user"] = serde_json::json!({"uid":0,"gid":0,"additionalGids":[]});
+        let caps = serde_json::json!(["CAP_CHOWN", "CAP_DAC_OVERRIDE", "CAP_FOWNER", "CAP_KILL"]);
+        process["capabilities"] = serde_json::json!({"bounding":caps,"permitted":caps,"effective":caps,"inheritable":[],"ambient":[]});
+    }
+    Ok(process)
 }
 fn helper_identity(request: &HostHelperRequest, binary_digest: &str) -> Result<String, String> {
     digest(&(
@@ -400,12 +428,23 @@ impl NativeManager {
             request.kind.output_limit(),
             existing,
         )?));
+        let watcher_epoch = if request.kind.supervised_generation_entrypoint().is_some() {
+            self.watcher
+                .lock()
+                .map_err(|_| "task_service_failed")?
+                .as_mut()
+                .and_then(super::watcher::WorkspaceWatcher::live_epoch)
+                .map(str::to_owned)
+        } else {
+            None
+        };
         let launch = TrustedLaunch {
             request: request.clone(),
             binary,
             input,
             capture,
             input_guard: Some(input_guard),
+            watcher_epoch,
         };
         Manager::handle_with_helper(
             &self.manager,

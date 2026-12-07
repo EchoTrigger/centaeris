@@ -18,7 +18,7 @@ from .material_contract import (
 
 
 def read_evidence(content: str, bound: BoundInput, representation, offset: int, limit: int, *, full_window=False) -> dict:
-    lines = content.splitlines(keepends=full_window)
+    lines = _canonical_lines(content, keepends=full_window)
     if offset > len(lines):
         raise KnowledgeError("knowledge_read_offset_exceeds_content", 400)
     selected = []
@@ -88,10 +88,15 @@ def read_evidence(content: str, bound: BoundInput, representation, offset: int, 
 
 
 def search_evidence(segment, bound: BoundInput, representation, score: int, *, full_window=False) -> dict:
-    content = segment.boundedText if full_window else _bounded_utf8_prefix(segment.boundedText, MAX_SEARCH_SNIPPET_BYTES)
+    canonical_text = segment.canonicalSpanText if segment.canonicalSpanText is not None else segment.boundedText
+    content = canonical_text if full_window else _bounded_utf8_prefix(canonical_text, MAX_SEARCH_SNIPPET_BYTES)
     locator = dict(segment.locator)
     locator["endByte"] = locator["startByte"] + len(content.encode("utf-8"))
-    locator["endLine"] = locator["startLine"] + content.count("\n")
+    locator["endLine"] = locator["startLine"] + content.count("\n") - int(content.endswith("\n"))
+    if len(content) < len(canonical_text):
+        locator["pageStart"], locator["pageEnd"] = _locator_pages(representation.manifest, locator)
+    if not content:
+        raise KnowledgeError("material_search_evidence_unavailable")
     return {
         "segmentId": segment.segmentId,
         "inputRef": bound.resolved["inputRef"],
@@ -105,17 +110,26 @@ def search_evidence(segment, bound: BoundInput, representation, score: int, *, f
         "specDigest": representation.processingSpecification_id,
         "locator": locator,
         "evidenceSha256": sha256_bytes(content.encode("utf-8")),
-        "citationAllowed": bound.resolved["citationAllowed"],
+        "citationAllowed": bound.resolved["citationAllowed"] and bool(content),
         "score": score,
         "content": content,
         "updatedAt": owner_updated_at(bound.owner).isoformat(),
     }
 
 
+def _canonical_lines(content, *, keepends):
+    if not content:
+        return []
+    parts = content.split("\n")
+    if keepends:
+        return [line + "\n" for line in parts[:-1]] + ([parts[-1]] if parts[-1] else [])
+    return parts if parts[-1] else parts[:-1]
+
+
 def _line_locator(content: str, start_line: int, end_line: int) -> dict:
     if end_line < start_line:
         raise KnowledgeError("knowledge_read_locator_invalid")
-    lines = content.splitlines(keepends=True)
+    lines = _canonical_lines(content, keepends=True)
     start_byte = len("".join(lines[: start_line - 1]).encode("utf-8"))
     end_byte = len("".join(lines[:end_line]).encode("utf-8"))
     return {
@@ -134,14 +148,15 @@ def _bounded_utf8_prefix(value: str, maximum_bytes: int) -> str:
     return encoded[:end].decode("utf-8")
 
 
-def _locator_pages(manifest: dict, locator: dict):
-    pages = [
-        page["pageText"]["page"]
-        for page in manifest["pages"]
-        if page["canonicalStartByte"] < locator["endByte"]
-        and page["canonicalEndByte"] > locator["startByte"]
-    ]
+def pages_for_span(page_ranges, start_byte, end_byte):
+    pages = [number for start, end, number in page_ranges if max(start, start_byte) < min(end, end_byte)]
     return (min(pages), max(pages)) if pages else (None, None)
+
+
+def _locator_pages(manifest: dict, locator: dict):
+    ranges = ((page["canonicalStartByte"], page["canonicalEndByte"], page["pageText"]["page"])
+              for page in manifest["pages"])
+    return pages_for_span(ranges, locator["startByte"], locator["endByte"])
 
 
 def owner_updated_at(owner) -> datetime:

@@ -13,7 +13,8 @@ from .models import MaterialEvidenceReceipt, SessionCitationProjection, SessionE
 
 
 PROVIDER_ID = "workspace.materials"
-CITABLE_TOOLS = {"read_material", "search_materials", "read_material_result"}
+CITABLE_TOOLS = {"read_material", "search_materials"}
+HISTORICAL_CITABLE_TOOLS = CITABLE_TOOLS | {"read_material_result"}
 EVIDENCE_FIELDS = ("inputRef", "ownerRef", "ownerKind", "displayName", "evidenceKind",
                    "ownerSha256", "ownerGeneration", "representationId", "specDigest",
                    "evidenceSha256", "locator")
@@ -40,10 +41,10 @@ def authorize_call(access, call_id, name, arguments):
 
 
 def persist_receipt(access, call, name, result):
-    if name not in CITABLE_TOOLS or result.get("disposition") != "ready":
+    if name not in CITABLE_TOOLS:
         return result
     evidence = [{field: item[field] for field in EVIDENCE_FIELDS}
-                for item in result["items" if "items" in result else "hits"]
+                for item in result.get("items", result.get("hits", []))
                 if item.get("citationAllowed") is True and item.get("content") and item.get("locator")]
     if not evidence:
         return result
@@ -80,7 +81,7 @@ derive identical rows, requiring no ephemeral callback or extra success RPC.
             continue
         result = results[0]
         body = result.payload["payload"]
-        if (payload.get("providerId") != PROVIDER_ID or payload.get("toolName") not in CITABLE_TOOLS
+        if (payload.get("providerId") != PROVIDER_ID or payload.get("toolName") not in HISTORICAL_CITABLE_TOOLS
             or result.session_id != call.session_id or result.workspace_id != call.workspace_id
             or result.agent_run_sequence <= call.agent_run_sequence
             or result.payload.get("turnId") != call.payload.get("turnId")

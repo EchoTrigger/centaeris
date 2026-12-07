@@ -454,6 +454,32 @@ class SourceObjectsEnvelope(StrictSchema):
     objects: list[SourceObjectResponse]
 
 
+class SourceWordIndexEntry(StrictSchema):
+    object_id: str
+    display_path: str
+    source_version: str
+    content_generation: int
+    state: Literal["unindexed", "pending", "running", "failed", "indexed"]
+    attempt_count: int
+    error_code: str | None
+
+
+class SourceWordImportEnvelope(StrictSchema):
+    objects: list[SourceWordIndexEntry]
+    processing_spec_digest: str
+
+
+class SourceWordIndexEnvelope(StrictSchema):
+    objects: list[SourceWordIndexEntry]
+    processing_spec_digest: str | None
+    next_cursor: str | None
+
+
+class SourceWordRetryEnvelope(StrictSchema):
+    object: SourceWordIndexEntry
+    processing_spec_digest: str
+
+
 class SourceGrantResponse(StrictSchema):
     id: str
     source_id: str

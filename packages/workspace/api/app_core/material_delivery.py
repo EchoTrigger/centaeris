@@ -1,184 +1,193 @@
-"""Durable material results, bounded model pages, and exact evidence ranges."""
-import copy
+"""Persist exact material tool responses and resume verified read windows."""
+
 import json
-import re
 
+from django.core import signing
+
+from .material_access import bind_inputs
 from .material_contract import KnowledgeError, sha256_bytes
+from .material_evidence import pages_for_span
+from .material_identity import canonical_json
+from .material_reads import bind_read_window, read_bound_window
+from .models import MaterialResultSnapshot
+from .shared_materials import current_shared_source_ids
 
-# Leave room for the receipt and citation IDs added after page construction.
+# Leave room for receipt and citation IDs added after projection.
 PAGE_BUDGET = 48 * 1024
-RESULT_METADATA = (
-    "query", "ranking", "scope", "processingSpecification", "coverage",
-    "nextSearchCursor", "processingCursor", "operations", "processingFailures",
-)
+SNAPSHOT_SCHEMA = "workspace.material.tool_response.v1"
+READ_CURSOR_SALT = "workspace.material.read.cursor.v1"
 
 
-def _search_progress(snapshot):
-    coverage = snapshot.get("coverage")
-    if coverage is None:
-        return ""
-    progress = (" Search coverage: " + json.dumps(coverage, sort_keys=True, separators=(",", ":")) + ".")
-    if not coverage["complete"]:
-        progress += " Search is incomplete; an empty hit window does not establish that the Library has no matches."
-    if snapshot.get("nextSearchCursor"):
-        progress += " Continue matching hits with search_materials using the same arguments and cursor=nextSearchCursor."
-    if snapshot.get("processingCursor"):
-        progress += " Continue material preparation with search_materials using the same arguments and processing_cursor=processingCursor."
-    if coverage["refreshRequired"]:
-        progress += " Sources or processed content changed; search again without cursor to include the current versions."
-    return progress
+def fits_page(result):
+    return len(json.dumps(result, ensure_ascii=False).encode("utf-8")) <= PAGE_BUDGET
 
 
-def _single_page(snapshot, result_ref, cursor):
-    if not isinstance(cursor, str) or not re.fullmatch(r"[0-9]{1,10}:[0-9]{1,12}", cursor):
-        raise KnowledgeError("material_result_cursor_invalid", 400)
-    index, offset = map(int, cursor.split(":"))
-    key = "items" if "items" in snapshot else "hits"
-    values = snapshot[key]
-    metadata = {name: snapshot[name] for name in RESULT_METADATA if name in snapshot}
-    progress = _search_progress(snapshot)
-    if not values:
-        if index or offset:
-            raise KnowledgeError("material_result_cursor_invalid", 400)
-        page = {**metadata, "disposition": "ready", key: [], "resultRef": result_ref,
-                "completeResultSaved": True, "continuation": None,
-                "message": "No matching content in this result window. The result window is preserved." + progress}
-        if len(json.dumps(page, ensure_ascii=False).encode()) > PAGE_BUDGET:
-            raise KnowledgeError("material_result_metadata_exceeds_budget")
-        return page
-    if index >= len(values):
-        raise KnowledgeError("material_result_cursor_invalid", 400)
-    original = values[index]
-    raw = original["content"].encode("utf-8")
-    if offset > len(raw) or (offset < len(raw) and raw[offset] & 0xC0 == 0x80):
-        raise KnowledgeError("material_result_cursor_invalid", 400)
-    prefix = raw[:offset].decode("utf-8")
-    remaining = raw[offset:].decode("utf-8")
+def _result_ref(call):
+    return "material.result:" + sha256_bytes(call.pk.encode()).removeprefix("sha256:")
 
-    def candidate(count):
-        text = remaining[:count]
-        end = offset + len(text.encode("utf-8"))
-        item = copy.deepcopy(original)
-        item["content"] = text
-        item["evidenceSha256"] = sha256_bytes(text.encode("utf-8"))
-        item["citationAllowed"] = bool(text) and original.get("citationAllowed", False)
-        locator = copy.deepcopy(original.get("locator"))
-        if locator is not None and text:
-            locator["startByte"] += offset
-            locator["endByte"] = locator["startByte"] + len(text.encode("utf-8"))
-            locator["startLine"] += prefix.count("\n")
-            locator["endLine"] = locator["startLine"] + text.count("\n") - int(text.endswith("\n"))
-            ranges = snapshot.get("_pageRanges", {}).get(original.get("representationId"), [])
-            if ranges:
-                pages = [page for start, stop, page in ranges
-                         if start < locator["endByte"] and stop > locator["startByte"]]
-                locator["pageStart"] = min(pages) if pages else None
-                locator["pageEnd"] = max(pages) if pages else None
-        item["locator"] = locator if text else None
-        if key == "items":
-            item.update(outputBytes=len(text.encode("utf-8")),
-                        startLine=locator["startLine"] if locator else original["startLine"],
-                        endLine=locator["endLine"] if locator else original["endLine"],
-                        pageStart=locator.get("pageStart") if locator else None,
-                        pageEnd=locator.get("pageEnd") if locator else None)
-        next_cursor = f"{index}:{end}" if end < len(raw) else (f"{index + 1}:0" if index + 1 < len(values) else None)
-        continuation = ({"tool": "read_material_result", "arguments": {"result_ref": result_ref, "cursor": next_cursor}}
-                        if next_cursor else None)
-        if not continuation and key == "items" and original.get("nextOffset") is not None:
-            continuation = {"tool": "read_material", "arguments": {
-                "input_ref": original["inputRef"], "delivery": "content", "offset": original["nextOffset"],
-                "limit": original.get("maxLines", 2000)}}
-        if key == "items":
-            item["nextOffset"] = original.get("nextOffset") if next_cursor is None else None
-            item["truncated"] = continuation is not None
-            item["firstLineExceedsLimit"] = False
-            item["truncatedBy"] = "bytes" if next_cursor else original.get("truncatedBy")
-        line_range = (f"lines {locator['startLine']}–{locator['endLine']}" if locator else "empty content")
-        total = f" of {original['totalLines']}" if "totalLines" in original else ""
-        message = (f"Showing result {index + 1} of {len(values)}, {line_range}{total}; "
-                   f"content bytes {offset}–{end} of {len(raw)} (end exclusive). "
-                   "The complete result window is preserved. "
-                   + ("More content is available. Continue with " + json.dumps(continuation, ensure_ascii=False)
-                      if continuation else "This result window has been fully returned.") + progress)
-        return {**metadata, "message": message, "disposition": "ready", "resultRef": result_ref,
-                "completeResultSaved": True, "resultSha256": snapshot.get("_digest"),
-                "continuation": continuation, key: [item]}
 
-    low, high = 0, len(remaining)
-    while low < high:
-        middle = (low + high + 1) // 2
-        if len(json.dumps(candidate(middle), ensure_ascii=False).encode()) <= PAGE_BUDGET:
-            low = middle
-        else:
-            high = middle - 1
-    if remaining and not low:
+def _save_response(access, call, result, *, read_window=None, scope=None):
+    if not fits_page(result):
         raise KnowledgeError("material_result_metadata_exceeds_budget")
-    result = candidate(low)
-    if len(json.dumps(result, ensure_ascii=False).encode()) > PAGE_BUDGET:
-        raise KnowledgeError("material_result_metadata_exceeds_budget")
+    if call is None:
+        return result
+    payload = {"schema": SNAPSHOT_SCHEMA, "specDigest": access.spec_digest,
+               "authorizationDigest": access.authorization_digest, "response": result}
+    if read_window is not None:
+        payload["readWindow"] = read_window
+    if scope is not None:
+        payload["searchScope"] = scope
+    digest = sha256_bytes(canonical_json(payload))
+    stored, _ = MaterialResultSnapshot.objects.get_or_create(call=call, defaults={
+        "id": _result_ref(call), "payload": payload, "sha256": digest,
+    })
+    if stored.sha256 != digest or stored.payload != payload:
+        raise KnowledgeError("material_result_replay_conflict")
     return result
 
 
-def render_page(snapshot, result_ref, cursor):
-    page = _single_page(snapshot, result_ref, cursor)
-    if "hits" not in page:
-        return page
-    start_index = int(cursor.split(":")[0])
-    while page["continuation"]:
-        continuation = page["continuation"]
-        if continuation["tool"] != "read_material_result":
-            break
-        next_cursor = continuation["arguments"]["cursor"]
-        index, offset = map(int, next_cursor.split(":"))
-        if offset:
-            break
-        following = _single_page(snapshot, result_ref, next_cursor)
-        candidate = {**page, "hits": page["hits"] + following["hits"],
-                     "continuation": following["continuation"]}
-        candidate["message"] = (
-            f"Showing results {start_index + 1}–{index + 1} of {len(snapshot['hits'])}. "
-            "Each hit includes the exact returned line and byte range. The complete result window is preserved. "
-            + ("More content is available. Continue with " + json.dumps(candidate["continuation"], ensure_ascii=False)
-               if candidate["continuation"] else "This result window has been fully returned.")
-            + _search_progress(snapshot))
-        if len(json.dumps(candidate, ensure_ascii=False).encode()) > PAGE_BUDGET:
-            break
-        page = candidate
-    return page
-
-
-def save_result(access, call, result):
-    from .models import DerivedRepresentation, MaterialResultSnapshot
-    payload = copy.deepcopy(result)
-    key = "items" if "items" in payload else "hits"
-    ids = {item["representationId"] for item in payload[key]}
-    payload["_pageRanges"] = {r.representationId: [
-        [p["canonicalStartByte"], p["canonicalEndByte"], p["pageText"]["page"]]
-        for p in r.manifest["pages"]] for r in DerivedRepresentation.objects.filter(pk__in=ids)}
-    digest = sha256_bytes(json.dumps(payload, ensure_ascii=False, sort_keys=True).encode())
-    identity = "material.result:" + sha256_bytes(call.pk.encode()).split(":")[1]
-    stored, _ = MaterialResultSnapshot.objects.get_or_create(call=call, defaults={
-        "id": identity, "payload": payload, "sha256": digest})
-    if stored.sha256 != digest or stored.payload != payload:
-        raise KnowledgeError("material_result_replay_conflict")
-    payload["_digest"] = digest
-    return render_page(payload, stored.pk, "0:0")
-
-
-def read_result(access, result_ref, cursor):
-    from .material_access import bind_inputs
-    from .models import MaterialResultSnapshot
-    try:
-        stored = MaterialResultSnapshot.objects.get(pk=result_ref, call__session=access.agent_run.session,
-                                                    call__workspace=access.agent_run.workspace)
-    except MaterialResultSnapshot.DoesNotExist as error:
-        raise KnowledgeError("material_result_not_authorized", 403) from error
-    payload = copy.deepcopy(stored.payload)
-    if sha256_bytes(json.dumps(payload, ensure_ascii=False, sort_keys=True).encode()) != stored.sha256:
+def _verified_response(access, stored):
+    payload = stored.payload
+    if not isinstance(payload, dict) or payload.get("schema") != SNAPSHOT_SCHEMA:
+        raise KnowledgeError("material_result_version_unsupported")
+    if sha256_bytes(canonical_json(payload)) != stored.sha256:
         raise KnowledgeError("material_result_integrity_failed")
-    values = payload["items" if "items" in payload else "hits"]
-    bindings = {item["inputRef"]: {"inputRef": item["inputRef"], "representationId": item["representationId"]}
+    if (payload["specDigest"] != access.spec_digest
+            or payload["authorizationDigest"] != access.authorization_digest):
+        raise KnowledgeError("material_result_not_authorized", 403)
+    return payload
+
+
+def _evidence_bindings(access, values):
+    requests = {item["inputRef"]: {"inputRef": item["inputRef"], "representationId": item["representationId"]}
                 for item in values}
-    bind_inputs(access.agent_run, access.authorization_digest, list(bindings.values()), access.spec_digest)
-    payload["_digest"] = stored.sha256
-    return render_page(payload, stored.pk, cursor)
+    # Binding rechecks live grants and source versions, including captured attachments.
+    return bind_inputs(access.agent_run, access.authorization_digest, list(requests.values()), access.spec_digest)
+
+
+def _verify_read_item(access, item):
+    binding = {"inputRef": item["inputRef"], "representationId": item["representationId"]}
+    bound, representation = bind_read_window(access, binding)
+    if representation is None or representation.canonicalTextSha256 != item["fileHash"]:
+        raise KnowledgeError("material_result_version_unavailable", 409)
+    return bound, representation
+
+
+def replay_response(access, call):
+    if call is None:
+        return None
+    stored = MaterialResultSnapshot.objects.filter(call=call).first()
+    if stored is None:
+        return None
+    payload = _verified_response(access, stored)
+    response = payload["response"]
+    if "items" in response:
+        item, = response["items"]
+        _verify_read_item(access, item)
+    elif response.get("disposition") == "pending":
+        _evidence_bindings(access, response["missing"])
+    elif "searchScope" in payload:
+        scope = payload["searchScope"]
+        source_ids = scope.get("sharedSourceIds")
+        if source_ids is not None and list(current_shared_source_ids(access.agent_run)) != source_ids:
+            raise KnowledgeError("material_result_not_authorized", 403)
+        _evidence_bindings(access, [*scope["bindings"], *response.get("hits", [])])
+    return response
+
+
+def save_search_response(access, call, result):
+    scope = result.pop("_scope")
+    return _save_response(access, call, result, scope=scope)
+
+
+def _read_signer():
+    return signing.Signer(salt=READ_CURSOR_SALT, fallback_keys=[])
+
+
+def _read_cursor(result_ref, offset):
+    if result_ref is None:
+        raise KnowledgeError("material_result_call_required", 400)
+    return _read_signer().sign_object([result_ref, offset])
+
+
+def _read_window_page(window, result_ref, offset):
+    item = window["item"]
+    raw = item["content"].encode("utf-8")
+    if offset > len(raw) or (offset < len(raw) and raw[offset] & 0xC0 == 0x80):
+        raise KnowledgeError("material_read_cursor_invalid", 400)
+    prefix_lines = raw.count(b"\n", 0, offset)
+    remaining = raw[offset:offset + PAGE_BUDGET].decode("utf-8", errors="ignore")
+
+    def candidate(count):
+        text = remaining[:count]
+        text_bytes = text.encode("utf-8")
+        end = offset + len(text_bytes)
+        next_offset = end if end < len(raw) else len(raw) if item["nextOffset"] is not None else None
+        next_cursor = _read_cursor(result_ref, next_offset) if next_offset is not None else None
+        visible = {key: value for key, value in item.items() if key != "nextOffset"}
+        visible.update(content=text, outputBytes=len(text_bytes), maxBytes=PAGE_BUDGET,
+                       truncated=next_offset is not None, truncatedBy="bytes" if end < len(raw) else item["truncatedBy"])
+        if text:
+            locator = dict(item["locator"])
+            locator["startByte"] += offset
+            locator["endByte"] = locator["startByte"] + len(text_bytes)
+            locator["startLine"] += prefix_lines
+            locator["endLine"] = locator["startLine"] + text.count("\n") - int(text.endswith("\n"))
+            if window["pageRanges"]:
+                locator["pageStart"], locator["pageEnd"] = pages_for_span(
+                    window["pageRanges"], locator["startByte"], locator["endByte"],
+                )
+            visible.update(locator=locator, evidenceSha256=sha256_bytes(text_bytes),
+                           startLine=locator["startLine"], endLine=locator["endLine"],
+                           pageStart=locator["pageStart"], pageEnd=locator["pageEnd"])
+        else:
+            for key in ("locator", "evidenceSha256", "pageStart", "pageEnd"):
+                visible.pop(key, None)
+            visible["citationAllowed"] = False
+        return {"disposition": "ready", "items": [visible], "processingSpecification": window["specification"],
+                "page": {"nextCursor": next_cursor}}
+
+    if len(raw) - offset <= PAGE_BUDGET and fits_page(result := candidate(len(remaining))):
+        return result
+    # Bound the search by the wire budget even when a single line is very large.
+    low, high = 0, min(len(remaining), PAGE_BUDGET)
+    while low < high:
+        middle = (low + high + 1) // 2
+        if fits_page(candidate(middle)):
+            low = middle
+        else:
+            high = middle - 1
+    if not low:
+        raise KnowledgeError("material_result_metadata_exceeds_budget")
+    return candidate(low)
+
+
+def save_pending_read_response(access, call, missing, operations):
+    return _save_response(access, call, {"disposition": "pending", "missing": missing, "operations": operations})
+
+
+def save_read_response(access, call, window):
+    page = _read_window_page(window, _result_ref(call) if call is not None else None, 0)
+    return _save_response(access, call, page, read_window=window)
+
+
+def continue_read(access, call, cursor):
+    try:
+        result_ref, offset = _read_signer().unsign_object(cursor)
+        if not isinstance(result_ref, str) or type(offset) is not int or offset < 1:
+            raise ValueError
+    except (signing.BadSignature, ValueError, TypeError):
+        raise KnowledgeError("material_read_cursor_invalid", 400) from None
+    stored = MaterialResultSnapshot.objects.filter(pk=result_ref, call__agent_run=access.agent_run).first()
+    if stored is None:
+        raise KnowledgeError("material_result_not_authorized", 403)
+    window = _verified_response(access, stored).get("readWindow")
+    if window is None:
+        raise KnowledgeError("material_read_cursor_invalid", 400)
+    item = window["item"]
+    bound, representation = _verify_read_item(access, item)
+    if offset == len(item["content"].encode("utf-8")) and item["nextOffset"] is not None:
+        next_window = read_bound_window(access, bound, representation, item["nextOffset"], item["maxLines"])
+        return save_read_response(access, call, next_window)
+    page = _read_window_page(window, stored.pk, offset)
+    return _save_response(access, call, page)

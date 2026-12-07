@@ -186,11 +186,21 @@ class PlatformMcpTransportTests(SimpleTestCase):
                     self.assertEqual(response.json()["result"]["protocolVersion"], "2025-11-25")
                     response = await client.post("/internal/mcp", json={"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
                     listed = response.json()["result"]["tools"]
-                    self.assertEqual({tool["name"] for tool in listed}, {"list_materials", "read_material", "search_materials", "read_material_result", "get_operation", "cancel_operation"})
+                    self.assertEqual({tool["name"] for tool in listed}, {"list_materials", "read_material", "search_materials", "get_operation", "cancel_operation"})
                     for tool in listed:
                         self.assertFalse(tool["inputSchema"]["additionalProperties"])
                         self.assertNotIn("agent_run_id", tool["inputSchema"]["properties"])
-                    for name, arguments in (("list_materials", {"agent_run_id": "other"}), ("read_material", {"input_ref": "x", "offset": True}), ("unknown", {})):
+                    for name, arguments in (("list_materials", {"agent_run_id": "other"}), ("read_material", {"input_ref": "x", "offset": True}),
+                                            ("read_material", {"input_ref": "x", "delivery": "content"}),
+                                            ("read_material", {"input_ref": "x", "start_line": 0}),
+                                            ("read_material", {"input_ref": "x", "start_line": 1.0}),
+                                            ("read_material", {"input_ref": "x", "cursor": "cursor"}),
+                                            ("read_material", {"input_ref": "x", "delivery": "execution_file", "max_lines": 1}),
+                                            ("search_materials", {"query": "needle", "scope": "all", "input_refs": []}),
+                                            ("search_materials", {"query": "needle", "cursor": "cursor"}),
+                                            ("search_materials", {"cursor": "cursor", "processing_cursor": "processing"}),
+                                            ("read_material_result", {"result_ref": "result", "cursor": "0:0"}),
+                                            ("unknown", {})):
                         response = await client.post("/internal/mcp", json={"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": name, "arguments": arguments}})
                         self.assertTrue(response.json().get("error") or response.json().get("result", {}).get("isError"), response.text)
                     execute.assert_not_called()

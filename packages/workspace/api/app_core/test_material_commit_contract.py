@@ -49,7 +49,7 @@ class MaterialCommitContractTests(SimpleTestCase):
             }]},
         }
         self.row = SimpleNamespace(
-            representationId=self.representation_id, processingSpecification_id=self.access.spec_digest,
+            pk=self.representation_id, representationId=self.representation_id, processingSpecification_id=self.access.spec_digest,
             ownerKind="sourceObject", ownerId="source_1", ownerContentGeneration=2,
             ownerSha256=self.bound.input_identity["sha256"], pageCount=1,
             canonicalTextKey=self.canonical_key, canonicalTextSizeBytes=len(self.content),
@@ -68,6 +68,7 @@ class MaterialCommitContractTests(SimpleTestCase):
             "specification": patch.object(material_commit.ProcessingSpecification.objects, "get_or_create", return_value=(SimpleNamespace(payload=self.spec), True)),
             "segments": patch.object(material_commit.KnowledgeSegment.objects, "bulk_create"),
             "resources": patch.object(material_commit, "register_derived_resource"),
+            "mark_chunks": patch.object(material_commit, "mark_search_chunks_published"),
             "delete": patch.object(material_commit, "delete_stored_object", side_effect=self.storage.delete),
             "atomic": patch.object(material_commit.transaction, "atomic", side_effect=nullcontext),
             "segment_model": patch.object(material_commit, "KnowledgeSegment", side_effect=lambda **fields: fields),
@@ -94,6 +95,7 @@ class MaterialCommitContractTests(SimpleTestCase):
         with self.storage.open(self.preview_key) as stream:
             self.assertEqual(stream.read(), self.preview)
         self.assertEqual(self.resources.call_count, 2)
+        self.mark_chunks.assert_called_once_with(self.representation_id)
 
     def test_replay_consumes_and_verifies_bytes_without_inserting_again(self):
         first = self.commit()
@@ -102,6 +104,7 @@ class MaterialCommitContractTests(SimpleTestCase):
         self.assertEqual(self.commit(), first)
         self.create.assert_not_called()
         self.assertEqual(self.resources.call_count, 2)
+        self.mark_chunks.assert_called_once_with(self.representation_id)
 
     def test_wrong_representation_is_rejected_before_storage(self):
         self.metadata["representationId"] = "representation:sha256:" + "f" * 64

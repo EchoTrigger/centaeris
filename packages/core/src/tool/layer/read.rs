@@ -85,6 +85,18 @@ impl LocalToolHandler for ReadToolHandler {
         let args: ReadRequest = serde_json::from_value(poll_args.clone())
             .map_err(|error| FileToolError::new(FileToolErrorKind::InvalidInput, error.to_string()))
             .map_err(|error| error.to_local_error(self.name()))?;
+        if let Some(read) = runtime_context.host_file_read.as_ref() {
+            if poll_args.get("input_refs").is_some()
+                || (poll_args.get("input_ref").is_some()
+                    && (read.images.is_none() || args.input_ref.is_none()))
+            {
+                return Err(FileToolError::new(
+                    FileToolErrorKind::InvalidInput,
+                    read.contract.summary.as_str(),
+                )
+                .to_local_error(self.name()));
+            }
+        }
         let operation = args.operation.unwrap_or(ReadOperation::Read);
         if operation == ReadOperation::List {
             let path = match (args.path, args.input_ref, args.input_refs) {
@@ -148,7 +160,10 @@ impl LocalToolHandler for ReadToolHandler {
             _ => {
                 return Err(FileToolError::new(
                     FileToolErrorKind::InvalidInput,
-                    "read requires exactly one of path, input_ref, or input_refs (maximum four unique refs)",
+                    runtime_context.host_file_read.as_ref().map_or(
+                        "read requires exactly one of path, input_ref, or input_refs (maximum four unique refs)",
+                        |read| read.contract.summary.as_str(),
+                    ),
                 )
                 .to_local_error(self.name()))
             }
@@ -361,6 +376,55 @@ fn execute_read(
             ))
         }
     };
+    if let Some((input_ref, read)) = input_ref.zip(runtime_context.host_file_read.as_ref()) {
+        let input = runtime_context
+            .resolved_input_manifest
+            .as_deref()
+            .and_then(|manifest| manifest.declared_input_by_ref(input_ref))
+            .filter(|input| {
+                matches!(
+                    input.content_type.as_str(),
+                    "image/png" | "image/jpeg" | "image/webp"
+                )
+            });
+        let (input, resolver) = input.zip(read.images.as_ref()).ok_or_else(|| {
+            FileToolError::new(
+                FileToolErrorKind::InvalidInput,
+                read.contract.summary.as_str(),
+            )
+        })?;
+        if offset.is_some() || limit.is_some() {
+            return Err(FileToolError::new(
+                FileToolErrorKind::InvalidInput,
+                "read image does not accept offset or limit",
+            ));
+        }
+        let bytes = resolver
+            .resolve(input_ref, &input.content_type)
+            .map_err(|error| FileToolError::new(FileToolErrorKind::Io, error))?;
+        let invalid_image = || {
+            FileToolError::new(
+                FileToolErrorKind::InvalidInput,
+                "Input reference did not resolve to the declared image type",
+            )
+        };
+        let outcome = try_image_read_outcome(
+            &bytes,
+            &input.display_name,
+            &input.input_identity.sha256,
+            ImageReadSource::InputRef(input.input_ref),
+            None,
+            None,
+            runtime_context,
+        )?
+        .ok_or_else(invalid_image)?;
+        return match outcome {
+            FileToolOutcome::ImageRead(image) if image.content_type == input.content_type => {
+                Ok(FileToolOutcome::ImageRead(image))
+            }
+            _ => Err(invalid_image()),
+        };
+    }
     let resolved_input = resolve_manifest_input(runtime_context, input_ref, path)?;
     let lookup_path = resolved_input
         .as_ref()
@@ -1196,6 +1260,14 @@ mod tests {
         calls: AtomicUsize,
     }
 
+    struct ImageBytes(Vec<u8>);
+
+    impl crate::model::prepared_prompt::ModelInputImageResolverPort for ImageBytes {
+        fn resolve(&self, _: &str, _: &str) -> Result<Vec<u8>, String> {
+            Ok(self.0.clone())
+        }
+    }
+
     struct TestRemoteRunner;
 
     impl ExecutionHostRunner for TestRemoteRunner {
@@ -1436,6 +1508,16 @@ mod tests {
         );
         assert_eq!(first["sourceIdentity"]["sourceRef"], "srcobj_1");
 
+        let mut managed_context = context.clone();
+        managed_context.host_file_read = Some(super::super::HostFileRead {
+            contract: crate::tool::catalog::host_file_read_contract(Some("read_material")),
+            images: Some(Arc::new(ImageBytes(Vec::new()))),
+        });
+        let rejected = input_handler
+            .invoke(r#"{"input_ref":"input_1"}"#, &managed_context)
+            .expect_err("managed document input must use the material reader");
+        assert!(rejected.content.contains("read_material"));
+
         let mut user_input = test_input(bytes);
         user_input.source_ref = "library_1".to_string();
         let user_context = ToolRuntimeContext::with_cwd(inputs.clone())
@@ -1524,6 +1606,54 @@ mod tests {
         assert!(stale.details.to_string().contains("stale_input"));
 
         std::fs::remove_dir_all(root).expect("cleanup read test");
+    }
+
+    #[test]
+    fn image_reference_reads_keep_file_paths_and_verified_admitted_images() {
+        let root = read_limit_test_root("managed-image");
+        let png = {
+            let mut data = std::io::Cursor::new(Vec::new());
+            image::DynamicImage::new_rgb8(2, 2)
+                .write_to(&mut data, image::ImageFormat::Png)
+                .unwrap();
+            data.into_inner()
+        };
+        let mut input = test_input(&png);
+        input.display_name = "photo.png".into();
+        input.virtual_path = "sources/srcobj_1/photo.png".into();
+        input.content_type = "image/png".into();
+        std::fs::create_dir_all(root.join("sources/srcobj_1")).unwrap();
+        assert!(!root.join(&input.virtual_path).exists());
+        std::fs::write(root.join("notes.txt"), "sandbox note").unwrap();
+        let mut context = ToolRuntimeContext::with_cwd(root.clone())
+            .unwrap()
+            .with_resolved_input_manifest(manifest_state(
+                input.clone(),
+                "agent_run_1",
+                None,
+                vec![input],
+            ))
+            .with_resolved_input_root(root.clone())
+            .unwrap()
+            .with_tool_invocation("call_read", "read");
+        context.host_file_read = Some(super::super::HostFileRead {
+            contract: crate::tool::catalog::host_file_read_contract(Some("read_material")),
+            images: Some(Arc::new(ImageBytes(png))),
+        });
+        let handler = test_handler();
+        let image = handler
+            .invoke(r#"{"input_ref":"input_1"}"#, &context)
+            .unwrap();
+        assert_eq!(image.details["contentType"], "image/png");
+        let file = handler.invoke(r#"{"path":"notes.txt"}"#, &context).unwrap();
+        assert_eq!(file.details["content"], "sandbox note");
+        assert!(handler
+            .invoke(r#"{"input_refs":["input_1"]}"#, &context)
+            .is_err());
+        assert!(handler
+            .invoke(r#"{"path":"notes.txt","input_refs":null}"#, &context)
+            .is_err());
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

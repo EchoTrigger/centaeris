@@ -127,6 +127,13 @@ pub struct ToolRuntimeContext {
     pub sandbox_policy: ExecutionPolicy,
     pub resolved_input_manifest: Option<Arc<ResolvedInputState>>,
     pub resolved_input_root: Option<PathBuf>,
+    host_file_read: Option<HostFileRead>,
+}
+
+#[derive(Clone)]
+struct HostFileRead {
+    contract: ToolContract,
+    images: Option<crate::model::prepared_prompt::SharedModelInputImageResolver>,
 }
 
 impl Default for ToolRuntimeContext {
@@ -146,6 +153,7 @@ impl Default for ToolRuntimeContext {
             sandbox_policy: ExecutionPolicy::workspace_write_no_network("/workspace"),
             resolved_input_manifest: None,
             resolved_input_root: None,
+            host_file_read: None,
         }
     }
 }
@@ -1013,10 +1021,46 @@ impl ToolLayer {
         is_tool_concurrency_safe(canonical)
     }
 
+    /// Configure file reads for a Host with separate managed document access.
+    /// A Host can also supply an authorized reader for admitted images.
+    pub fn with_host_file_reads(
+        mut self,
+        materials: Option<(
+            &str,
+            crate::model::prepared_prompt::SharedModelInputImageResolver,
+        )>,
+    ) -> Self {
+        self.runtime_context.host_file_read = Some(HostFileRead {
+            contract: super::catalog::host_file_read_contract(
+                materials.as_ref().map(|binding| binding.0),
+            ),
+            images: materials.map(|binding| binding.1),
+        });
+        self
+    }
+
+    pub(crate) fn host_input_image_resolver(
+        &self,
+    ) -> Option<crate::model::prepared_prompt::SharedModelInputImageResolver> {
+        self.runtime_context.host_file_read.as_ref()?.images.clone()
+    }
+
+    pub(crate) fn host_file_read_contract(&self) -> Option<&ToolContract> {
+        self.runtime_context
+            .host_file_read
+            .as_ref()
+            .map(|read| &read.contract)
+    }
+
     pub fn tool_contract(&self, tool_name: &str) -> Result<ToolContract, String> {
         let canonical = canonicalize_tool_name(tool_name).unwrap_or(tool_name);
         if let Some(contract) = self.dynamic_tool_registry().find_contract(canonical) {
             return Ok(contract);
+        }
+        if canonical == "read" {
+            if let Some(contract) = self.host_file_read_contract() {
+                return Ok(contract.clone());
+            }
         }
         list_tool_contracts()
             .into_iter()

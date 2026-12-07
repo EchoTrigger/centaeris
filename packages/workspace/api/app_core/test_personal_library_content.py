@@ -98,19 +98,23 @@ class PersonalLibraryContentTests(PersonalLibraryMaterialFixture, TestCase):
     def ready(self, owner, content):
         run = self.new_run()
         ref = library_descriptor(run, owner)["inputRef"]
-        arguments = {"input_ref": ref, "delivery": "content"}
+        arguments = {"input_ref": ref}
         pending, pending_call = self.invoke(run, "read_material", arguments)
         self.assertEqual(pending["disposition"], "pending")
         operation_id = pending["operations"][0]["operationId"]
         self.assertEqual(MaterialProcessingTask.objects.count(), 1)
         self.assertEqual(MaterialOperation.objects.get(pk=operation_id).agent_run_id, run.pk)
-        self.assertFalse(MaterialResultSnapshot.objects.exists())
+        stored_pending = MaterialResultSnapshot.objects.get(call=pending_call)
+        self.assertEqual(stored_pending.payload["response"], pending)
+        self.assertNotIn("readWindow", stored_pending.payload)
         self.assertFalse(MaterialEvidenceReceipt.objects.exists())
         self.finish(run, pending_call, pending)
         status, status_call = self.invoke(run, "get_operation", {"operation_id": operation_id})
         self.assertEqual(status["status"], "pending")
         self.finish(run, status_call, status)
         representation = self.publish(operation_id, content)
+        self.assertEqual(self.execute(run, pending_call), pending)
+        self.assertFalse(MaterialEvidenceReceipt.objects.filter(call=pending_call).exists())
         status, status_call = self.invoke(run, "get_operation", {"operation_id": operation_id})
         self.assertEqual(status["status"], "completed")
         self.finish(run, status_call, status)
@@ -130,10 +134,10 @@ class PersonalLibraryContentTests(PersonalLibraryMaterialFixture, TestCase):
         content = "界😀" * 20000 + "\nfinal line"
         note = self.new_note("No suffix", content)
         run, page, call, _operation = self.ready(note, content)
-        self.assertEqual(call.payload["payload"]["normalizedInput"]["delivery"], "content")
+        self.assertEqual(call.payload["payload"]["normalizedInput"], {"input_ref": page["items"][0]["inputRef"]})
         self.client.force_login(self.user)
         self.assertEqual(self.snapshot(run)["citations"], [])
-        self.assertEqual(MaterialResultSnapshot.objects.get(call=call).payload["items"][0]["content"], content)
+        self.assertEqual(MaterialResultSnapshot.objects.get(call=call).payload["readWindow"]["item"]["content"], content)
         receipt_count = MaterialEvidenceReceipt.objects.count()
         self.assertEqual(self.execute(run, call), page)
         self.assertEqual(MaterialEvidenceReceipt.objects.count(), receipt_count)
@@ -149,12 +153,11 @@ class PersonalLibraryContentTests(PersonalLibraryMaterialFixture, TestCase):
             self.assertEqual({c["citationId"] for c in snapshot["citations"]}, set(citation_ids))
             self.assertEqual(len(snapshot["citations"]), len(citation_ids))
             self.assertEqual(self.snapshot(run), snapshot)
-            continuation = page["continuation"]
+            continuation = page["page"]["nextCursor"]
             if continuation is None:
                 break
-            self.assertEqual(continuation["tool"], "read_material_result")
             previous_citations = snapshot["citations"]
-            page, call = self.invoke(run, continuation["tool"], continuation["arguments"])
+            page, call = self.invoke(run, "read_material", {"cursor": continuation})
             self.assertEqual(self.snapshot(run)["citations"], previous_citations)
         self.assertGreater(len(chunks), 1)
         self.assertEqual("".join(chunks), content)
@@ -168,6 +171,49 @@ class PersonalLibraryContentTests(PersonalLibraryMaterialFixture, TestCase):
             return b"".join([chunk async for chunk in preview.streaming_content])
 
         self.assertEqual(async_to_sync(read_preview)().decode("utf-8"), content)
+
+    def test_pending_read_replay_rechecks_the_original_version(self):
+        note = self.new_note("Pending version", "original")
+        run = self.new_run()
+        pending, call = self.invoke(run, "read_material", {"input_ref": library_descriptor(run, note)["inputRef"]})
+        self.assertEqual(pending["disposition"], "pending")
+        self.assertEqual(self.execute(run, call), pending)
+        save_note(self.user, note.pk, save_id=uuid4().hex, base_generation=note.contentGeneration,
+                  display_name=note.displayName, markdown="updated")
+        with self.assertRaisesRegex(KnowledgeError, "stale_generation"):
+            self.execute(run, call)
+
+    def test_read_cursor_moves_to_the_next_line_window_and_pins_the_representation(self):
+        content = "first line\nsecond line\nthird"
+        note = self.new_note("Lines", content)
+        run, ready, _call, _operation = self.ready(note, content)
+        item = ready["items"][0]
+        args = {"input_ref": item["inputRef"], "representation_id": item["representationId"],
+                "start_line": 2, "max_lines": 1}
+        first, call = self.invoke(run, "read_material", args)
+        self.assertEqual(first["items"][0]["content"], "second line\n")
+        self.assertEqual(first["items"][0]["locator"]["startLine"], 2)
+        self.assertEqual(first["items"][0]["locator"]["endLine"], 2)
+        cursor = first["page"]["nextCursor"]
+        with self.assertRaisesRegex(KnowledgeError, "material_read_cursor_invalid"):
+            self.invoke(run, "read_material", {"cursor": cursor + "tampered"})
+        last, _ = self.invoke(run, "read_material", {"cursor": cursor})
+        self.assertEqual(last["items"][0]["content"], "third")
+        self.assertEqual(last["items"][0]["locator"]["startByte"], len(b"first line\nsecond line\n"))
+        self.assertEqual(last["items"][0]["locator"]["startLine"], 3)
+        self.assertIsNone(last["page"]["nextCursor"])
+        beyond, _ = self.invoke(run, "read_material", {**args, "start_line": 4})
+        self.assertEqual(beyond["items"][0]["content"], "")
+        self.assertNotIn("locator", beyond["items"][0])
+        self.assertNotIn("evidenceSha256", beyond["items"][0])
+        self.assertNotIn("citationIds", beyond)
+        self.assertEqual(self.execute(run, call), first)
+        stored = MaterialResultSnapshot.objects.get(call=call)
+        corrupted = stored.payload
+        corrupted["readWindow"]["item"]["content"] = "changed after saving"
+        MaterialResultSnapshot.objects.filter(pk=stored.pk).update(payload=corrupted)
+        with self.assertRaisesRegex(KnowledgeError, "material_result_integrity_failed"):
+            self.invoke(run, "read_material", {"cursor": cursor})
 
     def test_unattached_file_uses_the_same_processing_and_receipt_path(self):
         content = "file evidence 第一行\nsecond line"
@@ -186,11 +232,11 @@ class PersonalLibraryContentTests(PersonalLibraryMaterialFixture, TestCase):
         note = self.new_note("Versioned", "正文😀" * 20000)
         run, page, call, operation = self.ready(note, note.noteHead.markdown)
         self.finish(run, call, page)
-        self.assertIsNotNone(page["continuation"])
+        self.assertIsNotNone(page["page"]["nextCursor"])
         return note, run, page, operation
 
     def assert_old_content_rejected(self, run, page, operation, code):
-        for name, arguments in (("read_material_result", page["continuation"]["arguments"]),
+        for name, arguments in (("read_material", {"cursor": page["page"]["nextCursor"]}),
                                 ("get_operation", {"operation_id": operation})):
             with self.subTest(tool=name), self.assertRaises(KnowledgeError) as caught:
                 self.invoke(run, name, arguments)
@@ -232,26 +278,26 @@ class PersonalLibraryContentTests(PersonalLibraryMaterialFixture, TestCase):
 
     def test_result_scope_is_current_run_authority_not_a_session_or_cross_user_grant(self):
         _note, run, page, operation = self.long_note_page()
-        continuation = page["continuation"]["arguments"]
+        continuation = {"cursor": page["page"]["nextCursor"]}
         no_scope = self.new_run(personal=False)
         with self.assertRaises(KnowledgeError) as denied:
-            self.invoke(no_scope, "read_material_result", continuation)
-        self.assertEqual(denied.exception.code, "knowledge_input_not_authorized")
+            self.invoke(no_scope, "read_material", continuation)
+        self.assertEqual(denied.exception.code, "material_result_not_authorized")
         other_session = self.separate_run(self.user)
         WorkspaceMembership.objects.create(workspace=self.workspace, user=self.other, role="member")
         other_user = self.separate_run(self.other)
         for reader in (other_session, other_user):
             with self.subTest(user=reader.user_id), self.assertRaises(KnowledgeError) as denied:
-                self.invoke(reader, "read_material_result", continuation)
+                self.invoke(reader, "read_material", continuation)
             self.assertEqual(denied.exception.code, "material_result_not_authorized")
             with self.assertRaises(KnowledgeError) as denied:
                 self.invoke(reader, "get_operation", {"operation_id": operation})
             self.assertEqual(denied.exception.code, "material_operation_not_found")
         with self.assertRaises(KnowledgeError) as denied:
-            self.invoke(other_user, "read_material", {"input_ref": page["items"][0]["inputRef"], "delivery": "content"})
+            self.invoke(other_user, "read_material", {"input_ref": page["items"][0]["inputRef"]})
         self.assertEqual(denied.exception.code, "asset_unavailable")
         self.client.force_login(self.other)
         self.assertEqual(self.client.get(f"/api/sessions/{run.session_id}/agent-runs/{run.pk}/citations").status_code, 404)
         WorkspaceMembership.objects.filter(workspace=self.workspace, user=self.user).delete()
         with self.assertRaises(platform_mcp.CredentialRejected):
-            self.invoke(run, "read_material_result", continuation)
+            self.invoke(run, "read_material", continuation)

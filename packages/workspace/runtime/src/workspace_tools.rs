@@ -6,14 +6,15 @@ use centaeris_core::tool::layer::{
     DynamicToolProvider, DynamicToolProviderRequest, DynamicToolProviderResponse, ToolExecutionFact,
 };
 use centaeris_core::tool::{DynamicToolContract, ToolTurnBehavior};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 #[cfg(test)]
 use serde_json::Value;
-use unicode_normalization::UnicodeNormalization;
 
 use crate::artifact_publication::{
-    ArtifactPublicationReceipt, ArtifactPublicationRequest, WorkspaceArtifactPublicationPort,
+    ArtifactPublicationOutcome, ArtifactPublicationReceipt, ArtifactPublicationRequest,
+    PublicationFailure, PublicationUncertainty, WorkspaceArtifactPublicationPort,
+    ARTIFACT_PUBLICATION_RESULT_SCHEMA,
 };
 pub(crate) const ARTIFACT_PROVIDER_ID: &str = "centaeris.artifact";
 const PUBLISH_ARTIFACT_TOOL_NAME: &str = "publish_artifact";
@@ -26,7 +27,7 @@ fn publish_artifact_contract() -> DynamicToolContract {
     DynamicToolContract {
         name: PUBLISH_ARTIFACT_TOOL_NAME.to_string(),
         category: "runtime.output".to_string(),
-        summary: "Publish one completed delivery file from /mnt/data. Call once per file only after writing is complete. Runtime derives the filename, type, size, hash and attachment identity, then appends every successful publication after the final Markdown; do not write attachment links yourself.".to_string(),
+        summary: "Publish one completed delivery file from /mnt/data. Call once per file only after writing is complete. Only a published result confirms delivery. If the result is failed or unconfirmed, follow nextAction and report the status accurately. Leave attachment links to Runtime, which appends confirmed attachments after the final Markdown.".to_string(),
         input_schema: json!({
             "type": "object",
             "properties": {
@@ -86,88 +87,172 @@ fn execute_publish_artifact(
 
 fn execute_publish_artifact_with(
     request: DynamicToolProviderRequest,
-    publish: impl FnOnce(ArtifactPublicationRequest) -> Result<ArtifactPublicationReceipt, String>,
+    publish: impl FnOnce(ArtifactPublicationRequest) -> ArtifactPublicationOutcome,
 ) -> Result<DynamicToolProviderResponse, String> {
     validate_provider_request(&request, PUBLISH_ARTIFACT_TOOL_NAME, ARTIFACT_PROVIDER_ID)?;
-    let args = serde_json::from_str::<PublishArtifactArgs>(request.args_json.as_str())
-        .map_err(|error| format!("publish_artifact input is invalid: {error}"))?;
-    validate_artifact_path(args.path.as_str())?;
-    let tool_call_id = request.tool_call_id.clone();
-    let receipt = publish(ArtifactPublicationRequest {
-        tool_call_id: request.tool_call_id,
+    let args = serde_json::from_str::<PublishArtifactArgs>(&request.args_json)
+        .ok()
+        .filter(|args| is_canonical_artifact_path(&args.path));
+    let Some(args) = args else {
+        return publication_response(
+            ArtifactPublicationOutcome::Failed {
+                publication_id: None,
+                reason: PublicationFailure::InvalidPath,
+            },
+            &request.tool_call_id,
+        );
+    };
+    let tool_call_id = request.tool_call_id;
+    let outcome = publish(ArtifactPublicationRequest {
+        tool_call_id: tool_call_id.clone(),
         path: args.path,
-    })?;
-    validate_artifact_receipt(&receipt)?;
+    });
+    publication_response(outcome, &tool_call_id)
+}
+
+#[derive(Serialize)]
+#[serde(
+    tag = "status",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+enum ModelPublicationResult<'a> {
+    Published {
+        schema: &'static str,
+        #[serde(flatten)]
+        receipt: &'a ArtifactPublicationReceipt,
+        output_ref: &'a str,
+    },
+    Failed {
+        schema: &'static str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        publication_id: Option<&'a str>,
+        reason_code: &'static str,
+        next_action: &'static str,
+        message: &'static str,
+    },
+    Unconfirmed {
+        schema: &'static str,
+        publication_id: &'a str,
+        reason_code: &'static str,
+        next_action: &'static str,
+        message: &'static str,
+    },
+}
+
+fn publication_response(
+    outcome: ArtifactPublicationOutcome,
+    tool_call_id: &str,
+) -> Result<DynamicToolProviderResponse, String> {
+    let mut facts = Vec::new();
+    let result = match &outcome {
+        ArtifactPublicationOutcome::Published(receipt) => {
+            facts.push(ToolExecutionFact::ArtifactPublished(json!({
+                "publicationId": receipt.publication_id,
+                "artifactRef": receipt.artifact_ref,
+                "toolCallId": tool_call_id,
+                "filename": receipt.filename,
+                "sizeBytes": receipt.size_bytes,
+                "sha256": receipt.sha256,
+            })));
+            ModelPublicationResult::Published {
+                schema: ARTIFACT_PUBLICATION_RESULT_SCHEMA,
+                receipt,
+                output_ref: &receipt.artifact_ref,
+            }
+        }
+        ArtifactPublicationOutcome::Failed {
+            publication_id,
+            reason,
+        } => {
+            let (next_action, message) = match reason {
+                PublicationFailure::InvalidPath => (
+                    "correctPath",
+                    "Use one canonical absolute path to a completed regular file inside /mnt/data.",
+                ),
+                PublicationFailure::ArtifactUnreadable => (
+                    "checkFile",
+                    "Runtime could not read and verify the file. Check that the path points to a readable regular file within the artifact size limit.",
+                ),
+                PublicationFailure::StorageUnavailable => (
+                    "reportFailure",
+                    "Artifact storage was unavailable before dispatch. The file was not published by this attempt.",
+                ),
+                PublicationFailure::StorageMisconfigured => (
+                    "contactOperator",
+                    "Artifact storage requires operator attention. The file was not published by this attempt.",
+                ),
+                PublicationFailure::NotAuthorized => (
+                    "reportFailure",
+                    "This run is no longer authorized to publish or verify this artifact.",
+                ),
+                PublicationFailure::IntegrityCheckFailed => (
+                    "contactOperator",
+                    "Runtime could not verify the stored artifact or its publication receipt.",
+                ),
+                PublicationFailure::PublicationRejected => (
+                    "reportFailure",
+                    "The Workspace rejected the publication request. Report that delivery failed.",
+                ),
+            };
+            ModelPublicationResult::Failed {
+                schema: ARTIFACT_PUBLICATION_RESULT_SCHEMA,
+                publication_id: publication_id.as_deref(),
+                reason_code: reason.code(),
+                next_action,
+                message,
+            }
+        }
+        ArtifactPublicationOutcome::Unconfirmed {
+            publication_id,
+            reason,
+        } => {
+            let (reason_code, message) = match reason {
+                PublicationUncertainty::Staging => (
+                    "artifact_publication_staging",
+                    "The original publication is still staging. Report that delivery is unconfirmed and do not publish it again.",
+                ),
+                PublicationUncertainty::AcknowledgementLost => (
+                    "artifact_publication_acknowledgement_lost",
+                    "Runtime could not confirm the original upload and no publication record was observed. Report that delivery is unconfirmed and do not publish it again.",
+                ),
+                PublicationUncertainty::StatusUnavailable => (
+                    "artifact_publication_status_unavailable",
+                    "Runtime could not check the original publication status. Report that delivery is unconfirmed and do not publish it again.",
+                ),
+            };
+            ModelPublicationResult::Unconfirmed {
+                schema: ARTIFACT_PUBLICATION_RESULT_SCHEMA,
+                publication_id,
+                reason_code,
+                next_action: "reportUnconfirmed",
+                message,
+            }
+        }
+    };
+    let is_error = !matches!(outcome, ArtifactPublicationOutcome::Published(_));
+    let details = serde_json::to_value(result)
+        .map_err(|error| format!("serialize artifact publication result: {error}"))?;
     Ok(DynamicToolProviderResponse {
-        content: format!("Published {}.", receipt.filename),
-        details: json!({
-            "schema": "artifact.publication.result.v1",
-            "publicationId": receipt.publication_id,
-            "artifactRef": receipt.artifact_ref,
-            "filename": receipt.filename,
-            "sizeBytes": receipt.size_bytes,
-            "sha256": receipt.sha256,
-            "outputRef": receipt.artifact_ref,
-        }),
-        is_error: false,
-        facts: vec![ToolExecutionFact::ArtifactPublished(json!({
-            "publicationId": receipt.publication_id,
-            "artifactRef": receipt.artifact_ref,
-            "toolCallId": tool_call_id,
-            "filename": receipt.filename,
-            "sizeBytes": receipt.size_bytes,
-            "sha256": receipt.sha256,
-        }))],
-        transition_reason: Some("workspace_artifact_publication".to_string()),
+        content: details.to_string(),
+        details,
+        is_error,
+        facts,
+        transition_reason: (!is_error).then(|| "workspace_artifact_publication".to_string()),
     })
 }
 
-fn validate_artifact_path(path: &str) -> Result<(), String> {
-    if !path.starts_with("/mnt/data/")
-        || path.ends_with('/')
-        || path.trim() != path
-        || path.contains('\\')
-        || path.nfc().collect::<String>() != path
-        || path.chars().any(char::is_control)
-        || path
-            .trim_start_matches("/mnt/data/")
+fn is_canonical_artifact_path(path: &str) -> bool {
+    let Some(relative) = path.strip_prefix("/mnt/data/") else {
+        return false;
+    };
+    path.trim() == path
+        && !path.contains('\\')
+        && unicode_normalization::is_nfc(path)
+        && !path.chars().any(char::is_control)
+        && relative
             .split('/')
-            .any(|part| part.is_empty() || matches!(part, "." | ".."))
-    {
-        return Err(
-            "publish_artifact.path must be one canonical absolute file path inside /mnt/data"
-                .to_string(),
-        );
-    }
-    Ok(())
-}
-
-fn validate_artifact_receipt(receipt: &ArtifactPublicationReceipt) -> Result<(), String> {
-    let publication_hash = receipt
-        .publication_id
-        .strip_prefix("pub_")
-        .unwrap_or_default();
-    let artifact_id = receipt
-        .artifact_ref
-        .strip_prefix("artifact:")
-        .unwrap_or_default();
-    let sha256 = receipt.sha256.strip_prefix("sha256:").unwrap_or_default();
-    if publication_hash.len() != 64
-        || artifact_id.is_empty()
-        || artifact_id.len() > 160
-        || sha256.len() != 64
-        || publication_hash
-            .bytes()
-            .chain(sha256.bytes())
-            .any(|byte| !byte.is_ascii_digit() && !(b'a'..=b'f').contains(&byte))
-        || receipt.filename.is_empty()
-        || receipt.filename.len() > 255
-        || receipt.filename.contains('/')
-        || receipt.filename.contains('\\')
-    {
-        return Err("artifact publication receipt is invalid".to_string());
-    }
-    Ok(())
+            .all(|part| !part.is_empty() && !matches!(part, "." | ".."))
 }
 
 fn validate_provider_request(
@@ -242,14 +327,15 @@ mod tests {
 
     #[test]
     fn artifact_path_rejects_non_canonical_workspace_paths() {
-        assert!(validate_artifact_path("/mnt/data/report.docx").is_ok());
+        assert!(is_canonical_artifact_path("/mnt/data/report.docx"));
         for path in [
             "report.docx",
             "/mnt/data/../report.docx",
+            "/mnt/data//mnt/data/report.docx",
             "/mnt/data/report\\copy.docx",
             "/mnt/data/report.docx/",
         ] {
-            assert!(validate_artifact_path(path).is_err(), "accepted {path}");
+            assert!(!is_canonical_artifact_path(path), "accepted {path}");
         }
     }
 
@@ -269,7 +355,7 @@ mod tests {
                 cancellation_probe: None,
             },
             |request| {
-                Ok(ArtifactPublicationReceipt {
+                ArtifactPublicationOutcome::Published(ArtifactPublicationReceipt {
                     publication_id: format!("pub_{}", "a".repeat(64)),
                     artifact_ref: "artifact:report".to_string(),
                     filename: request
@@ -278,15 +364,87 @@ mod tests {
                         .next()
                         .expect("validated path")
                         .to_string(),
+                    content_type:
+                        "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+                            .to_string(),
                     size_bytes: 42,
                     sha256: format!("sha256:{}", "b".repeat(64)),
                 })
             },
         )
         .expect("artifact response");
-        assert!(matches!(
-            response.facts.as_slice(),
-            [ToolExecutionFact::ArtifactPublished(_)]
-        ));
+        assert!(!response.is_error);
+        assert_eq!(response.details["status"], "published");
+        assert_eq!(
+            response.details["contentType"],
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        );
+        assert_eq!(
+            serde_json::from_str::<Value>(&response.content).unwrap(),
+            response.details
+        );
+        let [ToolExecutionFact::ArtifactPublished(fact)] = response.facts.as_slice() else {
+            panic!("expected one verified publication fact");
+        };
+        assert_eq!(
+            *fact,
+            json!({
+                "publicationId": format!("pub_{}", "a".repeat(64)),
+                "artifactRef": "artifact:report",
+                "toolCallId": "call_publish",
+                "filename": "report.docx",
+                "sizeBytes": 42,
+                "sha256": format!("sha256:{}", "b".repeat(64)),
+            })
+        );
+    }
+
+    #[test]
+    fn unsuccessful_publication_reports_structured_status_and_no_fact() {
+        let publication_id = format!("pub_{}", "a".repeat(64));
+        let request = DynamicToolProviderRequest {
+            tool_call_id: "call_publish".to_string(),
+            tool_name: PUBLISH_ARTIFACT_TOOL_NAME.to_string(),
+            args_json: r#"{"path":"/mnt/data/report.docx"}"#.to_string(),
+            contract: DynamicToolRegistry::from_contracts(vec![publish_artifact_contract()])
+                .expect("artifact registry")
+                .find_contract(PUBLISH_ARTIFACT_TOOL_NAME)
+                .expect("artifact contract"),
+            cancellation_probe: None,
+        };
+        for (outcome, status, reason_code, action) in [
+            (
+                ArtifactPublicationOutcome::Failed {
+                    publication_id: Some(publication_id.clone()),
+                    reason: PublicationFailure::StorageMisconfigured,
+                },
+                "failed",
+                "artifact_storage_misconfigured",
+                "contactOperator",
+            ),
+            (
+                ArtifactPublicationOutcome::Unconfirmed {
+                    publication_id: publication_id.clone(),
+                    reason: PublicationUncertainty::Staging,
+                },
+                "unconfirmed",
+                "artifact_publication_staging",
+                "reportUnconfirmed",
+            ),
+        ] {
+            let response = execute_publish_artifact_with(request.clone(), |_| outcome).unwrap();
+            assert!(response.is_error);
+            assert!(response.facts.is_empty());
+            assert_eq!(response.details["status"], status);
+            assert_eq!(response.details["publicationId"], publication_id);
+            assert_eq!(response.details["reasonCode"], reason_code);
+            assert_eq!(response.details["nextAction"], action);
+            assert!(response.details.get("artifactRef").is_none());
+            assert!(response.details.get("outputRef").is_none());
+            assert_eq!(
+                serde_json::from_str::<Value>(&response.content).unwrap(),
+                response.details
+            );
+        }
     }
 }

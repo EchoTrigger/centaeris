@@ -15,6 +15,7 @@ from .material_identity import processing_spec_digest, representation_id
 from .models import AgentRun, SessionAssetLink
 from .runtime_contract import authorization_digest
 from .workspace_access import agent_run_membership_is_current
+from .shared_materials import SHARED_REF_PREFIX, resolve_shared_input, is_unavailable_attachment_from_selected_source
 
 
 @dataclass(frozen=True)
@@ -58,7 +59,37 @@ def declared_inputs_for_run(agent_run):
     return declared
 
 
-def bind_inputs(agent_run, digest: str, requests: list, spec_digest: str) -> list[BoundInput]:
+def _discovered_input(run, digest, ref, *, include_content):
+    from .library_materials import resolve_library_input
+    try:
+        result = (resolve_shared_input(run, digest, ref, include_content=include_content)
+                  if ref.startswith(SHARED_REF_PREFIX)
+                  else resolve_library_input(run, ref, include_content=include_content))
+    except DeferredInputResolutionError as error:
+        raise KnowledgeError(error.errorCode, 403) from error
+    except DeferredInputBindingError as error:
+        raise KnowledgeError("knowledge_input_binding_invalid") from error
+    if result is None:
+        raise KnowledgeError("knowledge_input_not_authorized", 403)
+    return result
+
+
+def binding_requests_for_refs(access, refs):
+    from .library_materials import input_identity
+    declared = declared_inputs_for_run(access.agent_run)
+    requests = []
+    for ref in refs:
+        if ref in declared:
+            identity = declared[ref]["inputIdentity"]
+        else:
+            resolved, _, _ = _discovered_input(access.agent_run, access.authorization_digest, ref, include_content=False)
+            identity = input_identity(resolved)
+        requests.append({"inputRef": ref, "representationId": representation_id(identity, access.spec_digest)})
+    return requests
+
+
+def bind_inputs(agent_run, digest: str, requests: list, spec_digest: str, *,
+                skip_unavailable_shared_attachments=False) -> list[BoundInput]:
     if not isinstance(requests, list):
         raise KnowledgeError("knowledge_inputs_invalid", 400)
     input_refs = []
@@ -79,17 +110,8 @@ def bind_inputs(agent_run, digest: str, requests: list, spec_digest: str) -> lis
     for request in requests:
         declared = declared_by_ref.get(request["inputRef"])
         if declared is None:
-            from .library_materials import personal_library_allowed
-            if not personal_library_allowed(agent_run):
-                raise KnowledgeError("knowledge_input_not_authorized", 403)
-            from .library_materials import resolve_library_input, input_identity
-            try:
-                library = resolve_library_input(agent_run, request["inputRef"])
-            except DeferredInputResolutionError as error:
-                raise KnowledgeError(error.errorCode, 403) from error
-            if library is None:
-                raise KnowledgeError("knowledge_input_not_authorized", 403)
-            resolved, source, owner = library
+            from .library_materials import input_identity
+            resolved, source, owner = _discovered_input(agent_run, digest, request["inputRef"], include_content=True)
             identity = input_identity(resolved)
             expected = representation_id(identity, spec_digest)
             if request["representationId"] != expected:
@@ -103,6 +125,8 @@ def bind_inputs(agent_run, digest: str, requests: list, spec_digest: str) -> lis
         try:
             resolved, storage_key = resolve_storage(request["inputRef"])
         except DeferredInputResolutionError as error:
+            if skip_unavailable_shared_attachments and is_unavailable_attachment_from_selected_source(agent_run, declared, error.errorCode):
+                continue
             raise KnowledgeError(error.errorCode) from error
         except DeferredInputBindingError as error:
             raise KnowledgeError("knowledge_input_binding_invalid") from error

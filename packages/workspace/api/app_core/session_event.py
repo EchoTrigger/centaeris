@@ -200,7 +200,9 @@ def citation_snapshot(agent_run: AgentRun) -> dict:
     """Platform presentation snapshot; never creates Core Session events."""
     agent_run = AgentRun.objects.select_for_update(of=("self",), no_key=True).get(pk=agent_run.pk)
     through = _run_records(agent_run).order_by("-sequence").values_list("sequence", flat=True).first() or 0
-    citations = rebuild_agent_run_citation_projection(agent_run, through)
+    from .shared_materials import visible_citations
+
+    citations = visible_citations(agent_run, rebuild_agent_run_citation_projection(agent_run, through))
     return {"schema": "workspace.citations.v1", "agentRunId": agent_run.id,
         "sessionId": agent_run.session_id, "throughSequence": through,
         "citations": [{"citationId": c.citationId, "inputRef": c.inputRef, "displayName": c.displayName,

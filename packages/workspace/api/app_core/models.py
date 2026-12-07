@@ -9,6 +9,7 @@ from django.contrib.postgres.indexes import GinIndex, OpClass
 from django.core.exceptions import ValidationError
 from django.core.validators import validate_email
 from django.db import IntegrityError, models, router, transaction
+from django.db.models.expressions import RawSQL
 from django.db.models.functions import Lower
 from .session_payload import SessionPayloadField
 from .environment_resources import default_environment_resources, validate_environment_resources
@@ -1926,6 +1927,27 @@ class SourceObject(models.Model):
         return super().save(*args, **kwargs)
 
 
+class SourceObjectRevision(models.Model):
+    sourceObject = models.ForeignKey(
+        SourceObject, on_delete=models.PROTECT, related_name="revisions"
+    )
+    contentGeneration = models.PositiveBigIntegerField()
+    storageKey = models.CharField(max_length=1000)
+    sha256 = models.CharField(max_length=71)
+    sizeBytes = models.BigIntegerField()
+    displayName = models.CharField(max_length=255)
+    contentType = models.CharField(max_length=160)
+    sourceVersion = models.CharField(max_length=160)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=["sourceObject", "contentGeneration"],
+                name="unique_source_object_revision",
+            )
+        ]
+
+
 class SourceGrant(models.Model):
     id = models.CharField(primary_key=True, max_length=64, default=new_source_grant_id)
     workspace = models.ForeignKey(Workspace, on_delete=models.PROTECT)
@@ -2324,6 +2346,7 @@ class DerivedRepresentation(models.Model):
     workbookPreviewSizeBytes = models.PositiveBigIntegerField(default=0)
     workbookPreviewSha256 = models.CharField(max_length=71, blank=True, default="")
     manifest = models.JSONField()
+    searchChunkedAt = models.DateTimeField(null=True)
     createdAt = models.DateTimeField(auto_now_add=True)
 
     class Meta:
@@ -2354,6 +2377,7 @@ class KnowledgeSegment(models.Model):
     )
     ordinal = models.PositiveIntegerField()
     boundedText = models.TextField()
+    canonicalSpanText = models.TextField(null=True)
     textSha256 = models.CharField(max_length=71)
     locator = models.JSONField()
     createdAt = models.DateTimeField(auto_now_add=True)
@@ -2364,6 +2388,13 @@ class KnowledgeSegment(models.Model):
                 fields=["representation", "ordinal"],
                 name="unique_knowledge_segment_ordinal",
             )
+        ]
+        indexes = [
+            GinIndex(
+                OpClass(RawSQL('casefold("boundedText" COLLATE "pg_unicode_fast") COLLATE "C"', ()),
+                        name="gin_bigm_ops"),
+                name="knowledge_segment_search_bigm",
+            ),
         ]
 
 
@@ -2475,6 +2506,7 @@ class SessionAssetLink(models.Model):
 class RunMaterialScope(models.Model):
     agent_run = models.OneToOneField(AgentRun, on_delete=models.CASCADE, primary_key=True)
     personal_library = models.BooleanField(default=False)
+    shared_source_ids = models.JSONField(default=list)
 
     def save(self, *args, **kwargs):
         if not self._state.adding:
@@ -2752,7 +2784,8 @@ class StorageCleanupRetry(models.Model):
     updatedAt = models.DateTimeField(auto_now=True)
 
     def save(self, *args, **kwargs):
-        require_enum("StorageCleanupRetry.collector", self.collector, {"workspaceSnapshot", "orphanedLibrary", "retiredSession"})
+        require_enum("StorageCleanupRetry.collector", self.collector,
+                     {"workspaceSnapshot", "orphanedLibrary", "retiredSession", "sourceWordUpload"})
         require_enum("StorageCleanupRetry.state", self.state, {"pending", "cleaning", "failed", "cleaned", "quarantined"})
         return super().save(*args, **kwargs)
 

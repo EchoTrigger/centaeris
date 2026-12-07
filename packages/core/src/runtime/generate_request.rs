@@ -268,20 +268,16 @@ impl<
     pub(super) fn apply_system_prompt_template(
         &self,
         session: &mut SessionStateSnapshot,
-        _req: &ProcessTurnRequest,
-        _effective_user_message: &str,
-        _compression_stats_json: Option<&str>,
     ) -> Result<Option<String>, String> {
-        if !self.config.enable_system_prompt_template {
+        let Some(prompt) = self.system_prompt.as_ref().map_err(Clone::clone)? else {
             session.metadata.remove(SYSTEM_PROMPT_MANIFEST_META_KEY);
             return Ok(None);
-        }
-        let (_, manifest_json) = prompt_projection::render_system_prompt_artifacts("generate")?;
+        };
         session.metadata.insert(
             SYSTEM_PROMPT_MANIFEST_META_KEY.to_string(),
-            manifest_json.clone(),
+            prompt.manifest_json.clone(),
         );
-        Ok(Some(manifest_json))
+        Ok(Some(prompt.manifest_json.clone()))
     }
 
     #[cfg(test)]
@@ -301,7 +297,7 @@ impl<
             session,
             tools.dynamic_tool_registry().as_ref(),
             self.config.allowed_tools.as_deref(),
-            self.tools_port.execution_host_kind(),
+            tools.host_file_read_contract(),
         )?;
         if self.config.question_input == question::QuestionInputCapability::PersistentResponses
             && self.config.allowed_tools.is_none()
@@ -893,14 +889,7 @@ impl<
                 input_schema: contract.input_schema.clone(),
             })
             .collect::<Vec<_>>();
-        let (system_prompt, system_prompt_manifest_json) =
-            if self.config.enable_system_prompt_template {
-                let (content, manifest_json) =
-                    prompt_projection::render_system_prompt_artifacts("generate")?;
-                (Some(content), Some(manifest_json))
-            } else {
-                (None, None)
-            };
+        let base_prompt = self.system_prompt.as_ref().map_err(Clone::clone)?;
         crate::runtime::context_window::validate_model_context_window(
             session.context_window.as_slice(),
             &session.model_semantics,
@@ -929,6 +918,8 @@ impl<
                     }),
                 },
             )?;
+        context_messages
+            .retain(|message| !super::context_window::is_replaced_runtime_prompt_context(message));
         prompt_projection::normalize_legacy_host_context(
             &mut context_messages,
             self.config.host_prompt.as_ref(),
@@ -973,7 +964,7 @@ impl<
             None
         };
         let system_prompt = prompt_projection::with_host_system_instructions(
-            system_prompt,
+            base_prompt.as_ref().map(|prompt| prompt.content.clone()),
             host_prompt,
             execution_context
                 .as_ref()
@@ -983,17 +974,20 @@ impl<
         if host_prompt.is_none() {
             runtime_context_messages.extend(execution_context);
         }
-        let agent_instructions_message = prompt_projection::build_agent_instructions_message(
-            session_id,
-            turn_id,
-            self.config.agent_instructions.as_str(),
-        )?;
-        let agent_instructions_hash = agent_instructions_message
+        let legacy_agent_instructions = base_prompt
             .as_ref()
-            .map(|message| stable_text_hash(message.content.as_str()));
-        if let Some(message) = agent_instructions_message {
-            runtime_context_messages.push(message);
-        }
+            .filter(|prompt| prompt.legacy)
+            .and_then(|_| {
+                prompt_projection::build_legacy_agent_instructions_message(
+                    session_id,
+                    turn_id,
+                    &self.config.agent_instructions,
+                )
+            });
+        let legacy_agent_instructions_hash = legacy_agent_instructions
+            .as_ref()
+            .map(|message| stable_text_hash(&message.content));
+        runtime_context_messages.extend(legacy_agent_instructions);
         let revision = self.tools_port.context_observation_revision();
         let agents_instructions = if let Some(prepared) = prepared_agents
             .as_ref()
@@ -1046,15 +1040,18 @@ impl<
         if let Some(message) = agents_context_message {
             runtime_context_messages.push(message);
         }
-        let skill_catalog_message = if answer_now {
-            None
-        } else {
+        let skill_catalog_message = if tool_contracts.iter().any(|contract| {
+            contract.name == "read"
+                && contract.provider_id.as_deref() == Some(crate::tool::BUILTIN_TOOL_PROVIDER_ID)
+        }) {
             prompt_projection::build_skill_catalog_message(
                 session_id,
                 turn_id,
                 self.tools_port.skill_index(),
                 skill_catalog_prompt_budget_chars(self.config.model_context_tokens),
             )?
+        } else {
+            None
         };
         let skill_catalog_hash = skill_catalog_message
             .as_ref()
@@ -1119,8 +1116,8 @@ impl<
             tool_definitions.as_slice(),
             skill_catalog_hash.as_deref(),
             agents_context_hash.as_deref(),
-            agent_instructions_hash.as_deref(),
-            &self.config,
+            legacy_agent_instructions_hash.as_deref(),
+            self.config.enable_system_prompt_template,
         )?;
         let prompt_usage_basis = super::prompt_usage::PromptUsageBasisV1::from_prompt_with_images(
             &prepared_prompt,
@@ -1145,7 +1142,9 @@ impl<
             skill_catalog_revision: self.tools_port.skill_index().snapshot().catalog_hash,
             image_observations,
             provider_prompt_cache_key,
-            system_prompt_manifest_json,
+            system_prompt_manifest_json: base_prompt
+                .as_ref()
+                .map(|prompt| prompt.manifest_json.clone()),
         })
     }
 

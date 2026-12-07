@@ -13,13 +13,12 @@ from django.db import transaction
 
 from .assets import delete_stored_object, register_derived_resource
 from .material_contract import KnowledgeError, sha256_bytes
-from .material_identity import MAX_OUTPUT_BYTES, canonical_json, require_representation_input
+from .material_identity import MAX_OUTPUT_BYTES, require_representation_input
+from .material_search_index import mark_search_chunks_published
+from .material_segments import build_search_segments
 from .material_storage import read_stored, store_stream
 from .models import DerivedRepresentation, KnowledgeSegment, ProcessingSpecification
 from .runtime_contract import require_sha256
-
-
-MAX_SEGMENT_BYTES = 32 * 1024
 
 
 @dataclass(frozen=True)
@@ -122,7 +121,7 @@ def commit_bound_material(bound, specification, spec_digest, commit, stream, *, 
                 with transaction.atomic():
                     published()
             return _commit_response(existing)
-        segments = _segments(bound.representation_id, manifest)
+        segments = build_search_segments(bound.representation_id, manifest, canonical)
         with transaction.atomic():
             stored_spec, inserted = ProcessingSpecification.objects.get_or_create(
                 specDigest=spec_digest, defaults={"payload": specification}
@@ -158,57 +157,12 @@ def commit_bound_material(bound, specification, spec_digest, commit, stream, *, 
                 register_derived_resource(bound.owner, "storageObject", workbook_key)
             if published is not None:
                 published()
+            mark_search_chunks_published(representation.pk)
         return _commit_response(representation)
     except Exception:
         for storage_key in created:
             delete_stored_object(storage_key)
         raise
-
-
-def _segments(representation_id: str, manifest: dict) -> list[dict]:
-    segments = []
-    ordinal = 0
-    for page in manifest["pages"]:
-        text = page["pageText"]["text"]
-        encoded = text.encode("utf-8")
-        start = 0
-        line = page["canonicalStartLine"]
-        while start < len(encoded):
-            end = min(len(encoded), start + MAX_SEGMENT_BYTES)
-            while end > start:
-                try:
-                    bounded = encoded[start:end].decode("utf-8")
-                    break
-                except UnicodeDecodeError:
-                    end -= 1
-            if end == start:
-                raise KnowledgeError("knowledge_segment_utf8_boundary_invalid")
-            if bounded.strip():
-                text_hash = sha256_bytes(bounded.encode("utf-8"))
-                identity = sha256_bytes(
-                    canonical_json([representation_id, ordinal, text_hash])
-                ).removeprefix("sha256:")
-                segments.append(
-                    {
-                        "segmentId": f"segment:sha256:{identity}",
-                        "ordinal": ordinal,
-                        "boundedText": bounded,
-                        "textSha256": text_hash,
-                        "locator": {
-                            "kind": "textSpan",
-                            "pageStart": page["pageText"]["page"],
-                            "pageEnd": page["pageText"]["page"],
-                            "startByte": page["canonicalStartByte"] + start,
-                            "endByte": page["canonicalStartByte"] + end,
-                            "startLine": line,
-                            "endLine": line + bounded.count("\n"),
-                        },
-                    }
-                )
-                ordinal += 1
-            line += bounded.count("\n")
-            start = end
-    return segments
 
 
 def _validate_manifest(manifest: dict, canonical: bytes):

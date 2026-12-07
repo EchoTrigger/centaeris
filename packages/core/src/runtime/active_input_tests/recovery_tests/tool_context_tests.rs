@@ -1,7 +1,7 @@
 use super::*;
 
-struct ToolThenFailModel {
-    requests: Mutex<Vec<ModelClientRequest>>,
+pub(super) struct ToolThenFailModel {
+    pub(super) requests: Mutex<Vec<ModelClientRequest>>,
 }
 
 impl ModelClient for ToolThenFailModel {

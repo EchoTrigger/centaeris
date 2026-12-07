@@ -203,6 +203,19 @@ pub(crate) fn is_lifecycle_hook_context(message: &ChatMessage) -> bool {
             == Some("true")
 }
 
+pub(crate) fn is_replaced_runtime_prompt_context(message: &ChatMessage) -> bool {
+    message.role == MessageRole::User
+        && !message
+            .metadata
+            .contains_key(runtime_metadata_keys::MESSAGE_SEMANTIC_KIND)
+        && (message
+            .metadata
+            .contains_key(runtime_metadata_keys::REPLACED_FORK_PROMPT_CONTEXT)
+            || (message.message_id.starts_with("msg:")
+                && (message.message_id.ends_with(":agent_instructions")
+                    || message.message_id.ends_with(":skill_catalog"))))
+}
+
 pub(crate) fn is_reliable_tool_chain_user_anchor(message: &ChatMessage) -> bool {
     message.role == MessageRole::User
         && message.metadata.get("kind").map(String::as_str)

@@ -113,6 +113,23 @@ boundary and pass the returned coordinator explicitly.
 6. Clients render the same canonical events. They may differ in layout,
    but not in runtime meaning.
 
+## Model prompt assembly
+
+Core puts the fixed Harness first, followed by the default Agent Prompt or its
+configured replacement. It appends any Host Instructions. The model receives
+tool descriptions and schemas from the contracts registered for that request.
+
+Core reads `AGENTS.md` through the active execution host and adds it as project
+context. The skill catalog lists skills that the request can load through the
+built-in `read` tool. Both enter the conversation as user-role context before the
+input that anchors the request. Runtime supplies the working directory and shell
+facts. With Host Instructions configured, Core includes those facts in the
+system prefix. Otherwise it attaches them to the same conversation anchor.
+
+Compaction summarizes conversation context. Core assembles the active Agent
+Prompt for the next main request from configuration. Historical request
+observations preserve the prompt that each request actually received.
+
 ## Model transport
 
 Core owns model contracts, protocol adaptation and the existing retry budget.

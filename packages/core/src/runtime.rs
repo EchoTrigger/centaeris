@@ -76,6 +76,7 @@ pub use self::lifecycle_hooks_runtime::{
 pub use self::loop_runtime::persist_answer_now_requested_fact;
 use self::prompt_compaction_metadata::*;
 pub use self::prompt_projection::driver_user_message_id;
+pub use self::prompt_projection::RecoveredLegacyAgentPrompt;
 use self::provider_polling::*;
 pub use self::request_preparation::{
     RequestPreparationObserver, RequestPreparationStage, RequestPreparationTiming,
@@ -90,6 +91,7 @@ pub use self::subagent_runner::{
     build_subagent_scheduler_runtime_event, AgentRuntimeSubagentRunnerConfig,
     ModelClientSubagentRunner, QueryLifecycleSubagentObserver, ToolSafePointCommitPort,
 };
+pub(crate) use self::text_preview::stable_text_hash;
 use self::text_preview::*;
 pub use self::tool_execution::{TOOL_EXECUTION_INTENT_SCHEMA_V1, TOOL_EXECUTION_RECEIPT_SCHEMA_V1};
 pub use self::tool_observability::project_tool_operations_json;
@@ -296,6 +298,7 @@ pub struct AgentRuntime<
         Option<crate::model::prepared_prompt::SharedModelInputImageResolver>,
     request_preparation_observer: Option<RequestPreparationObserver>,
     config: AgentRuntimeConfig,
+    system_prompt: Result<Option<prompt_projection::SystemPromptArtifacts>, String>,
 }
 
 struct ActiveAgentRunGuard<'a> {
@@ -338,6 +341,7 @@ impl<
         let tools_port = tools_port
             .with_external_context_store(Arc::new(store.clone()))
             .with_model_input_image_store(Arc::new(store.clone()));
+        let model_input_image_resolver = tools_port.host_input_image_resolver();
         let prompt_compaction_config = PromptCompactionConfig {
             model_context_tokens: config.model_context_tokens,
             model_max_output_tokens: config.model_max_output_tokens,
@@ -345,6 +349,10 @@ impl<
             user_replay_tokens: config.prompt_compaction_user_replay_tokens,
             summary_max_tokens: config.prompt_compaction_summary_max_tokens,
         };
+        let system_prompt = config
+            .enable_system_prompt_template
+            .then(|| prompt_projection::render_system_prompt_artifacts(&config.agent_instructions))
+            .transpose();
         Self {
             checkpoint_store: TurnCheckpointStore::new(store.clone()),
             runtime_store: store.clone(),
@@ -356,9 +364,10 @@ impl<
             prompt_compaction_config,
             active_agent_run_sessions: Mutex::new(HashSet::new()),
             lifecycle_hooks: QueryLifecycleHookRuntime::empty(),
-            model_input_image_resolver: None,
+            model_input_image_resolver,
             request_preparation_observer: None,
             config,
+            system_prompt,
         }
     }
 
@@ -503,6 +512,27 @@ impl<
         self
     }
 
+    /// Retains the observed Harness for an already-started Run during upgrade.
+    ///
+    /// # Errors
+    ///
+    /// The recovered prompt requires a valid system prompt configuration without
+    /// a separate Host Prompt. Its originating Run supplies the saved instructions.
+    pub fn with_recovered_legacy_agent_prompt(
+        mut self,
+        prompt: &RecoveredLegacyAgentPrompt,
+    ) -> Result<Self, String> {
+        if self.system_prompt.as_ref().map_err(Clone::clone)?.is_none()
+            || self.config.host_prompt.is_some()
+        {
+            return Err(
+                "legacy AgentRun prompt is incompatible with the runtime configuration".into(),
+            );
+        }
+        self.system_prompt = Ok(Some(prompt.render()?));
+        Ok(self)
+    }
+
     pub fn with_request_preparation_observer(
         mut self,
         observer: RequestPreparationObserver,
@@ -645,7 +675,7 @@ impl<
             })?;
         let mut execution_profile = serde_json::json!({
                 "cwd": self.cwd_text(),
-                "agentInstructionsHash": stable_text_hash(self.config.agent_instructions.as_str()),
+                "agentInstructionsHash": stable_text_hash(&self.config.agent_instructions),
                 "maxMessageChars": self.config.max_message_chars,
                 "maxRecoveryAttempts": self.config.max_recovery_attempts,
                 "toolParallelism": self.config.tool_parallelism,
@@ -694,7 +724,7 @@ impl<
         let mut contracts = tool_projection::build_generate_tool_contracts(
             tools.dynamic_tool_registry().as_ref(),
             self.config.allowed_tools.as_deref(),
-            self.tools_port.execution_host_kind(),
+            tools.host_file_read_contract(),
         )?;
         if self.config.question_input == question::QuestionInputCapability::PersistentResponses
             && self.config.allowed_tools.is_none()
@@ -764,13 +794,13 @@ fn attach_system_prompt_manifest(state: &mut AgentStateSnapshot, manifest_json: 
     }
 }
 
-fn build_provider_prompt_cache_key(
+pub(crate) fn build_provider_prompt_cache_key(
     system_prompt: Option<&str>,
     tool_definitions: &[ModelToolDefinition],
     skill_catalog_hash: Option<&str>,
     agents_context_hash: Option<&str>,
     agent_instructions_hash: Option<&str>,
-    config: &AgentRuntimeConfig,
+    system_prompt_template_enabled: bool,
 ) -> Result<Option<String>, String> {
     let Some(system_prompt) = system_prompt.map(str::trim).filter(|item| !item.is_empty()) else {
         return Ok(None);
@@ -784,7 +814,7 @@ fn build_provider_prompt_cache_key(
         "skillCatalogHash": skill_catalog_hash,
         "agentsContextHash": agents_context_hash,
         "agentInstructionsHash": agent_instructions_hash,
-        "systemPromptTemplateEnabled": config.enable_system_prompt_template,
+        "systemPromptTemplateEnabled": system_prompt_template_enabled,
         "systemPromptSchema": "system_prompt_v1",
     });
     Ok(Some(format!(
