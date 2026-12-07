@@ -118,12 +118,13 @@ def response_tool_choice(choice: str | dict) -> str | dict:
     return {"type": "function", "name": choice["function"]["name"]}
 
 
-def call_open_ai_responses(model: ModelConfig, request_body: dict) -> dict:
+def call_open_ai_responses(model: ModelConfig, request_body: dict, *, before_dispatch=None) -> dict:
     client = open_ai_responses_client(model, request_body)
     try:
-        return parse_open_ai_responses_response(
-            model_payload(client.responses.create(**build_open_ai_responses_request(model, request_body)))
-        )
+        request = build_open_ai_responses_request(model, request_body)
+        if before_dispatch is not None:
+            before_dispatch()
+        return parse_open_ai_responses_response(model_payload(client.responses.create(**request)))
     except Exception as error:
         mapped = provider_error(error)
         if mapped is not None:
@@ -138,6 +139,8 @@ async def stream_open_ai_responses(
     request_body: dict,
     result_holder: dict,
     encode_event,
+    *,
+    before_dispatch=None,
 ):
     text_parts = []
     tool_items = []
@@ -145,9 +148,10 @@ async def stream_open_ai_responses(
     reasoning_parts = {}
     client = await async_open_ai_responses_client(model, request_body)
     try:
-        stream = await client.responses.create(
-            **(build_open_ai_responses_request(model, request_body) | {"stream": True})
-        )
+        request = build_open_ai_responses_request(model, request_body) | {"stream": True}
+        if before_dispatch is not None:
+            await sync_to_async(before_dispatch, thread_sensitive=True)()
+        stream = await client.responses.create(**request)
         async for raw_event in stream:
             event = model_payload(raw_event)
             event_type = event.get("type")

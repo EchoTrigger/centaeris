@@ -15,6 +15,7 @@ from .runtime_contract import (
     require_opaque_ref,
 )
 from .runtime_job_client import schedule_runtime_job
+from .shared_source_scope import shared_material_context
 from .workspace_access import agent_run_membership_is_current
 
 
@@ -140,6 +141,8 @@ def build_agent_run_start(agent_run, *, controller_authority, execution_mode="pe
             }
         ),
     }
+    if context := shared_material_context(agent_run):
+        start["sharedMaterialContext"] = context
     return start
 
 

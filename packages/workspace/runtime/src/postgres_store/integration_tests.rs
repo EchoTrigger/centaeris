@@ -3784,6 +3784,7 @@ fn terminal_append_consumes_waiter_contract(terminal_type: SessionRecordType) {
         agent_run_id: agent_run_id.into(),
         turn_id: "turn_pg_fenced_terminal".into(),
         prompt: "fence terminal".into(),
+        shared_material_context: None,
         initial_input: crate::contract::AgentRunStartInitialInput::UserMessage {},
         session_instructions: "Read committed work history.".into(),
         model_context_tokens: 200_000,

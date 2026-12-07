@@ -3,6 +3,7 @@ use centaeris_core::session::host_event_input::HostEventInput;
 use serde::{Deserialize, Serialize};
 
 use crate::agent_run_authorization::WorkspaceAgentRunAuthorization;
+use crate::shared_material_context::{deserialize_shared_material_context, SharedMaterialContext};
 
 pub const AGENT_RUN_START_SCHEMA: &str = "workspace.agent_run.start.v1";
 pub const AGENT_RUN_STEP_SCHEMA: &str = "runtime.agent_run.step.v1";
@@ -74,6 +75,8 @@ pub struct AgentRunStart {
     pub authorization: WorkspaceAgentRunAuthorization,
     pub environment_authorization: crate::environment_authorization::EnvironmentAuthorization,
     pub tail_action: AgentRunTailAction,
+    #[serde(default, deserialize_with = "deserialize_shared_material_context")]
+    pub(crate) shared_material_context: Option<SharedMaterialContext>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]

@@ -1,3 +1,6 @@
+import hashlib
+import json
+
 from django.db.models import QuerySet
 
 from .models import AgentRun, RunMaterialScope, Source, SourceObject, WORKSPACE_ROLES, WorkspaceMembership
@@ -33,6 +36,19 @@ def authorized_shared_sources(run: AgentRun) -> QuerySet[Source]:
         workspace_id=run.workspace_id, user_id=run.user_id,
         membership_ref=run.membership_ref, source_ids=shared_source_ids_for_run(run),
     )
+
+
+def shared_material_context(run: AgentRun) -> dict | None:
+    sources = [
+        {"sourceId": source_id, "name": name}
+        for source_id, name in authorized_shared_sources(run).order_by("pk").values_list("pk", "name")
+    ]
+    return {"sources": sources} if sources else None
+
+
+def shared_material_context_digest(context: dict) -> str:
+    encoded = json.dumps(context["sources"], ensure_ascii=False, separators=(",", ":"))
+    return "sha256:" + hashlib.sha256(encoded.encode("utf-8")).hexdigest()
 
 
 def authorized_shared_objects(run: AgentRun) -> QuerySet[SourceObject]:
