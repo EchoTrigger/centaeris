@@ -208,9 +208,10 @@ pub(crate) fn is_replaced_runtime_prompt_context(message: &ChatMessage) -> bool 
         && !message
             .metadata
             .contains_key(runtime_metadata_keys::MESSAGE_SEMANTIC_KIND)
-        && (message
-            .metadata
-            .contains_key(runtime_metadata_keys::REPLACED_FORK_PROMPT_CONTEXT)
+        && (super::RunUserMessageContext::is_context_message_id(&message.message_id)
+            || message
+                .metadata
+                .contains_key(runtime_metadata_keys::REPLACED_FORK_PROMPT_CONTEXT)
             || (message.message_id.starts_with("msg:")
                 && (message.message_id.ends_with(":agent_instructions")
                     || message.message_id.ends_with(":skill_catalog"))))

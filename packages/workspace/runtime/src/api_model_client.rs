@@ -1,4 +1,5 @@
 use crate::native_model::NativeResponsesClient;
+use crate::shared_material_context::SharedMaterialContext;
 use centaeris_core::model::prepared_prompt::PreparedPromptV1;
 use centaeris_core::model::TruncatedToolCall;
 use centaeris_core::model::{
@@ -7,6 +8,7 @@ use centaeris_core::model::{
 };
 use centaeris_core::model::{GenerateResult, ToolCallEnvelope};
 use centaeris_core::runtime::contracts::RuntimeProcessState;
+use centaeris_core::runtime::RunUserMessageContext;
 use serde::{Deserialize, Serialize};
 
 /// SSE 帧解码器：累积字节缓冲，容忍 chunk 边界切开多字节 UTF-8 字符。
@@ -81,6 +83,13 @@ pub struct ApiModelClient {
     stream_idle_timeout: std::time::Duration,
     timings: crate::observations::RunTimings,
     native: Option<NativeResponsesClient>,
+    shared_material_context: Option<SharedMaterialDispatch>,
+}
+
+#[derive(Clone)]
+struct SharedMaterialDispatch {
+    context_digest: String,
+    lease_owner: String,
 }
 
 pub struct ApiModelClientConfig {
@@ -115,12 +124,93 @@ impl ApiModelClient {
             ),
             timings,
             native: None,
+            shared_material_context: None,
         }
     }
 
     pub(crate) fn with_native(mut self, native: Option<NativeResponsesClient>) -> Self {
         self.native = native;
         self
+    }
+
+    pub(crate) fn with_shared_material_context(
+        mut self,
+        context: Option<&SharedMaterialContext>,
+        lease_owner: &str,
+    ) -> Self {
+        self.shared_material_context = context.map(|context| SharedMaterialDispatch {
+            context_digest: context.digest(),
+            lease_owner: lease_owner.to_owned(),
+        });
+        self
+    }
+
+    fn shared_material_dispatch(
+        &self,
+        request: &ModelClientRequest,
+    ) -> Result<Option<&SharedMaterialDispatch>, ModelClientError> {
+        if !request
+            .prepared_prompt
+            .messages
+            .iter()
+            .any(|message| RunUserMessageContext::is_context_message_id(&message.message_id))
+        {
+            return Ok(None);
+        }
+        self.shared_material_context
+            .as_ref()
+            .map(Some)
+            .ok_or_else(|| {
+                ModelClientError::new(
+                    ModelClientErrorKind::AuthFailed,
+                    "shared material context is unbound",
+                    false,
+                )
+            })
+    }
+
+    async fn validate_shared_material_dispatch(
+        &self,
+        dispatch: Option<&SharedMaterialDispatch>,
+        provider_attempts: u32,
+    ) -> Result<(), ModelClientError> {
+        let Some(dispatch) = dispatch else {
+            return Ok(());
+        };
+        let url = format!(
+            "{}/internal/model-runs/shared-material-context/validate",
+            self.api_internal_url.trim_end_matches('/')
+        );
+        let result = self
+            .client
+            .post(url)
+            .header("X-Internal-Token", &self.internal_api_token)
+            .timeout(std::time::Duration::from_secs(10))
+            .json(&serde_json::json!({
+                "schema": "runtime.shared_material_context.validate.v1",
+                "agentRunId": self.agent_run_id,
+                "authorizationRef": self.authorization_ref,
+                "authorizationDigest": self.authorization_digest,
+                "leaseOwner": dispatch.lease_owner,
+                "contextDigest": dispatch.context_digest,
+            }))
+            .send()
+            .await;
+        if result.is_ok_and(|response| response.status() == reqwest::StatusCode::NO_CONTENT) {
+            return Ok(());
+        }
+        let failure = HostedModelFailure {
+            schema: "hosted.model.failure.v1".to_string(),
+            reason_type: "shared_material_context_authority_denied".to_string(),
+            http_status: None,
+            provider_attempts,
+            retry_exhausted: false,
+        };
+        let mut error =
+            ModelClientError::new(ModelClientErrorKind::AuthFailed, failure.encoded(), false)
+                .with_provider_attempts(provider_attempts);
+        error.provider_code = Some(failure.reason_type);
+        Err(error)
     }
 
     fn retry_limit(&self, request: &ModelClientRequest) -> u32 {
@@ -259,8 +349,11 @@ impl ApiModelClient {
         &self,
         request: &ModelClientRequest,
     ) -> Result<ModelClientResponse, ModelClientError> {
+        let dispatch = self.shared_material_dispatch(request)?;
         let max_retries = self.retry_limit(request);
         for retry in 0..=max_retries {
+            self.validate_shared_material_dispatch(dispatch, retry)
+                .await?;
             let result = match &self.native {
                 Some(client) => client.generate(request).await,
                 None => self.call_api(request, retry.saturating_add(1)).await,
@@ -538,8 +631,11 @@ impl ApiModelClient {
         request: &ModelClientRequest,
         sink: &mut (dyn FnMut(ModelClientStreamEvent) + Send),
     ) -> Result<ModelClientResponse, ModelClientError> {
+        let dispatch = self.shared_material_dispatch(request)?;
         let max_retries = self.retry_limit(request);
         for retry in 0..=max_retries {
+            self.validate_shared_material_dispatch(dispatch, retry)
+                .await?;
             let mut attempt_has_visible_content = false;
             let mut attempt_has_reasoning = false;
             let result = {
@@ -2048,6 +2144,102 @@ mod tests {
                     ))
                     .count(),
                 (expected_attempts - 1) as usize
+            );
+            server.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn shared_material_dispatch_revalidates_before_each_provider_attempt() {
+        for streaming in [false, true] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                for (schema, status, body) in [
+                    (
+                        "runtime.shared_material_context.validate.v1",
+                        "204 No Content",
+                        String::new(),
+                    ),
+                    (
+                        "api.model.run.v1",
+                        if streaming {
+                            "200 OK"
+                        } else {
+                            "502 Bad Gateway"
+                        },
+                        {
+                            let body = serde_json::json!({
+                                "schema": "api.model.stream.v1", "type": "error",
+                                "reasonType": "provider_rate_limited", "httpStatus": 429,
+                            });
+                            if streaming {
+                                format!("data: {body}\n\n")
+                            } else {
+                                serde_json::json!({
+                                "error": "model_run_failed", "reasonType": "provider_rate_limited",
+                                "httpStatus": 429,
+                            }).to_string()
+                            }
+                        },
+                    ),
+                    (
+                        "runtime.shared_material_context.validate.v1",
+                        "409 Conflict",
+                        String::new(),
+                    ),
+                ] {
+                    let (mut stream, _) =
+                        tokio::time::timeout(std::time::Duration::from_secs(5), listener.accept())
+                            .await
+                            .unwrap()
+                            .unwrap();
+                    let request = read_http_request(&mut stream).await;
+                    assert_eq!(request["schema"], schema);
+                    if schema == "runtime.shared_material_context.validate.v1" {
+                        assert_eq!(request["contextDigest"], "sha256:projection");
+                        assert_eq!(request["authorizationRef"], "authorization-1");
+                        assert_eq!(request["leaseOwner"], "worker:current:owner");
+                    }
+                    let content_type = if streaming {
+                        "text/event-stream"
+                    } else {
+                        "application/json"
+                    };
+                    let response = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len(),
+                    );
+                    stream.write_all(response.as_bytes()).await.unwrap();
+                }
+            });
+            let mut client = model_client(format!("http://{address}"), None, 1_024);
+            client.shared_material_context = Some(SharedMaterialDispatch {
+                context_digest: "sha256:projection".into(),
+                lease_owner: "worker:current:owner".into(),
+            });
+            let mut request = model_request();
+            let mut context = request.prepared_prompt.messages[0].clone();
+            context.message_id = centaeris_core::session::stable_session_event_id(
+                "run-user-message-context",
+                &["chat-1", "agent-run-1", "user-1"],
+            );
+            context.content = "private selected source name".into();
+            request.prepared_prompt.messages.insert(0, context);
+            request.session_config.max_retries = 1;
+            request.session_config.retry_backoff_ms = 0;
+            let result = if streaming {
+                client.generate_stream(&request, &mut |_| {}).await
+            } else {
+                client.generate(&request).await
+            };
+            let error = result.unwrap_err();
+            assert_eq!(error.kind, ModelClientErrorKind::AuthFailed);
+            assert_eq!(error.provider_attempts, 1);
+            assert!(!error.retryable);
+            assert_eq!(
+                hosted_model_failure(&error.message).unwrap().reason_type,
+                "shared_material_context_authority_denied"
             );
             server.await.unwrap();
         }

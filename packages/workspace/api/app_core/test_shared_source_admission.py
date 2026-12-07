@@ -1,9 +1,10 @@
 import hashlib
 import json
 
+from django.conf import settings
 from django.contrib.auth.models import User
 from django.core.files.uploadedfile import SimpleUploadedFile
-from django.db import transaction
+from django.db import connection, transaction
 from django.db.migrations.executor import MigrationExecutor
 from django.test import Client, TestCase, TransactionTestCase
 from django.utils import timezone
@@ -11,6 +12,7 @@ from jsonschema import Draft202012Validator
 
 from api.ninja_api import api
 
+from .environment_lifecycle import acquire_environment_controller
 from .migration_testing import isolated_migration_database
 from .models import (
     AgentRun,
@@ -26,8 +28,71 @@ from .models import (
     WorkspaceMembership,
     new_source_id,
 )
-from .shared_source_scope import authorized_shared_objects, authorized_shared_sources, shared_source_ids_for_run
+from .shared_source_scope import (
+    authorized_shared_objects, authorized_shared_sources, shared_material_context_digest, shared_source_ids_for_run,
+)
+from .testing import fenced_start_fixture, leased_lifecycle_job_fixture
 from .test_hosted_operations import OperationFixture, PROFILE
+
+
+class SharedMaterialDispatchTests(OperationFixture, TransactionTestCase):
+    serialized_rollback = True
+
+    def test_revalidation_requires_current_scope_grant_name_and_execution_lease(self):
+        source = Source.objects.create(
+            workspace=self.workspace, sourceType="fileTree", name="制度", status="ready", createdBy=self.user,
+        )
+        group = WorkspaceGroup.objects.create(
+            workspace=self.workspace, name="All", kind="all_members", createdBy=self.user,
+        )
+        grant = SourceGrant.objects.create(
+            workspace=self.workspace, source=source, workspaceGroup=group, accessLevel="read", createdBy=self.user,
+        )
+        accepted = self.post(sourceIds=[source.id])
+        self.assertEqual(accepted.status_code, 202, accepted.content)
+        run = AgentRun.objects.get(pk=accepted.json()["agentRunId"])
+        owner = leased_lifecycle_job_fixture(self, run)
+        acquire_environment_controller(run.pk, owner)
+        context = fenced_start_fixture(run)["sharedMaterialContext"]
+        digest = shared_material_context_digest(context)
+
+        def validate(*, token=settings.INTERNAL_API_TOKEN, **changes):
+            response = self.client.post(
+                "/internal/model-runs/shared-material-context/validate",
+                json.dumps({"schema": "runtime.shared_material_context.validate.v1",
+                            "agentRunId": run.pk, "authorizationRef": run.authorization.pk,
+                            "authorizationDigest": run.authorization.digest, "leaseOwner": owner,
+                            "contextDigest": digest, **changes}),
+                content_type="application/json", HTTP_X_INTERNAL_TOKEN=token,
+            )
+            return response.status_code
+
+        self.assertEqual(validate(), 204)
+        self.assertEqual(validate(token="invalid-token"), 401)
+        self.assertEqual(validate(extra="unknown"), 400)
+        self.assertEqual(validate(contextDigest="sha256:" + "0" * 64), 409)
+        self.assertEqual(validate(authorizationDigest="sha256:" + "0" * 64), 409)
+        self.assertEqual(validate(leaseOwner="worker:other:owner"), 409)
+        with connection.cursor() as cursor:
+            cursor.execute("UPDATE runtime.runtime_jobs SET lease_purpose='control'")
+        self.assertEqual(validate(), 409)
+        with connection.cursor() as cursor:
+            cursor.execute("UPDATE runtime.runtime_jobs SET lease_purpose='execute'")
+        source.name = "Current title"
+        source.save(update_fields=["name"])
+        self.assertEqual(validate(), 409)
+        renamed = fenced_start_fixture(run)["sharedMaterialContext"]
+        renamed_digest = shared_material_context_digest(renamed)
+        self.assertEqual(validate(contextDigest=renamed_digest), 204)
+        foreign_workspace = Workspace.objects.create(name="Foreign", createdBy=self.user)
+        foreign_source = Source.objects.create(
+            workspace=foreign_workspace, sourceType="fileTree", name=source.name, status="ready", createdBy=self.user,
+        )
+        foreign_context = {"sources": [{"sourceId": foreign_source.id, "name": source.name}]}
+        self.assertEqual(validate(contextDigest=shared_material_context_digest(foreign_context)), 409)
+        grant.delete()
+        self.assertEqual(validate(contextDigest=renamed_digest), 409)
+        self.assertNotIn("sharedMaterialContext", fenced_start_fixture(run))
 
 
 class SharedSourceAdmissionTests(OperationFixture, TestCase):
@@ -97,6 +162,36 @@ class SharedSourceAdmissionTests(OperationFixture, TestCase):
         self.assertFalse(authorized_shared_sources(run).exists())
         self.assertEqual(AgentRun.objects.count(), 1)
         self.schedule.assert_called_once()
+
+    def test_execution_start_projects_only_the_current_selected_source_names(self):
+        first, second, unselected = self.source(), self.source(), self.source()
+        first.name = 'Policy "notes"'
+        first.save(update_fields=["name"])
+        second.name = "制度"
+        second.save(update_fields=["name"])
+        first_grant = self.grant(first)
+        self.grant(second)
+        self.grant(unselected)
+        body = "  keep this original question \n"
+        reply = self.post(text=body, sourceIds=[second.pk, first.pk])
+        self.assertEqual(reply.status_code, 202, reply.content)
+        run = AgentRun.objects.get(pk=reply.json()["agentRunId"])
+        start = fenced_start_fixture(run)
+        expected = [{"sourceId": source.id, "name": source.name} for source in sorted(
+            (first, second), key=lambda source: source.id,
+        )]
+        self.assertEqual(start["sharedMaterialContext"], {"sources": expected})
+        self.assertEqual(start["prompt"], run.prompt)
+        self.assertEqual(start["sessionInstructions"], run.agent_instructions)
+        self.assertEqual(start["turnId"], run.turn_id)
+        self.assertNotIn("sharedMaterialContext", start["authorization"])
+        first_grant.delete()
+        self.assertEqual(fenced_start_fixture(run)["sharedMaterialContext"], {
+            "sources": [{"sourceId": second.id, "name": second.name}],
+        })
+        empty = self.post(operationId="without-shared-material")
+        empty_run = AgentRun.objects.get(pk=empty.json()["agentRunId"])
+        self.assertNotIn("sharedMaterialContext", fenced_start_fixture(empty_run))
 
     def test_existing_session_only_accepts_readable_ready_sources(self):
         session = self.create().json()["sessionId"]

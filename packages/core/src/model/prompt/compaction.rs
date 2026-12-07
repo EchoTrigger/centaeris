@@ -1190,6 +1190,18 @@ fn is_original_user_request(message: &ChatMessage) -> bool {
             == Some("user_request")
 }
 
+pub(crate) fn user_replay_source(message: &ChatMessage) -> Option<&str> {
+    if message.metadata.get("kind").map(String::as_str) != Some(USER_REPLAY_KIND)
+        || message.metadata.get("schema").map(String::as_str) != Some(USER_REPLAY_SCHEMA)
+    {
+        return None;
+    }
+    message
+        .metadata
+        .get("source_message_id")
+        .map(String::as_str)
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "replay selection keeps source and identity inputs explicit"

@@ -42,6 +42,7 @@ mod runsc_rotation;
 #[cfg(test)]
 mod runtime_http_tests;
 mod session_delivery;
+mod shared_material_context;
 mod shared_resident_admission;
 mod skill_projection;
 mod source_reconstruction;
@@ -1701,6 +1702,10 @@ fn hosted_agent_runtime_config(start: &AgentRunStart) -> AgentRuntimeConfig {
         },
         tool_parallelism: centaeris_core::runtime::MAX_TOOL_PARALLELISM,
         agent_instructions: start.session_instructions.clone(),
+        run_user_message_context: start
+            .shared_material_context
+            .as_ref()
+            .map(|context| context.for_run(start)),
         model_context_tokens: start.model_context_tokens,
         model_max_output_tokens: start.model_max_output_tokens,
         ..AgentRuntimeConfig::default()
@@ -1923,6 +1928,10 @@ fn execute_agent_run(
         thinking_mode: agent_run_start.authorization.thinking_mode.clone(),
         model_max_output_tokens: agent_run_start.model_max_output_tokens,
     })
+    .with_shared_material_context(
+        agent_run_start.shared_material_context.as_ref(),
+        &lifecycle_lease_owner,
+    )
     .with_timings(run_timings.clone())
     .with_native(native_client);
     let recovery_schedule = execution_recovery_schedule::ExecutionRecoverySchedule::from_env()?;

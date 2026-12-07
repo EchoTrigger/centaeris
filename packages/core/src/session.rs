@@ -2492,7 +2492,11 @@ fn restore_active_runtime_snapshot(
         let observed_messages = observations
             .iter()
             .filter_map(|observation| match observation {
-                ModelObservationV1::ContextMessage { message } => {
+                ModelObservationV1::ContextMessage { message }
+                    if !crate::runtime::RunUserMessageContext::is_context_message_id(
+                        &message.message_id,
+                    ) =>
+                {
                     Some((message.clone(), request.created_at_ms))
                 }
                 _ => None,

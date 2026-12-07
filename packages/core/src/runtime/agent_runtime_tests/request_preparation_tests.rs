@@ -182,6 +182,170 @@ fn observed_admitted_input_request(
 }
 
 #[tokio::test]
+async fn run_user_message_context_is_budgeted_observed_and_scoped_to_its_exact_anchor() {
+    struct RunDriver(&'static str);
+    impl AsyncGenerateDriver for RunDriver {
+        fn durable_agent_run_id(&self) -> Option<&str> {
+            Some(self.0)
+        }
+
+        fn generate_next_async<'a>(
+            &'a self,
+            request: &'a GenerateDriverRequest,
+        ) -> GenerateDriverFuture<'a, GenerateDriverOutcome> {
+            TestPromptCompactionAsyncDriver.generate_next_async(request)
+        }
+    }
+
+    let (session, run, initial, next) =
+        ("material-session", "material-run", "material-start", "next");
+    let user = "  original repeated question \n";
+    let context = "Source name data attached to this request only.";
+    let baseline = AgentRuntime::new_for_test(
+        AgentRuntimeTestStore::new(),
+        AgentRuntimeConfig {
+            enable_prompt_compaction: false,
+            ..Default::default()
+        },
+    );
+    let runtime = AgentRuntime::new_for_test(
+        AgentRuntimeTestStore::new(),
+        AgentRuntimeConfig {
+            enable_prompt_compaction: false,
+            run_user_message_context: Some(RunUserMessageContext::new(
+                session.into(),
+                run.into(),
+                initial.into(),
+                context.into(),
+            )),
+            ..Default::default()
+        },
+    );
+    let base = baseline
+        .build_generate_driver_request(session, initial, user, 0)
+        .unwrap();
+    let prepared = runtime
+        .build_generate_driver_request_with_async_driver(session, initial, user, 0, &RunDriver(run))
+        .await
+        .unwrap();
+    assert_eq!(
+        prepared.prepared_prompt.system_prompt,
+        base.prepared_prompt.system_prompt
+    );
+    assert!(prepared.context_token_estimate > base.context_token_estimate);
+    let anchor = prompt_projection::driver_user_message_id(session, initial);
+    let position = prepared
+        .prepared_prompt
+        .messages
+        .iter()
+        .position(|m| m.message_id == anchor)
+        .unwrap();
+    let projected = &prepared.prepared_prompt.messages[position - 1];
+    assert!(RunUserMessageContext::is_context_message_id(
+        &projected.message_id
+    ));
+    assert_eq!(projected.content, context);
+    assert_eq!(prepared.prepared_prompt.messages[position].content, user);
+    assert!(prepared.observations.iter().any(|observation| matches!(
+        observation, ModelObservationV1::ContextMessage { message } if message == projected,
+    )));
+
+    let mut records = crate::session::started_agent_run_records(session, initial, run, user, 1)
+        .unwrap()
+        .to_vec();
+    let observed = observed_admitted_input_request(
+        &runtime,
+        session,
+        initial,
+        prepared.prepared_prompt.messages,
+    );
+    records.extend(canonical_model_request_started_records(run, &observed, 2).unwrap());
+    let restored =
+        crate::session::restore_runtime_snapshot_from_session_records(session, &records).unwrap();
+    assert!(restored
+        .messages
+        .iter()
+        .all(|message| message.content != context));
+    runtime.session_manager.save_session(&restored).unwrap();
+
+    let follow_up = runtime
+        .build_generate_driver_request_with_async_driver(session, next, user, 0, &RunDriver(run))
+        .await
+        .unwrap();
+    let messages = follow_up.prepared_prompt.messages;
+    let projected_index = messages
+        .iter()
+        .position(|message| message.content == context)
+        .unwrap();
+    assert_eq!(messages[projected_index + 1].message_id, anchor);
+    assert_eq!(
+        messages
+            .iter()
+            .filter(|message| message.content == user)
+            .count(),
+        2
+    );
+    assert_eq!(
+        messages
+            .iter()
+            .filter(|message| message.content == context)
+            .count(),
+        1
+    );
+    let later = runtime
+        .build_generate_driver_request_with_async_driver(
+            session,
+            "later",
+            user,
+            0,
+            &RunDriver("later-run"),
+        )
+        .await
+        .unwrap();
+    assert!(later
+        .prepared_prompt
+        .messages
+        .iter()
+        .all(|message| message.content != context));
+
+    records.push(
+        crate::session::sealed_assistant_message_record(session, initial, run, "answer", "done", 3)
+            .unwrap(),
+    );
+    records.push(
+        crate::session::completed_agent_run_record(session, initial, run, "final_response", 4)
+            .unwrap(),
+    );
+    records.extend(
+        crate::session::started_agent_run_records(session, next, "next-run", user, 5).unwrap(),
+    );
+    let fork = crate::session::fork::SessionFork::before_latest_user_turn(
+        session,
+        &records,
+        &HashSet::from([
+            (run.into(), initial.into()),
+            ("next-run".into(), next.into()),
+        ]),
+    )
+    .unwrap()
+    .rebase("forked-session")
+    .unwrap();
+    assert!(fork
+        .records
+        .iter()
+        .all(|record| !record.payload.to_string().contains(context)));
+    let recovered_fork = crate::session::restore_runtime_snapshot_from_session_records(
+        "forked-session",
+        &fork.records,
+    )
+    .unwrap();
+    assert!(recovered_fork
+        .messages
+        .iter()
+        .any(|message| message.content == user));
+}
+
+#[tokio::test]
 async fn admitted_user_batch_retains_its_steer_and_images_from_both_records() {
     struct InputImages;
     impl crate::model::prepared_prompt::ModelInputImageResolverPort for InputImages {

@@ -333,7 +333,11 @@ impl<'a> ForkIdentity<'a> {
             | ModelObservationV1::RequiredCompletionDelivery { .. } => false,
             ModelObservationV1::ContextMessage { message }
             | ModelObservationV1::CompactionPrompt { message } => {
-                if self.retired_messages.contains(&message.message_id) {
+                if self.retired_messages.contains(&message.message_id)
+                    || crate::runtime::RunUserMessageContext::is_context_message_id(
+                        &message.message_id,
+                    )
+                {
                     return false;
                 }
                 message.message_id = self.message_id(&message.message_id);

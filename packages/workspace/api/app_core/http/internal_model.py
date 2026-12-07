@@ -39,8 +39,11 @@ from app_core.runtime_contract import (
     _validated_authorization_digest,
     _verify_authorization_digest_signature,
     require_sha256,
+    require_opaque_ref,
     validate_agent_run_authorization_payload,
 )
+from app_core.runtime_client import _validate_agent_run_binding, agent_run_lifecycle_job_id
+from app_core.shared_source_scope import shared_material_context, shared_material_context_digest
 from app_core.workspace_access import agent_run_membership_is_current
 
 from .security import internal_token_auth
@@ -58,6 +61,80 @@ NATIVE_MODEL_AUTHORITY_SQL = re.sub(
 )
 
 
+def _valid_execution_lease_owner(owner):
+    return (isinstance(owner, str) and 16 <= len(owner.encode("utf-8")) <= 160
+            and not any(ord(char) < 32 or 127 <= ord(char) < 160 for char in owner))
+
+
+def _active_model_execution_lease(run, digest, lease_owner):
+    job_id = agent_run_lifecycle_job_id(run.pk)
+    with connection.cursor() as cursor:
+        cursor.execute(
+            "SELECT 1 FROM runtime.runtime_jobs WHERE job_id=%s AND job_kind='agent_run.lifecycle' "
+            "AND lease_purpose='execute' AND status='running' AND lease_owner=%s "
+            "AND session_id=%s AND idempotency_key=%s AND payload_ref=%s "
+            "AND lease_expires_at_ms>(EXTRACT(EPOCH FROM clock_timestamp())*1000)::bigint",
+            [job_id, lease_owner, run.session_id, f"{job_id}:{digest}", f"record:agent_run:{run.pk}"],
+        )
+        return cursor.fetchone() is not None
+
+
+@router.post(
+    "/model-runs/shared-material-context/validate",
+    auth=internal_token_auth,
+    response=None,
+    include_in_schema=False,
+)
+def validate_shared_material_context(request):
+    denied = {"error": "shared_material_context_authority_denied"}
+    fields = {"schema", "agentRunId", "authorizationRef", "authorizationDigest", "leaseOwner", "contextDigest"}
+    try:
+        raw = request.read(4097)
+        if len(raw) > 4096:
+            raise ValueError("shared_material_context_request_too_large")
+        body = json.loads(raw)
+        if (not isinstance(body, dict) or set(body) != fields
+                or body["schema"] != "runtime.shared_material_context.validate.v1"):
+            raise ValueError("shared_material_context_request_invalid")
+        agent_run_lifecycle_job_id(body["agentRunId"])
+        require_opaque_ref("authorizationRef", body["authorizationRef"])
+        require_sha256("authorizationDigest", body["authorizationDigest"])
+        require_sha256("contextDigest", body["contextDigest"])
+        if not _valid_execution_lease_owner(body["leaseOwner"]):
+            raise ValueError("shared_material_context_lease_owner_invalid")
+    except ValueError:
+        return JsonResponse({"error": "shared_material_context_request_invalid"}, status=400)
+
+    authorization = AgentRunAuthorization.objects.select_related(
+        "agent_run__session", "agent_run__environment",
+    ).filter(id=body["authorizationRef"], agent_run_id=body["agentRunId"],
+             digest=body["authorizationDigest"]).first()
+    if authorization is None:
+        return JsonResponse(denied, status=409)
+    run = authorization.agent_run
+    environment = run.environment
+    if (run.session.purpose != "interactive" or run.app_delegation_id
+            or run.status not in {"queued", "running"} or run.preAdmissionCancelledAt is not None
+            or run.session.deletedAt is not None or run.session.current_environment_id != environment.pk
+            or environment.controller_run_id != run.pk or environment.controller_purpose != "execute"
+            or environment.controller_released or environment.controller_lease_owner != body["leaseOwner"]
+            or authorization.payload.get("id") != authorization.pk):
+        return JsonResponse(denied, status=409)
+    try:
+        _validate_agent_run_binding(run)
+        _verify_authorization_digest_signature(
+            authorization.digest, settings.AGENT_RUN_AUTHORIZATION_SIGNING_KEY,
+            authorization.signature, schema=authorization.payload["schema"],
+        )
+    except (RuntimeError, ValueError):
+        return JsonResponse(denied, status=409)
+    context = shared_material_context(run)
+    if (context is None or shared_material_context_digest(context) != body["contextDigest"]
+            or not _active_model_execution_lease(run, authorization.digest, body["leaseOwner"])):
+        return JsonResponse(denied, status=409)
+    return HttpResponse(status=204, headers={"Cache-Control": "no-store"})
+
+
 def _native_model_grant_request(raw_body):
     if len(raw_body) > 4096:
         raise ValueError("native_model_grant_request_too_large")
@@ -71,9 +148,7 @@ def _native_model_grant_request(raw_body):
         if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}", value):
             raise ValueError("native_model_grant_identity_invalid")
     require_sha256("authorizationDigest", body["authorizationDigest"])
-    owner = body["leaseOwner"]
-    if (not isinstance(owner, str) or not 16 <= len(owner.encode("utf-8")) <= 160
-            or any(ord(char) < 32 or 127 <= ord(char) < 160 for char in owner)):
+    if not _valid_execution_lease_owner(body["leaseOwner"]):
         raise ValueError("native_model_grant_lease_owner_invalid")
     proof = body["proof"]
     if not isinstance(proof, str) or not re.fullmatch(r"hmac-sha256:[0-9a-f]{64}", proof):
@@ -139,17 +214,11 @@ def _resolve_native_model_grant(values, proof):
         provider is not None and provider.id == provider_id and run.session.purpose == "interactive"
         and model.resolvedApi == "openai-responses" and provider.template_id != "opencode_zen_go"
     )
+    if not selected:
+        if _active_model_execution_lease(run, digest, lease_owner):
+            return HttpResponse(status=204)
+        return JsonResponse(denied, status=409)
     with connection.cursor() as cursor:
-        if not selected:
-            job_id = f"agent_run.lifecycle:{run_id}"
-            cursor.execute(
-                "SELECT 1 FROM runtime.runtime_jobs WHERE job_id=%s AND job_kind='agent_run.lifecycle' "
-                "AND lease_purpose='execute' AND status='running' AND lease_owner=%s "
-                "AND session_id=%s AND idempotency_key=%s AND payload_ref=%s "
-                "AND lease_expires_at_ms>(EXTRACT(EPOCH FROM clock_timestamp())*1000)::bigint",
-                [job_id, lease_owner, run.session_id, f"{job_id}:{digest}", f"record:agent_run:{run_id}"],
-            )
-            return HttpResponse(status=204) if cursor.fetchone() else JsonResponse(denied, status=409)
         cursor.execute(NATIVE_MODEL_AUTHORITY_SQL, values)
         row = cursor.fetchone()
     if row is None:

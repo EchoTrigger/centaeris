@@ -27,6 +27,7 @@ pub mod question;
 mod recovery;
 mod request_preparation;
 mod run_result;
+mod run_user_message_context;
 use run_result::RunResultCollector;
 mod status_events;
 pub mod subagent;
@@ -81,6 +82,7 @@ use self::provider_polling::*;
 pub use self::request_preparation::{
     RequestPreparationObserver, RequestPreparationStage, RequestPreparationTiming,
 };
+pub use self::run_user_message_context::RunUserMessageContext;
 pub use self::subagent_projection::{
     persist_subagent_result_projection_from_scheduler_events,
     persist_subagent_result_projection_from_scheduler_events_async,

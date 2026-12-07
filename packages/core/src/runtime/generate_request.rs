@@ -353,6 +353,7 @@ impl<
             input,
             &mut prepared_agents,
             None,
+            None,
         )?;
 
         let compaction_result = self.apply_prompt_compaction_for_generate_request(
@@ -385,6 +386,7 @@ impl<
                 turn_id,
                 input,
                 &mut prepared_agents,
+                None,
                 None,
             )?;
         }
@@ -514,6 +516,14 @@ impl<
         refresh_session_context_window(&mut session);
         let mut prepared_agents = None;
         let mut session_config = driver.trusted_session_model_config(session_id)?;
+        let run_user_message_context =
+            self.config
+                .run_user_message_context
+                .as_ref()
+                .filter(|context| {
+                    runtime_scope == PromptCompactionScopeV1::main()
+                        && context.belongs_to(session_id, driver.durable_agent_run_id())
+                });
         let (mut projection, prompt_input_token_estimate) = self.prepare_generate_prompt(
             &session,
             session_id,
@@ -521,6 +531,7 @@ impl<
             input,
             &mut prepared_agents,
             session_config.clone(),
+            run_user_message_context,
         )?;
 
         let candidate_producer = AsyncGenerateDriverPromptCompactionCandidateProducer {
@@ -610,6 +621,7 @@ impl<
                     input,
                     &mut prepared_agents,
                     session_config.clone(),
+                    run_user_message_context,
                 )?;
             }
             intake_span.complete();
@@ -636,6 +648,7 @@ impl<
                 input,
                 &mut prepared_agents,
                 session_config.clone(),
+                run_user_message_context,
             )?;
         }
         projection.context_was_compacted = compaction_changed_context;
@@ -673,6 +686,7 @@ impl<
             turn_id,
             input,
             prepared_agents,
+            None,
             None,
         )?;
         self.finish_generate_driver_request(
@@ -817,6 +831,7 @@ impl<
         input: &TurnInput,
         prepared_agents: &mut Option<PreparedAgentsInstructions>,
         session_config: Option<crate::model::ModelSessionConfig>,
+        run_user_message_context: Option<&RunUserMessageContext>,
     ) -> Result<(GeneratePromptProjection, u32), String> {
         let estimate_span = RequestPreparationSpan::new(
             self.request_preparation_observer.as_ref(),
@@ -835,6 +850,7 @@ impl<
                 input,
                 prepared_agents,
                 session_config,
+                run_user_message_context,
             )
             .map(|projection| {
                 let estimate = self.estimate_generate_prompt_admission_tokens(
@@ -858,6 +874,7 @@ impl<
         input: &TurnInput,
         prepared_agents: &mut Option<PreparedAgentsInstructions>,
         session_config: Option<crate::model::ModelSessionConfig>,
+        run_user_message_context: Option<&RunUserMessageContext>,
     ) -> Result<GeneratePromptProjection, String> {
         let projection_span = RequestPreparationSpan::new(
             self.request_preparation_observer.as_ref(),
@@ -1099,6 +1116,15 @@ impl<
             ));
         }
         model_messages.splice(insertion_index..insertion_index, runtime_context_messages);
+        if let Some((anchor_id, message)) =
+            run_user_message_context.and_then(|context| context.project(&context_messages))
+        {
+            let index = model_messages
+                .iter()
+                .position(|message| message.message_id == anchor_id)
+                .ok_or("run_user_message_context_anchor_projection_missing")?;
+            model_messages.insert(index, message);
+        }
         let tool_choice = if tool_definitions.is_empty() {
             ModelToolChoice::None
         } else {
