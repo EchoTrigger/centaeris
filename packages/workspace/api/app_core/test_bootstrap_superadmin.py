@@ -179,6 +179,7 @@ class WorkspaceAccessTests(TestCase):
                         "description": "",
                         "status": "active",
                         "role": "owner",
+                        "navigationItems": None,
                     }
                 ]
             },

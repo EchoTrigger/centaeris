@@ -15,6 +15,7 @@ logger = logging.getLogger(__name__)
 
 VALIDATION_ERROR_CODES = {
     "update_workspace_profile": "workspace_profile_invalid",
+    "update_workspace_navigation": "workspace_navigation_invalid",
     "start_sso_login": "sso_request_invalid",
     "start_sso_link": "sso_request_invalid",
     "unlink_external_identity": "sso_request_invalid",

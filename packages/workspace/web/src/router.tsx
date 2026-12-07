@@ -1,6 +1,7 @@
 import { useWorkspaceDocumentIdentity } from "./shell/useWorkspaceDocumentIdentity";
 import { clearWorkspaceIdentityCache } from "./shell/workspaceIdentityCache";
 import { WorkspaceSearchHistory } from "./shell/workspaceSearchState";
+import { workspaceAgentPath } from "./shell/workspaceNavigationItems";
 
 import { useTranslation } from "./i18n";
 import { useEffect, useState } from "react";
@@ -66,7 +67,7 @@ function WorkspaceEntry() {
     return <Navigate
       replace
       state={location.state}
-      to={`/w/${encodeURIComponent(destination.id)}/work`}
+      to={workspaceAgentPath(destination.id)}
     />;
   }
   return <WorkspaceChooserRoute />;
@@ -222,7 +223,7 @@ export function createRouter() {
               shouldRevalidate: ({ currentParams, nextParams, defaultShouldRevalidate }) => defaultShouldRevalidate || currentParams.sessionId !== nextParams.sessionId,
               Component: WorkspaceLayout,
               children: [
-                { index: true, loader: ({ params }) => redirect(`/w/${encodeURIComponent(params.workspaceId || "")}/work`) },
+                { index: true, loader: ({ params }) => redirect(workspaceAgentPath(params.workspaceId || "")) },
                 {
                   Component: WorkspaceHomeRoute,
                   children: [
@@ -235,7 +236,7 @@ export function createRouter() {
                       ] },
                     { path: "extensions", Component: ExtensionsRoute },
                     { path: "settings/plugins", loader: ({ params }) => redirect(`/w/${encodeURIComponent(params.workspaceId || "")}/extensions`) },
-                    ...["preferences", "security", "general", "workspace-profile", "members", "groups", "models", "environment", "developer", "archive"].map((section) => ({ path: `settings/${section}`, Component: SettingsRoute })),
+                    ...["preferences", "security", "general", "workspace-profile", "navigation", "members", "groups", "models", "environment", "developer", "archive"].map((section) => ({ path: `settings/${section}`, Component: SettingsRoute })),
                   ],
                 },
                 { path: "trash/sessions/:sessionId", Component: TrashSessionRoute },

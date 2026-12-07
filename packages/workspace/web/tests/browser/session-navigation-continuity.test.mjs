@@ -136,6 +136,38 @@ test('Session switching keeps actual sidebar DOM, scroll, disclosure and focus w
   }
 });
 
+test('mobile workspace menu opens Settings and restores the conversation on return', async () => {
+  const profile = await mkdtemp(join(tmpdir(), 'centaeris-navigation-'));
+  const server = await createServer({ root: fileURLToPath(new URL('../..', import.meta.url)), server: { port: 0, host: '127.0.0.1' } });
+  try {
+    await server.listen();
+    await runBrowser(`${server.resolvedUrls.local[0]}tests/browser/session-navigation-continuity.html`,
+      { width: 390, height: 844, reduced: true }, profile, async ({ evaluate, frame }) => {
+        await waitFor(() => evaluate('window.sessionNavigationFixture?.ready()'), 'mobile conversation');
+        await evaluate("document.querySelector('button[aria-label=\"Show sidebar\"]').click()");
+        await waitFor(() => evaluate("Boolean(document.querySelector('dialog[open]'))"), 'workspace drawer');
+        await evaluate("document.querySelector('dialog[open] button[aria-haspopup=\"menu\"]').click()");
+        const settingsLink = "document.querySelector('dialog[open] a[href$=\"/settings/preferences\"]')";
+        await waitFor(() => evaluate(`Boolean(${settingsLink})`), 'workspace Settings link');
+        await evaluate(`${settingsLink}.click()`);
+        await waitFor(() => evaluate("sessionNavigationFixture.pathname() === '/w/workspace/settings/preferences'"), 'Settings route');
+        await frame();
+        assert.equal(await evaluate("document.querySelector('main[aria-label=\"Preferences\"] h1')?.textContent ?? document.querySelector('h2')?.textContent"), 'Preferences');
+        assert.equal(await evaluate("Boolean(document.querySelector('dialog[open]'))"), false);
+        await evaluate("document.querySelector('a[href=\"/w/workspace/sessions/session-4\"]').click()");
+        await waitFor(() => evaluate("sessionNavigationFixture.pathname() === '/w/workspace/sessions/session-4'"), 'original conversation');
+        await waitFor(() => evaluate("document.querySelector('button[aria-label=\"Show sidebar\"]')?.getAttribute('aria-expanded') === 'false'"), 'closed drawer on return');
+      });
+  } finally {
+    await server.close();
+    const actual = await realpath(profile);
+    assert.equal(dirname(actual), await realpath(tmpdir()));
+    assert.ok(basename(actual).startsWith('centaeris-navigation-'));
+    await rm(actual, { recursive: true, force: true });
+  }
+});
+
+
 test('Recently Deleted confirmation retains borderless styling and keyboard focus on a dark mobile viewport', async () => {
   const profile = await mkdtemp(join(tmpdir(), 'centaeris-navigation-'));
   const server = await createServer({ root:fileURLToPath(new URL('../..',import.meta.url)),server:{port:0,strictPort:false,host:'127.0.0.1'} });
@@ -336,7 +368,7 @@ test('navigation groups keep favorites between personal and workspace entries an
       await evaluate('sessionNavigationFixture.task()');
       await waitFor(() => evaluate("Boolean(document.querySelector('.workPrototype'))"), 'work page');
       const labels = await evaluate("Array.from(document.querySelector('.workPrimaryNav').querySelectorAll('a,.shNavGroupToggle')).map(el=>el.textContent.trim())");
-      assert.deepEqual(labels, ['Inbox', 'My issues', 'Reviews', 'Space', 'Plugins', 'Agent', 'Favorites', 'Conversation 4', 'Your teams', 'Home', 'Issues', 'Projects', 'Views']);
+      assert.deepEqual(labels, ['Inbox', 'My issues', 'Reviews', 'Agent', 'Space', 'Plugins', 'Favorites', 'Conversation 4', 'Your teams', 'Home', 'Issues', 'Projects', 'Views']);
       assert(await evaluate("(() => {const nav=document.querySelector('.workPrimaryNav'); return nav.scrollWidth <= nav.clientWidth;})()"), 'long favorite titles fit the navigation');
       const favoriteVisible = () => evaluate("(() => {const content=document.querySelector('.shFavorites .shNavGroupContent');return Boolean(content && content.getAttribute('aria-hidden')==='false' && content.getBoundingClientRect().height>0);})()");
       assert(await favoriteVisible());
