@@ -29,7 +29,8 @@
 :root[data-theme] :is(.summaryCodePreviewDiffAdded,.activityDiffLine.isAdded) { background:var(--diff-add-bg); }
 :root[data-theme] :is(.summaryCodePreviewDiffRemoved,.activityDiffLine.isRemoved) { background:var(--diff-remove-bg); }
 :root[data-theme] .cm-selectionBackground { background:color-mix(in srgb,var(--primary-color) 25%,transparent); }
-:root[data-theme] :is(.markdown-content,.markdownContent) a { text-underline-offset:3px; }
+:root[data-theme] :is(.markdown-content,.markdownContent) a { color:var(--primary-color); font-weight:500; }
+:root[data-theme] :is(.markdown-content,.markdownContent) a:hover { color:var(--process-text); }
 
 .workspaceCitationSources {
   display: flex;
@@ -40,13 +41,14 @@
   color: var(--process-text);
 }
 .workspaceCitationSources button {
-  background: none;
   border: 0;
-  padding: 2px;
-  color: inherit;
-  text-decoration: underline;
+  border-radius: 5px;
+  background: var(--surface-container);
+  padding: 2px 6px;
+  color: var(--on-surface);
   cursor: pointer;
 }
+.workspaceCitationSources button:hover { background: var(--surface-active); }
 .workspaceTranscriptBlock[data-search-hit] {
   scroll-margin-block: 24px;
   border-radius: var(--radius-md);
