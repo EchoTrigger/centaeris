@@ -37,7 +37,13 @@
 .spaceWorkspace.libraryWorkspace { height:100%; }
 .spaceWorkspace.libraryWorkspace > .libraryMain { height:100%; scrollbar-width:thin; scrollbar-color:color-mix(in srgb,var(--process-text) 35%,transparent) transparent; }
 .catalogPage .libraryContent { width:100%; margin:0; padding:0 16px 24px; }
-.catalogPage .libraryCatalogTools { min-height:44px; margin-bottom:12px; }
+.catalogPage .libraryCatalogTools { display:grid; grid-template-columns:minmax(0,1fr); min-height:44px; margin-bottom:12px; }
+.libraryCatalogTools > :is(.librarySelectionBar,.libraryBrowseTools) { grid-area:1 / 1; min-width:0; }
+.libraryCatalogTools > [inert] { visibility:hidden; }
+.libraryBrowseTools { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:8px 18px; }
+.librarySelectionCount { display:grid; }
+.librarySelectionCount > span { grid-area:1 / 1; }
+.librarySelectionCount > [aria-hidden] { visibility:hidden; }
 .catalogPage .libraryList { padding:0; border:0; border-radius:0; box-shadow:none; background:transparent; }
 .catalogPage .libraryRow { min-height:48px; }
 .catalogPage .libraryRow + .libraryRow { border-top:1px solid color-mix(in srgb,var(--outline-variant) 55%,transparent); }

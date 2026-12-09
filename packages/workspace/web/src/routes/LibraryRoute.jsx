@@ -498,16 +498,22 @@ function LibraryPageContent({ embedded = false } = {}) {
               <div className={`catalogWorkspace spaceContents${libraryObjectId ? " hasDetail" : ""}`}>
                 <div className="catalogDirectory" hidden={Boolean(libraryObjectId)}>
                   <div className="libraryCatalogTools">
-                    {selectedItems.length ? <div className="librarySelectionBar" aria-label={t("libraryRoute.selectedFileActions")}>
-                      <span>{t("library.selected", { count: selectedItems.length })}</span>
+                    <div className="librarySelectionBar" inert={!selectedItems.length} aria-label={t("libraryRoute.selectedFileActions")}>
+                      <span className="librarySelectionCount">
+                        <span aria-hidden="true">{t("library.selected", { count: Math.max(1, objects.length) })}</span>
+                        <span>{t("library.selected", { count: selectedItems.length })}</span>
+                      </span>
                       <button className="primary" type="button" disabled={selectionContainsFolder || working} onClick={startChat}><MessageSquarePlus aria-hidden="true" />{t("libraryRoute.startChat")}</button>
                       <button type="button" disabled={selectionContainsFolder || working} onClick={downloadSelected}><Download aria-hidden="true" />{t("workspaceContextPanel.download")}</button>
                       <button type="button" disabled={working} onClick={openMoveDialog}><FolderInput aria-hidden="true" />{t("libraryRoute.move")}</button>
                       <button className="danger" type="button" disabled={working} onClick={() => void deleteSelected()}><Trash2 aria-hidden="true" />{t("agentRoute.moveToTrash")}</button>
-                    </div> : <div className="libraryFilters" role="tablist" aria-label={t("libraryRoute.materialType")}>
-                      {[["all", t("libraryRoute.all")], ["images", t("attachmentCard.image")], ["files", t("libraryRoute.files")]].map(([value, label]) => <button className={filter === value ? "active" : ""} type="button" key={value} role="tab" aria-selected={filter === value} onClick={() => setFilter(value)}>{label}</button>)}
-                    </div>}
-                    {filter !== "all" && !visibleObjects.length && !loading && !loadError ? <small role="status">{t("common.resultCount", { count: visibleObjects.length })}</small> : null}
+                    </div>
+                    <div className="libraryBrowseTools" inert={selectedItems.length > 0}>
+                      <div className="libraryFilters" role="tablist" aria-label={t("libraryRoute.materialType")}>
+                        {[["all", t("libraryRoute.all")], ["images", t("attachmentCard.image")], ["files", t("libraryRoute.files")]].map(([value, label]) => <button className={filter === value ? "active" : ""} type="button" key={value} role="tab" aria-selected={filter === value} onClick={() => setFilter(value)}>{label}</button>)}
+                      </div>
+                      {filter !== "all" && !visibleObjects.length && !loading && !loadError ? <small role="status">{t("common.resultCount", { count: visibleObjects.length })}</small> : null}
+                    </div>
                   </div>
 
                   {error && !dialog ? <p className="libraryOperationResult error" role="alert">{error} <button className="pluginEnableButton" type="button" disabled={working} onClick={() => operations.pending() ? void openPendingChat() : void loadLibrary()}>{t("libraryObjectRoute.retry")}</button></p> : null}
