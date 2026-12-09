@@ -186,6 +186,13 @@ async def stream_anthropic_messages(
             elif event_type == "content_block_start":
                 block = event.get("content_block")
                 index = event.get("index")
+                if isinstance(block, dict) and block.get("type") == "text":
+                    text = block.get("text")
+                    if not isinstance(text, str):
+                        raise ModelProviderError("provider_response_invalid", usage=observed_usage(anthropic_usage, usage))
+                    if text:
+                        text_parts.append(text)
+                        yield encode_event("delta", {"delta": text})
                 if isinstance(index, int) and isinstance(block, dict) and block.get("type") == "thinking":
                     reasoning_blocks[index] = thinking_text(block)
                     if reasoning_blocks[index]:
@@ -242,6 +249,8 @@ async def stream_anthropic_messages(
         )
     if not saw_stop:
         raise ModelProviderError("provider_stream_interrupted")
+    captured_usage = observed_usage(anthropic_usage, usage)
+    _check_stop_reason(stop_reason, captured_usage)
     parsed_calls = []
     for index in sorted(tool_calls):
         call = tool_calls[index]
@@ -250,8 +259,10 @@ async def stream_anthropic_messages(
         call["argsJson"] = call["argsJson"] or "{}"
         json.loads(call["argsJson"])
         parsed_calls.append(call)
+    text = "".join(text_parts)
+    _check_final_answer(stop_reason, text, parsed_calls, captured_usage)
     result_holder["result"] = {
-        "text": "".join(text_parts),
+        "text": text,
         "reasoningContent": "\n".join(reasoning_blocks[index] for index in sorted(reasoning_blocks) if reasoning_blocks[index]) or None,
         "toolCalls": parsed_calls,
         "usage": anthropic_usage(usage),
@@ -259,15 +270,18 @@ async def stream_anthropic_messages(
 
 
 def parse_anthropic_message(payload: dict) -> dict:
-    if payload.get("stop_reason") == "max_tokens":
+    stop_reason = payload.get("stop_reason")
+    usage = observed_usage(anthropic_usage, payload.get("usage"))
+    if stop_reason == "max_tokens":
         raise output_token_limit_error(
             [
                 {"id": block.get("id"), "name": block.get("name"), "argsJson": json.dumps(block.get("input"))}
                 for block in payload.get("content") or []
                 if isinstance(block, dict) and block.get("type") == "tool_use"
             ],
-            observed_usage(anthropic_usage, payload.get("usage")),
+            usage,
         )
+    _check_stop_reason(stop_reason, usage)
     text_parts = []
     reasoning_parts = []
     tool_calls = []
@@ -290,12 +304,33 @@ def parse_anthropic_message(payload: dict) -> dict:
             if not isinstance(call_id, str) or not call_id or not isinstance(name, str) or not name or not isinstance(arguments, dict):
                 raise RuntimeError("provider tool call is invalid")
             tool_calls.append({"id": call_id, "name": name, "argsJson": json.dumps(arguments)})
+    text = "".join(text_parts)
+    _check_final_answer(stop_reason, text, tool_calls, usage)
     return {
-        "text": "".join(text_parts),
+        "text": text,
         "reasoningContent": "\n".join(reasoning_parts) or None,
         "toolCalls": tool_calls,
         "usage": anthropic_usage(payload.get("usage")),
     }
+
+
+def _check_stop_reason(stop_reason, usage):
+    if stop_reason in ("end_turn", "stop_sequence", "tool_use"):
+        return
+    if stop_reason == "model_context_window_exceeded":
+        reason = "context_length_exceeded"
+    elif stop_reason in ("pause_turn", "refusal"):
+        reason = "incomplete_response"
+    else:
+        reason = "provider_response_invalid"
+    raise ModelProviderError(reason, usage=usage)
+
+
+def _check_final_answer(stop_reason, text, tool_calls, usage):
+    if stop_reason == "tool_use" and not tool_calls:
+        raise ModelProviderError("provider_response_invalid", usage=usage)
+    if not tool_calls and not text.strip():
+        raise ModelProviderError("empty_final_response", usage=usage)
 
 
 def thinking_text(block: dict) -> str:

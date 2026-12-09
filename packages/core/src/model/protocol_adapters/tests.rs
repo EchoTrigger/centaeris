@@ -761,6 +761,162 @@ async fn anthropic_output_limit_preserves_only_tool_identity_and_argument_diagno
 }
 
 #[tokio::test]
+async fn anthropic_terminal_classification_preserves_metered_usage_in_both_modes() {
+    std::env::set_var("ANTHROPIC_API_KEY", "test-key");
+    for (finish, text, expected) in [
+        (
+            "end_turn",
+            "",
+            Some(ModelClientErrorKind::EmptyFinalResponse),
+        ),
+        (
+            "unknown_stop_reason",
+            "",
+            Some(ModelClientErrorKind::InvalidResponse),
+        ),
+        ("tool_use", "", Some(ModelClientErrorKind::InvalidResponse)),
+        (
+            "pause_turn",
+            "draft",
+            Some(ModelClientErrorKind::IncompleteResponse),
+        ),
+        (
+            "refusal",
+            "",
+            Some(ModelClientErrorKind::IncompleteResponse),
+        ),
+        (
+            "model_context_window_exceeded",
+            "draft",
+            Some(ModelClientErrorKind::ContextOverflow),
+        ),
+        ("stop_sequence", "answer", None),
+    ] {
+        for streaming in [false, true] {
+            let response = JsonHttpResponse {
+                timings: None, status_code: 200, headers: HashMap::new(),
+                body_json: json!({"id":"msg", "stop_reason":finish, "content":[{"type":"text","text":text}],
+                    "usage":{"input_tokens":11,"output_tokens":7}}).to_string(),
+            };
+            let frames = [
+                json!({"type":"message_start","message":{"id":"msg","usage":{"input_tokens":11,"output_tokens":0}}}).to_string(),
+                json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":text}}).to_string(),
+                json!({"type":"message_delta","delta":{"stop_reason":finish},"usage":{"output_tokens":7}}).to_string(),
+                json!({"type":"message_stop"}).to_string(),
+            ];
+            let transport = if streaming {
+                MockJsonHttpTransport::with_sse(
+                    Ok(response),
+                    frames.iter().map(String::as_str).collect(),
+                )
+            } else {
+                MockJsonHttpTransport::with_response(Ok(response))
+            };
+            let client = AnthropicMessagesModelClient::new(anthropic_test_registry(), &transport);
+            let mut events = Vec::new();
+            let request = build_anthropic_request();
+            let result = if streaming {
+                client
+                    .generate_stream(&request, &mut |event| events.push(event))
+                    .await
+            } else {
+                client.generate(&request).await
+            };
+            if let Some(kind) = expected {
+                let error = result.unwrap_err();
+                assert_eq!(error.kind, kind, "{finish}: {streaming}");
+                assert_eq!(error.usage.unwrap().output_tokens, Some(7));
+                assert!(!error.retryable);
+                assert!(!events.iter().any(|event| matches!(
+                    event,
+                    ModelClientStreamEvent::Done { .. }
+                        | ModelClientStreamEvent::ToolCallReady { .. }
+                )));
+            } else {
+                assert_eq!(result.unwrap().generate_result.content, "answer");
+            }
+            assert_eq!(transport.take_requests().len(), 1);
+        }
+    }
+}
+
+#[tokio::test]
+async fn chat_non_object_delta_is_malformed_even_when_stop_claims_completion() {
+    for delta in [json!(42), json!([]), json!("invalid")] {
+        let frame = json!({"choices":[{"delta":delta,"finish_reason":"stop"}],
+            "usage":{"prompt_tokens":10,"completion_tokens":3,"total_tokens":13}})
+        .to_string();
+        let transport = MockJsonHttpTransport::with_sse(
+            Ok(JsonHttpResponse {
+                timings: None,
+                status_code: 200,
+                headers: HashMap::new(),
+                body_json: String::new(),
+            }),
+            vec![frame.as_str()],
+        );
+        let client = OpenAiCompatibleModelClient::new(ModelProviderRegistry::new(), transport);
+        let error = client
+            .generate_stream(
+                &build_model_request("custom.openai_compatible"),
+                &mut |_| {},
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind, ModelClientErrorKind::InvalidResponse);
+        assert_eq!(error.usage.unwrap().output_tokens, Some(3));
+        assert_eq!(client.transport.take_requests().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn responses_failed_event_distinguishes_transient_provider_errors() {
+    let mut provider = built_in_model_providers().remove("openai.default").unwrap();
+    provider.auth = AuthSpec::None;
+    provider.default_max_retries = Some(0);
+    let registry = ModelProviderRegistry::new()
+        .with_user_defined(HashMap::from([(provider.provider_key.clone(), provider)]));
+    for (code, kind, retryable) in [
+        (
+            json!("server_error"),
+            ModelClientErrorKind::ProviderUnavailable,
+            true,
+        ),
+        (
+            json!("rate_limit_exceeded"),
+            ModelClientErrorKind::ProviderBusyOrRateLimited,
+            true,
+        ),
+        (json!({}), ModelClientErrorKind::InvalidResponse, false),
+    ] {
+        let frame = json!({"type": "response.failed", "response": {"status":"failed",
+            "error":{"code":code},"usage":{"input_tokens":10,"output_tokens":3,"total_tokens":13}
+        }})
+        .to_string();
+        let transport = MockJsonHttpTransport::with_sse(
+            Ok(JsonHttpResponse {
+                timings: None,
+                status_code: 200,
+                headers: HashMap::new(),
+                body_json: String::new(),
+            }),
+            vec![frame.as_str()],
+        );
+        let client = OpenAiResponsesModelClient::new(registry.clone(), transport);
+        let mut request = build_model_request("openai.default");
+        request.session_config.max_retries = 0;
+        let error = client
+            .generate_stream(&request, &mut |_| {})
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind, kind);
+        assert_eq!(error.retryable, retryable);
+        assert_eq!(error.usage.unwrap().output_tokens, Some(3));
+        assert_eq!(client.transport.take_requests().len(), 1);
+    }
+}
+
+#[tokio::test]
 async fn anthropic_non_stream_output_limit_preserves_complete_tool_identity() {
     let raw_args = r#"{"path":"unfinished"#;
     let transport = MockJsonHttpTransport::with_response(Ok(JsonHttpResponse {

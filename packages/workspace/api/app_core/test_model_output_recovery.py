@@ -10,7 +10,7 @@ from django.test import SimpleTestCase
 from .http import internal_model
 from .http.internal_model import _model_stream_response
 from .model_adapter import encode_model_stream_event
-from .model_adapter import openai_completions, openai_responses
+from .model_adapter import anthropic_messages, openai_completions, openai_responses
 from .model_adapter.common import ModelProviderError
 
 
@@ -151,6 +151,56 @@ class ModelOutputRecoveryTests(SimpleTestCase):
         self.assertEqual(raised.exception.truncatedToolCalls[0]["argsBytes"], 7)
 
 
+class AnthropicTerminalTests(SimpleTestCase):
+    async def test_terminal_codes_and_usage_in_both_modes(self):
+        for finish, text, reason in [
+            ("end_turn", "", "empty_final_response"),
+            ("unknown_stop_reason", "", "provider_response_invalid"),
+            ("tool_use", "", "provider_response_invalid"),
+            ("pause_turn", "draft", "incomplete_response"),
+            ("refusal", "", "incomplete_response"),
+            ("model_context_window_exceeded", "draft", "context_length_exceeded"),
+            ("stop_sequence", "answer", None),
+        ]:
+            with self.subTest(finish=finish):
+                block = {"type": "text", "text": text}
+                usage = {"input_tokens": 11, "output_tokens": 7}
+                body = {"stop_reason": finish, "content": [block], "usage": usage}
+                if reason:
+                    with self.assertRaises(ModelProviderError) as raised:
+                        anthropic_messages.parse_anthropic_message(body)
+                    self.assertEqual(raised.exception.reasonType, reason)
+                    self.assertEqual(raised.exception.usage["completion_tokens"], 7)
+                else:
+                    self.assertEqual(anthropic_messages.parse_anthropic_message(body)["text"], "answer")
+
+                async def stream():
+                    yield {"type": "message_start", "message": {"usage": usage}}
+                    yield {"type": "content_block_start", "index": 0, "content_block": block}
+                    yield {"type": "message_delta", "delta": {"stop_reason": finish}}
+                    yield {"type": "message_stop"}
+
+                client = Mock()
+                client.messages.create = AsyncMock(return_value=stream())
+                client.close = AsyncMock()
+                holder = {}
+                with (
+                    patch.object(anthropic_messages, "async_anthropic_messages_client", new=AsyncMock(return_value=client)),
+                    patch.object(anthropic_messages, "build_anthropic_messages_request", return_value={}),
+                ):
+                    wire = _model_stream_response(anthropic_messages.stream_anthropic_messages(
+                        Mock(), {}, holder, encode_model_stream_event,
+                    ))
+                    frames = [json.loads(part.decode().split("data: ", 1)[1]) async for part in wire]
+                if reason:
+                    self.assertEqual(frames[-1]["reasonType"], reason)
+                    self.assertEqual(frames[-1]["usage"]["outputTokens"], 7)
+                    self.assertNotIn("result", holder)
+                else:
+                    self.assertEqual(frames[-1]["delta"], "answer")
+                    self.assertEqual(holder["result"]["text"], "answer")
+
+
 class ResponsesOutputRecoveryTests(SimpleTestCase):
     async def stream(self, events):
         async def source():
@@ -170,6 +220,21 @@ class ResponsesOutputRecoveryTests(SimpleTestCase):
             ))]
         client.close.assert_awaited_once()
         return [json.loads(part.decode().split("data: ", 1)[1]) for part in chunks], holder
+
+    async def test_failed_response_preserves_usage_and_distinguishes_transient_errors(self):
+        for code, reason in [
+            ("server_error", "provider_server_error"),
+            ("rate_limit_exceeded", "provider_rate_limited"),
+            ({}, "provider_response_invalid"),
+        ]:
+            frames, holder = await self.stream([{"type": "response.failed", "response": {
+                "status": "failed", "error": {"code": code},
+                "usage": {"input_tokens": 10, "output_tokens": 3, "total_tokens": 13},
+            }}])
+            self.assertEqual(frames[-1]["reasonType"], reason)
+            self.assertIsNone(frames[-1]["httpStatus"])
+            self.assertEqual(frames[-1]["usage"]["outputTokens"], 3)
+            self.assertNotIn("result", holder)
 
     async def test_output_limit_rejects_tool_calls_and_preserves_only_recovery_metadata(self):
         for args in ('{"command":"private"}', '{"command":"private unfinished'):

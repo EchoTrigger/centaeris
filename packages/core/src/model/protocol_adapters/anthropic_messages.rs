@@ -131,28 +131,34 @@ impl<T: JsonHttpTransport> AnthropicMessagesModelClient<T> {
         }
         let parsed: AnthropicMessageResponse = serde_json::from_str(response.body_json.as_str())
             .map_err(|error| {
-                ModelClientError::new(
-                    ModelClientErrorKind::Provider,
-                    format!("parse anthropic-messages response failed: {error}"),
-                    false,
-                )
+                ModelClientError::invalid_response(format!(
+                    "parse anthropic-messages response failed: {error}"
+                ))
             })?;
         let raw_content = parsed.content.clone();
-        if parsed.stop_reason.as_deref() == Some("max_tokens") {
-            return Err(reject_anthropic_stop_reason(parsed.stop_reason.as_deref())
-                .expect_err("max_tokens must be rejected")
-                .with_truncated_tool_calls(truncated_anthropic_tool_calls(raw_content.as_slice()))
-                .with_usage(anthropic_provider_usage(parsed.usage.as_ref())));
-        }
-        reject_anthropic_stop_reason(parsed.stop_reason.as_deref())?;
-        let tool_calls = extract_anthropic_tool_calls(parsed.content.as_slice())?;
-        validate_provider_tool_call_arguments("anthropic-messages", &tool_calls)?;
         let usage = parsed.usage.as_ref();
+        let attach_usage =
+            |error: ModelClientError| error.with_usage(anthropic_provider_usage(usage));
+        let finish = parsed.stop_reason.as_deref();
+        reject_anthropic_stop_reason(finish).map_err(|error| {
+            attach_usage(if error.kind.is_output_token_limit() {
+                error.with_truncated_tool_calls(truncated_anthropic_tool_calls(&raw_content))
+            } else {
+                error
+            })
+        })?;
+        let tool_calls =
+            extract_anthropic_tool_calls(parsed.content.as_slice()).map_err(attach_usage)?;
+        validate_provider_tool_call_arguments("anthropic-messages", &tool_calls)
+            .map_err(attach_usage)?;
+        let content = extract_anthropic_text(parsed.content.as_slice());
+        validate_anthropic_final_answer(finish, &content, !tool_calls.is_empty())
+            .map_err(attach_usage)?;
         let input_tokens = usage.and_then(anthropic_input_tokens);
         Ok(ModelClientResponse {
             request_timings: None,
             generate_result: GenerateResult {
-                content: extract_anthropic_text(parsed.content.as_slice()),
+                content,
                 tool_calls,
                 continuation_reasoning_content: preserve_content_blocks
                     .then(|| serde_json::to_string(&raw_content).expect("valid content blocks")),
@@ -301,22 +307,29 @@ impl<T: JsonHttpTransport> ModelClient for AnthropicMessagesModelClient<T> {
                                     reject_anthropic_stop_reason(finish_reason.as_deref())
                                         .err()
                                         .map(|error| {
-                                            if error.provider_code.as_deref()
-                                                == Some("incomplete_output_token_limit")
-                                            {
-                                                error
-                                                    .with_truncated_tool_calls(
-                                                        stream_state.truncated_tool_calls(),
-                                                    )
-                                                    .with_usage(anthropic_provider_usage(
-                                                        stream_state.usage.as_ref(),
-                                                    ))
+                                            if error.kind.is_output_token_limit() {
+                                                error.with_truncated_tool_calls(
+                                                    stream_state.truncated_tool_calls(),
+                                                )
                                             } else {
                                                 error
                                             }
                                         })
                                         .or_else(|| {
                                             stream_state.validate_terminal_tool_calls().err()
+                                        })
+                                        .or_else(|| {
+                                            validate_anthropic_final_answer(
+                                                finish_reason.as_deref(),
+                                                &stream_state.content,
+                                                !stream_state.completed_tool_calls.is_empty(),
+                                            )
+                                            .err()
+                                        })
+                                        .map(|error| {
+                                            error.with_usage(anthropic_provider_usage(
+                                                stream_state.usage.as_ref(),
+                                            ))
                                         });
                                 pending_completion_events
                                     .push(ModelClientStreamEvent::Done { finish_reason });
@@ -828,6 +841,22 @@ impl AnthropicMessagesStreamState {
                 };
                 self.content_blocks_by_index
                     .insert(index as usize, content_block.clone());
+                if content_block.get("type").and_then(Value::as_str) == Some("text") {
+                    let text = content_block
+                        .get("text")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| {
+                            ModelClientError::invalid_response("anthropic text block is invalid")
+                        })?;
+                    self.content.push_str(text);
+                    return Ok(if text.is_empty() {
+                        Vec::new()
+                    } else {
+                        vec![AnthropicMessagesStreamUpdate::Token {
+                            content: text.to_string(),
+                        }]
+                    });
+                }
                 if content_block.get("type").and_then(Value::as_str) == Some("thinking") {
                     let text = anthropic_thinking_text(content_block)?;
                     self.reasoning_by_index
@@ -958,11 +987,9 @@ impl AnthropicMessagesStreamState {
                 self.finish_tool_call(index as usize).into_iter().collect()
             }
             "message_delta" => {
-                self.stop_reason = parsed
-                    .get("delta")
-                    .and_then(|item| item.get("stop_reason"))
-                    .and_then(Value::as_str)
-                    .map(ToString::to_string);
+                if let Some(reason) = parsed.pointer("/delta/stop_reason").and_then(Value::as_str) {
+                    self.stop_reason = Some(reason.to_string());
+                }
                 if let Some(usage) = parsed
                     .get("usage")
                     .and_then(|item| serde_json::from_value::<AnthropicUsage>(item.clone()).ok())
@@ -1188,7 +1215,36 @@ pub(super) fn reject_anthropic_stop_reason(
             usage: None,
             truncated_tool_calls: Vec::new(),
         }),
-        _ => Ok(()),
+        Some("end_turn" | "stop_sequence" | "tool_use") => Ok(()),
+        Some("model_context_window_exceeded") => {
+            Err(ModelClientError::context_overflow("provider exhausted the model context"))
+        }
+        Some("pause_turn" | "refusal") => {
+            let mut error = ModelClientError::new(
+                ModelClientErrorKind::IncompleteResponse,
+                "provider stopped before completing the response",
+                false,
+            );
+            error.provider_code = Some("incomplete_response".into());
+            Err(error)
+        }
+        _ => Err(ModelClientError::invalid_response("anthropic-messages response contained an unknown or missing stop reason")),
+    }
+}
+
+fn validate_anthropic_final_answer(
+    stop_reason: Option<&str>,
+    content: &str,
+    has_tools: bool,
+) -> Result<(), ModelClientError> {
+    if stop_reason == Some("tool_use") && !has_tools {
+        Err(ModelClientError::invalid_response(
+            "anthropic-messages tool use contained no tool call",
+        ))
+    } else if !has_tools && content.trim().is_empty() {
+        Err(ModelClientError::empty_final_response())
+    } else {
+        Ok(())
     }
 }
 

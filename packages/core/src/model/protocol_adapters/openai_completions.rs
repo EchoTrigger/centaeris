@@ -1190,7 +1190,15 @@ impl OpenAiCompatibleStreamState {
                     "openai-compatible stream choice has an invalid type",
                 ));
             }
-            let delta = choice.get("delta").unwrap_or(&Value::Null);
+            let delta = match choice.get("delta") {
+                None | Some(Value::Null) => &Value::Null,
+                Some(delta @ Value::Object(_)) => delta,
+                Some(_) => {
+                    return Err(ModelClientError::invalid_response(
+                        "openai-compatible stream delta has an invalid type",
+                    ))
+                }
+            };
             validate_chat_content(delta.get("content"))?;
             if let Some(content) = delta.get("content").and_then(Value::as_str) {
                 if !content.is_empty() {

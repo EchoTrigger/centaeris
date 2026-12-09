@@ -1026,7 +1026,9 @@ fn hosted_model_error(failure: ModelStreamFailure) -> Result<ModelClientError, M
         }
         "provider_unreachable" => (ModelClientErrorKind::Network, true),
         "provider_rate_limited" => (ModelClientErrorKind::ProviderBusyOrRateLimited, true),
-        "insufficient_system_resource" => (ModelClientErrorKind::ProviderUnavailable, true),
+        "insufficient_system_resource" | "provider_server_error" => {
+            (ModelClientErrorKind::ProviderUnavailable, true)
+        }
         "provider_unavailable" if failure.http_status.is_some_and(|status| status >= 500) => {
             (ModelClientErrorKind::ProviderUnavailable, true)
         }
@@ -1044,11 +1046,16 @@ fn hosted_model_error(failure: ModelStreamFailure) -> Result<ModelClientError, M
         "model_run_cancelled" => (ModelClientErrorKind::Cancelled, false),
         _ => (ModelClientErrorKind::Provider, false),
     };
+    let reason_type = if failure.reason_type == "provider_server_error" {
+        "provider_unavailable".to_string()
+    } else {
+        failure.reason_type
+    };
     let mut error = ModelClientError::new(
         kind,
         HostedModelFailure {
             schema: "hosted.model.failure.v1".to_string(),
-            reason_type: failure.reason_type.clone(),
+            reason_type: reason_type.clone(),
             http_status: failure.http_status,
             provider_attempts: 1,
             retry_exhausted: false,
@@ -1057,7 +1064,7 @@ fn hosted_model_error(failure: ModelStreamFailure) -> Result<ModelClientError, M
         retryable,
     );
     error.retry_after = failure.retry_after.as_deref().and_then(RetryAfter::parse);
-    error.provider_code = Some(failure.reason_type);
+    error.provider_code = Some(reason_type);
     error.usage = failure.usage.map(Box::new);
     if let Some(usage) = &error.usage {
         usage.validate().map_err(|reason| {
@@ -2032,6 +2039,12 @@ mod tests {
                 true,
             ),
             (
+                "provider_server_error",
+                None,
+                ModelClientErrorKind::ProviderUnavailable,
+                true,
+            ),
+            (
                 "provider_unavailable",
                 None,
                 ModelClientErrorKind::ModelUnavailable,
@@ -2068,10 +2081,14 @@ mod tests {
             let error = hosted_model_error(failure).unwrap();
             assert_eq!(error.kind, kind);
             assert_eq!(error.retryable, retryable);
-            assert_eq!(
-                hosted_model_failure(&error.message).map(|failure| failure.reason_type),
-                Some(reason.to_string())
-            );
+            let public_reason = if reason == "provider_server_error" {
+                "provider_unavailable"
+            } else {
+                reason
+            };
+            let failure = hosted_model_failure(&error.message).unwrap();
+            assert_eq!(failure.reason_type, public_reason);
+            assert_eq!(failure.http_status, status);
         }
         for (field, value) in [
             ("reason_type", serde_json::json!("wrong")),

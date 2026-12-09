@@ -1105,12 +1105,23 @@ impl OpenAiResponsesStreamState {
                     .pointer("/error/code")
                     .or_else(|| response.get("code"))
                     .and_then(Value::as_str);
-                let error = if code == Some("context_length_exceeded") {
-                    ModelClientError::context_overflow("provider rejected the model context")
-                } else {
-                    ModelClientError::invalid_response(
+                let error = match code {
+                    Some("context_length_exceeded") => {
+                        ModelClientError::context_overflow("provider rejected the model context")
+                    }
+                    Some("server_error") => ModelClientError::new(
+                        ModelClientErrorKind::ProviderUnavailable,
+                        "provider reported a server error in the Responses stream",
+                        true,
+                    ),
+                    Some("rate_limit_exceeded") => ModelClientError::new(
+                        ModelClientErrorKind::ProviderBusyOrRateLimited,
+                        "provider reported a rate limit in the Responses stream",
+                        true,
+                    ),
+                    _ => ModelClientError::invalid_response(
                         "provider returned a failed Responses stream",
-                    )
+                    ),
                 };
                 return Err(error.with_usage(openai_responses_provider_usage(usage.as_ref())));
             }

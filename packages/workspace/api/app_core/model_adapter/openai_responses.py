@@ -206,7 +206,14 @@ async def stream_open_ai_responses(
                 if not isinstance(failed, dict):
                     raise ModelProviderError("provider_response_invalid")
                 details = failed.get("error", failed)
-                reason = "context_length_exceeded" if isinstance(details, dict) and details.get("code") == "context_length_exceeded" else "provider_response_invalid"
+                code = details.get("code") if isinstance(details, dict) else None
+                reason = "provider_response_invalid"
+                if isinstance(code, str):
+                    reason = {
+                        "context_length_exceeded": "context_length_exceeded",
+                        "server_error": "provider_server_error",
+                        "rate_limit_exceeded": "provider_rate_limited",
+                    }.get(code, reason)
                 raise ModelProviderError(reason, usage=observed_usage(response_usage, failed.get("usage")))
     except asyncio.CancelledError:
         raise
