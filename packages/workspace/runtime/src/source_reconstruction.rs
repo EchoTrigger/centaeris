@@ -7,12 +7,6 @@ use serde_json::Value;
 /// Changes only the loaded view. Stored product evidence and event identities remain intact.
 pub(crate) fn session_record(wire: &mut Value) -> Result<(), String> {
     match wire.get("type").and_then(Value::as_str) {
-        Some("model_request_started") => {
-            if let Some(payload) = wire.get_mut("payload").and_then(Value::as_object_mut) {
-                payload.remove("dispatchMessageDigest");
-            }
-            return Ok(());
-        }
         Some("citation_recorded") => {}
         _ => return Ok(()),
     }

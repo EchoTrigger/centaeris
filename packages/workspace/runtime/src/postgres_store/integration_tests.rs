@@ -4510,11 +4510,13 @@ fn exercise_model_request_storage(include_growth: bool) {
         );
         let mut historical = second.event.payload["observations"].clone();
         historical[1]["message"]["messageId"] = serde_json::json!(&legacy_id);
-        audit.execute(
-            "UPDATE public.app_core_sessionevent SET payload=jsonb_set(payload #- '{payload,dispatchMessageDigest}', \
+        audit
+            .execute(
+                "UPDATE public.app_core_sessionevent SET payload=jsonb_set(payload, \
              '{payload,observations}', $2::text::jsonb) WHERE session_id=$1 AND sequence=4",
-            &[&session_id, &historical.to_string()],
-        ).expect("restore historical inline storage shape");
+                &[&session_id, &historical.to_string()],
+            )
+            .expect("restore historical inline storage shape");
         let restored = crate::load_recovery_session_state(&store, session_id, 4)
             .expect("recover from inline observations");
         assert!(restored
@@ -4596,6 +4598,7 @@ fn exercise_model_request_storage(include_growth: bool) {
             "unused",
         );
         latest.event.payload["observations"] = serde_json::json!(observations);
+        latest.event.payload["requestOnlyMessageIds"] = serde_json::json!([]);
         runtime
             .block_on(
                 session_log.append_session_records(agent_run_id, std::slice::from_ref(&latest)),

@@ -29,11 +29,11 @@ from app_core.models import (
     ModelConfig,
     ModelEndpointValidationError,
     ProviderCredential,
-    SessionEvent,
     validate_model_endpoint,
 )
 from app_core.model_adapter.common import PREPARED_PROMPT_FIELDS
 from app_core.model_adapter.common import model_database_call, model_database_operation
+from app_core.session_payload import decode_session_payload
 from app_core.runtime_contract import (
     MODEL_RUN_SCHEMA,
     agent_run_binding_matches,
@@ -209,14 +209,36 @@ def _valid_shared_material_binding(run, body, messages):
         return not selected_sources and not expected and "sharedMaterialContext" not in body
     if not isinstance(request_id, str) or not 1 <= len(request_id) <= 160:
         return False
-    record = SessionEvent.objects.filter(
-        eventId=_stable_session_event_id("model_request_started", [request_id]),
-        session_id=run.session_id, agent_run_id=run.pk, payload__type="model_request_started",
-    ).values_list("payload", flat=True).first()
+    event_id = _stable_session_event_id("model_request_started", [request_id])
+    with connection.cursor() as cursor:
+        cursor.execute(
+            "SELECT event.payload::text, manifest.manifest_digest, manifest.manifest_json "
+            "FROM public.app_core_sessionevent event "
+            "JOIN runtime.model_observation_manifests manifest ON manifest.session_id=event.session_id "
+            "AND manifest.manifest_digest=event.payload#>>'{payload,observations,manifestDigest}' "
+            "WHERE event.\"eventId\"=%s AND event.session_id=%s AND event.agent_run_id=%s "
+            "AND event.payload->>'type'='model_request_started'",
+            [event_id, run.session_id, run.pk],
+        )
+        record = cursor.fetchone()
     if record is None:
         return False
-    fact = record["payload"]
-    if fact.get("dispatchMessageDigest") != _dispatch_message_digest(messages):
+    event_json, manifest_digest, manifest_json = record
+    # The reference authenticates the Runtime's exact manifest bytes.
+    actual_digest = "sha256:" + hashlib.sha256(
+        b"centaeris.model_observation_manifest.v1\0" + manifest_json.encode()
+    ).hexdigest()
+    if actual_digest != manifest_digest:
+        return False
+    try:
+        fact = decode_session_payload(json.loads(event_json))["payload"]
+        manifest = json.loads(manifest_json)
+    except ValueError:
+        return False
+    if (fact.get("observations") != {"manifestDigest": manifest_digest}
+            or not isinstance(manifest, dict)
+            or set(manifest) != {"parentDigest", "observationCount", "changes", "dispatchMessageDigest"}
+            or manifest["dispatchMessageDigest"] != _dispatch_message_digest(messages)):
         return False
     if fact.get("purpose") == "compaction":
         return not expected and "sharedMaterialContext" not in body

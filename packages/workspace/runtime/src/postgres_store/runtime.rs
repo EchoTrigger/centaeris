@@ -1191,16 +1191,6 @@ fn compact_model_request_wire(
             Ok(reference)
         })
         .collect::<Result<Vec<_>, String>>()?;
-    let manifest = build_model_observation_manifest(
-        parent_digest,
-        parent_references,
-        references.as_slice(),
-        first_seen_at_ms,
-    )?;
-    let payload = wire
-        .get_mut("payload")
-        .and_then(serde_json::Value::as_object_mut)
-        .ok_or_else(|| "model request storage payload is invalid".to_string())?;
     let mut dispatch_messages = serde_json::Value::Array(
         observations
             .iter()
@@ -1216,13 +1206,19 @@ fn compact_model_request_wire(
     dispatch_messages.sort_all_objects();
     let message_json = serde_json::to_string(&dispatch_messages)
         .map_err(|error| format!("encode model dispatch messages failed: {error}"))?;
-    payload.insert(
-        "dispatchMessageDigest".to_string(),
-        serde_json::json!(sha256_json(
-            b"workspace.model_dispatch_messages.v1\0",
-            &message_json
-        )),
-    );
+    let dispatch_message_digest =
+        sha256_json(b"workspace.model_dispatch_messages.v1\0", &message_json);
+    let manifest = build_model_observation_manifest(
+        parent_digest,
+        parent_references,
+        &references,
+        &dispatch_message_digest,
+        first_seen_at_ms,
+    )?;
+    let payload = wire
+        .get_mut("payload")
+        .and_then(serde_json::Value::as_object_mut)
+        .ok_or_else(|| "model request storage payload is invalid".to_string())?;
     payload.insert(
         "observations".to_string(),
         serde_json::json!({"manifestDigest": manifest.digest}),
@@ -1234,6 +1230,7 @@ fn build_model_observation_manifest(
     parent_digest: Option<String>,
     parent: &[ModelObservationReference],
     references: &[ModelObservationReference],
+    dispatch_message_digest: &str,
     first_seen_at_ms: i64,
 ) -> Result<ModelObservationManifest, String> {
     let changes = references
@@ -1248,6 +1245,7 @@ fn build_model_observation_manifest(
     let manifest_json = serde_json::to_string(&serde_json::json!({
         "parentDigest": parent_digest,
         "observationCount": references.len(),
+        "dispatchMessageDigest": dispatch_message_digest,
         "changes": changes.iter().map(|change| serde_json::json!({
             "index": change.index,
             "kind": change.reference.kind,
@@ -1342,9 +1340,15 @@ fn decode_model_observation_manifest(
     let object = value
         .as_object()
         .ok_or_else(|| "stored model observation manifest is invalid".to_string())?;
-    if object.keys().map(String::as_str).collect::<BTreeSet<_>>()
-        != BTreeSet::from(["changes", "observationCount", "parentDigest"])
-    {
+    let mut fields = BTreeSet::from(["changes", "observationCount", "parentDigest"]);
+    if let Some(digest) = object.get("dispatchMessageDigest") {
+        let digest = digest.as_str().ok_or_else(|| {
+            "stored model observation manifest dispatchMessageDigest is invalid".to_string()
+        })?;
+        validate_model_observation_digest(digest)?;
+        fields.insert("dispatchMessageDigest");
+    }
+    if object.keys().map(String::as_str).collect::<BTreeSet<_>>() != fields {
         return Err("stored model observation manifest fields mismatch".to_string());
     }
     let parent_digest = match object.get("parentDigest") {
@@ -1907,7 +1911,7 @@ fn hydrate_model_request_wire(
     wire.pointer_mut("/payload/observations")
         .ok_or_else(|| "stored model request observations are missing".to_string())?
         .clone_from(&serde_json::Value::Array(observations));
-    crate::source_reconstruction::session_record(wire)
+    Ok(())
 }
 
 impl PostgresSessionLog {
@@ -4059,7 +4063,7 @@ mod tests {
                 observations.push(observation);
             }
             let mut wire = json!({"type": "model_request_started", "sessionId": "session-growth",
-                "payload": {"requestId": format!("request-{round}"), "observations": observations}});
+                "payload": {"requestId": format!("request-{round}"), "requestOnlyMessageIds": [], "observations": observations}});
             let (new_contents, manifest, prepared_references) =
                 compact_model_request_wire(&mut wire, round as i64, parent_digest, &parent)
                     .unwrap();
@@ -4156,20 +4160,35 @@ mod tests {
         let (_, reference) =
             compact_model_observation(&json!({"kind": "system_prompt", "content": "prompt"}), 0)
                 .unwrap();
-        let root = build_model_observation_manifest(None, &[], std::slice::from_ref(&reference), 0)
-            .unwrap();
+        let historical = json!({
+            "parentDigest": null, "observationCount": 1, "changes": [
+                {"index": 0, "kind": reference.kind, "contentDigest": reference.content_digest}
+            ],
+        })
+        .to_string();
+        let root = decode_model_observation_manifest(
+            sha256_json(MODEL_OBSERVATION_MANIFEST_DIGEST_DOMAIN, &historical),
+            None,
+            historical.clone(),
+            historical.len() as i64,
+            0,
+        )
+        .unwrap();
+        let dispatch_message_digest = format!("sha256:{}", "a".repeat(64));
         let child = build_model_observation_manifest(
             Some(root.digest.clone()),
             std::slice::from_ref(&reference),
             &[],
+            &dispatch_message_digest,
             0,
         )
         .unwrap();
-        assert!(
-            apply_model_observation_manifest(&child, vec![reference.clone()])
-                .unwrap()
-                .is_empty()
-        );
+        assert!(apply_model_observation_manifest(
+            &child,
+            apply_model_observation_manifest(&root, Vec::new()).unwrap(),
+        )
+        .unwrap()
+        .is_empty());
         let mut manifests =
             HashMap::from([(("session".to_string(), child.digest.clone()), child.clone())]);
         assert!(resolve_model_observation_manifest(
@@ -4196,7 +4215,8 @@ mod tests {
         for invalid in [
             json!({"parentDigest": null, "observationCount": 2, "changes": [change.clone(), change.clone()]}),
             json!({"parentDigest": null, "observationCount": 0, "changes": [change.clone()]}),
-            json!({"parentDigest": null, "observationCount": 1, "changes": [change], "extra": true}),
+            json!({"parentDigest": null, "observationCount": 1, "changes": [change.clone()], "extra": true}),
+            json!({"parentDigest": null, "observationCount": 1, "changes": [change], "dispatchMessageDigest": null}),
         ] {
             let raw = invalid.to_string();
             assert!(decode_model_observation_manifest(
@@ -4238,6 +4258,7 @@ mod tests {
             Some(root.digest),
             std::slice::from_ref(&reference),
             std::slice::from_ref(&reference),
+            &dispatch_message_digest,
             0,
         )
         .unwrap();
