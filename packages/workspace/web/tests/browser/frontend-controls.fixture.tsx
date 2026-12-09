@@ -39,7 +39,7 @@ function Fixture() {
       <section className="workspaceChatColumn"><div className={`workspaceConversationPlane${empty ? " isEmpty" : ""}`}>
       <div className="workspaceMessages"><Button type="button" data-action="confirm" onClick={() => setConfirm(true)}>Open confirmation</Button><button type="button" data-action="toggle-empty" onClick={() => setEmpty(value => !value)}>Toggle empty conversation</button></div>
       <WorkspaceComposer fileInputRef={input} isHome={false} onSubmit={event => event.preventDefault()}
-        pendingAttachments={[]} pendingUploadFiles={[]} draft={draft} onDraftChange={setDraft} enterStartsNewLine={false}
+        pendingAttachments={[]} pendingUploadFiles={[]} selectedSourceIds={[]} composerSources={{ items: new Map(), refresh: noop }} onSourceIdsChange={noop} draft={draft} onDraftChange={setDraft} enterStartsNewLine={false}
         workspaceName="Synthetic workspace" workspaceAvailable sending={false} loadingHistory={false} hasActiveAgentRun={false}
         uploadingAttachment={false} onUploadAttachment={noop} sessionId={null} currentModel={models.find(item => item.id === modelId)}
         thinkingMode={effort} onThinkingModeChange={value => { choices.push(value); setEffort(value); }}

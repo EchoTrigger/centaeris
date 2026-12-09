@@ -2,7 +2,6 @@ import { memo } from "react";
 import {
   ArrowUp,
   LoaderCircle,
-  Plus,
   SlidersHorizontal,
   Square,
 } from "lucide-react";
@@ -10,7 +9,7 @@ import { useTranslation } from "../i18n";
 import { ContextUsagePicker } from "../components/ContextUsagePicker";
 import { ModelPicker, ThinkingPicker } from "../components/ModelSelectionPickers";
 import { AttachmentCard, LocalAttachmentCard, localAttachmentKey } from "./AttachmentCard";
-import { ComposerSourceChips, ComposerSourcePicker } from "./ComposerSourcePicker";
+import { ComposerAdd, ComposerSourceChips } from "./ComposerSourcePicker";
 
 export const WorkspaceComposer = memo(function WorkspaceComposer({
   formRef,
@@ -80,25 +79,14 @@ export const WorkspaceComposer = memo(function WorkspaceComposer({
       {feedback}
       <div className="workspaceComposerFooter">
         <div className="workspaceComposerControlGroup">
-          <span className="workspaceComposerControl">
-            <button
-              className="workspaceComposerIconButton"
-              type="button"
-              onClick={() => fileInputRef.current?.click()}
-              disabled={hasActiveAgentRun || sending || uploadingAttachment}
-              aria-label={t("appRoute.add")}
-            >
-              {uploadingAttachment ? <LoaderCircle className="statusIcon" aria-hidden="true" /> : <Plus aria-hidden="true" />}
-            </button>
-          </span>
-          <ComposerSourcePicker catalog={composerSources} ids={selectedSourceIds} onChange={onSourceIdsChange}
-            disabled={hasActiveAgentRun || sending} />
+          <ComposerAdd catalog={composerSources} ids={selectedSourceIds} onChange={onSourceIdsChange}
+            disabled={hasActiveAgentRun || sending} uploading={uploadingAttachment} fileInputRef={fileInputRef} />
           <span className="workspaceComposerControl isPending" role="img" aria-label={t("appRoute.settingsComingSoon2")}>
             <SlidersHorizontal aria-hidden="true" />
           </span>
           <ContextUsagePicker sessionId={sessionId} contextRevision={contextRevision} />
         </div>
-        <input ref={fileInputRef} className="srOnly" type="file" multiple aria-label={t("appRoute.selectOneOrMoreMaterials")} onChange={onUploadAttachment} />
+        <input ref={fileInputRef} className="srOnly" type="file" multiple tabIndex={-1} aria-label={t("appRoute.selectOneOrMoreMaterials")} onChange={onUploadAttachment} />
         <div className="workspaceComposerControlGroup isRuntime">
           <span className="workspaceComposerControl">
             <ThinkingPicker model={currentModel} value={thinkingMode} onChange={onThinkingModeChange} disabled={!currentModel?.thinkingModes?.length || sending || hasActiveAgentRun} />

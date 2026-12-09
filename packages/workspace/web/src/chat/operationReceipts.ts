@@ -9,8 +9,7 @@ type Receipt = OperationReceipt;
 export type OperationSubmissionHooks = {
   shouldDispatch?: () => boolean;
   onOperationId?: (operationId: string) => void;
-  onDispatch?: (operationId: string, inputChanged: boolean) => void;
-  onDispatchAccepted?: (receipt: OperationReceipt) => void;
+  onDispatch?: () => void;
 };
 type Pending = { operationId: string; fingerprint: string; assetIds: string[]; inputChanged: boolean; receipt: Receipt | null };
 type Storage = Pick<globalThis.Storage, "getItem" | "setItem" | "removeItem">;
@@ -67,13 +66,11 @@ export class OperationClient {
   private storage: Storage;
   private request: Request;
   private key: string;
-  private onAccepted?: (receipt: Receipt) => void;
 
-  constructor(scope: Scope, options: { storage?: Storage; request?: Request; onAccepted?: (receipt: Receipt) => void } = {}) {
+  constructor(scope: Scope, options: { storage?: Storage; request?: Request } = {}) {
     this.scope = scope;
     this.storage = options.storage ?? sessionStorage;
     this.request = options.request ?? apiJson;
-    this.onAccepted = options.onAccepted;
     this.key = `centaeris.pendingOperation.v1:${JSON.stringify([scope.userId, scope.workspaceId, scope.command])}`;
   }
 
@@ -104,7 +101,6 @@ export class OperationClient {
     // Always reauthorize through the server, even when acceptance was already observed.
     const result = receipt(await this.request(`/api/workspaces/${encodeURIComponent(this.scope.workspaceId)}/operations/${this.scope.command}/${encodeURIComponent(item.operationId)}`), this.scope.command, item.operationId);
     this.update(item, { receipt: result });
-    this.onAccepted?.(result);
     return result;
   }
 
@@ -170,13 +166,11 @@ export class OperationClient {
       throw new Error("operation_dispatch_stopped");
     };
     checkDispatch();
-    hooks.onDispatch?.(item.operationId, item.inputChanged);
+    hooks.onDispatch?.();
     checkDispatch();
     try {
       const result = receipt(await this.request(path, { method: "POST", body }), this.scope.command, item.operationId);
       this.update(item, { receipt: result, inputChanged: false });
-      const onAccepted = hooks.onDispatchAccepted ?? this.onAccepted;
-      onAccepted?.(result);
       return result;
     } catch (error) {
       if (item.inputChanged && error instanceof ApiError && error.status === 409 && error.message === "operation_conflict") {

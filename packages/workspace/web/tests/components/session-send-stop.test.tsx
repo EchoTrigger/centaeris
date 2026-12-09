@@ -117,6 +117,12 @@ async function mountConversation(initialSession: typeof row | null = row, snapsh
   await chooseModel();
 }
 
+async function openWorkspaceSources(user: ReturnType<typeof userEvent.setup>) {
+  await user.click(screen.getByRole("button", { name: "appRoute.add" }));
+  await user.click(await screen.findByRole("button", { name: "composerSources.label" }));
+  return screen.findByRole("dialog", { name: "composerSources.label" });
+}
+
 async function chooseModel() {
   const user = userEvent.setup();
   await user.click(screen.getByRole("button", { name: "appRoute.aiModel" }));
@@ -140,7 +146,7 @@ beforeEach(() => {
 });
 afterEach(() => { cleanup(); fixture.subscriptions.length = 0; vi.clearAllMocks(); vi.unstubAllGlobals(); sessionStorage.clear(); localStorage.clear(); });
 
-test("a new Run gets the selected sources and clears them on acceptance before Session presentation", async () => {
+test("a new Run gets the selected sources and remembers them after acceptance", async () => {
   const user = userEvent.setup();
   const initial = fixture.request.getMockImplementation()!;
   const accepted = deferred<ReturnType<typeof receiptFor>>();
@@ -173,9 +179,12 @@ test("a new Run gets the selected sources and clears them on acceptance before S
   });
   await mountConversation();
   expect(fixture.request.mock.calls.some(([path]) => path === composerCatalog)).toBe(false);
-  const picker = screen.getByRole("button", { name: "composerSources.label" });
-  await user.click(picker);
-  const menu = await screen.findByRole("dialog", { name: "composerSources.label" });
+  const add = screen.getByRole("button", { name: "appRoute.add" });
+  const menu = await openWorkspaceSources(user);
+  await waitFor(() => expect(document.activeElement).toBe(within(menu).getByRole("searchbox")));
+  await user.type(within(menu).getByRole("searchbox"), "Field");
+  expect(within(menu).queryByRole("button", { name: "Reference notes" })).toBeNull();
+  await user.clear(within(menu).getByRole("searchbox"));
   expect((await within(menu).findByRole("button", { name: /Staging source/ }) as HTMLButtonElement).disabled).toBe(true);
   expect(fixture.request.mock.calls.some(([path]) => path.includes("/objects/index"))).toBe(false);
   await user.click(within(menu).getByRole("button", { name: "Reference notes" }));
@@ -186,14 +195,15 @@ test("a new Run gets the selected sources and clears them on acceptance before S
   expect(await within(chips).findByText("composerSources.unindexed")).toBeTruthy();
   await user.keyboard("{Escape}");
   await waitFor(() => expect(screen.queryByRole("dialog", { name: "composerSources.label" })).toBeNull());
-  expect(document.activeElement).toBe(picker);
+  expect(document.activeElement).toBe(add);
   await user.type(screen.getByRole("textbox", { name: "appRoute.message" }), "Use these references");
   await user.click(screen.getByRole("button", { name: "appRoute.send" }));
   const request = await dispatched.promise;
   expect(JSON.parse(String(request?.body))).toMatchObject({ text: "Use these references", sourceIds: ["a", "z"], attachmentRefs: [] });
   expect(screen.getByRole("list", { name: "composerSources.selected" })).toBeTruthy();
   await act(async () => accepted.resolve(receiptFor(request)));
-  await waitFor(() => expect(screen.queryByRole("list", { name: "composerSources.selected" })).toBeNull());
+  expect(await within(chips).findByText("Field guides")).toBeTruthy();
+  expect(within(chips).getByText("Reference notes")).toBeTruthy();
   await act(async () => sessionDetails.resolve({ session: row }));
 });
 
@@ -208,8 +218,7 @@ test("a saved workspace source that is no longer authorized stays removable and 
     return initial(path, options);
   });
   await mountConversation();
-  await user.click(screen.getByRole("button", { name: "composerSources.label" }));
-  const picker = await screen.findByRole("dialog", { name: "composerSources.label" });
+  const picker = await openWorkspaceSources(user);
   await user.click(await within(picker).findByRole("button", { name: "Private notes" }));
   expect(await screen.findByText("composerSources.noWordFiles")).toBeTruthy();
 
@@ -224,9 +233,45 @@ test("a saved workspace source that is no longer authorized stays removable and 
   expect(await screen.findByText("composerSources.selectionUnavailable")).toBeTruthy();
   expect(callsFor("/messages")).toHaveLength(0);
   await user.click(within(chips).getByRole("button", { name: "composerSources.remove" }));
+  expect(document.activeElement).toBe(screen.getByRole("button", { name: "appRoute.add" }));
   await user.click(screen.getByRole("button", { name: "appRoute.send" }));
   await waitFor(() => expect(callsFor("/messages")).toHaveLength(1));
   expect(JSON.parse(String(callsFor("/messages")[0][1]?.body))).not.toHaveProperty("sourceIds");
+});
+
+test("the active legacy selection migrates and an explicit removal survives reload and other tabs' updates", async () => {
+  const user = userEvent.setup();
+  const legacyPrefix = "centaeris:workspace-chat:v1:";
+  const legacyKey = (sessionId: string) => legacyPrefix + JSON.stringify([
+    "user", "workspace", "sourceIds", JSON.stringify(["workspace", false, sessionId, false, ""]),
+  ]);
+  sessionStorage.setItem(legacyKey("session"), JSON.stringify(["active"]));
+  sessionStorage.setItem(legacyKey("other"), JSON.stringify(["other"]));
+  const initial = fixture.request.getMockImplementation()!;
+  fixture.request.mockImplementation(async (path, options) => {
+    if (path.endsWith("/sources")) return { sources: [
+      { id: "active", name: "Active draft source", status: "ready" },
+      { id: "other", name: "Other draft source", status: "ready" },
+    ] };
+    if (path.endsWith("/objects/index")) return { objects: [], processingSpecDigest: "spec", nextCursor: null };
+    return initial(path, options);
+  });
+
+  await mountConversation();
+  const chips = await screen.findByRole("list", { name: "composerSources.selected" });
+  expect(await within(chips).findByText("Active draft source")).toBeTruthy();
+  expect(within(chips).queryByText("Other draft source")).toBeNull();
+  await user.click(within(chips).getByRole("button", { name: "composerSources.remove" }));
+  cleanup();
+  await mountConversation();
+  expect(screen.queryByRole("list", { name: "composerSources.selected" })).toBeNull();
+
+  const key = Object.keys(localStorage).find(name => localStorage.getItem(name) === "[]")!;
+  act(() => {
+    localStorage.setItem(key, JSON.stringify(["other"]));
+    window.dispatchEvent(new StorageEvent("storage", { key, storageArea: localStorage }));
+  });
+  expect(await screen.findByText("Other draft source")).toBeTruthy();
 });
 
 test("a recovered Run leaves a newer source selection intact", async () => {
@@ -251,7 +296,7 @@ test("a recovered Run leaves a newer source selection intact", async () => {
     return initial(path, options);
   });
   await mountConversation();
-  await user.click(screen.getByRole("button", { name: "composerSources.label" }));
+  await openWorkspaceSources(user);
   await user.click(await screen.findByRole("button", { name: "Original source" }));
   await user.keyboard("{Escape}");
   await user.type(screen.getByRole("textbox", { name: "appRoute.message" }), "First request");
@@ -266,7 +311,7 @@ test("a recovered Run leaves a newer source selection intact", async () => {
   const chips = screen.getByRole("list", { name: "composerSources.selected" });
   expect(await within(chips).findByText("Original source")).toBeTruthy();
   await user.click(within(chips).getByRole("button", { name: "composerSources.remove" }));
-  await user.click(screen.getByRole("button", { name: "composerSources.label" }));
+  await openWorkspaceSources(user);
   await user.click(await screen.findByRole("button", { name: "Next source" }));
   await user.keyboard("{Escape}");
   await user.click(screen.getByRole("button", { name: "appRoute.send" }));
@@ -275,25 +320,30 @@ test("a recovered Run leaves a newer source selection intact", async () => {
   expect(within(screen.getByRole("list", { name: "composerSources.selected" })).getByText("Next source")).toBeTruthy();
 });
 
-test("an active Run does not silently omit a selected source from supplemental input", async () => {
+test("an active Run receives text-only supplemental input with remembered sources", async () => {
   const user = userEvent.setup();
   const initial = fixture.request.getMockImplementation()!;
   fixture.request.mockImplementation(async (path, options) => {
     if (path.endsWith("/sources")) return { sources: [{ id: "source", name: "Notes", status: "ready" }] };
     if (path.endsWith("/objects/index")) return { objects: [], processingSpecDigest: "spec", nextCursor: null };
+    if (path.endsWith("/supplements")) return {
+      sessionId: "session", agentRunId: "original-run", disposition: "accepted", queuedCount: 1,
+      supplementId: JSON.parse(String(options?.body)).supplementId,
+    };
     return initial(path, options);
   });
   await mountConversation();
-  await user.click(screen.getByRole("button", { name: "composerSources.label" }));
+  await openWorkspaceSources(user);
   await user.click(await screen.findByRole("button", { name: "Notes" }));
   await user.keyboard("{Escape}");
   fixture.activeRun = { agentRunId: "original-run", status: "running", streamCursor: "0" };
   await sendCheckpoint("running");
   await screen.findByRole("button", { name: "appRoute.stop" });
-  await user.type(screen.getByRole("textbox", { name: "appRoute.message" }), "Please also read these notes");
+  await user.type(screen.getByRole("textbox", { name: "appRoute.message" }), "Please continue with the current notes");
   await user.click(screen.getByRole("button", { name: "appRoute.send" }));
-  expect(await screen.findByText("composerSources.supplementBlocked")).toBeTruthy();
-  expect(callsFor("/supplements")).toHaveLength(0);
+  await waitFor(() => expect(callsFor("/supplements")).toHaveLength(1));
+  const supplement = JSON.parse(String(callsFor("/supplements")[0][1]?.body));
+  expect(supplement).toEqual({ supplementId: expect.any(String), message: "Please continue with the current notes" });
   expect(callsFor("/messages")).toHaveLength(0);
   expect(within(screen.getByRole("list", { name: "composerSources.selected" })).getByText("Notes")).toBeTruthy();
 });

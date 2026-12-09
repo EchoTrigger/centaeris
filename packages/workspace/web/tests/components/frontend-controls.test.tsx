@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { useState } from "react";
-import { cleanup, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, expect, test, vi } from "vitest";
 import { ModelPicker, ThinkingPicker } from "../../src/components/ModelSelectionPickers";
@@ -69,6 +69,34 @@ test("Stop remains reachable by mouse and keyboard while its identity or cancell
   expect(stop).toHaveBeenCalledTimes(4);
   expect(button.getAttribute("aria-busy")).toBe("true");
   expect(screen.queryByRole("status")).toBeNull();
+});
+
+test("Add offers keyboard navigation, dismisses outside, and opens the original file input", async () => {
+  const user = userEvent.setup();
+  render(<WorkspaceComposer {...composerProps} />);
+  const add = screen.getByRole("button", { name: "appRoute.add" });
+  add.focus();
+  await user.keyboard("{Enter}");
+  const actions = await screen.findByRole("dialog", { name: "appRoute.add" });
+  const upload = within(actions).getByRole("button", { name: "composerSources.uploadFiles" });
+  const sources = within(actions).getByRole("button", { name: "composerSources.label" });
+  await waitFor(() => expect(document.activeElement).toBe(upload));
+  await user.tab();
+  expect(document.activeElement).toBe(sources);
+  await user.keyboard("{Enter}");
+  const picker = await screen.findByRole("dialog", { name: "composerSources.label" });
+  await waitFor(() => expect(document.activeElement).toBe(within(picker).getByRole("searchbox")));
+  await user.click(within(picker).getByRole("button", { name: "composerSources.back" }));
+  const returned = await screen.findByRole("dialog", { name: "appRoute.add" });
+  expect(document.activeElement).toBe(within(returned).getByRole("button", { name: "composerSources.label" }));
+  await user.click(screen.getByRole("textbox", { name: "appRoute.message" }));
+  await waitFor(() => expect(screen.queryByRole("dialog", { name: "appRoute.add" })).toBeNull());
+  const input = screen.getByLabelText("appRoute.selectOneOrMoreMaterials");
+  const openFileDialog = vi.spyOn(input, "click");
+  await user.click(add);
+  await user.click(await screen.findByRole("button", { name: "composerSources.uploadFiles" }));
+  expect(openFileDialog).toHaveBeenCalledOnce();
+  expect(screen.queryByRole("dialog", { name: "appRoute.add" })).toBeNull();
 });
 
 test("model and effort keep separate choices and preserve the draft", async () => {

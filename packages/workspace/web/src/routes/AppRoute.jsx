@@ -1,5 +1,5 @@
 import { ConversationDockContext } from "../shell/ConversationDock";
-import { consumeAcceptedChatSources, createChatDraft } from "../shell/workspaceChatState";
+import { createChatDraft, createChatSourceSelection } from "../shell/workspaceChatState";
 import { createPortal } from "react-dom";
 import { ConversationTabs } from "../shell/ConversationTabs";
 import { ChatTitle } from "../shell/ChatTitle";
@@ -123,9 +123,7 @@ export function AppPageContent({ initialSession = null, dockContainer = null, do
   const { user } = useRouteLoaderData("authenticated");
   const { workspace } = useRouteLoaderData("workspace");
   const workspaceNavigation = useWorkspaceNavigation(user.id, workspace.id);
-  const operations = useMemo(() => new OperationClient({ userId: user.id, workspaceId: workspace.id, command: "submitMessage" }, {
-    onAccepted: receipt => consumeAcceptedChatSources(user.id, workspace.id, receipt),
-  }), [user.id, workspace.id]);
+  const operations = useMemo(() => new OperationClient({ userId: user.id, workspaceId: workspace.id, command: "submitMessage" }), [user.id, workspace.id]);
   const questionOperations = useMemo(() => new OperationClient({ userId: user.id, workspaceId: workspace.id, command: "respondQuestion" }), [user.id, workspace.id]);
   const cancelSubmission = useCallback(async (target) => {
     const response = await apiResponse(`/api/sessions/${encodeURIComponent(target.sessionId)}/agent-runs/${encodeURIComponent(target.agentRunId)}/cancel`, { method: "POST" });
@@ -214,8 +212,12 @@ export function AppPageContent({ initialSession = null, dockContainer = null, do
   const [pendingUploadFiles, setPendingUploadFiles] = useState([]);
   const draftStore = useMemo(() => createChatDraft(user.id, workspace.id, requestScopeKey), [user.id, workspace.id, requestScopeKey]);
   const draft = useSyncExternalStore(draftStore.subscribe, draftStore.getSnapshot, draftStore.getSnapshot);
-  const { setDraft, setSourceIds } = draftStore;
-  const selectedSourceIds = useSyncExternalStore(draftStore.subscribeSources, draftStore.getSourceSnapshot, draftStore.getSourceSnapshot);
+  const { setDraft } = draftStore;
+  const sourceSelection = useMemo(() => createChatSourceSelection(user.id, workspace.id), [user.id, workspace.id]);
+  const selectedSourceIds = useSyncExternalStore(sourceSelection.subscribe, sourceSelection.getSnapshot, sourceSelection.getSnapshot);
+  useEffect(() => {
+    if (visible) sourceSelection.migrateLegacy(requestScopeKey);
+  }, [sourceSelection, visible, requestScopeKey]);
   const composerSources = useComposerSources(workspace.id, JSON.stringify([user.id, requestScopeKey]), visible, selectedSourceIds.length > 0);
   const [rejectedSubmissionScopes, setRejectedSubmissionScopes] = useState(() => new Set());
   const [pendingUserMessage, setPendingUserMessage] = useState(null);
@@ -871,7 +873,6 @@ export function AppPageContent({ initialSession = null, dockContainer = null, do
     setLoadingHistory(false);
     clearConversationProjection();
     setDraft("");
-    setSourceIds([]);
     setComposerError("");
     setEditingSessionId("");
     setOpenSessionMenuId("");
@@ -910,7 +911,6 @@ export function AppPageContent({ initialSession = null, dockContainer = null, do
       acceptedRouteSessionIdRef.current = "";
       clearConversationProjection();
       setDraft("");
-      setSourceIds([]);
       setLoadingHistory(true);
       const next = remainingSessions[0];
       if (browsing && chatFloating) onSessionAccepted(next ? sessionChatPath(workspace.id, next.id) : `${workspaceBase}/app`, next || null);
@@ -967,10 +967,6 @@ export function AppPageContent({ initialSession = null, dockContainer = null, do
     };
     if (hasActiveAgentRun && !operations.pending()) {
       if (!sessionId || !activeAgentRunId) return;
-      if (selectedSourceIds.length) {
-        setComposerError(t("composerSources.supplementBlocked"));
-        return;
-      }
       if (pendingAttachmentIds.length || pendingUploadFiles.length) {
         setComposerError(t("appRoute.supplementalInputDoesNotSupportAttachmentsYetRemoveThe"));
         return;
@@ -1038,7 +1034,6 @@ export function AppPageContent({ initialSession = null, dockContainer = null, do
     setPendingUserMessage(pendingMessage);
     setDraft("");
     let accepted = false;
-    let sourceDispatchId;
     try {
       const messageData = await submissionControl.submit(hooks => operations.submit(`/api/workspaces/${workspace.id}/sessions/${targetSessionId}/messages`, {
           text,
@@ -1046,17 +1041,7 @@ export function AppPageContent({ initialSession = null, dockContainer = null, do
           modelConfigRef: modelId, ...(thinkingMode ? { thinkingMode } : {}),
           ...(uploadFiles.length ? {} : { attachmentRefs }),
           ...(selectedSourceIds.length ? { sourceIds: selectedSourceIds } : {}),
-      }, uploadFiles, [], replaceUnconfirmedInput, {
-        ...hooks,
-        onDispatch(operationId, inputChanged) {
-          hooks.onDispatch?.(operationId, inputChanged);
-          if (hooks.shouldDispatch?.() === false) return;
-          sourceDispatchId = draftStore.recordSourceDispatch(operationId, targetSessionId, selectedSourceIds, inputChanged);
-        },
-        onDispatchAccepted: receipt => {
-          if (sourceDispatchId) consumeAcceptedChatSources(user.id, workspace.id, receipt, sourceDispatchId);
-        },
-      }));
+      }, uploadFiles, [], replaceUnconfirmedInput, hooks));
       accepted = true;
       // Navigation invalidates only this UI result, never the server's accepted work.
       if (!isCurrentRequest()) return;
@@ -1683,7 +1668,7 @@ export function AppPageContent({ initialSession = null, dockContainer = null, do
             pendingAttachments={pendingAttachments}
             pendingUploadFiles={pendingUploadFiles}
             selectedSourceIds={selectedSourceIds}
-            onSourceIdsChange={setSourceIds}
+            onSourceIdsChange={sourceSelection.setSourceIds}
             composerSources={composerSources}
             onPreviewAttachment={setAttachmentPreview}
             onRemoveAttachment={removePendingAttachment}

@@ -1,6 +1,6 @@
 import { Popover } from "@centaeris/ui/primitives/popover";
-import { Search } from "lucide-react";
-import { useId, useState } from "react";
+import { LoaderCircle, Plus, Search } from "lucide-react";
+import { useCallback, useId, useRef, useState } from "react";
 import { useTranslation } from "../i18n";
 import { MAX_CHAT_SOURCE_IDS } from "../shell/workspaceChatState";
 import { useComposerWordIndex } from "./composerSources";
@@ -9,7 +9,7 @@ function SourceChip({ label, status, disabled, onRemove }) {
   const { t } = useTranslation();
   return <li className="workspaceComposerSourceChip">
     <span className="workspaceComposerSourceChipText">
-      <span title={label}>{label}</span>
+      <span>{label}</span>
       {status && <small>{status}</small>}
     </span>
     <button type="button" disabled={disabled} onClick={onRemove} aria-label={t("composerSources.remove", { name: label })}>
@@ -31,7 +31,7 @@ export function ComposerSourceChips({ catalog, ids, disabled, onChange }) {
     const row = event.currentTarget.closest("li");
     const sibling = row?.nextElementSibling ?? row?.previousElementSibling;
     const { form } = event.currentTarget;
-    const trigger = form?.elements.namedItem("workspaceSources");
+    const trigger = form?.elements.namedItem("composerAdd");
     const next = sibling?.querySelector("button")
       ?? (trigger?.disabled ? form?.elements.namedItem("messageDraft") : trigger);
     onChange(ids.filter(selected => selected !== id));
@@ -50,73 +50,106 @@ export function ComposerSourceChips({ catalog, ids, disabled, onChange }) {
   </ul>;
 }
 
-export function ComposerSourcePicker({ catalog, ids, disabled, onChange }) {
+export function ComposerAdd({ catalog, ids, disabled, uploading, fileInputRef, onChange }) {
   const { t } = useTranslation();
-  const headingId = useId();
   const countId = useId();
-  const [open, setOpen] = useState(false);
-  const [filter, setFilter] = useState("");
-  if (disabled && open) setOpen(false);
-  const query = filter.trim().toLocaleLowerCase();
-  const items = catalog.items && [...catalog.items.values()].filter(item => item.name.toLocaleLowerCase().includes(query));
-  const selectedIds = new Set(ids);
+  const [panel, setPanel] = useState(null);
+  const returning = useRef(false);
 
-  function handleOpenChange(nextOpen) {
-    setOpen(nextOpen);
-    if (nextOpen) {
-      setFilter("");
-      catalog.refresh();
-    }
+  const focusSourceSearch = useCallback(input => { input?.focus(); }, []);
+  const restoreSourceAction = useCallback(button => {
+    if (!button || !returning.current) return;
+    returning.current = false;
+    button.focus();
+  }, []);
+
+  if (disabled && panel) setPanel(null);
+
+  function showSources() {
+    catalog.refresh();
+    setPanel("sources");
   }
 
-  return <div className="workspaceComposerPicker workspaceComposerSourcePicker">
-    <Popover.Root open={open && !disabled} onOpenChange={handleOpenChange}>
-      <Popover.Trigger className="workspaceComposerPickerTrigger" type="button" name="workspaceSources" disabled={disabled}
-        aria-label={t("composerSources.label")} aria-describedby={ids.length ? countId : undefined}>
-        <span>{t("composerSources.shortLabel")}</span>
-        {ids.length > 0 && <span className="workspaceComposerSourceCount" aria-hidden="true">{ids.length}</span>}
+  function showActions() {
+    returning.current = true;
+    setPanel("actions");
+  }
+
+  return <span className="workspaceComposerControl">
+    <Popover.Root open={panel !== null && !disabled} onOpenChange={open => setPanel(open ? "actions" : null)}>
+      <Popover.Trigger className="workspaceComposerIconButton" type="button" name="composerAdd"
+        disabled={disabled} aria-label={t("appRoute.add")} aria-busy={Boolean(uploading)}
+        aria-describedby={ids.length ? countId : undefined}>
+        {uploading ? <LoaderCircle className="statusIcon" aria-hidden="true" /> : <Plus aria-hidden="true" />}
       </Popover.Trigger>
       {ids.length > 0 && <span id={countId} className="srOnly">{t("composerSources.selectedCount", { count: ids.length })}</span>}
       <Popover.Portal>
         <Popover.Positioner side="top" align="start" sideOffset={7} className="workspaceComposerPickerPositioner">
-          <Popover.Popup className="workspaceComposerSourcePanel" aria-labelledby={headingId}>
-            <h2 id={headingId} className="workspaceComposerSourceHeading">{t("composerSources.label")}</h2>
-            <div className="workspaceComposerSourceBody">
-              {catalog.items?.size > 1 && <label className="workspaceComposerSourceFilter">
-                <Search aria-hidden="true" />
-                <input type="search" aria-label={t("composerSources.filter")} placeholder={t("composerSources.filter")}
-                  value={filter} onChange={event => setFilter(event.target.value)} />
-              </label>}
-              {catalog.error ? <div className="workspaceComposerSourceMessage">
-                <span role="alert">{t("composerSources.loadFailed")}</span>
-                <button type="button" onClick={catalog.refresh}>{t("space.sourceRefresh")}</button>
-              </div> : !items ? (
-                <p className="workspaceComposerSourceMessage" role="status">{t("agentChat.loading")}</p>
-              ) : catalog.items.size === 0 ? (
-                <p className="workspaceComposerSourceMessage">{t("composerSources.empty")}</p>
-              ) : items.length === 0 ? (
-                <p className="workspaceComposerSourceMessage" role="status">{t("composerSources.noMatches")}</p>
-              ) : (
-                <ul className="workspaceComposerSourceOptions">
-                  {items.map(item => {
-                    const selected = selectedIds.has(item.id);
-                    return <li key={item.id}>
-                      <button type="button" aria-pressed={selected} disabled={disabled || item.status !== "ready" || (!selected && ids.length >= MAX_CHAT_SOURCE_IDS)}
-                        onClick={() => onChange(selected ? ids.filter(id => id !== item.id) : [...ids, item.id])}>
-                        <span>{item.name}{item.status !== "ready" && <small>{t("space.sourceNotSelectable")}</small>}</span>
-                        {selected && <span className="workspaceComposerSourceOptionMark" aria-hidden="true">{t("composerSources.selectedOption")}</span>}
-                      </button>
-                    </li>;
-                  })}
-                </ul>
-              )}
-              {ids.length >= MAX_CHAT_SOURCE_IDS && <p className="workspaceComposerSourceMessage" role="status">
-                {t("composerSources.limit", { count: MAX_CHAT_SOURCE_IDS })}
-              </p>}
-            </div>
+          <Popover.Popup className={panel === "sources" ? "workspaceComposerSourcePanel" : "workspaceComposerAddPanel"}
+            aria-label={t(panel === "sources" ? "composerSources.label" : "appRoute.add")}>
+            {panel === "sources" ? (
+              <ComposerSourcePicker catalog={catalog} ids={ids} onChange={onChange}
+                onBack={showActions} searchRef={focusSourceSearch} />
+            ) : (
+              <>
+                <button type="button" disabled={uploading} onClick={() => {
+                  setPanel(null);
+                  fileInputRef.current?.click();
+                }}>{t("composerSources.uploadFiles")}</button>
+                <button type="button" ref={restoreSourceAction} onClick={showSources}>{t("composerSources.label")}</button>
+              </>
+            )}
           </Popover.Popup>
         </Popover.Positioner>
       </Popover.Portal>
     </Popover.Root>
-  </div>;
+  </span>;
+}
+
+function ComposerSourcePicker({ catalog, ids, onChange, onBack, searchRef }) {
+  const { t } = useTranslation();
+  const [filter, setFilter] = useState("");
+  const query = filter.trim().toLocaleLowerCase();
+  const items = catalog.items && [...catalog.items.values()].filter(item => item.name.toLocaleLowerCase().includes(query));
+  const selectedIds = new Set(ids);
+
+  return <>
+    <header className="workspaceComposerSourceHeader">
+      <button type="button" onClick={onBack}>{t("composerSources.back")}</button>
+      <h2>{t("composerSources.label")}</h2>
+    </header>
+    <div className="workspaceComposerSourceBody">
+      <label className="workspaceComposerSourceFilter">
+        <Search aria-hidden="true" />
+        <input type="search" ref={searchRef} aria-label={t("composerSources.filter")} placeholder={t("composerSources.filter")}
+          value={filter} onChange={event => setFilter(event.target.value)} />
+      </label>
+      {catalog.error ? <div className="workspaceComposerSourceMessage">
+        <span role="alert">{t("composerSources.loadFailed")}</span>
+        <button type="button" onClick={catalog.refresh}>{t("space.sourceRefresh")}</button>
+      </div> : !items ? (
+        <p className="workspaceComposerSourceMessage" role="status">{t("agentChat.loading")}</p>
+      ) : catalog.items.size === 0 ? (
+        <p className="workspaceComposerSourceMessage">{t("composerSources.empty")}</p>
+      ) : items.length === 0 ? (
+        <p className="workspaceComposerSourceMessage" role="status">{t("composerSources.noMatches")}</p>
+      ) : (
+        <ul className="workspaceComposerSourceOptions">
+          {items.map(item => {
+            const selected = selectedIds.has(item.id);
+            return <li key={item.id}>
+              <button type="button" aria-pressed={selected} disabled={item.status !== "ready" || (!selected && ids.length >= MAX_CHAT_SOURCE_IDS)}
+                onClick={() => onChange(selected ? ids.filter(id => id !== item.id) : [...ids, item.id])}>
+                <span>{item.name}{item.status !== "ready" && <small>{t("space.sourceNotSelectable")}</small>}</span>
+                {selected && <span className="workspaceComposerSourceOptionMark" aria-hidden="true">{t("composerSources.selectedOption")}</span>}
+              </button>
+            </li>;
+          })}
+        </ul>
+      )}
+      {ids.length >= MAX_CHAT_SOURCE_IDS && <p className="workspaceComposerSourceMessage" role="status">
+        {t("composerSources.limit", { count: MAX_CHAT_SOURCE_IDS })}
+      </p>}
+    </div>
+  </>;
 }

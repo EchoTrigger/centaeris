@@ -9,7 +9,7 @@ const pickers = `import { createElement } from ${JSON.stringify(import.meta.reso
   export const thinkingModeLabels=t=>({low:t('appRoute.low'),high:t('appRoute.high')});
   export const ModelPicker=props=>createElement('model-picker',props);
   export const ThinkingPicker=props=>createElement('thinking-picker',props);`;
-const sourcePicker = 'export const ComposerSourceChips = () => null; export const ComposerSourcePicker = () => null;';
+const sourcePicker = 'export const ComposerSourceChips = () => null; export const ComposerAdd = () => null;';
 const load = createJsxSubjectLoader(new Map([
   ["../components/ModelSelectionPickers", pickers],
   ["./ComposerSourcePicker", sourcePicker],
