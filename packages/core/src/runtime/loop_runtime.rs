@@ -2119,12 +2119,12 @@ impl<
                 }
             }
             let turn_id = next_turn_id.clone();
-            let mut prepared_ids = None;
+            let mut prepared_batch = None;
             let mut recovery_session = None;
             if let (Some(control), Some(identity)) = (turn_control, agent_run_identity.as_ref()) {
                 if control.uses_durable_inputs() {
                     let session = self.session_manager.load_or_create_session(&session_id)?;
-                    prepared_ids = crate::session::turn_input::recovery::prepared_ids(
+                    prepared_batch = crate::session::turn_input::recovery::prepared_batch(
                         &session,
                         &identity.agent_run_id,
                         &turn_id,
@@ -2134,7 +2134,9 @@ impl<
                             &session,
                             &identity.agent_run_id,
                         )?,
-                        prepared_ids.clone().map(|ids| (turn_id.clone(), ids)),
+                        prepared_batch
+                            .as_ref()
+                            .map(|batch| (turn_id.clone(), batch.input_ids.clone())),
                     )?;
                     recovery_session = Some(session);
                 }
@@ -2163,14 +2165,30 @@ impl<
                         &mut next_host_events,
                     )?;
                 }
-                if let (Some(session), Some(ids)) = (&recovery_session, &prepared_ids) {
-                    restore_prepared_input(
-                        session,
-                        &turn_id,
-                        &initial_input,
-                        ids,
-                        &mut next_turn_supplements,
-                    )?
+                if let (Some(session), Some(batch), Some(identity)) = (
+                    &recovery_session,
+                    &prepared_batch,
+                    agent_run_identity.as_ref(),
+                ) {
+                    if let Some(context) = &batch.restored_user_context {
+                        if !batch.input_ids.is_empty()
+                            || context.authorization_digest != identity.authorization_digest
+                        {
+                            return Err("prepared_user_context_authorization_mismatch".into());
+                        }
+                        TurnInput::RestoredUserContext {
+                            objective: root_user_message.clone(),
+                            message_id: context.message_id.clone(),
+                        }
+                    } else {
+                        restore_prepared_input(
+                            session,
+                            &turn_id,
+                            &initial_input,
+                            &batch.input_ids,
+                            &mut next_turn_supplements,
+                        )?
+                    }
                 } else {
                     let mut input = initial_input.turn_input();
                     merge_user_input_batch(&mut input, &mut next_turn_supplements, &mut input_ids);
@@ -2262,8 +2280,8 @@ impl<
                 if let (Some(control), Some(identity)) = (turn_control, agent_run_identity.as_ref())
                 {
                     if control.uses_durable_inputs() {
-                        if let Some(prepared) = &prepared_ids {
-                            input_ids = prepared.clone();
+                        if let Some(prepared) = &prepared_batch {
+                            input_ids = prepared.input_ids.clone();
                         }
                         return Ok(Some(super::generate_request::PreparedRequestInputs {
                             agent_run_id: identity.agent_run_id.clone(),
@@ -2944,28 +2962,20 @@ pub(super) fn restore_prepared_input(
             }
         }
     }
-    if input_ids.is_empty() {
-        if let Some(tail) = session
-            .context_window
-            .iter()
-            .rev()
-            .find(|message| message.role != MessageRole::System)
-        {
-            if matches!(
-                session.model_semantics.get(&tail.message_id),
-                Some(ModelMessageSemanticsV1::ToolResult { .. })
-            ) {
-                return Ok(TurnInput::ToolContinuation {
-                    objective: initial.turn_input().objective().to_owned(),
-                });
-            }
-            if crate::runtime::context_window::is_reliable_tool_chain_user_anchor(tail) {
-                return Ok(TurnInput::RestoredUserContext {
-                    objective: initial.turn_input().objective().to_owned(),
-                    message_id: tail.message_id.clone(),
-                });
-            }
-        }
+    // A committed tool continuation has no incoming input batch or driver user
+    // message. Its current context already contains the completed tool result.
+    if input_ids.is_empty()
+        && session.context_window.last().is_some_and(|message| {
+            message.role == MessageRole::Tool
+                && matches!(
+                    session.model_semantics.get(&message.message_id),
+                    Some(ModelMessageSemanticsV1::ToolResult { .. })
+                )
+        })
+    {
+        return Ok(TurnInput::ToolContinuation {
+            objective: initial.turn_input().objective().to_owned(),
+        });
     }
     Err("turn_input_prepared_message_missing".into())
 }

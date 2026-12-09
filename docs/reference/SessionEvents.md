@@ -317,7 +317,9 @@ are the strict v1 types in `packages/core/src/runtime/driver.rs` and
 Archived requests can contain one `required_completion_delivery` observation
 after the catalog and before input uptake. Session recovery validates the
 observation and reconstructs the conversation from its messages and receipts.
-The recorded request remains available in history.
+An interrupted archived request can reuse its recorded user message when its
+Run, turn, and authorization still match. The original request remains
+available in history.
 
 An identified initial input and queued active inputs enter `input_uptake` only
 on the main request that incorporates them. An initial item also returned by

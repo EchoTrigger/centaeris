@@ -377,8 +377,9 @@ impl<'a> ForkIdentity<'a> {
                 let id = required_payload_string(payload_object(source)?, "requestId", source)?;
                 let request_id = self.id("request", &id);
                 if source.event_type == SessionRecordType::ModelRequestStarted {
-                    payload["observations"] = self
-                        .observations(super::model_observation_history::decode_request(source)?)?;
+                    payload["observations"] = self.observations(
+                        super::model_observation_history::decode_request(source)?.observations,
+                    )?;
                 } else {
                     payload["blockId"] = format!("reasoning:{request_id}").into();
                 }

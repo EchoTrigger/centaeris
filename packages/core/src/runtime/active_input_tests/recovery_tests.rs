@@ -541,10 +541,44 @@ async fn query_loop_reopens_legacy_delivery_checkpoint_and_finishes_with_plain_a
     }));
     records.push(archived);
 
-    for (claim, reject_dispatch) in [("first-reopen", true), ("second-reopen", false)] {
+    let mut without_archived_repair = records.clone();
+    without_archived_repair.last_mut().unwrap().payload["observations"]
+        .as_array_mut()
+        .unwrap()
+        .pop();
+    let mut different_authorization = records.clone();
+    let observations = different_authorization.last_mut().unwrap().payload["observations"]
+        .as_array_mut()
+        .unwrap();
+    observations.last_mut().unwrap()["state"]["authorizationDigest"] =
+        json!(format!("sha256:{}", "c".repeat(64)));
+
+    for (claim, altered_history, reject_dispatch, expected_failure) in [
+        (
+            "without-archived-repair",
+            Some(without_archived_repair),
+            false,
+            Some("turn_input_prepared_message_missing"),
+        ),
+        (
+            "different-authorization",
+            Some(different_authorization),
+            false,
+            Some("prepared_user_context_authorization_mismatch"),
+        ),
+        (
+            "first-reopen",
+            None,
+            true,
+            Some("stop_before_recovered_dispatch"),
+        ),
+        ("second-reopen", None, false, None),
+    ] {
+        let mut altered_history = altered_history;
+        let records = altered_history.as_mut().unwrap_or(&mut records);
         let store = AgentRuntimeTestStore::new();
         let restored =
-            crate::session::restore_runtime_snapshot_from_session_records("active-input", &records)
+            crate::session::restore_runtime_snapshot_from_session_records("active-input", records)
                 .unwrap();
         SessionManager::new(store.clone())
             .save_session(&restored)
@@ -583,10 +617,10 @@ async fn query_loop_reopens_legacy_delivery_checkpoint_and_finishes_with_plain_a
                 },
             )
             .await;
-        if reject_dispatch {
-            assert!(result
-                .unwrap_err()
-                .contains("stop_before_recovered_dispatch"));
+        if let Some(expected_failure) = expected_failure {
+            let error = result.unwrap_err();
+            assert!(error.contains(expected_failure), "{claim}: {error}");
+            assert!(model.requests.lock().unwrap().is_empty());
         } else {
             let result = result.expect("history with an interrupted legacy repair can complete");
             assert_eq!(result.stop, AgentRunStop::Finalized);

@@ -2533,7 +2533,7 @@ fn restore_active_runtime_snapshot(
                 |error| format!("decode Session compaction observations failed: {error}"),
             )?
         } else {
-            model_observation_history::decode_request(request)?
+            model_observation_history::decode_request(request)?.observations
         };
         let observed_messages = observations
             .iter()
@@ -4163,7 +4163,7 @@ fn validate_model_request_started(event: &SessionLogRecord) -> Result<(), String
             event.event_id
         ));
     }
-    let observations = model_observation_history::decode_request(event)?;
+    let observations = model_observation_history::decode_request(event)?.observations;
     for observation in &observations {
         validate_model_observation(observation, event)?;
     }

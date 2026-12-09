@@ -250,6 +250,8 @@ pub(super) struct ModelControlFacts {
     context_overflow_run_id: Option<String>,
     committed_by_run: BTreeMap<String, std::collections::BTreeSet<String>>,
     by_turn: HashMap<(String, String), Vec<String>>,
+    restored_user_context_by_turn:
+        HashMap<(String, String), turn_input::recovery::PreparedUserContext>,
     pub(super) legacy_fork_user_inputs: HashMap<String, String>,
     pub(super) replaced_fork_prompt_context: HashSet<String>,
     fork_supplement_drivers: HashMap<String, String>,
@@ -272,7 +274,12 @@ impl ModelControlFacts {
         }
         let run = required_event_agent_run_id(record)?;
         let turn = required_event_turn_id(record)?;
-        let observations = super::model_observation_history::decode_request(record)?;
+        let decoded = super::model_observation_history::decode_request(record)?;
+        if let Some(context) = decoded.restored_user_context {
+            self.restored_user_context_by_turn
+                .insert((run.clone(), turn.clone()), context);
+        }
+        let observations = decoded.observations;
         if let Some(projection) =
             projection.filter(|_| super::fork::is_fork_inherited_event_id(&record.event_id))
         {
@@ -532,11 +539,17 @@ impl ModelControlFacts {
         if let Some(current) = current {
             let run = required_event_agent_run_id(current)?;
             let turn = required_event_turn_id(current)?;
-            let ids = self
-                .by_turn
-                .get(&(run.clone(), turn.clone()))
-                .map_or(&[][..], Vec::as_slice);
+            let key = (run.clone(), turn.clone());
+            let ids = self.by_turn.get(&key).map_or(&[][..], Vec::as_slice);
             turn_input::recovery::freeze_prepared(snapshot, &run, &turn, ids)?;
+            if let Some(context) = self.restored_user_context_by_turn.get(&key) {
+                turn_input::recovery::bind_restored_user_context(
+                    snapshot,
+                    &run,
+                    &turn,
+                    context.clone(),
+                )?;
+            }
         }
         Ok(())
     }

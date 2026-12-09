@@ -1,7 +1,12 @@
 //! Read-only conversion of archived model request observations.
 
+use super::turn_input::recovery::{bind_restored_user_context, PreparedUserContext};
 use super::{SessionLogRecord, SessionStateSnapshot};
+use crate::model::prepared_prompt::ModelMessageRoleV1;
+use crate::runtime::context_window::is_reliable_tool_chain_user_anchor;
 use crate::runtime::ModelObservationV1;
+use crate::runtime::RunUserMessageContext;
+use crate::tool::ModelToolChoice;
 use serde::Deserialize;
 use serde_json::Value;
 use std::collections::HashSet;
@@ -14,11 +19,31 @@ pub(crate) fn retire_snapshot_state(snapshot: &mut SessionStateSnapshot) -> Resu
         let state: RetiredDeliveryState = serde_json::from_str(&raw)
             .map_err(|error| format!("decode archived delivery snapshot state failed: {error}"))?;
         state.validate()?;
+        if state.has_pending_repair() {
+            if let (Some(turn_id), Some(anchor)) = (
+                state.turn_ids.last(),
+                snapshot
+                    .context_window
+                    .iter()
+                    .rfind(|message| is_reliable_tool_chain_user_anchor(message)),
+            ) {
+                let context = PreparedUserContext {
+                    message_id: anchor.message_id.clone(),
+                    authorization_digest: state.authorization_digest,
+                };
+                bind_restored_user_context(snapshot, &state.agent_run_id, turn_id, context)?;
+            }
+        }
     }
     Ok(())
 }
 
-pub(super) fn decode_request(event: &SessionLogRecord) -> Result<Vec<ModelObservationV1>, String> {
+pub(super) struct DecodedRequest {
+    pub(super) observations: Vec<ModelObservationV1>,
+    pub(super) restored_user_context: Option<PreparedUserContext>,
+}
+
+pub(super) fn decode_request(event: &SessionLogRecord) -> Result<DecodedRequest, String> {
     let observations = event.payload["observations"].as_array().ok_or_else(|| {
         format!(
             "session.event.v1 {} payload.observations must be an array",
@@ -26,6 +51,7 @@ pub(super) fn decode_request(event: &SessionLogRecord) -> Result<Vec<ModelObserv
         )
     })?;
     let mut converted = Vec::with_capacity(observations.len());
+    let mut restored_user_context = None;
     for (index, value) in observations.iter().enumerate() {
         if kind(value) == Some(RETIRED_KIND) {
             let valid_position = match &observations[index + 1..] {
@@ -53,11 +79,39 @@ pub(super) fn decode_request(event: &SessionLogRecord) -> Result<Vec<ModelObserv
             {
                 return Err("completion_tool_delivery_observation_owner_mismatch".into());
             }
+            if state.has_pending_repair()
+                && event.payload["toolChoice"]
+                    == serde_json::json!(ModelToolChoice::Specific {
+                        name: state.tool_name
+                    })
+            {
+                restored_user_context =
+                    converted
+                        .iter()
+                        .rev()
+                        .find_map(|observation| match observation {
+                            ModelObservationV1::ContextMessage { message }
+                                if message.role == ModelMessageRoleV1::User
+                                    && !RunUserMessageContext::is_context_message_id(
+                                        &message.message_id,
+                                    ) =>
+                            {
+                                Some(PreparedUserContext {
+                                    message_id: message.message_id.clone(),
+                                    authorization_digest: state.authorization_digest.clone(),
+                                })
+                            }
+                            _ => None,
+                        });
+            }
         } else {
             converted.push(decode(value, event)?);
         }
     }
-    Ok(converted)
+    Ok(DecodedRequest {
+        observations: converted,
+        restored_user_context,
+    })
 }
 
 fn kind(value: &Value) -> Option<&str> {
@@ -101,6 +155,10 @@ struct RetiredDeliveryState {
 }
 
 impl RetiredDeliveryState {
+    fn has_pending_repair(&self) -> bool {
+        self.repair_attempted && self.delivered_call_id.is_none()
+    }
+
     fn validate(&self) -> Result<(), String> {
         if self.schema != "runtime.completion_delivery.v1"
             || self.agent_run_id.trim().is_empty()

@@ -927,7 +927,8 @@ impl<
                         session
                             .context_window
                             .iter()
-                            .find(|message| message.message_id == *message_id)
+                            .find(|message| message.message_id == *message_id
+                                && crate::runtime::context_window::is_reliable_tool_chain_user_anchor(message))
                             .cloned()
                             .ok_or("prepared_user_context_anchor_missing")?,
                     ),
