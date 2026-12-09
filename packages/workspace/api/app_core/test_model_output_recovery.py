@@ -5,6 +5,7 @@ import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
+import httpx
 from django.test import SimpleTestCase
 
 from .http import internal_model
@@ -199,6 +200,68 @@ class AnthropicTerminalTests(SimpleTestCase):
                 else:
                     self.assertEqual(frames[-1]["delta"], "answer")
                     self.assertEqual(holder["result"]["text"], "answer")
+
+
+    async def collect_frames(self, events):
+        client = Mock()
+        client.messages.create = AsyncMock(return_value=events)
+        client.close = AsyncMock()
+        holder = {}
+        with (
+            patch.object(anthropic_messages, "async_anthropic_messages_client", new=AsyncMock(return_value=client)),
+            patch.object(anthropic_messages, "build_anthropic_messages_request", return_value={}),
+        ):
+            wire = _model_stream_response(anthropic_messages.stream_anthropic_messages(
+                Mock(), {}, holder, encode_model_stream_event,
+            ))
+            frames = [json.loads(part.decode().split("data: ", 1)[1]) async for part in wire]
+        client.messages.create.assert_awaited_once()
+        return frames, holder
+
+    async def test_cap_before_message_stop_preserves_prefix_usage_and_never_needs_the_tail(self):
+        for disconnect in (False, True):
+            async def stream():
+                yield {"type": "message_start", "message": {"usage": {"input_tokens": 51, "output_tokens": 0}}}
+                yield {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "\npartial  \n"}}
+                yield {"type": "content_block_start", "index": 1, "content_block": {"type": "tool_use", "id": "unfinished", "name": "read", "input": {}}}
+                yield {"type": "content_block_delta", "index": 1, "delta": {"type": "input_json_delta", "partial_json": "{"}}
+                yield {"type": "message_delta", "delta": {"stop_reason": "max_tokens"}, "usage": {"output_tokens": 9}}
+                if disconnect:
+                    raise httpx.RemoteProtocolError("connection closed before message_stop")
+
+            frames, holder = await self.collect_frames(stream())
+            self.assertEqual(frames[0]["delta"], "\npartial  \n")
+            self.assertEqual(frames[-1]["reasonType"], "incomplete_output_token_limit")
+            self.assertEqual(frames[-1]["usage"]["outputTokens"], 9)
+            self.assertEqual(frames[-1]["truncatedToolCalls"][0]["callId"], "unfinished")
+            self.assertNotIn("result", holder)
+
+    async def test_malformed_text_and_argument_types_preserve_usage(self):
+        usage = {"input_tokens": 11, "output_tokens": 7}
+        for block, delta in [
+            ({"type": "text", "text": 17}, {"type": "text_delta", "text": 17}),
+            ({"type": "tool_use", "id": "tool", "name": "read", "input": 17},
+             {"type": "input_json_delta", "partial_json": 17}),
+        ]:
+            with self.assertRaises(ModelProviderError) as raised:
+                anthropic_messages.parse_anthropic_message({
+                    "stop_reason": "end_turn", "content": [block], "usage": usage,
+                })
+            self.assertEqual(raised.exception.reasonType, "provider_response_invalid")
+            self.assertEqual(raised.exception.usage["completion_tokens"], 7)
+
+            async def stream():
+                yield {"type": "message_start", "message": {"usage": {"input_tokens": 11}}}
+                yield {"type": "content_block_start", "index": 0, "content_block": {"type": "tool_use", "id": "tool", "name": "read", "input": {}}}
+                yield {"type": "content_block_delta", "index": 0, "delta": delta}
+                yield {"type": "message_delta", "delta": {"stop_reason": "end_turn"}}
+                yield {"type": "message_stop"}
+
+            frames, holder = await self.collect_frames(stream())
+            self.assertEqual(frames[-1]["reasonType"], "provider_response_invalid")
+            self.assertEqual(frames[-1]["usage"]["inputTokens"], 11)
+            self.assertIsNone(frames[-1]["usage"]["outputTokens"])
+            self.assertNotIn("result", holder)
 
 
 class ResponsesOutputRecoveryTests(SimpleTestCase):

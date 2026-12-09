@@ -946,6 +946,110 @@ async fn anthropic_non_stream_output_limit_preserves_complete_tool_identity() {
 }
 
 #[tokio::test]
+async fn anthropic_stream_cap_before_message_stop_settles_usage_and_partial_output() {
+    for response in [
+        Ok(JsonHttpResponse {
+            timings: None,
+            status_code: 200,
+            headers: HashMap::new(),
+            body_json: String::new(),
+        }),
+        Err(crate::model::TransportError::StreamInterrupted(
+            "disconnected before message_stop".into(),
+        )),
+    ] {
+        let transport = MockJsonHttpTransport::with_sse_response_chunks(vec![response], vec![vec![
+            r#"{"type":"message_start","message":{"id":"capped","usage":{"input_tokens":51,"output_tokens":0}}}"#.into(),
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"\npartial  \n"}}"#.into(),
+            r#"{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"unfinished","name":"read","input":{}}}"#.into(),
+            r#"{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{"}}"#.into(),
+            r#"{"type":"message_delta","delta":{"stop_reason":"max_tokens"},"usage":{"output_tokens":9}}"#.into(),
+        ]]);
+        let client = AnthropicMessagesModelClient::new(anthropic_test_registry(), &transport);
+        let mut request = build_anthropic_request();
+        request.session_config.max_retries = 2;
+        let mut events = Vec::new();
+        let error = client
+            .generate_stream(&request, &mut |event| events.push(event))
+            .await
+            .unwrap_err();
+        assert_output_limit_tool_identity(&error, Some("unfinished"), Some("read"), "{");
+        let usage = error.usage.unwrap();
+        assert_eq!(
+            (usage.input_tokens, usage.output_tokens),
+            (Some(51), Some(9))
+        );
+        assert!(events.iter().any(|event| matches!(event, ModelClientStreamEvent::Token { content } if content == "\npartial  \n")));
+        assert!(!events.iter().any(|event| matches!(
+            event,
+            ModelClientStreamEvent::ToolCallReady { .. }
+                | ModelClientStreamEvent::Done { .. }
+                | ModelClientStreamEvent::ReplaceContent { .. }
+        )));
+        assert_eq!(transport.take_requests().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn anthropic_malformed_text_and_arguments_keep_known_usage() {
+    for (block, delta) in [
+        (
+            json!({"type":"text","text":17}),
+            json!({"type":"text_delta","text":17}),
+        ),
+        (
+            json!({"type":"tool_use","id":"tool","name":"read","input":17}),
+            json!({"type":"input_json_delta","partial_json":17}),
+        ),
+    ] {
+        for streaming in [false, true] {
+            let usage = json!({"input_tokens":11,"output_tokens":7});
+            let response = JsonHttpResponse {
+                timings: None,
+                status_code: 200,
+                headers: HashMap::new(),
+                body_json:
+                    json!({"id":"bad","stop_reason":"end_turn","content":[block],"usage":usage})
+                        .to_string(),
+            };
+            let frames = [
+                json!({"type":"message_start","message":{"id":"bad","usage":usage}}).to_string(),
+                json!({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"tool","name":"read","input":{}}}).to_string(),
+                json!({"type":"content_block_delta","index":0,"delta":delta}).to_string(),
+                json!({"type":"message_delta","delta":{"stop_reason":"end_turn"}}).to_string(),
+                json!({"type":"message_stop"}).to_string(),
+            ];
+            let transport = if streaming {
+                MockJsonHttpTransport::with_sse(
+                    Ok(response),
+                    frames.iter().map(String::as_str).collect(),
+                )
+            } else {
+                MockJsonHttpTransport::with_response(Ok(response))
+            };
+            let client = AnthropicMessagesModelClient::new(anthropic_test_registry(), &transport);
+            let mut events = Vec::new();
+            let request = build_anthropic_request();
+            let result = if streaming {
+                client
+                    .generate_stream(&request, &mut |event| events.push(event))
+                    .await
+            } else {
+                client.generate(&request).await
+            };
+            let error = result.unwrap_err();
+            assert_eq!(error.kind, ModelClientErrorKind::InvalidResponse);
+            assert_eq!(error.usage.unwrap().output_tokens, Some(7));
+            assert!(!error.retryable);
+            assert!(!events.iter().any(|event| matches!(
+                event,
+                ModelClientStreamEvent::ToolCallReady { .. } | ModelClientStreamEvent::Done { .. }
+            )));
+        }
+    }
+}
+
+#[tokio::test]
 async fn anthropic_stream_output_limit_preserves_complete_tool_identity_without_ready() {
     let raw_args = r#"{"path":"unfinished"#;
     let transport = MockJsonHttpTransport::with_sse(

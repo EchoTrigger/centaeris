@@ -151,7 +151,7 @@ impl<T: JsonHttpTransport> AnthropicMessagesModelClient<T> {
             extract_anthropic_tool_calls(parsed.content.as_slice()).map_err(attach_usage)?;
         validate_provider_tool_call_arguments("anthropic-messages", &tool_calls)
             .map_err(attach_usage)?;
-        let content = extract_anthropic_text(parsed.content.as_slice());
+        let content = extract_anthropic_text(&parsed.content).map_err(attach_usage)?;
         validate_anthropic_final_answer(finish, &content, !tool_calls.is_empty())
             .map_err(attach_usage)?;
         let input_tokens = usage.and_then(anthropic_input_tokens);
@@ -162,7 +162,8 @@ impl<T: JsonHttpTransport> AnthropicMessagesModelClient<T> {
                 tool_calls,
                 continuation_reasoning_content: preserve_content_blocks
                     .then(|| serde_json::to_string(&raw_content).expect("valid content blocks")),
-                reasoning_content: extract_anthropic_reasoning(parsed.content.as_slice())?,
+                reasoning_content: extract_anthropic_reasoning(&parsed.content)
+                    .map_err(attach_usage)?,
                 input_tokens,
                 total_tokens: input_tokens
                     .and_then(|input| input.checked_add(usage?.output_tokens?)),
@@ -256,7 +257,9 @@ impl<T: JsonHttpTransport> ModelClient for AnthropicMessagesModelClient<T> {
                         Err(error) => {
                             return SseAttemptProgress {
                                 terminal: true,
-                                terminal_error: Some(error),
+                                terminal_error: Some(error.with_usage(anthropic_provider_usage(
+                                    stream_state.usage.as_ref(),
+                                ))),
                                 ..Default::default()
                             };
                         }
@@ -303,6 +306,8 @@ impl<T: JsonHttpTransport> ModelClient for AnthropicMessagesModelClient<T> {
                             }
                             AnthropicMessagesStreamUpdate::Done { finish_reason } => {
                                 progress.terminal = true;
+                                progress.stop_after_frame =
+                                    finish_reason.as_deref() == Some("max_tokens");
                                 progress.terminal_error =
                                     reject_anthropic_stop_reason(finish_reason.as_deref())
                                         .err()
@@ -696,7 +701,7 @@ pub(super) fn minimax_replayed_thinking_bytes(
         .iter()
         .filter(|block| block.get("type").and_then(Value::as_str) == Some("thinking"))
         .try_fold(0usize, |bytes, block| {
-            anthropic_thinking_text(block).map(|text| bytes.saturating_add(text.len()))
+            anthropic_string(block, "thinking").map(|text| bytes.saturating_add(text.len()))
         })
         .map(Some)
 }
@@ -842,12 +847,7 @@ impl AnthropicMessagesStreamState {
                 self.content_blocks_by_index
                     .insert(index as usize, content_block.clone());
                 if content_block.get("type").and_then(Value::as_str) == Some("text") {
-                    let text = content_block
-                        .get("text")
-                        .and_then(Value::as_str)
-                        .ok_or_else(|| {
-                            ModelClientError::invalid_response("anthropic text block is invalid")
-                        })?;
+                    let text = anthropic_string(content_block, "text")?;
                     self.content.push_str(text);
                     return Ok(if text.is_empty() {
                         Vec::new()
@@ -858,7 +858,7 @@ impl AnthropicMessagesStreamState {
                     });
                 }
                 if content_block.get("type").and_then(Value::as_str) == Some("thinking") {
-                    let text = anthropic_thinking_text(content_block)?;
+                    let text = anthropic_string(content_block, "thinking")?;
                     self.reasoning_by_index
                         .insert(index as usize, text.to_string());
                     return Ok(Vec::new());
@@ -866,6 +866,7 @@ impl AnthropicMessagesStreamState {
                 if content_block.get("type").and_then(Value::as_str) != Some("tool_use") {
                     return Ok(Vec::new());
                 }
+                let input = anthropic_tool_input(content_block)?;
                 let state = self.tool_calls_by_index.entry(index as usize).or_default();
                 state.id = content_block
                     .get("id")
@@ -875,9 +876,8 @@ impl AnthropicMessagesStreamState {
                     .get("name")
                     .and_then(Value::as_str)
                     .map(ToString::to_string);
-                if let Some(input) = content_block
-                    .get("input")
-                    .filter(|value| value.as_object().is_some_and(|object| !object.is_empty()))
+                if let Some(input) =
+                    input.filter(|input| input.as_object().is_some_and(|object| !object.is_empty()))
                 {
                     state.input_json = normalize_tool_arguments_value(input);
                 }
@@ -904,7 +904,7 @@ impl AnthropicMessagesStreamState {
                 match delta_type {
                     "thinking_delta" => {
                         let index = parsed.get("index").and_then(Value::as_u64);
-                        let text = anthropic_thinking_text(delta.expect("thinking delta"))?;
+                        let text = anthropic_string(delta.expect("thinking delta"), "thinking")?;
                         let accumulated = index
                             .and_then(|index| self.reasoning_by_index.get_mut(&(index as usize)))
                             .ok_or_else(|| {
@@ -940,10 +940,7 @@ impl AnthropicMessagesStreamState {
                         Vec::new()
                     }
                     "text_delta" => {
-                        let text = delta
-                            .and_then(|item| item.get("text"))
-                            .and_then(Value::as_str)
-                            .unwrap_or_default();
+                        let text = anthropic_string(delta.expect("text delta"), "text")?;
                         if text.is_empty() {
                             Vec::new()
                         } else {
@@ -966,10 +963,8 @@ impl AnthropicMessagesStreamState {
                         let Some(index) = parsed.get("index").and_then(Value::as_u64) else {
                             return Ok(Vec::new());
                         };
-                        let partial_json = delta
-                            .and_then(|item| item.get("partial_json"))
-                            .and_then(Value::as_str)
-                            .unwrap_or_default();
+                        let partial_json =
+                            anthropic_string(delta.expect("tool arguments delta"), "partial_json")?;
                         self.tool_calls_by_index
                             .entry(index as usize)
                             .or_default()
@@ -1008,7 +1003,13 @@ impl AnthropicMessagesStreamState {
                         self.usage = Some(usage);
                     }
                 }
-                Vec::new()
+                if self.stop_reason.as_deref() == Some("max_tokens") {
+                    vec![AnthropicMessagesStreamUpdate::Done {
+                        finish_reason: self.stop_reason.clone(),
+                    }]
+                } else {
+                    Vec::new()
+                }
             }
             "message_stop" => vec![AnthropicMessagesStreamUpdate::Done {
                 finish_reason: self.stop_reason.clone(),
@@ -1096,17 +1097,22 @@ impl AnthropicMessagesStreamState {
     }
 }
 
-fn anthropic_thinking_text(block: &Value) -> Result<&str, ModelClientError> {
-    block
-        .get("thinking")
-        .and_then(Value::as_str)
-        .ok_or_else(|| {
-            ModelClientError::new(
-                ModelClientErrorKind::Provider,
-                "anthropic thinking text is invalid",
-                false,
-            )
-        })
+fn anthropic_string<'a>(item: &'a Value, field: &str) -> Result<&'a str, ModelClientError> {
+    item.get(field).and_then(Value::as_str).ok_or_else(|| {
+        ModelClientError::invalid_response(format!(
+            "anthropic response field {field} is not a string"
+        ))
+    })
+}
+
+fn anthropic_tool_input(item: &Value) -> Result<Option<&Value>, ModelClientError> {
+    let input = item.get("input");
+    if input.is_some_and(|input| !input.is_object()) {
+        return Err(ModelClientError::invalid_response(
+            "anthropic tool input is not an object",
+        ));
+    }
+    Ok(input)
 }
 
 fn extract_anthropic_reasoning(content: &[Value]) -> Result<Option<String>, ModelClientError> {
@@ -1115,7 +1121,7 @@ fn extract_anthropic_reasoning(content: &[Value]) -> Result<Option<String>, Mode
         .iter()
         .filter(|block| block.get("type").and_then(Value::as_str) == Some("thinking"))
     {
-        let text = anthropic_thinking_text(block)?;
+        let text = anthropic_string(block, "thinking")?;
         if !text.is_empty() {
             parts.push(text);
         }
@@ -1123,13 +1129,13 @@ fn extract_anthropic_reasoning(content: &[Value]) -> Result<Option<String>, Mode
     Ok((!parts.is_empty()).then(|| parts.join("\n")))
 }
 
-pub(super) fn extract_anthropic_text(content: &[Value]) -> String {
-    content
+fn extract_anthropic_text(content: &[Value]) -> Result<String, ModelClientError> {
+    let parts = content
         .iter()
         .filter(|item| item.get("type").and_then(Value::as_str) == Some("text"))
-        .filter_map(|item| item.get("text").and_then(Value::as_str))
-        .collect::<Vec<_>>()
-        .join("\n")
+        .map(|item| anthropic_string(item, "text"))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(parts.join("\n"))
 }
 
 pub(super) fn extract_anthropic_tool_calls(
@@ -1147,8 +1153,7 @@ pub(super) fn extract_anthropic_tool_calls(
             Ok(ToolCallEnvelope {
                 id,
                 name,
-                args_json: item
-                    .get("input")
+                args_json: anthropic_tool_input(item)?
                     .map(normalize_tool_arguments_value)
                     .unwrap_or_else(|| "{}".to_string()),
             })
