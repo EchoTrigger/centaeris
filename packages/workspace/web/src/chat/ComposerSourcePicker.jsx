@@ -72,8 +72,7 @@ export function ComposerSourcePicker({ catalog, ids, disabled, onChange }) {
   return <div className="workspaceComposerPicker workspaceComposerSourcePicker">
     <Popover.Root open={open && !disabled} onOpenChange={handleOpenChange}>
       <Popover.Trigger className="workspaceComposerPickerTrigger" type="button" name="workspaceSources" disabled={disabled}
-        aria-label={t("composerSources.label")} aria-describedby={ids.length ? countId : undefined}
-        title={t("composerSources.label")}>
+        aria-label={t("composerSources.label")} aria-describedby={ids.length ? countId : undefined}>
         <span>{t("composerSources.shortLabel")}</span>
         {ids.length > 0 && <span className="workspaceComposerSourceCount" aria-hidden="true">{ids.length}</span>}
       </Popover.Trigger>
