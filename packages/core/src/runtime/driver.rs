@@ -31,8 +31,9 @@ pub enum TurnInput {
     ToolContinuation {
         objective: String,
     },
-    CompletionDeliveryRepair {
+    RestoredUserContext {
         objective: String,
+        message_id: String,
     },
     AnswerNow {
         message: String,
@@ -48,7 +49,7 @@ impl TurnInput {
             Self::UserMessage(message)
             | Self::UserMessageBatch { message, .. }
             | Self::TurnSupplement { message, .. } => message,
-            Self::ToolContinuation { objective } | Self::CompletionDeliveryRepair { objective } => {
+            Self::ToolContinuation { objective } | Self::RestoredUserContext { objective, .. } => {
                 objective
             }
             Self::AnswerNow { message, .. } => message,
@@ -63,7 +64,7 @@ impl TurnInput {
             | Self::TurnSupplement { message, .. } => Some(message),
             Self::AnswerNow { message, .. } => Some(message),
             Self::ToolContinuation { .. }
-            | Self::CompletionDeliveryRepair { .. }
+            | Self::RestoredUserContext { .. }
             | Self::HostEvent(_) => None,
         }
     }
@@ -73,8 +74,9 @@ impl TurnInput {
             Self::UserMessage(_) | Self::UserMessageBatch { .. } => MESSAGE_SEMANTIC_USER_REQUEST,
             Self::HostEvent(_) => crate::session::host_event_input::HOST_EVENT_SEMANTIC_KIND,
             Self::TurnSupplement { .. } => MESSAGE_SEMANTIC_TURN_SUPPLEMENT,
-            Self::ToolContinuation { .. } => MESSAGE_SEMANTIC_TOOL_CONTINUATION,
-            Self::CompletionDeliveryRepair { .. } => "completion_delivery_repair",
+            Self::ToolContinuation { .. } | Self::RestoredUserContext { .. } => {
+                MESSAGE_SEMANTIC_TOOL_CONTINUATION
+            }
             Self::AnswerNow { .. } => MESSAGE_SEMANTIC_ANSWER_NOW,
         }
     }
@@ -899,10 +901,6 @@ pub enum ModelObservationV1 {
     /// rather than admission or a queue acknowledgement, establishes uptake.
     InputUptake {
         input_ids: Vec<String>,
-    },
-    /// Operational delivery state bound to this canonical main request.
-    RequiredCompletionDelivery {
-        state: RequiredCompletionDeliveryV1,
     },
 }
 

@@ -3727,20 +3727,21 @@ mod tests {
     }
 
     #[test]
-    fn model_request_completion_delivery_storage_round_trips_core_state() {
-        let observation = centaeris_core::runtime::ModelObservationV1::RequiredCompletionDelivery {
-            state: centaeris_core::runtime::contracts::RequiredCompletionDeliveryV1 {
-                schema: "runtime.completion_delivery.v1".into(),
-                agent_run_id: "agent_run_delivery".into(),
-                authorization_digest: format!("sha256:{}", "a".repeat(64)),
-                tool_name: "send_message".into(),
-                input_key: format!("sha256:{}", "b".repeat(64)),
-                turn_ids: vec!["turn_delivery".into()],
-                delivered_call_id: None,
-                repair_attempted: false,
-                draft: None,
-            },
-        };
+    fn model_request_legacy_completion_delivery_storage_preserves_historical_bytes() {
+        let observation = json!({
+            "kind": "required_completion_delivery",
+            "state": {
+                "schema": "runtime.completion_delivery.v1",
+                "agentRunId": "agent_run_delivery",
+                "authorizationDigest": format!("sha256:{}", "a".repeat(64)),
+                "toolName": "send_message",
+                "inputKey": format!("sha256:{}", "b".repeat(64)),
+                "turnIds": ["turn_delivery"],
+                "deliveredCallId": null,
+                "repairAttempted": false,
+                "draft": null
+            }
+        });
         let mut stored = json!({"type":"model_request_started", "sessionId":"session_1",
             "payload":{"purpose":"main", "requestId":"request_delivery", "observations":[observation]}});
         let original = stored.clone();

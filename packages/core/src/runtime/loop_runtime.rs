@@ -2056,12 +2056,6 @@ impl<
                 ) {
                     // Recovery strategy is explicitly configured to continue after wait states.
                 } else if resumed_continuation == QueryContinuation::CompleteTerminalTool {
-                    self.require_completion_delivery_before_terminal(
-                        &session_id,
-                        agent_run_identity.as_ref(),
-                        tool_safe_point,
-                        &runtime_scope,
-                    )?;
                     if let Some(control) = turn_control {
                         collect_turn_control_inputs(
                             control.take_pending_or_close(next_turn_id.as_str())?,
@@ -2170,24 +2164,13 @@ impl<
                     )?;
                 }
                 if let (Some(session), Some(ids)) = (&recovery_session, &prepared_ids) {
-                    if ids.is_empty()
-                        && self.completion_delivery_repair_pending(
-                            &session_id,
-                            agent_run_identity.as_ref(),
-                        )?
-                    {
-                        TurnInput::CompletionDeliveryRepair {
-                            objective: root_user_message.clone(),
-                        }
-                    } else {
-                        restore_prepared_input(
-                            session,
-                            &turn_id,
-                            &initial_input,
-                            ids,
-                            &mut next_turn_supplements,
-                        )?
-                    }
+                    restore_prepared_input(
+                        session,
+                        &turn_id,
+                        &initial_input,
+                        ids,
+                        &mut next_turn_supplements,
+                    )?
                 } else {
                     let mut input = initial_input.turn_input();
                     merge_user_input_batch(&mut input, &mut next_turn_supplements, &mut input_ids);
@@ -2232,12 +2215,6 @@ impl<
                 TurnInput::turn_supplement(std::mem::take(&mut next_turn_supplements))
             } else if let Some(input) = next_host_events.first() {
                 TurnInput::HostEvent(input.clone())
-            } else if self
-                .completion_delivery_repair_pending(&session_id, agent_run_identity.as_ref())?
-            {
-                TurnInput::CompletionDeliveryRepair {
-                    objective: root_user_message.clone(),
-                }
             } else {
                 TurnInput::ToolContinuation {
                     objective: root_user_message.clone(),
@@ -2329,15 +2306,6 @@ impl<
                 refresh_session_context_window(&mut session);
                 self.session_manager.save_session_owned(session)?;
             }
-            self.prepare_completion_delivery(
-                &session_id,
-                &turn_id,
-                &input,
-                agent_run_identity.as_ref(),
-                &mut generate_req,
-                tool_safe_point,
-                &runtime_scope,
-            )?;
             let (
                 turn_req_result,
                 context_token_estimate,
@@ -2478,15 +2446,8 @@ impl<
                                 return Err(message);
                             }
                         };
-                        self.prepare_completion_delivery(
-                            &session_id,
-                            &turn_id,
-                            &input,
-                            agent_run_identity.as_ref(),
-                            &mut generate_req,
-                            tool_safe_point,
-                            &runtime_scope,
-                        )?;
+                        // The first attempt already durably observed its input membership.
+                        // Recovery changes context, not input admission or queue ownership.
                         continue;
                     }
                 }
@@ -2556,23 +2517,6 @@ impl<
                 ));
             }
 
-            if turn_req.generate_result.tool_calls.is_empty()
-                && self.repair_undelivered_final(
-                    &session_id,
-                    agent_run_identity.as_ref(),
-                    &turn_req.generate_result.content,
-                    &runtime_scope,
-                )?
-            {
-                if let Some(sink) = stream_sink.as_deref_mut() {
-                    sink(TurnUpdate::ReplaceContent {
-                        session_id: session_id.clone(),
-                        turn_id: turn_id.clone(),
-                        content: String::new(),
-                    });
-                }
-                continue;
-            }
             let mut satisfied_by_final = None;
             if turn_req.generate_result.tool_calls.is_empty() {
                 if let Some(control) = turn_control {
@@ -2703,12 +2647,6 @@ impl<
                     continue;
                 }
                 if matches!(continuation, QueryContinuation::CompleteTerminalTool) {
-                    self.require_completion_delivery_before_terminal(
-                        &session_id,
-                        agent_run_identity.as_ref(),
-                        tool_safe_point,
-                        &runtime_scope,
-                    )?;
                     if let Some(control) = turn_control {
                         collect_turn_control_inputs(
                             control.take_pending_or_close(next_turn_id.as_str())?,
@@ -2950,7 +2888,7 @@ fn merge_user_input_batch(
             supplement_ids.extend_from_slice(batch.supplement_ids());
             attachments.extend_from_slice(batch.attachments());
         }
-        TurnInput::ToolContinuation { .. } | TurnInput::CompletionDeliveryRepair { .. } => {
+        TurnInput::ToolContinuation { .. } | TurnInput::RestoredUserContext { .. } => {
             *input = batch
         }
         _ => unreachable!("ineligible batch inputs checked above"),
@@ -3006,20 +2944,28 @@ pub(super) fn restore_prepared_input(
             }
         }
     }
-    // A committed tool continuation has no incoming input batch or driver user
-    // message. Its current context already contains the completed tool result.
-    if input_ids.is_empty()
-        && session.context_window.last().is_some_and(|message| {
-            message.role == MessageRole::Tool
-                && matches!(
-                    session.model_semantics.get(&message.message_id),
-                    Some(ModelMessageSemanticsV1::ToolResult { .. })
-                )
-        })
-    {
-        return Ok(TurnInput::ToolContinuation {
-            objective: initial.turn_input().objective().to_owned(),
-        });
+    if input_ids.is_empty() {
+        if let Some(tail) = session
+            .context_window
+            .iter()
+            .rev()
+            .find(|message| message.role != MessageRole::System)
+        {
+            if matches!(
+                session.model_semantics.get(&tail.message_id),
+                Some(ModelMessageSemanticsV1::ToolResult { .. })
+            ) {
+                return Ok(TurnInput::ToolContinuation {
+                    objective: initial.turn_input().objective().to_owned(),
+                });
+            }
+            if crate::runtime::context_window::is_reliable_tool_chain_user_anchor(tail) {
+                return Ok(TurnInput::RestoredUserContext {
+                    objective: initial.turn_input().objective().to_owned(),
+                    message_id: tail.message_id.clone(),
+                });
+            }
+        }
     }
     Err("turn_input_prepared_message_missing".into())
 }

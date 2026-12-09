@@ -37,9 +37,11 @@ use crate::source::{SourceAssociationV1, SourceIdentityV1, SourceLineRangeV1};
 use crate::tool::layer::ToolResultState;
 use crate::tool::ModelToolChoice;
 
+mod model_observation_history;
 mod reasoning;
 mod wire;
 
+pub(crate) use model_observation_history::retire_snapshot_state;
 pub use wire::{
     parse_manifest, parse_wire_record, wire_record_value, SessionManifestV1, SessionProtocolError,
     SessionProtocolErrorKind, SESSION_MANIFEST_SCHEMA_VERSION, SESSION_PROTOCOL_MAJOR,
@@ -2526,19 +2528,13 @@ fn restore_active_runtime_snapshot(
 
     let tail_start = if let Some(request_index) = latest_context_index {
         let request = &active[request_index];
-        let field = if request.event_type == SessionRecordType::Compaction {
-            "contextObservations"
+        let observations = if request.event_type == SessionRecordType::Compaction {
+            serde_json::from_value(request.payload["contextObservations"].clone()).map_err(
+                |error| format!("decode Session compaction observations failed: {error}"),
+            )?
         } else {
-            "observations"
+            model_observation_history::decode_request(request)?
         };
-        let observations = serde_json::from_value::<Vec<ModelObservationV1>>(
-            request
-                .payload
-                .get(field)
-                .expect("validated context observations")
-                .clone(),
-        )
-        .map_err(|error| format!("decode Session model observations failed: {error}"))?;
         let observed_messages = observations
             .iter()
             .filter_map(|observation| match observation {
@@ -4051,17 +4047,6 @@ fn validate_model_observation(
     event: &SessionLogRecord,
 ) -> Result<(), String> {
     match observation {
-        ModelObservationV1::RequiredCompletionDelivery { state } => {
-            state.validate()?;
-            if event.agent_run_id.as_deref() != Some(state.agent_run_id.as_str())
-                || !state
-                    .turn_ids
-                    .iter()
-                    .any(|id| event.turn_id.as_deref() == Some(id.as_str()))
-            {
-                return Err("completion_tool_delivery_observation_owner_mismatch".into());
-            }
-        }
         ModelObservationV1::InputUptake { input_ids } => {
             crate::runtime::validate_input_uptake_ids(input_ids)?;
         }
@@ -4178,20 +4163,7 @@ fn validate_model_request_started(event: &SessionLogRecord) -> Result<(), String
             event.event_id
         ));
     }
-    let observations = serde_json::from_value::<Vec<ModelObservationV1>>(
-        payload.get("observations").cloned().ok_or_else(|| {
-            format!(
-                "session.event.v1 {} payload.observations is required",
-                event.event_id
-            )
-        })?,
-    )
-    .map_err(|error| {
-        format!(
-            "session.event.v1 {} payload.observations is invalid: {error}",
-            event.event_id
-        )
-    })?;
+    let observations = model_observation_history::decode_request(event)?;
     for observation in &observations {
         validate_model_observation(observation, event)?;
     }
@@ -4210,15 +4182,10 @@ fn validate_model_request_started(event: &SessionLogRecord) -> Result<(), String
         let mut system_prompts = 0;
         let mut tool_catalogs = 0;
         let mut input_uptakes = 0;
-        let mut completion_deliveries = 0;
         for observation in &observations {
             let rank = match observation {
                 ModelObservationV1::InputUptake { .. } => {
                     input_uptakes += 1;
-                    5
-                }
-                ModelObservationV1::RequiredCompletionDelivery { .. } => {
-                    completion_deliveries += 1;
                     4
                 }
                 ModelObservationV1::SystemPrompt { .. } => {
@@ -4238,12 +4205,7 @@ fn validate_model_request_started(event: &SessionLogRecord) -> Result<(), String
                     ));
                 }
             };
-            if rank < last_rank
-                || system_prompts > 1
-                || tool_catalogs > 1
-                || input_uptakes > 1
-                || completion_deliveries > 1
-            {
+            if rank < last_rank || system_prompts > 1 || tool_catalogs > 1 || input_uptakes > 1 {
                 return Err(format!(
                     "session.event.v1 {} model observations are not canonical",
                     event.event_id

@@ -282,6 +282,7 @@ pub fn prepare_session_snapshot_state_write(
     if let Some(anchor) = &snapshot.history.prompt_usage_anchor {
         anchor.validate()?;
     }
+    super::retire_snapshot_state(&mut snapshot)?;
     let previous = snapshot
         .history
         .retained_entries

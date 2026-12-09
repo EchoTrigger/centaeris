@@ -213,8 +213,8 @@ current source authorization and do not use this execution-image store.
 
 ## Backup
 
-Runtime store schema v5 adds the Core `required_completion_delivery` observation
-kind. Opening an intact v4 store performs a forward migration under an exclusive
+Runtime store schema v5 retains the historical `required_completion_delivery`
+observation kind for archived requests. Opening an intact v4 store performs a forward migration under an exclusive
 migration-ledger lock, retaining its records and checkpoint attachments. The
 complete v4 table, index and constraint shape is checked before any write; unknown
 versions or drift fail. Back up and stop old Runtime writers before upgrading.

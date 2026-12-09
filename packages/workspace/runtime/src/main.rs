@@ -5497,12 +5497,7 @@ fn public_agent_failure_reason<'a>(internal_error: &'a str, transition_reason: &
     if let Some(reason) = centaeris_core::runtime::terminal_provider_reason(internal_error) {
         return reason;
     }
-    if api_model_client::hosted_model_failure(internal_error).is_some()
-        || matches!(
-            internal_error,
-            "completion_tool_delivery_required" | "completion_delivery_repair_prompt_too_large"
-        )
-    {
+    if api_model_client::hosted_model_failure(internal_error).is_some() {
         internal_error
     } else {
         transition_reason
@@ -7437,10 +7432,6 @@ mod tests {
             config.model_max_output_tokens,
             start.model_max_output_tokens
         );
-        assert!(config.required_completion_tool.is_none());
-        assert!(hosted_agent_runtime_config(&start)
-            .required_completion_tool
-            .is_none());
     }
 
     #[test]
@@ -9321,24 +9312,7 @@ mod tests {
     }
 
     #[test]
-    fn completion_delivery_failures_retain_explicit_code_in_public_failed_event() {
-        for code in [
-            "completion_tool_delivery_required",
-            "completion_delivery_repair_prompt_too_large",
-        ] {
-            let start = agent_run_start();
-            let mut state = agent_run_session_state(&start);
-            started_session_records(&start, &mut state, 1).unwrap();
-            let events = failed_session_records(
-                &start,
-                public_agent_failure_reason(code, "core_run_failed"),
-                &AssistantTextProjection::default(),
-                &mut state,
-                2,
-            )
-            .unwrap();
-            assert_eq!(events.last().unwrap().event.payload["reasonType"], code);
-        }
+    fn core_failure_does_not_expose_arbitrary_internal_text() {
         assert_eq!(
             public_agent_failure_reason("private arbitrary internal text", "core_run_failed"),
             "core_run_failed"

@@ -250,7 +250,6 @@ pub(super) struct ModelControlFacts {
     context_overflow_run_id: Option<String>,
     committed_by_run: BTreeMap<String, std::collections::BTreeSet<String>>,
     by_turn: HashMap<(String, String), Vec<String>>,
-    delivery: Option<(crate::runtime::RequiredCompletionDeliveryV1, String, String)>,
     pub(super) legacy_fork_user_inputs: HashMap<String, String>,
     pub(super) replaced_fork_prompt_context: HashSet<String>,
     fork_supplement_drivers: HashMap<String, String>,
@@ -273,41 +272,24 @@ impl ModelControlFacts {
         }
         let run = required_event_agent_run_id(record)?;
         let turn = required_event_turn_id(record)?;
-        let observations: Vec<ModelObservationV1> =
-            serde_json::from_value(record.payload["observations"].clone())
-                .map_err(|error| format!("decode Session model observations failed: {error}"))?;
+        let observations = super::model_observation_history::decode_request(record)?;
         if let Some(projection) =
             projection.filter(|_| super::fork::is_fork_inherited_event_id(&record.event_id))
         {
             self.capture_fork_observation_origins(record, &run, &turn, projection, &observations);
         }
         for observation in observations {
-            match observation {
-                ModelObservationV1::InputUptake { input_ids } => {
-                    self.committed_by_run
-                        .entry(run.clone())
-                        .or_default()
-                        .extend(input_ids.iter().cloned());
-                    let ids = self.by_turn.entry((run.clone(), turn.clone())).or_default();
-                    for id in input_ids {
-                        if !ids.contains(&id) {
-                            ids.push(id);
-                        }
+            if let ModelObservationV1::InputUptake { input_ids } = observation {
+                self.committed_by_run
+                    .entry(run.clone())
+                    .or_default()
+                    .extend(input_ids.iter().cloned());
+                let ids = self.by_turn.entry((run.clone(), turn.clone())).or_default();
+                for id in input_ids {
+                    if !ids.contains(&id) {
+                        ids.push(id);
                     }
                 }
-                ModelObservationV1::RequiredCompletionDelivery { state } => {
-                    // Invoke the existing owner/state contract before retiring an
-                    // older observation; invalid intermediate states still fail.
-                    let mut scratch = SessionStateSnapshot::new(String::new(), 0);
-                    crate::runtime::completion_delivery::restore_observation(
-                        &mut scratch,
-                        &state,
-                        &run,
-                        &turn,
-                    )?;
-                    self.delivery = Some((state, run.clone(), turn.clone()));
-                }
-                _ => {}
             }
         }
         Ok(())
@@ -539,9 +521,6 @@ impl ModelControlFacts {
                 crate::runtime::keys::metadata::CONTEXT_OVERFLOW_RUN_ID.into(),
                 run.clone(),
             );
-        }
-        if let Some((state, run, turn)) = &self.delivery {
-            crate::runtime::completion_delivery::restore_observation(snapshot, state, run, turn)?;
         }
         for (run, ids) in &self.committed_by_run {
             turn_input::recovery::record_committed(

@@ -307,12 +307,17 @@ observation records do not exist.
 
 Main observations are in canonical groups: at most one `system_prompt`, then
 zero or more `message`, then zero or more `input_image`, then at most one
-`tool_catalog`, then at most one `required_completion_delivery`, then at most one `input_uptake` with a non-empty, unique,
-ordered `inputIds` list. A compaction request contains exactly one `compaction_prompt`
+`tool_catalog`, then at most one `input_uptake` with a non-empty, unique, ordered
+`inputIds` list. A compaction request contains exactly one `compaction_prompt`
 observation, uses `toolChoice: {"type":"none"}`, and has no tool catalog.
 Observation unions and their nested message, image, and tool-definition shapes
 are the strict v1 types in `packages/core/src/runtime/driver.rs` and
 `packages/core/src/model/prepared_prompt.rs`.
+
+Archived requests can contain one `required_completion_delivery` observation
+after the catalog and before input uptake. Session recovery validates the
+observation and reconstructs the conversation from its messages and receipts.
+The recorded request remains available in history.
 
 An identified initial input and queued active inputs enter `input_uptake` only
 on the main request that incorporates them. An initial item also returned by

@@ -39,7 +39,6 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 mod active_input_tests;
-mod completion_delivery_tests;
 mod host_event_tests;
 mod prompt_compaction_attempt_tests;
 mod prompt_compaction_live_chain_tests;

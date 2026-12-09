@@ -923,17 +923,13 @@ impl<
                 session.context_window.as_slice(),
                 match input {
                     TurnInput::HostEvent(input) => Some(input.chat_message(session_id, now_ms())?),
-                    TurnInput::CompletionDeliveryRepair { .. } => Some(
+                    TurnInput::RestoredUserContext { message_id, .. } => Some(
                         session
                             .context_window
                             .iter()
-                            .rfind(|message| {
-                                crate::runtime::context_window::is_reliable_tool_chain_user_anchor(
-                                    message,
-                                )
-                            })
+                            .find(|message| message.message_id == *message_id)
                             .cloned()
-                            .ok_or("completion_delivery_user_anchor_missing")?,
+                            .ok_or("prepared_user_context_anchor_missing")?,
                     ),
                     _ => input.user_message().map(|message| {
                         build_input_user_message(session_id, turn_id, input, message)

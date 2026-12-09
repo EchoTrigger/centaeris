@@ -69,7 +69,6 @@ impl ProcessProfile {
         config.max_recovery_attempts = 0;
         config.auto_continue_after_resume_wait = false;
         config.allowed_tools = Some(Vec::new());
-        config.required_completion_tool = None;
     }
     pub(crate) fn validate_workspace(self, cwd: &Path) -> Result<(), String> {
         if !self.is_single() {
