@@ -4166,13 +4166,13 @@ fn execute_agent_run(
                     &terminal_lease_fence,
                 );
             }
-            let mut completed_sequence = sequence_guard(&session_record_sequence)?.clone();
-            let completed_events = match completed_session_records(
+            let mut prepared_sequence = sequence_guard(&session_record_sequence)?.clone();
+            let prepared_events = match pending_completion_session_records(
                 &agent_run_start,
                 Some(resolved_inputs.as_ref()),
                 &*assistant_text_guard(&assistant_text)?,
                 &response,
-                &mut completed_sequence,
+                &mut prepared_sequence,
                 now_ms()?,
             ) {
                 Ok(events) => events,
@@ -4199,22 +4199,16 @@ fn execute_agent_run(
                 &agent_run_identity,
                 &response,
             )?;
-            let assistant_index = completed_events
-                .iter()
-                .position(|record| record.event.event_type == SessionRecordType::AssistantMessage)
-                .ok_or("completed AgentRun has no final assistant record")?;
-            let (prepared_events, terminal_events) = completed_events.split_at(assistant_index + 1);
             let mut prepared_snapshot = final_turn.session_snapshot.clone();
             prepared_snapshot.completed_turn = Some(projection);
             // A workspace commit can succeed without returning a receipt. Publish its
             // recovery marker and exact reply together before asking the Host to commit.
             let receipt = session_log.append_prepared_completion_with_source_snapshot(
                 &agent_run_start.agent_run_id,
-                prepared_events,
+                &prepared_events,
                 &terminal_lease_fence,
                 prepared_snapshot,
             )?;
-            let mut prepared_sequence = sequence_guard(&session_record_sequence)?.clone();
             accept_session_commit(
                 &mut prepared_sequence,
                 &mut *session_stream_guard(&session_stream)?,
@@ -4272,13 +4266,15 @@ fn execute_agent_run(
                 .last_turn
                 .ok_or("completed AgentRun has no final Session snapshot")?
                 .session_snapshot;
+            let mut completed_sequence = sequence_guard(&session_record_sequence)?.clone();
+            let terminal_events =
+                completed_terminal_records(&agent_run_start, &mut completed_sequence, now_ms()?)?;
             let receipt = session_log.append_terminal_with_source_snapshot(
                 &agent_run_start.agent_run_id,
-                terminal_events,
+                &terminal_events,
                 &terminal_lease_fence,
                 final_snapshot,
             )?;
-            let mut completed_sequence = sequence_guard(&session_record_sequence)?.clone();
             accept_session_commit(
                 &mut completed_sequence,
                 &mut *session_stream_guard(&session_stream)?,
@@ -5316,6 +5312,9 @@ fn pending_completion_session_records(
     sequence: &mut AgentRunSessionState,
     created_at_ms: i64,
 ) -> Result<Vec<SequencedSessionRecord>, String> {
+    if assistant_text.terminal_text().trim().is_empty() {
+        return Err("final assistant text is required".to_string());
+    }
     let mut records = tool_session_records(
         agent_run_start,
         resolved_inputs,
@@ -5333,6 +5332,7 @@ fn pending_completion_session_records(
     Ok(records)
 }
 
+#[cfg(test)]
 fn completed_session_records(
     agent_run_start: &AgentRunStart,
     resolved_inputs: Option<&ResolvedInputState>,
@@ -5341,9 +5341,6 @@ fn completed_session_records(
     sequence: &mut AgentRunSessionState,
     created_at_ms: i64,
 ) -> Result<Vec<SequencedSessionRecord>, String> {
-    if assistant_text.terminal_text().trim().is_empty() {
-        return Err("final assistant text is required".to_string());
-    }
     let mut events = pending_completion_session_records(
         agent_run_start,
         resolved_inputs,
@@ -5352,6 +5349,20 @@ fn completed_session_records(
         sequence,
         created_at_ms,
     )?;
+    events.extend(completed_terminal_records(
+        agent_run_start,
+        sequence,
+        created_at_ms,
+    )?);
+    Ok(events)
+}
+
+fn completed_terminal_records(
+    agent_run_start: &AgentRunStart,
+    sequence: &mut AgentRunSessionState,
+    created_at_ms: i64,
+) -> Result<Vec<SequencedSessionRecord>, String> {
+    let mut events = Vec::new();
     if let Some(event) = end_active_execution(
         sequence,
         agent_run_start.agent_run_id.as_str(),
@@ -7329,6 +7340,29 @@ mod tests {
             .is_empty(),
             "the pending prefix is idempotent"
         );
+
+        let completed = completed_terminal_records(&start, &mut sequence.clone(), 102).unwrap();
+        assert_eq!(completed[0].sequence, records[0].sequence + 1);
+        assert_eq!(
+            completed.last().unwrap().event.event_type,
+            SessionRecordType::AgentRunCompleted
+        );
+
+        let failed = failed_session_records(
+            &start,
+            "workspace_snapshot_failed",
+            &assistant,
+            &mut sequence,
+            102,
+        )
+        .unwrap();
+        assert_eq!(failed[0].sequence, records[0].sequence + 1);
+        assert!(failed
+            .iter()
+            .all(|record| record.event.event_type != SessionRecordType::AssistantMessage));
+        let terminal = &failed.last().unwrap().event;
+        assert_eq!(terminal.event_type, SessionRecordType::AgentRunFailed);
+        assert_eq!(terminal.payload["reasonType"], "workspace_snapshot_failed");
     }
 
     #[test]
