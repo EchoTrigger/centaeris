@@ -5533,6 +5533,7 @@ class ModelProtocolAdapterTests(TestCase):
         self.assertEqual(request["messages"][2]["content"][0]["type"], "tool_result")
         result = parse_anthropic_message(
             {
+                "stop_reason": "tool_use",
                 "content": [
                     {"type": "text", "text": "done"},
                     {"type": "tool_use", "id": "call_2", "name": "read", "input": {}},
@@ -5563,8 +5564,10 @@ class ModelProtocolAdapterTests(TestCase):
 
         async def anthropic_events():
             yield {"type": "message_start", "message": {"usage": {"input_tokens": 1}}}
+            yield {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}
             yield {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "done"}}
-            yield {"type": "message_delta", "usage": {"output_tokens": 1}}
+            yield {"type": "content_block_stop", "index": 0}
+            yield {"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 1}}
             yield {"type": "message_stop"}
 
         response_model = self._model("openai-responses")
