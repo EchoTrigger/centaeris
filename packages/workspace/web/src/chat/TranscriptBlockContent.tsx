@@ -1,6 +1,7 @@
 import { AnimatedDisclosure } from "./AnimatedDisclosure";
 import { TranscriptSearchQuery, HighlightedTranscriptText } from "./TranscriptSearchHighlight";
 import type { CitationSummary } from "./citationSnapshot";
+import type { CitationBindings } from "./transcriptCitations";
 import {
   memo,
   useCallback,
@@ -336,7 +337,7 @@ function useToolOperationsSnapshot(registry: TranscriptToolOperationRegistry | u
 export function TranscriptToolGroupCard({ store, blockIds, toolOperations, citations, onShowCitation, runEnded = false, subagents = [], onOpenSubagent }: Readonly<{
   store: TranscriptViewStore;
   blockIds: readonly string[];
-  citations?: ReadonlyMap<string, readonly CitationSummary[]>;
+  citations?: CitationBindings;
   onShowCitation?(citation: CitationSummary, origin: { elementId: string }): void;
   toolOperations?: TranscriptToolOperationRegistry;
   runEnded?: boolean;
@@ -387,7 +388,7 @@ export function TranscriptToolGroupCard({ store, blockIds, toolOperations, citat
   return (
     <div className="workspaceActivityGroupRecord">
       {entries.map(entry => {
-        const sources = citations?.get(entry.sourceSequence) ?? [];
+        const sources = citations?.get(entry.sourceSequence)?.citations ?? [];
         return sources.length ? <div className="workspaceCitationSources" key={entry.sourceSequence}>
           <span>{t("transcriptBlockContent.toolSources")}</span>
           {sources.map(citation => {

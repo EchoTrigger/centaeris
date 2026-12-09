@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { createTranscriptCitationReader } from "../../src/chat/transcriptCitations.ts";
+import { citationsForAnswer, createTranscriptCitationReader } from "../../src/chat/transcriptCitations.ts";
 
 const tools = [{ sourceSequence: "3", callId: "call" }, { sourceSequence: "7", callId: "call" }];
 const citation = (run) => ({ citationId: `citation:${run}`, inputRef: "input", displayName: "Material", sourceToolCallId: "call", sourceUrl: `/api/citations/citation:${run}` });
@@ -12,11 +12,27 @@ const response = (sessionId = "session") => ({ sessionId, bindings: tools.map((t
 test("history and reconnect bind equal call IDs to the exact tool sequence and run", async () => {
   const reader = createTranscriptCitationReader("session", async () => response());
   await reader.refresh(tools);
-  assert.deepEqual(reader.getSnapshot().citations.get("3"), [citation("run0")]);
-  assert.deepEqual(reader.getSnapshot().citations.get("7"), [citation("run1")]);
+  assert.deepEqual(reader.getSnapshot().bindings.get("3"), { agentRunId: "run0", citations: [citation("run0")] });
+  assert.deepEqual(reader.getSnapshot().bindings.get("7"), { agentRunId: "run1", citations: [citation("run1")] });
   await reader.refresh(tools);
-  assert.equal(reader.getSnapshot().citations.get("3").length, 1);
+  assert.equal(reader.getSnapshot().bindings.get("3").citations.length, 1);
   reader.dispose();
+});
+
+test("an answer adds each exact citation once and retains different citations from the same file", () => {
+  const shared = citation("shared");
+  const otherLocator = citation("other-locator");
+  const records = new Map([
+    ["3", { agentRunId: "run0", citations: [shared, otherLocator] }],
+    ["4", { agentRunId: "run0", citations: [shared] }],
+    ["6", { agentRunId: "run0", citations: [citation("wrong-call")] }],
+    ["7", { agentRunId: "run1", citations: [citation("wrong-run")] }],
+  ]);
+  const read = sourceSequence => ({ orderKey: { sourceSequence }, body: { kind: "tool", callId: sourceSequence === "6" ? "other-call" : "call" } });
+  const answer = { presentation: { agentRunId: "run0" } };
+  const process = ["3", "4", "6", "7"];
+  assert.deepEqual(citationsForAnswer(answer, process, read, records), [shared, otherLocator]);
+  assert.deepEqual(citationsForAnswer({}, process, read, records), []);
 });
 
 test("session switch disposes late requests and a later refresh wins", async () => {
@@ -28,12 +44,12 @@ test("session switch disposes late requests and a later refresh wins", async () 
   await latest;
   pending[0](response());
   await old;
-  assert.equal(reader.getSnapshot().citations.size, 0);
+  assert.equal(reader.getSnapshot().bindings.size, 0);
   const late = reader.refresh(tools);
   reader.dispose();
   pending[2](response());
   await late;
-  assert.equal(reader.getSnapshot().citations.size, 0);
+  assert.equal(reader.getSnapshot().bindings.size, 0);
 });
 
 test("wrong session, wrong call, unrequested sequence and duplicate citations fail locally", async () => {
@@ -48,7 +64,7 @@ test("wrong session, wrong call, unrequested sequence and duplicate citations fa
     const reader = createTranscriptCitationReader("session", async () => value);
     await reader.refresh(tools);
     assert.equal(reader.getSnapshot().error, true);
-    assert.equal(reader.getSnapshot().citations.size, 0);
+    assert.equal(reader.getSnapshot().bindings.size, 0);
     reader.dispose();
   }
 });
@@ -58,11 +74,11 @@ test("stream additions replace snapshots; request failure is local and retry rec
   const reader = createTranscriptCitationReader("session", async () => { if (!value) throw Error("offline"); return value; });
   await reader.refresh(tools);
   value = response(); await reader.refresh(tools);
-  assert.equal(reader.getSnapshot().citations.size, 2);
+  assert.equal(reader.getSnapshot().bindings.size, 2);
   value = null; await reader.refresh(tools);
   assert.equal(reader.getSnapshot().error, true);
   value = { sessionId: "session", bindings: [] }; await reader.refresh(tools);
   assert.equal(reader.getSnapshot().error, false);
-  assert.equal(reader.getSnapshot().citations.size, 0);
+  assert.equal(reader.getSnapshot().bindings.size, 0);
   reader.dispose();
 });

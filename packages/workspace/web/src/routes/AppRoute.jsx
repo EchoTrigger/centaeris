@@ -27,6 +27,7 @@ import { createWorkspaceTranscriptTransport } from "../chat/transcriptTransport"
 import { useTranscriptSearchTarget } from "../chat/useTranscriptSearchTarget";
 import { WorkspacePresentationController } from "../chat/workspacePresentationController";
 import { TranscriptBlockList } from "../chat/TranscriptBlockList";
+import { readCitationDetail } from "../chat/citationDetail";
 import { clearTranscriptContentRangeCache } from "../chat/transcriptContentRanges";
 import { createSessionViewCache } from "../chat/sessionViewCache";
 import { ConversationReadFeedback } from "../chat/ConversationReadFeedback";
@@ -275,6 +276,7 @@ export function AppPageContent({ initialSession = null, dockContainer = null, do
   }, [compactLayout, drawerOpen]);
   const attachmentDialogRef = useModalDialog({ open: visible && Boolean(attachmentPreview), onClose: () => setAttachmentPreview(null) });
   const previewRequestIdRef = useRef(0);
+  const citationPreviewRequestRef = useRef(null);
   const activeSessionIdRef = useRef(sessionId);
   const activeTranscriptRunRef = useRef(activeTranscriptRun);
   const olderHistoryRequestRef = useRef(null);
@@ -435,9 +437,11 @@ export function AppPageContent({ initialSession = null, dockContainer = null, do
 
   const clearContextPanel = useCallback(() => {
     previewRequestIdRef.current += 1;
+    citationPreviewRequestRef.current?.abort();
     setFilePreviewOpen(false);
     setContextPanel(CLOSED_CONTEXT_PANEL);
   }, []);
+  useEffect(() => () => citationPreviewRequestRef.current?.abort(), []);
   const toggleFilePreview = useCallback(() => {
     transcriptRef.current?.preserveReadingPosition();
     setFilePreviewOpen(open => !open);
@@ -1335,26 +1339,33 @@ export function AppPageContent({ initialSession = null, dockContainer = null, do
     if (!sessionId) return;
     transcriptRef.current?.preserveReadingPosition();
     previewRequestIdRef.current += 1;
+    citationPreviewRequestRef.current?.abort();
     setContextPanel({ mode: "subagentPreview", sessionId, agent, displayName: agent.description, origin });
     setFilePreviewOpen(true);
   }
 
-  async function showCitation(citation, origin) {
-    transcriptRef.current?.preserveReadingPosition();
+  async function showCitation(citation, origin, loadedDetail) {
+    if (!sessionId) return;
+    transcriptRef.current?.preserveReadingPosition(origin.elementId);
     setFilePreviewOpen(true);
     const requestId = previewRequestIdRef.current + 1;
     previewRequestIdRef.current = requestId;
+    citationPreviewRequestRef.current?.abort();
+    const controller = new AbortController();
+    citationPreviewRequestRef.current = controller;
+    const isCurrent = () => !controller.signal.aborted && previewRequestIdRef.current === requestId
+      && activeSessionIdRef.current === sessionId;
+    const displayName = loadedDetail?.displayName ?? citation.displayName;
     setContextPanel({
       mode: "filePreview",
       citationId: citation.citationId,
-      displayName: citation.displayName,
+      displayName,
       origin,
       status: "loading",
     });
     try {
-      const response = await apiResponse(citation.sourceUrl);
-      const detail = (await response.json()).citation;
-      const previewResponse = await apiResponse(detail.previewUrl);
+      const detail = loadedDetail ?? await readCitationDetail(citation, controller.signal);
+      const previewResponse = await apiResponse(detail.previewUrl, { signal: controller.signal, cache: "no-store" });
       const contentType = (previewResponse.headers.get("Content-Type") || "").split(";", 1)[0].trim().toLowerCase();
       let preview;
       if (contentType === "text/plain" || contentType === "text/markdown" || codePreviewCanRender(detail.displayName, contentType)) {
@@ -1374,7 +1385,7 @@ export function AppPageContent({ initialSession = null, dockContainer = null, do
       } else {
         throw new Error(`unsupported citation preview content type: ${contentType || "missing"}`);
       }
-      if (previewRequestIdRef.current !== requestId) {
+      if (!isCurrent()) {
         if (preview.objectUrl) URL.revokeObjectURL(preview.objectUrl);
         return;
       }
@@ -1388,23 +1399,25 @@ export function AppPageContent({ initialSession = null, dockContainer = null, do
         objectUrl: preview.objectUrl || "",
       });
     } catch (requestError) {
-      if (previewRequestIdRef.current !== requestId) return;
+      if (!isCurrent()) return;
       const reason = requestError instanceof Error ? requestError.message : String(requestError);
       const message = reason === "citation_preview_unsupported"
         ? t("appRoute.inlinePreviewIsUnavailableForThisFileType")
         : reason === "citation_source_stale"
           ? t("appRoute.theReferencedFileVersionHasChangedTheOriginalEvidence")
-          : reason === "citation_source_not_available" || reason === "citation_not_found"
+          : ["citation_source_not_available", "citation_representation_not_available", "citation_not_found", "source_deleted"].includes(reason)
             ? t("appRoute.theReferenceFileIsMissingDeletedOrInaccessible")
             : t("appRoute.unableToLoadTheReferenceFile");
       setContextPanel({
         mode: "filePreview",
         citationId: citation.citationId,
-        displayName: citation.displayName,
+        displayName,
         origin,
         status: "error",
         error: message,
       });
+    } finally {
+      if (citationPreviewRequestRef.current === controller) citationPreviewRequestRef.current = null;
     }
   }
 
@@ -1413,6 +1426,7 @@ export function AppPageContent({ initialSession = null, dockContainer = null, do
     setFilePreviewOpen(true);
     const requestId = previewRequestIdRef.current + 1;
     previewRequestIdRef.current = requestId;
+    citationPreviewRequestRef.current?.abort();
     const panelIdentity = {
       artifactRef: artifact.artifactRef,
       displayName: artifact.filename,
@@ -1639,6 +1653,7 @@ export function AppPageContent({ initialSession = null, dockContainer = null, do
             olderHistoryError={searchEventId ? focusedTranscript.olderError : olderHistoryError}
             emptyState={isHome ? <HomePlane /> : <ConversationReadFeedback {...readFeedbackProps} placement="empty" />}
             onShowCitation={showCitation}
+            answerPreviewAvailable={contextPanelAvailable}
             onShowArtifact={showArtifact}
             onOpenSubagent={showSubagent}
             pendingUserMessage={searchEventId ? null : visiblePendingMessage}

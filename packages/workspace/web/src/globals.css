@@ -469,6 +469,27 @@ button.attachmentCardContent { border: 0; background: var(--surface-variant); bo
 .markdownTable th { background: var(--surface-color); font-weight: 650; }
 .markdownTable tbody tr:last-child td { border-bottom: 0; }
 .workspaceTerminalAnswer { min-width: 0; }
+.workspaceAnswerSources { min-width: 0; }
+.workspaceAnswerSourcesToggle, .workspaceAnswerSource {
+  border: 0; border-radius: 6px; background: transparent; cursor: pointer; text-align: left;
+}
+.workspaceAnswerSourcesToggle {
+  display: inline-flex; align-items: center; gap: 5px; padding: 3px 6px; margin-inline-start: -6px;
+  color: var(--process-text); font: inherit; font-size: var(--chat-meta-size); line-height: var(--chat-meta-leading);
+}
+.workspaceAnswerSourcesToggle svg { width: 13px; height: 13px; }
+.workspaceAnswerSourcesToggle[aria-expanded="true"] svg { transform: rotate(180deg); }
+.workspaceAnswerSourcesToggle:hover, .workspaceAnswerSource:hover { background: var(--surface-hover); color: var(--on-surface); }
+.workspaceAnswerSourceList { display: grid; gap: 2px; margin: 3px 0 0; padding: 0; list-style: none; }
+.workspaceAnswerSourceList:empty { margin: 0; }
+.workspaceAnswerSource {
+  display: grid; width: 100%; padding: 5px 6px; margin-inline-start: -6px; overflow-wrap: anywhere;
+  color: var(--on-surface); font: inherit; font-size: var(--chat-body-size); line-height: var(--chat-body-leading);
+}
+.workspaceAnswerSourceMeta, .workspaceAnswerSourceStatus {
+  color: var(--process-text); font-size: var(--chat-meta-size); line-height: var(--chat-meta-leading);
+}
+.workspaceAnswerSourceStatus { margin: 3px 0; overflow-wrap: anywhere; }
 .workspaceCompactionMarker { color: var(--process-text); font-size: 12px; line-height: 1.35; }
 .workspaceArtifactInline { display:flex; flex-wrap:wrap; gap:8px; margin-top:12px; }
 .fileLinkCard { display:flex; align-items:center; gap:12px; width:360px; max-width:100%; min-width:0; padding:12px 14px; border-radius:8px; background:var(--surface-variant); color:var(--on-surface); text-decoration:none; }

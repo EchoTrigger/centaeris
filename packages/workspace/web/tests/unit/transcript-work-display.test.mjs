@@ -10,7 +10,7 @@ import { hasCommittedSupplement } from "../../src/chat/transcriptTurns.ts";
 
 const stub = code => `data:text/javascript;base64,${Buffer.from(code).toString("base64")}`;
 const loader = createJsxSubjectLoader(new Map([
-  ["./useTranscriptCitations", stub('export const useTranscriptCitations=()=>({citations:[],error:false});')],
+  ["./useTranscriptCitations", stub('export const useTranscriptCitations=()=>({bindings:new Map(),error:false});')],
   ["./useTranscriptTurnMetadata", stub('export const useTranscriptTurnMetadata=()=>new Map();')],
   ["./TranscriptBlockContent", stub('import {createElement} from "' + import.meta.resolve("react") + '"; export const TranscriptBlockRow=({blockId})=>createElement("span",null,blockId); export const TranscriptFailureNotice=()=>null; export const TranscriptLiveTail=()=>null; export const TranscriptToolGroupCard=({runEnded})=>createElement("span",{"data-tool-run-ended":String(runEnded)});')],
 ]));
@@ -55,7 +55,7 @@ test("admission preserves the timer reconciliation identity and start time, incl
   const harness = new URL("./componentHarness.mjs", import.meta.url).href;
   const lifecycleLoader = createJsxSubjectLoader(new Map([
     ["react", stub(`export * from ${JSON.stringify(import.meta.resolve("react"))}; export {useState,useRef,useMemo,useCallback,useEffect,useLayoutEffect} from ${JSON.stringify(harness)}; export const useImperativeHandle=()=>{}; export const useSyncExternalStore=(_subscribe,read)=>read();`)],
-    ["./useTranscriptCitations", stub('export const useTranscriptCitations=()=>({citations:[],error:false});')],
+    ["./useTranscriptCitations", stub('export const useTranscriptCitations=()=>({bindings:new Map(),error:false});')],
     ["./useTranscriptTurnMetadata", stub(`import {context} from ${JSON.stringify(harness)}; export const useTranscriptTurnMetadata=()=>context.workTimes;`)],
     ["./TranscriptBlockContent", stub('export const TranscriptBlockRow=()=>null; export const TranscriptFailureNotice=()=>null; export const TranscriptLiveTail=()=>null; export const TranscriptToolGroupCard=()=>null;')],
   ]));

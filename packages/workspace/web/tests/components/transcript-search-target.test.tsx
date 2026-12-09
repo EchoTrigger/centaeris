@@ -8,7 +8,7 @@ import { useTranscriptSearchTarget } from "../../src/chat/useTranscriptSearchTar
 import type { createWorkspaceTranscriptTransport } from "../../src/chat/transcriptTransport";
 
 vi.mock("../../src/i18n", () => ({ useTranslation: () => ({ t: (key: string) => key }) }));
-vi.mock("../../src/chat/useTranscriptCitations", () => ({ useTranscriptCitations: () => ({ citations: new Map(), error: false }) }));
+vi.mock("../../src/chat/useTranscriptCitations", () => ({ useTranscriptCitations: () => ({ bindings: new Map(), error: false }) }));
 vi.mock("../../src/chat/useTranscriptTurnMetadata", () => ({ useTranscriptTurnMetadata: () => new Map() }));
 
 beforeEach(() => {

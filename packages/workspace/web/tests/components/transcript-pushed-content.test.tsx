@@ -39,7 +39,7 @@ for (const delivery of ['content', 'execution_file']) test(`material ${delivery}
   const citation = { citationId: 'citation:report', inputRef: 'library:report', displayName: 'Report', sourceToolCallId: 'call', sourceUrl: '/api/citations/citation:report' };
   const onShowCitation = vi.fn();
   render(<TranscriptToolGroupCard store={store} blockIds={['material']} toolOperations={toolOperations}
-    citations={new Map(delivery === 'content' ? [['3', [citation]]] : [])} onShowCitation={onShowCitation} />);
+    citations={new Map(delivery === 'content' ? [['3', { agentRunId: 'run', citations: [citation] }]] : [])} onShowCitation={onShowCitation} />);
   const heading = delivery === 'execution_file' ? /materialTool.executionFileReady/ : /toolGroup.read.completed/;
   await user.click(screen.getByRole('button', { name: heading }));
   await waitFor(() => expect(screen.getByText(output)).toBeTruthy());
