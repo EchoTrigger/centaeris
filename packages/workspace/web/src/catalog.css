@@ -163,3 +163,37 @@
 .workHomeBody .catalogRows a { min-height:52px; padding:12px 14px; }
 
 .spaceMaterialText { white-space:pre-wrap; overflow-wrap:anywhere; font:inherit; line-height:1.7; margin:20px 0; }
+.spaceSourceToolbar { display:flex; justify-content:flex-end; margin-bottom:12px; }
+.spaceSourceToolbar:has(form) { justify-content:flex-start; }
+.spaceSourceForm { display:flex; flex-wrap:wrap; align-items:flex-end; gap:8px; }
+.spaceSourceForm label, .spaceSourceImport label { display:grid; gap:5px; min-width:0; font-size:12px; }
+.spaceSourceForm :is(input,select), .spaceSourceImport input { min-width:0; max-width:100%; font:inherit; color:inherit; }
+.spaceSourceForm :is(input,select) { min-height:32px; padding:4px 8px; border:1px solid var(--outline-variant); border-radius:6px; background:var(--surface-color); }
+.spaceSources select:focus-visible { outline:1px solid var(--outline); outline-offset:2px; }
+.spaceSourceForm .spaceSourceError { flex-basis:100%; }
+.spaceSourceSummary { display:flex; flex-wrap:wrap; gap:6px 20px; }
+.spaceSourceSection { border-top:1px solid var(--outline-variant); padding:16px 0; }
+.spaceSourceSectionHeading { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:10px; margin:0 0 10px; }
+.spaceSourceSectionHeading h3 { margin:0; font-size:14px; font-weight:500; }
+.spaceSourceSection .catalogDescription { margin:0 0 8px; }
+.spaceSourceError, .spaceSourceFeedback { margin:8px 0 0; font-size:12px; line-height:1.5; }
+.spaceSourceError { color:var(--error); }
+.spaceSourceFeedback { color:var(--on-surface); }
+.spaceSourceGrants, .spaceSourceImportPaths ul { margin:0 0 12px; padding:0; list-style:none; }
+.spaceSourceGrants li, .spaceSourceImportPaths li { display:flex; flex-wrap:wrap; gap:4px 16px; padding:6px 0; overflow-wrap:anywhere; }
+.spaceSourceGrants li { justify-content:space-between; }
+.spaceSourceGrants small, .spaceSourceImportPaths small, .spaceSourceFileStatus small { color:var(--process-text); }
+.spaceSourceImport { display:grid; justify-items:start; gap:7px; }
+.spaceSourceImport label { max-width:100%; }
+.spaceSourceImportPaths { width:100%; min-width:0; }
+.spaceSourceImportPaths > p:first-child { margin:0; font-weight:500; }
+.spaceSourceImportPaths ul { max-height:12rem; overflow:auto; }
+.spaceSourceFile { grid-template-columns:minmax(0,1fr) minmax(112px,33%); align-items:start; }
+.spaceSourceFile a { text-decoration:underline; text-decoration-color:var(--outline); text-underline-offset:3px; }
+.spaceSourceFileStatus { display:grid; justify-items:start; gap:5px; }
+.spaceSourceFileStatus button { white-space:normal; height:auto; min-height:28px; padding-block:4px; }
+.spaceSourceFileStatus .spaceSourceError { color:var(--error); }
+@media(max-width:760px) {
+  .spaceSourceFile { gap:8px; padding-inline:4px; }
+  .spaceSourceForm label { max-width:100%; }
+}
