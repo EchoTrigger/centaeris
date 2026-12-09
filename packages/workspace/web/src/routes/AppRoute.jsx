@@ -1,5 +1,5 @@
 import { ConversationDockContext } from "../shell/ConversationDock";
-import { createChatDraft } from "../shell/workspaceChatState";
+import { consumeAcceptedChatSources, createChatDraft } from "../shell/workspaceChatState";
 import { createPortal } from "react-dom";
 import { ConversationTabs } from "../shell/ConversationTabs";
 import { ChatTitle } from "../shell/ChatTitle";
@@ -31,6 +31,7 @@ import { clearTranscriptContentRangeCache } from "../chat/transcriptContentRange
 import { createSessionViewCache } from "../chat/sessionViewCache";
 import { ConversationReadFeedback } from "../chat/ConversationReadFeedback";
 import { WorkspaceComposer } from "../chat/WorkspaceComposer";
+import { useComposerSources } from "../chat/composerSources";
 import { SessionQuestionCard } from "../chat/SessionQuestionCard";
 import { SubmissionControl } from "../chat/submissionControl";
 import {
@@ -122,7 +123,9 @@ export function AppPageContent({ initialSession = null, dockContainer = null, do
   const { user } = useRouteLoaderData("authenticated");
   const { workspace } = useRouteLoaderData("workspace");
   const workspaceNavigation = useWorkspaceNavigation(user.id, workspace.id);
-  const operations = useMemo(() => new OperationClient({ userId: user.id, workspaceId: workspace.id, command: "submitMessage" }), [user.id, workspace.id]);
+  const operations = useMemo(() => new OperationClient({ userId: user.id, workspaceId: workspace.id, command: "submitMessage" }, {
+    onAccepted: receipt => consumeAcceptedChatSources(user.id, workspace.id, receipt),
+  }), [user.id, workspace.id]);
   const questionOperations = useMemo(() => new OperationClient({ userId: user.id, workspaceId: workspace.id, command: "respondQuestion" }), [user.id, workspace.id]);
   const cancelSubmission = useCallback(async (target) => {
     const response = await apiResponse(`/api/sessions/${encodeURIComponent(target.sessionId)}/agent-runs/${encodeURIComponent(target.agentRunId)}/cancel`, { method: "POST" });
@@ -211,7 +214,9 @@ export function AppPageContent({ initialSession = null, dockContainer = null, do
   const [pendingUploadFiles, setPendingUploadFiles] = useState([]);
   const draftStore = useMemo(() => createChatDraft(user.id, workspace.id, requestScopeKey), [user.id, workspace.id, requestScopeKey]);
   const draft = useSyncExternalStore(draftStore.subscribe, draftStore.getSnapshot, draftStore.getSnapshot);
-  const { setDraft } = draftStore;
+  const { setDraft, setSourceIds } = draftStore;
+  const selectedSourceIds = useSyncExternalStore(draftStore.subscribeSources, draftStore.getSourceSnapshot, draftStore.getSourceSnapshot);
+  const composerSources = useComposerSources(workspace.id, JSON.stringify([user.id, requestScopeKey]), visible, selectedSourceIds.length > 0);
   const [rejectedSubmissionScopes, setRejectedSubmissionScopes] = useState(() => new Set());
   const [pendingUserMessage, setPendingUserMessage] = useState(null);
   const [pendingSupplements, setPendingSupplements] = useState([]);
@@ -866,6 +871,7 @@ export function AppPageContent({ initialSession = null, dockContainer = null, do
     setLoadingHistory(false);
     clearConversationProjection();
     setDraft("");
+    setSourceIds([]);
     setComposerError("");
     setEditingSessionId("");
     setOpenSessionMenuId("");
@@ -904,6 +910,7 @@ export function AppPageContent({ initialSession = null, dockContainer = null, do
       acceptedRouteSessionIdRef.current = "";
       clearConversationProjection();
       setDraft("");
+      setSourceIds([]);
       setLoadingHistory(true);
       const next = remainingSessions[0];
       if (browsing && chatFloating) onSessionAccepted(next ? sessionChatPath(workspace.id, next.id) : `${workspaceBase}/app`, next || null);
@@ -960,6 +967,10 @@ export function AppPageContent({ initialSession = null, dockContainer = null, do
     };
     if (hasActiveAgentRun && !operations.pending()) {
       if (!sessionId || !activeAgentRunId) return;
+      if (selectedSourceIds.length) {
+        setComposerError(t("composerSources.supplementBlocked"));
+        return;
+      }
       if (pendingAttachmentIds.length || pendingUploadFiles.length) {
         setComposerError(t("appRoute.supplementalInputDoesNotSupportAttachmentsYetRemoveThe"));
         return;
@@ -1002,6 +1013,11 @@ export function AppPageContent({ initialSession = null, dockContainer = null, do
       return;
     }
     if (!modelId) return;
+    if (composerSources.items && selectedSourceIds.some(id => composerSources.items.get(id)?.status !== "ready")
+      && !operations.pending()) {
+      setComposerError(t("composerSources.selectionUnavailable"));
+      return;
+    }
     let attemptId;
     try { attemptId = submissionControl.begin(); }
     catch { return; }
@@ -1022,13 +1038,25 @@ export function AppPageContent({ initialSession = null, dockContainer = null, do
     setPendingUserMessage(pendingMessage);
     setDraft("");
     let accepted = false;
+    let sourceDispatchId;
     try {
       const messageData = await submissionControl.submit(hooks => operations.submit(`/api/workspaces/${workspace.id}/sessions/${targetSessionId}/messages`, {
           text,
           ...(targetSessionId === "new" && requestedProjectId ? { projectId: requestedProjectId } : {}),
           modelConfigRef: modelId, ...(thinkingMode ? { thinkingMode } : {}),
           ...(uploadFiles.length ? {} : { attachmentRefs }),
-      }, uploadFiles, [], replaceUnconfirmedInput, hooks));
+          ...(selectedSourceIds.length ? { sourceIds: selectedSourceIds } : {}),
+      }, uploadFiles, [], replaceUnconfirmedInput, {
+        ...hooks,
+        onDispatch(operationId, inputChanged) {
+          hooks.onDispatch?.(operationId, inputChanged);
+          if (hooks.shouldDispatch?.() === false) return;
+          sourceDispatchId = draftStore.recordSourceDispatch(operationId, targetSessionId, selectedSourceIds, inputChanged);
+        },
+        onDispatchAccepted: receipt => {
+          if (sourceDispatchId) consumeAcceptedChatSources(user.id, workspace.id, receipt, sourceDispatchId);
+        },
+      }));
       accepted = true;
       // Navigation invalidates only this UI result, never the server's accepted work.
       if (!isCurrentRequest()) return;
@@ -1099,6 +1127,9 @@ export function AppPageContent({ initialSession = null, dockContainer = null, do
         if (operations.pending()?.receipt) await checkPendingOperation(true);
       } else if (errorValue?.message === "operation_input_acceptance_unconfirmed") {
         await checkPendingOperation(true);
+      } else if (errorValue?.message === "source_not_found") {
+        composerSources.refresh();
+        setComposerError(t("composerSources.selectionUnavailable"));
       } else if (errorValue?.message === "model_not_found") {
         try {
           const response = await apiResponse(`/api/models?workspaceId=${encodeURIComponent(workspace.id)}`);
@@ -1651,6 +1682,9 @@ export function AppPageContent({ initialSession = null, dockContainer = null, do
             onSubmit={(event) => void sendMessage(event, true)}
             pendingAttachments={pendingAttachments}
             pendingUploadFiles={pendingUploadFiles}
+            selectedSourceIds={selectedSourceIds}
+            onSourceIdsChange={setSourceIds}
+            composerSources={composerSources}
             onPreviewAttachment={setAttachmentPreview}
             onRemoveAttachment={removePendingAttachment}
             onRemoveUpload={removePendingUploadFile}

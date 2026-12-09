@@ -140,6 +140,164 @@ beforeEach(() => {
 });
 afterEach(() => { cleanup(); fixture.subscriptions.length = 0; vi.clearAllMocks(); vi.unstubAllGlobals(); sessionStorage.clear(); localStorage.clear(); });
 
+test("a new Run gets the selected sources and clears them on acceptance before Session presentation", async () => {
+  const user = userEvent.setup();
+  const initial = fixture.request.getMockImplementation()!;
+  const accepted = deferred<ReturnType<typeof receiptFor>>();
+  const sessionDetails = deferred<{ session: typeof row }>();
+  const dispatched = deferred<RequestInit | undefined>();
+  const composerCatalog = "/api/workspaces/workspace/sources";
+  let receivedPost = false;
+  fixture.request.mockImplementation(async (path, options) => {
+    if (path === composerCatalog) return { sources: [
+      { id: "z", name: "Reference notes", status: "ready" },
+      { id: "a", name: "Field guides", status: "ready" },
+      { id: "unready", name: "Staging source", status: "pending" },
+    ] };
+    if (path === `${composerCatalog}/a/objects/index`) return {
+      objects: [{ state: "indexed" }], processingSpecDigest: "spec", nextCursor: "second-page",
+    };
+    if (path === `${composerCatalog}/a/objects/index?cursor=second-page`) return {
+      objects: [{ state: "failed" }], processingSpecDigest: "spec", nextCursor: null,
+    };
+    if (path === `${composerCatalog}/z/objects/index`) return {
+      objects: [{ state: "unindexed" }], processingSpecDigest: "spec", nextCursor: null,
+    };
+    if (path.endsWith("/messages")) {
+      receivedPost = true;
+      dispatched.resolve(options);
+      return accepted.promise;
+    }
+    if (receivedPost && path === "/api/sessions/session") return sessionDetails.promise;
+    return initial(path, options);
+  });
+  await mountConversation();
+  expect(fixture.request.mock.calls.some(([path]) => path === composerCatalog)).toBe(false);
+  const picker = screen.getByRole("button", { name: "composerSources.label" });
+  await user.click(picker);
+  const menu = await screen.findByRole("dialog", { name: "composerSources.label" });
+  expect((await within(menu).findByRole("button", { name: /Staging source/ }) as HTMLButtonElement).disabled).toBe(true);
+  expect(fixture.request.mock.calls.some(([path]) => path.includes("/objects/index"))).toBe(false);
+  await user.click(within(menu).getByRole("button", { name: "Reference notes" }));
+  expect(within(menu).getByRole("button", { name: "Reference notes" }).getAttribute("aria-pressed")).toBe("true");
+  await user.click(within(menu).getByRole("button", { name: "Field guides" }));
+  const chips = screen.getByRole("list", { name: "composerSources.selected" });
+  expect(await within(chips).findByText("composerSources.partiallyIndexed")).toBeTruthy();
+  expect(await within(chips).findByText("composerSources.unindexed")).toBeTruthy();
+  await user.keyboard("{Escape}");
+  await waitFor(() => expect(screen.queryByRole("dialog", { name: "composerSources.label" })).toBeNull());
+  expect(document.activeElement).toBe(picker);
+  await user.type(screen.getByRole("textbox", { name: "appRoute.message" }), "Use these references");
+  await user.click(screen.getByRole("button", { name: "appRoute.send" }));
+  const request = await dispatched.promise;
+  expect(JSON.parse(String(request?.body))).toMatchObject({ text: "Use these references", sourceIds: ["a", "z"], attachmentRefs: [] });
+  expect(screen.getByRole("list", { name: "composerSources.selected" })).toBeTruthy();
+  await act(async () => accepted.resolve(receiptFor(request)));
+  await waitFor(() => expect(screen.queryByRole("list", { name: "composerSources.selected" })).toBeNull());
+  await act(async () => sessionDetails.resolve({ session: row }));
+});
+
+test("a saved workspace source that is no longer authorized stays removable and blocks a broadened send", async () => {
+  const user = userEvent.setup();
+  const initial = fixture.request.getMockImplementation()!;
+  let readable = true;
+  fixture.request.mockImplementation(async (path, options) => {
+    if (path.endsWith("/sources")) return { sources: readable ? [{ id: "source", name: "Private notes", status: "ready" }] : [] };
+    if (path.endsWith("/source/objects/index")) return { objects: [], processingSpecDigest: "spec", nextCursor: null };
+    if (path.endsWith("/messages")) return receiptFor(options);
+    return initial(path, options);
+  });
+  await mountConversation();
+  await user.click(screen.getByRole("button", { name: "composerSources.label" }));
+  const picker = await screen.findByRole("dialog", { name: "composerSources.label" });
+  await user.click(await within(picker).findByRole("button", { name: "Private notes" }));
+  expect(await screen.findByText("composerSources.noWordFiles")).toBeTruthy();
+
+  readable = false;
+  cleanup();
+  await mountConversation();
+  const chips = screen.getByRole("list", { name: "composerSources.selected" });
+  expect(await within(chips).findByText("composerSources.unavailable")).toBeTruthy();
+  expect(screen.queryByText("Private notes")).toBeNull();
+  await user.type(screen.getByRole("textbox", { name: "appRoute.message" }), "Use my selected source");
+  await user.click(screen.getByRole("button", { name: "appRoute.send" }));
+  expect(await screen.findByText("composerSources.selectionUnavailable")).toBeTruthy();
+  expect(callsFor("/messages")).toHaveLength(0);
+  await user.click(within(chips).getByRole("button", { name: "composerSources.remove" }));
+  await user.click(screen.getByRole("button", { name: "appRoute.send" }));
+  await waitFor(() => expect(callsFor("/messages")).toHaveLength(1));
+  expect(JSON.parse(String(callsFor("/messages")[0][1]?.body))).not.toHaveProperty("sourceIds");
+});
+
+test("a recovered Run leaves a newer source selection intact", async () => {
+  const user = userEvent.setup();
+  const initial = fixture.request.getMockImplementation()!;
+  let originalReceipt: ReturnType<typeof receiptFor> | undefined;
+  let recoverable = false;
+  fixture.request.mockImplementation(async (path, options) => {
+    if (path.endsWith("/sources")) return { sources: [
+      { id: "original", name: "Original source", status: "ready" },
+      { id: "next", name: "Next source", status: "ready" },
+    ] };
+    if (path.endsWith("/objects/index")) return { objects: [], processingSpecDigest: "spec", nextCursor: null };
+    if (path.includes("/operations/submitMessage/")) {
+      if (recoverable) return originalReceipt;
+      throw new ApiError("operation_not_found", 404);
+    }
+    if (path.endsWith("/messages")) {
+      originalReceipt = receiptFor(options);
+      throw new TypeError("Receipt lost");
+    }
+    return initial(path, options);
+  });
+  await mountConversation();
+  await user.click(screen.getByRole("button", { name: "composerSources.label" }));
+  await user.click(await screen.findByRole("button", { name: "Original source" }));
+  await user.keyboard("{Escape}");
+  await user.type(screen.getByRole("textbox", { name: "appRoute.message" }), "First request");
+  await user.click(screen.getByRole("button", { name: "appRoute.send" }));
+  expect(await screen.findByText("operations.deliveryUnconfirmed")).toBeTruthy();
+  expect(screen.getByText("Original source")).toBeTruthy();
+  expect(JSON.parse(String(callsFor("/messages")[0][1]?.body)).sourceIds).toEqual(["original"]);
+
+  cleanup();
+  recoverable = true;
+  await mountConversation();
+  const chips = screen.getByRole("list", { name: "composerSources.selected" });
+  expect(await within(chips).findByText("Original source")).toBeTruthy();
+  await user.click(within(chips).getByRole("button", { name: "composerSources.remove" }));
+  await user.click(screen.getByRole("button", { name: "composerSources.label" }));
+  await user.click(await screen.findByRole("button", { name: "Next source" }));
+  await user.keyboard("{Escape}");
+  await user.click(screen.getByRole("button", { name: "appRoute.send" }));
+  expect(await screen.findByText("operations.inputUnconfirmed")).toBeTruthy();
+  expect(callsFor("/messages")).toHaveLength(1);
+  expect(within(screen.getByRole("list", { name: "composerSources.selected" })).getByText("Next source")).toBeTruthy();
+});
+
+test("an active Run does not silently omit a selected source from supplemental input", async () => {
+  const user = userEvent.setup();
+  const initial = fixture.request.getMockImplementation()!;
+  fixture.request.mockImplementation(async (path, options) => {
+    if (path.endsWith("/sources")) return { sources: [{ id: "source", name: "Notes", status: "ready" }] };
+    if (path.endsWith("/objects/index")) return { objects: [], processingSpecDigest: "spec", nextCursor: null };
+    return initial(path, options);
+  });
+  await mountConversation();
+  await user.click(screen.getByRole("button", { name: "composerSources.label" }));
+  await user.click(await screen.findByRole("button", { name: "Notes" }));
+  await user.keyboard("{Escape}");
+  fixture.activeRun = { agentRunId: "original-run", status: "running", streamCursor: "0" };
+  await sendCheckpoint("running");
+  await screen.findByRole("button", { name: "appRoute.stop" });
+  await user.type(screen.getByRole("textbox", { name: "appRoute.message" }), "Please also read these notes");
+  await user.click(screen.getByRole("button", { name: "appRoute.send" }));
+  expect(await screen.findByText("composerSources.supplementBlocked")).toBeTruthy();
+  expect(callsFor("/supplements")).toHaveLength(0);
+  expect(callsFor("/messages")).toHaveLength(0);
+  expect(within(screen.getByRole("list", { name: "composerSources.selected" })).getByText("Notes")).toBeTruthy();
+});
+
 test("pending conversation metadata does not substitute loading text for the title", async () => {
   const details = deferred<{ session: typeof row }>();
   const navigation = deferred<{ sessions: typeof row[] }>();

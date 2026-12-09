@@ -14,6 +14,42 @@ function storage() {
 }
 function client(store, request) { return new OperationClient(scope, { storage: store, request }); }
 
+test("message submission encodes source scope with attachment references or direct files", async () => {
+  const sourceIds = ["source-a", "source-b"];
+  const json = client(storage(), async (_path, { body }) => {
+    const { operationId, ...submitted } = JSON.parse(body);
+    assert.deepEqual(submitted, { ...input, sourceIds, attachmentRefs: ["attachment"] });
+    return accepted(operationId);
+  });
+  await json.submit("/submit", { ...input, sourceIds, attachmentRefs: ["attachment"] });
+
+  const file = new File(["synthetic material"], "example.txt", { type: "text/plain" });
+  const multipart = client(storage(), async (_path, options) => {
+    const form = options.body;
+    assert.ok(form instanceof FormData);
+    assert.deepEqual(form.getAll("sourceIds"), sourceIds);
+    assert.equal(form.get("text"), input.text);
+    assert.equal(form.get("modelConfigRef"), input.modelConfigRef);
+    assert.equal(form.get("files").name, file.name);
+    assert.equal(await form.get("files").text(), "synthetic material");
+    return accepted(form.get("operationId"));
+  });
+  await multipart.submit("/submit", { ...input, sourceIds }, [file]);
+});
+
+test("changing selected sources is a change of pending message input", async () => {
+  const store = storage();
+  const uncertain = client(store, async () => { throw new TypeError("network"); });
+  await assert.rejects(uncertain.submit("/submit", { ...input, sourceIds: ["source-a"] }));
+  const id = uncertain.pending().operationId;
+  const receipt = client(store, async (_path, options) => {
+    assert.equal(options, undefined);
+    return accepted(id);
+  });
+  await assert.rejects(receipt.submit("/submit", { ...input, sourceIds: ["source-b"] }), /operation_pending_input_changed/);
+  assert.deepEqual(await receipt.submit("/submit", { ...input, sourceIds: ["source-a"] }), accepted(id));
+});
+
 for (const [status, code] of [[403, "issue_material_unavailable"], [409, "issue_material_version_changed"], [409, "issue_version_conflict"], [409, "issue_archived"]]) {
   test(`a definite ${code} rejection permits a corrected Issue delegation`, async () => {
     const store = storage(); let rejectedId;

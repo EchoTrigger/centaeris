@@ -10,6 +10,7 @@ import { useTranslation } from "../i18n";
 import { ContextUsagePicker } from "../components/ContextUsagePicker";
 import { ModelPicker, ThinkingPicker } from "../components/ModelSelectionPickers";
 import { AttachmentCard, LocalAttachmentCard, localAttachmentKey } from "./AttachmentCard";
+import { ComposerSourceChips, ComposerSourcePicker } from "./ComposerSourcePicker";
 
 export const WorkspaceComposer = memo(function WorkspaceComposer({
   formRef,
@@ -18,6 +19,9 @@ export const WorkspaceComposer = memo(function WorkspaceComposer({
   onSubmit,
   pendingAttachments,
   pendingUploadFiles,
+  selectedSourceIds,
+  onSourceIdsChange,
+  composerSources,
   onPreviewAttachment,
   onRemoveAttachment,
   onRemoveUpload,
@@ -55,6 +59,8 @@ export const WorkspaceComposer = memo(function WorkspaceComposer({
           ))}
         </div>
       ) : null}
+      {selectedSourceIds.length > 0 && <ComposerSourceChips catalog={composerSources} ids={selectedSourceIds}
+        disabled={sending} onChange={onSourceIdsChange} />}
       <label className="srOnly" htmlFor="messageDraft">{t("appRoute.message")}</label>
       <textarea
         id="messageDraft"
@@ -85,6 +91,8 @@ export const WorkspaceComposer = memo(function WorkspaceComposer({
               {uploadingAttachment ? <LoaderCircle className="statusIcon" aria-hidden="true" /> : <Plus aria-hidden="true" />}
             </button>
           </span>
+          <ComposerSourcePicker catalog={composerSources} ids={selectedSourceIds} onChange={onSourceIdsChange}
+            disabled={hasActiveAgentRun || sending} />
           <span className="workspaceComposerControl isPending" role="img" aria-label={t("appRoute.settingsComingSoon2")}>
             <SlidersHorizontal aria-hidden="true" />
           </span>
