@@ -384,6 +384,7 @@ pub(super) struct SseAttemptProgress {
     pub(super) terminal: bool,
     pub(super) terminal_error: Option<ModelClientError>,
     pub(super) stop_after_frame: bool,
+    pub(super) await_terminal_usage: bool,
 }
 
 pub(super) async fn execute_sse_with_retries<T: JsonHttpTransport>(
@@ -398,10 +399,11 @@ pub(super) async fn execute_sse_with_retries<T: JsonHttpTransport>(
         let _ = on_event(SseAttemptEvent::Start { attempt });
         let mut terminal = false;
         let mut terminal_error = None;
+        let mut await_terminal_usage = false;
         let attempt_started = tokio::time::Instant::now();
         let result = transport
             .execute_sse(request, &mut |chunk| {
-                if terminal_error.is_some() {
+                if terminal_error.is_some() && !await_terminal_usage {
                     return ControlFlow::Continue(());
                 }
                 let progress = on_event(SseAttemptEvent::Data {
@@ -409,8 +411,11 @@ pub(super) async fn execute_sse_with_retries<T: JsonHttpTransport>(
                     frame: chunk,
                 });
                 terminal |= progress.terminal;
-                terminal_error = progress.terminal_error;
-                if progress.stop_after_frame && terminal_error.is_none() {
+                if progress.terminal_error.is_some() {
+                    terminal_error = progress.terminal_error;
+                }
+                await_terminal_usage = progress.await_terminal_usage;
+                if progress.stop_after_frame {
                     ControlFlow::Break(())
                 } else {
                     ControlFlow::Continue(())
@@ -427,7 +432,11 @@ pub(super) async fn execute_sse_with_retries<T: JsonHttpTransport>(
                 clock.data.retry_wait_ms +=
                     sleep_before_http_retry(attempt, request.retry_backoff_ms, None).await;
             }
-            Ok(_) if terminal_error.is_some() => {
+            Ok(_) | Err(_)
+                if terminal_error
+                    .as_ref()
+                    .is_some_and(|error| result.is_ok() || !error.retryable) =>
+            {
                 let mut provider_error = terminal_error.expect("checked terminal error");
                 if matches!(
                     provider_error.provider_code.as_deref(),

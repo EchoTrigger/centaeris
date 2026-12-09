@@ -143,7 +143,8 @@ impl<T: JsonHttpTransport> OpenAiCompatibleModelClient<T> {
                     .expect_err("output limit finish reason must be rejected")
                     .with_truncated_tool_calls(truncated_openai_compatible_tool_calls(
                         raw_tool_calls,
-                    )),
+                    ))
+                    .with_usage(openai_compatible_provider_usage(parsed.usage.as_ref())),
             );
         }
         reject_openai_compatible_finish_reason(finish_reason.as_deref())?;
@@ -272,6 +273,26 @@ impl<T: JsonHttpTransport> ModelClient for OpenAiCompatibleModelClient<T> {
                             };
                         }
                     };
+                    if matches!(
+                        stream_state.finish_reason.as_deref(),
+                        Some("length" | "max_tokens")
+                    ) {
+                        // Chat Completions can send the usage receipt after the finish reason.
+                        progress.terminal = true;
+                        progress.await_terminal_usage = stream_state.usage.is_none();
+                        progress.stop_after_frame = !progress.await_terminal_usage;
+                        progress.terminal_error = reject_openai_compatible_finish_reason(
+                            stream_state.finish_reason.as_deref(),
+                        )
+                        .err()
+                        .map(|error| {
+                            error
+                                .with_truncated_tool_calls(stream_state.truncated_tool_calls())
+                                .with_usage(openai_compatible_provider_usage(
+                                    stream_state.usage.as_ref(),
+                                ))
+                        });
+                    }
                     let reasoning = stream_state.reasoning_content.clone().unwrap_or_default();
                     if reasoning != emitted_reasoning {
                         emitted_reasoning.clone_from(&reasoning);
@@ -310,21 +331,13 @@ impl<T: JsonHttpTransport> ModelClient for OpenAiCompatibleModelClient<T> {
                             ),
                             OpenAiCompatibleStreamUpdate::Done { finish_reason } => {
                                 progress.terminal = true;
+                                if progress.terminal_error.is_some() {
+                                    continue;
+                                }
                                 progress.terminal_error = reject_openai_compatible_finish_reason(
                                     finish_reason.as_deref(),
                                 )
                                 .err()
-                                .map(|error| {
-                                    if error.provider_code.as_deref()
-                                        == Some("incomplete_output_token_limit")
-                                    {
-                                        error.with_truncated_tool_calls(
-                                            stream_state.truncated_tool_calls(),
-                                        )
-                                    } else {
-                                        error
-                                    }
-                                })
                                 .or_else(|| stream_state.validate_terminal_tool_calls().err())
                                 .or_else(|| {
                                     stream_state
@@ -601,6 +614,21 @@ pub(super) fn openai_compatible_cache_miss_tokens(usage: &OpenAiCompatibleUsage)
         let cached_tokens = openai_compatible_cached_tokens(usage)?;
         Some(input_tokens.saturating_sub(cached_tokens))
     })
+}
+
+fn openai_compatible_provider_usage(
+    usage: Option<&OpenAiCompatibleUsage>,
+) -> crate::runtime::contracts::ProviderTokenUsageV1 {
+    let Some(usage) = usage else {
+        return Default::default();
+    };
+    super::shared::provider_usage(
+        openai_compatible_input_tokens(usage),
+        usage.completion_tokens,
+        openai_compatible_total_tokens(usage),
+        openai_compatible_cached_tokens(usage),
+        openai_compatible_cache_miss_tokens(usage),
+    )
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1025,6 +1053,7 @@ pub(super) fn reject_openai_compatible_finish_reason(
             retryable: true,
             provider_code: Some("insufficient_system_resource".to_string()),
             provider_attempts: 0,
+            usage: None,
             truncated_tool_calls: Vec::new(),
         }),
         Some("length" | "max_tokens") => Err(ModelClientError {
@@ -1036,6 +1065,7 @@ pub(super) fn reject_openai_compatible_finish_reason(
             retryable: false,
             provider_code: Some("incomplete_output_token_limit".to_string()),
             provider_attempts: 0,
+            usage: None,
             truncated_tool_calls: Vec::new(),
         }),
         _ => Ok(()),
@@ -1062,6 +1092,7 @@ fn reject_openai_compatible_empty_final_response(
         retryable: true,
         provider_code: Some("empty_final_response".to_string()),
         provider_attempts: 0,
+        usage: None,
         truncated_tool_calls: Vec::new(),
     })
 }
@@ -1107,7 +1138,12 @@ impl OpenAiCompatibleStreamState {
         chunk: &str,
         attempt: u32,
     ) -> Result<Vec<OpenAiCompatibleStreamUpdate>, ModelClientError> {
-        let parsed = parse_sse_json_frame("openai-completions", chunk, attempt)?;
+        let output_limit = matches!(self.finish_reason.as_deref(), Some("length" | "max_tokens"));
+        let parsed = match parse_sse_json_frame("openai-completions", chunk, attempt) {
+            Ok(frame) => frame,
+            Err(_) if output_limit => return Ok(vec![]),
+            Err(error) => return Err(error),
+        };
         if parsed.get("type").and_then(Value::as_str)
             == Some(MODEL_PROVIDER_WAITING_STREAM_EVENT_TYPE)
         {
@@ -1131,6 +1167,9 @@ impl OpenAiCompatibleStreamState {
                     self.usage = Some(parsed_usage);
                 }
             }
+        }
+        if output_limit {
+            return Ok(vec![]);
         }
         let mut updates = vec![];
         let choices = parsed
@@ -1456,6 +1495,7 @@ pub(super) fn map_openai_compatible_http_error(
         retryable,
         provider_code,
         provider_attempts: 0,
+        usage: None,
         truncated_tool_calls: Vec::new(),
     }
 }

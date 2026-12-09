@@ -678,7 +678,7 @@ impl AsyncGenerateDriver for ContextOverflowTestDriver {
                     provider_code: Some(self.code.into()),
                     provider_attempts: 1,
                     partial_content: String::new(),
-                    truncated_tool_calls: Vec::new(),
+                    usage: None,
                 })
             } else {
                 TestPromptCompactionAsyncDriver

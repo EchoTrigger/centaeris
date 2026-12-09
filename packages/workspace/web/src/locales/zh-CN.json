@@ -953,6 +953,7 @@
   "modelErrors.thinkingUnsupported": "此模型不支持所选的思考模式，请重新选择。",
   "modelErrors.timeout": "模型响应超时，请重试。",
   "modelErrors.unreachable": "无法连接模型，请检查连接后重试。",
+  "modelErrors.outputTokenLimit": "模型已达到输出上限。",
   "modelErrors.interrupted": "模型响应中断，请重试。",
   "modelErrors.failed": "请求未能完成。",
   "modelErrors.executionInputRejected": "任务已启动，但这次输入未被接受。请勿重复执行命令。",

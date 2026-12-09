@@ -1,5 +1,9 @@
 [
   {
+    "reason": "incomplete_output_token_limit",
+    "expected": "The model reached its output limit."
+  },
+  {
     "reason": "provider_authentication_failed",
     "expected": "Model account authentication failed. Update its API key and retry."
   },

@@ -332,6 +332,7 @@ impl ApiModelClient {
                             reason_type: failure.reason_type,
                             http_status: failure.http_status,
                             retry_after: failure.retry_after,
+                            usage: failure.usage,
                             truncated_tool_calls: failure.truncated_tool_calls,
                         })?);
                     }
@@ -817,6 +818,7 @@ struct ModelStreamFailure {
     reason_type: String,
     #[serde(deserialize_with = "required_optional_http_status")]
     http_status: Option<u16>,
+    usage: Option<centaeris_core::runtime::contracts::ProviderTokenUsageV1>,
     #[serde(default, deserialize_with = "present_truncated_tool_calls")]
     truncated_tool_calls: Option<Vec<ModelTruncatedToolCall>>,
 }
@@ -830,6 +832,7 @@ struct ModelHttpFailure {
     reason_type: String,
     #[serde(deserialize_with = "required_optional_http_status")]
     http_status: Option<u16>,
+    usage: Option<centaeris_core::runtime::contracts::ProviderTokenUsageV1>,
     #[serde(default, deserialize_with = "present_truncated_tool_calls")]
     truncated_tool_calls: Option<Vec<ModelTruncatedToolCall>>,
 }
@@ -893,6 +896,9 @@ impl HostedModelFailure {
     }
 
     pub fn public_message(&self) -> String {
+        if self.reason_type == "incomplete_output_token_limit" {
+            return "The model reached its output limit.".into();
+        }
         let mut message = if self.retry_exhausted {
             format!(
                 "exceeded retry limit after {} attempts",
@@ -1066,6 +1072,12 @@ fn hosted_model_error(failure: ModelStreamFailure) -> Result<ModelClientError, M
     );
     error.retry_after = failure.retry_after.as_deref().and_then(RetryAfter::parse);
     error.provider_code = Some(failure.reason_type);
+    error.usage = failure.usage.map(Box::new);
+    if let Some(usage) = &error.usage {
+        usage.validate().map_err(|reason| {
+            ModelClientError::new(ModelClientErrorKind::Provider, reason, false)
+        })?;
+    }
     error.truncated_tool_calls = failure
         .truncated_tool_calls
         .unwrap_or_default()
@@ -1388,11 +1400,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn api_output_limit_continues_through_the_real_core_loop_and_pairs_rejected_call() {
+    async fn api_output_limit_stops_the_real_core_loop_without_executing_rejected_call() {
         use centaeris_core::execution::*;
         use centaeris_core::runtime::ToolConcurrencyCoordinator;
         use centaeris_core::runtime::{
-            AgentRunInitialInput, AgentRunRequest, AgentRunStop, AgentRuntime, AgentRuntimeConfig,
+            AgentRunInitialInput, AgentRunRequest, AgentRuntime, AgentRuntimeConfig, ToolSafePoint,
             TurnUpdate,
         };
         use centaeris_core::tool::layer::ToolLayer;
@@ -1424,22 +1436,22 @@ mod tests {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let address = listener.local_addr().unwrap();
             let server = tokio::spawn(async move {
-                let mut requests = vec![];
-                for attempt in 0..2 {
-                    let (mut stream, _) = listener.accept().await.unwrap();
-                    requests.push(read_http_request(&mut stream).await);
-                    let body = if attempt == 0 {
-                        let failure = serde_json::json!({"schema":"api.model.stream.v1", "type":"error",
-                            "reasonType":"incomplete_output_token_limit", "httpStatus":null,
-                            "truncatedToolCalls":[{"callId":if incomplete_identity {None} else {Some("original-call")},
-                                "toolName":"bash", "argsBytes":23, "argsSha256":format!("sha256:{}", "a".repeat(64))}]});
-                        format!("data: {{\"schema\":\"api.model.stream.v1\",\"type\":\"delta\",\"delta\":\"partial answer\"}}\n\ndata: {failure}\n\n")
-                    } else {
-                        "data: {\"schema\":\"api.model.stream.v1\",\"type\":\"delta\",\"delta\":\" done\"}\n\ndata: {\"schema\":\"api.model.stream.v1\",\"type\":\"result\",\"text\":\" done\",\"toolCalls\":[],\"usage\":null}\n\n".to_string()
-                    };
-                    stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).as_bytes()).await.unwrap();
-                }
-                requests
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let request = read_http_request(&mut stream).await;
+                let failure = serde_json::json!({
+                    "schema":"api.model.stream.v1", "type":"error",
+                    "reasonType":"incomplete_output_token_limit", "httpStatus":null,
+                    "usage":{"inputTokens":120, "outputTokens":1024, "totalTokens":1144,
+                        "promptCacheHitTokens":null, "promptCacheMissTokens":null},
+                    "truncatedToolCalls":[{"callId":if incomplete_identity {None} else {Some("original-call")},
+                        "toolName":"bash", "argsBytes":23, "argsSha256":format!("sha256:{}", "a".repeat(64))}]
+                });
+                let delta = serde_json::json!({
+                    "schema":"api.model.stream.v1", "type":"delta", "delta":"partial answer"
+                });
+                let body = format!("data: {delta}\n\ndata: {failure}\n\n");
+                stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).as_bytes()).await.unwrap();
+                request
             });
             let root = tempfile::tempdir().unwrap();
             let store = SqliteRuntimeStore::new(root.path().join("runtime.sqlite")).unwrap();
@@ -1471,6 +1483,7 @@ mod tests {
             );
             let client = model_client(format!("http://{address}"), None, 1_024);
             let mut events = vec![];
+            let mut usage = vec![];
             let result = engine
                 .process_turn_loop_online_with_model_client_stream_cancellable_and_tool_safe_point_async(
                     AgentRunRequest {
@@ -1487,75 +1500,34 @@ mod tests {
                     &centaeris_core::model::EmptyModelSessionConfigStore::new(),
                     &mut |event| events.push(event),
                     &|| Ok(None),
-                    &mut |_| Ok(()),
+                    &mut |point| {
+                        if let ToolSafePoint::ProviderUsage { usage: item, .. } = point {
+                            usage.push(item);
+                        }
+                        Ok(())
+                    },
                 )
                 .await
-                .unwrap();
-            assert_eq!(result.stop, AgentRunStop::Finalized);
+                .expect_err("output limit is terminal");
+            assert!(result.contains("providerCode=incomplete_output_token_limit"));
+            assert!(events.iter().any(|event| matches!(event,
+                TurnUpdate::Token { content, .. } if content == "partial answer")));
+            assert!(!events.iter().any(|event| matches!(
+                event,
+                TurnUpdate::ToolCallReady { .. } | TurnUpdate::ReplaceContent { .. }
+            )));
             assert_eq!(
-                result
-                    .last_turn
-                    .as_ref()
-                    .unwrap()
-                    .session_snapshot
-                    .messages
-                    .last()
-                    .unwrap()
-                    .content,
-                "partial answer done"
-            );
-            assert!(result
-                .turn_receipts
-                .iter()
-                .all(|turn| turn.tool_result_ids.is_empty()));
-            assert!(events
-                .iter()
-                .all(|event| !matches!(event, TurnUpdate::ToolCallReady { .. })));
-            let requests = server.await.unwrap();
-            assert_eq!(requests.len(), 2);
-            assert_eq!(requests[0]["turnId"], serde_json::Value::Null,
-                "the hosted API only receives the canonical prepared prompt and existing Run binding");
-            let turn_ids: Vec<_> = events
-                .iter()
-                .filter_map(|event| match event {
-                    TurnUpdate::ModelRequestStart { turn_id, .. } => Some(turn_id),
-                    _ => None,
-                })
-                .collect();
-            assert_eq!(turn_ids.len(), 2);
-            assert_ne!(turn_ids[0], turn_ids[1]);
-            let messages = requests[1]["preparedPrompt"]["messages"]
-                .as_array()
-                .unwrap();
-            let calls: Vec<_> = messages
-                .iter()
-                .filter(|message| {
-                    message
-                        .get("toolCalls")
-                        .and_then(|calls| calls.as_array())
-                        .is_some_and(|calls| !calls.is_empty())
-                })
-                .collect();
-            if incomplete_identity {
-                assert!(calls.is_empty());
-                assert!(messages.last().unwrap()["content"]
-                    .as_str()
-                    .unwrap()
-                    .contains("fresh valid identity"));
-            } else {
-                assert_eq!(calls.len(), 1);
-                assert_eq!(calls[0]["toolCalls"][0]["id"], "original-call");
-                assert_eq!(calls[0]["toolCalls"][0]["argsJson"], "{}");
-                let paired: Vec<_> = messages
+                events
                     .iter()
-                    .filter(|message| message["toolCallId"] == "original-call")
-                    .collect();
-                assert_eq!(paired.len(), 1);
-                assert!(paired[0]["content"]
-                    .as_str()
-                    .unwrap()
-                    .contains("was not executed"));
-            }
+                    .filter(|event| matches!(event, TurnUpdate::ModelRequestStart { .. }))
+                    .count(),
+                1
+            );
+            assert_eq!(usage.len(), 1);
+            assert_eq!(usage[0].output_tokens, Some(1024));
+            let request = server.await.unwrap();
+            assert_eq!(request["turnId"], serde_json::Value::Null,
+                "the hosted API only receives the canonical prepared prompt and existing Run binding");
         }
     }
 

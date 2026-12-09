@@ -19,6 +19,7 @@ export const MODEL_ERROR_KEYS: Readonly<Record<string, string>> = {
   provider_response_interrupted: "modelErrors.interrupted",
   provider_interrupted: "modelErrors.interrupted",
   provider_response_invalid: "modelErrors.interrupted",
+  incomplete_output_token_limit: "modelErrors.outputTokenLimit",
   empty_final_response: "modelErrors.interrupted",
   model_adapter_failed: "modelErrors.failed",
   completion_tool_delivery_required: "modelErrors.replyNotDelivered",

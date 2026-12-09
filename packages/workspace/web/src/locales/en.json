@@ -953,6 +953,7 @@
   "modelErrors.thinkingUnsupported": "This model does not support the selected thinking mode. Choose another mode.",
   "modelErrors.timeout": "The model took too long to respond. Retry the request.",
   "modelErrors.unreachable": "Unable to connect to the model. Check the connection and retry.",
+  "modelErrors.outputTokenLimit": "The model reached its output limit.",
   "modelErrors.interrupted": "The model response was interrupted. Retry the request.",
   "modelErrors.failed": "The request could not be completed.",
   "modelErrors.executionInputRejected": "The task started, but this input was rejected. Do not repeat the command.",

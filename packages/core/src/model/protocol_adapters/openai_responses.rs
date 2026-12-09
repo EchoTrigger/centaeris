@@ -154,13 +154,15 @@ impl<T: JsonHttpTransport> OpenAiResponsesModelClient<T> {
         };
         if let Err(error) = reject_openai_responses_finish_reason(finish_reason) {
             return Err(if finish_reason == Some("max_output_tokens") {
-                error.with_truncated_tool_calls(
-                    parsed
-                        .output
-                        .as_deref()
-                        .map(truncated_openai_responses_tool_calls)
-                        .unwrap_or_default(),
-                )
+                error
+                    .with_truncated_tool_calls(
+                        parsed
+                            .output
+                            .as_deref()
+                            .map(truncated_openai_responses_tool_calls)
+                            .unwrap_or_default(),
+                    )
+                    .with_usage(openai_responses_provider_usage(parsed.usage.as_ref()))
             } else {
                 error
             });
@@ -345,9 +347,18 @@ impl<T: JsonHttpTransport> ModelClient for OpenAiResponsesModelClient<T> {
                                             if error.provider_code.as_deref()
                                                 == Some("incomplete_output_token_limit")
                                             {
-                                                error.with_truncated_tool_calls(
-                                                    stream_state.truncated_tool_calls(),
-                                                )
+                                                error
+                                                    .with_truncated_tool_calls(
+                                                        stream_state.truncated_tool_calls(),
+                                                    )
+                                                    .with_usage(openai_responses_provider_usage(
+                                                        stream_state
+                                                            .completed_response
+                                                            .as_ref()
+                                                            .and_then(|response| {
+                                                                response.usage.as_ref()
+                                                            }),
+                                                    ))
                                             } else {
                                                 error
                                             }
@@ -355,7 +366,8 @@ impl<T: JsonHttpTransport> ModelClient for OpenAiResponsesModelClient<T> {
                                         .or_else(|| {
                                             stream_state.validate_terminal_tool_calls().err()
                                         });
-                                progress.stop_after_frame = authoritative_completion;
+                                progress.stop_after_frame = authoritative_completion
+                                    || finish_reason.as_deref() == Some("max_output_tokens");
                                 pending_completion_events
                                     .push(ModelClientStreamEvent::Done { finish_reason });
                             }
@@ -459,6 +471,21 @@ pub(super) fn openai_responses_cache_miss_tokens(usage: &OpenAiResponsesUsage) -
     let input_tokens = openai_responses_input_tokens(usage)?;
     let cached_tokens = openai_responses_cached_tokens(usage)?;
     Some(input_tokens.saturating_sub(cached_tokens))
+}
+
+fn openai_responses_provider_usage(
+    usage: Option<&OpenAiResponsesUsage>,
+) -> crate::runtime::contracts::ProviderTokenUsageV1 {
+    let Some(usage) = usage else {
+        return Default::default();
+    };
+    super::shared::provider_usage(
+        usage.input_tokens,
+        usage.output_tokens,
+        usage.total_tokens,
+        openai_responses_cached_tokens(usage),
+        openai_responses_cache_miss_tokens(usage),
+    )
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -1047,17 +1074,31 @@ impl OpenAiResponsesStreamState {
                     .filter(|reason| *reason == "max_output_tokens")
                     .unwrap_or("incomplete")
                     .to_string();
+                let mut updates = Vec::new();
                 if let Some(response) = response {
                     if let Ok(incomplete) =
                         serde_json::from_value::<OpenAiResponsesResponse>(response)
                     {
+                        if finish_reason == "max_output_tokens"
+                            && self.accumulated_output_text.is_empty()
+                        {
+                            let content = extract_openai_responses_text(
+                                incomplete.output_text.clone(),
+                                incomplete.output.as_deref(),
+                            );
+                            if !content.is_empty() {
+                                self.accumulated_output_text.clone_from(&content);
+                                updates.push(OpenAiResponsesStreamUpdate::Token { content });
+                            }
+                        }
                         self.completed_response = Some(incomplete);
                     }
                 }
-                vec![OpenAiResponsesStreamUpdate::Done {
+                updates.push(OpenAiResponsesStreamUpdate::Done {
                     finish_reason: Some(finish_reason),
                     authoritative_completion: false,
-                }]
+                });
+                updates
             }
             _ => vec![],
         })
@@ -1127,6 +1168,7 @@ fn reject_openai_responses_finish_reason(
             retryable: false,
             provider_code: Some("incomplete_output_token_limit".to_string()),
             provider_attempts: 0,
+            usage: None,
             truncated_tool_calls: Vec::new(),
         }),
         Some("incomplete") => Err(ModelClientError {
@@ -1137,6 +1179,7 @@ fn reject_openai_responses_finish_reason(
             retryable: false,
             provider_code: Some("incomplete_response".to_string()),
             provider_attempts: 0,
+            usage: None,
             truncated_tool_calls: Vec::new(),
         }),
         _ => Ok(()),
@@ -1341,6 +1384,7 @@ pub(super) fn map_openai_responses_http_error(
         retryable,
         provider_code,
         provider_attempts: 0,
+        usage: None,
         truncated_tool_calls: Vec::new(),
     }
 }

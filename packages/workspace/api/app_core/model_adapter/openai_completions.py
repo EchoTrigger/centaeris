@@ -1,5 +1,4 @@
 import asyncio
-import hashlib
 import json
 import re
 
@@ -22,6 +21,8 @@ from .common import (
     resolve_model_route,
     resolve_model_secret,
     validate_prepared_prompt,
+    observed_usage,
+    output_token_limit_error,
     validated_usage,
 )
 
@@ -224,7 +225,9 @@ async def stream_open_ai_completions(
         await client.close()
     if finish_reason is None:
         raise ModelProviderError("provider_stream_interrupted")
-    _reject_incomplete_finish(finish_reason, [tool_calls[index] for index in sorted(tool_calls)])
+    _reject_incomplete_finish(
+        finish_reason, [tool_calls[index] for index in sorted(tool_calls)], usage
+    )
     parsed_calls = []
     raw_calls = []
     for index in sorted(tool_calls):
@@ -259,7 +262,7 @@ def parse_open_ai_completions_response(payload: dict, *, gemini: bool = False) -
     _reject_incomplete_finish(choice.get("finish_reason"), [{
         "id": call.get("id"), "name": (call.get("function") or {}).get("name"),
         "argsJson": (call.get("function") or {}).get("arguments") or "",
-    } for call in raw_calls])
+    } for call in raw_calls], payload.get("usage"))
     _reject_empty_final(text, raw_calls)
     gemini_continuation = _gemini_tool_continuation(raw_calls) if gemini and raw_calls else None
     return {
@@ -271,22 +274,9 @@ def parse_open_ai_completions_response(payload: dict, *, gemini: bool = False) -
     }
 
 
-def _reject_incomplete_finish(finish_reason, calls: list[dict]) -> None:
+def _reject_incomplete_finish(finish_reason, calls: list[dict], usage) -> None:
     if finish_reason in {"length", "max_tokens"}:
-        rejected = []
-        for call in calls:
-            args = call.get("argsJson")
-            if not isinstance(args, str):
-                raise ModelProviderError("provider_response_invalid")
-            call_id, name = call.get("id"), call.get("name")
-            rejected.append({
-                "callId": call_id if isinstance(call_id, str) and call_id and call_id == call_id.strip() else None,
-                "toolName": name if isinstance(name, str) and len(name.encode("utf-8")) <= 128
-                    and re.fullmatch(r"[a-z0-9]+(?:_[a-z0-9]+)*", name) else None,
-                "argsBytes": len(args.encode("utf-8")),
-                "argsSha256": "sha256:" + hashlib.sha256(args.encode("utf-8")).hexdigest(),
-            })
-        raise ModelProviderError("incomplete_output_token_limit", truncated_tool_calls=rejected)
+        raise output_token_limit_error(calls, observed_usage(validated_usage, usage))
 
 
 def _reject_empty_final(text: str, calls: list) -> None:

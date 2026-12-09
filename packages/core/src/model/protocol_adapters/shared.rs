@@ -24,6 +24,7 @@ pub(super) fn parse_sse_json_frame(
         retryable: true,
         provider_code: Some("malformed_sse_frame".to_string()),
         provider_attempts: 0,
+        usage: None,
         truncated_tool_calls: Vec::new(),
     })
 }
@@ -45,4 +46,21 @@ pub(super) fn prepared_prompt_max_output_tokens(
         }
     }
     Ok(Some(request.prepared_prompt.max_output_tokens))
+}
+
+pub(super) fn provider_usage(
+    input: Option<i64>,
+    output: Option<i64>,
+    total: Option<i64>,
+    hit: Option<i64>,
+    miss: Option<i64>,
+) -> crate::runtime::contracts::ProviderTokenUsageV1 {
+    let count = |value: Option<i64>| value.and_then(|value| u64::try_from(value).ok());
+    crate::runtime::contracts::ProviderTokenUsageV1 {
+        input_tokens: count(input),
+        output_tokens: count(output).or_else(|| count(total)?.checked_sub(count(input)?)),
+        total_tokens: count(total).or_else(|| count(input)?.checked_add(count(output)?)),
+        prompt_cache_hit_tokens: count(hit),
+        prompt_cache_miss_tokens: count(miss),
+    }
 }

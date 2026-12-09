@@ -1173,12 +1173,16 @@ pub(crate) fn append_agent_run_terminal(
     let mut state = agent_run_session_state(session_id.as_str(), agent_run_id.as_str())?;
     let record = match status {
         "succeeded" => state.complete(turn_id.as_str(), "finalized", at_ms)?,
-        "failed" => state.fail(
-            turn_id.as_str(),
-            "runtime_error",
-            required_string(error.unwrap_or_default(), "error")?.as_str(),
-            at_ms,
-        )?,
+        "failed" => {
+            let error = required_string(error.unwrap_or_default(), "error")?;
+            let reason = centaeris_core::runtime::terminal_provider_reason(&error);
+            state.fail(
+                turn_id.as_str(),
+                reason.unwrap_or("runtime_error"),
+                &error,
+                at_ms,
+            )?
+        }
         "cancelled" => state.interrupt(
             turn_id.as_str(),
             "cancelled",

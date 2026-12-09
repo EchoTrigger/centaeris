@@ -39,6 +39,7 @@ pub(super) fn invalid_provider_tool_call_identity(wire_api: &str) -> ModelClient
         retryable: false,
         provider_code: Some("invalid_tool_call_identity".to_string()),
         provider_attempts: 0,
+        usage: None,
         truncated_tool_calls: Vec::new(),
     }
 }
@@ -96,6 +97,7 @@ pub(super) fn validate_provider_tool_call_arguments_with_retryability(
                 retryable,
                 provider_code: Some("malformed_tool_call_arguments".to_string()),
                 provider_attempts: 0,
+                usage: None,
                 truncated_tool_calls: Vec::new(),
             });
         }

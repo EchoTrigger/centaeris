@@ -2506,6 +2506,12 @@ impl ModelClient for OutputLimitRecoveryModelClient {
                 retryable: false,
                 provider_code: Some("incomplete_output_token_limit".to_string()),
                 provider_attempts: 1,
+                usage: Some(Box::new(ProviderTokenUsageV1 {
+                    input_tokens: Some(10),
+                    output_tokens: Some(32),
+                    total_tokens: Some(42),
+                    ..Default::default()
+                })),
                 truncated_tool_calls: if emit_truncated_tool_call {
                     vec![crate::model::TruncatedToolCall {
                         call_id: (!emit_incomplete_tool_identity)
@@ -2560,7 +2566,7 @@ impl ModelClient for OutputLimitRecoveryModelClient {
             });
         }
         sink(ModelClientStreamEvent::Token {
-            content: format!("part-{request_index}"),
+            content: format!("\npart-{request_index}  \n"),
         });
         Box::pin(async move {
             Err(ModelClientError {
@@ -2571,6 +2577,12 @@ impl ModelClient for OutputLimitRecoveryModelClient {
                 retryable: false,
                 provider_code: Some("incomplete_output_token_limit".to_string()),
                 provider_attempts: 1,
+                usage: Some(Box::new(ProviderTokenUsageV1 {
+                    input_tokens: Some(10),
+                    output_tokens: Some(32),
+                    total_tokens: Some(42),
+                    ..Default::default()
+                })),
                 truncated_tool_calls: if emit_truncated_tool_call {
                     vec![crate::model::TruncatedToolCall {
                         call_id: (!emit_incomplete_tool_identity)
@@ -2625,7 +2637,6 @@ async fn failed_stream_retracts_tentative_content_before_runtime_error() {
         )
         .expect("valid prepared prompt"),
         observations: vec![],
-        live_content_prefix: String::new(),
     };
     let mut events = Vec::new();
 
@@ -2710,365 +2721,125 @@ async fn output_token_limit_with_zero_recovery_stops_after_the_first_request() {
 }
 
 #[tokio::test]
-async fn output_token_limit_continues_in_a_new_turn_and_preserves_partial_content() {
-    let store = AgentRuntimeTestStore::new();
-    let engine = AgentRuntime::new_for_test(store, AgentRuntimeConfig::default());
-    let model_client = OutputLimitRecoveryModelClient {
-        request_count: AtomicUsize::new(0),
-        succeed_at_request: Some(1),
-        emit_truncated_tool_call: false,
-        emit_incomplete_tool_identity: false,
-        request_messages: Mutex::new(vec![]),
-    };
-    let config_store = StaticModelSessionConfigStore {
-        config: Some(ModelSessionConfig::default()),
-    };
-    let mut events = Vec::new();
-
-    let result = engine
-        .process_turn_loop_online_with_model_client_stream_cancellable_async(
-            AgentRunRequest {
-                session_id: "chat-output-token-recovery".to_string(),
-                initial_turn_id: "turn-output-token-initial".to_string(),
-                initial_input: AgentRunInitialInput::UserMessage("finish the task".to_string()),
-                agent_run_identity: None,
-                runtime_scope: PromptCompactionScopeV1::main(),
-                resume_from_turn_id: None,
-                auto_continue_after_resume_wait: None,
-            },
-            &model_client,
-            &config_store,
-            &mut |event| events.push(event),
-            &|| Ok(None),
+async fn output_token_limit_terminates_current_run_and_explicit_continue_starts_another() {
+    for has_identity in [false, true] {
+        let engine =
+            AgentRuntime::new_for_test(AgentRuntimeTestStore::new(), AgentRuntimeConfig::default());
+        let client = OutputLimitRecoveryModelClient {
+            request_count: AtomicUsize::new(0),
+            succeed_at_request: Some(1),
+            emit_truncated_tool_call: true,
+            emit_incomplete_tool_identity: !has_identity,
+            request_messages: Mutex::new(vec![]),
+        };
+        let config_store = StaticModelSessionConfigStore {
+            config: Some(ModelSessionConfig::default()),
+        };
+        let request = |turn_id: &str, text: &str| AgentRunRequest {
+            session_id: "chat-output-token-limit".into(),
+            initial_turn_id: turn_id.into(),
+            initial_input: AgentRunInitialInput::UserMessage(text.into()),
+            agent_run_identity: None,
+            runtime_scope: PromptCompactionScopeV1::main(),
+            resume_from_turn_id: None,
+            auto_continue_after_resume_wait: None,
+        };
+        let mut events = Vec::new();
+        let mut usage = Vec::new();
+        let error = engine
+            .process_turn_loop_online_with_model_client_stream_cancellable_and_tool_safe_point_async(
+                request("turn-limited", "return one response"),
+                &client,
+                &config_store,
+                &mut |event| events.push(event),
+                &|| Ok(None),
+                &mut |point| {
+                    if let ToolSafePoint::ProviderUsage { turn_id, usage: item, .. } = point {
+                        usage.push((turn_id, item));
+                    }
+                    Ok(())
+                },
+            )
+            .await
+            .expect_err("reported output limit must terminate the run");
+        assert!(error.contains("providerCode=incomplete_output_token_limit"));
+        assert_eq!(client.request_count.load(Ordering::SeqCst), 1);
+        assert!(events.iter().any(|event| matches!(event,
+            TurnUpdate::Token { content, .. } if content == "\npart-0  \n")));
+        assert!(events.iter().any(|event| matches!(event,
+            TurnUpdate::RuntimeError { reason, retryable: false, .. } if reason == "incomplete_output_token_limit")));
+        assert!(!events.iter().any(|event| matches!(
+            event,
+            TurnUpdate::ToolCallReady { .. } | TurnUpdate::ReplaceContent { .. }
+        )));
+        assert_eq!(usage.len(), 1);
+        assert_eq!(usage[0].0, "turn-limited");
+        assert_eq!(usage[0].1.output_tokens, Some(32));
+        let session_id = "chat-output-token-limit";
+        let mut durable_records = crate::session::started_agent_run_records(
+            session_id,
+            "turn-limited",
+            "run-limited",
+            "return one response",
+            1,
         )
-        .await
-        .expect("output-token recovery must finish");
-
-    assert_eq!(model_client.request_count.load(Ordering::SeqCst), 2);
-    assert_eq!(result.turn_receipts.len(), 1);
-    assert_eq!(result.stop, AgentRunStop::Finalized);
-    assert_eq!(
-        result
-            .last_turn
-            .as_ref()
-            .unwrap()
-            .session_snapshot
-            .messages
-            .last()
-            .map(|message| message.content.as_str()),
-        Some("part-0done")
-    );
-    assert_eq!(
-        result
-            .last_turn
-            .as_ref()
-            .unwrap()
-            .agent_run_resource_usage
-            .provider_attempts,
-        2
-    );
-    assert!(events.iter().any(|event| matches!(
-        event,
-        TurnUpdate::Status {
-            process_state: RuntimeProcessState::Recovering,
-            ..
-        }
-    )));
-    assert!(!events
-        .iter()
-        .any(|event| matches!(event, TurnUpdate::RuntimeError { .. })));
-    let request_turn_ids = events
-        .iter()
-        .filter_map(|event| match event {
-            TurnUpdate::ModelRequestStart { turn_id, .. } => Some(turn_id.as_str()),
-            _ => None,
-        })
-        .collect::<Vec<_>>();
-    assert_eq!(request_turn_ids.len(), 2);
-    assert_eq!(request_turn_ids[0], "turn-output-token-initial");
-    assert_ne!(request_turn_ids[0], request_turn_ids[1]);
-    let first_done = events
-        .iter()
-        .position(|event| {
-            matches!(event, TurnUpdate::ModelDone { turn_id, finish_reason: Some(reason), .. }
-                if turn_id == request_turn_ids[0] && reason == "incomplete_output_token_limit")
-        })
-        .expect("initial capped request must close");
-    let recovery_start = events
-        .iter()
-        .position(|event| {
-            matches!(event, TurnUpdate::ModelRequestStart { turn_id, .. }
-                if turn_id == request_turn_ids[1])
-        })
-        .expect("recovery request must start");
-    assert!(first_done < recovery_start);
-    let requests = model_client
-        .request_messages
-        .lock()
-        .expect("recovery request messages lock");
-    let recovery_messages = &requests[1];
-    assert_eq!(
-        recovery_messages[recovery_messages.len() - 2].role,
-        crate::model::prepared_prompt::ModelMessageRoleV1::Assistant
-    );
-    assert_eq!(
-        recovery_messages[recovery_messages.len() - 2].content,
-        "part-0"
-    );
-    assert!(recovery_messages
-        .last()
-        .expect("recovery instruction")
-        .content
-        .contains("Resume directly"));
-}
-
-#[tokio::test]
-async fn query_loop_recovery_surfaces_one_terminal_error_after_five_attempts() {
-    let store = AgentRuntimeTestStore::new();
-    let engine = AgentRuntime::new_for_test(store, AgentRuntimeConfig::default());
-    let model_client = OutputLimitRecoveryModelClient {
-        request_count: AtomicUsize::new(0),
-        succeed_at_request: None,
-        emit_truncated_tool_call: false,
-        emit_incomplete_tool_identity: false,
-        request_messages: Mutex::new(vec![]),
-    };
-    let config_store = StaticModelSessionConfigStore {
-        config: Some(ModelSessionConfig::default()),
-    };
-    let mut events = Vec::new();
-
-    let error = engine
-        .process_turn_loop_online_with_model_client_stream_cancellable_async(
-            AgentRunRequest {
-                session_id: "chat-output-token-exhausted".to_string(),
-                initial_turn_id: "turn-output-token-exhausted".to_string(),
-                initial_input: AgentRunInitialInput::UserMessage("finish the task".to_string()),
-                agent_run_identity: None,
-                runtime_scope: PromptCompactionScopeV1::main(),
-                resume_from_turn_id: None,
-                auto_continue_after_resume_wait: None,
-            },
-            &model_client,
-            &config_store,
-            &mut |event| events.push(event),
-            &|| Ok(None),
-        )
-        .await
-        .expect_err("sixth capped response must terminate the run");
-
-    assert!(error.contains("providerCode=incomplete_output_token_limit"));
-    assert_eq!(model_client.request_count.load(Ordering::SeqCst), 6);
-    let request_turn_ids = events
-        .iter()
-        .filter_map(|event| match event {
-            TurnUpdate::ModelRequestStart { turn_id, .. } => Some(turn_id.as_str()),
-            _ => None,
-        })
-        .collect::<Vec<_>>();
-    assert_eq!(request_turn_ids.len(), 6);
-    assert_eq!(request_turn_ids[0], "turn-output-token-exhausted");
-    assert_eq!(
-        request_turn_ids
-            .iter()
-            .copied()
-            .collect::<std::collections::HashSet<_>>()
-            .len(),
-        6
-    );
-    assert_eq!(
-        events
-            .iter()
-            .filter(|event| matches!(
-                event,
-                TurnUpdate::ModelDone {
-                    finish_reason: Some(reason),
-                    ..
-                } if reason == "incomplete_output_token_limit"
-            ))
-            .count(),
-        6
-    );
-    assert_eq!(
-        events
-            .iter()
-            .filter(|event| matches!(event, TurnUpdate::RuntimeError { .. }))
-            .count(),
-        1
-    );
-}
-
-#[tokio::test]
-async fn truncated_tool_identity_is_a_recovery_observation_without_execution() {
-    let store = AgentRuntimeTestStore::new();
-    let engine = AgentRuntime::new_for_test(store, AgentRuntimeConfig::default());
-    let model_client = OutputLimitRecoveryModelClient {
-        request_count: AtomicUsize::new(0),
-        succeed_at_request: Some(1),
-        emit_truncated_tool_call: true,
-        emit_incomplete_tool_identity: false,
-        request_messages: Mutex::new(vec![]),
-    };
-    let config_store = StaticModelSessionConfigStore {
-        config: Some(ModelSessionConfig::default()),
-    };
-    let mut events = Vec::new();
-    let mut durable_tool_calls = 0;
-    let mut durable_receipts = 0;
-    let mut completed_turns = 0;
-
-    let result = engine
-        .process_turn_loop_online_with_model_client_stream_cancellable_and_tool_safe_point_async(
-            AgentRunRequest {
-                session_id: "chat-truncated-tool-call".to_string(),
-                initial_turn_id: "turn-truncated-tool-call".to_string(),
-                initial_input: AgentRunInitialInput::UserMessage("inspect the project".to_string()),
-                agent_run_identity: None,
-                runtime_scope: PromptCompactionScopeV1::main(),
-                resume_from_turn_id: None,
-                auto_continue_after_resume_wait: None,
-            },
-            &model_client,
-            &config_store,
-            &mut |event| events.push(event),
-            &|| Ok(None),
-            &mut |safe_point| {
-                match safe_point {
-                    ToolSafePoint::DurableToolCall { .. } => durable_tool_calls += 1,
-                    ToolSafePoint::DurableReceipt { .. } => durable_receipts += 1,
-                    ToolSafePoint::CompletedTurn(_) => completed_turns += 1,
-                    _ => {}
-                }
-                Ok(())
-            },
-        )
-        .await
-        .expect("truncated tool call must converge");
-
-    assert_eq!(model_client.request_count.load(Ordering::SeqCst), 2);
-    assert_eq!(result.turn_receipts.len(), 1);
-    assert!(result.turn_receipts[0].tool_result_ids.is_empty());
-    assert_eq!(durable_tool_calls, 0);
-    assert_eq!(durable_receipts, 0);
-    assert_eq!(completed_turns, 0);
-    assert!(!events
-        .iter()
-        .any(|event| matches!(event, TurnUpdate::ToolCallReady { .. })));
-    assert_eq!(
-        result
-            .last_turn
-            .as_ref()
-            .unwrap()
-            .session_snapshot
-            .messages
-            .last()
-            .map(|message| message.content.as_str()),
-        Some("part-0done")
-    );
-    assert!(!result
-        .last_turn
-        .as_ref()
         .unwrap()
-        .session_snapshot
-        .messages
-        .iter()
-        .any(|message| message.role == MessageRole::Tool));
-    let requests = model_client
-        .request_messages
-        .lock()
-        .expect("recovery request messages lock");
-    let recovery_messages = &requests[1];
-    let assistant_index = recovery_messages
-        .iter()
-        .position(|message| !message.tool_calls.is_empty())
-        .expect("rejected call observation");
-    assert_eq!(recovery_messages[assistant_index].content, "part-0");
-    assert_eq!(recovery_messages[assistant_index].tool_calls.len(), 1);
-    assert_eq!(
-        recovery_messages[assistant_index].tool_calls[0].id,
-        "call-truncated"
-    );
-    assert_eq!(
-        recovery_messages[assistant_index].tool_calls[0].args_json,
-        "{}"
-    );
-    let tool_result = &recovery_messages[assistant_index + 1];
-    assert_eq!(
-        tool_result.role,
-        crate::model::prepared_prompt::ModelMessageRoleV1::Tool
-    );
-    assert_eq!(tool_result.tool_call_id.as_deref(), Some("call-truncated"));
-    assert!(tool_result.content.contains("was not executed"));
-    assert!(!requests[1]
-        .iter()
-        .any(|message| message.content.contains("Get-Content unfinished")));
-    let cap_done_index = events
-        .iter()
-        .position(|event| matches!(event, TurnUpdate::ModelDone { finish_reason: Some(reason), .. } if reason == "incomplete_output_token_limit"))
-        .expect("capped request boundary");
-    let recovery_start_index = events
-        .iter()
-        .enumerate()
-        .skip(cap_done_index + 1)
-        .find_map(|(index, event)| matches!(event, TurnUpdate::ModelRequestStart { initial_content, .. } if initial_content == "part-0").then_some(index))
-        .expect("recovery request start");
-    assert!(cap_done_index < recovery_start_index);
-}
-
-#[tokio::test]
-async fn incomplete_truncated_tool_identity_uses_protocol_recovery_without_fake_result() {
-    let store = AgentRuntimeTestStore::new();
-    let engine = AgentRuntime::new_for_test(store, AgentRuntimeConfig::default());
-    let model_client = OutputLimitRecoveryModelClient {
-        request_count: AtomicUsize::new(0),
-        succeed_at_request: Some(1),
-        emit_truncated_tool_call: true,
-        emit_incomplete_tool_identity: true,
-        request_messages: Mutex::new(vec![]),
-    };
-    let config_store = StaticModelSessionConfigStore {
-        config: Some(ModelSessionConfig::default()),
-    };
-    let mut events = Vec::new();
-
-    let result = engine
-        .process_turn_loop_online_with_model_client_stream_cancellable_async(
-            AgentRunRequest {
-                session_id: "chat-incomplete-tool-identity".to_string(),
-                initial_turn_id: "turn-incomplete-tool-identity".to_string(),
-                initial_input: AgentRunInitialInput::UserMessage("inspect the project".to_string()),
-                agent_run_identity: None,
-                runtime_scope: PromptCompactionScopeV1::main(),
-                resume_from_turn_id: None,
-                auto_continue_after_resume_wait: None,
-            },
-            &model_client,
-            &config_store,
-            &mut |event| events.push(event),
-            &|| Ok(None),
-        )
-        .await
-        .expect("incomplete tool identity must recover");
-
-    assert_eq!(result.turn_receipts.len(), 1);
-    assert!(result.turn_receipts[0].tool_result_ids.is_empty());
-    assert!(!events
-        .iter()
-        .any(|event| matches!(event, TurnUpdate::ToolCallReady { .. })));
-    let requests = model_client
-        .request_messages
-        .lock()
-        .expect("recovery request messages lock");
-    let recovery_messages = &requests[1];
-    assert!(!recovery_messages
-        .iter()
-        .any(|message| !message.tool_calls.is_empty()
-            || message.role == crate::model::prepared_prompt::ModelMessageRoleV1::Tool));
-    assert!(recovery_messages
-        .last()
-        .expect("protocol recovery instruction")
-        .content
-        .contains("fresh valid identity"));
+        .to_vec();
+        durable_records.push(
+            crate::session::sealed_assistant_message_record(
+                session_id,
+                "turn-limited",
+                "run-limited",
+                "\npart-0  \n",
+                "error",
+                2,
+            )
+            .unwrap(),
+        );
+        durable_records.push(
+            crate::session::failed_agent_run_record(
+                session_id,
+                "turn-limited",
+                "run-limited",
+                "incomplete_output_token_limit",
+                "The model reached its output limit.",
+                2,
+            )
+            .unwrap(),
+        );
+        let recovered =
+            crate::session::recovery::recover_session_records(session_id, &durable_records)
+                .unwrap();
+        engine
+            .session_manager
+            .save_recovered_session_owned(recovered.snapshot, recovered.retired_message_ids)
+            .unwrap();
+        let continued = engine
+            .process_turn_loop_online_with_model_client_stream_cancellable_async(
+                request("turn-continue", "continue"),
+                &client,
+                &config_store,
+                &mut |_| {},
+                &|| Ok(None),
+            )
+            .await
+            .expect("explicit continuation is a separate generation");
+        assert_eq!(continued.final_reply.as_deref(), Some("done"));
+        let requests = client.request_messages.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert!(requests[1]
+            .iter()
+            .all(|message| message.tool_calls.is_empty()));
+        assert_eq!(requests[1].last().unwrap().content, "continue");
+        let history = requests[1]
+            .iter()
+            .filter(|message| {
+                message.role == crate::model::prepared_prompt::ModelMessageRoleV1::Assistant
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].content, "\npart-0  \n");
+    }
 }
 
 #[tokio::test]
@@ -3138,7 +2909,6 @@ async fn query_loop_preserves_dynamic_description_at_durable_model_request_bound
         context_token_estimate,
         observations,
         prepared_prompt,
-        live_content_prefix: String::new(),
     };
     let model = CompleteTurnTestModelClient {
         request_count: AtomicUsize::new(0),
@@ -3232,7 +3002,6 @@ async fn query_loop_persistence_fences_provider_dispatch_and_stream_output() {
             .map(|message| ModelObservationV1::ContextMessage { message })
             .collect(),
         prepared_prompt,
-        live_content_prefix: String::new(),
     };
 
     for (reject_dispatch, reject_output) in [(true, false), (false, true), (false, false)] {
@@ -12787,7 +12556,6 @@ async fn query_loop_reasoning_commits_before_return_and_persistence_failure_stop
             .map(|message| ModelObservationV1::ContextMessage { message })
             .collect(),
         prepared_prompt,
-        live_content_prefix: String::new(),
     };
 
     for streaming in [false, true] {
@@ -12961,7 +12729,6 @@ async fn query_loop_live_reasoning_seals_failure_cancel_and_retry_without_mixing
             .map(|message| ModelObservationV1::ContextMessage { message })
             .collect(),
         prepared_prompt,
-        live_content_prefix: String::new(),
     };
 
     for mode in ["cancel", "failure", "retry", "stream-only"] {

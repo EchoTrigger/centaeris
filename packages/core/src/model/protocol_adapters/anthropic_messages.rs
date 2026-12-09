@@ -141,9 +141,8 @@ impl<T: JsonHttpTransport> AnthropicMessagesModelClient<T> {
         if parsed.stop_reason.as_deref() == Some("max_tokens") {
             return Err(reject_anthropic_stop_reason(parsed.stop_reason.as_deref())
                 .expect_err("max_tokens must be rejected")
-                .with_truncated_tool_calls(truncated_anthropic_tool_calls(
-                    raw_content.as_slice(),
-                )));
+                .with_truncated_tool_calls(truncated_anthropic_tool_calls(raw_content.as_slice()))
+                .with_usage(anthropic_provider_usage(parsed.usage.as_ref())));
         }
         reject_anthropic_stop_reason(parsed.stop_reason.as_deref())?;
         let tool_calls = extract_anthropic_tool_calls(parsed.content.as_slice())?;
@@ -305,9 +304,13 @@ impl<T: JsonHttpTransport> ModelClient for AnthropicMessagesModelClient<T> {
                                             if error.provider_code.as_deref()
                                                 == Some("incomplete_output_token_limit")
                                             {
-                                                error.with_truncated_tool_calls(
-                                                    stream_state.truncated_tool_calls(),
-                                                )
+                                                error
+                                                    .with_truncated_tool_calls(
+                                                        stream_state.truncated_tool_calls(),
+                                                    )
+                                                    .with_usage(anthropic_provider_usage(
+                                                        stream_state.usage.as_ref(),
+                                                    ))
                                             } else {
                                                 error
                                             }
@@ -1155,6 +1158,21 @@ pub(super) fn anthropic_cache_miss_tokens(usage: &AnthropicUsage) -> Option<i64>
         .checked_add(usage.cache_creation_input_tokens.unwrap_or(0))
 }
 
+fn anthropic_provider_usage(
+    usage: Option<&AnthropicUsage>,
+) -> crate::runtime::contracts::ProviderTokenUsageV1 {
+    let Some(usage) = usage else {
+        return Default::default();
+    };
+    super::shared::provider_usage(
+        anthropic_input_tokens(usage),
+        usage.output_tokens,
+        None,
+        usage.cache_read_input_tokens,
+        anthropic_cache_miss_tokens(usage),
+    )
+}
+
 pub(super) fn reject_anthropic_stop_reason(
     stop_reason: Option<&str>,
 ) -> Result<(), ModelClientError> {
@@ -1167,6 +1185,7 @@ pub(super) fn reject_anthropic_stop_reason(
             retryable: false,
             provider_code: Some("incomplete_output_token_limit".to_string()),
             provider_attempts: 0,
+            usage: None,
             truncated_tool_calls: Vec::new(),
         }),
         _ => Ok(()),
@@ -1225,6 +1244,7 @@ pub(super) fn map_anthropic_messages_http_error(
         retryable: is_retryable_model_client_error_kind(kind),
         provider_code,
         provider_attempts: 0,
+        usage: None,
         truncated_tool_calls: Vec::new(),
     }
 }

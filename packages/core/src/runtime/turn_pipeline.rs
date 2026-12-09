@@ -277,7 +277,7 @@ impl<'a, M: ModelClient, S: ModelSessionConfigStore> AsyncGenerateDriver
                 message: None,
                 process_state: RuntimeProcessState::Thinking,
                 elapsed_ms: 0,
-                initial_content: req.live_content_prefix.clone(),
+                initial_content: String::new(),
             });
             sink(TurnUpdate::Status {
                 session_id: req.session_id.clone(),
@@ -371,22 +371,27 @@ impl<'a, M: ModelClient, S: ModelSessionConfigStore> AsyncGenerateDriver
                         session_id: req.session_id.clone(),
                         turn_id: req.turn_id.clone(),
                         finish_reason: Some("incomplete_output_token_limit".to_string()),
-                        process_state: RuntimeProcessState::Recovering,
+                        process_state: RuntimeProcessState::Waiting,
                     });
-                } else if !output_token_limit && !visible_stream_content.is_empty() {
+                } else if !visible_stream_content.is_empty() {
                     sink(TurnUpdate::ReplaceContent {
                         session_id: req.session_id.clone(),
                         turn_id: req.turn_id.clone(),
                         content: String::new(),
                     });
                 }
-                let reason = error.kind.as_str().to_string();
+                let reason = if output_token_limit {
+                    "incomplete_output_token_limit"
+                } else {
+                    error.kind.as_str()
+                }
+                .to_string();
                 let retryable = error.retryable;
                 let error = GenerateDriverError::from_model_client(
                     error,
                     std::mem::take(&mut visible_stream_content),
                 );
-                if !error.is_output_token_limit() && !error.is_context_overflow() {
+                if !error.is_context_overflow() {
                     sink(TurnUpdate::RuntimeError {
                         session_id: req.session_id.clone(),
                         turn_id: req.turn_id.clone(),

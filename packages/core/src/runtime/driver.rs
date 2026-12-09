@@ -34,11 +34,6 @@ pub enum TurnInput {
     CompletionDeliveryRepair {
         objective: String,
     },
-    OutputTokenRecovery {
-        partial_content: String,
-        message: String,
-        rejected_tool_calls: Vec<RejectedToolCallIdentity>,
-    },
     AnswerNow {
         message: String,
         intervention: AgentRunInterventionV1,
@@ -52,8 +47,7 @@ impl TurnInput {
         match self {
             Self::UserMessage(message)
             | Self::UserMessageBatch { message, .. }
-            | Self::TurnSupplement { message, .. }
-            | Self::OutputTokenRecovery { message, .. } => message,
+            | Self::TurnSupplement { message, .. } => message,
             Self::ToolContinuation { objective } | Self::CompletionDeliveryRepair { objective } => {
                 objective
             }
@@ -67,9 +61,7 @@ impl TurnInput {
             Self::UserMessage(message)
             | Self::UserMessageBatch { message, .. }
             | Self::TurnSupplement { message, .. } => Some(message),
-            Self::AnswerNow { message, .. } | Self::OutputTokenRecovery { message, .. } => {
-                Some(message)
-            }
+            Self::AnswerNow { message, .. } => Some(message),
             Self::ToolContinuation { .. }
             | Self::CompletionDeliveryRepair { .. }
             | Self::HostEvent(_) => None,
@@ -83,7 +75,6 @@ impl TurnInput {
             Self::TurnSupplement { .. } => MESSAGE_SEMANTIC_TURN_SUPPLEMENT,
             Self::ToolContinuation { .. } => MESSAGE_SEMANTIC_TOOL_CONTINUATION,
             Self::CompletionDeliveryRepair { .. } => "completion_delivery_repair",
-            Self::OutputTokenRecovery { .. } => MESSAGE_SEMANTIC_OUTPUT_TOKEN_RECOVERY,
             Self::AnswerNow { .. } => MESSAGE_SEMANTIC_ANSWER_NOW,
         }
     }
@@ -139,37 +130,6 @@ impl TurnInput {
         }
     }
 
-    pub(super) fn output_token_recovery(
-        partial_content: String,
-        message: String,
-        rejected_tool_calls: Vec<RejectedToolCallIdentity>,
-    ) -> Self {
-        Self::OutputTokenRecovery {
-            partial_content,
-            message,
-            rejected_tool_calls,
-        }
-    }
-
-    pub(super) fn output_token_recovery_partial(&self) -> Option<&str> {
-        match self {
-            Self::OutputTokenRecovery {
-                partial_content, ..
-            } => Some(partial_content),
-            _ => None,
-        }
-    }
-
-    pub(super) fn output_token_recovery_tool_calls(&self) -> &[RejectedToolCallIdentity] {
-        match self {
-            Self::OutputTokenRecovery {
-                rejected_tool_calls,
-                ..
-            } => rejected_tool_calls,
-            _ => &[],
-        }
-    }
-
     pub(super) fn supplement_ids(&self) -> &[String] {
         match self {
             Self::TurnSupplement { supplement_ids, .. }
@@ -189,12 +149,6 @@ impl TurnInput {
             _ => &[],
         }
     }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RejectedToolCallIdentity {
-    pub call_id: String,
-    pub tool_name: String,
 }
 
 #[derive(Debug)]
@@ -1408,7 +1362,6 @@ pub struct GenerateDriverRequest {
     pub tool_contracts: Vec<crate::tool::ToolContract>,
     pub execution_tools: crate::tool::layer::ToolLayer,
     pub observations: Vec<ModelObservationV1>,
-    pub live_content_prefix: String,
 }
 
 #[derive(Debug, Clone)]
@@ -1423,7 +1376,7 @@ pub struct GenerateDriverError {
     pub provider_code: Option<String>,
     pub provider_attempts: u32,
     pub partial_content: String,
-    pub truncated_tool_calls: Vec<crate::model::TruncatedToolCall>,
+    pub usage: Option<Box<ProviderTokenUsageV1>>,
 }
 
 impl GenerateDriverError {
@@ -1433,7 +1386,6 @@ impl GenerateDriverError {
     ) -> Self {
         let provider_code = error.provider_code.clone();
         let provider_attempts = error.provider_attempts;
-        let truncated_tool_calls = error.truncated_tool_calls.clone();
         Self {
             message: format!(
                 "model_client_error(kind={},retryable={},providerCode={},providerAttempts={}): {}",
@@ -1446,7 +1398,7 @@ impl GenerateDriverError {
             provider_code,
             provider_attempts,
             partial_content,
-            truncated_tool_calls,
+            usage: error.usage,
         }
     }
 
@@ -1457,6 +1409,21 @@ impl GenerateDriverError {
     /// Identifies a structured provider rejection that requires changing input.
     pub fn is_context_overflow(&self) -> bool {
         self.provider_code.as_deref() == Some("context_length_exceeded")
+    }
+}
+
+/// Returns a stable reason for a terminal provider outcome encoded by the generate driver.
+pub fn terminal_provider_reason(error: &str) -> Option<&'static str> {
+    let header = error
+        .strip_prefix("model_client_error(")?
+        .split_once("): ")?
+        .0;
+    match header
+        .split(',')
+        .find_map(|field| field.strip_prefix("providerCode="))?
+    {
+        "incomplete_output_token_limit" => Some("incomplete_output_token_limit"),
+        _ => None,
     }
 }
 
@@ -1473,7 +1440,7 @@ impl From<String> for GenerateDriverError {
             provider_code: None,
             provider_attempts: 0,
             partial_content: String::new(),
-            truncated_tool_calls: Vec::new(),
+            usage: None,
         }
     }
 }

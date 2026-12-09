@@ -60,11 +60,16 @@ class ModelOutputRecoveryTests(SimpleTestCase):
             {"choices": [{"delta": {"content": "partial answer", "tool_calls": [{
                 "index": 0, "id": "original-call", "function": {"name": "bash", "arguments": args},
             }]}}]},
-            {"choices": [{"delta": {}, "finish_reason": "length"}], "usage": self.usage},
+            {"choices": [{"delta": {}, "finish_reason": "length"}]},
+            {"choices": [], "usage": self.usage},
         ])
         self.assertEqual(frames[0]["delta"], "partial answer")
         self.assertEqual(frames[-1]["reasonType"], "incomplete_output_token_limit")
         self.assertEqual(frames[-1]["truncatedToolCalls"][0]["callId"], "original-call")
+        self.assertEqual(frames[-1]["usage"], {
+            "inputTokens": 10, "outputTokens": 64000, "totalTokens": 64010,
+            "promptCacheHitTokens": None, "promptCacheMissTokens": None,
+        })
         self.assertNotIn("private unfinished", json.dumps(frames))
         self.assertNotIn("result", holder)
 

@@ -19,6 +19,8 @@ from .common import (
     resolve_model_route,
     resolve_model_secret,
     validate_prepared_prompt,
+    observed_usage,
+    output_token_limit_error,
     validated_usage,
 )
 
@@ -160,6 +162,7 @@ async def stream_anthropic_messages(
     tool_calls = {}
     usage = {}
     saw_stop = False
+    stop_reason = None
     client = await async_anthropic_messages_client(model, request_body)
     try:
         request = build_anthropic_messages_request(model, request_body) | {"stream": True}
@@ -174,6 +177,9 @@ async def stream_anthropic_messages(
                 if isinstance(message, dict) and isinstance(message.get("usage"), dict):
                     usage |= message["usage"]
             elif event_type == "message_delta":
+                details = event.get("delta")
+                if isinstance(details, dict) and isinstance(details.get("stop_reason"), str):
+                    stop_reason = details["stop_reason"]
                 delta = event.get("usage")
                 if isinstance(delta, dict):
                     usage |= delta
@@ -219,6 +225,7 @@ async def stream_anthropic_messages(
                     tool_calls[index]["argsJson"] += partial_json
             elif event_type == "message_stop":
                 saw_stop = True
+                break
     except asyncio.CancelledError:
         raise
     except Exception as error:
@@ -228,6 +235,11 @@ async def stream_anthropic_messages(
         raise
     finally:
         await client.close()
+    if stop_reason == "max_tokens":
+        raise output_token_limit_error(
+            [tool_calls[index] for index in sorted(tool_calls)],
+            observed_usage(anthropic_usage, usage),
+        )
     if not saw_stop:
         raise ModelProviderError("provider_stream_interrupted")
     parsed_calls = []
@@ -247,6 +259,15 @@ async def stream_anthropic_messages(
 
 
 def parse_anthropic_message(payload: dict) -> dict:
+    if payload.get("stop_reason") == "max_tokens":
+        raise output_token_limit_error(
+            [
+                {"id": block.get("id"), "name": block.get("name"), "argsJson": json.dumps(block.get("input"))}
+                for block in payload.get("content") or []
+                if isinstance(block, dict) and block.get("type") == "tool_use"
+            ],
+            observed_usage(anthropic_usage, payload.get("usage")),
+        )
     text_parts = []
     reasoning_parts = []
     tool_calls = []

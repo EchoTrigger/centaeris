@@ -59,14 +59,14 @@ pub use self::checkpoint::*;
 pub use self::config::{AgentRuntimeConfig, HostPrompt};
 pub use self::contracts::RequiredCompletionDeliveryV1;
 pub use self::driver::{
-    AgentRunInitialInput, AgentRunRequest, AgentRunResult, AgentRunResumeIntent, AgentRunStop,
-    AnswerNowEnqueueDisposition, AsyncGenerateDriver, ContextTokenBreakdownV1,
-    ContextToolTokenEstimateV1, DurableTurnControlBinding, GenerateDriverError,
-    GenerateDriverFuture, GenerateDriverOutcome, GenerateDriverPromptCompactionFuture,
-    GenerateDriverPromptCompactionOutcome, GenerateDriverRequest, ModelObservationV1,
-    ModelRequestPurposeV1, ModelRequestStartedV1, ProcessTurnRequest, RejectedToolCallIdentity,
-    ToolSafePoint, TurnCheckpointRef, TurnCommitReceipt, TurnControl, TurnInput, TurnStepResult,
-    TurnUpdate,
+    terminal_provider_reason, AgentRunInitialInput, AgentRunRequest, AgentRunResult,
+    AgentRunResumeIntent, AgentRunStop, AnswerNowEnqueueDisposition, AsyncGenerateDriver,
+    ContextTokenBreakdownV1, ContextToolTokenEstimateV1, DurableTurnControlBinding,
+    GenerateDriverError, GenerateDriverFuture, GenerateDriverOutcome,
+    GenerateDriverPromptCompactionFuture, GenerateDriverPromptCompactionOutcome,
+    GenerateDriverRequest, ModelObservationV1, ModelRequestPurposeV1, ModelRequestStartedV1,
+    ProcessTurnRequest, ToolSafePoint, TurnCheckpointRef, TurnCommitReceipt, TurnControl,
+    TurnInput, TurnStepResult, TurnUpdate,
 };
 use self::engine_state::*;
 use self::external_context_objects::*;
@@ -205,7 +205,6 @@ const ACTIVE_OBJECTIVE_META_KEY: &str = runtime_metadata_keys::ACTIVE_OBJECTIVE;
 pub(crate) const MESSAGE_SEMANTIC_USER_REQUEST: &str = "user_request";
 pub(crate) const MESSAGE_SEMANTIC_TURN_SUPPLEMENT: &str = "turn_supplement";
 const MESSAGE_SEMANTIC_TOOL_CONTINUATION: &str = "tool_continuation";
-const MESSAGE_SEMANTIC_OUTPUT_TOKEN_RECOVERY: &str = "output_token_recovery";
 const MESSAGE_SEMANTIC_ANSWER_NOW: &str = "answer_now";
 const RUNTIME_PENDING_TOOL_BATCH_META_KEY: &str = "runtime_pending_tool_batch_v1_json";
 const TERMINAL_TOOL_TRANSCRIPT_COMMITTED_META_PREFIX: &str =
@@ -1709,9 +1708,6 @@ fn effective_user_message_from_active_objective(
     }
     if semantic_kind == MESSAGE_SEMANTIC_TOOL_CONTINUATION {
         return compact_text(objective, 2_000);
-    }
-    if semantic_kind == MESSAGE_SEMANTIC_OUTPUT_TOKEN_RECOVERY {
-        return user_message.trim().to_string();
     }
     user_message.trim().to_string()
 }

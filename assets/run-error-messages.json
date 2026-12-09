@@ -76,6 +76,10 @@
       "translationKey": "modelErrors.interrupted",
       "english": "The model response was interrupted. Retry the request."
     },
+    "incomplete_output_token_limit": {
+      "translationKey": "modelErrors.outputTokenLimit",
+      "english": "The model reached its output limit."
+    },
     "empty_final_response": {
       "translationKey": "modelErrors.interrupted",
       "english": "The model response was interrupted. Retry the request."

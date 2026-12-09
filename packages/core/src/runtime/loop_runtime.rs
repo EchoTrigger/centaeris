@@ -3,9 +3,6 @@ use super::*;
 use crate::session::reliability::SUBAGENT_CANCEL_REASON;
 use std::time::Duration;
 
-const MAX_OUTPUT_TOKEN_RECOVERY_ATTEMPTS: u8 = 5;
-const OUTPUT_TOKEN_RECOVERY_MESSAGE: &str = "Output token limit hit. Resume directly from the incomplete response without apology or recap. Break the remaining work into smaller pieces.";
-const INCOMPLETE_TOOL_IDENTITY_RECOVERY_MESSAGE: &str = "Provider truncated a tool call identity. Do not infer or reuse an id. Re-issue the complete tool call with a fresh valid identity.";
 const CANCELLATION_POLL_INTERVAL_MS: u64 = 50;
 
 enum GenerateStep<T> {
@@ -119,43 +116,6 @@ struct TurnControlCloseGuard {
 struct PendingAnswerNow {
     intervention: AgentRunInterventionV1,
     applied: bool,
-}
-
-#[derive(Debug, Clone)]
-struct PendingOutputTokenRecovery {
-    partial_content: String,
-    message: String,
-    rejected_tool_calls: Vec<RejectedToolCallIdentity>,
-}
-
-fn rejected_tool_calls_for_recovery(
-    calls: &[crate::model::TruncatedToolCall],
-) -> (Vec<RejectedToolCallIdentity>, bool) {
-    let mut call_id_counts = HashMap::<&str, usize>::new();
-    for call in calls {
-        if let Some(call_id) = call.call_id.as_deref() {
-            *call_id_counts.entry(call_id).or_default() += 1;
-        }
-    }
-    let has_incomplete_identity = calls.iter().any(|call| {
-        call.call_id.is_none()
-            || call.tool_name.is_none()
-            || call.call_id.as_deref().is_some_and(|call_id| {
-                call_id_counts.get(call_id).copied().unwrap_or_default() != 1
-            })
-    });
-    let rejected = calls
-        .iter()
-        .filter_map(|call| {
-            let call_id = call.call_id.as_deref()?;
-            let tool_name = call.tool_name.as_deref()?;
-            (call_id_counts.get(call_id).copied() == Some(1)).then(|| RejectedToolCallIdentity {
-                call_id: call_id.to_string(),
-                tool_name: tool_name.to_string(),
-            })
-        })
-        .collect();
-    (rejected, has_incomplete_identity)
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -2131,8 +2091,6 @@ impl<
         let mut pending_internal_events: Vec<RuntimeEventProjection> = vec![];
         let mut streamed_session_event_ids: HashSet<String> = HashSet::new();
         let mut loop_index = responses.len();
-        let mut pending_output_token_recovery = None::<PendingOutputTokenRecovery>;
-        let mut output_token_recovery_attempts = 0_u8;
         loop {
             if let Some(reason) =
                 poll_loop_cancellation_async(cancellation_probe, worker_cancellation).await?
@@ -2263,12 +2221,6 @@ impl<
                     pending.intervention,
                     std::mem::take(&mut next_turn_supplements),
                 )
-            } else if let Some(recovery) = pending_output_token_recovery.take() {
-                TurnInput::output_token_recovery(
-                    recovery.partial_content,
-                    recovery.message,
-                    recovery.rejected_tool_calls,
-                )
             } else if !next_turn_supplements.is_empty() {
                 TurnInput::turn_supplement(std::mem::take(&mut next_turn_supplements))
             } else if let Some(input) = next_host_events.first() {
@@ -2379,10 +2331,6 @@ impl<
                 tool_safe_point,
                 &runtime_scope,
             )?;
-            let recovery_content_prefix = input
-                .output_token_recovery_partial()
-                .unwrap_or_default()
-                .to_string();
             let mut blocking_compaction_attempted = generate_req.context_was_compacted
                 || generate_req
                     .prompt_compaction
@@ -2526,63 +2474,18 @@ impl<
             };
             let mut turn_req = match turn_req_result {
                 Ok(turn_req) => turn_req,
-                Err(error) if error.is_output_token_limit() => {
-                    let provider_attempts = error.provider_attempts.max(1);
-                    agent_run_resource_usage
-                        .record_provider_attempts(context_token_estimate, provider_attempts);
-                    loop_index = loop_index.saturating_add(1);
-                    next_turn_id = new_turn_id();
-                    let (rejected_tool_calls, has_incomplete_identity) =
-                        rejected_tool_calls_for_recovery(error.truncated_tool_calls.as_slice());
-                    if self.config.max_recovery_attempts > 0
-                        && output_token_recovery_attempts < MAX_OUTPUT_TOKEN_RECOVERY_ATTEMPTS
-                    {
-                        output_token_recovery_attempts =
-                            output_token_recovery_attempts.saturating_add(1);
-                        pending_output_token_recovery = Some(PendingOutputTokenRecovery {
-                            partial_content: format!(
-                                "{}{}",
-                                recovery_content_prefix, error.partial_content
-                            ),
-                            message: if has_incomplete_identity {
-                                INCOMPLETE_TOOL_IDENTITY_RECOVERY_MESSAGE.to_string()
-                            } else {
-                                OUTPUT_TOKEN_RECOVERY_MESSAGE.to_string()
-                            },
-                            rejected_tool_calls,
-                        });
-                        if let Some(sink) = stream_sink.as_deref_mut() {
-                            sink(TurnUpdate::Status {
-                                session_id: session_id.clone(),
+                Err(error) => {
+                    if let (Some(sink), Some(usage)) = (tool_safe_point, error.usage.as_deref()) {
+                        if usage.has_values() {
+                            sink.commit(ToolSafePoint::ProviderUsage {
                                 turn_id: turn_id.clone(),
-                                message: None,
-                                process_state: RuntimeProcessState::Recovering,
-                            });
+                                usage: usage.clone(),
+                                recorded_at_ms: crate::runtime::contracts::current_timestamp_ms(),
+                            })?;
                         }
-                        continue;
-                    }
-                    if let Some(sink) = stream_sink.as_deref_mut() {
-                        let terminal_partial =
-                            format!("{}{}", recovery_content_prefix, error.partial_content);
-                        if !terminal_partial.is_empty() {
-                            sink(TurnUpdate::ReplaceContent {
-                                session_id: session_id.clone(),
-                                turn_id: turn_id.clone(),
-                                content: terminal_partial,
-                            });
-                        }
-                        sink(TurnUpdate::RuntimeError {
-                            session_id: session_id.clone(),
-                            turn_id: turn_id.clone(),
-                            message: error.message.clone(),
-                            reason: "provider_response_interrupted".to_string(),
-                            retryable: false,
-                            process_state: RuntimeProcessState::ProviderInterrupted,
-                        });
                     }
                     return Err(error.into());
                 }
-                Err(error) => return Err(error.into()),
             };
             let pending_usage = prompt_usage_basis
                 .map(|basis| basis.pending_output(&turn_req.generate_result))
@@ -2595,13 +2498,6 @@ impl<
                     ));
                 }
             }
-            if !recovery_content_prefix.is_empty() {
-                turn_req.generate_result.content = format!(
-                    "{}{}",
-                    recovery_content_prefix, turn_req.generate_result.content
-                );
-            }
-            output_token_recovery_attempts = 0;
             let convergence_intervention = turn_req.input.answer_now_intervention().cloned();
             loop_index = loop_index.saturating_add(1);
             next_turn_id = new_turn_id();
@@ -2994,12 +2890,7 @@ fn merge_user_input_batch(
     input_ids: &mut Vec<String>,
 ) {
     if supplements.is_empty()
-        || matches!(
-            input,
-            TurnInput::HostEvent(_)
-                | TurnInput::AnswerNow { .. }
-                | TurnInput::OutputTokenRecovery { .. }
-        )
+        || matches!(input, TurnInput::HostEvent(_) | TurnInput::AnswerNow { .. })
     {
         return;
     }

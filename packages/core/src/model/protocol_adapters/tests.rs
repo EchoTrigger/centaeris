@@ -2592,6 +2592,7 @@ async fn openai_compatible_stream_output_limit_preserves_complete_tool_identity_
             r#"{"id":"chatcmpl-capped","choices":[{"delta":{"content":"partial"}}]}"#,
             r#"{"id":"chatcmpl-capped","choices":[{"delta":{"tool_calls":[{"index":0,"id":"call-capped","function":{"name":"read","arguments":"{\"path\":\"unfinished"}}]}}]}"#,
             r#"{"id":"chatcmpl-capped","choices":[{"delta":{},"finish_reason":"length"}]}"#,
+            r#"{"id":"chatcmpl-capped","choices":[],"usage":{"prompt_tokens":30,"completion_tokens":512,"total_tokens":542}}"#,
         ],
     );
     let client = OpenAiCompatibleModelClient::new(ModelProviderRegistry::new(), transport);
@@ -2606,6 +2607,7 @@ async fn openai_compatible_stream_output_limit_preserves_complete_tool_identity_
         .expect_err("capped stream must enter runtime recovery");
 
     assert_output_limit_tool_identity(&error, Some("call-capped"), Some("read"), raw_args);
+    assert_eq!(error.usage.as_ref().unwrap().output_tokens, Some(512));
     assert!(!events.iter().any(|event| matches!(
         event,
         ModelClientStreamEvent::ToolCallReady { .. } | ModelClientStreamEvent::Done { .. }

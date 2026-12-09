@@ -53,7 +53,7 @@ type MainRequestIntake<'a> =
 use crate::model::prepared_prompt::{
     project_chat_message_to_model_message, project_session_messages_to_model_messages,
     ModelInputImageObservationV1, ModelInputImageRefV1, ModelInputImageSourceRefV1,
-    ModelInputImageV1, ModelMessageRoleV1, ModelMessageV1, ModelToolCallV1, PreparedPromptV1,
+    ModelInputImageV1, ModelMessageRoleV1, ModelMessageV1, PreparedPromptV1,
 };
 use base64::Engine as _;
 
@@ -796,10 +796,6 @@ impl<
             prompt_usage_basis,
             context_was_compacted,
             observations,
-            live_content_prefix: input
-                .output_token_recovery_partial()
-                .unwrap_or_default()
-                .into(),
         };
         validate_model_input_budget(
             admission_estimate,
@@ -1087,42 +1083,6 @@ impl<
         // Replayed main observations already contain these exact Core messages.
         // Keep their committed copy; conflicting identities still fail validation.
         runtime_context_messages.retain(|message| !model_messages.contains(message));
-        if let Some(partial_content) = input.output_token_recovery_partial() {
-            let rejected_tool_calls = input.output_token_recovery_tool_calls();
-            if !partial_content.is_empty() || !rejected_tool_calls.is_empty() {
-                runtime_context_messages.push(ModelMessageV1 {
-                    message_id: format!("message:{turn_id}:output-token-recovery-assistant"),
-                    role: ModelMessageRoleV1::Assistant,
-                    content: partial_content.to_string(),
-                    tool_calls: rejected_tool_calls
-                        .iter()
-                        .map(|call| ModelToolCallV1 {
-                            id: call.call_id.clone(),
-                            name: call.tool_name.clone(),
-                            args_json: "{}".to_string(),
-                        })
-                        .collect(),
-                    tool_call_id: None,
-                    reasoning_content: None,
-                });
-            }
-            runtime_context_messages.extend(rejected_tool_calls.iter().enumerate().map(
-                |(index, call)| ModelMessageV1 {
-                    message_id: format!(
-                        "message:{turn_id}:output-token-recovery-tool-result:{}",
-                        index + 1
-                    ),
-                    role: ModelMessageRoleV1::Tool,
-                    content: format!(
-                        "Tool call \"{}\" was not executed because the provider hit the output token limit and its arguments may be truncated. Re-issue the tool call with complete arguments.",
-                        call.tool_name
-                    ),
-                    tool_calls: vec![],
-                    tool_call_id: Some(call.call_id.clone()),
-                    reasoning_content: None,
-                },
-            ));
-        }
         model_messages.splice(insertion_index..insertion_index, runtime_context_messages);
         if let Some((anchor_id, message)) =
             run_user_message_context.and_then(|context| context.project(&context_messages))
@@ -1387,9 +1347,6 @@ impl<
         turn_id: &str,
         input: &TurnInput,
     ) -> Result<bool, String> {
-        if input.output_token_recovery_partial().is_some() {
-            return Ok(false);
-        }
         if let TurnInput::HostEvent(input) = input {
             let message = input.chat_message(session_id, now_ms())?;
             if let Some(existing) = session

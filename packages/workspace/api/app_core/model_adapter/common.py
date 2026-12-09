@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 import json
 import logging
 import re
@@ -63,7 +64,7 @@ def model_database_call(operation):
 
 
 class ModelProviderError(RuntimeError):
-    def __init__(self, reason_type: str, http_status: int | None = None, retry_after: str | None = None, *, truncated_tool_calls: list[dict] | None = None):
+    def __init__(self, reason_type: str, http_status: int | None = None, retry_after: str | None = None, *, truncated_tool_calls: list[dict] | None = None, usage: dict | None = None):
         super().__init__(reason_type)
         self.reasonType = reason_type
         self.httpStatus = http_status
@@ -71,6 +72,33 @@ class ModelProviderError(RuntimeError):
         # Only output-limit failures carry rejected identities and argument digests.
         # Raw unfinished arguments must never cross the hosted failure boundary.
         self.truncatedToolCalls = truncated_tool_calls
+        self.usage = usage
+
+
+def observed_usage(normalize, raw_usage) -> dict | None:
+    """Retain billed usage without changing the reason a provider request stopped."""
+    try:
+        return normalize(raw_usage)
+    except ModelProviderError:
+        return None
+
+
+def output_token_limit_error(calls: list[dict], usage: dict | None) -> ModelProviderError:
+    rejected = []
+    for call in calls:
+        args = call.get("argsJson")
+        if not isinstance(args, str):
+            raise ModelProviderError("provider_response_invalid", usage=usage)
+        call_id, name = call.get("id"), call.get("name")
+        encoded_args = args.encode("utf-8")
+        rejected.append({
+            "callId": call_id if isinstance(call_id, str) and call_id and call_id == call_id.strip() else None,
+            "toolName": name if isinstance(name, str) and len(name.encode("utf-8")) <= 128
+                and re.fullmatch(r"[a-z0-9]+(?:_[a-z0-9]+)*", name) else None,
+            "argsBytes": len(encoded_args),
+            "argsSha256": "sha256:" + hashlib.sha256(encoded_args).hexdigest(),
+        })
+    return ModelProviderError("incomplete_output_token_limit", truncated_tool_calls=rejected, usage=usage)
 
 
 def safe_model_error_reason(error: Exception) -> str:

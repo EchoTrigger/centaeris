@@ -21,6 +21,7 @@ from .common import (
     resolve_model_route,
     resolve_model_secret,
     validate_prepared_prompt,
+    observed_usage,
     validated_usage,
 )
 
@@ -177,10 +178,14 @@ async def stream_open_ai_responses(
                     tool_items.append(item)
             elif event_type == "response.incomplete":
                 response = event.get("response")
+                response = response if isinstance(response, dict) else {}
+                details = response.get("incomplete_details")
+                if not text_parts and isinstance(details, dict) and details.get("reason") == "max_output_tokens":
+                    reply = _response_output_text(response)
+                    if reply:
+                        yield encode_event("delta", {"delta": reply})
                 _reject_incomplete_response(
-                    response if isinstance(response, dict) else {},
-                    incomplete_event=True,
-                    streamed_tool_items=tool_items,
+                    response, incomplete_event=True, streamed_tool_items=tool_items,
                 )
             elif event_type == "response.completed":
                 terminal = parse_open_ai_responses_response(event.get("response"))
@@ -244,6 +249,19 @@ def parse_open_ai_responses_response(payload: dict) -> dict:
     }
 
 
+def _response_output_text(payload: dict) -> str:
+    text = payload.get("output_text")
+    if isinstance(text, str) and text:
+        return text
+    return "".join(
+        part["text"]
+        for item in payload.get("output") or []
+        if isinstance(item, dict) and item.get("type") == "message"
+        for part in item.get("content") or []
+        if isinstance(part, dict) and part.get("type") == "output_text" and isinstance(part.get("text"), str)
+    )
+
+
 def _reject_incomplete_response(payload: dict, *, incomplete_event=False, streamed_tool_items=()):
     details = payload.get("incomplete_details")
     reason = details.get("reason") if isinstance(details, dict) else None
@@ -255,7 +273,11 @@ def _reject_incomplete_response(payload: dict, *, incomplete_event=False, stream
         rejected = [
             _truncated_tool_call(item) for item in (terminal_tool_items or streamed_tool_items)
         ]
-        raise ModelProviderError("incomplete_output_token_limit", truncated_tool_calls=rejected)
+        raise ModelProviderError(
+            "incomplete_output_token_limit",
+            truncated_tool_calls=rejected,
+            usage=observed_usage(response_usage, payload.get("usage")),
+        )
     if incomplete_event or payload.get("status") == "incomplete":
         raise ModelProviderError("incomplete_response")
 

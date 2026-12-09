@@ -491,6 +491,8 @@ pub struct ModelClientError {
     pub provider_code: Option<String>,
     pub provider_attempts: u32,
     pub truncated_tool_calls: Vec<TruncatedToolCall>,
+    /// Provider-reported usage from this failed request, when available.
+    pub usage: Option<Box<crate::runtime::contracts::ProviderTokenUsageV1>>,
 }
 
 impl ModelClientError {
@@ -503,6 +505,7 @@ impl ModelClientError {
             retry_after: None,
             request_timings: None,
             provider_attempts: 0,
+            usage: None,
             truncated_tool_calls: Vec::new(),
         }
     }
@@ -514,6 +517,16 @@ impl ModelClientError {
 
     pub fn with_provider_attempts(mut self, provider_attempts: u32) -> Self {
         self.provider_attempts = provider_attempts;
+        self
+    }
+
+    pub(super) fn with_usage(
+        mut self,
+        usage: crate::runtime::contracts::ProviderTokenUsageV1,
+    ) -> Self {
+        if usage.has_values() && usage.validate().is_ok() {
+            self.usage = Some(Box::new(usage));
+        }
         self
     }
 
