@@ -1,11 +1,11 @@
 // @vitest-environment jsdom
 import { act, cleanup, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { MemoryRouter, Route, Routes } from "react-router";
+import { createMemoryRouter, RouterProvider } from "react-router";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { ApiError, apiJson } from "../../src/api";
 import { i18n } from "../../src/i18n";
-import { SpaceSources } from "../../src/routes/SpaceSources";
+import LibraryPage from "../../src/routes/LibraryRoute";
 
 vi.mock("../../src/api", async original => ({ ...await original<typeof import("../../src/api")>(), apiJson: vi.fn() }));
 vi.mock("../../src/work/WorkBreadcrumb", () => ({ WorkBreadcrumb: ({ current }: { current: string }) => <h1>{current}</h1> }));
@@ -20,9 +20,13 @@ const request = vi.mocked(apiJson);
 
 function openCatalog(query = "", role = "owner") {
   const workspace = { id: "one", role };
-  return render(<MemoryRouter initialEntries={[`/w/one/library?view=knowledge${query}`]}>
-    <Routes><Route path="/w/:workspaceId/library" element={<SpaceSources workspace={workspace} />} /></Routes>
-  </MemoryRouter>);
+  const router = createMemoryRouter([{
+    id: "authenticated", loader: () => ({ user: { id: "user" } }), children: [{
+      id: "workspace", path: "/w/:workspaceId", loader: () => ({ workspace }),
+      children: [{ path: "library", element: <LibraryPage embedded /> }],
+    }],
+  }], { initialEntries: [`/w/one/library?view=knowledge${query}`] });
+  return render(<RouterProvider router={router} />);
 }
 
 beforeEach(async () => { await i18n.changeLanguage("en"); });

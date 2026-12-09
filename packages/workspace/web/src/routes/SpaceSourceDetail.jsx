@@ -1,5 +1,4 @@
 import { useEffect, useState } from "react";
-import { FileText } from "lucide-react";
 import { Link } from "react-router";
 import { apiJson } from "../api";
 import { useTranslation } from "../i18n";
@@ -78,6 +77,7 @@ function SourceFileRow({ item, index, canWrite, refreshing, indexReadFailed, end
   const row = !refreshing && !indexReadFailed && wordReady ? versionedIndexRow(index, item) : undefined;
   const path = item.displayPath || item.displayName;
   const wordState = row?.state || (indexReadFailed && !refreshing ? "unavailable" : "checking");
+  const status = wordReady ? wordState : item.status;
   const canRetry = canWrite && index?.processingSpecDigest && (row?.state === "failed" || row?.state === "unindexed") && canIndexWordObject(item);
   const retryLabel = t(row?.state === "unindexed" ? "space.sourceIndexStart" : "space.sourceIndexRetry");
 
@@ -87,9 +87,11 @@ function SourceFileRow({ item, index, canWrite, refreshing, indexReadFailed, end
   }
 
   return <div className="catalogTableRow spaceSourceFile" role="row">
-    <span role="cell">{item.objectType === "file" ? <Link to={`${sourceUrl}&object=${encodeURIComponent(item.id)}`}><FileText aria-hidden="true" /><span>{path}</span></Link> : path}</span>
+    <span role="cell">{item.objectType === "file" ? <Link to={`${sourceUrl}&object=${encodeURIComponent(item.id)}`}>{path}</Link> : path}</span>
     <span role="cell" className="spaceSourceFileStatus">
-      <span>{t(wordReady ? `space.index.${wordState}` : `space.status.${item.status}`, { defaultValue: item.status })}</span>
+      <span className="spaceSourceState" data-state={status}>
+        {t(wordReady ? `space.index.${status}` : `space.status.${status}`, { defaultValue: item.status })}
+      </span>
       {row?.state === "failed" && row.errorCode && <small>{t(`space.indexError.${row.errorCode}`, { defaultValue: t("space.indexError.generic") })}</small>}
       {canRetry && <button className="workspacePageSecondaryButton" type="button" disabled={pending} aria-label={`${retryLabel}: ${path}`} onClick={retry}>{retryLabel}</button>}
       {error && <small className="spaceSourceError" role="alert">{t(error.status === 409 ? "space.sourceIndexRetryChanged" : "space.sourceIndexRetryFailed")}</small>}
@@ -112,7 +114,11 @@ export function SpaceSourceDetail({ workspaceEndpoint, sourceId, catalogUrl }) {
     {view.status === "error" && <p role="alert" className="spaceSourceError">{t("space.sourceDetailFailed")}</p>}
     {view.status === "error" && !source && <button className="workspacePageSecondaryButton" type="button" disabled={refreshing} onClick={refresh}>{t("space.sourceRefresh")}</button>}
     {source && <>
-      <p className="catalogDescription spaceSourceSummary"><span>{t(`space.access.${source.accessLevel}`)}</span><span>{t(source.status === "ready" ? "space.sourceSelectable" : "space.sourceNotSelectable")}</span></p>
+      <dl className="spaceSourceSummary">
+        <div><dt>{t("space.sourceType")}</dt><dd>{t(source.sourceType === "fileTree" ? "space.fileTree" : "space.uploadedFiles")}</dd></div>
+        <div><dt>{t("space.access")}</dt><dd>{t(`space.access.${source.accessLevel}`)}</dd></div>
+        <div><dt>{t("space.agentSelection")}</dt><dd>{t(source.status === "ready" ? "space.sourceSelectable" : "space.sourceNotSelectable")}</dd></div>
+      </dl>
       {source.accessLevel === "control" && <SourceGroupAccess endpoint={endpoint} workspaceEndpoint={workspaceEndpoint} />}
       {canWrite && <SourceWordImport endpoint={endpoint} objects={objects} onChange={refresh} />}
       <section className="spaceSourceSection">

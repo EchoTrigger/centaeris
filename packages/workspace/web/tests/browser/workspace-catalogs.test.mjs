@@ -59,7 +59,7 @@ test("Inbox and catalogs keep navigation, acknowledged state and usable controls
       await capture("space-note");
       await evaluate("document.querySelector('.catalogBack').click()");
       await waitFor(() => evaluate("!document.querySelector('.libraryFileView')"), "returned to materials");
-      await click("Workspace sources");
+      await evaluate("[...document.querySelectorAll('nav[aria-label=\"Space sections\"] a')].find(link => link.textContent === 'Workspace sources').click()");
       await waitFor(() => text("Research documents"), "authorized sources");
       await evaluate("[...document.querySelectorAll('.catalogRows a')].find(a => a.textContent.includes('Research documents')).click()");
       await waitFor(() => text("Research brief.pdf"), "source contents");

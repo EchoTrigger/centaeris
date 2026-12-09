@@ -19,7 +19,11 @@ test("creating a folder keeps existing files visible during the directory refres
   let refreshing = false;
   let release: (() => void) | undefined;
   vi.mocked(apiJson).mockImplementation(async (path, options = {}) => {
-    if (path === "/api/library/folders" && options.method === "POST") { refreshing = true; return { object: { id: "new-folder", objectKind: "folder", displayName: "New folder" } }; }
+    if (path === "/api/library/folders" && options.method === "POST") {
+      expect(JSON.parse(String(options.body))).toEqual({ displayName: "New folder", parentFolderId: "" });
+      refreshing = true;
+      return { object: { id: "new-folder", objectKind: "folder", displayName: "New folder" } };
+    }
     if (path === "/api/library") return refreshing ? new Promise(resolve => { release = () => resolve({ objects: [file] }); }) : { objects: [file] };
     throw new Error(`Unexpected library request: ${path}`);
   });

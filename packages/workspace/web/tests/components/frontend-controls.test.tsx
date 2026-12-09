@@ -27,7 +27,8 @@ const models = [
 const groups = [{ provider: "provider", label: "Provider", models }];
 
 const composerProps = {
-  pendingAttachments: [], pendingUploadFiles: [], draft: "", onDraftChange: () => {},
+  pendingAttachments: [], pendingUploadFiles: [], selectedSourceIds: [], draft: "", onDraftChange: () => {},
+  composerSources: { items: new Map(), refresh: () => {} }, onSourceIdsChange: () => {},
   modelGroups: groups, modelId: "a", currentModel: models[0], thinkingMode: "high",
   fileInputRef: { current: null }, workspaceAvailable: true,
   sessionId: null,

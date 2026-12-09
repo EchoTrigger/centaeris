@@ -25,7 +25,10 @@
 :root .catalogPage :is(.libraryContent,.catalogBody,.catalogWorkspace:not(.spaceContents)) {
   padding-inline:var(--workspace-page-inset) var(--workspace-page-gutter);
 }
-:root .catalogPage .libraryCatalogTabs { margin-inline:calc(-1 * var(--workspace-page-inset)) calc(-1 * var(--workspace-page-gutter)); }
+:root .catalogPage .spaceCatalogTabs { gap:4px; flex-wrap:wrap; }
+:root .catalogPage .spaceCatalogTabs > a { padding-inline:10px; border-radius:6px; }
+:root .catalogPage .spaceCatalogTabs > a[aria-current="page"] { background:var(--surface-container); font-weight:550; }
+:root .catalogPage .spaceCatalogTabs > a:focus-visible { outline-offset:-1px; }
 @media(min-width:761px) {
   :root .workspaceWorkbench :is(.workPrototype,.catalogPage) {
     --workspace-page-inset:calc(var(--workspace-page-gutter) + 28px * (1 - var(--workspace-sidebar-progress)));
