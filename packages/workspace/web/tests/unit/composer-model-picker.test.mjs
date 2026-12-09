@@ -14,7 +14,7 @@ const load = createJsxSubjectLoader(new Map([["../components/ModelSelectionPicke
 const { WorkspaceComposer } = await import(await load(fileURLToPath(new URL("../../src/chat/WorkspaceComposer.jsx", import.meta.url))));
 const model = { id: "model-exact", displayName: "Chosen model", thinkingModes: ["low", "high"] };
 function subject(overrides = {}) {
-  return WorkspaceComposer.type({ pendingAttachments: [], pendingUploadFiles: [], draft: "Retained draft", modelGroups: [{ provider: "provider", label: "Provider", models: [model] }], modelId: model.id, currentModel: model, thinkingMode: "high", fileInputRef: { current: null }, ...overrides });
+  return WorkspaceComposer.type({ pendingAttachments: [], pendingUploadFiles: [], selectedSourceIds: [], composerSources: {}, draft: "Retained draft", modelGroups: [{ provider: "provider", label: "Provider", models: [model] }], modelId: model.id, currentModel: model, thinkingMode: "high", fileInputRef: { current: null }, ...overrides });
 }
 const control = (tree, kind) => elements(tree, node => node.type === `${kind}-picker`)[0];
 
