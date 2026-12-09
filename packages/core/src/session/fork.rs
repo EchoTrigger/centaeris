@@ -330,11 +330,7 @@ impl<'a> ForkIdentity<'a> {
             ModelObservationV1::InputUptake { .. } => false,
             ModelObservationV1::ContextMessage { message }
             | ModelObservationV1::CompactionPrompt { message } => {
-                if self.retired_messages.contains(&message.message_id)
-                    || crate::runtime::RunUserMessageContext::is_context_message_id(
-                        &message.message_id,
-                    )
-                {
+                if self.retired_messages.contains(&message.message_id) {
                     return false;
                 }
                 message.message_id = self.message_id(&message.message_id);
@@ -378,8 +374,10 @@ impl<'a> ForkIdentity<'a> {
                 let request_id = self.id("request", &id);
                 if source.event_type == SessionRecordType::ModelRequestStarted {
                     payload["observations"] = self.observations(
-                        super::model_observation_history::decode_request(source)?.observations,
+                        super::model_observation_history::decode_request(source)?
+                            .into_history_observations(),
                     )?;
+                    payload["requestOnlyMessageIds"] = Value::Array(Vec::new());
                 } else {
                     payload["blockId"] = format!("reasoning:{request_id}").into();
                 }

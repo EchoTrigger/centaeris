@@ -37,7 +37,6 @@ pub struct AgentRuntimeConfig {
     /// Trusted Agent Prompt override. An empty string selects the built-in prompt.
     pub agent_instructions: String,
     pub host_prompt: Option<HostPrompt>,
-    pub run_user_message_context: Option<RunUserMessageContext>,
     pub max_message_chars: usize,
     pub max_recovery_attempts: u32,
     pub tool_parallelism: usize,
@@ -63,7 +62,6 @@ impl Default for AgentRuntimeConfig {
         Self {
             agent_instructions: String::new(),
             host_prompt: None,
-            run_user_message_context: None,
             max_message_chars: 72_000,
             max_recovery_attempts: 2,
             tool_parallelism: DEFAULT_TOOL_PARALLELISM,

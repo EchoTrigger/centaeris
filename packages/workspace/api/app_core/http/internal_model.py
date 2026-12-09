@@ -29,6 +29,7 @@ from app_core.models import (
     ModelConfig,
     ModelEndpointValidationError,
     ProviderCredential,
+    SessionEvent,
     validate_model_endpoint,
 )
 from app_core.model_adapter.common import PREPARED_PROMPT_FIELDS
@@ -43,7 +44,10 @@ from app_core.runtime_contract import (
     validate_agent_run_authorization_payload,
 )
 from app_core.runtime_client import _validate_agent_run_binding, agent_run_lifecycle_job_id
-from app_core.shared_source_scope import shared_material_context, shared_material_context_digest
+from app_core.shared_source_scope import (
+    render_shared_material_message, shared_material_context,
+    shared_material_context_digest, shared_source_ids_for_run,
+)
 from app_core.workspace_access import agent_run_membership_is_current
 
 from .security import internal_token_auth
@@ -52,7 +56,6 @@ from .stream_response import OwnedAsyncStreamingHttpResponse
 
 router = Router(tags=["internal"], by_alias=True)
 MODEL_RUN_MAX_BODY_BYTES = 128 * 1024 * 1024
-SHARED_MATERIAL_CONTEXT_MESSAGE_ID = re.compile(r"evt_v1_run-user-message-context:sha256:[0-9a-f]{64}")
 SHARED_MATERIAL_CONTEXT_AUTHORITY_DENIED = "shared_material_context_authority_denied"
 NATIVE_MODEL_GRANT_FIELDS = (
     "agentRunId", "authorizationRef", "authorizationDigest", "leaseOwner", "providerId",
@@ -115,7 +118,7 @@ def validate_shared_material_context(request):
 
 
 def _shared_material_context_is_authorized(
-    agent_run_id, authorization_ref, authorization_digest, lease_owner, context_digest,
+    agent_run_id, authorization_ref, authorization_digest, lease_owner, context_digest, *, messages=None,
 ):
     authorization = AgentRunAuthorization.objects.select_related(
         "agent_run__session", "agent_run__environment",
@@ -141,10 +144,17 @@ def _shared_material_context_is_authorized(
     except (RuntimeError, ValueError):
         return False
     context = shared_material_context(run)
-    if (context is None or shared_material_context_digest(context) != context_digest
-            or not _active_model_execution_lease(run, authorization.digest, lease_owner)):
+    if context is None or shared_material_context_digest(context) != context_digest:
         return False
-    return True
+    if messages is not None:
+        expected = {
+            "messageId": _stable_session_event_id("workspace-material-message", [run.session_id, run.pk]),
+            "role": "user",
+            "content": render_shared_material_message(context),
+        }
+        if expected not in messages:
+            return False
+    return _active_model_execution_lease(run, authorization.digest, lease_owner)
 
 
 def _shared_material_dispatch(model_run, binding):
@@ -153,22 +163,71 @@ def _shared_material_dispatch(model_run, binding):
         if not _shared_material_context_is_authorized(
             model_run["agentRunId"], model_run["authorizationRef"], model_run["authorizationDigest"],
             binding["leaseOwner"], binding["contextDigest"],
+            messages=model_run["preparedPrompt"]["messages"],
         ):
             raise ModelProviderError(SHARED_MATERIAL_CONTEXT_AUTHORITY_DENIED)
     return authorize
 
 
-def _valid_shared_material_binding(body, messages):
-    contexts = [
-        message for message in messages if isinstance(message, dict)
-        and isinstance(message.get("messageId"), str)
-        and SHARED_MATERIAL_CONTEXT_MESSAGE_ID.fullmatch(message["messageId"])
-    ]
-    if not contexts:
-        return "sharedMaterialContext" not in body
+def _stable_session_event_id(kind, components):
+    preimage = json.dumps([kind, components], ensure_ascii=False, separators=(",", ":")).encode()
+    return f"evt_v1_{kind}:sha256:{hashlib.sha256(preimage).hexdigest()}"
+
+
+def _dispatch_message_digest(messages):
+    encoded = json.dumps(messages, ensure_ascii=False, separators=(",", ":"), sort_keys=True).encode()
+    return "sha256:" + hashlib.sha256(b"workspace.model_dispatch_messages.v1\0" + encoded).hexdigest()
+
+
+def _active_subagent_dispatch(run, job_id):
+    if not isinstance(job_id, str) or not 1 <= len(job_id) <= 160:
+        return False
+    with connection.cursor() as cursor:
+        cursor.execute(
+            "SELECT 1 FROM runtime.runtime_jobs job "
+            "JOIN runtime.external_context_objects packet ON packet.object_id=job.payload_ref "
+            "WHERE job.job_id=%s AND job.session_id=%s AND job.job_kind='subagent.run' "
+            "AND job.status='running' AND job.lease_purpose='execute' "
+            "AND job.lease_expires_at_ms>(EXTRACT(EPOCH FROM clock_timestamp())*1000)::bigint "
+            "AND COALESCE(packet.content::jsonb->'workPacket',packet.content::jsonb)"
+            "#>>'{run_context,parentAgentRef,agentRunId}'=%s",
+            [job_id, run.session_id, run.pk],
+        )
+        return cursor.fetchone() is not None
+
+
+def _valid_shared_material_binding(run, body, messages):
+    request_id = body.get("requestId")
+    selected_sources = shared_source_ids_for_run(run)
+    material_id = _stable_session_event_id("workspace-material-message", [run.session_id, run.pk])
+    expected = [message for message in messages if isinstance(message, dict)
+                and message.get("messageId") == material_id]
+    if "subagentJobId" in body:
+        return (not expected and "requestId" not in body and "sharedMaterialContext" not in body
+                and (not selected_sources or _active_subagent_dispatch(run, body["subagentJobId"])))
+    if "requestId" not in body:
+        return not selected_sources and not expected and "sharedMaterialContext" not in body
+    if not isinstance(request_id, str) or not 1 <= len(request_id) <= 160:
+        return False
+    record = SessionEvent.objects.filter(
+        eventId=_stable_session_event_id("model_request_started", [request_id]),
+        session_id=run.session_id, agent_run_id=run.pk, payload__type="model_request_started",
+    ).values_list("payload", flat=True).first()
+    if record is None:
+        return False
+    fact = record["payload"]
+    if fact.get("dispatchMessageDigest") != _dispatch_message_digest(messages):
+        return False
+    if fact.get("purpose") == "compaction":
+        return not expected and "sharedMaterialContext" not in body
+    if fact.get("purpose") != "main":
+        return False
     binding = body.get("sharedMaterialContext")
-    if (len(contexts) != 1 or contexts[0].get("role") != "user"
-            or not isinstance(binding, dict) or set(binding) != {"leaseOwner", "contextDigest"}):
+    if not expected:
+        return "sharedMaterialContext" not in body
+    if (not selected_sources or len(expected) != 1 or set(expected[0]) != {"messageId", "role", "content"}
+            or expected[0]["role"] != "user" or not isinstance(binding, dict)
+            or set(binding) != {"leaseOwner", "contextDigest"}):
         return False
     try:
         require_sha256("contextDigest", binding["contextDigest"])
@@ -434,6 +493,8 @@ def _validate_model_run(body):
         "maxOutputTokens",
         "preparedPrompt",
         "sharedMaterialContext",
+        "requestId",
+        "subagentJobId",
     }
     unexpected_model_run_fields = sorted(set(body) - allowed_model_run_fields)
     if unexpected_model_run_fields:
@@ -531,7 +592,7 @@ def _validate_model_run(body):
             {"error": "prepared_prompt_messages_invalid"},
             status=400,
         )
-    if not _valid_shared_material_binding(body, prepared_prompt["messages"]):
+    if not _valid_shared_material_binding(run, body, prepared_prompt["messages"]):
         return JsonResponse({"error": "shared_material_context_binding_invalid"}, status=400)
     if prepared_prompt.get("maxOutputTokens") != max_output_tokens:
         return JsonResponse(

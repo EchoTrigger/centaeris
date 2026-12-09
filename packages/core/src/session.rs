@@ -2551,16 +2551,12 @@ fn restore_active_runtime_snapshot(
                 |error| format!("decode Session compaction observations failed: {error}"),
             )?
         } else {
-            model_observation_history::decode_request(request)?.observations
+            model_observation_history::decode_request(request)?.into_history_observations()
         };
         let observed_messages = observations
             .iter()
             .filter_map(|observation| match observation {
-                ModelObservationV1::ContextMessage { message }
-                    if !crate::runtime::RunUserMessageContext::is_context_message_id(
-                        &message.message_id,
-                    ) =>
-                {
+                ModelObservationV1::ContextMessage { message } => {
                     Some((message.clone(), request.created_at_ms))
                 }
                 _ => None,
@@ -4155,24 +4151,27 @@ fn validate_model_request_started(event: &SessionLogRecord) -> Result<(), String
     required_event_turn_id(event)?;
     required_event_agent_run_id(event)?;
     let payload = payload_object(event)?;
-    require_exact_payload_fields(
-        payload,
-        &[
-            "requestId",
-            "purpose",
-            "loopIndex",
-            "toolChoice",
-            "maxOutputTokens",
-            "promptCacheKey",
-            "promptCacheRetention",
-            "preparedPromptSchema",
-            "contextTokenEstimate",
-            "contextTokenBreakdown",
-            "agentComposition",
-            "observations",
-        ],
-        event,
-    )?;
+    let fields = [
+        "requestId",
+        "purpose",
+        "loopIndex",
+        "toolChoice",
+        "maxOutputTokens",
+        "promptCacheKey",
+        "promptCacheRetention",
+        "preparedPromptSchema",
+        "contextTokenEstimate",
+        "contextTokenBreakdown",
+        "agentComposition",
+        "observations",
+        "requestOnlyMessageIds",
+    ];
+    let fields = if payload.contains_key("requestOnlyMessageIds") {
+        fields.as_slice()
+    } else {
+        &fields[..fields.len() - 1]
+    };
+    require_exact_payload_fields(payload, fields, event)?;
     required_payload_string(payload, "requestId", event)?;
     let purpose = required_payload_string(payload, "purpose", event)?;
     if !matches!(purpose.as_str(), "main" | "compaction") {

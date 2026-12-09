@@ -2,13 +2,15 @@ use std::collections::HashMap;
 use std::env;
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::Mutex;
 
 use centaeris_model_catalog::{model_catalog, ModelApi, ModelProviderDefinition};
 use serde::{Deserialize, Serialize};
 
-use crate::model::prepared_prompt::PreparedPromptV1;
+use crate::model::prepared_prompt::{ModelMessageV1, PreparedPromptV1};
 use crate::model::GenerateResult;
 use crate::runtime::contracts::RuntimeProcessState;
+use crate::runtime::ModelRequestPurposeV1;
 
 use super::settings::ModelWireApi;
 
@@ -637,7 +639,50 @@ pub(super) fn is_retryable_model_client_error_kind(kind: ModelClientErrorKind) -
 pub type ModelClientFuture<'a, TValue> =
     Pin<Box<dyn Future<Output = Result<TValue, ModelClientError>> + Send + 'a>>;
 
+/// Identifies the Core request at the trusted model client boundary. A durable
+/// request ID records preparation. Provider submission is a separate event.
+#[derive(Debug)]
+pub struct ModelDispatchWitness {
+    purpose: ModelRequestPurposeV1,
+    request_id: Mutex<Option<String>>,
+}
+
+impl ModelDispatchWitness {
+    pub(crate) fn new(purpose: ModelRequestPurposeV1, request_id: Option<String>) -> Self {
+        Self {
+            purpose,
+            request_id: Mutex::new(request_id),
+        }
+    }
+
+    pub fn purpose(&self) -> ModelRequestPurposeV1 {
+        self.purpose
+    }
+
+    /// The current durable receipt, if one was committed. Stream retries can
+    /// commit a new receipt while continuing to use the same prepared prompt.
+    pub fn request_id(&self) -> Option<String> {
+        self.request_id
+            .lock()
+            .expect("model dispatch witness lock")
+            .clone()
+    }
+
+    pub(crate) fn set_request_id(&self, request_id: Option<String>) {
+        *self.request_id.lock().expect("model dispatch witness lock") = request_id;
+    }
+}
+
 pub trait ModelClient: Send + Sync {
+    /// The trusted host may insert messages before main-request budgeting.
+    /// Original messages must remain unchanged and in their original order.
+    fn prepare_main_messages(
+        &self,
+        _messages: &[ModelMessageV1],
+    ) -> Result<Option<Vec<ModelMessageV1>>, String> {
+        Ok(None)
+    }
+
     fn generate<'a>(
         &'a self,
         request: &'a ModelClientRequest,
@@ -649,6 +694,23 @@ pub trait ModelClient: Send + Sync {
         _sink: &'a mut (dyn FnMut(ModelClientStreamEvent) + Send),
     ) -> ModelClientFuture<'a, ModelClientResponse> {
         self.generate(request)
+    }
+
+    fn generate_with_dispatch<'a>(
+        &'a self,
+        request: &'a ModelClientRequest,
+        _dispatch: &'a ModelDispatchWitness,
+    ) -> ModelClientFuture<'a, ModelClientResponse> {
+        self.generate(request)
+    }
+
+    fn generate_stream_with_dispatch<'a>(
+        &'a self,
+        request: &'a ModelClientRequest,
+        _dispatch: &'a ModelDispatchWitness,
+        sink: &'a mut (dyn FnMut(ModelClientStreamEvent) + Send),
+    ) -> ModelClientFuture<'a, ModelClientResponse> {
+        self.generate_stream(request, sink)
     }
 }
 

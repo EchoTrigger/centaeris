@@ -1,8 +1,7 @@
-use centaeris_core::runtime::RunUserMessageContext;
+use centaeris_core::model::prepared_prompt::{ModelMessageRoleV1, ModelMessageV1};
+use centaeris_core::session::stable_session_event_id;
 use serde::{Deserialize, Deserializer, Serialize};
 use sha2::{Digest, Sha256};
-
-use crate::contract::AgentRunStart;
 
 const MAX_SOURCES: usize = 16;
 const MAX_SOURCE_NAME_CHARS: usize = 255;
@@ -55,6 +54,10 @@ where
     Ok(Some(context))
 }
 
+pub(crate) fn model_message_id(session_id: &str, run_id: &str) -> String {
+    stable_session_event_id("workspace-material-message", &[session_id, run_id])
+}
+
 impl SharedMaterialContext {
     pub(crate) fn digest(&self) -> String {
         // The API hashes the compact UTF-8 JSON source array in the same field order.
@@ -63,13 +66,15 @@ impl SharedMaterialContext {
         format!("sha256:{:x}", Sha256::digest(encoded))
     }
 
-    pub(crate) fn for_run(&self, start: &AgentRunStart) -> RunUserMessageContext {
-        RunUserMessageContext::new(
-            start.authorization.session_id.clone(),
-            start.agent_run_id.clone(),
-            start.turn_id.clone(),
-            self.render_model_context(),
-        )
+    pub(crate) fn model_message(&self, session_id: &str, run_id: &str) -> ModelMessageV1 {
+        ModelMessageV1 {
+            message_id: model_message_id(session_id, run_id),
+            role: ModelMessageRoleV1::User,
+            content: self.render_model_context(),
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+            reasoning_content: None,
+        }
     }
 
     fn render_model_context(&self) -> String {

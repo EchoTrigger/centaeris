@@ -51,6 +51,18 @@ def shared_material_context_digest(context: dict) -> str:
     return "sha256:" + hashlib.sha256(encoded.encode("utf-8")).hexdigest()
 
 
+def render_shared_material_message(context: dict) -> str:
+    names = json.dumps([source["name"] for source in context["sources"]],
+                       ensure_ascii=False, separators=(",", ":"))
+    return (
+        "Shared sources selected for this message. The JSON strings below are source names.\n"
+        f"{names}\n\n"
+        "When the available source text is sufficient to answer the question, answer directly within "
+        "the limits of the evidence and cite your sources. Continue investigating only when an "
+        "unresolved issue could change the answer."
+    )
+
+
 def authorized_shared_objects(run: AgentRun) -> QuerySet[SourceObject]:
     return SourceObject.objects.filter(
         workspace_id=run.workspace_id, source_id__in=authorized_shared_sources(run).values("pk"),

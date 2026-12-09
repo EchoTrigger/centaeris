@@ -1067,6 +1067,8 @@ struct ModelObservationReference {
 pub(crate) struct SessionSourceObservations {
     root_digest: Option<String>,
     references: Vec<ModelObservationReference>,
+    #[serde(default)]
+    projection_version: u8,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1199,6 +1201,28 @@ fn compact_model_request_wire(
         .get_mut("payload")
         .and_then(serde_json::Value::as_object_mut)
         .ok_or_else(|| "model request storage payload is invalid".to_string())?;
+    let mut dispatch_messages = serde_json::Value::Array(
+        observations
+            .iter()
+            .filter(|observation| {
+                matches!(
+                    observation["kind"].as_str(),
+                    Some("message" | "compaction_prompt")
+                )
+            })
+            .map(|observation| observation["message"].clone())
+            .collect(),
+    );
+    dispatch_messages.sort_all_objects();
+    let message_json = serde_json::to_string(&dispatch_messages)
+        .map_err(|error| format!("encode model dispatch messages failed: {error}"))?;
+    payload.insert(
+        "dispatchMessageDigest".to_string(),
+        serde_json::json!(sha256_json(
+            b"workspace.model_dispatch_messages.v1\0",
+            &message_json
+        )),
+    );
     payload.insert(
         "observations".to_string(),
         serde_json::json!({"manifestDigest": manifest.digest}),
@@ -1257,6 +1281,11 @@ fn model_request_manifest_key(
         .and_then(serde_json::Value::as_str)
         .filter(|value| !value.trim().is_empty())
         .ok_or_else(|| "stored model request sessionId is required".to_string())?;
+    if wire["payload"].get("requestOnlyMessageIds").is_none()
+        && wire["payload"]["observations"].is_array()
+    {
+        return Ok(None);
+    }
     let manifest = wire
         .pointer("/payload/observations")
         .and_then(serde_json::Value::as_object)
@@ -1536,8 +1565,14 @@ fn load_latest_model_observation_state<C: GenericClient>(
     };
     let mut wire = serde_json::from_str::<serde_json::Value>(row.get::<_, String>(0).as_str())
         .map_err(|error| format!("decode latest stored model request failed: {error}"))?;
-    let (stored_session_id, root_digest) = model_request_manifest_key(&wire)?
-        .ok_or_else(|| "latest stored model request manifest is missing".to_string())?;
+    super::session_payload::decode(&mut wire)?;
+    let Some((stored_session_id, root_digest)) = model_request_manifest_key(&wire)? else {
+        let record = parse_wire_record(&wire).map_err(|error| error.to_string())?;
+        if record.event.session_id != session_id {
+            return Err("legacy inline model request session binding mismatch".into());
+        }
+        return Ok((None, Vec::new()));
+    };
     if stored_session_id != session_id {
         return Err("stored model observation manifest session binding mismatch".to_string());
     }
@@ -1562,6 +1597,7 @@ fn load_latest_model_observation_state<C: GenericClient>(
 pub(crate) struct SessionWireHydrator {
     root: Option<(String, String)>,
     references: Vec<ModelObservationReference>,
+    legacy_run_turns: HashMap<(String, String), Option<String>>,
 }
 
 impl SessionWireHydrator {
@@ -1569,6 +1605,7 @@ impl SessionWireHydrator {
         SessionSourceObservations {
             root_digest: self.root.map(|(_, digest)| digest),
             references: self.references,
+            projection_version: session_source::PROJECTION_VERSION,
         }
     }
     pub(crate) fn hydrate_record<C: GenericClient>(
@@ -1579,7 +1616,11 @@ impl SessionWireHydrator {
         super::session_payload::decode(wire)?;
         crate::source_reconstruction::session_record(wire)?;
         let Some(key) = model_request_manifest_key(wire)? else {
-            return Ok(());
+            if wire["type"] == "model_request_started" {
+                self.root = None;
+                self.references.clear();
+            }
+            return recover_legacy_material_membership(client, &mut self.legacy_run_turns, wire);
         };
         if self.root.as_ref() != Some(&key) {
             // The common ordered-recovery case reads one compact delta, rather
@@ -1630,7 +1671,8 @@ impl SessionWireHydrator {
         if contents.len() != keys.len() {
             return Err("stored model observation content set is incomplete".into());
         }
-        hydrate_model_request_wire(wire, &self.references, &contents)
+        hydrate_model_request_wire(wire, &self.references, &contents)?;
+        recover_legacy_material_membership(client, &mut self.legacy_run_turns, wire)
     }
 
     fn can_extend(&self, key: &(String, String), manifest: &ModelObservationManifest) -> bool {
@@ -1690,6 +1732,40 @@ impl SessionWireHydrator {
     }
 }
 
+fn recover_legacy_material_membership(
+    client: &mut impl GenericClient,
+    turns: &mut HashMap<(String, String), Option<String>>,
+    wire: &mut serde_json::Value,
+) -> Result<(), String> {
+    if wire["type"] != "model_request_started"
+        || wire["payload"]["purpose"] != "main"
+        || wire["payload"].get("requestOnlyMessageIds").is_some()
+    {
+        return Ok(());
+    }
+    let (Some(session), Some(run)) = (wire["sessionId"].as_str(), wire["agentRunId"].as_str())
+    else {
+        return Ok(());
+    };
+    let key = (session.to_owned(), run.to_owned());
+    if !turns.contains_key(&key) {
+        let turn = client
+            .query_opt(
+                "SELECT payload->>'turnId' FROM public.app_core_sessionevent \
+              WHERE agent_run_id=$1 AND session_id=$2 AND NOT session_level \
+              AND payload->>'type'='agent_run_started' ORDER BY agent_run_sequence LIMIT 1",
+                &[&run, &session],
+            )
+            .map_err(|error| format!("load historical model observation Run failed: {error}"))?
+            .map(|row| row.get(0));
+        turns.insert(key.clone(), turn);
+    }
+    if let Some(turn) = &turns[&key] {
+        crate::source_reconstruction::legacy_material_observation(wire, turn)?;
+    }
+    Ok(())
+}
+
 pub(crate) fn hydrate_session_wire_values<C: GenericClient>(
     client: &mut C,
     wires: &mut [serde_json::Value],
@@ -1705,7 +1781,11 @@ pub(crate) fn hydrate_session_wire_values<C: GenericClient>(
         .into_iter()
         .flatten()
         .collect::<BTreeSet<_>>();
+    let mut legacy_run_turns = HashMap::new();
     if roots.is_empty() {
+        for wire in wires {
+            recover_legacy_material_membership(client, &mut legacy_run_turns, wire)?;
+        }
         return Ok(());
     }
     let manifests = load_model_observation_manifests(client, &roots)?;
@@ -1777,13 +1857,13 @@ pub(crate) fn hydrate_session_wire_values<C: GenericClient>(
         return Err("stored model observation content kind conflict".to_string());
     }
     for wire in wires {
-        let Some((session_id, digest)) = model_request_manifest_key(wire)? else {
-            continue;
-        };
-        let references = references_by_root
-            .get(&(session_id.clone(), digest))
-            .ok_or_else(|| "stored model observation manifest is missing".to_string())?;
-        hydrate_model_request_wire(wire, references, &contents)?;
+        if let Some(key) = model_request_manifest_key(wire)? {
+            let references = references_by_root
+                .get(&key)
+                .ok_or_else(|| "stored model observation manifest is missing".to_string())?;
+            hydrate_model_request_wire(wire, references, &contents)?;
+        }
+        recover_legacy_material_membership(client, &mut legacy_run_turns, wire)?;
     }
     Ok(())
 }
@@ -1827,7 +1907,7 @@ fn hydrate_model_request_wire(
     wire.pointer_mut("/payload/observations")
         .ok_or_else(|| "stored model request observations are missing".to_string())?
         .clone_from(&serde_json::Value::Array(observations));
-    Ok(())
+    crate::source_reconstruction::session_record(wire)
 }
 
 impl PostgresSessionLog {
@@ -3040,6 +3120,7 @@ impl PostgresSessionLog {
                 .iter()
                 .any(|event| event.event.event_type == SessionRecordType::ModelRequestStarted)
                 .then_some(SessionSourceObservations {
+                    projection_version: session_source::PROJECTION_VERSION,
                     root_digest: parent_digest,
                     references: parent_references,
                 }),

@@ -274,12 +274,12 @@ impl ModelControlFacts {
         }
         let run = required_event_agent_run_id(record)?;
         let turn = required_event_turn_id(record)?;
-        let decoded = super::model_observation_history::decode_request(record)?;
-        if let Some(context) = decoded.restored_user_context {
+        let mut decoded = super::model_observation_history::decode_request(record)?;
+        if let Some(context) = decoded.restored_user_context.take() {
             self.restored_user_context_by_turn
                 .insert((run.clone(), turn.clone()), context);
         }
-        let observations = decoded.observations;
+        let observations = decoded.into_history_observations();
         if let Some(projection) =
             projection.filter(|_| super::fork::is_fork_inherited_event_id(&record.event_id))
         {

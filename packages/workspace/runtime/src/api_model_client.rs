@@ -1,14 +1,17 @@
 use crate::native_model::NativeResponsesClient;
-use crate::shared_material_context::SharedMaterialContext;
-use centaeris_core::model::prepared_prompt::PreparedPromptV1;
+use crate::shared_material_context::{
+    model_message_id as shared_material_message_id, SharedMaterialContext,
+};
+use centaeris_core::model::prepared_prompt::{ModelMessageV1, PreparedPromptV1};
 use centaeris_core::model::TruncatedToolCall;
 use centaeris_core::model::{
     validate_provider_tool_call_arguments, ModelClient, ModelClientError, ModelClientErrorKind,
-    ModelClientFuture, ModelClientRequest, ModelClientResponse, ModelClientStreamEvent, RetryAfter,
+    ModelClientFuture, ModelClientRequest, ModelClientResponse, ModelClientStreamEvent,
+    ModelDispatchWitness, RetryAfter,
 };
 use centaeris_core::model::{GenerateResult, ToolCallEnvelope};
 use centaeris_core::runtime::contracts::RuntimeProcessState;
-use centaeris_core::runtime::RunUserMessageContext;
+use centaeris_core::runtime::ModelRequestPurposeV1;
 use serde::{Deserialize, Serialize};
 
 /// SSE 帧解码器：累积字节缓冲，容忍 chunk 边界切开多字节 UTF-8 字符。
@@ -84,6 +87,8 @@ pub struct ApiModelClient {
     timings: crate::observations::RunTimings,
     native: Option<NativeResponsesClient>,
     shared_material_context: Option<SharedMaterialDispatch>,
+    root_session_id: Option<String>,
+    subagent: Option<(String, String)>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -91,6 +96,8 @@ pub struct ApiModelClient {
 struct SharedMaterialDispatch {
     context_digest: String,
     lease_owner: String,
+    #[serde(skip)]
+    message: ModelMessageV1,
 }
 
 pub(crate) const SHARED_MATERIAL_CONTEXT_AUTHORITY_DENIED: &str =
@@ -176,6 +183,8 @@ impl ApiModelClient {
             timings,
             native: None,
             shared_material_context: None,
+            root_session_id: None,
+            subagent: None,
         }
     }
 
@@ -187,37 +196,88 @@ impl ApiModelClient {
     pub(crate) fn with_shared_material_context(
         mut self,
         context: Option<&SharedMaterialContext>,
+        session_id: &str,
         lease_owner: &str,
     ) -> Self {
+        self.root_session_id = Some(session_id.to_owned());
         self.shared_material_context = context.map(|context| SharedMaterialDispatch {
             context_digest: context.digest(),
             lease_owner: lease_owner.to_owned(),
+            message: context.model_message(session_id, &self.agent_run_id),
         });
+        self
+    }
+
+    pub(crate) fn for_subagent(mut self, job_id: &str, session_id: &str) -> Self {
+        self.shared_material_context = None;
+        self.subagent = Some((job_id.to_owned(), session_id.to_owned()));
         self
     }
 
     fn shared_material_dispatch(
         &self,
         request: &ModelClientRequest,
+        witness: Option<&ModelDispatchWitness>,
     ) -> Result<Option<SharedMaterialCheck<'_>>, ModelClientError> {
-        let mut reserved =
-            request.prepared_prompt.messages.iter().filter(|message| {
-                RunUserMessageContext::is_context_message_id(&message.message_id)
-            });
-        match (reserved.next(), reserved.next()) {
-            (None, _) => Ok(None),
-            (Some(_), None) => self
-                .shared_material_context
-                .as_ref()
-                .map(|dispatch| {
-                    Some(SharedMaterialCheck {
-                        client: self,
-                        dispatch,
-                    })
-                })
-                .ok_or_else(|| shared_material_context_denied(0)),
-            (Some(_), Some(_)) => Err(shared_material_context_denied(0)),
+        let Some(session_id) = &self.root_session_id else {
+            return Ok(None);
+        };
+        let selected_id = shared_material_message_id(session_id, &self.agent_run_id);
+        let actual = request
+            .prepared_prompt
+            .messages
+            .iter()
+            .find(|message| message.message_id == selected_id);
+        if let Some((_, child_session_id)) = &self.subagent {
+            if child_session_id == &request.session_id && actual.is_none() {
+                return Ok(None);
+            }
+            return Err(shared_material_context_denied(0));
         }
+        let witness = witness
+            .filter(|_| session_id == &request.session_id)
+            .ok_or_else(|| shared_material_context_denied(0))?;
+        match (witness.purpose(), &self.shared_material_context, actual) {
+            (ModelRequestPurposeV1::Compaction, _, None)
+            | (ModelRequestPurposeV1::Main, None, None) => Ok(None),
+            (ModelRequestPurposeV1::Main, Some(dispatch), Some(message))
+                if message == &dispatch.message =>
+            {
+                Ok(self.shared_material_authority())
+            }
+            _ => Err(shared_material_context_denied(0)),
+        }
+    }
+
+    fn root_request_id(&self, witness: Option<&ModelDispatchWitness>) -> Option<String> {
+        if self.root_session_id.is_some() && self.subagent.is_none() {
+            witness?.request_id()
+        } else {
+            None
+        }
+    }
+
+    fn require_current_receipt(
+        &self,
+        witness: Option<&ModelDispatchWitness>,
+        previous_attempts: u32,
+    ) -> Result<(), ModelClientError> {
+        if self.root_session_id.is_some()
+            && self.subagent.is_none()
+            && self.root_request_id(witness).is_none()
+        {
+            return Err(shared_material_context_denied(previous_attempts));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn shared_material_authority(&self) -> Option<SharedMaterialCheck<'_>> {
+        self.shared_material_context
+            .as_ref()
+            .map(|dispatch| SharedMaterialCheck {
+                client: self,
+                dispatch,
+            })
     }
 
     fn retry_limit(&self, request: &ModelClientRequest) -> u32 {
@@ -261,6 +321,7 @@ impl ApiModelClient {
         &'a self,
         request: &'a ModelClientRequest,
         dispatch: Option<SharedMaterialCheck<'a>>,
+        witness: Option<&ModelDispatchWitness>,
     ) -> Result<ModelRunRequest<'a>, ModelClientError> {
         Ok(ModelRunRequest {
             schema: "api.model.run.v1",
@@ -272,6 +333,8 @@ impl ApiModelClient {
             max_output_tokens: self.prepared_prompt_max_output_tokens(request)?,
             prepared_prompt: &request.prepared_prompt,
             shared_material_context: dispatch.map(|binding| binding.dispatch),
+            request_id: self.root_request_id(witness),
+            subagent_job_id: self.subagent.as_ref().map(|(job, _)| job.as_str()),
         })
     }
 
@@ -280,8 +343,9 @@ impl ApiModelClient {
         request: &ModelClientRequest,
         attempt: u32,
         dispatch: Option<SharedMaterialCheck<'_>>,
+        witness: Option<&ModelDispatchWitness>,
     ) -> Result<ModelClientResponse, ModelClientError> {
-        let model_run_request = self.model_run_request(request, dispatch)?;
+        let model_run_request = self.model_run_request(request, dispatch, witness)?;
         let mut observation = self.timings.model_http(&request.turn_id, attempt, false);
         let result = self
             .call_api_response(model_run_request, &mut observation)
@@ -369,14 +433,16 @@ impl ApiModelClient {
     async fn call_api_with_retries(
         &self,
         request: &ModelClientRequest,
+        dispatch: Option<SharedMaterialCheck<'_>>,
+        witness: Option<&ModelDispatchWitness>,
     ) -> Result<ModelClientResponse, ModelClientError> {
-        let dispatch = self.shared_material_dispatch(request)?;
         let max_retries = self.retry_limit(request);
         for retry in 0..=max_retries {
+            self.require_current_receipt(witness, retry)?;
             let result = match &self.native {
                 Some(client) => client.generate(request, dispatch).await,
                 None => {
-                    self.call_api(request, retry.saturating_add(1), dispatch)
+                    self.call_api(request, retry.saturating_add(1), dispatch, witness)
                         .await
                 }
             };
@@ -417,8 +483,9 @@ impl ApiModelClient {
         sink: &mut (dyn FnMut(ModelClientStreamEvent) + Send),
         attempt: u32,
         dispatch: Option<SharedMaterialCheck<'_>>,
+        witness: Option<&ModelDispatchWitness>,
     ) -> Result<ModelClientResponse, ModelClientError> {
-        let model_run_request = self.model_run_request(request, dispatch)?;
+        let model_run_request = self.model_run_request(request, dispatch, witness)?;
         let mut observation = self.timings.model_http(&request.turn_id, attempt, true);
         let result = self
             .call_api_stream_response(
@@ -637,10 +704,12 @@ impl ApiModelClient {
         &self,
         request: &ModelClientRequest,
         sink: &mut (dyn FnMut(ModelClientStreamEvent) + Send),
+        dispatch: Option<SharedMaterialCheck<'_>>,
+        witness: Option<&ModelDispatchWitness>,
     ) -> Result<ModelClientResponse, ModelClientError> {
-        let dispatch = self.shared_material_dispatch(request)?;
         let max_retries = self.retry_limit(request);
         for retry in 0..=max_retries {
+            self.require_current_receipt(witness, retry)?;
             let mut attempt_has_visible_content = false;
             let mut attempt_has_reasoning = false;
             let result = {
@@ -667,6 +736,7 @@ impl ApiModelClient {
                             &mut attempt_sink,
                             retry.saturating_add(1),
                             dispatch,
+                            witness,
                         )
                         .await
                     }
@@ -716,6 +786,23 @@ impl ApiModelClient {
         }
         unreachable!("model stream retry loop always returns")
     }
+    async fn generate_stream_online(
+        &self,
+        request: &ModelClientRequest,
+        sink: &mut (dyn FnMut(ModelClientStreamEvent) + Send),
+        witness: Option<&ModelDispatchWitness>,
+    ) -> Result<ModelClientResponse, ModelClientError> {
+        let dispatch = self.shared_material_dispatch(request, witness)?;
+        let response = self
+            .call_api_stream_with_retries(request, sink, dispatch, witness)
+            .await?;
+        if self.native.is_none() {
+            sink(ModelClientStreamEvent::Done {
+                finish_reason: Some("stop".to_string()),
+            });
+        }
+        Ok(response)
+    }
 }
 
 impl centaeris_core::model::ModelSessionConfigStore for ApiModelClient {
@@ -728,11 +815,44 @@ impl centaeris_core::model::ModelSessionConfigStore for ApiModelClient {
 }
 
 impl ModelClient for ApiModelClient {
+    fn prepare_main_messages(
+        &self,
+        messages: &[ModelMessageV1],
+    ) -> Result<Option<Vec<ModelMessageV1>>, String> {
+        let Some(dispatch) = &self.shared_material_context else {
+            return Ok(None);
+        };
+        let insertion = messages
+            .iter()
+            .take_while(|message| {
+                message.role == centaeris_core::model::prepared_prompt::ModelMessageRoleV1::System
+            })
+            .count();
+        let mut messages = messages.to_vec();
+        messages.insert(insertion, dispatch.message.clone());
+        Ok(Some(messages))
+    }
+
     fn generate<'a>(
         &'a self,
         request: &'a ModelClientRequest,
     ) -> ModelClientFuture<'a, ModelClientResponse> {
-        Box::pin(async move { self.call_api_with_retries(request).await })
+        Box::pin(async move {
+            let dispatch = self.shared_material_dispatch(request, None)?;
+            self.call_api_with_retries(request, dispatch, None).await
+        })
+    }
+
+    fn generate_with_dispatch<'a>(
+        &'a self,
+        request: &'a ModelClientRequest,
+        dispatch: &'a ModelDispatchWitness,
+    ) -> ModelClientFuture<'a, ModelClientResponse> {
+        Box::pin(async move {
+            let material = self.shared_material_dispatch(request, Some(dispatch))?;
+            self.call_api_with_retries(request, material, Some(dispatch))
+                .await
+        })
     }
 
     fn generate_stream<'a>(
@@ -740,15 +860,16 @@ impl ModelClient for ApiModelClient {
         request: &'a ModelClientRequest,
         sink: &'a mut (dyn FnMut(ModelClientStreamEvent) + Send),
     ) -> ModelClientFuture<'a, ModelClientResponse> {
-        Box::pin(async move {
-            let response = self.call_api_stream_with_retries(request, sink).await?;
-            if self.native.is_none() {
-                sink(ModelClientStreamEvent::Done {
-                    finish_reason: Some("stop".to_string()),
-                });
-            }
-            Ok(response)
-        })
+        Box::pin(self.generate_stream_online(request, sink, None))
+    }
+
+    fn generate_stream_with_dispatch<'a>(
+        &'a self,
+        request: &'a ModelClientRequest,
+        dispatch: &'a ModelDispatchWitness,
+        sink: &'a mut (dyn FnMut(ModelClientStreamEvent) + Send),
+    ) -> ModelClientFuture<'a, ModelClientResponse> {
+        Box::pin(self.generate_stream_online(request, sink, Some(dispatch)))
     }
 }
 
@@ -1166,6 +1287,10 @@ struct ModelRunRequest<'a> {
     prepared_prompt: &'a PreparedPromptV1,
     #[serde(skip_serializing_if = "Option::is_none")]
     shared_material_context: Option<&'a SharedMaterialDispatch>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    request_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    subagent_job_id: Option<&'a str>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1856,7 +1981,7 @@ mod tests {
         let request = model_request();
         let value = serde_json::to_value(
             client
-                .model_run_request(&request, None)
+                .model_run_request(&request, None, None)
                 .expect("model run request"),
         )
         .expect("serialize model run request");
@@ -1882,7 +2007,7 @@ mod tests {
         );
         let model_request = model_request();
         let request = client
-            .model_run_request(&model_request, None)
+            .model_run_request(&model_request, None, None)
             .expect("request-local output limit below model capability is valid");
         assert_eq!(request.max_output_tokens, 1_024);
         assert_eq!(request.thinking_mode, Some("high"));
@@ -1892,7 +2017,7 @@ mod tests {
     fn model_run_wire_body_rejects_output_limit_above_model_capability() {
         let client = model_client("http://localhost".to_string(), None, 512);
         let error = client
-            .model_run_request(&model_request(), None)
+            .model_run_request(&model_request(), None, None)
             .expect_err("output limit above model capability must fail");
         assert_eq!(error.kind, ModelClientErrorKind::InvalidRequest);
         assert!(error.message.contains("output limit exceeded"));
@@ -2261,24 +2386,25 @@ mod tests {
                 }
             });
             let mut client = model_client(format!("http://{address}"), None, 1_024);
+            let mut request = model_request();
+            let mut message = request.prepared_prompt.messages[0].clone();
+            message.message_id = "material-1".into();
+            message.content = "private selected source name".into();
+            request.prepared_prompt.messages.insert(0, message.clone());
             client.shared_material_context = Some(SharedMaterialDispatch {
                 context_digest: "sha256:projection".into(),
                 lease_owner: "worker:current:owner".into(),
+                message,
             });
-            let mut request = model_request();
-            let mut context = request.prepared_prompt.messages[0].clone();
-            context.message_id = centaeris_core::session::stable_session_event_id(
-                "run-user-message-context",
-                &["chat-1", "agent-run-1", "user-1"],
-            );
-            context.content = "private selected source name".into();
-            request.prepared_prompt.messages.insert(0, context);
+            let dispatch = client.shared_material_authority();
             request.session_config.max_retries = 1;
             request.session_config.retry_backoff_ms = 0;
             let result = if streaming {
-                client.generate_stream(&request, &mut |_| {}).await
+                client
+                    .call_api_stream_with_retries(&request, &mut |_| {}, dispatch, None)
+                    .await
             } else {
-                client.generate(&request).await
+                client.call_api_with_retries(&request, dispatch, None).await
             };
             let error = result.unwrap_err();
             assert_eq!(error.kind, ModelClientErrorKind::AuthFailed);

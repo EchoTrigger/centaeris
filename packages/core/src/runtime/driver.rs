@@ -919,6 +919,7 @@ pub struct ModelRequestStartedV1 {
     pub(super) tool_choice: ModelToolChoice,
     pub(super) max_output_tokens: u32,
     pub(super) observations: Vec<ModelObservationV1>,
+    pub(super) request_only_message_ids: Vec<String>,
     pub(super) agent_composition: crate::extension::composition::ResolvedAgentCompositionV1,
     pub(super) prompt_compaction:
         Option<Box<super::prompt_compaction_commit::PreparedCompactionCommit>>,
@@ -1134,6 +1135,7 @@ impl ModelRequestStartedV1 {
             tool_choice: request.prepared_prompt.tool_choice.clone(),
             max_output_tokens: request.prepared_prompt.max_output_tokens,
             observations,
+            request_only_message_ids: Vec::new(),
             agent_composition,
             prompt_compaction: None,
         })
@@ -1153,6 +1155,10 @@ impl ModelRequestStartedV1 {
 
     pub fn purpose(&self) -> ModelRequestPurposeV1 {
         self.purpose
+    }
+
+    pub fn request_only_message_ids(&self) -> &[String] {
+        &self.request_only_message_ids
     }
 
     pub fn input_ids(&self) -> &[String] {
@@ -1362,6 +1368,7 @@ pub struct GenerateDriverRequest {
     pub tool_contracts: Vec<crate::tool::ToolContract>,
     pub execution_tools: crate::tool::layer::ToolLayer,
     pub observations: Vec<ModelObservationV1>,
+    pub(super) request_only_message_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -1541,6 +1548,13 @@ pub type GenerateDriverPromptCompactionFuture<'a> =
     Pin<Box<dyn Future<Output = Option<GenerateDriverPromptCompactionOutcome>> + Send + 'a>>;
 
 pub trait AsyncGenerateDriver: Send + Sync {
+    #[doc(hidden)]
+    fn prepare_main_messages(
+        &self,
+        _messages: &[ModelMessageV1],
+    ) -> Result<Option<Vec<ModelMessageV1>>, String> {
+        Ok(None)
+    }
     /// Returns the actual selected configuration only when this driver owns it.
     fn trusted_session_model_config(
         &self,

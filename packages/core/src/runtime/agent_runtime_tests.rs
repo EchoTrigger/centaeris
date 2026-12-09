@@ -2617,6 +2617,7 @@ async fn failed_stream_retracts_tentative_content_before_runtime_error() {
     };
     let driver = ModelClientGenerateDriver::new(&model_client, &config_store);
     let request = GenerateDriverRequest {
+        request_only_message_ids: Vec::new(),
         context_was_compacted: false,
         prompt_usage_basis: None,
         session_config: None,
@@ -3003,6 +3004,7 @@ async fn query_loop_preserves_dynamic_description_at_durable_model_request_bound
         .expect("prompt token estimate")
         .total_tokens();
     let request = GenerateDriverRequest {
+        request_only_message_ids: Vec::new(),
         context_was_compacted: false,
         prompt_usage_basis: None,
         session_config: None,
@@ -3092,6 +3094,7 @@ async fn query_loop_persistence_fences_provider_dispatch_and_stream_output() {
         .expect("prompt token estimate")
         .total_tokens();
     let request = GenerateDriverRequest {
+        request_only_message_ids: Vec::new(),
         context_was_compacted: false,
         prompt_usage_basis: None,
         session_config: None,
@@ -12648,6 +12651,7 @@ async fn query_loop_reasoning_commits_before_return_and_persistence_failure_stop
         .expect("prompt token estimate")
         .total_tokens();
     let request = GenerateDriverRequest {
+        request_only_message_ids: Vec::new(),
         context_was_compacted: false,
         prompt_usage_basis: None,
         session_config: None,
@@ -12747,6 +12751,7 @@ async fn query_loop_reasoning_commits_before_return_and_persistence_failure_stop
 #[derive(Debug)]
 struct LiveReasoningModel {
     mode: &'static str,
+    dispatches: Mutex<Vec<String>>,
 }
 impl ModelClient for LiveReasoningModel {
     fn generate<'a>(
@@ -12755,12 +12760,18 @@ impl ModelClient for LiveReasoningModel {
     ) -> ModelClientFuture<'a, ModelClientResponse> {
         Box::pin(async { panic!("expected stream") })
     }
-    fn generate_stream<'a>(
+    fn generate_stream_with_dispatch<'a>(
         &'a self,
         _: &'a ModelClientRequest,
+        dispatch: &'a crate::model::ModelDispatchWitness,
         sink: &'a mut (dyn FnMut(ModelClientStreamEvent) + Send),
     ) -> ModelClientFuture<'a, ModelClientResponse> {
         Box::pin(async move {
+            assert_eq!(dispatch.purpose(), ModelRequestPurposeV1::Main);
+            self.dispatches
+                .lock()
+                .unwrap()
+                .push(dispatch.request_id().unwrap());
             sink(ModelClientStreamEvent::Reasoning {
                 text: "partial first".to_string(),
             });
@@ -12777,6 +12788,18 @@ impl ModelClient for LiveReasoningModel {
             sink(ModelClientStreamEvent::Reasoning {
                 text: String::new(),
             });
+            if self.mode == "receipt-failed" {
+                assert!(dispatch.request_id().is_none());
+                return Err(ModelClientError::new(
+                    ModelClientErrorKind::AuthFailed,
+                    "no committed attempt",
+                    false,
+                ));
+            }
+            self.dispatches
+                .lock()
+                .unwrap()
+                .push(dispatch.request_id().unwrap());
             sink(ModelClientStreamEvent::Reasoning {
                 text: "second attempt".to_string(),
             });
@@ -12822,6 +12845,7 @@ async fn query_loop_live_reasoning_seals_failure_cancel_and_retry_without_mixing
         .expect("prompt token estimate")
         .total_tokens();
     let request = GenerateDriverRequest {
+        request_only_message_ids: Vec::new(),
         context_was_compacted: false,
         prompt_usage_basis: None,
         session_config: None,
@@ -12846,19 +12870,35 @@ async fn query_loop_live_reasoning_seals_failure_cancel_and_retry_without_mixing
         prepared_prompt,
     };
 
-    for mode in ["cancel", "failure", "retry", "stream-only"] {
-        let model = LiveReasoningModel { mode };
+    for mode in [
+        "cancel",
+        "failure",
+        "retry",
+        "stream-only",
+        "receipt-failed",
+    ] {
+        let model = LiveReasoningModel {
+            mode,
+            dispatches: Mutex::new(Vec::new()),
+        };
         let config = StaticModelSessionConfigStore {
             config: Some(ModelSessionConfig::default()),
         };
         let committed = Mutex::new(Vec::new());
         let mut commit = |point| {
             match point {
-                ToolSafePoint::ModelRequestStarted(started) => committed.lock().unwrap().push((
-                    started.request_id().to_string(),
-                    "request".to_string(),
-                    String::new(),
-                )),
+                ToolSafePoint::ModelRequestStarted(started) => {
+                    let mut records = committed.lock().unwrap();
+                    if mode == "receipt-failed" && !records.is_empty() {
+                        return Err("replacement receipt failed".to_string());
+                    }
+                    records.push((
+                        started.request_id().to_string(),
+                        "request".to_string(),
+                        String::new(),
+                    ));
+                }
+
                 ToolSafePoint::ReasoningCompleted {
                     request_id,
                     text,
@@ -12888,6 +12928,11 @@ async fn query_loop_live_reasoning_seals_failure_cancel_and_retry_without_mixing
         )
         .await;
         let records = committed.lock().unwrap();
+        let witnessed = model.dispatches.lock().unwrap();
+        assert!(witnessed.iter().eq(records
+            .iter()
+            .filter(|(_, status, _)| status == "request")
+            .map(|(id, _, _)| id)));
         assert_eq!(records[0].0, records[1].0);
         assert_eq!(
             (&records[1].1, &records[1].2),
@@ -12901,6 +12946,13 @@ async fn query_loop_live_reasoning_seals_failure_cancel_and_retry_without_mixing
             assert_eq!(
                 (&records[3].1, &records[3].2),
                 (&"done".to_string(), &"second attempt".to_string())
+            );
+        } else if mode == "receipt-failed" {
+            assert_eq!(records.len(), 2);
+            assert_eq!(witnessed.len(), 1);
+            assert_eq!(
+                result.unwrap().unwrap_err().message,
+                "replacement receipt failed"
             );
         } else {
             assert_eq!(records.len(), 2);

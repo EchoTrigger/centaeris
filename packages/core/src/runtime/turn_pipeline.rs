@@ -5,8 +5,8 @@ use reasoning::ReasoningAttempt;
 use crate::model::prompt::{ModelCompactionSummaryCandidateRequest, PromptCompactionError};
 use crate::model::GenerateResult;
 use crate::model::{
-    ModelClient, ModelClientRequest, ModelClientStreamEvent, ModelSessionConfig,
-    ModelSessionConfigStore, DEFAULT_MODEL_OUTPUT_TOKENS,
+    ModelClient, ModelClientRequest, ModelClientStreamEvent, ModelDispatchWitness,
+    ModelSessionConfig, ModelSessionConfigStore, DEFAULT_MODEL_OUTPUT_TOKENS,
 };
 use crate::runtime::contracts::{new_turn_id, RuntimeAgentRunIdentityV1, RuntimeProcessState};
 use crate::runtime::event::{RuntimeEventProjection, RuntimeEventVisibility};
@@ -78,14 +78,10 @@ impl<'a, M: ModelClient, S: ModelSessionConfigStore> ModelClientGenerateDriver<'
         driver
     }
 
-    fn commit_model_request_started(
+    fn commit_main_request_started(
         &self,
-        purpose: ModelRequestPurposeV1,
-        request: ModelClientRequest,
-        observations: Vec<ModelObservationV1>,
-        tool_contracts: &[crate::tool::ToolContract],
-        prompt_compaction: Option<super::prompt_compaction_commit::PreparedCompactionCommit>,
-        usage_basis: Option<&super::prompt_usage::PromptUsageBasisV1>,
+        request: &ModelClientRequest,
+        prepared: &GenerateDriverRequest,
     ) -> Result<Option<String>, String> {
         let Some(sink) = self.tool_safe_point else {
             return Ok(None);
@@ -94,7 +90,8 @@ impl<'a, M: ModelClient, S: ModelSessionConfigStore> ModelClientGenerateDriver<'
             .composition_environment
             .ok_or_else(|| "model request durability requires agent composition".to_string())?
             .clone();
-        environment.tool_contracts = tool_contracts
+        environment.tool_contracts = prepared
+            .tool_contracts
             .iter()
             .filter(|contract| {
                 request
@@ -105,23 +102,28 @@ impl<'a, M: ModelClient, S: ModelSessionConfigStore> ModelClientGenerateDriver<'
             })
             .cloned()
             .collect();
-        let composition = environment.resolve_request(&request)?;
-        let mut started = match usage_basis {
+        let composition = environment.resolve_request(request)?;
+        let purpose = ModelRequestPurposeV1::Main;
+        let observations = prepared.observations.clone();
+        let mut started = match &prepared.prompt_usage_basis {
             Some(basis) => ModelRequestStartedV1::from_measured_request(
                 purpose,
-                &request,
+                request,
                 observations,
                 composition,
                 basis.token_estimate(),
             )?,
             None => {
-                ModelRequestStartedV1::from_request(purpose, &request, observations, composition)?
+                ModelRequestStartedV1::from_request(purpose, request, observations, composition)?
             }
         };
-        if let Some(commit) = prompt_compaction {
-            super::prompt_compaction_commit::validate_observed_commit(&started, &commit)?;
+        started
+            .request_only_message_ids
+            .clone_from(&prepared.request_only_message_ids);
+        if let Some(commit) = &prepared.prompt_compaction {
+            super::prompt_compaction_commit::validate_observed_commit(&started, commit)?;
             if Some(commit.source.agent_run_id.as_str()) == self.source_agent_run_id {
-                started.prompt_compaction = Some(Box::new(commit));
+                started.prompt_compaction = Some(Box::new(commit.clone()));
             } else if !commit.acknowledged {
                 return Err("unacknowledged compaction receipt belongs to another AgentRun".into());
             }
@@ -160,6 +162,13 @@ impl<'a, M: ModelClient, S: ModelSessionConfigStore> ModelClientGenerateDriver<'
 impl<'a, M: ModelClient, S: ModelSessionConfigStore> AsyncGenerateDriver
     for ModelClientGenerateDriver<'a, M, S>
 {
+    fn prepare_main_messages(
+        &self,
+        messages: &[crate::model::prepared_prompt::ModelMessageV1],
+    ) -> Result<Option<Vec<crate::model::prepared_prompt::ModelMessageV1>>, String> {
+        self.model_client.prepare_main_messages(messages)
+    }
+
     fn durable_agent_run_id(&self) -> Option<&str> {
         self.source_agent_run_id
     }
@@ -215,17 +224,12 @@ impl<'a, M: ModelClient, S: ModelSessionConfigStore> AsyncGenerateDriver
                 prepared_prompt: req.prepared_prompt.clone(),
                 session_config,
             };
-            let request_id = self.commit_model_request_started(
-                ModelRequestPurposeV1::Main,
-                request.clone(),
-                req.observations.clone(),
-                &req.tool_contracts,
-                req.prompt_compaction.clone(),
-                req.prompt_usage_basis.as_ref(),
-            )?;
+            let request_id = self.commit_main_request_started(&request, req)?;
+            let dispatch =
+                ModelDispatchWitness::new(ModelRequestPurposeV1::Main, request_id.clone());
             let response = self
                 .model_client
-                .generate(&request)
+                .generate_with_dispatch(&request, &dispatch)
                 .await
                 .map_err(|mut error| {
                     error.classify_context_pressure(
@@ -268,14 +272,9 @@ impl<'a, M: ModelClient, S: ModelSessionConfigStore> AsyncGenerateDriver
                 prepared_prompt: req.prepared_prompt.clone(),
                 session_config,
             };
-            let request_id = self.commit_model_request_started(
-                ModelRequestPurposeV1::Main,
-                request.clone(),
-                req.observations.clone(),
-                &req.tool_contracts,
-                req.prompt_compaction.clone(),
-                req.prompt_usage_basis.as_ref(),
-            )?;
+            let request_id = self.commit_main_request_started(&request, req)?;
+            let dispatch =
+                ModelDispatchWitness::new(ModelRequestPurposeV1::Main, request_id.clone());
             sink(TurnUpdate::ModelRequestStart {
                 session_id: req.session_id.clone(),
                 turn_id: req.turn_id.clone(),
@@ -298,7 +297,7 @@ impl<'a, M: ModelClient, S: ModelSessionConfigStore> AsyncGenerateDriver
             let mut output_fence = self.tool_safe_point;
             let mut response = self
                 .model_client
-                .generate_stream(&request, &mut |event| {
+                .generate_stream_with_dispatch(&request, &dispatch, &mut |event| {
                     if safe_point_error.is_some() {
                         return;
                     }
@@ -314,6 +313,7 @@ impl<'a, M: ModelClient, S: ModelSessionConfigStore> AsyncGenerateDriver
                     if has_output {
                         if let Some(fence) = output_fence.take() {
                             if let Err(error) = fence.commit(ToolSafePoint::ModelOutputReady) {
+                                dispatch.set_request_id(None);
                                 safe_point_error = Some(error);
                                 return;
                             }
@@ -321,19 +321,15 @@ impl<'a, M: ModelClient, S: ModelSessionConfigStore> AsyncGenerateDriver
                     }
                     if let ModelClientStreamEvent::Reasoning { text } = &event {
                         if text.is_empty() {
-                            let restarted = reasoning.seal("interrupted").and_then(|()| {
-                                self.commit_model_request_started(
-                                    ModelRequestPurposeV1::Main,
-                                    request.clone(),
-                                    req.observations.clone(),
-                                    &req.tool_contracts,
-                                    req.prompt_compaction.clone(),
-                                    req.prompt_usage_basis.as_ref(),
-                                )
-                            });
+                            dispatch.set_request_id(None);
+                            let restarted = reasoning
+                                .seal("interrupted")
+                                .and_then(|()| self.commit_main_request_started(&request, req));
                             match restarted {
                                 Ok(id) => {
-                                    reasoning = ReasoningAttempt::new(self.tool_safe_point, req, id)
+                                    dispatch.set_request_id(id.clone());
+                                    reasoning =
+                                        ReasoningAttempt::new(self.tool_safe_point, req, id);
                                 }
                                 Err(error) => {
                                     safe_point_error = Some(error);
@@ -637,6 +633,7 @@ async fn generate_prompt_compaction_summary_with_model_client_async<
         session_config,
     };
     let mut source_request = None;
+    let mut durable_request_id = None;
     if let Some(sink) = tool_safe_point {
         if source_agent_run_id.is_none_or(str::is_empty) && !manual_compaction {
             return super::GenerateDriverPromptCompactionOutcome {
@@ -674,7 +671,7 @@ async fn generate_prompt_compaction_summary_with_model_client_async<
             if let Some(agent_run_id) = source_agent_run_id {
                 source_request = Some(super::prompt_compaction_commit::CompactionSourceRequest {
                     agent_run_id: agent_run_id.into(),
-                    request_id,
+                    request_id: request_id.clone(),
                     request_turn_id: client_request.turn_id.clone(),
                     prompt_sha256: super::canonical_json::sha256(
                         "centaeris.compaction_prompt.v1",
@@ -682,6 +679,7 @@ async fn generate_prompt_compaction_summary_with_model_client_async<
                     )?,
                 });
             }
+            durable_request_id = Some(request_id);
             Ok(())
         }) {
             return super::GenerateDriverPromptCompactionOutcome {
@@ -691,7 +689,10 @@ async fn generate_prompt_compaction_summary_with_model_client_async<
             };
         }
     }
-    let response = model_client.generate(&client_request).await;
+    let dispatch = ModelDispatchWitness::new(ModelRequestPurposeV1::Compaction, durable_request_id);
+    let response = model_client
+        .generate_with_dispatch(&client_request, &dispatch)
+        .await;
     match response {
         Ok(response) => {
             let mut resource_usage = AgentRunResourceUsageV1::default();

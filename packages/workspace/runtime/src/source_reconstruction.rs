@@ -6,12 +6,58 @@ use serde_json::Value;
 
 /// Changes only the loaded view. Stored product evidence and event identities remain intact.
 pub(crate) fn session_record(wire: &mut Value) -> Result<(), String> {
-    if wire.get("type").and_then(Value::as_str) != Some("citation_recorded") {
-        return Ok(());
+    match wire.get("type").and_then(Value::as_str) {
+        Some("model_request_started") => {
+            if let Some(payload) = wire.get_mut("payload").and_then(Value::as_object_mut) {
+                payload.remove("dispatchMessageDigest");
+            }
+            return Ok(());
+        }
+        Some("citation_recorded") => {}
+        _ => return Ok(()),
     }
     let payload = association_payload(&wire["payload"])?;
     wire["type"] = Value::String("source_associated".into());
     wire["payload"] = payload;
+    Ok(())
+}
+
+/// Old material observations were named from the Run's authoritative initial turn.
+pub(crate) fn legacy_material_message_id(session: &str, run: &str, turn: &str) -> String {
+    let user_id = centaeris_core::runtime::driver_user_message_id(session, turn);
+    centaeris_core::session::stable_session_event_id(
+        "run-user-message-context",
+        &[session, run, &user_id],
+    )
+}
+
+pub(crate) fn legacy_material_observation(
+    wire: &mut Value,
+    initial_turn: &str,
+) -> Result<(), String> {
+    let (Some(session), Some(run)) = (wire["sessionId"].as_str(), wire["agentRunId"].as_str())
+    else {
+        return Ok(());
+    };
+    let message_id = legacy_material_message_id(session, run, initial_turn);
+    let Some(observations) = wire
+        .pointer("/payload/observations")
+        .and_then(Value::as_array)
+    else {
+        return Ok(());
+    };
+    let mut matching = observations.iter().filter(|obs| {
+        obs.pointer("/message/messageId").and_then(Value::as_str) == Some(message_id.as_str())
+    });
+    if let Some(observation) = matching.next() {
+        if matching.next().is_some()
+            || observation["kind"] != "message"
+            || observation["message"]["role"] != "user"
+        {
+            return Err("historical material model observation identity mismatch".into());
+        }
+        wire["payload"]["requestOnlyMessageIds"] = serde_json::json!([message_id]);
+    }
     Ok(())
 }
 
@@ -363,5 +409,31 @@ mod tests {
             facts.as_slice(),
             [centaeris_core::tool::layer::ToolExecutionFact::SourceAssociated(_)]
         ));
+    }
+}
+
+#[cfg(test)]
+mod material_history_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn historical_material_membership_uses_the_run_opening_but_preserves_observations() {
+        let exact = legacy_material_message_id("session", "run", "initial");
+        let unrelated = legacy_material_message_id("session", "another-run", "initial");
+        let observations = json!([
+            {"kind":"message","message":{"messageId":exact,"role":"user","content":"private"}},
+            {"kind":"message","message":{"messageId":unrelated,"role":"user","content":"ordinary"}}
+        ]);
+        let mut wire = json!({"type":"model_request_started","sessionId":"session","agentRunId":"run",
+            "turnId":"later","payload":{"purpose":"main","observations":observations}});
+        legacy_material_observation(&mut wire, "initial").unwrap();
+        assert_eq!(wire["payload"]["observations"], observations);
+        assert_eq!(wire["payload"]["requestOnlyMessageIds"], json!([exact]));
+        assert!(wire["payload"]["requestOnlyMessageIds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|id| id != &unrelated));
     }
 }

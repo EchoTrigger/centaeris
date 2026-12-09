@@ -4,6 +4,8 @@ use super::SessionSourceObservations;
 use centaeris_core::session::state::SessionStateSnapshot;
 use postgres::GenericClient;
 
+pub(super) const PROJECTION_VERSION: u8 = 1;
+
 pub(in crate::postgres_store) const DDL: &str = r#"
 CREATE TABLE runtime.session_source_mutations(session_id text PRIMARY KEY,revision bigint NOT NULL CHECK(revision>0));
 CREATE TABLE runtime.session_source_checkpoints(session_id text PRIMARY KEY,source_sequence bigint NOT NULL CHECK(source_sequence>0),mutation_revision bigint NOT NULL CHECK(mutation_revision>=0),snapshot_json text NOT NULL,observations_json text NOT NULL);
@@ -80,15 +82,19 @@ pub(in crate::postgres_store) fn load_checkpoint(
         "SELECT c.snapshot_json,c.mutation_revision,c.observations_json FROM runtime.session_source_checkpoints c WHERE c.session_id=$1 AND c.source_sequence=$2 AND c.mutation_revision=COALESCE((SELECT revision FROM runtime.session_source_mutations WHERE session_id=$1),0)",
         &[&session_id, &sequence],
     ).map_err(|error| error.to_string())?;
-    row.map(|row| {
+    let Some(row) = row else { return Ok(None) };
+    let observations: SessionSourceObservations =
+        serde_json::from_str(&row.get::<_, String>(2)).map_err(|error| error.to_string())?;
+    if observations.projection_version != PROJECTION_VERSION {
+        return Ok(None);
+    }
+    (|| {
         let snapshot: SessionStateSnapshot =
             serde_json::from_str(&row.get::<_, String>(0)).map_err(|error| error.to_string())?;
         centaeris_core::session::history::validate_session_snapshot_history(&snapshot)?;
         if snapshot.session_id != session_id {
             return Err("source checkpoint Session mismatch".into());
         }
-        let observations: SessionSourceObservations =
-            serde_json::from_str(&row.get::<_, String>(2)).map_err(|error| error.to_string())?;
         if let Some(root) = &observations.root_digest {
             super::validate_model_observation_digest(root)?;
         } else if !observations.references.is_empty() {
@@ -108,8 +114,8 @@ pub(in crate::postgres_store) fn load_checkpoint(
         let source_root = source.map(|row| {
             let mut wire = serde_json::from_str(&row.get::<_,String>(0)).map_err(|error| error.to_string())?;
             super::super::decode_session_payload(&mut wire)?;
-            super::model_request_manifest_key(&wire)?.ok_or_else(|| "checkpoint source model manifest missing".to_string())
-        }).transpose()?;
+            super::model_request_manifest_key(&wire)
+        }).transpose()?.flatten();
         if source_root.as_ref().map(|(owner,_)|owner.as_str()).is_some_and(|owner|owner!=session_id)
             || source_root.as_ref().map(|(_,root)|root) != observations.root_digest.as_ref()
         { return Err("source checkpoint observation root binding mismatch".into()); }
@@ -131,8 +137,7 @@ pub(in crate::postgres_store) fn load_checkpoint(
             },
             observations,
         ))
-    })
-    .transpose()
+    })().map(Some)
 }
 
 pub(in crate::postgres_store) fn save_checkpoint(
@@ -143,8 +148,10 @@ pub(in crate::postgres_store) fn save_checkpoint(
 ) -> Result<(), String> {
     let sequence =
         i64::try_from(witness.sequence).map_err(|_| "Session source sequence overflow")?;
+    let mut observations = observations.clone();
+    observations.projection_version = PROJECTION_VERSION;
     let observations_json =
-        serde_json::to_string(observations).map_err(|error| error.to_string())?;
+        serde_json::to_string(&observations).map_err(|error| error.to_string())?;
     client.execute(
         "INSERT INTO runtime.session_source_checkpoints(session_id,source_sequence,mutation_revision,snapshot_json,observations_json) VALUES($1,$2,$3,$4,$5) ON CONFLICT(session_id) DO UPDATE SET source_sequence=excluded.source_sequence,mutation_revision=excluded.mutation_revision,snapshot_json=excluded.snapshot_json,observations_json=excluded.observations_json",
         &[&snapshot.session_id(),&sequence,&witness.mutation_revision,&snapshot.snapshot_json(),&observations_json],
