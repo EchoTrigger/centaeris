@@ -79,7 +79,7 @@ export const WorkspaceComposer = memo(function WorkspaceComposer({
       {feedback}
       <div className="workspaceComposerFooter">
         <div className="workspaceComposerControlGroup">
-          <ComposerAdd catalog={composerSources} ids={selectedSourceIds} onChange={onSourceIdsChange}
+          <ComposerAdd isHome={isHome} catalog={composerSources} ids={selectedSourceIds} onChange={onSourceIdsChange}
             disabled={hasActiveAgentRun || sending} uploading={uploadingAttachment} fileInputRef={fileInputRef} />
           <span className="workspaceComposerControl isPending" role="img" aria-label={t("appRoute.settingsComingSoon2")}>
             <SlidersHorizontal aria-hidden="true" />

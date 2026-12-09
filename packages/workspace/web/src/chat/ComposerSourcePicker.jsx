@@ -50,11 +50,13 @@ export function ComposerSourceChips({ catalog, ids, disabled, onChange }) {
   </ul>;
 }
 
-export function ComposerAdd({ catalog, ids, disabled, uploading, fileInputRef, onChange }) {
+export function ComposerAdd({ isHome, catalog, ids, disabled, uploading, fileInputRef, onChange }) {
   const { t } = useTranslation();
   const countId = useId();
   const [panel, setPanel] = useState(null);
   const returning = useRef(false);
+  const triggerRef = useRef(null);
+  const composerAnchor = useCallback(() => triggerRef.current?.form ?? null, []);
 
   const focusSourceSearch = useCallback(input => { input?.focus(); }, []);
   const restoreSourceAction = useCallback(button => {
@@ -77,14 +79,16 @@ export function ComposerAdd({ catalog, ids, disabled, uploading, fileInputRef, o
 
   return <span className="workspaceComposerControl">
     <Popover.Root open={panel !== null && !disabled} onOpenChange={open => setPanel(open ? "actions" : null)}>
-      <Popover.Trigger className="workspaceComposerIconButton" type="button" name="composerAdd"
+      <Popover.Trigger ref={triggerRef} className="workspaceComposerIconButton" type="button" name="composerAdd"
         disabled={disabled} aria-label={t("appRoute.add")} aria-busy={Boolean(uploading)}
         aria-describedby={ids.length ? countId : undefined}>
         {uploading ? <LoaderCircle className="statusIcon" aria-hidden="true" /> : <Plus aria-hidden="true" />}
       </Popover.Trigger>
       {ids.length > 0 && <span id={countId} className="srOnly">{t("composerSources.selectedCount", { count: ids.length })}</span>}
       <Popover.Portal>
-        <Popover.Positioner side="top" align="start" sideOffset={7} className="workspaceComposerPickerPositioner">
+        <Popover.Positioner anchor={composerAnchor} side={isHome ? "bottom" : "top"} align="start" sideOffset={7}
+          collisionAvoidance={{ side: "none", align: "none", fallbackAxisSide: "none" }}
+          className="workspaceComposerPickerPositioner workspaceComposerAddPositioner">
           <Popover.Popup className={panel === "sources" ? "workspaceComposerSourcePanel" : "workspaceComposerAddPanel"}
             aria-label={t(panel === "sources" ? "composerSources.label" : "appRoute.add")}>
             {panel === "sources" ? (

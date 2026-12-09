@@ -579,12 +579,15 @@ button.agent-operation-summary:focus-visible { outline: 1px solid var(--outline)
 .workspaceComposerSourceChip button:hover:not(:disabled) { background: var(--surface-hover); color: var(--on-surface); }
 .workspaceComposerSourceChip button:disabled { opacity: .55; }
 .workspaceComposerSourceFilter svg { width: 15px; height: 15px; flex: none; }
+.workspaceComposerAddPositioner { width: var(--anchor-width, max-content); }
 .workspaceComposerAddPanel, .workspaceComposerSourcePanel {
+  box-sizing: border-box; width: 100%;
   border: 1px solid var(--outline-variant); border-radius: 10px;
   background: var(--surface-raised); box-shadow: var(--workspace-floating-shadow);
 }
 .workspaceComposerAddPanel {
-  display: grid; gap: 2px; width: min(176px, var(--available-width, calc(100vw - 24px))); padding: 4px;
+  display: grid; align-content: start; gap: 2px; max-height: var(--available-height, 80vh);
+  overflow: auto; overscroll-behavior: contain; padding: 4px;
 }
 .workspaceComposerAddPanel button, .workspaceComposerSourceHeader button {
   min-height: 34px; border-radius: 6px; padding: 5px 8px; background: transparent;
@@ -596,7 +599,7 @@ button.agent-operation-summary:focus-visible { outline: 1px solid var(--outline)
 }
 .workspaceComposerIconButton[aria-expanded="true"] { background: var(--surface-hover); color: var(--on-surface); }
 .workspaceComposerSourcePanel {
-  display: flex; flex-direction: column; width: min(320px, var(--available-width, calc(100vw - 24px)));
+  display: flex; flex-direction: column;
   max-height: min(330px, var(--available-height, 80vh));
 }
 .workspaceComposerSourceHeader { display: flex; flex: none; align-items: center; gap: 8px; padding: 4px 6px 0; }
