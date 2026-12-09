@@ -247,9 +247,11 @@ pub fn apply_new_user_turn_admission(
 
 #[derive(Default)]
 pub(super) struct ModelControlFacts {
+    context_overflow_run_id: Option<String>,
     committed_by_run: BTreeMap<String, std::collections::BTreeSet<String>>,
     by_turn: HashMap<(String, String), Vec<String>>,
-    delivery: Option<(crate::runtime::RequiredCompletionDeliveryV1, String, String)>,
+    restored_user_context_by_turn:
+        HashMap<(String, String), turn_input::recovery::PreparedUserContext>,
     pub(super) legacy_fork_user_inputs: HashMap<String, String>,
     pub(super) replaced_fork_prompt_context: HashSet<String>,
     fork_supplement_drivers: HashMap<String, String>,
@@ -260,6 +262,11 @@ impl ModelControlFacts {
         record: &SessionLogRecord,
         projection: Option<&SessionProjection>,
     ) -> Result<(), String> {
+        if record.event_type == SessionRecordType::ProviderUsage
+            && record.payload.get("contextOverflowRequestId").is_some()
+        {
+            self.context_overflow_run_id = Some(required_event_agent_run_id(record)?);
+        }
         if record.event_type != SessionRecordType::ModelRequestStarted
             || record.payload["purpose"] != "main"
         {
@@ -267,41 +274,29 @@ impl ModelControlFacts {
         }
         let run = required_event_agent_run_id(record)?;
         let turn = required_event_turn_id(record)?;
-        let observations: Vec<ModelObservationV1> =
-            serde_json::from_value(record.payload["observations"].clone())
-                .map_err(|error| format!("decode Session model observations failed: {error}"))?;
+        let decoded = super::model_observation_history::decode_request(record)?;
+        if let Some(context) = decoded.restored_user_context {
+            self.restored_user_context_by_turn
+                .insert((run.clone(), turn.clone()), context);
+        }
+        let observations = decoded.observations;
         if let Some(projection) =
             projection.filter(|_| super::fork::is_fork_inherited_event_id(&record.event_id))
         {
             self.capture_fork_observation_origins(record, &run, &turn, projection, &observations);
         }
         for observation in observations {
-            match observation {
-                ModelObservationV1::InputUptake { input_ids } => {
-                    self.committed_by_run
-                        .entry(run.clone())
-                        .or_default()
-                        .extend(input_ids.iter().cloned());
-                    let ids = self.by_turn.entry((run.clone(), turn.clone())).or_default();
-                    for id in input_ids {
-                        if !ids.contains(&id) {
-                            ids.push(id);
-                        }
+            if let ModelObservationV1::InputUptake { input_ids } = observation {
+                self.committed_by_run
+                    .entry(run.clone())
+                    .or_default()
+                    .extend(input_ids.iter().cloned());
+                let ids = self.by_turn.entry((run.clone(), turn.clone())).or_default();
+                for id in input_ids {
+                    if !ids.contains(&id) {
+                        ids.push(id);
                     }
                 }
-                ModelObservationV1::RequiredCompletionDelivery { state } => {
-                    // Invoke the existing owner/state contract before retiring an
-                    // older observation; invalid intermediate states still fail.
-                    let mut scratch = SessionStateSnapshot::new(String::new(), 0);
-                    crate::runtime::completion_delivery::restore_observation(
-                        &mut scratch,
-                        &state,
-                        &run,
-                        &turn,
-                    )?;
-                    self.delivery = Some((state, run.clone(), turn.clone()));
-                }
-                _ => {}
             }
         }
         Ok(())
@@ -528,8 +523,11 @@ impl ModelControlFacts {
         snapshot: &mut SessionStateSnapshot,
         current: Option<&SessionLogRecord>,
     ) -> Result<(), String> {
-        if let Some((state, run, turn)) = &self.delivery {
-            crate::runtime::completion_delivery::restore_observation(snapshot, state, run, turn)?;
+        if let Some(run) = &self.context_overflow_run_id {
+            snapshot.metadata.insert(
+                crate::runtime::keys::metadata::CONTEXT_OVERFLOW_RUN_ID.into(),
+                run.clone(),
+            );
         }
         for (run, ids) in &self.committed_by_run {
             turn_input::recovery::record_committed(
@@ -541,11 +539,17 @@ impl ModelControlFacts {
         if let Some(current) = current {
             let run = required_event_agent_run_id(current)?;
             let turn = required_event_turn_id(current)?;
-            let ids = self
-                .by_turn
-                .get(&(run.clone(), turn.clone()))
-                .map_or(&[][..], Vec::as_slice);
+            let key = (run.clone(), turn.clone());
+            let ids = self.by_turn.get(&key).map_or(&[][..], Vec::as_slice);
             turn_input::recovery::freeze_prepared(snapshot, &run, &turn, ids)?;
+            if let Some(context) = self.restored_user_context_by_turn.get(&key) {
+                turn_input::recovery::bind_restored_user_context(
+                    snapshot,
+                    &run,
+                    &turn,
+                    context.clone(),
+                )?;
+            }
         }
         Ok(())
     }

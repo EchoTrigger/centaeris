@@ -8,6 +8,7 @@ from django.test import SimpleTestCase
 from .model_adapter import anthropic_messages, openai_completions, openai_responses
 from . import model_adapter
 from .core_test_fixtures import core_fixture
+from .model_adapter.common import ModelProviderError
 
 
 async def events(values):
@@ -187,6 +188,11 @@ class ModelReasoningTests(SimpleTestCase):
                     if case["invalid"] or interrupted:
                         with self.assertRaises(RuntimeError):
                             await run()
+                    elif case.get("terminalReason"):
+                        with self.assertRaises(ModelProviderError) as raised:
+                            await run()
+                        self.assertEqual(raised.exception.reasonType, case["terminalReason"])
+                        self.assertEqual(raised.exception.usage["completion_tokens"], 2)
                     else:
                         result = await run()
                         self.assertEqual(result.get("reasoningContent"), case["expectedReasoning"])

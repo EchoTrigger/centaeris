@@ -469,3 +469,186 @@ async fn assert_prepared_batch_recovery(lose_snapshot_response: bool) {
             .any(|acked| acked == id));
     }
 }
+
+#[tokio::test]
+async fn query_loop_reopens_legacy_delivery_checkpoint_and_finishes_with_plain_assistant_text() {
+    let mut request = input_run("active-input");
+    request.agent_run_identity = Some(input_identity());
+    let config = StaticModelSessionConfigStore {
+        config: Some(ModelSessionConfig::default()),
+    };
+    let model = IntakeModelClient {
+        requests: Mutex::new(vec![]),
+        control: None,
+    };
+    let executions = Arc::new(AtomicUsize::new(0));
+    let tools = stream_execution_boundary_tool_layer(executions.clone());
+    let initial = AgentRuntime::new_for_test_with_tools(
+        AgentRuntimeTestStore::new(),
+        tools.clone(),
+        AgentRuntimeConfig::default(),
+    );
+    let mut records = crate::session::started_agent_run_records(
+        "active-input",
+        "input-turn",
+        "input-run",
+        "accepted user objective",
+        1,
+    )
+    .unwrap()
+    .to_vec();
+    let result = initial
+        .process_turn_loop_online_with_model_client_stream_cancellable_and_tool_safe_point_async(
+            request.clone(),
+            &model,
+            &config,
+            &mut |_| {},
+            &|| Ok(None),
+            &mut |point| {
+                if let ToolSafePoint::ModelRequestStarted(started) = point {
+                    records.extend(canonical_model_request_started_records(
+                        "input-run",
+                        &started,
+                        2,
+                    )?);
+                    return Err("stop_before_initial_dispatch".into());
+                }
+                Ok(())
+            },
+        )
+        .await;
+    assert!(result.unwrap_err().contains("stop_before_initial_dispatch"));
+    assert!(model.requests.lock().unwrap().is_empty());
+
+    let mut archived = records.last().unwrap().clone();
+    archived.event_id = "archived-repair".into();
+    archived.turn_id = Some("archived-repair-turn".into());
+    archived.payload["requestId"] = json!("archived-repair-request");
+    archived.payload["loopIndex"] = json!(1);
+    archived.payload["toolChoice"] = json!({"type":"specific","name":"stream_boundary_test_tool"});
+    archived.created_at_ms = 3;
+    let observations = archived.payload["observations"].as_array_mut().unwrap();
+    observations[0]["content"] = json!("A user-facing delivery is still required.");
+    observations.push(json!({
+        "kind":"required_completion_delivery",
+        "state":{
+            "schema":"runtime.completion_delivery.v1", "agentRunId":"input-run",
+            "authorizationDigest":format!("sha256:{}", "a".repeat(64)),
+            "toolName":"stream_boundary_test_tool", "inputKey":format!("sha256:{}", "b".repeat(64)),
+            "turnIds":["input-turn", "archived-repair-turn"], "deliveredCallId":null,
+            "repairAttempted":true, "draft":"The private draft from the retired request."
+        }
+    }));
+    records.push(archived);
+
+    let mut without_archived_repair = records.clone();
+    without_archived_repair.last_mut().unwrap().payload["observations"]
+        .as_array_mut()
+        .unwrap()
+        .pop();
+    let mut different_authorization = records.clone();
+    let observations = different_authorization.last_mut().unwrap().payload["observations"]
+        .as_array_mut()
+        .unwrap();
+    observations.last_mut().unwrap()["state"]["authorizationDigest"] =
+        json!(format!("sha256:{}", "c".repeat(64)));
+
+    for (claim, altered_history, reject_dispatch, expected_failure) in [
+        (
+            "without-archived-repair",
+            Some(without_archived_repair),
+            false,
+            Some("turn_input_prepared_message_missing"),
+        ),
+        (
+            "different-authorization",
+            Some(different_authorization),
+            false,
+            Some("prepared_user_context_authorization_mismatch"),
+        ),
+        (
+            "first-reopen",
+            None,
+            true,
+            Some("stop_before_recovered_dispatch"),
+        ),
+        ("second-reopen", None, false, None),
+    ] {
+        let mut altered_history = altered_history;
+        let records = altered_history.as_mut().unwrap_or(&mut records);
+        let store = AgentRuntimeTestStore::new();
+        let restored =
+            crate::session::restore_runtime_snapshot_from_session_records("active-input", records)
+                .unwrap();
+        SessionManager::new(store.clone())
+            .save_session(&restored)
+            .unwrap();
+        let engine = AgentRuntime::new_for_test_with_tools(
+            store,
+            tools.clone(),
+            AgentRuntimeConfig::default(),
+        );
+        let control = TurnControl::new_durable_inputs(
+            Arc::new(InputQueue::default()),
+            input_binding(claim),
+            Arc::new(|_, _| Ok(())),
+        )
+        .unwrap();
+        let result = engine
+            .process_turn_loop_online_with_model_client_stream_controlled_and_tool_safe_point_async(
+                request.clone(),
+                &model,
+                &config,
+                &mut |_| {},
+                &|| Ok(None),
+                &control,
+                &mut |point| {
+                    if let ToolSafePoint::ModelRequestStarted(started) = point {
+                        records.extend(canonical_model_request_started_records(
+                            "input-run",
+                            &started,
+                            4,
+                        )?);
+                        if reject_dispatch {
+                            return Err("stop_before_recovered_dispatch".into());
+                        }
+                    }
+                    Ok(())
+                },
+            )
+            .await;
+        if let Some(expected_failure) = expected_failure {
+            let error = result.unwrap_err();
+            assert!(error.contains(expected_failure), "{claim}: {error}");
+            assert!(model.requests.lock().unwrap().is_empty());
+        } else {
+            let result = result.expect("history with an interrupted legacy repair can complete");
+            assert_eq!(result.stop, AgentRunStop::Finalized);
+            let turn = result.last_turn.unwrap();
+            assert_eq!(turn.turn_id, "archived-repair-turn");
+            assert_eq!(
+                turn.current_assistant_reply.as_deref(),
+                Some("One answer for the accepted input batch.")
+            );
+        }
+    }
+
+    let requests = model.requests.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    let prompt = &requests[0].prepared_prompt;
+    assert_eq!(prompt.tool_choice, ModelToolChoice::Auto);
+    assert_eq!(executions.load(Ordering::SeqCst), 0);
+    assert!(!prompt
+        .system_prompt
+        .as_deref()
+        .unwrap_or_default()
+        .contains("A user-facing delivery is still required."));
+    assert_eq!(
+        prompt
+            .messages
+            .iter()
+            .filter(|message| message.content == "accepted user objective")
+            .count(),
+        1
+    );
+}

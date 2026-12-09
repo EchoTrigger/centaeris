@@ -69,13 +69,18 @@ impl TransportError {
         match self {
             Self::Timeout(_) => ModelClientErrorKind::Timeout,
             Self::Build(_) => ModelClientErrorKind::InvalidRequest,
-            Self::InvalidResponse(_)
-            | Self::ResponseTooLarge { .. }
-            | Self::StreamInterrupted(_) => ModelClientErrorKind::ProviderResponseInterrupted,
+            Self::InvalidResponse(_) | Self::ResponseTooLarge { .. } => {
+                ModelClientErrorKind::InvalidResponse
+            }
+            Self::StreamInterrupted(_) => ModelClientErrorKind::ProviderResponseInterrupted,
             Self::Connection(_) | Self::Network(_) => ModelClientErrorKind::Network,
         }
     }
+
     pub(super) fn into_model_error(self) -> ModelClientError {
+        if self.model_kind() == ModelClientErrorKind::InvalidResponse {
+            return ModelClientError::invalid_response(self.to_string());
+        }
         ModelClientError::new(self.model_kind(), self.to_string(), self.retryable())
     }
 }
@@ -327,20 +332,12 @@ where
                 response.request_timings = Some(clock.snapshot());
                 return Ok(response);
             }
-            Err(error)
-                if provider_attempts < maximum_attempts
-                    && (error.retryable
-                        || error.provider_code.as_deref()
-                            == Some("malformed_tool_call_arguments")) =>
-            {
+            Err(error) if provider_attempts < maximum_attempts && error.retryable => {
                 clock.data.retry_wait_ms +=
                     sleep_before_http_retry(provider_attempts, request.retry_backoff_ms, None)
                         .await;
             }
             Err(mut error) => {
-                if error.provider_code.as_deref() == Some("malformed_tool_call_arguments") {
-                    error.retryable = false;
-                }
                 error.request_timings = Some(Box::new(clock.snapshot()));
                 return Err(error.with_provider_attempts(provider_attempts));
             }
@@ -384,6 +381,7 @@ pub(super) struct SseAttemptProgress {
     pub(super) terminal: bool,
     pub(super) terminal_error: Option<ModelClientError>,
     pub(super) stop_after_frame: bool,
+    pub(super) await_terminal_usage: bool,
 }
 
 pub(super) async fn execute_sse_with_retries<T: JsonHttpTransport>(
@@ -398,10 +396,11 @@ pub(super) async fn execute_sse_with_retries<T: JsonHttpTransport>(
         let _ = on_event(SseAttemptEvent::Start { attempt });
         let mut terminal = false;
         let mut terminal_error = None;
+        let mut await_terminal_usage = false;
         let attempt_started = tokio::time::Instant::now();
         let result = transport
             .execute_sse(request, &mut |chunk| {
-                if terminal_error.is_some() {
+                if terminal_error.is_some() && !await_terminal_usage {
                     return ControlFlow::Continue(());
                 }
                 let progress = on_event(SseAttemptEvent::Data {
@@ -409,8 +408,13 @@ pub(super) async fn execute_sse_with_retries<T: JsonHttpTransport>(
                     frame: chunk,
                 });
                 terminal |= progress.terminal;
-                terminal_error = progress.terminal_error;
-                if progress.stop_after_frame && terminal_error.is_none() {
+                if progress.terminal {
+                    terminal_error = progress.terminal_error;
+                }
+                if progress.terminal {
+                    await_terminal_usage = progress.await_terminal_usage;
+                }
+                if progress.stop_after_frame {
                     ControlFlow::Break(())
                 } else {
                     ControlFlow::Continue(())
@@ -427,14 +431,12 @@ pub(super) async fn execute_sse_with_retries<T: JsonHttpTransport>(
                 clock.data.retry_wait_ms +=
                     sleep_before_http_retry(attempt, request.retry_backoff_ms, None).await;
             }
-            Ok(_) if terminal_error.is_some() => {
-                let mut provider_error = terminal_error.expect("checked terminal error");
-                if matches!(
-                    provider_error.provider_code.as_deref(),
-                    Some("malformed_tool_call_arguments" | "malformed_sse_frame")
-                ) {
-                    provider_error.retryable = false;
-                }
+            Ok(_) | Err(_)
+                if terminal_error
+                    .as_ref()
+                    .is_some_and(|error| result.is_ok() || !error.retryable) =>
+            {
+                let provider_error = terminal_error.expect("checked terminal error");
                 return Err(AttemptedTransportError {
                     request_timings: clock.snapshot(),
                     message: provider_error.message.clone(),
@@ -475,6 +477,18 @@ pub(super) async fn execute_sse_with_retries<T: JsonHttpTransport>(
                     response,
                     attempts: attempt.saturating_add(1),
                 })
+            }
+            Err(error) if terminal && terminal_error.is_none() && error.retryable() => {
+                return Ok(AttemptedHttpResponse {
+                    request_timings: clock.snapshot(),
+                    response: JsonHttpResponse {
+                        timings: None,
+                        status_code: 200,
+                        headers: HashMap::new(),
+                        body_json: String::new(),
+                    },
+                    attempts: attempt.saturating_add(1),
+                });
             }
             Err(error) if error.retryable() && attempt < request.max_retries => {
                 attempt = attempt.saturating_add(1);

@@ -12,6 +12,8 @@ pub mod external_context {
 }
 
 pub mod metadata {
+    pub(crate) const CONTEXT_OVERFLOW_RUN_ID: &str = "context_overflow_run_id";
+    pub(crate) const OUTPUT_LIMIT_RECEIPT: &str = "output_limit_receipt";
     pub const SYSTEM_PROMPT_MANIFEST: &str = "system_prompt_manifest_json";
     pub const SUBAGENT_RESULT_PROJECTION: &str = "subagent_result_projection_v1_json";
     pub const MESSAGE_SEMANTIC_KIND: &str = "message_semantic_kind";

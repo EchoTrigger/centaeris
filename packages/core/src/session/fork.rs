@@ -325,12 +325,9 @@ impl<'a> ForkIdentity<'a> {
         HostEventInput::new(self.session_id, old.input_id, old.source, old.content)
     }
 
-    fn observations(&self, value: &Value) -> Result<Value, String> {
-        let mut observations: Vec<ModelObservationV1> = serde_json::from_value(value.clone())
-            .map_err(|error| format!("decode historical model observations failed: {error}"))?;
+    fn observations(&self, mut observations: Vec<ModelObservationV1>) -> Result<Value, String> {
         observations.retain_mut(|observation| match observation {
-            ModelObservationV1::InputUptake { .. }
-            | ModelObservationV1::RequiredCompletionDelivery { .. } => false,
+            ModelObservationV1::InputUptake { .. } => false,
             ModelObservationV1::ContextMessage { message }
             | ModelObservationV1::CompactionPrompt { message } => {
                 if self.retired_messages.contains(&message.message_id)
@@ -380,7 +377,9 @@ impl<'a> ForkIdentity<'a> {
                 let id = required_payload_string(payload_object(source)?, "requestId", source)?;
                 let request_id = self.id("request", &id);
                 if source.event_type == SessionRecordType::ModelRequestStarted {
-                    payload["observations"] = self.observations(&payload["observations"])?;
+                    payload["observations"] = self.observations(
+                        super::model_observation_history::decode_request(source)?.observations,
+                    )?;
                 } else {
                     payload["blockId"] = format!("reasoning:{request_id}").into();
                 }
@@ -395,6 +394,10 @@ impl<'a> ForkIdentity<'a> {
                     }
                 }
                 if let Some(observations) = payload.get("contextObservations") {
+                    let observations =
+                        serde_json::from_value(observations.clone()).map_err(|error| {
+                            format!("decode historical compaction observations failed: {error}")
+                        })?;
                     payload["contextObservations"] = self.observations(observations)?;
                 }
             }

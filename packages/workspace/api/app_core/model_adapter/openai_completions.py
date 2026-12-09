@@ -1,5 +1,4 @@
 import asyncio
-import hashlib
 import json
 import re
 
@@ -22,6 +21,8 @@ from .common import (
     resolve_model_route,
     resolve_model_secret,
     validate_prepared_prompt,
+    observed_usage,
+    output_token_limit_error,
     validated_usage,
 )
 
@@ -176,13 +177,30 @@ async def stream_open_ai_completions(
             chunk = model_payload(raw_chunk)
             if isinstance(chunk.get("usage"), dict):
                 usage = chunk["usage"]
-            choices = chunk.get("choices") or []
+            if finish_reason is not None:
+                continue
+            failure = chunk.get("error")
+            if isinstance(failure, dict) and failure.get("code") == "context_length_exceeded":
+                raise ModelProviderError("context_length_exceeded")
+            choices = chunk.get("choices")
+            if choices is None:
+                continue
+            if not isinstance(choices, list):
+                raise ModelProviderError("provider_response_invalid")
             if not choices:
                 continue
             choice = choices[0]
+            if not isinstance(choice, dict):
+                raise ModelProviderError("provider_response_invalid")
             if choice.get("finish_reason") is not None:
                 finish_reason = choice["finish_reason"]
-            delta = choice.get("delta") or {}
+                if not isinstance(finish_reason, str):
+                    raise ModelProviderError("provider_response_invalid")
+            delta = choice.get("delta")
+            if delta is None:
+                delta = {}
+            if not isinstance(delta, dict):
+                raise ModelProviderError("provider_response_invalid")
             chunk_reasoning_field, chunk_reasoning = _openai_reasoning(delta)
             if chunk_reasoning_field is not None:
                 if reasoning_field is not None and reasoning_field != chunk_reasoning_field:
@@ -217,28 +235,39 @@ async def stream_open_ai_completions(
         raise
     except Exception as error:
         mapped = provider_error(error)
-        if mapped is not None:
-            raise mapped from error
-        raise
+        failure = mapped or error
+        if not isinstance(failure, ModelProviderError):
+            raise
+        if finish_reason is None or failure.reasonType not in {
+            "provider_stream_interrupted", "provider_timeout", "provider_unreachable"
+        }:
+            if failure.usage is None:
+                failure.usage = observed_usage(validated_usage, usage)
+            if failure is error:
+                raise
+            raise failure from error
     finally:
         await client.close()
     if finish_reason is None:
-        raise ModelProviderError("provider_stream_interrupted")
-    _reject_incomplete_finish(finish_reason, [tool_calls[index] for index in sorted(tool_calls)])
+        raise ModelProviderError("provider_stream_interrupted", usage=observed_usage(validated_usage, usage))
+    _reject_incomplete_finish(
+        finish_reason, [tool_calls[index] for index in sorted(tool_calls)], usage, "".join(text_parts),
+    )
+    captured_usage = observed_usage(validated_usage, usage)
     parsed_calls = []
     raw_calls = []
     for index in sorted(tool_calls):
         call = tool_calls[index]
         if not call["id"] or not call["name"]:
-            raise ModelProviderError("provider_response_invalid")
+            raise ModelProviderError("provider_response_invalid", usage=captured_usage)
         try:
             json.loads(call["argsJson"])
         except (TypeError, ValueError) as error:
-            raise ModelProviderError("provider_response_invalid") from error
+            raise ModelProviderError("provider_response_invalid", usage=captured_usage) from error
         raw_calls.append(call)
         parsed_calls.append({key: call[key] for key in ("id", "name", "argsJson")})
     gemini_continuation = _gemini_tool_continuation(raw_calls) if gemini and raw_calls else None
-    _reject_empty_final("".join(text_parts), parsed_calls)
+    _reject_empty_final("".join(text_parts), parsed_calls, finish_reason, captured_usage)
     result_holder["result"] = {
         "text": "".join(text_parts),
         "reasoningContent": "".join(reasoning_parts) if reasoning_field is not None else None,
@@ -249,49 +278,64 @@ async def stream_open_ai_completions(
 
 
 def parse_open_ai_completions_response(payload: dict, *, gemini: bool = False) -> dict:
-    choice = (payload.get("choices") or [{}])[0]
-    message = choice.get("message") or {}
-    text = message.get("content") or ""
-    if not isinstance(text, str):
-        raise ModelProviderError("provider_response_invalid")
-    _, reasoning_content = _openai_reasoning(message)
-    raw_calls = message.get("tool_calls") or []
-    _reject_incomplete_finish(choice.get("finish_reason"), [{
-        "id": call.get("id"), "name": (call.get("function") or {}).get("name"),
-        "argsJson": (call.get("function") or {}).get("arguments") or "",
-    } for call in raw_calls])
-    _reject_empty_final(text, raw_calls)
-    gemini_continuation = _gemini_tool_continuation(raw_calls) if gemini and raw_calls else None
-    return {
-        "text": text,
-        "reasoningContent": reasoning_content,
-        "continuationReasoningContent": gemini_continuation or reasoning_content,
-        "toolCalls": parse_tool_calls(raw_calls),
-        "usage": validated_usage(payload.get("usage")),
-    }
+    usage = observed_usage(validated_usage, payload.get("usage"))
+    try:
+        choices = payload.get("choices")
+        if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+            raise ModelProviderError("provider_response_invalid")
+        choice = choices[0]
+        message = choice.get("message")
+        if not isinstance(message, dict):
+            raise ModelProviderError("provider_response_invalid")
+        text = message.get("content")
+        if text is None:
+            text = ""
+        if not isinstance(text, str):
+            raise ModelProviderError("provider_response_invalid")
+        _, reasoning_content = _openai_reasoning(message)
+        raw_calls = message.get("tool_calls") or []
+        if not isinstance(raw_calls, list) or any(not isinstance(call, dict) for call in raw_calls):
+            raise ModelProviderError("provider_response_invalid")
+        finish_reason = choice.get("finish_reason")
+        _reject_incomplete_finish(finish_reason, [{
+            "id": call.get("id"), "name": (call.get("function") or {}).get("name"),
+            "argsJson": (call.get("function") or {}).get("arguments") or "",
+        } for call in raw_calls], payload.get("usage"), text)
+        _reject_empty_final(text, raw_calls, finish_reason, usage)
+        gemini_continuation = _gemini_tool_continuation(raw_calls) if gemini and raw_calls else None
+        return {
+            "text": text,
+            "reasoningContent": reasoning_content,
+            "continuationReasoningContent": gemini_continuation or reasoning_content,
+            "toolCalls": parse_tool_calls(raw_calls),
+            "usage": validated_usage(payload.get("usage")),
+        }
+    except ModelProviderError as error:
+        if error.usage is None:
+            error.usage = usage
+        raise
+    except (TypeError, ValueError, AttributeError) as error:
+        raise ModelProviderError("provider_response_invalid", usage=usage) from error
 
 
-def _reject_incomplete_finish(finish_reason, calls: list[dict]) -> None:
-    if finish_reason in {"length", "max_tokens"}:
-        rejected = []
-        for call in calls:
-            args = call.get("argsJson")
-            if not isinstance(args, str):
-                raise ModelProviderError("provider_response_invalid")
-            call_id, name = call.get("id"), call.get("name")
-            rejected.append({
-                "callId": call_id if isinstance(call_id, str) and call_id and call_id == call_id.strip() else None,
-                "toolName": name if isinstance(name, str) and len(name.encode("utf-8")) <= 128
-                    and re.fullmatch(r"[a-z0-9]+(?:_[a-z0-9]+)*", name) else None,
-                "argsBytes": len(args.encode("utf-8")),
-                "argsSha256": "sha256:" + hashlib.sha256(args.encode("utf-8")).hexdigest(),
-            })
-        raise ModelProviderError("incomplete_output_token_limit", truncated_tool_calls=rejected)
+def _reject_incomplete_finish(finish_reason, calls: list[dict], usage, partial_content: str) -> None:
+    if finish_reason in ("length", "max_tokens"):
+        raise output_token_limit_error(
+            calls, observed_usage(validated_usage, usage),
+            length_stop=finish_reason == "length", partial_content=partial_content,
+        )
+    if finish_reason == "content_filter":
+        raise ModelProviderError("incomplete_response", usage=observed_usage(validated_usage, usage))
+    if finish_reason == "insufficient_system_resource":
+        raise ModelProviderError("insufficient_system_resource", usage=observed_usage(validated_usage, usage))
+    if finish_reason not in (None, "stop", "tool_calls", "function_call"):
+        raise ModelProviderError("provider_response_invalid", usage=observed_usage(validated_usage, usage))
 
 
-def _reject_empty_final(text: str, calls: list) -> None:
+def _reject_empty_final(text: str, calls: list, finish_reason, usage) -> None:
     if not text.strip() and not calls:
-        raise ModelProviderError("empty_final_response")
+        reason = "empty_final_response" if finish_reason == "stop" else "provider_response_invalid"
+        raise ModelProviderError(reason, usage=usage)
 
 
 def _openai_reasoning(payload: dict) -> tuple[str | None, str | None]:

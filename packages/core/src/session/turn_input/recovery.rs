@@ -13,9 +13,18 @@ struct InputRecovery {
 
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct PreparedInputBatch {
+pub(crate) struct PreparedInputBatch {
     agent_run_id: String,
-    input_ids: Vec<String>,
+    pub(crate) input_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) restored_user_context: Option<PreparedUserContext>,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct PreparedUserContext {
+    pub(crate) message_id: String,
+    pub(crate) authorization_digest: String,
 }
 
 fn load(session: &SessionStateSnapshot) -> Result<InputRecovery, String> {
@@ -52,14 +61,45 @@ pub(crate) fn prepared_ids(
     agent_run_id: &str,
     turn_id: &str,
 ) -> Result<Option<Vec<String>>, String> {
-    let recovery = load(session)?;
-    let Some(prepared) = recovery.prepared_by_turn.get(turn_id) else {
+    Ok(prepared_batch(session, agent_run_id, turn_id)?.map(|prepared| prepared.input_ids))
+}
+
+pub(crate) fn prepared_batch(
+    session: &SessionStateSnapshot,
+    agent_run_id: &str,
+    turn_id: &str,
+) -> Result<Option<PreparedInputBatch>, String> {
+    let Some(prepared) = load(session)?.prepared_by_turn.remove(turn_id) else {
         return Ok(None);
     };
     if prepared.agent_run_id != agent_run_id {
         return Err("turn_input_prepared_owner_mismatch".into());
     }
-    Ok(Some(prepared.input_ids.clone()))
+    Ok(Some(prepared))
+}
+
+pub(in crate::session) fn bind_restored_user_context(
+    session: &mut SessionStateSnapshot,
+    agent_run_id: &str,
+    turn_id: &str,
+    context: PreparedUserContext,
+) -> Result<(), String> {
+    let mut recovery = load(session)?;
+    let Some(batch) = recovery
+        .prepared_by_turn
+        .get_mut(turn_id)
+        .filter(|batch| batch.agent_run_id == agent_run_id && batch.input_ids.is_empty())
+    else {
+        return Ok(());
+    };
+    if let Some(previous) = &batch.restored_user_context {
+        if previous != &context {
+            return Err("prepared_user_context_identity_conflict".into());
+        }
+        return Ok(());
+    }
+    batch.restored_user_context = Some(context);
+    save(session, &recovery)
 }
 
 pub(crate) fn current_prepared_turn(
@@ -100,6 +140,7 @@ pub(crate) fn freeze_prepared(
             PreparedInputBatch {
                 agent_run_id: agent_run_id.into(),
                 input_ids: input_ids.to_vec(),
+                restored_user_context: None,
             },
         );
     }

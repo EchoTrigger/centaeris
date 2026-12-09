@@ -326,14 +326,25 @@ impl ApiModelClient {
             if status == reqwest::StatusCode::BAD_GATEWAY {
                 if let Ok(failure) = serde_json::from_str::<ModelHttpFailure>(&body) {
                     if failure.error == "model_run_failed" {
-                        return Err(hosted_model_error(ModelStreamFailure {
+                        let error = hosted_model_error(ModelStreamFailure {
                             schema: "api.model.stream.v1".to_string(),
                             event_type: "error".to_string(),
                             reason_type: failure.reason_type,
                             http_status: failure.http_status,
                             retry_after: failure.retry_after,
+                            usage: failure.usage,
+                            length_stop: failure.length_stop,
                             truncated_tool_calls: failure.truncated_tool_calls,
-                        })?);
+                        })?;
+                        if let Some(content) = failure.partial_content {
+                            if !error.kind.is_output_token_limit() {
+                                return Err(ModelClientError::invalid_response(
+                                    "api model failure returned partial content without an output limit",
+                                ));
+                            }
+                            return Err(error.with_partial_content(content));
+                        }
+                        return Err(error);
                     }
                 }
             }
@@ -490,35 +501,25 @@ impl ApiModelClient {
                 }
             };
             let frames = decoder.push(chunk.as_ref()).map_err(|message| {
-                ModelClientError::new(
-                    ModelClientErrorKind::ProviderResponseInterrupted,
-                    format!("api model stream {message}"),
-                    false,
-                )
+                ModelClientError::invalid_response(format!("api model stream {message}"))
             })?;
             for data in frames {
                 let event =
                     serde_json::from_str::<serde_json::Value>(data.as_str()).map_err(|error| {
-                        ModelClientError::new(
-                            ModelClientErrorKind::ProviderResponseInterrupted,
-                            format!("decode api model stream event failed: {error}"),
-                            false,
-                        )
+                        ModelClientError::invalid_response(format!(
+                            "decode api model stream event failed: {error}"
+                        ))
                     })?;
                 if terminal_received {
-                    return Err(ModelClientError::new(
-                        ModelClientErrorKind::ProviderResponseInterrupted,
+                    return Err(ModelClientError::invalid_response(
                         "api model stream emitted an event after result",
-                        false,
                     ));
                 }
                 if event.get("schema").and_then(serde_json::Value::as_str)
                     != Some("api.model.stream.v1")
                 {
-                    return Err(ModelClientError::new(
-                        ModelClientErrorKind::ProviderResponseInterrupted,
+                    return Err(ModelClientError::invalid_response(
                         "api model stream schema mismatch",
-                        false,
                     ));
                 }
                 match event.get("type").and_then(serde_json::Value::as_str) {
@@ -526,33 +527,30 @@ impl ApiModelClient {
                         let failure = serde_json::from_value::<ModelStreamFailure>(event).map_err(
                             |error| {
                                 ModelClientError::new(
-                                    ModelClientErrorKind::Provider,
+                                    ModelClientErrorKind::InvalidResponse,
                                     format!("invalid api model failure: {error}"),
                                     false,
                                 )
                             },
                         )?;
-                        let error = hosted_model_error(failure)?;
+                        let mut error = hosted_model_error(failure)?;
+                        if error.kind.is_output_token_limit() {
+                            error.partial_content = streamed_text.into_boxed_str();
+                        }
                         observation.first_event();
                         return Err(error);
                     }
                     Some("reasoning") => {
                         if event.as_object().is_none_or(|fields| fields.len() != 3) {
-                            return Err(ModelClientError::new(
-                                ModelClientErrorKind::ProviderResponseInterrupted,
+                            return Err(ModelClientError::invalid_response(
                                 "api reasoning fields mismatch",
-                                false,
                             ));
                         }
                         let text = event
                             .get("text")
                             .and_then(serde_json::Value::as_str)
                             .ok_or_else(|| {
-                                ModelClientError::new(
-                                    ModelClientErrorKind::ProviderResponseInterrupted,
-                                    "api reasoning text is invalid",
-                                    false,
-                                )
+                                ModelClientError::invalid_response("api reasoning text is invalid")
                             })?;
                         observation.first_event();
                         sink(ModelClientStreamEvent::Reasoning {
@@ -564,10 +562,8 @@ impl ApiModelClient {
                             .get("delta")
                             .and_then(serde_json::Value::as_str)
                             .ok_or_else(|| {
-                                ModelClientError::new(
-                                    ModelClientErrorKind::ProviderResponseInterrupted,
+                                ModelClientError::invalid_response(
                                     "api model stream delta is missing",
-                                    false,
                                 )
                             })?;
                         observation.first_event();
@@ -584,21 +580,17 @@ impl ApiModelClient {
                         fields.remove("type");
                         result = Some(serde_json::from_value::<ModelRunResponse>(event).map_err(
                             |error| {
-                                ModelClientError::new(
-                                    ModelClientErrorKind::ProviderResponseInterrupted,
-                                    format!("decode api model stream result failed: {error}"),
-                                    false,
-                                )
+                                ModelClientError::invalid_response(format!(
+                                    "decode api model stream result failed: {error}"
+                                ))
                             },
                         )?);
                         observation.first_event();
                         terminal_received = true;
                     }
                     _ => {
-                        return Err(ModelClientError::new(
-                            ModelClientErrorKind::ProviderResponseInterrupted,
+                        return Err(ModelClientError::invalid_response(
                             "api model stream event type is unsupported",
-                            false,
                         ));
                     }
                 }
@@ -617,10 +609,8 @@ impl ApiModelClient {
             )
         })?;
         if payload.text != streamed_text {
-            return Err(ModelClientError::new(
-                ModelClientErrorKind::ProviderResponseInterrupted,
+            return Err(ModelClientError::invalid_response(
                 "api model stream text/result mismatch",
-                false,
             ));
         }
         let response = model_response(payload)?;
@@ -817,6 +807,9 @@ struct ModelStreamFailure {
     reason_type: String,
     #[serde(deserialize_with = "required_optional_http_status")]
     http_status: Option<u16>,
+    usage: Option<centaeris_core::runtime::contracts::ProviderTokenUsageV1>,
+    #[serde(default)]
+    length_stop: bool,
     #[serde(default, deserialize_with = "present_truncated_tool_calls")]
     truncated_tool_calls: Option<Vec<ModelTruncatedToolCall>>,
 }
@@ -830,8 +823,12 @@ struct ModelHttpFailure {
     reason_type: String,
     #[serde(deserialize_with = "required_optional_http_status")]
     http_status: Option<u16>,
+    usage: Option<centaeris_core::runtime::contracts::ProviderTokenUsageV1>,
+    #[serde(default)]
+    length_stop: bool,
     #[serde(default, deserialize_with = "present_truncated_tool_calls")]
     truncated_tool_calls: Option<Vec<ModelTruncatedToolCall>>,
+    partial_content: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -893,6 +890,9 @@ impl HostedModelFailure {
     }
 
     pub fn public_message(&self) -> String {
+        if self.reason_type == "incomplete_output_token_limit" {
+            return "The model reached its output limit.".into();
+        }
         let mut message = if self.retry_exhausted {
             format!(
                 "exceeded retry limit after {} attempts",
@@ -984,6 +984,7 @@ fn hosted_model_error(failure: ModelStreamFailure) -> Result<ModelClientError, M
         || failure
             .http_status
             .is_some_and(|status| !(400..=599).contains(&status))
+        || failure.length_stop && failure.reason_type != "incomplete_output_token_limit"
         || (failure.reason_type == "incomplete_output_token_limit")
             != failure.truncated_tool_calls.is_some()
         || failure.truncated_tool_calls.as_ref().is_some_and(|calls| {
@@ -1023,18 +1024,24 @@ fn hosted_model_error(failure: ModelStreamFailure) -> Result<ModelClientError, M
         return Ok(shared_material_context_denied(0));
     }
     let (kind, retryable) = match failure.reason_type.as_str() {
-        "incomplete_output_token_limit" | "incomplete_response" => {
-            (ModelClientErrorKind::ProviderResponseInterrupted, false)
+        "context_length_exceeded" => (ModelClientErrorKind::ContextOverflow, false),
+        "incomplete_output_token_limit" if failure.length_stop => {
+            (ModelClientErrorKind::LengthStop, false)
         }
-        "provider_stream_interrupted" | "provider_response_invalid" | "empty_final_response" => {
-            (ModelClientErrorKind::ProviderResponseInterrupted, true)
-        }
+        "incomplete_output_token_limit" => (ModelClientErrorKind::OutputTokenLimit, false),
+        "incomplete_response" => (ModelClientErrorKind::IncompleteResponse, false),
+        "empty_final_response" => (ModelClientErrorKind::EmptyFinalResponse, false),
+        "provider_response_invalid" => (ModelClientErrorKind::InvalidResponse, false),
+        "provider_stream_interrupted" => (ModelClientErrorKind::ProviderResponseInterrupted, true),
         "provider_timeout" => (ModelClientErrorKind::Timeout, true),
         "provider_request_rejected" if failure.http_status == Some(408) => {
             (ModelClientErrorKind::Timeout, true)
         }
         "provider_unreachable" => (ModelClientErrorKind::Network, true),
         "provider_rate_limited" => (ModelClientErrorKind::ProviderBusyOrRateLimited, true),
+        "insufficient_system_resource" | "provider_server_error" => {
+            (ModelClientErrorKind::ProviderUnavailable, true)
+        }
         "provider_unavailable" if failure.http_status.is_some_and(|status| status >= 500) => {
             (ModelClientErrorKind::ProviderUnavailable, true)
         }
@@ -1052,11 +1059,16 @@ fn hosted_model_error(failure: ModelStreamFailure) -> Result<ModelClientError, M
         "model_run_cancelled" => (ModelClientErrorKind::Cancelled, false),
         _ => (ModelClientErrorKind::Provider, false),
     };
+    let reason_type = if failure.reason_type == "provider_server_error" {
+        "provider_unavailable".to_string()
+    } else {
+        failure.reason_type
+    };
     let mut error = ModelClientError::new(
         kind,
         HostedModelFailure {
             schema: "hosted.model.failure.v1".to_string(),
-            reason_type: failure.reason_type.clone(),
+            reason_type: reason_type.clone(),
             http_status: failure.http_status,
             provider_attempts: 1,
             retry_exhausted: false,
@@ -1065,7 +1077,13 @@ fn hosted_model_error(failure: ModelStreamFailure) -> Result<ModelClientError, M
         retryable,
     );
     error.retry_after = failure.retry_after.as_deref().and_then(RetryAfter::parse);
-    error.provider_code = Some(failure.reason_type);
+    error.provider_code = Some(reason_type);
+    error.usage = failure.usage.map(Box::new);
+    if let Some(usage) = &error.usage {
+        usage.validate().map_err(|reason| {
+            ModelClientError::new(ModelClientErrorKind::Provider, reason, false)
+        })?;
+    }
     error.truncated_tool_calls = failure
         .truncated_tool_calls
         .unwrap_or_default()
@@ -1090,7 +1108,26 @@ fn model_response(payload: ModelRunResponse) -> Result<ModelClientResponse, Mode
             args_json: call.args_json,
         })
         .collect::<Vec<_>>();
-    validate_provider_tool_call_arguments("api.model.run.v1", &tool_calls)?;
+    let usage = payload
+        .usage
+        .as_ref()
+        .map(ModelRunUsage::observed)
+        .unwrap_or_default();
+    validate_provider_tool_call_arguments("api.model.run.v1", &tool_calls).map_err(
+        |mut error| {
+            if usage.has_values() {
+                error.usage = Some(Box::new(usage.clone()));
+            }
+            error
+        },
+    )?;
+    if payload.text.trim().is_empty() && tool_calls.is_empty() {
+        let mut error = ModelClientError::empty_final_response();
+        if usage.has_values() {
+            error.usage = Some(Box::new(usage));
+        }
+        return Err(error);
+    }
     Ok(ModelClientResponse {
         request_timings: None,
         generate_result: GenerateResult {
@@ -1154,9 +1191,24 @@ struct ModelRunToolCall {
 #[serde(rename_all = "snake_case")]
 struct ModelRunUsage {
     prompt_tokens: Option<i64>,
+    completion_tokens: Option<i64>,
     total_tokens: Option<i64>,
     prompt_cache_hit_tokens: Option<i64>,
     prompt_cache_miss_tokens: Option<i64>,
+}
+
+impl ModelRunUsage {
+    fn observed(&self) -> centaeris_core::runtime::contracts::ProviderTokenUsageV1 {
+        let count = |value: Option<i64>| value.and_then(|value| u64::try_from(value).ok());
+        centaeris_core::runtime::contracts::ProviderTokenUsageV1 {
+            input_tokens: count(self.prompt_tokens),
+            output_tokens: count(self.completion_tokens)
+                .or_else(|| count(self.total_tokens)?.checked_sub(count(self.prompt_tokens)?)),
+            total_tokens: count(self.total_tokens),
+            prompt_cache_hit_tokens: count(self.prompt_cache_hit_tokens),
+            prompt_cache_miss_tokens: count(self.prompt_cache_miss_tokens),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1269,6 +1321,8 @@ mod tests {
                 read_http_request(&mut stream).await;
                 let mut failure = serde_json::json!({
                     "reasonType": "incomplete_output_token_limit", "httpStatus": null,
+                    "usage": {"inputTokens": 30, "outputTokens": 512, "totalTokens": 542,
+                        "promptCacheHitTokens": null, "promptCacheMissTokens": null},
                     "truncatedToolCalls": [{"callId":"original-call", "toolName":"bash",
                         "argsBytes": 23, "argsSha256": format!("sha256:{}", "a".repeat(64))}],
                 });
@@ -1276,10 +1330,11 @@ mod tests {
                     failure["schema"] = "api.model.stream.v1".into();
                     failure["type"] = "error".into();
                     ("200 OK", "text/event-stream", format!(
-                        "data: {{\"schema\":\"api.model.stream.v1\",\"type\":\"delta\",\"delta\":\"partial answer\"}}\n\ndata: {failure}\n\n"
+                        "data: {{\"schema\":\"api.model.stream.v1\",\"type\":\"delta\",\"delta\":\"\\n部分  \\n\"}}\n\ndata: {failure}\n\n"
                     ))
                 } else {
                     failure["error"] = "model_run_failed".into();
+                    failure["partialContent"] = "\n部分  \n".into();
                     ("502 Bad Gateway", "application/json", failure.to_string())
                 };
                 stream.write_all(format!("HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
@@ -1312,87 +1367,89 @@ mod tests {
             assert!(events
                 .iter()
                 .all(|event| !matches!(event, ModelClientStreamEvent::ToolCallReady { .. })));
-            let partial = events
-                .iter()
-                .filter_map(|event| match event {
-                    ModelClientStreamEvent::Token { content } => Some(content.as_str()),
-                    _ => None,
-                })
-                .collect::<String>();
-            let core_error =
-                centaeris_core::runtime::GenerateDriverError::from_model_client(error, partial);
+            let core_error = centaeris_core::runtime::GenerateDriverError::from_model_client(error);
             assert!(core_error.is_output_token_limit());
-            assert_eq!(
-                core_error.partial_content,
-                if streaming { "partial answer" } else { "" }
-            );
+            assert_eq!(core_error.partial_content, "\n部分  \n");
+            assert_eq!(core_error.usage.unwrap().output_tokens, Some(512));
             server.await.unwrap();
         }
     }
 
     #[tokio::test]
-    async fn api_empty_final_retries_the_original_request_and_stops_at_existing_limit() {
+    async fn api_terminal_empty_and_malformed_responses_preserve_usage_without_resampling() {
         for streaming in [false, true] {
-            for recover in [false, true] {
+            for (reason, kind) in [
+                (
+                    "empty_final_response",
+                    ModelClientErrorKind::EmptyFinalResponse,
+                ),
+                (
+                    "provider_response_invalid",
+                    ModelClientErrorKind::InvalidResponse,
+                ),
+                (
+                    "context_length_exceeded",
+                    ModelClientErrorKind::ContextOverflow,
+                ),
+            ] {
                 let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
                 let address = listener.local_addr().unwrap();
                 let server = tokio::spawn(async move {
-                    for attempt in 0..2 {
-                        let (mut stream, _) = listener.accept().await.unwrap();
-                        read_http_request(&mut stream).await;
-                        let success = recover && attempt == 1;
-                        let (status, content_type, body) = if streaming {
-                            (
-                                "200 OK",
-                                "text/event-stream",
-                                if success {
-                                    "data: {\"schema\":\"api.model.stream.v1\",\"type\":\"delta\",\"delta\":\"answer\"}\n\ndata: {\"schema\":\"api.model.stream.v1\",\"type\":\"result\",\"text\":\"answer\",\"toolCalls\":[],\"usage\":null}\n\n".to_string()
-                                } else {
-                                    "data: {\"schema\":\"api.model.stream.v1\",\"type\":\"error\",\"reasonType\":\"empty_final_response\",\"httpStatus\":null}\n\n".to_string()
-                                },
-                            )
-                        } else if success {
-                            (
-                                "200 OK",
-                                "application/json",
-                                "{\"text\":\"answer\",\"toolCalls\":[],\"usage\":null}".to_string(),
-                            )
-                        } else {
-                            ("502 Bad Gateway", "application/json", "{\"error\":\"model_run_failed\",\"reasonType\":\"empty_final_response\",\"httpStatus\":null}".to_string())
-                        };
-                        stream.write_all(format!("HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
-                    }
+                    let (mut stream, _) = listener.accept().await.unwrap();
+                    read_http_request(&mut stream).await;
+                    let mut failure = serde_json::json!({
+                        "reasonType": reason, "httpStatus":null,
+                        "usage":{"inputTokens":15,"outputTokens":7,"totalTokens":22,
+                            "promptCacheHitTokens":null,"promptCacheMissTokens":null}
+                    });
+                    let (status, content_type, body) = if streaming {
+                        failure["schema"] = "api.model.stream.v1".into();
+                        failure["type"] = "error".into();
+                        (
+                            "200 OK",
+                            "text/event-stream",
+                            format!("data: {failure}\n\n"),
+                        )
+                    } else {
+                        failure["error"] = "model_run_failed".into();
+                        ("502 Bad Gateway", "application/json", failure.to_string())
+                    };
+                    stream.write_all(format!("HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
+                    assert!(tokio::time::timeout(
+                        std::time::Duration::from_millis(100),
+                        listener.accept()
+                    )
+                    .await
+                    .is_err());
                 });
                 let client = model_client(format!("http://{address}"), None, 1_024);
                 let mut request = model_request();
                 request.session_config.max_retries = 1;
                 request.session_config.retry_backoff_ms = 0;
-                let result = if streaming {
-                    client.generate_stream(&request, &mut |_| {}).await
+                let error = if streaming {
+                    client
+                        .generate_stream(&request, &mut |_| {})
+                        .await
+                        .unwrap_err()
                 } else {
-                    client.generate(&request).await
+                    client.generate(&request).await.unwrap_err()
                 };
-                if recover {
-                    let response = result.unwrap();
-                    assert_eq!(response.generate_result.content, "answer");
-                    assert_eq!(response.provider_attempts, 2);
-                } else {
-                    let error = result.unwrap_err();
-                    assert_eq!(error.provider_code.as_deref(), Some("empty_final_response"));
-                    assert_eq!(error.provider_attempts, 2);
-                    assert!(!error.retryable);
-                }
+                assert_eq!(error.kind, kind);
+                assert_eq!(error.provider_code.as_deref(), Some(reason));
+                assert_eq!(error.provider_attempts, 1);
+                assert!(!error.retryable);
+                assert_eq!(error.usage.unwrap().output_tokens, Some(7));
                 server.await.unwrap();
             }
         }
     }
 
     #[tokio::test]
-    async fn api_output_limit_continues_through_the_real_core_loop_and_pairs_rejected_call() {
+    async fn api_output_limit_stops_the_real_core_loop_without_executing_rejected_call() {
         use centaeris_core::execution::*;
         use centaeris_core::runtime::ToolConcurrencyCoordinator;
         use centaeris_core::runtime::{
-            AgentRunInitialInput, AgentRunRequest, AgentRunStop, AgentRuntime, AgentRuntimeConfig,
+            AgentRunInitialInput, AgentRunRequest, AgentRuntime, AgentRuntimeConfig, ToolSafePoint,
             TurnUpdate,
         };
         use centaeris_core::tool::layer::ToolLayer;
@@ -1424,22 +1481,22 @@ mod tests {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let address = listener.local_addr().unwrap();
             let server = tokio::spawn(async move {
-                let mut requests = vec![];
-                for attempt in 0..2 {
-                    let (mut stream, _) = listener.accept().await.unwrap();
-                    requests.push(read_http_request(&mut stream).await);
-                    let body = if attempt == 0 {
-                        let failure = serde_json::json!({"schema":"api.model.stream.v1", "type":"error",
-                            "reasonType":"incomplete_output_token_limit", "httpStatus":null,
-                            "truncatedToolCalls":[{"callId":if incomplete_identity {None} else {Some("original-call")},
-                                "toolName":"bash", "argsBytes":23, "argsSha256":format!("sha256:{}", "a".repeat(64))}]});
-                        format!("data: {{\"schema\":\"api.model.stream.v1\",\"type\":\"delta\",\"delta\":\"partial answer\"}}\n\ndata: {failure}\n\n")
-                    } else {
-                        "data: {\"schema\":\"api.model.stream.v1\",\"type\":\"delta\",\"delta\":\" done\"}\n\ndata: {\"schema\":\"api.model.stream.v1\",\"type\":\"result\",\"text\":\" done\",\"toolCalls\":[],\"usage\":null}\n\n".to_string()
-                    };
-                    stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).as_bytes()).await.unwrap();
-                }
-                requests
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let request = read_http_request(&mut stream).await;
+                let failure = serde_json::json!({
+                    "schema":"api.model.stream.v1", "type":"error",
+                    "reasonType":"incomplete_output_token_limit", "httpStatus":null,
+                    "usage":{"inputTokens":120, "outputTokens":1024, "totalTokens":1144,
+                        "promptCacheHitTokens":null, "promptCacheMissTokens":null},
+                    "truncatedToolCalls":[{"callId":if incomplete_identity {None} else {Some("original-call")},
+                        "toolName":"bash", "argsBytes":23, "argsSha256":format!("sha256:{}", "a".repeat(64))}]
+                });
+                let delta = serde_json::json!({
+                    "schema":"api.model.stream.v1", "type":"delta", "delta":"partial answer"
+                });
+                let body = format!("data: {delta}\n\ndata: {failure}\n\n");
+                stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).as_bytes()).await.unwrap();
+                request
             });
             let root = tempfile::tempdir().unwrap();
             let store = SqliteRuntimeStore::new(root.path().join("runtime.sqlite")).unwrap();
@@ -1471,6 +1528,7 @@ mod tests {
             );
             let client = model_client(format!("http://{address}"), None, 1_024);
             let mut events = vec![];
+            let mut usage = vec![];
             let result = engine
                 .process_turn_loop_online_with_model_client_stream_cancellable_and_tool_safe_point_async(
                     AgentRunRequest {
@@ -1487,75 +1545,34 @@ mod tests {
                     &centaeris_core::model::EmptyModelSessionConfigStore::new(),
                     &mut |event| events.push(event),
                     &|| Ok(None),
-                    &mut |_| Ok(()),
+                    &mut |point| {
+                        if let ToolSafePoint::ProviderUsage { usage: item, .. } = point {
+                            usage.push(item);
+                        }
+                        Ok(())
+                    },
                 )
                 .await
-                .unwrap();
-            assert_eq!(result.stop, AgentRunStop::Finalized);
+                .expect_err("output limit is terminal");
+            assert!(result.contains("providerCode=incomplete_output_token_limit"));
+            assert!(events.iter().any(|event| matches!(event,
+                TurnUpdate::Token { content, .. } if content == "partial answer")));
+            assert!(!events.iter().any(|event| matches!(
+                event,
+                TurnUpdate::ToolCallReady { .. } | TurnUpdate::ReplaceContent { .. }
+            )));
             assert_eq!(
-                result
-                    .last_turn
-                    .as_ref()
-                    .unwrap()
-                    .session_snapshot
-                    .messages
-                    .last()
-                    .unwrap()
-                    .content,
-                "partial answer done"
-            );
-            assert!(result
-                .turn_receipts
-                .iter()
-                .all(|turn| turn.tool_result_ids.is_empty()));
-            assert!(events
-                .iter()
-                .all(|event| !matches!(event, TurnUpdate::ToolCallReady { .. })));
-            let requests = server.await.unwrap();
-            assert_eq!(requests.len(), 2);
-            assert_eq!(requests[0]["turnId"], serde_json::Value::Null,
-                "the hosted API only receives the canonical prepared prompt and existing Run binding");
-            let turn_ids: Vec<_> = events
-                .iter()
-                .filter_map(|event| match event {
-                    TurnUpdate::ModelRequestStart { turn_id, .. } => Some(turn_id),
-                    _ => None,
-                })
-                .collect();
-            assert_eq!(turn_ids.len(), 2);
-            assert_ne!(turn_ids[0], turn_ids[1]);
-            let messages = requests[1]["preparedPrompt"]["messages"]
-                .as_array()
-                .unwrap();
-            let calls: Vec<_> = messages
-                .iter()
-                .filter(|message| {
-                    message
-                        .get("toolCalls")
-                        .and_then(|calls| calls.as_array())
-                        .is_some_and(|calls| !calls.is_empty())
-                })
-                .collect();
-            if incomplete_identity {
-                assert!(calls.is_empty());
-                assert!(messages.last().unwrap()["content"]
-                    .as_str()
-                    .unwrap()
-                    .contains("fresh valid identity"));
-            } else {
-                assert_eq!(calls.len(), 1);
-                assert_eq!(calls[0]["toolCalls"][0]["id"], "original-call");
-                assert_eq!(calls[0]["toolCalls"][0]["argsJson"], "{}");
-                let paired: Vec<_> = messages
+                events
                     .iter()
-                    .filter(|message| message["toolCallId"] == "original-call")
-                    .collect();
-                assert_eq!(paired.len(), 1);
-                assert!(paired[0]["content"]
-                    .as_str()
-                    .unwrap()
-                    .contains("was not executed"));
-            }
+                    .filter(|event| matches!(event, TurnUpdate::ModelRequestStart { .. }))
+                    .count(),
+                1
+            );
+            assert_eq!(usage.len(), 1);
+            assert_eq!(usage[0].output_tokens, Some(1024));
+            let request = server.await.unwrap();
+            assert_eq!(request["turnId"], serde_json::Value::Null,
+                "the hosted API only receives the canonical prepared prompt and existing Run binding");
         }
     }
 
@@ -1896,7 +1913,7 @@ mod tests {
         })
         .expect_err("malformed tool arguments must fail loudly");
 
-        assert_eq!(error.kind, ModelClientErrorKind::Provider);
+        assert_eq!(error.kind, ModelClientErrorKind::InvalidResponse);
         assert_eq!(
             error.provider_code.as_deref(),
             Some("malformed_tool_call_arguments")
@@ -2028,6 +2045,12 @@ mod tests {
                 true,
             ),
             (
+                "provider_server_error",
+                None,
+                ModelClientErrorKind::ProviderUnavailable,
+                true,
+            ),
+            (
                 "provider_unavailable",
                 None,
                 ModelClientErrorKind::ModelUnavailable,
@@ -2042,7 +2065,7 @@ mod tests {
             (
                 "incomplete_response",
                 None,
-                ModelClientErrorKind::ProviderResponseInterrupted,
+                ModelClientErrorKind::IncompleteResponse,
                 false,
             ),
             (
@@ -2054,8 +2077,8 @@ mod tests {
             (
                 "provider_response_invalid",
                 None,
-                ModelClientErrorKind::ProviderResponseInterrupted,
-                true,
+                ModelClientErrorKind::InvalidResponse,
+                false,
             ),
         ] {
             let failure = serde_json::from_value(serde_json::json!({
@@ -2064,10 +2087,14 @@ mod tests {
             let error = hosted_model_error(failure).unwrap();
             assert_eq!(error.kind, kind);
             assert_eq!(error.retryable, retryable);
-            assert_eq!(
-                hosted_model_failure(&error.message).map(|failure| failure.reason_type),
-                Some(reason.to_string())
-            );
+            let public_reason = if reason == "provider_server_error" {
+                "provider_unavailable"
+            } else {
+                reason
+            };
+            let failure = hosted_model_failure(&error.message).unwrap();
+            assert_eq!(failure.reason_type, public_reason);
+            assert_eq!(failure.http_status, status);
         }
         for (field, value) in [
             ("reason_type", serde_json::json!("wrong")),
@@ -2107,8 +2134,7 @@ mod tests {
         finish_hosted_failure(&mut error, true);
         error.retryable = false;
         let wrapped: String =
-            centaeris_core::runtime::GenerateDriverError::from_model_client(error, String::new())
-                .into();
+            centaeris_core::runtime::GenerateDriverError::from_model_client(error).into();
         let failure = hosted_model_failure(&wrapped).expect("Core must preserve the host envelope");
         assert_eq!(failure.http_status, Some(429));
         assert_eq!(failure.provider_attempts, 3);
@@ -2495,7 +2521,7 @@ mod tests {
                     let body = if recover && attempt == 1 {
                         "data: {\"schema\":\"api.model.stream.v1\",\"type\":\"delta\",\"delta\":\"final answer\"}\n\ndata: {\"schema\":\"api.model.stream.v1\",\"type\":\"result\",\"text\":\"final answer\",\"toolCalls\":[],\"usage\":null}\n\n"
                     } else {
-                        "data: {\"schema\":\"api.model.stream.v1\",\"type\":\"reasoning\",\"text\":\"preparing final answer\"}\n\ndata: {\"schema\":\"api.model.stream.v1\",\"type\":\"error\",\"reasonType\":\"provider_response_invalid\",\"httpStatus\":null}\n\n"
+                        "data: {\"schema\":\"api.model.stream.v1\",\"type\":\"reasoning\",\"text\":\"preparing final answer\"}\n\ndata: {\"schema\":\"api.model.stream.v1\",\"type\":\"error\",\"reasonType\":\"provider_stream_interrupted\",\"httpStatus\":null}\n\n"
                     };
                     stream.write_all(format!(
                         "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body
@@ -2516,13 +2542,12 @@ mod tests {
                 assert_eq!(response.provider_attempts, 2);
                 assert!(response.generate_result.tool_calls.is_empty());
             } else {
-                let error =
-                    result.expect_err("persistent invalid responses must stop at the limit");
+                let error = result.expect_err("persistent interruptions must stop at the limit");
                 assert_eq!(error.provider_attempts, 2);
                 assert!(!error.retryable);
                 assert_eq!(
                     error.provider_code.as_deref(),
-                    Some("provider_response_invalid")
+                    Some("provider_stream_interrupted")
                 );
             }
             assert!(events.iter().any(

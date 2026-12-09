@@ -467,3 +467,46 @@ async fn query_loop_wait_recovery_two_runtime_results_progress_once_after_both_c
         2
     );
 }
+
+#[test]
+fn wait_recovery_reopens_legacy_delivery_metadata_without_weakening_seal_checks() {
+    let (store, mut sealed, _) = wait_recovery_fixture();
+    let key = "required_completion_delivery_v1_json";
+    let old_state = json!({
+        "schema":"runtime.completion_delivery.v1", "agentRunId":"wait-run",
+        "authorizationDigest":format!("sha256:{}", "a".repeat(64)),
+        "toolName":"send_message", "inputKey":format!("sha256:{}", "b".repeat(64)),
+        "turnIds":["wait-turn"], "deliveredCallId":null, "repairAttempted":false, "draft":null
+    });
+    sealed.metadata.insert(key.into(), old_state.to_string());
+    let sealed_json = serde_json::to_string(&sealed).unwrap();
+    store
+        .save_agent_runtime_snapshot("wait-parent", &sealed_json, 10)
+        .unwrap();
+    let current = SessionManager::new(store.clone())
+        .load_session("wait-parent")
+        .unwrap()
+        .unwrap();
+    validate_wait_recovery_replay(&store, &sealed, &current).unwrap();
+    assert!(!current.metadata.contains_key(key));
+    let restored = restore_wait_recovery_snapshot(&store, &sealed).unwrap();
+    assert_eq!(restored.metadata["opaqueWaitState"], "unchanged");
+    assert_eq!(serde_json::to_string(&sealed).unwrap(), sealed_json);
+    let stored = store
+        .load_agent_runtime_snapshot("wait-parent")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&stored).unwrap()["metadata"][key],
+        Value::Null
+    );
+    let mut changed = current.clone();
+    changed
+        .metadata
+        .insert("opaqueWaitState".into(), "forged".into());
+    assert!(validate_wait_recovery_replay(&store, &sealed, &changed).is_err());
+    let mut malformed = old_state;
+    malformed["schema"] = json!("unknown-version");
+    sealed.metadata.insert(key.into(), malformed.to_string());
+    assert!(restore_wait_recovery_snapshot(&store, &sealed).is_err());
+}

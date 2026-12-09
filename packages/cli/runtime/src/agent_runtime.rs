@@ -2131,9 +2131,20 @@ pub(crate) fn persist_agent_tool_safe_point(
         }
         ToolSafePoint::ProviderUsage {
             turn_id,
+            context_overflow_request_id,
             usage,
             recorded_at_ms,
         } => run_message_log_blocking("persist provider usage", || {
+            if let Some(request_id) = context_overflow_request_id {
+                return message_log::append_context_overflow_usage(
+                    session_id,
+                    turn_id.as_str(),
+                    agent_run_id,
+                    &request_id,
+                    &usage,
+                    recorded_at_ms,
+                );
+            }
             message_log::append_provider_usage(
                 session_id,
                 turn_id.as_str(),
@@ -2773,18 +2784,18 @@ async fn run_session_agent_run(
                 )?;
             }
             close_incomplete_tool_calls_for_agent_run(session_id.as_str(), agent_run_id.as_str())?;
-            if live_text.content().is_empty() {
+            if !live_text.content().is_empty() {
+                persist_interrupted_live_text(
+                    &mut live_text,
+                    session_id.as_str(),
+                    agent_run_id.as_str(),
+                )?;
+            } else if centaeris_core::runtime::terminal_provider_reason(&error).is_none() {
                 persist_agent_run_failed(
                     session_id.as_str(),
                     turn_id.as_str(),
                     agent_run_id.as_str(),
                     error.as_str(),
-                )?;
-            } else {
-                persist_interrupted_live_text(
-                    &mut live_text,
-                    session_id.as_str(),
-                    agent_run_id.as_str(),
                 )?;
             }
             let _ = agent_runs::fail_agent_run(

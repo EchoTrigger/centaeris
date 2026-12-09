@@ -19,6 +19,8 @@ from .common import (
     resolve_model_route,
     resolve_model_secret,
     validate_prepared_prompt,
+    observed_usage,
+    output_token_limit_error,
     validated_usage,
 )
 
@@ -160,6 +162,7 @@ async def stream_anthropic_messages(
     tool_calls = {}
     usage = {}
     saw_stop = False
+    stop_reason = None
     client = await async_anthropic_messages_client(model, request_body)
     try:
         request = build_anthropic_messages_request(model, request_body) | {"stream": True}
@@ -174,24 +177,37 @@ async def stream_anthropic_messages(
                 if isinstance(message, dict) and isinstance(message.get("usage"), dict):
                     usage |= message["usage"]
             elif event_type == "message_delta":
+                details = event.get("delta")
+                if isinstance(details, dict) and isinstance(details.get("stop_reason"), str):
+                    stop_reason = details["stop_reason"]
                 delta = event.get("usage")
                 if isinstance(delta, dict):
                     usage |= delta
+                if stop_reason == "max_tokens":
+                    break
             elif event_type == "content_block_start":
                 block = event.get("content_block")
                 index = event.get("index")
+                if isinstance(block, dict) and block.get("type") == "text":
+                    text = _required_string_field(block, "text")
+                    if text:
+                        text_parts.append(text)
+                        yield encode_event("delta", {"delta": text})
                 if isinstance(index, int) and isinstance(block, dict) and block.get("type") == "thinking":
-                    reasoning_blocks[index] = thinking_text(block)
+                    reasoning_blocks[index] = _required_string_field(block, "thinking")
                     if reasoning_blocks[index]:
                         yield encode_event("reasoning", {"text": "\n".join(value for _, value in sorted(reasoning_blocks.items()) if value)})
                 if isinstance(index, int) and isinstance(block, dict) and block.get("type") == "tool_use":
+                    arguments = block.get("input", {})
+                    if not isinstance(arguments, dict):
+                        raise ModelProviderError("provider_response_invalid")
                     tool_calls[index] = {
                         "id": block.get("id"),
                         "name": block.get("name"),
                         "argsJson": (
                             ""
-                            if block.get("input", {}) == {}
-                            else json.dumps(block["input"])
+                            if not arguments
+                            else json.dumps(arguments)
                         ),
                     }
             elif event_type == "content_block_delta":
@@ -200,46 +216,61 @@ async def stream_anthropic_messages(
                 if not isinstance(delta, dict):
                     continue
                 if delta.get("type") == "text_delta":
-                    text = delta.get("text")
-                    if not isinstance(text, str):
-                        raise RuntimeError("provider text delta is invalid")
+                    text = _required_string_field(delta, "text")
                     text_parts.append(text)
                     yield encode_event("delta", {"delta": text})
                 elif delta.get("type") == "thinking_delta":
                     if not isinstance(index, int) or index not in reasoning_blocks:
-                        raise RuntimeError("provider thinking delta has no matching block")
-                    reasoning_blocks[index] += thinking_text(delta)
+                        raise ModelProviderError("provider_response_invalid")
+                    reasoning_blocks[index] += _required_string_field(delta, "thinking")
                     yield encode_event("reasoning", {"text": "\n".join(value for _, value in sorted(reasoning_blocks.items()) if value)})
                 elif delta.get("type") == "input_json_delta":
                     if not isinstance(index, int) or index not in tool_calls:
-                        raise RuntimeError("provider tool call delta is invalid")
-                    partial_json = delta.get("partial_json")
-                    if not isinstance(partial_json, str):
-                        raise RuntimeError("provider tool call delta is invalid")
+                        raise ModelProviderError("provider_response_invalid")
+                    partial_json = _required_string_field(delta, "partial_json")
                     tool_calls[index]["argsJson"] += partial_json
             elif event_type == "message_stop":
                 saw_stop = True
+                break
     except asyncio.CancelledError:
         raise
     except Exception as error:
         mapped = provider_error(error)
+        failure = mapped or error
+        if isinstance(failure, ModelProviderError) and failure.usage is None:
+            failure.usage = _observed_anthropic_usage(usage)
         if mapped is not None:
             raise mapped from error
         raise
     finally:
         await client.close()
+    if stop_reason == "max_tokens":
+        raise output_token_limit_error(
+            [tool_calls[index] for index in sorted(tool_calls)],
+            _observed_anthropic_usage(usage),
+            partial_content="".join(text_parts),
+        )
     if not saw_stop:
         raise ModelProviderError("provider_stream_interrupted")
+    captured_usage = _observed_anthropic_usage(usage)
+    _check_stop_reason(stop_reason, captured_usage)
     parsed_calls = []
     for index in sorted(tool_calls):
         call = tool_calls[index]
         if not isinstance(call["id"], str) or not call["id"] or not isinstance(call["name"], str) or not call["name"]:
-            raise RuntimeError("provider tool call stream is incomplete")
+            raise ModelProviderError("provider_response_invalid", usage=captured_usage)
         call["argsJson"] = call["argsJson"] or "{}"
-        json.loads(call["argsJson"])
+        try:
+            arguments = json.loads(call["argsJson"])
+        except ValueError as error:
+            raise ModelProviderError("provider_response_invalid", usage=captured_usage) from error
+        if not isinstance(arguments, dict):
+            raise ModelProviderError("provider_response_invalid", usage=captured_usage)
         parsed_calls.append(call)
+    text = "".join(text_parts)
+    _check_final_answer(stop_reason, text, parsed_calls, captured_usage)
     result_holder["result"] = {
-        "text": "".join(text_parts),
+        "text": text,
         "reasoningContent": "\n".join(reasoning_blocks[index] for index in sorted(reasoning_blocks) if reasoning_blocks[index]) or None,
         "toolCalls": parsed_calls,
         "usage": anthropic_usage(usage),
@@ -247,6 +278,24 @@ async def stream_anthropic_messages(
 
 
 def parse_anthropic_message(payload: dict) -> dict:
+    stop_reason = payload.get("stop_reason")
+    usage = _observed_anthropic_usage(payload.get("usage"))
+    if stop_reason == "max_tokens":
+        blocks = payload.get("content")
+        blocks = [block for block in blocks if isinstance(block, dict)] if isinstance(blocks, list) else []
+        raise output_token_limit_error(
+            [
+                {"id": block.get("id"), "name": block.get("name"), "argsJson": json.dumps(block.get("input"))}
+                for block in blocks
+                if block.get("type") == "tool_use"
+            ],
+            usage,
+            partial_content="".join(
+                block["text"] for block in blocks
+                if block.get("type") == "text" and isinstance(block.get("text"), str)
+            ),
+        )
+    _check_stop_reason(stop_reason, usage)
     text_parts = []
     reasoning_parts = []
     tool_calls = []
@@ -254,12 +303,9 @@ def parse_anthropic_message(payload: dict) -> dict:
         if not isinstance(block, dict):
             continue
         if block.get("type") == "text":
-            text = block.get("text")
-            if not isinstance(text, str):
-                raise RuntimeError("provider response text is invalid")
-            text_parts.append(text)
+            text_parts.append(_required_string_field(block, "text", usage))
         elif block.get("type") == "thinking":
-            text = thinking_text(block)
+            text = _required_string_field(block, "thinking", usage)
             if text:
                 reasoning_parts.append(text)
         elif block.get("type") == "tool_use":
@@ -267,21 +313,68 @@ def parse_anthropic_message(payload: dict) -> dict:
             name = block.get("name")
             arguments = block.get("input")
             if not isinstance(call_id, str) or not call_id or not isinstance(name, str) or not name or not isinstance(arguments, dict):
-                raise RuntimeError("provider tool call is invalid")
+                raise ModelProviderError("provider_response_invalid", usage=usage)
             tool_calls.append({"id": call_id, "name": name, "argsJson": json.dumps(arguments)})
+    text = "".join(text_parts)
+    _check_final_answer(stop_reason, text, tool_calls, usage)
     return {
-        "text": "".join(text_parts),
+        "text": text,
         "reasoningContent": "\n".join(reasoning_parts) or None,
         "toolCalls": tool_calls,
         "usage": anthropic_usage(payload.get("usage")),
     }
 
 
-def thinking_text(block: dict) -> str:
-    text = block.get("thinking")
-    if not isinstance(text, str):
-        raise RuntimeError("provider thinking text is invalid")
-    return text
+def _check_stop_reason(stop_reason, usage):
+    if stop_reason in ("end_turn", "stop_sequence", "tool_use"):
+        return
+    if stop_reason == "model_context_window_exceeded":
+        reason = "context_length_exceeded"
+    elif stop_reason in ("pause_turn", "refusal"):
+        reason = "incomplete_response"
+    else:
+        reason = "provider_response_invalid"
+    raise ModelProviderError(reason, usage=usage)
+
+
+def _check_final_answer(stop_reason, text, tool_calls, usage):
+    if stop_reason == "tool_use" and not tool_calls:
+        raise ModelProviderError("provider_response_invalid", usage=usage)
+    if not tool_calls and not text.strip():
+        raise ModelProviderError("empty_final_response", usage=usage)
+
+
+def _required_string_field(block, name, usage=None):
+    value = block.get(name)
+    if not isinstance(value, str):
+        raise ModelProviderError("provider_response_invalid", usage=usage)
+    return value
+
+
+def _observed_anthropic_usage(raw_usage):
+    usage = observed_usage(anthropic_usage, raw_usage)
+    if usage is not None or not isinstance(raw_usage, dict):
+        return usage
+
+    def count(field):
+        value = raw_usage.get(field)
+        return value if type(value) is int and value >= 0 else None
+
+    raw_input = count("input_tokens")
+    output = count("output_tokens")
+    cache_hit = count("cache_read_input_tokens")
+    cache_write = count("cache_creation_input_tokens")
+    cache_miss = raw_input + (cache_write or 0) if raw_input is not None else None
+    prompt = cache_miss + (cache_hit or 0) if cache_miss is not None else None
+    if prompt is None and output is None and cache_hit is None:
+        return None
+    return {
+        "prompt_tokens": prompt,
+        "completion_tokens": output,
+        "total_tokens": prompt + output if prompt is not None and output is not None else None,
+        "prompt_cache_hit_tokens": cache_hit,
+        "prompt_cache_miss_tokens": cache_miss,
+    }
 
 
 def anthropic_usage(raw_usage) -> dict:

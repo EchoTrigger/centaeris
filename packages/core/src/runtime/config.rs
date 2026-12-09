@@ -54,9 +54,6 @@ pub struct AgentRuntimeConfig {
     pub auto_continue_after_resume_wait: bool,
     pub question_input: question::QuestionInputCapability,
     pub allowed_tools: Option<Vec<String>>,
-    /// A user-input run may require a committed successful call before Final.
-    /// Hosts configure the tool; Core owns enforcement and durable recovery.
-    pub required_completion_tool: Option<String>,
     pub plugin_activation_digest: Option<String>,
     pub resolved_model_binding: Option<crate::extension::composition::ResolvedModelBindingV1>,
 }
@@ -85,7 +82,6 @@ impl Default for AgentRuntimeConfig {
             auto_continue_after_resume_wait: false,
             question_input: question::QuestionInputCapability::Disabled,
             allowed_tools: None,
-            required_completion_tool: None,
             plugin_activation_digest: None,
             resolved_model_binding: None,
         }

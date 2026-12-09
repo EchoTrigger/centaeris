@@ -31,13 +31,9 @@ pub enum TurnInput {
     ToolContinuation {
         objective: String,
     },
-    CompletionDeliveryRepair {
+    RestoredUserContext {
         objective: String,
-    },
-    OutputTokenRecovery {
-        partial_content: String,
-        message: String,
-        rejected_tool_calls: Vec<RejectedToolCallIdentity>,
+        message_id: String,
     },
     AnswerNow {
         message: String,
@@ -52,9 +48,8 @@ impl TurnInput {
         match self {
             Self::UserMessage(message)
             | Self::UserMessageBatch { message, .. }
-            | Self::TurnSupplement { message, .. }
-            | Self::OutputTokenRecovery { message, .. } => message,
-            Self::ToolContinuation { objective } | Self::CompletionDeliveryRepair { objective } => {
+            | Self::TurnSupplement { message, .. } => message,
+            Self::ToolContinuation { objective } | Self::RestoredUserContext { objective, .. } => {
                 objective
             }
             Self::AnswerNow { message, .. } => message,
@@ -67,11 +62,9 @@ impl TurnInput {
             Self::UserMessage(message)
             | Self::UserMessageBatch { message, .. }
             | Self::TurnSupplement { message, .. } => Some(message),
-            Self::AnswerNow { message, .. } | Self::OutputTokenRecovery { message, .. } => {
-                Some(message)
-            }
+            Self::AnswerNow { message, .. } => Some(message),
             Self::ToolContinuation { .. }
-            | Self::CompletionDeliveryRepair { .. }
+            | Self::RestoredUserContext { .. }
             | Self::HostEvent(_) => None,
         }
     }
@@ -81,9 +74,9 @@ impl TurnInput {
             Self::UserMessage(_) | Self::UserMessageBatch { .. } => MESSAGE_SEMANTIC_USER_REQUEST,
             Self::HostEvent(_) => crate::session::host_event_input::HOST_EVENT_SEMANTIC_KIND,
             Self::TurnSupplement { .. } => MESSAGE_SEMANTIC_TURN_SUPPLEMENT,
-            Self::ToolContinuation { .. } => MESSAGE_SEMANTIC_TOOL_CONTINUATION,
-            Self::CompletionDeliveryRepair { .. } => "completion_delivery_repair",
-            Self::OutputTokenRecovery { .. } => MESSAGE_SEMANTIC_OUTPUT_TOKEN_RECOVERY,
+            Self::ToolContinuation { .. } | Self::RestoredUserContext { .. } => {
+                MESSAGE_SEMANTIC_TOOL_CONTINUATION
+            }
             Self::AnswerNow { .. } => MESSAGE_SEMANTIC_ANSWER_NOW,
         }
     }
@@ -139,37 +132,6 @@ impl TurnInput {
         }
     }
 
-    pub(super) fn output_token_recovery(
-        partial_content: String,
-        message: String,
-        rejected_tool_calls: Vec<RejectedToolCallIdentity>,
-    ) -> Self {
-        Self::OutputTokenRecovery {
-            partial_content,
-            message,
-            rejected_tool_calls,
-        }
-    }
-
-    pub(super) fn output_token_recovery_partial(&self) -> Option<&str> {
-        match self {
-            Self::OutputTokenRecovery {
-                partial_content, ..
-            } => Some(partial_content),
-            _ => None,
-        }
-    }
-
-    pub(super) fn output_token_recovery_tool_calls(&self) -> &[RejectedToolCallIdentity] {
-        match self {
-            Self::OutputTokenRecovery {
-                rejected_tool_calls,
-                ..
-            } => rejected_tool_calls,
-            _ => &[],
-        }
-    }
-
     pub(super) fn supplement_ids(&self) -> &[String] {
         match self {
             Self::TurnSupplement { supplement_ids, .. }
@@ -189,12 +151,6 @@ impl TurnInput {
             _ => &[],
         }
     }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RejectedToolCallIdentity {
-    pub call_id: String,
-    pub tool_name: String,
 }
 
 #[derive(Debug)]
@@ -879,6 +835,7 @@ pub enum ToolSafePoint {
     },
     ProviderUsage {
         turn_id: String,
+        context_overflow_request_id: Option<String>,
         usage: ProviderTokenUsageV1,
         recorded_at_ms: i64,
     },
@@ -944,10 +901,6 @@ pub enum ModelObservationV1 {
     /// rather than admission or a queue acknowledgement, establishes uptake.
     InputUptake {
         input_ids: Vec<String>,
-    },
-    /// Operational delivery state bound to this canonical main request.
-    RequiredCompletionDelivery {
-        state: RequiredCompletionDeliveryV1,
     },
 }
 
@@ -1397,6 +1350,7 @@ pub struct GenerateDriverRequest {
     pub system_prompt_manifest_json: Option<String>,
     pub compression_stats_json: Option<String>,
     pub context_token_estimate: u32,
+    pub model_context_tokens: u32,
     pub prepared_prompt: PreparedPromptV1,
     /// A known model configuration frozen with this request. Opaque bridges use None.
     pub session_config: Option<crate::model::ModelSessionConfig>,
@@ -1408,7 +1362,6 @@ pub struct GenerateDriverRequest {
     pub tool_contracts: Vec<crate::tool::ToolContract>,
     pub execution_tools: crate::tool::layer::ToolLayer,
     pub observations: Vec<ModelObservationV1>,
-    pub live_content_prefix: String,
 }
 
 #[derive(Debug, Clone)]
@@ -1419,22 +1372,24 @@ pub struct GenerateDriverOutcome {
 
 #[derive(Debug, Clone)]
 pub struct GenerateDriverError {
+    pub model_error_kind: Option<crate::model::ModelClientErrorKind>,
+    pub model_request_id: Option<String>,
+    pub model_prompt: Option<Box<PreparedPromptV1>>,
     pub message: String,
     pub provider_code: Option<String>,
     pub provider_attempts: u32,
     pub partial_content: String,
-    pub truncated_tool_calls: Vec<crate::model::TruncatedToolCall>,
+    pub usage: Option<Box<ProviderTokenUsageV1>>,
 }
 
 impl GenerateDriverError {
-    pub fn from_model_client(
-        error: crate::model::ModelClientError,
-        partial_content: String,
-    ) -> Self {
+    pub fn from_model_client(error: crate::model::ModelClientError) -> Self {
         let provider_code = error.provider_code.clone();
         let provider_attempts = error.provider_attempts;
-        let truncated_tool_calls = error.truncated_tool_calls.clone();
         Self {
+            model_error_kind: Some(error.kind),
+            model_request_id: None,
+            model_prompt: None,
             message: format!(
                 "model_client_error(kind={},retryable={},providerCode={},providerAttempts={}): {}",
                 error.kind.as_str(),
@@ -1445,19 +1400,37 @@ impl GenerateDriverError {
             ),
             provider_code,
             provider_attempts,
-            partial_content,
-            truncated_tool_calls,
+            partial_content: error.partial_content.into_string(),
+            usage: error.usage,
         }
     }
 
+    pub(super) fn with_model_request_id(mut self, request_id: Option<String>) -> Self {
+        self.model_request_id = request_id;
+        self
+    }
+
     pub fn is_output_token_limit(&self) -> bool {
-        self.provider_code.as_deref() == Some("incomplete_output_token_limit")
+        self.model_error_kind
+            .is_some_and(crate::model::ModelClientErrorKind::is_output_token_limit)
     }
 
     /// Identifies a structured provider rejection that requires changing input.
     pub fn is_context_overflow(&self) -> bool {
-        self.provider_code.as_deref() == Some("context_length_exceeded")
+        self.model_error_kind == Some(crate::model::ModelClientErrorKind::ContextOverflow)
     }
+}
+
+/// Returns a stable reason for a terminal provider outcome encoded by the generate driver.
+pub fn terminal_provider_reason(error: &str) -> Option<&'static str> {
+    let header = error
+        .strip_prefix("model_client_error(")?
+        .split_once("): ")?
+        .0;
+    let code = header
+        .split(',')
+        .find_map(|field| field.strip_prefix("providerCode="))?;
+    crate::model::terminal_response_reason(code)
 }
 
 impl From<GenerateDriverError> for String {
@@ -1469,11 +1442,14 @@ impl From<GenerateDriverError> for String {
 impl From<String> for GenerateDriverError {
     fn from(message: String) -> Self {
         Self {
+            model_error_kind: None,
+            model_request_id: None,
+            model_prompt: None,
             message,
             provider_code: None,
             provider_attempts: 0,
             partial_content: String::new(),
-            truncated_tool_calls: Vec::new(),
+            usage: None,
         }
     }
 }

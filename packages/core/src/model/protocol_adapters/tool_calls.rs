@@ -34,12 +34,14 @@ pub(super) fn invalid_provider_tool_call_identity(wire_api: &str) -> ModelClient
     ModelClientError {
         request_timings: None,
         retry_after: None,
-        kind: ModelClientErrorKind::Provider,
+        kind: ModelClientErrorKind::InvalidResponse,
         message: format!("{wire_api} response contained an invalid tool call identity"),
         retryable: false,
         provider_code: Some("invalid_tool_call_identity".to_string()),
         provider_attempts: 0,
-        truncated_tool_calls: Vec::new(),
+        usage: None,
+        truncated_tool_calls: Box::default(),
+        partial_content: Box::default(),
     }
 }
 
@@ -61,21 +63,6 @@ pub fn validate_provider_tool_call_arguments(
     wire_api: &str,
     tool_calls: &[ToolCallEnvelope],
 ) -> Result<(), ModelClientError> {
-    validate_provider_tool_call_arguments_with_retryability(wire_api, tool_calls, false)
-}
-
-pub(super) fn validate_retryable_provider_tool_call_arguments(
-    wire_api: &str,
-    tool_calls: &[ToolCallEnvelope],
-) -> Result<(), ModelClientError> {
-    validate_provider_tool_call_arguments_with_retryability(wire_api, tool_calls, true)
-}
-
-pub(super) fn validate_provider_tool_call_arguments_with_retryability(
-    wire_api: &str,
-    tool_calls: &[ToolCallEnvelope],
-    retryable: bool,
-) -> Result<(), ModelClientError> {
     for call in tool_calls {
         if let Err(error) = serde_json::from_str::<Value>(call.args_json.as_str()) {
             let mut digest = Sha256::new();
@@ -83,7 +70,7 @@ pub(super) fn validate_provider_tool_call_arguments_with_retryability(
             return Err(ModelClientError {
                 request_timings: None,
                 retry_after: None,
-                kind: ModelClientErrorKind::Provider,
+                kind: ModelClientErrorKind::InvalidResponse,
                 message: format!(
                     "{wire_api} response contained malformed tool arguments: callId={} toolName={} argsBytes={} argsSha256=sha256:{:x} errorLine={} errorColumn={} error={error}",
                     call.id,
@@ -93,10 +80,12 @@ pub(super) fn validate_provider_tool_call_arguments_with_retryability(
                     error.line(),
                     error.column(),
                 ),
-                retryable,
+                retryable: false,
                 provider_code: Some("malformed_tool_call_arguments".to_string()),
                 provider_attempts: 0,
-                truncated_tool_calls: Vec::new(),
+                usage: None,
+                truncated_tool_calls: Box::default(),
+                partial_content: Box::default(),
             });
         }
     }

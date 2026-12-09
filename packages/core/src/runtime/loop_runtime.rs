@@ -3,14 +3,18 @@ use super::*;
 use crate::session::reliability::SUBAGENT_CANCEL_REASON;
 use std::time::Duration;
 
-const MAX_OUTPUT_TOKEN_RECOVERY_ATTEMPTS: u8 = 5;
-const OUTPUT_TOKEN_RECOVERY_MESSAGE: &str = "Output token limit hit. Resume directly from the incomplete response without apology or recap. Break the remaining work into smaller pieces.";
-const INCOMPLETE_TOOL_IDENTITY_RECOVERY_MESSAGE: &str = "Provider truncated a tool call identity. Do not infer or reuse an id. Re-issue the complete tool call with a fresh valid identity.";
 const CANCELLATION_POLL_INTERVAL_MS: u64 = 50;
 
 enum GenerateStep<T> {
     Completed(T),
     Cancelled(String),
+}
+
+#[derive(serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct OutputLimitReceipt {
+    message: String,
+    usage: Option<Box<ProviderTokenUsageV1>>,
 }
 
 pub(super) struct WorkerJobCancellation<'a> {
@@ -119,43 +123,6 @@ struct TurnControlCloseGuard {
 struct PendingAnswerNow {
     intervention: AgentRunInterventionV1,
     applied: bool,
-}
-
-#[derive(Debug, Clone)]
-struct PendingOutputTokenRecovery {
-    partial_content: String,
-    message: String,
-    rejected_tool_calls: Vec<RejectedToolCallIdentity>,
-}
-
-fn rejected_tool_calls_for_recovery(
-    calls: &[crate::model::TruncatedToolCall],
-) -> (Vec<RejectedToolCallIdentity>, bool) {
-    let mut call_id_counts = HashMap::<&str, usize>::new();
-    for call in calls {
-        if let Some(call_id) = call.call_id.as_deref() {
-            *call_id_counts.entry(call_id).or_default() += 1;
-        }
-    }
-    let has_incomplete_identity = calls.iter().any(|call| {
-        call.call_id.is_none()
-            || call.tool_name.is_none()
-            || call.call_id.as_deref().is_some_and(|call_id| {
-                call_id_counts.get(call_id).copied().unwrap_or_default() != 1
-            })
-    });
-    let rejected = calls
-        .iter()
-        .filter_map(|call| {
-            let call_id = call.call_id.as_deref()?;
-            let tool_name = call.tool_name.as_deref()?;
-            (call_id_counts.get(call_id).copied() == Some(1)).then(|| RejectedToolCallIdentity {
-                call_id: call_id.to_string(),
-                tool_name: tool_name.to_string(),
-            })
-        })
-        .collect();
-    (rejected, has_incomplete_identity)
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1863,6 +1830,31 @@ impl<
         let mut resume_session = self
             .session_manager
             .load_or_create_session(session_id.as_str())?;
+        let output_limit_key = stream_sink.is_none().then(|| {
+            let owner = agent_run_identity
+                .as_ref()
+                .map(|identity| (&identity.agent_run_id, &identity.authorization_digest));
+            format!(
+                "{}:{}",
+                runtime_metadata_keys::OUTPUT_LIMIT_RECEIPT,
+                serde_json::json!([initial_turn_id, owner])
+            )
+        });
+        if let Some(receipt) = output_limit_key
+            .as_ref()
+            .and_then(|key| resume_session.metadata.get(key))
+        {
+            let receipt: OutputLimitReceipt = serde_json::from_str(receipt)
+                .map_err(|error| format!("invalid saved output limit receipt: {error}"))?;
+            return Err(receipt.message);
+        }
+        let mut context_overflow_recovery_used =
+            agent_run_identity.as_ref().is_some_and(|identity| {
+                resume_session
+                    .metadata
+                    .get(runtime_metadata_keys::CONTEXT_OVERFLOW_RUN_ID)
+                    == Some(&identity.agent_run_id)
+            });
         let pending_runtime_wait_turn_id =
             pending_runtime_tool_batch(&resume_session)?.map(|pending| pending.turn_id);
 
@@ -2089,12 +2081,6 @@ impl<
                 ) {
                     // Recovery strategy is explicitly configured to continue after wait states.
                 } else if resumed_continuation == QueryContinuation::CompleteTerminalTool {
-                    self.require_completion_delivery_before_terminal(
-                        &session_id,
-                        agent_run_identity.as_ref(),
-                        tool_safe_point,
-                        &runtime_scope,
-                    )?;
                     if let Some(control) = turn_control {
                         collect_turn_control_inputs(
                             control.take_pending_or_close(next_turn_id.as_str())?,
@@ -2131,8 +2117,6 @@ impl<
         let mut pending_internal_events: Vec<RuntimeEventProjection> = vec![];
         let mut streamed_session_event_ids: HashSet<String> = HashSet::new();
         let mut loop_index = responses.len();
-        let mut pending_output_token_recovery = None::<PendingOutputTokenRecovery>;
-        let mut output_token_recovery_attempts = 0_u8;
         loop {
             if let Some(reason) =
                 poll_loop_cancellation_async(cancellation_probe, worker_cancellation).await?
@@ -2160,12 +2144,12 @@ impl<
                 }
             }
             let turn_id = next_turn_id.clone();
-            let mut prepared_ids = None;
+            let mut prepared_batch = None;
             let mut recovery_session = None;
             if let (Some(control), Some(identity)) = (turn_control, agent_run_identity.as_ref()) {
                 if control.uses_durable_inputs() {
                     let session = self.session_manager.load_or_create_session(&session_id)?;
-                    prepared_ids = crate::session::turn_input::recovery::prepared_ids(
+                    prepared_batch = crate::session::turn_input::recovery::prepared_batch(
                         &session,
                         &identity.agent_run_id,
                         &turn_id,
@@ -2175,7 +2159,9 @@ impl<
                             &session,
                             &identity.agent_run_id,
                         )?,
-                        prepared_ids.clone().map(|ids| (turn_id.clone(), ids)),
+                        prepared_batch
+                            .as_ref()
+                            .map(|batch| (turn_id.clone(), batch.input_ids.clone())),
                     )?;
                     recovery_session = Some(session);
                 }
@@ -2204,22 +2190,27 @@ impl<
                         &mut next_host_events,
                     )?;
                 }
-                if let (Some(session), Some(ids)) = (&recovery_session, &prepared_ids) {
-                    if ids.is_empty()
-                        && self.completion_delivery_repair_pending(
-                            &session_id,
-                            agent_run_identity.as_ref(),
-                        )?
-                    {
-                        TurnInput::CompletionDeliveryRepair {
+                if let (Some(session), Some(batch), Some(identity)) = (
+                    &recovery_session,
+                    &prepared_batch,
+                    agent_run_identity.as_ref(),
+                ) {
+                    if let Some(context) = &batch.restored_user_context {
+                        if !batch.input_ids.is_empty()
+                            || context.authorization_digest != identity.authorization_digest
+                        {
+                            return Err("prepared_user_context_authorization_mismatch".into());
+                        }
+                        TurnInput::RestoredUserContext {
                             objective: root_user_message.clone(),
+                            message_id: context.message_id.clone(),
                         }
                     } else {
                         restore_prepared_input(
                             session,
                             &turn_id,
                             &initial_input,
-                            ids,
+                            &batch.input_ids,
                             &mut next_turn_supplements,
                         )?
                     }
@@ -2263,22 +2254,10 @@ impl<
                     pending.intervention,
                     std::mem::take(&mut next_turn_supplements),
                 )
-            } else if let Some(recovery) = pending_output_token_recovery.take() {
-                TurnInput::output_token_recovery(
-                    recovery.partial_content,
-                    recovery.message,
-                    recovery.rejected_tool_calls,
-                )
             } else if !next_turn_supplements.is_empty() {
                 TurnInput::turn_supplement(std::mem::take(&mut next_turn_supplements))
             } else if let Some(input) = next_host_events.first() {
                 TurnInput::HostEvent(input.clone())
-            } else if self
-                .completion_delivery_repair_pending(&session_id, agent_run_identity.as_ref())?
-            {
-                TurnInput::CompletionDeliveryRepair {
-                    objective: root_user_message.clone(),
-                }
             } else {
                 TurnInput::ToolContinuation {
                     objective: root_user_message.clone(),
@@ -2326,8 +2305,8 @@ impl<
                 if let (Some(control), Some(identity)) = (turn_control, agent_run_identity.as_ref())
                 {
                     if control.uses_durable_inputs() {
-                        if let Some(prepared) = &prepared_ids {
-                            input_ids = prepared.clone();
+                        if let Some(prepared) = &prepared_batch {
+                            input_ids = prepared.input_ids.clone();
                         }
                         return Ok(Some(super::generate_request::PreparedRequestInputs {
                             agent_run_id: identity.agent_run_id.clone(),
@@ -2370,24 +2349,6 @@ impl<
                 refresh_session_context_window(&mut session);
                 self.session_manager.save_session_owned(session)?;
             }
-            self.prepare_completion_delivery(
-                &session_id,
-                &turn_id,
-                &input,
-                agent_run_identity.as_ref(),
-                &mut generate_req,
-                tool_safe_point,
-                &runtime_scope,
-            )?;
-            let recovery_content_prefix = input
-                .output_token_recovery_partial()
-                .unwrap_or_default()
-                .to_string();
-            let mut blocking_compaction_attempted = generate_req.context_was_compacted
-                || generate_req
-                    .prompt_compaction
-                    .as_ref()
-                    .is_some_and(|commit| !commit.acknowledged);
             let (
                 turn_req_result,
                 context_token_estimate,
@@ -2448,13 +2409,35 @@ impl<
                     }
                 };
                 if let Err(error) = &turn_req_result {
+                    agent_run_resource_usage
+                        .record_provider_attempts(context_token_estimate, error.provider_attempts);
+                    if let Some(usage) = error.usage.as_deref() {
+                        agent_run_resource_usage.record_failed_provider_usage(usage);
+                    }
                     if error.is_context_overflow() {
-                        agent_run_resource_usage.record_provider_attempts(
-                            context_token_estimate,
-                            error.provider_attempts.max(1),
-                        );
-                        if !blocking_compaction_attempted {
-                            blocking_compaction_attempted = true;
+                        if let (Some(sink), Some(request_id)) =
+                            (tool_safe_point, error.model_request_id.as_ref())
+                        {
+                            sink.commit(ToolSafePoint::ProviderUsage {
+                                turn_id: turn_id.clone(),
+                                context_overflow_request_id: Some(request_id.clone()),
+                                usage: error.usage.as_deref().cloned().unwrap_or_default(),
+                                recorded_at_ms: crate::runtime::contracts::current_timestamp_ms(),
+                            })?;
+                        }
+                        let recovery = if context_overflow_recovery_used {
+                            Err("model_context_overflow_repeated".to_string())
+                        } else {
+                            context_overflow_recovery_used = true;
+                            if let Some(identity) = agent_run_identity.as_ref() {
+                                let mut session =
+                                    self.session_manager.load_or_create_session(&session_id)?;
+                                session.metadata.insert(
+                                    runtime_metadata_keys::CONTEXT_OVERFLOW_RUN_ID.into(),
+                                    identity.agent_run_id.clone(),
+                                );
+                                self.session_manager.save_session_owned(session)?;
+                            }
                             if let Some(sink) = stream_sink.as_deref_mut() {
                                 sink(TurnUpdate::Status {
                                     session_id: session_id.clone(),
@@ -2463,57 +2446,52 @@ impl<
                                     process_state: RuntimeProcessState::Recovering,
                                 });
                             }
-                            let recovery_request = self.build_generate_driver_request_with_compaction_mode(
-                                &session_id, &turn_id, &mut input, loop_index as u32,
-                                runtime_scope.clone(), Some(&mut agent_run_resource_usage),
-                                tool_safe_point, driver, None,
-                                super::generate_request::GenerateCompactionMode::ContextOverflow,
-                            ).await;
-                            generate_req = match recovery_request {
-                                Ok(request) => request,
-                                Err(reason) => {
-                                    let message = format!("{}; {reason}", error.message);
-                                    if let Some(sink) = stream_sink.as_deref_mut() {
-                                        sink(TurnUpdate::RuntimeError {
-                                            session_id: session_id.clone(),
-                                            turn_id: turn_id.clone(),
-                                            message: message.clone(),
-                                            reason: "invalid_request".into(),
-                                            retryable: false,
-                                            process_state:
-                                                RuntimeProcessState::from_provider_error_reason(
-                                                    "invalid_request",
-                                                ),
-                                        });
-                                    }
-                                    return Err(message);
-                                }
-                            };
-                            self.prepare_completion_delivery(
+                            self.build_generate_driver_request_with_compaction_mode(
                                 &session_id,
                                 &turn_id,
-                                &input,
-                                agent_run_identity.as_ref(),
-                                &mut generate_req,
+                                &mut input,
+                                loop_index as u32,
+                                runtime_scope.clone(),
+                                Some(&mut agent_run_resource_usage),
                                 tool_safe_point,
-                                &runtime_scope,
-                            )?;
-                            // The first attempt already durably observed its input membership.
-                            // Recovery changes context, not input admission or queue ownership.
-                            continue;
-                        }
-                        if let Some(sink) = stream_sink.as_deref_mut() {
-                            sink(TurnUpdate::RuntimeError {
-                                session_id: session_id.clone(),
-                                turn_id: turn_id.clone(),
-                                message: error.message.clone(),
-                                reason: "invalid_request".into(),
-                                retryable: false,
-                                process_state: RuntimeProcessState::from_provider_error_reason(
-                                    "invalid_request",
-                                ),
-                            });
-                        }
+                                driver,
+                                None,
+                                super::generate_request::GenerateCompactionMode::ContextOverflow,
+                            )
+                            .await
+                            .and_then(|rebuilt| {
+                                if rebuilt.context_token_estimate >= context_token_estimate
+                                    || error.model_prompt.as_deref().is_none_or(|original| {
+                                        !model_context_changed(original, &rebuilt.prepared_prompt)
+                                    })
+                                {
+                                    Err("model_context_overflow_compaction_did_not_change_context"
+                                        .into())
+                                } else {
+                                    Ok(rebuilt)
+                                }
+                            })
+                        };
+                        generate_req = match recovery {
+                            Ok(request) => request,
+                            Err(reason) => {
+                                let message = format!("{}; {reason}", error.message);
+                                if let Some(sink) = stream_sink.as_deref_mut() {
+                                    sink(TurnUpdate::RuntimeError {
+                                        session_id: session_id.clone(),
+                                        turn_id: turn_id.clone(),
+                                        message: message.clone(),
+                                        reason: "context_length_exceeded".into(),
+                                        retryable: false,
+                                        process_state: RuntimeProcessState::Waiting,
+                                    });
+                                }
+                                return Err(message);
+                            }
+                        };
+                        // The first attempt already durably observed its input membership.
+                        // Recovery changes context, not input admission or queue ownership.
+                        continue;
                     }
                 }
                 break (
@@ -2526,63 +2504,54 @@ impl<
             };
             let mut turn_req = match turn_req_result {
                 Ok(turn_req) => turn_req,
-                Err(error) if error.is_output_token_limit() => {
-                    let provider_attempts = error.provider_attempts.max(1);
-                    agent_run_resource_usage
-                        .record_provider_attempts(context_token_estimate, provider_attempts);
-                    loop_index = loop_index.saturating_add(1);
-                    next_turn_id = new_turn_id();
-                    let (rejected_tool_calls, has_incomplete_identity) =
-                        rejected_tool_calls_for_recovery(error.truncated_tool_calls.as_slice());
-                    if self.config.max_recovery_attempts > 0
-                        && output_token_recovery_attempts < MAX_OUTPUT_TOKEN_RECOVERY_ATTEMPTS
+                Err(mut error) => {
+                    if let Some(key) = output_limit_key
+                        .as_ref()
+                        .filter(|_| error.is_output_token_limit())
                     {
-                        output_token_recovery_attempts =
-                            output_token_recovery_attempts.saturating_add(1);
-                        pending_output_token_recovery = Some(PendingOutputTokenRecovery {
-                            partial_content: format!(
-                                "{}{}",
-                                recovery_content_prefix, error.partial_content
-                            ),
-                            message: if has_incomplete_identity {
-                                INCOMPLETE_TOOL_IDENTITY_RECOVERY_MESSAGE.to_string()
-                            } else {
-                                OUTPUT_TOKEN_RECOVERY_MESSAGE.to_string()
-                            },
-                            rejected_tool_calls,
-                        });
-                        if let Some(sink) = stream_sink.as_deref_mut() {
-                            sink(TurnUpdate::Status {
-                                session_id: session_id.clone(),
-                                turn_id: turn_id.clone(),
-                                message: None,
-                                process_state: RuntimeProcessState::Recovering,
+                        // A worker may lose its lease before recording job failure. Store
+                        // the model terminal and its visible text in the same session write.
+                        let mut session =
+                            self.session_manager.load_or_create_session(&session_id)?;
+                        let now = crate::runtime::contracts::current_timestamp_ms();
+                        if !error.partial_content.is_empty() {
+                            let message_id = format!("message:{turn_id}:assistant");
+                            session.messages.push(ChatMessage {
+                                message_id: message_id.clone(),
+                                role: MessageRole::Assistant,
+                                content: std::mem::take(&mut error.partial_content),
+                                created_at_ms: now,
+                                metadata: JsonMap::new(),
                             });
+                            session
+                                .model_semantics
+                                .insert(message_id, ModelMessageSemanticsV1::Plain);
                         }
-                        continue;
-                    }
-                    if let Some(sink) = stream_sink.as_deref_mut() {
-                        let terminal_partial =
-                            format!("{}{}", recovery_content_prefix, error.partial_content);
-                        if !terminal_partial.is_empty() {
-                            sink(TurnUpdate::ReplaceContent {
-                                session_id: session_id.clone(),
-                                turn_id: turn_id.clone(),
-                                content: terminal_partial,
-                            });
-                        }
-                        sink(TurnUpdate::RuntimeError {
-                            session_id: session_id.clone(),
-                            turn_id: turn_id.clone(),
+                        let receipt = OutputLimitReceipt {
                             message: error.message.clone(),
-                            reason: "provider_response_interrupted".to_string(),
-                            retryable: false,
-                            process_state: RuntimeProcessState::ProviderInterrupted,
-                        });
+                            usage: error.usage.clone(),
+                        };
+                        session.metadata.insert(
+                            key.clone(),
+                            serde_json::to_string(&receipt)
+                                .map_err(|error| format!("encode output limit receipt: {error}"))?,
+                        );
+                        session.updated_at_ms = now;
+                        refresh_session_context_window(&mut session);
+                        self.session_manager.save_session_owned(session)?;
+                    }
+                    if let (Some(sink), Some(usage)) = (tool_safe_point, error.usage.as_deref()) {
+                        if usage.has_values() {
+                            sink.commit(ToolSafePoint::ProviderUsage {
+                                turn_id: turn_id.clone(),
+                                context_overflow_request_id: None,
+                                usage: usage.clone(),
+                                recorded_at_ms: crate::runtime::contracts::current_timestamp_ms(),
+                            })?;
+                        }
                     }
                     return Err(error.into());
                 }
-                Err(error) => return Err(error.into()),
             };
             let pending_usage = prompt_usage_basis
                 .map(|basis| basis.pending_output(&turn_req.generate_result))
@@ -2595,13 +2564,6 @@ impl<
                     ));
                 }
             }
-            if !recovery_content_prefix.is_empty() {
-                turn_req.generate_result.content = format!(
-                    "{}{}",
-                    recovery_content_prefix, turn_req.generate_result.content
-                );
-            }
-            output_token_recovery_attempts = 0;
             let convergence_intervention = turn_req.input.answer_now_intervention().cloned();
             loop_index = loop_index.saturating_add(1);
             next_turn_id = new_turn_id();
@@ -2619,6 +2581,7 @@ impl<
             if let Some(sink) = tool_safe_point {
                 sink.commit(ToolSafePoint::ProviderUsage {
                     turn_id: turn_id.clone(),
+                    context_overflow_request_id: None,
                     usage: provider_usage,
                     recorded_at_ms: crate::runtime::contracts::current_timestamp_ms(),
                 })?;
@@ -2632,23 +2595,6 @@ impl<
                 ));
             }
 
-            if turn_req.generate_result.tool_calls.is_empty()
-                && self.repair_undelivered_final(
-                    &session_id,
-                    agent_run_identity.as_ref(),
-                    &turn_req.generate_result.content,
-                    &runtime_scope,
-                )?
-            {
-                if let Some(sink) = stream_sink.as_deref_mut() {
-                    sink(TurnUpdate::ReplaceContent {
-                        session_id: session_id.clone(),
-                        turn_id: turn_id.clone(),
-                        content: String::new(),
-                    });
-                }
-                continue;
-            }
             let mut satisfied_by_final = None;
             if turn_req.generate_result.tool_calls.is_empty() {
                 if let Some(control) = turn_control {
@@ -2779,12 +2725,6 @@ impl<
                     continue;
                 }
                 if matches!(continuation, QueryContinuation::CompleteTerminalTool) {
-                    self.require_completion_delivery_before_terminal(
-                        &session_id,
-                        agent_run_identity.as_ref(),
-                        tool_safe_point,
-                        &runtime_scope,
-                    )?;
                     if let Some(control) = turn_control {
                         collect_turn_control_inputs(
                             control.take_pending_or_close(next_turn_id.as_str())?,
@@ -2994,12 +2934,7 @@ fn merge_user_input_batch(
     input_ids: &mut Vec<String>,
 ) {
     if supplements.is_empty()
-        || matches!(
-            input,
-            TurnInput::HostEvent(_)
-                | TurnInput::AnswerNow { .. }
-                | TurnInput::OutputTokenRecovery { .. }
-        )
+        || matches!(input, TurnInput::HostEvent(_) | TurnInput::AnswerNow { .. })
     {
         return;
     }
@@ -3031,7 +2966,7 @@ fn merge_user_input_batch(
             supplement_ids.extend_from_slice(batch.supplement_ids());
             attachments.extend_from_slice(batch.attachments());
         }
-        TurnInput::ToolContinuation { .. } | TurnInput::CompletionDeliveryRepair { .. } => {
+        TurnInput::ToolContinuation { .. } | TurnInput::RestoredUserContext { .. } => {
             *input = batch
         }
         _ => unreachable!("ineligible batch inputs checked above"),
@@ -3567,6 +3502,25 @@ fn runtime_job_abandoned_tool_result(
         parallel_group: None,
         transition_reason: Some(transition_reason.to_string()),
     }
+}
+
+fn model_context_changed(
+    original: &crate::model::prepared_prompt::PreparedPromptV1,
+    rebuilt: &crate::model::prepared_prompt::PreparedPromptV1,
+) -> bool {
+    original.system_prompt != rebuilt.system_prompt
+        || original.messages.len() != rebuilt.messages.len()
+        || original
+            .messages
+            .iter()
+            .zip(&rebuilt.messages)
+            .any(|(previous, next)| {
+                previous.role != next.role
+                    || previous.content != next.content
+                    || previous.tool_calls != next.tool_calls
+                    || previous.tool_call_id != next.tool_call_id
+                    || previous.reasoning_content != next.reasoning_content
+            })
 }
 
 fn provider_token_usage(generate_result: &GenerateResult) -> Result<ProviderTokenUsageV1, String> {

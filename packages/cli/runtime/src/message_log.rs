@@ -1108,6 +1108,23 @@ pub(crate) fn append_model_request_started_if_sequence(
     append_incremental_at_sequence(&path, records, Some(expected_sequence))
 }
 
+pub(crate) fn append_context_overflow_usage(
+    session_id: &str,
+    turn_id: &str,
+    agent_run_id: &str,
+    request_id: &str,
+    usage: &centaeris_core::runtime::contracts::ProviderTokenUsageV1,
+    recorded_at_ms: i64,
+) -> Result<(), String> {
+    let mut state = agent_run_session_state(session_id, agent_run_id)?;
+    if let Some(record) =
+        state.context_overflow_usage_record(turn_id, request_id, usage, recorded_at_ms)?
+    {
+        append_agent_run_records(session_id, vec![record])?;
+    }
+    Ok(())
+}
+
 pub(crate) fn append_provider_usage(
     session_id: &str,
     turn_id: &str,
@@ -1173,12 +1190,16 @@ pub(crate) fn append_agent_run_terminal(
     let mut state = agent_run_session_state(session_id.as_str(), agent_run_id.as_str())?;
     let record = match status {
         "succeeded" => state.complete(turn_id.as_str(), "finalized", at_ms)?,
-        "failed" => state.fail(
-            turn_id.as_str(),
-            "runtime_error",
-            required_string(error.unwrap_or_default(), "error")?.as_str(),
-            at_ms,
-        )?,
+        "failed" => {
+            let error = required_string(error.unwrap_or_default(), "error")?;
+            let reason = centaeris_core::runtime::terminal_provider_reason(&error);
+            state.fail(
+                turn_id.as_str(),
+                reason.unwrap_or("runtime_error"),
+                &error,
+                at_ms,
+            )?
+        }
         "cancelled" => state.interrupt(
             turn_id.as_str(),
             "cancelled",

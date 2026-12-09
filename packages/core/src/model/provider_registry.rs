@@ -455,6 +455,12 @@ pub enum ModelClientErrorKind {
     ProviderBusyOrRateLimited,
     ProviderUnavailable,
     ProviderResponseInterrupted,
+    OutputTokenLimit,
+    LengthStop,
+    ContextOverflow,
+    IncompleteResponse,
+    EmptyFinalResponse,
+    InvalidResponse,
     ModelUnavailable,
     InvalidRequest,
     Network,
@@ -464,6 +470,10 @@ pub enum ModelClientErrorKind {
 }
 
 impl ModelClientErrorKind {
+    pub fn is_output_token_limit(self) -> bool {
+        matches!(self, Self::OutputTokenLimit | Self::LengthStop)
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Timeout => "timeout",
@@ -471,6 +481,11 @@ impl ModelClientErrorKind {
             Self::ProviderBusyOrRateLimited => "provider_busy_or_rate_limited",
             Self::ProviderUnavailable => "provider_unavailable",
             Self::ProviderResponseInterrupted => "provider_response_interrupted",
+            Self::OutputTokenLimit | Self::LengthStop => "incomplete_output_token_limit",
+            Self::ContextOverflow => "context_length_exceeded",
+            Self::IncompleteResponse => "incomplete_response",
+            Self::EmptyFinalResponse => "empty_final_response",
+            Self::InvalidResponse => "provider_response_invalid",
             Self::ModelUnavailable => "model_unavailable",
             Self::InvalidRequest => "invalid_request",
             Self::Network => "network",
@@ -490,7 +505,11 @@ pub struct ModelClientError {
     pub retryable: bool,
     pub provider_code: Option<String>,
     pub provider_attempts: u32,
-    pub truncated_tool_calls: Vec<TruncatedToolCall>,
+    pub truncated_tool_calls: Box<[TruncatedToolCall]>,
+    /// Visible text received before an output limit ended the response.
+    pub partial_content: Box<str>,
+    /// Provider-reported usage from this failed request, when available.
+    pub usage: Option<Box<crate::runtime::contracts::ProviderTokenUsageV1>>,
 }
 
 impl ModelClientError {
@@ -503,7 +522,72 @@ impl ModelClientError {
             retry_after: None,
             request_timings: None,
             provider_attempts: 0,
-            truncated_tool_calls: Vec::new(),
+            usage: None,
+            truncated_tool_calls: Box::default(),
+            partial_content: Box::default(),
+        }
+    }
+
+    /// Builds the failure for a provider's normal finish with no answer or tool call.
+    pub fn empty_final_response() -> Self {
+        let mut error = Self::new(
+            ModelClientErrorKind::EmptyFinalResponse,
+            "the model finished without an answer or tool call",
+            false,
+        );
+        error.provider_code = Some("empty_final_response".into());
+        error
+    }
+
+    /// Builds the failure for a malformed model protocol response.
+    pub fn invalid_response(message: impl Into<String>) -> Self {
+        let mut error = Self::new(ModelClientErrorKind::InvalidResponse, message, false);
+        error.provider_code = Some("provider_response_invalid".into());
+        error
+    }
+
+    /// Returns a stable reason for a terminal provider outcome.
+    pub fn terminal_response_reason(&self) -> Option<&'static str> {
+        match self.kind {
+            ModelClientErrorKind::OutputTokenLimit
+            | ModelClientErrorKind::LengthStop
+            | ModelClientErrorKind::ContextOverflow
+            | ModelClientErrorKind::IncompleteResponse
+            | ModelClientErrorKind::EmptyFinalResponse
+            | ModelClientErrorKind::InvalidResponse => Some(self.kind.as_str()),
+            _ => None,
+        }
+    }
+
+    /// A structured provider rejection of the request's context.
+    pub(super) fn context_overflow(message: impl Into<String>) -> Self {
+        let mut error = Self::new(ModelClientErrorKind::ContextOverflow, message, false);
+        error.provider_code = Some("context_length_exceeded".into());
+        error
+    }
+
+    /// An early length stop is evidence of context exhaustion only when metered
+    /// input plus output consumed the configured context window.
+    pub(crate) fn classify_context_pressure(
+        &mut self,
+        context_tokens: u32,
+        max_output_tokens: u32,
+    ) {
+        if self.kind != ModelClientErrorKind::LengthStop {
+            return;
+        }
+        let Some(usage) = self.usage.as_deref() else {
+            return;
+        };
+        let (Some(input), Some(output)) = (usage.input_tokens, usage.output_tokens) else {
+            return;
+        };
+        if input > 0
+            && output < u64::from(max_output_tokens)
+            && input.saturating_add(output) >= u64::from(context_tokens)
+        {
+            self.kind = ModelClientErrorKind::ContextOverflow;
+            self.provider_code = Some("context_length_exceeded".into());
         }
     }
 
@@ -517,8 +601,23 @@ impl ModelClientError {
         self
     }
 
+    pub(super) fn with_usage(
+        mut self,
+        usage: crate::runtime::contracts::ProviderTokenUsageV1,
+    ) -> Self {
+        if usage.has_values() && usage.validate().is_ok() {
+            self.usage = Some(Box::new(usage));
+        }
+        self
+    }
+
     pub fn with_truncated_tool_calls(mut self, tool_calls: Vec<TruncatedToolCall>) -> Self {
-        self.truncated_tool_calls = tool_calls;
+        self.truncated_tool_calls = tool_calls.into_boxed_slice();
+        self
+    }
+
+    pub fn with_partial_content(mut self, content: String) -> Self {
+        self.partial_content = content.into_boxed_str();
         self
     }
 }
@@ -692,5 +791,19 @@ fn model_wire_api(api: ModelApi) -> ModelWireApi {
         ModelApi::OpenAiCompletions => ModelWireApi::OpenAiCompletions,
         ModelApi::OpenAiResponses => ModelWireApi::OpenAiResponses,
         ModelApi::AnthropicMessages => ModelWireApi::AnthropicMessages,
+    }
+}
+
+pub(crate) fn terminal_response_reason(code: &str) -> Option<&'static str> {
+    match code {
+        "context_length_exceeded" => Some("context_length_exceeded"),
+        "incomplete_output_token_limit" => Some("incomplete_output_token_limit"),
+        "incomplete_response" => Some("incomplete_response"),
+        "empty_final_response" => Some("empty_final_response"),
+        "provider_response_invalid"
+        | "malformed_sse_frame"
+        | "malformed_tool_call_arguments"
+        | "invalid_tool_call_identity" => Some("provider_response_invalid"),
+        _ => None,
     }
 }

@@ -102,11 +102,17 @@ def run_model(agent_run_id: str, model_config_ref: str, request_body: dict, canc
         }
     except Exception as error:
         report_model_failure(agent_run_id, model_config_ref, "generate", error)
+        usage = (error.usage or {}) if isinstance(error, ModelProviderError) else {}
         _record_model_log(
             agentRunId=agent_run_id,
             modelConfig=model,
             status="error",
             error=safe_model_error_reason(error),
+            promptTokens=usage.get("prompt_tokens"),
+            completionTokens=usage.get("completion_tokens"),
+            totalTokens=usage.get("total_tokens"),
+            promptCacheHitTokens=usage.get("prompt_cache_hit_tokens"),
+            promptCacheMissTokens=usage.get("prompt_cache_miss_tokens"),
         )
         raise
 
@@ -186,6 +192,7 @@ async def stream_model_async(agent_run_id: str, model_config_ref: str, request_b
                 model=model,
                 status="error",
                 error=safe_model_error_reason(error),
+                usage=error.usage if isinstance(error, ModelProviderError) else None,
             )
         except Exception as log_error:
             logger.error("Model failure log could not be recorded", extra={

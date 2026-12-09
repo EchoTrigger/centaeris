@@ -22,9 +22,10 @@ pub fn validate_wait_recovery_replay<S: RuntimeJobStorePort>(
     validate_projection(store, current)?;
     let mut semantic_sealed = sealed.clone();
     let mut semantic_current = current.clone();
-    // Only Core's verified, derived terminal-child projection may evolve while
-    // the same wait is sealed. All other state, including private wait metadata,
-    // remains part of the exact replay contract.
+    crate::session::retire_snapshot_state(&mut semantic_sealed)?;
+    crate::session::retire_snapshot_state(&mut semantic_current)?;
+    // Compare the remaining sealed state exactly, allowing only the verified
+    // terminal-child projection to evolve during the wait.
     semantic_sealed
         .metadata
         .remove(SUBAGENT_RESULT_PROJECTION_META_KEY);
@@ -45,6 +46,7 @@ pub fn reconstruct_wait_recovery_snapshot<S: RuntimeJobStorePort>(
 ) -> Result<SessionStateSnapshot, String> {
     validate_projection(store, sealed)?;
     let mut restored = sealed.clone();
+    crate::session::retire_snapshot_state(&mut restored)?;
     let retained = read_subagent_result_projection(sealed)?;
     let mut items = Vec::new();
     let mut offset = 0;

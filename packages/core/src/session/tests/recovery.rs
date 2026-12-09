@@ -123,7 +123,7 @@ fn query_loop_streamed_recovery_preserves_real_tool_history_and_tombstone_fallba
 }
 
 #[test]
-fn query_loop_streamed_recovery_keeps_committed_input_history_and_latest_delivery() {
+fn query_loop_streamed_recovery_keeps_uptake_from_legacy_delivery_history() {
     let mut records = Vec::new();
     for index in 0..3 {
         let mut record = model_record(index);
@@ -158,17 +158,52 @@ fn query_loop_streamed_recovery_keeps_committed_input_history_and_latest_deliver
             "preparedByTurn":{"turn-current":{"agentRunId":"agent-run-1","inputIds":["input-1","input-common","input-2"]}}
         })
     );
-    let delivery: Value =
-        serde_json::from_str(&snapshot.metadata["required_completion_delivery_v1_json"]).unwrap();
+    let archived = &records[2];
+    let history = wire_record_value(&SequencedSessionRecord {
+        sequence: 3,
+        event: archived.clone(),
+    })
+    .unwrap();
     assert_eq!(
-        delivery,
-        json!({
-            "schema":"runtime.completion_delivery.v1", "agentRunId":"agent-run-1",
-            "authorizationDigest":format!("sha256:{}","a".repeat(64)),"toolName":"deliver",
-            "inputKey":format!("sha256:{}","b".repeat(64)),"turnIds":["turn-current"],
-            "deliveredCallId":null,"repairAttempted":true,"draft":"draft-2"
-        })
+        history["payload"]["observations"][1]["state"]["draft"],
+        "draft-2"
     );
+    assert_ne!(
+        snapshot
+            .metadata
+            .get("required_completion_delivery_v1_json"),
+        Some(&history["payload"]["observations"][1]["state"].to_string())
+    );
+    for (field, value) in [
+        ("agentRunId", json!("foreign-run")),
+        ("turnIds", json!(["foreign-turn"])),
+        ("toolName", json!("SendMessage")),
+        ("authorizationDigest", json!("sha256:wrong")),
+        ("inputKey", json!("sha256:wrong")),
+        ("extra", json!(true)),
+    ] {
+        let mut invalid = archived.clone();
+        invalid.payload["observations"][1]["state"][field] = value;
+        assert!(
+            validate_event_shape(&invalid).is_err(),
+            "reject forged {field}"
+        );
+    }
+    let mut repeated = archived.clone();
+    repeated.payload["observations"]
+        .as_array_mut()
+        .unwrap()
+        .insert(1, archived.payload["observations"][1].clone());
+    assert!(validate_event_shape(&repeated).is_err());
+    let mut wrong_order = archived.clone();
+    wrong_order.payload["observations"]
+        .as_array_mut()
+        .unwrap()
+        .swap(1, 2);
+    assert!(validate_event_shape(&wrong_order).is_err());
+    let mut unknown = archived.clone();
+    unknown.payload["observations"][1]["kind"] = json!("unsupported_delivery");
+    assert!(validate_event_shape(&unknown).is_err());
 }
 
 #[test]

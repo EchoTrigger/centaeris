@@ -15,12 +15,13 @@ impl<S: AgentRuntimeSnapshotStorePort> SessionManager<S> {
         let Some(raw) = self.store.load_agent_runtime_snapshot(session_id)? else {
             return Ok(None);
         };
-        let state = serde_json::from_str::<SessionStateSnapshot>(raw.as_str())
+        let mut state = serde_json::from_str::<SessionStateSnapshot>(raw.as_str())
             .map_err(|err| format!("deserialize session state failed: {err}"))?;
         if state.session_id != session_id {
             return Err("session_snapshot_identity_mismatch".into());
         }
         crate::session::history::validate_session_snapshot_history(&state)?;
+        super::retire_snapshot_state(&mut state)?;
         Ok(Some(state))
     }
 

@@ -121,33 +121,35 @@ impl<T: JsonHttpTransport> OpenAiCompatibleModelClient<T> {
             ));
         }
         let parsed: OpenAiCompatibleChatCompletionsResponse =
-            serde_json::from_str(response.body_json.as_str()).map_err(|err| {
-                ModelClientError::new(
-                    ModelClientErrorKind::Provider,
-                    format!("parse openai-compatible response failed: {err}"),
-                    false,
-                )
+            serde_json::from_str(response.body_json.as_str()).map_err(|error| {
+                ModelClientError::invalid_response(format!(
+                    "parse openai-compatible response failed: {error}"
+                ))
             })?;
+        let usage = parsed.usage.as_ref();
+        let attach_usage =
+            |error: ModelClientError| error.with_usage(openai_compatible_provider_usage(usage));
         let choice = parsed.choices.into_iter().next().ok_or_else(|| {
-            ModelClientError::new(
-                ModelClientErrorKind::Provider,
+            attach_usage(ModelClientError::invalid_response(
                 "openai-compatible response contained no choices",
-                false,
-            )
+            ))
         })?;
         let finish_reason = choice.finish_reason;
         let raw_tool_calls = choice.message.tool_calls.clone();
-        if matches!(finish_reason.as_deref(), Some("length" | "max_tokens")) {
-            return Err(
-                reject_openai_compatible_finish_reason(finish_reason.as_deref())
-                    .expect_err("output limit finish reason must be rejected")
+        if let Err(error) = reject_openai_compatible_finish_reason(finish_reason.as_deref()) {
+            return Err(attach_usage(if error.kind.is_output_token_limit() {
+                error
+                    .with_partial_content(extract_openai_compatible_text(choice.message.content))
                     .with_truncated_tool_calls(truncated_openai_compatible_tool_calls(
                         raw_tool_calls,
-                    )),
-            );
+                    ))
+            } else {
+                error
+            }));
         }
-        reject_openai_compatible_finish_reason(finish_reason.as_deref())?;
-        let tool_calls = extract_openai_compatible_tool_calls(raw_tool_calls.clone())?;
+        validate_chat_content(choice.message.content.as_ref()).map_err(attach_usage)?;
+        let tool_calls =
+            extract_openai_compatible_tool_calls(raw_tool_calls.clone()).map_err(attach_usage)?;
         let gemini_continuation =
             if *provider_kind == ModelProviderKind::Gemini && !tool_calls.is_empty() {
                 Some(gemini_tool_continuation(
@@ -159,19 +161,20 @@ impl<T: JsonHttpTransport> OpenAiCompatibleModelClient<T> {
         let provider_request_id = parsed
             .id
             .or_else(|| response.headers.get("x-request-id").cloned());
-        let usage = parsed.usage.as_ref();
         let reasoning_content = normalize_openai_compatible_reasoning(
             choice.message.reasoning,
             choice.message.reasoning_content,
-        )?;
-        validate_provider_tool_call_arguments("openai-compatible", &tool_calls)?;
+        )
+        .map_err(attach_usage)?;
+        validate_provider_tool_call_arguments("openai-compatible", &tool_calls)
+            .map_err(attach_usage)?;
         let content = extract_openai_compatible_text(choice.message.content);
         reject_openai_compatible_empty_final_response(
             content.as_str(),
             !tool_calls.is_empty(),
-            reasoning_content.is_some(),
             finish_reason.as_deref(),
-        )?;
+        )
+        .map_err(attach_usage)?;
         Ok(ModelClientResponse {
             request_timings: None,
             generate_result: GenerateResult {
@@ -267,11 +270,24 @@ impl<T: JsonHttpTransport> ModelClient for OpenAiCompatibleModelClient<T> {
                         Err(error) => {
                             return SseAttemptProgress {
                                 terminal: true,
-                                terminal_error: Some(error),
+                                terminal_error: Some(error.with_usage(
+                                    openai_compatible_provider_usage(stream_state.usage.as_ref()),
+                                )),
                                 ..Default::default()
                             };
                         }
                     };
+                    if stream_state.finish_reason.is_some() {
+                        // Chat Completions can send the usage receipt after the finish reason.
+                        progress.terminal = true;
+                        progress.await_terminal_usage = stream_state.usage.is_none();
+                        progress.stop_after_frame = !progress.await_terminal_usage;
+                        progress.terminal_error = stream_state.terminal_error().map(|error| {
+                            error.with_usage(openai_compatible_provider_usage(
+                                stream_state.usage.as_ref(),
+                            ))
+                        });
+                    }
                     let reasoning = stream_state.reasoning_content.clone().unwrap_or_default();
                     if reasoning != emitted_reasoning {
                         emitted_reasoning.clone_from(&reasoning);
@@ -309,28 +325,6 @@ impl<T: JsonHttpTransport> ModelClient for OpenAiCompatibleModelClient<T> {
                                 },
                             ),
                             OpenAiCompatibleStreamUpdate::Done { finish_reason } => {
-                                progress.terminal = true;
-                                progress.terminal_error = reject_openai_compatible_finish_reason(
-                                    finish_reason.as_deref(),
-                                )
-                                .err()
-                                .map(|error| {
-                                    if error.provider_code.as_deref()
-                                        == Some("incomplete_output_token_limit")
-                                    {
-                                        error.with_truncated_tool_calls(
-                                            stream_state.truncated_tool_calls(),
-                                        )
-                                    } else {
-                                        error
-                                    }
-                                })
-                                .or_else(|| stream_state.validate_terminal_tool_calls().err())
-                                .or_else(|| {
-                                    stream_state
-                                        .validate_terminal_response(finish_reason.as_deref())
-                                        .err()
-                                });
                                 pending_completion_events
                                     .push(ModelClientStreamEvent::Done { finish_reason });
                             }
@@ -603,6 +597,21 @@ pub(super) fn openai_compatible_cache_miss_tokens(usage: &OpenAiCompatibleUsage)
     })
 }
 
+fn openai_compatible_provider_usage(
+    usage: Option<&OpenAiCompatibleUsage>,
+) -> crate::runtime::contracts::ProviderTokenUsageV1 {
+    let Some(usage) = usage else {
+        return Default::default();
+    };
+    super::shared::provider_usage(
+        openai_compatible_input_tokens(usage),
+        usage.completion_tokens,
+        openai_compatible_total_tokens(usage),
+        openai_compatible_cached_tokens(usage),
+        openai_compatible_cache_miss_tokens(usage),
+    )
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub(super) struct OpenAiCompatibleErrorObject {
     message: Option<String>,
@@ -623,6 +632,7 @@ pub(super) struct OpenAiCompatibleStreamState {
     completed_tool_calls: Vec<ToolCallEnvelope>,
     completed_tool_extra_content: HashMap<String, Value>,
     finish_reason: Option<String>,
+    finish_error: Option<ModelClientError>,
 }
 
 #[derive(Debug, Default)]
@@ -1025,45 +1035,65 @@ pub(super) fn reject_openai_compatible_finish_reason(
             retryable: true,
             provider_code: Some("insufficient_system_resource".to_string()),
             provider_attempts: 0,
-            truncated_tool_calls: Vec::new(),
+            usage: None,
+            truncated_tool_calls: Box::default(),
+            partial_content: Box::default(),
         }),
         Some("length" | "max_tokens") => Err(ModelClientError {
             request_timings: None,
             retry_after: None,
-            kind: ModelClientErrorKind::ProviderResponseInterrupted,
+            kind: if finish_reason == Some("length") {
+                ModelClientErrorKind::LengthStop
+            } else {
+                ModelClientErrorKind::OutputTokenLimit
+            },
             message: "provider stopped generation at the output-token limit before producing a complete response"
                 .to_string(),
             retryable: false,
             provider_code: Some("incomplete_output_token_limit".to_string()),
             provider_attempts: 0,
-            truncated_tool_calls: Vec::new(),
+            usage: None,
+            truncated_tool_calls: Box::default(),
+            partial_content: Box::default(),
         }),
-        _ => Ok(()),
+        Some("content_filter") => {
+            let mut error = ModelClientError::new(
+                ModelClientErrorKind::IncompleteResponse,
+                "the model output was filtered",
+                false,
+            );
+            error.provider_code = Some("incomplete_response".into());
+            Err(error)
+        }
+        Some("stop" | "tool_calls" | "function_call") | None => Ok(()),
+        Some(_) => Err(ModelClientError::invalid_response("openai-compatible response contained an unknown finish reason")),
+    }
+}
+
+fn validate_chat_content(content: Option<&Value>) -> Result<(), ModelClientError> {
+    if content.is_none_or(|value| value.is_null() || value.is_string() || value.is_array()) {
+        Ok(())
+    } else {
+        Err(ModelClientError::invalid_response(
+            "openai-compatible response content has an invalid type",
+        ))
     }
 }
 
 fn reject_openai_compatible_empty_final_response(
     content: &str,
     has_tool_calls: bool,
-    has_reasoning_content: bool,
     finish_reason: Option<&str>,
 ) -> Result<(), ModelClientError> {
-    if !content.trim().is_empty() || has_tool_calls {
+    if has_tool_calls || !content.trim().is_empty() {
         return Ok(());
     }
-    Err(ModelClientError {
-        request_timings: None,
-        retry_after: None,
-        kind: ModelClientErrorKind::ProviderResponseInterrupted,
-        message: format!(
-            "empty_final_response: openai-compatible provider returned an empty final response (finish_reason={}, reasoning_content_present={has_reasoning_content})",
-            finish_reason.unwrap_or("missing")
-        ),
-        retryable: true,
-        provider_code: Some("empty_final_response".to_string()),
-        provider_attempts: 0,
-        truncated_tool_calls: Vec::new(),
-    })
+    match finish_reason {
+        Some("stop") => Err(ModelClientError::empty_final_response()),
+        _ => Err(ModelClientError::invalid_response(
+            "openai-compatible response did not contain a completed message or a tool call",
+        )),
+    }
 }
 
 pub(super) fn build_openai_chat_tools(
@@ -1107,7 +1137,12 @@ impl OpenAiCompatibleStreamState {
         chunk: &str,
         attempt: u32,
     ) -> Result<Vec<OpenAiCompatibleStreamUpdate>, ModelClientError> {
-        let parsed = parse_sse_json_frame("openai-completions", chunk, attempt)?;
+        let finished = self.finish_reason.is_some();
+        let parsed = match parse_sse_json_frame("openai-completions", chunk, attempt) {
+            Ok(frame) => frame,
+            Err(_) if finished => return Ok(vec![]),
+            Err(error) => return Err(error),
+        };
         if parsed.get("type").and_then(Value::as_str)
             == Some(MODEL_PROVIDER_WAITING_STREAM_EVENT_TYPE)
         {
@@ -1132,14 +1167,41 @@ impl OpenAiCompatibleStreamState {
                 }
             }
         }
+        if finished {
+            return Ok(vec![]);
+        }
+        if parsed.pointer("/error/code").and_then(Value::as_str) == Some("context_length_exceeded")
+        {
+            return Err(ModelClientError::context_overflow(
+                "provider rejected the model context",
+            ));
+        }
         let mut updates = vec![];
-        let choices = parsed
-            .get("choices")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
+        let choices = match parsed.get("choices") {
+            Some(Value::Array(choices)) => choices,
+            Some(_) => {
+                return Err(ModelClientError::invalid_response(
+                    "openai-compatible stream choices has an invalid type",
+                ))
+            }
+            None => return Ok(updates),
+        };
         for choice in choices {
-            let delta = choice.get("delta").unwrap_or(&Value::Null);
+            if !choice.is_object() {
+                return Err(ModelClientError::invalid_response(
+                    "openai-compatible stream choice has an invalid type",
+                ));
+            }
+            let delta = match choice.get("delta") {
+                None | Some(Value::Null) => &Value::Null,
+                Some(delta @ Value::Object(_)) => delta,
+                Some(_) => {
+                    return Err(ModelClientError::invalid_response(
+                        "openai-compatible stream delta has an invalid type",
+                    ))
+                }
+            };
+            validate_chat_content(delta.get("content"))?;
             if let Some(content) = delta.get("content").and_then(Value::as_str) {
                 if !content.is_empty() {
                     self.content.push_str(content);
@@ -1151,11 +1213,9 @@ impl OpenAiCompatibleStreamState {
             let parse_reasoning = |field: &'static str| match delta.get(field) {
                 None | Some(Value::Null) => Ok(None),
                 Some(Value::String(value)) => Ok(Some(value.clone())),
-                Some(_) => Err(ModelClientError::new(
-                    ModelClientErrorKind::Provider,
-                    format!("openai-compatible response field {field} must be a string or null"),
-                    false,
-                )),
+                Some(_) => Err(ModelClientError::invalid_response(format!(
+                    "openai-compatible response field {field} must be a string or null"
+                ))),
             };
             let reasoning = parse_reasoning("reasoning")?;
             let alternate_reasoning = parse_reasoning("reasoning_content")?;
@@ -1171,10 +1231,8 @@ impl OpenAiCompatibleStreamState {
                     .reasoning_field
                     .is_some_and(|field| Some(field) != reasoning_field)
                 {
-                    return Err(ModelClientError::new(
-                        ModelClientErrorKind::Provider,
+                    return Err(ModelClientError::invalid_response(
                         "openai-compatible stream changed reasoning field names",
-                        false,
                     ));
                 }
                 self.reasoning_field = reasoning_field;
@@ -1223,12 +1281,20 @@ impl OpenAiCompatibleStreamState {
                     }
                 }
             }
-            if let Some(finish_reason) = choice.get("finish_reason").and_then(Value::as_str) {
+            if let Some(value) = choice.get("finish_reason").filter(|value| !value.is_null()) {
+                let finish_reason = value.as_str().ok_or_else(|| {
+                    ModelClientError::invalid_response(
+                        "openai-compatible finish reason is not a string",
+                    )
+                })?;
                 self.finish_reason = Some(finish_reason.to_string());
-                if matches!(finish_reason, "tool_calls" | "stop")
+                if matches!(finish_reason, "tool_calls" | "function_call" | "stop")
                     && !self.tool_calls_by_index.is_empty()
                 {
-                    updates.extend(self.flush_ready_tool_calls()?);
+                    match self.flush_ready_tool_calls() {
+                        Ok(ready) => updates.extend(ready),
+                        Err(error) => self.finish_error = Some(error),
+                    }
                 }
                 updates.push(OpenAiCompatibleStreamUpdate::Done {
                     finish_reason: Some(finish_reason.to_string()),
@@ -1279,22 +1345,34 @@ impl OpenAiCompatibleStreamState {
         if !self.tool_calls_by_index.is_empty() {
             return Err(invalid_provider_tool_call_identity("openai-compatible"));
         }
-        validate_retryable_provider_tool_call_arguments(
+        validate_provider_tool_call_arguments(
             "openai-compatible",
             self.completed_tool_calls.as_slice(),
         )
     }
 
-    fn validate_terminal_response(
-        &self,
-        finish_reason: Option<&str>,
-    ) -> Result<(), ModelClientError> {
-        reject_openai_compatible_empty_final_response(
-            self.content.as_str(),
-            !self.completed_tool_calls.is_empty() || !self.tool_calls_by_index.is_empty(),
-            self.reasoning_content.is_some(),
-            finish_reason,
-        )
+    fn terminal_error(&self) -> Option<ModelClientError> {
+        let finish_reason = self.finish_reason.as_deref();
+        if let Err(error) = reject_openai_compatible_finish_reason(finish_reason) {
+            return Some(if matches!(finish_reason, Some("length" | "max_tokens")) {
+                error
+                    .with_partial_content(self.content.clone())
+                    .with_truncated_tool_calls(self.truncated_tool_calls())
+            } else {
+                error
+            });
+        }
+        self.finish_error
+            .clone()
+            .or_else(|| self.validate_terminal_tool_calls().err())
+            .or_else(|| {
+                reject_openai_compatible_empty_final_response(
+                    self.content.as_str(),
+                    !self.completed_tool_calls.is_empty(),
+                    finish_reason,
+                )
+                .err()
+            })
     }
 
     fn into_response(self) -> OpenAiCompatibleChatCompletionsResponse {
@@ -1341,10 +1419,8 @@ fn normalize_openai_compatible_reasoning(
     reasoning_content: Option<String>,
 ) -> Result<Option<String>, ModelClientError> {
     match (reasoning, reasoning_content) {
-        (Some(_), Some(_)) => Err(ModelClientError::new(
-            ModelClientErrorKind::Provider,
+        (Some(_), Some(_)) => Err(ModelClientError::invalid_response(
             "openai-compatible response contains both reasoning and reasoning_content",
-            false,
         )),
         (Some(value), None) | (None, Some(value)) => Ok(Some(value)),
         (None, None) => Ok(None),
@@ -1426,6 +1502,9 @@ pub(super) fn map_openai_compatible_http_error(
         .and_then(|item| item.error.as_ref())
         .and_then(|error| error.message.clone())
         .unwrap_or_else(|| format!("openai-compatible request failed with status {status_code}"));
+    if provider_code.as_deref() == Some("context_length_exceeded") {
+        return ModelClientError::context_overflow(message);
+    }
     let kind = if provider_code.as_deref() == Some("insufficient_system_resource") {
         ModelClientErrorKind::ProviderUnavailable
     } else {
@@ -1456,6 +1535,8 @@ pub(super) fn map_openai_compatible_http_error(
         retryable,
         provider_code,
         provider_attempts: 0,
-        truncated_tool_calls: Vec::new(),
+        usage: None,
+        truncated_tool_calls: Box::default(),
+        partial_content: Box::default(),
     }
 }

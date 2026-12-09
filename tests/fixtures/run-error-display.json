@@ -1,5 +1,25 @@
 [
   {
+    "reason": "provider_response_invalid",
+    "expected": "The model returned an invalid response."
+  },
+  {
+    "reason": "empty_final_response",
+    "expected": "The model finished without an answer or tool call."
+  },
+  {
+    "reason": "incomplete_response",
+    "expected": "The model ended its response before completing it."
+  },
+  {
+    "reason": "context_length_exceeded",
+    "expected": "The model context is full and could not be reduced enough to continue."
+  },
+  {
+    "reason": "incomplete_output_token_limit",
+    "expected": "The model reached its output limit."
+  },
+  {
     "reason": "provider_authentication_failed",
     "expected": "Model account authentication failed. Update its API key and retry."
   },

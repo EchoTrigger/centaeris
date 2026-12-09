@@ -310,6 +310,18 @@ def _seal_native_model_grant(grant, proof):
     })
 
 
+def _model_failure_usage(error):
+    if not isinstance(error, ModelProviderError) or error.usage is None:
+        return {}
+    return {"usage": {
+        "inputTokens": error.usage["prompt_tokens"],
+        "outputTokens": error.usage["completion_tokens"],
+        "totalTokens": error.usage["total_tokens"],
+        "promptCacheHitTokens": error.usage["prompt_cache_hit_tokens"],
+        "promptCacheMissTokens": error.usage["prompt_cache_miss_tokens"],
+    }}
+
+
 async def _model_stream_response(source):
     """Carry provider failure facts to Runtime instead of presenting an EOF."""
     terminal_delivered = False
@@ -326,11 +338,14 @@ async def _model_stream_response(source):
         failure = {
             "reasonType": reason,
             "httpStatus": error.httpStatus if isinstance(error, ModelProviderError) else None,
+            **_model_failure_usage(error),
         }
         if isinstance(error, ModelProviderError) and error.retryAfter is not None:
             failure["retryAfter"] = error.retryAfter
         if isinstance(error, ModelProviderError) and reason == "incomplete_output_token_limit":
             failure["truncatedToolCalls"] = error.truncatedToolCalls or []
+            if error.lengthStop:
+                failure["lengthStop"] = True
         yield encode_model_stream_event("error", failure)
     finally:
         await source.aclose()
@@ -384,11 +399,16 @@ async def model_runs(request):
             "error": "model_run_failed",
             "reasonType": safe_model_error_reason(error),
             "httpStatus": error.httpStatus if isinstance(error, ModelProviderError) else None,
+            **_model_failure_usage(error),
         }
         if isinstance(error, ModelProviderError) and error.retryAfter is not None:
             failure["retryAfter"] = error.retryAfter
         if isinstance(error, ModelProviderError) and error.reasonType == "incomplete_output_token_limit":
             failure["truncatedToolCalls"] = error.truncatedToolCalls or []
+            if error.partialContent:
+                failure["partialContent"] = error.partialContent
+            if error.lengthStop:
+                failure["lengthStop"] = True
         return JsonResponse(
             failure,
             status=502,

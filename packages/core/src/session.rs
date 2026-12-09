@@ -37,9 +37,11 @@ use crate::source::{SourceAssociationV1, SourceIdentityV1, SourceLineRangeV1};
 use crate::tool::layer::ToolResultState;
 use crate::tool::ModelToolChoice;
 
+mod model_observation_history;
 mod reasoning;
 mod wire;
 
+pub(crate) use model_observation_history::retire_snapshot_state;
 pub use wire::{
     parse_manifest, parse_wire_record, wire_record_value, SessionManifestV1, SessionProtocolError,
     SessionProtocolErrorKind, SESSION_MANIFEST_SCHEMA_VERSION, SESSION_PROTOCOL_MAJOR,
@@ -347,6 +349,7 @@ pub struct AgentRunSessionState {
     compaction_request_identities: HashMap<String, (String, String)>,
     compaction_record_digests: HashMap<String, String>,
     provider_usages: HashMap<String, Value>,
+    overflow_usage_by_request: HashMap<String, Value>,
     committed_supplement_ids: HashSet<String>,
     host_event_inputs: HashMap<String, (String, host_event_input::HostEventInput)>,
     committed_checkpoint_ids: HashSet<String>,
@@ -395,6 +398,7 @@ impl AgentRunSessionState {
             compaction_request_identities: HashMap::new(),
             compaction_record_digests: HashMap::new(),
             provider_usages: HashMap::new(),
+            overflow_usage_by_request: HashMap::new(),
             committed_supplement_ids: HashSet::new(),
             host_event_inputs: HashMap::new(),
             committed_checkpoint_ids: HashSet::new(),
@@ -616,9 +620,32 @@ impl AgentRunSessionState {
         self.provider_usages.get(turn_id)
     }
 
+    /// Retains the current Run's spent overflow recovery allowance when a
+    /// workspace rollback reconstructs an older Session snapshot.
+    pub fn restore_context_overflow_allowance(
+        &self,
+        snapshot: &mut crate::session::state::SessionStateSnapshot,
+    ) -> Result<(), String> {
+        if snapshot.session_id != self.session_id {
+            return Err("context overflow recovery Session does not match the Run".into());
+        }
+        if !self.overflow_usage_by_request.is_empty() {
+            snapshot.metadata.insert(
+                crate::runtime::keys::metadata::CONTEXT_OVERFLOW_RUN_ID.into(),
+                self.agent_run_id.clone(),
+            );
+        }
+        Ok(())
+    }
+
     pub fn reported_output_tokens(&self) -> Option<u64> {
         self.provider_usages
             .values()
+            .chain(
+                self.overflow_usage_by_request
+                    .values()
+                    .filter_map(|fact| fact.get("usage")),
+            )
             .filter_map(|usage| usage.get("outputTokens").and_then(Value::as_u64))
             .reduce(u64::saturating_add)
     }
@@ -949,6 +976,42 @@ impl AgentRunSessionState {
             } else {
                 Err(format!(
                     "provider usage turn idempotency conflict: {turn_id}"
+                ))
+            };
+        }
+        self.record(record).map(Some)
+    }
+
+    /// Commits an actual context rejection before compaction can resample the turn.
+    /// Missing counters remain absent and the model request identity binds replay.
+    pub fn context_overflow_usage_record(
+        &mut self,
+        turn_id: &str,
+        request_id: &str,
+        usage: &ProviderTokenUsageV1,
+        created_at_ms: i64,
+    ) -> Result<Option<SequencedSessionRecord>, String> {
+        let record = canonical_session_record(
+            format!(
+                "evt:provider_usage:{}:{turn_id}:{request_id}",
+                self.session_id
+            ),
+            SessionRecordType::ProviderUsage,
+            self.session_id.as_str(),
+            Some(turn_id.to_string()),
+            Some(self.agent_run_id.clone()),
+            created_at_ms,
+            serde_json::json!({
+                "contextOverflowRequestId": request_id,
+                "usage": usage.has_values().then_some(usage),
+            }),
+        )?;
+        if let Some(committed) = self.overflow_usage_by_request.get(request_id) {
+            return if committed == &record.payload {
+                Ok(None)
+            } else {
+                Err(format!(
+                    "provider usage request idempotency conflict: {request_id}"
                 ))
             };
         }
@@ -1313,12 +1376,18 @@ impl AgentRunSessionState {
                     .turn_id
                     .as_deref()
                     .ok_or_else(|| "provider usage turn is missing".to_string())?;
-                if self
-                    .provider_usages
-                    .insert(turn_id.to_string(), event.payload.clone())
+                let (facts, key) = event
+                    .payload
+                    .get("contextOverflowRequestId")
+                    .and_then(Value::as_str)
+                    .map_or((&mut self.provider_usages, turn_id), |request_id| {
+                        (&mut self.overflow_usage_by_request, request_id)
+                    });
+                if facts
+                    .insert(key.to_string(), event.payload.clone())
                     .is_some()
                 {
-                    return Err(format!("duplicate committed provider usage: {turn_id}"));
+                    return Err(format!("duplicate committed provider usage: {key}"));
                 }
             }
             SessionRecordType::CheckpointRef => {
@@ -2251,6 +2320,7 @@ pub struct SessionProjection {
     pub tombstoned_event_ids: HashSet<String>,
     agent_composition_by_agent_run: HashMap<String, String>,
     provider_usage_by_turn: HashMap<(String, String), ProviderTokenUsageV1>,
+    provider_usage_by_overflow_request: HashSet<(String, String)>,
     latest_provider_usage_turn_id: Option<String>,
     latest_provider_usage: Option<ProviderTokenUsageV1>,
     latest_provider_usage_updated_at_ms: Option<i64>,
@@ -2476,19 +2546,13 @@ fn restore_active_runtime_snapshot(
 
     let tail_start = if let Some(request_index) = latest_context_index {
         let request = &active[request_index];
-        let field = if request.event_type == SessionRecordType::Compaction {
-            "contextObservations"
+        let observations = if request.event_type == SessionRecordType::Compaction {
+            serde_json::from_value(request.payload["contextObservations"].clone()).map_err(
+                |error| format!("decode Session compaction observations failed: {error}"),
+            )?
         } else {
-            "observations"
+            model_observation_history::decode_request(request)?.observations
         };
-        let observations = serde_json::from_value::<Vec<ModelObservationV1>>(
-            request
-                .payload
-                .get(field)
-                .expect("validated context observations")
-                .clone(),
-        )
-        .map_err(|error| format!("decode Session model observations failed: {error}"))?;
         let observed_messages = observations
             .iter()
             .filter_map(|observation| match observation {
@@ -4001,17 +4065,6 @@ fn validate_model_observation(
     event: &SessionLogRecord,
 ) -> Result<(), String> {
     match observation {
-        ModelObservationV1::RequiredCompletionDelivery { state } => {
-            state.validate()?;
-            if event.agent_run_id.as_deref() != Some(state.agent_run_id.as_str())
-                || !state
-                    .turn_ids
-                    .iter()
-                    .any(|id| event.turn_id.as_deref() == Some(id.as_str()))
-            {
-                return Err("completion_tool_delivery_observation_owner_mismatch".into());
-            }
-        }
         ModelObservationV1::InputUptake { input_ids } => {
             crate::runtime::validate_input_uptake_ids(input_ids)?;
         }
@@ -4128,20 +4181,7 @@ fn validate_model_request_started(event: &SessionLogRecord) -> Result<(), String
             event.event_id
         ));
     }
-    let observations = serde_json::from_value::<Vec<ModelObservationV1>>(
-        payload.get("observations").cloned().ok_or_else(|| {
-            format!(
-                "session.event.v1 {} payload.observations is required",
-                event.event_id
-            )
-        })?,
-    )
-    .map_err(|error| {
-        format!(
-            "session.event.v1 {} payload.observations is invalid: {error}",
-            event.event_id
-        )
-    })?;
+    let observations = model_observation_history::decode_request(event)?.observations;
     for observation in &observations {
         validate_model_observation(observation, event)?;
     }
@@ -4160,15 +4200,10 @@ fn validate_model_request_started(event: &SessionLogRecord) -> Result<(), String
         let mut system_prompts = 0;
         let mut tool_catalogs = 0;
         let mut input_uptakes = 0;
-        let mut completion_deliveries = 0;
         for observation in &observations {
             let rank = match observation {
                 ModelObservationV1::InputUptake { .. } => {
                     input_uptakes += 1;
-                    5
-                }
-                ModelObservationV1::RequiredCompletionDelivery { .. } => {
-                    completion_deliveries += 1;
                     4
                 }
                 ModelObservationV1::SystemPrompt { .. } => {
@@ -4188,12 +4223,7 @@ fn validate_model_request_started(event: &SessionLogRecord) -> Result<(), String
                     ));
                 }
             };
-            if rank < last_rank
-                || system_prompts > 1
-                || tool_catalogs > 1
-                || input_uptakes > 1
-                || completion_deliveries > 1
-            {
+            if rank < last_rank || system_prompts > 1 || tool_catalogs > 1 || input_uptakes > 1 {
                 return Err(format!(
                     "session.event.v1 {} model observations are not canonical",
                     event.event_id
@@ -4283,6 +4313,19 @@ fn validate_provider_usage(event: &SessionLogRecord) -> Result<(), String> {
     required_event_turn_id(event)?;
     required_event_agent_run_id(event)?;
     let payload = payload_object(event)?;
+    if payload.contains_key("contextOverflowRequestId") {
+        require_exact_payload_fields(payload, &["contextOverflowRequestId", "usage"], event)?;
+        let request_id = required_payload_string(payload, "contextOverflowRequestId", event)?;
+        if !request_id.starts_with("model_request:") {
+            return Err("invalid model request identity in context-overflow usage fact".into());
+        }
+        let usage =
+            serde_json::from_value::<Option<ProviderTokenUsageV1>>(event.payload["usage"].clone())
+                .map_err(|error| {
+                    format!("decode provider context-overflow usage failed: {error}")
+                })?;
+        return usage.map_or(Ok(()), |usage| usage.validate());
+    }
     require_exact_payload_fields(
         payload,
         &[
@@ -4856,18 +4899,38 @@ fn reduce_provider_usage(
 ) -> Result<(), String> {
     let turn_id = required_event_turn_id(event)?;
     let agent_run_id = required_event_agent_run_id(event)?;
-    let usage = serde_json::from_value::<ProviderTokenUsageV1>(event.payload.clone())
-        .expect("validated provider usage");
-    if projection
-        .provider_usage_by_turn
-        .insert((agent_run_id, turn_id.clone()), usage.clone())
-        .is_some()
-    {
-        return Err(format!(
-            "session.event.v1 {} duplicates provider_usage for turn {}",
-            event.event_id, turn_id
-        ));
-    }
+    let usage = if let Some(request_id) = event.payload["contextOverflowRequestId"].as_str() {
+        if !projection
+            .provider_usage_by_overflow_request
+            .insert((agent_run_id, request_id.to_string()))
+        {
+            return Err(format!(
+                "session.event.v1 {} duplicates provider_usage for request {request_id}",
+                event.event_id
+            ));
+        }
+        let Some(usage) =
+            serde_json::from_value::<Option<ProviderTokenUsageV1>>(event.payload["usage"].clone())
+                .expect("validated overflow usage")
+        else {
+            return Ok(());
+        };
+        usage
+    } else {
+        let usage = serde_json::from_value::<ProviderTokenUsageV1>(event.payload.clone())
+            .expect("validated provider usage");
+        if projection
+            .provider_usage_by_turn
+            .insert((agent_run_id, turn_id.clone()), usage.clone())
+            .is_some()
+        {
+            return Err(format!(
+                "session.event.v1 {} duplicates provider_usage for turn {turn_id}",
+                event.event_id
+            ));
+        }
+        usage
+    };
     projection.session_provider_usage = projection.session_provider_usage.checked_add(&usage)?;
     projection.latest_provider_usage_turn_id = Some(turn_id);
     projection.latest_provider_usage = Some(usage);

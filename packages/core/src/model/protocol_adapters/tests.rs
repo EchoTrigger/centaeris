@@ -430,10 +430,7 @@ fn assert_output_limit_tool_identity(
     tool_name: Option<&str>,
     raw_args: &str,
 ) {
-    assert_eq!(
-        error.kind,
-        ModelClientErrorKind::ProviderResponseInterrupted
-    );
+    assert!(error.kind.is_output_token_limit());
     assert_eq!(
         error.provider_code.as_deref(),
         Some("incomplete_output_token_limit")
@@ -764,6 +761,162 @@ async fn anthropic_output_limit_preserves_only_tool_identity_and_argument_diagno
 }
 
 #[tokio::test]
+async fn anthropic_terminal_classification_preserves_metered_usage_in_both_modes() {
+    std::env::set_var("ANTHROPIC_API_KEY", "test-key");
+    for (finish, text, expected) in [
+        (
+            "end_turn",
+            "",
+            Some(ModelClientErrorKind::EmptyFinalResponse),
+        ),
+        (
+            "unknown_stop_reason",
+            "",
+            Some(ModelClientErrorKind::InvalidResponse),
+        ),
+        ("tool_use", "", Some(ModelClientErrorKind::InvalidResponse)),
+        (
+            "pause_turn",
+            "draft",
+            Some(ModelClientErrorKind::IncompleteResponse),
+        ),
+        (
+            "refusal",
+            "",
+            Some(ModelClientErrorKind::IncompleteResponse),
+        ),
+        (
+            "model_context_window_exceeded",
+            "draft",
+            Some(ModelClientErrorKind::ContextOverflow),
+        ),
+        ("stop_sequence", "answer", None),
+    ] {
+        for streaming in [false, true] {
+            let response = JsonHttpResponse {
+                timings: None, status_code: 200, headers: HashMap::new(),
+                body_json: json!({"id":"msg", "stop_reason":finish, "content":[{"type":"text","text":text}],
+                    "usage":{"input_tokens":11,"output_tokens":7}}).to_string(),
+            };
+            let frames = [
+                json!({"type":"message_start","message":{"id":"msg","usage":{"input_tokens":11,"output_tokens":0}}}).to_string(),
+                json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":text}}).to_string(),
+                json!({"type":"message_delta","delta":{"stop_reason":finish},"usage":{"output_tokens":7}}).to_string(),
+                json!({"type":"message_stop"}).to_string(),
+            ];
+            let transport = if streaming {
+                MockJsonHttpTransport::with_sse(
+                    Ok(response),
+                    frames.iter().map(String::as_str).collect(),
+                )
+            } else {
+                MockJsonHttpTransport::with_response(Ok(response))
+            };
+            let client = AnthropicMessagesModelClient::new(anthropic_test_registry(), &transport);
+            let mut events = Vec::new();
+            let request = build_anthropic_request();
+            let result = if streaming {
+                client
+                    .generate_stream(&request, &mut |event| events.push(event))
+                    .await
+            } else {
+                client.generate(&request).await
+            };
+            if let Some(kind) = expected {
+                let error = result.unwrap_err();
+                assert_eq!(error.kind, kind, "{finish}: {streaming}");
+                assert_eq!(error.usage.unwrap().output_tokens, Some(7));
+                assert!(!error.retryable);
+                assert!(!events.iter().any(|event| matches!(
+                    event,
+                    ModelClientStreamEvent::Done { .. }
+                        | ModelClientStreamEvent::ToolCallReady { .. }
+                )));
+            } else {
+                assert_eq!(result.unwrap().generate_result.content, "answer");
+            }
+            assert_eq!(transport.take_requests().len(), 1);
+        }
+    }
+}
+
+#[tokio::test]
+async fn chat_non_object_delta_is_malformed_even_when_stop_claims_completion() {
+    for delta in [json!(42), json!([]), json!("invalid")] {
+        let frame = json!({"choices":[{"delta":delta,"finish_reason":"stop"}],
+            "usage":{"prompt_tokens":10,"completion_tokens":3,"total_tokens":13}})
+        .to_string();
+        let transport = MockJsonHttpTransport::with_sse(
+            Ok(JsonHttpResponse {
+                timings: None,
+                status_code: 200,
+                headers: HashMap::new(),
+                body_json: String::new(),
+            }),
+            vec![frame.as_str()],
+        );
+        let client = OpenAiCompatibleModelClient::new(ModelProviderRegistry::new(), transport);
+        let error = client
+            .generate_stream(
+                &build_model_request("custom.openai_compatible"),
+                &mut |_| {},
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind, ModelClientErrorKind::InvalidResponse);
+        assert_eq!(error.usage.unwrap().output_tokens, Some(3));
+        assert_eq!(client.transport.take_requests().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn responses_failed_event_distinguishes_transient_provider_errors() {
+    let mut provider = built_in_model_providers().remove("openai.default").unwrap();
+    provider.auth = AuthSpec::None;
+    provider.default_max_retries = Some(0);
+    let registry = ModelProviderRegistry::new()
+        .with_user_defined(HashMap::from([(provider.provider_key.clone(), provider)]));
+    for (code, kind, retryable) in [
+        (
+            json!("server_error"),
+            ModelClientErrorKind::ProviderUnavailable,
+            true,
+        ),
+        (
+            json!("rate_limit_exceeded"),
+            ModelClientErrorKind::ProviderBusyOrRateLimited,
+            true,
+        ),
+        (json!({}), ModelClientErrorKind::InvalidResponse, false),
+    ] {
+        let frame = json!({"type": "response.failed", "response": {"status":"failed",
+            "error":{"code":code},"usage":{"input_tokens":10,"output_tokens":3,"total_tokens":13}
+        }})
+        .to_string();
+        let transport = MockJsonHttpTransport::with_sse(
+            Ok(JsonHttpResponse {
+                timings: None,
+                status_code: 200,
+                headers: HashMap::new(),
+                body_json: String::new(),
+            }),
+            vec![frame.as_str()],
+        );
+        let client = OpenAiResponsesModelClient::new(registry.clone(), transport);
+        let mut request = build_model_request("openai.default");
+        request.session_config.max_retries = 0;
+        let error = client
+            .generate_stream(&request, &mut |_| {})
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind, kind);
+        assert_eq!(error.retryable, retryable);
+        assert_eq!(error.usage.unwrap().output_tokens, Some(3));
+        assert_eq!(client.transport.take_requests().len(), 1);
+    }
+}
+
+#[tokio::test]
 async fn anthropic_non_stream_output_limit_preserves_complete_tool_identity() {
     let raw_args = r#"{"path":"unfinished"#;
     let transport = MockJsonHttpTransport::with_response(Ok(JsonHttpResponse {
@@ -772,7 +925,11 @@ async fn anthropic_non_stream_output_limit_preserves_complete_tool_identity() {
         headers: HashMap::new(),
         body_json: json!({
             "id": "msg-capped",
-            "content": [{
+            "usage": {"input_tokens": 51, "output_tokens": 9},
+            "content": [
+                {"type": "text", "text": "\n部分"},
+                {"type": "text", "text": "  \n"},
+                {
                 "type": "tool_use",
                 "id": "call-capped",
                 "name": "read",
@@ -790,6 +947,117 @@ async fn anthropic_non_stream_output_limit_preserves_complete_tool_identity() {
         .expect_err("capped Anthropic response must enter runtime recovery");
 
     assert_output_limit_tool_identity(&error, Some("call-capped"), Some("read"), raw_args);
+    assert_eq!(error.partial_content.as_ref(), "\n部分  \n");
+    let usage = error.usage.unwrap();
+    assert_eq!(
+        (usage.input_tokens, usage.output_tokens),
+        (Some(51), Some(9))
+    );
+}
+
+#[tokio::test]
+async fn anthropic_stream_cap_before_message_stop_settles_usage_and_partial_output() {
+    for response in [
+        Ok(JsonHttpResponse {
+            timings: None,
+            status_code: 200,
+            headers: HashMap::new(),
+            body_json: String::new(),
+        }),
+        Err(crate::model::TransportError::StreamInterrupted(
+            "disconnected before message_stop".into(),
+        )),
+    ] {
+        let transport = MockJsonHttpTransport::with_sse_response_chunks(vec![response], vec![vec![
+            r#"{"type":"message_start","message":{"id":"capped","usage":{"input_tokens":51,"output_tokens":0}}}"#.into(),
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"\n部分  \n"}}"#.into(),
+            r#"{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"unfinished","name":"read","input":{}}}"#.into(),
+            r#"{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{"}}"#.into(),
+            r#"{"type":"message_delta","delta":{"stop_reason":"max_tokens"},"usage":{"output_tokens":9}}"#.into(),
+        ]]);
+        let client = AnthropicMessagesModelClient::new(anthropic_test_registry(), &transport);
+        let mut request = build_anthropic_request();
+        request.session_config.max_retries = 2;
+        let mut events = Vec::new();
+        let error = client
+            .generate_stream(&request, &mut |event| events.push(event))
+            .await
+            .unwrap_err();
+        assert_output_limit_tool_identity(&error, Some("unfinished"), Some("read"), "{");
+        assert_eq!(error.partial_content.as_ref(), "\n部分  \n");
+        let usage = error.usage.unwrap();
+        assert_eq!(
+            (usage.input_tokens, usage.output_tokens),
+            (Some(51), Some(9))
+        );
+        assert!(events.iter().any(|event| matches!(event, ModelClientStreamEvent::Token { content } if content == "\n部分  \n")));
+        assert!(!events.iter().any(|event| matches!(
+            event,
+            ModelClientStreamEvent::ToolCallReady { .. }
+                | ModelClientStreamEvent::Done { .. }
+                | ModelClientStreamEvent::ReplaceContent { .. }
+        )));
+        assert_eq!(transport.take_requests().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn anthropic_malformed_text_and_arguments_keep_known_usage() {
+    for (block, delta) in [
+        (
+            json!({"type":"text","text":17}),
+            json!({"type":"text_delta","text":17}),
+        ),
+        (
+            json!({"type":"tool_use","id":"tool","name":"read","input":17}),
+            json!({"type":"input_json_delta","partial_json":17}),
+        ),
+    ] {
+        for streaming in [false, true] {
+            let usage = json!({"input_tokens":11,"output_tokens":7});
+            let response = JsonHttpResponse {
+                timings: None,
+                status_code: 200,
+                headers: HashMap::new(),
+                body_json:
+                    json!({"id":"bad","stop_reason":"end_turn","content":[block],"usage":usage})
+                        .to_string(),
+            };
+            let frames = [
+                json!({"type":"message_start","message":{"id":"bad","usage":usage}}).to_string(),
+                json!({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"tool","name":"read","input":{}}}).to_string(),
+                json!({"type":"content_block_delta","index":0,"delta":delta}).to_string(),
+                json!({"type":"message_delta","delta":{"stop_reason":"end_turn"}}).to_string(),
+                json!({"type":"message_stop"}).to_string(),
+            ];
+            let transport = if streaming {
+                MockJsonHttpTransport::with_sse(
+                    Ok(response),
+                    frames.iter().map(String::as_str).collect(),
+                )
+            } else {
+                MockJsonHttpTransport::with_response(Ok(response))
+            };
+            let client = AnthropicMessagesModelClient::new(anthropic_test_registry(), &transport);
+            let mut events = Vec::new();
+            let request = build_anthropic_request();
+            let result = if streaming {
+                client
+                    .generate_stream(&request, &mut |event| events.push(event))
+                    .await
+            } else {
+                client.generate(&request).await
+            };
+            let error = result.unwrap_err();
+            assert_eq!(error.kind, ModelClientErrorKind::InvalidResponse);
+            assert_eq!(error.usage.unwrap().output_tokens, Some(7));
+            assert!(!error.retryable);
+            assert!(!events.iter().any(|event| matches!(
+                event,
+                ModelClientStreamEvent::ToolCallReady { .. } | ModelClientStreamEvent::Done { .. }
+            )));
+        }
+    }
 }
 
 #[tokio::test]
@@ -2142,7 +2410,7 @@ async fn openai_compatible_client_retries_json_network_errors_before_success() {
 }
 
 #[tokio::test]
-async fn openai_compatible_client_retries_reasoning_only_empty_final_response() {
+async fn openai_compatible_client_terminates_reasoning_only_empty_final_response() {
     let transport = MockJsonHttpTransport::with_responses(vec![
         Ok(JsonHttpResponse {
             timings: None,
@@ -2156,7 +2424,8 @@ async fn openai_compatible_client_retries_reasoning_only_empty_final_response() 
                         "reasoning_content": "analysis stopped before the answer"
                     },
                     "finish_reason": "stop"
-                }]
+                }],
+                "usage": {"prompt_tokens": 100, "completion_tokens": 7, "total_tokens": 107}
             })
             .to_string(),
         }),
@@ -2179,14 +2448,15 @@ async fn openai_compatible_client_retries_reasoning_only_empty_final_response() 
     request.session_config.max_retries = 1;
     request.session_config.retry_backoff_ms = 0;
 
-    let response = client
+    let error = client
         .generate(&request)
         .await
-        .expect("reasoning-only empty final response should retry");
+        .expect_err("reasoning-only stop must terminate without resampling");
 
-    assert_eq!(response.generate_result.content, "recovered answer");
-    assert_eq!(response.provider_attempts, 2);
-    assert_eq!(client.transport.take_requests().len(), 2);
+    assert_eq!(error.kind, ModelClientErrorKind::EmptyFinalResponse);
+    assert_eq!(error.provider_attempts, 1);
+    assert_eq!(error.usage.unwrap().output_tokens, Some(7));
+    assert_eq!(client.transport.take_requests().len(), 1);
 }
 
 #[tokio::test]
@@ -2547,6 +2817,110 @@ async fn openai_compatible_output_limit_does_not_synthesize_tool_identity() {
 }
 
 #[tokio::test]
+async fn chat_structured_context_overflow_preserves_usage_from_its_error_frame() {
+    let transport = MockJsonHttpTransport::with_sse(
+        Ok(JsonHttpResponse {
+            timings: None,
+            status_code: 200,
+            headers: HashMap::new(),
+            body_json: String::new(),
+        }),
+        vec![
+            r#"{"error":{"code":"context_length_exceeded"},
+            "usage":{"prompt_tokens":16384,"completion_tokens":0,"total_tokens":16384}}"#,
+        ],
+    );
+    let client = OpenAiCompatibleModelClient::new(ModelProviderRegistry::new(), transport);
+    let error = client
+        .generate_stream(
+            &build_model_request("custom.openai_compatible"),
+            &mut |_| {},
+        )
+        .await
+        .expect_err("provider rejected context");
+    assert_eq!(error.kind, ModelClientErrorKind::ContextOverflow);
+    assert_eq!(error.provider_attempts, 1);
+    assert_eq!(error.usage.unwrap().output_tokens, Some(0));
+    assert_eq!(client.transport.take_requests().len(), 1);
+}
+
+#[tokio::test]
+async fn chat_length_requires_metered_context_pressure_to_reclassify_an_early_stop() {
+    for context_window in [16_384_u32, 131_072] {
+        let output_limit = 4_096;
+        for (finish_reason, input, output, expected) in [
+            (
+                "length",
+                context_window - 32,
+                32,
+                ModelClientErrorKind::ContextOverflow,
+            ),
+            (
+                "length",
+                context_window - 32,
+                31,
+                ModelClientErrorKind::LengthStop,
+            ),
+            ("length", 2_048, 32, ModelClientErrorKind::LengthStop),
+            (
+                "length",
+                context_window - output_limit,
+                output_limit,
+                ModelClientErrorKind::LengthStop,
+            ),
+            (
+                "max_tokens",
+                context_window - 32,
+                32,
+                ModelClientErrorKind::OutputTokenLimit,
+            ),
+        ] {
+            let prefix = json!({"choices":[{"delta":{"content":"\nvisible prefix  \n","tool_calls":[{
+                "index":0,"id":"unfinished-tool","function":{"name":"read","arguments":"{\"path\":"}
+            }]}}]}).to_string();
+            let terminal =
+                json!({"choices":[{"delta":{},"finish_reason":finish_reason}]}).to_string();
+            let usage = json!({"choices":[],"usage":{
+                "prompt_tokens":input,"completion_tokens":output,"total_tokens":input+output
+            }})
+            .to_string();
+            let transport = MockJsonHttpTransport::with_sse(
+                Ok(JsonHttpResponse {
+                    timings: None,
+                    status_code: 200,
+                    headers: HashMap::new(),
+                    body_json: String::new(),
+                }),
+                vec![prefix.as_str(), terminal.as_str(), usage.as_str()],
+            );
+            let client = OpenAiCompatibleModelClient::new(ModelProviderRegistry::new(), transport);
+            let mut request = build_model_request("custom.openai_compatible");
+            request.prepared_prompt.max_output_tokens = output_limit;
+            request.session_config.max_output_tokens = Some(output_limit);
+            request.session_config.max_retries = 2;
+            let mut events = Vec::new();
+            let mut error = client
+                .generate_stream(&request, &mut |event| events.push(event))
+                .await
+                .expect_err("length or explicit cap stops this provider attempt");
+            error.classify_context_pressure(context_window, output_limit);
+            assert_eq!(
+                error.kind, expected,
+                "{context_window} {finish_reason} {input} {output}"
+            );
+            assert_eq!(error.usage.unwrap().output_tokens, Some(u64::from(output)));
+            assert_eq!(error.provider_attempts, 1);
+            assert_eq!(client.transport.take_requests().len(), 1);
+            assert!(events.iter().any(|event| matches!(event,
+                ModelClientStreamEvent::Token { content } if content == "\nvisible prefix  \n")));
+            assert!(!events
+                .iter()
+                .any(|event| matches!(event, ModelClientStreamEvent::ToolCallReady { .. })));
+        }
+    }
+}
+
+#[tokio::test]
 async fn openai_compatible_non_stream_output_limit_preserves_complete_tool_identity() {
     let raw_args = r#"{"path":"unfinished"#;
     let transport = MockJsonHttpTransport::with_response(Ok(JsonHttpResponse {
@@ -2557,14 +2931,15 @@ async fn openai_compatible_non_stream_output_limit_preserves_complete_tool_ident
             "id": "resp-capped",
             "choices": [{
                 "message": {
-                    "content": "partial",
+                    "content": "\n部分  \n",
                     "tool_calls": [{
                         "id": "call-capped",
                         "function": {"name": "read", "arguments": raw_args}
                     }]
                 },
                 "finish_reason": "length"
-            }]
+            }],
+            "usage": {"prompt_tokens": 30, "completion_tokens": 512, "total_tokens": 542},
         })
         .to_string(),
     }));
@@ -2576,6 +2951,8 @@ async fn openai_compatible_non_stream_output_limit_preserves_complete_tool_ident
         .expect_err("capped response must enter runtime recovery");
 
     assert_output_limit_tool_identity(&error, Some("call-capped"), Some("read"), raw_args);
+    assert_eq!(error.partial_content.as_ref(), "\n部分  \n");
+    assert_eq!(error.usage.as_ref().unwrap().output_tokens, Some(512));
 }
 
 #[tokio::test]
@@ -2589,9 +2966,10 @@ async fn openai_compatible_stream_output_limit_preserves_complete_tool_identity_
             body_json: String::new(),
         }),
         vec![
-            r#"{"id":"chatcmpl-capped","choices":[{"delta":{"content":"partial"}}]}"#,
+            r#"{"id":"chatcmpl-capped","choices":[{"delta":{"content":"\n部分  \n"}}]}"#,
             r#"{"id":"chatcmpl-capped","choices":[{"delta":{"tool_calls":[{"index":0,"id":"call-capped","function":{"name":"read","arguments":"{\"path\":\"unfinished"}}]}}]}"#,
             r#"{"id":"chatcmpl-capped","choices":[{"delta":{},"finish_reason":"length"}]}"#,
+            r#"{"id":"chatcmpl-capped","choices":[],"usage":{"prompt_tokens":30,"completion_tokens":512,"total_tokens":542}}"#,
         ],
     );
     let client = OpenAiCompatibleModelClient::new(ModelProviderRegistry::new(), transport);
@@ -2606,6 +2984,8 @@ async fn openai_compatible_stream_output_limit_preserves_complete_tool_identity_
         .expect_err("capped stream must enter runtime recovery");
 
     assert_output_limit_tool_identity(&error, Some("call-capped"), Some("read"), raw_args);
+    assert_eq!(error.partial_content.as_ref(), "\n部分  \n");
+    assert_eq!(error.usage.as_ref().unwrap().output_tokens, Some(512));
     assert!(!events.iter().any(|event| matches!(
         event,
         ModelClientStreamEvent::ToolCallReady { .. } | ModelClientStreamEvent::Done { .. }
@@ -2700,7 +3080,7 @@ async fn openai_compatible_client_rejects_conflicting_reasoning_fields() {
         .await
         .expect_err("conflicting reasoning fields must fail loudly");
 
-    assert_eq!(error.kind, ModelClientErrorKind::Provider);
+    assert_eq!(error.kind, ModelClientErrorKind::InvalidResponse);
     assert!(error
         .message
         .contains("both reasoning and reasoning_content"));
@@ -2742,19 +3122,20 @@ async fn openai_compatible_client_rejects_malformed_tool_arguments() {
         .await
         .expect_err("malformed tool arguments must fail at the provider boundary");
 
-    assert_eq!(error.kind, ModelClientErrorKind::Provider);
+    assert_eq!(error.kind, ModelClientErrorKind::InvalidResponse);
     assert_eq!(
         error.provider_code.as_deref(),
         Some("malformed_tool_call_arguments")
     );
     assert!(!error.retryable);
-    assert_eq!(error.provider_attempts, 2);
+    assert_eq!(error.provider_attempts, 1);
     assert!(error.message.contains("callId=call_malformed"));
     assert!(error.message.contains("toolName=write"));
 }
 
 #[tokio::test]
-async fn openai_compatible_client_retries_malformed_tool_arguments_before_commit() {
+async fn openai_compatible_client_rejects_malformed_tool_arguments_even_if_a_later_reply_would_succeed(
+) {
     let malformed = JsonHttpResponse {
         timings: None,
         status_code: 200,
@@ -2803,15 +3184,14 @@ async fn openai_compatible_client_retries_malformed_tool_arguments_before_commit
     let client = OpenAiCompatibleModelClient::new(ModelProviderRegistry::new(), transport);
     let request = build_model_request("custom.openai_compatible");
 
-    let response = client
+    let error = client
         .generate(&request)
         .await
-        .expect("retry should succeed");
+        .expect_err("malformed terminal response is not retried");
 
-    assert_eq!(response.provider_attempts, 2);
-    assert_eq!(response.generate_result.tool_calls.len(), 1);
-    assert_eq!(response.generate_result.tool_calls[0].id, "call_valid");
-    assert_eq!(client.transport.take_requests().len(), 2);
+    assert_eq!(error.kind, ModelClientErrorKind::InvalidResponse);
+    assert_eq!(error.provider_attempts, 1);
+    assert_eq!(client.transport.take_requests().len(), 1);
 }
 
 #[tokio::test]
@@ -3049,7 +3429,7 @@ async fn openai_compatible_stream_rejects_reasoning_field_switch() {
         .await
         .expect_err("reasoning field switch must fail loudly");
 
-    assert_eq!(error.kind, ModelClientErrorKind::Provider);
+    assert_eq!(error.kind, ModelClientErrorKind::InvalidResponse);
     assert!(error.message.contains("changed reasoning field names"));
 }
 
@@ -3142,7 +3522,7 @@ async fn openai_compatible_malformed_tool_arguments_do_not_commit_completion_eve
         error.provider_code.as_deref(),
         Some("malformed_tool_call_arguments")
     );
-    assert_eq!(error.provider_attempts, 2);
+    assert_eq!(error.provider_attempts, 1);
     assert_eq!(
         events
             .iter()
@@ -3151,8 +3531,8 @@ async fn openai_compatible_malformed_tool_arguments_do_not_commit_completion_eve
                 ModelClientStreamEvent::ToolCallPreparing { name } if name == "write"
             ))
             .count(),
-        2,
-        "each retry attempt should restore the bounded preparing status"
+        1,
+        "one request emits one preparing status"
     );
     assert!(events.iter().all(|event| matches!(
         event,
@@ -3180,25 +3560,18 @@ async fn openai_compatible_stream_retry_replaces_partial_text_and_commits_only_v
             body_json: String::new(),
         })
     };
-    let malformed_chunks = vec![
-        json!({
-            "id": "chatcmpl_first",
-            "choices": [{"delta": {
-                "content": "draft",
-                "tool_calls": [{
-                    "index": 0,
-                    "id": "call_bad",
-                    "function": {"name": "edit", "arguments": "{\"path\":\"a.py\",\"edits\":["}
-                }]
-            }}]
-        })
-        .to_string(),
-        json!({
-            "id": "chatcmpl_first",
-            "choices": [{"delta": {}, "finish_reason": "tool_calls"}]
-        })
-        .to_string(),
-    ];
+    let interrupted_chunks = vec![json!({
+        "id": "chatcmpl_first",
+        "choices": [{"delta": {
+            "content": "draft",
+            "tool_calls": [{
+                "index": 0,
+                "id": "call_bad",
+                "function": {"name": "edit", "arguments": "{\"path\":\"a.py\",\"edits\":["}
+            }]
+        }}]
+    })
+    .to_string()];
     let valid_chunks = vec![
         json!({
             "id": "chatcmpl_second",
@@ -3217,7 +3590,7 @@ async fn openai_compatible_stream_retry_replaces_partial_text_and_commits_only_v
     ];
     let transport = MockJsonHttpTransport::with_sse_response_chunks(
         vec![response(), response()],
-        vec![malformed_chunks, valid_chunks],
+        vec![interrupted_chunks, valid_chunks],
     );
     let client = OpenAiCompatibleModelClient::new(ModelProviderRegistry::new(), transport);
     let request = build_model_request("custom.openai_compatible");
@@ -3414,26 +3787,19 @@ async fn openai_compatible_stream_retries_after_provider_waiting_only_failure() 
 
 #[tokio::test]
 async fn openai_compatible_stream_discards_tentative_tool_events_before_retry() {
-    let first_attempt_chunks = vec![
-        json!({
-            "id": "chatcmpl_first",
-            "choices": [{
-                "delta": {
-                    "tool_calls": [{
-                        "index": 0,
-                        "id": "call_first",
-                        "function": {"name": "bash", "arguments": "{\"command\":\"touch first\"}"}
-                    }]
-                }
-            }]
-        })
-        .to_string(),
-        json!({
-            "id": "chatcmpl_first",
-            "choices": [{"delta": {}, "finish_reason": "tool_calls"}]
-        })
-        .to_string(),
-    ];
+    let first_attempt_chunks = vec![json!({
+        "id": "chatcmpl_first",
+        "choices": [{
+            "delta": {
+                "tool_calls": [{
+                    "index": 0,
+                    "id": "call_first",
+                    "function": {"name": "bash", "arguments": "{\"command\":\"touch first\"}"}
+                }]
+            }
+        }]
+    })
+    .to_string()];
     let second_attempt_chunks = vec![
         json!({
             "id": "chatcmpl_second",
@@ -3536,129 +3902,77 @@ async fn openai_compatible_stream_retries_clean_early_end_before_terminal_event(
 }
 
 #[tokio::test]
-async fn openai_compatible_stream_retries_reasoning_only_empty_final_response() {
-    let transport = MockJsonHttpTransport::with_sse_response_chunks(
-        vec![
-            Ok(JsonHttpResponse {
-                timings: None,
-                status_code: 200,
-                headers: HashMap::new(),
-                body_json: String::new(),
-            }),
-            Ok(JsonHttpResponse {
-                timings: None,
-                status_code: 200,
-                headers: HashMap::new(),
-                body_json: String::new(),
-            }),
-        ],
-        vec![
-            vec![
-                json!({
-                    "id": "chatcmpl_empty",
-                    "choices": [{"delta": {"reasoning_content": "partial analysis"}}]
-                })
+async fn openai_compatible_stream_preserves_terminal_outcome_and_trailing_usage() {
+    for (finish, content, kind) in [
+        ("stop", "", Some(ModelClientErrorKind::EmptyFinalResponse)),
+        (
+            "unknown_finish_tag",
+            "draft",
+            Some(ModelClientErrorKind::InvalidResponse),
+        ),
+        ("stop", "\nanswer  \n", None),
+    ] {
+        for reports_usage in [false, true] {
+            let mut chunks = vec![
+                json!({"id": "response", "choices": [
+                    {"delta": {"content": content, "reasoning_content": "provider analysis"}}
+                ]})
                 .to_string(),
-                json!({
-                    "id": "chatcmpl_empty",
-                    "choices": [{"delta": {}, "finish_reason": "stop"}]
-                })
+                json!({"id": "response", "choices": [
+                    {"delta": {}, "finish_reason": finish}
+                ]})
                 .to_string(),
-            ],
-            vec![json!({
-                "id": "chatcmpl_recovered",
-                "choices": [{
-                    "delta": {"content": "recovered answer"},
-                    "finish_reason": "stop"
-                }]
-            })
-            .to_string()],
-        ],
-    );
-    let client = OpenAiCompatibleModelClient::new(ModelProviderRegistry::new(), transport);
-    let mut request = build_model_request("custom.openai_compatible");
-    request.session_config.max_retries = 1;
-    request.session_config.retry_backoff_ms = 0;
-    let mut events = Vec::new();
-
-    let response = client
-        .generate_stream(&request, &mut |event| events.push(event))
-        .await
-        .expect("reasoning-only empty final stream should retry");
-
-    assert_eq!(response.generate_result.content, "recovered answer");
-    assert_eq!(response.provider_attempts, 2);
-    assert_eq!(client.transport.take_requests().len(), 2);
-    assert_eq!(
-        events
-            .iter()
-            .filter(|event| matches!(event, ModelClientStreamEvent::Done { .. }))
-            .count(),
-        1
-    );
-    assert!(events.iter().any(|event| matches!(
-        event,
-        ModelClientStreamEvent::Status {
-            process_state: RuntimeProcessState::Retrying,
-            ..
+            ];
+            if reports_usage {
+                chunks.push(
+                    json!({"id": "response", "choices": [],
+                        "usage": {"prompt_tokens": 100, "completion_tokens": 7, "total_tokens": 107}
+                    })
+                    .to_string(),
+                );
+            }
+            let transport = MockJsonHttpTransport::with_sse_response_chunks(
+                vec![Err(crate::model::TransportError::StreamInterrupted(
+                    "tail disconnected".into(),
+                ))],
+                vec![chunks],
+            );
+            let client = OpenAiCompatibleModelClient::new(ModelProviderRegistry::new(), transport);
+            let mut request = build_model_request("custom.openai_compatible");
+            request.session_config.max_retries = 1;
+            let mut events = Vec::new();
+            let response = client
+                .generate_stream(&request, &mut |event| events.push(event))
+                .await;
+            match kind {
+                Some(kind) => {
+                    let error = response.unwrap_err();
+                    assert_eq!(error.kind, kind);
+                    assert_eq!(error.provider_attempts, 1);
+                    assert!(!error.retryable);
+                    assert_eq!(
+                        error.usage.and_then(|usage| usage.output_tokens),
+                        reports_usage.then_some(7)
+                    );
+                    assert!(!events
+                        .iter()
+                        .any(|event| matches!(event, ModelClientStreamEvent::Done { .. })));
+                }
+                None => {
+                    let response = response.unwrap();
+                    assert_eq!(response.generate_result.content, content);
+                    assert_eq!(response.provider_attempts, 1);
+                    assert_eq!(
+                        response.generate_result.total_tokens,
+                        reports_usage.then_some(107)
+                    );
+                }
+            }
+            assert!(events.iter().any(|event| matches!(event,
+                ModelClientStreamEvent::Reasoning { text } if text == "provider analysis")));
+            assert_eq!(client.transport.take_requests().len(), 1);
         }
-    )));
-}
-
-#[tokio::test]
-async fn openai_compatible_stream_loud_fails_after_empty_final_retry_exhaustion() {
-    let empty_attempt = || {
-        vec![
-            json!({
-                "id": "chatcmpl_empty",
-                "choices": [{"delta": {"reasoning_content": "partial analysis"}}]
-            })
-            .to_string(),
-            json!({
-                "id": "chatcmpl_empty",
-                "choices": [{"delta": {}, "finish_reason": "stop"}]
-            })
-            .to_string(),
-        ]
-    };
-    let transport = MockJsonHttpTransport::with_sse_response_chunks(
-        vec![
-            Ok(JsonHttpResponse {
-                timings: None,
-                status_code: 200,
-                headers: HashMap::new(),
-                body_json: String::new(),
-            }),
-            Ok(JsonHttpResponse {
-                timings: None,
-                status_code: 200,
-                headers: HashMap::new(),
-                body_json: String::new(),
-            }),
-        ],
-        vec![empty_attempt(), empty_attempt()],
-    );
-    let client = OpenAiCompatibleModelClient::new(ModelProviderRegistry::new(), transport);
-    let mut request = build_model_request("custom.openai_compatible");
-    request.session_config.max_retries = 1;
-    request.session_config.retry_backoff_ms = 0;
-    let mut events = Vec::new();
-
-    let error = client
-        .generate_stream(&request, &mut |event| events.push(event))
-        .await
-        .expect_err("repeated empty final responses must fail loudly");
-
-    assert_eq!(
-        error.kind,
-        ModelClientErrorKind::ProviderResponseInterrupted
-    );
-    assert_eq!(error.provider_code.as_deref(), Some("empty_final_response"));
-    assert_eq!(error.provider_attempts, 2);
-    assert!(error.message.contains("finish_reason=stop"));
-    assert!(!events
-        .iter()
-        .any(|event| matches!(event, ModelClientStreamEvent::Done { .. })));
+    }
 }
 
 #[tokio::test]
@@ -4043,13 +4357,13 @@ async fn openai_responses_client_rejects_malformed_tool_arguments() {
         .await
         .expect_err("malformed responses tool arguments must fail at the provider boundary");
 
-    assert_eq!(error.kind, ModelClientErrorKind::Provider);
+    assert_eq!(error.kind, ModelClientErrorKind::InvalidResponse);
     assert_eq!(
         error.provider_code.as_deref(),
         Some("malformed_tool_call_arguments")
     );
     assert!(!error.retryable);
-    assert_eq!(error.provider_attempts, 2);
+    assert_eq!(error.provider_attempts, 1);
 }
 
 #[tokio::test]
@@ -4126,15 +4440,14 @@ async fn openai_responses_requires_authoritative_completion_to_stop_the_stream()
     let client = OpenAiResponsesModelClient::new(ModelProviderRegistry::new(), transport);
     std::env::set_var("OPENAI_API_KEY", "test-openai-key");
 
-    let response = client
+    let error = client
         .generate_stream(&build_model_request("openai.default"), &mut |_| {})
         .await
-        .expect("only the authoritative completed response should stop reads");
+        .expect_err("the authoritative finish is empty and settles the request");
 
-    assert_eq!(response.provider_request_id.as_deref(), Some("expected"));
-    assert_eq!(response.provider_attempts, 1);
-    assert!(response.generate_result.content.is_empty());
-    assert_eq!(response.generate_result.total_tokens, Some(4));
+    assert_eq!(error.kind, ModelClientErrorKind::EmptyFinalResponse);
+    assert_eq!(error.provider_attempts, 1);
+    assert_eq!(error.usage.unwrap().total_tokens, Some(4));
 }
 
 #[tokio::test]
@@ -4148,7 +4461,8 @@ async fn openai_responses_non_stream_output_limit_preserves_complete_tool_identi
             "id": "resp-capped",
             "status": "incomplete",
             "incomplete_details": {"reason": "max_output_tokens"},
-            "output_text": "partial",
+            "output_text": "\n部分  \n",
+            "usage": {"input_tokens": 10, "output_tokens": 25, "total_tokens": 35},
             "output": [{
                 "type": "function_call",
                 "call_id": "call-capped",
@@ -4167,6 +4481,8 @@ async fn openai_responses_non_stream_output_limit_preserves_complete_tool_identi
         .expect_err("capped Responses response must enter runtime recovery");
 
     assert_output_limit_tool_identity(&error, Some("call-capped"), Some("read"), raw_args);
+    assert_eq!(error.partial_content.as_ref(), "\n部分  \n");
+    assert_eq!(error.usage.as_ref().unwrap().output_tokens, Some(25));
 }
 
 #[tokio::test]
@@ -4209,8 +4525,8 @@ async fn openai_responses_output_limit_preserves_partial_stream_for_runtime_reco
         }),
         vec![
             r#"{"type":"response.created","response":{"id":"resp_incomplete"}}"#,
-            r#"{"type":"response.output_text.delta","delta":"partial"}"#,
-            r#"{"type":"response.incomplete","response":{"id":"resp_incomplete","status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"output_text":"partial"}}"#,
+            r#"{"type":"response.output_text.delta","delta":"\n部分"}"#,
+            r#"{"type":"response.incomplete","response":{"id":"resp_incomplete","status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"output_text":"\n部分  \n","usage":{"input_tokens":10,"output_tokens":25,"total_tokens":35}}}"#,
         ],
     );
     let client = OpenAiResponsesModelClient::new(ModelProviderRegistry::new(), transport);
@@ -4228,10 +4544,16 @@ async fn openai_responses_output_limit_preserves_partial_stream_for_runtime_reco
         Some("incomplete_output_token_limit")
     );
     assert_eq!(error.provider_attempts, 1);
-    assert!(events.iter().any(|event| matches!(
-        event,
-        ModelClientStreamEvent::Token { content } if content == "partial"
-    )));
+    let visible: String = events
+        .iter()
+        .filter_map(|event| match event {
+            ModelClientStreamEvent::Token { content } => Some(content.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(visible, "\n部分  \n");
+    assert_eq!(error.partial_content.as_ref(), visible);
+    assert_eq!(error.usage.as_ref().unwrap().output_tokens, Some(25));
     assert!(!events
         .iter()
         .any(|event| matches!(event, ModelClientStreamEvent::Done { .. })));
@@ -4409,7 +4731,7 @@ async fn openai_responses_client_projects_completed_tool_call_only() {
 }
 
 #[tokio::test]
-async fn openai_compatible_malformed_sse_frame_invalidates_attempt_and_replaces_partial_text() {
+async fn openai_compatible_malformed_sse_frame_terminates_without_retry() {
     let response = || {
         Ok(JsonHttpResponse {
             timings: None,
@@ -4434,28 +4756,19 @@ async fn openai_compatible_malformed_sse_frame_invalidates_attempt_and_replaces_
     request.session_config.retry_backoff_ms = 0;
     let mut events = Vec::new();
 
-    let response = client
+    let error = client
         .generate_stream(&request, &mut |event| events.push(event))
         .await
-        .expect("second SSE attempt should replace the malformed attempt");
-
-    assert_eq!(response.provider_attempts, 2);
-    assert_eq!(response.generate_result.content, "recovered");
-    assert!(events.iter().any(|event| matches!(
-        event,
-        ModelClientStreamEvent::ReplaceContent { content } if content.is_empty()
-    )));
+        .expect_err("malformed protocol data is not a transient transport failure");
+    assert_eq!(error.kind, ModelClientErrorKind::InvalidResponse);
+    assert_eq!(error.provider_attempts, 1);
+    assert!(!error.retryable);
     assert!(!events.iter().any(|event| matches!(
         event,
-        ModelClientStreamEvent::Token { content } if content == "ignored"
+        ModelClientStreamEvent::Done { .. }
+            | ModelClientStreamEvent::ToolCallReady { .. }
+            | ModelClientStreamEvent::ReplaceContent { .. }
     )));
-    assert_eq!(
-        events
-            .iter()
-            .filter(|event| matches!(event, ModelClientStreamEvent::Done { .. }))
-            .count(),
-        1
-    );
 }
 
 #[tokio::test]
@@ -4489,21 +4802,18 @@ async fn openai_responses_malformed_sse_frame_loud_fails_without_terminal_commit
     let error = client
         .generate_stream(&request, &mut |event| events.push(event))
         .await
-        .expect_err("malformed SSE frames must exhaust the existing retry budget");
+        .expect_err("malformed SSE frames must stop the first request");
 
-    assert_eq!(
-        error.kind,
-        ModelClientErrorKind::ProviderResponseInterrupted
-    );
+    assert_eq!(error.kind, ModelClientErrorKind::InvalidResponse);
     assert_eq!(error.provider_code.as_deref(), Some("malformed_sse_frame"));
-    assert_eq!(error.provider_attempts, 2);
+    assert_eq!(error.provider_attempts, 1);
     assert!(!error.retryable);
     assert!(error.message.contains("wireApi=openai-responses"));
     assert!(error.message.contains("frameBytes="));
     assert!(error.message.contains("frameSha256=sha256:"));
     assert!(error.message.contains("jsonLine=1"));
     assert!(error.message.contains("jsonColumn="));
-    assert!(error.message.contains("attempt=2"));
+    assert!(error.message.contains("attempt=1"));
     assert!(!error.message.contains(r#"{"banana":"#));
     assert!(!events.iter().any(|event| matches!(
         event,
@@ -4512,7 +4822,7 @@ async fn openai_responses_malformed_sse_frame_loud_fails_without_terminal_commit
 }
 
 #[tokio::test]
-async fn anthropic_malformed_sse_frame_invalidates_attempt_and_replaces_partial_text() {
+async fn anthropic_malformed_sse_frame_terminates_without_retry() {
     let response = || {
         Ok(JsonHttpResponse {
             timings: None,
@@ -4543,22 +4853,17 @@ async fn anthropic_malformed_sse_frame_invalidates_attempt_and_replaces_partial_
     request.session_config.retry_backoff_ms = 0;
     let mut events = Vec::new();
 
-    let response = client
+    let error = client
         .generate_stream(&request, &mut |event| events.push(event))
         .await
-        .expect("second Anthropic SSE attempt should replace the malformed attempt");
-
-    assert_eq!(response.provider_attempts, 2);
-    assert_eq!(response.generate_result.content, "recovered");
-    assert!(events.iter().any(|event| matches!(
+        .expect_err("malformed protocol data is not a transient transport failure");
+    assert_eq!(error.kind, ModelClientErrorKind::InvalidResponse);
+    assert_eq!(error.provider_attempts, 1);
+    assert!(!error.retryable);
+    assert!(!events.iter().any(|event| matches!(
         event,
-        ModelClientStreamEvent::ReplaceContent { content } if content.is_empty()
+        ModelClientStreamEvent::Done { .. }
+            | ModelClientStreamEvent::ToolCallReady { .. }
+            | ModelClientStreamEvent::ReplaceContent { .. }
     )));
-    assert_eq!(
-        events
-            .iter()
-            .filter(|event| matches!(event, ModelClientStreamEvent::Done { .. }))
-            .count(),
-        1
-    );
 }

@@ -674,11 +674,18 @@ impl AsyncGenerateDriver for ContextOverflowTestDriver {
             let attempt = self.calls.fetch_add(1, Ordering::SeqCst);
             if attempt == 0 || self.always_overflow {
                 Err(GenerateDriverError {
+                    model_error_kind: Some(if self.code == "context_length_exceeded" {
+                        crate::model::ModelClientErrorKind::ContextOverflow
+                    } else {
+                        crate::model::ModelClientErrorKind::InvalidRequest
+                    }),
+                    model_request_id: None,
+                    model_prompt: None,
                     message: "context_length_exceeded".into(),
                     provider_code: Some(self.code.into()),
                     provider_attempts: 1,
                     partial_content: String::new(),
-                    truncated_tool_calls: Vec::new(),
+                    usage: None,
                 })
             } else {
                 TestPromptCompactionAsyncDriver
@@ -714,7 +721,7 @@ async fn query_loop_context_overflow_changes_context_once_then_succeeds_or_fails
     ) in [
         (true, false, false, "context_length_exceeded", 2, 1, true),
         (true, false, true, "context_length_exceeded", 2, 1, false),
-        (true, true, false, "context_length_exceeded", 1, 1, false),
+        (true, true, false, "context_length_exceeded", 1, 2, false),
         (true, false, false, "invalid_request_error", 1, 0, false),
         (false, false, false, "context_length_exceeded", 1, 0, false),
     ] {
@@ -768,21 +775,167 @@ async fn query_loop_context_overflow_changes_context_once_then_succeeds_or_fails
         );
         assert_eq!(driver.calls.load(Ordering::SeqCst), expected_calls);
         assert_eq!(driver.summaries.load(Ordering::SeqCst), expected_summaries);
-        if !seed_history {
+        if !seed_history || initial_compaction {
             assert!(result
+                .as_ref()
                 .unwrap_err()
                 .contains("model_context_overflow_compaction_did_not_change_context"));
         }
-        assert!(driver
-            .observed_inputs
-            .lock()
+        if repeated {
+            assert!(result
+                .as_ref()
+                .unwrap_err()
+                .contains("model_context_overflow_repeated"));
+        }
+        let requests = driver.observed_inputs.lock().unwrap();
+        if expected_calls == 2 {
+            assert_ne!(requests[0], requests[1]);
+        }
+        assert!(requests.iter().all(|messages| {
+            messages
+                .iter()
+                .any(|message| message == "Continue after overflow")
+        }));
+    }
+}
+
+#[tokio::test]
+async fn context_overflow_allowance_is_restored_for_the_same_run_from_the_failed_request_receipt() {
+    use crate::session::{reduce_events, AgentRunSessionState, SessionRecordType};
+    let session_id = "recovered-overflow-session";
+    let run_id = "run-that-already-used-reactive-compaction";
+    let mut state = AgentRunSessionState::new(session_id, run_id).unwrap();
+    let mut records =
+        crate::session::started_agent_run_records(session_id, "first", run_id, "continue", 1)
             .unwrap()
-            .iter()
-            .all(|messages| {
-                messages
-                    .iter()
-                    .any(|message| message == "Continue after overflow")
-            }));
+            .to_vec();
+    for event in &records {
+        state.record(event.clone()).unwrap();
+    }
+    let observed = ProviderTokenUsageV1 {
+        input_tokens: Some(16_352),
+        output_tokens: Some(32),
+        total_tokens: Some(16_384),
+        ..Default::default()
+    };
+    let first = state
+        .context_overflow_usage_record("first", "model_request:before-compaction", &observed, 2)
+        .unwrap()
+        .unwrap();
+    assert_eq!(first.event.event_type, SessionRecordType::ProviderUsage);
+    assert!(state
+        .context_overflow_usage_record("first", "model_request:before-compaction", &observed, 3)
+        .unwrap()
+        .is_none());
+    let unknown = state
+        .context_overflow_usage_record(
+            "first",
+            "model_request:repeat",
+            &ProviderTokenUsageV1::default(),
+            3,
+        )
+        .unwrap()
+        .unwrap();
+    assert!(unknown.event.payload["usage"].is_null());
+    records.push(first.event);
+    records.push(unknown.event);
+    records.push(
+        state
+            .provider_usage_record(
+                "first",
+                &ProviderTokenUsageV1 {
+                    input_tokens: Some(32),
+                    output_tokens: Some(8),
+                    total_tokens: Some(40),
+                    ..Default::default()
+                },
+                4,
+            )
+            .unwrap()
+            .unwrap()
+            .event,
+    );
+    let projected = reduce_events(session_id, records.iter()).unwrap();
+    let usage = projected.provider_usage().expect("combined metered usage");
+    assert_eq!(usage.latest.output_tokens, Some(8));
+    assert_eq!(usage.session.output_tokens, Some(40));
+    assert_eq!(state.reported_output_tokens(), Some(40));
+
+    let mut older_snapshot = model_prompt_compaction_session(session_id);
+    state
+        .restore_context_overflow_allowance(&mut older_snapshot)
+        .unwrap();
+    assert_eq!(
+        older_snapshot
+            .metadata
+            .get(crate::runtime::keys::metadata::CONTEXT_OVERFLOW_RUN_ID)
+            .map(String::as_str),
+        Some(run_id)
+    );
+
+    let recovered =
+        crate::session::recovery::recover_session_records(session_id, &records).unwrap();
+    let store = AgentRuntimeTestStore::new();
+    let mut history = model_prompt_compaction_session(session_id);
+    history.metadata.extend(recovered.snapshot.metadata);
+    SessionManager::new(store.clone())
+        .save_session(&history)
+        .unwrap();
+    let engine = AgentRuntime::new_for_test(store, AgentRuntimeConfig::default());
+    for (current_run, expected_calls, expected_summaries) in
+        [(run_id, 1, 0), ("new-user-run", 2, 1)]
+    {
+        let driver = ContextOverflowTestDriver {
+            calls: AtomicUsize::new(0),
+            summaries: AtomicUsize::new(0),
+            always_overflow: false,
+            code: "context_length_exceeded",
+            observed_inputs: Mutex::new(Vec::new()),
+        };
+        let mut events = Vec::new();
+        let result = engine
+            .process_turn_loop_with_async_driver_and_sink_cancellable(
+                AgentRunRequest {
+                    session_id: session_id.into(),
+                    initial_turn_id: format!("turn:{current_run}"),
+                    initial_input: AgentRunInitialInput::UserMessage("continue".into()),
+                    agent_run_identity: Some(RuntimeAgentRunIdentityV1 {
+                        agent_run_id: current_run.into(),
+                        execution_id: format!("execution:{current_run}"),
+                        authorization_digest: format!("sha256:{}", "a".repeat(64)),
+                    }),
+                    runtime_scope: PromptCompactionScopeV1::main(),
+                    resume_from_turn_id: None,
+                    auto_continue_after_resume_wait: None,
+                },
+                &driver,
+                Some(&mut |event| events.push(event)),
+                None,
+                None,
+                None,
+                None,
+            )
+            .await;
+        assert_eq!(
+            driver.calls.load(Ordering::SeqCst),
+            expected_calls,
+            "{result:?}"
+        );
+        assert_eq!(driver.summaries.load(Ordering::SeqCst), expected_summaries);
+        if current_run == run_id {
+            assert!(result
+                .unwrap_err()
+                .contains("model_context_overflow_repeated"));
+            assert!(events
+                .iter()
+                .any(|event| matches!(event, TurnUpdate::RuntimeError {
+                reason, retryable: false, ..
+            } if reason == "context_length_exceeded")));
+        } else {
+            assert!(result.is_ok(), "{result:?}");
+            let requests = driver.observed_inputs.lock().unwrap();
+            assert_ne!(requests[0], requests[1]);
+        }
     }
 }
 

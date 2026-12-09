@@ -1882,6 +1882,9 @@ fn execute_agent_run(
             == "perRun"
         && agent_run_start.authorization.execution_policy.is_none()
         && sequence_guard(&session_record_sequence)?.has_model_request_without_recovery_checkpoint()
+        && SessionManager::new(store.as_ref().clone())
+            .load_session(&agent_run_start.authorization.session_id)?
+            .is_none_or(|snapshot| snapshot.completed_turn.is_none())
     {
         // The previous owner may already have sent the request. There is no
         // checkpoint from which to resume it or evidence authorizing a replay.
@@ -2629,17 +2632,21 @@ fn execute_agent_run(
         lease_owner: lifecycle_lease_owner.clone(),
     };
     let workspace_input_upper_bound_bytes = workspace_input_upper_bound_bytes(&agent_run_start)?;
-    if let Some((_, checkpoint)) = recovery_checkpoint.as_ref() {
-        restore_runtime_state_from_recovery_checkpoint(
-            job_store.as_ref(),
-            store.as_ref(),
-            checkpoint,
-        )?;
-    }
+    // This marker was persisted with the sealed answer. An older execution
+    // checkpoint must not roll back completed model work.
     let completed_projection = agent_runtime.load_completed_turn_projection(
         agent_run_start.authorization.session_id.as_str(),
         &agent_run_identity,
     )?;
+    if let (None, Some((_, checkpoint))) = (&completed_projection, recovery_checkpoint.as_ref()) {
+        let sequence = sequence_guard(&session_record_sequence)?.clone();
+        restore_runtime_state_from_recovery_checkpoint(
+            job_store.as_ref(),
+            store.as_ref(),
+            checkpoint,
+            &sequence,
+        )?;
+    }
     let completing_recovery = completed_projection.is_some();
     let workspace_restore_started = Instant::now();
     let workspace_resolution = match if docker_execution.is_hot_reuse() {
@@ -3479,15 +3486,30 @@ fn execute_agent_run(
                 }
                 ToolSafePoint::ProviderUsage {
                     turn_id,
+                    context_overflow_request_id,
                     usage,
                     recorded_at_ms,
-                } => provider_usage_session_records(
-                    &agent_run_start,
-                    turn_id.as_str(),
-                    &usage,
-                    &mut committed_sequence,
-                    recorded_at_ms,
-                )?,
+                } => {
+                    if let Some(request_id) = context_overflow_request_id {
+                        committed_sequence
+                            .context_overflow_usage_record(
+                                &turn_id,
+                                &request_id,
+                                &usage,
+                                recorded_at_ms,
+                            )?
+                            .into_iter()
+                            .collect()
+                    } else {
+                        provider_usage_session_records(
+                            &agent_run_start,
+                            &turn_id,
+                            &usage,
+                            &mut committed_sequence,
+                            recorded_at_ms,
+                        )?
+                    }
+                }
                 ToolSafePoint::DurableToolCall {
                     session_id,
                     turn_id,
@@ -4100,15 +4122,6 @@ fn execute_agent_run(
                 AgentRunStop::RuntimeJobWait | AgentRunStop::QuestionWait
             ) =>
         {
-            append_assistant_progress_records(
-                &runtime,
-                &session_log,
-                &agent_run_start,
-                &mut *sequence_guard(&session_record_sequence)?,
-                &*assistant_text_guard(&assistant_text)?,
-                &terminal_lease_fence,
-                &mut *session_stream_guard(&session_stream)?,
-            )?;
             {
                 let turn = response
                     .last_turn
@@ -4157,13 +4170,13 @@ fn execute_agent_run(
                     &terminal_lease_fence,
                 );
             }
-            let mut completed_sequence = sequence_guard(&session_record_sequence)?.clone();
-            let completed_events = match completed_session_records(
+            let mut prepared_sequence = sequence_guard(&session_record_sequence)?.clone();
+            let prepared_events = match pending_completion_session_records(
                 &agent_run_start,
                 Some(resolved_inputs.as_ref()),
                 &*assistant_text_guard(&assistant_text)?,
                 &response,
-                &mut completed_sequence,
+                &mut prepared_sequence,
                 now_ms()?,
             ) {
                 Ok(events) => events,
@@ -4181,23 +4194,31 @@ fn execute_agent_run(
                     );
                 }
             };
-            if let Err(error) = agent_runtime.prepare_completed_turn_projection(
+            let final_turn = response
+                .last_turn
+                .as_ref()
+                .ok_or("completed AgentRun has no final Session snapshot")?;
+            let projection = centaeris_core::runtime::completed_turn_projection_from_result(
                 agent_run_start.authorization.session_id.as_str(),
                 &agent_run_identity,
                 &response,
-            ) {
-                return commit_failed_agent_run(
-                    &runtime,
-                    &session_log,
-                    &agent_run_start,
-                    &mut *sequence_guard(&session_record_sequence)?,
-                    &mut *session_stream_guard(&session_stream)?,
-                    error.as_str(),
-                    "completed_projection_prepare_failed",
-                    &*assistant_text_guard(&assistant_text)?,
-                    &terminal_lease_fence,
-                );
-            }
+            )?;
+            let mut prepared_snapshot = final_turn.session_snapshot.clone();
+            prepared_snapshot.completed_turn = Some(projection);
+            // A workspace commit can succeed without returning a receipt. Publish its
+            // recovery marker and exact reply together before asking the Host to commit.
+            let receipt = session_log.append_prepared_completion_with_source_snapshot(
+                &agent_run_start.agent_run_id,
+                &prepared_events,
+                &terminal_lease_fence,
+                prepared_snapshot,
+            )?;
+            accept_session_commit(
+                &mut prepared_sequence,
+                &mut *session_stream_guard(&session_stream)?,
+                &receipt,
+            )?;
+            *sequence_guard(&session_record_sequence)? = prepared_sequence;
             let final_workspace_generation =
                 observed_workspace_generation(docker_execution.as_ref());
             if !workspace_generations_match(
@@ -4218,31 +4239,6 @@ fn execute_agent_run(
                         | SessionWorkspaceCommitOutcome::ProtectionDeferred,
                     ) => {}
                     Ok(SessionWorkspaceCommitOutcome::Pending) => {
-                        let mut pending_sequence =
-                            sequence_guard(&session_record_sequence)?.clone();
-                        let prefix = pending_completion_session_records(
-                            &agent_run_start,
-                            Some(resolved_inputs.as_ref()),
-                            &*assistant_text_guard(&assistant_text)?,
-                            &response,
-                            &mut pending_sequence,
-                            now_ms()?,
-                        )?;
-                        if !prefix.is_empty() {
-                            let receipt = append_agent_run_session_records(
-                                &runtime,
-                                &session_log,
-                                &agent_run_start,
-                                &prefix,
-                                &terminal_lease_fence,
-                            )?;
-                            accept_session_commit(
-                                &mut pending_sequence,
-                                &mut *session_stream_guard(&session_stream)?,
-                                &receipt,
-                            )?;
-                            *sequence_guard(&session_record_sequence)? = pending_sequence;
-                        }
                         return Ok(AgentRunStepOutcome {
                             retry_at_ms: None,
                             disposition: "waiting",
@@ -4274,13 +4270,15 @@ fn execute_agent_run(
                 .last_turn
                 .ok_or("completed AgentRun has no final Session snapshot")?
                 .session_snapshot;
+            let mut completed_sequence = sequence_guard(&session_record_sequence)?.clone();
+            let terminal_events =
+                completed_terminal_records(&agent_run_start, &mut completed_sequence, now_ms()?)?;
             let receipt = session_log.append_terminal_with_source_snapshot(
                 &agent_run_start.agent_run_id,
-                &completed_events,
+                &terminal_events,
                 &terminal_lease_fence,
                 final_snapshot,
             )?;
-            let mut completed_sequence = sequence_guard(&session_record_sequence)?.clone();
             accept_session_commit(
                 &mut completed_sequence,
                 &mut *session_stream_guard(&session_stream)?,
@@ -4509,11 +4507,7 @@ impl AssistantTextProjection {
         if self.responses.last().is_some_and(|response| !response.done) {
             return Err("model request started before the previous response completed".to_string());
         }
-        // Tool-bearing responses never produce assistant records. Their facts
-        // are committed separately; keep only the current live-text scratch.
-        // Plain text may still await delivery (including output-limit prefixes).
-        self.responses
-            .retain(|response| !response.done || !response.has_tool_call);
+        self.responses.clear();
         self.responses.push(AssistantResponse {
             turn_id,
             text: initial_content,
@@ -4759,7 +4753,7 @@ fn interrupted_session_records(
     if assistant_text
         .responses
         .iter()
-        .any(|response| !response.text.trim().is_empty())
+        .any(|response| !response.text.is_empty())
     {
         events.extend(assistant_session_records(
             agent_run_start,
@@ -5198,36 +5192,6 @@ fn commit_new_user_turn_admission(
     ))
 }
 
-fn append_assistant_progress_records(
-    runtime: &tokio::runtime::Runtime,
-    session_log: &PostgresSessionLog,
-    agent_run_start: &AgentRunStart,
-    sequence: &mut AgentRunSessionState,
-    assistant_text: &AssistantTextProjection,
-    lease_fence: &RuntimeJobLeaseFence,
-    stream: &mut Option<TransientAgentRunStream>,
-) -> Result<(), String> {
-    let mut committed_sequence = sequence.clone();
-    let events = assistant_session_records(
-        agent_run_start,
-        assistant_text,
-        None,
-        &mut committed_sequence,
-        now_ms()?,
-    )?;
-    if !events.is_empty() {
-        let receipt =
-            runtime.block_on(session_log.append_session_records_with_runtime_job_lease(
-                agent_run_start.agent_run_id.as_str(),
-                events.as_slice(),
-                lease_fence,
-            ))?;
-        accept_session_commit(&mut committed_sequence, stream, &receipt)?;
-    }
-    *sequence = committed_sequence;
-    Ok(())
-}
-
 fn started_session_records(
     agent_run_start: &AgentRunStart,
     sequence: &mut AgentRunSessionState,
@@ -5352,6 +5316,9 @@ fn pending_completion_session_records(
     sequence: &mut AgentRunSessionState,
     created_at_ms: i64,
 ) -> Result<Vec<SequencedSessionRecord>, String> {
+    if assistant_text.terminal_text().trim().is_empty() {
+        return Err("final assistant text is required".to_string());
+    }
     let mut records = tool_session_records(
         agent_run_start,
         resolved_inputs,
@@ -5369,6 +5336,7 @@ fn pending_completion_session_records(
     Ok(records)
 }
 
+#[cfg(test)]
 fn completed_session_records(
     agent_run_start: &AgentRunStart,
     resolved_inputs: Option<&ResolvedInputState>,
@@ -5377,23 +5345,28 @@ fn completed_session_records(
     sequence: &mut AgentRunSessionState,
     created_at_ms: i64,
 ) -> Result<Vec<SequencedSessionRecord>, String> {
-    if assistant_text.terminal_text().trim().is_empty() {
-        return Err("final assistant text is required".to_string());
-    }
-    let mut events = tool_session_records(
+    let mut events = pending_completion_session_records(
         agent_run_start,
         resolved_inputs,
+        assistant_text,
         response,
         sequence,
         created_at_ms,
     )?;
-    events.extend(assistant_session_records(
+    events.extend(completed_terminal_records(
         agent_run_start,
-        assistant_text,
-        Some("done"),
         sequence,
         created_at_ms,
     )?);
+    Ok(events)
+}
+
+fn completed_terminal_records(
+    agent_run_start: &AgentRunStart,
+    sequence: &mut AgentRunSessionState,
+    created_at_ms: i64,
+) -> Result<Vec<SequencedSessionRecord>, String> {
+    let mut events = Vec::new();
     if let Some(event) = end_active_execution(
         sequence,
         agent_run_start.agent_run_id.as_str(),
@@ -5476,6 +5449,7 @@ fn execution_environment_was_lost(error: &str) -> bool {
 
 fn provider_response_was_interrupted(error: &str) -> bool {
     error.contains("kind=provider_response_interrupted")
+        && centaeris_core::runtime::terminal_provider_reason(error).is_none()
         && api_model_client::hosted_model_failure(error).is_none()
 }
 
@@ -5521,12 +5495,10 @@ fn public_agent_failure_reason<'a>(internal_error: &'a str, transition_reason: &
         }
         _ => {}
     }
-    if api_model_client::hosted_model_failure(internal_error).is_some()
-        || matches!(
-            internal_error,
-            "completion_tool_delivery_required" | "completion_delivery_repair_prompt_too_large"
-        )
-    {
+    if let Some(reason) = centaeris_core::runtime::terminal_provider_reason(internal_error) {
+        return reason;
+    }
+    if api_model_client::hosted_model_failure(internal_error).is_some() {
         internal_error
     } else {
         transition_reason
@@ -5566,6 +5538,11 @@ fn failed_session_records(
             "execution_input_unknown" => Some("The task was started, but input delivery is unconfirmed. Do not repeat the operation.".into()),
             "execution_query_unknown" => Some("Task execution result could not be confirmed. Do not repeat the operation.".into()),
             "execution_output_unavailable" => Some("Task output is unavailable. The command must not be repeated automatically.".into()),
+            "context_length_exceeded" => Some("The model context is full and could not be reduced enough to continue.".into()),
+            "incomplete_output_token_limit" => Some("The model reached its output limit.".into()),
+            "empty_final_response" => Some("The model finished without an answer or tool call.".into()),
+            "provider_response_invalid" => Some("The model returned an invalid response.".into()),
+            "incomplete_response" => Some("The model ended its response before completing it.".into()),
             "workspace_snapshot_failed" => Some("The workspace could not be saved. Its execution environment is retained for recovery; completed commands must not be repeated automatically.".into()),
             _ => None,
         });
@@ -5573,7 +5550,7 @@ fn failed_session_records(
     if assistant_text
         .responses
         .iter()
-        .any(|response| !response.text.trim().is_empty())
+        .any(|response| !response.text.is_empty())
     {
         events.extend(assistant_session_records(
             agent_run_start,
@@ -5639,46 +5616,37 @@ fn assistant_session_records(
     sequence: &mut AgentRunSessionState,
     created_at_ms: i64,
 ) -> Result<Vec<SequencedSessionRecord>, String> {
-    if !matches!(terminal_status, None | Some("done") | Some("error")) {
-        return Err("assistant terminal status is unsupported".to_string());
-    }
-    let last_index = assistant_text.responses.len().checked_sub(1);
-    let artifact_refs = sequence.artifact_refs();
-    let mut events = Vec::new();
-    for (index, response) in assistant_text.responses.iter().enumerate() {
-        if response.has_tool_call {
-            continue;
-        }
-        let is_terminal = terminal_status.is_some() && Some(index) == last_index;
-        if !response.done && !is_terminal {
+    let Some(response) = assistant_text
+        .responses
+        .last()
+        .filter(|response| !response.has_tool_call && !response.text.is_empty())
+    else {
+        return Ok(Vec::new());
+    };
+    let status = match terminal_status {
+        Some("done") if response.done => "done",
+        Some("error") => "error",
+        _ => {
             return Err(format!(
                 "assistant response did not complete: {}",
                 response.turn_id
-            ));
+            ))
         }
-        if response.text.trim().is_empty() {
-            continue;
-        }
-        let message_id = assistant_message_id(response.turn_id.as_str());
-        if sequence.assistant_is_final(message_id.as_str()) {
-            continue;
-        }
-        let text = response.text.as_str();
-        if let Some(event) = sequence.assistant(
-            response.turn_id.as_str(),
-            text,
-            artifact_refs.clone(),
-            if is_terminal {
-                terminal_status.unwrap()
-            } else {
-                "done"
-            },
-            created_at_ms,
-        )? {
-            events.push(event);
-        }
+    };
+    let message_id = assistant_message_id(response.turn_id.as_str());
+    if sequence.assistant_is_final(message_id.as_str()) {
+        return Ok(Vec::new());
     }
-    Ok(events)
+    Ok(sequence
+        .assistant(
+            response.turn_id.as_str(),
+            response.text.as_str(),
+            sequence.artifact_refs(),
+            status,
+            created_at_ms,
+        )?
+        .into_iter()
+        .collect())
 }
 
 fn tool_session_records(
@@ -6010,19 +5978,22 @@ fn restore_runtime_state_from_recovery_checkpoint(
     job_store: &PostgresRuntimeStore,
     store: &RuntimeStoreActor,
     checkpoint: &RuntimeRecoveryCheckpointV1,
+    sequence: &AgentRunSessionState,
 ) -> Result<(), String> {
     if wait_recovery::WaitHandoff::is_wait_checkpoint(&checkpoint.checkpoint_id) {
-        let snapshot = job_store
+        let mut snapshot = job_store
             .load_wait_handoff(&checkpoint.checkpoint_id)?
             .ok_or("wait recovery attachment missing")?
             .validate(checkpoint)?;
+        sequence.restore_context_overflow_allowance(&mut snapshot)?;
         return centaeris_core::runtime::restore_wait_recovery_snapshot(store, &snapshot)
             .map(|_| ());
     }
     let session_sequence = i32::try_from(checkpoint.session_sequence)
         .map_err(|_| "recovery checkpoint Session sequence overflow".to_string())?;
-    let recovery =
+    let mut recovery =
         load_recovery_session_state(job_store, checkpoint.session_id.as_str(), session_sequence)?;
+    sequence.restore_context_overflow_allowance(&mut recovery.snapshot)?;
     SessionManager::new(store.clone())
         .save_recovered_session_owned(recovery.snapshot, recovery.retired_message_ids)
         .map(|_| ())
@@ -6282,10 +6253,10 @@ fn validate_completed_projection_session_log(
         let rows = client
             .query(
                 concat!(
-                "SELECT payload->>'modelMarkdown' FROM app_core_sessionevent ",
+                "SELECT payload #>> '{payload,modelMarkdown}' FROM app_core_sessionevent ",
                 "WHERE agent_run_id=$1 AND session_id=$2 AND payload->>'type'='assistant_message' ",
-                "AND payload->>'turnId'=$3 AND payload->>'messageId'=$4 ",
-                "AND payload->>'status'='done'",
+                "AND payload->>'turnId'=$3 AND payload #>> '{payload,messageId}'=$4 ",
+                "AND payload #>> '{payload,status}'='done'",
             ),
                 &[
                     &agent_run_start.agent_run_id,
@@ -7376,6 +7347,29 @@ mod tests {
             .is_empty(),
             "the pending prefix is idempotent"
         );
+
+        let completed = completed_terminal_records(&start, &mut sequence.clone(), 102).unwrap();
+        assert_eq!(completed[0].sequence, records[0].sequence + 1);
+        assert_eq!(
+            completed.last().unwrap().event.event_type,
+            SessionRecordType::AgentRunCompleted
+        );
+
+        let failed = failed_session_records(
+            &start,
+            "workspace_snapshot_failed",
+            &assistant,
+            &mut sequence,
+            102,
+        )
+        .unwrap();
+        assert_eq!(failed[0].sequence, records[0].sequence + 1);
+        assert!(failed
+            .iter()
+            .all(|record| record.event.event_type != SessionRecordType::AssistantMessage));
+        let terminal = &failed.last().unwrap().event;
+        assert_eq!(terminal.event_type, SessionRecordType::AgentRunFailed);
+        assert_eq!(terminal.payload["reasonType"], "workspace_snapshot_failed");
     }
 
     #[test]
@@ -7465,10 +7459,6 @@ mod tests {
             config.model_max_output_tokens,
             start.model_max_output_tokens
         );
-        assert!(config.required_completion_tool.is_none());
-        assert!(hosted_agent_runtime_config(&start)
-            .required_completion_tool
-            .is_none());
     }
 
     #[test]
@@ -8241,24 +8231,16 @@ mod tests {
     }
 
     #[test]
-    fn assistant_text_projection_keeps_undelivered_plain_text_while_retiring_tool_rounds() {
-        let mut projection = AssistantTextProjection::default();
-        projection
-            .begin_model_request("prefix".into(), "partial answer".into())
-            .unwrap();
-        projection.finish_model_request("prefix").unwrap();
-        for turn in ["tool-1", "tool-2"] {
-            projection
-                .begin_model_request(turn.into(), "tool-only scratch".repeat(1024))
-                .unwrap();
-            projection.mark_tool_call(turn).unwrap();
-            projection.finish_model_request(turn).unwrap();
-        }
-        projection
-            .begin_model_request("final".into(), "partial answer completed".into())
-            .unwrap();
-        projection.finish_model_request("final").unwrap();
+    fn assistant_text_projection_seals_only_the_current_plain_reply() {
         let start = agent_run_start();
+        let mut projection = assistant_projection("turn_1", "superseded draft");
+        projection
+            .begin_model_request("turn_1:2".into(), String::new())
+            .unwrap();
+        projection
+            .push_token("turn_1:2", "completed reply")
+            .unwrap();
+        projection.finish_model_request("turn_1:2").unwrap();
         let records = assistant_session_records(
             &start,
             &projection,
@@ -8267,38 +8249,49 @@ mod tests {
             10,
         )
         .unwrap();
-        assert_eq!(records.len(), 2);
-        assert_eq!(records[0].event.turn_id.as_deref(), Some("prefix"));
-        assert_eq!(records[0].event.payload["modelMarkdown"], "partial answer");
-        assert_eq!(records[1].event.turn_id.as_deref(), Some("final"));
-        assert_eq!(
-            records[1].event.payload["modelMarkdown"],
-            "partial answer completed"
-        );
-        assert_eq!(projection.terminal_text(), "partial answer completed");
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].event.turn_id.as_deref(), Some("turn_1:2"));
+        assert_eq!(records[0].event.payload["modelMarkdown"], "completed reply");
+        assert_eq!(records[0].event.payload["status"], "done");
     }
 
     #[test]
-    fn assistant_text_projection_carries_output_limit_prefix_into_recovery_request() {
-        let mut projection = AssistantTextProjection::default();
+    fn assistant_text_projection_seals_capped_prefix_once_with_terminal_failure() {
+        let start = agent_run_start();
+        let mut sequence = agent_run_session_state(&start);
+        let mut records = started_session_records(&start, &mut sequence, 1).unwrap();
+        let mut projection = assistant_projection("turn_1", "tool-bearing draft");
+        projection.mark_tool_call("turn_1").unwrap();
         projection
-            .begin_model_request("turn_1".to_string(), String::new())
-            .expect("capped request");
-        projection.push_token("turn_1", "partial").expect("partial");
+            .begin_model_request("turn_1:2".into(), String::new())
+            .unwrap();
         projection
-            .finish_model_request("turn_1")
-            .expect("capped boundary");
-        projection
-            .begin_model_request("turn_1:2".to_string(), "partial".to_string())
-            .expect("recovery request");
-        projection
-            .push_token("turn_1:2", " complete")
-            .expect("recovery suffix");
-        projection
-            .finish_model_request("turn_1:2")
-            .expect("recovery done");
-
-        assert_eq!(projection.terminal_text(), "partial complete");
+            .push_token("turn_1:2", "\nvisible prefix  \n")
+            .unwrap();
+        projection.finish_model_request("turn_1:2").unwrap();
+        let error = "model_client_error(kind=provider_response_interrupted,retryable=false,providerCode=incomplete_output_token_limit,providerAttempts=1): output capped";
+        assert!(!provider_response_was_interrupted(error));
+        let reason = public_agent_failure_reason(error, "core_run_failed");
+        assert_eq!(reason, "incomplete_output_token_limit");
+        let terminal =
+            failed_session_records(&start, reason, &projection, &mut sequence, 2).unwrap();
+        assert_eq!(
+            terminal
+                .iter()
+                .filter(|record| record.event.event_type == SessionRecordType::AssistantMessage)
+                .count(),
+            1
+        );
+        assert_eq!(terminal.last().unwrap().event.payload["reasonType"], reason);
+        records.extend(terminal);
+        let projection = centaeris_core::session::reduce_events(
+            &start.authorization.session_id,
+            records.iter().map(|record| &record.event),
+        )
+        .unwrap();
+        let reply = &projection.messages["message:turn_1:2:assistant"];
+        assert_eq!(reply.text, "\nvisible prefix  \n");
+        assert_eq!(reply.status.as_deref(), Some("error"));
     }
 
     #[test]
@@ -9323,8 +9316,7 @@ mod tests {
             false,
         ).with_provider_attempts(2);
         let error: String =
-            centaeris_core::runtime::GenerateDriverError::from_model_client(error, String::new())
-                .into();
+            centaeris_core::runtime::GenerateDriverError::from_model_client(error).into();
         assert!(!provider_response_was_interrupted(&error));
         let records = failed_session_records(
             &start,
@@ -9346,24 +9338,7 @@ mod tests {
     }
 
     #[test]
-    fn completion_delivery_failures_retain_explicit_code_in_public_failed_event() {
-        for code in [
-            "completion_tool_delivery_required",
-            "completion_delivery_repair_prompt_too_large",
-        ] {
-            let start = agent_run_start();
-            let mut state = agent_run_session_state(&start);
-            started_session_records(&start, &mut state, 1).unwrap();
-            let events = failed_session_records(
-                &start,
-                public_agent_failure_reason(code, "core_run_failed"),
-                &AssistantTextProjection::default(),
-                &mut state,
-                2,
-            )
-            .unwrap();
-            assert_eq!(events.last().unwrap().event.payload["reasonType"], code);
-        }
+    fn core_failure_does_not_expose_arbitrary_internal_text() {
         assert_eq!(
             public_agent_failure_reason("private arbitrary internal text", "core_run_failed"),
             "core_run_failed"

@@ -839,6 +839,7 @@
     ],
     "expectedReasoning": " inspect \nnext\n",
     "invalid": false,
+    "terminalReason": "empty_final_response",
     "expectedText": "",
     "expectedToolCount": 0
   },
@@ -1087,6 +1088,7 @@
     ],
     "expectedReasoning": " inspect \nnext\n",
     "invalid": false,
+    "terminalReason": "empty_final_response",
     "expectedText": "",
     "expectedToolCount": 0,
     "livePrefix": " inspect "
