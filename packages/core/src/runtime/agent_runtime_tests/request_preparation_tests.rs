@@ -861,6 +861,18 @@ async fn context_overflow_allowance_is_restored_for_the_same_run_from_the_failed
     assert_eq!(usage.session.output_tokens, Some(40));
     assert_eq!(state.reported_output_tokens(), Some(40));
 
+    let mut older_snapshot = model_prompt_compaction_session(session_id);
+    state
+        .restore_context_overflow_allowance(&mut older_snapshot)
+        .unwrap();
+    assert_eq!(
+        older_snapshot
+            .metadata
+            .get(crate::runtime::keys::metadata::CONTEXT_OVERFLOW_RUN_ID)
+            .map(String::as_str),
+        Some(run_id)
+    );
+
     let recovered =
         crate::session::recovery::recover_session_records(session_id, &records).unwrap();
     let store = AgentRuntimeTestStore::new();

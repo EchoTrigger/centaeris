@@ -620,6 +620,24 @@ impl AgentRunSessionState {
         self.provider_usages.get(turn_id)
     }
 
+    /// Retains the current Run's spent overflow recovery allowance when a
+    /// workspace rollback reconstructs an older Session snapshot.
+    pub fn restore_context_overflow_allowance(
+        &self,
+        snapshot: &mut crate::session::state::SessionStateSnapshot,
+    ) -> Result<(), String> {
+        if snapshot.session_id != self.session_id {
+            return Err("context overflow recovery Session does not match the Run".into());
+        }
+        if !self.overflow_usage_by_request.is_empty() {
+            snapshot.metadata.insert(
+                crate::runtime::keys::metadata::CONTEXT_OVERFLOW_RUN_ID.into(),
+                self.agent_run_id.clone(),
+            );
+        }
+        Ok(())
+    }
+
     pub fn reported_output_tokens(&self) -> Option<u64> {
         self.provider_usages
             .values()

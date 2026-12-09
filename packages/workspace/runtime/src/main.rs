@@ -2632,17 +2632,21 @@ fn execute_agent_run(
         lease_owner: lifecycle_lease_owner.clone(),
     };
     let workspace_input_upper_bound_bytes = workspace_input_upper_bound_bytes(&agent_run_start)?;
-    if let Some((_, checkpoint)) = recovery_checkpoint.as_ref() {
-        restore_runtime_state_from_recovery_checkpoint(
-            job_store.as_ref(),
-            store.as_ref(),
-            checkpoint,
-        )?;
-    }
+    // This marker was persisted with the sealed answer. An older execution
+    // checkpoint must not roll back completed model work.
     let completed_projection = agent_runtime.load_completed_turn_projection(
         agent_run_start.authorization.session_id.as_str(),
         &agent_run_identity,
     )?;
+    if let (None, Some((_, checkpoint))) = (&completed_projection, recovery_checkpoint.as_ref()) {
+        let sequence = sequence_guard(&session_record_sequence)?.clone();
+        restore_runtime_state_from_recovery_checkpoint(
+            job_store.as_ref(),
+            store.as_ref(),
+            checkpoint,
+            &sequence,
+        )?;
+    }
     let completing_recovery = completed_projection.is_some();
     let workspace_restore_started = Instant::now();
     let workspace_resolution = match if docker_execution.is_hot_reuse() {
@@ -5974,19 +5978,22 @@ fn restore_runtime_state_from_recovery_checkpoint(
     job_store: &PostgresRuntimeStore,
     store: &RuntimeStoreActor,
     checkpoint: &RuntimeRecoveryCheckpointV1,
+    sequence: &AgentRunSessionState,
 ) -> Result<(), String> {
     if wait_recovery::WaitHandoff::is_wait_checkpoint(&checkpoint.checkpoint_id) {
-        let snapshot = job_store
+        let mut snapshot = job_store
             .load_wait_handoff(&checkpoint.checkpoint_id)?
             .ok_or("wait recovery attachment missing")?
             .validate(checkpoint)?;
+        sequence.restore_context_overflow_allowance(&mut snapshot)?;
         return centaeris_core::runtime::restore_wait_recovery_snapshot(store, &snapshot)
             .map(|_| ());
     }
     let session_sequence = i32::try_from(checkpoint.session_sequence)
         .map_err(|_| "recovery checkpoint Session sequence overflow".to_string())?;
-    let recovery =
+    let mut recovery =
         load_recovery_session_state(job_store, checkpoint.session_id.as_str(), session_sequence)?;
+    sequence.restore_context_overflow_allowance(&mut recovery.snapshot)?;
     SessionManager::new(store.clone())
         .save_recovered_session_owned(recovery.snapshot, recovery.retired_message_ids)
         .map(|_| ())
