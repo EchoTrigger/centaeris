@@ -491,35 +491,25 @@ impl ApiModelClient {
                 }
             };
             let frames = decoder.push(chunk.as_ref()).map_err(|message| {
-                ModelClientError::new(
-                    ModelClientErrorKind::ProviderResponseInterrupted,
-                    format!("api model stream {message}"),
-                    false,
-                )
+                ModelClientError::invalid_response(format!("api model stream {message}"))
             })?;
             for data in frames {
                 let event =
                     serde_json::from_str::<serde_json::Value>(data.as_str()).map_err(|error| {
-                        ModelClientError::new(
-                            ModelClientErrorKind::ProviderResponseInterrupted,
-                            format!("decode api model stream event failed: {error}"),
-                            false,
-                        )
+                        ModelClientError::invalid_response(format!(
+                            "decode api model stream event failed: {error}"
+                        ))
                     })?;
                 if terminal_received {
-                    return Err(ModelClientError::new(
-                        ModelClientErrorKind::ProviderResponseInterrupted,
+                    return Err(ModelClientError::invalid_response(
                         "api model stream emitted an event after result",
-                        false,
                     ));
                 }
                 if event.get("schema").and_then(serde_json::Value::as_str)
                     != Some("api.model.stream.v1")
                 {
-                    return Err(ModelClientError::new(
-                        ModelClientErrorKind::ProviderResponseInterrupted,
+                    return Err(ModelClientError::invalid_response(
                         "api model stream schema mismatch",
-                        false,
                     ));
                 }
                 match event.get("type").and_then(serde_json::Value::as_str) {
@@ -527,7 +517,7 @@ impl ApiModelClient {
                         let failure = serde_json::from_value::<ModelStreamFailure>(event).map_err(
                             |error| {
                                 ModelClientError::new(
-                                    ModelClientErrorKind::Provider,
+                                    ModelClientErrorKind::InvalidResponse,
                                     format!("invalid api model failure: {error}"),
                                     false,
                                 )
@@ -539,21 +529,15 @@ impl ApiModelClient {
                     }
                     Some("reasoning") => {
                         if event.as_object().is_none_or(|fields| fields.len() != 3) {
-                            return Err(ModelClientError::new(
-                                ModelClientErrorKind::ProviderResponseInterrupted,
+                            return Err(ModelClientError::invalid_response(
                                 "api reasoning fields mismatch",
-                                false,
                             ));
                         }
                         let text = event
                             .get("text")
                             .and_then(serde_json::Value::as_str)
                             .ok_or_else(|| {
-                                ModelClientError::new(
-                                    ModelClientErrorKind::ProviderResponseInterrupted,
-                                    "api reasoning text is invalid",
-                                    false,
-                                )
+                                ModelClientError::invalid_response("api reasoning text is invalid")
                             })?;
                         observation.first_event();
                         sink(ModelClientStreamEvent::Reasoning {
@@ -565,10 +549,8 @@ impl ApiModelClient {
                             .get("delta")
                             .and_then(serde_json::Value::as_str)
                             .ok_or_else(|| {
-                                ModelClientError::new(
-                                    ModelClientErrorKind::ProviderResponseInterrupted,
+                                ModelClientError::invalid_response(
                                     "api model stream delta is missing",
-                                    false,
                                 )
                             })?;
                         observation.first_event();
@@ -585,21 +567,17 @@ impl ApiModelClient {
                         fields.remove("type");
                         result = Some(serde_json::from_value::<ModelRunResponse>(event).map_err(
                             |error| {
-                                ModelClientError::new(
-                                    ModelClientErrorKind::ProviderResponseInterrupted,
-                                    format!("decode api model stream result failed: {error}"),
-                                    false,
-                                )
+                                ModelClientError::invalid_response(format!(
+                                    "decode api model stream result failed: {error}"
+                                ))
                             },
                         )?);
                         observation.first_event();
                         terminal_received = true;
                     }
                     _ => {
-                        return Err(ModelClientError::new(
-                            ModelClientErrorKind::ProviderResponseInterrupted,
+                        return Err(ModelClientError::invalid_response(
                             "api model stream event type is unsupported",
-                            false,
                         ));
                     }
                 }
@@ -618,10 +596,8 @@ impl ApiModelClient {
             )
         })?;
         if payload.text != streamed_text {
-            return Err(ModelClientError::new(
-                ModelClientErrorKind::ProviderResponseInterrupted,
+            return Err(ModelClientError::invalid_response(
                 "api model stream text/result mismatch",
-                false,
             ));
         }
         let response = model_response(payload)?;
@@ -1029,18 +1005,18 @@ fn hosted_model_error(failure: ModelStreamFailure) -> Result<ModelClientError, M
         return Ok(shared_material_context_denied(0));
     }
     let (kind, retryable) = match failure.reason_type.as_str() {
-        "incomplete_output_token_limit" | "incomplete_response" => {
-            (ModelClientErrorKind::ProviderResponseInterrupted, false)
-        }
-        "provider_stream_interrupted" | "provider_response_invalid" | "empty_final_response" => {
-            (ModelClientErrorKind::ProviderResponseInterrupted, true)
-        }
+        "incomplete_output_token_limit" => (ModelClientErrorKind::OutputTokenLimit, false),
+        "incomplete_response" => (ModelClientErrorKind::IncompleteResponse, false),
+        "empty_final_response" => (ModelClientErrorKind::EmptyFinalResponse, false),
+        "provider_response_invalid" => (ModelClientErrorKind::InvalidResponse, false),
+        "provider_stream_interrupted" => (ModelClientErrorKind::ProviderResponseInterrupted, true),
         "provider_timeout" => (ModelClientErrorKind::Timeout, true),
         "provider_request_rejected" if failure.http_status == Some(408) => {
             (ModelClientErrorKind::Timeout, true)
         }
         "provider_unreachable" => (ModelClientErrorKind::Network, true),
         "provider_rate_limited" => (ModelClientErrorKind::ProviderBusyOrRateLimited, true),
+        "insufficient_system_resource" => (ModelClientErrorKind::ProviderUnavailable, true),
         "provider_unavailable" if failure.http_status.is_some_and(|status| status >= 500) => {
             (ModelClientErrorKind::ProviderUnavailable, true)
         }
@@ -1102,7 +1078,26 @@ fn model_response(payload: ModelRunResponse) -> Result<ModelClientResponse, Mode
             args_json: call.args_json,
         })
         .collect::<Vec<_>>();
-    validate_provider_tool_call_arguments("api.model.run.v1", &tool_calls)?;
+    let usage = payload
+        .usage
+        .as_ref()
+        .map(ModelRunUsage::observed)
+        .unwrap_or_default();
+    validate_provider_tool_call_arguments("api.model.run.v1", &tool_calls).map_err(
+        |mut error| {
+            if usage.has_values() {
+                error.usage = Some(Box::new(usage.clone()));
+            }
+            error
+        },
+    )?;
+    if payload.text.trim().is_empty() && tool_calls.is_empty() {
+        let mut error = ModelClientError::empty_final_response();
+        if usage.has_values() {
+            error.usage = Some(Box::new(usage));
+        }
+        return Err(error);
+    }
     Ok(ModelClientResponse {
         request_timings: None,
         generate_result: GenerateResult {
@@ -1166,9 +1161,24 @@ struct ModelRunToolCall {
 #[serde(rename_all = "snake_case")]
 struct ModelRunUsage {
     prompt_tokens: Option<i64>,
+    completion_tokens: Option<i64>,
     total_tokens: Option<i64>,
     prompt_cache_hit_tokens: Option<i64>,
     prompt_cache_miss_tokens: Option<i64>,
+}
+
+impl ModelRunUsage {
+    fn observed(&self) -> centaeris_core::runtime::contracts::ProviderTokenUsageV1 {
+        let count = |value: Option<i64>| value.and_then(|value| u64::try_from(value).ok());
+        centaeris_core::runtime::contracts::ProviderTokenUsageV1 {
+            input_tokens: count(self.prompt_tokens),
+            output_tokens: count(self.completion_tokens)
+                .or_else(|| count(self.total_tokens)?.checked_sub(count(self.prompt_tokens)?)),
+            total_tokens: count(self.total_tokens),
+            prompt_cache_hit_tokens: count(self.prompt_cache_hit_tokens),
+            prompt_cache_miss_tokens: count(self.prompt_cache_miss_tokens),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1343,57 +1353,65 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn api_empty_final_retries_the_original_request_and_stops_at_existing_limit() {
+    async fn api_terminal_empty_and_malformed_responses_preserve_usage_without_resampling() {
         for streaming in [false, true] {
-            for recover in [false, true] {
+            for (reason, kind) in [
+                (
+                    "empty_final_response",
+                    ModelClientErrorKind::EmptyFinalResponse,
+                ),
+                (
+                    "provider_response_invalid",
+                    ModelClientErrorKind::InvalidResponse,
+                ),
+            ] {
                 let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
                 let address = listener.local_addr().unwrap();
                 let server = tokio::spawn(async move {
-                    for attempt in 0..2 {
-                        let (mut stream, _) = listener.accept().await.unwrap();
-                        read_http_request(&mut stream).await;
-                        let success = recover && attempt == 1;
-                        let (status, content_type, body) = if streaming {
-                            (
-                                "200 OK",
-                                "text/event-stream",
-                                if success {
-                                    "data: {\"schema\":\"api.model.stream.v1\",\"type\":\"delta\",\"delta\":\"answer\"}\n\ndata: {\"schema\":\"api.model.stream.v1\",\"type\":\"result\",\"text\":\"answer\",\"toolCalls\":[],\"usage\":null}\n\n".to_string()
-                                } else {
-                                    "data: {\"schema\":\"api.model.stream.v1\",\"type\":\"error\",\"reasonType\":\"empty_final_response\",\"httpStatus\":null}\n\n".to_string()
-                                },
-                            )
-                        } else if success {
-                            (
-                                "200 OK",
-                                "application/json",
-                                "{\"text\":\"answer\",\"toolCalls\":[],\"usage\":null}".to_string(),
-                            )
-                        } else {
-                            ("502 Bad Gateway", "application/json", "{\"error\":\"model_run_failed\",\"reasonType\":\"empty_final_response\",\"httpStatus\":null}".to_string())
-                        };
-                        stream.write_all(format!("HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
-                    }
+                    let (mut stream, _) = listener.accept().await.unwrap();
+                    read_http_request(&mut stream).await;
+                    let mut failure = serde_json::json!({
+                        "reasonType": reason, "httpStatus":null,
+                        "usage":{"inputTokens":15,"outputTokens":7,"totalTokens":22,
+                            "promptCacheHitTokens":null,"promptCacheMissTokens":null}
+                    });
+                    let (status, content_type, body) = if streaming {
+                        failure["schema"] = "api.model.stream.v1".into();
+                        failure["type"] = "error".into();
+                        (
+                            "200 OK",
+                            "text/event-stream",
+                            format!("data: {failure}\n\n"),
+                        )
+                    } else {
+                        failure["error"] = "model_run_failed".into();
+                        ("502 Bad Gateway", "application/json", failure.to_string())
+                    };
+                    stream.write_all(format!("HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
+                    assert!(tokio::time::timeout(
+                        std::time::Duration::from_millis(100),
+                        listener.accept()
+                    )
+                    .await
+                    .is_err());
                 });
                 let client = model_client(format!("http://{address}"), None, 1_024);
                 let mut request = model_request();
                 request.session_config.max_retries = 1;
                 request.session_config.retry_backoff_ms = 0;
-                let result = if streaming {
-                    client.generate_stream(&request, &mut |_| {}).await
+                let error = if streaming {
+                    client
+                        .generate_stream(&request, &mut |_| {})
+                        .await
+                        .unwrap_err()
                 } else {
-                    client.generate(&request).await
+                    client.generate(&request).await.unwrap_err()
                 };
-                if recover {
-                    let response = result.unwrap();
-                    assert_eq!(response.generate_result.content, "answer");
-                    assert_eq!(response.provider_attempts, 2);
-                } else {
-                    let error = result.unwrap_err();
-                    assert_eq!(error.provider_code.as_deref(), Some("empty_final_response"));
-                    assert_eq!(error.provider_attempts, 2);
-                    assert!(!error.retryable);
-                }
+                assert_eq!(error.kind, kind);
+                assert_eq!(error.provider_code.as_deref(), Some(reason));
+                assert_eq!(error.provider_attempts, 1);
+                assert!(!error.retryable);
+                assert_eq!(error.usage.unwrap().output_tokens, Some(7));
                 server.await.unwrap();
             }
         }
@@ -1868,7 +1886,7 @@ mod tests {
         })
         .expect_err("malformed tool arguments must fail loudly");
 
-        assert_eq!(error.kind, ModelClientErrorKind::Provider);
+        assert_eq!(error.kind, ModelClientErrorKind::InvalidResponse);
         assert_eq!(
             error.provider_code.as_deref(),
             Some("malformed_tool_call_arguments")
@@ -2014,7 +2032,7 @@ mod tests {
             (
                 "incomplete_response",
                 None,
-                ModelClientErrorKind::ProviderResponseInterrupted,
+                ModelClientErrorKind::IncompleteResponse,
                 false,
             ),
             (
@@ -2026,8 +2044,8 @@ mod tests {
             (
                 "provider_response_invalid",
                 None,
-                ModelClientErrorKind::ProviderResponseInterrupted,
-                true,
+                ModelClientErrorKind::InvalidResponse,
+                false,
             ),
         ] {
             let failure = serde_json::from_value(serde_json::json!({
@@ -2467,7 +2485,7 @@ mod tests {
                     let body = if recover && attempt == 1 {
                         "data: {\"schema\":\"api.model.stream.v1\",\"type\":\"delta\",\"delta\":\"final answer\"}\n\ndata: {\"schema\":\"api.model.stream.v1\",\"type\":\"result\",\"text\":\"final answer\",\"toolCalls\":[],\"usage\":null}\n\n"
                     } else {
-                        "data: {\"schema\":\"api.model.stream.v1\",\"type\":\"reasoning\",\"text\":\"preparing final answer\"}\n\ndata: {\"schema\":\"api.model.stream.v1\",\"type\":\"error\",\"reasonType\":\"provider_response_invalid\",\"httpStatus\":null}\n\n"
+                        "data: {\"schema\":\"api.model.stream.v1\",\"type\":\"reasoning\",\"text\":\"preparing final answer\"}\n\ndata: {\"schema\":\"api.model.stream.v1\",\"type\":\"error\",\"reasonType\":\"provider_stream_interrupted\",\"httpStatus\":null}\n\n"
                     };
                     stream.write_all(format!(
                         "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body
@@ -2488,13 +2506,12 @@ mod tests {
                 assert_eq!(response.provider_attempts, 2);
                 assert!(response.generate_result.tool_calls.is_empty());
             } else {
-                let error =
-                    result.expect_err("persistent invalid responses must stop at the limit");
+                let error = result.expect_err("persistent interruptions must stop at the limit");
                 assert_eq!(error.provider_attempts, 2);
                 assert!(!error.retryable);
                 assert_eq!(
                     error.provider_code.as_deref(),
-                    Some("provider_response_invalid")
+                    Some("provider_stream_interrupted")
                 );
             }
             assert!(events.iter().any(

@@ -1027,7 +1027,7 @@ impl AnthropicMessagesStreamState {
         if !self.tool_calls_by_index.is_empty() {
             return Err(invalid_provider_tool_call_identity("anthropic-messages"));
         }
-        validate_retryable_provider_tool_call_arguments(
+        validate_provider_tool_call_arguments(
             "anthropic-messages",
             self.completed_tool_calls.as_slice(),
         )
@@ -1180,7 +1180,7 @@ pub(super) fn reject_anthropic_stop_reason(
         Some("max_tokens") => Err(ModelClientError {
             request_timings: None,
             retry_after: None,
-            kind: ModelClientErrorKind::ProviderResponseInterrupted,
+            kind: ModelClientErrorKind::OutputTokenLimit,
             message: "provider stopped generation at the output-token limit before producing a complete response".to_string(),
             retryable: false,
             provider_code: Some("incomplete_output_token_limit".to_string()),

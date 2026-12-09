@@ -13,7 +13,7 @@ pub(super) fn parse_sse_json_frame(
     serde_json::from_str(frame).map_err(|error| ModelClientError {
         request_timings: None,
         retry_after: None,
-        kind: ModelClientErrorKind::ProviderResponseInterrupted,
+        kind: ModelClientErrorKind::InvalidResponse,
         message: format!(
             "malformed_sse_frame: wireApi={wire_api} frameBytes={} frameSha256=sha256:{:x} jsonLine={} jsonColumn={} attempt={attempt}",
             frame.len(),
@@ -21,7 +21,7 @@ pub(super) fn parse_sse_json_frame(
             error.line(),
             error.column(),
         ),
-        retryable: true,
+        retryable: false,
         provider_code: Some("malformed_sse_frame".to_string()),
         provider_attempts: 0,
         usage: None,

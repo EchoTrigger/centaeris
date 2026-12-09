@@ -82,13 +82,27 @@ class ModelOutputRecoveryTests(SimpleTestCase):
         self.assertEqual(frames[-1]["truncatedToolCalls"], [])
         self.assertNotIn("result", holder)
 
-    def test_empty_stop_has_a_separate_retryable_identity(self):
+    def test_empty_stop_preserves_usage_and_has_its_own_reason(self):
         with self.assertRaises(ModelProviderError) as raised:
             openai_completions.parse_open_ai_completions_response({
                 "choices": [{"finish_reason": "stop", "message": {"content": "", "reasoning_content": "thinking"}}],
                 "usage": self.usage,
             })
         self.assertEqual(raised.exception.reasonType, "empty_final_response")
+        self.assertEqual(raised.exception.usage["total_tokens"], 64010)
+
+    async def test_unknown_finish_and_eof_are_distinct_and_keep_observed_usage(self):
+        for finish, expected in [
+            ("unknown_finish_tag", "provider_response_invalid"),
+            (None, "provider_stream_interrupted"),
+        ]:
+            frames, holder = await self.stream([
+                {"choices": [{"delta": {"content": "draft"}}]},
+                {"choices": [{"delta": {}, "finish_reason": finish}], "usage": self.usage},
+            ])
+            self.assertEqual(frames[-1]["reasonType"], expected)
+            self.assertEqual(frames[-1]["usage"]["outputTokens"], 64000)
+            self.assertNotIn("result", holder)
 
     async def test_stream_empty_stop_is_not_success(self):
         frames, holder = await self.stream([

@@ -2501,7 +2501,7 @@ impl ModelClient for OutputLimitRecoveryModelClient {
             Err(ModelClientError {
                 request_timings: None,
                 retry_after: None,
-                kind: ModelClientErrorKind::ProviderResponseInterrupted,
+                kind: ModelClientErrorKind::OutputTokenLimit,
                 message: "provider stopped generation at the output-token limit".to_string(),
                 retryable: false,
                 provider_code: Some("incomplete_output_token_limit".to_string()),
@@ -2572,7 +2572,7 @@ impl ModelClient for OutputLimitRecoveryModelClient {
             Err(ModelClientError {
                 request_timings: None,
                 retry_after: None,
-                kind: ModelClientErrorKind::ProviderResponseInterrupted,
+                kind: ModelClientErrorKind::OutputTokenLimit,
                 message: "provider stopped generation at the output-token limit".to_string(),
                 retryable: false,
                 provider_code: Some("incomplete_output_token_limit".to_string()),

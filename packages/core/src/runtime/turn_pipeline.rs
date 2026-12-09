@@ -360,12 +360,19 @@ impl<'a, M: ModelClient, S: ModelSessionConfigStore> AsyncGenerateDriver
             if let Some(error) = safe_point_error {
                 return Err(error.into());
             }
-            if response.is_err() {
-                reasoning.seal("interrupted")?;
+            if let Err(error) = &response {
+                let status = if error.kind == crate::model::ModelClientErrorKind::EmptyFinalResponse
+                {
+                    "done"
+                } else {
+                    "interrupted"
+                };
+                reasoning.seal(status)?;
             }
             let response = response.map_err(|error| {
-                let output_token_limit =
-                    error.provider_code.as_deref() == Some("incomplete_output_token_limit");
+                let output_token_limit = error.kind
+                    == crate::model::ModelClientErrorKind::OutputTokenLimit
+                    || error.provider_code.as_deref() == Some("incomplete_output_token_limit");
                 if output_token_limit {
                     sink(TurnUpdate::ModelDone {
                         session_id: req.session_id.clone(),
@@ -380,12 +387,10 @@ impl<'a, M: ModelClient, S: ModelSessionConfigStore> AsyncGenerateDriver
                         content: String::new(),
                     });
                 }
-                let reason = if output_token_limit {
-                    "incomplete_output_token_limit"
-                } else {
-                    error.kind.as_str()
-                }
-                .to_string();
+                let reason = error
+                    .terminal_response_reason()
+                    .unwrap_or_else(|| error.kind.as_str())
+                    .to_string();
                 let retryable = error.retryable;
                 let error = GenerateDriverError::from_model_client(
                     error,

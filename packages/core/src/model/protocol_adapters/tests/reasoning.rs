@@ -97,6 +97,23 @@ async fn provider_reasoning_completion_corpus() {
                     .any(|event| matches!(event, ModelClientStreamEvent::Done { .. })));
                 continue;
             }
+            if let Some(reason) = case["terminalReason"].as_str() {
+                let error = result.expect_err("reasoning without an answer is terminal");
+                assert_eq!(error.terminal_response_reason(), Some(reason));
+                assert_eq!(error.provider_attempts, 1);
+                assert!(!error.retryable);
+                assert_eq!(error.usage.unwrap().output_tokens, Some(2));
+                if streaming {
+                    assert!(events.iter().any(
+                        |event| matches!(event, ModelClientStreamEvent::Reasoning { text }
+                        if Some(text.as_str()) == case["expectedReasoning"].as_str())
+                    ));
+                    assert!(!events
+                        .iter()
+                        .any(|event| matches!(event, ModelClientStreamEvent::Done { .. })));
+                }
+                continue;
+            }
             let result = result
                 .unwrap_or_else(|error| panic!("{} streaming={streaming}: {error:?}", case["id"]))
                 .generate_result;

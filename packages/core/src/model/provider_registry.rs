@@ -455,6 +455,10 @@ pub enum ModelClientErrorKind {
     ProviderBusyOrRateLimited,
     ProviderUnavailable,
     ProviderResponseInterrupted,
+    OutputTokenLimit,
+    IncompleteResponse,
+    EmptyFinalResponse,
+    InvalidResponse,
     ModelUnavailable,
     InvalidRequest,
     Network,
@@ -471,6 +475,10 @@ impl ModelClientErrorKind {
             Self::ProviderBusyOrRateLimited => "provider_busy_or_rate_limited",
             Self::ProviderUnavailable => "provider_unavailable",
             Self::ProviderResponseInterrupted => "provider_response_interrupted",
+            Self::OutputTokenLimit => "incomplete_output_token_limit",
+            Self::IncompleteResponse => "incomplete_response",
+            Self::EmptyFinalResponse => "empty_final_response",
+            Self::InvalidResponse => "provider_response_invalid",
             Self::ModelUnavailable => "model_unavailable",
             Self::InvalidRequest => "invalid_request",
             Self::Network => "network",
@@ -507,6 +515,35 @@ impl ModelClientError {
             provider_attempts: 0,
             usage: None,
             truncated_tool_calls: Vec::new(),
+        }
+    }
+
+    /// Builds the failure for a provider's normal finish with no answer or tool call.
+    pub fn empty_final_response() -> Self {
+        let mut error = Self::new(
+            ModelClientErrorKind::EmptyFinalResponse,
+            "the model finished without an answer or tool call",
+            false,
+        );
+        error.provider_code = Some("empty_final_response".into());
+        error
+    }
+
+    /// Builds the failure for a malformed model protocol response.
+    pub fn invalid_response(message: impl Into<String>) -> Self {
+        let mut error = Self::new(ModelClientErrorKind::InvalidResponse, message, false);
+        error.provider_code = Some("provider_response_invalid".into());
+        error
+    }
+
+    /// Returns a stable reason for a terminal provider outcome.
+    pub fn terminal_response_reason(&self) -> Option<&'static str> {
+        match self.kind {
+            ModelClientErrorKind::OutputTokenLimit
+            | ModelClientErrorKind::IncompleteResponse
+            | ModelClientErrorKind::EmptyFinalResponse
+            | ModelClientErrorKind::InvalidResponse => Some(self.kind.as_str()),
+            _ => None,
         }
     }
 
@@ -705,5 +742,18 @@ fn model_wire_api(api: ModelApi) -> ModelWireApi {
         ModelApi::OpenAiCompletions => ModelWireApi::OpenAiCompletions,
         ModelApi::OpenAiResponses => ModelWireApi::OpenAiResponses,
         ModelApi::AnthropicMessages => ModelWireApi::AnthropicMessages,
+    }
+}
+
+pub(crate) fn terminal_response_reason(code: &str) -> Option<&'static str> {
+    match code {
+        "incomplete_output_token_limit" => Some("incomplete_output_token_limit"),
+        "incomplete_response" => Some("incomplete_response"),
+        "empty_final_response" => Some("empty_final_response"),
+        "provider_response_invalid"
+        | "malformed_sse_frame"
+        | "malformed_tool_call_arguments"
+        | "invalid_tool_call_identity" => Some("provider_response_invalid"),
+        _ => None,
     }
 }

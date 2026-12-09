@@ -5528,6 +5528,9 @@ fn failed_session_records(
             "execution_query_unknown" => Some("Task execution result could not be confirmed. Do not repeat the operation.".into()),
             "execution_output_unavailable" => Some("Task output is unavailable. The command must not be repeated automatically.".into()),
             "incomplete_output_token_limit" => Some("The model reached its output limit.".into()),
+            "empty_final_response" => Some("The model finished without an answer or tool call.".into()),
+            "provider_response_invalid" => Some("The model returned an invalid response.".into()),
+            "incomplete_response" => Some("The model ended its response before completing it.".into()),
             "workspace_snapshot_failed" => Some("The workspace could not be saved. Its execution environment is retained for recovery; completed commands must not be repeated automatically.".into()),
             _ => None,
         });

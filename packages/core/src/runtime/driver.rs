@@ -1418,13 +1418,10 @@ pub fn terminal_provider_reason(error: &str) -> Option<&'static str> {
         .strip_prefix("model_client_error(")?
         .split_once("): ")?
         .0;
-    match header
+    let code = header
         .split(',')
-        .find_map(|field| field.strip_prefix("providerCode="))?
-    {
-        "incomplete_output_token_limit" => Some("incomplete_output_token_limit"),
-        _ => None,
-    }
+        .find_map(|field| field.strip_prefix("providerCode="))?;
+    crate::model::terminal_response_reason(code)
 }
 
 impl From<GenerateDriverError> for String {

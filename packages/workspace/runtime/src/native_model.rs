@@ -505,7 +505,7 @@ impl<'a> Attempt<'a> {
             let log = AttemptOutcome::success(&response, self.output_tokens.get().copied())
                 .ok_or_else(|| {
                     ModelClientError::new(
-                        ModelClientErrorKind::ProviderResponseInterrupted,
+                        ModelClientErrorKind::InvalidResponse,
                         "provider_usage_invalid",
                         false,
                     )
@@ -527,7 +527,8 @@ impl<'a> Attempt<'a> {
                         },
                     );
                     set_native_failure(&mut error, reason, status);
-                    (Err(error), AttemptOutcome::error(reason))
+                    let log = AttemptOutcome::error(reason).with_usage(error.usage.as_deref());
+                    (Err(error), log)
                 }
             };
         if self.dispatched.swap(false, Ordering::Relaxed) {
@@ -583,6 +584,21 @@ impl AttemptOutcome {
         }
     }
 
+    fn with_usage(
+        mut self,
+        usage: Option<&centaeris_core::runtime::contracts::ProviderTokenUsageV1>,
+    ) -> Self {
+        if let Some(usage) = usage {
+            let count = |value: Option<u64>| value.and_then(|count| i32::try_from(count).ok());
+            self.input = count(usage.input_tokens);
+            self.output = count(usage.output_tokens);
+            self.total = count(usage.total_tokens);
+            self.cache_hit = count(usage.prompt_cache_hit_tokens);
+            self.cache_miss = count(usage.prompt_cache_miss_tokens);
+        }
+        self
+    }
+
     fn success(response: &ModelClientResponse, output_tokens: Option<i64>) -> Option<Self> {
         fn count(tokens: i64) -> Option<i32> {
             i32::try_from(tokens).ok().filter(|value| *value >= 0)
@@ -608,10 +624,8 @@ impl AttemptOutcome {
 }
 
 fn failure_reason(error: &ModelClientError) -> &'static str {
-    match error.provider_code.as_deref() {
-        Some("incomplete_output_token_limit") => return "incomplete_output_token_limit",
-        Some("incomplete_response") => return "incomplete_response",
-        _ => {}
+    if let Some(reason) = error.terminal_response_reason() {
+        return reason;
     }
     match error.message.as_str() {
         "native_model_authority_denied" => return "native_model_authority_denied",
@@ -630,7 +644,7 @@ fn failure_reason(error: &ModelClientError) -> &'static str {
             "provider_unavailable"
         }
         ModelClientErrorKind::AuthFailed => "provider_authentication_failed",
-        ModelClientErrorKind::ProviderResponseInterrupted => "provider_response_invalid",
+        ModelClientErrorKind::ProviderResponseInterrupted => "provider_stream_interrupted",
         ModelClientErrorKind::InvalidRequest => "provider_request_rejected",
         ModelClientErrorKind::Cancelled => "model_run_cancelled",
         _ => "model_adapter_failed",

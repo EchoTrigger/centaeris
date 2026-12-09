@@ -149,7 +149,10 @@ impl RuntimeProcessState {
             "auth_failed" => Self::AuthFailed,
             "provider_unavailable" => Self::ProviderUnavailable,
             "provider_response_interrupted" => Self::ProviderInterrupted,
-            "incomplete_output_token_limit" => Self::Waiting,
+            "incomplete_output_token_limit"
+            | "incomplete_response"
+            | "empty_final_response"
+            | "provider_response_invalid" => Self::Waiting,
             "timeout" | "network" => Self::Retrying,
             _ => Self::Unknown,
         }

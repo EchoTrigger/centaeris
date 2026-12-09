@@ -159,17 +159,17 @@ async def stream_open_ai_responses(
             if event_type in {"response.reasoning_summary_text.delta", "response.reasoning_summary_text.done"}:
                 index = (event.get("output_index"), event.get("summary_index"))
                 if any(type(value) is not int or value < 0 for value in index):
-                    raise RuntimeError("provider reasoning summary indices are invalid")
+                    raise ModelProviderError("provider_response_invalid")
                 delta = event_type.endswith(".delta")
                 text = event.get("delta" if delta else "text")
                 if not isinstance(text, str):
-                    raise RuntimeError("provider reasoning summary text is invalid")
+                    raise ModelProviderError("provider_response_invalid")
                 reasoning_parts[index] = reasoning_parts.get(index, "") + text if delta else text
                 yield encode_event("reasoning", {"text": "\n".join(value for _, value in sorted(reasoning_parts.items()) if value)})
             if event_type == "response.output_text.delta":
                 delta = event.get("delta")
                 if not isinstance(delta, str):
-                    raise RuntimeError("provider text delta is invalid")
+                    raise ModelProviderError("provider_response_invalid")
                 text_parts.append(delta)
                 yield encode_event("delta", {"delta": delta})
             elif event_type == "response.output_item.done":
@@ -188,10 +188,21 @@ async def stream_open_ai_responses(
                     response, incomplete_event=True, streamed_tool_items=tool_items,
                 )
             elif event_type == "response.completed":
-                terminal = parse_open_ai_responses_response(event.get("response"))
+                response = event.get("response")
+                if not isinstance(response, dict):
+                    raise ModelProviderError("provider_response_invalid")
+                try:
+                    terminal = parse_open_ai_responses_response(response, streamed_text="".join(text_parts))
+                except ModelProviderError as error:
+                    if error.reasonType == "empty_final_response" and getattr(error, "reasoning_content", None):
+                        yield encode_event("reasoning", {"text": error.reasoning_content})
+                    raise
                 text = terminal["reasoningContent"]
                 if text:
                     yield encode_event("reasoning", {"text": text})
+                break
+            elif event_type in {"response.failed", "error"}:
+                raise ModelProviderError("provider_response_invalid")
     except asyncio.CancelledError:
         raise
     except Exception as error:
@@ -203,6 +214,8 @@ async def stream_open_ai_responses(
         await client.close()
     if terminal is None:
         raise ModelProviderError("provider_stream_interrupted")
+    if not text_parts and terminal["text"]:
+        yield encode_event("delta", {"delta": terminal["text"]})
     result_holder["result"] = {
         "text": "".join(text_parts) if text_parts else terminal["text"],
         "reasoningContent": terminal["reasoningContent"],
@@ -211,8 +224,27 @@ async def stream_open_ai_responses(
     }
 
 
-def parse_open_ai_responses_response(payload: dict) -> dict:
+def parse_open_ai_responses_response(payload: dict, *, streamed_text: str = "") -> dict:
+    if not isinstance(payload, dict):
+        raise ModelProviderError("provider_response_invalid")
+    usage = observed_usage(response_usage, payload.get("usage"))
+    try:
+        return _parse_responses_message(payload, streamed_text, usage)
+    except ModelProviderError as error:
+        if error.usage is None:
+            error.usage = usage
+        raise
+    except (TypeError, ValueError) as error:
+        raise ModelProviderError("provider_response_invalid", usage=usage) from error
+
+
+def _parse_responses_message(payload: dict, streamed_text: str, usage: dict | None) -> dict:
     _reject_incomplete_response(payload)
+    if payload.get("status") not in (None, "completed") or payload.get("error") is not None:
+        raise ModelProviderError("provider_response_invalid", usage=usage)
+    output = payload.get("output")
+    if output is not None and not isinstance(output, list):
+        raise ModelProviderError("provider_response_invalid", usage=usage)
     text_parts = []
     reasoning_parts = []
     tool_calls = []
@@ -227,7 +259,7 @@ def parse_open_ai_responses_response(payload: dict) -> dict:
                     continue
                 text = summary.get("text")
                 if not isinstance(text, str):
-                    raise RuntimeError("provider reasoning summary text is invalid")
+                    raise ModelProviderError("provider_response_invalid", usage=usage)
                 if text:
                     reasoning_parts.append(text)
         if item.get("type") != "message":
@@ -236,14 +268,21 @@ def parse_open_ai_responses_response(payload: dict) -> dict:
             if isinstance(content, dict) and content.get("type") == "output_text":
                 text = content.get("text")
                 if not isinstance(text, str):
-                    raise RuntimeError("provider response text is invalid")
+                    raise ModelProviderError("provider_response_invalid", usage=usage)
                 text_parts.append(text)
     output_text = payload.get("output_text")
     if not text_parts and isinstance(output_text, str):
         text_parts.append(output_text)
+    text = "".join(text_parts) or streamed_text
+    reasoning_content = "\n".join(reasoning_parts) or None
+    if not text.strip() and not tool_calls:
+        reason = "empty_final_response" if payload.get("status") == "completed" else "provider_response_invalid"
+        error = ModelProviderError(reason, usage=usage)
+        error.reasoning_content = reasoning_content
+        raise error
     return {
-        "text": "".join(text_parts),
-        "reasoningContent": "\n".join(reasoning_parts) or None,
+        "text": text,
+        "reasoningContent": reasoning_content,
         "toolCalls": tool_calls,
         "usage": response_usage(payload.get("usage")),
     }

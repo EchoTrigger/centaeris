@@ -109,7 +109,7 @@ def model_payload(value) -> dict:
     model_dump = getattr(value, "model_dump", None)
     payload = model_dump() if callable(model_dump) else dict(value) if isinstance(value, dict) else None
     if not isinstance(payload, dict):
-        raise RuntimeError("model provider response payload is invalid")
+        raise ModelProviderError("provider_response_invalid")
     return payload
 
 
