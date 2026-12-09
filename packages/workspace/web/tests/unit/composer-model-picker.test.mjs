@@ -9,8 +9,11 @@ const pickers = `import { createElement } from ${JSON.stringify(import.meta.reso
   export const thinkingModeLabels=t=>({low:t('appRoute.low'),high:t('appRoute.high')});
   export const ModelPicker=props=>createElement('model-picker',props);
   export const ThinkingPicker=props=>createElement('thinking-picker',props);`;
-const load = createJsxSubjectLoader(new Map([["../components/ModelSelectionPickers",
-  `data:text/javascript;base64,${Buffer.from(pickers).toString("base64")}`]]));
+const sourcePicker = 'export const ComposerSourceChips = () => null; export const ComposerSourcePicker = () => null;';
+const load = createJsxSubjectLoader(new Map([
+  ["../components/ModelSelectionPickers", pickers],
+  ["./ComposerSourcePicker", sourcePicker],
+].map(([name, code]) => [name, `data:text/javascript;base64,${Buffer.from(code).toString("base64")}`])));
 const { WorkspaceComposer } = await import(await load(fileURLToPath(new URL("../../src/chat/WorkspaceComposer.jsx", import.meta.url))));
 const model = { id: "model-exact", displayName: "Chosen model", thinkingModes: ["low", "high"] };
 function subject(overrides = {}) {
