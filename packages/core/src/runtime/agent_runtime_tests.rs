@@ -1397,6 +1397,7 @@ fn empty_agent_composition_environment(
     let digest = crate::extension::composition::empty_composition_digest("test").expect("digest");
     crate::extension::composition::AgentCompositionEnvironmentV1 {
         tool_contracts: vec![],
+        bash_environment: None,
         skill_catalog_digest: digest.clone(),
         plugin_activation_digest: digest.clone(),
         hook_composition_digest: digest.clone(),
@@ -6189,7 +6190,6 @@ fn generate_driver_request_keeps_conversation_prefix_before_dynamic_context_for_
             .canonicalize()
             .expect("canonical workspace")
             .as_path(),
-        "bash",
     );
     assert_eq!(execution_context, &expected_execution_context);
 
@@ -6215,7 +6215,7 @@ fn generate_driver_request_keeps_conversation_prefix_before_dynamic_context_for_
         .map(|(index, message)| {
             let label = if index < stable_context_window.len() {
                 "stable_conversation_prefix"
-            } else if message.content.starts_with("<environment_context>") {
+            } else if message.content.starts_with("<cwd>") {
                 "dynamic_execution_context"
             } else if index == request.prepared_prompt.messages.len().saturating_sub(1) {
                 "current_user_prefix"
@@ -6238,7 +6238,7 @@ fn generate_driver_request_keeps_conversation_prefix_before_dynamic_context_for_
     assert!(persisted
         .messages
         .iter()
-        .all(|message| !message.content.contains("<environment_context>")));
+        .all(|message| !message.content.contains("<cwd>")));
 
     let _ = std::fs::remove_dir_all(workspace_root);
 }
@@ -6346,7 +6346,7 @@ fn query_loop_image_tool_continuation_keeps_required_observation_after_tool_resu
         .prepared_prompt
         .messages
         .iter()
-        .position(|message| message.content.starts_with("<environment_context>\n"))
+        .position(|message| message.content.starts_with("<cwd>"))
         .expect("execution context");
     let user_anchor_index = request
         .prepared_prompt
@@ -7217,7 +7217,7 @@ fn query_loop_tool_continuation_anchors_ephemeral_context_before_user_and_keeps_
         .expect("causal user anchor");
     let execution_context_index = messages
         .iter()
-        .position(|message| message.content.starts_with("<environment_context>\n"))
+        .position(|message| message.content.starts_with("<cwd>"))
         .expect("execution context");
     let skill_catalog_index = messages
         .iter()
@@ -7245,8 +7245,7 @@ fn query_loop_tool_continuation_anchors_ephemeral_context_before_user_and_keeps_
         .expect("load persisted session")
         .expect("persisted session");
     assert!(persisted.messages.iter().all(|message| {
-        !message.content.contains("<environment_context>")
-            && !message.content.contains("<available_skills>")
+        !message.content.contains("<cwd>") && !message.content.contains("<available_skills>")
     }));
 
     let _ = std::fs::remove_dir_all(workspace_root);
@@ -12374,6 +12373,7 @@ fn canonical_model_request_record_embeds_ordered_observations() {
     let digest = crate::extension::composition::empty_composition_digest("test").expect("digest");
     let composition_environment = crate::extension::composition::AgentCompositionEnvironmentV1 {
         tool_contracts: vec![read_contract, mcp_contract],
+        bash_environment: None,
         skill_catalog_digest: digest.clone(),
         plugin_activation_digest: digest.clone(),
         hook_composition_digest: digest.clone(),

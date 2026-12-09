@@ -42,12 +42,21 @@ fn assert_admitted_inputs_project_once(legacy_fork: bool) {
         driver_id
     };
     let envelope = "<environment_context>working directory</environment_context>";
+    let prior_execution_context =
+        "<environment_context>\n  <cwd>D:/previous/A&amp;B</cwd>\n  <bash>bash (old)</bash>\n</environment_context>";
+    let context_id = format!("msg:{session_id}:{first}:execution_context");
+    let context_id = if legacy_fork {
+        crate::session::stable_session_event_id("message", &[session_id, &context_id])
+    } else {
+        context_id
+    };
     let mut prior_messages = [
         (format!("message:{first}:user"), body),
         (
             crate::session::stable_session_event_id("message", &[session_id, "environment"]),
             envelope,
         ),
+        (context_id.clone(), prior_execution_context),
         (driver_id, body.trim()),
     ]
     .into_iter()
@@ -126,10 +135,20 @@ fn assert_admitted_inputs_project_once(legacy_fork: bool) {
         .messages
         .iter()
         .any(|message| message.content == envelope));
+    let previous_context = request
+        .prepared_prompt
+        .messages
+        .iter()
+        .find(|message| message.message_id == context_id)
+        .unwrap();
+    assert_eq!(previous_context.content, "<cwd>D:/previous/A&amp;B</cwd>");
     let persisted = engine
         .session_manager
         .load_or_create_session(session_id)
         .unwrap();
+    assert!(persisted.messages.iter().any(|message| {
+        message.message_id == context_id && message.content == prior_execution_context
+    }));
     assert!(persisted
         .messages
         .iter()
@@ -1412,6 +1431,7 @@ async fn excluded_dynamic_directory_keeps_unrelated_model_tools_available() {
 }
 
 struct InstructionReadHost {
+    bash_environment: &'static str,
     trusted: bool,
     revision: AtomicUsize,
     reads: AtomicUsize,
@@ -1419,6 +1439,10 @@ struct InstructionReadHost {
 }
 
 impl ExecutionHostRunner for InstructionReadHost {
+    fn bash_description(&self) -> &'static str {
+        self.bash_environment
+    }
+
     fn status(&self, _: &ExecutionPolicy) -> Result<ExecutionHostStatus, ExecutionError> {
         Ok(ExecutionHostStatus {
             kind: ExecutionHostKind::LocalProcess,
@@ -1471,12 +1495,134 @@ fn instruction_read_tools(cwd: &Path, host: Arc<InstructionReadHost>) -> ToolLay
     .unwrap()
 }
 
+#[test]
+fn execution_host_bash_environment_changes_the_model_tool_and_cache_key_only_when_exposed() {
+    let cwd = temp_dir_path("model-cwd-and-bash");
+    std::fs::create_dir_all(&cwd).unwrap();
+    let host_prompt =
+        HostPrompt::from_json(r#"{"systemInstructions":"Use the workspace."}"#).unwrap();
+    let expected_context = prompt_projection::build_execution_context_message(
+        "session",
+        "turn",
+        &cwd.canonicalize().unwrap(),
+    );
+    let bash_contract = crate::tool::list_tool_contracts()
+        .into_iter()
+        .find(|contract| contract.name == "bash")
+        .unwrap();
+
+    for host_prompt in [None, Some(host_prompt)] {
+        for allow_bash in [false, true] {
+            let mut prior_cache_key = None;
+            for environment in ["bash (fixture A)", "bash (fixture B)"] {
+                let host = Arc::new(InstructionReadHost {
+                    bash_environment: environment,
+                    trusted: true,
+                    revision: AtomicUsize::new(1),
+                    reads: AtomicUsize::new(0),
+                    image_reads: AtomicUsize::new(0),
+                });
+                let runtime = AgentRuntime::new_for_test_with_tools(
+                    AgentRuntimeTestStore::new(),
+                    instruction_read_tools(&cwd, host),
+                    AgentRuntimeConfig {
+                        host_prompt: host_prompt.clone(),
+                        allowed_tools: Some(if allow_bash {
+                            vec!["bash".into()]
+                        } else {
+                            vec![]
+                        }),
+                        enable_prompt_compaction: false,
+                        ..Default::default()
+                    },
+                );
+                let request = runtime
+                    .build_generate_driver_request("session", "turn", "Inspect the workspace.", 0)
+                    .unwrap();
+                let system = request.prepared_prompt.system_prompt.as_deref().unwrap();
+                let mut contexts = request
+                    .prepared_prompt
+                    .messages
+                    .iter()
+                    .filter(|message| message.message_id.ends_with(":execution_context"));
+                if host_prompt.is_some() {
+                    assert!(system.ends_with(&expected_context.content));
+                    assert!(contexts.next().is_none());
+                } else {
+                    assert_eq!(contexts.next(), Some(&expected_context));
+                    assert!(!system.contains("<cwd>"));
+                }
+                assert!(!system.contains(environment));
+                assert!(request
+                    .prepared_prompt
+                    .messages
+                    .iter()
+                    .all(|message| { !message.content.contains(environment) }));
+                if allow_bash {
+                    assert_eq!(request.tool_contracts, std::slice::from_ref(&bash_contract));
+                    let definitions = &request.prepared_prompt.tool_definitions;
+                    assert_eq!(definitions.len(), 1);
+                    assert_eq!(
+                        definitions[0].description,
+                        format!("{} Bash environment: {environment}.", bash_contract.summary)
+                    );
+                    assert_eq!(definitions[0].input_schema, bash_contract.input_schema);
+                    assert!(request.observations.iter().any(|observation| matches!(
+                        observation,
+                        ModelObservationV1::ToolCatalog { tool_definitions }
+                            if tool_definitions == definitions
+                    )));
+                } else {
+                    assert!(request.prepared_prompt.tool_definitions.is_empty());
+                }
+                let cache_key = request.provider_prompt_cache_key.unwrap();
+                if let Some(prior) = prior_cache_key.replace(cache_key.clone()) {
+                    assert_eq!(prior != cache_key, allow_bash);
+                }
+
+                let answer = runtime
+                    .build_generate_driver_request_with_runtime_scope(
+                        "session",
+                        "answer",
+                        &TurnInput::AnswerNow {
+                            attachments: vec![],
+                            message: "Give the answer.".into(),
+                            intervention: AgentRunInterventionV1::answer_now("intervention", "run"),
+                            supplement_ids: vec![],
+                        },
+                        0,
+                        PromptCompactionScopeV1::main(),
+                    )
+                    .unwrap();
+                assert!(answer.prepared_prompt.tool_definitions.is_empty());
+                assert!(!answer.observations.iter().any(|observation| matches!(
+                    observation,
+                    ModelObservationV1::ToolCatalog { .. }
+                )));
+                assert!(answer
+                    .prepared_prompt
+                    .messages
+                    .iter()
+                    .all(|message| { !message.message_id.ends_with(":execution_context") }));
+                let system = answer.prepared_prompt.system_prompt.as_deref().unwrap();
+                assert_eq!(
+                    system.ends_with(&expected_context.content),
+                    host_prompt.is_some()
+                );
+                assert!(!system.contains(environment));
+            }
+        }
+    }
+    std::fs::remove_dir_all(cwd).unwrap();
+}
+
 #[tokio::test]
 async fn agents_observation_is_read_once_per_request_and_reopened_for_the_next_request() {
     for trusted in [false, true] {
         let cwd = temp_dir_path("request_local_agents");
         std::fs::create_dir_all(&cwd).unwrap();
         let host = Arc::new(InstructionReadHost {
+            bash_environment: "bash",
             trusted,
             revision: AtomicUsize::new(7),
             reads: AtomicUsize::new(0),
@@ -1554,6 +1700,7 @@ async fn unchanged_intake_reuses_projection_and_changed_input_rebuilds_it() {
         std::fs::create_dir_all(&cwd).unwrap();
         std::fs::write(cwd.join("AGENTS.md"), "Read the current instructions").unwrap();
         let host = Arc::new(InstructionReadHost {
+            bash_environment: "bash",
             trusted,
             revision: AtomicUsize::new(1),
             reads: AtomicUsize::new(0),
@@ -1626,6 +1773,7 @@ async fn agents_observation_is_refreshed_when_intake_changes_revision() {
     std::fs::create_dir_all(&cwd).unwrap();
     std::fs::write(cwd.join("AGENTS.md"), "Before intake").unwrap();
     let host = Arc::new(InstructionReadHost {
+        bash_environment: "bash",
         trusted: true,
         revision: AtomicUsize::new(1),
         reads: AtomicUsize::new(0),
@@ -1676,6 +1824,7 @@ async fn agents_observation_is_refreshed_after_compaction() {
     std::fs::create_dir_all(&cwd).unwrap();
     std::fs::write(cwd.join("AGENTS.md"), "Compaction instructions").unwrap();
     let host = Arc::new(InstructionReadHost {
+        bash_environment: "bash",
         trusted: true,
         revision: AtomicUsize::new(1),
         reads: AtomicUsize::new(0),
@@ -1720,6 +1869,7 @@ async fn image_estimation_skips_host_reads_and_history_survives_runtime_recreati
     std::fs::create_dir_all(&root).unwrap();
     let (pixels, reference) = consumption_image_reference(&root);
     let host = Arc::new(InstructionReadHost {
+        bash_environment: "bash",
         trusted: true,
         revision: AtomicUsize::new(1),
         reads: AtomicUsize::new(0),

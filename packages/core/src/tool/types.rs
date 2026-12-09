@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -30,6 +32,17 @@ pub struct ToolContract {
 }
 
 impl ToolContract {
+    pub(crate) fn model_description(&self, bash_environment: Option<&str>) -> Cow<'_, str> {
+        if let Some(environment) = bash_environment.filter(|_| {
+            self.name == "bash"
+                && self.provider_id.as_deref() == Some(super::BUILTIN_TOOL_PROVIDER_ID)
+                && !self.dynamic
+        }) {
+            return Cow::Owned(format!("{} Bash environment: {environment}.", self.summary));
+        }
+        Cow::Borrowed(&self.summary)
+    }
+
     pub fn contract_digest(&self) -> Result<String, String> {
         if let Some(digest) = self.schema_hash.as_deref() {
             if digest.strip_prefix("sha256:").is_some_and(|hex| {

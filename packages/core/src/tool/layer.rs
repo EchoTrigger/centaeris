@@ -1233,11 +1233,15 @@ impl ToolLayer {
     }
 
     pub fn bash_description(&self) -> Result<&'static str, String> {
+        self.bound_bash_description()
+            .ok_or_else(|| "execution host binding is required for bash".to_string())
+    }
+
+    pub(crate) fn bound_bash_description(&self) -> Option<&'static str> {
         self.runtime_context
             .execution_host_binding
             .as_ref()
             .map(|binding| binding.bash_description())
-            .ok_or_else(|| "execution host binding is required for bash".to_string())
     }
 
     #[cfg(test)]

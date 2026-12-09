@@ -700,6 +700,7 @@ impl<
         Ok(
             crate::extension::composition::AgentCompositionEnvironmentV1 {
                 tool_contracts: self.model_tool_contracts()?,
+                bash_environment: self.tools_port.bound_bash_description(),
                 skill_catalog_digest,
                 plugin_activation_digest,
                 hook_composition_digest: self.lifecycle_hooks.composition_digest()?,

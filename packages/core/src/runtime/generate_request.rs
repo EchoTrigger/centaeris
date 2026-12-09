@@ -899,11 +899,12 @@ impl<
         {
             return Err("reserved_user_input_tool_collision".into());
         }
+        let bash_environment = execution_tools.bound_bash_description();
         let tool_definitions = tool_contracts
             .iter()
             .map(|contract| ModelToolDefinition {
                 name: contract.name.clone(),
-                description: contract.summary.clone(),
+                description: contract.model_description(bash_environment).into_owned(),
                 input_schema: contract.input_schema.clone(),
             })
             .collect::<Vec<_>>();
@@ -935,7 +936,7 @@ impl<
             )?;
         context_messages
             .retain(|message| !super::context_window::is_replaced_runtime_prompt_context(message));
-        prompt_projection::normalize_legacy_host_context(
+        prompt_projection::normalize_historical_prompt_context(
             &mut context_messages,
             self.config.host_prompt.as_ref(),
         );
@@ -964,20 +965,13 @@ impl<
             .position(|message| message.message_id == runtime_context_anchor_message_id)
             .ok_or_else(|| "runtime_context_user_anchor_projection_missing".to_string())?;
         let host_prompt = self.config.host_prompt.as_ref();
-        let execution_context = if let Some(cwd) = self
+        let execution_context = self
             .tools_port
             .cwd()
             .filter(|_| !answer_now || host_prompt.is_some())
-        {
-            Some(prompt_projection::build_execution_context_message(
-                session_id,
-                turn_id,
-                cwd,
-                self.tools_port.bash_description()?,
-            ))
-        } else {
-            None
-        };
+            .map(|cwd| {
+                prompt_projection::build_execution_context_message(session_id, turn_id, cwd)
+            });
         let system_prompt = prompt_projection::with_host_system_instructions(
             base_prompt.as_ref().map(|prompt| prompt.content.clone()),
             host_prompt,

@@ -52,6 +52,8 @@ pub struct AgentCompositionInputsV1 {
 #[derive(Debug, Clone)]
 pub struct AgentCompositionEnvironmentV1 {
     pub tool_contracts: Vec<ToolContract>,
+    /// Execution host description used when projecting the built-in Bash tool.
+    pub bash_environment: Option<&'static str>,
     pub skill_catalog_digest: String,
     pub plugin_activation_digest: String,
     pub hook_composition_digest: String,
@@ -76,7 +78,7 @@ impl AgentCompositionEnvironmentV1 {
                         definition.name
                     )
                 })?;
-            if contract.summary != definition.description
+            if contract.model_description(self.bash_environment) != definition.description
                 || contract.input_schema != definition.input_schema
             {
                 return Err(format!(
@@ -462,8 +464,13 @@ mod tests {
             .iter()
             .find(|contract| contract.name == "read")
             .expect("read contract");
+        let bash = contracts
+            .iter()
+            .find(|contract| contract.name == "bash")
+            .expect("bash contract");
         let environment = AgentCompositionEnvironmentV1 {
             tool_contracts: contracts.clone(),
+            bash_environment: Some("bash (test host)"),
             skill_catalog_digest: digest.clone(),
             plugin_activation_digest: digest.clone(),
             hook_composition_digest: digest.clone(),
@@ -508,6 +515,35 @@ mod tests {
                 ModelToolChoice::Auto,
             ))
             .expect("projected composition");
+        let mut presented_bash = ModelToolDefinition {
+            name: bash.name.clone(),
+            description: format!("{} Bash environment: bash (test host).", bash.summary),
+            input_schema: bash.input_schema.clone(),
+        };
+        let with_bash = environment
+            .resolve_request(&request(
+                vec![presented_bash.clone()],
+                ModelToolChoice::Auto,
+            ))
+            .expect("projected Bash");
+        assert_eq!(with_bash.composition_digest, projected.composition_digest);
+        let resolved_bash = with_bash
+            .tool_contracts
+            .iter()
+            .find(|tool| tool.name == "bash")
+            .unwrap();
+        assert_eq!(resolved_bash.summary, bash.summary);
+        assert_eq!(
+            resolved_bash.contract_digest,
+            bash.contract_digest().unwrap()
+        );
+
+        presented_bash.description.clone_from(&bash.summary);
+        assert!(environment
+            .resolve_request(&request(vec![presented_bash], ModelToolChoice::Auto))
+            .unwrap_err()
+            .contains("model-visible tool contract mismatch: bash"));
+
         let empty = environment
             .resolve_request(&request(vec![], ModelToolChoice::None))
             .expect("empty projection composition");

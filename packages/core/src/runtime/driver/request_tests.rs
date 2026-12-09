@@ -79,6 +79,7 @@ fn request_fixture(
     };
     let digest = empty_composition_digest("request-test").expect("digest");
     let composition = AgentCompositionEnvironmentV1 {
+        bash_environment: None,
         tool_contracts: contracts,
         skill_catalog_digest: digest.clone(),
         plugin_activation_digest: digest.clone(),
