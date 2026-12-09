@@ -789,6 +789,7 @@ impl<
             system_prompt_manifest_json,
             compression_stats_json,
             context_token_estimate,
+            model_context_tokens: self.config.model_context_tokens,
             tool_contracts,
             execution_tools,
             prepared_prompt,

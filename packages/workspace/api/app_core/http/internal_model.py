@@ -344,6 +344,8 @@ async def _model_stream_response(source):
             failure["retryAfter"] = error.retryAfter
         if isinstance(error, ModelProviderError) and reason == "incomplete_output_token_limit":
             failure["truncatedToolCalls"] = error.truncatedToolCalls or []
+            if error.lengthStop:
+                failure["lengthStop"] = True
         yield encode_model_stream_event("error", failure)
     finally:
         await source.aclose()
@@ -403,6 +405,8 @@ async def model_runs(request):
             failure["retryAfter"] = error.retryAfter
         if isinstance(error, ModelProviderError) and error.reasonType == "incomplete_output_token_limit":
             failure["truncatedToolCalls"] = error.truncatedToolCalls or []
+            if error.lengthStop:
+                failure["lengthStop"] = True
         return JsonResponse(
             failure,
             status=502,

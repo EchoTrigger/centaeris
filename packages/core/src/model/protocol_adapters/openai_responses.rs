@@ -145,7 +145,10 @@ impl<T: JsonHttpTransport> OpenAiResponsesModelClient<T> {
             .incomplete_details
             .as_ref()
             .and_then(|details| details.reason.as_deref());
-        let finish_reason = if incomplete_reason == Some("max_output_tokens") {
+        let finish_reason = if matches!(
+            incomplete_reason,
+            Some("max_output_tokens" | "context_length_exceeded")
+        ) {
             incomplete_reason
         } else {
             parsed.status.as_deref()
@@ -1093,6 +1096,24 @@ impl OpenAiResponsesStreamState {
                 });
                 updates
             }
+            "response.failed" | "error" => {
+                let response = parsed.get("response").unwrap_or(&parsed);
+                let usage = response
+                    .get("usage")
+                    .and_then(|value| OpenAiResponsesUsage::deserialize(value).ok());
+                let code = response
+                    .pointer("/error/code")
+                    .or_else(|| response.get("code"))
+                    .and_then(Value::as_str);
+                let error = if code == Some("context_length_exceeded") {
+                    ModelClientError::context_overflow("provider rejected the model context")
+                } else {
+                    ModelClientError::invalid_response(
+                        "provider returned a failed Responses stream",
+                    )
+                };
+                return Err(error.with_usage(openai_responses_provider_usage(usage.as_ref())));
+            }
             "response.incomplete" => {
                 let response = parsed.get("response").cloned();
                 let finish_reason = response
@@ -1100,7 +1121,9 @@ impl OpenAiResponsesStreamState {
                     .and_then(|response| response.get("incomplete_details"))
                     .and_then(|details| details.get("reason"))
                     .and_then(Value::as_str)
-                    .filter(|reason| *reason == "max_output_tokens")
+                    .filter(|reason| {
+                        matches!(*reason, "max_output_tokens" | "context_length_exceeded")
+                    })
                     .unwrap_or("incomplete")
                     .to_string();
                 let mut updates = Vec::new();
@@ -1215,6 +1238,7 @@ fn reject_openai_responses_finish_reason(
     finish_reason: Option<&str>,
 ) -> Result<(), ModelClientError> {
     match finish_reason {
+        Some("context_length_exceeded") => Err(ModelClientError::context_overflow("provider rejected the model context")),
         Some("max_output_tokens") => Err(ModelClientError {
             request_timings: None,
             retry_after: None,
@@ -1407,6 +1431,9 @@ pub(super) fn map_openai_responses_http_error(
         .and_then(|item| item.error.as_ref())
         .and_then(|error| error.message.clone())
         .unwrap_or_else(|| format!("openai-responses request failed with status {status_code}"));
+    if provider_code.as_deref() == Some("context_length_exceeded") {
+        return ModelClientError::context_overflow(message);
+    }
     let kind = match status_code {
         400 => ModelClientErrorKind::InvalidRequest,
         401 | 403 => ModelClientErrorKind::AuthFailed,

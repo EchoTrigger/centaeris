@@ -430,7 +430,7 @@ fn assert_output_limit_tool_identity(
     tool_name: Option<&str>,
     raw_args: &str,
 ) {
-    assert_eq!(error.kind, ModelClientErrorKind::OutputTokenLimit);
+    assert!(error.kind.is_output_token_limit());
     assert_eq!(
         error.provider_code.as_deref(),
         Some("incomplete_output_token_limit")
@@ -2543,6 +2543,110 @@ async fn openai_compatible_output_limit_does_not_synthesize_tool_identity() {
     assert!(error.truncated_tool_calls[0]
         .args_sha256
         .starts_with("sha256:"));
+}
+
+#[tokio::test]
+async fn chat_structured_context_overflow_preserves_usage_from_its_error_frame() {
+    let transport = MockJsonHttpTransport::with_sse(
+        Ok(JsonHttpResponse {
+            timings: None,
+            status_code: 200,
+            headers: HashMap::new(),
+            body_json: String::new(),
+        }),
+        vec![
+            r#"{"error":{"code":"context_length_exceeded"},
+            "usage":{"prompt_tokens":16384,"completion_tokens":0,"total_tokens":16384}}"#,
+        ],
+    );
+    let client = OpenAiCompatibleModelClient::new(ModelProviderRegistry::new(), transport);
+    let error = client
+        .generate_stream(
+            &build_model_request("custom.openai_compatible"),
+            &mut |_| {},
+        )
+        .await
+        .expect_err("provider rejected context");
+    assert_eq!(error.kind, ModelClientErrorKind::ContextOverflow);
+    assert_eq!(error.provider_attempts, 1);
+    assert_eq!(error.usage.unwrap().output_tokens, Some(0));
+    assert_eq!(client.transport.take_requests().len(), 1);
+}
+
+#[tokio::test]
+async fn chat_length_requires_metered_context_pressure_to_reclassify_an_early_stop() {
+    for context_window in [16_384_u32, 131_072] {
+        let output_limit = 4_096;
+        for (finish_reason, input, output, expected) in [
+            (
+                "length",
+                context_window - 32,
+                32,
+                ModelClientErrorKind::ContextOverflow,
+            ),
+            (
+                "length",
+                context_window - 32,
+                31,
+                ModelClientErrorKind::LengthStop,
+            ),
+            ("length", 2_048, 32, ModelClientErrorKind::LengthStop),
+            (
+                "length",
+                context_window - output_limit,
+                output_limit,
+                ModelClientErrorKind::LengthStop,
+            ),
+            (
+                "max_tokens",
+                context_window - 32,
+                32,
+                ModelClientErrorKind::OutputTokenLimit,
+            ),
+        ] {
+            let prefix = json!({"choices":[{"delta":{"content":"\nvisible prefix  \n","tool_calls":[{
+                "index":0,"id":"unfinished-tool","function":{"name":"read","arguments":"{\"path\":"}
+            }]}}]}).to_string();
+            let terminal =
+                json!({"choices":[{"delta":{},"finish_reason":finish_reason}]}).to_string();
+            let usage = json!({"choices":[],"usage":{
+                "prompt_tokens":input,"completion_tokens":output,"total_tokens":input+output
+            }})
+            .to_string();
+            let transport = MockJsonHttpTransport::with_sse(
+                Ok(JsonHttpResponse {
+                    timings: None,
+                    status_code: 200,
+                    headers: HashMap::new(),
+                    body_json: String::new(),
+                }),
+                vec![prefix.as_str(), terminal.as_str(), usage.as_str()],
+            );
+            let client = OpenAiCompatibleModelClient::new(ModelProviderRegistry::new(), transport);
+            let mut request = build_model_request("custom.openai_compatible");
+            request.prepared_prompt.max_output_tokens = output_limit;
+            request.session_config.max_output_tokens = Some(output_limit);
+            request.session_config.max_retries = 2;
+            let mut events = Vec::new();
+            let mut error = client
+                .generate_stream(&request, &mut |event| events.push(event))
+                .await
+                .expect_err("length or explicit cap stops this provider attempt");
+            error.classify_context_pressure(context_window, output_limit);
+            assert_eq!(
+                error.kind, expected,
+                "{context_window} {finish_reason} {input} {output}"
+            );
+            assert_eq!(error.usage.unwrap().output_tokens, Some(u64::from(output)));
+            assert_eq!(error.provider_attempts, 1);
+            assert_eq!(client.transport.take_requests().len(), 1);
+            assert!(events.iter().any(|event| matches!(event,
+                ModelClientStreamEvent::Token { content } if content == "\nvisible prefix  \n")));
+            assert!(!events
+                .iter()
+                .any(|event| matches!(event, ModelClientStreamEvent::ToolCallReady { .. })));
+        }
+    }
 }
 
 #[tokio::test]

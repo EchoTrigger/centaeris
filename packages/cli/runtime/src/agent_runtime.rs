@@ -2131,9 +2131,20 @@ pub(crate) fn persist_agent_tool_safe_point(
         }
         ToolSafePoint::ProviderUsage {
             turn_id,
+            context_overflow_request_id,
             usage,
             recorded_at_ms,
         } => run_message_log_blocking("persist provider usage", || {
+            if let Some(request_id) = context_overflow_request_id {
+                return message_log::append_context_overflow_usage(
+                    session_id,
+                    turn_id.as_str(),
+                    agent_run_id,
+                    &request_id,
+                    &usage,
+                    recorded_at_ms,
+                );
+            }
             message_log::append_provider_usage(
                 session_id,
                 turn_id.as_str(),

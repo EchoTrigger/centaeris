@@ -44,6 +44,24 @@ impl AgentRunResourceUsageV1 {
             .saturating_add(u32::try_from(generate_result.tool_calls.len()).unwrap_or(u32::MAX));
     }
 
+    pub(super) fn record_failed_provider_usage(
+        &mut self,
+        usage: &crate::runtime::contracts::ProviderTokenUsageV1,
+    ) {
+        self.actual_input_tokens = self
+            .actual_input_tokens
+            .saturating_add(usage.input_tokens.unwrap_or_default());
+        self.output_tokens = self
+            .output_tokens
+            .saturating_add(usage.output_tokens.unwrap_or_default());
+        self.prompt_cache_hit_tokens = self
+            .prompt_cache_hit_tokens
+            .saturating_add(usage.prompt_cache_hit_tokens.unwrap_or_default());
+        self.prompt_cache_miss_tokens = self
+            .prompt_cache_miss_tokens
+            .saturating_add(usage.prompt_cache_miss_tokens.unwrap_or_default());
+    }
+
     pub fn record_provider_attempts(
         &mut self,
         context_token_estimate: u32,

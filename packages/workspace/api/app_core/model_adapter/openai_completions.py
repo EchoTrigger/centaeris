@@ -179,6 +179,9 @@ async def stream_open_ai_completions(
                 usage = chunk["usage"]
             if finish_reason is not None:
                 continue
+            failure = chunk.get("error")
+            if isinstance(failure, dict) and failure.get("code") == "context_length_exceeded":
+                raise ModelProviderError("context_length_exceeded")
             choices = chunk.get("choices")
             if choices is None:
                 continue
@@ -317,7 +320,7 @@ def parse_open_ai_completions_response(payload: dict, *, gemini: bool = False) -
 
 def _reject_incomplete_finish(finish_reason, calls: list[dict], usage) -> None:
     if finish_reason in ("length", "max_tokens"):
-        raise output_token_limit_error(calls, observed_usage(validated_usage, usage))
+        raise output_token_limit_error(calls, observed_usage(validated_usage, usage), length_stop=finish_reason == "length")
     if finish_reason == "content_filter":
         raise ModelProviderError("incomplete_response", usage=observed_usage(validated_usage, usage))
     if finish_reason == "insufficient_system_resource":

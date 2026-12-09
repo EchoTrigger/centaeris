@@ -104,6 +104,14 @@ class ModelOutputRecoveryTests(SimpleTestCase):
             self.assertEqual(frames[-1]["usage"]["outputTokens"], 64000)
             self.assertNotIn("result", holder)
 
+    async def test_structured_context_overflow_survives_the_provider_stream_and_proxy(self):
+        frames, holder = await self.stream([{
+            "error": {"code": "context_length_exceeded", "message": "provider private body"},
+        }])
+        self.assertEqual(frames[-1]["reasonType"], "context_length_exceeded")
+        self.assertNotIn("provider private body", json.dumps(frames))
+        self.assertNotIn("result", holder)
+
     async def test_stream_empty_stop_is_not_success(self):
         frames, holder = await self.stream([
             {"choices": [{"delta": {}, "finish_reason": "stop"}], "usage": self.usage},

@@ -1041,7 +1041,11 @@ pub(super) fn reject_openai_compatible_finish_reason(
         Some("length" | "max_tokens") => Err(ModelClientError {
             request_timings: None,
             retry_after: None,
-            kind: ModelClientErrorKind::OutputTokenLimit,
+            kind: if finish_reason == Some("length") {
+                ModelClientErrorKind::LengthStop
+            } else {
+                ModelClientErrorKind::OutputTokenLimit
+            },
             message: "provider stopped generation at the output-token limit before producing a complete response"
                 .to_string(),
             retryable: false,
@@ -1163,6 +1167,12 @@ impl OpenAiCompatibleStreamState {
         }
         if finished {
             return Ok(vec![]);
+        }
+        if parsed.pointer("/error/code").and_then(Value::as_str) == Some("context_length_exceeded")
+        {
+            return Err(ModelClientError::context_overflow(
+                "provider rejected the model context",
+            ));
         }
         let mut updates = vec![];
         let choices = match parsed.get("choices") {
@@ -1480,6 +1490,9 @@ pub(super) fn map_openai_compatible_http_error(
         .and_then(|item| item.error.as_ref())
         .and_then(|error| error.message.clone())
         .unwrap_or_else(|| format!("openai-compatible request failed with status {status_code}"));
+    if provider_code.as_deref() == Some("context_length_exceeded") {
+        return ModelClientError::context_overflow(message);
+    }
     let kind = if provider_code.as_deref() == Some("insufficient_system_resource") {
         ModelClientErrorKind::ProviderUnavailable
     } else {

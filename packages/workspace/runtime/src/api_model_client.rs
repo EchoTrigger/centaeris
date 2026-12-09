@@ -333,6 +333,7 @@ impl ApiModelClient {
                             http_status: failure.http_status,
                             retry_after: failure.retry_after,
                             usage: failure.usage,
+                            length_stop: failure.length_stop,
                             truncated_tool_calls: failure.truncated_tool_calls,
                         })?);
                     }
@@ -795,6 +796,8 @@ struct ModelStreamFailure {
     #[serde(deserialize_with = "required_optional_http_status")]
     http_status: Option<u16>,
     usage: Option<centaeris_core::runtime::contracts::ProviderTokenUsageV1>,
+    #[serde(default)]
+    length_stop: bool,
     #[serde(default, deserialize_with = "present_truncated_tool_calls")]
     truncated_tool_calls: Option<Vec<ModelTruncatedToolCall>>,
 }
@@ -809,6 +812,8 @@ struct ModelHttpFailure {
     #[serde(deserialize_with = "required_optional_http_status")]
     http_status: Option<u16>,
     usage: Option<centaeris_core::runtime::contracts::ProviderTokenUsageV1>,
+    #[serde(default)]
+    length_stop: bool,
     #[serde(default, deserialize_with = "present_truncated_tool_calls")]
     truncated_tool_calls: Option<Vec<ModelTruncatedToolCall>>,
 }
@@ -966,6 +971,7 @@ fn hosted_model_error(failure: ModelStreamFailure) -> Result<ModelClientError, M
         || failure
             .http_status
             .is_some_and(|status| !(400..=599).contains(&status))
+        || failure.length_stop && failure.reason_type != "incomplete_output_token_limit"
         || (failure.reason_type == "incomplete_output_token_limit")
             != failure.truncated_tool_calls.is_some()
         || failure.truncated_tool_calls.as_ref().is_some_and(|calls| {
@@ -1005,6 +1011,10 @@ fn hosted_model_error(failure: ModelStreamFailure) -> Result<ModelClientError, M
         return Ok(shared_material_context_denied(0));
     }
     let (kind, retryable) = match failure.reason_type.as_str() {
+        "context_length_exceeded" => (ModelClientErrorKind::ContextOverflow, false),
+        "incomplete_output_token_limit" if failure.length_stop => {
+            (ModelClientErrorKind::LengthStop, false)
+        }
         "incomplete_output_token_limit" => (ModelClientErrorKind::OutputTokenLimit, false),
         "incomplete_response" => (ModelClientErrorKind::IncompleteResponse, false),
         "empty_final_response" => (ModelClientErrorKind::EmptyFinalResponse, false),
@@ -1363,6 +1373,10 @@ mod tests {
                 (
                     "provider_response_invalid",
                     ModelClientErrorKind::InvalidResponse,
+                ),
+                (
+                    "context_length_exceeded",
+                    ModelClientErrorKind::ContextOverflow,
                 ),
             ] {
                 let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

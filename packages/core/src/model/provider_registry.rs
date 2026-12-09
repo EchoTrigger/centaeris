@@ -456,6 +456,8 @@ pub enum ModelClientErrorKind {
     ProviderUnavailable,
     ProviderResponseInterrupted,
     OutputTokenLimit,
+    LengthStop,
+    ContextOverflow,
     IncompleteResponse,
     EmptyFinalResponse,
     InvalidResponse,
@@ -468,6 +470,10 @@ pub enum ModelClientErrorKind {
 }
 
 impl ModelClientErrorKind {
+    pub fn is_output_token_limit(self) -> bool {
+        matches!(self, Self::OutputTokenLimit | Self::LengthStop)
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Timeout => "timeout",
@@ -475,7 +481,8 @@ impl ModelClientErrorKind {
             Self::ProviderBusyOrRateLimited => "provider_busy_or_rate_limited",
             Self::ProviderUnavailable => "provider_unavailable",
             Self::ProviderResponseInterrupted => "provider_response_interrupted",
-            Self::OutputTokenLimit => "incomplete_output_token_limit",
+            Self::OutputTokenLimit | Self::LengthStop => "incomplete_output_token_limit",
+            Self::ContextOverflow => "context_length_exceeded",
             Self::IncompleteResponse => "incomplete_response",
             Self::EmptyFinalResponse => "empty_final_response",
             Self::InvalidResponse => "provider_response_invalid",
@@ -540,10 +547,44 @@ impl ModelClientError {
     pub fn terminal_response_reason(&self) -> Option<&'static str> {
         match self.kind {
             ModelClientErrorKind::OutputTokenLimit
+            | ModelClientErrorKind::LengthStop
+            | ModelClientErrorKind::ContextOverflow
             | ModelClientErrorKind::IncompleteResponse
             | ModelClientErrorKind::EmptyFinalResponse
             | ModelClientErrorKind::InvalidResponse => Some(self.kind.as_str()),
             _ => None,
+        }
+    }
+
+    /// A structured provider rejection of the request's context.
+    pub(super) fn context_overflow(message: impl Into<String>) -> Self {
+        let mut error = Self::new(ModelClientErrorKind::ContextOverflow, message, false);
+        error.provider_code = Some("context_length_exceeded".into());
+        error
+    }
+
+    /// An early length stop is evidence of context exhaustion only when metered
+    /// input plus output consumed the configured context window.
+    pub(crate) fn classify_context_pressure(
+        &mut self,
+        context_tokens: u32,
+        max_output_tokens: u32,
+    ) {
+        if self.kind != ModelClientErrorKind::LengthStop {
+            return;
+        }
+        let Some(usage) = self.usage.as_deref() else {
+            return;
+        };
+        let (Some(input), Some(output)) = (usage.input_tokens, usage.output_tokens) else {
+            return;
+        };
+        if input > 0
+            && output < u64::from(max_output_tokens)
+            && input.saturating_add(output) >= u64::from(context_tokens)
+        {
+            self.kind = ModelClientErrorKind::ContextOverflow;
+            self.provider_code = Some("context_length_exceeded".into());
         }
     }
 
@@ -747,6 +788,7 @@ fn model_wire_api(api: ModelApi) -> ModelWireApi {
 
 pub(crate) fn terminal_response_reason(code: &str) -> Option<&'static str> {
     match code {
+        "context_length_exceeded" => Some("context_length_exceeded"),
         "incomplete_output_token_limit" => Some("incomplete_output_token_limit"),
         "incomplete_response" => Some("incomplete_response"),
         "empty_final_response" => Some("empty_final_response"),

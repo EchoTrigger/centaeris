@@ -956,6 +956,7 @@
   "modelErrors.invalidResponse": "模型返回了格式无效的响应。",
   "modelErrors.emptyResponse": "模型已结束响应，未生成答复或工具调用。",
   "modelErrors.incompleteResponse": "模型提前结束了响应。",
+  "modelErrors.contextLengthExceeded": "模型上下文已满，压缩后仍无法继续。",
   "modelErrors.outputTokenLimit": "模型已达到输出上限。",
   "modelErrors.interrupted": "模型响应中断，请重试。",
   "modelErrors.failed": "请求未能完成。",

@@ -76,6 +76,10 @@
       "translationKey": "modelErrors.invalidResponse",
       "english": "The model returned an invalid response."
     },
+    "context_length_exceeded": {
+      "translationKey": "modelErrors.contextLengthExceeded",
+      "english": "The model context is full and could not be reduced enough to continue."
+    },
     "incomplete_output_token_limit": {
       "translationKey": "modelErrors.outputTokenLimit",
       "english": "The model reached its output limit."

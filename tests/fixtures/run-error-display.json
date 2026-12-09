@@ -12,6 +12,10 @@
     "expected": "The model ended its response before completing it."
   },
   {
+    "reason": "context_length_exceeded",
+    "expected": "The model context is full and could not be reduced enough to continue."
+  },
+  {
     "reason": "incomplete_output_token_limit",
     "expected": "The model reached its output limit."
   },

@@ -227,7 +227,14 @@ impl<'a, M: ModelClient, S: ModelSessionConfigStore> AsyncGenerateDriver
                 .model_client
                 .generate(&request)
                 .await
-                .map_err(|error| GenerateDriverError::from_model_client(error, String::new()))?;
+                .map_err(|mut error| {
+                    error.classify_context_pressure(
+                        req.model_context_tokens,
+                        req.prepared_prompt.max_output_tokens,
+                    );
+                    GenerateDriverError::from_model_client(error, String::new())
+                        .with_model_request_id(request_id.clone())
+                })?;
             self.commit_reasoning(req, request_id, &response.generate_result)?;
             Ok(GenerateDriverOutcome {
                 generate_result: response.generate_result,
@@ -369,10 +376,12 @@ impl<'a, M: ModelClient, S: ModelSessionConfigStore> AsyncGenerateDriver
                 };
                 reasoning.seal(status)?;
             }
-            let response = response.map_err(|error| {
-                let output_token_limit = error.kind
-                    == crate::model::ModelClientErrorKind::OutputTokenLimit
-                    || error.provider_code.as_deref() == Some("incomplete_output_token_limit");
+            let response = response.map_err(|mut error| {
+                error.classify_context_pressure(
+                    req.model_context_tokens,
+                    req.prepared_prompt.max_output_tokens,
+                );
+                let output_token_limit = error.kind.is_output_token_limit();
                 if output_token_limit {
                     sink(TurnUpdate::ModelDone {
                         session_id: req.session_id.clone(),
@@ -395,7 +404,8 @@ impl<'a, M: ModelClient, S: ModelSessionConfigStore> AsyncGenerateDriver
                 let error = GenerateDriverError::from_model_client(
                     error,
                     std::mem::take(&mut visible_stream_content),
-                );
+                )
+                .with_model_request_id(reasoning.request_id.clone());
                 if !error.is_context_overflow() {
                     sink(TurnUpdate::RuntimeError {
                         session_id: req.session_id.clone(),
@@ -751,8 +761,8 @@ pub(super) async fn drive_prepared_turn_async<D: AsyncGenerateDriver>(
     driver: &D,
     prepared: PreparedTurnGeneration,
 ) -> Result<ProcessTurnRequest, GenerateDriverError> {
-    let generated = drive_generate_once_async(driver, &prepared.generate_req).await?;
-    Ok(prepared.into_turn_request(generated.0, generated.1))
+    let generated = drive_generate_once_async(driver, &prepared.generate_req).await;
+    prepared.into_turn_result(generated)
 }
 
 pub(super) async fn drive_prepared_turn_with_sink_async<D: AsyncGenerateDriver>(
@@ -760,9 +770,8 @@ pub(super) async fn drive_prepared_turn_with_sink_async<D: AsyncGenerateDriver>(
     prepared: PreparedTurnGeneration,
     sink: &mut (dyn FnMut(TurnUpdate) + Send),
 ) -> Result<ProcessTurnRequest, GenerateDriverError> {
-    let generated =
-        drive_generate_once_with_sink_async(driver, &prepared.generate_req, sink).await?;
-    Ok(prepared.into_turn_request(generated.0, generated.1))
+    let generated = drive_generate_once_with_sink_async(driver, &prepared.generate_req, sink).await;
+    prepared.into_turn_result(generated)
 }
 
 fn generate_outcome_to_result(outcome: GenerateDriverOutcome) -> (GenerateResult, u32) {
@@ -770,6 +779,21 @@ fn generate_outcome_to_result(outcome: GenerateDriverOutcome) -> (GenerateResult
 }
 
 impl PreparedTurnGeneration {
+    fn into_turn_result(
+        self,
+        result: Result<(GenerateResult, u32), GenerateDriverError>,
+    ) -> Result<ProcessTurnRequest, GenerateDriverError> {
+        match result {
+            Ok((result, attempts)) => Ok(self.into_turn_request(result, attempts)),
+            Err(mut error) => {
+                if error.is_context_overflow() {
+                    error.model_prompt = Some(Box::new(self.generate_req.prepared_prompt));
+                }
+                Err(error)
+            }
+        }
+    }
+
     fn into_turn_request(
         self,
         generate_result: GenerateResult,

@@ -202,7 +202,12 @@ async def stream_open_ai_responses(
                     yield encode_event("reasoning", {"text": text})
                 break
             elif event_type in {"response.failed", "error"}:
-                raise ModelProviderError("provider_response_invalid")
+                failed = event.get("response", event)
+                if not isinstance(failed, dict):
+                    raise ModelProviderError("provider_response_invalid")
+                details = failed.get("error", failed)
+                reason = "context_length_exceeded" if isinstance(details, dict) and details.get("code") == "context_length_exceeded" else "provider_response_invalid"
+                raise ModelProviderError(reason, usage=observed_usage(response_usage, failed.get("usage")))
     except asyncio.CancelledError:
         raise
     except Exception as error:
@@ -304,6 +309,8 @@ def _response_output_text(payload: dict) -> str:
 def _reject_incomplete_response(payload: dict, *, incomplete_event=False, streamed_tool_items=()):
     details = payload.get("incomplete_details")
     reason = details.get("reason") if isinstance(details, dict) else None
+    if reason == "context_length_exceeded":
+        raise ModelProviderError(reason, usage=observed_usage(response_usage, payload.get("usage")))
     if reason == "max_output_tokens":
         output = payload.get("output")
         terminal_tool_items = [

@@ -247,6 +247,7 @@ pub fn apply_new_user_turn_admission(
 
 #[derive(Default)]
 pub(super) struct ModelControlFacts {
+    context_overflow_run_id: Option<String>,
     committed_by_run: BTreeMap<String, std::collections::BTreeSet<String>>,
     by_turn: HashMap<(String, String), Vec<String>>,
     delivery: Option<(crate::runtime::RequiredCompletionDeliveryV1, String, String)>,
@@ -260,6 +261,11 @@ impl ModelControlFacts {
         record: &SessionLogRecord,
         projection: Option<&SessionProjection>,
     ) -> Result<(), String> {
+        if record.event_type == SessionRecordType::ProviderUsage
+            && record.payload.get("contextOverflowRequestId").is_some()
+        {
+            self.context_overflow_run_id = Some(required_event_agent_run_id(record)?);
+        }
         if record.event_type != SessionRecordType::ModelRequestStarted
             || record.payload["purpose"] != "main"
         {
@@ -528,6 +534,12 @@ impl ModelControlFacts {
         snapshot: &mut SessionStateSnapshot,
         current: Option<&SessionLogRecord>,
     ) -> Result<(), String> {
+        if let Some(run) = &self.context_overflow_run_id {
+            snapshot.metadata.insert(
+                crate::runtime::keys::metadata::CONTEXT_OVERFLOW_RUN_ID.into(),
+                run.clone(),
+            );
+        }
         if let Some((state, run, turn)) = &self.delivery {
             crate::runtime::completion_delivery::restore_observation(snapshot, state, run, turn)?;
         }

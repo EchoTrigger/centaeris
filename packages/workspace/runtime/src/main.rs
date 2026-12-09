@@ -3479,15 +3479,30 @@ fn execute_agent_run(
                 }
                 ToolSafePoint::ProviderUsage {
                     turn_id,
+                    context_overflow_request_id,
                     usage,
                     recorded_at_ms,
-                } => provider_usage_session_records(
-                    &agent_run_start,
-                    turn_id.as_str(),
-                    &usage,
-                    &mut committed_sequence,
-                    recorded_at_ms,
-                )?,
+                } => {
+                    if let Some(request_id) = context_overflow_request_id {
+                        committed_sequence
+                            .context_overflow_usage_record(
+                                &turn_id,
+                                &request_id,
+                                &usage,
+                                recorded_at_ms,
+                            )?
+                            .into_iter()
+                            .collect()
+                    } else {
+                        provider_usage_session_records(
+                            &agent_run_start,
+                            &turn_id,
+                            &usage,
+                            &mut committed_sequence,
+                            recorded_at_ms,
+                        )?
+                    }
+                }
                 ToolSafePoint::DurableToolCall {
                     session_id,
                     turn_id,
@@ -5527,6 +5542,7 @@ fn failed_session_records(
             "execution_input_unknown" => Some("The task was started, but input delivery is unconfirmed. Do not repeat the operation.".into()),
             "execution_query_unknown" => Some("Task execution result could not be confirmed. Do not repeat the operation.".into()),
             "execution_output_unavailable" => Some("Task output is unavailable. The command must not be repeated automatically.".into()),
+            "context_length_exceeded" => Some("The model context is full and could not be reduced enough to continue.".into()),
             "incomplete_output_token_limit" => Some("The model reached its output limit.".into()),
             "empty_final_response" => Some("The model finished without an answer or tool call.".into()),
             "provider_response_invalid" => Some("The model returned an invalid response.".into()),

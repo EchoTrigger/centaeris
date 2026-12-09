@@ -347,6 +347,7 @@ pub struct AgentRunSessionState {
     compaction_request_identities: HashMap<String, (String, String)>,
     compaction_record_digests: HashMap<String, String>,
     provider_usages: HashMap<String, Value>,
+    overflow_usage_by_request: HashMap<String, Value>,
     committed_supplement_ids: HashSet<String>,
     host_event_inputs: HashMap<String, (String, host_event_input::HostEventInput)>,
     committed_checkpoint_ids: HashSet<String>,
@@ -395,6 +396,7 @@ impl AgentRunSessionState {
             compaction_request_identities: HashMap::new(),
             compaction_record_digests: HashMap::new(),
             provider_usages: HashMap::new(),
+            overflow_usage_by_request: HashMap::new(),
             committed_supplement_ids: HashSet::new(),
             host_event_inputs: HashMap::new(),
             committed_checkpoint_ids: HashSet::new(),
@@ -619,6 +621,11 @@ impl AgentRunSessionState {
     pub fn reported_output_tokens(&self) -> Option<u64> {
         self.provider_usages
             .values()
+            .chain(
+                self.overflow_usage_by_request
+                    .values()
+                    .filter_map(|fact| fact.get("usage")),
+            )
             .filter_map(|usage| usage.get("outputTokens").and_then(Value::as_u64))
             .reduce(u64::saturating_add)
     }
@@ -949,6 +956,42 @@ impl AgentRunSessionState {
             } else {
                 Err(format!(
                     "provider usage turn idempotency conflict: {turn_id}"
+                ))
+            };
+        }
+        self.record(record).map(Some)
+    }
+
+    /// Commits an actual context rejection before compaction can resample the turn.
+    /// Missing counters remain absent and the model request identity binds replay.
+    pub fn context_overflow_usage_record(
+        &mut self,
+        turn_id: &str,
+        request_id: &str,
+        usage: &ProviderTokenUsageV1,
+        created_at_ms: i64,
+    ) -> Result<Option<SequencedSessionRecord>, String> {
+        let record = canonical_session_record(
+            format!(
+                "evt:provider_usage:{}:{turn_id}:{request_id}",
+                self.session_id
+            ),
+            SessionRecordType::ProviderUsage,
+            self.session_id.as_str(),
+            Some(turn_id.to_string()),
+            Some(self.agent_run_id.clone()),
+            created_at_ms,
+            serde_json::json!({
+                "contextOverflowRequestId": request_id,
+                "usage": usage.has_values().then_some(usage),
+            }),
+        )?;
+        if let Some(committed) = self.overflow_usage_by_request.get(request_id) {
+            return if committed == &record.payload {
+                Ok(None)
+            } else {
+                Err(format!(
+                    "provider usage request idempotency conflict: {request_id}"
                 ))
             };
         }
@@ -1313,12 +1356,18 @@ impl AgentRunSessionState {
                     .turn_id
                     .as_deref()
                     .ok_or_else(|| "provider usage turn is missing".to_string())?;
-                if self
-                    .provider_usages
-                    .insert(turn_id.to_string(), event.payload.clone())
+                let (facts, key) = event
+                    .payload
+                    .get("contextOverflowRequestId")
+                    .and_then(Value::as_str)
+                    .map_or((&mut self.provider_usages, turn_id), |request_id| {
+                        (&mut self.overflow_usage_by_request, request_id)
+                    });
+                if facts
+                    .insert(key.to_string(), event.payload.clone())
                     .is_some()
                 {
-                    return Err(format!("duplicate committed provider usage: {turn_id}"));
+                    return Err(format!("duplicate committed provider usage: {key}"));
                 }
             }
             SessionRecordType::CheckpointRef => {
@@ -2251,6 +2300,7 @@ pub struct SessionProjection {
     pub tombstoned_event_ids: HashSet<String>,
     agent_composition_by_agent_run: HashMap<String, String>,
     provider_usage_by_turn: HashMap<(String, String), ProviderTokenUsageV1>,
+    provider_usage_by_overflow_request: HashSet<(String, String)>,
     latest_provider_usage_turn_id: Option<String>,
     latest_provider_usage: Option<ProviderTokenUsageV1>,
     latest_provider_usage_updated_at_ms: Option<i64>,
@@ -4283,6 +4333,19 @@ fn validate_provider_usage(event: &SessionLogRecord) -> Result<(), String> {
     required_event_turn_id(event)?;
     required_event_agent_run_id(event)?;
     let payload = payload_object(event)?;
+    if payload.contains_key("contextOverflowRequestId") {
+        require_exact_payload_fields(payload, &["contextOverflowRequestId", "usage"], event)?;
+        let request_id = required_payload_string(payload, "contextOverflowRequestId", event)?;
+        if !request_id.starts_with("model_request:") {
+            return Err("invalid model request identity in context-overflow usage fact".into());
+        }
+        let usage =
+            serde_json::from_value::<Option<ProviderTokenUsageV1>>(event.payload["usage"].clone())
+                .map_err(|error| {
+                    format!("decode provider context-overflow usage failed: {error}")
+                })?;
+        return usage.map_or(Ok(()), |usage| usage.validate());
+    }
     require_exact_payload_fields(
         payload,
         &[
@@ -4856,18 +4919,38 @@ fn reduce_provider_usage(
 ) -> Result<(), String> {
     let turn_id = required_event_turn_id(event)?;
     let agent_run_id = required_event_agent_run_id(event)?;
-    let usage = serde_json::from_value::<ProviderTokenUsageV1>(event.payload.clone())
-        .expect("validated provider usage");
-    if projection
-        .provider_usage_by_turn
-        .insert((agent_run_id, turn_id.clone()), usage.clone())
-        .is_some()
-    {
-        return Err(format!(
-            "session.event.v1 {} duplicates provider_usage for turn {}",
-            event.event_id, turn_id
-        ));
-    }
+    let usage = if let Some(request_id) = event.payload["contextOverflowRequestId"].as_str() {
+        if !projection
+            .provider_usage_by_overflow_request
+            .insert((agent_run_id, request_id.to_string()))
+        {
+            return Err(format!(
+                "session.event.v1 {} duplicates provider_usage for request {request_id}",
+                event.event_id
+            ));
+        }
+        let Some(usage) =
+            serde_json::from_value::<Option<ProviderTokenUsageV1>>(event.payload["usage"].clone())
+                .expect("validated overflow usage")
+        else {
+            return Ok(());
+        };
+        usage
+    } else {
+        let usage = serde_json::from_value::<ProviderTokenUsageV1>(event.payload.clone())
+            .expect("validated provider usage");
+        if projection
+            .provider_usage_by_turn
+            .insert((agent_run_id, turn_id.clone()), usage.clone())
+            .is_some()
+        {
+            return Err(format!(
+                "session.event.v1 {} duplicates provider_usage for turn {turn_id}",
+                event.event_id
+            ));
+        }
+        usage
+    };
     projection.session_provider_usage = projection.session_provider_usage.checked_add(&usage)?;
     projection.latest_provider_usage_turn_id = Some(turn_id);
     projection.latest_provider_usage = Some(usage);

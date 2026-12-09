@@ -1823,6 +1823,13 @@ impl<
         let mut resume_session = self
             .session_manager
             .load_or_create_session(session_id.as_str())?;
+        let mut context_overflow_recovery_used =
+            agent_run_identity.as_ref().is_some_and(|identity| {
+                resume_session
+                    .metadata
+                    .get(runtime_metadata_keys::CONTEXT_OVERFLOW_RUN_ID)
+                    == Some(&identity.agent_run_id)
+            });
         let pending_runtime_wait_turn_id =
             pending_runtime_tool_batch(&resume_session)?.map(|pending| pending.turn_id);
 
@@ -2331,11 +2338,6 @@ impl<
                 tool_safe_point,
                 &runtime_scope,
             )?;
-            let mut blocking_compaction_attempted = generate_req.context_was_compacted
-                || generate_req
-                    .prompt_compaction
-                    .as_ref()
-                    .is_some_and(|commit| !commit.acknowledged);
             let (
                 turn_req_result,
                 context_token_estimate,
@@ -2396,13 +2398,35 @@ impl<
                     }
                 };
                 if let Err(error) = &turn_req_result {
+                    agent_run_resource_usage
+                        .record_provider_attempts(context_token_estimate, error.provider_attempts);
+                    if let Some(usage) = error.usage.as_deref() {
+                        agent_run_resource_usage.record_failed_provider_usage(usage);
+                    }
                     if error.is_context_overflow() {
-                        agent_run_resource_usage.record_provider_attempts(
-                            context_token_estimate,
-                            error.provider_attempts.max(1),
-                        );
-                        if !blocking_compaction_attempted {
-                            blocking_compaction_attempted = true;
+                        if let (Some(sink), Some(request_id)) =
+                            (tool_safe_point, error.model_request_id.as_ref())
+                        {
+                            sink.commit(ToolSafePoint::ProviderUsage {
+                                turn_id: turn_id.clone(),
+                                context_overflow_request_id: Some(request_id.clone()),
+                                usage: error.usage.as_deref().cloned().unwrap_or_default(),
+                                recorded_at_ms: crate::runtime::contracts::current_timestamp_ms(),
+                            })?;
+                        }
+                        let recovery = if context_overflow_recovery_used {
+                            Err("model_context_overflow_repeated".to_string())
+                        } else {
+                            context_overflow_recovery_used = true;
+                            if let Some(identity) = agent_run_identity.as_ref() {
+                                let mut session =
+                                    self.session_manager.load_or_create_session(&session_id)?;
+                                session.metadata.insert(
+                                    runtime_metadata_keys::CONTEXT_OVERFLOW_RUN_ID.into(),
+                                    identity.agent_run_id.clone(),
+                                );
+                                self.session_manager.save_session_owned(session)?;
+                            }
                             if let Some(sink) = stream_sink.as_deref_mut() {
                                 sink(TurnUpdate::Status {
                                     session_id: session_id.clone(),
@@ -2411,57 +2435,59 @@ impl<
                                     process_state: RuntimeProcessState::Recovering,
                                 });
                             }
-                            let recovery_request = self.build_generate_driver_request_with_compaction_mode(
-                                &session_id, &turn_id, &mut input, loop_index as u32,
-                                runtime_scope.clone(), Some(&mut agent_run_resource_usage),
-                                tool_safe_point, driver, None,
-                                super::generate_request::GenerateCompactionMode::ContextOverflow,
-                            ).await;
-                            generate_req = match recovery_request {
-                                Ok(request) => request,
-                                Err(reason) => {
-                                    let message = format!("{}; {reason}", error.message);
-                                    if let Some(sink) = stream_sink.as_deref_mut() {
-                                        sink(TurnUpdate::RuntimeError {
-                                            session_id: session_id.clone(),
-                                            turn_id: turn_id.clone(),
-                                            message: message.clone(),
-                                            reason: "invalid_request".into(),
-                                            retryable: false,
-                                            process_state:
-                                                RuntimeProcessState::from_provider_error_reason(
-                                                    "invalid_request",
-                                                ),
-                                        });
-                                    }
-                                    return Err(message);
-                                }
-                            };
-                            self.prepare_completion_delivery(
+                            self.build_generate_driver_request_with_compaction_mode(
                                 &session_id,
                                 &turn_id,
-                                &input,
-                                agent_run_identity.as_ref(),
-                                &mut generate_req,
+                                &mut input,
+                                loop_index as u32,
+                                runtime_scope.clone(),
+                                Some(&mut agent_run_resource_usage),
                                 tool_safe_point,
-                                &runtime_scope,
-                            )?;
-                            // The first attempt already durably observed its input membership.
-                            // Recovery changes context, not input admission or queue ownership.
-                            continue;
-                        }
-                        if let Some(sink) = stream_sink.as_deref_mut() {
-                            sink(TurnUpdate::RuntimeError {
-                                session_id: session_id.clone(),
-                                turn_id: turn_id.clone(),
-                                message: error.message.clone(),
-                                reason: "invalid_request".into(),
-                                retryable: false,
-                                process_state: RuntimeProcessState::from_provider_error_reason(
-                                    "invalid_request",
-                                ),
-                            });
-                        }
+                                driver,
+                                None,
+                                super::generate_request::GenerateCompactionMode::ContextOverflow,
+                            )
+                            .await
+                            .and_then(|rebuilt| {
+                                if rebuilt.context_token_estimate >= context_token_estimate
+                                    || error.model_prompt.as_deref().is_none_or(|original| {
+                                        !model_context_changed(original, &rebuilt.prepared_prompt)
+                                    })
+                                {
+                                    Err("model_context_overflow_compaction_did_not_change_context"
+                                        .into())
+                                } else {
+                                    Ok(rebuilt)
+                                }
+                            })
+                        };
+                        generate_req = match recovery {
+                            Ok(request) => request,
+                            Err(reason) => {
+                                let message = format!("{}; {reason}", error.message);
+                                if let Some(sink) = stream_sink.as_deref_mut() {
+                                    sink(TurnUpdate::RuntimeError {
+                                        session_id: session_id.clone(),
+                                        turn_id: turn_id.clone(),
+                                        message: message.clone(),
+                                        reason: "context_length_exceeded".into(),
+                                        retryable: false,
+                                        process_state: RuntimeProcessState::Waiting,
+                                    });
+                                }
+                                return Err(message);
+                            }
+                        };
+                        self.prepare_completion_delivery(
+                            &session_id,
+                            &turn_id,
+                            &input,
+                            agent_run_identity.as_ref(),
+                            &mut generate_req,
+                            tool_safe_point,
+                            &runtime_scope,
+                        )?;
+                        continue;
                     }
                 }
                 break (
@@ -2479,6 +2505,7 @@ impl<
                         if usage.has_values() {
                             sink.commit(ToolSafePoint::ProviderUsage {
                                 turn_id: turn_id.clone(),
+                                context_overflow_request_id: None,
                                 usage: usage.clone(),
                                 recorded_at_ms: crate::runtime::contracts::current_timestamp_ms(),
                             })?;
@@ -2515,6 +2542,7 @@ impl<
             if let Some(sink) = tool_safe_point {
                 sink.commit(ToolSafePoint::ProviderUsage {
                     turn_id: turn_id.clone(),
+                    context_overflow_request_id: None,
                     usage: provider_usage,
                     recorded_at_ms: crate::runtime::contracts::current_timestamp_ms(),
                 })?;
@@ -3458,6 +3486,25 @@ fn runtime_job_abandoned_tool_result(
         parallel_group: None,
         transition_reason: Some(transition_reason.to_string()),
     }
+}
+
+fn model_context_changed(
+    original: &crate::model::prepared_prompt::PreparedPromptV1,
+    rebuilt: &crate::model::prepared_prompt::PreparedPromptV1,
+) -> bool {
+    original.system_prompt != rebuilt.system_prompt
+        || original.messages.len() != rebuilt.messages.len()
+        || original
+            .messages
+            .iter()
+            .zip(&rebuilt.messages)
+            .any(|(previous, next)| {
+                previous.role != next.role
+                    || previous.content != next.content
+                    || previous.tool_calls != next.tool_calls
+                    || previous.tool_call_id != next.tool_call_id
+                    || previous.reasoning_content != next.reasoning_content
+            })
 }
 
 fn provider_token_usage(generate_result: &GenerateResult) -> Result<ProviderTokenUsageV1, String> {

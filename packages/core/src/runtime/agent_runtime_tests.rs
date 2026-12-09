@@ -2621,6 +2621,7 @@ async fn failed_stream_retracts_tentative_content_before_runtime_error() {
         system_prompt_manifest_json: None,
         compression_stats_json: None,
         context_token_estimate: 1,
+        model_context_tokens: DEFAULT_MODEL_CONTEXT_TOKENS,
         prepared_prompt: crate::model::prepared_prompt::PreparedPromptV1::new(
             None,
             vec![crate::model::prepared_prompt::ModelMessageV1 {
@@ -2907,6 +2908,7 @@ async fn query_loop_preserves_dynamic_description_at_durable_model_request_bound
         system_prompt_manifest_json: None,
         compression_stats_json: None,
         context_token_estimate,
+        model_context_tokens: DEFAULT_MODEL_CONTEXT_TOKENS,
         observations,
         prepared_prompt,
     };
@@ -2995,6 +2997,7 @@ async fn query_loop_persistence_fences_provider_dispatch_and_stream_output() {
         system_prompt_manifest_json: None,
         compression_stats_json: None,
         context_token_estimate,
+        model_context_tokens: DEFAULT_MODEL_CONTEXT_TOKENS,
         observations: prepared_prompt
             .messages
             .iter()
@@ -12549,6 +12552,7 @@ async fn query_loop_reasoning_commits_before_return_and_persistence_failure_stop
         system_prompt_manifest_json: None,
         compression_stats_json: None,
         context_token_estimate,
+        model_context_tokens: DEFAULT_MODEL_CONTEXT_TOKENS,
         observations: prepared_prompt
             .messages
             .iter()
@@ -12722,6 +12726,7 @@ async fn query_loop_live_reasoning_seals_failure_cancel_and_retry_without_mixing
         system_prompt_manifest_json: None,
         compression_stats_json: None,
         context_token_estimate,
+        model_context_tokens: DEFAULT_MODEL_CONTEXT_TOKENS,
         observations: prepared_prompt
             .messages
             .iter()
