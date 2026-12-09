@@ -64,6 +64,14 @@ pub(super) fn lock_current_append_lease(
     Ok(())
 }
 
+enum AppendedSourceSnapshot<'a> {
+    PreparedCompletion {
+        write: &'a SessionSnapshotWriteV1,
+        recorded_at_ms: i64,
+    },
+    Terminal(&'a SessionSnapshotWriteV1),
+}
+
 const AGENT_RUN_CANCEL_REQUESTED_EVENT_SCHEMA: &str = "runtime.agent_run.cancel_requested.v1";
 
 const MODEL_OBSERVATION_CONTENT_DIGEST_DOMAIN: &[u8] = b"centaeris.model_observation_content.v1\0";
@@ -2147,6 +2155,46 @@ impl PostgresSessionLog {
         })
     }
 
+    pub(crate) fn append_prepared_completion_with_source_snapshot(
+        &self,
+        agent_run_id: &str,
+        events: &[SequencedSessionRecord],
+        fence: &RuntimeJobLeaseFence,
+        snapshot: centaeris_core::session::state::SessionStateSnapshot,
+    ) -> Result<SessionCommitReceipt, String> {
+        let projection = snapshot
+            .completed_turn
+            .as_ref()
+            .ok_or("prepared completion marker missing")?;
+        projection.validate()?;
+        if snapshot.session_id != self.session_id
+            || projection.agent_run_id != agent_run_id
+            || !events.last().is_some_and(|record| {
+                record.event.event_type == SessionRecordType::AssistantMessage
+                    && record.event.turn_id.as_deref() == Some(projection.final_turn_id.as_str())
+                    && record.event.payload["status"] == "done"
+            })
+        {
+            return Err("prepared completion source checkpoint binding mismatch".into());
+        }
+        let recorded_at_ms = events
+            .last()
+            .expect("validated assistant record")
+            .event
+            .created_at_ms;
+        let write =
+            centaeris_core::session::history::prepare_session_snapshot_state_write(snapshot)?;
+        self.append_batch_with_source_snapshot(
+            agent_run_id,
+            events,
+            fence,
+            AppendedSourceSnapshot::PreparedCompletion {
+                write: &write,
+                recorded_at_ms,
+            },
+        )
+    }
+
     pub(crate) fn append_terminal_with_source_snapshot(
         &self,
         agent_run_id: &str,
@@ -2161,8 +2209,23 @@ impl PostgresSessionLog {
         {
             return Err("terminal source checkpoint binding mismatch".into());
         }
-        let prepared =
+        let write =
             centaeris_core::session::history::prepare_session_snapshot_state_write(snapshot)?;
+        self.append_batch_with_source_snapshot(
+            agent_run_id,
+            events,
+            fence,
+            AppendedSourceSnapshot::Terminal(&write),
+        )
+    }
+
+    fn append_batch_with_source_snapshot(
+        &self,
+        agent_run_id: &str,
+        events: &[SequencedSessionRecord],
+        fence: &RuntimeJobLeaseFence,
+        source_snapshot: AppendedSourceSnapshot<'_>,
+    ) -> Result<SessionCommitReceipt, String> {
         run_postgres_blocking(|| {
             self.append_transaction(
                 agent_run_id,
@@ -2170,7 +2233,7 @@ impl PostgresSessionLog {
                 Some(fence),
                 None,
                 None,
-                Some(&prepared),
+                Some(source_snapshot),
             )
         })
     }
@@ -2194,7 +2257,7 @@ impl PostgresSessionLog {
         fence: Option<&RuntimeJobLeaseFence>,
         rewrite: Option<&RewriteLastUserTailRequest>,
         checkpoint: Option<SessionAppendCheckpoint<'_>>,
-        source_snapshot: Option<&SessionSnapshotWriteV1>,
+        source_snapshot: Option<AppendedSourceSnapshot<'_>>,
     ) -> Result<SessionCommitReceipt, String> {
         let result = self.connections.with_client(|client| {
             self.append_transaction_on_client(
@@ -2257,7 +2320,7 @@ impl PostgresSessionLog {
         rewrite: Option<&RewriteLastUserTailRequest>,
         checkpoint: Option<&CheckpointRecord>,
         handoff: Option<&crate::wait_recovery::WaitHandoff>,
-        source_snapshot: Option<&SessionSnapshotWriteV1>,
+        source_snapshot: Option<AppendedSourceSnapshot<'_>>,
     ) -> Result<SessionCommitReceipt, String> {
         validate_sequenced_session_records(events)?;
         let _append_guard = self
@@ -2508,18 +2571,30 @@ impl PostgresSessionLog {
             } else {
                 self.source_after_append(&mut tx, next_session_sequence, &records)?
             };
-            if let (Some(snapshot), Some(witness)) = (source_snapshot, next_source) {
-                append_history_write(&mut tx, &self.session_id, snapshot)?;
-                let observations = match &new_source_observations {
-                    Some(state) => Some(state.clone()),
-                    None => self
-                        .source_observations
-                        .lock()
-                        .map_err(|_| "Session source observation lock poisoned")?
-                        .clone(),
+            match (source_snapshot, next_source) {
+                (
+                    Some(AppendedSourceSnapshot::PreparedCompletion {
+                        write,
+                        recorded_at_ms,
+                    }),
+                    _,
+                ) => {
+                    save_prepared_snapshot(&mut tx, &self.session_id, write, recorded_at_ms)?;
                 }
-                .ok_or("verified source observations missing")?;
-                session_source::save_checkpoint(&mut tx, snapshot, witness, &observations)?;
+                (Some(AppendedSourceSnapshot::Terminal(snapshot)), Some(witness)) => {
+                    append_history_write(&mut tx, &self.session_id, snapshot)?;
+                    let observations = match &new_source_observations {
+                        Some(state) => Some(state.clone()),
+                        None => self
+                            .source_observations
+                            .lock()
+                            .map_err(|_| "Session source observation lock poisoned")?
+                            .clone(),
+                    }
+                    .ok_or("verified source observations missing")?;
+                    session_source::save_checkpoint(&mut tx, snapshot, witness, &observations)?;
+                }
+                _ => {}
             }
             tx.commit().map_err(|error| {
                 crate::session_delivery::postgres_error("commit session log append failed", error)

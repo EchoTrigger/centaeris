@@ -23,6 +23,81 @@ const TURN: &str = "turn_pg_fenced_terminal";
 
 #[test]
 #[ignore = "requires exclusively owned disposable PostgreSQL"]
+fn postgres_wait_handoff_prepared_completion_reopens_reply_and_marker_together() {
+    use centaeris_core::session::manager::SessionManager;
+    use centaeris_core::session::state::CompletedTurnProjectionV1;
+
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    let mut f = fixture();
+    let now = crate::now_ms().unwrap();
+    let text = "Reply that survived a lost receipt.\n";
+    let assistant = f
+        .state
+        .assistant(TURN, text, Vec::new(), "done", now)
+        .unwrap()
+        .unwrap();
+    let mut snapshot = crate::load_recovery_session_state(&f.store, SESSION, 8)
+        .unwrap()
+        .snapshot;
+    let projection = CompletedTurnProjectionV1::new(
+        &RuntimeAgentRunIdentityV1 {
+            agent_run_id: RUN.into(),
+            execution_id: "execution_wait_handoff".into(),
+            authorization_digest: format!("sha256:{}", "a".repeat(64)),
+        },
+        "finalized".into(),
+        TURN.into(),
+        Vec::new(),
+    )
+    .unwrap();
+    snapshot.completed_turn = Some(projection.clone());
+    let log = f.store.session_log(
+        "workspace_wait_handoff".into(),
+        SESSION.into(),
+        "wait once".into(),
+    );
+    let stale_fence = RuntimeJobLeaseFence {
+        lease_owner: "stale completion owner".into(),
+        ..f.fence.clone()
+    };
+    let load_reply = |store: &PostgresRuntimeStore| {
+        store.with_client(|client| {
+            let rows = client.query(
+                "SELECT payload #>> '{payload,modelMarkdown}' FROM app_core_sessionevent WHERE session_id=$1 AND agent_run_id=$2 AND payload->>'type'='assistant_message'",
+                &[&SESSION, &RUN],
+            ).map_err(|error| error.to_string())?;
+            Ok(rows.iter().map(|row| row.get::<_, String>(0)).collect::<Vec<_>>())
+        }).unwrap()
+    };
+    assert!(log
+        .append_prepared_completion_with_source_snapshot(
+            RUN,
+            std::slice::from_ref(&assistant),
+            &stale_fence,
+            snapshot.clone()
+        )
+        .is_err());
+    assert!(load_reply(&f.store).is_empty());
+    assert!(SessionManager::new(f.store.clone())
+        .load_session(SESSION)
+        .unwrap()
+        .is_none_or(|state| state.completed_turn.is_none()));
+    log.append_prepared_completion_with_source_snapshot(RUN, &[assistant], &f.fence, snapshot)
+        .unwrap();
+    let reopened = PostgresRuntimeStore::new(&test_url()).unwrap();
+    assert_eq!(load_reply(&reopened), vec![text]);
+    assert_eq!(
+        SessionManager::new(reopened)
+            .load_session(SESSION)
+            .unwrap()
+            .unwrap()
+            .completed_turn,
+        Some(projection)
+    );
+}
+
+#[test]
+#[ignore = "requires exclusively owned disposable PostgreSQL"]
 fn postgres_source_checkpoint_reuses_bounded_state_and_rejects_changed_sources_or_gaps() {
     use centaeris_core::session::manager::SessionManager;
     use centaeris_core::session::state::{ChatMessage, MessageRole, ModelMessageSemanticsV1};

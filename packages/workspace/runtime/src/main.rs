@@ -1882,6 +1882,9 @@ fn execute_agent_run(
             == "perRun"
         && agent_run_start.authorization.execution_policy.is_none()
         && sequence_guard(&session_record_sequence)?.has_model_request_without_recovery_checkpoint()
+        && SessionManager::new(store.as_ref().clone())
+            .load_session(&agent_run_start.authorization.session_id)?
+            .is_none_or(|snapshot| snapshot.completed_turn.is_none())
     {
         // The previous owner may already have sent the request. There is no
         // checkpoint from which to resume it or evidence authorizing a replay.
@@ -4187,23 +4190,37 @@ fn execute_agent_run(
                     );
                 }
             };
-            if let Err(error) = agent_runtime.prepare_completed_turn_projection(
+            let final_turn = response
+                .last_turn
+                .as_ref()
+                .ok_or("completed AgentRun has no final Session snapshot")?;
+            let projection = centaeris_core::runtime::completed_turn_projection_from_result(
                 agent_run_start.authorization.session_id.as_str(),
                 &agent_run_identity,
                 &response,
-            ) {
-                return commit_failed_agent_run(
-                    &runtime,
-                    &session_log,
-                    &agent_run_start,
-                    &mut *sequence_guard(&session_record_sequence)?,
-                    &mut *session_stream_guard(&session_stream)?,
-                    error.as_str(),
-                    "completed_projection_prepare_failed",
-                    &*assistant_text_guard(&assistant_text)?,
-                    &terminal_lease_fence,
-                );
-            }
+            )?;
+            let assistant_index = completed_events
+                .iter()
+                .position(|record| record.event.event_type == SessionRecordType::AssistantMessage)
+                .ok_or("completed AgentRun has no final assistant record")?;
+            let (prepared_events, terminal_events) = completed_events.split_at(assistant_index + 1);
+            let mut prepared_snapshot = final_turn.session_snapshot.clone();
+            prepared_snapshot.completed_turn = Some(projection);
+            // A workspace commit can succeed without returning a receipt. Publish its
+            // recovery marker and exact reply together before asking the Host to commit.
+            let receipt = session_log.append_prepared_completion_with_source_snapshot(
+                &agent_run_start.agent_run_id,
+                prepared_events,
+                &terminal_lease_fence,
+                prepared_snapshot,
+            )?;
+            let mut prepared_sequence = sequence_guard(&session_record_sequence)?.clone();
+            accept_session_commit(
+                &mut prepared_sequence,
+                &mut *session_stream_guard(&session_stream)?,
+                &receipt,
+            )?;
+            *sequence_guard(&session_record_sequence)? = prepared_sequence;
             let final_workspace_generation =
                 observed_workspace_generation(docker_execution.as_ref());
             if !workspace_generations_match(
@@ -4224,31 +4241,6 @@ fn execute_agent_run(
                         | SessionWorkspaceCommitOutcome::ProtectionDeferred,
                     ) => {}
                     Ok(SessionWorkspaceCommitOutcome::Pending) => {
-                        let mut pending_sequence =
-                            sequence_guard(&session_record_sequence)?.clone();
-                        let prefix = pending_completion_session_records(
-                            &agent_run_start,
-                            Some(resolved_inputs.as_ref()),
-                            &*assistant_text_guard(&assistant_text)?,
-                            &response,
-                            &mut pending_sequence,
-                            now_ms()?,
-                        )?;
-                        if !prefix.is_empty() {
-                            let receipt = append_agent_run_session_records(
-                                &runtime,
-                                &session_log,
-                                &agent_run_start,
-                                &prefix,
-                                &terminal_lease_fence,
-                            )?;
-                            accept_session_commit(
-                                &mut pending_sequence,
-                                &mut *session_stream_guard(&session_stream)?,
-                                &receipt,
-                            )?;
-                            *sequence_guard(&session_record_sequence)? = pending_sequence;
-                        }
                         return Ok(AgentRunStepOutcome {
                             retry_at_ms: None,
                             disposition: "waiting",
@@ -4282,7 +4274,7 @@ fn execute_agent_run(
                 .session_snapshot;
             let receipt = session_log.append_terminal_with_source_snapshot(
                 &agent_run_start.agent_run_id,
-                &completed_events,
+                terminal_events,
                 &terminal_lease_fence,
                 final_snapshot,
             )?;
@@ -5352,20 +5344,14 @@ fn completed_session_records(
     if assistant_text.terminal_text().trim().is_empty() {
         return Err("final assistant text is required".to_string());
     }
-    let mut events = tool_session_records(
+    let mut events = pending_completion_session_records(
         agent_run_start,
         resolved_inputs,
+        assistant_text,
         response,
         sequence,
         created_at_ms,
     )?;
-    events.extend(assistant_session_records(
-        agent_run_start,
-        assistant_text,
-        Some("done"),
-        sequence,
-        created_at_ms,
-    )?);
     if let Some(event) = end_active_execution(
         sequence,
         agent_run_start.agent_run_id.as_str(),
