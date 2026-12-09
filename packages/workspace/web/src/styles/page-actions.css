@@ -1,5 +1,5 @@
-/* Page header primary actions share the Library creation control's geometry. */
-:root button.workspacePagePrimaryButton {
+/* Page actions share the Library creation control's geometry. */
+:root button:is(.workspacePagePrimaryButton,.workspacePageSecondaryButton) {
   display:inline-flex;
   box-sizing:border-box;
   flex-shrink:0;
@@ -11,8 +11,6 @@
   padding:0 10px;
   border:0;
   border-radius:6px;
-  background:var(--solid-surface);
-  color:var(--solid-text);
   font-family:inherit;
   font-size:12px;
   font-weight:500;
@@ -21,7 +19,19 @@
   box-shadow:none;
   cursor:pointer;
 }
-:root button.workspacePagePrimaryButton svg { width:15px; height:15px; flex-shrink:0; stroke-width:1.8; }
+:root button:is(.workspacePagePrimaryButton,.workspacePageSecondaryButton) svg { width:15px; height:15px; flex-shrink:0; stroke-width:1.8; }
+:root button.workspacePagePrimaryButton { background:var(--solid-surface); color:var(--solid-text); }
 :root button.workspacePagePrimaryButton:hover:not(:disabled) { opacity:.9; }
 :root button.workspacePagePrimaryButton:active { translate:none; }
-:root button.workspacePagePrimaryButton:disabled { opacity:.5; cursor:default; }
+:root button.workspacePageSecondaryButton {
+  height:auto;
+  max-width:100%;
+  padding-block:4px;
+  border:1px solid var(--outline-variant);
+  background:var(--surface-color);
+  color:var(--on-surface);
+  white-space:normal;
+}
+:root button.workspacePageSecondaryButton:hover:not(:disabled) { background:var(--surface-hover); }
+:root button.workspacePageSecondaryButton:active:not(:disabled) { background:var(--surface-active); }
+:root button:is(.workspacePagePrimaryButton,.workspacePageSecondaryButton):disabled { opacity:.5; cursor:default; }

@@ -1,5 +1,5 @@
 import { useEffect, useId, useRef, useState } from "react";
-import { Button } from "@centaeris/ui/button";
+import { Upload } from "lucide-react";
 import { apiJson, jsonOptions } from "../api";
 import { useTranslation } from "../i18n";
 import { useSourceMutation } from "./spaceSourceRequests";
@@ -65,7 +65,7 @@ export function SourceGroupAccess({ endpoint, workspaceEndpoint }) {
   return <section className="spaceSourceSection" aria-labelledby={headingId}>
     <header className="spaceSourceSectionHeading"><h3 id={headingId}>{t("space.grantHeading")}</h3></header>
     {view.status === "loading" && <p role="status">{t("agentChat.loading")}</p>}
-    {view.status === "error" && <><p className="spaceSourceError" role="alert">{t("space.grantLoadFailed")}</p><Button variant="secondary" onClick={reload}>{t("issues.reload")}</Button></>}
+    {view.status === "error" && <><p className="spaceSourceError" role="alert">{t("space.grantLoadFailed")}</p><button className="workspacePageSecondaryButton" type="button" onClick={reload}>{t("issues.reload")}</button></>}
     {view.status === "loaded" && <>
       {view.grants.length ? <ul className="spaceSourceGrants">{view.grants.map(grant => <li key={grant.id}>
         <span>{groupsById.get(grant.workspaceGroupId) || t("space.grantUnavailableGroup")}</span><small>{t(`space.access.${grant.accessLevel}`)}</small>
@@ -79,10 +79,10 @@ export function SourceGroupAccess({ endpoint, workspaceEndpoint }) {
         <label><span>{t("space.access")}</span><select value={level} disabled={pending} onChange={event => { setLevel(event.target.value); clearError(); }}>
           {ACCESS_LEVELS.map(value => <option key={value} value={value}>{t(`space.access.${value}`)}</option>)}
         </select></label>
-        <Button type="submit" variant="secondary" disabled={!groupId || pending}>{t("space.grantSubmit")}</Button>
+        <button className="workspacePageSecondaryButton" type="submit" disabled={!groupId || pending}>{t("space.grantSubmit")}</button>
       </form>}
       {error && <p className="spaceSourceError" role="alert">{t(error.status === 409 ? "space.grantExists" : "space.grantFailed")}</p>}
-      {error?.status === 409 && <Button variant="secondary" onClick={reload}>{t("issues.reload")}</Button>}
+      {error?.status === 409 && <button className="workspacePageSecondaryButton" type="button" onClick={reload}>{t("issues.reload")}</button>}
       {saved && <p className="spaceSourceFeedback" role="status">{t("space.grantSuccess")}</p>}
     </>}
   </section>;
@@ -135,7 +135,10 @@ export function SourceWordImport({ endpoint, objects, onChange }) {
   return <section className="spaceSourceSection" aria-labelledby={headingId}>
     <header className="spaceSourceSectionHeading"><h3 id={headingId}>{t("space.importHeading")}</h3></header>
     <form className="spaceSourceImport" onSubmit={importFiles}>
-      <label><span>{t("space.importFiles")}</span><input ref={picker} type="file" multiple accept=".doc,.docx" disabled={pending} aria-describedby={helpId} onChange={selectFiles} /></label>
+      <button className="workspacePageSecondaryButton" type="button" disabled={pending} aria-describedby={helpId} onClick={() => picker.current?.click()}>
+        <Upload aria-hidden="true" />{t("space.importFiles")}
+      </button>
+      <input hidden ref={picker} type="file" multiple accept=".doc,.docx" disabled={pending} aria-label={t("space.importFiles")} onChange={selectFiles} />
       <p className="catalogDescription" id={helpId}>{t("space.importLimit")}</p>
       {!selectedError && entries.length > 0 && <div className="spaceSourceImportPaths">
         <p id={pathsHeadingId}>{t("space.importPaths")}</p>
@@ -146,7 +149,7 @@ export function SourceWordImport({ endpoint, objects, onChange }) {
       </div>}
       {selectedError && <p className="spaceSourceError" role="alert">{t(selectedError)}</p>}
       {error && <p className="spaceSourceError" role="alert">{t(requestError)}</p>}
-      <Button type="submit" disabled={pending || !entries.length || Boolean(selectedError)}>{t(pending ? "space.importWorking" : "space.importSubmit")}</Button>
+      <button className="workspacePagePrimaryButton" type="submit" disabled={pending || !entries.length || Boolean(selectedError)}>{t(pending ? "space.importWorking" : "space.importSubmit")}</button>
       {accepted > 0 && <p className="spaceSourceFeedback" role="status">{t("space.importAccepted", { count: accepted })}</p>}
     </form>
   </section>;

@@ -57,6 +57,7 @@ html, body { min-height: 100%; }
 body { margin: 0; background: var(--surface-color); color: var(--text); font-family: var(--font-family); font-size: 13px; line-height: 1.45; -webkit-font-smoothing: antialiased; }
 button, input, select, textarea { font: inherit; }
 button, a { -webkit-tap-highlight-color: transparent; }
+a, u, ins { text-decoration: none; }
 button { appearance: none; border: 0; background-color: var(--surface-container); color: inherit; cursor: pointer; }
 button:disabled, textarea:disabled, select:disabled { cursor: default; opacity: .5; }
 button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible { outline: 1px solid var(--outline); outline-offset: 2px; }
@@ -207,7 +208,7 @@ svg { width: 16px; height: 16px; stroke-width: 1.9; }
 .libraryBreadcrumb { display: flex; min-height: 24px; align-items: center; margin-top: 7px; color: var(--muted); font-size: 13px; }
 .libraryBreadcrumb span { display: inline-flex; align-items: center; }
 .libraryBreadcrumb button { border: 0; background: transparent; color: inherit; padding: 0; font: inherit; }
-.libraryBreadcrumb button:hover { color: var(--text); text-decoration: underline; text-underline-offset: 3px; }
+.libraryBreadcrumb button:hover { color: var(--text); }
 .libraryBreadcrumb svg { width: 14px; height: 14px; margin: 0 5px; }
 .libraryHeaderActions { display: flex; align-items: center; gap: 12px; }
 .librarySearch { display: flex; width: min(260px, 42%); min-height: 36px; align-items: center; gap: 9px; padding: 0 11px; border: 1px solid var(--border-strong); border-radius: 6px; color: var(--process-text); }
@@ -244,7 +245,7 @@ svg { width: 16px; height: 16px; stroke-width: 1.9; }
 .libraryRow + .libraryRow { border-top: 1px solid var(--outline-variant); }
 .libraryRow.selected { font-weight: 600; }
 .libraryName { display: grid; min-width: 0; grid-template-columns: 34px minmax(0, 1fr); align-items: center; gap: 11px; border: 0; background: transparent; color: var(--text); padding: 0; text-align: left; }
-.libraryName:hover span { text-decoration: underline; text-underline-offset: 3px; }
+.libraryName:hover { border-radius: 4px; background: var(--surface-hover); }
 .libraryName svg { grid-row: span 2; width: 34px; height: 34px; padding: 8px; border: 1px solid var(--outline-variant); border-radius: 9px; color: var(--primary-color); }
 .libraryThumbnail { grid-row: span 2; width: 34px; height: 34px; border: 1px solid var(--outline-variant); border-radius: 9px; object-fit: cover; }
 .libraryName span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 15px; }
@@ -465,7 +466,6 @@ button.attachmentCardContent { border: 0; background: var(--surface-variant); bo
 .markdownContent h3 { font-size: var(--font-size-chat-h3); }
 .markdownContent ul, .markdownContent ol { margin: 7px 0 15px; padding-left: 24px; }
 .markdownContent li + li { margin-top: 4px; }
-.markdownContent a { color: var(--primary-color); text-underline-offset: 3px; }
 .markdownContent { font-family: var(--font-content); }
 .markdownContent code { border-radius: 5px; background: var(--surface-variant); padding: 2px 5px; font-family: var(--font-mono); font-size: var(--font-size-inline-code); line-height: 1.5; }
 .markdownCode { max-width: 100%; overflow: auto; border: 1px solid var(--border); border-radius: 10px; background: var(--surface-color); padding: 13px 14px; }
@@ -747,7 +747,7 @@ button.activityOperationSummary:hover { color: var(--on-surface); }
 .loginBrand p { margin-top: 3px; color: var(--muted); font-size: 13px; }
 .loginAuxiliary { display: flex; justify-content: flex-end; margin-top: -7px; }
 .loginAuxiliary a { color: var(--muted); font-size: 12px; text-decoration: none; }
-.loginAuxiliary a:hover { color: var(--text); text-decoration: underline; text-underline-offset: 3px; }
+.loginAuxiliary a:hover { color: var(--text); }
 .loginMessage { margin: 0; color: var(--muted); line-height: 1.65; }
 .loginCenteredAction { display: inline-flex; justify-content: center; }
 .activationPage { display: grid; min-height: 100vh; place-items: center; padding: 20px; background: var(--shell); }
@@ -1383,7 +1383,8 @@ button.activityOperationSummary:hover { color: var(--on-surface); }
 .sessionQuestion button:focus-visible, .sessionQuestion textarea:focus-visible, .sessionQuestionCollapsed button:focus-visible { outline: 1px solid var(--outline); outline-offset: 2px; }
 .sessionQuestionError { margin: 8px 7px 0; color: var(--error); font-size: 13px; }
 .sessionQuestionCollapsed { justify-content: space-between; padding: 10px 14px; border-radius: 14px; font-size: 13px; }
-.sessionQuestionCollapsed button { border: 0; background: transparent; color: inherit; text-decoration: underline; padding: 3px 0; cursor: pointer; font: inherit; }
+.sessionQuestionCollapsed button { border: 0; border-radius: 5px; background: var(--surface-container); color: inherit; padding: 4px 8px; cursor: pointer; font: inherit; }
+.sessionQuestionCollapsed button:hover { background: var(--surface-active); }
 .workspaceTranscriptActivity { display: flex; align-items: center; gap: 8px; margin-top: 14px; color: var(--process-text); font-size: var(--font-size-process); }
 .workspaceTranscriptActivity svg { width: 15px; height: 15px; flex: none; }
 .workspaceTranscriptActivityLoader { animation: transcriptActivitySpin 1s linear infinite; }

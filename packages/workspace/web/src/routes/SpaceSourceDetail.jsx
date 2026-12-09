@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Button } from "@centaeris/ui/button";
+import { FileText } from "lucide-react";
 import { Link } from "react-router";
 import { apiJson } from "../api";
 import { useTranslation } from "../i18n";
@@ -87,11 +87,11 @@ function SourceFileRow({ item, index, canWrite, refreshing, indexReadFailed, end
   }
 
   return <div className="catalogTableRow spaceSourceFile" role="row">
-    <span role="cell">{item.objectType === "file" ? <Link to={`${sourceUrl}&object=${encodeURIComponent(item.id)}`}>{path}</Link> : path}</span>
+    <span role="cell">{item.objectType === "file" ? <Link to={`${sourceUrl}&object=${encodeURIComponent(item.id)}`}><FileText aria-hidden="true" /><span>{path}</span></Link> : path}</span>
     <span role="cell" className="spaceSourceFileStatus">
       <span>{t(wordReady ? `space.index.${wordState}` : `space.status.${item.status}`, { defaultValue: item.status })}</span>
       {row?.state === "failed" && row.errorCode && <small>{t(`space.indexError.${row.errorCode}`, { defaultValue: t("space.indexError.generic") })}</small>}
-      {canRetry && <Button variant="secondary" disabled={pending} aria-label={`${retryLabel}: ${path}`} onClick={retry}>{retryLabel}</Button>}
+      {canRetry && <button className="workspacePageSecondaryButton" type="button" disabled={pending} aria-label={`${retryLabel}: ${path}`} onClick={retry}>{retryLabel}</button>}
       {error && <small className="spaceSourceError" role="alert">{t(error.status === 409 ? "space.sourceIndexRetryChanged" : "space.sourceIndexRetryFailed")}</small>}
     </span>
   </div>;
@@ -110,13 +110,13 @@ export function SpaceSourceDetail({ workspaceEndpoint, sourceId, catalogUrl }) {
     {view.status === "loading" && <p role="status" className="catalogEmpty">{t("agentChat.loading")}</p>}
     {view.status === "unavailable" && <p role="status">{t("space.notAvailable")}</p>}
     {view.status === "error" && <p role="alert" className="spaceSourceError">{t("space.sourceDetailFailed")}</p>}
-    {view.status === "error" && !source && <Button variant="secondary" disabled={refreshing} onClick={refresh}>{t("space.sourceRefresh")}</Button>}
+    {view.status === "error" && !source && <button className="workspacePageSecondaryButton" type="button" disabled={refreshing} onClick={refresh}>{t("space.sourceRefresh")}</button>}
     {source && <>
       <p className="catalogDescription spaceSourceSummary"><span>{t(`space.access.${source.accessLevel}`)}</span><span>{t(source.status === "ready" ? "space.sourceSelectable" : "space.sourceNotSelectable")}</span></p>
       {source.accessLevel === "control" && <SourceGroupAccess endpoint={endpoint} workspaceEndpoint={workspaceEndpoint} />}
       {canWrite && <SourceWordImport endpoint={endpoint} objects={objects} onChange={refresh} />}
       <section className="spaceSourceSection">
-        <header className="spaceSourceSectionHeading"><h3>{t("space.sourceFiles")}</h3><Button variant="secondary" disabled={refreshing} onClick={refresh}>{t("space.sourceRefresh")}</Button></header>
+        <header className="spaceSourceSectionHeading"><h3>{t("space.sourceFiles")}</h3><button className="workspacePageSecondaryButton" type="button" disabled={refreshing} onClick={refresh}>{t("space.sourceRefresh")}</button></header>
         {canWrite && index?.processingSpecDigest === null && objects.some(isWordObject) && <p className="catalogDescription">{t("space.importProcessorUnavailable")}</p>}
         {objects.length === 0 ? <p className="catalogDescription">{t("space.sourceNoFiles")}</p> :
           <div className="catalogTable" role="table" aria-label={t("space.sourceFiles")}>

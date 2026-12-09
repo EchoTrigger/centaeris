@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { Button } from "@centaeris/ui/button";
+import { Plus } from "lucide-react";
 import { Link, useNavigate, useSearchParams } from "react-router";
 import { apiJson, jsonOptions } from "../api";
 import { useTranslation } from "../i18n";
@@ -40,17 +40,17 @@ function SourceDirectory({ workspace, endpoint, catalogUrl }) {
 
   return <div className="catalogDirectory">
     {canCreate && <div className="spaceSourceToolbar">
-      {name === null ? <Button ref={createButton} onClick={() => setName("")}>{t("space.sourceNew")}</Button> :
+      {name === null ? <button className="workspacePagePrimaryButton" type="button" ref={createButton} onClick={() => setName("")}><Plus aria-hidden="true" />{t("space.sourceNew")}</button> :
         <form className="spaceSourceForm" onSubmit={createSource}>
           <label><span>{t("space.sourceName")}</span><input autoFocus required maxLength={255} value={name} disabled={pending} onChange={event => { setName(event.target.value); clearError(); }} /></label>
-          <Button type="submit" disabled={pending || !name.trim()}>{t("space.sourceCreate")}</Button>
-          <Button variant="ghost" disabled={pending} onClick={() => { setName(null); clearError(); requestAnimationFrame(() => createButton.current?.focus()); }}>{t("agentRunRow.cancel")}</Button>
+          <button className="workspacePagePrimaryButton" type="submit" disabled={pending || !name.trim()}>{t("space.sourceCreate")}</button>
+          <button className="workspacePageSecondaryButton" type="button" disabled={pending} onClick={() => { setName(null); clearError(); requestAnimationFrame(() => createButton.current?.focus()); }}>{t("agentRunRow.cancel")}</button>
           {error && <p className="spaceSourceError" role="alert">{t("space.sourceCreateFailed")}</p>}
         </form>}
     </div>}
     {directory.status === "error" ? <div className="catalogEmpty">
       <p role="alert">{t("space.loadFailed")}</p>
-      <Button variant="ghost" onClick={() => setRevision(value => value + 1)}>{t("issues.reload")}</Button>
+      <button className="workspacePageSecondaryButton" type="button" onClick={() => setRevision(value => value + 1)}>{t("issues.reload")}</button>
     </div> : directory.status === "loading" ? <p className="catalogEmpty" role="status">{t("agentChat.loading")}</p> :
       directory.sources.length === 0 ? <p className="catalogEmpty">{t(canCreate ? "space.noSources" : "space.noGrantedSources")}</p> : <>
         <div className="catalogColumnLabels"><span>{t("libraryRoute.name")}</span><span>{t("space.access")}</span></div>
