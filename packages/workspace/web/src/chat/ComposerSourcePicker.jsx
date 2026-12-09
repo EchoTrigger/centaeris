@@ -1,5 +1,5 @@
 import { Popover } from "@centaeris/ui/primitives/popover";
-import { FolderSearch, Search } from "lucide-react";
+import { Search } from "lucide-react";
 import { useId, useState } from "react";
 import { useTranslation } from "../i18n";
 import { MAX_CHAT_SOURCE_IDS } from "../shell/workspaceChatState";
@@ -73,9 +73,8 @@ export function ComposerSourcePicker({ catalog, ids, disabled, onChange }) {
     <Popover.Root open={open && !disabled} onOpenChange={handleOpenChange}>
       <Popover.Trigger className="workspaceComposerPickerTrigger" type="button" name="workspaceSources" disabled={disabled}
         aria-label={t("composerSources.label")} aria-describedby={ids.length ? countId : undefined}
-        title={t("composerSources.label")} data-has-selection={ids.length > 0 || undefined}>
-        <FolderSearch aria-hidden="true" />
-        <span className="workspaceComposerSourceTriggerLabel">{t("composerSources.shortLabel")}</span>
+        title={t("composerSources.label")}>
+        <span>{t("composerSources.shortLabel")}</span>
         {ids.length > 0 && <span className="workspaceComposerSourceCount" aria-hidden="true">{ids.length}</span>}
       </Popover.Trigger>
       {ids.length > 0 && <span id={countId} className="srOnly">{t("composerSources.selectedCount", { count: ids.length })}</span>}

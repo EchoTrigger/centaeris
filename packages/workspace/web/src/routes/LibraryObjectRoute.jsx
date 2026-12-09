@@ -1,7 +1,7 @@
 
 import { useTranslation } from "../i18n";
 import { useEffect, useRef, useState } from "react";
-import { useBlocker, useLocation, useNavigate, useParams, useRouteLoaderData, useSearchParams } from "react-router";
+import { useBlocker, useLocation, useNavigate, useOutletContext, useParams, useRouteLoaderData, useSearchParams } from "react-router";
 import { ArrowLeft, Download, FileText, LoaderCircle, LockKeyhole, Trash2 } from "lucide-react";
 import { apiJson as api, apiUrl, jsonOptions } from "../api";
 import { ShellPage } from "../shell/ShellPage";
@@ -12,6 +12,8 @@ import { codePreviewCanRender } from "../chat/codePreviewFormats.mjs";
 import SpreadsheetPreview from "../components/SpreadsheetPreview";
 import { createNoteDraftStore } from "../library/noteDraftStore";
 import { NoteSaveController } from "../library/noteSaveController";
+import { SpaceBreadcrumb } from "./SpaceBreadcrumb";
+import { libraryFolderUrl, loadLibraryFolderPath } from "./spaceLibraryPaths";
 import { SpaceMaterialView } from "./SpaceMaterialView";
 import { ConfirmDialog } from "../components/ConfirmDialog";
 
@@ -28,7 +30,45 @@ function isMarkdownFile(item) {
   return contentType === "text/markdown" || /\.(md|markdown)$/i.test(item?.displayName || "");
 }
 
-function LibraryPreviewPageContent({ inline = false } = {}) {
+function PersonalFileBreadcrumb({ space, title, parentId }) {
+  const { t } = useTranslation();
+  const [loaded, setLoaded] = useState(null);
+  const cachedPath = space.folderPath.at(-1)?.id === parentId ? space.folderPath : null;
+
+  useEffect(() => {
+    if (!parentId || cachedPath) return undefined;
+    const controller = new AbortController();
+    loadLibraryFolderPath(parentId, controller.signal).then(path => {
+      if (!controller.signal.aborted) setLoaded({ parentId, path });
+    }).catch(() => {});
+    return () => controller.abort();
+  }, [cachedPath, parentId]);
+
+  const path = cachedPath || (loaded?.parentId === parentId ? loaded?.path : null);
+  const folders = path || (parentId ? [{ id: parentId, displayName: t("libraryRoute.folder") }] : []);
+  return <SpaceBreadcrumb target={space.breadcrumbTarget} current={title || t("space.fileDetails")} parents={[
+    { label: t("space.materials"), to: space.materialsUrl },
+    ...folders.map(folder => ({ label: folder.displayName, to: libraryFolderUrl(space.materialsUrl, folder.id) })),
+  ]} />;
+}
+
+function PersonalCitationBreadcrumb({ space, objectId, material }) {
+  const [metadata, setMetadata] = useState(null);
+  const authorizedId = material?.id;
+  useEffect(() => {
+    if (authorizedId !== objectId) return undefined;
+    const controller = new AbortController();
+    api(`/api/library/${encodeURIComponent(objectId)}`, { signal: controller.signal }).then(({ object }) => {
+      if (!controller.signal.aborted && object.id === objectId) setMetadata(object);
+    }).catch(() => {});
+    return () => controller.abort();
+  }, [authorizedId, objectId]);
+
+  return <PersonalFileBreadcrumb space={space} title={material?.displayName}
+    parentId={authorizedId === metadata?.id ? metadata?.parentFolderId : null} />;
+}
+
+function LibraryPreviewPageContent({ inline = false, space } = {}) {
   const { t } = useTranslation();
   const params = useParams();
   const location = useLocation();
@@ -265,10 +305,14 @@ function LibraryPreviewPageContent({ inline = false } = {}) {
   const isMarkdown = Boolean(item && !isNote && isMarkdownFile(item));
   const isCode = Boolean(item && !isNote && !isOffice && !isMarkdown && codePreviewCanRender(item.displayName, item.contentType));
   const displayedTitle = isNote ? noteTitle || t("libraryObjectRoute.untitled") : item?.displayName;
+  const currentItem = item?.id === (libraryObjectId === "new" ? "" : libraryObjectId) ? item : null;
+  const parentId = currentItem ? (currentItem.id ? currentItem.parentFolderId : folderId) : null;
 
-  return <><div className={`libraryPreviewMain${isOffice ? " libraryOfficePreview" : ""}${isSpreadsheet ? " librarySpreadsheetPreviewPage" : ""}${isCode ? " libraryCodePreviewPage" : ""}`}>
+  return <>
+    {space ? <PersonalFileBreadcrumb space={space} parentId={parentId} title={currentItem ? displayedTitle : null} /> : null}
+    <div className={`libraryPreviewMain${isOffice ? " libraryOfficePreview" : ""}${isSpreadsheet ? " librarySpreadsheetPreviewPage" : ""}${isCode ? " libraryCodePreviewPage" : ""}`}>
     <span className="srOnly" role="status" aria-live="polite">{saveStatus}</span>
-    <header className="libraryPreviewHeader">
+    {!space || item ? <header className="libraryPreviewHeader">
       {isNote ? <nav className="libraryNoteIdentity" aria-label={t("libraryObjectRoute.notePath")}>
         {!inline ? <><button type="button" onClick={backToLibrary}>{t("agentRoute.private")}</button><span aria-hidden="true">/</span></> : null}
         {renamingTitle
@@ -285,20 +329,20 @@ function LibraryPreviewPageContent({ inline = false } = {}) {
             aria-label={t("libraryObjectRoute.noteTitle")}
             placeholder={t("libraryObjectRoute.untitled")}
           />
-          : <button className="libraryNoteName" type="button" onClick={() => setRenamingTitle(true)} aria-label={t("libraryObjectRoute.renameNote")}>{displayedTitle}</button>}
+          : <button className="libraryNoteName" type="button" onClick={() => setRenamingTitle(true)} aria-label={t("libraryObjectRoute.renameNote")}>{space ? t("libraryObjectRoute.renameNote") : displayedTitle}</button>}
         <small><LockKeyhole aria-hidden="true" />{t("agentRoute.private")}</small>
         <small>{saveStatus}</small>
         <button type="button" disabled={loading || saveState?.status === "syncing" || saveState?.status === "conflict"} onClick={() => void controllerRef.current?.flush()}>{t("libraryObjectRoute.saveNow")}</button>
-      </nav> : inline ? <div className="libraryFileTitle"><strong>{displayedTitle || t("libraryObjectRoute.openingFile")}</strong></div> : <nav aria-label={t("libraryObjectRoute.libraryPath")}><button type="button" onClick={backToLibrary}><ArrowLeft aria-hidden="true" />{t("libraryObjectRoute.library")}</button>{item && <><span>/</span><strong>{displayedTitle}</strong></>}</nav>}
+      </nav> : space ? null : inline ? <div className="libraryFileTitle"><strong>{displayedTitle || t("libraryObjectRoute.openingFile")}</strong></div> : <nav aria-label={t("libraryObjectRoute.libraryPath")}><button type="button" onClick={backToLibrary}><ArrowLeft aria-hidden="true" />{t("libraryObjectRoute.library")}</button>{item && <><span>/</span><strong>{displayedTitle}</strong></>}</nav>}
       {item && !isNote && <div className="libraryPreviewActions">{error ? <small className="error" role="alert">{error}</small> : null}<a href={apiUrl(`/api/library/${item.id}/download`)} aria-label={t("workspaceContextPanel.download")}><Download aria-hidden="true" /></a><button type="button" disabled={deleting} onClick={() => void deleteItem()} aria-label={t("agentRoute.moveToTrash")}><Trash2 aria-hidden="true" /></button></div>}
-    </header>
+    </header> : null}
     <section className={`libraryPreviewBody${isNote ? " libraryNotePreview" : ""}${isMarkdown ? " isMarkdown" : ""}${isCode ? " isCode" : ""}`}>
       {loading ? <div className="libraryEmptyState" role="status" aria-live="polite"><LoaderCircle className="statusIcon" aria-hidden="true" />{t("libraryObjectRoute.openingFile")}</div> : !item ? error && <div className="libraryEmptyState" role="alert">{error}<button className="pluginEnableButton" type="button" onClick={() => void load()}>{t("libraryObjectRoute.retry")}</button></div> : <>{isNote ? <div className="libraryNoteEditor">
         {drafts.length > 0 && <div className="libraryNoteActions"><span role="status">{t("libraryObjectRoute.draftsAvailable")}</span>{drafts.map(record => <button type="button" className="pluginEnableButton" key={record.key} onClick={() => recoverDraft(record)}>{t("libraryObjectRoute.recoverDraft", { title: record.document.displayName, time: new Date(record.updatedAt).toLocaleString() })}</button>)}<button type="button" className="pluginEnableButton" onClick={() => setDrafts([])}>{t("libraryObjectRoute.useServerVersion")}</button></div>}
         {saveState?.status === "conflict" && <div className="libraryNoteActions"><span role="alert">{t("libraryObjectRoute.conflictHelp")}</span><button type="button" className="pluginEnableButton" onClick={() => void compareRemote()}>{t("libraryObjectRoute.compare")}</button><button type="button" className="pluginEnableButton" onClick={saveCopy}>{t("libraryObjectRoute.saveCopy")}</button>{comparison && <button type="button" className="pluginEnableButton" onClick={resubmit}>{t("libraryObjectRoute.resubmit")}</button>}</div>}
         {error ? <div className="libraryNoteActions"><span className="error" role="alert">{error}</span>{saveState?.status !== "conflict" ? <button className="pluginEnableButton" type="button" onClick={() => void controllerRef.current?.flush()}>{t("libraryObjectRoute.retry")}</button> : null}</div> : null}
         {comparison && <section aria-label={t("libraryObjectRoute.compare")}><label>{t("libraryObjectRoute.localVersion")}<strong>{noteTitle}</strong><textarea readOnly value={markdown} /></label><label>{t("libraryObjectRoute.serverVersion")}<strong>{comparison.object.displayName}</strong><textarea readOnly value={comparison.markdown} /></label></section>}
-        <textarea value={markdown} onChange={(event) => updateNote(noteTitle, event.target.value)} onKeyDown={(event) => { if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "s") { event.preventDefault(); void controllerRef.current?.flush(); } }} aria-label={t("libraryObjectRoute.noteContent")} placeholder={t("libraryObjectRoute.startWritingOrTypeForCommands")} /></div> : isImage(item) ? <img className="libraryPreviewImage" src={apiUrl(`/api/library/${item.id}/preview`)} alt={item.displayName} /> : isSpreadsheet ? <SpreadsheetPreview className="libraryPreviewFrame" src={apiUrl(`/api/spreadsheet-preview/userLibraryObject/${item.id}`)} printSrc={officePreviewUrl("userLibraryObject", item.id)} title={item.displayName} /> : canEmbed(item) ? <DocumentPreview className={isMarkdown ? "libraryMarkdownPreview" : isCode ? "libraryCodePreview" : "libraryPreviewFrame"} src={officeFileType(item.displayName) ? officePreviewUrl("userLibraryObject", item.id) : apiUrl(`/api/library/${item.id}/preview`)} title={item.displayName} contentType={item.contentType} /> : <div className="libraryPreviewUnsupported"><FileText aria-hidden="true" /><strong>{item.displayName}</strong><span>{t("libraryObjectRoute.onlinePreviewIsUnavailableForThisFileType")}</span><a href={apiUrl(`/api/library/${item.id}/download`)}><Download aria-hidden="true" />{t("libraryObjectRoute.downloadFile")}</a></div>}</>}
+        <textarea value={markdown} onChange={(event) => updateNote(noteTitle, event.target.value)} onKeyDown={(event) => { if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "s") { event.preventDefault(); void controllerRef.current?.flush(); } }} aria-label={t("libraryObjectRoute.noteContent")} placeholder={t("libraryObjectRoute.startWritingOrTypeForCommands")} /></div> : isImage(item) ? <img className="libraryPreviewImage" src={apiUrl(`/api/library/${item.id}/preview`)} alt={item.displayName} /> : isSpreadsheet ? <SpreadsheetPreview className="libraryPreviewFrame" src={apiUrl(`/api/spreadsheet-preview/userLibraryObject/${item.id}`)} printSrc={officePreviewUrl("userLibraryObject", item.id)} title={item.displayName} /> : canEmbed(item) ? <DocumentPreview className={isMarkdown ? "libraryMarkdownPreview" : isCode ? "libraryCodePreview" : "libraryPreviewFrame"} src={officeFileType(item.displayName) ? officePreviewUrl("userLibraryObject", item.id) : apiUrl(`/api/library/${item.id}/preview`)} title={item.displayName} contentType={item.contentType} /> : <div className="libraryPreviewUnsupported"><FileText aria-hidden="true" />{space ? null : <strong>{item.displayName}</strong>}<span>{t("libraryObjectRoute.onlinePreviewIsUnavailableForThisFileType")}</span><a href={apiUrl(`/api/library/${item.id}/download`)}><Download aria-hidden="true" />{t("libraryObjectRoute.downloadFile")}</a></div>}</>}
     </section>
   </div><ConfirmDialog open={blocker.state === "blocked"} title={t("libraryObjectRoute.leaveTitle")} message={t("libraryObjectRoute.leaveHelp")} confirmLabel={t("libraryObjectRoute.leaveWithoutDraft")} cancelLabel={t("libraryObjectRoute.stay")} onCancel={() => blocker.reset()} onConfirm={() => blocker.proceed()} /></>;
 }
@@ -308,6 +352,13 @@ export default function LibraryPreviewPage({ embedded = false, inline = false } 
   const { workspace } = useRouteLoaderData("workspace");
   const params = useParams();
   const [search] = useSearchParams();
-  const content = search.has("representationId") ? <section className="catalogPage"><div className="catalogWorkspace hasDetail"><SpaceMaterialView workspaceId={workspace.id} kind="userLibraryObject" objectId={params.libraryObjectId} representationId={search.get("representationId")} offset={Number(search.get("offset") || 0)} highlight={search.get("highlight")} /></div></section> : <LibraryPreviewPageContent inline={inline} />;
+  const outlet = useOutletContext();
+  const space = inline ? outlet : null;
+  const objectId = params.libraryObjectId;
+  const citation = search.has("representationId") ? <SpaceMaterialView key={objectId} workspaceId={workspace.id} kind="userLibraryObject"
+    objectId={objectId} representationId={search.get("representationId")} offset={Number(search.get("offset") || 0)} highlight={search.get("highlight")}
+    renderBreadcrumb={space ? material => <PersonalCitationBreadcrumb space={space} objectId={objectId} material={material} /> : undefined} /> : null;
+  const content = citation ? (space ? citation : <section className="catalogPage"><div className="catalogWorkspace hasDetail">{citation}</div></section>)
+    : <LibraryPreviewPageContent inline={inline} space={space} />;
   return embedded ? content : <ShellPage>{content}</ShellPage>;
 }

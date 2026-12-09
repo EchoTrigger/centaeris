@@ -1416,6 +1416,7 @@
   "space.status.processing": "Processing",
   "space.status.failed": "Failed",
   "home.resources": "Workspace resources",
+  "space.sourceDetails": "Source details",
   "space.fileDetails": "File details",
   "catalog.backToConnections": "Back to connections",
   "space.backToSources": "Back to workspace sources",

@@ -1416,6 +1416,7 @@
   "space.status.processing": "处理中",
   "space.status.failed": "失败",
   "home.resources": "工作区资源",
+  "space.sourceDetails": "资料源详情",
   "space.fileDetails": "文件详情",
   "catalog.backToConnections": "返回连接",
   "space.backToSources": "返回工作区资料源",

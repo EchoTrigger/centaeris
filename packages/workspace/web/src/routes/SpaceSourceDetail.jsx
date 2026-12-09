@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { Link } from "react-router";
 import { apiJson } from "../api";
 import { useTranslation } from "../i18n";
+import { SpaceBreadcrumb } from "./SpaceBreadcrumb";
 import { CatalogDetailView } from "../components/CatalogDetailView";
 import { canIndexWordObject, isWordObject, readWordIndex, sourceUnavailable, useSourceMutation } from "./spaceSourceRequests";
 import { SourceGroupAccess, SourceWordImport } from "./SpaceSourceActions";
@@ -99,7 +100,7 @@ function SourceFileRow({ item, index, canWrite, refreshing, indexReadFailed, end
   </div>;
 }
 
-export function SpaceSourceDetail({ workspaceEndpoint, sourceId, catalogUrl }) {
+export function SpaceSourceDetail({ workspaceEndpoint, sourceId, catalogUrl, breadcrumbTarget }) {
   const { t } = useTranslation();
   const endpoint = `${workspaceEndpoint}/sources/${encodeURIComponent(sourceId)}`;
   const sourceUrl = `${catalogUrl}&source=${encodeURIComponent(sourceId)}`;
@@ -108,7 +109,9 @@ export function SpaceSourceDetail({ workspaceEndpoint, sourceId, catalogUrl }) {
   const { source, objects, index } = data || {};
   const canWrite = source?.accessLevel === "write" || source?.accessLevel === "control";
 
-  return <CatalogDetailView backLabel={t("space.backToSources")} title={source?.name || t("space.sources")} backTo={catalogUrl}>
+  const title = source?.name || t("space.sourceDetails");
+  return <CatalogDetailView title={title} hideTitle>
+    <SpaceBreadcrumb target={breadcrumbTarget} parents={[{ label: t("space.sources"), to: catalogUrl }]} current={title} />
     {view.status === "loading" && <p role="status" className="catalogEmpty">{t("agentChat.loading")}</p>}
     {view.status === "unavailable" && <p role="status">{t("space.notAvailable")}</p>}
     {view.status === "error" && <p role="alert" className="spaceSourceError">{t("space.sourceDetailFailed")}</p>}

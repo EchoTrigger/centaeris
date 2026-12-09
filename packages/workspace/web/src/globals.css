@@ -578,17 +578,15 @@ button.agent-operation-summary:focus-visible { outline: 1px solid var(--outline)
 }
 .workspaceComposerSourceChip button:hover:not(:disabled) { background: var(--surface-hover); color: var(--on-surface); }
 .workspaceComposerSourceChip button:disabled { opacity: .55; }
-.workspaceComposerSourcePicker svg, .workspaceComposerSourceFilter svg { width: 15px; height: 15px; flex: none; }
+.workspaceComposerSourceFilter svg { width: 15px; height: 15px; flex: none; }
 .workspaceComposerPicker.workspaceComposerSourcePicker > .workspaceComposerPickerTrigger {
-  gap: 5px; min-width: 32px; height: 32px; padding: 0 7px; border: 1px solid var(--outline-variant);
-  font-size: 12px; font-weight: 550; color: var(--on-surface);
+  gap: 4px; height: 32px; padding: 0 5px; border: 0; font-size: 12px; font-weight: 550; white-space: nowrap;
 }
-.workspaceComposerSourcePicker > .workspaceComposerPickerTrigger:is(:hover,:focus-visible,:not(:disabled)[aria-expanded="true"],[data-has-selection]) {
-  background: var(--surface-raised);
+.workspaceComposerSourcePicker > .workspaceComposerPickerTrigger:not([aria-disabled="true"]):is(:hover,:focus-visible,[aria-expanded="true"]) {
+  background: var(--surface-hover); color: var(--on-surface);
 }
 .workspaceComposerSourceCount {
-  display: grid; min-width: 18px; min-height: 18px; place-items: center; padding: 0 3px; border-radius: 5px;
-  background: var(--solid-surface); color: var(--solid-text); font-size: 10px; font-variant-numeric: tabular-nums;
+  color: var(--on-surface-variant); font-size: 11px; font-variant-numeric: tabular-nums;
 }
 .workspaceComposerSourcePanel {
   display: flex; flex-direction: column; width: min(320px, var(--available-width, calc(100vw - 24px)));
@@ -627,9 +625,11 @@ button.agent-operation-summary:focus-visible { outline: 1px solid var(--outline)
 @container (max-width: 400px) {
   .workspaceComposerControlGroup.isRuntime .workspaceComposerModel > .workspaceComposerPickerTrigger { max-width: clamp(46px, calc(100cqi - 250px), 110px); }
 }
+@media (max-width: 400px) {
+  .workspaceComposerFooter { column-gap: 4px; }
+}
 @container (max-width: 280px) {
-  .workspaceComposerSourceTriggerLabel { display: none; }
-  .workspaceComposerControlGroup.isRuntime .workspaceComposerModel > .workspaceComposerPickerTrigger { max-width: clamp(44px, calc(100cqi - 216px), 64px); }
+  .workspaceComposerControlGroup.isRuntime .workspaceComposerModel > .workspaceComposerPickerTrigger { max-width: clamp(38px, calc(100cqi - 226px), 64px); }
 }
 .workspaceComposer textarea { width: 100%; min-height: 44px; max-height: 180px; resize: none; border: 0; background: transparent; color: var(--on-surface); padding: 6px; line-height: 1.5; }
 .workspaceComposer textarea::placeholder { color: var(--process-text); }

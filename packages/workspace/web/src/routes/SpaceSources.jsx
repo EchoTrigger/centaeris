@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { Link, useNavigate, useSearchParams } from "react-router";
 import { apiJson, jsonOptions } from "../api";
 import { useTranslation } from "../i18n";
+import { SpaceBreadcrumb } from "./SpaceBreadcrumb";
 import { SpaceMaterialView } from "./SpaceMaterialView";
 import { SpaceSourceDetail } from "./SpaceSourceDetail";
 import { useSourceMutation } from "./spaceSourceRequests";
@@ -69,7 +70,37 @@ function SourceDirectory({ endpoint, catalogUrl, canCreate, showCreateForm, onCa
   </div>;
 }
 
-export function SpaceSources({ workspace, catalogUrl, canCreate, showCreateForm, onCancelCreate }) {
+function SourceFileBreadcrumb({ target, catalogUrl, endpoint, requestedSourceId, objectId, material, representationUnavailable }) {
+  const { t } = useTranslation();
+  const [sources, setSources] = useState([]);
+  const [fallbackFile, setFallbackFile] = useState(null);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    apiJson(endpoint, { signal: controller.signal }).then(result => {
+      if (!controller.signal.aborted) setSources(result.sources);
+    }).catch(() => {});
+    return () => controller.abort();
+  }, [endpoint]);
+
+  useEffect(() => {
+    if (!representationUnavailable) return undefined;
+    const controller = new AbortController();
+    apiJson(`${endpoint}/${encodeURIComponent(requestedSourceId)}/objects`, { signal: controller.signal }).then(result => {
+      if (!controller.signal.aborted) setFallbackFile(result.objects.find(item => item.id === objectId));
+    }).catch(() => {});
+    return () => controller.abort();
+  }, [endpoint, objectId, representationUnavailable, requestedSourceId]);
+
+  const file = material || (representationUnavailable ? fallbackFile : null);
+  const sourceId = material ? material.sourceId : file ? requestedSourceId : null;
+  const source = sources.find(item => item.id === sourceId);
+  const parents = [{ label: t("space.sources"), to: catalogUrl }];
+  if (sourceId) parents.push({ label: source?.name || t("space.sourceDetails"), to: `${catalogUrl}&source=${encodeURIComponent(sourceId)}` });
+  return <SpaceBreadcrumb target={target} parents={parents} current={file?.displayName || t("space.fileDetails")} />;
+}
+
+export function SpaceSources({ workspace, catalogUrl, canCreate, showCreateForm, onCancelCreate, breadcrumbTarget }) {
   const [params] = useSearchParams();
   const sourceId = params.get("source");
   const objectId = params.get("object");
@@ -80,7 +111,9 @@ export function SpaceSources({ workspace, catalogUrl, canCreate, showCreateForm,
   return <div className={`catalogWorkspace spaceContents spaceSources${sourceId ? " hasDetail" : ""}`}>
     {!sourceId ? <SourceDirectory key={workspace.id} endpoint={endpoint} catalogUrl={catalogUrl}
       canCreate={canCreate} showCreateForm={showCreateForm} onCancelCreate={onCancelCreate} /> : objectId ?
-      <SpaceMaterialView key={`${workspaceId}/${sourceId}/${objectId}`} workspaceId={workspace.id} sourceId={sourceId} objectId={objectId} representationId={params.get("representationId")} offset={Number(params.get("offset") || 0)} highlight={params.get("highlight")} /> :
-      <SpaceSourceDetail key={`${workspaceId}/${sourceId}`} workspaceEndpoint={workspaceEndpoint} sourceId={sourceId} catalogUrl={catalogUrl} />}
+      <SpaceMaterialView key={`${workspaceId}/${sourceId}/${objectId}`} workspaceId={workspace.id} sourceId={sourceId} objectId={objectId} representationId={params.get("representationId")} offset={Number(params.get("offset") || 0)} highlight={params.get("highlight")}
+        renderBreadcrumb={(material, representationUnavailable) => <SourceFileBreadcrumb target={breadcrumbTarget} catalogUrl={catalogUrl} endpoint={endpoint}
+          requestedSourceId={sourceId} objectId={objectId} material={material} representationUnavailable={representationUnavailable} />} /> :
+      <SpaceSourceDetail key={`${workspaceId}/${sourceId}`} workspaceEndpoint={workspaceEndpoint} sourceId={sourceId} catalogUrl={catalogUrl} breadcrumbTarget={breadcrumbTarget} />}
   </div>;
 }

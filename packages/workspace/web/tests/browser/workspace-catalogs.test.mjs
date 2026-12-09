@@ -57,7 +57,7 @@ test("Inbox and catalogs keep navigation, acknowledged state and usable controls
       assert.equal(await evaluate("document.querySelector('.libraryFileView textarea').value"), "Review the evidence before publishing.");
       assert.ok(await evaluate("Boolean(document.querySelector('.libraryRow'))"), "directory remains mounted while editing");
       await capture("space-note");
-      await evaluate("document.querySelector('.catalogBack').click()");
+      await evaluate("document.querySelector('header.catalogHeader nav.spaceDetailBreadcrumb a').click()");
       await waitFor(() => evaluate("!document.querySelector('.libraryFileView')"), "returned to materials");
       await evaluate("[...document.querySelectorAll('nav[aria-label=\"Space sections\"] a')].find(link => link.textContent === 'Workspace sources').click()");
       await waitFor(() => text("Research documents"), "authorized sources");

@@ -15,7 +15,7 @@ export function CatalogDetailView({ title, backTo, backLabel, children, hideTitl
   return <motion.section className={`catalogDetailView ${className}`} aria-label={title}
     ref={hideTitle ? heading : undefined} tabIndex={hideTitle ? -1 : undefined}
     initial={reducedMotion ? false : { opacity: 0 }} animate={{ opacity: 1 }} transition={{ duration: reducedMotion ? 0 : 0.16 }}>
-    <Link className="catalogBack" to={backTo}><ArrowLeft aria-hidden="true" />{backLabel}</Link>
+    {backTo ? <Link className="catalogBack" to={backTo}><ArrowLeft aria-hidden="true" />{backLabel}</Link> : null}
     {!hideTitle ? <h2 ref={heading} tabIndex={-1}>{title}</h2> : null}
     <div className="catalogDetailContent">{children}</div>
   </motion.section>;

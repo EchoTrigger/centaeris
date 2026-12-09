@@ -16,6 +16,7 @@ import { ShellPage } from "../shell/ShellPage";
 import { CatalogDetailView } from "../components/CatalogDetailView";
 import { Menu } from "@centaeris/ui/primitives/menu";
 import { SpaceSources } from "./SpaceSources";
+import { libraryFolderUrl, loadLibraryFolderPath } from "./spaceLibraryPaths";
 import { WorkBreadcrumb } from "../work/WorkBreadcrumb";
 import "../catalog.css";
 import { MAX_UPLOAD_BATCH_FILES } from "../upload";
@@ -71,6 +72,8 @@ function LibraryPageContent({ embedded = false } = {}) {
   const libraryView = searchParams.get("view") || "materials";
   const showingSources = libraryView === "knowledge";
   const showingSourceDirectory = showingSources && !searchParams.get("source");
+  const showingDetail = showingSources ? !showingSourceDirectory : Boolean(libraryObjectId);
+  const [breadcrumbTarget, setBreadcrumbTarget] = useState(null);
   const canCreateSource = workspace.role === "owner" || workspace.role === "admin";
   const sourceCreateButton = useRef(null);
   const [sourceFormWorkspaceId, setSourceFormWorkspaceId] = useState(null);
@@ -107,19 +110,7 @@ function LibraryPageContent({ embedded = false } = {}) {
   const selectedItems = objects.filter((item) => selectedIds.includes(item.id));
 
   function libraryUrl(nextFolderId = "") {
-    return nextFolderId ? `${base}/library?folder=${encodeURIComponent(nextFolderId)}` : `${base}/library`;
-  }
-
-  async function loadFolderPath(currentFolderId) {
-    if (!currentFolderId) return [];
-    const path = [];
-    let nextId = currentFolderId;
-    while (nextId) {
-      const result = await api(`/api/library/${nextId}`);
-      path.unshift(result.object);
-      nextId = result.object.parentFolderId || "";
-    }
-    return path;
+    return libraryFolderUrl(materialsUrl, nextFolderId);
   }
 
   async function loadLibrary({ preserveSelection = false } = {}) {
@@ -129,7 +120,7 @@ function LibraryPageContent({ embedded = false } = {}) {
     try {
       const suffix = folderId ? `?parentFolderId=${encodeURIComponent(folderId)}` : "";
       const [library, path] = await Promise.all([
-        api(`/api/library${suffix}`), loadFolderPath(folderId),
+        api(`/api/library${suffix}`), loadLibraryFolderPath(folderId),
       ]);
       setObjects(library.objects);
       setFolderPath(path);
@@ -150,8 +141,12 @@ function LibraryPageContent({ embedded = false } = {}) {
   useEffect(() => {
     if (showingSources) return;
     const previous = previousDirectory.current;
+    if (libraryObjectId) {
+      previousDirectory.current = { ...previous, objectId: libraryObjectId };
+      return;
+    }
     if (previous.folderId !== folderId) { setObjects([]); setFolderPath([]); }
-    if (previous.folderId !== folderId || (previous.objectId && !libraryObjectId)) void loadLibrary({ preserveSelection: previous.folderId === folderId });
+    if (previous.folderId !== folderId || previous.objectId) void loadLibrary({ preserveSelection: previous.folderId === folderId });
     previousDirectory.current = { folderId, objectId: libraryObjectId };
   }, [folderId, libraryObjectId, showingSources]);
 
@@ -465,10 +460,10 @@ function LibraryPageContent({ embedded = false } = {}) {
       <div className="libraryWorkspace spaceWorkspace">
         <section className="libraryMain shEmbeddedLibrary catalogPage" aria-label={t("libraryObjectRoute.library")}>
           <header className="libraryHeader workHeader catalogHeader">
-            <WorkBreadcrumb
+            {showingDetail ? <div className="spaceBreadcrumbTarget" ref={setBreadcrumbTarget} /> : <WorkBreadcrumb
               parents={!showingSources && folderPath.length ? [{ label: t("libraryObjectRoute.library"), to: materialsUrl }, ...folderPath.slice(0, -1).map(folder => ({ label: folder.displayName, to: libraryUrl(folder.id) }))] : []}
               current={showingSources ? t("libraryObjectRoute.library") : folderPath.at(-1)?.displayName || t("libraryObjectRoute.library")}
-            />
+            />}
             <div className="libraryHeaderActions">
               {showingSources ? (
                 showingSourceDirectory && canCreateSource && !showSourceForm && (
@@ -493,7 +488,7 @@ function LibraryPageContent({ embedded = false } = {}) {
           </nav>
 
           <div className="libraryContent">
-            {showingSources ? <SpaceSources workspace={workspace} catalogUrl={sourcesUrl} canCreate={canCreateSource}
+            {showingSources ? <SpaceSources workspace={workspace} catalogUrl={sourcesUrl} canCreate={canCreateSource} breadcrumbTarget={breadcrumbTarget}
               showCreateForm={showSourceForm} onCancelCreate={closeSourceForm} /> : (
               <div className={`catalogWorkspace spaceContents${libraryObjectId ? " hasDetail" : ""}`}>
                 <div className="catalogDirectory" hidden={Boolean(libraryObjectId)}>
@@ -528,16 +523,16 @@ function LibraryPageContent({ embedded = false } = {}) {
                         const itemStatus = statusLabel(item);
                         return <div className={`libraryRow ${selectedIds.includes(item.id) || libraryObjectId === item.id ? "selected" : ""}`} role="row" key={item.id}>
                           <label className="librarySelect"><input type="checkbox" checked={selectedIds.includes(item.id)} onChange={() => toggleSelection(item.id)} /><span className="srOnly">{t("libraryRoute.select")}{" "}{item.displayName}</span></label>
-                          <button className="libraryName" type="button" role="cell" onClick={() => navigate(isFolder(item) ? libraryUrl(item.id) : `${base}/library/${item.id}?folder=${encodeURIComponent(folderId)}`)}>
+                          <span role="cell"><Link className="libraryName" to={isFolder(item) ? libraryUrl(item.id) : `${materialsUrl}/${encodeURIComponent(item.id)}?folder=${encodeURIComponent(folderId)}`}>
                             {isImage(item) && item.status === "ready" ? <img className="libraryThumbnail" src={apiUrl(`/api/library/${item.id}/preview`)} alt="" loading="lazy" /> : <ItemIcon aria-hidden="true" />}<span>{item.displayName}</span>{itemStatus && <small>{itemStatus}</small>}
-                          </button>
+                          </Link></span>
                           <span role="cell">{formatDate(item.updatedAt)}</span><span role="cell">{isFolder(item) ? "—" : formatBytes(item.sizeBytes)}</span>
                         </div>;
                       })}
                     </div>
                   </>}
                 </div>
-                {libraryObjectId ? <CatalogDetailView className="libraryFileView" hideTitle backLabel={t("space.backTo", { name: folderPath.at(-1)?.displayName || t("space.materials") })} title={t("space.fileDetails")} backTo={libraryUrl(folderId)}><Outlet /></CatalogDetailView> : null}
+                {libraryObjectId ? <CatalogDetailView className="libraryFileView" hideTitle title={t("space.fileDetails")}><Outlet context={{ breadcrumbTarget, materialsUrl, folderPath }} /></CatalogDetailView> : null}
               </div>
             )}
           </div>

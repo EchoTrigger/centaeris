@@ -37,6 +37,18 @@
 .spaceWorkspace.libraryWorkspace { height:100%; }
 .spaceWorkspace.libraryWorkspace > .libraryMain { height:100%; scrollbar-width:thin; scrollbar-color:color-mix(in srgb,var(--process-text) 35%,transparent) transparent; }
 .catalogPage .libraryContent { width:100%; margin:0; padding:0 16px 24px; }
+.spaceBreadcrumbTarget { flex:1; min-width:0; }
+.spaceBreadcrumbTarget .spaceDetailBreadcrumb li:first-child { flex:0 1 auto; }
+.spaceDetailBreadcrumb .workBreadcrumbCurrent { flex:1; }
+.catalogPage .spaceDetailBreadcrumb a { display:flex; align-items:center; gap:5px; border-radius:4px; color:var(--process-text); text-decoration:none; }
+.catalogPage .spaceDetailBreadcrumb a:is(:hover,:focus-visible) { background:var(--surface-hover); color:var(--on-surface); text-decoration:none; }
+.spaceDetailBreadcrumb a span { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.spaceDetailBreadcrumb a svg { display:none; }
+@media(max-width:760px) {
+  .spaceDetailBreadcrumb li:not(:nth-last-child(-n+2)), .spaceDetailBreadcrumb .workBreadcrumbSeparator { display:none; }
+  .spaceDetailBreadcrumb li:has(a) { max-width:47%; flex:0 1 auto; }
+  .spaceDetailBreadcrumb a svg { display:block; }
+}
 .catalogPage .libraryCatalogTools { display:grid; grid-template-columns:minmax(0,1fr); min-height:44px; margin-bottom:12px; }
 .libraryCatalogTools > :is(.librarySelectionBar,.libraryBrowseTools) { grid-area:1 / 1; min-width:0; }
 .libraryCatalogTools > [inert] { visibility:hidden; }
@@ -47,7 +59,7 @@
 .catalogPage .libraryList { padding:0; border:0; border-radius:0; box-shadow:none; background:transparent; }
 .catalogPage .libraryRow { min-height:48px; }
 .catalogPage .libraryRow + .libraryRow { border-top:1px solid color-mix(in srgb,var(--outline-variant) 55%,transparent); }
-.catalogPage .libraryName { font-size:14px; grid-template-columns:18px minmax(0,1fr); gap:10px; }
+.catalogPage .libraryName { color:var(--text); font-size:14px; grid-template-columns:18px minmax(0,1fr); gap:10px; }
 .catalogPage .libraryName span { font-size:14px; }
 .catalogPage .libraryName svg { width:16px; height:16px; padding:0; border:0; border-radius:0; color:var(--process-text); }
 .catalogPage .libraryThumbnail { width:18px; height:18px; border-radius:3px; }
@@ -140,6 +152,7 @@
 .catalogWorkspace.spaceContents { padding:0; }
 .libraryFileView .libraryPreviewMain { min-height:0; height:auto; }
 .libraryFileView .libraryPreviewHeader { padding:0; gap:12px; flex-wrap:wrap; margin-bottom:24px; }
+.libraryFileView .libraryPreviewActions { margin-inline-start:auto; }
 .libraryFileTitle { flex:1; min-width:0; overflow-wrap:anywhere; font-size:20px; }
 .libraryFileTitle strong { font-weight:500; }
 .libraryFileView .libraryPreviewBody { min-height:400px; padding:0; }
