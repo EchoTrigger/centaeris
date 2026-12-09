@@ -10,6 +10,13 @@ enum GenerateStep<T> {
     Cancelled(String),
 }
 
+#[derive(serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct OutputLimitReceipt {
+    message: String,
+    usage: Option<Box<ProviderTokenUsageV1>>,
+}
+
 pub(super) struct WorkerJobCancellation<'a> {
     job_id: &'a str,
     jobs: &'a dyn crate::session::store::AsyncJobStorePort,
@@ -1823,6 +1830,24 @@ impl<
         let mut resume_session = self
             .session_manager
             .load_or_create_session(session_id.as_str())?;
+        let output_limit_key = stream_sink.is_none().then(|| {
+            let owner = agent_run_identity
+                .as_ref()
+                .map(|identity| (&identity.agent_run_id, &identity.authorization_digest));
+            format!(
+                "{}:{}",
+                runtime_metadata_keys::OUTPUT_LIMIT_RECEIPT,
+                serde_json::json!([initial_turn_id, owner])
+            )
+        });
+        if let Some(receipt) = output_limit_key
+            .as_ref()
+            .and_then(|key| resume_session.metadata.get(key))
+        {
+            let receipt: OutputLimitReceipt = serde_json::from_str(receipt)
+                .map_err(|error| format!("invalid saved output limit receipt: {error}"))?;
+            return Err(receipt.message);
+        }
         let mut context_overflow_recovery_used =
             agent_run_identity.as_ref().is_some_and(|identity| {
                 resume_session
@@ -2479,7 +2504,42 @@ impl<
             };
             let mut turn_req = match turn_req_result {
                 Ok(turn_req) => turn_req,
-                Err(error) => {
+                Err(mut error) => {
+                    if let Some(key) = output_limit_key
+                        .as_ref()
+                        .filter(|_| error.is_output_token_limit())
+                    {
+                        // A worker may lose its lease before recording job failure. Store
+                        // the model terminal and its visible text in the same session write.
+                        let mut session =
+                            self.session_manager.load_or_create_session(&session_id)?;
+                        let now = crate::runtime::contracts::current_timestamp_ms();
+                        if !error.partial_content.is_empty() {
+                            let message_id = format!("message:{turn_id}:assistant");
+                            session.messages.push(ChatMessage {
+                                message_id: message_id.clone(),
+                                role: MessageRole::Assistant,
+                                content: std::mem::take(&mut error.partial_content),
+                                created_at_ms: now,
+                                metadata: JsonMap::new(),
+                            });
+                            session
+                                .model_semantics
+                                .insert(message_id, ModelMessageSemanticsV1::Plain);
+                        }
+                        let receipt = OutputLimitReceipt {
+                            message: error.message.clone(),
+                            usage: error.usage.clone(),
+                        };
+                        session.metadata.insert(
+                            key.clone(),
+                            serde_json::to_string(&receipt)
+                                .map_err(|error| format!("encode output limit receipt: {error}"))?,
+                        );
+                        session.updated_at_ms = now;
+                        refresh_session_context_window(&mut session);
+                        self.session_manager.save_session_owned(session)?;
+                    }
                     if let (Some(sink), Some(usage)) = (tool_safe_point, error.usage.as_deref()) {
                         if usage.has_values() {
                             sink.commit(ToolSafePoint::ProviderUsage {
@@ -2488,39 +2548,6 @@ impl<
                                 usage: usage.clone(),
                                 recorded_at_ms: crate::runtime::contracts::current_timestamp_ms(),
                             })?;
-                        }
-                    }
-                    if stream_sink.is_none()
-                        && error
-                            .model_error_kind
-                            .is_some_and(|kind| kind.is_output_token_limit())
-                        && !error.partial_content.is_empty()
-                    {
-                        // Streaming hosts seal their own answer from TurnUpdate. Without a
-                        // sink, retain the same text in the working session for the next run.
-                        let mut session =
-                            self.session_manager.load_or_create_session(&session_id)?;
-                        let message_id = format!("message:{turn_id}:assistant");
-                        if !session
-                            .messages
-                            .iter()
-                            .any(|message| message.message_id == message_id)
-                        {
-                            let now = crate::runtime::contracts::current_timestamp_ms();
-                            session.messages.push(ChatMessage {
-                                message_id: message_id.clone(),
-                                role: MessageRole::Assistant,
-                                content: error.partial_content,
-                                created_at_ms: now,
-                                metadata: JsonMap::new(),
-                            });
-                            session
-                                .model_semantics
-                                .insert(message_id, ModelMessageSemanticsV1::Plain);
-                            session.updated_at_ms = now;
-                            refresh_session_context_window(&mut session);
-                            self.session_manager.save_session_owned(session)?;
-                            return Err(error.message);
                         }
                     }
                     return Err(error.into());

@@ -349,7 +349,9 @@ class ResponsesOutputRecoveryTests(SimpleTestCase):
         with self.assertRaises(ModelProviderError) as raised:
             openai_responses.parse_open_ai_responses_response(response)
         self.assertEqual(raised.exception.reasonType, "incomplete_response")
+        self.assertEqual(raised.exception.usage["completion_tokens"], 20)
         frames, holder = await self.stream([{"type": "response.incomplete", "response": response}])
         self.assertEqual(frames[-1]["reasonType"], "incomplete_response")
+        self.assertEqual(frames[-1]["usage"]["outputTokens"], 20)
         self.assertNotIn("truncatedToolCalls", frames[-1])
         self.assertNotIn("result", holder)

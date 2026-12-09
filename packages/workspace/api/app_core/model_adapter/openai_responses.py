@@ -341,7 +341,7 @@ def _reject_incomplete_response(payload: dict, *, incomplete_event=False, stream
             partial_content=_response_output_text(payload) if streamed_text is None else streamed_text,
         )
     if incomplete_event or payload.get("status") == "incomplete":
-        raise ModelProviderError("incomplete_response")
+        raise ModelProviderError("incomplete_response", usage=observed_usage(response_usage, payload.get("usage")))
 
 
 def _truncated_tool_call(item: dict) -> dict:

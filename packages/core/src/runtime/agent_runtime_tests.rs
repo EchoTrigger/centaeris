@@ -2486,6 +2486,7 @@ struct OutputLimitRecoveryModelClient {
     succeed_at_request: Option<usize>,
     emit_truncated_tool_call: bool,
     emit_incomplete_tool_identity: bool,
+    nonstream_content: &'static str,
     request_messages: Mutex<Vec<Vec<crate::model::prepared_prompt::ModelMessageV1>>>,
 }
 
@@ -2501,6 +2502,7 @@ impl ModelClient for OutputLimitRecoveryModelClient {
             .push(request.prepared_prompt.messages.clone());
         let emit_truncated_tool_call = self.emit_truncated_tool_call;
         let emit_incomplete_tool_identity = self.emit_incomplete_tool_identity;
+        let nonstream_content = self.nonstream_content;
         Box::pin(async move {
             Err(ModelClientError {
                 request_timings: None,
@@ -2516,7 +2518,7 @@ impl ModelClient for OutputLimitRecoveryModelClient {
                     total_tokens: Some(42),
                     ..Default::default()
                 })),
-                partial_content: "\npart-0  \n".into(),
+                partial_content: nonstream_content.into(),
                 truncated_tool_calls: if emit_truncated_tool_call {
                     vec![crate::model::TruncatedToolCall {
                         call_id: (!emit_incomplete_tool_identity)
@@ -2694,6 +2696,7 @@ async fn output_token_limit_with_zero_recovery_stops_after_the_first_request() {
         succeed_at_request: Some(1),
         emit_truncated_tool_call: false,
         emit_incomplete_tool_identity: false,
+        nonstream_content: "",
         request_messages: Mutex::new(vec![]),
     };
     let config_store = StaticModelSessionConfigStore {
@@ -2730,70 +2733,100 @@ async fn output_token_limit_with_zero_recovery_stops_after_the_first_request() {
 }
 
 #[tokio::test]
-async fn nonstream_output_limit_saves_exact_text_without_completing_the_run() {
-    let engine =
-        AgentRuntime::new_for_test(AgentRuntimeTestStore::new(), AgentRuntimeConfig::default());
-    let model = OutputLimitRecoveryModelClient {
-        request_count: AtomicUsize::new(0),
-        succeed_at_request: Some(1),
-        emit_truncated_tool_call: true,
-        emit_incomplete_tool_identity: false,
-        request_messages: Mutex::new(vec![]),
-    };
-    let config = StaticModelSessionConfigStore {
-        config: Some(ModelSessionConfig::default()),
-    };
-    let request = |turn_id: &str, text: &str| AgentRunRequest {
-        session_id: "chat-nonstream-output-cap".into(),
-        initial_turn_id: turn_id.into(),
-        initial_input: AgentRunInitialInput::UserMessage(text.into()),
-        agent_run_identity: None,
-        runtime_scope: PromptCompactionScopeV1::main(),
-        resume_from_turn_id: None,
-        auto_continue_after_resume_wait: None,
-    };
-    let error = engine
-        .process_turn_loop_online_with_model_client_async(
-            request("limited", "reply"),
-            &model,
-            &config,
-        )
-        .await
-        .unwrap_err();
-    assert!(error.contains("providerCode=incomplete_output_token_limit"));
-    assert_eq!(model.request_count.load(Ordering::SeqCst), 1);
-    let snapshot = engine
-        .session_manager
-        .load_session("chat-nonstream-output-cap")
-        .unwrap()
-        .unwrap();
-    let replies: Vec<_> = snapshot
-        .messages
-        .iter()
-        .filter(|message| message.role == MessageRole::Assistant)
-        .map(|message| message.content.as_str())
-        .collect();
-    assert_eq!(replies, ["\npart-0  \n"]);
-    assert!(snapshot.completed_turn.is_none());
-    let continued = engine
-        .process_turn_loop_online_with_model_client_stream_cancellable_async(
-            request("continued", "continue"),
-            &model,
-            &config,
-            &mut |_| {},
-            &|| Ok(None),
-        )
-        .await
-        .unwrap();
-    assert_eq!(continued.final_reply.as_deref(), Some("done"));
-    assert_eq!(model.request_count.load(Ordering::SeqCst), 2);
-    let requests = model.request_messages.lock().unwrap();
-    assert!(requests[1]
-        .iter()
-        .all(|message| message.tool_calls.is_empty()));
-    assert!(requests[1]
-        .iter()
-        .any(|message| message.content == "\npart-0  \n"));
+async fn nonstream_output_limit_survives_worker_restart_without_resampling() {
+    for content in ["\npart-0  \n", ""] {
+        let store = AgentRuntimeTestStore::new();
+        let engine = AgentRuntime::new_for_test(store.clone(), AgentRuntimeConfig::default());
+        let model = OutputLimitRecoveryModelClient {
+            request_count: AtomicUsize::new(0),
+            succeed_at_request: Some(1),
+            emit_truncated_tool_call: true,
+            emit_incomplete_tool_identity: false,
+            nonstream_content: content,
+            request_messages: Mutex::new(vec![]),
+        };
+        let config = StaticModelSessionConfigStore {
+            config: Some(ModelSessionConfig::default()),
+        };
+        let request = |turn_id: &str, execution_id: &str, text: &str| AgentRunRequest {
+            session_id: "chat-nonstream-output-cap".into(),
+            initial_turn_id: turn_id.into(),
+            initial_input: AgentRunInitialInput::UserMessage(text.into()),
+            agent_run_identity: Some(RuntimeAgentRunIdentityV1 {
+                agent_run_id: format!("run-{turn_id}"),
+                execution_id: execution_id.into(),
+                authorization_digest: format!("sha256:{}", "a".repeat(64)),
+            }),
+            runtime_scope: PromptCompactionScopeV1::main(),
+            resume_from_turn_id: None,
+            auto_continue_after_resume_wait: None,
+        };
+        let error = engine
+            .process_turn_loop_online_with_model_client_async(
+                request("limited", "worker-lease-1", "reply"),
+                &model,
+                &config,
+            )
+            .await
+            .unwrap_err();
+        assert!(error.contains("providerCode=incomplete_output_token_limit"));
+        assert_eq!(model.request_count.load(Ordering::SeqCst), 1);
+        drop(engine);
+        let engine = AgentRuntime::new_for_test(store, AgentRuntimeConfig::default());
+        let replay = engine
+            .process_turn_loop_online_with_model_client_async(
+                request("limited", "worker-lease-2", "reply"),
+                &model,
+                &config,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(replay, error);
+        assert_eq!(model.request_count.load(Ordering::SeqCst), 1);
+        let snapshot = engine
+            .session_manager
+            .load_session("chat-nonstream-output-cap")
+            .unwrap()
+            .unwrap();
+        let replies: Vec<_> = snapshot
+            .messages
+            .iter()
+            .filter(|message| message.role == MessageRole::Assistant)
+            .map(|message| message.content.as_str())
+            .collect();
+        assert_eq!(
+            replies,
+            (!content.is_empty())
+                .then_some(content)
+                .into_iter()
+                .collect::<Vec<_>>()
+        );
+        assert!(snapshot.completed_turn.is_none());
+        let continued = engine
+            .process_turn_loop_online_with_model_client_stream_cancellable_async(
+                request("continued", "worker-new", "continue"),
+                &model,
+                &config,
+                &mut |_| {},
+                &|| Ok(None),
+            )
+            .await
+            .unwrap();
+        assert_eq!(continued.final_reply.as_deref(), Some("done"));
+        assert_eq!(model.request_count.load(Ordering::SeqCst), 2);
+        let requests = model.request_messages.lock().unwrap();
+        assert!(requests[1]
+            .iter()
+            .all(|message| message.tool_calls.is_empty()));
+        let history: Vec<_> = requests[1]
+            .iter()
+            .filter(|message| {
+                message.role == crate::model::prepared_prompt::ModelMessageRoleV1::Assistant
+            })
+            .map(|message| message.content.as_str())
+            .collect();
+        assert_eq!(history, replies);
+    }
 }
 
 #[tokio::test]
@@ -2806,6 +2839,7 @@ async fn output_token_limit_terminates_current_run_and_explicit_continue_starts_
             succeed_at_request: Some(1),
             emit_truncated_tool_call: true,
             emit_incomplete_tool_identity: !has_identity,
+            nonstream_content: "",
             request_messages: Mutex::new(vec![]),
         };
         let config_store = StaticModelSessionConfigStore {
@@ -3088,6 +3122,7 @@ async fn query_loop_persistence_fences_provider_dispatch_and_stream_output() {
             succeed_at_request: Some(0),
             emit_truncated_tool_call: false,
             emit_incomplete_tool_identity: false,
+            nonstream_content: "",
             request_messages: Mutex::new(Vec::new()),
         };
         let output_released = AtomicBool::new(false);
