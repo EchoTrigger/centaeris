@@ -2492,8 +2492,13 @@ struct OutputLimitRecoveryModelClient {
 impl ModelClient for OutputLimitRecoveryModelClient {
     fn generate<'a>(
         &'a self,
-        _request: &'a ModelClientRequest,
+        request: &'a ModelClientRequest,
     ) -> ModelClientFuture<'a, ModelClientResponse> {
+        self.request_count.fetch_add(1, Ordering::SeqCst);
+        self.request_messages
+            .lock()
+            .unwrap()
+            .push(request.prepared_prompt.messages.clone());
         let emit_truncated_tool_call = self.emit_truncated_tool_call;
         let emit_incomplete_tool_identity = self.emit_incomplete_tool_identity;
         Box::pin(async move {
@@ -2511,6 +2516,7 @@ impl ModelClient for OutputLimitRecoveryModelClient {
                     total_tokens: Some(42),
                     ..Default::default()
                 })),
+                partial_content: "\npart-0  \n".into(),
                 truncated_tool_calls: if emit_truncated_tool_call {
                     vec![crate::model::TruncatedToolCall {
                         call_id: (!emit_incomplete_tool_identity)
@@ -2519,8 +2525,9 @@ impl ModelClient for OutputLimitRecoveryModelClient {
                         args_bytes: 34,
                         args_sha256: "sha256:test".to_string(),
                     }]
+                    .into_boxed_slice()
                 } else {
-                    Vec::new()
+                    Box::default()
                 },
             })
         })
@@ -2582,6 +2589,7 @@ impl ModelClient for OutputLimitRecoveryModelClient {
                     total_tokens: Some(42),
                     ..Default::default()
                 })),
+                partial_content: Box::default(),
                 truncated_tool_calls: if emit_truncated_tool_call {
                     vec![crate::model::TruncatedToolCall {
                         call_id: (!emit_incomplete_tool_identity)
@@ -2590,8 +2598,9 @@ impl ModelClient for OutputLimitRecoveryModelClient {
                         args_bytes: 34,
                         args_sha256: "sha256:test".to_string(),
                     }]
+                    .into_boxed_slice()
                 } else {
-                    Vec::new()
+                    Box::default()
                 },
             })
         })
@@ -2718,6 +2727,73 @@ async fn output_token_limit_with_zero_recovery_stops_after_the_first_request() {
             .count(),
         1
     );
+}
+
+#[tokio::test]
+async fn nonstream_output_limit_saves_exact_text_without_completing_the_run() {
+    let engine =
+        AgentRuntime::new_for_test(AgentRuntimeTestStore::new(), AgentRuntimeConfig::default());
+    let model = OutputLimitRecoveryModelClient {
+        request_count: AtomicUsize::new(0),
+        succeed_at_request: Some(1),
+        emit_truncated_tool_call: true,
+        emit_incomplete_tool_identity: false,
+        request_messages: Mutex::new(vec![]),
+    };
+    let config = StaticModelSessionConfigStore {
+        config: Some(ModelSessionConfig::default()),
+    };
+    let request = |turn_id: &str, text: &str| AgentRunRequest {
+        session_id: "chat-nonstream-output-cap".into(),
+        initial_turn_id: turn_id.into(),
+        initial_input: AgentRunInitialInput::UserMessage(text.into()),
+        agent_run_identity: None,
+        runtime_scope: PromptCompactionScopeV1::main(),
+        resume_from_turn_id: None,
+        auto_continue_after_resume_wait: None,
+    };
+    let error = engine
+        .process_turn_loop_online_with_model_client_async(
+            request("limited", "reply"),
+            &model,
+            &config,
+        )
+        .await
+        .unwrap_err();
+    assert!(error.contains("providerCode=incomplete_output_token_limit"));
+    assert_eq!(model.request_count.load(Ordering::SeqCst), 1);
+    let snapshot = engine
+        .session_manager
+        .load_session("chat-nonstream-output-cap")
+        .unwrap()
+        .unwrap();
+    let replies: Vec<_> = snapshot
+        .messages
+        .iter()
+        .filter(|message| message.role == MessageRole::Assistant)
+        .map(|message| message.content.as_str())
+        .collect();
+    assert_eq!(replies, ["\npart-0  \n"]);
+    assert!(snapshot.completed_turn.is_none());
+    let continued = engine
+        .process_turn_loop_online_with_model_client_stream_cancellable_async(
+            request("continued", "continue"),
+            &model,
+            &config,
+            &mut |_| {},
+            &|| Ok(None),
+        )
+        .await
+        .unwrap();
+    assert_eq!(continued.final_reply.as_deref(), Some("done"));
+    assert_eq!(model.request_count.load(Ordering::SeqCst), 2);
+    let requests = model.request_messages.lock().unwrap();
+    assert!(requests[1]
+        .iter()
+        .all(|message| message.tool_calls.is_empty()));
+    assert!(requests[1]
+        .iter()
+        .any(|message| message.content == "\npart-0  \n"));
 }
 
 #[tokio::test]

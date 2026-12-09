@@ -25,7 +25,8 @@ pub(super) fn parse_sse_json_frame(
         provider_code: Some("malformed_sse_frame".to_string()),
         provider_attempts: 0,
         usage: None,
-        truncated_tool_calls: Vec::new(),
+        truncated_tool_calls: Box::default(),
+        partial_content: Box::default(),
     })
 }
 

@@ -159,13 +159,18 @@ impl<T: JsonHttpTransport> OpenAiResponsesModelClient<T> {
         if let Err(error) = reject_openai_responses_finish_reason(finish_reason) {
             return Err(attach_usage(
                 if finish_reason == Some("max_output_tokens") {
-                    error.with_truncated_tool_calls(
-                        parsed
-                            .output
-                            .as_deref()
-                            .map(truncated_openai_responses_tool_calls)
-                            .unwrap_or_default(),
-                    )
+                    error
+                        .with_partial_content(extract_openai_responses_partial_text(
+                            parsed.output_text,
+                            parsed.output.as_deref(),
+                        ))
+                        .with_truncated_tool_calls(
+                            parsed
+                                .output
+                                .as_deref()
+                                .map(truncated_openai_responses_tool_calls)
+                                .unwrap_or_default(),
+                        )
                 } else {
                     error
                 },
@@ -1139,19 +1144,23 @@ impl OpenAiResponsesStreamState {
                     .to_string();
                 let mut updates = Vec::new();
                 if let Some(response) = response {
-                    if let Ok(incomplete) =
+                    if let Ok(mut incomplete) =
                         serde_json::from_value::<OpenAiResponsesResponse>(response)
                     {
-                        if finish_reason == "max_output_tokens"
-                            && self.accumulated_output_text.is_empty()
-                        {
-                            let content = extract_openai_responses_text(
-                                incomplete.output_text.clone(),
+                        if finish_reason == "max_output_tokens" {
+                            let content = extract_openai_responses_partial_text(
+                                incomplete.output_text.take(),
                                 incomplete.output.as_deref(),
                             );
-                            if !content.is_empty() {
-                                self.accumulated_output_text.clone_from(&content);
-                                updates.push(OpenAiResponsesStreamUpdate::Token { content });
+                            if let Some(suffix) =
+                                content.strip_prefix(&self.accumulated_output_text)
+                            {
+                                if !suffix.is_empty() {
+                                    updates.push(OpenAiResponsesStreamUpdate::Token {
+                                        content: suffix.to_owned(),
+                                    });
+                                    self.accumulated_output_text = content;
+                                }
                             }
                         }
                         self.completed_response = Some(incomplete);
@@ -1167,17 +1176,20 @@ impl OpenAiResponsesStreamState {
         })
     }
 
-    fn terminal_error(&self, finish_reason: Option<&str>) -> Option<ModelClientError> {
+    fn terminal_error(&mut self, finish_reason: Option<&str>) -> Option<ModelClientError> {
         let usage = self
             .completed_response
             .as_ref()
             .and_then(|response| response.usage.as_ref())
             .or(self.usage.as_ref());
+        let usage = openai_responses_provider_usage(usage);
         let error = reject_openai_responses_finish_reason(finish_reason)
             .err()
             .map(|error| {
                 if error.kind == ModelClientErrorKind::OutputTokenLimit {
-                    error.with_truncated_tool_calls(self.truncated_tool_calls())
+                    error
+                        .with_partial_content(std::mem::take(&mut self.accumulated_output_text))
+                        .with_truncated_tool_calls(self.truncated_tool_calls())
                 } else {
                     error
                 }
@@ -1190,7 +1202,7 @@ impl OpenAiResponsesStreamState {
                 })
             })
             .or_else(|| self.validate_terminal_tool_calls().err());
-        error.map(|error| error.with_usage(openai_responses_provider_usage(usage)))
+        error.map(|error| error.with_usage(usage))
     }
 
     fn validate_terminal_tool_calls(&self) -> Result<(), ModelClientError> {
@@ -1259,7 +1271,8 @@ fn reject_openai_responses_finish_reason(
             provider_code: Some("incomplete_output_token_limit".to_string()),
             provider_attempts: 0,
             usage: None,
-            truncated_tool_calls: Vec::new(),
+            truncated_tool_calls: Box::default(),
+            partial_content: Box::default(),
         }),
         Some("incomplete") => Err(ModelClientError {
             request_timings: None,
@@ -1270,11 +1283,30 @@ fn reject_openai_responses_finish_reason(
             provider_code: Some("incomplete_response".to_string()),
             provider_attempts: 0,
             usage: None,
-            truncated_tool_calls: Vec::new(),
+            truncated_tool_calls: Box::default(),
+            partial_content: Box::default(),
         }),
         Some("completed") | None => Ok(()),
         Some(_) => Err(ModelClientError::invalid_response("openai-responses response contained an invalid terminal status")),
     }
+}
+
+fn extract_openai_responses_partial_text(
+    output_text: Option<String>,
+    output: Option<&[Value]>,
+) -> String {
+    if let Some(text) = output_text.filter(|text| !text.is_empty()) {
+        return text;
+    }
+    output
+        .unwrap_or_default()
+        .iter()
+        .filter(|item| item.get("type").and_then(Value::as_str) == Some("message"))
+        .filter_map(|item| item.get("content").and_then(Value::as_array))
+        .flatten()
+        .filter(|part| part.get("type").and_then(Value::as_str) == Some("output_text"))
+        .filter_map(|part| part.get("text").and_then(Value::as_str))
+        .collect()
 }
 
 pub(super) fn extract_openai_responses_text(
@@ -1472,6 +1504,7 @@ pub(super) fn map_openai_responses_http_error(
         provider_code,
         provider_attempts: 0,
         usage: None,
-        truncated_tool_calls: Vec::new(),
+        truncated_tool_calls: Box::default(),
+        partial_content: Box::default(),
     }
 }

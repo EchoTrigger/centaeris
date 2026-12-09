@@ -2490,6 +2490,39 @@ impl<
                             })?;
                         }
                     }
+                    if stream_sink.is_none()
+                        && error
+                            .model_error_kind
+                            .is_some_and(|kind| kind.is_output_token_limit())
+                        && !error.partial_content.is_empty()
+                    {
+                        // Streaming hosts seal their own answer from TurnUpdate. Without a
+                        // sink, retain the same text in the working session for the next run.
+                        let mut session =
+                            self.session_manager.load_or_create_session(&session_id)?;
+                        let message_id = format!("message:{turn_id}:assistant");
+                        if !session
+                            .messages
+                            .iter()
+                            .any(|message| message.message_id == message_id)
+                        {
+                            let now = crate::runtime::contracts::current_timestamp_ms();
+                            session.messages.push(ChatMessage {
+                                message_id: message_id.clone(),
+                                role: MessageRole::Assistant,
+                                content: error.partial_content,
+                                created_at_ms: now,
+                                metadata: JsonMap::new(),
+                            });
+                            session
+                                .model_semantics
+                                .insert(message_id, ModelMessageSemanticsV1::Plain);
+                            session.updated_at_ms = now;
+                            refresh_session_context_window(&mut session);
+                            self.session_manager.save_session_owned(session)?;
+                            return Err(error.message);
+                        }
+                    }
                     return Err(error.into());
                 }
             };

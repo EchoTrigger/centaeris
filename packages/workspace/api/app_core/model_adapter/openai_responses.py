@@ -180,12 +180,16 @@ async def stream_open_ai_responses(
                 response = event.get("response")
                 response = response if isinstance(response, dict) else {}
                 details = response.get("incomplete_details")
-                if not text_parts and isinstance(details, dict) and details.get("reason") == "max_output_tokens":
+                if isinstance(details, dict) and details.get("reason") == "max_output_tokens":
                     reply = _response_output_text(response)
-                    if reply:
-                        yield encode_event("delta", {"delta": reply})
+                    emitted = "".join(text_parts)
+                    if reply.startswith(emitted) and len(reply) > len(emitted):
+                        suffix = reply[len(emitted):]
+                        text_parts.append(suffix)
+                        yield encode_event("delta", {"delta": suffix})
                 _reject_incomplete_response(
                     response, incomplete_event=True, streamed_tool_items=tool_items,
+                    streamed_text="".join(text_parts),
                 )
             elif event_type == "response.completed":
                 response = event.get("response")
@@ -304,16 +308,20 @@ def _response_output_text(payload: dict) -> str:
     text = payload.get("output_text")
     if isinstance(text, str) and text:
         return text
+    output = payload.get("output")
+    if not isinstance(output, list):
+        return ""
     return "".join(
         part["text"]
-        for item in payload.get("output") or []
+        for item in output
         if isinstance(item, dict) and item.get("type") == "message"
-        for part in item.get("content") or []
+        if isinstance(item.get("content"), list)
+        for part in item["content"]
         if isinstance(part, dict) and part.get("type") == "output_text" and isinstance(part.get("text"), str)
     )
 
 
-def _reject_incomplete_response(payload: dict, *, incomplete_event=False, streamed_tool_items=()):
+def _reject_incomplete_response(payload: dict, *, incomplete_event=False, streamed_tool_items=(), streamed_text=None):
     details = payload.get("incomplete_details")
     reason = details.get("reason") if isinstance(details, dict) else None
     if reason == "context_length_exceeded":
@@ -330,6 +338,7 @@ def _reject_incomplete_response(payload: dict, *, incomplete_event=False, stream
             "incomplete_output_token_limit",
             truncated_tool_calls=rejected,
             usage=observed_usage(response_usage, payload.get("usage")),
+            partial_content=_response_output_text(payload) if streamed_text is None else streamed_text,
         )
     if incomplete_event or payload.get("status") == "incomplete":
         raise ModelProviderError("incomplete_response")

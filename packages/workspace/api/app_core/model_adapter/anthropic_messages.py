@@ -248,6 +248,7 @@ async def stream_anthropic_messages(
         raise output_token_limit_error(
             [tool_calls[index] for index in sorted(tool_calls)],
             _observed_anthropic_usage(usage),
+            partial_content="".join(text_parts),
         )
     if not saw_stop:
         raise ModelProviderError("provider_stream_interrupted")
@@ -280,13 +281,19 @@ def parse_anthropic_message(payload: dict) -> dict:
     stop_reason = payload.get("stop_reason")
     usage = _observed_anthropic_usage(payload.get("usage"))
     if stop_reason == "max_tokens":
+        blocks = payload.get("content")
+        blocks = [block for block in blocks if isinstance(block, dict)] if isinstance(blocks, list) else []
         raise output_token_limit_error(
             [
                 {"id": block.get("id"), "name": block.get("name"), "argsJson": json.dumps(block.get("input"))}
-                for block in payload.get("content") or []
-                if isinstance(block, dict) and block.get("type") == "tool_use"
+                for block in blocks
+                if block.get("type") == "tool_use"
             ],
             usage,
+            partial_content="".join(
+                block["text"] for block in blocks
+                if block.get("type") == "text" and isinstance(block.get("text"), str)
+            ),
         )
     _check_stop_reason(stop_reason, usage)
     text_parts = []

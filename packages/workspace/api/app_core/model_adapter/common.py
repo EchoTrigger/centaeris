@@ -64,7 +64,11 @@ def model_database_call(operation):
 
 
 class ModelProviderError(RuntimeError):
-    def __init__(self, reason_type: str, http_status: int | None = None, retry_after: str | None = None, *, truncated_tool_calls: list[dict] | None = None, usage: dict | None = None, length_stop: bool = False):
+    def __init__(
+        self, reason_type: str, http_status: int | None = None, retry_after: str | None = None, *,
+        truncated_tool_calls: list[dict] | None = None, usage: dict | None = None,
+        length_stop: bool = False, partial_content: str = "",
+    ):
         super().__init__(reason_type)
         self.reasonType = reason_type
         self.httpStatus = http_status
@@ -74,6 +78,7 @@ class ModelProviderError(RuntimeError):
         self.truncatedToolCalls = truncated_tool_calls
         self.usage = usage
         self.lengthStop = length_stop
+        self.partialContent = partial_content
 
 
 def observed_usage(normalize, raw_usage) -> dict | None:
@@ -84,7 +89,9 @@ def observed_usage(normalize, raw_usage) -> dict | None:
         return None
 
 
-def output_token_limit_error(calls: list[dict], usage: dict | None, *, length_stop: bool = False) -> ModelProviderError:
+def output_token_limit_error(
+    calls: list[dict], usage: dict | None, *, length_stop: bool = False, partial_content: str = "",
+) -> ModelProviderError:
     rejected = []
     for call in calls:
         args = call.get("argsJson")
@@ -99,7 +106,10 @@ def output_token_limit_error(calls: list[dict], usage: dict | None, *, length_st
             "argsBytes": len(encoded_args),
             "argsSha256": "sha256:" + hashlib.sha256(encoded_args).hexdigest(),
         })
-    return ModelProviderError("incomplete_output_token_limit", truncated_tool_calls=rejected, usage=usage, length_stop=length_stop)
+    return ModelProviderError(
+        "incomplete_output_token_limit", truncated_tool_calls=rejected, usage=usage,
+        length_stop=length_stop, partial_content=partial_content,
+    )
 
 
 def safe_model_error_reason(error: Exception) -> str:

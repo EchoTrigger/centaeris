@@ -9316,8 +9316,7 @@ mod tests {
             false,
         ).with_provider_attempts(2);
         let error: String =
-            centaeris_core::runtime::GenerateDriverError::from_model_client(error, String::new())
-                .into();
+            centaeris_core::runtime::GenerateDriverError::from_model_client(error).into();
         assert!(!provider_response_was_interrupted(&error));
         let records = failed_session_records(
             &start,

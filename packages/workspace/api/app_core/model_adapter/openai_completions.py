@@ -251,7 +251,7 @@ async def stream_open_ai_completions(
     if finish_reason is None:
         raise ModelProviderError("provider_stream_interrupted", usage=observed_usage(validated_usage, usage))
     _reject_incomplete_finish(
-        finish_reason, [tool_calls[index] for index in sorted(tool_calls)], usage
+        finish_reason, [tool_calls[index] for index in sorted(tool_calls)], usage, "".join(text_parts),
     )
     captured_usage = observed_usage(validated_usage, usage)
     parsed_calls = []
@@ -300,7 +300,7 @@ def parse_open_ai_completions_response(payload: dict, *, gemini: bool = False) -
         _reject_incomplete_finish(finish_reason, [{
             "id": call.get("id"), "name": (call.get("function") or {}).get("name"),
             "argsJson": (call.get("function") or {}).get("arguments") or "",
-        } for call in raw_calls], payload.get("usage"))
+        } for call in raw_calls], payload.get("usage"), text)
         _reject_empty_final(text, raw_calls, finish_reason, usage)
         gemini_continuation = _gemini_tool_continuation(raw_calls) if gemini and raw_calls else None
         return {
@@ -318,9 +318,12 @@ def parse_open_ai_completions_response(payload: dict, *, gemini: bool = False) -
         raise ModelProviderError("provider_response_invalid", usage=usage) from error
 
 
-def _reject_incomplete_finish(finish_reason, calls: list[dict], usage) -> None:
+def _reject_incomplete_finish(finish_reason, calls: list[dict], usage, partial_content: str) -> None:
     if finish_reason in ("length", "max_tokens"):
-        raise output_token_limit_error(calls, observed_usage(validated_usage, usage), length_stop=finish_reason == "length")
+        raise output_token_limit_error(
+            calls, observed_usage(validated_usage, usage),
+            length_stop=finish_reason == "length", partial_content=partial_content,
+        )
     if finish_reason == "content_filter":
         raise ModelProviderError("incomplete_response", usage=observed_usage(validated_usage, usage))
     if finish_reason == "insufficient_system_resource":

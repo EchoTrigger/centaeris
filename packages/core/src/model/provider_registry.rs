@@ -505,7 +505,9 @@ pub struct ModelClientError {
     pub retryable: bool,
     pub provider_code: Option<String>,
     pub provider_attempts: u32,
-    pub truncated_tool_calls: Vec<TruncatedToolCall>,
+    pub truncated_tool_calls: Box<[TruncatedToolCall]>,
+    /// Visible text received before an output limit ended the response.
+    pub partial_content: Box<str>,
     /// Provider-reported usage from this failed request, when available.
     pub usage: Option<Box<crate::runtime::contracts::ProviderTokenUsageV1>>,
 }
@@ -521,7 +523,8 @@ impl ModelClientError {
             request_timings: None,
             provider_attempts: 0,
             usage: None,
-            truncated_tool_calls: Vec::new(),
+            truncated_tool_calls: Box::default(),
+            partial_content: Box::default(),
         }
     }
 
@@ -609,7 +612,12 @@ impl ModelClientError {
     }
 
     pub fn with_truncated_tool_calls(mut self, tool_calls: Vec<TruncatedToolCall>) -> Self {
-        self.truncated_tool_calls = tool_calls;
+        self.truncated_tool_calls = tool_calls.into_boxed_slice();
+        self
+    }
+
+    pub fn with_partial_content(mut self, content: String) -> Self {
+        self.partial_content = content.into_boxed_str();
         self
     }
 }

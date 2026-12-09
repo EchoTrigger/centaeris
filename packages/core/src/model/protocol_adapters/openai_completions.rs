@@ -137,15 +137,15 @@ impl<T: JsonHttpTransport> OpenAiCompatibleModelClient<T> {
         let finish_reason = choice.finish_reason;
         let raw_tool_calls = choice.message.tool_calls.clone();
         if let Err(error) = reject_openai_compatible_finish_reason(finish_reason.as_deref()) {
-            return Err(attach_usage(
-                if error.provider_code.as_deref() == Some("incomplete_output_token_limit") {
-                    error.with_truncated_tool_calls(truncated_openai_compatible_tool_calls(
+            return Err(attach_usage(if error.kind.is_output_token_limit() {
+                error
+                    .with_partial_content(extract_openai_compatible_text(choice.message.content))
+                    .with_truncated_tool_calls(truncated_openai_compatible_tool_calls(
                         raw_tool_calls,
                     ))
-                } else {
-                    error
-                },
-            ));
+            } else {
+                error
+            }));
         }
         validate_chat_content(choice.message.content.as_ref()).map_err(attach_usage)?;
         let tool_calls =
@@ -1036,7 +1036,8 @@ pub(super) fn reject_openai_compatible_finish_reason(
             provider_code: Some("insufficient_system_resource".to_string()),
             provider_attempts: 0,
             usage: None,
-            truncated_tool_calls: Vec::new(),
+            truncated_tool_calls: Box::default(),
+            partial_content: Box::default(),
         }),
         Some("length" | "max_tokens") => Err(ModelClientError {
             request_timings: None,
@@ -1052,7 +1053,8 @@ pub(super) fn reject_openai_compatible_finish_reason(
             provider_code: Some("incomplete_output_token_limit".to_string()),
             provider_attempts: 0,
             usage: None,
-            truncated_tool_calls: Vec::new(),
+            truncated_tool_calls: Box::default(),
+            partial_content: Box::default(),
         }),
         Some("content_filter") => {
             let mut error = ModelClientError::new(
@@ -1353,7 +1355,9 @@ impl OpenAiCompatibleStreamState {
         let finish_reason = self.finish_reason.as_deref();
         if let Err(error) = reject_openai_compatible_finish_reason(finish_reason) {
             return Some(if matches!(finish_reason, Some("length" | "max_tokens")) {
-                error.with_truncated_tool_calls(self.truncated_tool_calls())
+                error
+                    .with_partial_content(self.content.clone())
+                    .with_truncated_tool_calls(self.truncated_tool_calls())
             } else {
                 error
             });
@@ -1532,6 +1536,7 @@ pub(super) fn map_openai_compatible_http_error(
         provider_code,
         provider_attempts: 0,
         usage: None,
-        truncated_tool_calls: Vec::new(),
+        truncated_tool_calls: Box::default(),
+        partial_content: Box::default(),
     }
 }

@@ -232,7 +232,7 @@ impl<'a, M: ModelClient, S: ModelSessionConfigStore> AsyncGenerateDriver
                         req.model_context_tokens,
                         req.prepared_prompt.max_output_tokens,
                     );
-                    GenerateDriverError::from_model_client(error, String::new())
+                    GenerateDriverError::from_model_client(error)
                         .with_model_request_id(request_id.clone())
                 })?;
             self.commit_reasoning(req, request_id, &response.generate_result)?;
@@ -296,7 +296,7 @@ impl<'a, M: ModelClient, S: ModelSessionConfigStore> AsyncGenerateDriver
             let mut reasoning = ReasoningAttempt::new(self.tool_safe_point, req, request_id);
             let mut safe_point_error = None;
             let mut output_fence = self.tool_safe_point;
-            let response = self
+            let mut response = self
                 .model_client
                 .generate_stream(&request, &mut |event| {
                     if safe_point_error.is_some() {
@@ -367,7 +367,16 @@ impl<'a, M: ModelClient, S: ModelSessionConfigStore> AsyncGenerateDriver
             if let Some(error) = safe_point_error {
                 return Err(error.into());
             }
-            if let Err(error) = &response {
+            if let Err(error) = &mut response {
+                error.classify_context_pressure(
+                    req.model_context_tokens,
+                    req.prepared_prompt.max_output_tokens,
+                );
+                if error.kind.is_output_token_limit() {
+                    if let Some(fence) = output_fence.take() {
+                        fence.commit(ToolSafePoint::ModelOutputReady)?;
+                    }
+                }
                 let status = if error.kind == crate::model::ModelClientErrorKind::EmptyFinalResponse
                 {
                     "done"
@@ -377,12 +386,18 @@ impl<'a, M: ModelClient, S: ModelSessionConfigStore> AsyncGenerateDriver
                 reasoning.seal(status)?;
             }
             let response = response.map_err(|mut error| {
-                error.classify_context_pressure(
-                    req.model_context_tokens,
-                    req.prepared_prompt.max_output_tokens,
-                );
                 let output_token_limit = error.kind.is_output_token_limit();
                 if output_token_limit {
+                    if error.partial_content.is_empty() {
+                        error.partial_content =
+                            std::mem::take(&mut visible_stream_content).into_boxed_str();
+                    } else if *error.partial_content != visible_stream_content {
+                        sink(TurnUpdate::ReplaceContent {
+                            session_id: req.session_id.clone(),
+                            turn_id: req.turn_id.clone(),
+                            content: error.partial_content.to_string(),
+                        });
+                    }
                     sink(TurnUpdate::ModelDone {
                         session_id: req.session_id.clone(),
                         turn_id: req.turn_id.clone(),
@@ -401,11 +416,8 @@ impl<'a, M: ModelClient, S: ModelSessionConfigStore> AsyncGenerateDriver
                     .unwrap_or_else(|| error.kind.as_str())
                     .to_string();
                 let retryable = error.retryable;
-                let error = GenerateDriverError::from_model_client(
-                    error,
-                    std::mem::take(&mut visible_stream_content),
-                )
-                .with_model_request_id(reasoning.request_id.clone());
+                let error = GenerateDriverError::from_model_client(error)
+                    .with_model_request_id(reasoning.request_id.clone());
                 if !error.is_context_overflow() {
                     sink(TurnUpdate::RuntimeError {
                         session_id: req.session_id.clone(),

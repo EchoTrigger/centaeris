@@ -405,6 +405,8 @@ async def model_runs(request):
             failure["retryAfter"] = error.retryAfter
         if isinstance(error, ModelProviderError) and error.reasonType == "incomplete_output_token_limit":
             failure["truncatedToolCalls"] = error.truncatedToolCalls or []
+            if error.partialContent:
+                failure["partialContent"] = error.partialContent
             if error.lengthStop:
                 failure["lengthStop"] = True
         return JsonResponse(

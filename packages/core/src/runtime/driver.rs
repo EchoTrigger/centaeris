@@ -1383,10 +1383,7 @@ pub struct GenerateDriverError {
 }
 
 impl GenerateDriverError {
-    pub fn from_model_client(
-        error: crate::model::ModelClientError,
-        partial_content: String,
-    ) -> Self {
+    pub fn from_model_client(error: crate::model::ModelClientError) -> Self {
         let provider_code = error.provider_code.clone();
         let provider_attempts = error.provider_attempts;
         Self {
@@ -1403,7 +1400,7 @@ impl GenerateDriverError {
             ),
             provider_code,
             provider_attempts,
-            partial_content,
+            partial_content: error.partial_content.into_string(),
             usage: error.usage,
         }
     }

@@ -135,14 +135,21 @@ impl<T: JsonHttpTransport> AnthropicMessagesModelClient<T> {
                     "parse anthropic-messages response failed: {error}"
                 ))
             })?;
-        let raw_content = parsed.content.clone();
         let usage = parsed.usage.as_ref();
         let attach_usage =
             |error: ModelClientError| error.with_usage(anthropic_provider_usage(usage));
         let finish = parsed.stop_reason.as_deref();
         reject_anthropic_stop_reason(finish).map_err(|error| {
             attach_usage(if error.kind.is_output_token_limit() {
-                error.with_truncated_tool_calls(truncated_anthropic_tool_calls(&raw_content))
+                let content = parsed
+                    .content
+                    .iter()
+                    .filter(|block| block.get("type").and_then(Value::as_str) == Some("text"))
+                    .filter_map(|block| block.get("text").and_then(Value::as_str))
+                    .collect::<String>();
+                error
+                    .with_partial_content(content)
+                    .with_truncated_tool_calls(truncated_anthropic_tool_calls(&parsed.content))
             } else {
                 error
             })
@@ -161,7 +168,7 @@ impl<T: JsonHttpTransport> AnthropicMessagesModelClient<T> {
                 content,
                 tool_calls,
                 continuation_reasoning_content: preserve_content_blocks
-                    .then(|| serde_json::to_string(&raw_content).expect("valid content blocks")),
+                    .then(|| serde_json::to_string(&parsed.content).expect("valid content blocks")),
                 reasoning_content: extract_anthropic_reasoning(&parsed.content)
                     .map_err(attach_usage)?,
                 input_tokens,
@@ -313,9 +320,13 @@ impl<T: JsonHttpTransport> ModelClient for AnthropicMessagesModelClient<T> {
                                         .err()
                                         .map(|error| {
                                             if error.kind.is_output_token_limit() {
-                                                error.with_truncated_tool_calls(
-                                                    stream_state.truncated_tool_calls(),
-                                                )
+                                                error
+                                                    .with_partial_content(std::mem::take(
+                                                        &mut stream_state.content,
+                                                    ))
+                                                    .with_truncated_tool_calls(
+                                                        stream_state.truncated_tool_calls(),
+                                                    )
                                             } else {
                                                 error
                                             }
@@ -1218,7 +1229,8 @@ pub(super) fn reject_anthropic_stop_reason(
             provider_code: Some("incomplete_output_token_limit".to_string()),
             provider_attempts: 0,
             usage: None,
-            truncated_tool_calls: Vec::new(),
+            truncated_tool_calls: Box::default(),
+            partial_content: Box::default(),
         }),
         Some("end_turn" | "stop_sequence" | "tool_use") => Ok(()),
         Some("model_context_window_exceeded") => {
@@ -1306,6 +1318,7 @@ pub(super) fn map_anthropic_messages_http_error(
         provider_code,
         provider_attempts: 0,
         usage: None,
-        truncated_tool_calls: Vec::new(),
+        truncated_tool_calls: Box::default(),
+        partial_content: Box::default(),
     }
 }

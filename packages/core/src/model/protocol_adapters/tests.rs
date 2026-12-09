@@ -925,7 +925,11 @@ async fn anthropic_non_stream_output_limit_preserves_complete_tool_identity() {
         headers: HashMap::new(),
         body_json: json!({
             "id": "msg-capped",
-            "content": [{
+            "usage": {"input_tokens": 51, "output_tokens": 9},
+            "content": [
+                {"type": "text", "text": "\n部分"},
+                {"type": "text", "text": "  \n"},
+                {
                 "type": "tool_use",
                 "id": "call-capped",
                 "name": "read",
@@ -943,6 +947,12 @@ async fn anthropic_non_stream_output_limit_preserves_complete_tool_identity() {
         .expect_err("capped Anthropic response must enter runtime recovery");
 
     assert_output_limit_tool_identity(&error, Some("call-capped"), Some("read"), raw_args);
+    assert_eq!(error.partial_content.as_ref(), "\n部分  \n");
+    let usage = error.usage.unwrap();
+    assert_eq!(
+        (usage.input_tokens, usage.output_tokens),
+        (Some(51), Some(9))
+    );
 }
 
 #[tokio::test]
@@ -960,7 +970,7 @@ async fn anthropic_stream_cap_before_message_stop_settles_usage_and_partial_outp
     ] {
         let transport = MockJsonHttpTransport::with_sse_response_chunks(vec![response], vec![vec![
             r#"{"type":"message_start","message":{"id":"capped","usage":{"input_tokens":51,"output_tokens":0}}}"#.into(),
-            r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"\npartial  \n"}}"#.into(),
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"\n部分  \n"}}"#.into(),
             r#"{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"unfinished","name":"read","input":{}}}"#.into(),
             r#"{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{"}}"#.into(),
             r#"{"type":"message_delta","delta":{"stop_reason":"max_tokens"},"usage":{"output_tokens":9}}"#.into(),
@@ -974,12 +984,13 @@ async fn anthropic_stream_cap_before_message_stop_settles_usage_and_partial_outp
             .await
             .unwrap_err();
         assert_output_limit_tool_identity(&error, Some("unfinished"), Some("read"), "{");
+        assert_eq!(error.partial_content.as_ref(), "\n部分  \n");
         let usage = error.usage.unwrap();
         assert_eq!(
             (usage.input_tokens, usage.output_tokens),
             (Some(51), Some(9))
         );
-        assert!(events.iter().any(|event| matches!(event, ModelClientStreamEvent::Token { content } if content == "\npartial  \n")));
+        assert!(events.iter().any(|event| matches!(event, ModelClientStreamEvent::Token { content } if content == "\n部分  \n")));
         assert!(!events.iter().any(|event| matches!(
             event,
             ModelClientStreamEvent::ToolCallReady { .. }
@@ -2920,14 +2931,15 @@ async fn openai_compatible_non_stream_output_limit_preserves_complete_tool_ident
             "id": "resp-capped",
             "choices": [{
                 "message": {
-                    "content": "partial",
+                    "content": "\n部分  \n",
                     "tool_calls": [{
                         "id": "call-capped",
                         "function": {"name": "read", "arguments": raw_args}
                     }]
                 },
                 "finish_reason": "length"
-            }]
+            }],
+            "usage": {"prompt_tokens": 30, "completion_tokens": 512, "total_tokens": 542},
         })
         .to_string(),
     }));
@@ -2939,6 +2951,8 @@ async fn openai_compatible_non_stream_output_limit_preserves_complete_tool_ident
         .expect_err("capped response must enter runtime recovery");
 
     assert_output_limit_tool_identity(&error, Some("call-capped"), Some("read"), raw_args);
+    assert_eq!(error.partial_content.as_ref(), "\n部分  \n");
+    assert_eq!(error.usage.as_ref().unwrap().output_tokens, Some(512));
 }
 
 #[tokio::test]
@@ -2952,7 +2966,7 @@ async fn openai_compatible_stream_output_limit_preserves_complete_tool_identity_
             body_json: String::new(),
         }),
         vec![
-            r#"{"id":"chatcmpl-capped","choices":[{"delta":{"content":"partial"}}]}"#,
+            r#"{"id":"chatcmpl-capped","choices":[{"delta":{"content":"\n部分  \n"}}]}"#,
             r#"{"id":"chatcmpl-capped","choices":[{"delta":{"tool_calls":[{"index":0,"id":"call-capped","function":{"name":"read","arguments":"{\"path\":\"unfinished"}}]}}]}"#,
             r#"{"id":"chatcmpl-capped","choices":[{"delta":{},"finish_reason":"length"}]}"#,
             r#"{"id":"chatcmpl-capped","choices":[],"usage":{"prompt_tokens":30,"completion_tokens":512,"total_tokens":542}}"#,
@@ -2970,6 +2984,7 @@ async fn openai_compatible_stream_output_limit_preserves_complete_tool_identity_
         .expect_err("capped stream must enter runtime recovery");
 
     assert_output_limit_tool_identity(&error, Some("call-capped"), Some("read"), raw_args);
+    assert_eq!(error.partial_content.as_ref(), "\n部分  \n");
     assert_eq!(error.usage.as_ref().unwrap().output_tokens, Some(512));
     assert!(!events.iter().any(|event| matches!(
         event,
@@ -4446,7 +4461,8 @@ async fn openai_responses_non_stream_output_limit_preserves_complete_tool_identi
             "id": "resp-capped",
             "status": "incomplete",
             "incomplete_details": {"reason": "max_output_tokens"},
-            "output_text": "partial",
+            "output_text": "\n部分  \n",
+            "usage": {"input_tokens": 10, "output_tokens": 25, "total_tokens": 35},
             "output": [{
                 "type": "function_call",
                 "call_id": "call-capped",
@@ -4465,6 +4481,8 @@ async fn openai_responses_non_stream_output_limit_preserves_complete_tool_identi
         .expect_err("capped Responses response must enter runtime recovery");
 
     assert_output_limit_tool_identity(&error, Some("call-capped"), Some("read"), raw_args);
+    assert_eq!(error.partial_content.as_ref(), "\n部分  \n");
+    assert_eq!(error.usage.as_ref().unwrap().output_tokens, Some(25));
 }
 
 #[tokio::test]
@@ -4507,8 +4525,8 @@ async fn openai_responses_output_limit_preserves_partial_stream_for_runtime_reco
         }),
         vec![
             r#"{"type":"response.created","response":{"id":"resp_incomplete"}}"#,
-            r#"{"type":"response.output_text.delta","delta":"partial"}"#,
-            r#"{"type":"response.incomplete","response":{"id":"resp_incomplete","status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"output_text":"partial"}}"#,
+            r#"{"type":"response.output_text.delta","delta":"\n部分"}"#,
+            r#"{"type":"response.incomplete","response":{"id":"resp_incomplete","status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"output_text":"\n部分  \n","usage":{"input_tokens":10,"output_tokens":25,"total_tokens":35}}}"#,
         ],
     );
     let client = OpenAiResponsesModelClient::new(ModelProviderRegistry::new(), transport);
@@ -4526,10 +4544,16 @@ async fn openai_responses_output_limit_preserves_partial_stream_for_runtime_reco
         Some("incomplete_output_token_limit")
     );
     assert_eq!(error.provider_attempts, 1);
-    assert!(events.iter().any(|event| matches!(
-        event,
-        ModelClientStreamEvent::Token { content } if content == "partial"
-    )));
+    let visible: String = events
+        .iter()
+        .filter_map(|event| match event {
+            ModelClientStreamEvent::Token { content } => Some(content.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(visible, "\n部分  \n");
+    assert_eq!(error.partial_content.as_ref(), visible);
+    assert_eq!(error.usage.as_ref().unwrap().output_tokens, Some(25));
     assert!(!events
         .iter()
         .any(|event| matches!(event, ModelClientStreamEvent::Done { .. })));

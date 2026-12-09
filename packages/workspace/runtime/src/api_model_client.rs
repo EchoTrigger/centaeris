@@ -326,7 +326,7 @@ impl ApiModelClient {
             if status == reqwest::StatusCode::BAD_GATEWAY {
                 if let Ok(failure) = serde_json::from_str::<ModelHttpFailure>(&body) {
                     if failure.error == "model_run_failed" {
-                        return Err(hosted_model_error(ModelStreamFailure {
+                        let error = hosted_model_error(ModelStreamFailure {
                             schema: "api.model.stream.v1".to_string(),
                             event_type: "error".to_string(),
                             reason_type: failure.reason_type,
@@ -335,7 +335,16 @@ impl ApiModelClient {
                             usage: failure.usage,
                             length_stop: failure.length_stop,
                             truncated_tool_calls: failure.truncated_tool_calls,
-                        })?);
+                        })?;
+                        if let Some(content) = failure.partial_content {
+                            if !error.kind.is_output_token_limit() {
+                                return Err(ModelClientError::invalid_response(
+                                    "api model failure returned partial content without an output limit",
+                                ));
+                            }
+                            return Err(error.with_partial_content(content));
+                        }
+                        return Err(error);
                     }
                 }
             }
@@ -524,7 +533,10 @@ impl ApiModelClient {
                                 )
                             },
                         )?;
-                        let error = hosted_model_error(failure)?;
+                        let mut error = hosted_model_error(failure)?;
+                        if error.kind.is_output_token_limit() {
+                            error.partial_content = streamed_text.into_boxed_str();
+                        }
                         observation.first_event();
                         return Err(error);
                     }
@@ -816,6 +828,7 @@ struct ModelHttpFailure {
     length_stop: bool,
     #[serde(default, deserialize_with = "present_truncated_tool_calls")]
     truncated_tool_calls: Option<Vec<ModelTruncatedToolCall>>,
+    partial_content: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -1308,6 +1321,8 @@ mod tests {
                 read_http_request(&mut stream).await;
                 let mut failure = serde_json::json!({
                     "reasonType": "incomplete_output_token_limit", "httpStatus": null,
+                    "usage": {"inputTokens": 30, "outputTokens": 512, "totalTokens": 542,
+                        "promptCacheHitTokens": null, "promptCacheMissTokens": null},
                     "truncatedToolCalls": [{"callId":"original-call", "toolName":"bash",
                         "argsBytes": 23, "argsSha256": format!("sha256:{}", "a".repeat(64))}],
                 });
@@ -1315,10 +1330,11 @@ mod tests {
                     failure["schema"] = "api.model.stream.v1".into();
                     failure["type"] = "error".into();
                     ("200 OK", "text/event-stream", format!(
-                        "data: {{\"schema\":\"api.model.stream.v1\",\"type\":\"delta\",\"delta\":\"partial answer\"}}\n\ndata: {failure}\n\n"
+                        "data: {{\"schema\":\"api.model.stream.v1\",\"type\":\"delta\",\"delta\":\"\\n部分  \\n\"}}\n\ndata: {failure}\n\n"
                     ))
                 } else {
                     failure["error"] = "model_run_failed".into();
+                    failure["partialContent"] = "\n部分  \n".into();
                     ("502 Bad Gateway", "application/json", failure.to_string())
                 };
                 stream.write_all(format!("HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
@@ -1351,20 +1367,10 @@ mod tests {
             assert!(events
                 .iter()
                 .all(|event| !matches!(event, ModelClientStreamEvent::ToolCallReady { .. })));
-            let partial = events
-                .iter()
-                .filter_map(|event| match event {
-                    ModelClientStreamEvent::Token { content } => Some(content.as_str()),
-                    _ => None,
-                })
-                .collect::<String>();
-            let core_error =
-                centaeris_core::runtime::GenerateDriverError::from_model_client(error, partial);
+            let core_error = centaeris_core::runtime::GenerateDriverError::from_model_client(error);
             assert!(core_error.is_output_token_limit());
-            assert_eq!(
-                core_error.partial_content,
-                if streaming { "partial answer" } else { "" }
-            );
+            assert_eq!(core_error.partial_content, "\n部分  \n");
+            assert_eq!(core_error.usage.unwrap().output_tokens, Some(512));
             server.await.unwrap();
         }
     }
@@ -2128,8 +2134,7 @@ mod tests {
         finish_hosted_failure(&mut error, true);
         error.retryable = false;
         let wrapped: String =
-            centaeris_core::runtime::GenerateDriverError::from_model_client(error, String::new())
-                .into();
+            centaeris_core::runtime::GenerateDriverError::from_model_client(error).into();
         let failure = hosted_model_failure(&wrapped).expect("Core must preserve the host envelope");
         assert_eq!(failure.http_status, Some(429));
         assert_eq!(failure.provider_attempts, 3);

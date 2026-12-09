@@ -25,12 +25,14 @@ class ModelOutputRecoveryTests(SimpleTestCase):
                 with self.assertRaises(ModelProviderError) as raised:
                     openai_completions.parse_open_ai_completions_response({
                         "choices": [{"finish_reason": finish, "message": {
-                            "content": "partial answer", "tool_calls": [{"id": "original-call", "function": {
+                            "content": "\n部分  \n", "tool_calls": [{"id": "original-call", "function": {
                                 "name": "bash", "arguments": args,
                             }}],
                         }}], "usage": self.usage,
                     })
                 self.assertEqual(raised.exception.reasonType, "incomplete_output_token_limit")
+                self.assertEqual(raised.exception.partialContent, "\n部分  \n")
+                self.assertEqual(raised.exception.usage["completion_tokens"], 64000)
                 self.assertEqual(raised.exception.truncatedToolCalls, [{
                     "callId": "original-call", "toolName": "bash", "argsBytes": len(args.encode()),
                     "argsSha256": "sha256:" + hashlib.sha256(args.encode()).hexdigest(),
@@ -58,13 +60,13 @@ class ModelOutputRecoveryTests(SimpleTestCase):
     async def test_stream_output_limit_preserves_visible_prefix_and_safe_rejected_call_metadata(self):
         args = '{"command":"private unfinished'
         frames, holder = await self.stream([
-            {"choices": [{"delta": {"content": "partial answer", "tool_calls": [{
+            {"choices": [{"delta": {"content": "\n部分  \n", "tool_calls": [{
                 "index": 0, "id": "original-call", "function": {"name": "bash", "arguments": args},
             }]}}]},
             {"choices": [{"delta": {}, "finish_reason": "length"}]},
             {"choices": [], "usage": self.usage},
         ])
-        self.assertEqual(frames[0]["delta"], "partial answer")
+        self.assertEqual(frames[0]["delta"], "\n部分  \n")
         self.assertEqual(frames[-1]["reasonType"], "incomplete_output_token_limit")
         self.assertEqual(frames[-1]["truncatedToolCalls"][0]["callId"], "original-call")
         self.assertEqual(frames[-1]["usage"], {
@@ -127,7 +129,9 @@ class ModelOutputRecoveryTests(SimpleTestCase):
         self.assertEqual(result["text"], "complete")
 
     async def test_nonstream_http_failure_carries_the_same_output_limit_identity(self):
-        error = ModelProviderError("incomplete_output_token_limit", truncated_tool_calls=[])
+        error = ModelProviderError(
+            "incomplete_output_token_limit", truncated_tool_calls=[], partial_content="\n部分  \n",
+        )
         request = SimpleNamespace(read=lambda limit: b'{"agentRunId":"run"}', headers={})
         with (
             patch.object(internal_model, "_validate_model_run", new=AsyncMock(return_value="model")),
@@ -137,7 +141,7 @@ class ModelOutputRecoveryTests(SimpleTestCase):
         self.assertEqual(response.status_code, 502)
         self.assertEqual(json.loads(response.content), {
             "error": "model_run_failed", "reasonType": "incomplete_output_token_limit",
-            "httpStatus": None, "truncatedToolCalls": [],
+            "httpStatus": None, "truncatedToolCalls": [], "partialContent": "\n部分  \n",
         })
 
     def test_truncation_with_missing_identity_retains_digest_and_never_becomes_a_tool_call(self):
@@ -161,6 +165,7 @@ class AnthropicTerminalTests(SimpleTestCase):
             ("pause_turn", "draft", "incomplete_response"),
             ("refusal", "", "incomplete_response"),
             ("model_context_window_exceeded", "draft", "context_length_exceeded"),
+            ("max_tokens", "\n部分  \n", "incomplete_output_token_limit"),
             ("stop_sequence", "answer", None),
         ]:
             with self.subTest(finish=finish):
@@ -172,6 +177,8 @@ class AnthropicTerminalTests(SimpleTestCase):
                         anthropic_messages.parse_anthropic_message(body)
                     self.assertEqual(raised.exception.reasonType, reason)
                     self.assertEqual(raised.exception.usage["completion_tokens"], 7)
+                    if finish == "max_tokens":
+                        self.assertEqual(raised.exception.partialContent, text)
                 else:
                     self.assertEqual(anthropic_messages.parse_anthropic_message(body)["text"], "answer")
 
@@ -196,6 +203,8 @@ class AnthropicTerminalTests(SimpleTestCase):
                 if reason:
                     self.assertEqual(frames[-1]["reasonType"], reason)
                     self.assertEqual(frames[-1]["usage"]["outputTokens"], 7)
+                    if finish == "max_tokens":
+                        self.assertEqual("".join(frame.get("delta", "") for frame in frames), text)
                     self.assertNotIn("result", holder)
                 else:
                     self.assertEqual(frames[-1]["delta"], "answer")
@@ -306,6 +315,7 @@ class ResponsesOutputRecoveryTests(SimpleTestCase):
                 response = {
                     "status": "incomplete",
                     "incomplete_details": {"reason": "max_output_tokens"},
+                    "output_text": "\n部分  \n",
                     "output": [item],
                     "usage": {"input_tokens": 10, "output_tokens": 40, "total_tokens": 50},
                 }
@@ -317,13 +327,15 @@ class ResponsesOutputRecoveryTests(SimpleTestCase):
                     openai_responses.parse_open_ai_responses_response(response)
                 self.assertEqual(raised.exception.reasonType, "incomplete_output_token_limit")
                 self.assertEqual(raised.exception.truncatedToolCalls, rejected)
+                self.assertEqual(raised.exception.partialContent, "\n部分  \n")
+                self.assertEqual(raised.exception.usage["completion_tokens"], 40)
 
                 frames, holder = await self.stream([
-                    {"type": "response.output_text.delta", "delta": "partial answer"},
+                    {"type": "response.output_text.delta", "delta": "\n部分"},
                     {"type": "response.output_item.done", "item": item},
                     {"type": "response.incomplete", "response": {**response, "output": []}},
                 ])
-                self.assertEqual(frames[0]["delta"], "partial answer")
+                self.assertEqual("".join(frame.get("delta", "") for frame in frames), "\n部分  \n")
                 self.assertEqual(frames[-1]["reasonType"], "incomplete_output_token_limit")
                 self.assertEqual(frames[-1]["truncatedToolCalls"], rejected)
                 self.assertNotIn("private", json.dumps(frames))
