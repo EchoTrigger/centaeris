@@ -557,7 +557,12 @@ button.agent-operation-summary:focus-visible { outline: 1px solid var(--outline)
 .workspaceCitationChip { display: grid; grid-template-columns: 16px minmax(0, 1fr); gap: 2px 7px; align-items: center; border: 0; border-radius: 7px; background: var(--surface-container); color: var(--text); padding: 7px 9px; text-align: left; transition: background-color 100ms ease; }
 .workspaceCitationChip small { grid-column: 2; color: var(--muted); }
 
-.workspaceComposer { display: grid; width: min(var(--workspace-content-width), calc(100% - 2 * var(--workspace-reading-gutter, 16px))); min-height: 88px; gap: 3px; margin: 0 auto 16px; border:1px solid transparent; border-radius: 12px; background:var(--surface-input); padding: 9px 10px 8px; box-shadow:none; transition: border-color 120ms ease, box-shadow 120ms ease; }
+.workspaceComposer, .workspaceComposerAddPanel, .workspaceComposerSourcePanel {
+  border: 1px solid color-mix(in srgb, var(--outline-variant) 75%, transparent);
+  border-radius: 12px;
+  background: var(--surface-variant);
+}
+.workspaceComposer { display: grid; width: min(var(--workspace-content-width), calc(100% - 2 * var(--workspace-reading-gutter, 16px))); min-height: 88px; gap: 3px; margin: 0 auto 16px; padding: 9px 10px 8px; }
 .workspaceConversationPlane.isEmpty .workspaceComposer { grid-row: 2; width: var(--workspace-draft-width); margin-bottom: 0; }
 
 .workspaceComposerAttachments { display: flex; min-width: 0; flex-wrap: wrap; gap: 8px; padding: 0 5px 4px; }
@@ -566,71 +571,68 @@ button.agent-operation-summary:focus-visible { outline: 1px solid var(--outline)
 }
 .workspaceComposerSourceChip {
   display: flex; max-width: min(100%, 270px); min-width: 0; align-items: center; gap: 7px;
-  border: 1px solid var(--outline-variant); border-radius: 8px; background: var(--surface-raised);
+  border: 1px solid var(--outline-variant); border-radius: var(--control-radius); background: var(--surface-color);
   color: var(--on-surface); padding: 3px 3px 3px 9px;
 }
-.workspaceComposerSourceChipText { display: grid; min-width: 0; font-size: 12px; line-height: 1.35; }
-.workspaceComposerSourceChipText > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 550; }
-.workspaceComposerSourceChipText small { color: var(--on-surface-variant); font-size: 11px; }
+.workspaceComposerSourceChipText { display: grid; min-width: 0; }
+.workspaceComposerSourceChipText > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 500; }
 .workspaceComposerSourceChip button {
-  display: grid; min-width: 32px; height: 32px; flex: none; place-items: center; border-radius: 5px;
-  color: var(--on-surface-variant); padding: 0 7px; font-size: 11px;
+  display: grid; min-width: 32px; height: var(--control-height-compact); flex: none; place-items: center;
+  border-radius: 5px; background: transparent; padding: 0 7px;
 }
 .workspaceComposerSourceChip button:hover:not(:disabled) { background: var(--surface-hover); color: var(--on-surface); }
 .workspaceComposerSourceChip button:disabled { opacity: .55; }
-.workspaceComposerSourceFilter svg { width: 15px; height: 15px; flex: none; }
-.workspaceComposerAddPositioner { width: var(--anchor-width, max-content); }
-.workspaceComposerAddPanel, .workspaceComposerSourcePanel {
-  box-sizing: border-box; width: 100%;
-  border: 1px solid var(--outline-variant); border-radius: 10px;
-  background: var(--surface-raised); box-shadow: var(--workspace-floating-shadow);
+
+.workspaceComposerAddPanel, .workspaceComposerSourcePanel, .workspaceComposerSourceChipText {
+  font-size: var(--chat-body-size); line-height: var(--chat-body-leading);
 }
+.workspaceComposerSourceChip small, .workspaceComposerSourceChip button, .workspaceComposerSourceOptions small, .workspaceComposerSourceOptionMark {
+  color: var(--process-text); font-size: var(--chat-meta-size); line-height: var(--chat-meta-leading);
+}
+.workspaceComposerAddPositioner { width: var(--anchor-width, max-content); }
+.workspaceComposerAddPanel, .workspaceComposerSourcePanel { width: 100%; }
 .workspaceComposerAddPanel {
   display: grid; align-content: start; gap: 2px; max-height: var(--available-height, 80vh);
   overflow: auto; overscroll-behavior: contain; padding: 4px;
 }
-.workspaceComposerAddPanel button, .workspaceComposerSourceHeader button {
-  min-height: 34px; border-radius: 6px; padding: 5px 8px; background: transparent;
-  color: var(--on-surface); font-size: 12px; text-align: start;
+.workspaceComposerAddPanel > button, .workspaceComposerSourceHeader button, .workspaceComposerSourceOptions button {
+  min-height: var(--control-height); align-items: center; border-radius: var(--control-radius);
+  padding: 6px 12px; background: transparent; color: var(--on-surface); text-align: start;
 }
-.workspaceComposerAddPanel button:not(:disabled):is(:hover,:focus-visible),
-.workspaceComposerSourceHeader button:is(:hover,:focus-visible) {
-  background: var(--surface-hover);
-}
+.workspaceComposerAddPanel > button, .workspaceComposerSourceHeader button { display: flex; }
+.workspaceComposerAddPanel > button:not(:disabled):is(:hover,:focus-visible),
+.workspaceComposerSourceHeader button:is(:hover,:focus-visible),
+.workspaceComposerSourceOptions button:hover:not(:disabled) { background: var(--surface-hover); }
 .workspaceComposerIconButton[aria-expanded="true"] { background: var(--surface-hover); color: var(--on-surface); }
+
 .workspaceComposerSourcePanel {
-  display: flex; flex-direction: column;
-  max-height: min(330px, var(--available-height, 80vh));
+  display: flex; flex-direction: column; max-height: min(330px, var(--available-height, 80vh));
 }
-.workspaceComposerSourceHeader { display: flex; flex: none; align-items: center; gap: 8px; padding: 4px 6px 0; }
-.workspaceComposerSourceHeader button { flex: none; color: var(--on-surface-variant); }
-.workspaceComposerSourceHeader h2 {
-  margin: 0; color: var(--on-surface); font-size: 13px; font-weight: 600; overflow-wrap: anywhere;
-}
-.workspaceComposerSourceBody { min-height: 0; overflow: auto; overscroll-behavior: contain; padding: 6px; }
-.workspaceComposerSourceMessage {
-  margin: 0; padding: 6px 7px; color: var(--on-surface-variant); font-size: 12px;
-}
+.workspaceComposerSourceHeader { display: flex; flex: none; align-items: center; gap: 8px; padding: 4px 4px 0; }
+.workspaceComposerSourceHeader button { flex: none; color: var(--process-text); }
+.workspaceComposerSourceHeader h2 { margin: 0; font: inherit; font-weight: 600; overflow-wrap: anywhere; }
+.workspaceComposerSourceBody { min-height: 0; overflow: auto; overscroll-behavior: contain; padding: 4px; }
+.workspaceComposerSourceMessage { margin: 0; padding: 6px 12px; color: var(--process-text); }
 .workspaceComposerSourceFilter {
-  display: flex; min-width: 0; align-items: center; gap: 7px; margin: 4px 0 6px; padding: 0 7px;
-  border: 1px solid var(--outline-variant); border-radius: 6px; color: var(--on-surface-variant);
+  display: flex; min-width: 0; align-items: center; gap: 8px; margin: 0 0 4px; padding: 0 12px;
+  border: 1px solid var(--outline-variant); border-radius: var(--control-radius); color: var(--process-text);
 }
-.workspaceComposerSourceFilter input { width: 100%; min-height: 32px; min-width: 0; border: 0; background: transparent; color: var(--on-surface); font: inherit; font-size: 12px; }
-.workspaceComposerSourceFilter:focus-within { outline: 1px solid var(--outline); }
+.workspaceComposerSourceFilter svg { width: 15px; height: 15px; flex: none; }
+.workspaceComposerSourceFilter input {
+  width: 100%; min-height: calc(var(--control-height) - 2px); min-width: 0;
+  border: 0; padding: 0; background: transparent; color: var(--on-surface);
+}
+.workspaceComposerSourceFilter input:focus-visible { outline: none; }
+.workspaceComposerSourceFilter:focus-within { outline: 1px solid var(--outline); outline-offset: -1px; }
 .workspaceComposerSourceOptions { display: grid; gap: 2px; margin: 0; padding: 0; list-style: none; }
 .workspaceComposerSourceOptions button {
-  display: grid; grid-template-columns: minmax(0, 1fr) auto; width: 100%; min-height: 37px; align-items: center;
-  gap: 8px; border-radius: 6px; padding: 6px 7px; text-align: left; overflow-wrap: anywhere;
+  display: grid; grid-template-columns: minmax(0, 1fr) auto; width: 100%; gap: 8px; overflow-wrap: anywhere;
 }
-.workspaceComposerSourceOptionMark {
-  padding: 2px 6px; border-radius: 4px; background: var(--surface-raised); color: var(--on-surface);
-  font-size: 11px; white-space: nowrap;
-}
-.workspaceComposerSourceOptions small { display: block; color: var(--on-surface-variant); font-size: 11px; }
-.workspaceComposerSourceOptions button:hover:not(:disabled) { background: var(--surface-hover); }
-.workspaceComposerSourceOptions button[aria-pressed="true"] { background: var(--surface-container); font-weight: 550; }
-.workspaceComposerSourceOptions button:disabled { cursor: default; opacity: 1; color: var(--on-surface-variant); }
-.workspaceComposerSourceMessage button { min-height: 28px; margin-inline-start: 8px; border-radius: 5px; background: var(--surface-container); padding: 2px 7px; }
+.workspaceComposerSourceOptionMark { white-space: nowrap; }
+.workspaceComposerSourceOptions small { display: block; }
+.workspaceComposerSourceOptions button[aria-pressed="true"] { background: var(--surface-container); }
+.workspaceComposerSourceOptions button:disabled { opacity: 1; color: var(--process-text); }
+.workspaceComposerSourceMessage button { min-height: var(--control-height-compact); margin-inline-start: 8px; border-radius: var(--control-radius); background: var(--surface-container); padding: 2px 7px; }
 .workspaceComposerSourceChip button:focus-visible, .workspaceComposerAddPanel button:focus-visible, .workspaceComposerSourcePanel button:focus-visible { outline: 1px solid var(--outline); outline-offset: -1px; }
 @container (max-width: 400px) {
   .workspaceComposerControlGroup.isRuntime .workspaceComposerModel > .workspaceComposerPickerTrigger { max-width: clamp(46px, calc(100cqi - 250px), 110px); }
@@ -661,7 +663,7 @@ button.agent-operation-summary:focus-visible { outline: 1px solid var(--outline)
 .workspaceComposerIconButton { display: inline-grid; width: 28px; height: 28px; flex: none; place-items: center; border: 0; border-radius: 6px; background: transparent; color: var(--on-surface-variant); }
 .workspaceComposerIconButton:hover:not(:disabled) { color: var(--on-surface); }
 .workspaceComposerIconButton:focus-visible, .workspaceSendButton:focus-visible { outline: 1px solid var(--outline); outline-offset: 1px; }
-.workspaceComposerModel > .workspaceComposerPickerTrigger { max-width: 190px; gap: 5px; padding: 0 7px 0 9px; font-size: 11px; }
+.workspaceComposerModel > .workspaceComposerPickerTrigger { max-width: 190px; gap: 5px; padding: 0 7px 0 9px; font-size: var(--chat-meta-size); line-height: var(--chat-meta-leading); }
 .workspaceComposerModel > .workspaceComposerPickerTrigger span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .workspaceComposerModel > .workspaceComposerPickerTrigger svg { width: 12px; height: 12px; flex: none; transition: transform 120ms ease; }
 .workspaceComposerModel > .workspaceComposerPickerTrigger[aria-expanded="true"] svg { transform: rotate(180deg); }
@@ -1333,7 +1335,7 @@ button.activityOperationSummary:hover { color: var(--on-surface); }
   .workspaceWorkbench .workspaceChatColumn { height: auto; flex: 1; border-radius: 0; order: 2; }
   .workspaceMessages { padding-block: 24px 22px; }
   .workspaceUserMessage { max-width: 86%; }
-  .workspaceComposer { margin-bottom: max(9px, env(safe-area-inset-bottom));  background:var(--surface-input); }
+  .workspaceComposer { margin-bottom: max(9px, env(safe-area-inset-bottom)); }
   .workspaceComposerModel select { max-width: 150px; }
   .workspaceWorkbench .workspaceContextPanel { order: 1; flex: none; align-self: flex-end; margin-bottom: var(--workspace-preview-stack-gap); }
   .workspaceContextPanel[aria-hidden="true"] { border-color: transparent; }

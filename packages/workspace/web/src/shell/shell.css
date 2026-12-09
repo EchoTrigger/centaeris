@@ -276,8 +276,8 @@
 }
 .shQuickAction:hover { color: var(--on-surface); }
 .shQuickAction svg { width: 15px; color: var(--process-text); }
-.workspaceComposer.shComposerHero { min-height: 108px; padding: 12px; }
-.workspaceComposer.shComposerHero textarea { min-height: 54px; font-size: 15px; }
+.workspaceComposer.shComposerHero { min-height: 108px; padding-block: 12px; }
+.workspaceComposer.shComposerHero textarea { min-height: 54px; }
 
 .workspaceSearchPanel { display: flex; min-width: 0; min-height: 0; flex-direction: column; overflow: hidden; background: var(--surface-color); }
 .workspaceWorkbench.isSearching::before { visibility: hidden; }
