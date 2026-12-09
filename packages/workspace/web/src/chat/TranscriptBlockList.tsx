@@ -625,9 +625,12 @@ export const TranscriptBlockList = memo(function TranscriptBlockList({
         aria-busy={loadingHistory}
       >
         {!loadingHistory && blockIds.length === 0 && live === null && !pendingVisible ? (emptyState || null) : null}
-        {citations.error ? <div role="status" className="workspaceToolOutputStatus">
+        {citations.error || partialAnswerCitations.error ? <div role="status" className="workspaceToolOutputStatus">
           {t("appRoute.citationRefreshFailed")}
-          <button type="button" onClick={citations.retry}>{t("codePreview.retry")}</button>
+          <button type="button" onClick={() => {
+            if (citations.error) citations.retry();
+            if (partialAnswerCitations.error) partialAnswerCitations.retry();
+          }}>{t("codePreview.retry")}</button>
         </div> : null}
         <div className="workspaceTranscriptBlocks" ref={contentRef}>
           {olderHistoryError && hasOlder ? <div className="workspaceToolOutputStatus" role="status">
@@ -648,7 +651,7 @@ export const TranscriptBlockList = memo(function TranscriptBlockList({
             const runEnded = typeof turnCompletedAt === "number";
             const answerId = turn.answerIds.at(-1);
             const answerCitations = showAnswerCitation && answerId
-              ? (turn === leadingPartial ? partialAnswerCitations : undefined)
+              ? (turn === leadingPartial ? partialAnswerCitations.citations : undefined)
                 ?? citationsForAnswer(store.getBlockSnapshot(answerId), turn.processIds, store.getBlockSnapshot, citations.bindings)
               : [];
             const hasWork = isPending || submitted !== undefined || (isLast && running) || turnLive !== null || turn.processIds.length > 0

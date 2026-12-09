@@ -1364,7 +1364,7 @@ export function AppPageContent({ initialSession = null, dockContainer = null, do
       status: "loading",
     });
     try {
-      const detail = loadedDetail ?? await readCitationDetail(citation, controller.signal);
+      const detail = loadedDetail ?? await readCitationDetail(citation, controller.signal, { includeDownload: true });
       const previewResponse = await apiResponse(detail.previewUrl, { signal: controller.signal, cache: "no-store" });
       const contentType = (previewResponse.headers.get("Content-Type") || "").split(";", 1)[0].trim().toLowerCase();
       let preview;
@@ -1395,6 +1395,7 @@ export function AppPageContent({ initialSession = null, dockContainer = null, do
         origin,
         status: "ready",
         ...detail,
+        downloadUrl: loadedDetail ? undefined : detail.downloadUrl,
         preview,
         objectUrl: preview.objectUrl || "",
       });

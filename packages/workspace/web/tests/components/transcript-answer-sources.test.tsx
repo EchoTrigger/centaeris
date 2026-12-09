@@ -82,6 +82,7 @@ test("verified rows load on expansion, retain locator and origin, and survive an
   expect(screen.queryByText("Different-run.docx")).toBeNull();
   await userInteraction.click(row);
   expect(fixture.show).toHaveBeenCalledWith(first, { elementId: row.id }, expect.objectContaining({ previewUrl: `${first.sourceUrl}/preview` }));
+  expect(fixture.show.mock.calls[0][2]).not.toHaveProperty("downloadUrl");
 
   mapleAvailable = true;
   await userInteraction.click(screen.getByRole("button", { name: "Retry" }));
@@ -115,4 +116,20 @@ test("a leading partial answer uses its committed run and cancels detail reads w
   await act(async () => finish(detailResponse(row, { startLine: 3, endLine: 3 })));
   expect(screen.queryByRole("button", { name: "Consulted materials" })).toBeNull();
   expect(requests).toHaveBeenCalledTimes(2);
+});
+
+test("a failed partial-run snapshot can be retried without reopening the conversation", async () => {
+  const row = reference("Older", "older-call");
+  const path = "https://example.test/api/sessions/partial/agent-runs/run/citations";
+  const requests = vi.fn().mockResolvedValueOnce(Response.json({ error: "internal_error" }, { status: 500 }))
+    .mockResolvedValueOnce(Response.json(runSnapshot("partial", "run", [row])));
+  vi.stubGlobal("fetch", requests);
+  render(chat("partial", [answer()], true).view);
+
+  const retry = await screen.findByRole("button", { name: "Retry" });
+  expect(screen.queryByRole("button", { name: "Consulted materials" })).toBeNull();
+  await userEvent.click(retry);
+  await screen.findByRole("button", { name: "Consulted materials", expanded: false });
+  expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
+  expect(requests.mock.calls.map(([input]) => input)).toEqual([path, path]);
 });

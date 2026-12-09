@@ -185,3 +185,38 @@ test("floating chats suppress the context sidebar and restore it when expanded",
     assert.equal(component(subject.tree, "WorkspaceContextPanel").props.open, true);
   } finally { subject.unmount(); }
 });
+
+test("tool sources retain their direct download while answer sources use the version-bound preview only", async context => {
+  const previousStorage = globalThis.sessionStorage;
+  const previousWindow = globalThis.window;
+  globalThis.sessionStorage = { getItem: () => null, setItem() {}, removeItem() {} };
+  globalThis.window = { addEventListener() {}, removeEventListener() {}, requestAnimationFrame() {} };
+  context.after(() => { globalThis.sessionStorage = previousStorage; globalThis.window = previousWindow; });
+  const citation = { citationId: "citation:guide", inputRef: "source:guide", displayName: "Guide.txt", sourceToolCallId: "read",
+    sourceUrl: "/api/citations/citation:guide" };
+  const detail = { ...citation, originLabel: "Guides", locator: { startLine: 1, endLine: 1 }, previewUrl: `${citation.sourceUrl}/preview`,
+    downloadUrl: "/api/source-objects/guide/download" };
+  const requests = [];
+  const env = environment({ request: async path => {
+    if (path === citation.sourceUrl || path === detail.previewUrl) requests.push(path);
+    if (path === citation.sourceUrl) return { citation: detail };
+    if (path === detail.previewUrl) return new Response("original evidence", { headers: { "Content-Type": "text/plain" } });
+    return path.includes("session-projects") ? { projects: [] } : path.includes("models") ? { models: [] } : { sessions: [session] };
+  } });
+  const subject = renderer(AppPageContent, { initialSession: session, workspaceDraft: false, location: env.location, modelsVersion: 0 }, env);
+  try {
+    await subject.settle();
+    const show = (...args) => component(subject.tree, "TranscriptBlockList").props.onShowCitation(citation, ...args);
+    const panel = () => component(subject.tree, "WorkspaceContextPanel").props.panel;
+    await show({ elementId: "tool-citation" });
+    await subject.settle();
+    assert.equal(panel().downloadUrl, detail.downloadUrl);
+    assert.equal(panel().preview.content, "original evidence");
+
+    await show({ elementId: "answer-citation" }, detail);
+    await subject.settle();
+    assert.equal(panel().downloadUrl, undefined);
+    assert.equal(panel().preview.content, "original evidence");
+    assert.deepEqual(requests, [citation.sourceUrl, detail.previewUrl, detail.previewUrl]);
+  } finally { subject.unmount(); }
+});

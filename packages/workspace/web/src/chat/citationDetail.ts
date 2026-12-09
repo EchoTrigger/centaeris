@@ -43,8 +43,10 @@ function validLocator(locator: CitationLocator) {
   }
 }
 
-export async function readCitationDetail(citation: CitationSummary, signal: AbortSignal): Promise<CitationDetail> {
-  const { citation: detail } = await apiJson<{ citation: CitationDetail & Pick<CitationSummary, "citationId" | "inputRef" | "sourceUrl"> }>(
+type CitationDetailResponse = CitationDetail & Pick<CitationSummary, "citationId" | "inputRef" | "sourceUrl"> & { downloadUrl?: string };
+
+export async function readCitationDetail(citation: CitationSummary, signal: AbortSignal, { includeDownload = false } = {}): Promise<CitationDetail & { downloadUrl?: string }> {
+  const { citation: detail } = await apiJson<{ citation: CitationDetailResponse }>(
     citation.sourceUrl, { signal, timeoutMs: 10000, cache: "no-store" },
   );
   if (detail?.citationId !== citation.citationId || detail.inputRef !== citation.inputRef
@@ -53,6 +55,9 @@ export async function readCitationDetail(citation: CitationSummary, signal: Abor
     || typeof detail.originLabel !== "string" || !detail.originLabel || !validLocator(detail.locator)) {
     throw new Error("invalid citation detail");
   }
-  const { displayName, originLabel, locator, previewUrl } = detail;
+  const { displayName, originLabel, locator, previewUrl, downloadUrl } = detail;
+  if (includeDownload && typeof downloadUrl === "string" && /^\/api\/(source-objects|library|artifacts)\/[^/?#]+\/download$/.test(downloadUrl)) {
+    return { displayName, originLabel, locator, previewUrl, downloadUrl };
+  }
   return { displayName, originLabel, locator, previewUrl };
 }

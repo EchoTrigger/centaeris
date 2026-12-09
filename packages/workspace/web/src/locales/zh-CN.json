@@ -896,7 +896,7 @@
   "theme.dark": "深色",
   "theme.light": "浅色",
   "virtualAgentRunList.conversationMessages": "会话消息",
-  "appRoute.citationRefreshFailed": "无法刷新引用，请重新打开会话重试",
+  "appRoute.citationRefreshFailed": "无法刷新引用",
   "answerSources.consultedMaterials": "查阅资料",
   "answerSources.loading": "正在加载资料…",
   "answerSources.unavailable": "资料不可用",

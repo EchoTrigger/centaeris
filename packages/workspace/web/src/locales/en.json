@@ -896,7 +896,7 @@
   "theme.dark": "Dark",
   "theme.light": "Light",
   "virtualAgentRunList.conversationMessages": "Conversation messages",
-  "appRoute.citationRefreshFailed": "Could not refresh citations. Reopen the conversation to retry.",
+  "appRoute.citationRefreshFailed": "Could not refresh citations.",
   "answerSources.consultedMaterials": "Consulted materials",
   "answerSources.loading": "Loading materials…",
   "answerSources.unavailable": "Material unavailable",
