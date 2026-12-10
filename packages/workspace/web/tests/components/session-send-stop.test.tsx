@@ -160,15 +160,6 @@ test("a new Run gets the selected sources and remembers them after acceptance", 
       { id: "a", name: "Field guides", status: "ready" },
       { id: "unready", name: "Staging source", status: "pending" },
     ] };
-    if (path === `${composerCatalog}/a/objects/index`) return {
-      objects: [{ state: "indexed" }], processingSpecDigest: "spec", nextCursor: "second-page",
-    };
-    if (path === `${composerCatalog}/a/objects/index?cursor=second-page`) return {
-      objects: [{ state: "failed" }], processingSpecDigest: "spec", nextCursor: null,
-    };
-    if (path === `${composerCatalog}/z/objects/index`) return {
-      objects: [{ state: "unindexed" }], processingSpecDigest: "spec", nextCursor: null,
-    };
     if (path.endsWith("/messages")) {
       receivedPost = true;
       dispatched.resolve(options);
@@ -191,8 +182,9 @@ test("a new Run gets the selected sources and remembers them after acceptance", 
   expect(within(menu).getByRole("button", { name: "Reference notes" }).getAttribute("aria-pressed")).toBe("true");
   await user.click(within(menu).getByRole("button", { name: "Field guides" }));
   const chips = screen.getByRole("list", { name: "composerSources.selected" });
-  expect(await within(chips).findByText("composerSources.partiallyIndexed")).toBeTruthy();
-  expect(await within(chips).findByText("composerSources.unindexed")).toBeTruthy();
+  expect(within(chips).getAllByRole("listitem").map(item => item.textContent)).toEqual(["Field guides", "Reference notes"]);
+  expect(within(chips).getAllByRole("button", { name: "composerSources.remove" })).toHaveLength(2);
+  expect(fixture.request.mock.calls.some(([path]) => path.includes("/objects/index"))).toBe(false);
   await user.keyboard("{Escape}");
   await waitFor(() => expect(screen.queryByRole("dialog", { name: "composerSources.label" })).toBeNull());
   expect(document.activeElement).toBe(add);
@@ -220,7 +212,7 @@ test("a saved workspace source that is no longer authorized stays removable and 
   await mountConversation();
   const picker = await openWorkspaceSources(user);
   await user.click(await within(picker).findByRole("button", { name: "Private notes" }));
-  expect(await screen.findByText("composerSources.noWordFiles")).toBeTruthy();
+  expect(await within(screen.getByRole("list", { name: "composerSources.selected" })).findByText("Private notes")).toBeTruthy();
 
   readable = false;
   cleanup();
@@ -253,7 +245,6 @@ test("the active legacy selection migrates and an explicit removal survives relo
       { id: "active", name: "Active draft source", status: "ready" },
       { id: "other", name: "Other draft source", status: "ready" },
     ] };
-    if (path.endsWith("/objects/index")) return { objects: [], processingSpecDigest: "spec", nextCursor: null };
     return initial(path, options);
   });
 
@@ -284,7 +275,6 @@ test("a recovered Run leaves a newer source selection intact", async () => {
       { id: "original", name: "Original source", status: "ready" },
       { id: "next", name: "Next source", status: "ready" },
     ] };
-    if (path.endsWith("/objects/index")) return { objects: [], processingSpecDigest: "spec", nextCursor: null };
     if (path.includes("/operations/submitMessage/")) {
       if (recoverable) return originalReceipt;
       throw new ApiError("operation_not_found", 404);
@@ -325,7 +315,6 @@ test("an active Run receives text-only supplemental input with remembered source
   const initial = fixture.request.getMockImplementation()!;
   fixture.request.mockImplementation(async (path, options) => {
     if (path.endsWith("/sources")) return { sources: [{ id: "source", name: "Notes", status: "ready" }] };
-    if (path.endsWith("/objects/index")) return { objects: [], processingSpecDigest: "spec", nextCursor: null };
     if (path.endsWith("/supplements")) return {
       sessionId: "session", agentRunId: "original-run", disposition: "accepted", queuedCount: 1,
       supplementId: JSON.parse(String(options?.body)).supplementId,

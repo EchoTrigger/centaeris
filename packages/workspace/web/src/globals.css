@@ -588,26 +588,33 @@ button.agent-operation-summary:focus-visible { outline: 1px solid var(--outline)
 
 .workspaceComposerAttachments { display: flex; min-width: 0; flex-wrap: wrap; gap: 8px; padding: 0 5px 4px; }
 .workspaceComposerSources {
-  display: flex; min-width: 0; flex-wrap: wrap; gap: 6px; margin: 0; padding: 0 4px 4px; list-style: none;
+  display: flex; min-width: 0; gap: 4px; margin: 0 0 0 4px; padding: 2px;
+  list-style: none; overflow-x: auto; scrollbar-width: thin;
 }
 .workspaceComposerSourceChip {
-  display: flex; max-width: min(100%, 270px); min-width: 0; align-items: center; gap: 7px;
-  border: 1px solid var(--outline-variant); border-radius: var(--control-radius); background: var(--surface-color);
-  color: var(--on-surface); padding: 3px 3px 3px 9px;
+  display: flex; flex: 0 0 auto; max-width: min(100%, 230px); min-width: 0; align-items: center; gap: 4px;
+  border-radius: var(--control-radius); background: var(--surface-container);
+  color: var(--on-surface); padding-inline: 7px 1px;
+  font-size: var(--chat-meta-size); line-height: var(--chat-meta-leading);
 }
-.workspaceComposerSourceChipText { display: grid; min-width: 0; }
-.workspaceComposerSourceChipText > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 500; }
+.workspaceComposerSourceChipText { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.workspaceComposerSourceChip svg { width: 14px; height: 14px; flex: none; }
 .workspaceComposerSourceChip button {
-  display: grid; min-width: 32px; height: var(--control-height-compact); flex: none; place-items: center;
-  border-radius: 5px; background: transparent; padding: 0 7px;
+  display: grid; width: 24px; height: 26px; flex: none; place-items: center;
+  border-radius: 5px; background: transparent; color: var(--process-text); padding: 0;
 }
 .workspaceComposerSourceChip button:hover:not(:disabled) { background: var(--surface-hover); color: var(--on-surface); }
 .workspaceComposerSourceChip button:disabled { opacity: .55; }
+@media (hover: hover) and (pointer: fine) {
+  .workspaceComposerSourceChip button > svg { opacity: 0; }
+  .workspaceComposerSourceChip:hover button > svg,
+  .workspaceComposerSourceChip button:focus > svg { opacity: 1; }
+}
 
-.workspaceComposerAddPanel, .workspaceComposerSourcePanel, .workspaceComposerSourceChipText {
+.workspaceComposerAddPanel, .workspaceComposerSourcePanel {
   font-size: var(--chat-body-size); line-height: var(--chat-body-leading);
 }
-.workspaceComposerSourceChip small, .workspaceComposerSourceChip button, .workspaceComposerSourceOptions small, .workspaceComposerSourceOptionMark {
+.workspaceComposerSourceOptions small, .workspaceComposerSourceOptionMark {
   color: var(--process-text); font-size: var(--chat-meta-size); line-height: var(--chat-meta-leading);
 }
 .workspaceComposerAddPositioner { width: var(--anchor-width, max-content); }
@@ -620,10 +627,16 @@ button.agent-operation-summary:focus-visible { outline: 1px solid var(--outline)
   min-height: var(--control-height); align-items: center; border-radius: var(--control-radius);
   padding: 6px 12px; background: transparent; color: var(--on-surface); text-align: start;
 }
-.workspaceComposerAddPanel > button, .workspaceComposerSourceHeader button { display: flex; }
-.workspaceComposerAddPanel > button:not(:disabled):is(:hover,:focus-visible),
-.workspaceComposerSourceHeader button:is(:hover,:focus-visible),
-.workspaceComposerSourceOptions button:hover:not(:disabled) { background: var(--surface-hover); }
+.workspaceComposerAddPanel > button {
+  display: grid; grid-template-columns: 16px minmax(0, 1fr); column-gap: 10px;
+}
+.workspaceComposerAddPanel > button > svg { width: 16px; height: 16px; align-self: start; margin-top: 4px; }
+.workspaceComposerAddCopy { display: flex; min-width: 0; align-items: baseline; flex-wrap: wrap; column-gap: 10px; overflow-wrap: anywhere; }
+.workspaceComposerAddCopy small { color: var(--process-text); font-size: var(--chat-meta-size); line-height: var(--chat-meta-leading); }
+.workspaceComposerSourceHeader button { display: flex; }
+.workspaceComposerAddPanel > button:hover:not(:disabled),
+.workspaceComposerSourceHeader button:hover,
+.workspaceComposerSourceOptions button:hover:not(:disabled) { background: var(--web-menu-hover); }
 .workspaceComposerIconButton[aria-expanded="true"] { background: var(--surface-hover); color: var(--on-surface); }
 
 .workspaceComposerSourcePanel {
@@ -651,7 +664,7 @@ button.agent-operation-summary:focus-visible { outline: 1px solid var(--outline)
 }
 .workspaceComposerSourceOptionMark { white-space: nowrap; }
 .workspaceComposerSourceOptions small { display: block; }
-.workspaceComposerSourceOptions button[aria-pressed="true"] { background: var(--surface-container); }
+.workspaceComposerSourceOptions button[aria-pressed="true"] { --web-menu-hover: var(--surface-active); background: var(--surface-container); }
 .workspaceComposerSourceOptions button:disabled { opacity: 1; color: var(--process-text); }
 .workspaceComposerSourceMessage button { min-height: var(--control-height-compact); margin-inline-start: 8px; border-radius: var(--control-radius); background: var(--surface-container); padding: 2px 7px; }
 .workspaceComposerSourceChip button:focus-visible, .workspaceComposerAddPanel button:focus-visible, .workspaceComposerSourcePanel button:focus-visible { outline: 1px solid var(--outline); outline-offset: -1px; }
@@ -668,7 +681,9 @@ button.agent-operation-summary:focus-visible { outline: 1px solid var(--outline)
 .workspaceComposer textarea::placeholder { color: var(--process-text); }
 .workspaceComposerFooter { container-type: inline-size; position: relative; display: flex; min-width: 0; align-items: center; justify-content: space-between; gap: 10px; }
 .workspaceComposerControlGroup { display: flex; min-width: 0; align-items: center; gap: 2px; }
-.workspaceComposerControlGroup.isRuntime { justify-content: flex-end; margin-left: auto; }
+.workspaceComposerControlGroup.isRuntime { flex: none; justify-content: flex-end; margin-left: auto; }
+.workspaceComposerControlGroup:has(.workspaceComposerSources) { flex: 1 1 0; min-inline-size: min(100%, 172px); }
+.workspaceComposerFooter:has(.workspaceComposerSources) { flex-wrap: wrap; row-gap: 3px; }
 .workspaceComposerControl { position: relative; display: inline-flex; flex: none; align-items: center; justify-content: center; }
 .workspaceComposerControl.isPending { width: 28px; height: 28px; border-radius: 6px; color: color-mix(in srgb, var(--on-surface-variant) 54%, transparent); }
 .workspaceComposerControl.isPending:hover { color: var(--on-surface-variant); }

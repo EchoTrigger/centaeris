@@ -58,8 +58,6 @@ export const WorkspaceComposer = memo(function WorkspaceComposer({
           ))}
         </div>
       ) : null}
-      {selectedSourceIds.length > 0 && <ComposerSourceChips catalog={composerSources} ids={selectedSourceIds}
-        disabled={sending} onChange={onSourceIdsChange} />}
       <label className="srOnly" htmlFor="messageDraft">{t("appRoute.message")}</label>
       <textarea
         id="messageDraft"
@@ -85,6 +83,8 @@ export const WorkspaceComposer = memo(function WorkspaceComposer({
             <SlidersHorizontal aria-hidden="true" />
           </span>
           <ContextUsagePicker sessionId={sessionId} contextRevision={contextRevision} />
+          {selectedSourceIds.length > 0 && <ComposerSourceChips catalog={composerSources} ids={selectedSourceIds}
+            disabled={sending} onChange={onSourceIdsChange} />}
         </div>
         <input ref={fileInputRef} className="srOnly" type="file" multiple tabIndex={-1} aria-label={t("appRoute.selectOneOrMoreMaterials")} onChange={onUploadAttachment} />
         <div className="workspaceComposerControlGroup isRuntime">

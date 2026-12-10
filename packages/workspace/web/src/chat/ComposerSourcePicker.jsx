@@ -1,28 +1,18 @@
 import { Popover } from "@centaeris/ui/primitives/popover";
-import { LoaderCircle, Plus, Search } from "lucide-react";
+import { LibraryBig, LoaderCircle, Paperclip, Plus, Search, X } from "lucide-react";
 import { useCallback, useId, useRef, useState } from "react";
 import { useTranslation } from "../i18n";
 import { MAX_CHAT_SOURCE_IDS } from "../shell/workspaceChatState";
-import { useComposerWordIndex } from "./composerSources";
 
-function SourceChip({ label, status, disabled, onRemove }) {
+function SourceChip({ label, disabled, onRemove }) {
   const { t } = useTranslation();
   return <li className="workspaceComposerSourceChip">
-    <span className="workspaceComposerSourceChipText">
-      <span>{label}</span>
-      {status && <small>{status}</small>}
-    </span>
+    <LibraryBig aria-hidden="true" />
+    <span className="workspaceComposerSourceChipText" title={label}>{label}</span>
     <button type="button" disabled={disabled} onClick={onRemove} aria-label={t("composerSources.remove", { name: label })}>
-      {t("composerSources.removeAction")}
+      <X aria-hidden="true" />
     </button>
   </li>;
-}
-
-function ReadySourceChip({ workspaceId, source, disabled, onRemove }) {
-  const { t } = useTranslation();
-  const status = useComposerWordIndex(workspaceId, source.id);
-  return <SourceChip label={status === "unavailable" ? t("composerSources.unavailable") : source.name}
-    status={status === "unavailable" ? null : t(`composerSources.${status}`)} disabled={disabled} onRemove={onRemove} />;
 }
 
 export function ComposerSourceChips({ catalog, ids, disabled, onChange }) {
@@ -42,10 +32,9 @@ export function ComposerSourceChips({ catalog, ids, disabled, onChange }) {
     {ids.map(id => {
       const item = catalog.items?.get(id);
       const onRemove = event => removeSource(event, id);
-      if (item?.status === "ready") return <ReadySourceChip key={id} workspaceId={catalog.workspaceId}
-        source={item} disabled={disabled} onRemove={onRemove} />;
       const state = catalog.items ? "unavailable" : catalog.error ? "unchecked" : "checkingAccess";
-      return <SourceChip label={t(`composerSources.${state}`)} key={id} disabled={disabled} onRemove={onRemove} />;
+      return <SourceChip label={item?.status === "ready" ? item.name : t(`composerSources.${state}`)}
+        key={id} disabled={disabled} onRemove={onRemove} />;
     })}
   </ul>;
 }
@@ -53,6 +42,8 @@ export function ComposerSourceChips({ catalog, ids, disabled, onChange }) {
 export function ComposerAdd({ isHome, catalog, ids, disabled, uploading, fileInputRef, onChange }) {
   const { t } = useTranslation();
   const countId = useId();
+  const uploadLabel = t("composerSources.uploadFiles");
+  const sourcesLabel = t("composerSources.label");
   const [panel, setPanel] = useState(null);
   const returning = useRef(false);
   const triggerRef = useRef(null);
@@ -96,11 +87,23 @@ export function ComposerAdd({ isHome, catalog, ids, disabled, uploading, fileInp
                 onBack={showActions} searchRef={focusSourceSearch} />
             ) : (
               <>
-                <button type="button" disabled={uploading} onClick={() => {
+                <button type="button" disabled={uploading} aria-label={uploadLabel} aria-describedby={`${countId}-upload`} onClick={() => {
                   setPanel(null);
                   fileInputRef.current?.click();
-                }}>{t("composerSources.uploadFiles")}</button>
-                <button type="button" ref={restoreSourceAction} onClick={showSources}>{t("composerSources.label")}</button>
+                }}>
+                  <Paperclip aria-hidden="true" />
+                  <span className="workspaceComposerAddCopy">
+                    <span>{uploadLabel}</span>
+                    <small id={`${countId}-upload`}>{t("composerSources.uploadDescription")}</small>
+                  </span>
+                </button>
+                <button type="button" ref={restoreSourceAction} aria-label={sourcesLabel} aria-describedby={`${countId}-sources`} onClick={showSources}>
+                  <LibraryBig aria-hidden="true" />
+                  <span className="workspaceComposerAddCopy">
+                    <span>{sourcesLabel}</span>
+                    <small id={`${countId}-sources`}>{t("composerSources.sourceDescription")}</small>
+                  </span>
+                </button>
               </>
             )}
           </Popover.Popup>
