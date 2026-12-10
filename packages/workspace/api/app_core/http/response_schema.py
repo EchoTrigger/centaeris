@@ -759,7 +759,7 @@ class CitationResponse(StrictSchema):
     source_url: str
     preview_url: str
     download_url: str
-    origin_label: Literal["库"]
+    origin_label: str
 
 
 class CitationEnvelope(StrictSchema):

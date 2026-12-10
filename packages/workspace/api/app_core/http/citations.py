@@ -3,7 +3,7 @@ from django.http import HttpResponse
 
 from app_core.models import AgentRun, SessionCitationProjection, SessionEvent
 from app_core.session_event import citation_snapshot
-from app_core.shared_materials import visible_citations
+from app_core.shared_materials import is_shared_citation, visible_citations_with_shared_owners
 from app_core.workspace_access import workspace_membership_for
 
 from .response_schema import CitationEnvelope, CitationSnapshotResponse, TranscriptCitationsResponse, COMMON_ERROR_RESPONSES
@@ -62,7 +62,8 @@ def transcript_citations(request, response: HttpResponse, session_id: str):
     auth=usage_auth("sessions:read"),
     response={200: CitationEnvelope} | COMMON_ERROR_RESPONSES,
 )
-def citation_detail(request, citation_id: str):
+def citation_detail(request, response: HttpResponse, citation_id: str):
+    response["Cache-Control"] = "no-store"
     try:
         citation = SessionCitationProjection.objects.select_related("agent_run").get(
             citationId=citation_id,
@@ -73,8 +74,10 @@ def citation_detail(request, citation_id: str):
         return Status(404, {"error": "citation_not_found"})
     if workspace_membership_for(request.user, citation.workspace_id) is None:
         return Status(404, {"error": "citation_not_found"})
-    if not visible_citations(citation.agent_run, [citation]):
+    visible = next(visible_citations_with_shared_owners(citation.agent_run, [citation]), None)
+    if visible is None:
         return Status(404, {"error": "citation_not_found"})
+    citation, shared_owner = visible
     download_path = {
         "sourceObject": "source-objects",
         "userLibraryObject": "library",
@@ -92,6 +95,6 @@ def citation_detail(request, citation_id: str):
             "sourceUrl": f"/api/citations/{citation.citationId}",
             "previewUrl": f"/api/citations/{citation.citationId}/preview",
             "downloadUrl": f"/api/{download_path}/{citation.ownerRef}/download",
-            "originLabel": "库",
+            "originLabel": shared_owner.source.name if is_shared_citation(citation) else "库",
         }
     }

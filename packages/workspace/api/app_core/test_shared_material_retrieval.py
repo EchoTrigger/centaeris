@@ -327,7 +327,17 @@ class SharedMaterialRetrievalTests(PersonalLibraryMaterialFixture, TestCase):
         run_url = f"/api/sessions/{self.session.pk}/agent-runs/{self.run.pk}/citations"
         transcript_url = f"/api/sessions/{self.session.pk}/transcript/citations?sequence=1"
         self.client.force_login(self.user)
-        self.assertEqual(self.client.get(detail_url).json()["citation"]["citationId"], citation_id)
+        detail = self.client.get(detail_url)
+        self.assertEqual(detail.status_code, 200)
+        citation = detail.json()["citation"]
+        self.assertEqual(citation["citationId"], citation_id)
+        self.assertTrue(citation["inputRef"].startswith("shared:"))
+        self.assertEqual(citation["evidenceKind"], "workspaceSource")
+        self.assertEqual(citation["originLabel"], "Selected")
+        self.assertEqual(detail["Cache-Control"], "no-store")
+        self.source.name = "Renamed Source"
+        self.source.save(update_fields=["name"])
+        self.assertEqual(self.client.get(detail_url).json()["citation"]["originLabel"], "Renamed Source")
         self.assertEqual(self.client.get(run_url).json()["citations"][0]["citationId"], citation_id)
         self.assertEqual(self.client.get(transcript_url).json()["bindings"][0]["snapshot"]["citations"][0]["citationId"], citation_id)
         response = self.client.get(url)
@@ -341,6 +351,8 @@ class SharedMaterialRetrievalTests(PersonalLibraryMaterialFixture, TestCase):
         self.assertEqual(self.client.get(url).status_code, 409)
         self.assertEqual(self.client.get(detail_url).status_code, 404)
         self.assertEqual(self.client.get(run_url).json()["citations"], [])
+        SourceObject.objects.filter(pk=owner.pk).update(sizeBytes=owner.sizeBytes)
+        self.assertEqual(self.client.get(detail_url).status_code, 200)
         self.grant.delete()
         self.assertEqual(self.client.get(url).status_code, 404)
         self.assertEqual(self.client.get(detail_url).status_code, 404)
@@ -362,7 +374,12 @@ class SharedMaterialRetrievalTests(PersonalLibraryMaterialFixture, TestCase):
         snapshot_url = f"/api/sessions/{self.session.pk}/agent-runs/{self.run.pk}/citations"
         self.client.force_login(self.user)
         self.assertEqual(self.client.get(snapshot_url).json()["citations"][0]["citationId"], citation_id)
-        self.assertEqual(self.client.get(detail_url).status_code, 200)
+        detail = self.client.get(detail_url)
+        self.assertEqual(detail.status_code, 200)
+        citation = detail.json()["citation"]
+        self.assertEqual(citation["inputRef"], link.pk)
+        self.assertEqual(citation["evidenceKind"], "workspaceSource")
+        self.assertEqual(citation["originLabel"], "库")
         self.grant.delete()
         self.assertEqual(self.client.get(snapshot_url).json()["citations"], [])
         self.assertEqual(self.client.get(detail_url).status_code, 404)

@@ -87,6 +87,10 @@ def _shared_citation_matches(citation, owner):
 
 
 def visible_citations(run, citations):
+    return [citation for citation, _ in visible_citations_with_shared_owners(run, citations)]
+
+
+def visible_citations_with_shared_owners(run, citations):
     source_citations = [citation for citation in citations if citation.ownerKind == "sourceObject"]
     shared_ids = {citation.ownerRef for citation in source_citations if is_shared_citation(citation)}
     attached_ids = {citation.ownerRef for citation in source_citations} - shared_ids
@@ -94,13 +98,15 @@ def visible_citations(run, citations):
         ordinary_attached_ids = SourceObject.objects.filter(pk__in=attached_ids, workspace_id=run.workspace_id
             ).exclude(source_id__in=selected_source_ids).values_list("pk", flat=True)
         shared_ids.update(attached_ids.difference(ordinary_attached_ids))
-    if not shared_ids:
-        return citations
-    try:
-        verify_input_run(run, run.authorization.digest)
-        owners = shared_material_objects(run).in_bulk(shared_ids)
-    except DeferredInputBindingError:
-        owners = {}
-    return [citation for citation in citations
-            if citation.ownerKind != "sourceObject" or citation.ownerRef not in shared_ids
-            or (citation.ownerRef in owners and _shared_citation_matches(citation, owners[citation.ownerRef]))]
+    owners = {}
+    if shared_ids:
+        try:
+            verify_input_run(run, run.authorization.digest)
+            owners = shared_material_objects(run).in_bulk(shared_ids)
+        except DeferredInputBindingError:
+            pass
+    for citation in citations:
+        if citation.ownerKind != "sourceObject" or citation.ownerRef not in shared_ids:
+            yield citation, None
+        elif (owner := owners.get(citation.ownerRef)) is not None and _shared_citation_matches(citation, owner):
+            yield citation, owner
