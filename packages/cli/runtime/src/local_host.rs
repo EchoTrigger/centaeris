@@ -196,7 +196,7 @@ where
     {
         let _initialization =
             lock_profile_file("initialize", false).map_err(RuntimeHostError::transport)?;
-        crate::user_data_layout::ensure_user_data_layout()
+        crate::user_data_layout::ensure_user_data_layout_on_start()
             .map_err(|error| RuntimeHostError::new("user_data_layout_init_failed", error))?;
         crate::system_skills_deployment::deploy();
         agent_runtime::agent_runtime_store_actor()

@@ -4506,6 +4506,25 @@ fn exercise_model_request_storage(include_growth: bool) {
         .all(|record| record.event_type != SessionRecordType::ModelRequestStarted));
 
     if !include_growth {
+        let mut codec = centaeris_core::session::observation_log::ObservationLog::default();
+        codec.advance(&stored_requests[0], 3).unwrap();
+        let mut donor = centaeris_core::session::wire_record_value(&second).unwrap();
+        donor["eventId"] = serde_json::json!("different-canonical-event");
+        codec.encode(&mut donor, 4).unwrap();
+        let different_wire = donor.to_string();
+        audit.execute(
+            "UPDATE public.app_core_sessionevent SET payload=$2::text::jsonb WHERE session_id=$1 AND sequence=4",
+            &[&session_id, &different_wire],
+        ).unwrap();
+        assert!(crate::load_recovery_session_state(&store, session_id, 4)
+            .err()
+            .expect("a valid wire from another event cannot occupy this row")
+            .contains("stored Session record binding mismatch"));
+        let original_wire = stored_requests[1].to_string();
+        audit.execute(
+            "UPDATE public.app_core_sessionevent SET payload=$2::text::jsonb WHERE session_id=$1 AND sequence=4",
+            &[&session_id, &original_wire],
+        ).unwrap();
         let turn: String = audit.query_one(
             "SELECT payload->>'turnId' FROM public.app_core_sessionevent WHERE session_id=$1 AND sequence=1",
             &[&session_id],
@@ -4617,6 +4636,37 @@ fn exercise_model_request_storage(include_growth: bool) {
             &[&session_id],
         ).unwrap().get(0);
         assert_eq!(base, "3");
+        let phase = session_record(
+            agent_run_id,
+            session_id,
+            7,
+            SessionRecordType::PhaseEvent,
+            serde_json::json!({"stage":"model_process_summary","message":"independent phase"}),
+            7,
+        );
+        let mut standalone = request(8, "standalone-compaction", "unused");
+        standalone.event.payload["purpose"] = serde_json::json!("compaction");
+        standalone.event.payload["observations"] = serde_json::json!([{
+            "kind":"compaction_prompt",
+            "message":{"messageId":"compaction-request","role":"user","content":"Summarize."}
+        }]);
+        let independent = [phase, standalone];
+        runtime
+            .block_on(cold_log.append_session_records(agent_run_id, &independent))
+            .unwrap();
+        audit.execute(
+            "UPDATE public.app_core_sessionevent SET payload=jsonb_set(payload, '{payload,observations,observationDigest}', to_jsonb('damaged'::text))
+             WHERE session_id=$1 AND sequence=3",
+            &[&session_id],
+        ).unwrap();
+        let receipt = runtime.block_on(cold_log.append_session_records(agent_run_id, &independent))
+            .expect("a sparse retry reads the phase and standalone request without scanning main history");
+        assert_eq!(receipt.records[0].event, independent[0].event);
+        assert_eq!(receipt.records[1].event, independent[1].event);
+        assert!(crate::load_recovery_session_state(&cold, session_id, 8)
+            .err()
+            .expect("full Session replay must still validate the damaged main fact")
+            .contains("digest mismatch"));
         return;
     }
 

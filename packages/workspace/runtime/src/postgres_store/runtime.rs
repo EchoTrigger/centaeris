@@ -1969,8 +1969,17 @@ impl PostgresSessionLog {
         let mut wires = rows
             .iter()
             .map(|row| {
-                serde_json::from_str::<serde_json::Value>(row.get::<_, String>(7).as_str())
-                    .map_err(|error| format!("decode stored session record failed: {error}"))
+                let mut wire: serde_json::Value = serde_json::from_str(row.get(7))
+                    .map_err(|error| format!("decode stored session record failed: {error}"))?;
+                super::session_payload::decode(&mut wire)?;
+                crate::recovery_read::validate_wire_binding(
+                    &wire,
+                    row.get(0),
+                    row.get(2),
+                    row.get(4),
+                    row.get(3),
+                )?;
+                Ok::<_, String>(wire)
             })
             .collect::<Result<Vec<_>, _>>()?;
         hydrate_session_wire_values(tx, wires.as_mut_slice())?;
@@ -2848,37 +2857,24 @@ fn load_session_records(
     tx: &mut Transaction<'_>,
     session_id: &str,
 ) -> Result<Vec<centaeris_core::session::SessionLogRecord>, String> {
-    let rows = tx.query(
-        "SELECT sequence,payload::text FROM app_core_sessionevent WHERE session_id=$1 ORDER BY sequence",
+    let upper: i32 = tx.query_one(
+        "SELECT COALESCE(MAX(sequence),0) FROM public.app_core_sessionevent WHERE session_id=$1",
         &[&session_id],
-    )
-    .map_err(|error| format!("load rewrite Session records failed: {error}"))?;
-    let mut wires = rows
-        .iter()
-        .map(|row| {
-            serde_json::from_str::<serde_json::Value>(row.get::<_, String>(1).as_str())
-                .map_err(|error| format!("decode rewrite Session record failed: {error}"))
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    hydrate_session_wire_values(tx, wires.as_mut_slice())?;
-    rows.into_iter()
-        .zip(wires)
-        .enumerate()
-        .map(|(index, (row, value))| {
-            if row.get::<_, i32>(0)
-                != i32::try_from(index + 1)
-                    .map_err(|_| "rewrite Session sequence overflow".to_string())?
-            {
-                return Err("rewrite Session sequence is not contiguous".to_string());
-            }
-            let record = parse_wire_record(&value)
-                .map_err(|error| format!("parse rewrite Session record failed: {error}"))?;
-            if record.event.session_id != session_id {
-                return Err("rewrite Session record binding mismatch".to_string());
-            }
-            Ok(record.event)
-        })
-        .collect()
+    ).map_err(|error| format!("load rewrite Session head failed: {error}"))?.get(0);
+    let mut records = Vec::new();
+    let mut hydrator = SessionWireHydrator::ordered();
+    crate::recovery_read::visit(
+        tx,
+        crate::recovery_read::Scope::Session(session_id),
+        upper,
+        |client, _, wire| {
+            records.push(crate::recovery_read::validate_for_replay(wire, |wire| {
+                hydrator.hydrate_record(client, wire)
+            })?);
+            Ok(())
+        },
+    )?;
+    Ok(records)
 }
 
 #[cfg(test)]

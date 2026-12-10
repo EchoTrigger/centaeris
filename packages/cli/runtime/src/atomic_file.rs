@@ -28,6 +28,24 @@ pub fn write_file_atomically(path: &Path, content: &[u8], label: &str) -> Result
     })
 }
 
+/// Preserves the existing Session file's Unix access mode on replacement.
+pub(crate) fn replace_session_file_atomically(
+    path: &Path,
+    content: &[u8],
+    label: &str,
+) -> Result<(), String> {
+    #[cfg(unix)]
+    let permissions = fs::symlink_metadata(path)
+        .map_err(|error| format!("stat existing {label} failed: {error}"))?
+        .permissions();
+    write_file_with_temporary(path, content, label, |parent| {
+        let temporary = NamedTempFile::new_in(parent)?;
+        #[cfg(unix)]
+        temporary.as_file().set_permissions(permissions)?;
+        Ok(temporary)
+    })
+}
+
 fn write_file_with_temporary(
     path: &Path,
     content: &[u8],

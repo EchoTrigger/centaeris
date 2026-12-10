@@ -32,7 +32,24 @@ impl<'a> Scope<'a> {
     }
 }
 
-fn validate_run_envelope(
+pub(crate) fn validate_wire_binding(
+    wire: &Value,
+    id: &str,
+    session: &str,
+    sequence: i32,
+    run: &str,
+) -> Result<(), String> {
+    if wire["eventId"].as_str() != Some(id)
+        || wire["sessionId"].as_str() != Some(session)
+        || wire["sequence"].as_i64() != Some(i64::from(sequence))
+        || wire["agentRunId"].as_str() != Some(run)
+    {
+        return Err("stored Session record binding mismatch".into());
+    }
+    Ok(())
+}
+
+fn validate_scoped_envelope(
     wire: &Value,
     scope: Scope<'_>,
     id: &str,
@@ -41,23 +58,18 @@ fn validate_run_envelope(
     run: &str,
     workspace: &str,
 ) -> Result<(), String> {
-    if wire["eventId"].as_str() != Some(id) || wire["sessionId"].as_str() != Some(session) {
-        return Err("recovery stored envelope identity mismatch".into());
-    }
-    if let Scope::BoundRun {
-        run: expected_run,
-        session: expected_session,
-        workspace: expected_workspace,
-    } = scope
-    {
-        if run != expected_run
-            || session != expected_session
-            || workspace != expected_workspace
-            || wire["agentRunId"].as_str() != Some(expected_run)
-            || wire["sequence"].as_i64() != Some(i64::from(global_sequence))
-        {
-            return Err("recovery stored Run binding mismatch".into());
-        }
+    validate_wire_binding(wire, id, session, global_sequence, run)?;
+    let matches_scope = match scope {
+        Scope::Session(owner) => session == owner,
+        Scope::Run(owner) => run == owner,
+        Scope::BoundRun {
+            run: expected_run,
+            session: expected_session,
+            workspace: expected_workspace,
+        } => run == expected_run && session == expected_session && workspace == expected_workspace,
+    };
+    if !matches_scope {
+        return Err("recovery record scope binding mismatch".into());
     }
     Ok(())
 }
@@ -100,8 +112,12 @@ pub(crate) fn visit<C: GenericClient>(
         Scope::Run(_) | Scope::BoundRun { .. } => "SELECT agent_run_sequence,octet_length(payload::text) FROM app_core_sessionevent WHERE agent_run_id=$1 AND session_level=false AND agent_run_sequence>$2 AND agent_run_sequence<=$3 ORDER BY agent_run_sequence LIMIT $4",
     };
     let body_sql = match scope {
-        Scope::Session(_) => "SELECT sequence,payload::text FROM app_core_sessionevent WHERE session_id=$1 AND sequence>$2 AND sequence<=$3 ORDER BY sequence",
-        Scope::Run(_) | Scope::BoundRun { .. } => r#"SELECT agent_run_sequence,payload::text,"eventId",session_id,sequence,agent_run_id,workspace_id FROM app_core_sessionevent WHERE agent_run_id=$1 AND session_level=false AND agent_run_sequence>$2 AND agent_run_sequence<=$3 ORDER BY agent_run_sequence"#,
+        Scope::Session(_) => {
+            r#"SELECT sequence,payload::text,"eventId",session_id,sequence,agent_run_id,workspace_id FROM app_core_sessionevent WHERE session_id=$1 AND sequence>$2 AND sequence<=$3 ORDER BY sequence"#
+        }
+        Scope::Run(_) | Scope::BoundRun { .. } => {
+            r#"SELECT agent_run_sequence,payload::text,"eventId",session_id,sequence,agent_run_id,workspace_id FROM app_core_sessionevent WHERE agent_run_id=$1 AND session_level=false AND agent_run_sequence>$2 AND agent_run_sequence<=$3 ORDER BY agent_run_sequence"#
+        }
     };
     let mut after = 0;
     let mut stats = ReadStats::default();
@@ -152,19 +168,15 @@ pub(crate) fn visit<C: GenericClient>(
             let mut wire: Value = serde_json::from_str(&raw)
                 .map_err(|error| format!("decode recovery page wire failed: {error}"))?;
             crate::postgres_store::decode_session_payload(&mut wire)?;
-            if matches!(scope, Scope::Run(_) | Scope::BoundRun { .. }) {
-                let id = row.get::<_, String>(2);
-                let session = row.get::<_, String>(3);
-                validate_run_envelope(
-                    &wire,
-                    scope,
-                    &id,
-                    &session,
-                    row.get(4),
-                    row.get::<_, String>(5).as_str(),
-                    row.get::<_, String>(6).as_str(),
-                )?;
-            }
+            validate_scoped_envelope(
+                &wire,
+                scope,
+                row.get(2),
+                row.get(3),
+                row.get(4),
+                row.get(5),
+                row.get(6),
+            )?;
             consume(client, sequence, wire)?;
             after = sequence;
         }
@@ -195,7 +207,8 @@ mod tests {
         };
         let wire = serde_json::json!({"eventId":"event","sessionId":"session","agentRunId":"run","sequence":17});
         assert!(
-            validate_run_envelope(&wire, scope, "event", "session", 17, "run", "workspace").is_ok()
+            validate_scoped_envelope(&wire, scope, "event", "session", 17, "run", "workspace")
+                .is_ok()
         );
         for (session, sequence, run, workspace) in [
             ("foreign", 17, "run", "workspace"),
@@ -203,14 +216,14 @@ mod tests {
             ("session", 17, "foreign", "workspace"),
             ("session", 17, "run", "foreign"),
         ] {
-            assert!(validate_run_envelope(
+            assert!(validate_scoped_envelope(
                 &wire, scope, "event", session, sequence, run, workspace
             )
             .is_err());
         }
         let mut foreign_wire = wire;
         foreign_wire["agentRunId"] = serde_json::json!("foreign");
-        assert!(validate_run_envelope(
+        assert!(validate_scoped_envelope(
             &foreign_wire,
             scope,
             "event",

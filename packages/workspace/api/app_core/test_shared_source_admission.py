@@ -164,6 +164,7 @@ class SharedMaterialDispatchTests(OperationFixture, TransactionTestCase):
                 "agentRunId": run.pk, "eventId": event_id, "payload": {
                     "requestId": request_id, "purpose": purpose, "observations": observations,
                 },
+                "sequence": sequence,
             }
             observations["observationDigest"] = internal_model._observation_record_digest(sequence, wire, observations)
             return SessionEvent.objects.create(
@@ -200,6 +201,14 @@ class SharedMaterialDispatchTests(OperationFixture, TransactionTestCase):
         compact_request = body | {"requestId": compact_id,
                                   "preparedPrompt": prepared | {"messages": compact_messages}}
         self.assertEqual(async_to_sync(authorized)(compact_request), run.modelConfig_id)
+        with connection.cursor() as cursor:
+            cursor.execute(
+                'UPDATE public.app_core_sessionevent SET payload=%s::jsonb WHERE "eventId"=%s',
+                [json.dumps(compact_event.payload | {"sequence": compact_event.sequence + 1}), compact_event.eventId],
+            )
+        wrong_sequence = send(compact_request)
+        self.assertEqual((wrong_sequence.status_code, wrong_sequence.json()),
+                         (400, {"error": "shared_material_context_binding_invalid"}))
         changed_messages = [compact_messages[0] | {"content": "A different compaction prompt."}]
         compact_event.payload["payload"]["observations"]["dispatchMessageDigest"] = (
             internal_model._dispatch_message_digest(changed_messages)

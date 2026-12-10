@@ -884,17 +884,13 @@ fn validate_session_log_path(path: &Path, session_id: &str) -> Result<(), String
     Ok(())
 }
 
-pub(crate) fn migrate_legacy_observation_logs(sessions_dir: &Path) -> Result<(), String> {
+pub(crate) fn migrate_legacy_observation_logs(sessions_dir: &Path) -> Result<bool, String> {
     let _guard = lock_session_logs_for_write()?;
+    let mut complete = true;
     for path in crate::session_files::session_log_file_paths(sessions_dir)? {
-        let sidecar = path.with_extension("observations");
-        if fs::symlink_metadata(&sidecar)
-            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
-        {
-            continue;
-        }
         if let Err(error) = legacy_observations::migrate_document(&path) {
-            // A damaged Session retains its source and is isolated by catalog validation.
+            // Keep healthy Sessions open while the affected Sessions remain ordered for retry.
+            complete = false;
             crate::session_catalog::mark_dirty(&path, &[])?;
             crate::local_host::log_runtime_server(format_args!(
                 "could not migrate legacy Session observations for {}: {error}",
@@ -902,7 +898,16 @@ pub(crate) fn migrate_legacy_observation_logs(sessions_dir: &Path) -> Result<(),
             ));
         }
     }
-    Ok(())
+    for path in crate::session_files::legacy_observation_paths(sessions_dir)? {
+        if let Err(error) = legacy_observations::retire_orphan_directory(&path) {
+            complete = false;
+            crate::local_host::log_runtime_server(format_args!(
+                "could not retire orphan legacy observations at {}: {error}",
+                path.display()
+            ));
+        }
+    }
+    Ok(complete)
 }
 
 #[cfg(test)]

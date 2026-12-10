@@ -22,8 +22,11 @@ fn is_false(value: &bool) -> bool {
 }
 
 pub(crate) fn ensure_user_data_layout() -> Result<(), String> {
-    let data_root = profile_root();
-    ensure_user_data_layout_at(&data_root, &sessions_dir_path())
+    ensure_user_data_layout_at(&profile_root(), &sessions_dir_path(), false)
+}
+
+pub(crate) fn ensure_user_data_layout_on_start() -> Result<(), String> {
+    ensure_user_data_layout_at(&profile_root(), &sessions_dir_path(), true)
 }
 
 /// A shared Runtime must upgrade under the exclusive profile writer lock.
@@ -31,9 +34,6 @@ pub(crate) fn layout_upgrade_required(data_root: &Path) -> Result<bool, String> 
     let path = data_root.join("layout.json");
     match read_layout_manifest(&path)? {
         None => Ok(true),
-        Some((version, raw)) if version == u64::from(LAYOUT_SCHEMA_VERSION) => {
-            Ok(parse_layout_manifest(&path, version, &raw)?.observation_migration_pending)
-        }
         Some((version, _)) => Ok(version < u64::from(LAYOUT_SCHEMA_VERSION)),
     }
 }
@@ -44,7 +44,11 @@ pub fn ensure_runtime_directory(data_root: &Path) -> Result<(), String> {
     ensure_dir(data_root.join("runtime").as_path(), "runtime directory")
 }
 
-fn ensure_user_data_layout_at(data_root: &Path, sessions_dir: &Path) -> Result<(), String> {
+fn ensure_user_data_layout_at(
+    data_root: &Path,
+    sessions_dir: &Path,
+    retry_pending: bool,
+) -> Result<(), String> {
     ensure_dir(data_root, "user data root")?;
     for (path, label) in [
         (data_root.join("config"), "config directory"),
@@ -75,7 +79,7 @@ fn ensure_user_data_layout_at(data_root: &Path, sessions_dir: &Path) -> Result<(
         ensure_dir(path.as_path(), label)?;
     }
     crate::user_config::ensure_at(data_root.join("config.toml").as_path())?;
-    ensure_layout_manifest_at(&data_root.join("layout.json"), sessions_dir)?;
+    ensure_layout_manifest_at(&data_root.join("layout.json"), sessions_dir, retry_pending)?;
     Ok(())
 }
 
@@ -207,7 +211,11 @@ fn persist_layout_manifest(path: &Path, manifest: &UserDataLayoutManifest) -> Re
     crate::atomic_file::sync_parent_directory(path, "user data layout manifest parent")
 }
 
-fn ensure_layout_manifest_at(file_path: &Path, sessions_dir: &Path) -> Result<(), String> {
+fn ensure_layout_manifest_at(
+    file_path: &Path,
+    sessions_dir: &Path,
+    retry_pending: bool,
+) -> Result<(), String> {
     let _guard = LAYOUT_MIGRATION_LOCK
         .lock()
         .map_err(|_| "layout migration lock poisoned")?;
@@ -222,7 +230,7 @@ fn ensure_layout_manifest_at(file_path: &Path, sessions_dir: &Path) -> Result<()
         Some((2, raw)) => parse_layout_manifest(file_path, 2, &raw)?,
         Some((version, raw)) if version == u64::from(LAYOUT_SCHEMA_VERSION) => {
             let manifest = parse_layout_manifest(file_path, version, &raw)?;
-            if !manifest.observation_migration_pending {
+            if !manifest.observation_migration_pending || !retry_pending {
                 return Ok(());
             }
             manifest
@@ -245,9 +253,11 @@ fn ensure_layout_manifest_at(file_path: &Path, sessions_dir: &Path) -> Result<()
         manifest.observation_migration_pending = true;
         persist_layout_manifest(file_path, &manifest)?;
     }
-    crate::message_log::migrate_legacy_observation_logs(sessions_dir)?;
-    manifest.observation_migration_pending = false;
-    persist_layout_manifest(file_path, &manifest)
+    if crate::message_log::migrate_legacy_observation_logs(sessions_dir)? {
+        manifest.observation_migration_pending = false;
+        persist_layout_manifest(file_path, &manifest)?;
+    }
+    Ok(())
 }
 
 // Version two prevents pre-catalog Runtime binaries from writing logs without
@@ -339,7 +349,7 @@ mod tests {
         fs::write(&manifest, old).unwrap();
         let source = root.join("authoritative.jsonl");
         fs::write(&source, b"unchanged source").unwrap();
-        ensure_layout_manifest_at(&manifest, &root.join("sessions")).unwrap();
+        ensure_layout_manifest_at(&manifest, &root.join("sessions"), true).unwrap();
         let upgraded: UserDataLayoutManifest =
             serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
         assert_eq!(upgraded.schema_version, 3);
@@ -350,17 +360,19 @@ mod tests {
         );
         assert_eq!(fs::read(&source).unwrap(), b"unchanged source");
         let bytes = fs::read(&manifest).unwrap();
-        ensure_layout_manifest_at(&manifest, &root.join("sessions")).unwrap();
+        ensure_layout_manifest_at(&manifest, &root.join("sessions"), true).unwrap();
         assert_eq!(fs::read(&manifest).unwrap(), bytes);
         // Resume a crash after backup publication but before manifest replacement.
         fs::write(&manifest, old).unwrap();
-        ensure_layout_manifest_at(&manifest, &root.join("sessions")).unwrap();
+        ensure_layout_manifest_at(&manifest, &root.join("sessions"), true).unwrap();
         assert_eq!(fs::read(&manifest).unwrap(), bytes);
         fs::write(&manifest, old).unwrap();
         fs::write(root.join("layout.json.pre-v1-to-v2.backup"), b"conflict").unwrap();
-        assert!(ensure_layout_manifest_at(&manifest, &root.join("sessions"))
-            .unwrap_err()
-            .contains("backup differs"));
+        assert!(
+            ensure_layout_manifest_at(&manifest, &root.join("sessions"), true)
+                .unwrap_err()
+                .contains("backup differs")
+        );
         assert_eq!(fs::read(&manifest).unwrap(), old);
         fs::write(root.join("layout.json.pre-v1-to-v2.backup"), old).unwrap();
         // A v2 Runtime refuses to open the v3 profile.
@@ -370,7 +382,7 @@ mod tests {
             br#"{"schemaVersion":1,"createdAtMs":42,"unknown":true}"#,
         )
         .unwrap();
-        assert!(ensure_layout_manifest_at(&manifest, &root.join("sessions")).is_err());
+        assert!(ensure_layout_manifest_at(&manifest, &root.join("sessions"), true).is_err());
         assert!(fs::read_to_string(&manifest).unwrap().contains("unknown"));
         fs::remove_dir_all(root).unwrap();
     }
@@ -385,12 +397,12 @@ mod tests {
 
         // An interrupted scan keeps the v3 fence and remains resumable.
         fs::write(&sessions, b"temporarily not a directory").unwrap();
-        assert!(ensure_layout_manifest_at(&path, &sessions).is_err());
+        assert!(ensure_layout_manifest_at(&path, &sessions, true).is_err());
         let pending: UserDataLayoutManifest =
             serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         assert_eq!(pending.schema_version, 3);
         assert!(pending.observation_migration_pending);
-        assert!(layout_upgrade_required(root.path()).unwrap());
+        assert!(!layout_upgrade_required(root.path()).unwrap());
         fs::remove_file(&sessions).unwrap();
 
         let day = sessions.join("26/12/10");
@@ -400,33 +412,86 @@ mod tests {
         let healthy_sidecar = healthy.with_extension("observations");
         fs::create_dir(&healthy_sidecar).unwrap();
         let corrupt_sidecar = corrupt.with_extension("observations");
-        fs::create_dir(&corrupt_sidecar).unwrap();
+        let orphan_sidecar = day.join("deleted-session.observations");
+        fs::create_dir(&orphan_sidecar).unwrap();
+        let held_orphan = day.join("unrecognized.observations");
+        fs::create_dir(&held_orphan).unwrap();
+        fs::write(held_orphan.join(".notes.tmp"), b"user data").unwrap();
         let source = include_str!("tests/fixtures/transcript/session.jsonl");
         let corrupt_source = source.replace("session-1", "session-2");
         fs::write(&healthy, source).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&healthy, fs::Permissions::from_mode(0o600)).unwrap();
+        }
         fs::write(&corrupt, &corrupt_source).unwrap();
-        fs::write(
-            healthy_sidecar.join("manifest-608038e10859b6eeaef30ed2702ab70bcaec9ea9b5d9cd044f5fa9313d0e854b.json"),
-            include_bytes!("tests/fixtures/transcript/session-1.observations/manifest-608038e10859b6eeaef30ed2702ab70bcaec9ea9b5d9cd044f5fa9313d0e854b.json"),
-        ).unwrap();
+        let manifest_name =
+            "manifest-608038e10859b6eeaef30ed2702ab70bcaec9ea9b5d9cd044f5fa9313d0e854b.json";
+        let manifest_bytes = include_bytes!("tests/fixtures/transcript/session-1.observations/manifest-608038e10859b6eeaef30ed2702ab70bcaec9ea9b5d9cd044f5fa9313d0e854b.json");
+        fs::write(healthy_sidecar.join(manifest_name), manifest_bytes).unwrap();
+        fs::write(orphan_sidecar.join(manifest_name), manifest_bytes).unwrap();
+        let temporary = format!(".{}.123.456.tmp", "a".repeat(64));
+        fs::write(orphan_sidecar.join(temporary), b"unpublished").unwrap();
+        fs::write(held_orphan.join(manifest_name), manifest_bytes).unwrap();
 
-        ensure_layout_manifest_at(&path, &sessions).unwrap();
+        ensure_layout_manifest_at(&path, &sessions, true).unwrap();
         assert!(!layout_upgrade_required(root.path()).unwrap());
         assert!(!healthy_sidecar.exists());
-        assert!(corrupt_sidecar.is_dir());
+        assert!(!orphan_sidecar.exists());
+        assert!(held_orphan.join(".notes.tmp").is_file());
+        assert!(held_orphan.join(manifest_name).is_file());
+        assert!(!corrupt_sidecar.exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&healthy).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
         assert_eq!(fs::read_to_string(&corrupt).unwrap(), corrupt_source);
+        let pending: UserDataLayoutManifest =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert!(pending.observation_migration_pending);
         let diagnostics = crate::session_files::SessionFiles::new(sessions.clone())
             .diagnostics()
             .unwrap();
         assert_eq!(diagnostics.len(), 1);
         assert_eq!(diagnostics[0].session_id.as_deref(), Some("session-2"));
+        assert_eq!(diagnostics[0].code, "session_file_invalid");
+
+        let not_a_directory = root.path().join("not-a-directory");
+        fs::write(&not_a_directory, b"prevents a discovery pass").unwrap();
+        ensure_layout_manifest_at(&path, &not_a_directory, false).unwrap();
+
+        // An incomplete sidecar must keep the durable retry witness.
+        fs::create_dir(&corrupt_sidecar).unwrap();
+        ensure_layout_manifest_at(&path, &sessions, true).unwrap();
+        let pending: UserDataLayoutManifest =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert!(pending.observation_migration_pending);
+        assert!(corrupt_sidecar.is_dir());
+        let diagnostics = crate::session_files::SessionFiles::new(sessions.clone())
+            .diagnostics()
+            .unwrap();
+        assert_eq!(diagnostics.len(), 1);
         assert!(diagnostics[0]
             .message
             .contains("legacy model observation migration did not complete"));
 
-        let not_a_directory = root.path().join("not-a-directory");
-        fs::write(&not_a_directory, b"prevents a discovery pass").unwrap();
-        ensure_layout_manifest_at(&path, &not_a_directory).unwrap();
+        fs::write(corrupt_sidecar.join(manifest_name), manifest_bytes).unwrap();
+        fs::remove_file(held_orphan.join(".notes.tmp")).unwrap();
+        ensure_layout_manifest_at(&path, &sessions, true).unwrap();
+        assert!(!corrupt_sidecar.exists());
+        assert!(!held_orphan.exists());
+        assert!(crate::session_files::SessionFiles::new(sessions)
+            .diagnostics()
+            .unwrap()
+            .is_empty());
+
+        // Completed upgrades do not scan, even on startup.
+        ensure_layout_manifest_at(&path, &not_a_directory, true).unwrap();
         let installed: UserDataLayoutManifest =
             serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         assert_eq!(installed.created_at_ms, 42);
@@ -444,7 +509,8 @@ mod tests {
                 .as_nanos()
         ));
 
-        ensure_user_data_layout_at(&root, &root.join("sessions")).expect("create user data layout");
+        ensure_user_data_layout_at(&root, &root.join("sessions"), true)
+            .expect("create user data layout");
 
         assert!(root.join("config").is_dir());
         assert!(root.join("plugins").is_dir());
@@ -478,14 +544,18 @@ mod tests {
         fs::create_dir_all(root.as_path()).expect("create root");
         let manifest = root.join("layout.json");
         fs::write(&manifest, r#"{"schemaVersion":0,"createdAtMs":1}"#).expect("write old layout");
-        assert!(ensure_layout_manifest_at(&manifest, &root.join("sessions"))
-            .expect_err("old layout")
-            .contains("no user data layout forward migration exists"));
+        assert!(
+            ensure_layout_manifest_at(&manifest, &root.join("sessions"), true)
+                .expect_err("old layout")
+                .contains("no user data layout forward migration exists")
+        );
         fs::write(&manifest, r#"{"schemaVersion":4,"createdAtMs":1}"#)
             .expect("write future layout");
-        assert!(ensure_layout_manifest_at(&manifest, &root.join("sessions"))
-            .expect_err("future layout")
-            .contains("refusing user data layout downgrade"));
+        assert!(
+            ensure_layout_manifest_at(&manifest, &root.join("sessions"), true)
+                .expect_err("future layout")
+                .contains("refusing user data layout downgrade")
+        );
         fs::remove_dir_all(root).expect("remove root");
     }
 

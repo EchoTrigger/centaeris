@@ -237,6 +237,7 @@ def _valid_shared_material_binding(run, body, messages):
     except (KeyError, TypeError, ValueError):
         return False
     if (not isinstance(fact, dict) or fact.get("requestId") != request_id
+            or type(wire.get("sequence")) is not int or wire["sequence"] != sequence
             or wire.get("sessionId") != run.session_id or wire.get("agentRunId") != run.pk
             or wire.get("eventId") != event_id):
         return False

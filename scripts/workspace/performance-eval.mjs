@@ -60,7 +60,9 @@ assert.deepEqual(modelObservations.map((artifact) => artifact.gate).sort(),
 const [local, projected] = modelObservations;
 assert.equal(local.measurement, "actual_jsonl_file_bytes");
 assert.equal(local.rounds, 20);
-assert.equal(local.newModelRows, local.oldModelRows);
+assert.equal(local.newModelRows, local.rounds);
+assert(local.oldModelRows > local.newModelRows);
+assert.equal(local.oldPhysicalObjects, local.oldModelRows);
 assert.equal(local.newPhysicalObjects, 1);
 assert.equal(local.newPhysicalBytes, local.newJsonlModelBytes);
 assert(local.newPhysicalBytes < local.oldModelBytes);

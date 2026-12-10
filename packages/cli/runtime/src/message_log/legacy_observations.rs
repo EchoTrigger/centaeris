@@ -49,24 +49,18 @@ pub(super) fn migrate_document(path: &Path) -> Result<(), String> {
     validate_session_log_path(path, session_id)?;
     // Session catalog discovery can see directory links. Only touch a regular
     // dated Session path and its directly adjacent legacy directory.
-    for candidate in path.ancestors().take(5) {
-        if fs::symlink_metadata(candidate)
-            .map_err(|error| format!("stat Session migration path failed: {error}"))?
-            .file_type()
-            .is_symlink()
-        {
-            return Err(format!(
-                "Session migration path is a link: {}",
-                candidate.display()
-            ));
-        }
-    }
+    require_unlinked_path(path)?;
     let content_dir = path.with_extension(CONTENT_DIRECTORY_EXTENSION);
-    if !verify_legacy_directory(&content_dir)? {
-        return Ok(());
-    }
+    let has_sidecar = legacy_directory_files(&content_dir)?.is_some();
     let (manifest, mut wires) = read_session_wires(path, Some(session_id), None)?;
     let has_legacy_references = wires.iter().any(is_legacy_wire);
+    if !has_sidecar {
+        return if has_legacy_references {
+            Err("legacy Session observation files are missing".into())
+        } else {
+            Ok(())
+        };
+    }
     if has_legacy_references {
         let mut legacy = LegacyReader::default();
         let mut observations = ObservationLog::default();
@@ -84,7 +78,7 @@ pub(super) fn migrate_document(path: &Path) -> Result<(), String> {
             bytes.push(b'\n');
         }
         crate::session_catalog::mark_dirty(path, &[])?;
-        crate::atomic_file::write_file_atomically(path, &bytes, "migrated Session log")?;
+        crate::atomic_file::replace_session_file_atomically(path, &bytes, "migrated Session log")?;
         read_state::invalidate(path);
     } else {
         let mut observations = ObservationLog::default();
@@ -95,22 +89,76 @@ pub(super) fn migrate_document(path: &Path) -> Result<(), String> {
 
     // The synced JSONL must survive a crash before any external bytes are removed.
     sync_parent_directory(path, "migrated Session log parent")?;
-    fs::remove_dir_all(&content_dir)
-        .map_err(|error| format!("retire migrated Session observations failed: {error}"))?;
-    sync_parent_directory(&content_dir, "retired Session observations parent")
+    retire_legacy_directory(&content_dir)
 }
 
-fn verify_legacy_directory(path: &Path) -> Result<bool, String> {
+fn path_is_link(metadata: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return true;
+        }
+    }
+    metadata.file_type().is_symlink()
+}
+
+fn require_unlinked_path(path: &Path) -> Result<(), String> {
+    for candidate in path.ancestors().take(5) {
+        let metadata = fs::symlink_metadata(candidate)
+            .map_err(|error| format!("stat Session migration path failed: {error}"))?;
+        if path_is_link(&metadata) {
+            return Err(format!(
+                "Session migration path is a link: {}",
+                candidate.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn retire_orphan_directory(path: &Path) -> Result<(), String> {
+    let log_path = path.with_extension("jsonl");
+    let session_id = path
+        .file_stem()
+        .and_then(|name| name.to_str())
+        .ok_or("invalid legacy Session observation directory name")?;
+    validate_session_log_path(&log_path, session_id)?;
+    match fs::symlink_metadata(&log_path) {
+        Ok(_) => return Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(format!("stat legacy Session log failed: {error}")),
+    }
+    require_unlinked_path(path)?;
+    retire_legacy_directory(path)
+}
+
+fn retire_legacy_directory(path: &Path) -> Result<(), String> {
+    let Some(files) = legacy_directory_files(path)? else {
+        return Ok(());
+    };
+    for file in files {
+        fs::remove_file(file)
+            .map_err(|error| format!("retire legacy Session observation failed: {error}"))?;
+    }
+    fs::remove_dir(path)
+        .map_err(|error| format!("retire legacy Session observation directory failed: {error}"))?;
+    sync_parent_directory(path, "retired Session observations parent")
+}
+
+fn legacy_directory_files(path: &Path) -> Result<Option<Vec<PathBuf>>, String> {
     match fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_dir() => {
+        Ok(metadata) if path_is_link(&metadata) || !metadata.is_dir() => {
             return Err("legacy Session observations must be a real directory".to_string());
         }
         Ok(_) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(format!("stat legacy Session observations failed: {error}")),
     }
     let entries = fs::read_dir(path)
         .map_err(|error| format!("read legacy Session observations failed: {error}"))?;
+    let mut files = Vec::new();
     for entry in entries {
         let entry = entry.map_err(|error| error.to_string())?;
         let kind = entry.file_type().map_err(|error| error.to_string())?;
@@ -121,7 +169,7 @@ fn verify_legacy_directory(path: &Path) -> Result<bool, String> {
         let valid_name = if let Some(hex) = name.strip_suffix(".json") {
             valid_digest_hex(hex.strip_prefix(MANIFEST_FILE_PREFIX).unwrap_or(hex))
         } else {
-            name.starts_with('.') && name.ends_with(".tmp")
+            legacy_temporary_name(name)
         };
         if !kind.is_file() || kind.is_symlink() || !valid_name {
             return Err(format!(
@@ -129,8 +177,34 @@ fn verify_legacy_directory(path: &Path) -> Result<bool, String> {
                 entry.path().display()
             ));
         }
+        files.push(entry.path());
     }
-    Ok(true)
+    Ok(Some(files))
+}
+
+fn legacy_temporary_name(name: &str) -> bool {
+    let Some(body) = name
+        .strip_prefix('.')
+        .and_then(|name| name.strip_suffix(".tmp"))
+    else {
+        return false;
+    };
+    let mut fields = body.split('.');
+    let (Some(digest), Some(process), Some(counter), None) =
+        (fields.next(), fields.next(), fields.next(), fields.next())
+    else {
+        return false;
+    };
+    let decimal = |value: &str| {
+        !value.is_empty()
+            && (value.len() == 1 || !value.starts_with('0'))
+            && value.bytes().all(|byte| byte.is_ascii_digit())
+    };
+    valid_digest_hex(digest)
+        && decimal(process)
+        && process.parse::<u32>().is_ok()
+        && decimal(counter)
+        && counter.parse::<u64>().is_ok()
 }
 
 fn is_legacy_wire(wire: &Value) -> bool {

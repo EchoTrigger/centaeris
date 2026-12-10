@@ -59,8 +59,11 @@ schema version.
 
 Profiles with the previous observation format migrate to layout v3. The
 migration verifies legacy observations before replacing a Session's JSONL and
-retiring its side files. Stop older Runtime processes before upgrading a
-profile. Older binaries reject the upgraded profile.
+retiring its side files. The Runtime reports Sessions with missing or damaged
+old data and retries them on the next startup. It preserves the existing Unix
+file mode and retires only recognized, unreferenced legacy side files. Stop
+older Runtime processes before upgrading a profile. Older binaries reject the
+upgraded profile.
 
 The Runtime maintains `runtime/session-catalog.sqlite3` as a rebuildable read index
 of authoritative Session logs. It stores Session summaries, source paths, run

@@ -59,6 +59,7 @@ export const postgresSources = [
   "packages/workspace/runtime/src/postgres_store/schema.rs",
   "packages/workspace/runtime/src/postgres_store/transactions.rs",
   "packages/workspace/runtime/src/postgres_store/turn_supplement.rs",
+  "packages/workspace/runtime/src/recovery_read.rs",
 ];
 
 export function validateOrderedObservationGrowth(curve) {

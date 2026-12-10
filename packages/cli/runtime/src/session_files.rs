@@ -646,6 +646,14 @@ fn deletion_items(
 }
 
 pub(crate) fn session_log_file_paths(sessions_dir: &Path) -> Result<Vec<PathBuf>, String> {
+    dated_session_paths(sessions_dir, "jsonl")
+}
+
+pub(crate) fn legacy_observation_paths(sessions_dir: &Path) -> Result<Vec<PathBuf>, String> {
+    dated_session_paths(sessions_dir, "observations")
+}
+
+fn dated_session_paths(sessions_dir: &Path, extension: &str) -> Result<Vec<PathBuf>, String> {
     if !sessions_dir.exists() {
         return Ok(Vec::new());
     }
@@ -679,7 +687,7 @@ pub(crate) fn session_log_file_paths(sessions_dir: &Path) -> Result<Vec<PathBuf>
                     let path = file
                         .map_err(|error| format!("read Session log entry failed: {error}"))?
                         .path();
-                    if path.extension().and_then(|value| value.to_str()) == Some("jsonl") {
+                    if path.extension().and_then(|value| value.to_str()) == Some(extension) {
                         paths.push(path);
                     }
                 }

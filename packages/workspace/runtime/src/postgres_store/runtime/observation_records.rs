@@ -33,7 +33,12 @@ impl SessionWireHydrator {
         super::super::session_payload::decode(wire)?;
         crate::source_reconstruction::session_record(wire)?;
         let (session, sequence) = wire_position(wire)?;
-        if !self.ordered {
+        require_ordered_observations(wire)?;
+        if self.ordered {
+            return self.observations.decode(wire, sequence as u64);
+        }
+        let is_request = wire["type"] == "model_request_started";
+        if is_request && wire["payload"]["purpose"] == "main" {
             match &self.cursor {
                 Some((owner, previous)) if owner == session && sequence > *previous => {
                     if sequence > previous + 1 {
@@ -51,9 +56,24 @@ impl SessionWireHydrator {
                 }
             }
             self.cursor = Some((session.to_owned(), sequence));
+            self.observations.decode(wire, sequence as u64)?;
+        } else {
+            // Sparse non-request reads are independent of earlier main facts.
+            // A contiguous fact can move the cursor. Gaps are filled only when
+            // another main request actually needs the intermediate window.
+            if let Some((owner, previous)) = &mut self.cursor {
+                if owner == session && previous.checked_add(1) == Some(sequence) {
+                    if wire["type"] == "compaction" {
+                        self.observations.advance(wire, sequence as u64)?;
+                    }
+                    *previous = sequence;
+                }
+            }
+            if is_request {
+                ObservationLog::default().decode(wire, sequence as u64)?;
+            }
         }
-        require_ordered_observations(wire)?;
-        self.observations.decode(wire, sequence as u64)
+        Ok(())
     }
 }
 
@@ -114,7 +134,8 @@ fn advance_prefix(
     let mut rows = client.query_raw(
         r#"SELECT sequence,"eventId",agent_run_id,payload::text FROM public.app_core_sessionevent
            WHERE session_id=$1 AND sequence>$2 AND sequence<=$3
-           AND payload->>'type' IN ('model_request_started','compaction') ORDER BY sequence"#,
+           AND payload->>'type' IN ('model_request_started','compaction')
+           AND (payload->>'type'='compaction' OR payload->'payload'->>'purpose'='main') ORDER BY sequence"#,
         params,
     ).map_err(|error| format!("load ordered observation records failed: {error}"))?;
     while let Some(row) = rows.next().map_err(|error| error.to_string())? {
@@ -122,12 +143,13 @@ fn advance_prefix(
         let mut wire: Value = serde_json::from_str(&row.get::<_, String>(3))
             .map_err(|error| format!("decode ordered observation record failed: {error}"))?;
         super::super::session_payload::decode(&mut wire)?;
-        if wire_position(&wire)? != (session, sequence)
-            || wire["eventId"].as_str() != Some(row.get::<_, String>(1).as_str())
-            || wire["agentRunId"].as_str() != Some(row.get::<_, String>(2).as_str())
-        {
-            return Err("stored observation record binding mismatch".into());
-        }
+        crate::recovery_read::validate_wire_binding(
+            &wire,
+            row.get(1),
+            session,
+            sequence,
+            row.get(2),
+        )?;
         require_ordered_observations(&wire)?;
         observations.advance(&wire, sequence as u64)?;
     }
