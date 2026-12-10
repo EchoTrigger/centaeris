@@ -593,10 +593,16 @@ finish after the file name is reclaimed. The collector only considers permanentl
 purged Sessions, so restorable trash retains its files.
 
 `GET /api/workspaces/{workspaceId}/trash` lists the caller’s deleted private
-library files, images, and saved artifacts. It orders entries by deletion time
-descending, then ID ascending using PostgreSQL `C` collation. Each response
-contains at most 50 entries. Session deletion marks the Session permanently
-deleted and makes its workspace file tree eligible for the existing collector.
+library files, images and saved artifacts (`kind: library`) alongside deleted
+shared libraries the caller can currently manage (`kind: source`). It excludes
+expired and permanently deleted items. Name search spans both kinds. The existing
+`kind=library`, private scope, original-location and deleted-by filters limit the
+list to private items. Shared-library rows omit deleted-by details.
+
+A page contains at most 50 entries, ordered by deletion time descending, then
+kind and ID ascending. The cursor is bound to the workspace and filters.
+Session deletion marks the Session permanently deleted and makes its workspace
+file tree eligible for the existing collector.
 
 ## Transcript page and committed patch reads
 

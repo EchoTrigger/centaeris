@@ -618,7 +618,6 @@
 .shTrashChild a { display: grid; min-width: 0; flex: 1; color: var(--on-surface); text-decoration: none; }
 .shTrashChild small { color: var(--process-text); }
 .shTrashChildren > p { margin: 0; padding: 10px 4px; color: var(--process-text); }
-.shTrashRetry, .shTrashSentinel button { justify-self: start; border: 0; background: transparent; color: var(--primary-color); padding: 12px 4px; }
 .shTrashSentinel { display: flex; min-height: 28px; align-items: center; justify-content: center; }
 .shTrashSentinel svg { width: 13px; }
 .shTrashAllEmpty { display: grid; min-height: 96px; place-content: center; justify-items: center; gap: 8px; padding: 16px 12px; color: var(--process-text); }

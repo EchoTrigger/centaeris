@@ -548,8 +548,16 @@ class TrashFilterOptionsResponse(StrictSchema):
     locations: list[TrashLocationResponse]
 
 
+class SourceTrashItemResponse(StrictSchema):
+    id: str
+    kind: Literal["source"]
+    title: str
+    deleted_at: str
+    expires_at: str
+
+
 class TrashEnvelope(StrictSchema):
-    items: list[TrashItemResponse]
+    items: list[TrashItemResponse | SourceTrashItemResponse]
     filter_options: TrashFilterOptionsResponse
     next_cursor: str | None
     has_more: bool
