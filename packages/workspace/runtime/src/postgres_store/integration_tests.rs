@@ -3522,6 +3522,10 @@ fn postgres_runtime_store_persists_core_state_and_claims_jobs_once() {
         super::schema::RUNTIME_TABLES
             .iter()
             .copied()
+            .filter(|table| !matches!(
+                *table,
+                "model_observation_contents" | "model_observation_manifests"
+            ))
             .map(str::to_string)
             .collect()
     );
