@@ -38,6 +38,67 @@ export function writeChatLayout(userId: string, workspaceId: string, value: Chat
   write(storageKey(userId, workspaceId, "layout"), value);
 }
 
+export const MAX_CHAT_SOURCE_IDS = 16;
+const emptySourceIds: readonly string[] = Object.freeze([]);
+const sourceChanges = new EventTarget();
+
+function parseSourceIds(value: unknown): readonly string[] | null {
+  return Array.isArray(value) && value.length <= MAX_CHAT_SOURCE_IDS
+    && value.every(id => typeof id === "string" && id.length > 0)
+    ? [...new Set<string>(value)].sort()
+    : null;
+}
+
+export function createChatSourceSelection(userId: string, workspaceId: string) {
+  const key = `centaeris:workspace-source-selection:v1:${JSON.stringify([userId, workspaceId])}`;
+  function readSelection() {
+    try { return parseSourceIds(JSON.parse(localStorage.getItem(key) || "null")); }
+    catch { return null; }
+  }
+  let snapshot = readSelection();
+
+  function writeSelection(ids: readonly string[]) {
+    try { localStorage.setItem(key, JSON.stringify(ids)); }
+    catch { /* Browser storage may be unavailable. */ }
+    sourceChanges.dispatchEvent(new CustomEvent(key, { detail: ids }));
+    snapshot = ids;
+  }
+
+  return {
+    getSnapshot: () => snapshot ?? emptySourceIds,
+    subscribe(listener: () => void) {
+      function update(ids: readonly string[] | null) {
+        if (ids === snapshot || (ids && snapshot && ids.length === snapshot.length
+          && ids.every((id, index) => id === snapshot?.[index]))) return;
+        snapshot = ids;
+        listener();
+      }
+      const change = (event: Event) => update((event as CustomEvent<readonly string[]>).detail);
+      const storageChange = (event: StorageEvent) => {
+        if (event.key === key || event.key === null) {
+          update(readSelection());
+        }
+      };
+      sourceChanges.addEventListener(key, change);
+      window.addEventListener("storage", storageChange);
+      update(readSelection() ?? snapshot);
+      return () => {
+        sourceChanges.removeEventListener(key, change);
+        window.removeEventListener("storage", storageChange);
+      };
+    },
+    setSourceIds(ids: readonly string[]) {
+      const next = parseSourceIds(ids);
+      if (next) writeSelection(next);
+    },
+    migrateLegacy(scope: string) {
+      if (snapshot !== null || readSelection() !== null) return;
+      const legacy = parseSourceIds(read(storageKey(userId, workspaceId, "sourceIds", scope)));
+      if (legacy) writeSelection(legacy);
+    },
+  };
+}
+
 // Drafts are scoped to one browser tab, user, workspace and composer. No transcript is stored.
 export function createChatDraft(userId: string, workspaceId: string, scope: string) {
   const key = storageKey(userId, workspaceId, "draft", scope);

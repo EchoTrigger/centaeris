@@ -9,7 +9,7 @@ function baseContentType(contentType) {
   return String(contentType || "").split(";", 1)[0].trim().toLowerCase();
 }
 function PlainTextPreview({ content, locator }) {
-  const lines = content.split(/\r?\n/);
+  const lines = content.split(/\r\n|\r|\n/);
   if (!Number.isInteger(locator?.startLine) || !Number.isInteger(locator?.endLine)) {
     return <pre>{content}</pre>;
   }
@@ -21,9 +21,9 @@ function PlainTextPreview({ content, locator }) {
   const after = lines.slice(endIndex).join("\n");
   return (
     <pre>
-      {before ? `${before}\n` : ""}
+      {startIndex > 0 ? `${before}\n` : ""}
       <mark>{evidence}</mark>
-      {after ? `\n${after}` : ""}
+      {endIndex < lines.length ? `\n${after}` : ""}
     </pre>
   );
 }

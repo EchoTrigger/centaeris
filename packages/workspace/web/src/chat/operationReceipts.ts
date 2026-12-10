@@ -6,7 +6,11 @@ type Command = "createSession" | "submitMessage" | "respondQuestion";
 type Scope = { userId: string; workspaceId: string; command: Command };
 export type OperationReceipt = { operationId: string; command: Command; status: "accepted"; sessionId: string; agentRunId: string | null; turnId: string | null };
 type Receipt = OperationReceipt;
-export type OperationSubmissionHooks = { shouldDispatch?: () => boolean; onOperationId?: (operationId: string) => void; onDispatch?: (operationId: string) => void };
+export type OperationSubmissionHooks = {
+  shouldDispatch?: () => boolean;
+  onOperationId?: (operationId: string) => void;
+  onDispatch?: () => void;
+};
 type Pending = { operationId: string; fingerprint: string; assetIds: string[]; inputChanged: boolean; receipt: Receipt | null };
 type Storage = Pick<globalThis.Storage, "getItem" | "setItem" | "removeItem">;
 type Request = (path: string, options?: RequestInit) => Promise<unknown>;
@@ -148,7 +152,10 @@ export class OperationClient {
     if (files.length) {
       const form = new FormData();
       for (const [key, value] of Object.entries({ ...input, operationId: item.operationId })) {
-        if (value !== undefined) form.append(key, typeof value === "string" ? value : JSON.stringify(value));
+        if (value === undefined) continue;
+        if (this.scope.command === "submitMessage" && key === "sourceIds" && Array.isArray(value)) {
+          value.forEach(id => form.append(key, id));
+        } else form.append(key, typeof value === "string" ? value : JSON.stringify(value));
       }
       files.forEach((file) => form.append("files", file));
       body = form;
@@ -159,7 +166,7 @@ export class OperationClient {
       throw new Error("operation_dispatch_stopped");
     };
     checkDispatch();
-    hooks.onDispatch?.(item.operationId);
+    hooks.onDispatch?.();
     checkDispatch();
     try {
       const result = receipt(await this.request(path, { method: "POST", body }), this.scope.command, item.operationId);

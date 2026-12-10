@@ -1,4 +1,4 @@
-"""Authorize at the Source API before calling Word import and retry writes."""
+"""Authorize at the Source API before calling import and retry writes."""
 
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -36,11 +36,14 @@ from .source_word_upload_cleanup import COLLECTOR, reclaim_source_word_key, rese
 
 logger = logging.getLogger(__name__)
 
-MAX_WORD_IMPORT_FILES = 50
+MAX_SOURCE_IMPORT_FILES = 50
 SOURCE_INDEX_PAGE_SIZE = 100
-WORD_CONTENT_TYPES = {
+SOURCE_IMPORT_CONTENT_TYPES = {
     ".doc": "application/msword",
     ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    ".pdf": "application/pdf",
+    ".txt": "text/plain",
+    ".md": "text/markdown",
 }
 PUBLIC_INDEX_ERRORS = {
     "material_office_conversion_failed",
@@ -55,16 +58,23 @@ PUBLIC_INDEX_ERRORS = {
 
 
 @dataclass(frozen=True)
-class WordImportPart:
+class SourceImportPart:
     path: str
     upload: UploadedFile
     content_type: str
 
 
-def word_import_parts(uploads, paths):
+def _matching_import_content_type(path: str, name: str) -> str | None:
+    suffix = PurePosixPath(path).suffix.lower()
+    if PurePosixPath(name).suffix.lower() == suffix:
+        return SOURCE_IMPORT_CONTENT_TYPES.get(suffix)
+    return None
+
+
+def source_import_parts(uploads, paths):
     if not uploads or len(uploads) != len(paths):
         raise KnowledgeError("source_import_file_mapping_invalid", 400)
-    if len(uploads) > MAX_WORD_IMPORT_FILES:
+    if len(uploads) > MAX_SOURCE_IMPORT_FILES:
         raise KnowledgeError("source_import_batch_too_large", 400)
     parts = []
     seen = set()
@@ -81,13 +91,13 @@ def word_import_parts(uploads, paths):
             or any(unicodedata.category(character).startswith("C") for character in path)
         ):
             raise KnowledgeError("source_import_path_invalid", 400)
-        suffix = PurePosixPath(path).suffix.lower()
-        if suffix not in WORD_CONTENT_TYPES or PurePosixPath(upload.name).suffix.lower() != suffix:
-            raise KnowledgeError("source_import_word_file_required", 400)
+        content_type = _matching_import_content_type(path, upload.name)
+        if content_type is None:
+            raise KnowledgeError("source_import_unsupported_type", 400)
         if path in seen:
             raise KnowledgeError("source_import_duplicate_path", 400)
         seen.add(path)
-        parts.append(WordImportPart(path, upload, WORD_CONTENT_TYPES[suffix]))
+        parts.append(SourceImportPart(path, upload, content_type))
     return parts
 
 
@@ -97,7 +107,7 @@ def document_specification():
 
 
 @contextmanager
-def staged_word_uploads(source, parts, maximum):
+def staged_source_uploads(source, parts, maximum):
     area = f"workspaces/{source.workspace_id}/sources/{source.pk}"
     try:
         keys = [f"{area}/{uuid.uuid4().hex}/{safe_filename(unicodedata.normalize('NFC', part.upload.name))}"
@@ -132,7 +142,7 @@ def staged_word_uploads(source, parts, maximum):
             try:
                 reclaim_source_word_key(key)
             except Exception:
-                logger.warning("Word import staging cleanup deferred")
+                logger.warning("Source import staging cleanup deferred")
         raise
 
 
@@ -174,7 +184,7 @@ def _index_entry(item, *, task=None, published=False):
     }
 
 
-def import_word_objects(source, uploads, specification):
+def import_source_objects(source, uploads, specification):
     """Commit the current versions and their tasks under the caller's Source row lock."""
     if source.status != "ready":
         source.status, source.failureReason = "ready", ""
@@ -188,7 +198,7 @@ def import_word_objects(source, uploads, specification):
     for part, metadata in uploads:
         if metadata["sizeBytes"] > specification.payload["options"]["maxInputBytes"]:
             raise KnowledgeError("source_import_file_too_large", 413)
-        item = _save_word_object(source, existing.get(part.path), part, metadata)
+        item = _save_source_object(source, existing.get(part.path), part, metadata)
         identity = _input_identity(item)
         key = representation_id(identity, specification.pk)
         task = enqueue_platform_task(
@@ -199,7 +209,7 @@ def import_word_objects(source, uploads, specification):
     return [_index_entry(item, task=task, published=task.pk in published) for item, task in indexed]
 
 
-def _save_word_object(source, item, part, metadata):
+def _save_source_object(source, item, part, metadata):
     replacing = item is not None
     display_name = metadata["displayName"]
     if item is None:
@@ -208,7 +218,10 @@ def _save_word_object(source, item, part, metadata):
     elif item.objectType != "file" or item.status != "ready" or item.deletedAt is not None:
         raise KnowledgeError("source_import_path_conflict", 409)
     else:
-        if item.sha256 == metadata["sha256"] and _word_content_type(item.displayName) == part.content_type:
+        if (
+            item.sha256 == metadata["sha256"]
+            and _matching_import_content_type(part.path, item.displayName) == part.content_type
+        ):
             if item.contentType == part.content_type:
                 delete_stored_object_for_gc(metadata["storageKey"])
                 return item
@@ -234,16 +247,14 @@ def _save_word_object(source, item, part, metadata):
     return item
 
 
-def _word_content_type(name):
-    return WORD_CONTENT_TYPES.get(PurePosixPath(name).suffix.lower())
+def source_index_objects(source):
+    supported_paths = Q()
+    for suffix in SOURCE_IMPORT_CONTENT_TYPES:
+        supported_paths |= Q(displayPath__iendswith=suffix)
+    return source.sourceObjects.filter(supported_paths, objectType="file", status="ready", deletedAt__isnull=True)
 
 
-def word_source_objects(source):
-    objects = source.sourceObjects.filter(objectType="file", status="ready", deletedAt__isnull=True)
-    return objects.filter(Q(displayPath__iendswith=".doc") | Q(displayPath__iendswith=".docx"))
-
-
-def word_source_index(query, specification, cursor):
+def source_index_page(query, specification, cursor):
     if cursor:
         query = query.filter(pk__gt=cursor)
     objects = list(query.order_by("pk")[:SOURCE_INDEX_PAGE_SIZE + 1])
@@ -269,21 +280,21 @@ def word_source_index(query, specification, cursor):
     }
 
 
-def lock_word_index_task(item, specification):
+def lock_source_index_task(item, specification):
     identity = representation_id(_input_identity(item), specification.pk)
     return MaterialProcessingTask.objects.select_for_update().filter(pk=identity, executionBackend="platform").first()
 
 
-def retry_word_index(item, specification, task):
+def retry_source_index(item, specification, task):
     input_identity = _input_identity(item)
     identity = representation_id(input_identity, specification.pk)
     if _published_representations([identity], specification):
         raise KnowledgeError("source_index_not_failed", 409)
     if task is not None and (task.pk != identity or task.status not in {"failed", "completed"}):
         raise KnowledgeError("source_index_not_failed", 409)
-    word_type = _word_content_type(item.displayPath)
-    if item.contentType != word_type or _word_content_type(item.displayName) != word_type:
-        raise KnowledgeError("source_index_word_file_required", 409)
+    content_type = _matching_import_content_type(item.displayPath, item.displayName)
+    if content_type is None or item.contentType != content_type:
+        raise KnowledgeError("source_index_unsupported_type", 409)
     if task is None:
         task = enqueue_platform_task(
             identity, input_identity, item.sizeBytes, specification.payload, specification.pk,

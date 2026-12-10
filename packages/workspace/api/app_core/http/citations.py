@@ -1,9 +1,10 @@
 from ninja import Router, Status
 from django.http import HttpResponse
 
-from app_core.models import AgentRun, SessionCitationProjection, SessionEvent
+from app_core.citation_text import NATIVE_TEXT_TYPES, native_text_body_lines, original_text_line_offset
+from app_core.models import AgentRun, DerivedRepresentation, SessionCitationProjection, SessionEvent
 from app_core.session_event import citation_snapshot
-from app_core.shared_materials import visible_citations
+from app_core.shared_materials import is_shared_citation, visible_citations_with_shared_owners
 from app_core.workspace_access import workspace_membership_for
 
 from .response_schema import CitationEnvelope, CitationSnapshotResponse, TranscriptCitationsResponse, COMMON_ERROR_RESPONSES
@@ -62,7 +63,8 @@ def transcript_citations(request, response: HttpResponse, session_id: str):
     auth=usage_auth("sessions:read"),
     response={200: CitationEnvelope} | COMMON_ERROR_RESPONSES,
 )
-def citation_detail(request, citation_id: str):
+def citation_detail(request, response: HttpResponse, citation_id: str):
+    response["Cache-Control"] = "no-store"
     try:
         citation = SessionCitationProjection.objects.select_related("agent_run").get(
             citationId=citation_id,
@@ -73,8 +75,10 @@ def citation_detail(request, citation_id: str):
         return Status(404, {"error": "citation_not_found"})
     if workspace_membership_for(request.user, citation.workspace_id) is None:
         return Status(404, {"error": "citation_not_found"})
-    if not visible_citations(citation.agent_run, [citation]):
+    visible = next(visible_citations_with_shared_owners(citation.agent_run, [citation]), None)
+    if visible is None:
         return Status(404, {"error": "citation_not_found"})
+    citation, shared_owner = visible
     download_path = {
         "sourceObject": "source-objects",
         "userLibraryObject": "library",
@@ -82,16 +86,35 @@ def citation_detail(request, citation_id: str):
     }.get(citation.ownerKind)
     if download_path is None:
         return Status(409, {"error": "citation_owner_kind_invalid"})
+    locator = citation.locator
+    if (is_shared_citation(citation) and shared_owner.contentType in NATIVE_TEXT_TYPES
+            and citation.representationId and locator.get("kind") == "textSpan"):
+        representation = DerivedRepresentation.objects.filter(
+            representationId=citation.representationId, ownerKind=citation.ownerKind,
+            ownerId=citation.ownerRef, ownerContentGeneration=citation.ownerGeneration,
+            ownerSha256=citation.ownerSha256, processingSpecification_id=citation.specDigest,
+        ).values_list("manifest", flat=True).first()
+        if representation is None:
+            return Status(404, {"error": "citation_representation_not_available"})
+        lines = native_text_body_lines(representation, locator)
+        if lines is not None:
+            try:
+                line_offset = original_text_line_offset(shared_owner.storageKey)
+            except (FileNotFoundError, UnicodeDecodeError):
+                return Status(404, {"error": "citation_source_not_available"})
+            # This is the original preview's locator, not the stored evidence's
+            # byte range in the canonical representation.
+            locator = {"startLine": lines[0] + line_offset, "endLine": lines[1] + line_offset}
     return {
         "citation": {
             "citationId": citation.citationId,
             "inputRef": citation.inputRef,
             "displayName": citation.displayName,
             "evidenceKind": citation.evidenceKind,
-            "locator": citation.locator,
+            "locator": locator,
             "sourceUrl": f"/api/citations/{citation.citationId}",
             "previewUrl": f"/api/citations/{citation.citationId}/preview",
             "downloadUrl": f"/api/{download_path}/{citation.ownerRef}/download",
-            "originLabel": "库",
+            "originLabel": shared_owner.source.name if is_shared_citation(citation) else "库",
         }
     }

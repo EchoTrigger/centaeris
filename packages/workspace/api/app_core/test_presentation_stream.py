@@ -350,13 +350,17 @@ class PresentationStreamTests(SimpleTestCase):
     async def test_idle_revocation_closes_without_a_display_change_or_notification(self):
         permitted = True
         self.loader.authorized.side_effect = lambda: permitted
-        source = stream_presentation(self.scope, self.loader, heartbeat_seconds=.002,
-                                     authority_seconds=.01, read_timeout_seconds=.1)
+        source = stream_presentation(self.scope, self.loader)
         try:
-            await self.until(source, lambda item, _frame: item["kind"] == "viewRevision")
-            checks = self.loader.authorized.await_count
-            permitted = False
-            async with asyncio.timeout(.2):
+            async with asyncio.timeout(15):
+                async for frame in source:
+                    if not frame.startswith(":") and data(frame)["kind"] == "viewRevision":
+                        break
+                else:
+                    self.fail("stream closed before the initial view revision")
+
+                checks = self.loader.authorized.await_count
+                permitted = False
                 remaining = [frame async for frame in source]
             self.assertTrue(all(frame.startswith(":") for frame in remaining))
             self.assertGreater(self.loader.authorized.await_count, checks)

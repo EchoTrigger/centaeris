@@ -168,7 +168,7 @@ test('mobile workspace menu opens Settings and restores the conversation on retu
 });
 
 
-test('Recently Deleted confirmation retains borderless styling and keyboard focus on a dark mobile viewport', async () => {
+test('mobile drawer restores its scroll and disclosure across navigation', async () => {
   const profile = await mkdtemp(join(tmpdir(), 'centaeris-navigation-'));
   const server = await createServer({ root:fileURLToPath(new URL('../..',import.meta.url)),server:{port:0,strictPort:false,host:'127.0.0.1'} });
   try {
@@ -201,27 +201,54 @@ test('Recently Deleted confirmation retains borderless styling and keyboard focu
         assert.equal(await evaluate("document.querySelector('.workspaceSidebarToggle').getAttribute('aria-expanded')"),'true');
         await send('Emulation.setDeviceMetricsOverride',{width:390,height:844,deviceScaleFactor:1,mobile:false});
         await waitFor(()=>evaluate("Boolean(document.querySelector('.workspaceDrawer')) && !document.querySelector('.workspaceDrawer').open"),'compact drawer remains closed');
-        await evaluate('sessionNavigationFixture.trash()');
-        await waitFor(()=>evaluate("Boolean(document.querySelector('[aria-label=\"Permanently delete Deleted material\"]'))"),'deleted material action');
-        await evaluate(`(() => { window.purgeOpener=document.querySelector('[aria-label="Permanently delete Deleted material"]'); purgeOpener.focus(); })()`);
-        await press('Enter');
-        await waitFor(()=>evaluate("Boolean(document.querySelector('[role=\"dialog\"]'))"),'mobile deletion confirmation');
-        const result=await evaluate(`(() => { const panel=document.querySelector('[role="dialog"]'),style=getComputedStyle(panel),bounds=panel.getBoundingClientRect(); return {
-          theme:document.documentElement.dataset.theme,focused:panel.contains(document.activeElement),fits:bounds.left>=0&&bounds.right<=innerWidth,
-          borders:[style.borderTopWidth,style.borderRightWidth,style.borderBottomWidth,style.borderLeftWidth]}; })()`);
-        assert.equal(result.theme,'dark'); assert.equal(result.focused,true); assert.equal(result.fits,true);
-        assert.ok(result.borders.every(width=>width==='0px'));
-        if(process.env.NAVIGATION_SCREENSHOT_PATH){const shot=await send('Page.captureScreenshot',{format:'png',captureBeyondViewport:false});
-          await writeFile(process.env.NAVIGATION_SCREENSHOT_PATH,Buffer.from(shot.data,'base64'));}
-        await press('Escape');
-        await waitFor(()=>evaluate("!document.querySelector('[role=\"dialog\"]')"),'mobile cancellation');
-        assert.equal(await evaluate('document.activeElement===purgeOpener'),true);
-        assert.deepEqual(await evaluate('sessionNavigationFixture.failures'),[]);
+        assert.deepEqual(await evaluate('sessionNavigationFixture.failures'), []);
       });
   } finally {
-    await server.close();const actual=await realpath(profile);
-    assert.equal(dirname(actual),await realpath(tmpdir()));assert.ok(basename(actual).startsWith('centaeris-navigation-'));
-    await rm(actual,{recursive:true,force:true});
+    await server.close(); const actual = await realpath(profile);
+    assert.equal(dirname(actual), await realpath(tmpdir())); assert.ok(basename(actual).startsWith('centaeris-navigation-'));
+    await rm(actual, { recursive: true, force: true });
+  }
+});
+
+
+test('Recently Deleted shows both item kinds and keeps keyboard focus on a dark mobile viewport', async () => {
+  const profile = await mkdtemp(join(tmpdir(), 'centaeris-navigation-'));
+  const server = await createServer({ root: fileURLToPath(new URL('../..', import.meta.url)), server: { port: 0, strictPort: false, host: '127.0.0.1' } });
+  try {
+    await server.listen();
+    const url = `${server.resolvedUrls.local[0]}tests/browser/session-navigation-continuity.html?${new URLSearchParams({ theme: 'dark', route: '/w/workspace/settings/archive?view=deleted' })}`;
+    await runBrowser(url, { width: 390, height: 844, theme: 'dark', reduced: true }, profile, async ({ evaluate, press, send }) => {
+      await waitFor(() => evaluate("Boolean(document.querySelector('[aria-label=\"Restore Deleted shared library\"]'))"), 'shared library in the same list');
+      assert.equal(await evaluate("document.querySelector('.shTrashPage nav')"), null);
+      assert.ok(await evaluate("[...document.querySelectorAll('.shTrashRow')].every(row => row.getBoundingClientRect().right <= innerWidth)"));
+      for (const title of ['Deleted material', 'Deleted shared library']) {
+        const selector = `[aria-label="Permanently delete ${title}"]`;
+        await waitFor(() => evaluate(`Boolean(document.querySelector(${JSON.stringify(selector)}))`), `delete action for ${title}`);
+        await evaluate(`(() => { window.purgeOpener = document.querySelector(${JSON.stringify(selector)}); purgeOpener.focus(); })()`);
+        await press('Enter');
+        await waitFor(() => evaluate("Boolean(document.querySelector('[role=\"dialog\"]'))"), 'mobile deletion confirmation');
+        const result = await evaluate(`(() => {
+          const panel = document.querySelector('[role="dialog"]');
+          const style = getComputedStyle(panel), bounds = panel.getBoundingClientRect();
+          return { theme: document.documentElement.dataset.theme, focused: panel.contains(document.activeElement),
+            fits: bounds.left >= 0 && bounds.right <= innerWidth,
+            borders: [style.borderTopWidth, style.borderRightWidth, style.borderBottomWidth, style.borderLeftWidth] }; })()`);
+        assert.equal(result.theme, 'dark'); assert.equal(result.focused, true); assert.equal(result.fits, true);
+        assert.ok(result.borders.every(width => width === '0px'));
+        if (process.env.NAVIGATION_SCREENSHOT_PATH) {
+          const shot = await send('Page.captureScreenshot', { format: 'png', captureBeyondViewport: false });
+          await writeFile(process.env.NAVIGATION_SCREENSHOT_PATH, Buffer.from(shot.data, 'base64'));
+        }
+        await press('Escape');
+        await waitFor(() => evaluate("!document.querySelector('[role=\"dialog\"]')"), 'mobile cancellation');
+        assert.equal(await evaluate('document.activeElement === purgeOpener'), true);
+      }
+      assert.deepEqual(await evaluate('sessionNavigationFixture.failures'), []);
+    });
+  } finally {
+    await server.close(); const actual = await realpath(profile);
+    assert.equal(dirname(actual), await realpath(tmpdir())); assert.ok(basename(actual).startsWith('centaeris-navigation-'));
+    await rm(actual, { recursive: true, force: true });
   }
 });
 
@@ -368,7 +395,7 @@ test('navigation groups keep favorites between personal and workspace entries an
       await evaluate('sessionNavigationFixture.task()');
       await waitFor(() => evaluate("Boolean(document.querySelector('.workPrototype'))"), 'work page');
       const labels = await evaluate("Array.from(document.querySelector('.workPrimaryNav').querySelectorAll('a,.shNavGroupToggle')).map(el=>el.textContent.trim())");
-      assert.deepEqual(labels, ['Inbox', 'My issues', 'Reviews', 'Agent', 'Space', 'Plugins', 'Favorites', 'Conversation 4', 'Your teams', 'Home', 'Issues', 'Projects', 'Views']);
+      assert.deepEqual(labels, ['Inbox', 'My issues', 'Reviews', 'Agent', 'Library', 'Plugins', 'Favorites', 'Conversation 4', 'Your teams', 'Home', 'Issues', 'Projects', 'Views']);
       assert(await evaluate("(() => {const nav=document.querySelector('.workPrimaryNav'); return nav.scrollWidth <= nav.clientWidth;})()"), 'long favorite titles fit the navigation');
       const favoriteVisible = () => evaluate("(() => {const content=document.querySelector('.shFavorites .shNavGroupContent');return Boolean(content && content.getAttribute('aria-hidden')==='false' && content.getBoundingClientRect().height>0);})()");
       assert(await favoriteVisible());

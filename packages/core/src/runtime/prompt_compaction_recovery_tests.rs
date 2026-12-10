@@ -1,4 +1,5 @@
 use super::*;
+use crate::model::prepared_prompt::{ModelMessageRoleV1, ModelMessageV1};
 use crate::session::{restore_runtime_snapshot_from_session_records, SessionLogRecord};
 
 fn recovery_tool_facts(session: &SessionStateSnapshot, run: &str) -> Vec<SessionLogRecord> {
@@ -1021,10 +1022,35 @@ async fn query_loop_manual_compaction_preserves_its_bool_contract_without_automa
 }
 
 #[tokio::test]
-async fn recovered_compacted_user_replay_keeps_shared_context_beside_its_original() {
-    struct RunReplayDriver;
+async fn compaction_rebuilds_ordered_host_messages_against_the_new_context() {
+    struct RunReplayDriver {
+        context: &'static str,
+        projections: Mutex<Vec<Vec<String>>>,
+    }
 
     impl AsyncGenerateDriver for RunReplayDriver {
+        fn prepare_main_messages(
+            &self,
+            messages: &[ModelMessageV1],
+        ) -> Result<Option<Vec<ModelMessageV1>>, String> {
+            self.projections.lock().unwrap().push(
+                messages
+                    .iter()
+                    .map(|message| message.message_id.clone())
+                    .collect(),
+            );
+            let mut messages = messages.to_vec();
+            messages.push(ModelMessageV1 {
+                message_id: "example-request-context".into(),
+                role: ModelMessageRoleV1::User,
+                content: self.context.into(),
+                tool_calls: Vec::new(),
+                tool_call_id: None,
+                reasoning_content: None,
+            });
+            Ok(Some(messages))
+        }
+
         fn durable_agent_run_id(&self) -> Option<&str> {
             Some("current-run")
         }
@@ -1046,7 +1072,7 @@ async fn recovered_compacted_user_replay_keeps_shared_context_beside_its_origina
 
     let (session_id, run, turn) = ("replayed-material", "current-run", "initial-turn");
     let user = "Repeat exactly this question.";
-    let context = "Source selected for the current opening question.";
+    let context = "Context appended to the model request.";
     let mut records = crate::session::started_agent_run_records(
         session_id,
         "earlier-turn",
@@ -1105,12 +1131,10 @@ async fn recovered_compacted_user_replay_keeps_shared_context_beside_its_origina
     manager.save_session(&session).unwrap();
 
     let mut config = large_context_compaction_config();
-    config.run_user_message_context = Some(RunUserMessageContext::new(
-        session_id.into(),
-        run.into(),
-        turn.into(),
-        context.into(),
-    ));
+    let driver = RunReplayDriver {
+        context,
+        projections: Mutex::new(Vec::new()),
+    };
     let engine = AgentRuntime::new_for_test(store, config.clone());
     let mut continuation = TurnInput::ToolContinuation {
         objective: "continue".into(),
@@ -1124,7 +1148,7 @@ async fn recovered_compacted_user_replay_keeps_shared_context_beside_its_origina
             PromptCompactionScopeV1::main(),
             None,
             None,
-            &RunReplayDriver,
+            &driver,
             None,
         )
         .await
@@ -1154,8 +1178,14 @@ async fn recovered_compacted_user_replay_keeps_shared_context_beside_its_origina
         .iter()
         .position(|message| message.message_id == current_replay)
         .unwrap();
-    assert_eq!(messages[current - 1].content, context);
     assert_eq!(messages[current].content, user);
+    assert_eq!(messages.last().unwrap().content, context);
+    let projections = driver.projections.into_inner().unwrap();
+    let [initial, rebuilt] = projections.as_slice() else {
+        panic!("expected initial and post-compaction projections");
+    };
+    assert!(initial.iter().any(|id| id == "message:initial-turn:user"));
+    assert!(rebuilt.iter().any(|id| id == current_replay));
     let request = ModelClientRequest {
         session_id: prepared.session_id.clone(),
         turn_id: prepared.turn_id.clone(),
@@ -1168,7 +1198,7 @@ async fn recovered_compacted_user_replay_keeps_shared_context_beside_its_origina
         prepared_prompt: prepared.prepared_prompt,
         session_config: ModelSessionConfig::default(),
     };
-    let started = ModelRequestStartedV1::from_request(
+    let mut started = ModelRequestStartedV1::from_request(
         ModelRequestPurposeV1::Main,
         &request,
         prepared.observations,
@@ -1179,6 +1209,7 @@ async fn recovered_compacted_user_replay_keeps_shared_context_beside_its_origina
             .unwrap(),
     )
     .unwrap();
+    started.request_only_message_ids = prepared.request_only_message_ids;
     records.extend(canonical_model_request_started_records(run, &started, 100).unwrap());
     let recovered =
         crate::session::recovery::recover_session_records(session_id, &records).unwrap();
@@ -1202,7 +1233,7 @@ async fn recovered_compacted_user_replay_keeps_shared_context_beside_its_origina
             PromptCompactionScopeV1::main(),
             None,
             None,
-            &RunReplayDriver,
+            &TestPromptCompactionAsyncDriver,
             None,
         )
         .await
@@ -1212,13 +1243,6 @@ async fn recovered_compacted_user_replay_keeps_shared_context_beside_its_origina
         .iter()
         .position(|message| message.message_id == current_replay)
         .unwrap();
-    assert_eq!(messages[current - 1].content, context);
     assert_eq!(messages[current].content, user);
-    assert_eq!(
-        messages
-            .iter()
-            .filter(|message| message.content == context)
-            .count(),
-        1
-    );
+    assert!(messages.iter().all(|message| message.content != context));
 }

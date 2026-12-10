@@ -11,7 +11,7 @@ from django.test import LiveServerTestCase, override_settings
 
 from . import runtime_client
 from .agent_run_authorization_factory import create_agent_run_authorization
-from .models import AgentRun, Session
+from .models import AgentRun, RunMaterialScope, Session, Source
 from .model_adapter.common import zero_usage
 from .test_environment_runtime_fixture import EnvironmentRuntimeFixture
 
@@ -125,6 +125,11 @@ class NativeLifecycleRuntimeTests(EnvironmentRuntimeFixture, LiveServerTestCase)
             self.assertEqual(repeated.status_code, 200, repeated.content)
 
     def test_native_parallel_children_keep_parent_authority_through_partial_completion(self):
+        selected = Source.objects.create(
+            workspace=self.workspace, sourceType="fileTree", name="Fixture selected source",
+            status="ready", createdBy=self.user,
+        )
+        RunMaterialScope.objects.filter(agent_run=self.run).update(shared_source_ids=[selected.pk])
         entered = [threading.Event() for _ in range(3)]
         release = [threading.Event() for _ in range(3)]
         lock = threading.Lock()
@@ -142,12 +147,14 @@ class NativeLifecycleRuntimeTests(EnvironmentRuntimeFixture, LiveServerTestCase)
             for index in range(3):
                 if f"Objective: native-child-{index}" not in user_content:
                     continue
+                self.assertNotIn(selected.name, user_content)
                 with lock:
                     child_requests[index] += 1
                 entered[index].set()
                 if not release[index].wait(20):
                     raise RuntimeError(f"native child {index} was not released")
                 return {"text": f"native-child-result-{index}", "toolCalls": [], "usage": zero_usage()}
+            self.assertEqual(sum(selected.name in item["content"] for item in messages), 1)
             with lock:
                 parent_requests += 1
                 turn = parent_requests
@@ -258,6 +265,13 @@ class NativeLifecycleRuntimeTests(EnvironmentRuntimeFixture, LiveServerTestCase)
             ]).values_list("payload", flat=True))
             self.assertEqual(self.run.status, "completed", f"terminal={terminal!r}; {diagnostics()}")
             self.assertEqual(parent_requests, 2)
+            requests = list(self.run.events.filter(
+                payload__type="model_request_started", payload__payload__purpose="main",
+            ).order_by("sequence").values_list("payload__payload", flat=True))
+            self.assertEqual(len(requests), 2)
+            included = requests[0]["requestOnlyMessageIds"]
+            self.assertEqual(len(included), 1)
+            self.assertEqual(requests[1]["requestOnlyMessageIds"], included)
             self.assert_lifecycle_cleanup(self.run)
 
     def test_native_default_writable_children_return_every_result(self):

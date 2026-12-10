@@ -4,15 +4,15 @@ import { FrontendProvider } from '@centaeris/ui/provider';
 import { configureApi } from '../../src/api';
 import { i18n } from '../../src/i18n';
 import WorkspaceChatLayout from '../../src/routes/WorkspaceHomeRoute';
-import { RecentlyDeleted } from '../../src/routes/RecentlyDeleted';
 import WorkPrototypeRoute from '../../src/work/WorkPrototypeRoute';
 import SettingsRoute from '../../src/routes/SettingsRoute';
 import '../../src/globals.css';
 
 // Actual route, sidebar, transcript and transport; only the HTTP server is synthetic.
 configureApi({ apiBaseUrl: location.origin });
-document.documentElement.dataset.theme = new URLSearchParams(location.search).get('theme') ?? 'light';
-await i18n.changeLanguage('en');
+const fixtureParams = new URLSearchParams(location.search);
+document.documentElement.dataset.theme = fixtureParams.get('theme') ?? 'light';
+await i18n.changeLanguage(fixtureParams.get('language') ?? 'en');
 const workspace = {
   id: 'workspace', name: 'Navigation fixture', role: 'owner', avatarUrl: null,
   navigationItems: ['inbox', 'myIssues', 'reviews', 'agent', 'library', 'extensions', 'favorites', 'teamHome', 'teamIssues', 'teamProjects', 'teamViews'],
@@ -56,9 +56,15 @@ window.fetch = async (input, options) => {
   if (url.pathname.endsWith('/active-agent-run')) return Response.json({ schema: 'workspace.transcript.active_agent_run.v1', sessionId: url.pathname.split('/')[3], agentRun: null, pendingSupplements: [] });
   if (url.pathname.endsWith('/turn-metadata')) return Response.json({ turns: [] });
   if (url.pathname.endsWith('/context-usage')) return Response.json({ schema: 'session.context_usage.v1', sessionId: url.pathname.split('/')[3], contextUsage: null });
-  if (url.pathname === '/api/workspaces/workspace/trash') return Response.json({ items: [{ id: 'material', title: 'Deleted material',
-    deletedAt: '2026-11-06T00:00:00Z', location: { label: 'Personal Library' }, deletedBy: { email: user.email } }],
-    hasMore: false, nextCursor: null, filterOptions: { locations: [], deletedBy: [] } });
+  if (url.pathname === '/api/workspaces/workspace/trash') {
+    const deletedAt = new Date(Date.now() - 86_400_000).toISOString();
+    const expiresAt = new Date(Date.now() + 29 * 86_400_000).toISOString();
+    return Response.json({ items: [
+      { id: 'material', kind: 'library', title: 'Deleted material', deletedAt, expiresAt,
+        location: { kind: 'libraryRoot', id: null, scope: 'privateLibrary', label: 'Personal Library' }, deletedBy: { userId: user.id, email: user.email } },
+      { id: 'shared', kind: 'source', title: 'Deleted shared library', deletedAt, expiresAt },
+    ], hasMore: false, nextCursor: null, filterOptions: { locations: [], deletedBy: [] } });
+  }
   const session = rows.find(row => url.pathname === `/api/sessions/${row.id}`);
   if (session) return Response.json({ session });
   throw new Error(`Unexpected continuity request: ${url.pathname}`);
@@ -69,7 +75,7 @@ const router = createMemoryRouter([{ id: 'authenticated', loader: () => ({ user 
   children: [{ path: 'work/*', element: <WorkPrototypeRoute /> }, { path: 'sessions/:sessionId', element: null }, { path: 'app', element: null },
     { path: 'library', element: <h1>Navigation library</h1> },
     { path: 'settings/preferences', Component: SettingsRoute }, { path: 'reports', element: <main data-report-page><input aria-label="Report filter" defaultValue="Keep this filter" /></main> },
-    { path: 'settings/archive', element: <RecentlyDeleted workspace={workspace} /> }],
+    { path: 'settings/archive', Component: SettingsRoute }],
 }] }], { initialEntries: [new URLSearchParams(location.search).get('route') || '/w/workspace/sessions/session-4'] });
 
 function send(id: string, kind: string, body: object, cursor?: string) {

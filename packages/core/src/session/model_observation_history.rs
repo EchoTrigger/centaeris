@@ -5,7 +5,6 @@ use super::{SessionLogRecord, SessionStateSnapshot};
 use crate::model::prepared_prompt::ModelMessageRoleV1;
 use crate::runtime::context_window::is_reliable_tool_chain_user_anchor;
 use crate::runtime::ModelObservationV1;
-use crate::runtime::RunUserMessageContext;
 use crate::tool::ModelToolChoice;
 use serde::Deserialize;
 use serde_json::Value;
@@ -40,10 +39,26 @@ pub(crate) fn retire_snapshot_state(snapshot: &mut SessionStateSnapshot) -> Resu
 
 pub(super) struct DecodedRequest {
     pub(super) observations: Vec<ModelObservationV1>,
+    request_only_message_ids: HashSet<String>,
     pub(super) restored_user_context: Option<PreparedUserContext>,
 }
 
+impl DecodedRequest {
+    pub(super) fn into_history_observations(mut self) -> Vec<ModelObservationV1> {
+        self.observations.retain(|observation| {
+            let message_id = match observation {
+                ModelObservationV1::ContextMessage { message } => &message.message_id,
+                ModelObservationV1::InputImage { image } => &image.message_id,
+                _ => return true,
+            };
+            !self.request_only_message_ids.contains(message_id)
+        });
+        self.observations
+    }
+}
+
 pub(super) fn decode_request(event: &SessionLogRecord) -> Result<DecodedRequest, String> {
+    let request_only_message_ids = decode_request_only_message_ids(event)?;
     let observations = event.payload["observations"].as_array().ok_or_else(|| {
         format!(
             "session.event.v1 {} payload.observations must be an array",
@@ -92,9 +107,7 @@ pub(super) fn decode_request(event: &SessionLogRecord) -> Result<DecodedRequest,
                         .find_map(|observation| match observation {
                             ModelObservationV1::ContextMessage { message }
                                 if message.role == ModelMessageRoleV1::User
-                                    && !RunUserMessageContext::is_context_message_id(
-                                        &message.message_id,
-                                    ) =>
+                                    && !request_only_message_ids.contains(&message.message_id) =>
                             {
                                 Some(PreparedUserContext {
                                     message_id: message.message_id.clone(),
@@ -108,10 +121,60 @@ pub(super) fn decode_request(event: &SessionLogRecord) -> Result<DecodedRequest,
             converted.push(decode(value, event)?);
         }
     }
+    if !request_only_message_ids.is_empty() {
+        let mut unobserved = request_only_message_ids.iter().collect::<HashSet<_>>();
+        for message in converted
+            .iter()
+            .filter_map(|observation| match observation {
+                ModelObservationV1::ContextMessage { message } => Some(message),
+                _ => None,
+            })
+        {
+            if request_only_message_ids.contains(&message.message_id)
+                && !unobserved.remove(&message.message_id)
+            {
+                return Err(request_only_message_ids_error(event));
+            }
+        }
+        if !unobserved.is_empty() {
+            return Err(request_only_message_ids_error(event));
+        }
+    }
     Ok(DecodedRequest {
         observations: converted,
+        request_only_message_ids,
         restored_user_context,
     })
+}
+
+fn decode_request_only_message_ids(event: &SessionLogRecord) -> Result<HashSet<String>, String> {
+    let mut seen = HashSet::new();
+    let Some(ids) = event.payload.get("requestOnlyMessageIds") else {
+        return Ok(seen);
+    };
+    let ids = ids
+        .as_array()
+        .ok_or_else(|| request_only_message_ids_error(event))?;
+    if !ids.is_empty() && event.payload["purpose"] != "main" {
+        return Err(request_only_message_ids_error(event));
+    }
+    for id in ids {
+        let id = id
+            .as_str()
+            .filter(|id| !id.trim().is_empty())
+            .ok_or_else(|| request_only_message_ids_error(event))?;
+        if !seen.insert(id.to_owned()) {
+            return Err(request_only_message_ids_error(event));
+        }
+    }
+    Ok(seen)
+}
+
+fn request_only_message_ids_error(event: &SessionLogRecord) -> String {
+    format!(
+        "session.event.v1 {} payload.requestOnlyMessageIds is invalid",
+        event.event_id
+    )
 }
 
 fn kind(value: &Value) -> Option<&str> {

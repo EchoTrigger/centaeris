@@ -41,7 +41,6 @@
 .shWsMenuPositioner { z-index: 65; }
 .shWsMenuPopover { width: min(calc(var(--workspace-sidebar-width) - 20px), calc(100vw - 20px)); padding: 4px; border:0; border-radius: 7px; background:var(--surface-raised); box-shadow:var(--workspace-floating-shadow); font-size: 14px; outline: none; }
 .shWsMenuItem { display: flex; width: 100%; min-height: 30px; align-items: center; gap: 9px; padding: 0 8px; border: 0; border-radius: 6px; background: transparent; color: var(--on-surface); font: inherit; text-align: left; text-decoration: none; cursor: pointer; }
-.shWsMenuItem[data-highlighted], .shWsMenuItem[data-popup-open] { outline: 1px solid var(--outline); font-weight: 500; }
 .shWsMenuItem[data-disabled] { opacity: .55; cursor: default; }
 .shWsMenuSwitch { justify-content: space-between; }
 .shWsMenuSwitch > svg { width: 13px; flex: none; color: var(--process-text); }
@@ -77,7 +76,7 @@
 .shSearchButton { width: 29px; flex: none; padding: 0; }
 .shSearchButton:hover, .shSearchButton[aria-pressed="true"] { color: var(--on-surface); }
 .shSearchButton svg { width: 15px; height: 15px; stroke-width: 1.7; }
-.shWsButton:focus-visible, .shPrimaryNav .shRow:focus-visible { outline-offset: -2px; }
+.shWsButton:focus-visible { outline-offset: -2px; }
 
 .shScroll { min-height: 0; flex: 1; overflow-y: auto; padding: 8px; scrollbar-width: thin; }
 .shSection { margin-top: 13px; }
@@ -175,11 +174,7 @@
 .shNavGap { height: 18px; }
 .shDivider { height: 1px; margin: 10px 6px; background: color-mix(in srgb, var(--on-surface) 6%, transparent); }
 .shPrimaryNav { display: grid; gap: var(--workspace-list-row-gap); flex: none; margin: 0 10px 12px; }
-.shPrimaryNav .shRow { min-height: var(--navigation-row-height); color: var(--process-text); font-weight: var(--navigation-font-weight); }
-.shPrimaryNav .shRow > svg { width: var(--navigation-icon-size); height: var(--navigation-icon-size); stroke-width: var(--navigation-icon-stroke); }
-.shPrimaryNav .shRow:hover, .shPrimaryNav .shRow[aria-current="page"], .shPrimaryNav .shRow[aria-expanded="true"] { color: var(--on-surface); }
-.shPrimaryNav .shRow[aria-expanded="true"], .shSearchButton[aria-pressed="true"], .shSearchFilters button[aria-pressed="true"], .shSearchResults button[aria-selected="true"] { font-weight: var(--navigation-selected-weight); }
-.shRow.isActive, .shRow[aria-current="page"] { font-weight: var(--navigation-selected-weight); }
+.shSearchButton[aria-pressed="true"], .shSearchFilters button[aria-pressed="true"], .shSearchResults button[aria-selected="true"] { font-weight: var(--navigation-selected-weight); }
 .workPrimaryNav { min-height:0; flex:1; grid-template-columns:minmax(0,1fr); overflow-y:auto; align-content:start; gap:0; }
 .shNavGroup { display:grid; min-width:0; gap:var(--workspace-list-row-gap); }
 .shTeams { min-width:0; margin-top:18px; }
@@ -276,8 +271,8 @@
 }
 .shQuickAction:hover { color: var(--on-surface); }
 .shQuickAction svg { width: 15px; color: var(--process-text); }
-.workspaceComposer.shComposerHero { min-height: 108px; padding: 12px; }
-.workspaceComposer.shComposerHero textarea { min-height: 54px; font-size: 15px; }
+.workspaceComposer.shComposerHero { min-height: 108px; padding-block: 12px; }
+.workspaceComposer.shComposerHero textarea { min-height: 54px; }
 
 .workspaceSearchPanel { display: flex; min-width: 0; min-height: 0; flex-direction: column; overflow: hidden; background: var(--surface-color); }
 .workspaceWorkbench.isSearching::before { visibility: hidden; }
@@ -514,6 +509,7 @@
 .shWorkspaceRowMenu > summary svg { width: 15px; }
 .shWorkspaceRowMenu > div { position: absolute; z-index: 10; top: calc(var(--control-height-compact) + 2px); right: 0; width: 150px; padding: 5px; border:0; border-radius: 8px; background:var(--surface-raised); box-shadow:var(--workspace-floating-shadow); }
 .shWorkspaceRowMenu button { display: block; width: 100%; min-height: var(--control-height-compact); border: 0; border-radius: 5px; background: transparent; color: var(--on-surface); padding: 0 8px; font-size: 13px; text-align: left; }
+.shWorkspaceRowMenu button:hover:not(:disabled) { background: var(--web-menu-hover); }
 .shWorkspaceRowMenu button.isDanger { color: var(--danger); }
 .shWorkspaceInvitationRow { display: grid; min-height: 62px; grid-template-columns: minmax(0, 1fr) 86px 132px auto; align-items: center; gap: 12px; padding: 8px 0; color: var(--process-text); font-size: 12px; }
 .shWorkspaceInvitationRow > small { color: var(--process-text); }
@@ -622,7 +618,6 @@
 .shTrashChild a { display: grid; min-width: 0; flex: 1; color: var(--on-surface); text-decoration: none; }
 .shTrashChild small { color: var(--process-text); }
 .shTrashChildren > p { margin: 0; padding: 10px 4px; color: var(--process-text); }
-.shTrashRetry, .shTrashSentinel button { justify-self: start; border: 0; background: transparent; color: var(--primary-color); padding: 12px 4px; }
 .shTrashSentinel { display: flex; min-height: 28px; align-items: center; justify-content: center; }
 .shTrashSentinel svg { width: 13px; }
 .shTrashAllEmpty { display: grid; min-height: 96px; place-content: center; justify-items: center; gap: 8px; padding: 16px 12px; color: var(--process-text); }
@@ -654,9 +649,9 @@
   .shSidebar .shScroll { display: none; }
   .workspaceDrawer { position: fixed; inset: 0 auto 0 0; width: min(300px, calc(100% - 40px)); max-width: none; height: 100dvh; max-height: none; margin: 0; padding: 0; border: 0; background: var(--workspace-rail); color: var(--on-surface); overflow: visible; }
   .workspaceDrawer::backdrop { background: rgb(0 0 0 / 32%); }
-  .workspaceDrawer .shSidebar { display: flex; width: 100%; height: 100%; }
+  .workspaceDrawer .shSidebar { display: flex; width: 100%; height: 100%; align-items: stretch; padding-inline: 10px; }
   .workspaceDrawer .shWs { margin-top: max(16px, env(safe-area-inset-top)); }
-  .workspaceDrawer .shPrimaryNav { display: grid; margin: 4px 1px; }
+  .workspaceDrawer .shPrimaryNav { display: grid; margin: 4px 0; }
   .workspaceDrawer .workPrimaryNav { align-content:start; gap:0; }
   .workspaceDrawer .shNavGroup { display:grid; }
   .workspaceDrawer .shTeams { min-width:0; margin-top:18px; }

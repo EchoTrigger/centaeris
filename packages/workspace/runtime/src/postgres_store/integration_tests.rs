@@ -4499,6 +4499,62 @@ fn exercise_model_request_storage(include_growth: bool) {
         .all(|record| record.event_type != SessionRecordType::ModelRequestStarted));
 
     if !include_growth {
+        let turn: String = audit.query_one(
+            "SELECT payload->>'turnId' FROM public.app_core_sessionevent WHERE session_id=$1 AND sequence=1",
+            &[&session_id],
+        ).expect("load authoritative historical opening").get(0);
+        let legacy_id = crate::source_reconstruction::legacy_material_message_id(
+            session_id,
+            agent_run_id,
+            &turn,
+        );
+        let mut historical = second.event.payload["observations"].clone();
+        historical[1]["message"]["messageId"] = serde_json::json!(&legacy_id);
+        audit
+            .execute(
+                "UPDATE public.app_core_sessionevent SET payload=jsonb_set(payload, \
+             '{payload,observations}', $2::text::jsonb) WHERE session_id=$1 AND sequence=4",
+                &[&session_id, &historical.to_string()],
+            )
+            .expect("restore historical inline storage shape");
+        let restored = crate::load_recovery_session_state(&store, session_id, 4)
+            .expect("recover from inline observations");
+        assert!(restored
+            .snapshot
+            .messages
+            .iter()
+            .all(|message| message.message_id != legacy_id));
+        let raw: String = audit.query_one(
+            "SELECT (payload#>'{payload,observations}')::text FROM public.app_core_sessionevent \
+             WHERE session_id=$1 AND sequence=4",
+            &[&session_id],
+        ).expect("read unchanged inline historical evidence").get(0);
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&raw).unwrap(),
+            historical
+        );
+
+        let cold = PostgresRuntimeStore::new(&url).expect("restart Postgres store");
+        let cold_log = cold.session_log(
+            "workspace_model_request".to_string(),
+            session_id.to_string(),
+            "dedup".to_string(),
+        );
+        let next = request(5, "request_3", "context_3");
+        runtime
+            .block_on(cold_log.append_session_records(agent_run_id, std::slice::from_ref(&next)))
+            .expect("cold append starts a new CAS chain after the inline request");
+        let parent: Option<String> = audit
+            .query_one(
+                "SELECT m.parent_digest FROM runtime.model_observation_manifests m \
+             JOIN public.app_core_sessionevent e ON m.session_id=e.session_id \
+             AND m.manifest_digest=e.payload#>>'{payload,observations,manifestDigest}' \
+             WHERE e.session_id=$1 AND e.sequence=5",
+                &[&session_id],
+            )
+            .expect("load fresh manifest parent")
+            .get(0);
+        assert_eq!(parent, None);
         return;
     }
 
@@ -4542,6 +4598,7 @@ fn exercise_model_request_storage(include_growth: bool) {
             "unused",
         );
         latest.event.payload["observations"] = serde_json::json!(observations);
+        latest.event.payload["requestOnlyMessageIds"] = serde_json::json!([]);
         runtime
             .block_on(
                 session_log.append_session_records(agent_run_id, std::slice::from_ref(&latest)),

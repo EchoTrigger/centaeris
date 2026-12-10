@@ -1397,6 +1397,7 @@ fn empty_agent_composition_environment(
     let digest = crate::extension::composition::empty_composition_digest("test").expect("digest");
     crate::extension::composition::AgentCompositionEnvironmentV1 {
         tool_contracts: vec![],
+        bash_environment: None,
         skill_catalog_digest: digest.clone(),
         plugin_activation_digest: digest.clone(),
         hook_composition_digest: digest.clone(),
@@ -2617,6 +2618,7 @@ async fn failed_stream_retracts_tentative_content_before_runtime_error() {
     };
     let driver = ModelClientGenerateDriver::new(&model_client, &config_store);
     let request = GenerateDriverRequest {
+        request_only_message_ids: Vec::new(),
         context_was_compacted: false,
         prompt_usage_basis: None,
         session_config: None,
@@ -3003,6 +3005,7 @@ async fn query_loop_preserves_dynamic_description_at_durable_model_request_bound
         .expect("prompt token estimate")
         .total_tokens();
     let request = GenerateDriverRequest {
+        request_only_message_ids: Vec::new(),
         context_was_compacted: false,
         prompt_usage_basis: None,
         session_config: None,
@@ -3092,6 +3095,7 @@ async fn query_loop_persistence_fences_provider_dispatch_and_stream_output() {
         .expect("prompt token estimate")
         .total_tokens();
     let request = GenerateDriverRequest {
+        request_only_message_ids: Vec::new(),
         context_was_compacted: false,
         prompt_usage_basis: None,
         session_config: None,
@@ -6186,7 +6190,6 @@ fn generate_driver_request_keeps_conversation_prefix_before_dynamic_context_for_
             .canonicalize()
             .expect("canonical workspace")
             .as_path(),
-        "bash",
     );
     assert_eq!(execution_context, &expected_execution_context);
 
@@ -6212,7 +6215,7 @@ fn generate_driver_request_keeps_conversation_prefix_before_dynamic_context_for_
         .map(|(index, message)| {
             let label = if index < stable_context_window.len() {
                 "stable_conversation_prefix"
-            } else if message.content.starts_with("<environment_context>") {
+            } else if message.content.starts_with("<cwd>") {
                 "dynamic_execution_context"
             } else if index == request.prepared_prompt.messages.len().saturating_sub(1) {
                 "current_user_prefix"
@@ -6235,7 +6238,7 @@ fn generate_driver_request_keeps_conversation_prefix_before_dynamic_context_for_
     assert!(persisted
         .messages
         .iter()
-        .all(|message| !message.content.contains("<environment_context>")));
+        .all(|message| !message.content.contains("<cwd>")));
 
     let _ = std::fs::remove_dir_all(workspace_root);
 }
@@ -6343,7 +6346,7 @@ fn query_loop_image_tool_continuation_keeps_required_observation_after_tool_resu
         .prepared_prompt
         .messages
         .iter()
-        .position(|message| message.content.starts_with("<environment_context>\n"))
+        .position(|message| message.content.starts_with("<cwd>"))
         .expect("execution context");
     let user_anchor_index = request
         .prepared_prompt
@@ -7214,7 +7217,7 @@ fn query_loop_tool_continuation_anchors_ephemeral_context_before_user_and_keeps_
         .expect("causal user anchor");
     let execution_context_index = messages
         .iter()
-        .position(|message| message.content.starts_with("<environment_context>\n"))
+        .position(|message| message.content.starts_with("<cwd>"))
         .expect("execution context");
     let skill_catalog_index = messages
         .iter()
@@ -7242,8 +7245,7 @@ fn query_loop_tool_continuation_anchors_ephemeral_context_before_user_and_keeps_
         .expect("load persisted session")
         .expect("persisted session");
     assert!(persisted.messages.iter().all(|message| {
-        !message.content.contains("<environment_context>")
-            && !message.content.contains("<available_skills>")
+        !message.content.contains("<cwd>") && !message.content.contains("<available_skills>")
     }));
 
     let _ = std::fs::remove_dir_all(workspace_root);
@@ -12371,6 +12373,7 @@ fn canonical_model_request_record_embeds_ordered_observations() {
     let digest = crate::extension::composition::empty_composition_digest("test").expect("digest");
     let composition_environment = crate::extension::composition::AgentCompositionEnvironmentV1 {
         tool_contracts: vec![read_contract, mcp_contract],
+        bash_environment: None,
         skill_catalog_digest: digest.clone(),
         plugin_activation_digest: digest.clone(),
         hook_composition_digest: digest.clone(),
@@ -12648,6 +12651,7 @@ async fn query_loop_reasoning_commits_before_return_and_persistence_failure_stop
         .expect("prompt token estimate")
         .total_tokens();
     let request = GenerateDriverRequest {
+        request_only_message_ids: Vec::new(),
         context_was_compacted: false,
         prompt_usage_basis: None,
         session_config: None,
@@ -12747,6 +12751,7 @@ async fn query_loop_reasoning_commits_before_return_and_persistence_failure_stop
 #[derive(Debug)]
 struct LiveReasoningModel {
     mode: &'static str,
+    dispatches: Mutex<Vec<String>>,
 }
 impl ModelClient for LiveReasoningModel {
     fn generate<'a>(
@@ -12755,12 +12760,18 @@ impl ModelClient for LiveReasoningModel {
     ) -> ModelClientFuture<'a, ModelClientResponse> {
         Box::pin(async { panic!("expected stream") })
     }
-    fn generate_stream<'a>(
+    fn generate_stream_with_dispatch<'a>(
         &'a self,
         _: &'a ModelClientRequest,
+        dispatch: &'a crate::model::ModelDispatchWitness,
         sink: &'a mut (dyn FnMut(ModelClientStreamEvent) + Send),
     ) -> ModelClientFuture<'a, ModelClientResponse> {
         Box::pin(async move {
+            assert_eq!(dispatch.purpose(), ModelRequestPurposeV1::Main);
+            self.dispatches
+                .lock()
+                .unwrap()
+                .push(dispatch.request_id().unwrap());
             sink(ModelClientStreamEvent::Reasoning {
                 text: "partial first".to_string(),
             });
@@ -12777,6 +12788,18 @@ impl ModelClient for LiveReasoningModel {
             sink(ModelClientStreamEvent::Reasoning {
                 text: String::new(),
             });
+            if self.mode == "receipt-failed" {
+                assert!(dispatch.request_id().is_none());
+                return Err(ModelClientError::new(
+                    ModelClientErrorKind::AuthFailed,
+                    "no committed attempt",
+                    false,
+                ));
+            }
+            self.dispatches
+                .lock()
+                .unwrap()
+                .push(dispatch.request_id().unwrap());
             sink(ModelClientStreamEvent::Reasoning {
                 text: "second attempt".to_string(),
             });
@@ -12822,6 +12845,7 @@ async fn query_loop_live_reasoning_seals_failure_cancel_and_retry_without_mixing
         .expect("prompt token estimate")
         .total_tokens();
     let request = GenerateDriverRequest {
+        request_only_message_ids: Vec::new(),
         context_was_compacted: false,
         prompt_usage_basis: None,
         session_config: None,
@@ -12846,19 +12870,35 @@ async fn query_loop_live_reasoning_seals_failure_cancel_and_retry_without_mixing
         prepared_prompt,
     };
 
-    for mode in ["cancel", "failure", "retry", "stream-only"] {
-        let model = LiveReasoningModel { mode };
+    for mode in [
+        "cancel",
+        "failure",
+        "retry",
+        "stream-only",
+        "receipt-failed",
+    ] {
+        let model = LiveReasoningModel {
+            mode,
+            dispatches: Mutex::new(Vec::new()),
+        };
         let config = StaticModelSessionConfigStore {
             config: Some(ModelSessionConfig::default()),
         };
         let committed = Mutex::new(Vec::new());
         let mut commit = |point| {
             match point {
-                ToolSafePoint::ModelRequestStarted(started) => committed.lock().unwrap().push((
-                    started.request_id().to_string(),
-                    "request".to_string(),
-                    String::new(),
-                )),
+                ToolSafePoint::ModelRequestStarted(started) => {
+                    let mut records = committed.lock().unwrap();
+                    if mode == "receipt-failed" && !records.is_empty() {
+                        return Err("replacement receipt failed".to_string());
+                    }
+                    records.push((
+                        started.request_id().to_string(),
+                        "request".to_string(),
+                        String::new(),
+                    ));
+                }
+
                 ToolSafePoint::ReasoningCompleted {
                     request_id,
                     text,
@@ -12888,6 +12928,11 @@ async fn query_loop_live_reasoning_seals_failure_cancel_and_retry_without_mixing
         )
         .await;
         let records = committed.lock().unwrap();
+        let witnessed = model.dispatches.lock().unwrap();
+        assert!(witnessed.iter().eq(records
+            .iter()
+            .filter(|(_, status, _)| status == "request")
+            .map(|(id, _, _)| id)));
         assert_eq!(records[0].0, records[1].0);
         assert_eq!(
             (&records[1].1, &records[1].2),
@@ -12901,6 +12946,13 @@ async fn query_loop_live_reasoning_seals_failure_cancel_and_retry_without_mixing
             assert_eq!(
                 (&records[3].1, &records[3].2),
                 (&"done".to_string(), &"second attempt".to_string())
+            );
+        } else if mode == "receipt-failed" {
+            assert_eq!(records.len(), 2);
+            assert_eq!(witnessed.len(), 1);
+            assert_eq!(
+                result.unwrap().unwrap_err().message,
+                "replacement receipt failed"
             );
         } else {
             assert_eq!(records.len(), 2);

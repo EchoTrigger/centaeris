@@ -1,14 +1,19 @@
 import { AnimatedDisclosure } from "./AnimatedDisclosure";
 import { TranscriptSearchQuery, HighlightedTranscriptText } from "./TranscriptSearchHighlight";
 import type { CitationSummary } from "./citationSnapshot";
+import type { ShowCitation } from "./citationDetail";
+import { groupCitationFiles } from "./citationFiles";
+import type { CitationBindings } from "./transcriptCitations";
 import {
   memo,
   useCallback,
   useEffect,
+  useId,
   useLayoutEffect,
   useRef,
   useState,
   useSyncExternalStore,
+  type ReactNode,
 } from "react";
 import {
   Bot,
@@ -16,6 +21,7 @@ import {
   ChevronDown,
   CircleAlert,
   FileOutput,
+  FileText,
   Globe,
   ListChecks,
   Search,
@@ -257,10 +263,27 @@ function operationInlineSummary(operation: Record<string, unknown>, call: Record
 
 export type ToolDisplayStatus = "running" | "completed" | "failed" | "interrupted" | "unconfirmed";
 
-export function TranscriptToolNode({ store, call, operation, outputRef, status }: Readonly<{
+function ToolCitationFiles({ citations, onShowCitation }: { citations: readonly CitationSummary[]; onShowCitation: ShowCitation }) {
+  const { t } = useTranslation();
+  const id = useId();
+  return <ul className="workspaceToolCitationFiles" aria-label={t("transcriptBlockContent.toolSources")}>
+    {groupCitationFiles(citations).map(file => {
+      const [first] = file;
+      const elementId = `${id}-${first.citationId}`;
+      return <li key={first.inputRef}>
+        <button type="button" id={elementId} onClick={() => onShowCitation(first, { elementId }, undefined, file)}>
+          <FileText aria-hidden="true" /><span>{first.displayName}</span>
+        </button>
+      </li>;
+    })}
+  </ul>;
+}
+
+export function TranscriptToolNode({ store, call, operation, outputRef, status, sources }: Readonly<{
   call: Record<string, unknown>;
   operation: Record<string, unknown>;
   status: ToolDisplayStatus;
+  sources?: ReactNode;
 } & ({ store: TranscriptViewStore; outputRef: TranscriptContentRef | null } | { store?: never; outputRef: null })>) {
   const { t } = useTranslation();
   const failed = status === "failed" || status === "interrupted";
@@ -282,7 +305,7 @@ export function TranscriptToolNode({ store, call, operation, outputRef, status }
   const diff = opText(operation.diffPreview);
   const text = opText(operation.modelContent) || opText(operation.outputPreview);
   const error = opText(operation.error);
-  const hasDetail = Boolean((isCommand && command) || diff || text || error || outputRef);
+  const hasDetail = Boolean((isCommand && command) || diff || text || error || outputRef || sources);
   const Header = hasDetail ? "button" : "div";
   return (
     <div className={`agent-operation-group agent-tool-node ${status}${failed ? " error" : ""}`}>
@@ -312,6 +335,7 @@ export function TranscriptToolNode({ store, call, operation, outputRef, status }
               {error ? <pre className="agent-tool-output-block is-error" role="alert">{error}</pre> : null}
               {outputRef ? <TranscriptToolOutput store={store} reference={outputRef} failed={failed} /> : null}
             </section> : null}
+            {sources}
           </div>
         </div>
       </AnimatedDisclosure>
@@ -336,8 +360,8 @@ function useToolOperationsSnapshot(registry: TranscriptToolOperationRegistry | u
 export function TranscriptToolGroupCard({ store, blockIds, toolOperations, citations, onShowCitation, runEnded = false, subagents = [], onOpenSubagent }: Readonly<{
   store: TranscriptViewStore;
   blockIds: readonly string[];
-  citations?: ReadonlyMap<string, readonly CitationSummary[]>;
-  onShowCitation?(citation: CitationSummary, origin: { elementId: string }): void;
+  citations?: CitationBindings;
+  onShowCitation?: ShowCitation;
   toolOperations?: TranscriptToolOperationRegistry;
   runEnded?: boolean;
   subagents?: readonly SessionSubagent[];
@@ -386,20 +410,13 @@ export function TranscriptToolGroupCard({ store, blockIds, toolOperations, citat
   if (visibleEntries.length === 0 && groupAgents.length === 0) return null;
   return (
     <div className="workspaceActivityGroupRecord">
-      {entries.map(entry => {
-        const sources = citations?.get(entry.sourceSequence) ?? [];
-        return sources.length ? <div className="workspaceCitationSources" key={entry.sourceSequence}>
-          <span>{t("transcriptBlockContent.toolSources")}</span>
-          {sources.map(citation => {
-            const elementId = `citation-${entry.sourceSequence}-${citation.citationId}`;
-            return <button type="button" id={elementId} key={citation.citationId}
-              onClick={() => onShowCitation?.(citation, { elementId })}>{citation.displayName}</button>;
-          })}
-        </div> : null;
-      })}
       {groupAgents.length && onOpenSubagent ? <SessionSubagentTags agents={groupAgents} onOpen={onOpenSubagent} /> : null}
       {visibleEntries.length ? <div className="agent-tool-node-list">
               {visibleEntries.flatMap((entry) => {
+                const evidence = citations?.get(entry.sourceSequence)?.citations;
+                const sources = evidence?.length && onShowCitation
+                  ? <ToolCitationFiles citations={evidence} onShowCitation={onShowCitation} /> : undefined;
+                const sourceIndex = Math.max(0, entry.operations.findIndex(operation => opText(operation.callId) === entry.callId));
                 if (entry.operations.length === 0) {
                   return [
                     <TranscriptToolNode
@@ -407,6 +424,7 @@ export function TranscriptToolGroupCard({ store, blockIds, toolOperations, citat
                       call={{ ...entry.call, toolName: opText(entry.body.toolName) }}
                       operation={{ callId: entry.callId, toolName: opText(entry.body.toolName), text: opText(entry.body.summary), resultState: entry.resultState }}
                       outputRef={entry.outputRef}
+                      sources={sources}
                       status={entry.unconfirmed ? "unconfirmed" : (entry.body.status === "queued" ? "running" : entry.body.status) as ToolDisplayStatus}
                       key={entry.callId}
                     />,
@@ -418,6 +436,7 @@ export function TranscriptToolGroupCard({ store, blockIds, toolOperations, citat
                     call={{ ...entry.call, toolName: opText(entry.body.toolName) }}
                     operation={operation}
                     outputRef={opText(operation.callId) === entry.callId ? entry.outputRef : null}
+                    sources={index === sourceIndex ? sources : undefined}
                     status={entry.unconfirmed ? "unconfirmed" : (entry.body.status === "queued" ? "running" : entry.body.status) as ToolDisplayStatus}
                     key={`${entry.callId}:${opText(operation.toolName)}:${index}`}
                   />
@@ -436,15 +455,20 @@ export const TranscriptBlockRow = memo(function TranscriptBlockRow({
   store,
   blockId,
   searchQuery,
+  answerAttachments,
 }: Readonly<{
   store: TranscriptViewStore;
   blockId: string;
   searchQuery?: string;
+  answerAttachments?: ReactNode;
 }>) {
-  return <TranscriptSearchQuery value={searchQuery ?? ""}><TranscriptBlockBody store={store} blockId={blockId} searchHit={searchQuery !== undefined} /></TranscriptSearchQuery>;
+  return <TranscriptSearchQuery value={searchQuery ?? ""}><TranscriptBlockBody store={store} blockId={blockId}
+    searchHit={searchQuery !== undefined} answerAttachments={answerAttachments} /></TranscriptSearchQuery>;
 });
 
-function TranscriptBlockBody({ store, blockId, searchHit }: { store: TranscriptViewStore; blockId: string; searchHit: boolean }) {
+function TranscriptBlockBody({ store, blockId, searchHit, answerAttachments }: {
+  store: TranscriptViewStore; blockId: string; searchHit: boolean; answerAttachments?: ReactNode;
+}) {
   const { t } = useTranslation();
   const block = useTranscriptBlock(store, blockId);
   const viewEpoch = useTranscriptViewEpoch(store);
@@ -476,6 +500,7 @@ function TranscriptBlockBody({ store, blockId, searchHit }: { store: TranscriptV
           {text === null
             ? (reference ? <ReferencedContent store={store} reference={reference} mode="markdown" allowVisuals /> : null)
             : <MarkdownContent text={text} allowVisuals isStreaming={body.status === "queued" || body.status === "running"} />}
+          {answerAttachments}
         </div>
         {body.status !== "queued" && body.status !== "running" ? <TranscriptMessageMeta key={`${viewEpoch}:${block.blockRevision}`} answer text={text} reference={reference}
           sessionId={identity.sessionId} projectionGeneration={identity.projectionGeneration} observedAtMs={block.presentation?.observedAtMs} /> : null}

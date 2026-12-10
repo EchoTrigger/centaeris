@@ -12,7 +12,7 @@ test("Inbox and catalogs keep navigation, acknowledged state and usable controls
   const server = await createServer({ root: fileURLToPath(new URL("../..", import.meta.url)), server: { port: 0, host: "127.0.0.1" } });
   try {
     await server.listen();
-    await runBrowser(`${server.resolvedUrls.local[0]}tests/browser/workspace-catalogs.html?theme=${process.env.CENTAERIS_CATALOG_THEME || "light"}`, { width: 1280, height: 900 }, profile, async ({ evaluate, send, frame }) => {
+    await runBrowser(`${server.resolvedUrls.local[0]}tests/browser/workspace-catalogs.html?theme=${process.env.CENTAERIS_CATALOG_THEME || "light"}`, { width: 1280, height: 900 }, profile, async ({ evaluate, send, frame, press }) => {
       const text = value => evaluate(`document.body.textContent.includes(${JSON.stringify(value)})`);
       const click = value => evaluate(`([...document.querySelectorAll('button,a,[role=menuitem]')].find(element => element.textContent.trim() === ${JSON.stringify(value)})).click()`);
       async function capture(name) {
@@ -57,11 +57,18 @@ test("Inbox and catalogs keep navigation, acknowledged state and usable controls
       assert.equal(await evaluate("document.querySelector('.libraryFileView textarea').value"), "Review the evidence before publishing.");
       assert.ok(await evaluate("Boolean(document.querySelector('.libraryRow'))"), "directory remains mounted while editing");
       await capture("space-note");
-      await evaluate("document.querySelector('.catalogBack').click()");
+      await evaluate("document.querySelector('header.catalogHeader nav.spaceDetailBreadcrumb a').click()");
       await waitFor(() => evaluate("!document.querySelector('.libraryFileView')"), "returned to materials");
-      await click("Workspace sources");
-      await waitFor(() => text("Research documents"), "authorized sources");
-      await evaluate("[...document.querySelectorAll('.catalogRows a')].find(a => a.textContent.includes('Research documents')).click()");
+      await evaluate("[...document.querySelectorAll('nav[aria-label=\"Library sections\"] a')].find(link => link.textContent === 'Shared libraries').click()");
+      await waitFor(() => text("Research documents"), "authorized libraries");
+      await capture("shared-libraries");
+      await evaluate("[...document.querySelectorAll('button')].find(button => button.textContent.trim() === 'New library').focus()");
+      await press("Enter");
+      await waitFor(() => evaluate("document.activeElement?.matches('[role=dialog] input[required]')"), "new-library name has focus");
+      await capture("shared-library-create");
+      await press("Escape");
+      await waitFor(() => evaluate("!document.querySelector('[role=dialog]') && document.activeElement?.textContent === 'New library'"), "cancel restores focus to the library action");
+      await click("Research documents");
       await waitFor(() => text("Research brief.pdf"), "source contents");
       await evaluate("catalogFixture.back()");
       await waitFor(() => text("Can view"), "source list history");
@@ -114,6 +121,11 @@ test("Inbox and catalogs keep navigation, acknowledged state and usable controls
       await waitFor(() => evaluate("Boolean(document.querySelector('input[type=password]'))"), "narrow credential form");
       assert.ok(await evaluate("document.documentElement.scrollWidth <= innerWidth"), "credential form fits viewport");
       await capture("plugin-mobile");
+      await evaluate("catalogFixture.navigate('library?view=knowledge')");
+      await waitFor(() => text("Research documents"), "narrow shared-library directory");
+      assert.ok(await evaluate("document.documentElement.scrollWidth <= innerWidth"), "shared library fits narrow viewport");
+      assert.ok(await evaluate("[...document.querySelectorAll('[role=table][aria-label=\"共享资料库\"] [role=cell]')].length === 3 && [...document.querySelectorAll('[role=table][aria-label=\"共享资料库\"] [role=cell]')].every(cell => cell.getBoundingClientRect().width > 0 && cell.getBoundingClientRect().right <= innerWidth)"), "name, availability and access remain visible");
+      await capture("shared-libraries-mobile");
       await evaluate("catalogFixture.language('en'); catalogFixture.navigate('work/tasks')");
       await waitFor(() => text("Review evidence for the connector integration"), "API-backed issue list");
       await evaluate("document.querySelector('.issueRow').click()");

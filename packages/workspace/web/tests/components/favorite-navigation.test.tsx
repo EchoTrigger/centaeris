@@ -35,7 +35,11 @@ vi.mock("../../src/chat/TranscriptBlockList", () => ({
   },
 }));
 vi.mock("../../src/work/WorkPrototypeRoute", () => ({ default: () => <h1>Work page</h1> }));
-vi.mock("../../src/routes/ExtensionsRoute", () => ({ default: () => <h1>Extension catalog</h1> }));
+const plugin = {
+  name: "research", displayName: "Research tools", version: "1", packageDigest: "fixture", scope: "workspace", writable: true,
+  enabled: true, errors: [], capabilities: ["skills"], hooks: [], mcpCredentialRefs: [], mcpServers: [{ id: "Search", transport: { type: "stdio" }, auth: { type: "none" }, tools: [] }],
+};
+const skill = { skillId: "plugin:research:review", name: "Evidence review", allowImplicitInvocation: true, allowedTools: [] };
 beforeEach(async () => {
   await i18n.changeLanguage("en");
   configureApi({ apiBaseUrl: window.location.origin });
@@ -57,6 +61,10 @@ beforeEach(async () => {
       return Response.json({ workspace: fixture.workspace });
     }
     if (path === "/api/models") return Response.json({ models: [] });
+    if (path === "/api/workspaces/demo/plugins") return Response.json({ plugins: [plugin] });
+    if (path === "/api/workspaces/demo/plugins/research") return Response.json({ plugin });
+    if (path === "/api/workspaces/demo/skills") return Response.json({ skills: [skill] });
+    if (decodeURIComponent(path) === `/api/workspaces/demo/skills/${skill.skillId}`) return Response.json({ skill, content: "Review the evidence before publishing." });
     if (path.endsWith("/session-projects")) return Response.json({ projects: [] });
     if (path === "/api/workspaces/demo/sessions") return Response.json({ sessions: fixture.bootstrapSessions });
     if (path.endsWith("/assets")) return Response.json({ assets: [] });
@@ -131,10 +139,10 @@ test("a workspace owner saves, clears, and restores sidebar choices", async () =
   const railLinks = () => within(rail()).getAllByRole("link").map((link) => link.textContent);
   await screen.findByRole("navigation", { name: "Main view" });
   expect(router.state.location.pathname).toBe("/w/demo/app");
-  expect(railLinks()).toEqual(["Agent", "Space"]);
+  expect(railLinks()).toEqual(["Agent", "Library"]);
   expect(within(rail()).queryByRole("button", { name: "Favorites" })).toBeNull();
   await hydrate(null);
-  expect(railLinks()).toEqual(["Agent", "Space", "first favorite", "second favorite"]);
+  expect(railLinks()).toEqual(["Agent", "Library", "first favorite", "second favorite"]);
 
   async function openNavigationSettings() {
     const menu = await screen.findByRole("button", { name: "Demo workspace menu" });
@@ -150,10 +158,10 @@ test("a workspace owner saves, clears, and restores sidebar choices", async () =
   const save = () => user.click(screen.getByRole("button", { name: "Save changes" }));
   expect(await screen.findAllByRole("checkbox")).toHaveLength(12);
   expect(checked("Agent")).toBe(true);
-  expect(checked("Space")).toBe(true);
+  expect(checked("Library")).toBe(true);
   expect(checked("Favorites")).toBe(true);
   expect(checked("My issues")).toBe(false);
-  for (const name of ["Agent", "Space", "Favorites", "My issues", "Loops"]) {
+  for (const name of ["Agent", "Library", "Favorites", "My issues", "Loops"]) {
     await user.click(screen.getByRole("checkbox", { name }));
   }
   expect(fixture.navigationWrites).toEqual([]);
@@ -168,7 +176,7 @@ test("a workspace owner saves, clears, and restores sidebar choices", async () =
   ]);
 
   await user.click(screen.getByRole("link", { name: "Back to app" }));
-  expect(railLinks()).toEqual(["My issues", "Loops"]);
+  await waitFor(() => expect(railLinks()).toEqual(["My issues", "Loops"]));
   await user.click(within(rail()).getByRole("link", { name: "My issues" }));
   expect(await screen.findByRole("heading", { name: "Work page" })).toBeTruthy();
   expect(router.state.location.pathname).toBe("/w/demo/work");
@@ -180,13 +188,13 @@ test("a workspace owner saves, clears, and restores sidebar choices", async () =
   await screen.findByText("Navigation updated.");
   expect(fixture.navigationWrites.at(-1)).toEqual({ navigationItems: [] });
   await user.click(screen.getByRole("link", { name: "Back to app" }));
+  expect(await screen.findByRole("button", { name: "New chat" })).toBeTruthy();
   expect(screen.queryByRole("navigation", { name: "Main view" })).toBeNull();
-  expect(screen.getByRole("button", { name: "New chat" })).toBeTruthy();
 
   await openNavigationSettings();
   await user.click(screen.getByRole("button", { name: "Restore defaults" }));
   expect(checked("Agent")).toBe(true);
-  expect(checked("Space")).toBe(true);
+  expect(checked("Library")).toBe(true);
   expect(checked("Favorites")).toBe(true);
   expect(fixture.navigationWrites.at(-1)).toEqual({ navigationItems: [] });
   await save();
@@ -194,24 +202,78 @@ test("a workspace owner saves, clears, and restores sidebar choices", async () =
   expect(fixture.navigationWrites.at(-1)).toEqual({ navigationItems: null });
   await act(async () => { await router.navigate("/w/demo"); });
   expect(router.state.location.pathname).toBe("/w/demo/app");
-  expect(railLinks().slice(0, 2)).toEqual(["Agent", "Space"]);
+  expect(railLinks().slice(0, 2)).toEqual(["Agent", "Library"]);
   router.dispose();
 });
 
-test("members can open Extensions through settings when the sidebar hides it", async () => {
-  fixture.workspace = { ...fixture.workspace, role: "member", navigationItems: [] };
-  window.history.replaceState(null, "", "/w/demo/settings/preferences");
+test("members can open Plugins inside Settings without showing Plugins in the main sidebar", async () => {
+  fixture.workspace = { ...fixture.workspace, role: "member", navigationItems: ["agent"] };
+  window.history.replaceState(null, "", "/w/demo/work?filter=open");
   const router = createRouter();
   const user = userEvent.setup();
   render(<FrontendProvider><RouterProvider router={router} /></FrontendProvider>);
-  const catalog = await screen.findByRole("link", { name: "Plugins" });
-  expect(screen.queryByRole("link", { name: "Navigation" })).toBeNull();
-  await user.click(catalog);
-  expect(await screen.findByRole("heading", { name: "Extension catalog" })).toBeTruthy();
+  const mainNav = () => screen.getByRole("navigation", { name: "Main view" });
+  await screen.findByRole("heading", { name: "Work page" });
+  expect(within(mainNav()).queryByRole("link", { name: "Plugins" })).toBeNull();
+  const menu = screen.getByRole("button", { name: "Demo workspace menu" });
+  menu.focus();
+  await user.keyboard("{Enter}");
+  await user.click(await screen.findByRole("menuitem", { name: "Settings" }));
+  const settings = within(await screen.findByRole("navigation", { name: "Settings" }));
+  expect(settings.queryByRole("link", { name: "Navigation" })).toBeNull();
+  await user.click(settings.getByRole("link", { name: "Plugins" }));
+  const content = within(await screen.findByRole("main", { name: "Plugins" }));
+  const open = async (name: string | RegExp, query: string) => {
+    const destination = `/w/demo/settings/plugins${query}`;
+    // Installed and Connections can both show the same plugin name during a tab switch.
+    const link = await waitFor(() => {
+      const current = content.getByRole("link", { name });
+      expect(current.getAttribute("href")).toBe(destination);
+      return current;
+    });
+    await user.click(link);
+    await waitFor(() => {
+      expect(router.state.location.pathname + router.state.location.search).toBe(destination);
+      expect(settings.getByRole("link", { name: "Plugins" }).getAttribute("aria-current")).toBe("page");
+      expect(screen.queryByRole("navigation", { name: "Main view" })).toBeNull();
+    });
+  };
+  expect(content.queryByRole("button", { name: "Upload plugin / Skill ZIP" })).toBeNull();
+  await open("Skills", "?view=skills");
+  await open(/Evidence review/, `?${new URLSearchParams({ view: "skills", skill: skill.skillId })}`);
+  expect(await content.findByText("Review the evidence before publishing.")).toBeTruthy();
+  await open("Back to skills", "?view=skills");
+  await open("Connections", "?view=connections");
+  await open(/Research tools/, "?view=connections&plugin=research");
+  await open("Back to connections", "?view=connections");
+  await open("Installed", "");
+  await open(/Research tools/, "?plugin=research");
+  await open("Back to plugins", "");
+  await user.click(screen.getByRole("link", { name: "Back to app" }));
+  await screen.findByRole("heading", { name: "Work page" });
+  expect(router.state.location.pathname + router.state.location.search).toBe("/w/demo/work?filter=open");
+  expect(within(mainNav()).queryByRole("link", { name: "Plugins" })).toBeNull();
   await act(async () => { await router.navigate("/w/demo/settings/navigation"); });
   expect(router.state.location.pathname).toBe("/w/demo/app");
   expect(screen.queryByRole("checkbox", { name: "Agent" })).toBeNull();
   expect(fixture.navigationWrites).toEqual([]);
+  router.dispose();
+});
+
+test("the enabled main sidebar opens the independent Plugins catalog", async () => {
+  fixture.workspace = { ...fixture.workspace, role: "member", navigationItems: ["agent", "extensions"] };
+  window.history.replaceState(null, "", "/w/demo/app");
+  const router = createRouter();
+  const user = userEvent.setup();
+  render(<FrontendProvider><RouterProvider router={router} /></FrontendProvider>);
+  const nav = within(await screen.findByRole("navigation", { name: "Main view" }));
+  await user.click(nav.getByRole("link", { name: "Plugins" }));
+  expect(await screen.findByRole("heading", { name: "Plugins" })).toBeTruthy();
+  expect(nav.getByRole("link", { name: "Plugins" }).getAttribute("aria-current")).toBe("page");
+  await user.click(screen.getByRole("link", { name: "Skills" }));
+  expect(await screen.findByRole("link", { name: /Evidence review/ })).toBeTruthy();
+  expect(router.state.location.pathname + router.state.location.search).toBe("/w/demo/extensions?view=skills");
+  expect(screen.queryByRole("navigation", { name: "Settings" })).toBeNull();
   router.dispose();
 });
 

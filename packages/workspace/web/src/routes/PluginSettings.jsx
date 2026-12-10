@@ -260,7 +260,7 @@ export default function PluginSettings({ workspace, isSuperuser, filter = "", ca
           : canManage && credentials === null ? "pluginSettings.credentialStatusUnknown"
           : missingCredentials ? "pluginSettings.credentialsRequired" : "pluginSettings.credentialsSaved";
         return <li key={plugin.name}>
-          <Link to={`${catalog.base}?view=connections&plugin=${encodeURIComponent(plugin.name)}`}>
+          <Link to={`${catalog.base}?view=connections&plugin=${encodeURIComponent(plugin.name)}`} state={catalog.navigationState}>
             <span><strong>{plugin.displayName}</strong><small>MCP</small></span>
             <span className="catalogMeta">{t(status)}<ChevronRight aria-hidden="true" /></span>
           </Link>
@@ -268,7 +268,7 @@ export default function PluginSettings({ workspace, isSuperuser, filter = "", ca
       })}</ul>
     </div> : <>
       <ul className="catalogRows">{(plugins || []).map(plugin => <li key={plugin.name}>
-        <Link to={`${catalog.base}?plugin=${encodeURIComponent(plugin.name)}`} aria-current={catalog.selectedName === plugin.name ? "true" : undefined}>
+        <Link to={`${catalog.base}?plugin=${encodeURIComponent(plugin.name)}`} state={catalog.navigationState} aria-current={catalog.selectedName === plugin.name ? "true" : undefined}>
           <span><strong>{plugin.displayName}</strong><small>{plugin.shortDescription || plugin.name}</small></span>
           <span className="catalogMeta">{t(pluginStatusKey(plugin))}<ChevronRight aria-hidden="true" /></span>
         </Link>
@@ -394,7 +394,7 @@ export default function PluginSettings({ workspace, isSuperuser, filter = "", ca
       {plugins && catalog?.selectedName && !selected ? <div className="capabilitySettingsEmpty" role="status">{t("extensions.pluginNotFound")}</div> : null}
       {catalog ? <div className={`catalogWorkspace${catalog.selectedName ? " hasDetail" : ""}`}>
         {directory}
-        {catalog.selectedName ? <CatalogDetailView backLabel={t(catalog.view === "connections" ? "catalog.backToConnections" : "extensions.backToPlugins")} title={selected?.displayName || catalog.selectedName} backTo={catalog.view === "connections" ? `${catalog.base}?view=connections` : catalog.base}>
+        {catalog.selectedName ? <CatalogDetailView backLabel={t(catalog.view === "connections" ? "catalog.backToConnections" : "extensions.backToPlugins")} title={selected?.displayName || catalog.selectedName} backTo={catalog.view === "connections" ? `${catalog.base}?view=connections` : catalog.base} backState={catalog.navigationState}>
           {!connectionsView && selected?.shortDescription ? <p className="catalogDescription">{selected.shortDescription}</p> : null}
           {!connectionsView && selected ? <div className="pluginSettingsMeta"><span>{t(pluginStatusKey(selected))}</span>{selected.version ? <span>{t("globalPluginSettings.version")} {selected.version}</span> : null}<span>{t(selected.scope === "platform" ? "workspaceResources.sharedReadOnly" : "settingsRoute.workspace")}</span>
             {canManage ? <span className="pluginSettingsToggle"><Switch checked={selected.enabled} disabled={Boolean(busyPlugin) || (!selected.enabled && !canEnable(selected))}

@@ -207,6 +207,52 @@ fn query_loop_streamed_recovery_keeps_uptake_from_legacy_delivery_history() {
 }
 
 #[test]
+fn ordered_host_messages_cannot_supply_an_archived_completion_recovery_anchor() {
+    let mut record = model_record(1);
+    validate_event_shape(&record).unwrap();
+    record.payload["toolChoice"] = serde_json::to_value(ModelToolChoice::Specific {
+        name: "deliver".into(),
+    })
+    .unwrap();
+    record.payload["requestOnlyMessageIds"] = json!(["host-context"]);
+    let observations = record.payload["observations"].as_array_mut().unwrap();
+    observations.push(json!({"kind":"message", "message":{
+        "messageId":"host-context", "role":"user", "content":"host message",
+        "toolCalls":[], "toolCallId":null, "reasoningContent":null
+    }}));
+    observations.push(json!({"kind":"required_completion_delivery", "state":{
+        "schema":"runtime.completion_delivery.v1", "agentRunId":"agent-run-1",
+        "authorizationDigest":format!("sha256:{}","a".repeat(64)),"toolName":"deliver",
+        "inputKey":format!("sha256:{}","b".repeat(64)),"turnIds":["turn-1"],
+        "deliveredCallId":null,"repairAttempted":true,"draft":null
+    }}));
+    validate_event_shape(&record).unwrap();
+    let recovered = model_observation_history::decode_request(&record).unwrap();
+    assert_eq!(
+        recovered.restored_user_context.unwrap().message_id,
+        "message-1"
+    );
+
+    for invalid in [
+        json!(null),
+        json!([""]),
+        json!(["absent"]),
+        json!(["host-context", "host-context"]),
+        json!([1]),
+    ] {
+        let mut invalid_record = record.clone();
+        invalid_record.payload["requestOnlyMessageIds"] = invalid;
+        assert!(validate_event_shape(&invalid_record)
+            .unwrap_err()
+            .contains("requestOnlyMessageIds"));
+    }
+    record.payload["unknownSibling"] = json!([]);
+    assert!(validate_event_shape(&record)
+        .unwrap_err()
+        .contains("payload fields mismatch"));
+}
+
+#[test]
 fn query_loop_streamed_recovery_preserves_compaction_source_digest_and_snapshot_proof() {
     let mut source = model_record(0);
     source.payload["purpose"] = json!("compaction");

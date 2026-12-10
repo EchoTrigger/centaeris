@@ -124,6 +124,7 @@ test("browser history restores the query, loaded pages, selection and scroll pos
   const list = screen.getByRole("listbox");
   list.scrollTop = 137;
   await user.click(second);
+  await screen.findByText("Selected conversation");
   expect(new URLSearchParams(router.state.location.search).get("at")).toBe("event-second");
   const requestCount = request.mock.calls.length;
   await act(async () => { await router.navigate(-1); });
@@ -157,8 +158,10 @@ test("leaving during pagination cancels the request and Back restores usable res
   await user.type(screen.getByRole("combobox"), "权限");
   await screen.findByRole("option", { name: /Conversation first/ });
   await user.click(screen.getByRole("button", { name: "searchOverlay.loadMoreConversations" }));
+  await waitFor(() => expect(pageSignal?.aborted).toBe(false));
   await user.click(screen.getByRole("option", { name: /Conversation first/ }));
-  expect(pageSignal.aborted).toBe(true);
+  await screen.findByText("Selected conversation");
+  await waitFor(() => expect(pageSignal.aborted).toBe(true));
   await act(async () => { await router.navigate(-1); });
   expect((await screen.findByRole("button", { name: "searchOverlay.loadMoreConversations" })).hasAttribute("disabled")).toBe(false);
   await act(async () => { finishPage({ matches: [hit("late")], nextCursor: null }); });
@@ -181,6 +184,7 @@ test("authorized material and submitted-result body hits use the server's origin
   expect(material.textContent).toContain("searchOverlay.match.material");
   expect(screen.getByRole("option", { name: /Submitted report/ }).textContent).toContain("searchOverlay.match.deliverable");
   await user.click(material);
+  await screen.findByText("Material page");
   expect(router.state.location.pathname).toBe("/w/research/library");
   expect(router.state.location.search).toContain("offset=10");
 });

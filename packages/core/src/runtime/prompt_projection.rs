@@ -107,33 +107,40 @@ pub(super) fn with_host_system_instructions(
     Some(combined)
 }
 
-pub(super) fn normalize_legacy_host_context(
+pub(super) fn normalize_historical_prompt_context(
     messages: &mut Vec<ChatMessage>,
     host_prompt: Option<&HostPrompt>,
 ) {
-    let Some(legacy) = host_prompt.and_then(|host_prompt| host_prompt.legacy.as_ref()) else {
-        return;
-    };
+    let legacy = host_prompt.and_then(|host_prompt| host_prompt.legacy.as_ref());
     messages.retain_mut(|message| {
         if message.role != MessageRole::User {
             return true;
         }
         let id = message.message_id.as_str();
+        // Forks rekey observed messages. The recovered input kind protects user text.
         let observed = id.starts_with("evt_v1_message:sha256:");
-        let user_request = message
+        let user_input = message
             .metadata
-            .get(crate::runtime::keys::metadata::MESSAGE_SEMANTIC_KIND)
-            .is_some_and(|kind| kind == crate::runtime::MESSAGE_SEMANTIC_USER_REQUEST);
-        if !user_request
-            && (observed || id.ends_with(":execution_context"))
-            && message
-                .content
-                .starts_with("<environment_context>\n  <cwd>")
-            && message.content.ends_with("</environment_context>")
-        {
-            return false;
+            .contains_key(crate::runtime::keys::metadata::MESSAGE_SEMANTIC_KIND);
+        let execution_context = id.starts_with("msg:") && id.ends_with(":execution_context");
+        if !user_input && (observed || execution_context) {
+            if legacy.is_some()
+                && message
+                    .content
+                    .starts_with("<environment_context>\n  <cwd>")
+                && message.content.ends_with("</environment_context>")
+            {
+                return false;
+            }
+            if let Some(cwd) = legacy_execution_context_cwd(&message.content) {
+                message.content = format!("<cwd>{cwd}</cwd>");
+                return true;
+            }
         }
-        if !user_request
+        let Some(legacy) = legacy else {
+            return true;
+        };
+        if !user_input
             && (observed || id.ends_with(":agents_context"))
             && message
                 .content
@@ -156,6 +163,14 @@ pub(super) fn normalize_legacy_host_context(
     });
 }
 
+fn legacy_execution_context_cwd(content: &str) -> Option<&str> {
+    let (cwd, shell) = content
+        .strip_prefix("<environment_context>\n  <cwd>")?
+        .split_once("</cwd>\n  <bash>")?;
+    let shell = shell.strip_suffix("</bash>\n</environment_context>")?;
+    (!cwd.contains('<') && !shell.contains('<')).then_some(cwd)
+}
+
 pub(super) fn build_current_user_message(
     session_id: &str,
     turn_id: &str,
@@ -174,14 +189,9 @@ pub(super) fn build_execution_context_message(
     session_id: &str,
     turn_id: &str,
     cwd: &Path,
-    bash_description: &str,
 ) -> ModelMessageV1 {
     let cwd = model_path_text(cwd);
-    let content = format!(
-        "<environment_context>\n  <cwd>{}</cwd>\n  <bash>{}</bash>\n</environment_context>",
-        xml_escape(cwd.as_str()),
-        xml_escape(bash_description),
-    );
+    let content = format!("<cwd>{}</cwd>", xml_escape(&cwd));
     ModelMessageV1 {
         message_id: format!("msg:{session_id}:{turn_id}:execution_context"),
         role: ModelMessageRoleV1::User,
@@ -404,7 +414,7 @@ mod tests {
         })
         .collect::<Vec<_>>();
 
-        normalize_legacy_host_context(&mut messages, Some(&host));
+        normalize_historical_prompt_context(&mut messages, Some(&host));
 
         assert_eq!(messages.len(), 3);
         assert_eq!(messages[0].content, r#"{"question":"First"}"#);
@@ -413,7 +423,7 @@ mod tests {
     }
 
     #[test]
-    fn legacy_host_cleanup_preserves_a_forked_user_turn_that_quotes_an_envelope() {
+    fn historical_context_cleanup_preserves_a_forked_user_turn_that_quotes_an_envelope() {
         let host = HostPrompt::from_json(
             &json!({
                 "systemInstructions": "Current host policy.",
@@ -426,7 +436,8 @@ mod tests {
         )
         .unwrap();
         for content in [
-            "<environment_context>\n  <cwd>D:/old</cwd>\n</environment_context>",
+            "<environment_context>\n  <cwd>D:/old</cwd>\n  <bash>bash</bash>\n</environment_context>",
+            "<cwd>D:/old</cwd>",
             "# AGENTS.md instructions for D:/old\n\n<INSTRUCTIONS>\nHistorical host policy.\n</INSTRUCTIONS>",
         ] {
             let quote = ChatMessage {
@@ -445,27 +456,22 @@ mod tests {
                     ),
                 ]),
             };
-            let mut messages = vec![quote];
-            normalize_legacy_host_context(&mut messages, Some(&host));
-            assert_eq!(messages.len(), 1);
-            assert_eq!(messages[0].content, content);
+            for host_prompt in [None, Some(&host)] {
+                let mut messages = vec![quote.clone()];
+                normalize_historical_prompt_context(&mut messages, host_prompt);
+                assert_eq!(messages.len(), 1);
+                assert_eq!(messages[0].content, content);
+            }
         }
     }
 
     #[test]
-    fn execution_context_contains_only_model_cwd_and_bash_facts() {
-        let message = build_execution_context_message(
-            "chat-1",
-            "turn-1",
-            Path::new(r"\\?\D:\Projects\A&B"),
-            "bash (Git for Windows)",
-        );
+    fn execution_context_contains_only_the_escaped_model_cwd() {
+        let message =
+            build_execution_context_message("chat-1", "turn-1", Path::new(r"\\?\D:\Projects\A&B"));
 
         assert_eq!(message.role, ModelMessageRoleV1::User);
-        assert_eq!(
-            message.content,
-            "<environment_context>\n  <cwd>D:/Projects/A&amp;B</cwd>\n  <bash>bash (Git for Windows)</bash>\n</environment_context>"
-        );
+        assert_eq!(message.content, "<cwd>D:/Projects/A&amp;B</cwd>");
         assert!(message.tool_calls.is_empty());
         assert!(message.tool_call_id.is_none());
         assert!(message.reasoning_content.is_none());

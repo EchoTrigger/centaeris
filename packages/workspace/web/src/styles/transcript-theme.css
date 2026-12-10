@@ -4,7 +4,7 @@
 :root[data-theme] :is(.markdownContent,.workspaceUserMessage,.workspaceComposer textarea,.workProgressStatus,.workProgressSummary,.workspaceActivityGroup,.workspaceLiveStatus,.reasoningPreview,.workspaceLiveStatusElapsed,.agent-operation-summary,.agent-tool-node-action,.agent-tool-bash-status,.agent-tool-command-label,.workspaceToolOutputStatus,.workspaceStageSummary) {
   font-size: var(--chat-body-size); line-height: var(--chat-body-leading);
 }
-:root[data-theme] :is(.workspaceUserMessageMeta,.workspaceAssistantMessageMeta,.agent-tool-node-status,.agent-tool-detail-section-header,.workspaceCitationSources,.workspaceArtifactInline,.filePreviewHeader nav,.filePreviewHeader nav strong,.filePreviewState) {
+:root[data-theme] :is(.workspaceUserMessageMeta,.workspaceAssistantMessageMeta,.agent-tool-node-status,.agent-tool-detail-section-header,.workspaceArtifactInline,.filePreviewHeader nav,.filePreviewHeader nav strong,.filePreviewState) {
   font-size: var(--chat-meta-size); line-height: var(--chat-meta-leading);
 }
 :root[data-theme] :is(.workspaceUserMessageMeta,.workspaceAssistantMessageMeta) svg {
@@ -29,24 +29,21 @@
 :root[data-theme] :is(.summaryCodePreviewDiffAdded,.activityDiffLine.isAdded) { background:var(--diff-add-bg); }
 :root[data-theme] :is(.summaryCodePreviewDiffRemoved,.activityDiffLine.isRemoved) { background:var(--diff-remove-bg); }
 :root[data-theme] .cm-selectionBackground { background:color-mix(in srgb,var(--primary-color) 25%,transparent); }
-:root[data-theme] :is(.markdown-content,.markdownContent) a { text-underline-offset:3px; }
+:root[data-theme] :is(.markdown-content,.markdownContent) a { color:var(--primary-color); font-weight:500; }
+:root[data-theme] :is(.markdown-content,.markdownContent) a:hover { color:var(--process-text); }
 
-.workspaceCitationSources {
-  display: flex;
-  align-items: baseline;
-  flex-wrap: wrap;
-  gap: 6px 10px;
-  margin: 6px 0 6px 24px;
-  color: var(--process-text);
+.workspaceToolCitationFiles {
+  display: grid; gap: 2px; margin: 0; padding: 4px; list-style: none;
+  font-size: var(--chat-meta-size); line-height: var(--chat-meta-leading);
 }
-.workspaceCitationSources button {
-  background: none;
-  border: 0;
-  padding: 2px;
-  color: inherit;
-  text-decoration: underline;
-  cursor: pointer;
+.agent-tool-detail-section + .workspaceToolCitationFiles { border-block-start: 1px solid var(--outline-variant); }
+.workspaceToolCitationFiles button {
+  display: flex; align-items: center; width: 100%; gap: 8px; padding: 5px 8px;
+  border-radius: var(--control-radius); background: transparent; color: var(--on-surface); text-align: start;
 }
+.workspaceToolCitationFiles button:hover { background: var(--surface-hover); }
+.workspaceToolCitationFiles svg { width: 14px; height: 14px; flex: none; color: var(--process-text); }
+.workspaceToolCitationFiles span { min-width: 0; overflow-wrap: anywhere; }
 .workspaceTranscriptBlock[data-search-hit] {
   scroll-margin-block: 24px;
   border-radius: var(--radius-md);

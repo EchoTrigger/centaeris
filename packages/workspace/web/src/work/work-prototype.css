@@ -84,7 +84,6 @@
 .workMenuItem { display:flex; align-items:center; gap:8px; width:100%; min-height:var(--control-height-compact); padding:5px 8px; background:transparent; color:inherit; font:inherit; border:0; border-radius:5px; text-align:left; cursor:pointer; }
 .workMenuItem > span:not(.workAvatar) { flex:1; }
 .workMenuItem > svg:last-child:not(:first-child) { margin-left:auto; width:14px; }
-.workMenuItem[data-highlighted] { outline: 1px solid var(--outline); font-weight: 500; }
 .workProse { padding-top:16px; line-height:1.85; }
 .workProse h2 { margin-bottom:9px; color:var(--process-text); }
 .workProse p { margin-bottom:20px; max-width:70ch; }

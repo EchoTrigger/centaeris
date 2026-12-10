@@ -16,6 +16,7 @@ import { ShellPage } from "../shell/ShellPage";
 import { CatalogDetailView } from "../components/CatalogDetailView";
 import { Menu } from "@centaeris/ui/primitives/menu";
 import { SpaceSources } from "./SpaceSources";
+import { libraryFolderUrl, loadLibraryFolderPath } from "./spaceLibraryPaths";
 import { WorkBreadcrumb } from "../work/WorkBreadcrumb";
 import "../catalog.css";
 import { MAX_UPLOAD_BATCH_FILES } from "../upload";
@@ -49,10 +50,6 @@ function statusLabel(item) {
 }
 
 const LIBRARY_VIEWS = new Set(["materials", "knowledge"]);
-const LIBRARY_TABS = () => ([
-  ["materials", t("space.materials")],
-  ["knowledge", t("space.sources")],
-]);
 
 function LibraryPageContent({ embedded = false } = {}) {
   const { t } = useTranslation();
@@ -73,6 +70,17 @@ function LibraryPageContent({ embedded = false } = {}) {
   const [searchParams] = useSearchParams();
   const fileInputRef = useRef(null);
   const libraryView = searchParams.get("view") || "materials";
+  const showingSources = libraryView === "knowledge";
+  const showingSourceDirectory = showingSources && !searchParams.get("source");
+  const showingDetail = showingSources ? !showingSourceDirectory : Boolean(libraryObjectId);
+  const [breadcrumbTarget, setBreadcrumbTarget] = useState(null);
+  const [sourceActionsTarget, setSourceActionsTarget] = useState(null);
+  const canCreateSource = workspace.role === "owner" || workspace.role === "admin";
+  const [sourceFormWorkspaceId, setSourceFormWorkspaceId] = useState(null);
+  const showSourceForm = showingSourceDirectory && sourceFormWorkspaceId === workspace.id;
+  if (sourceFormWorkspaceId && !showSourceForm) setSourceFormWorkspaceId(null);
+  const materialsUrl = `${base}/library`;
+  const sourcesUrl = `${materialsUrl}?view=knowledge`;
   const folderId = searchParams.get("folder") || "";
   const [objects, setObjects] = useState([]);
   const [folderPath, setFolderPath] = useState([]);
@@ -102,19 +110,7 @@ function LibraryPageContent({ embedded = false } = {}) {
   const selectedItems = objects.filter((item) => selectedIds.includes(item.id));
 
   function libraryUrl(nextFolderId = "") {
-    return nextFolderId ? `${base}/library?folder=${encodeURIComponent(nextFolderId)}` : `${base}/library`;
-  }
-
-  async function loadFolderPath(currentFolderId) {
-    if (!currentFolderId) return [];
-    const path = [];
-    let nextId = currentFolderId;
-    while (nextId) {
-      const result = await api(`/api/library/${nextId}`);
-      path.unshift(result.object);
-      nextId = result.object.parentFolderId || "";
-    }
-    return path;
+    return libraryFolderUrl(materialsUrl, nextFolderId);
   }
 
   async function loadLibrary({ preserveSelection = false } = {}) {
@@ -124,7 +120,7 @@ function LibraryPageContent({ embedded = false } = {}) {
     try {
       const suffix = folderId ? `?parentFolderId=${encodeURIComponent(folderId)}` : "";
       const [library, path] = await Promise.all([
-        api(`/api/library${suffix}`), loadFolderPath(folderId),
+        api(`/api/library${suffix}`), loadLibraryFolderPath(folderId),
       ]);
       setObjects(library.objects);
       setFolderPath(path);
@@ -143,11 +139,16 @@ function LibraryPageContent({ embedded = false } = {}) {
   const previousDirectory = useRef({ folderId: null, objectId: null });
   // biome-ignore lint/correctness/useExhaustiveDependencies: Refresh the directory after closing an editor, while preserving its selection.
   useEffect(() => {
+    if (showingSources) return;
     const previous = previousDirectory.current;
+    if (libraryObjectId) {
+      previousDirectory.current = { ...previous, objectId: libraryObjectId };
+      return;
+    }
     if (previous.folderId !== folderId) { setObjects([]); setFolderPath([]); }
-    if (previous.folderId !== folderId || (previous.objectId && !libraryObjectId)) void loadLibrary({ preserveSelection: previous.folderId === folderId });
+    if (previous.folderId !== folderId || previous.objectId) void loadLibrary({ preserveSelection: previous.folderId === folderId });
     previousDirectory.current = { folderId, objectId: libraryObjectId };
-  }, [folderId, libraryObjectId]);
+  }, [folderId, libraryObjectId, showingSources]);
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: Changing catalogs intentionally clears view-local selection state.
   useEffect(() => {
@@ -250,7 +251,7 @@ function LibraryPageContent({ embedded = false } = {}) {
     setWorking(true);
     setError("");
     try {
-      await api("/api/library/folders", jsonOptions("POST", { displayName: dialogTitle, parentFolderId: folderId || null }));
+      await api("/api/library/folders", jsonOptions("POST", { displayName: dialogTitle, parentFolderId: folderId }));
       setDialog("");
       await loadLibrary();
     } catch {
@@ -312,7 +313,7 @@ function LibraryPageContent({ embedded = false } = {}) {
     setWorking(true);
     setError("");
     try {
-      await api("/api/library/folders", jsonOptions("POST", { displayName: moveFolderName, parentFolderId: moveFolderId || null }));
+      await api("/api/library/folders", jsonOptions("POST", { displayName: moveFolderName, parentFolderId: moveFolderId }));
       setMoveFolderName("");
       setCreatingMoveFolder(false);
       await loadMoveDirectory(moveFolderId);
@@ -432,6 +433,10 @@ function LibraryPageContent({ embedded = false } = {}) {
     setSelectedIds((current) => current.includes(itemId) ? current.filter((currentId) => currentId !== itemId) : [...current, itemId]);
   }
 
+  function closeSourceForm() {
+    setSourceFormWorkspaceId(null);
+  }
+
   function toggleAllVisible() {
     setSelectedIds((current) => allVisibleSelected
       ? current.filter((itemId) => !visibleObjectIds.includes(itemId))
@@ -449,87 +454,93 @@ function LibraryPageContent({ embedded = false } = {}) {
     });
   }
 
-  if (libraryView === "knowledge") {
-    const sources = <SpaceSources workspace={workspace} />;
-    return embedded ? sources : <ShellPage>{sources}</ShellPage>;
-  }
-
   const content = (
     <>
       <div className="libraryWorkspace spaceWorkspace">
         <section className="libraryMain shEmbeddedLibrary catalogPage" aria-label={t("libraryObjectRoute.library")}>
-        <header className="libraryHeader workHeader catalogHeader">
-          <WorkBreadcrumb parents={folderPath.length ? [{ label: t("libraryObjectRoute.library"), to: `${base}/library` }, ...folderPath.slice(0, -1).map(folder => ({ label: folder.displayName, to: libraryUrl(folder.id) }))] : []} current={folderPath.at(-1)?.displayName || t("libraryObjectRoute.library")} />
-          {libraryView === "materials" ? <div className="libraryHeaderActions">
-            <Menu.Root open={newMenuOpen} onOpenChange={setNewMenuOpen}>
-              <Menu.Trigger className="workspacePagePrimaryButton">{t("libraryRoute.new")}<ChevronDown aria-hidden="true" /></Menu.Trigger>
-              <Menu.Portal><Menu.Positioner className="workMenuPositioner" side="bottom" align="end" sideOffset={6}><Menu.Popup className="workMenu libraryCreateMenu">
-                <Menu.Item className="workMenuItem" disabled={uploading} onClick={openUploadDialog}><Upload aria-hidden="true" />{t("libraryRoute.uploadFiles")}</Menu.Item>
-                <Menu.Item className="workMenuItem" onClick={() => { setNewMenuOpen(false); setDialogTitle(""); setError(""); setDialog("folder"); }}><Folder aria-hidden="true" />{t("libraryRoute.folder")}</Menu.Item>
-                <Menu.Item className="workMenuItem" onClick={() => createNote()}><FileText aria-hidden="true" />{t("libraryRoute.note")}</Menu.Item>
-                <Menu.Item className="workMenuItem" onClick={() => { setNewMenuOpen(false); setTemplatesOpen(true); }}><BookOpen aria-hidden="true" />{t("shellSidebar.templates")}</Menu.Item>
-              </Menu.Popup></Menu.Positioner></Menu.Portal>
-            </Menu.Root>
-          </div> : null}
-        </header>
-
-        <div className="libraryContent">
-          <nav className="libraryCatalogTabs catalogTabs" role="tablist" aria-label={t("libraryRoute.libraryType")}>
-            {LIBRARY_TABS().map(([value, label]) => <Link
-              className={libraryView === value ? "isActive" : ""}
-              role="tab"
-              aria-selected={libraryView === value}
-              to={value === "materials" ? `${base}/library` : `${base}/library?view=${value}`}
-              key={value}
-            >{label}</Link>)}
+          <header className="libraryHeader workHeader catalogHeader">
+            {showingDetail ? <div className="spaceBreadcrumbTarget" ref={setBreadcrumbTarget} /> : <WorkBreadcrumb
+              parents={!showingSources && folderPath.length ? [{ label: t("libraryObjectRoute.library"), to: materialsUrl }, ...folderPath.slice(0, -1).map(folder => ({ label: folder.displayName, to: libraryUrl(folder.id) }))] : []}
+              current={showingSources ? t("libraryObjectRoute.library") : folderPath.at(-1)?.displayName || t("libraryObjectRoute.library")}
+            />}
+            <div className="libraryHeaderActions">
+              {showingSources ? (
+                showingSourceDirectory ? canCreateSource && (
+                  <button className="workspacePagePrimaryButton" type="button"
+                    onClick={() => setSourceFormWorkspaceId(workspace.id)}>{t("space.sourceNew")}</button>
+                ) : <div className="spaceSourceActions" ref={setSourceActionsTarget} />
+              ) :
+              <Menu.Root open={newMenuOpen} onOpenChange={setNewMenuOpen}>
+                <Menu.Trigger className="workspacePagePrimaryButton">{t("libraryRoute.new")}<ChevronDown aria-hidden="true" /></Menu.Trigger>
+                <Menu.Portal><Menu.Positioner className="workMenuPositioner" side="bottom" align="end" sideOffset={6}><Menu.Popup className="workMenu libraryCreateMenu">
+                  <Menu.Item className="workMenuItem" disabled={uploading} onClick={openUploadDialog}><Upload aria-hidden="true" />{t("libraryRoute.uploadFiles")}</Menu.Item>
+                  <Menu.Item className="workMenuItem" onClick={() => { setNewMenuOpen(false); setDialogTitle(""); setError(""); setDialog("folder"); }}><Folder aria-hidden="true" />{t("libraryRoute.folder")}</Menu.Item>
+                  <Menu.Item className="workMenuItem" onClick={() => createNote()}><FileText aria-hidden="true" />{t("libraryRoute.note")}</Menu.Item>
+                  <Menu.Item className="workMenuItem" onClick={() => { setNewMenuOpen(false); setTemplatesOpen(true); }}><BookOpen aria-hidden="true" />{t("shellSidebar.templates")}</Menu.Item>
+                </Menu.Popup></Menu.Positioner></Menu.Portal>
+              </Menu.Root>}
+            </div>
+          </header>
+          <nav className="catalogTabs spaceCatalogTabs" aria-label={t("space.navigation")}>
+            <Link to={materialsUrl} aria-current={showingSources ? undefined : "page"}>{t("space.materials")}</Link>
+            <Link to={sourcesUrl} aria-current={showingSources ? "page" : undefined}>{t("space.sources")}</Link>
           </nav>
 
-          <div className={`catalogWorkspace spaceContents${libraryObjectId ? " hasDetail" : ""}`}><div className="catalogDirectory" hidden={Boolean(libraryObjectId)}>
-          <div className="libraryCatalogTools">
-            {libraryView === "materials" && selectedItems.length ? <div className="librarySelectionBar" aria-label={t("libraryRoute.selectedFileActions")}>
-              <span>{t("library.selected", { count: selectedItems.length })}</span>
-              <button className="primary" type="button" disabled={selectionContainsFolder || working} onClick={startChat}><MessageSquarePlus aria-hidden="true" />{t("libraryRoute.startChat")}</button>
-              <button type="button" disabled={selectionContainsFolder || working} onClick={downloadSelected}><Download aria-hidden="true" />{t("workspaceContextPanel.download")}</button>
-              <button type="button" disabled={working} onClick={openMoveDialog}><FolderInput aria-hidden="true" />{t("libraryRoute.move")}</button>
-              <button className="danger" type="button" disabled={working} onClick={() => void deleteSelected()}><Trash2 aria-hidden="true" />{t("agentRoute.moveToTrash")}</button>
-            </div> : libraryView === "materials" ? <div className="libraryFilters" role="tablist" aria-label={t("libraryRoute.materialType")}>
-              {[["all", t("libraryRoute.all")], ["images", t("attachmentCard.image")], ["files", t("libraryRoute.files")]].map(([value, label]) => <button className={filter === value ? "active" : ""} type="button" key={value} role="tab" aria-selected={filter === value} onClick={() => setFilter(value)}>{label}</button>)}
-            </div> : <span className="libraryCatalogAll">{t("libraryRoute.all")}</span>}
-            {libraryView === "materials" && filter !== "all" && !visibleObjects.length && !loading && !loadError ? <small role="status">{t("common.resultCount", { count: visibleObjects.length })}</small> : null}
-          </div>
+          <div className="libraryContent">
+            {showingSources ? <SpaceSources key={workspace.id} workspace={workspace} catalogUrl={sourcesUrl} canCreate={canCreateSource} breadcrumbTarget={breadcrumbTarget}
+              actionsTarget={sourceActionsTarget} showCreateForm={showSourceForm} onCancelCreate={closeSourceForm} /> : (
+              <div className={`catalogWorkspace spaceContents${libraryObjectId ? " hasDetail" : ""}`}>
+                <div className="catalogDirectory" hidden={Boolean(libraryObjectId)}>
+                  <div className="libraryCatalogTools">
+                    <div className="librarySelectionBar" inert={!selectedItems.length} aria-label={t("libraryRoute.selectedFileActions")}>
+                      <span className="librarySelectionCount">
+                        <span aria-hidden="true">{t("library.selected", { count: Math.max(1, objects.length) })}</span>
+                        <span>{t("library.selected", { count: selectedItems.length })}</span>
+                      </span>
+                      <button className="primary" type="button" disabled={selectionContainsFolder || working} onClick={startChat}><MessageSquarePlus aria-hidden="true" />{t("libraryRoute.startChat")}</button>
+                      <button type="button" disabled={selectionContainsFolder || working} onClick={downloadSelected}><Download aria-hidden="true" />{t("workspaceContextPanel.download")}</button>
+                      <button type="button" disabled={working} onClick={openMoveDialog}><FolderInput aria-hidden="true" />{t("libraryRoute.move")}</button>
+                      <button className="danger" type="button" disabled={working} onClick={() => void deleteSelected()}><Trash2 aria-hidden="true" />{t("agentRoute.moveToTrash")}</button>
+                    </div>
+                    <div className="libraryBrowseTools" inert={selectedItems.length > 0}>
+                      <div className="libraryFilters" role="tablist" aria-label={t("libraryRoute.materialType")}>
+                        {[["all", t("libraryRoute.all")], ["images", t("attachmentCard.image")], ["files", t("libraryRoute.files")]].map(([value, label]) => <button className={filter === value ? "active" : ""} type="button" key={value} role="tab" aria-selected={filter === value} onClick={() => setFilter(value)}>{label}</button>)}
+                      </div>
+                      {filter !== "all" && !visibleObjects.length && !loading && !loadError ? <small role="status">{t("common.resultCount", { count: visibleObjects.length })}</small> : null}
+                    </div>
+                  </div>
 
-          {libraryView === "materials" ? <>
-            {error && !dialog ? <p className="libraryOperationResult error" role="alert">{error} <button className="pluginEnableButton" type="button" disabled={working} onClick={() => operations.pending() ? void openPendingChat() : void loadLibrary()}>{t("libraryObjectRoute.retry")}</button></p> : null}
-            {loadError ? <div className="settingsPanel libraryEmptyState" role="alert">{t("libraryRoute.unableToLoadLibrary")}<button className="pluginEnableButton" type="button" onClick={() => void loadLibrary()}>{t("libraryObjectRoute.retry")}</button></div> : <>
-            <div className={`settingsPanel settingsListPanel libraryList ${selectedItems.length ? "hasSelection" : ""}`} role="table" aria-busy={loading} aria-label={t("libraryRoute.personalLibraryFiles")}>
-              <div className="libraryListHeader" role="row">
-                <button className="librarySelect librarySelectAll" type="button" role="checkbox" aria-checked={allVisibleSelected} aria-label={allVisibleSelected ? t("libraryRoute.deselectAll") : t("libraryRoute.selectAllListedItems")} onClick={toggleAllVisible}>{allVisibleSelected ? <Minus aria-hidden="true" /> : null}</button>
-                <span role="columnheader">{t("libraryRoute.name")}</span><span role="columnheader">{t("libraryRoute.modified")}</span><span role="columnheader">{t("libraryRoute.size")}</span>
+                  {error && !dialog ? <p className="libraryOperationResult error" role="alert">{error} <button className="pluginEnableButton" type="button" disabled={working} onClick={() => operations.pending() ? void openPendingChat() : void loadLibrary()}>{t("libraryObjectRoute.retry")}</button></p> : null}
+                  {loadError ? <div className="settingsPanel libraryEmptyState" role="alert">{t("libraryRoute.unableToLoadLibrary")}<button className="pluginEnableButton" type="button" onClick={() => void loadLibrary()}>{t("libraryObjectRoute.retry")}</button></div> : <>
+                    <div className={`settingsPanel settingsListPanel libraryList ${selectedItems.length ? "hasSelection" : ""}`} role="table" aria-busy={loading} aria-label={t("libraryRoute.personalLibraryFiles")}>
+                      <div className="libraryListHeader" role="row">
+                        <button className="librarySelect librarySelectAll" type="button" role="checkbox" aria-checked={allVisibleSelected} aria-label={allVisibleSelected ? t("libraryRoute.deselectAll") : t("libraryRoute.selectAllListedItems")} onClick={toggleAllVisible}>{allVisibleSelected ? <Minus aria-hidden="true" /> : null}</button>
+                        <span role="columnheader">{t("libraryRoute.name")}</span><span role="columnheader">{t("libraryRoute.modified")}</span><span role="columnheader">{t("libraryRoute.size")}</span>
+                      </div>
+                      {loading && !objects.length ? <div className="libraryEmptyState" role="status" aria-live="polite"><LoaderCircle className="statusIcon" aria-hidden="true" />{t("libraryRoute.loadingLibrary")}</div> : visibleObjects.map((item) => {
+                        const ItemIcon = isFolder(item) ? Folder : isImage(item) ? ImageIcon : FileText;
+                        const itemStatus = statusLabel(item);
+                        return <div className={`libraryRow ${selectedIds.includes(item.id) || libraryObjectId === item.id ? "selected" : ""}`} role="row" key={item.id}>
+                          <label className="librarySelect"><input type="checkbox" checked={selectedIds.includes(item.id)} onChange={() => toggleSelection(item.id)} /><span className="srOnly">{t("libraryRoute.select")}{" "}{item.displayName}</span></label>
+                          <span role="cell"><Link className="libraryName" to={isFolder(item) ? libraryUrl(item.id) : `${materialsUrl}/${encodeURIComponent(item.id)}?folder=${encodeURIComponent(folderId)}`}>
+                            {isImage(item) && item.status === "ready" ? <img className="libraryThumbnail" src={apiUrl(`/api/library/${item.id}/preview`)} alt="" loading="lazy" /> : <ItemIcon aria-hidden="true" />}<span>{item.displayName}</span>{itemStatus && <small>{itemStatus}</small>}
+                          </Link></span>
+                          <span role="cell">{formatDate(item.updatedAt)}</span><span role="cell">{isFolder(item) ? "—" : formatBytes(item.sizeBytes)}</span>
+                        </div>;
+                      })}
+                    </div>
+                  </>}
+                </div>
+                {libraryObjectId ? <CatalogDetailView className="libraryFileView" hideTitle title={t("space.fileDetails")}><Outlet context={{ breadcrumbTarget, materialsUrl, folderPath }} /></CatalogDetailView> : null}
               </div>
-              {loading && !objects.length ? <div className="libraryEmptyState" role="status" aria-live="polite"><LoaderCircle className="statusIcon" aria-hidden="true" />{t("libraryRoute.loadingLibrary")}</div> : visibleObjects.map((item) => {
-                const ItemIcon = isFolder(item) ? Folder : isImage(item) ? ImageIcon : FileText;
-                const itemStatus = statusLabel(item);
-                return <div className={`libraryRow ${selectedIds.includes(item.id) || libraryObjectId === item.id ? "selected" : ""}`} role="row" key={item.id}>
-                  <label className="librarySelect"><input type="checkbox" checked={selectedIds.includes(item.id)} onChange={() => toggleSelection(item.id)} /><span className="srOnly">{t("libraryRoute.select")}{" "}{item.displayName}</span></label>
-                  <button className="libraryName" type="button" role="cell" onClick={() => navigate(isFolder(item) ? libraryUrl(item.id) : `${base}/library/${item.id}?folder=${encodeURIComponent(folderId)}`)}>
-                    {isImage(item) && item.status === "ready" ? <img className="libraryThumbnail" src={apiUrl(`/api/library/${item.id}/preview`)} alt="" loading="lazy" /> : <ItemIcon aria-hidden="true" />}<span>{item.displayName}</span>{itemStatus && <small>{itemStatus}</small>}
-                  </button>
-                  <span role="cell">{formatDate(item.updatedAt)}</span><span role="cell">{isFolder(item) ? "—" : formatBytes(item.sizeBytes)}</span>
-                </div>;
-              })}
-            </div>
-            </>}
-          </> : null}
+            )}
           </div>
-          {libraryObjectId ? <CatalogDetailView className="libraryFileView" hideTitle backLabel={t("space.backTo", { name: folderPath.at(-1)?.displayName || t("space.materials") })} title={t("space.fileDetails")} backTo={libraryUrl(folderId)}><Outlet /></CatalogDetailView> : null}
-          </div>
-        </div>
         </section>
       </div>
-      {templatesOpen ? <LibraryTemplatesDialog onClose={() => setTemplatesOpen(false)} onCreateNote={createNote}
+      {!showingSources && templatesOpen ? <LibraryTemplatesDialog onClose={() => setTemplatesOpen(false)} onCreateNote={createNote}
         onUpload={() => { setTemplatesOpen(false); openUploadDialog(); }} /> : null}
 
-      {dialog && <div className="libraryDialogBackdrop" role="presentation" onMouseDown={closeDialog}>
+      {!showingSources && dialog && <div className="libraryDialogBackdrop" role="presentation" onMouseDown={closeDialog}>
         <section className={`libraryDialog ${dialog === "move" ? "libraryMoveDialog" : ""} ${dialog === "upload" ? "libraryUploadDialog" : ""}`} ref={dialogRef} role="dialog" aria-modal="true" aria-labelledby="library-dialog-title" tabIndex={-1} onMouseDown={(event) => event.stopPropagation()}>
           {dialog === "upload" && <>
             <header className="libraryUploadHeader"><div><h2 id="library-dialog-title">{t("libraryRoute.uploadFiles")}</h2><p>{t("library.destination", { destination: folderPath.length ? `“${folderPath.at(-1).displayName}”` : t("libraryRoute.myMaterials") })}</p></div><span>{uploadQueue.length}/{MAX_UPLOAD_BATCH_FILES}</span></header>

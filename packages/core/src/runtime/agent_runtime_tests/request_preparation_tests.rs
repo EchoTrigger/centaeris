@@ -42,12 +42,21 @@ fn assert_admitted_inputs_project_once(legacy_fork: bool) {
         driver_id
     };
     let envelope = "<environment_context>working directory</environment_context>";
+    let prior_execution_context =
+        "<environment_context>\n  <cwd>D:/previous/A&amp;B</cwd>\n  <bash>bash (old)</bash>\n</environment_context>";
+    let context_id = format!("msg:{session_id}:{first}:execution_context");
+    let context_id = if legacy_fork {
+        crate::session::stable_session_event_id("message", &[session_id, &context_id])
+    } else {
+        context_id
+    };
     let mut prior_messages = [
         (format!("message:{first}:user"), body),
         (
             crate::session::stable_session_event_id("message", &[session_id, "environment"]),
             envelope,
         ),
+        (context_id.clone(), prior_execution_context),
         (driver_id, body.trim()),
     ]
     .into_iter()
@@ -126,10 +135,20 @@ fn assert_admitted_inputs_project_once(legacy_fork: bool) {
         .messages
         .iter()
         .any(|message| message.content == envelope));
+    let previous_context = request
+        .prepared_prompt
+        .messages
+        .iter()
+        .find(|message| message.message_id == context_id)
+        .unwrap();
+    assert_eq!(previous_context.content, "<cwd>D:/previous/A&amp;B</cwd>");
     let persisted = engine
         .session_manager
         .load_or_create_session(session_id)
         .unwrap();
+    assert!(persisted.messages.iter().any(|message| {
+        message.message_id == context_id && message.content == prior_execution_context
+    }));
     assert!(persisted
         .messages
         .iter()
@@ -181,132 +200,200 @@ fn observed_admitted_input_request(
     .unwrap()
 }
 
-#[tokio::test]
-async fn run_user_message_context_is_budgeted_observed_and_scoped_to_its_exact_anchor() {
-    struct RunDriver(&'static str);
-    impl AsyncGenerateDriver for RunDriver {
-        fn durable_agent_run_id(&self) -> Option<&str> {
-            Some(self.0)
-        }
+struct OrderedHostModel<F> {
+    prepare: F,
+    submitted: Mutex<Vec<(String, ModelClientRequest)>>,
+}
 
-        fn generate_next_async<'a>(
-            &'a self,
-            request: &'a GenerateDriverRequest,
-        ) -> GenerateDriverFuture<'a, GenerateDriverOutcome> {
-            TestPromptCompactionAsyncDriver.generate_next_async(request)
+impl<F> OrderedHostModel<F> {
+    fn new(prepare: F) -> Self {
+        Self {
+            prepare,
+            submitted: Mutex::new(Vec::new()),
         }
     }
+}
 
-    let (session, run, initial, next) =
-        ("material-session", "material-run", "material-start", "next");
-    let user = "  original repeated question \n";
-    let context = "Source name data attached to this request only.";
-    let baseline = AgentRuntime::new_for_test(
-        AgentRuntimeTestStore::new(),
-        AgentRuntimeConfig {
-            enable_prompt_compaction: false,
-            ..Default::default()
-        },
-    );
+impl<F> ModelClient for OrderedHostModel<F>
+where
+    F: Fn(Vec<ModelMessageV1>) -> Result<Vec<ModelMessageV1>, String> + Send + Sync,
+{
+    fn prepare_main_messages(
+        &self,
+        messages: &[ModelMessageV1],
+    ) -> Result<Option<Vec<ModelMessageV1>>, String> {
+        (self.prepare)(messages.to_vec()).map(Some)
+    }
+
+    fn generate<'a>(
+        &'a self,
+        _: &'a ModelClientRequest,
+    ) -> ModelClientFuture<'a, ModelClientResponse> {
+        panic!("expected a witnessed request")
+    }
+
+    fn generate_stream_with_dispatch<'a>(
+        &'a self,
+        request: &'a ModelClientRequest,
+        dispatch: &'a crate::model::ModelDispatchWitness,
+        _: &'a mut (dyn FnMut(ModelClientStreamEvent) + Send),
+    ) -> ModelClientFuture<'a, ModelClientResponse> {
+        Box::pin(async move {
+            assert_eq!(dispatch.purpose(), ModelRequestPurposeV1::Main);
+            self.submitted
+                .lock()
+                .unwrap()
+                .push((dispatch.request_id().unwrap(), request.clone()));
+            Ok(ModelClientResponse {
+                request_timings: None,
+                generate_result: GenerateResult {
+                    content: "answer".into(),
+                    tool_calls: Vec::new(),
+                    reasoning_content: None,
+                    continuation_reasoning_content: None,
+                    input_tokens: None,
+                    total_tokens: None,
+                    prompt_cache_hit_tokens: None,
+                    prompt_cache_miss_tokens: None,
+                },
+                provider_request_id: None,
+                provider_latency_ms: None,
+                provider_attempts: 1,
+            })
+        })
+    }
+}
+
+fn host_message(id: &str, role: ModelMessageRoleV1, content: &str) -> ModelMessageV1 {
+    ModelMessageV1 {
+        message_id: id.into(),
+        role,
+        content: content.into(),
+        tool_calls: Vec::new(),
+        tool_call_id: None,
+        reasoning_content: None,
+    }
+}
+
+#[tokio::test]
+async fn ordered_host_messages_are_budgeted_observed_and_excluded_from_history_and_fork() {
+    let (session, run, initial, next) = ("ordered-messages", "first-run", "first", "next");
+    let user = "  original question \n";
+    let injected_first = host_message("host-head", ModelMessageRoleV1::Assistant, "request sample");
+    let injected_last = host_message("host-tail", ModelMessageRoleV1::User, "[provided image]");
+    let original = Mutex::new(None);
+    let model = OrderedHostModel::new(|mut messages: Vec<ModelMessageV1>| {
+        *original.lock().unwrap() = Some(messages.clone());
+        messages.insert(0, injected_first.clone());
+        messages.push(injected_last.clone());
+        Ok(messages)
+    });
     let runtime = AgentRuntime::new_for_test(
         AgentRuntimeTestStore::new(),
         AgentRuntimeConfig {
             enable_prompt_compaction: false,
-            run_user_message_context: Some(RunUserMessageContext::new(
-                session.into(),
-                run.into(),
-                initial.into(),
-                context.into(),
-            )),
             ..Default::default()
         },
     );
-    let base = baseline
-        .build_generate_driver_request(session, initial, user, 0)
-        .unwrap();
-    let prepared = runtime
-        .build_generate_driver_request_with_async_driver(session, initial, user, 0, &RunDriver(run))
-        .await
-        .unwrap();
-    assert_eq!(
-        prepared.prepared_prompt.system_prompt,
-        base.prepared_prompt.system_prompt
-    );
-    assert!(prepared.context_token_estimate > base.context_token_estimate);
-    let anchor = prompt_projection::driver_user_message_id(session, initial);
-    let position = prepared
-        .prepared_prompt
-        .messages
-        .iter()
-        .position(|m| m.message_id == anchor)
-        .unwrap();
-    let projected = &prepared.prepared_prompt.messages[position - 1];
-    assert!(RunUserMessageContext::is_context_message_id(
-        &projected.message_id
-    ));
-    assert_eq!(projected.content, context);
-    assert_eq!(prepared.prepared_prompt.messages[position].content, user);
-    assert!(prepared.observations.iter().any(|observation| matches!(
-        observation, ModelObservationV1::ContextMessage { message } if message == projected,
-    )));
-
+    let config = StaticModelSessionConfigStore {
+        config: Some(ModelSessionConfig::default()),
+    };
     let mut records = crate::session::started_agent_run_records(session, initial, run, user, 1)
         .unwrap()
         .to_vec();
-    let observed = observed_admitted_input_request(
-        &runtime,
-        session,
-        initial,
-        prepared.prepared_prompt.messages,
+    runtime
+        .process_turn_loop_online_with_model_client_stream_controlled_and_tool_safe_point_async(
+            AgentRunRequest {
+                session_id: session.into(),
+                initial_turn_id: initial.into(),
+                initial_input: AgentRunInitialInput::UserMessage(user.into()),
+                agent_run_identity: None,
+                runtime_scope: PromptCompactionScopeV1::main(),
+                resume_from_turn_id: None,
+                auto_continue_after_resume_wait: None,
+            },
+            &model,
+            &config,
+            &mut |_| {},
+            &|| Ok(None),
+            &TurnControl::new(),
+            &mut |point| {
+                if let ToolSafePoint::ModelRequestStarted(started) = point {
+                    assert!(model.submitted.lock().unwrap().is_empty());
+                    records.extend(canonical_model_request_started_records(run, &started, 2)?);
+                }
+                Ok(())
+            },
+        )
+        .await
+        .unwrap();
+    let submitted = model.submitted.lock().unwrap();
+    let [(request_id, request)] = submitted.as_slice() else {
+        panic!("expected exactly one dispatch");
+    };
+    let original = original.lock().unwrap().clone().unwrap();
+    let messages = &request.prepared_prompt.messages;
+    assert_eq!(messages.first(), Some(&injected_first));
+    assert_eq!(messages.last(), Some(&injected_last));
+    assert_eq!(&messages[1..messages.len() - 1], original.as_slice());
+    let without_insertions = PreparedPromptV1 {
+        messages: original,
+        ..request.prepared_prompt.clone()
+    };
+    assert_eq!(
+        request.context_token_estimate,
+        estimate_prepared_prompt_tokens(&request.prepared_prompt, Some(&request.session_config))
+            .unwrap()
+            .total_tokens()
     );
-    records.extend(canonical_model_request_started_records(run, &observed, 2).unwrap());
+    assert!(
+        request.context_token_estimate
+            > estimate_prepared_prompt_tokens(&without_insertions, Some(&request.session_config))
+                .unwrap()
+                .total_tokens()
+    );
+    let recorded = records.last_mut().unwrap();
+    assert_eq!(recorded.payload["requestId"], *request_id);
+    assert_eq!(
+        recorded.payload["requestOnlyMessageIds"],
+        json!([injected_first.message_id, injected_last.message_id])
+    );
+    let observations = recorded.payload["observations"].as_array_mut().unwrap();
+    assert!(observations
+        .iter()
+        .any(|observation| { observation["message"]["messageId"] == injected_last.message_id }));
+    // A historical observation can associate an image with an excluded message.
+    let after_messages = observations
+        .iter()
+        .rposition(|item| item["kind"] == "message")
+        .unwrap()
+        + 1;
+    observations.insert(
+        after_messages,
+        json!({
+            "kind": "input_image",
+            "image": {
+                "messageId": injected_last.message_id,
+                "source": {
+                    "sourceKind": "inputRef",
+                    "inputRef": "input:host-image",
+                    "contentType": "image/png",
+                    "placeholder": injected_last.content,
+                }
+            }
+        }),
+    );
     let restored =
         crate::session::restore_runtime_snapshot_from_session_records(session, &records).unwrap();
     assert!(restored
         .messages
         .iter()
-        .all(|message| message.content != context));
-    runtime.session_manager.save_session(&restored).unwrap();
-
-    let follow_up = runtime
-        .build_generate_driver_request_with_async_driver(session, next, user, 0, &RunDriver(run))
-        .await
-        .unwrap();
-    let messages = follow_up.prepared_prompt.messages;
-    let projected_index = messages
-        .iter()
-        .position(|message| message.content == context)
-        .unwrap();
-    assert_eq!(messages[projected_index + 1].message_id, anchor);
-    assert_eq!(
-        messages
-            .iter()
-            .filter(|message| message.content == user)
-            .count(),
-        2
-    );
-    assert_eq!(
-        messages
-            .iter()
-            .filter(|message| message.content == context)
-            .count(),
-        1
-    );
-    let later = runtime
-        .build_generate_driver_request_with_async_driver(
-            session,
-            "later",
-            user,
-            0,
-            &RunDriver("later-run"),
-        )
-        .await
-        .unwrap();
-    assert!(later
-        .prepared_prompt
+        .any(|message| message.content.trim() == user.trim()));
+    assert!(restored
         .messages
         .iter()
-        .all(|message| message.content != context));
+        .all(|message| message.message_id != injected_first.message_id
+            && message.message_id != injected_last.message_id));
 
     records.push(
         crate::session::sealed_assistant_message_record(session, initial, run, "answer", "done", 3)
@@ -330,10 +417,19 @@ async fn run_user_message_context_is_budgeted_observed_and_scoped_to_its_exact_a
     .unwrap()
     .rebase("forked-session")
     .unwrap();
-    assert!(fork
+    let fork_request = fork
         .records
         .iter()
-        .all(|record| !record.payload.to_string().contains(context)));
+        .find(|record| record.event_type == crate::session::SessionRecordType::ModelRequestStarted)
+        .unwrap();
+    assert_eq!(fork_request.payload["requestOnlyMessageIds"], json!([]));
+    for excluded in [
+        injected_first.content.as_str(),
+        injected_last.content.as_str(),
+        "input:host-image",
+    ] {
+        assert!(!fork_request.payload.to_string().contains(excluded));
+    }
     let recovered_fork = crate::session::restore_runtime_snapshot_from_session_records(
         "forked-session",
         &fork.records,
@@ -342,7 +438,94 @@ async fn run_user_message_context_is_budgeted_observed_and_scoped_to_its_exact_a
     assert!(recovered_fork
         .messages
         .iter()
-        .any(|message| message.content == user));
+        .any(|message| message.content.trim() == user.trim()));
+}
+
+#[tokio::test]
+async fn ordered_host_messages_reject_mutation_reordering_duplicates_and_budget_overruns() {
+    for (transform, expected) in [
+        ("mutation", "must preserve the original messages"),
+        ("ordering", "must preserve the original messages"),
+        ("duplicate", "prepared_prompt_message_id_duplicate"),
+        ("tool", "prepared_prompt_tool_result_without_call"),
+        ("budget", "model_context_budget_exceeded"),
+        ("host-error", "host preparation failed"),
+    ] {
+        let runtime = AgentRuntime::new_for_test(
+            AgentRuntimeTestStore::new(),
+            AgentRuntimeConfig {
+                enable_prompt_compaction: false,
+                model_context_tokens: 40_000,
+                ..Default::default()
+            },
+        );
+        let prior = crate::session::started_agent_run_records(
+            "reject-host-messages",
+            "prior",
+            "prior-run",
+            "previous question",
+            1,
+        )
+        .unwrap();
+        let prior = crate::session::restore_runtime_snapshot_from_session_records(
+            "reject-host-messages",
+            &prior,
+        )
+        .unwrap();
+        runtime.session_manager.save_session(&prior).unwrap();
+        let model = OrderedHostModel::new(|mut messages: Vec<ModelMessageV1>| {
+            match transform {
+                "mutation" => messages.last_mut().unwrap().content.push('!'),
+                "ordering" => {
+                    assert!(messages.len() >= 2);
+                    messages.reverse();
+                }
+                "duplicate" => messages.push(messages.last().unwrap().clone()),
+                "tool" => {
+                    let mut message =
+                        host_message("host-tool", ModelMessageRoleV1::Tool, "orphan tool");
+                    message.tool_call_id = Some("missing-call".into());
+                    messages.push(message);
+                }
+                "budget" => messages.push(host_message(
+                    "host-budget",
+                    ModelMessageRoleV1::User,
+                    &"large ".repeat(50_000),
+                )),
+                "host-error" => return Err("host preparation failed".into()),
+                _ => unreachable!(),
+            }
+            Ok(messages)
+        });
+        let config = StaticModelSessionConfigStore {
+            config: Some(ModelSessionConfig::default()),
+        };
+        let error = runtime
+            .process_turn_loop_online_with_model_client_stream_controlled_and_tool_safe_point_async(
+                AgentRunRequest {
+                    session_id: "reject-host-messages".into(),
+                    initial_turn_id: "initial".into(),
+                    initial_input: AgentRunInitialInput::UserMessage("continue".into()),
+                    agent_run_identity: None,
+                    runtime_scope: PromptCompactionScopeV1::main(),
+                    resume_from_turn_id: None,
+                    auto_continue_after_resume_wait: None,
+                },
+                &model,
+                &config,
+                &mut |_| {},
+                &|| Ok(None),
+                &TurnControl::new(),
+                &mut |point| {
+                    assert!(!matches!(point, ToolSafePoint::ModelRequestStarted(_)));
+                    Ok(())
+                },
+            )
+            .await
+            .expect_err("invalid host messages must stop before dispatch");
+        assert!(error.contains(expected), "{transform}: {error}");
+        assert!(model.submitted.lock().unwrap().is_empty());
+    }
 }
 
 #[tokio::test]
@@ -1248,6 +1431,7 @@ async fn excluded_dynamic_directory_keeps_unrelated_model_tools_available() {
 }
 
 struct InstructionReadHost {
+    bash_environment: &'static str,
     trusted: bool,
     revision: AtomicUsize,
     reads: AtomicUsize,
@@ -1255,6 +1439,10 @@ struct InstructionReadHost {
 }
 
 impl ExecutionHostRunner for InstructionReadHost {
+    fn bash_description(&self) -> &'static str {
+        self.bash_environment
+    }
+
     fn status(&self, _: &ExecutionPolicy) -> Result<ExecutionHostStatus, ExecutionError> {
         Ok(ExecutionHostStatus {
             kind: ExecutionHostKind::LocalProcess,
@@ -1307,12 +1495,134 @@ fn instruction_read_tools(cwd: &Path, host: Arc<InstructionReadHost>) -> ToolLay
     .unwrap()
 }
 
+#[test]
+fn execution_host_bash_environment_changes_the_model_tool_and_cache_key_only_when_exposed() {
+    let cwd = temp_dir_path("model-cwd-and-bash");
+    std::fs::create_dir_all(&cwd).unwrap();
+    let host_prompt =
+        HostPrompt::from_json(r#"{"systemInstructions":"Use the workspace."}"#).unwrap();
+    let expected_context = prompt_projection::build_execution_context_message(
+        "session",
+        "turn",
+        &cwd.canonicalize().unwrap(),
+    );
+    let bash_contract = crate::tool::list_tool_contracts()
+        .into_iter()
+        .find(|contract| contract.name == "bash")
+        .unwrap();
+
+    for host_prompt in [None, Some(host_prompt)] {
+        for allow_bash in [false, true] {
+            let mut prior_cache_key = None;
+            for environment in ["bash (fixture A)", "bash (fixture B)"] {
+                let host = Arc::new(InstructionReadHost {
+                    bash_environment: environment,
+                    trusted: true,
+                    revision: AtomicUsize::new(1),
+                    reads: AtomicUsize::new(0),
+                    image_reads: AtomicUsize::new(0),
+                });
+                let runtime = AgentRuntime::new_for_test_with_tools(
+                    AgentRuntimeTestStore::new(),
+                    instruction_read_tools(&cwd, host),
+                    AgentRuntimeConfig {
+                        host_prompt: host_prompt.clone(),
+                        allowed_tools: Some(if allow_bash {
+                            vec!["bash".into()]
+                        } else {
+                            vec![]
+                        }),
+                        enable_prompt_compaction: false,
+                        ..Default::default()
+                    },
+                );
+                let request = runtime
+                    .build_generate_driver_request("session", "turn", "Inspect the workspace.", 0)
+                    .unwrap();
+                let system = request.prepared_prompt.system_prompt.as_deref().unwrap();
+                let mut contexts = request
+                    .prepared_prompt
+                    .messages
+                    .iter()
+                    .filter(|message| message.message_id.ends_with(":execution_context"));
+                if host_prompt.is_some() {
+                    assert!(system.ends_with(&expected_context.content));
+                    assert!(contexts.next().is_none());
+                } else {
+                    assert_eq!(contexts.next(), Some(&expected_context));
+                    assert!(!system.contains("<cwd>"));
+                }
+                assert!(!system.contains(environment));
+                assert!(request
+                    .prepared_prompt
+                    .messages
+                    .iter()
+                    .all(|message| { !message.content.contains(environment) }));
+                if allow_bash {
+                    assert_eq!(request.tool_contracts, std::slice::from_ref(&bash_contract));
+                    let definitions = &request.prepared_prompt.tool_definitions;
+                    assert_eq!(definitions.len(), 1);
+                    assert_eq!(
+                        definitions[0].description,
+                        format!("{} Bash environment: {environment}.", bash_contract.summary)
+                    );
+                    assert_eq!(definitions[0].input_schema, bash_contract.input_schema);
+                    assert!(request.observations.iter().any(|observation| matches!(
+                        observation,
+                        ModelObservationV1::ToolCatalog { tool_definitions }
+                            if tool_definitions == definitions
+                    )));
+                } else {
+                    assert!(request.prepared_prompt.tool_definitions.is_empty());
+                }
+                let cache_key = request.provider_prompt_cache_key.unwrap();
+                if let Some(prior) = prior_cache_key.replace(cache_key.clone()) {
+                    assert_eq!(prior != cache_key, allow_bash);
+                }
+
+                let answer = runtime
+                    .build_generate_driver_request_with_runtime_scope(
+                        "session",
+                        "answer",
+                        &TurnInput::AnswerNow {
+                            attachments: vec![],
+                            message: "Give the answer.".into(),
+                            intervention: AgentRunInterventionV1::answer_now("intervention", "run"),
+                            supplement_ids: vec![],
+                        },
+                        0,
+                        PromptCompactionScopeV1::main(),
+                    )
+                    .unwrap();
+                assert!(answer.prepared_prompt.tool_definitions.is_empty());
+                assert!(!answer.observations.iter().any(|observation| matches!(
+                    observation,
+                    ModelObservationV1::ToolCatalog { .. }
+                )));
+                assert!(answer
+                    .prepared_prompt
+                    .messages
+                    .iter()
+                    .all(|message| { !message.message_id.ends_with(":execution_context") }));
+                let system = answer.prepared_prompt.system_prompt.as_deref().unwrap();
+                assert_eq!(
+                    system.ends_with(&expected_context.content),
+                    host_prompt.is_some()
+                );
+                assert!(!system.contains(environment));
+            }
+        }
+    }
+    std::fs::remove_dir_all(cwd).unwrap();
+}
+
 #[tokio::test]
 async fn agents_observation_is_read_once_per_request_and_reopened_for_the_next_request() {
     for trusted in [false, true] {
         let cwd = temp_dir_path("request_local_agents");
         std::fs::create_dir_all(&cwd).unwrap();
         let host = Arc::new(InstructionReadHost {
+            bash_environment: "bash",
             trusted,
             revision: AtomicUsize::new(7),
             reads: AtomicUsize::new(0),
@@ -1390,6 +1700,7 @@ async fn unchanged_intake_reuses_projection_and_changed_input_rebuilds_it() {
         std::fs::create_dir_all(&cwd).unwrap();
         std::fs::write(cwd.join("AGENTS.md"), "Read the current instructions").unwrap();
         let host = Arc::new(InstructionReadHost {
+            bash_environment: "bash",
             trusted,
             revision: AtomicUsize::new(1),
             reads: AtomicUsize::new(0),
@@ -1462,6 +1773,7 @@ async fn agents_observation_is_refreshed_when_intake_changes_revision() {
     std::fs::create_dir_all(&cwd).unwrap();
     std::fs::write(cwd.join("AGENTS.md"), "Before intake").unwrap();
     let host = Arc::new(InstructionReadHost {
+        bash_environment: "bash",
         trusted: true,
         revision: AtomicUsize::new(1),
         reads: AtomicUsize::new(0),
@@ -1512,6 +1824,7 @@ async fn agents_observation_is_refreshed_after_compaction() {
     std::fs::create_dir_all(&cwd).unwrap();
     std::fs::write(cwd.join("AGENTS.md"), "Compaction instructions").unwrap();
     let host = Arc::new(InstructionReadHost {
+        bash_environment: "bash",
         trusted: true,
         revision: AtomicUsize::new(1),
         reads: AtomicUsize::new(0),
@@ -1556,6 +1869,7 @@ async fn image_estimation_skips_host_reads_and_history_survives_runtime_recreati
     std::fs::create_dir_all(&root).unwrap();
     let (pixels, reference) = consumption_image_reference(&root);
     let host = Arc::new(InstructionReadHost {
+        bash_environment: "bash",
         trusted: true,
         revision: AtomicUsize::new(1),
         reads: AtomicUsize::new(0),

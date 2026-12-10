@@ -134,35 +134,45 @@ async fn hosted_responses_fixture() {
             .count(),
         1,
     );
-    let mut material_request = request.clone();
-    let mut material_message = material_request.prepared_prompt.messages[0].clone();
-    material_message.message_id = centaeris_core::session::stable_session_event_id(
-        "run-user-message-context",
-        &[session_id, &start.agent_run_id, &start.turn_id],
-    );
-    material_message.content = "Unselected source name".into();
-    material_request
-        .prepared_prompt
-        .messages
-        .insert(0, material_message);
     let unselected_context = serde_json::from_value(serde_json::json!({"sources": [{
         "sourceId": "src_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "name": "Unselected source name",
     }]}))
     .expect("test context");
-    let material_client = client
-        .clone()
-        .with_shared_material_context(Some(&unselected_context), &seed.lease_owner);
+    let material_client = client.clone().with_shared_material_context(
+        Some(&unselected_context),
+        session_id,
+        &seed.lease_owner,
+    );
+    let mut material_request = request.clone();
+    material_request.prepared_prompt.messages = material_client
+        .prepare_main_messages(&material_request.prepared_prompt.messages)
+        .expect("prepare fixture material")
+        .expect("fixture includes a material message");
     let denied = material_client
         .generate_stream(&material_request, &mut |_| {})
         .await
-        .expect_err(
-            "material revalidation must deny an unselected context before the native provider",
-        );
+        .expect_err("native material dispatch requires a committed request witness");
     assert_eq!(
         denied.provider_code.as_deref(),
         Some(SHARED_MATERIAL_CONTEXT_AUTHORITY_DENIED)
     );
     assert_eq!(denied.provider_attempts, 0);
+    let revoked = authorize()
+        .await
+        .generate_stream(
+            &material_request,
+            &mut |_| {},
+            material_client.shared_material_authority(),
+        )
+        .await
+        .expect_err(
+            "material revalidation must deny an unselected context before the native provider",
+        );
+    assert_eq!(
+        revoked.provider_code.as_deref(),
+        Some(SHARED_MATERIAL_CONTEXT_AUTHORITY_DENIED)
+    );
+    assert_eq!(revoked.provider_attempts, 0);
 
     let assert_no_dispatch = |client: ApiModelClient, request: ModelClientRequest| async move {
         let error = client

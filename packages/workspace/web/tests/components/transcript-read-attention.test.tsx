@@ -1,24 +1,25 @@
 // @vitest-environment jsdom
-import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { createRef } from "react";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { TranscriptBlockList } from "../../src/chat/TranscriptBlockList";
 import { createTranscriptViewStore } from "../../src/chat/transcriptViewStore";
 import { SessionReadController, type SessionAttention } from "../../src/shell/sessionReadState";
 
 vi.mock("../../src/i18n", () => ({ useTranslation: () => ({ t: (key: string) => key }) }));
-vi.mock("../../src/chat/useTranscriptCitations", () => ({ useTranscriptCitations: () => ({ citations: new Map(), error: false }) }));
+vi.mock("../../src/chat/useTranscriptCitations", () => ({ useTranscriptCitations: () => ({ bindings: new Map(), error: false }) }));
 vi.mock("../../src/chat/useTranscriptTurnMetadata", () => ({ useTranscriptTurnMetadata: () => new Map() }));
 vi.mock("../../src/chat/WorkProgress", () => ({ WorkProgress: ({ children }: { children: React.ReactNode }) => <div>{children}</div> }));
 vi.mock("../../src/chat/TranscriptBlockContent", () => ({
-  TranscriptBlockRow: () => <div data-block-id="answer"><p>Completed answer</p><button type="button" aria-expanded="false">Inspect details</button></div>,
+  TranscriptBlockRow: () => <div data-block-id="answer"><p>Completed answer</p><button type="button" id="inspect" aria-expanded="false">Inspect details</button></div>,
   TranscriptLiveTail: () => null,
   TranscriptToolGroupCard: () => null,
 }));
 
-const geometry = { height: 707, contentEnd: 708 };
+const geometry: { height: number; contentEnd: number; answerTop: number | null } = { height: 707, contentEnd: 708, answerTop: null };
 const resizeCallbacks = new Set<ResizeObserverCallback>();
 beforeEach(() => {
-  geometry.height = 707; geometry.contentEnd = 708;
+  geometry.height = 707; geometry.contentEnd = 708; geometry.answerTop = null;
   vi.stubGlobal("ResizeObserver", class {
     constructor(callback: ResizeObserverCallback) { this.callback = callback; resizeCallbacks.add(callback); }
     callback: ResizeObserverCallback;
@@ -35,6 +36,9 @@ beforeEach(() => {
     if (this.classList.contains("workspaceTranscriptBlocks")) return DOMRect.fromRect({
       y: -(scroll?.scrollTop ?? 0), height: geometry.contentEnd,
     });
+    if (geometry.answerTop !== null && this.closest("[data-block-id=answer]")) {
+      return DOMRect.fromRect({ y: geometry.answerTop - (scroll?.scrollTop ?? 0), height: 50 });
+    }
     return DOMRect.fromRect({ height: 30 });
   });
 });
@@ -62,15 +66,34 @@ function fixture(options: { hasOlder?: boolean; onLoadOlderHistory?: () => Promi
     }, onAcknowledged: record => { session = record; },
   });
   const observe = () => controller.observe({ session, visible, readingLatest, appliedSourceHighWater: "18" });
-  const view = render(<TranscriptBlockList store={store} sessionId="session" loadingHistory={false} loadingOlderHistory={false}
+  const transcript = createRef<{ preserveReadingPosition(originElementId?: string): void }>();
+  const view = render(<TranscriptBlockList ref={transcript} store={store} sessionId="session" loadingHistory={false} loadingOlderHistory={false}
     onLoadOlderHistory={options.onLoadOlderHistory ?? (async () => { throw new Error("unexpected history request"); })}
     onReadingLatestChange={(_sessionId, value) => { readingLatest = value; observe(); }} />);
   const messages = view.container.querySelector<HTMLElement>(".workspaceMessages")!;
-  return { sent, messages, controller, store, getSession: () => session, reading: () => readingLatest,
+  return { sent, messages, controller, store, transcript, getSession: () => session, reading: () => readingLatest,
     attention: (manual = false) => { session = { ...session, isUnread: true, latestAttentionSequence: "18",
       attentionRevision: "1", isManuallyUnread: manual }; observe(); },
     hide: () => { visible = false; observe(); } };
 }
+
+test("opening a citation preserves the position reached after a disclosure, through panel resize and close", () => {
+  geometry.height = 400; geometry.contentEnd = 800; geometry.answerTop = 223;
+  const f = fixture();
+  f.messages.scrollTop = 85;
+  fireEvent.click(screen.getByRole("button", { name: "Inspect details" }));
+  // Browser focus navigation can advance the viewport without an input event in the scroll region.
+  f.messages.scrollTop = 118;
+  act(() => f.transcript.current?.preserveReadingPosition("inspect"));
+  geometry.height = 180; geometry.answerTop = 257;
+  resize();
+  expect(f.messages.scrollTop).toBe(152);
+  act(() => f.transcript.current?.preserveReadingPosition());
+  geometry.height = 400; geometry.answerTop = 223;
+  resize();
+  expect(f.messages.scrollTop).toBe(118);
+  f.controller.dispose();
+});
 
 test("visible latest content is read while automatic following stays paused, including fractional bottom positions", async () => {
   const f = fixture();
@@ -94,7 +117,7 @@ test("paused reading only becomes read when content shrink makes the latest repl
   await act(async () => { f.attention(); });
   expect(f.sent).toEqual([]);
   geometry.contentEnd = 708; f.messages.scrollTop = 0.6666666865; resize();
-  await act(async () => {});
+  await waitFor(() => expect(f.getSession().readThroughSequence).toBe("18"));
   expect(f.sent).toEqual(["18"]);
   f.controller.dispose();
 });
@@ -103,11 +126,13 @@ test("visible geometry never overrides hidden-page or manual-unread choices", as
   const f = fixture();
   fireEvent.click(screen.getByRole("button", { name: "Inspect details" }));
   await act(async () => { f.attention(true); });
-  resize(); await act(async () => {});
+  resize();
+  expect(f.reading()).toBe(true);
   expect(f.sent).toEqual([]);
   f.hide();
   await act(async () => { f.attention(false); });
-  resize(); await act(async () => {});
+  resize();
+  expect(f.reading()).toBe(true);
   expect(f.sent).toEqual([]);
   f.controller.dispose();
 });

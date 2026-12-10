@@ -10,6 +10,7 @@ import { ExternalIdentitySettings } from "../components/ExternalLogin";
 import { WorkspaceDialog } from "../components/WorkspaceDialog";
 import { useEnterStartsNewLine, writeEnterStartsNewLine } from "../preferences";
 import ModelSettings from "./ModelSettings";
+import { WorkspaceExtensions } from "./ExtensionsRoute";
 import WorkspaceGroupsRoute from "./WorkspaceGroupsRoute";
 import WorkspaceMembersRoute from "./WorkspaceMembersRoute";
 import EnvironmentSettings from "./EnvironmentSettings";
@@ -28,9 +29,9 @@ const SECTIONS = (t) => ({
   security: { label: t("settingsRoute.security"), title: t("settingsRoute.security"), icon: ShieldCheck, group: t("settingsRoute.personal"), account: true },
   "workspace-profile": { label: t("workspaceProfile.title"), title: t("workspaceProfile.title"), icon: Building2, group: t("settingsRoute.workspace") },
   navigation: { label: t("workspaceNavigation.title"), title: t("workspaceNavigation.title"), icon: List, group: t("settingsRoute.workspace") },
-  extensions: {
-    label: t(EXTENSIONS_NAVIGATION_ITEM.label), icon: WORKSPACE_NAVIGATION_ICONS[EXTENSIONS_NAVIGATION_ITEM.id],
-    group: t("settingsRoute.workspace"), workspaceMember: true, workspacePath: EXTENSIONS_NAVIGATION_ITEM.path,
+  plugins: {
+    label: t(EXTENSIONS_NAVIGATION_ITEM.label), title: t(EXTENSIONS_NAVIGATION_ITEM.label), icon: WORKSPACE_NAVIGATION_ICONS[EXTENSIONS_NAVIGATION_ITEM.id],
+    group: t("settingsRoute.workspace"), workspaceMember: true,
   },
   members: { label: t("invitationActivationRoute.member"), title: t("settingsRoute.membersAndPermissions"), icon: Users, group: t("settingsRoute.workspace") },
   environment: { label: t("environmentSettings.title"), title: t("environmentSettings.title"), icon: Server, group: t("settingsRoute.workspace") },
@@ -212,14 +213,14 @@ export default function SettingsPage() {
     if (!workspaceData && sections[key].account) {
       return `/settings/${key}${workspace ? `?${new URLSearchParams({ workspaceId: workspace.id })}` : ""}`;
     }
-    const path = sections[key].workspacePath || `/settings/${key}`;
-    return `/w/${encodeURIComponent(workspace.id)}${path}`;
+    return `/w/${encodeURIComponent(workspace.id)}/settings/${key}`;
   }
 
   const body = section === "preferences" ? <Preferences userId={user.id} />
     : section === "security" ? <AccountSecurity />
     : section === "workspace-profile" ? <WorkspaceProfileSettings key={workspace.id} workspace={workspace} />
     : section === "navigation" ? <WorkspaceNavigationSettings key={workspace.id} workspace={workspace} />
+    : section === "plugins" ? <WorkspaceExtensions workspace={workspace} isSuperuser={user.isSuperuser} returnTo={closeTo} />
     : section === "members" ? <WorkspaceMembersRoute embedded />
     : section === "archive" ? <SessionArchive key={workspace.id} workspace={workspace} returnTo={closeTo} />
     : section === "developer" ? <DeveloperSettings key={workspace.id} workspaceId={workspace.id} canManage={canManageWorkspace}

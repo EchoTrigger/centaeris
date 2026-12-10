@@ -1,5 +1,5 @@
 import { ConversationDockContext } from "../shell/ConversationDock";
-import { createChatDraft } from "../shell/workspaceChatState";
+import { createChatDraft, createChatSourceSelection } from "../shell/workspaceChatState";
 import { createPortal } from "react-dom";
 import { ConversationTabs } from "../shell/ConversationTabs";
 import { ChatTitle } from "../shell/ChatTitle";
@@ -27,10 +27,12 @@ import { createWorkspaceTranscriptTransport } from "../chat/transcriptTransport"
 import { useTranscriptSearchTarget } from "../chat/useTranscriptSearchTarget";
 import { WorkspacePresentationController } from "../chat/workspacePresentationController";
 import { TranscriptBlockList } from "../chat/TranscriptBlockList";
+import { readCitationDetail } from "../chat/citationDetail";
 import { clearTranscriptContentRangeCache } from "../chat/transcriptContentRanges";
 import { createSessionViewCache } from "../chat/sessionViewCache";
 import { ConversationReadFeedback } from "../chat/ConversationReadFeedback";
 import { WorkspaceComposer } from "../chat/WorkspaceComposer";
+import { useComposerSources } from "../chat/composerSources";
 import { SessionQuestionCard } from "../chat/SessionQuestionCard";
 import { SubmissionControl } from "../chat/submissionControl";
 import {
@@ -212,6 +214,12 @@ export function AppPageContent({ initialSession = null, dockContainer = null, do
   const draftStore = useMemo(() => createChatDraft(user.id, workspace.id, requestScopeKey), [user.id, workspace.id, requestScopeKey]);
   const draft = useSyncExternalStore(draftStore.subscribe, draftStore.getSnapshot, draftStore.getSnapshot);
   const { setDraft } = draftStore;
+  const sourceSelection = useMemo(() => createChatSourceSelection(user.id, workspace.id), [user.id, workspace.id]);
+  const selectedSourceIds = useSyncExternalStore(sourceSelection.subscribe, sourceSelection.getSnapshot, sourceSelection.getSnapshot);
+  useEffect(() => {
+    if (visible) sourceSelection.migrateLegacy(requestScopeKey);
+  }, [sourceSelection, visible, requestScopeKey]);
+  const composerSources = useComposerSources(workspace.id, JSON.stringify([user.id, requestScopeKey]), visible, selectedSourceIds.length > 0);
   const [rejectedSubmissionScopes, setRejectedSubmissionScopes] = useState(() => new Set());
   const [pendingUserMessage, setPendingUserMessage] = useState(null);
   const [pendingSupplements, setPendingSupplements] = useState([]);
@@ -268,6 +276,7 @@ export function AppPageContent({ initialSession = null, dockContainer = null, do
   }, [compactLayout, drawerOpen]);
   const attachmentDialogRef = useModalDialog({ open: visible && Boolean(attachmentPreview), onClose: () => setAttachmentPreview(null) });
   const previewRequestIdRef = useRef(0);
+  const citationPreviewRequestRef = useRef(null);
   const activeSessionIdRef = useRef(sessionId);
   const activeTranscriptRunRef = useRef(activeTranscriptRun);
   const olderHistoryRequestRef = useRef(null);
@@ -428,9 +437,11 @@ export function AppPageContent({ initialSession = null, dockContainer = null, do
 
   const clearContextPanel = useCallback(() => {
     previewRequestIdRef.current += 1;
+    citationPreviewRequestRef.current?.abort();
     setFilePreviewOpen(false);
     setContextPanel(CLOSED_CONTEXT_PANEL);
   }, []);
+  useEffect(() => () => citationPreviewRequestRef.current?.abort(), []);
   const toggleFilePreview = useCallback(() => {
     transcriptRef.current?.preserveReadingPosition();
     setFilePreviewOpen(open => !open);
@@ -1002,6 +1013,11 @@ export function AppPageContent({ initialSession = null, dockContainer = null, do
       return;
     }
     if (!modelId) return;
+    if (composerSources.items && selectedSourceIds.some(id => composerSources.items.get(id)?.status !== "ready")
+      && !operations.pending()) {
+      setComposerError(t("composerSources.selectionUnavailable"));
+      return;
+    }
     let attemptId;
     try { attemptId = submissionControl.begin(); }
     catch { return; }
@@ -1028,6 +1044,7 @@ export function AppPageContent({ initialSession = null, dockContainer = null, do
           ...(targetSessionId === "new" && requestedProjectId ? { projectId: requestedProjectId } : {}),
           modelConfigRef: modelId, ...(thinkingMode ? { thinkingMode } : {}),
           ...(uploadFiles.length ? {} : { attachmentRefs }),
+          ...(selectedSourceIds.length ? { sourceIds: selectedSourceIds } : {}),
       }, uploadFiles, [], replaceUnconfirmedInput, hooks));
       accepted = true;
       // Navigation invalidates only this UI result, never the server's accepted work.
@@ -1099,6 +1116,9 @@ export function AppPageContent({ initialSession = null, dockContainer = null, do
         if (operations.pending()?.receipt) await checkPendingOperation(true);
       } else if (errorValue?.message === "operation_input_acceptance_unconfirmed") {
         await checkPendingOperation(true);
+      } else if (errorValue?.message === "source_not_found") {
+        composerSources.refresh();
+        setComposerError(t("composerSources.selectionUnavailable"));
       } else if (errorValue?.message === "model_not_found") {
         try {
           const response = await apiResponse(`/api/models?workspaceId=${encodeURIComponent(workspace.id)}`);
@@ -1319,26 +1339,42 @@ export function AppPageContent({ initialSession = null, dockContainer = null, do
     if (!sessionId) return;
     transcriptRef.current?.preserveReadingPosition();
     previewRequestIdRef.current += 1;
+    citationPreviewRequestRef.current?.abort();
     setContextPanel({ mode: "subagentPreview", sessionId, agent, displayName: agent.description, origin });
     setFilePreviewOpen(true);
   }
 
-  async function showCitation(citation, origin) {
-    transcriptRef.current?.preserveReadingPosition();
+  function showCitation(citation, origin, loadedDetail, locations) {
+    if (!sessionId) return;
+    transcriptRef.current?.preserveReadingPosition(origin.elementId);
     setFilePreviewOpen(true);
+    const navigation = locations?.length > 1 ? { citations: locations, allowDownload: !loadedDetail } : null;
+    return loadCitationPreview(citation, origin, loadedDetail, navigation);
+  }
+
+  function selectCitationLocation(citation) {
+    const navigation = contextPanel.citationNavigation;
+    if (!navigation?.citations.includes(citation)) return;
+    void loadCitationPreview(citation, contextPanel.origin, undefined, navigation, true);
+  }
+
+  async function loadCitationPreview(citation, origin, loadedDetail, navigation, switching = false) {
     const requestId = previewRequestIdRef.current + 1;
     previewRequestIdRef.current = requestId;
-    setContextPanel({
-      mode: "filePreview",
-      citationId: citation.citationId,
-      displayName: citation.displayName,
-      origin,
-      status: "loading",
-    });
+    citationPreviewRequestRef.current?.abort();
+    const controller = new AbortController();
+    citationPreviewRequestRef.current = controller;
+    const isCurrent = () => !controller.signal.aborted && previewRequestIdRef.current === requestId
+      && activeSessionIdRef.current === sessionId;
+    const displayName = loadedDetail?.displayName ?? citation.displayName;
+    const identity = { mode: "filePreview", citationId: citation.citationId, displayName, origin };
+    let citationNavigation = navigation;
+    setContextPanel({ ...identity, citationNavigation: switching ? navigation : null, status: "loading" });
     try {
-      const response = await apiResponse(citation.sourceUrl);
-      const detail = (await response.json()).citation;
-      const previewResponse = await apiResponse(detail.previewUrl);
+      const allowDownload = navigation?.allowDownload ?? !loadedDetail;
+      const detail = loadedDetail ?? await readCitationDetail(citation, controller.signal, { includeDownload: allowDownload });
+      if (navigation && !switching) citationNavigation = { ...navigation, initial: { citation, detail } };
+      const previewResponse = await apiResponse(detail.previewUrl, { signal: controller.signal, cache: "no-store" });
       const contentType = (previewResponse.headers.get("Content-Type") || "").split(";", 1)[0].trim().toLowerCase();
       let preview;
       if (contentType === "text/plain" || contentType === "text/markdown" || codePreviewCanRender(detail.displayName, contentType)) {
@@ -1358,37 +1394,37 @@ export function AppPageContent({ initialSession = null, dockContainer = null, do
       } else {
         throw new Error(`unsupported citation preview content type: ${contentType || "missing"}`);
       }
-      if (previewRequestIdRef.current !== requestId) {
+      if (!isCurrent()) {
         if (preview.objectUrl) URL.revokeObjectURL(preview.objectUrl);
         return;
       }
       setContextPanel({
-        mode: "filePreview",
-        citationId: citation.citationId,
-        origin,
+        ...identity,
+        citationNavigation,
         status: "ready",
         ...detail,
+        downloadUrl: allowDownload ? detail.downloadUrl : undefined,
         preview,
         objectUrl: preview.objectUrl || "",
       });
     } catch (requestError) {
-      if (previewRequestIdRef.current !== requestId) return;
+      if (!isCurrent()) return;
       const reason = requestError instanceof Error ? requestError.message : String(requestError);
       const message = reason === "citation_preview_unsupported"
         ? t("appRoute.inlinePreviewIsUnavailableForThisFileType")
         : reason === "citation_source_stale"
           ? t("appRoute.theReferencedFileVersionHasChangedTheOriginalEvidence")
-          : reason === "citation_source_not_available" || reason === "citation_not_found"
+          : ["citation_source_not_available", "citation_representation_not_available", "citation_not_found", "source_deleted"].includes(reason)
             ? t("appRoute.theReferenceFileIsMissingDeletedOrInaccessible")
             : t("appRoute.unableToLoadTheReferenceFile");
       setContextPanel({
-        mode: "filePreview",
-        citationId: citation.citationId,
-        displayName: citation.displayName,
-        origin,
+        ...identity,
+        citationNavigation,
         status: "error",
         error: message,
       });
+    } finally {
+      if (citationPreviewRequestRef.current === controller) citationPreviewRequestRef.current = null;
     }
   }
 
@@ -1397,6 +1433,7 @@ export function AppPageContent({ initialSession = null, dockContainer = null, do
     setFilePreviewOpen(true);
     const requestId = previewRequestIdRef.current + 1;
     previewRequestIdRef.current = requestId;
+    citationPreviewRequestRef.current?.abort();
     const panelIdentity = {
       artifactRef: artifact.artifactRef,
       displayName: artifact.filename,
@@ -1623,6 +1660,7 @@ export function AppPageContent({ initialSession = null, dockContainer = null, do
             olderHistoryError={searchEventId ? focusedTranscript.olderError : olderHistoryError}
             emptyState={isHome ? <HomePlane /> : <ConversationReadFeedback {...readFeedbackProps} placement="empty" />}
             onShowCitation={showCitation}
+            answerPreviewAvailable={contextPanelAvailable}
             onShowArtifact={showArtifact}
             onOpenSubagent={showSubagent}
             pendingUserMessage={searchEventId ? null : visiblePendingMessage}
@@ -1651,6 +1689,9 @@ export function AppPageContent({ initialSession = null, dockContainer = null, do
             onSubmit={(event) => void sendMessage(event, true)}
             pendingAttachments={pendingAttachments}
             pendingUploadFiles={pendingUploadFiles}
+            selectedSourceIds={selectedSourceIds}
+            onSourceIdsChange={sourceSelection.setSourceIds}
+            composerSources={composerSources}
             onPreviewAttachment={setAttachmentPreview}
             onRemoveAttachment={removePendingAttachment}
             onRemoveUpload={removePendingUploadFile}
@@ -1701,6 +1742,7 @@ export function AppPageContent({ initialSession = null, dockContainer = null, do
         open={filePreviewOpen}
         browserWidthPx={browserPanelWidthPx}
         onBrowserWidthChange={updateBrowserPanelWidth}
+        onCitationLocationChange={selectCitationLocation}
         onClose={closeFilePreview}
       /> : null}
       <ConfirmDialog

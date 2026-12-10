@@ -1,62 +1,163 @@
 import { useEffect, useState } from "react";
-import { Link, useSearchParams } from "react-router";
-import { apiJson } from "../api";
+import { Link, useNavigate, useSearchParams } from "react-router";
+import { LibraryBig } from "lucide-react";
+import { apiJson, jsonOptions } from "../api";
+import { WorkspaceDialog } from "../components/WorkspaceDialog";
 import { useTranslation } from "../i18n";
-import { WorkBreadcrumb } from "../work/WorkBreadcrumb";
+import { SpaceBreadcrumb } from "./SpaceBreadcrumb";
 import { SpaceMaterialView } from "./SpaceMaterialView";
-import { CatalogDetailView } from "../components/CatalogDetailView";
+import { SourceDocumentPicker } from "./SpaceSourceActions";
+import { SpaceSourceDetail } from "./SpaceSourceDetail";
+import { documentBatchError, importDocumentBatch, useSourceMutation } from "./spaceSourceRequests";
 
-export function SpaceSources({ workspace }) {
+function CreateSourceForm({ endpoint, onCreated, onCancel }) {
   const { t } = useTranslation();
-  const [params] = useSearchParams();
-  const sourceId = params.get("source");
-  const objectId = params.get("object");
-  const [sources, setSources] = useState(null);
-  const [objects, setObjects] = useState(null);
-  const [error, setError] = useState("");
-  const base = `/w/${encodeURIComponent(workspace.id)}`;
-  const endpoint = `/api/workspaces/${encodeURIComponent(workspace.id)}/sources`;
+  const [name, setName] = useState("");
+  const [entries, setEntries] = useState([]);
+  const { pending, error, mutate, clearError } = useSourceMutation();
+  const selectedError = documentBatchError(entries);
+  const withFiles = entries.length > 0;
+  const submitLabel = withFiles ? "space.sourceCreateAndUpload" : "space.sourceCreate";
+  const pendingLabel = withFiles ? "space.sourceCreatingAndUploading" : "space.sourceCreating";
+
+  async function createSource(event) {
+    event.preventDefault();
+    if (!name.trim() || selectedError) return;
+    const result = await mutate(async signal => {
+      const { source } = await apiJson(endpoint, {
+        ...jsonOptions("POST", { name: name.trim(), sourceType: "uploadedFile" }), signal,
+      });
+      if (!withFiles || signal.aborted) return { source };
+      try {
+        const receipt = await importDocumentBatch(`${endpoint}/${encodeURIComponent(source.id)}`, entries, signal);
+        return { source, upload: { status: "accepted", count: receipt.objects.length } };
+      } catch (uploadError) {
+        return { source, upload: { status: "failed", entries, error: uploadError } };
+      }
+    });
+    if (result) onCreated(result);
+  }
+
+  return <WorkspaceDialog title={t("space.sourceNew")} busy={pending} onClose={onCancel} className="spaceSourceDialog">
+    <form className="spaceSourceCreateForm" aria-busy={pending} onSubmit={createSource}>
+      <label><span>{t("space.sourceName")}</span><input autoFocus required maxLength={255} value={name} disabled={pending} onChange={event => { setName(event.target.value); clearError(); }} /></label>
+      <SourceDocumentPicker entries={entries} onSelect={setEntries} disabled={pending} selectedError={selectedError} optional />
+      {error && <p className="spaceSourceError" role="alert">{t("space.sourceCreateFailed")}</p>}
+      <footer>
+        <button type="button" disabled={pending} onClick={onCancel}>{t("agentRunRow.cancel")}</button>
+        <button className="isPrimary" type="submit" disabled={pending || !name.trim() || Boolean(selectedError)}>{t(pending ? pendingLabel : submitLabel)}</button>
+      </footer>
+    </form>
+  </WorkspaceDialog>;
+}
+
+function SourceDirectory({ endpoint, catalogUrl, canCreate, showCreateForm, onCancelCreate, onCreated }) {
+  const { t } = useTranslation();
+  const [result, setResult] = useState(null);
+  const [revision, setRevision] = useState(0);
+  const directory = result?.revision === revision ? result : { status: "loading" };
+
   useEffect(() => {
     const controller = new AbortController();
-    setSources(null); setError("");
+    apiJson(endpoint, { signal: controller.signal }).then(({ sources }) => {
+      if (!controller.signal.aborted) setResult({ status: "loaded", sources, revision });
+    }).catch(() => {
+      if (!controller.signal.aborted) setResult({ status: "error", revision });
+    });
+    return () => controller.abort();
+  }, [endpoint, revision]);
+
+  return <div className="catalogDirectory">
+    {canCreate && showCreateForm && <CreateSourceForm endpoint={endpoint} onCreated={onCreated} onCancel={onCancelCreate} />}
+    {directory.status === "error" ? <div className="catalogEmpty">
+      <p role="alert">{t("space.loadFailed")}</p>
+      <button className="workspacePageSecondaryButton" type="button" onClick={() => setRevision(value => value + 1)}>{t("issues.reload")}</button>
+    </div> : directory.status === "loading" ? <p className="catalogEmpty" role="status">{t("agentChat.loading")}</p> :
+      directory.sources.length === 0 ? <p className="catalogEmpty">{t(canCreate ? "space.noSources" : "space.noGrantedSources")}</p> :
+        <div className="libraryList spaceSourceList" role="table" aria-label={t("space.sources")}>
+          <div className="libraryListHeader" role="row">
+            <span role="columnheader">{t("libraryRoute.name")}</span>
+            <span role="columnheader">{t("space.agentSelection")}</span>
+            <span role="columnheader">{t("space.access")}</span>
+          </div>
+          {directory.sources.map(item => <div className="libraryRow" role="row" key={item.id}>
+            <span role="cell"><Link className="libraryName" to={`${catalogUrl}&source=${encodeURIComponent(item.id)}`}>
+              <LibraryBig aria-hidden="true" /><span>{item.name}</span>
+            </Link></span>
+            <span role="cell">{t(item.status === "ready" ? "space.sourceSelectable" : "space.sourceNotSelectable")}</span>
+            <span role="cell">{t(`space.access.${item.accessLevel}`)}</span>
+          </div>)}
+        </div>}
+  </div>;
+}
+
+function SourceFileBreadcrumb({ target, catalogUrl, endpoint, requestedSourceId, objectId, material, representationUnavailable }) {
+  const { t } = useTranslation();
+  const [sources, setSources] = useState([]);
+  const [fallbackFile, setFallbackFile] = useState(null);
+
+  useEffect(() => {
+    const controller = new AbortController();
     apiJson(endpoint, { signal: controller.signal }).then(result => {
       if (!controller.signal.aborted) setSources(result.sources);
-    }).catch(() => { if (!controller.signal.aborted) setError(t("space.loadFailed")); });
+    }).catch(() => {});
     return () => controller.abort();
-  }, [endpoint, t]);
+  }, [endpoint]);
+
   useEffect(() => {
-    setObjects(null); setError("");
-    if (!sourceId) return;
+    if (!representationUnavailable) return undefined;
     const controller = new AbortController();
-    apiJson(`${endpoint}/${encodeURIComponent(sourceId)}/objects`, { signal: controller.signal }).then(result => {
-      if (!controller.signal.aborted) setObjects(result.objects);
-    }).catch(() => { if (!controller.signal.aborted) setError(t("space.loadFailed")); });
+    apiJson(`${endpoint}/${encodeURIComponent(requestedSourceId)}/objects`, { signal: controller.signal }).then(result => {
+      if (!controller.signal.aborted) setFallbackFile(result.objects.find(item => item.id === objectId));
+    }).catch(() => {});
     return () => controller.abort();
-  }, [endpoint, sourceId, t]);
-  const source = sources?.find(item => item.id === sourceId);
-  return <section className="catalogPage spaceSources">
-    <header className="workHeader catalogHeader"><WorkBreadcrumb current={t("libraryObjectRoute.library")} />
-      <Link className="catalogTextLink" to={`${base}/extensions?view=connections`}>{t("catalog.manageConnections")}</Link>
-    </header>
-    <nav className="catalogTabs" aria-label={t("libraryRoute.libraryType")}><Link to={`${base}/library`}>{t("space.materials")}</Link><Link to={`${base}/library?view=knowledge`} aria-current="page">{t("space.sources")}</Link></nav>
-    <div className={`catalogWorkspace${sourceId ? " hasDetail" : ""}`}>
-      <div className="catalogDirectory" hidden={Boolean(sourceId)}>
-        {sources === null ? <p className="catalogEmpty" role={error ? "alert" : "status"}>{error || t("agentChat.loading")}</p> : <>
-          <div className="catalogColumnLabels"><span>{t("libraryRoute.name")}</span><span>{t("space.access")}</span></div>
-          <ul className="catalogRows">{sources.map(item => <li key={item.id}><Link to={`${base}/library?view=knowledge&source=${encodeURIComponent(item.id)}`} aria-current={sourceId === item.id ? "true" : undefined}>
-            <span><strong>{item.name}</strong><small>{t(item.sourceType === "fileTree" ? "space.fileTree" : "space.uploadedFiles")}</small></span><span className="catalogMeta">{t(`space.access.${item.accessLevel}`)}</span>
-          </Link></li>)}</ul>
-        </>}
-      </div>
-      {sourceId && objectId ? <SpaceMaterialView key={`${sourceId}:${objectId}`} workspaceId={workspace.id} sourceId={sourceId} objectId={objectId} representationId={params.get("representationId")} offset={Number(params.get("offset") || 0)} highlight={params.get("highlight")} /> : sourceId ? <CatalogDetailView backLabel={t("space.backToSources")} title={source?.name || t("space.sources")} backTo={`${base}/library?view=knowledge`}>
-        {error ? <p role="alert">{error}</p> : sources === null || objects === null ? <p className="catalogEmpty" role="status">{t("agentChat.loading")}</p> : source ? <>
-          <p className="catalogDescription">{t(`space.access.${source.accessLevel}`)}</p>
-          <div className="catalogTable" role="table" aria-label={source.name}>
-            <div className="catalogTableRow catalogTableHead" role="row"><span role="columnheader">{t("libraryRoute.name")}</span><span role="columnheader">{t("work.status")}</span></div>
-            {objects.map(item => <div className="catalogTableRow" role="row" key={item.id}><span role="cell">{item.objectType === "file" ? <Link to={`${base}/library?${new URLSearchParams({ view: "knowledge", source: sourceId, object: item.id })}`}>{item.displayPath || item.displayName}</Link> : item.displayPath || item.displayName}</span><span role="cell">{t(`space.status.${item.status}`, { defaultValue: item.status })}</span></div>)}
-          </div>
-        </> : <p role="status">{t("space.notAvailable")}</p>}
-      </CatalogDetailView> : null}
-    </div>
-  </section>;
+  }, [endpoint, objectId, representationUnavailable, requestedSourceId]);
+
+  const file = material || (representationUnavailable ? fallbackFile : null);
+  const sourceId = material ? material.sourceId : file ? requestedSourceId : null;
+  const source = sources.find(item => item.id === sourceId);
+  const parents = [{ label: t("space.sources"), to: catalogUrl }];
+  if (sourceId) parents.push({ label: source?.name || t("space.sourceDetails"), to: `${catalogUrl}&source=${encodeURIComponent(sourceId)}` });
+  return <SpaceBreadcrumb target={target} parents={parents} current={file?.displayName || t("space.fileDetails")} />;
+}
+
+export function SpaceSources({ workspace, catalogUrl, canCreate, showCreateForm, onCancelCreate, breadcrumbTarget, actionsTarget }) {
+  const { t } = useTranslation();
+  const [params] = useSearchParams();
+  const navigate = useNavigate();
+  const [deletedName, setDeletedName] = useState(null);
+  const [createdUpload, setCreatedUpload] = useState(null);
+  const sourceId = params.get("source");
+  const objectId = params.get("object");
+  const workspaceId = encodeURIComponent(workspace.id);
+  const workspaceEndpoint = `/api/workspaces/${workspaceId}`;
+  const endpoint = `${workspaceEndpoint}/sources`;
+
+  useEffect(() => {
+    setCreatedUpload(previous => previous?.sourceId === sourceId && !objectId ? previous : null);
+  }, [sourceId, objectId]);
+
+  function openCreatedSource({ source, upload }) {
+    if (upload) setCreatedUpload({ sourceId: source.id, batch: upload });
+    void navigate(`${catalogUrl}&source=${encodeURIComponent(source.id)}`);
+  }
+
+  function returnFromDeleted(name) {
+    setDeletedName(name);
+    void navigate(catalogUrl, { replace: true });
+  }
+
+  return <div className={`catalogWorkspace spaceContents spaceSources${sourceId ? " hasDetail" : ""}`}>
+    {!sourceId && deletedName && <p className="spaceSourceNotice" role="status">
+      {t("space.sourceDeleted", { name: deletedName })}{" "}
+      <Link to={`/w/${workspaceId}/settings/archive?view=deleted`} state={{ returnTo: catalogUrl }}>{t("space.sourceViewTrash")}</Link>
+    </p>}
+    {!sourceId ? <SourceDirectory endpoint={endpoint} catalogUrl={catalogUrl}
+      canCreate={canCreate} showCreateForm={showCreateForm} onCancelCreate={onCancelCreate} onCreated={openCreatedSource} /> : objectId ?
+      <SpaceMaterialView key={`${workspaceId}/${sourceId}/${objectId}`} workspaceId={workspace.id} sourceId={sourceId} objectId={objectId} representationId={params.get("representationId")} offset={Number(params.get("offset") || 0)} highlight={params.get("highlight")}
+        renderBreadcrumb={(material, representationUnavailable) => <SourceFileBreadcrumb target={breadcrumbTarget} catalogUrl={catalogUrl} endpoint={endpoint}
+          requestedSourceId={sourceId} objectId={objectId} material={material} representationUnavailable={representationUnavailable} />} /> :
+      <SpaceSourceDetail key={sourceId} workspaceEndpoint={workspaceEndpoint} sourceId={sourceId} catalogUrl={catalogUrl} breadcrumbTarget={breadcrumbTarget}
+        actionsTarget={actionsTarget} onDeleted={returnFromDeleted} initialUpload={createdUpload?.sourceId === sourceId ? createdUpload.batch : undefined} />}
+  </div>;
 }

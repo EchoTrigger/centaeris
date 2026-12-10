@@ -16,6 +16,7 @@ enum ResolvedImageSource {
 
 struct GeneratePromptProjection {
     prepared_prompt: PreparedPromptV1,
+    request_only_message_ids: Vec<String>,
     execution_tools: ToolLayer,
     tool_contracts: Vec<crate::tool::ToolContract>,
     session_config: Option<crate::model::ModelSessionConfig>,
@@ -516,14 +517,7 @@ impl<
         refresh_session_context_window(&mut session);
         let mut prepared_agents = None;
         let mut session_config = driver.trusted_session_model_config(session_id)?;
-        let run_user_message_context =
-            self.config
-                .run_user_message_context
-                .as_ref()
-                .filter(|context| {
-                    runtime_scope == PromptCompactionScopeV1::main()
-                        && context.belongs_to(session_id, driver.durable_agent_run_id())
-                });
+        let main_driver = Some(driver as &dyn AsyncGenerateDriver);
         let (mut projection, prompt_input_token_estimate) = self.prepare_generate_prompt(
             &session,
             session_id,
@@ -531,7 +525,7 @@ impl<
             input,
             &mut prepared_agents,
             session_config.clone(),
-            run_user_message_context,
+            main_driver,
         )?;
 
         let candidate_producer = AsyncGenerateDriverPromptCompactionCandidateProducer {
@@ -621,7 +615,7 @@ impl<
                     input,
                     &mut prepared_agents,
                     session_config.clone(),
-                    run_user_message_context,
+                    main_driver,
                 )?;
             }
             intake_span.complete();
@@ -648,7 +642,7 @@ impl<
                 input,
                 &mut prepared_agents,
                 session_config.clone(),
-                run_user_message_context,
+                main_driver,
             )?;
         }
         projection.context_was_compacted = compaction_changed_context;
@@ -718,6 +712,7 @@ impl<
     ) -> Result<GenerateDriverRequest, String> {
         let GeneratePromptProjection {
             mut prepared_prompt,
+            request_only_message_ids,
             execution_tools,
             tool_contracts,
             session_config,
@@ -797,6 +792,7 @@ impl<
             prompt_usage_basis,
             context_was_compacted,
             observations,
+            request_only_message_ids,
         };
         validate_model_input_budget(
             admission_estimate,
@@ -832,7 +828,7 @@ impl<
         input: &TurnInput,
         prepared_agents: &mut Option<PreparedAgentsInstructions>,
         session_config: Option<crate::model::ModelSessionConfig>,
-        run_user_message_context: Option<&RunUserMessageContext>,
+        main_driver: Option<&dyn AsyncGenerateDriver>,
     ) -> Result<(GeneratePromptProjection, u32), String> {
         let estimate_span = RequestPreparationSpan::new(
             self.request_preparation_observer.as_ref(),
@@ -851,7 +847,7 @@ impl<
                 input,
                 prepared_agents,
                 session_config,
-                run_user_message_context,
+                main_driver,
             )
             .map(|projection| {
                 let estimate = self.estimate_generate_prompt_admission_tokens(
@@ -879,7 +875,7 @@ impl<
         input: &TurnInput,
         prepared_agents: &mut Option<PreparedAgentsInstructions>,
         session_config: Option<crate::model::ModelSessionConfig>,
-        run_user_message_context: Option<&RunUserMessageContext>,
+        main_driver: Option<&dyn AsyncGenerateDriver>,
     ) -> Result<GeneratePromptProjection, String> {
         let projection_span = RequestPreparationSpan::new(
             self.request_preparation_observer.as_ref(),
@@ -903,11 +899,12 @@ impl<
         {
             return Err("reserved_user_input_tool_collision".into());
         }
+        let bash_environment = execution_tools.bound_bash_description();
         let tool_definitions = tool_contracts
             .iter()
             .map(|contract| ModelToolDefinition {
                 name: contract.name.clone(),
-                description: contract.summary.clone(),
+                description: contract.model_description(bash_environment).into_owned(),
                 input_schema: contract.input_schema.clone(),
             })
             .collect::<Vec<_>>();
@@ -939,7 +936,7 @@ impl<
             )?;
         context_messages
             .retain(|message| !super::context_window::is_replaced_runtime_prompt_context(message));
-        prompt_projection::normalize_legacy_host_context(
+        prompt_projection::normalize_historical_prompt_context(
             &mut context_messages,
             self.config.host_prompt.as_ref(),
         );
@@ -968,20 +965,13 @@ impl<
             .position(|message| message.message_id == runtime_context_anchor_message_id)
             .ok_or_else(|| "runtime_context_user_anchor_projection_missing".to_string())?;
         let host_prompt = self.config.host_prompt.as_ref();
-        let execution_context = if let Some(cwd) = self
+        let execution_context = self
             .tools_port
             .cwd()
             .filter(|_| !answer_now || host_prompt.is_some())
-        {
-            Some(prompt_projection::build_execution_context_message(
-                session_id,
-                turn_id,
-                cwd,
-                self.tools_port.bash_description()?,
-            ))
-        } else {
-            None
-        };
+            .map(|cwd| {
+                prompt_projection::build_execution_context_message(session_id, turn_id, cwd)
+            });
         let system_prompt = prompt_projection::with_host_system_instructions(
             base_prompt.as_ref().map(|prompt| prompt.content.clone()),
             host_prompt,
@@ -1082,15 +1072,17 @@ impl<
         // Keep their committed copy; conflicting identities still fail validation.
         runtime_context_messages.retain(|message| !model_messages.contains(message));
         model_messages.splice(insertion_index..insertion_index, runtime_context_messages);
-        if let Some((anchor_id, message)) =
-            run_user_message_context.and_then(|context| context.project(&context_messages))
+        let (model_messages, request_only_message_ids) = match main_driver
+            .map(|driver| driver.prepare_main_messages(&model_messages))
+            .transpose()?
+            .flatten()
         {
-            let index = model_messages
-                .iter()
-                .position(|message| message.message_id == anchor_id)
-                .ok_or("run_user_message_context_anchor_projection_missing")?;
-            model_messages.insert(index, message);
-        }
+            Some(messages) => {
+                let added = inserted_model_message_ids(&model_messages, &messages)?;
+                (messages, added)
+            }
+            None => (model_messages, Vec::new()),
+        };
         let tool_choice = if tool_definitions.is_empty() {
             ModelToolChoice::None
         } else {
@@ -1121,6 +1113,7 @@ impl<
         projection_span.complete();
         Ok(GeneratePromptProjection {
             prepared_prompt,
+            request_only_message_ids,
             execution_tools,
             tool_contracts,
             session_config,
@@ -1701,6 +1694,27 @@ impl<
             closures,
         })
     }
+}
+
+fn inserted_model_message_ids(
+    original: &[ModelMessageV1],
+    prepared: &[ModelMessageV1],
+) -> Result<Vec<String>, String> {
+    let mut original = original.iter().peekable();
+    let mut inserted = Vec::new();
+    for message in prepared {
+        if original.peek().copied() == Some(message) {
+            original.next();
+        } else {
+            inserted.push(message.message_id.clone());
+        }
+    }
+    if original.peek().is_some() {
+        return Err(
+            "host model messages must preserve the original messages and their order".into(),
+        );
+    }
+    Ok(inserted)
 }
 
 fn build_input_user_message(

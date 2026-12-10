@@ -6143,8 +6143,12 @@ class WorkspaceAssetAcceptanceTests(TestCase):
         )
         self.client.force_login(self.member)
 
+        detail = self.client.get(f"/api/citations/{citation.citationId}")
         preview = self.client.get(f"/api/citations/{citation.citationId}/preview")
 
+        self.assertEqual(detail.status_code, 200)
+        self.assertEqual(detail.json()["citation"]["evidenceKind"], "userProvided")
+        self.assertEqual(detail.json()["citation"]["originLabel"], "库")
         self.assertEqual(preview.status_code, 200)
         self.assertEqual(streaming_response_bytes(preview), content)
 

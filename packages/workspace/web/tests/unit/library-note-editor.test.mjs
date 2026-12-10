@@ -8,7 +8,7 @@ const harness = new URL("./componentHarness.mjs", import.meta.url).href;
 const url = source => `data:text/javascript;base64,${Buffer.from(source).toString("base64")}`;
 const load = subjectLoader({ extraOverrides: [
   ["../i18n", url('export const t=key=>key; export const useTranslation=()=>({t}); export const i18n={language:"en"};')],
-  ["react-router", url(`import {context} from ${JSON.stringify(harness)}; export const useBlocker=()=>context.blocker; export const useNavigate=()=>context.navigate; export const useLocation=()=>context.location; export const useParams=()=>({libraryObjectId:context.noteId}); export const useRouteLoaderData=id=>id==="authenticated"?{user:context.user}:{workspace:context.workspace}; export const useSearchParams=()=>[new URLSearchParams(context.location.search)];`)],
+  ["react-router", url(`import {context} from ${JSON.stringify(harness)}; export const useBlocker=()=>context.blocker; export const useNavigate=()=>context.navigate; export const useLocation=()=>context.location; export const useOutletContext=()=>null; export const Link=()=>null; export const useParams=()=>({libraryObjectId:context.noteId}); export const useRouteLoaderData=id=>id==="authenticated"?{user:context.user}:{workspace:context.workspace}; export const useSearchParams=()=>[new URLSearchParams(context.location.search)];`)],
   ["../components/SpreadsheetPreview", url("export default ()=>null;")],
   ["./SpaceMaterialView", url("export const SpaceMaterialView=()=>null;")],
 ] });

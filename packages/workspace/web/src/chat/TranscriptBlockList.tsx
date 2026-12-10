@@ -1,6 +1,9 @@
 import { useTranscriptCitations } from "./useTranscriptCitations";
+import { useAnswerRunCitations } from "./useAnswerRunCitations";
+import { citationsForAnswer } from "./transcriptCitations";
+import { TranscriptAnswerSources } from "./TranscriptAnswerSources";
 import { useTranscriptMemoryPressure } from "./useTranscriptMemoryPressure";
-import type { CitationSummary } from "./citationSnapshot";
+import type { ShowCitation } from "./citationDetail";
 import { createMessageScroll } from "./messageScroll";
 import {
   memo,
@@ -31,7 +34,7 @@ import type { SessionSubagent } from "./sessionSubagents";
 
 
 type Props = Readonly<{
-  ref?: Ref<{ preserveReadingPosition(): void }>;
+  ref?: Ref<{ preserveReadingPosition(originElementId?: string): void }>;
   store: TranscriptViewStore;
   toolOperations?: TranscriptToolOperationRegistry;
   sessionId: string | null;
@@ -47,7 +50,8 @@ type Props = Readonly<{
   historyMemoryPressure?: boolean;
   onReleaseLoadedHistory?(): void;
   onReadingLatestChange?(sessionId: string | null, readingLatest: boolean): void;
-  onShowCitation?(citation: CitationSummary, origin: { elementId: string }): void;
+  onShowCitation?: ShowCitation;
+  answerPreviewAvailable?: boolean;
   onShowArtifact?(artifact: import("./useTranscriptTurnMetadata").PublishedArtifact, origin: { elementId: string }): void;
   onOpenSubagent?(agent: SessionSubagent, origin: { elementId: string }): void;
   running?: boolean;
@@ -130,6 +134,7 @@ export const TranscriptBlockList = memo(function TranscriptBlockList({
   onReadingLatestChange,
   onShowArtifact,
   onShowCitation,
+  answerPreviewAvailable = true,
   onOpenSubagent,
   running = false,
   activity,
@@ -140,7 +145,7 @@ export const TranscriptBlockList = memo(function TranscriptBlockList({
   const { t } = useTranslation();
   const measuredMemoryPressure = useTranscriptMemoryPressure(store);
   const historyMemoryPressure = reportedMemoryPressure || measuredMemoryPressure;
-  const { blockIds, hasOlder, viewEpoch, sourceHighWater } = useTranscriptList(store);
+  const { blockIds, hasOlder, viewEpoch, sourceHighWater, appliedSourceHighWater } = useTranscriptList(store);
   const hasAgentTools = blockIds.some(blockId => {
     const body = store.getBlockSnapshot(blockId)?.body;
     return body?.kind === "tool" && ["agent", "task_output", "spawn_agent", "followup_task", "wait_agent"].includes(String(body.toolName));
@@ -152,6 +157,12 @@ export const TranscriptBlockList = memo(function TranscriptBlockList({
   const live = useTranscriptLive(store);
   const citations = useTranscriptCitations(store, sessionId);
   const turns = useMemo(() => groupTranscriptTurns(blockIds, store.getBlockSnapshot), [store, blockIds]);
+  const leadingPartial = hasOlder && turns[0]?.userBlockId === null ? turns[0] : null;
+  const leadingAnswerId = leadingPartial?.answerIds.at(-1);
+  const showAnswerCitation = answerPreviewAvailable ? onShowCitation : undefined;
+  const partialAnswerRunId = showAnswerCitation && leadingAnswerId ? store.getBlockSnapshot(leadingAnswerId)?.presentation?.agentRunId ?? null : null;
+  const partialAnswerCitations = useAnswerRunCitations(sessionId, partialAnswerRunId, viewEpoch,
+    leadingPartial === turns.at(-1) ? appliedSourceHighWater : "");
   const turnAnchors = turns.map((turn) => store.getBlockSnapshot(turn.userBlockId ?? turn.processIds[0] ?? turn.answerIds[0])?.orderKey.sourceSequence ?? "");
   const workTimes = useTranscriptTurnMetadata(sessionId, turnAnchors.filter(Boolean).join(","), running);
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -212,30 +223,6 @@ export const TranscriptBlockList = memo(function TranscriptBlockList({
   const renderedTurns = pendingVisible
     ? [...turns, { id: "pending:user", userBlockId: null, processIds: [], answerIds: [] }]
     : turns;
-
-  useImperativeHandle(ref, () => ({
-    preserveReadingPosition() {
-      const viewport = scrollRef.current;
-      const content = contentRef.current;
-      if (!viewport?.clientHeight || !content || followingLatestRef.current
-        || readingAnchorRef.current?.element.isConnected || recoveryAnchorRef.current) return;
-      const bounds = viewport.getBoundingClientRect();
-      const firstVisible = (elements: NodeListOf<HTMLElement>) => Array.from(elements).find(element => {
-        const rect = element.getBoundingClientRect();
-        return rect.height > 0 && rect.bottom > bounds.top && rect.top < bounds.bottom;
-      });
-      const block = firstVisible(content.querySelectorAll<HTMLElement>("[data-block-id]"));
-      if (!block) return;
-      // Anchor to the visible paragraph rather than the top of a long answer.
-      const element = firstVisible(block.querySelectorAll<HTMLElement>("p, li, pre, table, blockquote")) ?? block;
-      readingAnchorRef.current = {
-        element,
-        offset: element.getBoundingClientRect().top - bounds.top,
-        detail: null,
-        closingContentEnd: null,
-      };
-    },
-  }), []);
 
   const applyTailPadding = useCallback(() => {
     if (spacerRef.current) spacerRef.current.style.height = `${Math.max(controllerPaddingRef.current, readingPaddingRef.current)}px`;
@@ -304,6 +291,39 @@ export const TranscriptBlockList = memo(function TranscriptBlockList({
     });
     return controllerRef.current;
   }, [applyTailPadding, setProgrammaticScrollTop]);
+
+  useImperativeHandle(ref, () => ({
+    preserveReadingPosition(originElementId) {
+      const viewport = scrollRef.current;
+      const content = contentRef.current;
+      if (!viewport?.clientHeight || !content) return;
+      if (!originElementId && (followingLatestRef.current || readingAnchorRef.current?.element.isConnected
+        || recoveryAnchorRef.current)) return;
+      const bounds = viewport.getBoundingClientRect();
+      const firstVisible = (elements: NodeListOf<HTMLElement>) => Array.from(elements).find(element => {
+        const rect = element.getBoundingClientRect();
+        return rect.height > 0 && rect.bottom > bounds.top && rect.top < bounds.bottom;
+      });
+      const block = firstVisible(content.querySelectorAll<HTMLElement>("[data-block-id]"));
+      const origin = originElementId ? document.getElementById(originElementId) : null;
+      // Anchor to the visible paragraph rather than the top of a long answer.
+      const element = block ? firstVisible(block.querySelectorAll<HTMLElement>("p, li, pre, table, blockquote")) ?? block : origin;
+      if (!element || !content.contains(element)) return;
+      readingAnchorRef.current = {
+        element,
+        offset: element.getBoundingClientRect().top - bounds.top,
+        detail: null,
+        closingContentEnd: null,
+      };
+      if (originElementId) {
+        // Keyboard navigation to a source can move the viewport after its disclosure captured an anchor.
+        recoveryAnchorRef.current = null;
+        userScrollInputRef.current = Number.NEGATIVE_INFINITY;
+        restoreReadingAnchor();
+        getController().pause();
+      }
+    },
+  }), [getController, restoreReadingAnchor]);
   const pendingStartedAt = pendingUserMessage?.startedAtMs;
   const pendingTurnKey = pendingStartedAt === undefined ? null : `pending:${pendingStartedAt}`;
   const pendingRunKey = pendingUserMessage?.agentRunId && pendingUserMessage.sessionId
@@ -605,9 +625,12 @@ export const TranscriptBlockList = memo(function TranscriptBlockList({
         aria-busy={loadingHistory}
       >
         {!loadingHistory && blockIds.length === 0 && live === null && !pendingVisible ? (emptyState || null) : null}
-        {citations.error ? <div role="status" className="workspaceToolOutputStatus">
+        {citations.error || partialAnswerCitations.error ? <div role="status" className="workspaceToolOutputStatus">
           {t("appRoute.citationRefreshFailed")}
-          <button type="button" onClick={citations.retry}>{t("codePreview.retry")}</button>
+          <button type="button" onClick={() => {
+            if (citations.error) citations.retry();
+            if (partialAnswerCitations.error) partialAnswerCitations.retry();
+          }}>{t("codePreview.retry")}</button>
         </div> : null}
         <div className="workspaceTranscriptBlocks" ref={contentRef}>
           {olderHistoryError && hasOlder ? <div className="workspaceToolOutputStatus" role="status">
@@ -626,6 +649,11 @@ export const TranscriptBlockList = memo(function TranscriptBlockList({
             const time = workTimes.get(turnAnchors[index]);
             const turnCompletedAt = time?.completedAtMs ?? (isLast ? completedAtMs : undefined);
             const runEnded = typeof turnCompletedAt === "number";
+            const answerId = turn.answerIds.at(-1);
+            const answerCitations = showAnswerCitation && answerId
+              ? (turn === leadingPartial ? partialAnswerCitations.citations : undefined)
+                ?? citationsForAnswer(store.getBlockSnapshot(answerId), turn.processIds, store.getBlockSnapshot, citations.bindings)
+              : [];
             const hasWork = isPending || submitted !== undefined || (isLast && running) || turnLive !== null || turn.processIds.length > 0
               || turn.answerIds.length > 0 || time !== undefined;
             const segments: WorkProgressSegment[] = [];
@@ -633,7 +661,7 @@ export const TranscriptBlockList = memo(function TranscriptBlockList({
             const flushProcess = () => {
               if (!processIds.length) return;
               segments.push({ key: processIds[0], kind: "process", content: groupTranscriptBlocks(store, processIds).map(entry => entry.kind === "tool"
-                ? <TranscriptToolGroupCard store={store} blockIds={entry.blockIds} toolOperations={toolOperations} citations={citations.citations} onShowCitation={onShowCitation} runEnded={runEnded} subagents={subagents} onOpenSubagent={onOpenSubagent} key={`tool:${entry.blockIds[0]}`} />
+                ? <TranscriptToolGroupCard store={store} blockIds={entry.blockIds} toolOperations={toolOperations} citations={citations.bindings} onShowCitation={onShowCitation} runEnded={runEnded} subagents={subagents} onOpenSubagent={onOpenSubagent} key={`tool:${entry.blockIds[0]}`} />
                 : <TranscriptBlockRow store={store} blockId={entry.blockId} searchQuery={entry.blockId === targetBlockId ? targetQuery : undefined} key={entry.blockId} />) });
               processIds = [];
             };
@@ -655,7 +683,9 @@ export const TranscriptBlockList = memo(function TranscriptBlockList({
                 response={turnLive ? <TranscriptLiveTail live={turnLive} mode="text" /> : null}
                 startedAtMs={isPending || (runKey && runKey === pendingRunKey) ? pendingStartedAt : submitted?.startedAtMs ?? time?.startedAtMs ?? (isLast ? startedAtMs : undefined)} completedAtMs={isPending ? pendingUserMessage?.completedAtMs : turnCompletedAt}>
               </WorkProgress> : null}
-              {turn.answerIds.map((blockId) => <TranscriptBlockRow store={store} blockId={blockId} searchQuery={blockId === targetBlockId ? targetQuery : undefined} key={blockId} />)}
+              {turn.answerIds.map((blockId) => <TranscriptBlockRow store={store} blockId={blockId} searchQuery={blockId === targetBlockId ? targetQuery : undefined} key={blockId}
+                answerAttachments={blockId === answerId && showAnswerCitation && answerCitations.length
+                  ? <TranscriptAnswerSources citations={answerCitations} onShowCitation={showAnswerCitation} /> : undefined} />)}
               {time?.artifacts.length ? <div className="workspaceArtifactInline" aria-label={t("agentRunRow.generatedFiles")}>
                 {time.artifacts.map((artifact) => <FileLinkCard key={artifact.artifactRef} id={`artifact:${artifact.artifactRef}`} filename={artifact.filename} href={artifact.downloadUrl} onClick={onShowArtifact ? (event) => {
                     event.preventDefault();

@@ -23,6 +23,7 @@ from .models import (
     HostedOperationReceipt,
     RunMaterialScope,
     Session,
+    SessionEvent,
     Source,
     SourceGrant,
     SourceObject,
@@ -32,7 +33,8 @@ from .models import (
     new_source_id,
 )
 from .shared_source_scope import (
-    authorized_shared_objects, authorized_shared_sources, shared_material_context_digest, shared_source_ids_for_run,
+    authorized_shared_objects, authorized_shared_sources, render_shared_material_message,
+    shared_material_context_digest, shared_source_ids_for_run,
 )
 from .testing import fenced_start_fixture, leased_lifecycle_job_fixture
 from .test_hosted_operations import OperationFixture, PROFILE
@@ -122,8 +124,9 @@ class SharedMaterialDispatchTests(OperationFixture, TransactionTestCase):
             "schema": "prepared_prompt.v1",
             "systemPrompt": None,
             "messages": [
-                {"messageId": "evt_v1_run-user-message-context:sha256:" + "a" * 64,
-                 "role": "user", "content": "Original name"},
+                {"messageId": internal_model._stable_session_event_id(
+                    "workspace-material-message", [run.session_id, run.pk]),
+                 "role": "user", "content": render_shared_material_message(context)},
                 {"messageId": "user", "role": "user", "content": "Original question"},
             ],
             "toolDefinitions": [],
@@ -144,10 +147,94 @@ class SharedMaterialDispatchTests(OperationFixture, TransactionTestCase):
                 HTTP_X_INTERNAL_TOKEN=settings.INTERNAL_API_TOKEN, HTTP_ACCEPT=accept,
             )
 
+        with connection.cursor() as cursor:
+            cursor.execute(
+                "CREATE TABLE runtime.model_observation_manifests("
+                "session_id text NOT NULL, manifest_digest text NOT NULL, parent_digest text, "
+                "manifest_json text NOT NULL, manifest_bytes bigint NOT NULL, first_seen_at_ms bigint NOT NULL, "
+                "PRIMARY KEY (session_id, manifest_digest))"
+            )
+
+        def encode_manifest(value):
+            return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+        def commit_request(request_id, purpose, messages, sequence):
+            kind = "compaction_prompt" if purpose == "compaction" else "message"
+            changes = []
+            for index, message in enumerate(messages):
+                content = encode_manifest({"kind": kind, "message": message}).encode()
+                changes.append({
+                    "index": index, "kind": kind, "contentDigest": "sha256:" + hashlib.sha256(
+                        b"centaeris.model_observation_content.v1\0" + content
+                    ).hexdigest(),
+                })
+            manifest = encode_manifest({
+                "changes": changes, "observationCount": len(messages), "parentDigest": None,
+                "dispatchMessageDigest": internal_model._dispatch_message_digest(messages),
+            })
+            encoded = manifest.encode()
+            manifest_digest = "sha256:" + hashlib.sha256(
+                b"centaeris.model_observation_manifest.v1\0" + encoded
+            ).hexdigest()
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    "INSERT INTO runtime.model_observation_manifests "
+                    "(session_id, manifest_digest, manifest_json, manifest_bytes, first_seen_at_ms) "
+                    "VALUES (%s, %s, %s, %s, 1)",
+                    [run.session_id, manifest_digest, manifest, len(encoded)],
+                )
+            event_id = internal_model._stable_session_event_id("model_request_started", [request_id])
+            SessionEvent.objects.create(
+                eventId=event_id,
+                workspace=self.workspace,
+                session=run.session,
+                agent_run=run,
+                sequence=sequence,
+                agent_run_sequence=sequence,
+                projects_to_agent_run_stream=False,
+                createdAtMs=1,
+                payload={"type": "model_request_started", "payload": {
+                    "requestId": request_id, "purpose": purpose,
+                    "observations": {"manifestDigest": manifest_digest},
+                }},
+            )
+            return manifest_digest, manifest
+
+        main_id = "model_request:material-main"
+        compact_id = "model_request:material-compaction"
+        compact_messages = [{"messageId": "compaction", "role": "user", "content": "Summarize prior messages."}]
+        commit_request(main_id, "main", prepared["messages"], 11)
+        compact_digest, compact_manifest = commit_request(compact_id, "compaction", compact_messages, 12)
         self.assertEqual(send(body).status_code, 400)
+        with patch.object(internal_model, "_active_subagent_dispatch", return_value=True):
+            self.assertEqual(send(body | {"subagentJobId": "active-child"}).status_code, 400)
+        self.assertEqual(send(body | {"requestId": main_id}).status_code, 400)
+        self.assertEqual(send(body | {"requestId": compact_id, "sharedMaterialContext": binding}).status_code, 400)
+        self.assertEqual(send(body | {"requestId": compact_id}).status_code, 400)
         without_context = prepared | {"messages": prepared["messages"][1:]}
-        self.assertEqual(send(body | {"preparedPrompt": without_context, "sharedMaterialContext": binding}).status_code, 400)
+        self.assertEqual(send(body | {"requestId": main_id, "preparedPrompt": without_context,
+                                      "sharedMaterialContext": binding}).status_code, 400)
+        tampered = prepared | {"messages": [prepared["messages"][0] | {"content": "Other name"},
+                                            prepared["messages"][1]]}
+        self.assertEqual(send(body | {"requestId": main_id, "preparedPrompt": tampered,
+                                      "sharedMaterialContext": binding}).status_code, 400)
         authorized = internal_model._validate_model_run
+        compact_request = body | {"requestId": compact_id,
+                                  "preparedPrompt": prepared | {"messages": compact_messages}}
+        self.assertEqual(async_to_sync(authorized)(compact_request), run.modelConfig_id)
+        changed_messages = [compact_messages[0] | {"content": "A different compaction prompt."}]
+        changed_manifest = encode_manifest(json.loads(compact_manifest) | {
+            "dispatchMessageDigest": internal_model._dispatch_message_digest(changed_messages),
+        })
+        with connection.cursor() as cursor:
+            cursor.execute(
+                "UPDATE runtime.model_observation_manifests SET manifest_json=%s, manifest_bytes=%s "
+                "WHERE session_id=%s AND manifest_digest=%s",
+                [changed_manifest, len(changed_manifest.encode()), run.session_id, compact_digest],
+            )
+        rejected = send(compact_request | {"preparedPrompt": prepared | {"messages": changed_messages}})
+        self.assertEqual((rejected.status_code, rejected.json()),
+                         (400, {"error": "shared_material_context_binding_invalid"}))
 
         async def admit_then_rename(payload):
             model_ref = await authorized(payload)
@@ -162,7 +249,7 @@ class SharedMaterialDispatchTests(OperationFixture, TransactionTestCase):
             patch.object(internal_model, "_validate_model_run", admit_then_rename),
             patch("app_core.model_adapter.fake_model_response") as fake,
         ):
-            request = body | {"sharedMaterialContext": binding}
+            request = body | {"requestId": main_id, "sharedMaterialContext": binding}
             result = send(request)
             self.assertEqual(result.status_code, 502, result.content)
             self.assertEqual(result.json()["reasonType"], "shared_material_context_authority_denied")
@@ -170,6 +257,16 @@ class SharedMaterialDispatchTests(OperationFixture, TransactionTestCase):
             stream = send(request, accept="text/event-stream")
             self.assertEqual(stream.status_code, 200)
             self.assertIn(b"shared_material_context_authority_denied", async_to_sync(stream_frames)(stream))
+            fake.assert_not_called()
+
+        current = fenced_start_fixture(run)["sharedMaterialContext"]
+        self.assertNotEqual(shared_material_context_digest(current), digest)
+        with patch("app_core.model_adapter.fake_model_response") as fake:
+            stale_receipt = send(body | {"requestId": main_id, "sharedMaterialContext": {
+                "leaseOwner": owner, "contextDigest": shared_material_context_digest(current),
+            }})
+            self.assertEqual(stale_receipt.status_code, 502, stale_receipt.content)
+            self.assertEqual(stale_receipt.json()["reasonType"], "shared_material_context_authority_denied")
             fake.assert_not_called()
 
 

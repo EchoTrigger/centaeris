@@ -454,7 +454,7 @@ class SourceObjectsEnvelope(StrictSchema):
     objects: list[SourceObjectResponse]
 
 
-class SourceWordIndexEntry(StrictSchema):
+class SourceIndexEntry(StrictSchema):
     object_id: str
     display_path: str
     source_version: str
@@ -464,19 +464,19 @@ class SourceWordIndexEntry(StrictSchema):
     error_code: str | None
 
 
-class SourceWordImportEnvelope(StrictSchema):
-    objects: list[SourceWordIndexEntry]
+class SourceImportEnvelope(StrictSchema):
+    objects: list[SourceIndexEntry]
     processing_spec_digest: str
 
 
-class SourceWordIndexEnvelope(StrictSchema):
-    objects: list[SourceWordIndexEntry]
+class SourceIndexEnvelope(StrictSchema):
+    objects: list[SourceIndexEntry]
     processing_spec_digest: str | None
     next_cursor: str | None
 
 
-class SourceWordRetryEnvelope(StrictSchema):
-    object: SourceWordIndexEntry
+class SourceIndexRetryEnvelope(StrictSchema):
+    object: SourceIndexEntry
     processing_spec_digest: str
 
 
@@ -548,8 +548,16 @@ class TrashFilterOptionsResponse(StrictSchema):
     locations: list[TrashLocationResponse]
 
 
+class SourceTrashItemResponse(StrictSchema):
+    id: str
+    kind: Literal["source"]
+    title: str
+    deleted_at: str
+    expires_at: str
+
+
 class TrashEnvelope(StrictSchema):
-    items: list[TrashItemResponse]
+    items: list[TrashItemResponse | SourceTrashItemResponse]
     filter_options: TrashFilterOptionsResponse
     next_cursor: str | None
     has_more: bool
@@ -759,7 +767,7 @@ class CitationResponse(StrictSchema):
     source_url: str
     preview_url: str
     download_url: str
-    origin_label: Literal["库"]
+    origin_label: str
 
 
 class CitationEnvelope(StrictSchema):

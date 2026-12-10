@@ -1,22 +1,24 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { apiResponse } from "../api";
 import { createTranscriptCitationReader } from "./transcriptCitations";
 import type { TranscriptViewStore } from "./transcriptViewStore";
-import type { CitationSummary } from "./citationSnapshot";
+import type { CitationBindings } from "./transcriptCitations";
 
-const EMPTY: { citations: ReadonlyMap<string, readonly CitationSummary[]>; error: boolean } = { citations: new Map<string, readonly CitationSummary[]>(), error: false };
+const EMPTY: { bindings: CitationBindings; error: boolean } = { bindings: new Map(), error: false };
 
 export function useTranscriptCitations(store: TranscriptViewStore, sessionId: string | null) {
-  const [state, setState] = useState({ sessionId, snapshot: EMPTY });
+  const scope = useMemo(() => ({ store, sessionId }), [store, sessionId]);
+  const [state, setState] = useState({ scope, snapshot: EMPTY });
   const [attempt, setAttempt] = useState(0);
   useEffect(() => {
     void attempt;
+    const { store, sessionId } = scope;
     if (!sessionId) return;
     const reader = createTranscriptCitationReader(sessionId, async (sequences, signal) => {
       const query = new URLSearchParams(sequences.map(sequence => ["sequence", sequence]));
       return (await apiResponse(`/api/sessions/${encodeURIComponent(sessionId)}/transcript/citations?${query}`, { signal })).json();
     });
-    const unsubscribe = reader.subscribe(() => setState({ sessionId, snapshot: reader.getSnapshot() }));
+    const unsubscribe = reader.subscribe(() => setState({ scope, snapshot: reader.getSnapshot() }));
     let previous = "";
     const refresh = () => {
       const list = store.getListSnapshot();
@@ -34,6 +36,6 @@ export function useTranscriptCitations(store: TranscriptViewStore, sessionId: st
     const unsubscribeList = store.subscribeList(refresh);
     refresh();
     return () => { unsubscribeList(); unsubscribe(); reader.dispose(); };
-  }, [sessionId, store, attempt]);
-  return { ...(state.sessionId === sessionId ? state.snapshot : EMPTY), retry: () => setAttempt(value => value + 1) };
+  }, [scope, attempt]);
+  return { ...(state.scope === scope ? state.snapshot : EMPTY), retry: () => setAttempt(value => value + 1) };
 }

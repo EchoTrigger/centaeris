@@ -925,11 +925,15 @@ impl HostedSubagentRunner {
                 safe_point,
             )
         }) as ToolSafePointCommitPort;
-        let model_config_store = &self.context.model_client;
+        let model_client = self
+            .context
+            .model_client
+            .clone()
+            .for_subagent(&req.job.job_id, &binding.child_session_id);
         let runner = ModelClientSubagentRunner::new(
             &runtime,
-            &self.context.model_client,
-            model_config_store,
+            &model_client,
+            &model_client,
             AgentRuntimeSubagentRunnerConfig {
                 auto_continue_after_resume_wait: Some(false),
                 agent_run_identity: Some(agent_run_identity),
@@ -1702,10 +1706,6 @@ fn hosted_agent_runtime_config(start: &AgentRunStart) -> AgentRuntimeConfig {
         },
         tool_parallelism: centaeris_core::runtime::MAX_TOOL_PARALLELISM,
         agent_instructions: start.session_instructions.clone(),
-        run_user_message_context: start
-            .shared_material_context
-            .as_ref()
-            .map(|context| context.for_run(start)),
         model_context_tokens: start.model_context_tokens,
         model_max_output_tokens: start.model_max_output_tokens,
         ..AgentRuntimeConfig::default()
@@ -1933,6 +1933,7 @@ fn execute_agent_run(
     })
     .with_shared_material_context(
         agent_run_start.shared_material_context.as_ref(),
+        &agent_run_start.authorization.session_id,
         &lifecycle_lease_owner,
     )
     .with_timings(run_timings.clone())
@@ -2645,6 +2646,7 @@ fn execute_agent_run(
             store.as_ref(),
             checkpoint,
             &sequence,
+            &agent_run_start.turn_id,
         )?;
     }
     let completing_recovery = completed_projection.is_some();
@@ -5979,12 +5981,28 @@ fn restore_runtime_state_from_recovery_checkpoint(
     store: &RuntimeStoreActor,
     checkpoint: &RuntimeRecoveryCheckpointV1,
     sequence: &AgentRunSessionState,
+    initial_turn_id: &str,
 ) -> Result<(), String> {
     if wait_recovery::WaitHandoff::is_wait_checkpoint(&checkpoint.checkpoint_id) {
         let mut snapshot = job_store
             .load_wait_handoff(&checkpoint.checkpoint_id)?
             .ok_or("wait recovery attachment missing")?
             .validate(checkpoint)?;
+        let legacy_id = source_reconstruction::legacy_material_message_id(
+            &checkpoint.session_id,
+            &checkpoint.agent_run_id,
+            initial_turn_id,
+        );
+        if snapshot
+            .messages
+            .iter()
+            .chain(&snapshot.context_window)
+            .any(|message| message.message_id == legacy_id)
+        {
+            return Err(
+                "legacy wait checkpoint contains a request-only material observation".into(),
+            );
+        }
         sequence.restore_context_overflow_allowance(&mut snapshot)?;
         return centaeris_core::runtime::restore_wait_recovery_snapshot(store, &snapshot)
             .map(|_| ());

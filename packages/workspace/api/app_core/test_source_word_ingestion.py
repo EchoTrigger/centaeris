@@ -112,6 +112,9 @@ class WordSourceIngestionTests(TestCase):
             ("reports/Report.DOCX", "From Mail.docx", b"one"),
             ("archive/Report.DOC", "Older.doc", b"two"),
             ("another/Report.DOCX", "Also from Mail.docx", b"one"),
+            ("reports/Scan.PDF", "Scan.pdf", b"pdf fixture"),
+            ("notes/Plain.txt", "Plain.TXT", "纯文本".encode()),
+            ("notes/Guide.MD", "Guide.md", b"# Guide"),
         )
         with self.captureOnCommitCallbacks(execute=True):
             response = self.import_files(*files)
@@ -124,9 +127,13 @@ class WordSourceIngestionTests(TestCase):
         self.assertFalse(MaterialOperation.objects.exists())
         self.assertEqual(MaterialProcessingTask.objects.count(), len(files))
 
+        self.assertCountEqual(self.index()["objects"], result["objects"])
         expected_types = {
             ".doc": "application/msword",
             ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            ".pdf": "application/pdf",
+            ".txt": "text/plain",
+            ".md": "text/markdown",
         }
         for (path, name, contents), row in zip(files, result["objects"], strict=True):
             item = SourceObject.objects.get(pk=row["objectId"])
@@ -135,7 +142,7 @@ class WordSourceIngestionTests(TestCase):
             self.assertEqual(task.status, "pending")
             self.assertEqual(item.displayPath, path)
             self.assertEqual(item.displayName, name)
-            self.assertEqual(item.contentType, expected_types[Path(name).suffix])
+            self.assertEqual(item.contentType, expected_types[Path(name).suffix.lower()])
             self.assertEqual(row["sourceVersion"], f"1:{sha256_bytes(contents)}")
             self.assertEqual(row["contentGeneration"], 1)
             source = resolve_task_source(task)
@@ -248,7 +255,9 @@ class WordSourceIngestionTests(TestCase):
 
     def test_batch_validation_and_missing_processor_leave_no_state(self):
         for files, expected_error, options in [
-            ((("wrong.txt", "First.docx", b"one"),), "source_import_word_file_required", {}),
+            ((("valid.docx", "First.docx", b"one"), ("wrong.xlsx", "Sheet.xlsx", b"two")), "source_import_unsupported_type", {}),
+            ((("wrong.txt", "First.docx", b"one"),), "source_import_unsupported_type", {}),
+            ((("wrong.txt", "Notes.md", b"one"),), "source_import_unsupported_type", {}),
             ((("../wrong.docx", "First.docx", b"one"),), "source_import_path_invalid", {}),
             ((("/wrong.docx", "First.docx", b"one"),), "source_import_path_invalid", {}),
             ((("dup.docx", "First.docx", b"one"), ("dup.docx", "Second.docx", b"two")), "source_import_duplicate_path", {}),
@@ -384,6 +393,51 @@ class WordSourceIngestionTests(TestCase):
         self.assertEqual(current.payload["inputIdentity"], task.payload["inputIdentity"])
         self.assertEqual(publish.call_count, 2)
         publish.assert_called_with(current.pk)
+        self.assertEqual(self.stored_files(), original_keys)
+
+    def test_index_and_retry_use_supported_paths_and_require_canonical_metadata(self):
+        cases = (
+            ("notes/Legacy.MD", "Legacy.md", "text/markdown", None),
+            ("reports/Mislabeled.pdf", "Mislabeled.pdf", "application/octet-stream", "source_index_unsupported_type"),
+            ("notes/Mismatch.txt", "Mismatch.md", "text/plain", "source_index_unsupported_type"),
+            ("archive/Sheet.xlsx", "Sheet.xlsx", "text/plain", "source_object_not_found"),
+        )
+        uploaded = []
+        for path, name, content_type, error in cases:
+            response = self.client.post(f"{self.base}/objects", {
+                "displayPath": path,
+                "file": SimpleUploadedFile(name, b"# Existing content", content_type=content_type),
+            })
+            self.assertEqual(response.status_code, 201, response.content)
+            uploaded.append((response.json()["object"], error))
+
+        index = {entry["objectId"]: entry for entry in self.index()["objects"]}
+        self.assertCountEqual(index, [item["id"] for item, error in uploaded if error != "source_object_not_found"])
+        self.assertTrue(all(entry["state"] == "unindexed" for entry in index.values()))
+        original_keys = self.stored_files()
+        for item, error in uploaded[1:]:
+            with self.subTest(path=item["displayPath"]):
+                url = f"{self.base}/objects/{item['id']}/index/retry"
+                response = self.client.post(url)
+                self.assertEqual(response.status_code, 404 if error == "source_object_not_found" else 409)
+                self.assertEqual(response.json(), {"error": error})
+        self.assertFalse(MaterialProcessingTask.objects.exists())
+
+        item, _ = uploaded[0]
+        url = f"{self.base}/objects/{item['id']}/index/retry"
+        response = self.client.post(url)
+        self.assertEqual(response.status_code, 202, response.content)
+        expected = {**index[item["id"]], "state": "pending"}
+        self.assertEqual(response.json(), {"object": expected, "processingSpecDigest": self.specification.pk})
+        task = MaterialProcessingTask.objects.get()
+        MaterialProcessingTask.objects.filter(pk=task.pk).update(
+            status="failed", attemptCount=3, errorCode="material_processor_failed",
+        )
+        response = self.client.post(url)
+        self.assertEqual(response.status_code, 202, response.content)
+        self.assertEqual(response.json()["object"], expected)
+        self.assertEqual(MaterialProcessingTask.objects.get().pk, task.pk)
+        self.assertIn(expected, self.index()["objects"])
         self.assertEqual(self.stored_files(), original_keys)
 
     def test_poll_spanning_atomic_publication_never_reports_unindexed(self):

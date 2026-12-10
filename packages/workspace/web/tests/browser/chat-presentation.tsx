@@ -31,11 +31,16 @@ await document.fonts.ready;
 const results: { name: string; actual: unknown; expected: unknown }[] = [];
 window.addEventListener("error", event => results.push({ name: "uncaught browser error", actual: event.message, expected: "no error" }));
 window.addEventListener("unhandledrejection", event => results.push({ name: "unhandled browser rejection", actual: String(event.reason), expected: "no rejection" }));
+const themeReference = document.createElement("span");
+themeReference.style.color = "var(--text)";
+themeReference.style.fontSize = "var(--chat-meta-size)";
+document.body.append(themeReference);
 for (const theme of ["light", "dark"]) {
   document.documentElement.dataset.theme = theme;
   await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
-  results.push({ name: `${theme}: body theme is active`, actual: getComputedStyle(document.getElementById("answer")!).color, expected: theme === "dark" ? "rgb(237, 237, 237)" : "rgb(32, 36, 40)" });
-  for (const [id, size] of Object.entries({ user: 14, answer: 14, thought: 14, thoughtLink: 14, code: 13, codeText: 13, thoughtCode: 13, tool: 14, work: 14, workingStatus: 14, liveStatusText: 14, liveElapsed: 14, summary: 14, operationSummary: 14, operationAction: 14, toolCommand: 13, toolCommandCode: 13, toolOutput: 13, toolOutputCode: 13, toolDiff: 13, toolScroll: 13, toolStatus: 14, source: 12, stage: 14, stageText: 14, stageInlineCode: 13, stagePre: 13, stageCode: 13, userTime: 12, userCopy: 12, answerTime: 12, answerCopy: 12, document: 14 })) {
+  results.push({ name: `${theme}: answer uses the body text token`, actual: getComputedStyle(document.getElementById("answer")!).color, expected: getComputedStyle(themeReference).color });
+  results.push({ name: `${theme}: tool sources use transcript metadata typography`, actual: getComputedStyle(document.getElementById("source")!).fontSize, expected: getComputedStyle(themeReference).fontSize });
+  for (const [id, size] of Object.entries({ user: 14, answer: 14, thought: 14, thoughtLink: 14, code: 13, codeText: 13, thoughtCode: 13, tool: 14, work: 14, workingStatus: 14, liveStatusText: 14, liveElapsed: 14, summary: 14, operationSummary: 14, operationAction: 14, toolCommand: 13, toolCommandCode: 13, toolOutput: 13, toolOutputCode: 13, toolDiff: 13, toolScroll: 13, toolStatus: 14, stage: 14, stageText: 14, stageInlineCode: 13, stagePre: 13, stageCode: 13, userTime: 12, userCopy: 12, answerTime: 12, answerCopy: 12, document: 14 })) {
     results.push({ name: `${theme}: ${id} font size`, actual: getComputedStyle(document.getElementById(id)!).fontSize, expected: `${size}px` });
   }
   for (const [id, leading] of Object.entries({ thought: 24, tool: 24, thoughtCode: 21, toolOutput: 21, stageText: 24 })) {
@@ -135,11 +140,12 @@ try {
   check("clicking a final-only work label preserves answer position", host.querySelector("#finalOnlyAnswer")!.getBoundingClientRect().top, answerTop);
 
   const preview = (open: boolean) => <div className="workspaceWorkbench withSidebar" style={{ "--workspace-preview-progress": open ? 1 : 0 } as React.CSSProperties}><div className="workspaceChatColumn" /><WorkspaceContextPanel
-    panel={open ? { mode: "filePreview", status: "ready", displayName: "Evidence.txt", preview: { kind: "text", content: "Evidence", contentType: "text/plain" } } : { mode: "closed" }}
+    panel={open ? { mode: "filePreview", status: "ready", displayName: "Evidence.txt", locator: { startLine: 3, endLine: 3 }, preview: { kind: "text", content: "\r\n\rEvidence\n", contentType: "text/plain" } } : { mode: "closed" }}
     browserWidthPx={480} onBrowserWidthChange={() => {}} onClose={() => {}} onReturn={() => {}} /></div>;
   render(preview(false));
   render(preview(true));
-  check("preview ready content visible", host.querySelector(".documentTextPreview")?.textContent, "Evidence");
+  check("preview retains original line spacing", host.querySelector(".documentTextPreview")?.textContent, "\n\nEvidence\n");
+  check("preview highlights the cited source line", host.querySelector(".documentTextPreview mark")?.textContent, "Evidence");
   render(preview(false));
   check("preview close releases file content", host.querySelector(".documentTextPreview"), null);
   check("preview exit shell is inert", host.querySelector("aside")?.hasAttribute("inert"), true);
