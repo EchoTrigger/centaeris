@@ -1,26 +1,36 @@
 import { useEffect, useId, useRef, useState } from "react";
 import { Upload } from "lucide-react";
 import { apiJson, jsonOptions } from "../api";
+import { ConfirmDialog } from "../components/ConfirmDialog";
+import { WorkspaceDialog } from "../components/WorkspaceDialog";
 import { useTranslation } from "../i18n";
-import { useSourceMutation } from "./spaceSourceRequests";
+import { documentBatchError, importDocumentBatch, sourceDocumentAccept, useSourceMutation } from "./spaceSourceRequests";
 
 const ACCESS_LEVELS = ["read", "write", "control"];
-const MAX_WORD_FILES = 50;
 const IMPORT_ERRORS = new Map([
   ["material_processor_unavailable", "space.importProcessorUnavailable"],
   ["source_import_batch_too_large", "space.importLimit"],
   ["source_import_duplicate_path", "space.importDuplicate"],
   ["source_import_path_invalid", "space.importInvalidPath"],
-  ["source_import_word_file_required", "space.importWrongType"],
+  ["source_import_unsupported_type", "space.importWrongType"],
 ]);
 
-export function SourceGroupAccess({ endpoint, workspaceEndpoint }) {
+function AccessSelect({ level, disabled, onChange }) {
+  const { t } = useTranslation();
+  return <label><span>{t("space.access")}</span><select value={level} disabled={disabled} onChange={event => onChange(event.target.value)}>
+    {ACCESS_LEVELS.map(value => <option key={value} value={value}>{t(`space.access.${value}`)}</option>)}
+  </select></label>;
+}
+
+export function SourceGroupAccess({ endpoint, workspaceEndpoint, onChange }) {
   const { t } = useTranslation();
   const [groupId, setGroupId] = useState("");
   const [level, setLevel] = useState("read");
   const [revision, setRevision] = useState(0);
   const [result, setResult] = useState(null);
-  const [saved, setSaved] = useState(false);
+  const [feedback, setFeedback] = useState("");
+  const [action, setAction] = useState(null);
+  const [editLevel, setEditLevel] = useState("read");
   const { pending, error, mutate, clearError } = useSourceMutation();
   const headingId = useId();
   const view = result?.revision === revision ? result : { status: "loading" };
@@ -40,27 +50,62 @@ export function SourceGroupAccess({ endpoint, workspaceEndpoint }) {
   function reload() {
     setRevision(value => value + 1);
     setGroupId("");
-    setSaved(false);
+    setFeedback("");
     clearError();
   }
 
   async function grantAccess(event) {
     event.preventDefault();
     if (!groupId) return;
-    setSaved(false);
+    setFeedback("");
     const receipt = await mutate(signal => apiJson(`${endpoint}/grants`, {
       ...jsonOptions("POST", { workspaceGroupId: groupId, accessLevel: level }), signal,
     }));
     if (receipt) {
       setResult(previous => ({ ...previous, grants: [...previous.grants, receipt.grant] }));
       setGroupId("");
-      setSaved(true);
+      setFeedback("space.grantSuccess");
     }
+  }
+
+  function openAction(kind, grant) {
+    clearError();
+    setFeedback("");
+    setEditLevel(grant.accessLevel);
+    setAction({ kind, grant });
+  }
+
+  function closeAction() {
+    setAction(null);
+    clearError();
+  }
+
+  async function changeGrant(kind) {
+    const { grant } = action;
+    const url = `${endpoint}/grants/${encodeURIComponent(grant.id)}`;
+    const receipt = await mutate(async signal => {
+      if (kind === "edit") {
+        const result = await apiJson(url, { ...jsonOptions("PATCH", { accessLevel: editLevel }), signal });
+        if (result?.grant?.id !== grant.id || result.grant.accessLevel !== editLevel) throw new Error("source_grant_receipt_invalid");
+        return result;
+      }
+      const result = await apiJson(url, { method: "DELETE", signal });
+      if (result?.ok !== true) throw new Error("source_grant_receipt_invalid");
+      return result;
+    });
+    if (!receipt) return;
+    setResult(previous => ({ ...previous, grants: kind === "edit"
+      ? previous.grants.map(item => item.id === grant.id ? receipt.grant : item)
+      : previous.grants.filter(item => item.id !== grant.id) }));
+    setAction(null);
+    setFeedback(kind === "edit" ? "space.grantUpdated" : "space.grantRevoked");
+    onChange();
   }
 
   const groupsById = new Map(view.groups?.map(group => [group.id, group.name]));
   const grantedGroupIds = new Set(view.grants?.map(grant => grant.workspaceGroupId));
   const availableGroups = view.groups?.filter(group => !grantedGroupIds.has(group.id)) || [];
+  const groupName = grant => groupsById.get(grant.workspaceGroupId) || t("space.grantUnavailableGroup");
 
   return <section className="spaceSourceSection" aria-labelledby={headingId}>
     <header className="spaceSourceSectionHeading"><h3 id={headingId}>{t("space.grantHeading")}</h3></header>
@@ -68,89 +113,114 @@ export function SourceGroupAccess({ endpoint, workspaceEndpoint }) {
     {view.status === "error" && <><p className="spaceSourceError" role="alert">{t("space.grantLoadFailed")}</p><button className="workspacePageSecondaryButton" type="button" onClick={reload}>{t("issues.reload")}</button></>}
     {view.status === "loaded" && <>
       {view.grants.length ? <ul className="spaceSourceGrants">{view.grants.map(grant => <li key={grant.id}>
-        <span>{groupsById.get(grant.workspaceGroupId) || t("space.grantUnavailableGroup")}</span><small>{t(`space.access.${grant.accessLevel}`)}</small>
+        <div className="spaceSourceGrantIdentity"><span>{groupName(grant)}</span><small>{t(`space.access.${grant.accessLevel}`)}</small></div>
+        <div className="spaceSourceActions">
+          <button className="workspacePageSecondaryButton" type="button" disabled={pending} aria-label={t("space.grantEditGroup", { name: groupName(grant) })} onClick={() => openAction("edit", grant)}>{t("space.grantEdit")}</button>
+          <button className="workspacePageSecondaryButton" type="button" disabled={pending} aria-label={t("space.grantRevokeGroup", { name: groupName(grant) })} onClick={() => openAction("revoke", grant)}>{t("space.grantRevoke")}</button>
+        </div>
       </li>)}</ul> : <p className="catalogDescription">{t("space.grantNone")}</p>}
       {view.groups.length === 0 && <p className="catalogDescription">{t("space.grantNoGroups")}</p>}
       {availableGroups.length > 0 && <form className="spaceSourceForm" onSubmit={grantAccess}>
-        <label><span>{t("space.grantGroup")}</span><select value={groupId} required disabled={pending} onChange={event => { setGroupId(event.target.value); setSaved(false); clearError(); }}>
+        <label><span>{t("space.grantGroup")}</span><select value={groupId} required disabled={pending} onChange={event => { setGroupId(event.target.value); setFeedback(""); clearError(); }}>
           <option value="">{t("space.grantChooseGroup")}</option>
           {availableGroups.map(group => <option key={group.id} value={group.id}>{group.name}</option>)}
         </select></label>
-        <label><span>{t("space.access")}</span><select value={level} disabled={pending} onChange={event => { setLevel(event.target.value); clearError(); }}>
-          {ACCESS_LEVELS.map(value => <option key={value} value={value}>{t(`space.access.${value}`)}</option>)}
-        </select></label>
+        <AccessSelect level={level} disabled={pending} onChange={value => { setLevel(value); clearError(); }} />
         <button className="workspacePageSecondaryButton" type="submit" disabled={!groupId || pending}>{t("space.grantSubmit")}</button>
       </form>}
-      {error && <p className="spaceSourceError" role="alert">{t(error.status === 409 ? "space.grantExists" : "space.grantFailed")}</p>}
-      {error?.status === 409 && <button className="workspacePageSecondaryButton" type="button" onClick={reload}>{t("issues.reload")}</button>}
-      {saved && <p className="spaceSourceFeedback" role="status">{t("space.grantSuccess")}</p>}
+      {!action && error && <p className="spaceSourceError" role="alert">{t(error.status === 409 ? "space.grantExists" : "space.grantFailed")}</p>}
+      {!action && error?.status === 409 && <button className="workspacePageSecondaryButton" type="button" onClick={reload}>{t("issues.reload")}</button>}
+      {feedback && <p className="spaceSourceFeedback" role="status">{t(feedback)}</p>}
+      {action?.kind === "edit" && <WorkspaceDialog title={t("space.grantEditGroup", { name: groupName(action.grant) })} busy={pending} onClose={closeAction}
+        error={error ? t("space.grantUpdateFailed") : ""}>
+        <form onSubmit={event => { event.preventDefault(); if (editLevel !== action.grant.accessLevel) void changeGrant("edit"); }}>
+          <AccessSelect level={editLevel} disabled={pending} onChange={value => { setEditLevel(value); clearError(); }} />
+          <footer>
+            <button type="button" disabled={pending} onClick={closeAction}>{t("agentRunRow.cancel")}</button>
+            <button className="isPrimary" type="submit" disabled={pending || editLevel === action.grant.accessLevel}>{t("space.saveChanges")}</button>
+          </footer>
+        </form>
+      </WorkspaceDialog>}
+      {action?.kind === "revoke" && <ConfirmDialog open title={t("space.grantRevokeGroup", { name: groupName(action.grant) })}
+        message={t("space.grantRevokeMessage")} confirmLabel={t("space.grantRevoke")} busy={pending}
+        error={error ? t("space.grantRevokeFailed") : ""} onCancel={closeAction} onConfirm={() => void changeGrant("revoke")} />}
     </>}
   </section>;
 }
 
-function wordBatchError(entries) {
-  if (entries.length > MAX_WORD_FILES) return "space.importLimit";
-  if (entries.some(({ path }) => !/^.+\.docx?$/i.test(path))) return "space.importWrongType";
-  if (new Set(entries.map(({ path }) => path)).size !== entries.length) return "space.importDuplicate";
-  return null;
-}
-
-export function SourceWordImport({ endpoint, objects, onChange }) {
+export function SourceDocumentPicker({ entries, onSelect, disabled, selectedError, existingPaths, optional = false }) {
   const { t } = useTranslation();
+  const trigger = useRef(null);
   const picker = useRef(null);
-  const [entries, setEntries] = useState([]);
-  const [accepted, setAccepted] = useState(0);
-  const { pending, error, mutate, clearError } = useSourceMutation();
-  const headingId = useId();
   const helpId = useId();
   const pathsHeadingId = useId();
-  const selectedError = wordBatchError(entries);
-  const existingPaths = new Set(objects.map(item => item.displayPath));
-  const requestError = error?.status === 413 ? "space.importTooLarge" : IMPORT_ERRORS.get(error?.message) || "space.importFailed";
+  const label = t(optional ? "space.sourceOptionalFiles" : "space.importFiles");
 
   function selectFiles(event) {
     const files = Array.from(event.target.files);
-    setEntries(files.map(file => ({ file, path: file.name.normalize("NFC") })));
-    setAccepted(0);
+    event.target.value = "";
+    if (files.length) onSelect(files.map(file => ({ file, path: file.name.normalize("NFC") })));
+  }
+
+  return <div className="spaceSourceImport">
+    <div className="spaceSourceActions">
+      <button ref={trigger} className="workspacePageSecondaryButton" type="button" disabled={disabled} aria-describedby={helpId} onClick={() => picker.current?.click()}>
+        <Upload aria-hidden="true" />{label}
+      </button>
+      {entries.length > 0 && <button className="workspacePageSecondaryButton" type="button" disabled={disabled}
+        onClick={() => { onSelect([]); trigger.current?.focus(); }}>{t("space.importClear")}</button>}
+    </div>
+    <input hidden ref={picker} type="file" multiple accept={sourceDocumentAccept} disabled={disabled} aria-label={label} onChange={selectFiles} />
+    <p className="catalogDescription" id={helpId}>{t("space.importHelp")}</p>
+    {selectedError && <p className="spaceSourceError" role="alert">{t(selectedError)}</p>}
+    {!selectedError && entries.length > 0 && <div className="spaceSourceImportPaths">
+      <p id={pathsHeadingId}>{t("space.importPaths")}</p>
+      <ul aria-labelledby={pathsHeadingId}>{entries.map(({ path }) => <li key={path}>
+        <span>{path}</span>{existingPaths?.has(path) && <small>{t("space.importExisting")}</small>}
+      </li>)}</ul>
+      {existingPaths && <p className="catalogDescription">{t("space.importReplace")}</p>}
+    </div>}
+  </div>;
+}
+
+export function SourceDocumentImport({ endpoint, source, objects, initialUpload, onChange }) {
+  const { t } = useTranslation();
+  const [batch, setBatch] = useState(() => initialUpload || { status: "draft", entries: [] });
+  const { pending, error, mutate, clearError } = useSourceMutation();
+  const headingId = useId();
+  const entries = batch.entries || [];
+  const selectedError = documentBatchError(entries);
+  const existingPaths = new Set(objects.map(item => item.displayPath));
+  const failedAfterCreate = batch.status === "failed";
+  const uploadError = error || (failedAfterCreate ? batch.error : null);
+  const requestError = uploadError?.status === 413 ? "space.importTooLarge" : IMPORT_ERRORS.get(uploadError?.message) || "space.importFailed";
+
+  function selectFiles(files) {
     clearError();
+    setBatch({ status: "draft", entries: files });
   }
 
   async function importFiles(event) {
     event.preventDefault();
     if (selectedError || !entries.length) return;
-    const body = new FormData();
-    for (const { file, path } of entries) {
-      body.append("files", file);
-      body.append("displayPaths", path);
-    }
-    const result = await mutate(signal => apiJson(`${endpoint}/objects/import`, { method: "POST", signal, body }));
+    const result = await mutate(signal => importDocumentBatch(endpoint, entries, signal));
     if (result) {
-      setAccepted(result.objects.length);
-      setEntries([]);
-      picker.current.value = "";
+      setBatch({ status: "accepted", count: result.objects.length });
       onChange();
     }
   }
 
   return <section className="spaceSourceSection" aria-labelledby={headingId}>
     <header className="spaceSourceSectionHeading"><h3 id={headingId}>{t("space.importHeading")}</h3></header>
-    <form className="spaceSourceImport" onSubmit={importFiles}>
-      <button className="workspacePageSecondaryButton" type="button" disabled={pending} aria-describedby={helpId} onClick={() => picker.current?.click()}>
-        <Upload aria-hidden="true" />{t("space.importFiles")}
-      </button>
-      <input hidden ref={picker} type="file" multiple accept=".doc,.docx" disabled={pending} aria-label={t("space.importFiles")} onChange={selectFiles} />
-      <p className="catalogDescription" id={helpId}>{t("space.importLimit")}</p>
-      {!selectedError && entries.length > 0 && <div className="spaceSourceImportPaths">
-        <p id={pathsHeadingId}>{t("space.importPaths")}</p>
-        <ul aria-labelledby={pathsHeadingId}>{entries.map(({ path }) => <li key={path}>
-          <span>{path}</span>{existingPaths.has(path) && <small>{t("space.importExisting")}</small>}
-        </li>)}</ul>
-        <p className="catalogDescription">{t("space.importReplace")}</p>
+    <form className="spaceSourceImport" onSubmit={importFiles} aria-busy={pending}>
+      <p className="catalogDescription">{t("space.importTarget", { name: source.name })}</p>
+      {uploadError && <div className="spaceSourceError" role="alert">
+        {failedAfterCreate && <div>{t("space.importAfterCreateFailed")}</div>}
+        {(!failedAfterCreate || requestError !== "space.importFailed") && <div>{t(requestError)}</div>}
       </div>}
-      {selectedError && <p className="spaceSourceError" role="alert">{t(selectedError)}</p>}
-      {error && <p className="spaceSourceError" role="alert">{t(requestError)}</p>}
-      <button className="workspacePagePrimaryButton" type="submit" disabled={pending || !entries.length || Boolean(selectedError)}>{t(pending ? "space.importWorking" : "space.importSubmit")}</button>
-      {accepted > 0 && <p className="spaceSourceFeedback" role="status">{t("space.importAccepted", { count: accepted })}</p>}
+      <SourceDocumentPicker entries={entries} onSelect={selectFiles} disabled={pending} selectedError={selectedError} existingPaths={existingPaths} />
+      <button className="workspacePagePrimaryButton" type="submit" disabled={pending || !entries.length || Boolean(selectedError)}>{t(pending ? "space.importWorking" : uploadError ? "space.importRetry" : "space.importSubmit")}</button>
+      {batch.status === "accepted" && <p className="spaceSourceFeedback" role="status">{t("space.importAccepted", { count: batch.count })}</p>}
     </form>
   </section>;
 }

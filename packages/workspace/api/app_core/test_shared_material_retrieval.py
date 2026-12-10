@@ -314,8 +314,21 @@ class SharedMaterialRetrievalTests(PersonalLibraryMaterialFixture, TestCase):
 
     def test_citation_preview_rechecks_the_shared_ref_and_original_run_authority(self):
         text = "共享引用"
-        owner = self.file("Citation.txt", text)
-        self.index(owner, text)
+        original = chr(0xFEFF) + "\r\n \t\r\n\n" + text + " \r\n"
+        owner = self.file("Citation.txt", original)
+        representation = self.index(owner, text)
+        prefix = b"# Citation.txt\n\n## Page 1\n\n"
+        canonical = store_bytes(prefix + text.encode() + b"\n\n", "test-canonical", "canonical.md", "text/markdown")
+        representation.canonicalTextKey = canonical["storageKey"]
+        representation.canonicalTextSizeBytes = canonical["sizeBytes"]
+        representation.canonicalTextSha256 = canonical["sha256"]
+        representation.manifest = {"pages": [{
+            "pageText": {"route": "nativeText"}, "canonicalStartLine": 5, "canonicalEndLine": 5,
+        }]}
+        representation.save()
+        segment = representation.segments.get()
+        segment.locator.update(startLine=5, endLine=5, startByte=len(prefix), endByte=len(prefix) + len(text.encode()))
+        segment.save(update_fields=["locator"])
         result, call_id = self.tool("search_materials", {"query": "引用"}, save=True)
         self.assertTrue(result["hits"][0]["citationAllowed"])
         self.event(self.run, "tool_result", {"toolName": "search_materials", "callId": call_id,
@@ -334,6 +347,7 @@ class SharedMaterialRetrievalTests(PersonalLibraryMaterialFixture, TestCase):
         self.assertTrue(citation["inputRef"].startswith("shared:"))
         self.assertEqual(citation["evidenceKind"], "workspaceSource")
         self.assertEqual(citation["originLabel"], "Selected")
+        self.assertEqual(citation["locator"], {"startLine": 4, "endLine": 4})
         self.assertEqual(detail["Cache-Control"], "no-store")
         self.source.name = "Renamed Source"
         self.source.save(update_fields=["name"])
@@ -346,7 +360,8 @@ class SharedMaterialRetrievalTests(PersonalLibraryMaterialFixture, TestCase):
         async def read_preview():
             return b"".join([chunk async for chunk in response.streaming_content])
 
-        self.assertEqual(async_to_sync(read_preview)(), text.encode())
+        self.assertEqual(async_to_sync(read_preview)(), original.encode())
+        self.assertEqual(response["Content-Type"], "text/plain; charset=utf-8")
         SourceObject.objects.filter(pk=owner.pk).update(sizeBytes=owner.sizeBytes + 1)
         self.assertEqual(self.client.get(url).status_code, 409)
         self.assertEqual(self.client.get(detail_url).status_code, 404)

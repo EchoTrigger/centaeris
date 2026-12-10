@@ -454,7 +454,7 @@ class SourceObjectsEnvelope(StrictSchema):
     objects: list[SourceObjectResponse]
 
 
-class SourceWordIndexEntry(StrictSchema):
+class SourceIndexEntry(StrictSchema):
     object_id: str
     display_path: str
     source_version: str
@@ -464,19 +464,19 @@ class SourceWordIndexEntry(StrictSchema):
     error_code: str | None
 
 
-class SourceWordImportEnvelope(StrictSchema):
-    objects: list[SourceWordIndexEntry]
+class SourceImportEnvelope(StrictSchema):
+    objects: list[SourceIndexEntry]
     processing_spec_digest: str
 
 
-class SourceWordIndexEnvelope(StrictSchema):
-    objects: list[SourceWordIndexEntry]
+class SourceIndexEnvelope(StrictSchema):
+    objects: list[SourceIndexEntry]
     processing_spec_digest: str | None
     next_cursor: str | None
 
 
-class SourceWordRetryEnvelope(StrictSchema):
-    object: SourceWordIndexEntry
+class SourceIndexRetryEnvelope(StrictSchema):
+    object: SourceIndexEntry
     processing_spec_digest: str
 
 

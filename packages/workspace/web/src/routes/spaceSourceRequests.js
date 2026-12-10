@@ -27,11 +27,38 @@ export function useSourceMutation() {
   return { pending: state.status === "pending", error: state.error, mutate, clearError: () => setState({ status: "idle" }) };
 }
 
+const MAX_DOCUMENT_FILES = 50;
+const documentTypes = new Map([
+  [".doc", "application/msword"],
+  [".docx", "application/vnd.openxmlformats-officedocument.wordprocessingml.document"],
+  [".pdf", "application/pdf"],
+  [".txt", "text/plain"],
+  [".md", "text/markdown"],
+]);
+const documentExtension = (path) => /(?:^|\/)[^/]+(\.[^./]+)$/.exec(path?.toLowerCase() ?? "")?.[1];
+export const sourceDocumentAccept = [...documentTypes.keys()].join(",");
+
+export function documentBatchError(entries) {
+  if (entries.length > MAX_DOCUMENT_FILES) return "space.importLimit";
+  if (entries.some(({ path }) => !documentTypes.has(documentExtension(path)))) return "space.importWrongType";
+  if (new Set(entries.map(({ path }) => path)).size !== entries.length) return "space.importDuplicate";
+  return null;
+}
+
+export function importDocumentBatch(endpoint, entries, signal) {
+  const body = new FormData();
+  for (const { file, path } of entries) {
+    body.append("files", file);
+    body.append("displayPaths", path);
+  }
+  return apiJson(`${endpoint}/objects/import`, { method: "POST", signal, body });
+}
+
 export function sourceUnavailable(error) {
   return [401, 403, 404, 410].includes(error?.status);
 }
 
-export async function readWordIndex(endpoint, signal) {
+export async function readDocumentIndex(endpoint, signal) {
   const objects = [];
   let cursor = null;
   let processingSpecDigest;
@@ -45,13 +72,11 @@ export async function readWordIndex(endpoint, signal) {
   return { objects, processingSpecDigest };
 }
 
-export function isWordObject(object) {
-  return object.objectType === "file" && /\.docx?$/i.test(object.displayPath);
+export function isSourceDocument(object) {
+  return object.objectType === "file" && documentTypes.has(documentExtension(object.displayPath));
 }
 
-export function canIndexWordObject(object) {
-  const docx = /\.docx$/i.test(object.displayPath);
-  const sameExtension = docx ? /\.docx$/i.test(object.displayName) : /\.doc$/i.test(object.displayName);
-  const wordType = docx ? "application/vnd.openxmlformats-officedocument.wordprocessingml.document" : "application/msword";
-  return Boolean(object.sha256 && sameExtension && object.contentType === wordType);
+export function canIndexSourceDocument(object) {
+  const extension = documentExtension(object.displayPath);
+  return Boolean(object.sha256 && extension === documentExtension(object.displayName) && documentTypes.get(extension) === object.contentType);
 }

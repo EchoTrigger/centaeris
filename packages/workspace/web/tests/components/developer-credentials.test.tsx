@@ -90,7 +90,7 @@ test("owners can create scoped credentials, copy the secret after returning to s
   expect(screen.queryByRole("checkbox", { name: "Disabled plugin" })).toBeNull();
   await user.click(await screen.findByRole("checkbox", { name: "Documents" }));
   await screen.findByRole("option", { name: "Handbook" });
-  await user.selectOptions(screen.getByRole("combobox", { name: "Material source" }), "source_1");
+  await user.selectOptions(screen.getByRole("combobox", { name: "Shared library" }), "source_1");
   await user.click(await screen.findByRole("checkbox", { name: "policy.docx" }));
   expect(screen.queryByRole("checkbox", { name: "Archive" })).toBeNull();
   await user.click(screen.getByRole("button", { name: "Create credential" }));
@@ -207,11 +207,11 @@ test("optional catalogs fail and retry independently without clearing selections
   await user.click(plugins.getByRole("button", { name: "Retry" }));
   await user.click(await plugins.findByRole("checkbox", { name: "Documents" }));
   await act(async () => { finishSources(Response.json({ error: "temporarily_unavailable" }, { status: 503 })); });
-  expect(await files.findByRole("alert")).toHaveProperty("textContent", expect.stringContaining("Could not load material sources."));
-  expect(files.queryByText("No available material sources.")).toBeNull();
+  expect(await files.findByRole("alert")).toHaveProperty("textContent", expect.stringContaining("Could not load shared libraries."));
+  expect(files.queryByRole("combobox", { name: "Shared library" })).toBeNull();
   await user.click(files.getByRole("button", { name: "Retry" }));
   await files.findByRole("option", { name: "Handbook" });
-  await user.selectOptions(files.getByRole("combobox", { name: "Material source" }), "source_1");
+  await user.selectOptions(files.getByRole("combobox", { name: "Shared library" }), "source_1");
   await user.click(await files.findByRole("checkbox", { name: "policy.docx" }));
   await user.click(screen.getByText("Optional permissions"));
   await user.click(screen.getByText("Optional permissions"));

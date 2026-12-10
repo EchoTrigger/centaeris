@@ -276,31 +276,33 @@ order of IDs does not affect operation replay. A different selection under the
 same operation ID conflicts. An unreadable, foreign or unready Source returns
 `404 source_not_found`. App-delegated submission cannot select shared Sources.
 
-### Import and index Word files
+### Import and index shared library files
 
 | Action | Method and path | Source access |
 | --- | --- | --- |
-| Import Word files | `POST /api/workspaces/{workspaceId}/sources/{sourceId}/objects/import` | Write |
-| Read Word index status | `GET /api/workspaces/{workspaceId}/sources/{sourceId}/objects/index` | Read |
-| Start or retry Word indexing | `POST /api/workspaces/{workspaceId}/sources/{sourceId}/objects/{objectId}/index/retry` | Write |
+| Import files | `POST /api/workspaces/{workspaceId}/sources/{sourceId}/objects/import` | Write |
+| Read index status | `GET /api/workspaces/{workspaceId}/sources/{sourceId}/objects/index` | Read |
+| Start or retry indexing | `POST /api/workspaces/{workspaceId}/sources/{sourceId}/objects/{objectId}/index/retry` | Write |
 
 Import accepts `multipart/form-data` with one to 50 repeated `files` parts
 and an equal number of repeated `displayPaths` parts in the same order.
 Each path is relative, uses POSIX separators, and is unique in the request.
-The filename and path must use matching `.doc` or `.docx` extensions. Case
-is ignored for the extension check. The server selects the content type
-from the extension. The Workspace upload and document processor size
-limits apply.
+A batch can mix `.doc`, `.docx`, `.pdf`, `.txt`, and `.md` files. Each filename
+and path must have matching extensions, ignoring case. The server sets the
+content type from the extension, regardless of the MIME type sent by the
+client. An unsupported or mismatched extension returns HTTP 400
+`source_import_unsupported_type`. The Workspace upload and document processor
+size limits apply.
 
 HTTP 202 returns `{objects, processingSpecDigest}` when the Source objects
-and durable indexing tasks commit. The background worker processes those
-tasks independently of any Run. A missing document processor registration
-returns HTTP 503 `material_processor_unavailable`. A registered processor can
-accept work while its worker is offline.
+and durable indexing tasks commit. The background worker processes file contents
+independently of any Run. Plain text and Markdown must be UTF-8. A missing document
+processor registration returns HTTP 503 `material_processor_unavailable`.
+A registered processor can accept work while its worker is offline.
 
-A repeated Word upload to the same path with the same digest reuses the
-object, version, and current-specification task. Changes to bytes or to
-processor routing metadata keep the object ID and advance the content
+A repeated upload to the same path with the same digest and routing metadata
+reuses the object, version, and current-specification task. Changes to bytes or
+to processor routing metadata keep the object ID and advance the content
 generation and Source version.
 The current version is the version exposed through Source reads. The earlier
 original remains in storage until Source trash cleanup. A failed batch
@@ -308,9 +310,10 @@ leaves existing Source objects and tasks intact. The existing deleted-resource
 maintenance command reclaims abandoned upload keys after its configured age
 cutoff.
 
-The index list returns `{objects, processingSpecDigest, nextCursor}`.
-Each object contains `objectId`, `displayPath`, `sourceVersion`,
-`contentGeneration`, `state`, `attemptCount`, and a nullable `errorCode`.
+The index lists ready files with a supported path extension. It returns
+`{objects, processingSpecDigest, nextCursor}`. Each object contains
+`objectId`, `displayPath`, `sourceVersion`, `contentGeneration`, `state`,
+`attemptCount`, and a nullable `errorCode`.
 The `state` is `unindexed`, `pending`, `running`, `failed`, or `indexed`.
 `indexed` requires a published representation for that exact content
 generation and processing specification. Pass the returned `nextCursor`
@@ -318,12 +321,13 @@ as `cursor` to read the next page of up to 100 files. A null cursor marks
 the end. The specification digest is null when no document processor is
 registered.
 
-Retry uses the current version and processing specification. An `unindexed`
-Word file can start indexing without another upload. A `failed` task resets
-to `pending` with zero attempts. Both return HTTP 202 with
-`{object, processingSpecDigest}`. A pending, running, or indexed file
-returns HTTP 409 `source_index_not_failed`. Reimport a legacy file with
-incompatible Word metadata before starting indexing.
+Retry uses the current version and processing specification. An `unindexed` file
+can start indexing without another upload. A `failed` task resets to `pending`
+with zero attempts. Both return HTTP 202 with `{object, processingSpecDigest}`.
+A pending, running, or indexed file returns HTTP 409 `source_index_not_failed`.
+An unsupported path extension returns HTTP 404 `source_object_not_found`. If the
+stored filename or content type does not match the path extension, retry returns
+HTTP 409 `source_index_unsupported_type`. Reimport the file to correct its metadata.
 
 ### Workspace presentation
 
@@ -711,8 +715,11 @@ non-tool/missing sequences are omitted and duplicate requests are collapsed.
 Unknown parameters fail. A tool result retains the tool call's original order key.
 
 The browser requests only loaded tool blocks, refreshes after committed transcript
-changes/recovery, and discards superseded or disposed requests. Tool-source buttons
-open the existing authorized detail/preview panel and retain its original locator.
+changes or recovery, and discards superseded or disposed requests. Tool-source
+buttons open the authorized detail and preview panel. For a citation inside the
+body of a shared TXT or Markdown file, the detail locator gives the one-based
+`startLine` and `endLine` in the original file, and preview returns that file.
+The stored evidence locator still refers to the indexed representation.
 Unavailable citations fail locally; refresh failures have an explicit retry.
 These are tool sources, not sentence-level evidence for the final answer. The
 current protocol has no answer-span binding; filenames, URLs and prose are never

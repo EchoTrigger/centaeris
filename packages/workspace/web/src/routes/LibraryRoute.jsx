@@ -74,8 +74,8 @@ function LibraryPageContent({ embedded = false } = {}) {
   const showingSourceDirectory = showingSources && !searchParams.get("source");
   const showingDetail = showingSources ? !showingSourceDirectory : Boolean(libraryObjectId);
   const [breadcrumbTarget, setBreadcrumbTarget] = useState(null);
+  const [sourceActionsTarget, setSourceActionsTarget] = useState(null);
   const canCreateSource = workspace.role === "owner" || workspace.role === "admin";
-  const sourceCreateButton = useRef(null);
   const [sourceFormWorkspaceId, setSourceFormWorkspaceId] = useState(null);
   const showSourceForm = showingSourceDirectory && sourceFormWorkspaceId === workspace.id;
   if (sourceFormWorkspaceId && !showSourceForm) setSourceFormWorkspaceId(null);
@@ -435,7 +435,6 @@ function LibraryPageContent({ embedded = false } = {}) {
 
   function closeSourceForm() {
     setSourceFormWorkspaceId(null);
-    requestAnimationFrame(() => sourceCreateButton.current?.focus());
   }
 
   function toggleAllVisible() {
@@ -466,10 +465,10 @@ function LibraryPageContent({ embedded = false } = {}) {
             />}
             <div className="libraryHeaderActions">
               {showingSources ? (
-                showingSourceDirectory && canCreateSource && !showSourceForm && (
-                  <button className="workspacePagePrimaryButton" type="button" ref={sourceCreateButton}
+                showingSourceDirectory ? canCreateSource && (
+                  <button className="workspacePagePrimaryButton" type="button"
                     onClick={() => setSourceFormWorkspaceId(workspace.id)}>{t("space.sourceNew")}</button>
-                )
+                ) : <div className="spaceSourceActions" ref={setSourceActionsTarget} />
               ) :
               <Menu.Root open={newMenuOpen} onOpenChange={setNewMenuOpen}>
                 <Menu.Trigger className="workspacePagePrimaryButton">{t("libraryRoute.new")}<ChevronDown aria-hidden="true" /></Menu.Trigger>
@@ -488,8 +487,8 @@ function LibraryPageContent({ embedded = false } = {}) {
           </nav>
 
           <div className="libraryContent">
-            {showingSources ? <SpaceSources workspace={workspace} catalogUrl={sourcesUrl} canCreate={canCreateSource} breadcrumbTarget={breadcrumbTarget}
-              showCreateForm={showSourceForm} onCancelCreate={closeSourceForm} /> : (
+            {showingSources ? <SpaceSources key={workspace.id} workspace={workspace} catalogUrl={sourcesUrl} canCreate={canCreateSource} breadcrumbTarget={breadcrumbTarget}
+              actionsTarget={sourceActionsTarget} showCreateForm={showSourceForm} onCancelCreate={closeSourceForm} /> : (
               <div className={`catalogWorkspace spaceContents${libraryObjectId ? " hasDetail" : ""}`}>
                 <div className="catalogDirectory" hidden={Boolean(libraryObjectId)}>
                   <div className="libraryCatalogTools">

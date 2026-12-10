@@ -176,34 +176,36 @@
 .workHomeBody .catalogRows a { min-height:52px; padding:12px 14px; }
 
 .spaceMaterialText { white-space:pre-wrap; overflow-wrap:anywhere; font:inherit; line-height:1.7; margin:20px 0; }
-.spaceSourceRows a { padding:10px 8px; }
-.spaceSourceRows a:hover { background:var(--surface-hover); }
-.spaceSourceRowIdentity { display:grid; min-width:0; gap:3px; }
-.spaceSourceRows strong { font-weight:550; }
-.spaceSourceRowMeta { display:flex; flex-wrap:wrap; column-gap:14px; row-gap:2px; min-width:0; }
-.spaceSourceCreateForm { margin-bottom:12px; }
+.spaceSourceList :is(.libraryListHeader,.libraryRow) { grid-template-columns:minmax(0,1fr) minmax(0,200px) minmax(0,125px); }
+.spaceSourceList .libraryRow { font-size:13px; }
+.spaceSourceList .libraryName { min-height:34px; border-radius:var(--control-radius); }
+.spaceSourceList .libraryName svg { grid-row:auto; }
+.spaceSourceList .libraryName:hover { background:var(--surface-hover); }
+.spaceSourceList :is([role=columnheader],[role=cell]) { min-width:0; overflow-wrap:anywhere; }
+.spaceSourceNotice { margin:4px 0 12px; padding:8px 12px; border-radius:var(--control-radius); background:var(--surface-container); font-size:13px; }
+.catalogPage .spaceSourceNotice a { font-weight:500; text-decoration:underline; text-underline-offset:3px; }
+.spaceSourceDialog { max-height:100%; overflow:auto; }
+.spaceSourceDialog form footer { flex-wrap:wrap; }
+.spaceSourceActions { display:flex; align-items:center; flex-wrap:wrap; gap:8px; }
+.catalogPage .spaceSourceMore { padding-inline:8px; }
 .spaceSourceForm { display:flex; flex-wrap:wrap; align-items:flex-end; gap:8px; }
 .spaceSourceForm label { display:grid; gap:5px; min-width:0; max-width:100%; font-size:12px; }
-.spaceSourceForm :is(input,select) { min-width:0; max-width:100%; min-height:32px; padding:4px 8px; border:1px solid var(--outline-variant); border-radius:6px; background:var(--surface-color); font:inherit; color:inherit; }
+.spaceSourceForm select { min-width:0; max-width:100%; min-height:32px; padding:4px 8px; border:1px solid var(--outline-variant); border-radius:6px; background:var(--surface-color); font:inherit; color:inherit; }
 .spaceSources select:focus-visible { outline:1px solid var(--outline); outline-offset:2px; }
-.spaceSourceForm .spaceSourceError { flex-basis:100%; }
-.spaceSourceSummary {
-  display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,150px),1fr)); gap:12px 20px;
-  margin:0 0 18px; padding:12px 14px; border:1px solid var(--outline-variant); border-radius:8px;
-}
-.spaceSourceSummary > div { display:grid; gap:4px; min-width:0; }
-.spaceSourceSummary dt { color:var(--process-text); font-size:12px; }
-.spaceSourceSummary dd { margin:0; font-size:13px; overflow-wrap:anywhere; }
 .spaceSourceSection { padding:16px 0; }
+.spaceSourceSection + .spaceSourceSection { border-top:1px solid var(--outline-variant); }
 .spaceSourceSectionHeading { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:10px; margin:0 0 10px; }
 .spaceSourceSectionHeading h3 { margin:0; font-size:14px; font-weight:500; }
+.spaceSourceSectionHeading small { color:var(--process-text); font-size:12px; }
 .spaceSourceSection .catalogDescription { margin:0 0 8px; }
 .spaceSourceError, .spaceSourceFeedback { margin:8px 0 0; font-size:12px; line-height:1.5; }
 .spaceSourceError { color:var(--error); }
 .spaceSourceFeedback { color:var(--on-surface); }
 .spaceSourceGrants, .spaceSourceImportPaths ul { margin:0 0 12px; padding:0; list-style:none; }
 .spaceSourceGrants li, .spaceSourceImportPaths li { display:flex; flex-wrap:wrap; gap:4px 16px; padding:6px 0; overflow-wrap:anywhere; }
-.spaceSourceGrants li { justify-content:space-between; }
+.spaceSourceGrants li { justify-content:space-between; align-items:center; }
+.spaceSourceGrants li + li { border-top:1px solid var(--outline-variant); }
+.spaceSourceGrantIdentity { display:grid; gap:2px; min-width:0; }
 .spaceSourceGrants small, .spaceSourceImportPaths small, .spaceSourceFileStatus small { color:var(--process-text); }
 .spaceSourceImport { display:grid; justify-items:start; gap:7px; }
 .spaceSourceImportPaths { width:100%; min-width:0; }
@@ -228,7 +230,11 @@
 }
 @media(max-width:760px) {
   .spaceSourceFile { gap:8px; padding-inline:4px; }
+  .spaceSourceList :is(.libraryListHeader,.libraryRow) { grid-template-columns:minmax(0,1fr) minmax(0,29%) minmax(0,19%); gap:8px; }
+  .spaceSourceList .libraryListHeader > :first-child { grid-column:auto; }
+  .spaceSourceList :is(.libraryListHeader,.libraryRow) > :last-child { display:block; }
 }
 @media(max-width:500px) {
-  .spaceSourceSummary > div:last-child { grid-column:1 / -1; }
+  .spaceSourceList .libraryRow { font-size:12px; }
+  .catalogPage .spaceSourceList .libraryName { grid-template-columns:14px minmax(0,1fr); gap:6px; }
 }

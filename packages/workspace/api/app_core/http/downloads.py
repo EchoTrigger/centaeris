@@ -8,6 +8,7 @@ from ninja import Router
 
 from app_core.artifact_storage import ArtifactLocator
 from app_core.assets import DeferredInputResolutionError
+from app_core.citation_text import NATIVE_TEXT_TYPES, native_text_body_lines
 from app_core.deferred_input import DeferredInputBindingError
 from app_core.shared_materials import is_shared_citation, resolve_shared_input
 from app_core.models import (
@@ -356,6 +357,9 @@ def _select_citation_preview(user_id: int, citation_id: str):
                 representation.previewPdfSizeBytes,
             )
         content_type = item.contentType.partition(";")[0].strip().lower()
+        if (is_shared_citation(citation) and item.contentType in NATIVE_TEXT_TYPES
+                and native_text_body_lines(representation.manifest, citation.locator) is not None):
+            return item.storageKey, content_type, item.displayName, False, item.sizeBytes
         if content_type != "application/pdf" and not content_type.startswith("image/"):
             return (
                 representation.canonicalTextKey,
