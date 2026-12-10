@@ -1149,7 +1149,7 @@ fn postgres_wait_handoff_model_anchor_is_reobserved_before_publication() {
         (
             "request_wait_handoff",
             "other",
-            "corrupted_session: session.event.v1 event:agent_run_wait_handoff:4 payload.purpose is unsupported",
+            "stored model observation sequence or digest mismatch",
         ),
     ] {
         f.store
@@ -1163,12 +1163,11 @@ fn postgres_wait_handoff_model_anchor_is_reobserved_before_publication() {
             })
             .unwrap();
         assert_eq!(append(&mut f).unwrap_err(), error);
-        assert!(
-            f.store
-                .load_recovery_checkpoint_by_id(&f.checkpoint.checkpoint_id)
-                .unwrap()
-                .is_none()
-        );
+        assert!(f
+            .store
+            .load_recovery_checkpoint_by_id(&f.checkpoint.checkpoint_id)
+            .unwrap()
+            .is_none());
         assert_eq!(count(&f, "SELECT COUNT(*) FROM app_core_sessionevent"), 8);
         assert_eq!(
             count(&f, "SELECT COUNT(*) FROM runtime.runtime_job_waiters"),
