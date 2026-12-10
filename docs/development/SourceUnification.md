@@ -4,6 +4,8 @@ Shared runtime foundations, the Rust Agent SDK, local clients, and frontend
 foundations live directly under `packages/`. Hosted API, Web, Worker, Runtime,
 Executor, and document processing belong to `packages/workspace/`.
 `packages/core` owns runtime semantics and generic source associations.
+`packages/session-persistence` owns ordered observation encoding for the CLI and
+Workspace runtimes. Workspace owns the dispatch message digest and its checks.
 `packages/cli/runtime` composes the in-process Runtime for the standalone CLI. Workspace owns hosted control-plane facts, material evidence,
 document locators, and citation presentation.
 

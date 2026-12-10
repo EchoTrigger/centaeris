@@ -1,16 +1,74 @@
 //! Adapts canonical Session event order to the shared observation codec.
 
-use centaeris_core::session::observation_log::ObservationLog;
+use centaeris_core::runtime::canonical_json;
+use centaeris_session_persistence::ObservationLog;
 use postgres::fallible_iterator::FallibleIterator;
 use postgres::types::ToSql;
 use postgres::GenericClient;
 use serde_json::Value;
 
+const DISPATCH_BINDING: &str = "dispatchMessageDigest";
+const DISPATCH_DOMAIN: &str = "workspace.model_dispatch_messages.v1";
+
+pub(super) fn dispatch_message_digest(observations: &[Value]) -> Result<String, String> {
+    let messages = observations
+        .iter()
+        .filter(|observation| {
+            matches!(
+                observation["kind"].as_str(),
+                Some("message" | "compaction_prompt")
+            )
+        })
+        .map(|observation| &observation["message"])
+        .collect::<Vec<_>>();
+    canonical_json::sha256(DISPATCH_DOMAIN, &messages)
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct WorkspaceObservationLog(ObservationLog);
+
+impl WorkspaceObservationLog {
+    pub(in crate::postgres_store) fn encode(
+        &mut self,
+        wire: &mut Value,
+        sequence: u64,
+    ) -> Result<(), String> {
+        if wire["type"] != "model_request_started" {
+            return self.0.encode(wire, sequence);
+        }
+        let observations = wire
+            .pointer("/payload/observations")
+            .ok_or("model request observations are missing")?
+            .as_array()
+            .ok_or("complete model observations are required before storage")?;
+        let digest = dispatch_message_digest(observations)?;
+        self.0
+            .encode_with_binding(wire, sequence, DISPATCH_BINDING, &digest)
+    }
+
+    pub(in crate::postgres_store) fn decode(
+        &mut self,
+        wire: &mut Value,
+        sequence: u64,
+    ) -> Result<(), String> {
+        self.0.decode_with_binding(wire, sequence, DISPATCH_BINDING)
+    }
+
+    pub(in crate::postgres_store) fn advance(
+        &mut self,
+        wire: &Value,
+        sequence: u64,
+    ) -> Result<(), String> {
+        self.0
+            .advance_with_binding(wire, sequence, DISPATCH_BINDING)
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct SessionWireHydrator {
     ordered: bool,
     cursor: Option<(String, i32)>,
-    observations: ObservationLog,
+    observations: WorkspaceObservationLog,
 }
 
 impl SessionWireHydrator {
@@ -21,7 +79,7 @@ impl SessionWireHydrator {
         }
     }
 
-    pub(crate) fn into_source_observations(self) -> ObservationLog {
+    pub(crate) fn into_source_observations(self) -> WorkspaceObservationLog {
         self.observations
     }
 
@@ -70,7 +128,7 @@ impl SessionWireHydrator {
                 }
             }
             if is_request {
-                ObservationLog::default().decode(wire, sequence as u64)?;
+                WorkspaceObservationLog::default().decode(wire, sequence as u64)?;
             }
         }
         Ok(())
@@ -101,8 +159,8 @@ pub(super) fn load_epoch(
     client: &mut impl GenericClient,
     session: &str,
     upper: i32,
-) -> Result<ObservationLog, String> {
-    let mut observations = ObservationLog::default();
+) -> Result<WorkspaceObservationLog, String> {
+    let mut observations = WorkspaceObservationLog::default();
     if upper == 0 {
         return Ok(observations);
     }
@@ -128,7 +186,7 @@ fn advance_prefix(
     session: &str,
     lower: i32,
     upper: i32,
-    observations: &mut ObservationLog,
+    observations: &mut WorkspaceObservationLog,
 ) -> Result<(), String> {
     let params: [&(dyn ToSql + Sync); 3] = [&session, &lower, &upper];
     let mut rows = client.query_raw(
@@ -172,4 +230,26 @@ pub(crate) fn hydrate_session_wire_values(
         hydrator.hydrate_record(client, wire)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dispatch_record_matches_shared_storage_fixture() {
+        let fixture: Value = serde_json::from_str(include_str!(
+            "../../../../../../tests/workspace/fixtures/model_observation_record.json"
+        ))
+        .unwrap();
+        let sequence = fixture["sequence"].as_u64().unwrap();
+        let mut wire = fixture["wire"].clone();
+        let mut encoder = WorkspaceObservationLog::default();
+        encoder.encode(&mut wire, sequence).unwrap();
+        assert_eq!(wire["payload"]["observations"], fixture["encoded"]);
+
+        let mut decoder = WorkspaceObservationLog::default();
+        decoder.decode(&mut wire, sequence).unwrap();
+        assert_eq!(wire, fixture["wire"]);
+    }
 }

@@ -2,7 +2,8 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-use centaeris_core::session::{observation_log::ObservationLog, parse_wire_record};
+use super::observation_records::{dispatch_message_digest, WorkspaceObservationLog};
+use centaeris_core::session::parse_wire_record;
 use postgres::{GenericClient, Transaction};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -559,7 +560,7 @@ pub(in crate::postgres_store) fn migrate(tx: &mut Transaction<'_>) -> Result<(),
     let mut after_session = None::<String>;
     let mut after_sequence = 0;
     let mut legacy = LegacyHydrator::default();
-    let mut observations = ObservationLog::default();
+    let mut observations = WorkspaceObservationLog::default();
     loop {
         let rows = tx.query(
             r#"SELECT session_id, sequence, "eventId", agent_run_id, "createdAtMs", payload::text
@@ -582,7 +583,7 @@ pub(in crate::postgres_store) fn migrate(tx: &mut Transaction<'_>) -> Result<(),
                 .map_err(|error| format!("decode historical observation record failed: {error}"))?;
             if after_session.as_ref() != Some(&session) {
                 legacy = LegacyHydrator::default();
-                observations = ObservationLog::default();
+                observations = WorkspaceObservationLog::default();
             }
             after_session = Some(session.clone());
             after_sequence = sequence;
@@ -623,23 +624,10 @@ fn validate_legacy_dispatch_digest(wire: &Value, expected: Option<&str>) -> Resu
     let Some(expected) = expected else {
         return Ok(());
     };
-    let mut messages = Value::Array(
-        wire["payload"]["observations"]
-            .as_array()
-            .ok_or("historical model observations are missing")?
-            .iter()
-            .filter(|observation| {
-                matches!(
-                    observation["kind"].as_str(),
-                    Some("message" | "compaction_prompt")
-                )
-            })
-            .map(|observation| observation["message"].clone())
-            .collect(),
-    );
-    messages.sort_all_objects();
-    let message_json = serde_json::to_string(&messages).map_err(|error| error.to_string())?;
-    if sha256_json(b"workspace.model_dispatch_messages.v1\0", &message_json) != expected {
+    let observations = wire["payload"]["observations"]
+        .as_array()
+        .ok_or("historical model observations are missing")?;
+    if dispatch_message_digest(observations)? != expected {
         return Err("historical model observation dispatch digest mismatch".into());
     }
     Ok(())
@@ -697,7 +685,7 @@ pub(in crate::postgres_store) mod fixtures {
             WHERE payload->>'type' IN ('model_request_started','compaction') ORDER BY session_id, sequence"#,
             &[],
         ).map_err(|error| error.to_string())?;
-        let mut ordered = ObservationLog::default();
+        let mut ordered = WorkspaceObservationLog::default();
         let mut session = None;
         let mut parent = None;
         let mut references = Vec::new();
@@ -709,7 +697,7 @@ pub(in crate::postgres_store) mod fixtures {
             super::super::super::session_payload::decode(&mut wire)?;
             if session.as_ref() != Some(&owner) {
                 session = Some(owner.clone());
-                ordered = ObservationLog::default();
+                ordered = WorkspaceObservationLog::default();
                 parent = None;
                 references.clear();
             }
@@ -809,23 +797,7 @@ pub(in crate::postgres_store) mod fixtures {
                 Ok(reference)
             })
             .collect::<Result<Vec<_>, String>>()?;
-        let mut dispatch_messages = serde_json::Value::Array(
-            observations
-                .iter()
-                .filter(|observation| {
-                    matches!(
-                        observation["kind"].as_str(),
-                        Some("message" | "compaction_prompt")
-                    )
-                })
-                .map(|observation| observation["message"].clone())
-                .collect(),
-        );
-        dispatch_messages.sort_all_objects();
-        let message_json = serde_json::to_string(&dispatch_messages)
-            .map_err(|error| format!("encode model dispatch messages failed: {error}"))?;
-        let dispatch_message_digest =
-            sha256_json(b"workspace.model_dispatch_messages.v1\0", &message_json);
+        let dispatch_message_digest = dispatch_message_digest(&observations)?;
         let manifest = build_model_observation_manifest(
             parent_digest,
             parent_references,

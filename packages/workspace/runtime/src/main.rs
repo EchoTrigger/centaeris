@@ -6032,7 +6032,7 @@ fn load_recovery_session_state_with_observations(
 ) -> Result<
     (
         centaeris_core::session::recovery::SessionRecoveryResult,
-        centaeris_core::session::observation_log::ObservationLog,
+        postgres_store::WorkspaceObservationLog,
     ),
     String,
 > {

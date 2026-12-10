@@ -1,19 +1,17 @@
-//! Storage-only encoding for ordered model observations. Hosts decode records
-//! before applying Core's Session contract or returning a public event.
-
-use crate::runtime::canonical_json;
+use centaeris_core::runtime::canonical_json;
+use serde::de::value::MapDeserializer;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 const RECORD_DOMAIN: &str = "centaeris.model_observation_record.v1";
-const DISPATCH_DOMAIN: &str = "workspace.model_dispatch_messages.v1";
 
-#[derive(Clone, Default)]
+/// Encodes and reconstructs ordered model observations within a session.
+#[derive(Clone, Debug, Default)]
 pub struct ObservationLog {
     epoch: Option<Epoch>,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 struct Epoch {
     base_sequence: u64,
     last_sequence: u64,
@@ -22,19 +20,17 @@ struct Epoch {
 
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct StoredObservations {
+struct StoredObservations<'a> {
     base_sequence: u64,
     previous_sequence: Option<u64>,
     observation_count: usize,
-    // This is canonical JSON carried as a string. The dispatch reader can
-    // verify the exact bytes after PostgreSQL has normalized the outer JSONB.
-    changes: String,
-    observation_digest: String,
-    dispatch_message_digest: String,
+    // Keep the canonical change bytes intact across storage serialization.
+    changes: &'a str,
+    observation_digest: &'a str,
 }
 
-impl StoredObservations {
-    fn digest(&self, wire: &Value, sequence: u64) -> Result<String, String> {
+impl StoredObservations<'_> {
+    fn digest(&self, wire: &Value, sequence: u64, binding: Option<&str>) -> Result<String, String> {
         canonical_json::sha256(
             RECORD_DOMAIN,
             &(
@@ -46,16 +42,21 @@ impl StoredObservations {
                 self.base_sequence,
                 self.previous_sequence,
                 self.observation_count,
-                &self.changes,
-                &self.dispatch_message_digest,
+                self.changes,
+                binding,
             ),
         )
     }
 }
 
 impl ObservationLog {
-    /// Returns the sequence of the full base for a stored model request.
-    /// An expanded historical record or a different event has no encoded base.
+    /// Returns the full base sequence of an unbound record, if present.
+    ///
+    /// Expanded historical records and other event types have no encoded base.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the model request or its encoded observations are malformed.
     pub fn base_sequence(wire: &Value) -> Result<Option<u64>, String> {
         let Some((observations, _)) = request(wire)? else {
             return Ok(None);
@@ -69,7 +70,35 @@ impl ObservationLog {
     }
 
     /// Replaces a complete observation vector with its ordered storage record.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if observations are missing or the sequence fails to advance.
     pub fn encode(&mut self, wire: &mut Value, sequence: u64) -> Result<(), String> {
+        self.encode_record(wire, sequence, None)
+    }
+
+    /// Stores a caller-supplied string in the record and includes it in the record digest.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if encoding fails or the binding key is already a record field.
+    pub fn encode_with_binding(
+        &mut self,
+        wire: &mut Value,
+        sequence: u64,
+        key: &str,
+        value: &str,
+    ) -> Result<(), String> {
+        self.encode_record(wire, sequence, Some((key, value)))
+    }
+
+    fn encode_record(
+        &mut self,
+        wire: &mut Value,
+        sequence: u64,
+        binding: Option<(&str, &str)>,
+    ) -> Result<(), String> {
         if wire["type"] == "compaction" {
             self.epoch = None;
             return Ok(());
@@ -108,29 +137,29 @@ impl ObservationLog {
                 (index, stored)
             })
             .collect::<Vec<_>>();
-        let messages = current
-            .iter()
-            .filter(|observation| {
-                matches!(
-                    observation["kind"].as_str(),
-                    Some("message" | "compaction_prompt")
-                )
-            })
-            .map(|observation| &observation["message"])
-            .collect::<Vec<_>>();
-        let changes = canonical_json::to_vec(&changes)?;
+        let changes = String::from_utf8(canonical_json::to_vec(&changes)?)
+            .map_err(|error| error.to_string())?;
         let mut stored = StoredObservations {
             base_sequence: epoch.map_or(sequence, |epoch| epoch.base_sequence),
             previous_sequence: epoch.map(|epoch| epoch.last_sequence),
             observation_count: current.len(),
-            changes: String::from_utf8(changes).map_err(|error| error.to_string())?,
-            observation_digest: String::new(),
-            dispatch_message_digest: canonical_json::sha256(DISPATCH_DOMAIN, &messages)?,
+            changes: &changes,
+            observation_digest: "",
         };
-        stored.observation_digest = stored.digest(wire, sequence)?;
+        let digest = stored.digest(wire, sequence, binding.map(|(_, value)| value))?;
+        stored.observation_digest = &digest;
         let base_sequence = stored.base_sequence;
-        let encoded = serde_json::to_value(stored).map_err(|error| error.to_string())?;
-        let observations = std::mem::replace(observations_mut(wire)?, encoded);
+        let Value::Object(mut encoded) =
+            serde_json::to_value(stored).map_err(|error| error.to_string())?
+        else {
+            unreachable!("stored model observations serialize as an object");
+        };
+        if let Some((key, value)) = binding {
+            if encoded.insert(key.into(), Value::from(value)).is_some() {
+                return Err("model observation binding key is already a record field".into());
+            }
+        }
+        let observations = std::mem::replace(observations_mut(wire)?, Value::Object(encoded));
         if !standalone {
             let Value::Array(observations) = observations else {
                 unreachable!("model observation array validated before encoding")
@@ -145,16 +174,62 @@ impl ObservationLog {
     }
 
     /// Reconstructs the ordinary wire record at this sequence.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the encoded record or its position in the epoch is invalid.
     pub fn decode(&mut self, wire: &mut Value, sequence: u64) -> Result<(), String> {
-        if let Some(observations) = self.consume(wire, sequence, true)? {
+        self.decode_record(wire, sequence, None)
+    }
+
+    /// Reconstructs the ordinary wire record from a record with the named binding.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the record is invalid or the encoded record lacks the string binding.
+    pub fn decode_with_binding(
+        &mut self,
+        wire: &mut Value,
+        sequence: u64,
+        key: &str,
+    ) -> Result<(), String> {
+        self.decode_record(wire, sequence, Some(key))
+    }
+
+    fn decode_record(
+        &mut self,
+        wire: &mut Value,
+        sequence: u64,
+        binding_key: Option<&str>,
+    ) -> Result<(), String> {
+        if let Some(observations) = self.consume(wire, sequence, binding_key, true)? {
             *observations_mut(wire)? = Value::Array(observations);
         }
         Ok(())
     }
 
     /// Validates and applies an intermediate record without expanding its wire.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the encoded record or its position in the epoch is invalid.
     pub fn advance(&mut self, wire: &Value, sequence: u64) -> Result<(), String> {
-        self.consume(wire, sequence, false)?;
+        self.consume(wire, sequence, None, false)?;
+        Ok(())
+    }
+
+    /// Applies an intermediate record with the named binding without expanding its wire.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the record is invalid or the encoded record lacks the string binding.
+    pub fn advance_with_binding(
+        &mut self,
+        wire: &Value,
+        sequence: u64,
+        key: &str,
+    ) -> Result<(), String> {
+        self.consume(wire, sequence, Some(key), false)?;
         Ok(())
     }
 
@@ -162,6 +237,7 @@ impl ObservationLog {
         &mut self,
         wire: &Value,
         sequence: u64,
+        binding_key: Option<&str>,
         expand: bool,
     ) -> Result<Option<Vec<Value>>, String> {
         if wire["type"] == "compaction" {
@@ -177,16 +253,15 @@ impl ObservationLog {
             }
             return Ok(None);
         }
-        let stored = StoredObservations::deserialize(observations)
-            .map_err(|error| format!("invalid stored model observations: {error}"))?;
+        let (stored, binding) = stored_observations(observations, binding_key)?;
         if sequence == 0
             || stored.base_sequence == 0
             || stored.base_sequence > sequence
-            || stored.digest(wire, sequence)? != stored.observation_digest
+            || stored.digest(wire, sequence, binding)? != stored.observation_digest
         {
             return Err("stored model observation sequence or digest mismatch".into());
         }
-        let changes: Vec<(usize, Value)> = serde_json::from_str(&stored.changes)
+        let changes: Vec<(usize, Value)> = serde_json::from_str(stored.changes)
             .map_err(|error| format!("invalid ordered model observation changes: {error}"))?;
         if stored.base_sequence == sequence {
             if stored.previous_sequence.is_some() || (!standalone && self.epoch.is_some()) {
@@ -224,6 +299,31 @@ impl ObservationLog {
                 .clone()
         }))
     }
+}
+
+fn stored_observations<'a>(
+    observations: &'a Value,
+    binding_key: Option<&str>,
+) -> Result<(StoredObservations<'a>, Option<&'a str>), String> {
+    let (stored, binding) = match binding_key {
+        Some(key) => {
+            let fields = observations
+                .as_object()
+                .ok_or("stored model observations must be an object")?;
+            let binding = fields
+                .get(key)
+                .and_then(Value::as_str)
+                .ok_or("stored model observation binding must be a string")?;
+            let fields = fields
+                .iter()
+                .filter_map(|(field, value)| (field != key).then_some((field.as_str(), value)));
+            let deserializer = MapDeserializer::<_, serde_json::Error>::new(fields);
+            (StoredObservations::deserialize(deserializer), Some(binding))
+        }
+        None => (StoredObservations::deserialize(observations), None),
+    };
+    let stored = stored.map_err(|error| format!("invalid stored model observations: {error}"))?;
+    Ok((stored, binding))
 }
 
 fn request(wire: &Value) -> Result<Option<(&Value, bool)>, String> {
@@ -297,16 +397,41 @@ mod tests {
     }
 
     #[test]
-    fn dispatch_record_matches_shared_storage_fixture() {
-        let fixture: Value = serde_json::from_str(include_str!(
-            "../../../../tests/workspace/fixtures/model_observation_record.json"
-        ))
-        .unwrap();
-        let sequence = fixture["sequence"].as_u64().unwrap();
-        let mut wire = fixture["wire"].clone();
-        let mut encoder = ObservationLog::default();
-        encoder.encode(&mut wire, sequence).unwrap();
-        assert_eq!(wire["payload"]["observations"], fixture["encoded"]);
+    fn bound_records_require_the_binding_and_verify_its_value() {
+        let original = main(&["observation"]);
+        let mut valid = original.clone();
+        let mut producer = ObservationLog::default();
+        producer
+            .encode_with_binding(&mut valid, 1, "hostChecksum", "opaque-value")
+            .unwrap();
+        let mut consumer = ObservationLog::default();
+
+        let mut missing = valid.clone();
+        missing["payload"]["observations"]
+            .as_object_mut()
+            .unwrap()
+            .remove("hostChecksum");
+        assert!(consumer
+            .advance_with_binding(&missing, 1, "hostChecksum")
+            .is_err());
+
+        let mut changed = valid.clone();
+        changed["payload"]["observations"]["hostChecksum"] = json!("modified");
+        assert!(consumer
+            .advance_with_binding(&changed, 1, "hostChecksum")
+            .is_err());
+
+        let mut unknown = valid.clone();
+        unknown["payload"]["observations"]["otherField"] = json!("unrecognized");
+        assert!(consumer
+            .advance_with_binding(&unknown, 1, "hostChecksum")
+            .is_err());
+
+        assert!(consumer.advance(&valid, 1).is_err());
+        consumer
+            .decode_with_binding(&mut valid, 1, "hostChecksum")
+            .unwrap();
+        assert_eq!(valid, original);
     }
 
     #[test]

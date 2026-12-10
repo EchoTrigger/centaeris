@@ -6,7 +6,9 @@ import subprocess
 
 
 CORE_MANIFEST = Path(__file__).resolve().parents[1] / "packages/core/Cargo.toml"
-FORBIDDEN_DIRECT_DEPENDENCIES = {"rusqlite", "postgres", "windows-sys", "libc", "fs2", "zstd"}
+FORBIDDEN_DIRECT_DEPENDENCIES = {
+    "centaeris-session-persistence", "rusqlite", "postgres", "windows-sys", "libc", "fs2", "zstd",
+}
 
 
 def check_core_direct_dependencies(manifest=CORE_MANIFEST):

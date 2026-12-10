@@ -12,7 +12,7 @@ on:
       - packages/cli/runtime/Cargo.toml
       - packages/cli/runtime/src/message_log.rs
       - packages/cli/runtime/src/message_log/**
-      - packages/core/src/session/observation_log.rs
+      - packages/session-persistence/**
   push:
     branches:
       - main
@@ -25,7 +25,7 @@ on:
       - packages/cli/runtime/Cargo.toml
       - packages/cli/runtime/src/message_log.rs
       - packages/cli/runtime/src/message_log/**
-      - packages/core/src/session/observation_log.rs
+      - packages/session-persistence/**
 
 permissions:
   contents: read

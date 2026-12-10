@@ -350,6 +350,7 @@ dependencies = [
  "centaeris-model-catalog",
  "centaeris-model-http",
  "centaeris-runtime-sqlite",
+ "centaeris-session-persistence",
  "chrono",
  "chrono-tz",
  "croner",
@@ -450,6 +451,15 @@ dependencies = [
  "tokio-rusqlite",
  "tokio-util",
  "zstd",
+]
+
+[[package]]
+name = "centaeris-session-persistence"
+version = "0.1.0"
+dependencies = [
+ "centaeris-core",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -2641,6 +2651,7 @@ dependencies = [
  "centaeris-model-catalog",
  "centaeris-model-http",
  "centaeris-runtime-sqlite",
+ "centaeris-session-persistence",
  "futures",
  "hmac 0.12.1",
  "hosted_execution",

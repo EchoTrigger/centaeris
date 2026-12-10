@@ -7,7 +7,7 @@ function metadata() {
   return { workspace_root: root, packages: CORE_PACKAGES.map(([name, folder]) => ({ name, source: null,
     manifest_path: resolve(root, 'packages', folder, 'Cargo.toml') })) };
 }
-test('all four owned Core packages resolve together, including roots with spaces', () => {
+test('all owned runtime packages resolve together, including roots with spaces', () => {
   assert.equal(coreSourceFromMetadata(metadata(), root), root);
 });
 test('missing, duplicate, external, mixed and Git package sources fail closed', () => {

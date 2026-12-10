@@ -3,7 +3,6 @@ use centaeris_core::model::ToolCallEnvelope;
 use centaeris_core::runtime::contracts::current_timestamp_ms;
 use centaeris_core::runtime::event::RuntimeEventProjection;
 use centaeris_core::runtime::ModelRequestStartedV1;
-use centaeris_core::session::observation_log::ObservationLog;
 use centaeris_core::session::supplement::DurableTurnSupplement;
 use centaeris_core::session::transcript::{
     parse_transcript_projection_source_envelope, parse_transcript_rebuild_ledger_fact,
@@ -18,6 +17,7 @@ use centaeris_core::session::{
     SessionLogRecord, SessionManifestV1, SessionMetadataV1, SessionRecordType,
 };
 use centaeris_core::tool::layer::ToolExecutionResult;
+use centaeris_session_persistence::ObservationLog;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
@@ -830,11 +830,11 @@ pub(crate) fn model_request_records(
                     line.clear();
                     source.read_line(&mut line).map_err(|e| e.to_string())?;
                     let dependency = serde_json::from_str(&line).map_err(|e| e.to_string())?;
-                    observations.advance(&dependency, sequence)?;
+                    advance_local_observations(&mut observations, &dependency, sequence)?;
                 }
             }
             if matches {
-                observations.decode(&mut wire, expected_sequence)?;
+                decode_local_observations(&mut observations, &mut wire, expected_sequence)?;
             } else if is_main {
                 dependencies.push((line_offset, expected_sequence));
             }
@@ -846,6 +846,40 @@ pub(crate) fn model_request_records(
         }
     }
     Ok((wires, next_sequence, has_more))
+}
+
+// Earlier v3 candidates wrote a bound record to the local log. Use its stored
+// value only as a checksum input when reading those files.
+const EARLY_ORDERED_BINDING_FIELD: &str = "dispatchMessageDigest";
+
+fn local_record_has_early_binding(wire: &Value) -> bool {
+    wire["payload"]["observations"]
+        .get(EARLY_ORDERED_BINDING_FIELD)
+        .is_some()
+}
+
+fn decode_local_observations(
+    observations: &mut ObservationLog,
+    wire: &mut Value,
+    sequence: u64,
+) -> Result<(), String> {
+    if local_record_has_early_binding(wire) {
+        observations.decode_with_binding(wire, sequence, EARLY_ORDERED_BINDING_FIELD)
+    } else {
+        observations.decode(wire, sequence)
+    }
+}
+
+fn advance_local_observations(
+    observations: &mut ObservationLog,
+    wire: &Value,
+    sequence: u64,
+) -> Result<(), String> {
+    if local_record_has_early_binding(wire) {
+        observations.advance_with_binding(wire, sequence, EARLY_ORDERED_BINDING_FIELD)
+    } else {
+        observations.advance(wire, sequence)
+    }
 }
 
 pub(crate) fn read_session_document(path: &Path) -> Result<SessionDocument, String> {
@@ -2359,7 +2393,7 @@ fn read_ordered_session_document_unlocked(
     let (manifest, wires) = read_session_wires(path, expected_session_id, None)?;
     let mut observations = ObservationLog::default();
     let document = decode_session_wires(manifest, wires, |wire, sequence| {
-        observations.decode(wire, sequence)
+        decode_local_observations(&mut observations, wire, sequence)
     })?;
     Ok((document, observations))
 }
@@ -2373,7 +2407,7 @@ pub(crate) fn read_transcript_display_prefix(
     let (manifest, wires) = read_session_wires(path, Some(session_id), Some(through_sequence))?;
     let mut observations = ObservationLog::default();
     let document = decode_session_wires(manifest, wires, |wire, sequence| {
-        observations.decode(wire, sequence)
+        decode_local_observations(&mut observations, wire, sequence)
     })?;
     Ok(document
         .records
@@ -3334,9 +3368,26 @@ mod tests {
         for (index, event) in records.iter().cloned().enumerate() {
             let sequence = index as u64 + 1;
             let mut wire = wire_record_value(&SequencedSessionRecord { sequence, event }).unwrap();
-            observations.encode(&mut wire, sequence).unwrap();
+            if sequence == first_sequence {
+                observations
+                    .encode_with_binding(
+                        &mut wire,
+                        sequence,
+                        EARLY_ORDERED_BINDING_FIELD,
+                        "sha256:ca566a866abe5fbbb6c47cba117e3805b6614d41c115598dcc420400dc5ebaba",
+                    )
+                    .unwrap();
+            } else {
+                observations.encode(&mut wire, sequence).unwrap();
+            }
             wires.push(wire);
         }
+        assert!(local_record_has_early_binding(
+            &wires[first_sequence as usize]
+        ));
+        assert!(!local_record_has_early_binding(
+            &wires[first_sequence as usize + 1]
+        ));
         write_test_wires(&path, &wires);
         assert_eq!(read_session_document(&path).unwrap().records, records);
 

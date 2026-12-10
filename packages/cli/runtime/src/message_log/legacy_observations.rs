@@ -1,11 +1,11 @@
 //! Read-only decoder for the released observation sidecars, used during Session migration.
 
 use super::{
-    decode_session_wires, parse_session_record_at, read_session_wires, read_state,
-    validate_session_log_path,
+    decode_local_observations, decode_session_wires, parse_session_record_at, read_session_wires,
+    read_state, validate_session_log_path,
 };
 use crate::atomic_file::sync_parent_directory;
-use centaeris_core::session::observation_log::ObservationLog;
+use centaeris_session_persistence::ObservationLog;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -83,7 +83,7 @@ pub(super) fn migrate_document(path: &Path) -> Result<(), String> {
     } else {
         let mut observations = ObservationLog::default();
         decode_session_wires(manifest, wires, |wire, sequence| {
-            observations.decode(wire, sequence)
+            decode_local_observations(&mut observations, wire, sequence)
         })?;
     }
 

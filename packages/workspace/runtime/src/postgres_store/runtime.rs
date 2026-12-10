@@ -10,7 +10,6 @@ use centaeris_core::session::history::{
     prepare_session_snapshot_write, SessionHistoryRecordV1, SessionHistorySelectionV1,
     SessionSnapshotWriteV1,
 };
-use centaeris_core::session::observation_log::ObservationLog;
 use centaeris_core::session::reliability::AGENT_RUN_LIFECYCLE_JOB_KIND;
 use centaeris_core::session::store::{
     AgentRuntimeSnapshotStorePort, RuntimeStore, RuntimeStoreError, SessionDataStorePort,
@@ -35,7 +34,9 @@ pub(crate) mod session_deletion;
 pub(super) mod session_history;
 pub(super) mod session_source;
 
-pub(crate) use observation_records::{hydrate_session_wire_values, SessionWireHydrator};
+pub(crate) use observation_records::{
+    hydrate_session_wire_values, SessionWireHydrator, WorkspaceObservationLog,
+};
 use session_history::{append_history_write, load_session_history_page};
 use session_source::SessionSourceWitness;
 
@@ -966,7 +967,7 @@ pub struct PostgresSessionLog {
     projection_store: Option<PostgresRuntimeStore>,
     agent_run_state: Arc<Mutex<HashMap<String, AgentRunAppendState>>>,
     source_witness: Arc<Mutex<Option<SessionSourceWitness>>>,
-    source_observations: Arc<Mutex<Option<(SessionSourceWitness, ObservationLog)>>>,
+    source_observations: Arc<Mutex<Option<(SessionSourceWitness, WorkspaceObservationLog)>>>,
     /// Clones share incremental state and serialize append validation for this
     /// AgentRun, while each transaction holds a pooled connection only until commit.
     append_lock: Arc<Mutex<()>>,
@@ -1055,7 +1056,7 @@ struct PreparedSessionRow {
 
 struct PreparedSessionAppend {
     rows: Vec<PreparedSessionRow>,
-    source_observations: Option<(SessionSourceWitness, ObservationLog)>,
+    source_observations: Option<(SessionSourceWitness, WorkspaceObservationLog)>,
 }
 
 /// One admission-time event. Session-level closures keep the originating run id
@@ -1073,7 +1074,7 @@ impl PostgresSessionLog {
     pub(crate) fn bind_verified_session_source(
         &self,
         witness: SessionSourceWitness,
-        observations: Option<ObservationLog>,
+        observations: Option<WorkspaceObservationLog>,
     ) -> Result<(), String> {
         *self
             .source_witness
@@ -1091,7 +1092,7 @@ impl PostgresSessionLog {
         &self,
         previous_head: i32,
         records: &[CommittedSessionRecord],
-        replacement: Option<(SessionSourceWitness, ObservationLog)>,
+        replacement: Option<(SessionSourceWitness, WorkspaceObservationLog)>,
         rewritten: bool,
     ) -> Result<(), String> {
         let mut observations = self
@@ -1803,7 +1804,7 @@ impl PostgresSessionLog {
                     )?
                 }
             } else {
-                ObservationLog::default()
+                WorkspaceObservationLog::default()
             };
             let prepared = self.prepare_session_append(
                 agent_run_id,
@@ -2192,7 +2193,7 @@ impl PostgresSessionLog {
         events: &[SequencedSessionRecord],
         mut next_session_sequence: i32,
         source_witness: Option<SessionSourceWitness>,
-        mut observation_log: ObservationLog,
+        mut observation_log: WorkspaceObservationLog,
     ) -> Result<PreparedSessionAppend, String> {
         let mut rows = Vec::with_capacity(events.len());
         for item in events {
@@ -2921,8 +2922,8 @@ mod tests {
 
     #[test]
     fn ordered_observation_storage_amplification_is_quantified() {
-        let mut log = ObservationLog::default();
-        let mut reader = ObservationLog::default();
+        let mut log = WorkspaceObservationLog::default();
+        let mut reader = WorkspaceObservationLog::default();
         let mut observations = vec![
             json!({"kind": "system_prompt", "content": "growth stable system"}),
             json!({"kind": "message", "message": {"messageId": "runtime-context", "role": "user", "content": "context 0"}}),

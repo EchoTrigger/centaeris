@@ -4506,7 +4506,7 @@ fn exercise_model_request_storage(include_growth: bool) {
         .all(|record| record.event_type != SessionRecordType::ModelRequestStarted));
 
     if !include_growth {
-        let mut codec = centaeris_core::session::observation_log::ObservationLog::default();
+        let mut codec = crate::postgres_store::WorkspaceObservationLog::default();
         codec.advance(&stored_requests[0], 3).unwrap();
         let mut donor = centaeris_core::session::wire_record_value(&second).unwrap();
         donor["eventId"] = serde_json::json!("different-canonical-event");
