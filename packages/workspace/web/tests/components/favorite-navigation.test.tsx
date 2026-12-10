@@ -176,7 +176,7 @@ test("a workspace owner saves, clears, and restores sidebar choices", async () =
   ]);
 
   await user.click(screen.getByRole("link", { name: "Back to app" }));
-  expect(railLinks()).toEqual(["My issues", "Loops"]);
+  await waitFor(() => expect(railLinks()).toEqual(["My issues", "Loops"]));
   await user.click(within(rail()).getByRole("link", { name: "My issues" }));
   expect(await screen.findByRole("heading", { name: "Work page" })).toBeTruthy();
   expect(router.state.location.pathname).toBe("/w/demo/work");
@@ -188,8 +188,8 @@ test("a workspace owner saves, clears, and restores sidebar choices", async () =
   await screen.findByText("Navigation updated.");
   expect(fixture.navigationWrites.at(-1)).toEqual({ navigationItems: [] });
   await user.click(screen.getByRole("link", { name: "Back to app" }));
+  expect(await screen.findByRole("button", { name: "New chat" })).toBeTruthy();
   expect(screen.queryByRole("navigation", { name: "Main view" })).toBeNull();
-  expect(screen.getByRole("button", { name: "New chat" })).toBeTruthy();
 
   await openNavigationSettings();
   await user.click(screen.getByRole("button", { name: "Restore defaults" }));
@@ -224,10 +224,19 @@ test("members can open Plugins inside Settings without showing Plugins in the ma
   await user.click(settings.getByRole("link", { name: "Plugins" }));
   const content = within(await screen.findByRole("main", { name: "Plugins" }));
   const open = async (name: string | RegExp, query: string) => {
-    await user.click(await content.findByRole("link", { name }));
-    expect(router.state.location.pathname + router.state.location.search).toBe(`/w/demo/settings/plugins${query}`);
-    expect(settings.getByRole("link", { name: "Plugins" }).getAttribute("aria-current")).toBe("page");
-    expect(screen.queryByRole("navigation", { name: "Main view" })).toBeNull();
+    const destination = `/w/demo/settings/plugins${query}`;
+    // Installed and Connections can both show the same plugin name during a tab switch.
+    const link = await waitFor(() => {
+      const current = content.getByRole("link", { name });
+      expect(current.getAttribute("href")).toBe(destination);
+      return current;
+    });
+    await user.click(link);
+    await waitFor(() => {
+      expect(router.state.location.pathname + router.state.location.search).toBe(destination);
+      expect(settings.getByRole("link", { name: "Plugins" }).getAttribute("aria-current")).toBe("page");
+      expect(screen.queryByRole("navigation", { name: "Main view" })).toBeNull();
+    });
   };
   expect(content.queryByRole("button", { name: "Upload plugin / Skill ZIP" })).toBeNull();
   await open("Skills", "?view=skills");

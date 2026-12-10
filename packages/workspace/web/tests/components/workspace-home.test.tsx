@@ -261,8 +261,8 @@ test("workspace settings replace the work navigation and return to the same draf
   await user.click(await screen.findByRole("link", { name: "developer.docs" }));
   await screen.findByRole("heading", { name: "developer.doc.quickstart.title" });
   expect(screen.queryByRole("navigation", { name: "shellSidebar.settings" })).toBeNull();
-  const backToSettings = screen.getByRole("link", { name: "developer.backToSettings" });
   await user.click(screen.getByRole("link", { name: "developer.doc.errors.title" }));
+  await screen.findByRole("heading", { name: "developer.doc.errors.title" });
   expect(router.state.location.search).toBe("?view=docs&topic=errors");
   await router.navigate(-1);
   await screen.findByRole("heading", { name: "developer.doc.quickstart.title" });
@@ -271,14 +271,15 @@ test("workspace settings replace the work navigation and return to the same draf
   expect(await screen.findByText("/api/v1/agent/operations/{operationId}")).toBeTruthy();
   expect(screen.getByText("artifactCompleted")).toBeTruthy();
   await user.click(within(docs).getByRole("link", { name: "developer.doc.artifacts.title" }));
+  await screen.findByRole("heading", { name: "developer.doc.artifacts.title" });
   expect(router.state.location.search).toBe("?view=docs&topic=artifacts");
-  await user.click(backToSettings);
+  await user.click(screen.getByRole("link", { name: "developer.backToSettings" }));
   await screen.findByRole("heading", { name: "developer.agentRunApi" });
   expect(screen.getByRole("navigation", { name: "shellSidebar.settings" })).toBeTruthy();
   await user.click(screen.getByRole("link", { name: "settingsRoute.backToApp" }));
 
-  expect(router.state.location.search).toBe("?projectId=example");
   expect((await screen.findByRole("textbox", { name: "Session draft" }) as HTMLTextAreaElement).value).toBe("Keep this draft");
+  expect(router.state.location.search).toBe("?projectId=example");
   await user.click(screen.getByRole("button", { name: "searchOverlay.searchConversationsAndNotes" }));
   expect(await screen.findByRole("search", { name: "searchOverlay.workspaceSearch" })).toBeTruthy();
   expect(screen.getByRole("combobox", { name: "searchOverlay.searchConversationsAndNotes" })).toBe(document.activeElement);
@@ -317,7 +318,7 @@ test("a conversation keeps its draft while floating above work, minimizing and e
   expect(screen.queryByRole("textbox", { name: "Session draft" })).toBeNull();
   await user.click(screen.getByRole("button", { name: "打开浮窗" }));
   await user.click(screen.getByRole("button", { name: "展开会话" }));
-  expect(router.state.location.pathname).toBe("/w/dock/app");
+  await waitFor(() => expect(router.state.location.pathname).toBe("/w/dock/app"));
   expect((await screen.findByRole("textbox", { name: "Session draft" }) as HTMLTextAreaElement).value).toBe("保留这段草稿");
   await user.click(screen.getByRole("button", { name: "收起到工具栏" }));
   await screen.findByRole("heading", { name: "工作列表" });
@@ -349,16 +350,22 @@ test("Agent returns to the floating conversation while explicit new conversation
   await user.click(screen.getByRole("button", { name: "收起到工具栏" }));
   await screen.findByRole("heading", { name: "工作列表" });
 
-  for (const destination of ["work.home", "libraryObjectRoute.library"]) {
+  for (const [destination, heading] of [["work.home", "团队主页"], ["libraryObjectRoute.library", "资料空间"]]) {
     await user.click(screen.getByRole("link", { name: "shellSidebar.agent" }));
-    expect(router.state.location.pathname).toBe("/w/bound/sessions/kept-session");
+    await waitFor(() => {
+      expect(router.state.location.pathname).toBe("/w/bound/sessions/kept-session");
+      expect(screen.queryByText("浮窗已打开")).toBeNull();
+    });
     await user.click(screen.getByRole("link", { name: destination }));
+    await screen.findByRole("heading", { name: heading });
     expect(screen.getByText("浮窗已打开")).toBeTruthy();
     expect(screen.getByLabelText("Conversation session").textContent).toBe(session.id);
   }
 
   await user.click(screen.getByRole("button", { name: "shellSidebar.newConversation" }));
-  await waitFor(() => expect(router.state.location.pathname).toBe("/w/bound/app"));
-  expect(router.state.location.search).toBe("?new=1");
-  expect(screen.getByLabelText("Conversation session").textContent).toBe("draft");
+  await waitFor(() => {
+    expect(router.state.location.pathname).toBe("/w/bound/app");
+    expect(router.state.location.search).toBe("?new=1");
+    expect(screen.getByLabelText("Conversation session").textContent).toBe("draft");
+  });
 });

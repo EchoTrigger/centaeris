@@ -87,7 +87,7 @@ test("favoriting a chat saves its metadata and adds a working sidebar entry unti
   cleanup();
   const router = open();
   await user.click(await screen.findByRole("link", { name: session.title }));
-  expect(router.state.location.pathname).toBe("/w/demo/sessions/s");
+  await waitFor(() => expect(router.state.location.pathname).toBe("/w/demo/sessions/s"));
   await user.click(screen.getByRole("button", { name: "Unfavorite chat" }));
   await waitFor(() => expect(screen.queryByRole("link", { name: session.title })).toBeNull());
   expect(writes).toEqual([{ isPinned: true }, { isPinned: false }]);

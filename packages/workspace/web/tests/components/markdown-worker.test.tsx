@@ -21,20 +21,21 @@ class ParserWorker {
 }
 vi.mock("../../src/i18n", () => ({ useTranslation: () => ({ t: (key: string) => key }) }));
 beforeEach(() => { ParserWorker.instances = []; vi.stubGlobal("Worker", ParserWorker); });
-afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
+afterEach(() => { cleanup(); vi.useRealTimers(); vi.unstubAllGlobals(); });
 const long = "# Long reply\n\n" + "A long paragraph. ".repeat(4000);
 
 test("long live messages share one worker and replace waiting text with the latest complete input", async () => {
+  vi.useFakeTimers({ toFake: ["requestAnimationFrame", "cancelAnimationFrame"] });
   const view = render(<MarkdownContent text={long} isStreaming />);
   const worker = ParserWorker.instances[0];
   expect(worker.requests).toHaveLength(1);
   expect(view.container.textContent).toBe(long);
   view.rerender(<MarkdownContent text={long + "First update"} isStreaming />);
   view.rerender(<MarkdownContent text={long + "Latest update"} isStreaming />);
-  await act(async () => { await new Promise(resolve => setTimeout(resolve, 25)); });
+  act(() => { vi.advanceTimersToNextFrame(); });
   expect(worker.requests).toHaveLength(1);
   await act(async () => worker.reply(0));
-  await waitFor(() => expect(worker.requests).toHaveLength(2));
+  expect(worker.requests).toHaveLength(2);
   expect(worker.requests[1].source).toBe(long + "Latest update");
   expect(screen.getByRole("heading", { name: "Long reply" })).toBeTruthy();
   await act(async () => worker.reply(1));

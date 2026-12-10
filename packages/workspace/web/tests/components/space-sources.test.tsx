@@ -366,19 +366,24 @@ test("active indexing refreshes without overlapping requests and stops reading a
   const indexUrl = `${sourceUrl}/objects/index`;
   let indexSignal: AbortSignal | null | undefined;
   let indexReads = 0;
+  let releaseIndex!: () => void;
+  const initialIndex = new Promise<void>(resolve => { releaseIndex = resolve; });
   request.mockImplementation(async (path, options) => {
     if (path === endpoint) return { sources: [{ ...source, status: "ready", accessLevel: "read" }] };
     if (path === `${sourceUrl}/objects`) return { objects: [wordObject] };
     if (path === indexUrl) {
       indexReads += 1;
-      if (indexReads === 1) return { objects: [{ ...wordEntry, state: "running" }], nextCursor: null, processingSpecDigest: "spec" };
+      if (indexReads === 1) {
+        await initialIndex;
+        return { objects: [{ ...wordEntry, state: "running" }], nextCursor: null, processingSpecDigest: "spec" };
+      }
       indexSignal = options?.signal;
       return new Promise((_resolve, reject) => indexSignal?.addEventListener("abort", () => reject(indexSignal?.reason), { once: true }));
     }
     throw new Error(`Unexpected request ${path}`);
   });
   const catalog = openCatalog("&source=policies", "member");
-  await act(async () => {});
+  await act(async () => { releaseIndex(); });
   expect(screen.getByText("Indexing")).toBeTruthy();
   await act(async () => { await vi.advanceTimersByTimeAsync(10_000); });
   expect(indexReads).toBe(2);

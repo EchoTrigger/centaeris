@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, expect, test, vi } from "vitest";
 import { MarkdownContent } from "../../src/chat/MarkdownContent";
 import { TranscriptSearchQuery } from "../../src/chat/TranscriptSearchHighlight";
@@ -80,8 +80,8 @@ test("KaTeX renders bracket and display formulas while amounts stay text, and te
   await waitFor(() => expect(view.container.querySelectorAll("math").length).toBe(1));
   const previous = view.container.querySelector("math")?.textContent;
   const invalid = '\\(x^2 + \\unknowncommand\\)';
-  view.rerender(<MarkdownContent text={invalid} isStreaming />);
-  await act(async () => { await new Promise(resolve => setTimeout(resolve, 25)); });
+  view.rerender(<MarkdownContent text={invalid + "\n\nStream update"} isStreaming />);
+  await screen.findByText("Stream update");
   expect(view.container.querySelector("math")?.textContent).toBe(previous);
   view.rerender(<MarkdownContent text={invalid} />);
   expect(view.container.querySelector("math")).toBeNull();

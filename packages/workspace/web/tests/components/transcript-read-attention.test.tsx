@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { createRef } from "react";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { TranscriptBlockList } from "../../src/chat/TranscriptBlockList";
@@ -117,7 +117,7 @@ test("paused reading only becomes read when content shrink makes the latest repl
   await act(async () => { f.attention(); });
   expect(f.sent).toEqual([]);
   geometry.contentEnd = 708; f.messages.scrollTop = 0.6666666865; resize();
-  await act(async () => {});
+  await waitFor(() => expect(f.getSession().readThroughSequence).toBe("18"));
   expect(f.sent).toEqual(["18"]);
   f.controller.dispose();
 });
@@ -126,11 +126,13 @@ test("visible geometry never overrides hidden-page or manual-unread choices", as
   const f = fixture();
   fireEvent.click(screen.getByRole("button", { name: "Inspect details" }));
   await act(async () => { f.attention(true); });
-  resize(); await act(async () => {});
+  resize();
+  expect(f.reading()).toBe(true);
   expect(f.sent).toEqual([]);
   f.hide();
   await act(async () => { f.attention(false); });
-  resize(); await act(async () => {});
+  resize();
+  expect(f.reading()).toBe(true);
   expect(f.sent).toEqual([]);
   f.controller.dispose();
 });

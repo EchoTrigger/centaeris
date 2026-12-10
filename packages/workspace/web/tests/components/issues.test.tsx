@@ -102,10 +102,16 @@ test("archive filtering is recorded in the URL and survives detail navigation", 
   await user.click(screen.getByRole("button", { name: "Archived" }));
   await waitFor(() => expect(requests.some(request => request.path.includes("archived=true"))).toBe(true));
   expect(router.state.location.search).toBe("?archived=true");
-  await user.click(await screen.findByRole("link", { name: /First issue/ }));
+  const archivedIssue = await waitFor(() => {
+    const link = screen.getByRole("link", { name: /First issue/ });
+    expect(link.getAttribute("href")).toBe("/w/one/work/mine/issue-one?archived=true");
+    return link;
+  });
+  await user.click(archivedIssue);
   await screen.findByRole("heading", { name: "First issue" });
   expect(router.state.location.search).toBe("?archived=true");
   await user.click(screen.getByRole("link", { name: "My issues" }));
+  await screen.findByRole("link", { name: /First issue/ });
   expect(router.state.location.search).toBe("?archived=true");
 });
 test("saving an unassigned issue keeps it unassigned and preserves the list page", async () => {
@@ -118,6 +124,7 @@ test("saving an unassigned issue keeps it unassigned and preserves the list page
   await screen.findByRole("heading", { name: "First issue changed" });
   expect(requests.find(request => request.body?.title === "First issue changed")?.body?.assigneeId).toBe(null);
   await user.click(screen.getByRole("link", { name: "My issues" }));
+  await screen.findByRole("link", { name: /First issue changed/ });
   expect(router.state.location.search).toBe("?offset=50&archived=true");
 });
 

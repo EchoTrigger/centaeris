@@ -371,8 +371,15 @@ does not run those hosted suites.
 
 Shared frontend primitive changes also run `pnpm --filter web run test:components`.
 These mounted React tests protect controlled model/effort choices, focus,
-dismissal, confirmation and drafts. Web retains its own page and transcript
-interaction policy. For optional local investigation, with `CHROME_BIN` pointing to a local Chromium executable,
+dismissal, confirmation and drafts. After an asynchronous interaction, wait for
+the destination view or the expected state before acting on it. If views reuse
+a link label, check the link destination before clicking. Drive delayed results
+with a fixture response or event, not a sleep. Use fake timers for behavior
+that depends on the clock. To check an intermittent failure, repeat the full
+`test:components` command with its configured two workers and without retries.
+
+Web retains its own page and transcript interaction policy. For optional local
+investigation, with `CHROME_BIN` pointing to a local Chromium executable,
 `pnpm --filter web run test:chat-ui` can help diagnose browser behavior. Web
 visual and interaction acceptance is performed manually by the maintainer.
 The shared package has its own `typecheck` script, run by both frontend product gates.

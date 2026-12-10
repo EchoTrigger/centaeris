@@ -60,19 +60,19 @@ for (const delivery of ['content', 'execution_file']) test(`material ${delivery}
 });
 
 test('evicted historical content waits until it becomes visible before demand reading', async () => {
-  let visible: (() => void) | undefined;
+  let visible!: () => void;
   vi.stubGlobal('IntersectionObserver', class {
-    constructor(callback: (entries: { isIntersecting: boolean }[]) => void) { visible = () => callback([{ isIntersecting: true }]); }
-    observe() {}
+    constructor(private readonly callback: (entries: { isIntersecting: boolean }[]) => void) {}
+    observe() { visible = () => this.callback([{ isIntersecting: true }]); }
     disconnect() {}
   });
   read.mockResolvedValue({ content: 'Visible historical content', startOffset: '0', endOffset: '26', hasMore: false });
   render(<TranscriptReferencedContent sessionId="session" projectionGeneration="generation"
     reference={{ refId: 'session-event:history', revision: '1', byteLength: '26' }} mode="markdown" deferUntilVisible />);
-  await act(async () => {});
+  expect(visible).toBeTypeOf('function');
   expect(read).not.toHaveBeenCalled();
-  await act(async () => visible?.());
-  await waitFor(() => expect(screen.getByText('Visible historical content')).toBeTruthy());
+  await act(async () => visible());
+  await screen.findByText('Visible historical content');
   expect(read).toHaveBeenCalledTimes(1);
 });
 
@@ -86,17 +86,28 @@ for (const deferredReturn of [false, true]) test(`async snapshot publication own
     blocks: [{ blockId: 'answer', blockRevision: '1', orderKey: { sourceSequence: '1', ordinal: 0 }, body: { kind: 'assistantText',
       content: { inlineContent: null, sourceRef: reference }, status: 'completed' } }],
   } as const;
+  let acknowledge!: () => void;
+  const acknowledgment = new Promise<void>(resolve => { acknowledge = resolve; });
   const controller = new WorkspacePresentationController({ workspaceId: 'workspace', sessionId: 'session', store,
     applySnapshot: async fresh => {
       const epoch = store.openTail(fresh);
-      if (deferredReturn) await new Promise(resolve => setTimeout(resolve, 0));
+      if (deferredReturn) await acknowledgment;
       return epoch;
     },
   });
   read.mockResolvedValue({ content: 'abcdef', startOffset: '0', endOffset: '6', hasMore: false });
   render(<TranscriptBlockRow store={store} blockId="answer" />);
-  await act(async () => controller.acceptWithBackpressure({ cursor: null, item: { ...common, kind: 'snapshot', page } }));
-  expect(read).not.toHaveBeenCalled();
+  let publication!: Promise<void>;
+  await act(async () => {
+    publication = controller.acceptWithBackpressure({ cursor: null, item: { ...common, kind: 'snapshot', page } });
+    if (!deferredReturn) await publication;
+  });
+  try {
+    await screen.findByRole('button', { name: 'agentRunRow.copyAnswer' });
+    expect(read).not.toHaveBeenCalled();
+  } finally {
+    await act(async () => { acknowledge(); await publication; });
+  }
   await act(async () => controller.acceptWithBackpressure({ cursor: null, item: { ...common, kind: 'content', range: {
     schema: 'transcript.content.range.v1', sessionId: 'session', projectionVersion: 'transcript.projection.v1', projectionGeneration: 'generation',
     ...reference, startOffset: '0', endOffset: '6', content: 'abcdef', hasMore: false,

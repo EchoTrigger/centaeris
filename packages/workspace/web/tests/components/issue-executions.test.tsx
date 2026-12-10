@@ -71,6 +71,7 @@ test("waiting sessions send the user to the existing question and distinguish a 
   const answer = await screen.findByRole("link", { name: /Answer Agent.*Waiting for input/ });
   expect(screen.getByRole("button", { name: "New Agent conversation" })).toBeTruthy();
   await user.click(answer);
+  await screen.findByText("Conversation opened");
   expect(router.state.location.pathname).toBe("/w/one/sessions/waiting");
 });
 
