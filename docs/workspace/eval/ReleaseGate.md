@@ -257,12 +257,12 @@ and reloads, and distinguish receipt recovery from downstream projection or
 material-link failures.
 
 1. `python scripts/workspace/ci.py`
-2. `node scripts/workspace/performance-eval.mjs`; review the independent phase report in
-   [PerformanceEvaluation.md](PerformanceEvaluation.md). The 4,095-observation
-   storage-growth tests are intentionally excluded from the normal test suite;
-   this command runs each one exactly once. The checked-in `Performance`
-   workflow runs it for relevant pull requests and `main` changes, and supports
-   an explicit manual run.
+2. Run `node scripts/workspace/performance-eval.mjs` and review
+   [PerformanceEvaluation.md](PerformanceEvaluation.md). The Hosted Performance
+   workflow checks ordered observation growth through 4,095 observations for
+   relevant pull requests and `main` changes. It also supports a manual run.
+   Use `--postgres` with a dedicated test database to include actual PostgreSQL
+   event and receipt storage.
 3. Populate a private `.env`, then run `docker compose config --quiet`.
 4. On fresh Postgres, apply all migrations and confirm the Workspace app starts.
    Verify the complete current model schema, foreign keys, checks, unique

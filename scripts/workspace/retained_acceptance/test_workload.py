@@ -44,25 +44,33 @@ class AutomaticInstructionsFactsTests(unittest.TestCase):
             with self.subTest(digest=digest),self.assertRaises(RuntimeError):
                 workload.instructions_facts(lines,digest)
 
-class AgentsManifestFactsTests(unittest.TestCase):
-    def fixture(self):
-        import hashlib,json
-        def encode(value,domain):
-            raw=json.dumps(value,separators=(',',':'))
-            return 'sha256:'+hashlib.sha256(('centaeris.model_observation_'+domain+'.v1\0').encode()+raw.encode()).hexdigest(),raw
-        content={'kind':'message','message':{'messageId':'msg:session:turn:agents_context',
-            'role':'user','content':'# AGENTS.md instructions for /mnt/data\n\n<INSTRUCTIONS>\nknown file\n\n</INSTRUCTIONS>'}}
-        digest,raw=encode(content,'content')
-        root,manifest=encode({'parentDigest':None,'observationCount':1,
-            'changes':[{'index':0,'kind':'message','contentDigest':digest}]},'manifest')
-        records=[SimpleNamespace(payload={'type':'model_request_started','payload':{
-            'purpose':'main','observations':{'manifestDigest':root}}}) for _ in range(1001)]
-        return records,[(root,manifest)],[(digest,raw)]
+def ordered_observation(sequence,base,count,changes,purpose="main"):
+    import hashlib,json
+    changes=json.dumps(changes,ensure_ascii=False,sort_keys=True,separators=(',',':'))
+    dispatch='sha256:'+'a'*64
+    previous=None if sequence==base else sequence-1
+    preimage=json.dumps([None,None,None,purpose,sequence,base,previous,count,changes,dispatch],
+        ensure_ascii=False,separators=(',',':')).encode()
+    return {'baseSequence':base,'previousSequence':previous,'observationCount':count,'changes':changes,
+        'dispatchMessageDigest':dispatch,
+        'observationDigest':'sha256:'+hashlib.sha256(b'centaeris.model_observation_record.v1\0'+preimage).hexdigest()}
 
-    def test_authoritative_manifest_and_exact_agents_content_are_required(self):
-        records,manifests,contents=self.fixture()
-        facts=workload.agents_manifest_facts(records,manifests,contents,'known file\n')
+
+class AgentsObservationFactsTests(unittest.TestCase):
+    def fixture(self, instruction='known file'):
+        import json
+        content={'kind':'message','message':{'messageId':'msg:session:turn:agents_context',
+            'role':'user','content':'# AGENTS.md instructions for /mnt/data\n\n<INSTRUCTIONS>\n'+instruction+'\n\n</INSTRUCTIONS>'}}
+        events=[SimpleNamespace(sequence=sequence,payload={'type':'model_request_started','payload':{
+            'purpose':'main','observations':ordered_observation(sequence,1,1,[[0,content]] if sequence==1 else [])}})
+            for sequence in range(1,1002)]
+        return events,[(e.sequence,json.dumps(e.payload)) for e in events]
+
+    def test_authoritative_records_and_exact_agents_content_are_required(self):
+        records,rows=self.fixture()
+        facts=workload.agents_observation_facts(records,rows,'known file\n')
         self.assertEqual(facts['mainRequestsWithAgentsInstructions'],1001)
-        for rows in ([],[(contents[0][0],contents[0][1]+' ')],[(contents[0][0],contents[0][1].replace('known file','different'))]):
-            with self.subTest(rows=rows),self.assertRaises(RuntimeError):
-                workload.agents_manifest_facts(records,manifests,rows,'known file\n')
+        for invalid in (rows[1:], [(1,rows[0][1].replace('known file','different'))]+rows[1:],
+                        self.fixture('different')[1]):
+            with self.assertRaises(RuntimeError):
+                workload.agents_observation_facts(records,invalid,'known file\n')

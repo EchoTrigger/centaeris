@@ -20,7 +20,7 @@ the normal test suite. Run it once for a release candidate, or when the Runtime
 message-log implementation changes:
 
 ```powershell
-cargo test --locked -p centaeris-cli-runtime message_log::observation_cas::tests::observation_manifest_growth_is_linear_with_early_changes_through_4095_observations -- --ignored --exact --nocapture --test-threads=1
+cargo test --locked -p centaeris-cli-runtime message_log::tests::local_ordered_observation_growth_over_2046_rounds -- --ignored --exact --nocapture --test-threads=1
 ```
 
 The checked-in CI workflow runs the Rust and Node source gates. The manual

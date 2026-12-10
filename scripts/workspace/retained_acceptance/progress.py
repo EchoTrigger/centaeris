@@ -6,6 +6,7 @@ from pathlib import Path
 import subprocess
 import sys
 from observe import task_rpc
+from workload import read_observation_rows, observation_views
 
 
 CONTROL_STORAGE_BUDGET=8*1024*1024
@@ -98,8 +99,8 @@ def inspect_store(container, fence):
 
 
 
-def durable_compaction_facts(records, session_id, cursor, required_summary=None, after_sequence=0):
-    """Bind one committed summary without fetching full snapshots or prompt bodies."""
+def durable_compaction_facts(records, session_id, cursor, required_summary=None, after_sequence=0, decode=lambda value:value):
+    """Bind one committed summary to the committed model request and post-compaction observation."""
     import hashlib
     import json
     import re
@@ -120,7 +121,7 @@ def durable_compaction_facts(records, session_id, cursor, required_summary=None,
     content,metadata,position,role=snapshot_rows[0]
     if isinstance(metadata,str):metadata=json.loads(metadata)
     # ChatMessage's internal MessageRole serde is "System". ModelMessageV1's
-    # public CAS projection uses "system" and is checked independently below.
+    # public observation uses "system" and is checked independently below.
     if content!=summary or role!='System' or not isinstance(metadata,dict):
         fail('persisted summary identity changed')
     reconstructed=metadata=={}
@@ -135,50 +136,28 @@ def durable_compaction_facts(records, session_id, cursor, required_summary=None,
         and r.agent_run_sequence<event.agent_run_sequence),default=0)
     if not requests or requests[-1].agent_run_sequence<=previous:fail('model request binding missing')
     request=requests[-1];payload=request.payload['payload']
-    cursor.execute('SELECT manifest_digest,manifest_json FROM runtime.model_observation_manifests WHERE session_id=%s',[session_id])
-    rows=cursor.fetchall()
-    if len(rows)>15000 or sum(len(raw.encode()) for _,raw in rows)>64*1024*1024:fail('manifest observation bound exceeded')
-    manifests={}
-    for key,raw in rows:
-        if key!=digest('centaeris.model_observation_manifest.v1\0'+raw):fail('manifest digest mismatch')
-        manifests[key]=json.loads(raw)
-    def references(item):
-        reference=item.payload['payload']['observations']
-        if set(reference)!={'manifestDigest'}:fail('request manifest invalid')
-        root=reference['manifestDigest'];chain=[];seen=set()
-        while root is not None:
-            if root in seen or root not in manifests:fail('manifest chain incomplete')
-            seen.add(root);manifest=manifests[root]
-            if set(manifest)!={'parentDigest','observationCount','changes'}:fail('manifest fields invalid')
-            chain.append(manifest);root=manifest['parentDigest']
-        refs=[]
-        for manifest in reversed(chain):
-            count=manifest['observationCount'];changed=set()
-            if type(count) is not int or count<0:fail('observation count invalid')
-            for change in manifest['changes']:
-                i=change.get('index')
-                if (set(change)!={'index','kind','contentDigest'} or type(i) is not int
-                        or not 0<=i<count or i>len(refs) or i in changed):fail('manifest changes invalid')
-                changed.add(i)
-                if i==len(refs):refs.append(change)
-                else:refs[i]=change
-            refs=refs[:count]
-            if len(refs)!=count:fail('manifest references incomplete')
-        return refs
-    prompts=[ref for ref in references(request) if ref['kind']=='compaction_prompt']
-    if len(prompts)!=1:fail('request has no unique compaction prompt')
-    cursor.execute('SELECT kind,content_bytes FROM runtime.model_observation_contents WHERE session_id=%s AND content_digest=%s',[session_id,prompts[0]['contentDigest']])
-    stored=cursor.fetchall()
-    if len(stored)!=1 or stored[0][0]!='compaction_prompt' or not 0<stored[0][1]<=1048576:fail('compaction prompt reference missing')
-    cursor.execute("SELECT content_digest,content_json FROM runtime.model_observation_contents WHERE session_id=%s AND kind='message' AND content_json::jsonb->'message'->>'messageId'=%s",[session_id,summary_id])
-    matching=cursor.fetchall()
-    summary_digests=set()
-    for key,raw in matching:
-        if key!=digest('centaeris.model_observation_content.v1\0'+raw):fail('summary observation digest mismatch')
-        observation=json.loads(raw);message=observation.get('message',{})
-        if (observation.get('kind')!='message' or message.get('role')!='system'
-                or message.get('messageId')!=summary_id or message.get('content')!=summary):fail('summary observation changed')
-        summary_digests.add(key)
+    observations={}
+    main_sequences={r.sequence for r in records if r.payload.get('type')=='model_request_started'
+        and r.payload['payload'].get('purpose')=='main'
+        and r.agent_run_sequence>event.agent_run_sequence}
+    rows=read_observation_rows(cursor,session_id,max(r.sequence for r in records))
+    for sequence,key,view in observation_views(rows,decode):
+        if sequence==request.sequence:
+            prompts=[value for value in view if value.get('kind')=='compaction_prompt']
+            if len(prompts)!=1:fail('request has no unique compaction prompt')
+            prompt=json.dumps(prompts[0],ensure_ascii=False,sort_keys=True,separators=(',',':'))
+            if not 0<len(prompt.encode())<=1048576:fail('compaction prompt body is invalid')
+            observations[sequence]=(key,digest(prompt))
+        elif sequence in main_sequences:
+            matches=[value.get('message',{}) for value in view if value.get('kind')=='message'
+                and value.get('message',{}).get('messageId')==summary_id]
+            if matches:
+                if len(matches)!=1 or matches[0].get('role')!='system' or matches[0].get('content')!=summary:
+                    fail('summary observation changed')
+                observations[sequence]=(key,digest(summary))
+    if request.sequence not in observations:fail('compaction request observation missing')
+    compact_digest,prompt_digest=observations[request.sequence]
+
     main=None
     observed_by_main=False
     for candidate in reversed(records):
@@ -186,7 +165,7 @@ def durable_compaction_facts(records, session_id, cursor, required_summary=None,
                 or candidate.payload['payload'].get('purpose')!='main'
                 or candidate.agent_run_sequence<=event.agent_run_sequence):
             continue
-        matched=[ref for ref in references(candidate) if ref['kind']=='message' and ref['contentDigest'] in summary_digests]
+        matched=observations.get(candidate.sequence)
         if matched:
             observed_by_main=True
             if candidate.agent_run_sequence<=after_sequence:continue
@@ -212,8 +191,8 @@ def durable_compaction_facts(records, session_id, cursor, required_summary=None,
             if not successful:continue
             if len(successful)!=1:fail('main command binding ambiguous')
             main={'requestId':candidate.payload['payload']['requestId'],'sequence':candidate.agent_run_sequence,
-                'manifestDigest':candidate.payload['payload']['observations']['manifestDigest'],
-                'summaryContentDigest':matched[0]['contentDigest'],'successfulCommand':successful[0]}
+                'observationDigest':matched[0],
+                'summaryContentDigest':matched[1],'successfulCommand':successful[0]}
             break
     if reconstructed and not observed_by_main:
         if required_summary is None:return None
@@ -225,7 +204,7 @@ def durable_compaction_facts(records, session_id, cursor, required_summary=None,
         'firstKeptMessageId':body.get('firstKeptMessageId'),'sessionEventId':event.eventId,
         'sequence':event.agent_run_sequence,'failureCount':failures,
         'requestBound':{'requestId':payload['requestId'],'sequence':request.agent_run_sequence,
-            'manifestDigest':payload['observations']['manifestDigest'],'compactionPromptDigest':prompts[0]['contentDigest']},
+            'observationDigest':compact_digest,'compactionPromptDigest':prompt_digest},
         'lastMainObservation':main}
 
 
@@ -268,11 +247,12 @@ def main():
     args=parser.parse_args()
     previous=json.loads(args.previous.read_text())
     proof=json.loads(args.compaction_proof.read_text()) if args.compaction_proof else None
-    code=inspect.getsource(durable_compaction_facts)+'\n'+"""
+    code='\n'.join(inspect.getsource(f) for f in (read_observation_rows,observation_views,durable_compaction_facts))+'\n'+"""
 import json
 from django.conf import settings
 from django.db import connection
 from app_core.models import AgentRun,SessionEvent
+from app_core.session_payload import decode_session_payload
 assert settings.DATABASES['default']['NAME']=='retained_acceptance'
 run=AgentRun.objects.select_related('environment').get(id=RUN_ID_LITERAL)
 env=run.environment
@@ -299,7 +279,7 @@ results=[r.payload['payload'] for r in records if r.payload.get('type')=='tool_r
 assert len(ids)==len(calls)
 assert len({r['callId'] for r in results})==len(results)
 with connection.cursor() as c:
- compaction=durable_compaction_facts(records,run.session_id,c,SUMMARY_ID_LITERAL,AFTER_SEQUENCE_LITERAL)
+ compaction=durable_compaction_facts(records,run.session_id,c,SUMMARY_ID_LITERAL,AFTER_SEQUENCE_LITERAL,decode_session_payload)
 print(json.dumps({'agentRunId':run.id,'runStatus':run.status,'containerId':rows[0][0],
  'sessionId':run.session_id,'environmentId':env.id,'instanceId':instances[0][0],
  'completedCommands':len(results),'attemptedCommands':len(calls),

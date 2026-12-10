@@ -3,14 +3,16 @@ use centaeris_core::model::ToolCallEnvelope;
 use centaeris_core::runtime::contracts::current_timestamp_ms;
 use centaeris_core::runtime::event::RuntimeEventProjection;
 use centaeris_core::runtime::ModelRequestStartedV1;
+use centaeris_core::session::observation_log::ObservationLog;
 use centaeris_core::session::supplement::DurableTurnSupplement;
 use centaeris_core::session::transcript::{
     parse_transcript_projection_source_envelope, parse_transcript_rebuild_ledger_fact,
     TranscriptGenerationRebuildRequestV1, TranscriptProjectionPayloadRequirementV1,
-    TranscriptRebuildLedgerFactV1, TranscriptRebuildProjectionFactV1,
+    TranscriptProjectionSourceEnvelopeV1, TranscriptRebuildLedgerFactV1,
+    TranscriptRebuildProjectionFactV1,
 };
 use centaeris_core::session::{
-    active_session_records, canonical_session_record, parse_manifest,
+    active_session_records, canonical_session_record, parse_manifest, parse_wire_record,
     project_committed_session_record, reduce_events, session_record_projects_to_agent_run_stream,
     validate_event_shape, wire_record_value, ReducedMessageRole, SequencedSessionRecord,
     SessionLogRecord, SessionManifestV1, SessionMetadataV1, SessionRecordType,
@@ -31,7 +33,7 @@ use std::sync::{OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Instant, SystemTime};
 
 pub(crate) mod fork;
-mod observation_cas;
+mod legacy_observations;
 pub(crate) mod read_state;
 
 #[cfg(test)]
@@ -662,7 +664,7 @@ pub(crate) fn create_session_document(
     mut metadata: SessionMetadataV1,
 ) -> Result<(), CreateSessionDocumentError> {
     let _guard = lock_session_logs_for_write().map_err(CreateSessionDocumentError::Other)?;
-    observation_cas::validate_session_log_path(path, manifest.session_id.as_str())
+    validate_session_log_path(path, manifest.session_id.as_str())
         .map_err(CreateSessionDocumentError::Other)?;
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|error| {
@@ -742,14 +744,14 @@ pub(crate) fn model_request_records(
     after_sequence: u64,
     limit: usize,
 ) -> Result<(Vec<Value>, u64, bool), String> {
-    let guard = lock_session_logs_for_read()?;
+    let _guard = lock_session_logs_for_read()?;
     let path = existing_session_log_file_path(session_id)?;
-    observation_cas::validate_session_log_path(&path, session_id)?;
+    validate_session_log_path(&path, session_id)?;
     let file = fs::File::open(&path)
         .map_err(|error| format!("open session log failed for {}: {error}", path.display()))?;
     let mut reader = BufReader::new(file);
     let mut line = String::new();
-    reader
+    let manifest_bytes = reader
         .read_line(&mut line)
         .map_err(|error| format!("read session manifest failed: {error}"))?;
     if !line.ends_with('\n') {
@@ -764,6 +766,9 @@ pub(crate) fn model_request_records(
 
     let mut wires = Vec::new();
     let mut ids = HashSet::new();
+    let mut observations = ObservationLog::default();
+    let mut dependencies = Vec::new();
+    let mut offset = manifest_bytes as u64;
     let mut next_sequence = after_sequence;
     let mut has_more = false;
     for expected_sequence in 1_u64.. {
@@ -777,7 +782,11 @@ pub(crate) fn model_request_records(
         if !line.ends_with('\n') {
             return Err(format!("session record {expected_sequence} is truncated"));
         }
-        let wire = serde_json::from_str::<Value>(&line).map_err(|error| {
+        let line_offset = offset;
+        offset = offset
+            .checked_add(bytes as u64)
+            .ok_or("session record offset overflow")?;
+        let mut wire = serde_json::from_str::<Value>(&line).map_err(|error| {
             format!("decode session record {expected_sequence} failed: {error}")
         })?;
         let envelope =
@@ -800,20 +809,41 @@ pub(crate) fn model_request_records(
                 "session record {expected_sequence} has a duplicate eventId"
             ));
         }
-        if !matches {
-            continue;
-        }
-        if wires.len() == limit {
+        if matches && wires.len() == limit {
             has_more = true;
             break;
         }
-        wires.push(wire);
-        next_sequence = expected_sequence;
-    }
-    observation_cas::hydrate_wires(&path, session_id, &mut wires)?;
-    drop(guard);
-    for wire in &wires {
-        parse_stored_record(wire)?;
+        if envelope.event_type == SessionRecordType::Compaction {
+            observations.advance(&wire, expected_sequence)?;
+            dependencies.clear();
+        }
+        if envelope.event_type == SessionRecordType::ModelRequestStarted {
+            let is_main = wire.pointer("/payload/purpose").and_then(Value::as_str) == Some("main");
+            if is_main && matches && !dependencies.is_empty() {
+                // Read only main requests in the selected request's epoch. Auxiliary
+                // requests are independently encoded and cannot affect its state.
+                let mut source = BufReader::new(fs::File::open(&path).map_err(|e| e.to_string())?);
+                for (offset, sequence) in dependencies.drain(..) {
+                    source
+                        .seek(SeekFrom::Start(offset))
+                        .map_err(|e| e.to_string())?;
+                    line.clear();
+                    source.read_line(&mut line).map_err(|e| e.to_string())?;
+                    let dependency = serde_json::from_str(&line).map_err(|e| e.to_string())?;
+                    observations.advance(&dependency, sequence)?;
+                }
+            }
+            if matches {
+                observations.decode(&mut wire, expected_sequence)?;
+            } else if is_main {
+                dependencies.push((line_offset, expected_sequence));
+            }
+        }
+        if matches {
+            parse_stored_record(&wire)?;
+            wires.push(wire);
+            next_sequence = expected_sequence;
+        }
     }
     Ok((wires, next_sequence, has_more))
 }
@@ -824,17 +854,61 @@ pub(crate) fn read_session_document(path: &Path) -> Result<SessionDocument, Stri
 }
 
 pub(crate) fn delete_session_document(path: &Path, session_id: &str) -> Result<(), String> {
+    validate_session_log_path(path, session_id)?;
     let _guard = lock_session_logs_for_write()?;
     crate::session_catalog::mark_dirty(path, &[])?;
     read_state::invalidate(path);
-    observation_cas::delete_session_document(path, session_id)
+    match fs::remove_file(path) {
+        Ok(()) => crate::atomic_file::sync_parent_directory(path, "deleted Session log parent"),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!(
+            "delete Session log failed for {}: {error}",
+            path.display()
+        )),
+    }
 }
 
-pub(crate) fn cleanup_orphan_observation_content_directories(
-    sessions_dir: &Path,
-) -> Result<(), String> {
+fn validate_session_log_path(path: &Path, session_id: &str) -> Result<(), String> {
+    if session_id.is_empty()
+        || !session_id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+        || path.extension().and_then(|value| value.to_str()) != Some("jsonl")
+        || path.file_stem().and_then(|value| value.to_str()) != Some(session_id)
+    {
+        return Err(format!(
+            "Session log path does not match its validated sessionId: {}",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn migrate_legacy_observation_logs(sessions_dir: &Path) -> Result<(), String> {
     let _guard = lock_session_logs_for_write()?;
-    observation_cas::cleanup_orphan_content_directories(sessions_dir)
+    for path in crate::session_files::session_log_file_paths(sessions_dir)? {
+        let sidecar = path.with_extension("observations");
+        if fs::symlink_metadata(&sidecar)
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+        {
+            continue;
+        }
+        if let Err(error) = legacy_observations::migrate_document(&path) {
+            // A damaged Session retains its source and is isolated by catalog validation.
+            crate::session_catalog::mark_dirty(&path, &[])?;
+            crate::local_host::log_runtime_server(format_args!(
+                "could not migrate legacy Session observations for {}: {error}",
+                path.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+pub(crate) fn migrate_legacy_observation_document(path: &Path) -> Result<(), String> {
+    let _guard = lock_session_logs_for_write()?;
+    legacy_observations::migrate_document(path)
 }
 
 pub(crate) struct ProjectedAgentContextState {
@@ -1256,7 +1330,10 @@ pub(crate) fn rewrite_last_user_input(
         return Err(format!("unsupported rewrite reason: {}", request.reason));
     }
     let _guard = lock_session_logs_for_write()?;
-    let existing = read_session_records_unlocked(session_id.as_str())?;
+    let path = existing_session_log_file_path(&session_id)?;
+    let (document, mut observations) =
+        read_ordered_session_document_unlocked(&path, Some(&session_id))?;
+    let existing = document.records;
     let tombstone = centaeris_core::session::rewrite_last_user_tail_tombstone(
         existing.as_slice(),
         session_id.as_str(),
@@ -1286,7 +1363,7 @@ pub(crate) fn rewrite_last_user_input(
     let mut records = Vec::with_capacity(started.len() + 1);
     records.push(tombstone);
     records.extend(started.into_iter().map(|record| record.event));
-    append_records_unlocked(session_id.as_str(), existing.as_slice(), records, None)?;
+    append_records_unlocked(&session_id, &path, &mut observations, &existing, records)?;
     Ok(RewriteLastUserInputResult { tombstoned_count })
 }
 
@@ -1642,9 +1719,8 @@ fn projected_stream_items_for_event_ids(
             .map_err(|e| e.to_string())?;
         let mut bytes = vec![0; length];
         source.read_exact(&mut bytes).map_err(|e| e.to_string())?;
-        let mut wires = vec![serde_json::from_slice::<Value>(&bytes).map_err(|e| e.to_string())?];
-        observation_cas::hydrate_wires(&path, session_id, &mut wires)?;
-        let record = parse_stored_record(&wires[0]).map_err(|e| e.to_string())?;
+        let wire = serde_json::from_slice::<Value>(&bytes).map_err(|e| e.to_string())?;
+        let record = parse_stored_record(&wire)?;
         let projection = project_committed_session_record(&record.event, index)?;
         items.push(serde_json::to_value(projection).map_err(|e| e.to_string())?);
     }
@@ -1660,9 +1736,10 @@ fn append_records(session_id: &str, records: Vec<SessionLogRecord>) -> Result<()
 
 fn append_records_unlocked(
     session_id: &str,
+    path: &Path,
+    observations: &mut ObservationLog,
     existing: &[SessionLogRecord],
     records: Vec<SessionLogRecord>,
-    path: Option<&Path>,
 ) -> Result<(), String> {
     let known = existing
         .iter()
@@ -1701,10 +1778,7 @@ fn append_records_unlocked(
     let mut combined = existing.to_vec();
     combined.extend(pending.iter().cloned());
     reduce_events(session_id, combined.iter())?;
-    let file_path = path
-        .map(Path::to_path_buf)
-        .map_or_else(|| existing_session_log_file_path(session_id), Ok)?;
-    write_pending(session_id, &file_path, existing.len(), pending)
+    write_pending(session_id, path, existing.len(), pending, observations)
 }
 
 fn append_incremental(path: &Path, records: Vec<SessionLogRecord>) -> Result<(), String> {
@@ -1731,7 +1805,13 @@ fn append_incremental_at_sequence(
             .file_stem()
             .and_then(|s| s.to_str())
             .ok_or("invalid Session path")?;
-        write_pending(session_id, path, state.sequence, pending)?;
+        write_pending(
+            session_id,
+            path,
+            state.sequence,
+            pending,
+            &mut state.observations,
+        )?;
         state.committed(path, count)?;
     }
     if let Some(expected) = expected_sequence {
@@ -1746,35 +1826,38 @@ fn write_pending(
     file_path: &Path,
     sequence: usize,
     pending: Vec<SessionLogRecord>,
+    observations: &mut ObservationLog,
 ) -> Result<(), String> {
     let pending_run_ids: HashSet<String> = pending
         .iter()
         .filter_map(|record| record.agent_run_id.clone())
         .collect();
-    let mut wires = pending
+    let wires = pending
         .into_iter()
         .enumerate()
         .map(|(offset, record)| {
             let sequence = u64::try_from(sequence + offset + 1)
                 .map_err(|_| "session record sequence overflow".to_string())?;
-            wire_record_value(&SequencedSessionRecord {
+            let mut wire = wire_record_value(&SequencedSessionRecord {
                 sequence,
                 event: record,
             })
-            .map_err(|error| error.to_string())
+            .map_err(|error| error.to_string())?;
+            observations.encode(&mut wire, sequence)?;
+            Ok::<_, String>(wire)
         })
         .collect::<Result<Vec<_>, _>>()?;
-    let run_ids: Vec<_> = pending_run_ids.iter().map(String::as_str).collect();
-    crate::session_catalog::mark_dirty(file_path, &run_ids)?;
-    observation_cas::compact_and_install_wires(file_path, session_id, wires.as_mut_slice())?;
     let previous_identity = session_log_identity(file_path)?;
     let mut next_record_offset = previous_identity.byte_length;
     let mut appended_tool_outputs = Vec::new();
     let mut appended_events = Vec::new();
+    let mut batch = Vec::new();
     for wire in &wires {
-        let record_length = serde_json::to_vec(wire)
-            .map_err(|error| format!("serialize session record failed: {error}"))?
-            .len();
+        let start = batch.len();
+        serde_json::to_writer(&mut batch, wire)
+            .map_err(|error| format!("serialize session record failed: {error}"))?;
+        let record_length = batch.len() - start;
+        batch.push(b'\n');
         let envelope = parse_transcript_projection_source_envelope(wire)?;
         appended_events.push((envelope.event_id, (next_record_offset, record_length)));
         if let Some(locator) = tool_output_locator(wire, next_record_offset, record_length)? {
@@ -1784,6 +1867,8 @@ fn write_pending(
             .checked_add(record_length as u64 + 1)
             .ok_or_else(|| "session log byte offset overflow".to_string())?;
     }
+    let run_ids: Vec<_> = pending_run_ids.iter().map(String::as_str).collect();
+    crate::session_catalog::mark_dirty(file_path, &run_ids)?;
     let mut file = OpenOptions::new()
         .append(true)
         .open(file_path)
@@ -1793,12 +1878,8 @@ fn write_pending(
                 file_path.display()
             )
         })?;
-    for wire in &wires {
-        serde_json::to_writer(&mut file, &wire)
-            .map_err(|error| format!("serialize session record failed: {error}"))?;
-        file.write_all(b"\n")
-            .map_err(|error| format!("append session record failed: {error}"))?;
-    }
+    file.write_all(&batch)
+        .map_err(|error| format!("append session records failed: {error}"))?;
     file.sync_data()
         .map_err(|error| format!("sync session log failed: {error}"))?;
     drop(file);
@@ -1831,14 +1912,19 @@ fn read_session_records_unlocked(session_id: &str) -> Result<Vec<SessionLogRecor
 pub(crate) struct TranscriptSourceSliceCursorV1 {
     next_byte_offset: u64,
     next_sequence: u64,
+    legacy_offset: bool,
 }
 
 impl TranscriptSourceSliceCursorV1 {
     pub(crate) fn encode(&self) -> String {
-        format!("{}:{}", self.next_byte_offset, self.next_sequence)
+        let version = if self.legacy_offset { "" } else { "v2:" };
+        format!("{version}{}:{}", self.next_byte_offset, self.next_sequence)
     }
 
     pub(crate) fn decode(value: &str) -> Result<Self, String> {
+        let (value, legacy_offset) = value
+            .strip_prefix("v2:")
+            .map_or((value, true), |v| (v, false));
         let (offset, sequence) = value
             .split_once(':')
             .ok_or_else(|| "transcript source cursor is malformed".to_string())?;
@@ -1852,6 +1938,7 @@ impl TranscriptSourceSliceCursorV1 {
             next_sequence: sequence
                 .parse::<u64>()
                 .map_err(|_| "transcript source cursor sequence is invalid".to_string())?,
+            legacy_offset,
         };
         if cursor.next_sequence == 0 {
             return Err("transcript source cursor sequence is invalid".to_string());
@@ -1865,9 +1952,24 @@ impl TranscriptSourceSliceCursorV1 {
 }
 
 #[derive(Clone, Debug)]
+pub(crate) enum TranscriptSourceRecord {
+    Record(SequencedSessionRecord),
+    Envelope(TranscriptProjectionSourceEnvelopeV1),
+}
+
+impl TranscriptSourceRecord {
+    pub(crate) fn sequence(&self) -> u64 {
+        match self {
+            Self::Record(record) => record.sequence,
+            Self::Envelope(envelope) => envelope.sequence,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
 #[allow(dead_code)]
 pub(crate) struct TranscriptSourceSliceV1 {
-    pub(crate) records: Vec<SequencedSessionRecord>,
+    pub(crate) records: Vec<TranscriptSourceRecord>,
     pub(crate) cursors_after_records: Vec<TranscriptSourceSliceCursorV1>,
     pub(crate) source_bytes_after_records: Vec<usize>,
     pub(crate) source_bytes: usize,
@@ -1883,7 +1985,7 @@ pub(crate) fn read_transcript_source_slice(
     cursor: Option<&TranscriptSourceSliceCursorV1>,
 ) -> Result<TranscriptSourceSliceV1, String> {
     let _guard = lock_session_logs_for_read()?;
-    observation_cas::validate_session_log_path(path, expected_session_id)?;
+    validate_session_log_path(path, expected_session_id)?;
     let file = fs::File::open(path).map_err(|error| {
         format!(
             "open transcript source failed for {}: {error}",
@@ -1910,9 +2012,29 @@ pub(crate) fn read_transcript_source_slice(
     }
     let manifest_end = u64::try_from(manifest_bytes)
         .map_err(|_| "transcript source manifest offset overflow".to_string())?;
-    let (mut next_byte_offset, mut next_sequence) = cursor
-        .map(|value| (value.next_byte_offset, value.next_sequence))
-        .unwrap_or((manifest_end, 1));
+    let (mut next_byte_offset, mut next_sequence) = match cursor {
+        // The old cursor's byte offset was published before the JSONL migration.
+        // Its sequence still identifies the same record through the rewrite.
+        Some(cursor) if cursor.legacy_offset => {
+            let mut offset = manifest_end;
+            let mut skipped = Vec::new();
+            for _ in 1..cursor.next_sequence {
+                skipped.clear();
+                let bytes = reader
+                    .read_until(b'\n', &mut skipped)
+                    .map_err(|error| format!("seek legacy transcript cursor failed: {error}"))?;
+                if bytes == 0 || !skipped.ends_with(b"\n") {
+                    return Err("legacy transcript cursor is beyond the Session log".into());
+                }
+                offset = offset
+                    .checked_add(bytes as u64)
+                    .ok_or("transcript cursor overflow")?;
+            }
+            (offset, cursor.next_sequence)
+        }
+        Some(cursor) => (cursor.next_byte_offset, cursor.next_sequence),
+        None => (manifest_end, 1),
+    };
     if next_byte_offset < manifest_end || next_byte_offset > file_len || next_sequence == 0 {
         return Err("transcript source slice cursor is invalid".to_string());
     }
@@ -1966,20 +2088,25 @@ pub(crate) fn read_transcript_source_slice(
             serde_json::from_str::<Value>(line.trim_end_matches('\n')).map_err(|error| {
                 format!("decode transcript source sequence {next_sequence} failed: {error}")
             })?;
-        let mut wires = vec![value];
-        observation_cas::hydrate_wires(path, expected_session_id, wires.as_mut_slice())?;
-        let record = parse_stored_record(&wires.remove(0)).map_err(|error| {
-            format!("decode transcript source sequence {next_sequence} failed: {error}")
-        })?;
-        if record.sequence != next_sequence {
+        let view = stored_record_view(&value)?;
+        let envelope = parse_transcript_projection_source_envelope(&view)?;
+        if envelope.sequence != next_sequence {
             return Err(format!(
                 "transcript source sequence gap: expected {next_sequence}, got {}",
-                record.sequence
+                envelope.sequence
             ));
         }
-        if record.event.session_id != expected_session_id {
+        if envelope.session_id != expected_session_id {
             return Err("transcript source contains a cross-session record".to_string());
         }
+        let record = if envelope.event_type == SessionRecordType::ModelRequestStarted {
+            TranscriptSourceRecord::Envelope(envelope)
+        } else {
+            let record = parse_wire_record(&view).map_err(|error| {
+                format!("decode transcript source sequence {next_sequence} failed: {error}")
+            })?;
+            TranscriptSourceRecord::Record(record)
+        };
         source_bytes = source_bytes
             .checked_add(line_bytes)
             .ok_or_else(|| "transcript source byte count overflow".to_string())?;
@@ -1996,6 +2123,7 @@ pub(crate) fn read_transcript_source_slice(
         cursors_after_records.push(TranscriptSourceSliceCursorV1 {
             next_byte_offset,
             next_sequence,
+            legacy_offset: false,
         });
         source_bytes_after_records.push(source_bytes);
         source_eof = next_byte_offset == file_len;
@@ -2003,6 +2131,7 @@ pub(crate) fn read_transcript_source_slice(
     let next_cursor = (!source_eof).then_some(TranscriptSourceSliceCursorV1 {
         next_byte_offset,
         next_sequence,
+        legacy_offset: false,
     });
     Ok(TranscriptSourceSliceV1 {
         records,
@@ -2020,7 +2149,7 @@ pub(crate) fn transcript_source_high_water(
     expected_session_id: &str,
 ) -> Result<u64, String> {
     let _guard = lock_session_logs_for_read()?;
-    observation_cas::validate_session_log_path(path, expected_session_id)?;
+    validate_session_log_path(path, expected_session_id)?;
     let mut file = fs::File::open(path).map_err(|error| {
         format!(
             "open transcript source failed for {}: {error}",
@@ -2118,14 +2247,8 @@ pub(crate) fn scan_transcript_rebuild_projection(
         let envelope = parse_transcript_projection_source_envelope(value)?;
         let fact = match envelope.transcript_payload_requirement()? {
             TranscriptProjectionPayloadRequirementV1::FullRecord => {
-                let mut hydrated = vec![value.clone()];
-                observation_cas::hydrate_wires(
-                    path,
-                    request.session_id.as_str(),
-                    hydrated.as_mut_slice(),
-                )?;
                 TranscriptRebuildProjectionFactV1::FullRecord {
-                    record: parse_stored_record(&hydrated[0]).map_err(|error| error.to_string())?,
+                    record: parse_stored_record(value)?,
                     stream_id: "session-jsonl.v1".to_string(),
                     applied_cursor: cursor.to_string(),
                 }
@@ -2154,7 +2277,7 @@ fn scan_transcript_rebuild_wires(
         .parse::<u64>()
         .map_err(|_| "transcript rebuild target sourceHighWater is invalid".to_string())?;
     let _guard = lock_session_logs_for_read()?;
-    observation_cas::validate_session_log_path(path, request.session_id.as_str())?;
+    validate_session_log_path(path, request.session_id.as_str())?;
     let file = fs::File::open(path)
         .map_err(|error| format!("open transcript rebuild source failed: {error}"))?;
     let mut reader = BufReader::new(file);
@@ -2200,6 +2323,7 @@ fn scan_transcript_rebuild_wires(
         let cursor = TranscriptSourceSliceCursorV1 {
             next_byte_offset: byte_offset,
             next_sequence: expected_sequence.saturating_add(1),
+            legacy_offset: false,
         }
         .encode();
         visitor(&value, cursor.as_str(), expected_sequence)?;
@@ -2218,25 +2342,70 @@ pub(crate) fn read_session_document_unlocked(
     path: &Path,
     expected_session_id: Option<&str>,
 ) -> Result<SessionDocument, String> {
+    Ok(read_ordered_session_document_unlocked(path, expected_session_id)?.0)
+}
+
+fn read_ordered_session_document_unlocked(
+    path: &Path,
+    expected_session_id: Option<&str>,
+) -> Result<(SessionDocument, ObservationLog), String> {
     #[cfg(test)]
     TEST_DOCUMENT_READS.with(|reads| reads.borrow_mut().push(path.to_path_buf()));
-    let contents = fs::read_to_string(path)
+    let (manifest, wires) = read_session_wires(path, expected_session_id, None)?;
+    let mut observations = ObservationLog::default();
+    let document = decode_session_wires(manifest, wires, |wire, sequence| {
+        observations.decode(wire, sequence)
+    })?;
+    Ok((document, observations))
+}
+
+pub(crate) fn read_transcript_display_prefix(
+    path: &Path,
+    session_id: &str,
+    through_sequence: u64,
+) -> Result<Vec<SequencedSessionRecord>, String> {
+    let _guard = lock_session_logs_for_read()?;
+    let (manifest, wires) = read_session_wires(path, Some(session_id), Some(through_sequence))?;
+    let mut observations = ObservationLog::default();
+    let document = decode_session_wires(manifest, wires, |wire, sequence| {
+        observations.decode(wire, sequence)
+    })?;
+    Ok(document
+        .records
+        .into_iter()
+        .enumerate()
+        .map(|(index, event)| SequencedSessionRecord {
+            sequence: index as u64 + 1,
+            event,
+        })
+        .collect())
+}
+
+fn read_session_wires(
+    path: &Path,
+    expected_session_id: Option<&str>,
+    through_sequence: Option<u64>,
+) -> Result<(SessionManifestV1, Vec<Value>), String> {
+    let file = fs::File::open(path)
         .map_err(|error| format!("read session log failed for {}: {error}", path.display()))?;
-    if contents.is_empty() {
-        return Err(format!(
-            "session log manifest is missing: {}",
-            path.display()
-        ));
-    }
-    if !contents.ends_with('\n') {
-        return Err(format!(
-            "session log has a truncated final line: {}",
-            path.display()
-        ));
-    }
+    let mut reader = BufReader::new(file);
+    let mut line = String::new();
     let mut manifest = None;
     let mut wires = Vec::new();
-    for (index, line) in contents.lines().enumerate() {
+    for index in 0..=through_sequence.unwrap_or(u64::MAX) {
+        line.clear();
+        let read = reader
+            .read_line(&mut line)
+            .map_err(|error| format!("read session log failed for {}: {error}", path.display()))?;
+        if read == 0 {
+            break;
+        }
+        if !line.ends_with('\n') {
+            return Err(format!(
+                "session log has a truncated final line: {}",
+                path.display()
+            ));
+        }
         if line.trim().is_empty() {
             return Err(format!(
                 "session log contains blank line: {}:{}",
@@ -2244,49 +2413,69 @@ pub(crate) fn read_session_document_unlocked(
                 index + 1
             ));
         }
-        let value = serde_json::from_str::<Value>(line)
+        let value = serde_json::from_str::<Value>(&line)
             .map_err(|error| format!("decode session log line {} failed: {error}", index + 1))?;
         if index == 0 {
             let parsed = parse_manifest(&value).map_err(|error| error.to_string())?;
             if expected_session_id.is_some_and(|expected| parsed.session_id != expected) {
                 return Err("session manifest sessionId mismatch".to_string());
             }
+            validate_session_log_path(path, parsed.session_id.as_str())?;
             manifest = Some(parsed);
-            continue;
+        } else {
+            wires.push(value);
         }
-        wires.push(value);
     }
-    let manifest = manifest.ok_or_else(|| "session log manifest is missing".to_string())?;
-    observation_cas::validate_session_log_path(path, manifest.session_id.as_str())?;
-    observation_cas::hydrate_wires(path, manifest.session_id.as_str(), wires.as_mut_slice())?;
+    let manifest =
+        manifest.ok_or_else(|| format!("session log manifest is missing: {}", path.display()))?;
+    Ok((manifest, wires))
+}
+
+fn decode_session_wires(
+    manifest: SessionManifestV1,
+    wires: Vec<Value>,
+    mut decode: impl FnMut(&mut Value, u64) -> Result<(), String>,
+) -> Result<SessionDocument, String> {
     let mut records = Vec::with_capacity(wires.len());
     let mut ids = HashSet::new();
-    for (index, value) in wires.into_iter().enumerate() {
-        let sequenced = parse_stored_record(&value).map_err(|error| error.to_string())?;
+    for (index, mut value) in wires.into_iter().enumerate() {
         let expected_sequence =
             u64::try_from(index + 1).map_err(|_| "session record sequence overflow".to_string())?;
-        if sequenced.sequence != expected_sequence {
-            return Err(format!(
-                "session record sequence gap: expected {expected_sequence}, got {}",
-                sequenced.sequence
-            ));
-        }
-        let record = sequenced.event;
-        if expected_session_id.is_some_and(|expected| record.session_id != expected) {
-            return Err(format!(
-                "session log cross-session record: {}",
-                record.event_id
-            ));
-        }
-        if !ids.insert(record.event_id.clone()) {
-            return Err(format!(
-                "session log duplicate eventId: {}",
-                record.event_id
-            ));
-        }
+        decode(&mut value, expected_sequence)?;
+        let record =
+            parse_session_record_at(&value, expected_sequence, &manifest.session_id, &mut ids)?;
         records.push(record);
     }
     Ok(SessionDocument { manifest, records })
+}
+
+fn parse_session_record_at(
+    value: &Value,
+    expected_sequence: u64,
+    session_id: &str,
+    ids: &mut HashSet<String>,
+) -> Result<SessionLogRecord, String> {
+    let sequenced = parse_stored_record(value)?;
+    if sequenced.sequence != expected_sequence {
+        return Err(format!(
+            "session record sequence gap: expected {expected_sequence}, got {}",
+            sequenced.sequence
+        ));
+    }
+    let record = sequenced.event;
+    if record.session_id != session_id {
+        return Err(format!(
+            "session log cross-session record: {}",
+            record.event_id
+        ));
+    }
+    if !ids.insert(record.event_id.clone()) {
+        return Err(format!(
+            "session log duplicate eventId: {}",
+            record.event_id
+        ));
+    }
+    Ok(record)
 }
 
 fn active_records(records: &[SessionLogRecord]) -> Result<Vec<SessionLogRecord>, String> {
@@ -2372,11 +2561,57 @@ pub(crate) fn test_env_mutex() -> &'static Mutex<()> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
+pub(crate) fn test_model_request_payload(observations: Vec<Value>, request_id: &str) -> Value {
     use centaeris_core::extension::composition::{
         resolve_agent_composition, AgentCompositionInputsV1, ResolvedModelBindingV1,
     };
+    use serde_json::json;
+
+    let digest = format!("sha256:{}", "a".repeat(64));
+    let composition = resolve_agent_composition(
+        AgentCompositionInputsV1 {
+            prompt_digest: digest.clone(),
+            model_binding: ResolvedModelBindingV1 {
+                provider_id: "test-provider".to_string(),
+                model_name: "test-model".to_string(),
+                wire_protocol: "test-wire".to_string(),
+                config_digest: digest.clone(),
+            },
+            skill_catalog_digest: digest.clone(),
+            plugin_activation_digest: digest.clone(),
+            hook_composition_digest: digest.clone(),
+            execution_profile_digest: digest,
+            policy_version: "test-v1".to_string(),
+        },
+        std::iter::empty(),
+    )
+    .expect("composition");
+    json!({
+        "requestId": request_id,
+        "purpose": "main",
+        "loopIndex": 0,
+        "toolChoice": {"type": "none"},
+        "maxOutputTokens": 1024,
+        "promptCacheKey": null,
+        "promptCacheRetention": null,
+        "preparedPromptSchema": "prepared_prompt.v1",
+        "contextTokenEstimate": 0,
+        "contextTokenBreakdown": {
+            "systemPromptTokens": 0,
+            "systemToolTokens": 0,
+            "mcpToolTokens": 0,
+            "skillsTokens": 0,
+            "messageTokens": 0,
+            "mcpTools": [],
+        },
+        "agentComposition": composition,
+        "observations": observations,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
     use serde_json::json;
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -2589,7 +2824,7 @@ mod tests {
                     <= centaeris_core::session::transcript::TRANSCRIPT_PROJECTION_SLICE_MAX_BYTES
                     || slice.oversized_record
             );
-            sequences.extend(slice.records.iter().map(|record| record.sequence));
+            sequences.extend(slice.records.iter().map(TranscriptSourceRecord::sequence));
             slices += 1;
             if slice.source_eof {
                 break;
@@ -2605,7 +2840,7 @@ mod tests {
         assert_eq!(first.records.len(), first.cursors_after_records.len());
         assert_eq!(first.records.len(), first.source_bytes_after_records.len());
         let committed_index = first.records.len() / 2;
-        let committed_sequence = first.records[committed_index].sequence;
+        let committed_sequence = first.records[committed_index].sequence();
         let resumed = read_transcript_source_slice(
             &path,
             session_id,
@@ -2613,7 +2848,10 @@ mod tests {
         )
         .expect("resume after an individual committed record");
         assert_eq!(
-            resumed.records.first().map(|record| record.sequence),
+            resumed
+                .records
+                .first()
+                .map(TranscriptSourceRecord::sequence),
             Some(committed_sequence + 1)
         );
         fs::remove_dir_all(root).expect("cleanup");
@@ -2966,43 +3204,42 @@ mod tests {
                 .unwrap_err()
                 .contains("payload.observations is invalid"));
             assert_eq!(fs::read_to_string(&path).unwrap(), original);
-
-            // Simulate externally supplied, correctly hashed CAS content. Core
-            // must reject its semantics after the storage adapter hydrates it.
-            let original_lines = original.lines().collect::<Vec<_>>();
-            let mut wire = serde_json::from_str::<Value>(original_lines.last().unwrap()).unwrap();
-            observation_cas::hydrate_wires(&path, session_id, std::slice::from_mut(&mut wire))
-                .unwrap();
-            wire["payload"]["observations"] = json!([observation]);
-            observation_cas::compact_and_install_wires(
-                &path,
-                session_id,
-                std::slice::from_mut(&mut wire),
-            )
-            .unwrap();
-            let mut modified = original_lines[..original_lines.len() - 1].join("\n");
-            modified.push('\n');
-            modified.push_str(&serde_json::to_string(&wire).unwrap());
-            modified.push('\n');
-            fs::write(&path, modified).unwrap();
-            assert!(read_session_document(&path)
-                .err()
-                .expect("Core must reject invalid stored observations")
-                .contains("payload.observations is invalid"));
-            fs::write(&path, &original).unwrap();
         }
+
+        let mut wires = original
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .collect::<Vec<_>>();
+        wires.last_mut().unwrap()["payload"]["observations"]["observationDigest"] =
+            json!(format!("sha256:{}", "0".repeat(64)));
+        write_test_wires(&path, &wires);
+        assert!(read_session_document(&path)
+            .err()
+            .expect("invalid observation digest")
+            .contains("digest"));
+        fs::write(&path, original).unwrap();
         read_state::invalidate(&path);
     }
 
     #[test]
-    fn model_request_ledger_paginates_local_charges_before_hydrating() {
+    fn model_request_ledger_filters_charges_and_validates_required_observation_history() {
         use centaeris_core::runtime::contracts::ProviderTokenUsageV1;
         use centaeris_core::session::{
             completed_agent_run_record, provider_usage_record, sealed_assistant_message_record,
             started_agent_run_records,
         };
 
-        let request = |session, turn: &str, run: &str, id: &str, at| {
+        let request = |session, turn: &str, run: &str, id: &str, at, purpose| {
+            let observations = if purpose == "compaction" {
+                vec![json!({
+                    "kind":"compaction_prompt",
+                    "message":{"messageId":format!("prompt-{id}"),"role":"user","content":id}
+                })]
+            } else {
+                vec![json!({"kind":"system_prompt","content":id})]
+            };
+            let mut payload = test_model_request_payload(observations, id);
+            payload["purpose"] = json!(purpose);
             canonical_session_record(
                 format!("event:{id}"),
                 SessionRecordType::ModelRequestStarted,
@@ -3010,7 +3247,7 @@ mod tests {
                 Some(turn.to_string()),
                 Some(run.to_string()),
                 at,
-                test_model_request_payload(vec![json!({"kind":"system_prompt", "content":id})], id),
+                payload,
             )
             .unwrap()
         };
@@ -3025,7 +3262,14 @@ mod tests {
             .unwrap()
             .to_vec();
         source.extend([
-            request("parent", "first", "parent-run", "inherited-request", 2),
+            request(
+                "parent",
+                "first",
+                "parent-run",
+                "inherited-request",
+                2,
+                "compaction",
+            ),
             provider_usage_record("parent", "first", "parent-run", &usage, 3).unwrap(),
             sealed_assistant_message_record("parent", "first", "parent-run", "reply", "done", 4)
                 .unwrap(),
@@ -3043,8 +3287,8 @@ mod tests {
         .rebase(session)
         .unwrap();
 
-        let first = request(session, "native", "native-run", "first-native", 9);
-        let later = request(session, "native", "native-run", "second-native", 10);
+        let first = request(session, "native", "native-run", "first-native", 9, "main");
+        let later = request(session, "native", "native-run", "second-native", 10, "main");
         let usage = provider_usage_record(session, "native", "native-run", &usage, 11).unwrap();
         let tombstone = canonical_session_record(
             "tombstone:ledger-rewrite",
@@ -3073,49 +3317,39 @@ mod tests {
             "other-run",
             "irrelevant-request",
             7,
+            "compaction",
         ));
         let first_sequence = records.len() as u64 + 1;
         records.extend([first, later, usage, tombstone]);
-        let mut wires = records
-            .iter()
-            .cloned()
-            .enumerate()
-            .map(|(index, event)| {
-                wire_record_value(&SequencedSessionRecord {
-                    sequence: index as u64 + 1,
-                    event,
-                })
-                .unwrap()
-            })
-            .collect::<Vec<_>>();
-        observation_cas::compact_and_install_new_wires(&path, session, &mut wires).unwrap();
-        let mut file = fs::File::create(&path).unwrap();
-        serde_json::to_writer(
-            &mut file,
-            &SessionManifestV1::new(session, 1, "test").unwrap(),
-        )
-        .unwrap();
-        file.write_all(b"\n").unwrap();
-        for wire in wires {
-            serde_json::to_writer(&mut file, &wire).unwrap();
-            file.write_all(b"\n").unwrap();
+        let mut observations = ObservationLog::default();
+        let mut wires =
+            vec![
+                serde_json::to_value(SessionManifestV1::new(session, 1, "test").unwrap()).unwrap(),
+            ];
+        for (index, event) in records.iter().cloned().enumerate() {
+            let sequence = index as u64 + 1;
+            let mut wire = wire_record_value(&SequencedSessionRecord { sequence, event }).unwrap();
+            observations.encode(&mut wire, sequence).unwrap();
+            wires.push(wire);
         }
-        drop(file);
+        write_test_wires(&path, &wires);
         assert_eq!(read_session_document(&path).unwrap().records, records);
 
-        let content_dir = observation_cas::content_directory_path(&path, session).unwrap();
-        let find_blob = |marker: &str| {
-            fs::read_dir(&content_dir)
-                .unwrap()
-                .map(|entry| entry.unwrap().path())
-                .find(|path| fs::read_to_string(path).unwrap().contains(marker))
-                .expect("the compacted observation content must exist on disk")
+        let inherited = wires
+            .iter()
+            .position(|wire| {
+                wire["type"] == "model_request_started"
+                    && wire["eventId"]
+                        .as_str()
+                        .is_some_and(centaeris_core::session::fork::is_fork_inherited_event_id)
+            })
+            .unwrap();
+        let first_index = first_sequence as usize;
+        let later_index = first_index + 1;
+        let valid_later = wires[later_index].clone();
+        let corrupt = |wire: &mut Value| {
+            wire["payload"]["observations"]["observationDigest"] = json!("invalid");
         };
-        let inherited_blob = find_blob("inherited-request");
-        let irrelevant_blob = find_blob("irrelevant-request");
-        let first_blob = find_blob("first-native");
-        let later_blob = find_blob("second-native");
-        let later_bytes = fs::read(&later_blob).unwrap();
 
         let _guard = test_env_mutex().lock().unwrap_or_else(|p| p.into_inner());
         let env_key = "CENTAERIS_MESSAGE_LOG_SESSIONS_DIR";
@@ -3123,17 +3357,29 @@ mod tests {
         std::env::set_var(env_key, &sessions);
         let result = (|| -> Result<_, String> {
             let all = model_request_records(session, None, 0, 20)?;
-            for blob in [&inherited_blob, &irrelevant_blob, &later_blob] {
-                fs::write(blob, b"{}").map_err(|error| error.to_string())?;
+            for index in [inherited, first_index - 1, later_index] {
+                corrupt(&mut wires[index]);
             }
+            write_test_wires(&path, &wires);
             let first = model_request_records(session, Some("native-run"), 0, 1)?;
             let unreadable = model_request_records(session, Some("native-run"), first.1, 1);
-            fs::write(&later_blob, later_bytes).map_err(|error| error.to_string())?;
-            fs::write(&first_blob, b"{}").map_err(|error| error.to_string())?;
+            wires[later_index] = valid_later;
+            write_test_wires(&path, &wires);
             let later = model_request_records(session, Some("native-run"), first.1, 1)?;
+            corrupt(&mut wires[first_index]);
+            write_test_wires(&path, &wires);
+            let missing_dependency = model_request_records(session, Some("native-run"), first.1, 1);
             let usage = model_request_records(session, Some("native-run"), later.1, 1)?;
             let end = model_request_records(session, Some("native-run"), usage.1, 1)?;
-            Ok((all, first, unreadable, later, usage, end))
+            Ok((
+                all,
+                first,
+                unreadable,
+                later,
+                missing_dependency,
+                usage,
+                end,
+            ))
         })();
         if let Some(previous) = previous {
             std::env::set_var(env_key, previous);
@@ -3141,7 +3387,7 @@ mod tests {
             std::env::remove_var(env_key);
         }
 
-        let (all, first, unreadable, later, usage, end) = result.unwrap();
+        let (all, first, unreadable, later, missing_dependency, usage, end) = result.unwrap();
         assert_eq!(
             all.0
                 .iter()
@@ -3172,6 +3418,10 @@ mod tests {
             later.0[0]["payload"]["observations"][0]["content"],
             "second-native"
         );
+        assert!(
+            missing_dependency.is_err(),
+            "a required observation dependency must verify"
+        );
         assert_eq!(
             (usage.0.len(), usage.1, usage.2),
             (1, first_sequence + 2, false)
@@ -3180,56 +3430,157 @@ mod tests {
         assert_eq!((end.0.len(), end.1, end.2), (0, first_sequence + 2, false));
     }
 
-    fn test_model_request_payload(observations: Vec<Value>, request_id: &str) -> Value {
-        let digest = format!("sha256:{}", "a".repeat(64));
-        let composition = resolve_agent_composition(
-            AgentCompositionInputsV1 {
-                prompt_digest: digest.clone(),
-                model_binding: ResolvedModelBindingV1 {
-                    provider_id: "test-provider".to_string(),
-                    model_name: "test-model".to_string(),
-                    wire_protocol: "test-wire".to_string(),
-                    config_digest: digest.clone(),
-                },
-                skill_catalog_digest: digest.clone(),
-                plugin_activation_digest: digest.clone(),
-                hook_composition_digest: digest.clone(),
-                execution_profile_digest: digest,
-                policy_version: "test-v1".to_string(),
+    #[test]
+    #[ignore = "runs the physical 2,046-round CLI observation storage measurement"]
+    fn local_ordered_observation_growth_over_2046_rounds() {
+        const SESSION: &str = "session-long-observations";
+        const RUN: &str = "run-long-observations";
+        const TURN: &str = "turn-long-observations";
+        const ROUNDS: u64 = 2_046;
+        const LOG_ENV: &str = "CENTAERIS_ORDERED_LOG_BENCH_FIXTURE";
+
+        if let Some(sessions) = std::env::var_os(LOG_ENV) {
+            let sessions = PathBuf::from(sessions);
+            std::env::set_var("CENTAERIS_MESSAGE_LOG_SESSIONS_DIR", &sessions);
+            let path = sessions.join("26/12/10").join(format!("{SESSION}.jsonl"));
+            let started = Instant::now();
+            let state = read_state::take(&path).unwrap();
+            assert_eq!(state.sequence, ROUNDS as usize + 3);
+            read_state::put(&path, state);
+            let cold = started.elapsed();
+            let ledger_at = Instant::now();
+            let (records, _, more) = model_request_records(SESSION, Some(RUN), ROUNDS, 10).unwrap();
+            assert!(!more);
+            let last = records.last().unwrap();
+            assert_eq!(last["payload"]["requestId"], format!("request-{ROUNDS}"));
+            assert_eq!(
+                last["payload"]["observations"][17]["message"]["content"],
+                format!("round-{ROUNDS}")
+            );
+            println!(
+                "ORDERED_CLI_COLD_GROWTH {}",
+                json!({
+                    "coldRecoveryMicros": cold.as_micros(),
+                    "lateHistoryPageMicros": ledger_at.elapsed().as_micros(),
+                    "lateHistoryPageRows": records.len(),
+                }),
+            );
+            return;
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        let sessions = root.path().join("sessions");
+        let directory = sessions.join("26/12/10");
+        let path = directory.join(format!("{SESSION}.jsonl"));
+        create_session_document(
+            &path,
+            SessionManifestV1::new(SESSION, 1, "measurement").unwrap(),
+            SessionMetadataV1 {
+                record_id: String::new(),
+                title: "long observation curve".into(),
+                cwd: root.path().to_string_lossy().into(),
+                session_kind: "main".into(),
+                parent_session_id: None,
+                runtime_job_id: None,
+                sort_order: Some(0),
+                is_pinned: false,
+                is_unread: false,
             },
-            std::iter::empty(),
         )
-        .expect("composition");
-        json!({
-            "requestId": request_id,
-            "purpose": "main",
-            "loopIndex": 0,
-            "toolChoice": {"type": "none"},
-            "maxOutputTokens": 1024,
-            "promptCacheKey": null,
-            "promptCacheRetention": null,
-            "preparedPromptSchema": "prepared_prompt.v1",
-            "contextTokenEstimate": 0,
-            "contextTokenBreakdown": {
-                "systemPromptTokens": 0,
-                "systemToolTokens": 0,
-                "mcpToolTokens": 0,
-                "skillsTokens": 0,
-                "messageTokens": 0,
-                "mcpTools": [],
-            },
-            "agentComposition": composition,
-            "observations": observations,
-        })
+        .map_err(CreateSessionDocumentError::into_string)
+        .unwrap();
+        let starting_events = centaeris_core::session::started_agent_run_records(
+            SESSION,
+            TURN,
+            RUN,
+            "measure ordered observation growth",
+            2,
+        )
+        .unwrap();
+        append_incremental(&path, starting_events.into_iter().collect()).unwrap();
+
+        let initial_bytes = fs::metadata(&path).unwrap().len();
+        let mut first_81_bytes = 0;
+        let mut first_81_micros = 0;
+        let starting_at = Instant::now();
+        let mut observations = vec![json!({"kind":"system_prompt","content":"s".repeat(4096)})];
+        observations.extend((0..16).map(|index| json!({
+            "kind":"message",
+            "message":{"messageId":format!("static-{index}"),"role":"user","content":"m".repeat(256)}
+        })));
+        observations.push(Value::Null);
+        observations.push(json!({
+            "kind":"tool_catalog",
+            "toolDefinitions":[{"name":"read","description":"d".repeat(2048),"inputSchema":{"type":"object"}}]
+        }));
+        for round in 1..=ROUNDS {
+            observations[17] = json!({
+                "kind":"message",
+                "message":{"messageId":format!("message-{round}"),"role":"assistant","content":format!("round-{round}")}
+            });
+            let request_id = format!("request-{round}");
+            let record = canonical_session_record(
+                format!("event:{request_id}"),
+                SessionRecordType::ModelRequestStarted,
+                SESSION,
+                Some(TURN.into()),
+                Some(RUN.into()),
+                round as i64 + 3,
+                test_model_request_payload(observations.clone(), &request_id),
+            )
+            .unwrap();
+            append_incremental(&path, vec![record]).unwrap();
+            if round == 81 {
+                first_81_bytes = fs::metadata(&path).unwrap().len() - initial_bytes;
+                first_81_micros = starting_at.elapsed().as_micros();
+            }
+        }
+        let total_micros = starting_at.elapsed().as_micros();
+        let total_bytes = fs::metadata(&path).unwrap().len() - initial_bytes;
+        assert_eq!(fs::read_dir(&directory).unwrap().count(), 1);
+        let initial_bytes_per_round = first_81_bytes as f64 / 81.0;
+        let final_bytes_per_round = (total_bytes - first_81_bytes) as f64 / (ROUNDS - 81) as f64;
+        assert!(
+            (initial_bytes_per_round - final_bytes_per_round).abs() / initial_bytes_per_round
+                < 0.15
+        );
+        println!(
+            "ORDERED_CLI_APPEND_GROWTH {}",
+            json!({
+                "rounds": ROUNDS,
+                "first81Bytes": first_81_bytes,
+                "jsonlRecordBytes": total_bytes,
+                "first81AppendMicros": first_81_micros,
+                "totalAppendMicros": total_micros,
+                "first81BytesPerRound": initial_bytes_per_round,
+                "remainingBytesPerRound": final_bytes_per_round,
+            }),
+        );
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "message_log::tests::local_ordered_observation_growth_over_2046_rounds",
+                "--ignored",
+                "--exact",
+                "--nocapture",
+            ])
+            .env(LOG_ENV, &sessions)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "cold child failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        print!("{}", String::from_utf8_lossy(&output.stdout));
     }
 
-    fn copy_directory_files(source: &Path, destination: &Path) {
-        fs::create_dir(destination).expect("create copied CAS directory");
-        for entry in fs::read_dir(source).expect("read source CAS directory") {
-            let entry = entry.expect("source CAS entry");
-            assert!(entry.path().is_file());
-            fs::copy(entry.path(), destination.join(entry.file_name())).expect("copy CAS content");
+    fn write_test_wires(path: &Path, wires: &[Value]) {
+        let mut bytes = Vec::new();
+        for wire in wires {
+            serde_json::to_writer(&mut bytes, wire).unwrap();
+            bytes.push(b'\n');
         }
+        fs::write(path, bytes).unwrap();
     }
 
     #[test]
@@ -3561,7 +3912,7 @@ mod tests {
     }
 
     #[test]
-    fn local_model_request_cas_round_trips_rewrites_copies_and_deletes_with_quantified_growth() {
+    fn local_ordered_model_requests_round_trip_rewrite_and_copy_with_bounded_growth() {
         let guard = test_env_mutex()
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -3570,7 +3921,7 @@ mod tests {
             .expect("clock after epoch")
             .as_nanos();
         let root = std::env::temp_dir().join(format!(
-            "centaeris-local-observation-cas-{}-{nonce}",
+            "centaeris-local-ordered-observations-{}-{nonce}",
             std::process::id()
         ));
         let sessions_dir = root.join("sessions");
@@ -3584,9 +3935,9 @@ mod tests {
         std::env::set_var("CENTAERIS_MESSAGE_LOG_SESSIONS_DIR", &sessions_dir);
 
         let result = (|| -> Result<(), String> {
-            let session_id = "session-local-observation-cas";
-            let turn_id = "turn-local-observation-cas";
-            let agent_run_id = "agent-run-local-observation-cas";
+            let session_id = "session-local-ordered-observations";
+            let turn_id = "turn-local-ordered-observations";
+            let agent_run_id = "agent-run-local-ordered-observations";
             let log_path = day_dir.join(format!("{session_id}.jsonl"));
             create_session_document(
                 log_path.as_path(),
@@ -3598,7 +3949,7 @@ mod tests {
                 .map_err(|error| error.to_string())?,
                 SessionMetadataV1 {
                     record_id: String::new(),
-                    title: "observation CAS".to_string(),
+                    title: "observation log".to_string(),
                     cwd: workspace.to_string_lossy().to_string(),
                     session_kind: "main".to_string(),
                     parent_session_id: None,
@@ -3707,11 +4058,10 @@ mod tests {
 
             let raw = fs::read_to_string(log_path.as_path())
                 .map_err(|error| format!("read raw local Session log failed: {error}"))?;
-            if raw.contains(system_prompt.as_str())
-                || !raw.contains("manifestDigest")
-                || raw.contains("contentDigest")
-            {
-                return Err("local Session JSONL did not compact model observations".to_string());
+            if raw.matches(system_prompt.as_str()).count() != 1 || raw.contains("manifestDigest") {
+                return Err(
+                    "local Session JSONL did not encode the stable observation once".to_string(),
+                );
             }
             let raw_model_lines = raw
                 .lines()
@@ -3720,29 +4070,8 @@ mod tests {
             if raw_model_lines.len() != 20 {
                 return Err("local Session JSONL model request row count mismatch".to_string());
             }
-            let content_dir =
-                observation_cas::content_directory_path(log_path.as_path(), session_id)?;
-            let content_files = fs::read_dir(content_dir.as_path())
-                .map_err(|error| format!("read local observation CAS failed: {error}"))?
-                .map(|entry| {
-                    entry
-                        .map(|entry| entry.path())
-                        .map_err(|error| error.to_string())
-                })
-                .collect::<Result<Vec<_>, _>>()?;
-            let manifest_count = content_files
-                .iter()
-                .filter(|path| {
-                    path.file_name()
-                        .is_some_and(|name| name.to_string_lossy().starts_with("manifest-"))
-                })
-                .count();
-            let unique_contents = content_files.len() - manifest_count;
-            if unique_contents != 42 || manifest_count != 20 {
-                return Err(format!(
-                    "local observation CAS unique content mismatch: {}",
-                    unique_contents
-                ));
+            if log_path.with_extension("observations").exists() {
+                return Err("local Session created sidecar directories".to_string());
             }
             let hydrated = read_session_document(log_path.as_path())?;
             let model_records = hydrated
@@ -3756,11 +4085,11 @@ mod tests {
                     .and_then(|record| record.payload["observations"].as_array().map(Vec::len))
                     != Some(42)
             {
-                return Err("local observation CAS hydration lost order or content".to_string());
+                return Err("local observation log hydration lost order or content".to_string());
             }
             let restored = restore_runtime_snapshot(session_id)?;
             if restored.messages.len() != 40 {
-                return Err("local observation CAS runtime restore lost messages".to_string());
+                return Err("local observation log runtime restore lost messages".to_string());
             }
 
             let before_idempotent = fs::metadata(log_path.as_path())
@@ -3784,20 +4113,10 @@ mod tests {
             let copied_log = copy_dir.join(format!("{session_id}.jsonl"));
             fs::copy(log_path.as_path(), copied_log.as_path())
                 .map_err(|error| format!("copy Session log failed: {error}"))?;
-            copy_directory_files(
-                content_dir.as_path(),
-                copied_log.with_extension("observations").as_path(),
+            assert_eq!(
+                read_session_document(&copied_log)?.records,
+                hydrated.records
             );
-            read_session_document(copied_log.as_path())?;
-            let incomplete_copy_dir = root.join("incomplete-copy");
-            fs::create_dir(incomplete_copy_dir.as_path())
-                .map_err(|error| format!("create incomplete copy directory failed: {error}"))?;
-            let incomplete_log = incomplete_copy_dir.join(format!("{session_id}.jsonl"));
-            fs::copy(log_path.as_path(), incomplete_log.as_path())
-                .map_err(|error| format!("copy incomplete Session log failed: {error}"))?;
-            if read_session_document(incomplete_log.as_path()).is_ok() {
-                return Err("Session JSONL copy without CAS did not fail loudly".to_string());
-            }
 
             append_assistant_message(session_id, turn_id, Some(agent_run_id), "done", "done", 30)?;
             append_agent_run_terminal(session_id, turn_id, agent_run_id, "succeeded", None, 31)?;
@@ -3805,8 +4124,8 @@ mod tests {
                 session_id,
                 target_chat_message_id: format!("message:{turn_id}:user").as_str(),
                 expected_tail_chat_message_id: format!("message:{turn_id}:assistant").as_str(),
-                new_turn_id: "turn-local-observation-cas-rewrite",
-                new_agent_run_id: "agent-run-local-observation-cas-rewrite",
+                new_turn_id: "turn-local-ordered-observations-rewrite",
+                new_agent_run_id: "agent-run-local-ordered-observations-rewrite",
                 new_content: "rewritten objective",
                 reason: "rewrite_last_user_input",
                 at_ms: 32,
@@ -3817,50 +4136,27 @@ mod tests {
                 .iter()
                 .map(|line| line.len() + 1)
                 .sum::<usize>();
-            let cas_bytes = content_files.iter().try_fold(0usize, |total, path| {
-                let length = fs::metadata(path)
-                    .map_err(|error| format!("stat observation CAS content failed: {error}"))?
-                    .len();
-                usize::try_from(length)
-                    .map(|length| total.saturating_add(length))
-                    .map_err(|_| "observation CAS byte count overflow".to_string())
-            })?;
-            let new_physical_bytes = new_jsonl_model_bytes.saturating_add(cas_bytes);
             println!(
                 "RUNTIME_01_ARTIFACT {}",
                 json!({
-                    "gate": "local_storage_lifecycle_20_round", "measurement": "actual_jsonl_and_cas_file_bytes",
-                    "rounds": 20, "oldModelRows": old_model_rows, "newModelRows": 20,
-                    "uniqueContents": unique_contents, "manifestNodes": manifest_count,
-                    "oldPhysicalObjects": old_model_rows, "newPhysicalObjects": 20 + content_files.len(),
-                    "oldModelBytes": old_model_bytes, "newJsonlModelBytes": new_jsonl_model_bytes,
-                    "casBytes": cas_bytes, "newPhysicalBytes": new_physical_bytes,
+                    "gate": "local_storage_lifecycle_20_round",
+                    "measurement": "actual_jsonl_file_bytes",
+                    "rounds": 20,
+                    "oldModelRows": old_model_rows,
+                    "newModelRows": raw_model_lines.len(),
+                    "oldPhysicalObjects": old_model_rows,
+                    "newPhysicalObjects": 1,
+                    "oldModelBytes": old_model_bytes,
+                    "newJsonlModelBytes": new_jsonl_model_bytes,
+                    "newPhysicalBytes": new_jsonl_model_bytes
                 })
             );
-            if old_model_rows != 480
-                || 20 + content_files.len() != 82
-                || new_physical_bytes.saturating_mul(5) >= old_model_bytes
-            {
+            if old_model_rows != 480 || new_jsonl_model_bytes.saturating_mul(5) >= old_model_bytes {
                 return Err("local model observation amplification target was not met".to_string());
             }
-
             crate::session_files::SessionFiles::new(sessions_dir.clone()).delete(session_id)?;
-            if log_path.exists() || content_dir.exists() {
-                return Err("Session delete left local observation CAS behind".to_string());
-            }
-            let orphan = day_dir.join("session-orphan.observations");
-            fs::create_dir(orphan.as_path())
-                .map_err(|error| format!("create orphan CAS fixture failed: {error}"))?;
-            fs::write(orphan.join(format!("{}.json", "a".repeat(64))), "{}")
-                .map_err(|error| format!("write orphan CAS fixture failed: {error}"))?;
-            let catalog = crate::session_files::SessionFiles::new(sessions_dir.clone());
-            catalog.list()?;
-            if !orphan.exists() {
-                return Err("ordinary catalog reads must not perform orphan GC".into());
-            }
-            catalog.diagnostics()?;
-            if orphan.exists() {
-                return Err("orphan observation CAS cleanup did not run".to_string());
+            if log_path.exists() {
+                return Err("Session delete left its JSONL behind".to_string());
             }
             Ok(())
         })();
@@ -3877,6 +4173,6 @@ mod tests {
         }
         let _ = fs::remove_dir_all(root);
         drop(guard);
-        result.expect("local observation CAS lifecycle");
+        result.expect("local observation log lifecycle");
     }
 }

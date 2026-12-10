@@ -24,6 +24,7 @@ struct Epoch {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct StoredObservations {
     base_sequence: u64,
+    previous_sequence: Option<u64>,
     observation_count: usize,
     // This is canonical JSON carried as a string. The dispatch reader can
     // verify the exact bytes after PostgreSQL has normalized the outer JSONB.
@@ -33,12 +34,17 @@ struct StoredObservations {
 }
 
 impl StoredObservations {
-    fn digest(&self, sequence: u64) -> Result<String, String> {
+    fn digest(&self, wire: &Value, sequence: u64) -> Result<String, String> {
         canonical_json::sha256(
             RECORD_DOMAIN,
             &(
+                wire["sessionId"].as_str(),
+                wire["agentRunId"].as_str(),
+                wire["eventId"].as_str(),
+                wire["payload"]["purpose"].as_str(),
                 sequence,
                 self.base_sequence,
+                self.previous_sequence,
                 self.observation_count,
                 &self.changes,
                 &self.dispatch_message_digest,
@@ -115,12 +121,13 @@ impl ObservationLog {
         let changes = canonical_json::to_vec(&changes)?;
         let mut stored = StoredObservations {
             base_sequence: epoch.map_or(sequence, |epoch| epoch.base_sequence),
+            previous_sequence: epoch.map(|epoch| epoch.last_sequence),
             observation_count: current.len(),
             changes: String::from_utf8(changes).map_err(|error| error.to_string())?,
             observation_digest: String::new(),
             dispatch_message_digest: canonical_json::sha256(DISPATCH_DOMAIN, &messages)?,
         };
-        stored.observation_digest = stored.digest(sequence)?;
+        stored.observation_digest = stored.digest(wire, sequence)?;
         let base_sequence = stored.base_sequence;
         let encoded = serde_json::to_value(stored).map_err(|error| error.to_string())?;
         let observations = std::mem::replace(observations_mut(wire)?, encoded);
@@ -175,13 +182,16 @@ impl ObservationLog {
         if sequence == 0
             || stored.base_sequence == 0
             || stored.base_sequence > sequence
-            || stored.digest(sequence)? != stored.observation_digest
+            || stored.digest(wire, sequence)? != stored.observation_digest
         {
             return Err("stored model observation sequence or digest mismatch".into());
         }
         let changes: Vec<(usize, Value)> = serde_json::from_str(&stored.changes)
             .map_err(|error| format!("invalid ordered model observation changes: {error}"))?;
         if stored.base_sequence == sequence {
+            if stored.previous_sequence.is_some() || (!standalone && self.epoch.is_some()) {
+                return Err("unexpected model observation base".into());
+            }
             let mut observations = Vec::new();
             apply(&mut observations, stored.observation_count, changes)?;
             if standalone {
@@ -200,6 +210,7 @@ impl ObservationLog {
                     !standalone
                         && epoch.base_sequence == stored.base_sequence
                         && epoch.last_sequence < sequence
+                        && stored.previous_sequence == Some(epoch.last_sequence)
                 })
                 .ok_or("stored model observation base is missing or out of order")?;
             apply(&mut epoch.observations, stored.observation_count, changes)?;
@@ -292,9 +303,7 @@ mod tests {
         ))
         .unwrap();
         let sequence = fixture["sequence"].as_u64().unwrap();
-        let mut wire = json!({"type":"model_request_started", "payload":{
-            "purpose":"main","observations":fixture["observations"]
-        }});
+        let mut wire = fixture["wire"].clone();
         let mut encoder = ObservationLog::default();
         encoder.encode(&mut wire, sequence).unwrap();
         assert_eq!(wire["payload"]["observations"], fixture["encoded"]);
@@ -365,6 +374,31 @@ mod tests {
         reader.advance(&first, 1).unwrap();
         reader.decode(&mut second, 2).unwrap();
         assert_eq!(second, appended);
+    }
+
+    #[test]
+    fn rejects_a_skipped_request_and_an_observation_from_another_event() {
+        let mut encoder = ObservationLog::default();
+        let mut first = main(&["start"]);
+        let mut second = main(&["updated"]);
+        let mut last = main(&["updated", "tail"]);
+        last["sessionId"] = json!("source");
+        last["eventId"] = json!("event-3");
+        encoder.encode(&mut first, 1).unwrap();
+        encoder.encode(&mut second, 2).unwrap();
+        encoder.encode(&mut last, 3).unwrap();
+
+        let mut decoder = ObservationLog::default();
+        decoder.advance(&first, 1).unwrap();
+        assert!(decoder.advance(&last, 3).is_err());
+        decoder.advance(&second, 2).unwrap();
+        let mut moved = last.clone();
+        moved["sessionId"] = json!("different");
+        assert!(decoder.advance(&moved, 3).is_err());
+        let mut moved = last.clone();
+        moved["eventId"] = json!("different");
+        assert!(decoder.advance(&moved, 3).is_err());
+        decoder.advance(&last, 3).unwrap();
     }
 
     #[test]

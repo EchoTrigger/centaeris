@@ -52,8 +52,8 @@ class LongDriverSequenceTests(unittest.TestCase):
                         'durableCompaction':None if successful_samples==1 or missing_summary else {
                             'compactionId':'compact-1','summaryMessageId':'summary-1','summarySha256':'sha256:'+'a'*64,
                             'summaryBytes':100,'sequence':80,'sessionEventId':'event-80','failureCount':0,
-                            'requestBound':{'requestId':'request-compact','sequence':70,'manifestDigest':'sha256:'+'b'*64,'compactionPromptDigest':'sha256:'+'c'*64},
-                            'lastMainObservation':{'requestId':'main-before' if successful_samples==2 else 'main-after-'+str(successful_samples),'sequence':85 if successful_samples==2 else 210+(successful_samples-3)*100,'manifestDigest':'sha256:'+'d'*64,'summaryContentDigest':'sha256:'+'e'*64,'successfulCommand':{'callId':'command-'+str(successful_samples),'commandIndex':899 if successful_samples==2 else (949 if successful_samples==3 else 974),'callSequence':90 if successful_samples==2 else 220+(successful_samples-3)*100,'resultSequence':95 if successful_samples==2 else 230+(successful_samples-3)*100}}},
+                            'requestBound':{'requestId':'request-compact','sequence':70,'observationDigest':'sha256:'+'b'*64,'compactionPromptDigest':'sha256:'+'c'*64},
+                            'lastMainObservation':{'requestId':'main-before' if successful_samples==2 else 'main-after-'+str(successful_samples),'sequence':85 if successful_samples==2 else 210+(successful_samples-3)*100,'observationDigest':'sha256:'+'d'*64,'summaryContentDigest':'sha256:'+'e'*64,'successfulCommand':{'callId':'command-'+str(successful_samples),'commandIndex':899 if successful_samples==2 else (949 if successful_samples==3 else 974),'callSequence':90 if successful_samples==2 else 220+(successful_samples-3)*100,'resultSequence':95 if successful_samples==2 else 230+(successful_samples-3)*100}}},
                         'fence':{'environmentInstanceId':'instance','controllerOwner':{'kind':'agentRun','runId':'run-2'},'controllerEpoch':3 if successful_samples<=2 else (5 if purpose=='cleanup' else 4),'controllerPurpose':purpose},
                         'live':{'backgroundTaskIds':['background']},'store':{'indexedOwnerTasks':301 if successful_samples==1 else 3000}}))
                 if len(argv)>1 and Path(argv[1]).name=='observe.py':
@@ -175,8 +175,8 @@ class CompactedRestartBoundaryTests(unittest.TestCase):
     def sample(self):
         return {'completedCommands':700,'runStatus':'running','highestSessionSequence':90,'fence':{'controllerPurpose':'execute'},
             'durableCompaction':{'compactionId':'compact-1','summaryMessageId':'summary-1','summarySha256':'sha256:'+'a'*64,'summaryBytes':100,'sequence':80,'sessionEventId':'event-80','failureCount':0,
-                'requestBound':{'requestId':'request-compact','sequence':70,'manifestDigest':'sha256:'+'b'*64,'compactionPromptDigest':'sha256:'+'c'*64},
-                'lastMainObservation':{'requestId':'main-before','sequence':85,'manifestDigest':'sha256:'+'d'*64,'summaryContentDigest':'sha256:'+'e'*64}}}
+                'requestBound':{'requestId':'request-compact','sequence':70,'observationDigest':'sha256:'+'b'*64,'compactionPromptDigest':'sha256:'+'c'*64},
+                'lastMainObservation':{'requestId':'main-before','sequence':85,'observationDigest':'sha256:'+'d'*64,'summaryContentDigest':'sha256:'+'e'*64}}}
     def test_100_without_summary_cannot_restart(self):
         self.assertFalse(driver.should_restart_long_run({'completedCommands':100,'runStatus':'running','durableCompaction':None},None))
     def test_committed_and_observed_summary_allows_restart_without_changing_work_target(self):

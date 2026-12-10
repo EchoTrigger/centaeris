@@ -1602,7 +1602,7 @@ mod tests {
             "createdAtMs": 7,
             "payload": {
                 "requestId": "request_1",
-                "observations": {"manifestDigest": format!("sha256:{}", "a".repeat(64))}
+                "observations": {"baseSequence": 7, "previousSequence": null, "observationCount": 0, "changes": "[]", "observationDigest": "envelope-only", "dispatchMessageDigest": "envelope-only"}
             }
         });
         let source = decode_source_record(7, "agent_run_1".to_string(), &compact)

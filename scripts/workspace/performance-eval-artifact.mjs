@@ -43,48 +43,57 @@ export const postgresSources = [
   "packages/core/src/runtime/canonical_json.rs",
   "packages/core/src/runtime/driver.rs",
   "packages/core/src/session.rs",
+  "packages/core/src/session/model_observation_history.rs",
+  "packages/core/src/session/observation_log.rs",
   "packages/core/src/session/wire.rs",
   "packages/workspace/runtime/Cargo.toml",
+  "packages/workspace/runtime/src/main.rs",
   "packages/workspace/runtime/src/postgres_store.rs",
   "packages/workspace/runtime/src/postgres_store/external_context.rs",
   "packages/workspace/runtime/src/postgres_store/integration_tests.rs",
   "packages/workspace/runtime/src/postgres_store/reliability.rs",
   "packages/workspace/runtime/src/postgres_store/runtime.rs",
+  "packages/workspace/runtime/src/postgres_store/runtime/model_observation_upgrade.rs",
+  "packages/workspace/runtime/src/postgres_store/runtime/observation_records.rs",
+  "packages/workspace/runtime/src/postgres_store/runtime/session_source.rs",
   "packages/workspace/runtime/src/postgres_store/schema.rs",
   "packages/workspace/runtime/src/postgres_store/transactions.rs",
   "packages/workspace/runtime/src/postgres_store/turn_supplement.rs",
 ];
 
+export function validateOrderedObservationGrowth(curve) {
+  assert(Array.isArray(curve), "ordered observation growth must be an array");
+  assert.deepEqual(curve.map((point) => point.rounds), [20, 81, 512, 2046]);
+  for (const point of curve) {
+    assert.deepEqual(Object.keys(point).sort(), ["commitPayloadBytes", "commitRows", "eventPayloadBytes", "eventRows", "observationChanges", "observationCount", "physicalPayloadBytes", "physicalRows", "rounds"]);
+    for (const [name, value] of Object.entries(point)) {
+      assert(Number.isSafeInteger(value) && value > 0, `ordered observation ${name} must be a positive safe integer`);
+    }
+    assert.equal(point.observationCount, point.rounds * 2 + 3);
+    assert.equal(point.observationChanges, point.rounds * 3 + 2);
+    assert.equal(point.eventRows, point.rounds);
+    assert.equal(point.commitRows, point.rounds);
+    assert.equal(point.physicalRows, point.eventRows + point.commitRows);
+    assert.equal(point.physicalPayloadBytes, point.eventPayloadBytes + point.commitPayloadBytes);
+  }
+  const small = curve[1];
+  const large = curve.at(-1);
+  assert(large.physicalPayloadBytes / large.rounds < small.physicalPayloadBytes / small.rounds * 1.15,
+    "ordered observation payload bytes per round must remain within the 15% growth gate");
+}
+
 export function validatePostgresMeasurement(measurement) {
   assert.deepEqual(Object.keys(measurement).sort(), ["curve", "gate", "measurement", "workload"]);
-  assert.equal(measurement.gate, "postgres_manifest_database_growth");
+  assert.equal(measurement.gate, "postgres_ordered_observation_database_growth");
   assert.equal(measurement.measurement, "actual_postgres_rows_and_payload_bytes_excludes_indexes_mvcc_relation_overhead");
   assert.equal(measurement.workload, "early_runtime_context_replaced_and_two_tail_observations_appended_per_round");
-  assert(Array.isArray(measurement.curve), "actual PostgreSQL curve must be an array");
-  assert.deepEqual(measurement.curve.map((point) => point.rounds), [20, 81, 512, 2046]);
-  for (const point of measurement.curve) {
-    assert.deepEqual(Object.keys(point).sort(), ["commitPayloadBytes", "commitRows", "contentBytes", "eventRootBytes", "manifestBytes", "manifestNodes", "manifestRefs", "observationCount", "physicalPayloadBytes", "physicalRows", "rounds", "uniqueContents"]);
-    for (const [name, value] of Object.entries(point)) {
-      assert(Number.isSafeInteger(value) && value > 0, `actual PostgreSQL ${name} must be a positive safe integer`);
-    }
-    assert.equal(point.manifestNodes, point.rounds);
-    assert.equal(point.manifestRefs, point.rounds * 3 + 2);
-    assert.equal(point.uniqueContents, point.rounds * 3 + 2);
-    assert.equal(point.observationCount, point.rounds * 2 + 3);
-    assert.equal(point.commitRows, point.rounds);
-    assert.equal(point.physicalRows, point.manifestNodes + point.uniqueContents + point.commitRows * 2);
-    assert.equal(point.physicalPayloadBytes, point.manifestBytes + point.contentBytes + point.eventRootBytes + point.commitPayloadBytes);
-  }
-  const small = measurement.curve[1];
-  const large = measurement.curve[3];
-  assert(large.physicalPayloadBytes / large.rounds < small.physicalPayloadBytes / small.rounds * 1.15,
-    "actual PostgreSQL payload bytes per round must remain within the 15% growth gate");
+  validateOrderedObservationGrowth(measurement.curve);
   return measurement;
 }
 
 export function validateCapturedPostgres(captured, currentHashes) {
   assert.deepEqual(Object.keys(captured).sort(), ["completedAt", "exitCode", "failedTests", "measurement", "passedTests", "schema", "sourceHashes", "status", "suite"]);
-  assert.equal(captured.schema, "centaeris.performance_repair_pg_gate.v1");
+  assert.equal(captured.schema, "centaeris.performance_repair_pg_gate.v2");
   assert.equal(captured.status, "passed");
   assert.equal(captured.suite, "postgres_store::integration_tests");
   assert.equal(captured.exitCode, 0);

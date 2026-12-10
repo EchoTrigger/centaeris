@@ -81,6 +81,7 @@ pub(super) struct State {
     message_order: std::collections::BTreeSet<(i64, String)>,
     assistant_ids: HashMap<String, String>,
     run_states: HashMap<String, centaeris_core::session::AgentRunSessionState>,
+    pub observations: ObservationLog,
     pub sequence: usize,
     updated: i64,
     runtime_checkpoint: Option<RuntimeCheckpoint>,
@@ -193,7 +194,7 @@ pub(super) fn take(path: &Path) -> Result<State, String> {
         }
     }
     drop(cache);
-    let document = read_session_document_unlocked(path, None)?;
+    let (document, observations) = read_ordered_session_document_unlocked(path, None)?;
     let metadata = serde_json::from_value::<SessionMetadataV1>(
         document
             .records
@@ -235,6 +236,7 @@ pub(super) fn take(path: &Path) -> Result<State, String> {
         message_times: HashMap::new(),
         message_order: std::collections::BTreeSet::new(),
         assistant_ids: HashMap::new(),
+        observations,
         sequence: document.records.len(),
         updated: 0,
         runtime_checkpoint: None,

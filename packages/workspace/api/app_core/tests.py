@@ -587,7 +587,8 @@ class ApiVerticalSliceTests(TransactionTestCase):
                     {
                         "requestId": "request-secret",
                         "observations": {
-                            "manifestDigest": "sha256:" + "a" * 64,
+                            "observationDigest": "sha256:" + "a" * 64,
+                            "dispatchMessageDigest": "sha256:" + "b" * 64,
                         },
                     },
                 ),
@@ -620,8 +621,8 @@ class ApiVerticalSliceTests(TransactionTestCase):
 
         self.assertEqual(stream_response.status_code, 200)
         self.assertNotIn("request-secret", stream)
-        self.assertNotIn("manifestDigest", stream)
-        self.assertNotIn("contentDigest", stream)
+        self.assertNotIn("observationDigest", stream)
+        self.assertNotIn("dispatchMessageDigest", stream)
         self.assertIn('"type":"assistant_message"', stream)
 
 

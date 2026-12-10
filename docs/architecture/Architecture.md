@@ -284,8 +284,8 @@ command syntax, recovery boundaries and local-only limitations.
 ### Session catalog read boundary
 
 The local Runtime owns a derived SQLite Session catalog at
-`runtime/session-catalog.sqlite3`. Session JSONL and observation CAS remain the
-authoritative records. Catalog queries return metadata and run summaries without
+`runtime/session-catalog.sqlite3`. Self-contained Session JSONL holds the
+authoritative records, including ordered model observations. Catalog queries return metadata and run summaries without
 hydrating unrelated history. Before mutating a source, the Runtime durably queues
 its catalog repair; index publication occurs after source projection under the
 Session log lock. The first import is resumable and ordinary reopen uses the saved
@@ -294,7 +294,7 @@ cold cache misses and rewrites reconstruct the affected source.
 
 The Host adds `session/catalog` for bounded pages and revision-based discovery,
 and deletion responses enumerate the actual deleted Session identities. Core
-reducers, Session record formats and Runtime store schema remain unchanged.
+reducers, public Session records and the Runtime protocol remain unchanged.
 Reducer checkpoints are bounded, disposable memory; full runtime-snapshot recovery
 still reconstructs the selected Session from its authoritative records.
 See [persistence acceptance](../eval/PersistenceAcceptance.md) for reconstruction,

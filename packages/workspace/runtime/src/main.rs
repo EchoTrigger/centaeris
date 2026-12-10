@@ -5091,47 +5091,46 @@ fn commit_new_user_turn_admission(
     })?;
     let source_sequence =
         u64::try_from(session_head).map_err(|_| "admission session head is invalid".to_string())?;
-    let (snapshot, witness, observations, retired_message_ids) = match job_store
-        .load_session_source_checkpoint(session_id, source_sequence)?
-    {
-        Some((snapshot, witness, observations)) => (snapshot, witness, observations, Vec::new()),
-        None => {
-            let revision = job_store.session_source_revision(session_id)?;
-            let (snapshot, observations, retired) = if session_head == 0 {
+    let (snapshot, witness, observations, retired_message_ids) =
+        match job_store.load_session_source_checkpoint(session_id, source_sequence)? {
+            Some((snapshot, witness)) => (snapshot, witness, None, Vec::new()),
+            None => {
+                let revision = job_store.session_source_revision(session_id)?;
+                let (snapshot, observations, retired) = if session_head == 0 {
+                    (
+                        centaeris_core::session::state::SessionStateSnapshot::new(
+                            session_id.into(),
+                            now_ms,
+                        ),
+                        Default::default(),
+                        Vec::new(),
+                    )
+                } else {
+                    let (recovery, observations) = load_recovery_session_state_with_observations(
+                        job_store,
+                        session_id,
+                        session_head,
+                    )?;
+                    (
+                        recovery.snapshot,
+                        Some(observations),
+                        recovery.retired_message_ids,
+                    )
+                };
+                if job_store.session_source_revision(session_id)? != revision {
+                    return Err("admission recovery source changed during validation".into());
+                }
                 (
-                    centaeris_core::session::state::SessionStateSnapshot::new(
-                        session_id.into(),
-                        now_ms,
-                    ),
-                    Default::default(),
-                    Vec::new(),
-                )
-            } else {
-                let (recovery, observations) = load_recovery_session_state_with_observations(
-                    job_store,
-                    session_id,
-                    session_head,
-                )?;
-                (
-                    recovery.snapshot,
+                    snapshot,
+                    postgres_store::SessionSourceWitness {
+                        sequence: source_sequence,
+                        mutation_revision: revision,
+                    },
                     observations,
-                    recovery.retired_message_ids,
+                    retired,
                 )
-            };
-            if job_store.session_source_revision(session_id)? != revision {
-                return Err("admission recovery source changed during validation".into());
             }
-            (
-                snapshot,
-                postgres_store::SessionSourceWitness {
-                    sequence: source_sequence,
-                    mutation_revision: revision,
-                },
-                observations,
-                retired,
-            )
-        }
-    };
+        };
     let call_ids = snapshot
         .model_semantics
         .values()
@@ -6033,7 +6032,7 @@ fn load_recovery_session_state_with_observations(
 ) -> Result<
     (
         centaeris_core::session::recovery::SessionRecoveryResult,
-        postgres_store::SessionSourceObservations,
+        centaeris_core::session::observation_log::ObservationLog,
     ),
     String,
 > {
@@ -6057,7 +6056,7 @@ fn load_recovery_session_state_with_observations(
         )?;
         let mut recovery =
             centaeris_core::session::recovery::SessionRecoveryAccumulator::new(session_id);
-        let mut hydrator = postgres_store::SessionWireHydrator::default();
+        let mut hydrator = postgres_store::SessionWireHydrator::ordered();
         recovery_read::visit(
             client,
             recovery_read::Scope::Session(session_id),
@@ -6071,8 +6070,8 @@ fn load_recovery_session_state_with_observations(
                 }
                 let id = wire["eventId"].as_str().ok_or("recovery eventId missing")?;
                 let inactive = filter.is_inactive(id);
-                // Tombstones do not exempt old records from their original CAS
-                // and schema validation. Validate, then release inactive bodies.
+                // Validate every original observation and schema before releasing
+                // tombstoned record bodies.
                 let event = recovery_read::validate_for_replay(wire, |wire| {
                     hydrator.hydrate_record(client, wire)
                 })?;

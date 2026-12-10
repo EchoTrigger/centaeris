@@ -57,6 +57,11 @@ bundled Runtime cannot reopen the upgraded profile. This changes the reported
 schema version.
 
 
+Profiles with the previous observation format migrate to layout v3. The
+migration verifies legacy observations before replacing a Session's JSONL and
+retiring its side files. Stop older Runtime processes before upgrading a
+profile. Older binaries reject the upgraded profile.
+
 The Runtime maintains `runtime/session-catalog.sqlite3` as a rebuildable read index
 of authoritative Session logs. It stores Session summaries, source paths, run
 summaries and run ownership. It does not replace Session records or introduce a
@@ -66,13 +71,14 @@ of the runtime store schema; unsupported versions fail without overwriting data.
 The first catalog use discovers sources once and atomically records the pending
 import list. Each projected source commits independently, so an interrupted
 import resumes outstanding entries. Normal reopen does not rescan the directory.
-Source mutation records a durable dirty intent before touching JSONL/CAS files.
+Source mutation records a durable dirty intent before rewriting or appending to JSONL.
 Readers reconcile changed sources under the existing Session log lock and publish
 summaries and run locators in one index transaction. Interrupted creation,
 append, and deletion are recovered from these intents. File writes outside the
 Runtime are not automatically discovered by normal catalog reads; restoring
 Session JSONL without the derived index triggers reconstruction. Explicit Session
-diagnostics remains the full-source inspection and orphan-CAS maintenance path.
+diagnostics validates the complete source. The legacy upgrade verifies each model
+observation, replaces the log under the Session lock, and retires the old side files.
 
 Warm catalog reads use summaries; ID lookups use indexed Session/run identities.
 Unrelated source content is not loaded. Private catalog schema v1 migrates to v2

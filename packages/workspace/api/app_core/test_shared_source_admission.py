@@ -147,44 +147,26 @@ class SharedMaterialDispatchTests(OperationFixture, TransactionTestCase):
                 HTTP_X_INTERNAL_TOKEN=settings.INTERNAL_API_TOKEN, HTTP_ACCEPT=accept,
             )
 
-        with connection.cursor() as cursor:
-            cursor.execute(
-                "CREATE TABLE runtime.model_observation_manifests("
-                "session_id text NOT NULL, manifest_digest text NOT NULL, parent_digest text, "
-                "manifest_json text NOT NULL, manifest_bytes bigint NOT NULL, first_seen_at_ms bigint NOT NULL, "
-                "PRIMARY KEY (session_id, manifest_digest))"
-            )
-
-        def encode_manifest(value):
-            return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-
         def commit_request(request_id, purpose, messages, sequence):
             kind = "compaction_prompt" if purpose == "compaction" else "message"
-            changes = []
-            for index, message in enumerate(messages):
-                content = encode_manifest({"kind": kind, "message": message}).encode()
-                changes.append({
-                    "index": index, "kind": kind, "contentDigest": "sha256:" + hashlib.sha256(
-                        b"centaeris.model_observation_content.v1\0" + content
-                    ).hexdigest(),
-                })
-            manifest = encode_manifest({
-                "changes": changes, "observationCount": len(messages), "parentDigest": None,
+            changes = json.dumps(
+                [[index, {"kind": kind, "message": message}] for index, message in enumerate(messages)],
+                ensure_ascii=False, sort_keys=True, separators=(",", ":"),
+            )
+            observations = {
+                "baseSequence": sequence, "previousSequence": None,
+                "observationCount": len(messages), "changes": changes,
                 "dispatchMessageDigest": internal_model._dispatch_message_digest(messages),
-            })
-            encoded = manifest.encode()
-            manifest_digest = "sha256:" + hashlib.sha256(
-                b"centaeris.model_observation_manifest.v1\0" + encoded
-            ).hexdigest()
-            with connection.cursor() as cursor:
-                cursor.execute(
-                    "INSERT INTO runtime.model_observation_manifests "
-                    "(session_id, manifest_digest, manifest_json, manifest_bytes, first_seen_at_ms) "
-                    "VALUES (%s, %s, %s, %s, 1)",
-                    [run.session_id, manifest_digest, manifest, len(encoded)],
-                )
+            }
             event_id = internal_model._stable_session_event_id("model_request_started", [request_id])
-            SessionEvent.objects.create(
+            wire = {
+                "type": "model_request_started", "sessionId": run.session_id,
+                "agentRunId": run.pk, "eventId": event_id, "payload": {
+                    "requestId": request_id, "purpose": purpose, "observations": observations,
+                },
+            }
+            observations["observationDigest"] = internal_model._observation_record_digest(sequence, wire, observations)
+            return SessionEvent.objects.create(
                 eventId=event_id,
                 workspace=self.workspace,
                 session=run.session,
@@ -193,18 +175,14 @@ class SharedMaterialDispatchTests(OperationFixture, TransactionTestCase):
                 agent_run_sequence=sequence,
                 projects_to_agent_run_stream=False,
                 createdAtMs=1,
-                payload={"type": "model_request_started", "payload": {
-                    "requestId": request_id, "purpose": purpose,
-                    "observations": {"manifestDigest": manifest_digest},
-                }},
+                payload=wire,
             )
-            return manifest_digest, manifest
 
         main_id = "model_request:material-main"
         compact_id = "model_request:material-compaction"
         compact_messages = [{"messageId": "compaction", "role": "user", "content": "Summarize prior messages."}]
         commit_request(main_id, "main", prepared["messages"], 11)
-        compact_digest, compact_manifest = commit_request(compact_id, "compaction", compact_messages, 12)
+        compact_event = commit_request(compact_id, "compaction", compact_messages, 12)
         self.assertEqual(send(body).status_code, 400)
         with patch.object(internal_model, "_active_subagent_dispatch", return_value=True):
             self.assertEqual(send(body | {"subagentJobId": "active-child"}).status_code, 400)
@@ -223,14 +201,13 @@ class SharedMaterialDispatchTests(OperationFixture, TransactionTestCase):
                                   "preparedPrompt": prepared | {"messages": compact_messages}}
         self.assertEqual(async_to_sync(authorized)(compact_request), run.modelConfig_id)
         changed_messages = [compact_messages[0] | {"content": "A different compaction prompt."}]
-        changed_manifest = encode_manifest(json.loads(compact_manifest) | {
-            "dispatchMessageDigest": internal_model._dispatch_message_digest(changed_messages),
-        })
+        compact_event.payload["payload"]["observations"]["dispatchMessageDigest"] = (
+            internal_model._dispatch_message_digest(changed_messages)
+        )
         with connection.cursor() as cursor:
             cursor.execute(
-                "UPDATE runtime.model_observation_manifests SET manifest_json=%s, manifest_bytes=%s "
-                "WHERE session_id=%s AND manifest_digest=%s",
-                [changed_manifest, len(changed_manifest.encode()), run.session_id, compact_digest],
+                "UPDATE public.app_core_sessionevent SET payload=%s::jsonb WHERE \"eventId\"=%s",
+                [json.dumps(compact_event.payload), compact_event.eventId],
             )
         rejected = send(compact_request | {"preparedPrompt": prepared | {"messages": changed_messages}})
         self.assertEqual((rejected.status_code, rejected.json()),

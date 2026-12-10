@@ -57,7 +57,7 @@ jobs:
         shell: pwsh
         run: >-
           cargo test --locked -p centaeris-cli-runtime --lib
-          message_log::observation_cas::tests::observation_manifest_growth_is_linear_with_early_changes_through_4095_observations
+          message_log::tests::local_ordered_observation_growth_over_2046_rounds
           -- --ignored --exact --nocapture --test-threads=1
 
       - name: Package release candidate

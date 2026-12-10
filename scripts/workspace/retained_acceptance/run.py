@@ -88,7 +88,7 @@ def should_restart_long_run(sample, previous_restart):
             or type(summary.get('summaryBytes')) is not int or summary['summaryBytes']<=0
             or type(request.get('sequence')) is not int or type(summary.get('sequence')) is not int
             or not request.get('requestId') or not main.get('requestId')
-            or not re.fullmatch(r'sha256:[0-9a-f]{64}',request.get('manifestDigest',''))
+            or not re.fullmatch(r'sha256:[0-9a-f]{64}',request.get('observationDigest',''))
             or not re.fullmatch(r'sha256:[0-9a-f]{64}',request.get('compactionPromptDigest',''))
             or not request['sequence']<summary['sequence']<main.get('sequence',0)<=sample.get('highestSessionSequence',0)):
         raise RuntimeError('long Run durable compaction proof is invalid or failed')

@@ -105,7 +105,7 @@ fn postgres_source_checkpoint_reuses_bounded_state_and_rejects_changed_sources_o
     for mode in [
         "unchanged",
         "source_mutation",
-        "cas_mutation",
+        "observation_mutation",
         "external_append",
     ] {
         let mut f = fixture();
@@ -129,7 +129,7 @@ fn postgres_source_checkpoint_reuses_bounded_state_and_rejects_changed_sources_o
                 sequence: 8,
                 mutation_revision: revision,
             },
-            observations,
+            Some(observations),
         )
         .unwrap();
         let progress = f
@@ -158,14 +158,14 @@ fn postgres_source_checkpoint_reuses_bounded_state_and_rejects_changed_sources_o
             assert_eq!(
                 log.cold_append_observation().latest_model_ancestor_loads,
                 0,
-                "unchanged verified source carries expanded refs without reloading ancestors"
+                "unchanged verified source carries the observation epoch without reloading earlier events"
             );
             snapshot = SessionStateSnapshot::new(SESSION.into(), crate::now_ms().unwrap());
         } else if mode == "source_mutation" {
             f.store.with_client(|db| db.execute("UPDATE public.app_core_sessionevent SET payload=jsonb_set(payload,'{payload,text}',to_jsonb('changed'::text)) WHERE session_id=$1 AND sequence=2",&[&SESSION])
                 .map(|_| ()).map_err(|error| error.to_string())).unwrap();
-        } else if mode == "cas_mutation" {
-            f.store.with_client(|db| db.execute("UPDATE runtime.model_observation_manifests SET manifest_bytes=manifest_bytes+1 WHERE session_id=$1",&[&SESSION])
+        } else if mode == "observation_mutation" {
+            f.store.with_client(|db| db.execute("UPDATE public.app_core_sessionevent SET payload=jsonb_set(payload,'{payload,observations,observationDigest}',to_jsonb('damaged'::text)) WHERE session_id=$1 AND sequence=4",&[&SESSION])
                 .map(|count| assert!(count>0)).map_err(|error| error.to_string())).unwrap();
         } else if mode == "external_append" {
             let event = f.state.event_for_turn("other-source-turn",SessionRecordType::PhaseEvent,serde_json::json!({"stage":"model_process_summary","message":"external progress"}),crate::now_ms().unwrap()).unwrap();
@@ -250,8 +250,7 @@ fn postgres_source_checkpoint_reuses_bounded_state_and_rejects_changed_sources_o
             .load_session_source_checkpoint(SESSION, head)
             .unwrap();
         if mode == "unchanged" {
-            let (warm, witness, _) =
-                checkpoint.expect("verified contiguous append seeds warm state");
+            let (warm, witness) = checkpoint.expect("verified contiguous append seeds warm state");
             assert_eq!(witness.sequence, head);
             let cold = crate::load_recovery_session_state(&f.store, SESSION, head as i32)
                 .unwrap()
@@ -273,12 +272,12 @@ fn postgres_source_checkpoint_reuses_bounded_state_and_rejects_changed_sources_o
                 checkpoint.is_none(),
                 "{mode} must not publish a source proof"
             );
-            if mode == "cas_mutation" {
+            if mode == "observation_mutation" {
                 assert!(
                     crate::load_recovery_session_state(&f.store, SESSION, head as i32)
                         .err()
-                        .expect("cold replay must reject altered CAS bytes")
-                        .contains("manifest digest mismatch")
+                        .expect("cold replay must reject altered ordered observation bytes")
+                        .contains("digest mismatch")
                 );
             }
         }
@@ -707,14 +706,12 @@ fn previous_input_usage_fixture() -> (Fixture, String) {
     f.checkpoint.checkpoint_id = payload.checkpoint_id.clone();
     f.checkpoint.payload_json = serde_json::to_string(&payload).unwrap();
     append(&mut f).unwrap();
-    let (_, observations) =
-        crate::load_recovery_session_state_with_observations(&f.store, SESSION, 9).unwrap();
-    let observations = serde_json::to_string(&observations).unwrap();
     f.handoff.normalized_snapshot_json = None;
     f.store.with_client(|db| {
+        super::super::schema::restore_legacy_observation_fixture(db);
         let mut tx = db.transaction().map_err(|error| error.to_string())?;
         tx.execute("UPDATE runtime.session_runtime_snapshots SET snapshot_json=$1 WHERE session_id=$2", &[&f.handoff.snapshot_json, &SESSION]).map_err(|error| error.to_string())?;
-        tx.execute("INSERT INTO runtime.session_source_checkpoints(session_id,source_sequence,mutation_revision,snapshot_json,observations_json) VALUES($1,9,COALESCE((SELECT revision FROM runtime.session_source_mutations WHERE session_id=$1),0),$2,$3)", &[&SESSION, &f.handoff.snapshot_json, &observations]).map_err(|error| error.to_string())?;
+        tx.execute("INSERT INTO runtime.session_source_checkpoints(session_id,source_sequence,mutation_revision,snapshot_json,observations_json) VALUES($1,9,COALESCE((SELECT revision FROM runtime.session_source_mutations WHERE session_id=$1),0),$2,'{}')", &[&SESSION, &f.handoff.snapshot_json]).map_err(|error| error.to_string())?;
         tx.execute("UPDATE runtime.checkpoints SET wait_handoff_json=$2 WHERE checkpoint_id=$1", &[&f.checkpoint.checkpoint_id,&serde_json::to_string(&f.handoff).unwrap()]).map_err(|error| error.to_string())?;
         tx.batch_execute("DROP TABLE runtime.subagent_job_bindings; DELETE FROM runtime.schema_migrations WHERE version>=25;").map_err(|error| error.to_string())?;
         tx.commit().map_err(|error| error.to_string())
@@ -730,7 +727,7 @@ fn usage_migration_facts(f: &Fixture) -> Vec<String> {
             "SELECT row_to_json(s)::text FROM runtime.session_runtime_snapshots s ORDER BY session_id",
             "SELECT row_to_json(s)::text FROM runtime.session_source_checkpoints s ORDER BY session_id",
             "SELECT row_to_json(s)::text FROM runtime.checkpoints s ORDER BY checkpoint_id",
-            "SELECT row_to_json(s)::text FROM public.app_core_sessionevent s ORDER BY session_id,sequence",
+            "SELECT row_to_json(s)::text FROM public.app_core_sessionevent s WHERE payload->>'type'<>'model_request_started' ORDER BY session_id,sequence",
             "SELECT row_to_json(s)::text FROM runtime.session_message_history_entries s ORDER BY session_id,record_id",
             "SELECT row_to_json(s)::text FROM runtime.session_message_history_heads s ORDER BY session_id,position",
         ] {
@@ -809,10 +806,11 @@ fn postgres_input_usage_anchor_upgrade_preserves_sealed_receipts_and_all_snapsho
     upgraded.with_client(|db| {
         let row = db.query_one("SELECT updated_at_ms FROM runtime.session_runtime_snapshots WHERE session_id=$1", &[&SESSION]).map_err(|error| error.to_string())?;
         assert_eq!(row.get::<_,i64>(0), 73);
-        let source_before: serde_json::Value = before.iter().map(|raw| serde_json::from_str::<serde_json::Value>(raw).unwrap()).find(|value| value.get("source_sequence").is_some()).unwrap();
+        let mut source_before: serde_json::Value = before.iter().map(|raw| serde_json::from_str::<serde_json::Value>(raw).unwrap()).find(|value| value.get("source_sequence").is_some()).unwrap();
         let source_after: String = db.query_one("SELECT row_to_json(s)::text FROM runtime.session_source_checkpoints s WHERE session_id=$1", &[&SESSION]).map_err(|error| error.to_string())?.get(0);
         let mut source_after: serde_json::Value = serde_json::from_str(&source_after).unwrap();
         source_after["snapshot_json"] = source_before["snapshot_json"].clone();
+        assert!(source_before.as_object_mut().unwrap().remove("observations_json").is_some());
         assert_eq!(source_after, source_before);
         Ok(())
     }).unwrap();
@@ -1242,6 +1240,7 @@ fn postgres_completion_delivery_upgrade_preserves_records_and_accepts_core_obser
     let _guard = TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
     let mut f = fixture();
     append(&mut f).unwrap();
+    let public_events = hydrated_events(&f);
     f.store
         .with_client(|db| {
             super::retained_instance_tests::downgrade_to_eight(db);
@@ -1258,12 +1257,21 @@ fn postgres_completion_delivery_upgrade_preserves_records_and_accepts_core_obser
     ).map_err(|error| error.to_string())).unwrap();
     let before = legacy_retained_rows(&f);
     let upgraded = PostgresRuntimeStore::new(&test_url()).unwrap();
-    assert_eq!(observation_versions(&f), (1..=26).collect::<Vec<_>>());
+    assert_eq!(observation_versions(&f), (1..=27).collect::<Vec<_>>());
     assert_eq!(legacy_retained_rows(&f), before);
-    upgraded.with_client(|db| db.execute(
-        "INSERT INTO runtime.model_observation_contents VALUES($1,$2,'required_completion_delivery','{}',2,1)",
-        &[&SESSION, &format!("sha256:{}", "a".repeat(64))]
-    ).map(|_| ()).map_err(|error| error.to_string())).unwrap();
+    assert_eq!(hydrated_events(&f), public_events);
+    upgraded
+        .with_client(|db| {
+            assert!(db
+                .query_one(
+                    "SELECT to_regclass('runtime.model_observation_contents') IS NULL",
+                    &[],
+                )
+                .map_err(|error| error.to_string())?
+                .get::<_, bool>(0));
+            Ok(())
+        })
+        .unwrap();
     let after = retained_rows(&f);
     let _reopened = PostgresRuntimeStore::new(&test_url()).unwrap();
     assert_eq!(retained_rows(&f), after);
@@ -1302,7 +1310,7 @@ fn postgres_current_schema_reopen_retains_sealed_wait_handoff() {
     append(&mut f).unwrap();
     let before = retained_rows(&f);
     let reopened = PostgresRuntimeStore::new(&test_url()).unwrap();
-    assert_eq!(observation_versions(&f), (1..=26).collect::<Vec<_>>());
+    assert_eq!(observation_versions(&f), (1..=27).collect::<Vec<_>>());
     assert_eq!(retained_rows(&f), before);
     assert_eq!(
         reopened
@@ -1328,6 +1336,10 @@ fn retained_rows(f: &Fixture) -> std::collections::BTreeMap<String, String> {
 
 fn legacy_retained_rows(f: &Fixture) -> std::collections::BTreeMap<String, String> {
     let mut rows = retained_rows(f);
+    rows.remove("runtime.model_observation_contents");
+    rows.remove("runtime.model_observation_manifests");
+    rows.remove("runtime.session_source_mutations");
+    rows.remove("public.app_core_sessionevent");
     rows.remove("runtime.session_message_history_entries");
     rows.remove("runtime.session_message_history_heads");
     if let Some(bindings) = rows.remove("runtime.subagent_job_bindings") {
@@ -1529,19 +1541,14 @@ fn seed_retained_observations(f: &Fixture) {
         let record = session_record(RUN, SESSION, 9 + index as u64, SessionRecordType::ModelRequestStarted, payload, crate::now_ms().unwrap());
         log.append_session_records_with_runtime_job_lease_blocking(RUN, &[record], &f.fence).unwrap();
     }
-    assert_eq!(
-        count(
-            f,
-            "SELECT COUNT(DISTINCT kind) FROM runtime.model_observation_contents"
-        ),
-        5
-    );
-    assert!(
-        count(
-            f,
-            "SELECT COUNT(*) FROM runtime.model_observation_manifests WHERE parent_digest IS NOT NULL"
-        ) > 0
-    );
+    let events = hydrated_events(f);
+    let kinds = events
+        .iter()
+        .filter_map(|wire| wire["payload"]["observations"].as_array())
+        .flatten()
+        .filter_map(|observation| observation["kind"].as_str())
+        .collect::<std::collections::HashSet<_>>();
+    assert_eq!(kinds.len(), 5);
 }
 
 #[test]
@@ -1579,13 +1586,6 @@ fn postgres_current_schema_reopens_observations_and_checkpoint_owners() {
         )
         .append_session_records_with_runtime_job_lease_blocking(RUN, &[record], &f.fence)
         .unwrap();
-    assert_eq!(
-        count(
-            &f,
-            "SELECT COUNT(*) FROM runtime.model_observation_contents WHERE kind='input_uptake'"
-        ),
-        1
-    );
     PostgresRuntimeStore::new(&test_url()).unwrap();
     assert_eq!(
         hydrated_events(&f).last().unwrap()["payload"]["observations"][0]["inputIds"],
@@ -1614,14 +1614,6 @@ fn postgres_current_schema_rejects_unsupported_versions_and_drift_without_writes
         (
             "DELETE FROM runtime.schema_migrations WHERE version=2",
             "schema version mismatch",
-        ),
-        (
-            "ALTER TABLE runtime.model_observation_contents DROP CONSTRAINT model_observation_contents_kind_check; ALTER TABLE runtime.model_observation_contents ADD CONSTRAINT model_observation_contents_kind_check CHECK(kind<>'unknown')",
-            "model observation kind constraint mismatch",
-        ),
-        (
-            "ALTER TABLE runtime.model_observation_contents DROP CONSTRAINT model_observation_contents_kind_check",
-            "model observation kind constraint mismatch",
         ),
         (
             "CREATE TABLE runtime.unknown_observation_shape(id text)",

@@ -89,11 +89,20 @@ tombstoned original request cannot reappear through later compaction replay.
 Ordinary new turns reuse a source-bound working state. Desktop keeps the binding
 in its existing active read cache, including the validation generation; eviction,
 source replacement or an independently changed SQLite state requires cold recovery.
-PostgreSQL retains one bounded source checkpoint and the latest verified model
-observation references per Session. Its source sequence, mutation revision and
-contiguous append receipts bind that checkpoint to the canonical log. Canonical
-or CAS mutation invalidates reuse; normal appends advance the verified references
-without recursively loading historical manifest ancestors.
+PostgreSQL binds its bounded Session checkpoint to the canonical log by source
+sequence and mutation revision. Runtime caches the latest verified model
+observations at that source. On a cache miss, it reads the current ordered
+observation epoch. Ordinary appends store only changed positions or moves from
+the previous observation view. A committed compaction resets the main request
+base. The compaction request itself has a standalone view. Historical queries
+start at the recorded base and return the original expanded observation values.
+
+Workspace upgrades the API and Runtime together. Drain active Runs before the
+upgrade. Runtime migrates old inline and content-addressed observations in a
+transaction and removes the old tables only after it validates the retained
+events. A failed upgrade rolls back the event rewrites. The new API reads the
+dispatch proof on the committed event. A coordinated downgrade requires data
+in the older stored format.
 
 Compaction reads older original user requests only after pressure requires a
 plan, under the existing replay budget. Original input anchors, complete tool

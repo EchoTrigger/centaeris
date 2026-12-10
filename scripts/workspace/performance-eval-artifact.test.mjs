@@ -59,20 +59,18 @@ test("cache-prefix evidence rejects malformed boundaries, aliases and provider c
 const hashes = Object.fromEntries(postgresSources.map((source) => [source, "0".repeat(64)]));
 function fixture() {
   return {
-    schema: "centaeris.performance_repair_pg_gate.v1", status: "passed",
+    schema: "centaeris.performance_repair_pg_gate.v2", status: "passed",
     suite: "postgres_store::integration_tests", exitCode: 0, passedTests: 7, failedTests: 0,
     completedAt: "2026-08-31T00:00:00.000Z", sourceHashes: { ...hashes },
     measurement: {
-      gate: "postgres_manifest_database_growth",
+      gate: "postgres_ordered_observation_database_growth",
       measurement: "actual_postgres_rows_and_payload_bytes_excludes_indexes_mvcc_relation_overhead",
       workload: "early_runtime_context_replaced_and_two_tail_observations_appended_per_round",
       curve: [20, 81, 512, 2046].map((rounds) => ({
-        rounds, observationCount: rounds * 2 + 3, manifestNodes: rounds,
-        manifestRefs: rounds * 3 + 2, uniqueContents: rounds * 3 + 2,
-        manifestBytes: rounds * 150, contentBytes: (rounds * 3 + 2) * 100,
-        eventRootBytes: rounds * 120, commitPayloadBytes: rounds * 50,
-        commitRows: rounds, physicalRows: rounds * 6 + 2,
-        physicalPayloadBytes: rounds * 620 + 200,
+        rounds, observationCount: rounds * 2 + 3, observationChanges: rounds * 3 + 2,
+        eventRows: rounds, eventPayloadBytes: rounds * 500, commitPayloadBytes: rounds * 50,
+        commitRows: rounds, physicalRows: rounds * 2,
+        physicalPayloadBytes: rounds * 550,
       })),
     },
   };
@@ -86,7 +84,7 @@ test("captured PostgreSQL evidence rejects missing, mislabeled, stale or inconsi
     (value) => { value.measurement.curve = false; },
     (value) => { value.measurement.curve = []; },
     (value) => { value.measurement.curve.pop(); },
-    (value) => { delete value.measurement.curve[0].contentBytes; },
+    (value) => { delete value.measurement.curve[0].eventPayloadBytes; },
     (value) => { value.measurement.measurement = "unmeasured_fixture"; },
     (value) => { value.measurement.workload = "different_workload"; },
     (value) => { value.measurement.gate = "unknown_gate"; },
@@ -99,12 +97,12 @@ test("captured PostgreSQL evidence rejects missing, mislabeled, stale or inconsi
     (value) => { value.exitCode = 1; },
     (value) => { value.sourceHashes[postgresSources[0]] = "1".repeat(64); },
     (value) => { delete value.sourceHashes[postgresSources[0]]; },
-    (value) => { value.measurement.curve[0].contentBytes = -1; },
-    (value) => { value.measurement.curve[0].contentBytes = 1.5; },
-    (value) => { value.measurement.curve[0].contentBytes = Number.MAX_SAFE_INTEGER + 1; },
+    (value) => { value.measurement.curve[0].eventPayloadBytes = -1; },
+    (value) => { value.measurement.curve[0].eventPayloadBytes = 1.5; },
+    (value) => { value.measurement.curve[0].eventPayloadBytes = Number.MAX_SAFE_INTEGER + 1; },
     (value) => { value.measurement.curve[0].physicalPayloadBytes += 1; },
     (value) => { value.measurement.curve[0].physicalRows += 1; },
-    (value) => { value.measurement.curve[0].manifestRefs += 1; },
+    (value) => { value.measurement.curve[0].observationChanges += 1; },
     (value) => { value.measurement.curve[0].extra = 1; },
     (value) => { value.extra = true; },
   ];

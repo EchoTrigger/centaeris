@@ -10,7 +10,7 @@ import argparse
 
 import json
 import inspect
-from workload import command_facts, agents_manifest_facts
+from workload import command_facts, agents_observation_facts, observation_views, read_observation_rows
 
 from pathlib import Path
 
@@ -85,7 +85,7 @@ def main():
 
         raise SystemExit("file must be a safe relative workspace path")
 
-    code=inspect.getsource(command_facts)+'\n'+inspect.getsource(agents_manifest_facts)+'\n'+'''
+    code='\n'.join(inspect.getsource(f) for f in (command_facts,read_observation_rows,observation_views,agents_observation_facts))+'\n'+'''
 
 import json
 
@@ -94,6 +94,7 @@ from django.conf import settings
 from django.db import connection
 
 from app_core.models import AgentRun, AgentRunEnvironmentRelease, SessionEvent
+from app_core.session_payload import decode_session_payload
 
 assert settings.DATABASES['default']['NAME']=='retained_acceptance'
 
@@ -121,11 +122,8 @@ if run.prompt=='ACCEPTANCE_HISTORY':
 elif run.prompt=='ACCEPTANCE_LONG_RUN':
  workload_observation=command_facts(records,'acceptance-long-',1000)
  with connection.cursor() as c:
-  c.execute('SELECT manifest_digest,manifest_json FROM runtime.model_observation_manifests WHERE session_id=%s',[run.session_id])
-  manifests=c.fetchall()
-  c.execute('SELECT content_digest,content_json FROM runtime.model_observation_contents WHERE session_id=%s AND kind=%s',[run.session_id,'message'])
-  contents=c.fetchall()
- workload_observation['agentsInstructions']=agents_manifest_facts(records,manifests,contents,'Keep all acceptance commands bounded.\\n')
+  rows=read_observation_rows(c,run.session_id,records[-1].sequence)
+ workload_observation['agentsInstructions']=agents_observation_facts(records,rows,'Keep all acceptance commands bounded.\\n',decode_session_payload)
 
 release=AgentRunEnvironmentRelease.objects.get(agent_run=run)
 

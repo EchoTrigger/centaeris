@@ -188,6 +188,7 @@ fn postgres_subagent_binding_backfills_historical_work_packet_and_rejects_lineag
         &[&job.job_id, &replay.job_id],
     )
     .unwrap();
+    super::super::schema::restore_legacy_observation_fixture(&mut db);
     db.batch_execute(
         "DROP TABLE runtime.subagent_job_bindings; DELETE FROM runtime.schema_migrations WHERE version=26;",
     ).unwrap();

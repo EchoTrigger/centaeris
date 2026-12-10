@@ -4418,20 +4418,34 @@ fn exercise_model_request_storage(include_growth: bool) {
         )
         .expect("load stored requests");
     assert_eq!(raw_requests.len(), 2);
-    assert!(raw_requests.iter().all(|row| {
-        let payload = row.get::<_, String>(0);
-        !payload.contains("stable secret prompt")
-            && payload.contains("manifestDigest")
-            && !payload.contains("contentDigest")
-    }));
-    let content_count = audit
-        .query_one(
-            "SELECT COUNT(*) FROM runtime.model_observation_contents WHERE session_id=$1",
-            &[&session_id],
-        )
-        .expect("count unique observation contents")
-        .get::<_, i64>(0);
-    assert_eq!(content_count, 3);
+    let stored_requests = raw_requests
+        .iter()
+        .map(|row| serde_json::from_str::<serde_json::Value>(&row.get::<_, String>(0)).unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        stored_requests[0]["payload"]["observations"]["baseSequence"],
+        3
+    );
+    assert_eq!(
+        stored_requests[1]["payload"]["observations"]["baseSequence"],
+        3
+    );
+    assert!(stored_requests[0]["payload"]["observations"]["changes"]
+        .as_str()
+        .unwrap()
+        .contains("stable secret prompt"));
+    assert!(!stored_requests[1]["payload"]["observations"]["changes"]
+        .as_str()
+        .unwrap()
+        .contains("stable secret prompt"));
+    let mut foreign_base = stored_requests[0].clone();
+    foreign_base["sessionId"] = serde_json::json!("session_other");
+    assert!(super::runtime::hydrate_session_wire_values(
+        &mut audit,
+        std::slice::from_mut(&mut foreign_base),
+    )
+    .expect_err("a full observation base cannot transfer to another Session")
+    .contains("digest mismatch"));
     let session_rows = audit
         .query_one(
             "SELECT COUNT(*) FROM public.app_core_sessionevent WHERE session_id=$1",
@@ -4447,20 +4461,9 @@ fn exercise_model_request_storage(include_growth: bool) {
         .expect("count commit rows")
         .get::<_, i64>(0);
     assert_eq!((session_rows, commit_rows), (4, 4));
-    assert_eq!(
-        audit
-            .query_one(
-                "SELECT COUNT(*) FROM runtime.model_observation_manifests WHERE session_id=$1",
-                &[&session_id],
-            )
-            .expect("count manifest nodes")
-            .get::<_, i64>(0),
-        2
-    );
 
-    // Compare the real two-pass recovery reader with the original fully hydrated
-    // record path at the same fixed watermark. These are the four committed
-    // start/input/request facts above, including two distinct CAS-backed roots.
+    // Compare the real two-pass recovery reader with the fully expanded records
+    // at the fixed high-water mark.
     let mut full_wires = audit
         .query(
             "SELECT payload::text FROM public.app_core_sessionevent WHERE session_id=$1 AND sequence<=4 ORDER BY sequence",
@@ -4508,72 +4511,122 @@ fn exercise_model_request_storage(include_growth: bool) {
             agent_run_id,
             &turn,
         );
+        let third = request(5, "historical-cas-request", "corrupt-final-body");
+        runtime
+            .block_on(
+                session_log.append_session_records(agent_run_id, std::slice::from_ref(&third)),
+            )
+            .unwrap();
+        super::schema::restore_legacy_observation_fixture(&mut audit);
         let mut historical = second.event.payload["observations"].clone();
         historical[1]["message"]["messageId"] = serde_json::json!(&legacy_id);
-        audit
-            .execute(
-                "UPDATE public.app_core_sessionevent SET payload=jsonb_set(payload, \
-             '{payload,observations}', $2::text::jsonb) WHERE session_id=$1 AND sequence=4",
-                &[&session_id, &historical.to_string()],
+        audit.execute(
+            "UPDATE public.app_core_sessionevent SET payload=jsonb_set(payload, '{payload,observations}', $2::text::jsonb)
+             WHERE session_id=$1 AND sequence=4",
+            &[&session_id, &historical.to_string()],
+        ).expect("seed the released inline format alongside a CAS request");
+        let before = audit
+            .query(
+                "SELECT payload::text FROM public.app_core_sessionevent ORDER BY sequence",
+                &[],
             )
-            .expect("restore historical inline storage shape");
-        let restored = crate::load_recovery_session_state(&store, session_id, 4)
-            .expect("recover from inline observations");
+            .unwrap()
+            .iter()
+            .map(|row| row.get::<_, String>(0))
+            .collect::<Vec<_>>();
+        audit.execute(
+            "UPDATE runtime.model_observation_contents SET content_bytes=content_bytes+1 WHERE session_id=$1 AND content_json::jsonb#>>'{message,messageId}'='corrupt-final-body'",
+            &[&session_id],
+        ).unwrap();
+        assert!(PostgresRuntimeStore::new(&url).is_err());
+        assert_eq!(
+            audit
+                .query_one("SELECT MAX(version) FROM runtime.schema_migrations", &[])
+                .unwrap()
+                .get::<_, i64>(0),
+            26
+        );
+        assert_eq!(
+            audit
+                .query(
+                    "SELECT payload::text FROM public.app_core_sessionevent ORDER BY sequence",
+                    &[],
+                )
+                .unwrap()
+                .iter()
+                .map(|row| row.get::<_, String>(0))
+                .collect::<Vec<_>>(),
+            before
+        );
+        audit.execute(
+            "UPDATE runtime.model_observation_contents SET content_bytes=content_bytes-1 WHERE session_id=$1 AND content_json::jsonb#>>'{message,messageId}'='corrupt-final-body'",
+            &[&session_id],
+        ).unwrap();
+
+        let cold = PostgresRuntimeStore::new(&url).expect("migrate released CAS and inline data");
+        let restored = crate::load_recovery_session_state(&cold, session_id, 5)
+            .expect("recover ordered observations from both historical formats");
         assert!(restored
             .snapshot
             .messages
             .iter()
             .all(|message| message.message_id != legacy_id));
-        let raw: String = audit.query_one(
-            "SELECT (payload#>'{payload,observations}')::text FROM public.app_core_sessionevent \
-             WHERE session_id=$1 AND sequence=4",
+        let mut actual = audit.query(
+            "SELECT payload::text FROM public.app_core_sessionevent WHERE session_id=$1 AND sequence >= 3 ORDER BY sequence",
             &[&session_id],
-        ).expect("read unchanged inline historical evidence").get(0);
+        ).unwrap().iter().map(|row| serde_json::from_str::<serde_json::Value>(&row.get::<_,String>(0)).unwrap()).collect::<Vec<_>>();
+        assert_eq!(actual[0]["payload"]["observations"]["baseSequence"], 3);
+        assert_eq!(actual[1]["payload"]["observations"]["baseSequence"], 3);
+        super::runtime::hydrate_session_wire_values(&mut audit, &mut actual).unwrap();
         assert_eq!(
-            serde_json::from_str::<serde_json::Value>(&raw).unwrap(),
-            historical
+            centaeris_core::session::parse_wire_record(&actual[0])
+                .unwrap()
+                .event,
+            first.event
         );
-
-        let cold = PostgresRuntimeStore::new(&url).expect("restart Postgres store");
+        assert_eq!(actual[1]["payload"]["observations"], historical);
+        assert_eq!(
+            actual[1]["payload"]["requestOnlyMessageIds"],
+            serde_json::json!([legacy_id])
+        );
+        let retired = audit
+            .query_one(
+                "SELECT to_regclass('runtime.model_observation_manifests') IS NULL
+             AND to_regclass('runtime.model_observation_contents') IS NULL",
+                &[],
+            )
+            .unwrap()
+            .get::<_, bool>(0);
+        assert!(retired);
         let cold_log = cold.session_log(
             "workspace_model_request".to_string(),
             session_id.to_string(),
             "dedup".to_string(),
         );
-        let next = request(5, "request_3", "context_3");
+        let next = request(6, "request_4", "context_4");
         runtime
             .block_on(cold_log.append_session_records(agent_run_id, std::slice::from_ref(&next)))
-            .expect("cold append starts a new CAS chain after the inline request");
-        let parent: Option<String> = audit
-            .query_one(
-                "SELECT m.parent_digest FROM runtime.model_observation_manifests m \
-             JOIN public.app_core_sessionevent e ON m.session_id=e.session_id \
-             AND m.manifest_digest=e.payload#>>'{payload,observations,manifestDigest}' \
-             WHERE e.session_id=$1 AND e.sequence=5",
-                &[&session_id],
-            )
-            .expect("load fresh manifest parent")
-            .get(0);
-        assert_eq!(parent, None);
+            .expect("append against the upgraded epoch");
+        let base: String = audit.query_one(
+            "SELECT payload#>>'{payload,observations,baseSequence}' FROM public.app_core_sessionevent
+             WHERE session_id=$1 AND sequence=6",
+            &[&session_id],
+        ).unwrap().get(0);
+        assert_eq!(base, "3");
         return;
     }
 
-    // Real append/UNNEST/CAS/hydration growth, excluding the two fixtures above.
     let storage_totals = |audit: &mut Client| {
         let row = audit.query_one(
-            "SELECT (SELECT COUNT(*) FROM runtime.model_observation_manifests WHERE session_id=$1),(SELECT COALESCE(SUM(jsonb_array_length(manifest_json::jsonb->'changes')),0)::bigint FROM runtime.model_observation_manifests WHERE session_id=$1),(SELECT COALESCE(SUM(manifest_bytes),0)::bigint FROM runtime.model_observation_manifests WHERE session_id=$1),(SELECT COUNT(*) FROM runtime.model_observation_contents WHERE session_id=$1),(SELECT COALESCE(SUM(content_bytes),0)::bigint FROM runtime.model_observation_contents WHERE session_id=$1),(SELECT COALESCE(SUM(octet_length(payload::text)),0)::bigint FROM public.app_core_sessionevent WHERE session_id=$1 AND payload->>'type'='model_request_started'),(SELECT COALESCE(SUM(octet_length(payload_json)),0)::bigint FROM runtime.runtime_events WHERE session_id=$1 AND event_type='session_record_committed' AND payload_json::jsonb->>'sessionRecordType'='model_request_started'),(SELECT COUNT(*) FROM runtime.runtime_events WHERE session_id=$1 AND event_type='session_record_committed' AND payload_json::jsonb->>'sessionRecordType'='model_request_started')",
+            "SELECT
+             (SELECT COUNT(*) FROM public.app_core_sessionevent WHERE session_id=$1 AND payload->>'type'='model_request_started'),
+             (SELECT COALESCE(SUM(jsonb_array_length((payload#>>'{payload,observations,changes}')::jsonb)),0)::bigint FROM public.app_core_sessionevent WHERE session_id=$1 AND payload->>'type'='model_request_started'),
+             (SELECT COALESCE(SUM(octet_length(payload::text)),0)::bigint FROM public.app_core_sessionevent WHERE session_id=$1 AND payload->>'type'='model_request_started'),
+             (SELECT COALESCE(SUM(octet_length(payload_json)),0)::bigint FROM runtime.runtime_events WHERE session_id=$1 AND event_type='session_record_committed' AND payload_json::jsonb->>'sessionRecordType'='model_request_started'),
+             (SELECT COUNT(*) FROM runtime.runtime_events WHERE session_id=$1 AND event_type='session_record_committed' AND payload_json::jsonb->>'sessionRecordType'='model_request_started')",
             &[&session_id],
         ).expect("measure stored observation payloads");
-        [
-            row.get::<_, i64>(0),
-            row.get(1),
-            row.get(2),
-            row.get(3),
-            row.get(4),
-            row.get(5),
-            row.get(6),
-            row.get(7),
-        ]
+        std::array::from_fn::<i64, 5, _>(|index| row.get(index))
     };
     let baseline = storage_totals(&mut audit);
     let mut observations = vec![
@@ -4606,18 +4659,16 @@ fn exercise_model_request_storage(include_growth: bool) {
             .expect("append growth request");
         if [20, 81, 512, 2046].contains(&round) {
             let measured = storage_totals(&mut audit);
-            let values = std::array::from_fn::<_, 8, _>(|index| measured[index] - baseline[index]);
+            let values = std::array::from_fn::<_, 5, _>(|index| measured[index] - baseline[index]);
             assert_eq!(values[0], round as i64);
             assert_eq!(values[1], (3 * round + 2) as i64);
-            assert_eq!(values[3], (3 * round + 2) as i64);
-            assert_eq!(values[7], round as i64);
+            assert_eq!(values[4], round as i64);
             curve.push(
                 serde_json::json!({"rounds": round, "observationCount": observations.len(),
-                "manifestNodes": values[0], "manifestRefs": values[1], "manifestBytes": values[2],
-                "uniqueContents": values[3], "contentBytes": values[4], "eventRootBytes": values[5],
-                "commitPayloadBytes": values[6], "commitRows": values[7],
-                "physicalRows": values[0] + values[3] + 2 * values[7],
-                "physicalPayloadBytes": values[2] + values[4] + values[5] + values[6]}),
+                "eventRows": values[0], "observationChanges": values[1], "eventPayloadBytes": values[2],
+                "commitPayloadBytes": values[3], "commitRows": values[4],
+                "physicalRows": values[0] + values[4],
+                "physicalPayloadBytes": values[2] + values[3]}),
             );
         }
     }
@@ -4630,39 +4681,44 @@ fn exercise_model_request_storage(include_growth: bool) {
     println!(
         "RUNTIME_01_ARTIFACT {}",
         serde_json::json!({
-            "gate": "postgres_manifest_database_growth", "measurement": "actual_postgres_rows_and_payload_bytes_excludes_indexes_mvcc_relation_overhead",
+            "gate": "postgres_ordered_observation_database_growth", "measurement": "actual_postgres_rows_and_payload_bytes_excludes_indexes_mvcc_relation_overhead",
             "workload": "early_runtime_context_replaced_and_two_tail_observations_appended_per_round", "curve": curve,
         })
     );
     let stored_root = audit.query_one(
-        "SELECT payload::text FROM public.app_core_sessionevent WHERE session_id=$1 AND payload->>'type'='model_request_started' ORDER BY sequence DESC LIMIT 1", &[&session_id],
-    ).expect("read last compact root").get::<_, String>(0);
+        "SELECT payload::text FROM public.app_core_sessionevent WHERE session_id=$1 AND payload->>'type'='model_request_started' ORDER BY sequence DESC LIMIT 1",
+        &[&session_id],
+    ).unwrap().get::<_, String>(0);
     let mut other_wire: serde_json::Value = serde_json::from_str(&stored_root).unwrap();
     other_wire["sessionId"] = serde_json::json!("session_other");
     assert!(super::runtime::hydrate_session_wire_values(
         &mut audit,
         std::slice::from_mut(&mut other_wire)
     )
-    .expect_err("cross-session manifest must fail")
-    .contains("missing"));
-    let root: serde_json::Value = serde_json::from_str(&stored_root).unwrap();
-    let digest = root["payload"]["observations"]["manifestDigest"]
-        .as_str()
-        .unwrap();
-    let original = audit.query_one("SELECT manifest_json,manifest_bytes FROM runtime.model_observation_manifests WHERE session_id=$1 AND manifest_digest=$2", &[&session_id, &digest]).unwrap();
-    audit.execute("UPDATE runtime.model_observation_manifests SET manifest_json='{}',manifest_bytes=2 WHERE session_id=$1 AND manifest_digest=$2", &[&session_id, &digest]).unwrap();
+    .is_err());
+    audit.execute(
+        "UPDATE public.app_core_sessionevent SET payload=jsonb_set(payload, '{payload,observations,changes}', '\"[]\"')
+         WHERE session_id=$1 AND sequence=2050",
+        &[&session_id],
+    ).unwrap();
     assert!(runtime
         .block_on(session_log.append_session_records(agent_run_id, std::slice::from_ref(&latest)))
-        .expect_err("tampered manifest must fail")
+        .expect_err("tampered ordered observation must fail")
         .contains("digest mismatch"));
-    audit.execute("UPDATE runtime.model_observation_manifests SET manifest_json=$3,manifest_bytes=$4 WHERE session_id=$1 AND manifest_digest=$2", &[&session_id, &digest, &original.get::<_, String>(0), &original.get::<_, i64>(1)]).unwrap();
-    let content_digest = audit.query_one("SELECT content_digest FROM runtime.model_observation_contents WHERE session_id=$1 AND kind='system_prompt' ORDER BY first_seen_at_ms DESC LIMIT 1", &[&session_id]).unwrap().get::<_, String>(0);
-    audit.execute("DELETE FROM runtime.model_observation_contents WHERE session_id=$1 AND content_digest=$2", &[&session_id, &content_digest]).unwrap();
-    let next = request(2051, "after-missing-content", "unused");
+    audit.execute(
+        "UPDATE public.app_core_sessionevent SET payload=$2::text::jsonb WHERE session_id=$1 AND sequence=2050",
+        &[&session_id, &stored_root],
+    ).unwrap();
+    audit.execute(
+        "UPDATE public.app_core_sessionevent SET payload=jsonb_set(payload, '{payload,observations,changes}', '\"[]\"')
+         WHERE session_id=$1 AND sequence=3",
+        &[&session_id],
+    ).unwrap();
+    let next = request(2051, "after-tampered-base", "unused");
     assert!(runtime
         .block_on(session_log.append_session_records(agent_run_id, &[next]))
-        .expect_err("new append must not silently heal missing content")
-        .contains("incomplete"));
+        .expect_err("append must reject a corrupt predecessor")
+        .contains("digest mismatch"));
 
     store
         .delete_session_data(session_id)
@@ -4670,20 +4726,10 @@ fn exercise_model_request_storage(include_growth: bool) {
     assert_eq!(
         audit
             .query_one(
-                "SELECT COUNT(*) FROM runtime.model_observation_contents WHERE session_id=$1",
+                "SELECT COUNT(*) FROM runtime.runtime_events WHERE session_id=$1",
                 &[&session_id],
             )
-            .expect("count deleted contents")
-            .get::<_, i64>(0),
-        0
-    );
-    assert_eq!(
-        audit
-            .query_one(
-                "SELECT COUNT(*) FROM runtime.model_observation_manifests WHERE session_id=$1",
-                &[&session_id],
-            )
-            .expect("count deleted manifests")
+            .unwrap()
             .get::<_, i64>(0),
         0
     );

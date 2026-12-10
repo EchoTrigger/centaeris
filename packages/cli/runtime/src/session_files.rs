@@ -71,7 +71,6 @@ impl SessionFiles {
 
     pub fn diagnostics(&self) -> Result<Vec<SessionFileDiagnostic>, String> {
         let _guard = lock_session_files()?;
-        message_log::cleanup_orphan_observation_content_directories(&self.sessions_dir)?;
         let (_, mut diagnostics) = self.load_all_isolated()?;
         diagnostics.sort_by(|left, right| {
             left.code
@@ -409,17 +408,33 @@ impl SessionFiles {
         let mut items = Vec::new();
         let mut diagnostics = Vec::new();
         for path in session_log_file_paths(self.sessions_dir.as_path())? {
-            match self.load_path(path.as_path()) {
-                Ok(item) => items.push(item),
-                Err(error) => push_session_diagnostic(
-                    &mut diagnostics,
+            let result = self.load_path(&path);
+            let retained_sidecar =
+                fs::symlink_metadata(path.with_extension("observations")).is_ok();
+            let issue = match result {
+                Ok(item) => {
+                    items.push(item);
+                    retained_sidecar.then_some((
+                        "session_observation_migration_incomplete",
+                        "legacy model observation files could not be retired".to_string(),
+                    ))
+                }
+                Err(error) if retained_sidecar => Some((
                     "session_file_invalid",
+                    format!("legacy model observation migration did not complete: {error}"),
+                )),
+                Err(error) => Some(("session_file_invalid", error)),
+            };
+            if let Some((code, message)) = issue {
+                push_session_diagnostic(
+                    &mut diagnostics,
+                    code,
                     path.file_stem()
                         .and_then(|value| value.to_str())
                         .map(ToOwned::to_owned),
                     path.to_string_lossy().replace('\\', "/"),
-                    error,
-                ),
+                    message,
+                );
             }
         }
         let mut session_ids = HashSet::new();

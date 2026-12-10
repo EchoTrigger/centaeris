@@ -105,7 +105,7 @@ fn initialize(conn: &mut Connection, root: &Path) -> Result<(), String> {
     tx.commit().map_err(|e| e.to_string())
 }
 
-/// Called under the source write lock, before any source or CAS mutation.
+/// Called under the source write lock, before any source mutation.
 pub(crate) fn mark_dirty(path: &Path, run_ids: &[&str]) -> Result<(), String> {
     // Standalone message-log fixtures are not SessionFiles catalogs.
     let Some(root) = path.ancestors().nth(4).filter(|p| {
