@@ -1,7 +1,7 @@
 //! Adapts canonical Session event order to the shared observation codec.
 
 use centaeris_core::runtime::canonical_json;
-use centaeris_session_persistence::ObservationLog;
+use centaeris_core::session::observation_log::ObservationLog;
 use postgres::fallible_iterator::FallibleIterator;
 use postgres::types::ToSql;
 use postgres::GenericClient;

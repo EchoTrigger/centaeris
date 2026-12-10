@@ -71,8 +71,7 @@ class SourceLayoutTests(unittest.TestCase):
         workspace = tomllib.loads((ROOT / "Cargo.toml").read_text())["workspace"]
         self.assertTrue({"packages/workspace/runtime", "packages/workspace/executor"}.issubset(workspace["members"]))
         for name, folder in (("centaeris-core", "core"), ("centaeris-model-catalog", "model-catalog"),
-                             ("centaeris-mcp", "mcp"), ("centaeris-runtime-sqlite", "sqlite"),
-                             ("centaeris-session-persistence", "session-persistence")):
+                             ("centaeris-mcp", "mcp"), ("centaeris-runtime-sqlite", "sqlite")):
             dependency = workspace["dependencies"][name]
             self.assertEqual(dependency["path"], "packages/" + folder)
             self.assertFalse({"git", "rev", "branch"}.intersection(dependency))

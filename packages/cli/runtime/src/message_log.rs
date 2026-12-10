@@ -3,6 +3,7 @@ use centaeris_core::model::ToolCallEnvelope;
 use centaeris_core::runtime::contracts::current_timestamp_ms;
 use centaeris_core::runtime::event::RuntimeEventProjection;
 use centaeris_core::runtime::ModelRequestStartedV1;
+use centaeris_core::session::observation_log::ObservationLog;
 use centaeris_core::session::supplement::DurableTurnSupplement;
 use centaeris_core::session::transcript::{
     parse_transcript_projection_source_envelope, parse_transcript_rebuild_ledger_fact,
@@ -17,7 +18,6 @@ use centaeris_core::session::{
     SessionLogRecord, SessionManifestV1, SessionMetadataV1, SessionRecordType,
 };
 use centaeris_core::tool::layer::ToolExecutionResult;
-use centaeris_session_persistence::ObservationLog;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};

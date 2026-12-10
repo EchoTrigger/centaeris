@@ -5,7 +5,7 @@ use super::{
     read_state, validate_session_log_path,
 };
 use crate::atomic_file::sync_parent_directory;
-use centaeris_session_persistence::ObservationLog;
+use centaeris_core::session::observation_log::ObservationLog;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashSet};

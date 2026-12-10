@@ -12,7 +12,6 @@ COPY packages/model-catalog packages/model-catalog
 COPY packages/model-http packages/model-http
 COPY packages/mcp packages/mcp
 COPY packages/sqlite packages/sqlite
-COPY packages/session-persistence packages/session-persistence
 COPY packages/workspace/executor packages/workspace/executor
 COPY packages/workspace/runtime packages/workspace/runtime
 COPY packages/workspace/api/app_core/contracts packages/workspace/api/app_core/contracts

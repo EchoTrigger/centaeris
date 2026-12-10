@@ -1,4 +1,6 @@
-use centaeris_core::runtime::canonical_json;
+//! Ordered model observation encoding for Session persistence.
+
+use crate::runtime::canonical_json;
 use serde::de::value::MapDeserializer;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;

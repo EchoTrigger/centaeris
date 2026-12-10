@@ -4,7 +4,6 @@ members = [
   "packages/core",
   "packages/mcp",
   "packages/sqlite",
-  "packages/session-persistence",
   "packages/agent",
   "packages/cli",
   "packages/cli/runtime",
@@ -13,7 +12,7 @@ members = [
   "packages/workspace/runtime",
   "packages/workspace/executor",
 ]
-default-members = ["packages/core", "packages/mcp", "packages/sqlite", "packages/session-persistence", "packages/agent", "packages/cli", "packages/cli/runtime", "packages/model-catalog", "packages/model-http"]
+default-members = ["packages/core", "packages/mcp", "packages/sqlite", "packages/agent", "packages/cli", "packages/cli/runtime", "packages/model-catalog", "packages/model-http"]
 
 [workspace.package]
 version = "0.1.0"
@@ -92,9 +91,6 @@ path = "packages/mcp"
 [workspace.dependencies.centaeris-cli-runtime]
 path = "packages/cli/runtime"
 default-features = false
-
-[workspace.dependencies.centaeris-session-persistence]
-path = "packages/session-persistence"
 
 [workspace.dependencies.centaeris-runtime-sqlite]
 path = "packages/sqlite"
