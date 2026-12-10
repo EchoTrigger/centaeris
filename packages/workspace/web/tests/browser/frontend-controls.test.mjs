@@ -91,6 +91,15 @@ test("shared controls retain Web composer proportions, floating menus, draft and
         await waitFor(() => evaluate("!document.querySelector('[role=menu]')"), "choice closes only the model menu");
         await click(".workspaceComposerThinking button");
         await waitFor(() => evaluate("Boolean(document.querySelector('[role=menu]'))"), "separate effort menu");
+        const effortOption = '[role=menuitemradio][aria-checked="true"]';
+        const effortFill = await evaluate(`getComputedStyle(document.querySelector(${JSON.stringify(effortOption)})).backgroundColor`);
+        const effortPoint = await evaluate(`(() => {
+          const r = document.querySelector(${JSON.stringify(effortOption)}).getBoundingClientRect();
+          return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+        })()`);
+        await send("Input.dispatchMouseEvent", { type: "mouseMoved", ...effortPoint });
+        await waitFor(() => evaluate(`getComputedStyle(document.querySelector(${JSON.stringify(effortOption)})).backgroundColor !== ${JSON.stringify(effortFill)}`), "hover fills the selected effort option");
+        assert.equal(await evaluate(`getComputedStyle(document.querySelector(${JSON.stringify(effortOption)})).outlineStyle`), "none");
         await press("Escape");
         await waitFor(() => evaluate("document.activeElement === document.querySelector('.workspaceComposerThinking button')"), "focus returns to effort trigger");
         assert.deepEqual(await evaluate("frontendControlsFixture.choices"), ["b"]);

@@ -893,7 +893,6 @@ button.activityOperationSummary:hover { color: var(--on-surface); }
 }
 .workspaceSettingsNav { display: flex; min-height: 0; flex: 0 0 var(--workspace-sidebar-width); flex-direction: column; overflow: hidden; padding: calc((var(--workspace-header-height) - var(--navigation-row-height)) / 2) 10px 20px; }
 .workspaceSettingsNav a { display: flex; min-height: var(--navigation-row-height); align-items: center; gap: 8px; border-radius: 6px; color: var(--on-surface); padding: 0 8px; font-size: var(--navigation-font-size); font-weight: var(--navigation-font-weight); text-decoration: none; }
-.workspaceSettingsNav a[aria-current="page"] { font-weight: var(--navigation-selected-weight); }
 .workspaceSettingsNav svg { width: var(--navigation-icon-size); height: var(--navigation-icon-size); stroke-width: var(--navigation-icon-stroke); flex: none; color: var(--process-text); }
 .workspaceSettingsNav .workspaceSettingsBack { flex: none; color: var(--process-text); white-space: nowrap; }
 .workspaceSettingsSections { min-height: 0; flex: 1; margin-top: calc((var(--workspace-header-height) - var(--navigation-row-height)) / 2 + 8px); overflow-y: auto; scrollbar-gutter: stable; }
@@ -1446,7 +1445,6 @@ button.activityOperationSummary:hover { color: var(--on-surface); }
 .workspaceComposerPickerPanel { position:relative; inset:auto;  background:var(--surface-raised); }
 .workspaceComposerPickerTrigger { border:0; background:transparent; font:inherit; }
 .workspaceComposerPickerTrigger:disabled { cursor:default; opacity:.55; }
-.workspaceComposerPickerPanel button[data-highlighted] { outline: 1px solid var(--outline); outline-offset: -1px; }
 
 /* Pending questions stay directly above the ordinary composer. */
 .workspaceComposerDock { min-width: 0; }
