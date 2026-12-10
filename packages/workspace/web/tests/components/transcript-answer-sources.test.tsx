@@ -5,6 +5,7 @@ import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { configureApi } from "../../src/api";
 import { changeLanguage } from "../../src/i18n";
 import { TranscriptBlockList } from "../../src/chat/TranscriptBlockList";
+import { CitationLocationPicker } from "../../src/chat/CitationLocationPicker";
 import type { CitationLocator } from "../../src/chat/citationDetail";
 import type { TranscriptBlock } from "../../src/chat/transcriptContract";
 import { createTranscriptViewStore } from "../../src/chat/transcriptViewStore";
@@ -21,7 +22,7 @@ beforeEach(async () => {
 afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
 
 const reference = (id: string, call = "shared-call") => ({
-  citationId: `citation:${id}`, inputRef: "library:document", displayName: `${id}.docx`,
+  citationId: `citation:${id}`, inputRef: `library:${id}`, displayName: `${id}.docx`,
   sourceToolCallId: call, sourceUrl: `/api/citations/citation:${id}`,
 });
 
@@ -52,7 +53,7 @@ function chat(sessionId: string, blocks: TranscriptBlock[], hasOlder = false, av
     onLoadOlderHistory={async () => {}} answerPreviewAvailable={available} onShowCitation={show} /> };
 }
 
-test("verified rows load on expansion, retain locator and origin, and survive another row's failure", async () => {
+test("answer attachments are listed without disclosure and retain verified positions through a retry", async () => {
   const first = reference("Cedar");
   const second = reference("Maple");
   const mismatch = reference("Different-run");
@@ -71,17 +72,17 @@ test("verified rows load on expansion, retain locator and origin, and survive an
   vi.stubGlobal("fetch", requests);
   const fixture = chat("session", [user, tool, answer(), hiddenTool]);
   render(fixture.view);
-  const disclosure = await screen.findByRole("button", { name: "Consulted materials", expanded: false });
-  expect(screen.getByText("Final answer").compareDocumentPosition(disclosure) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-  expect(requests).toHaveBeenCalledTimes(1);
+  const attachments = await screen.findByRole("region", { name: "Attachments" });
+  expect(screen.getByText("Final answer").compareDocumentPosition(attachments) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  expect(screen.queryByRole("button", { name: "Attachments" })).toBeNull();
   const userInteraction = userEvent.setup();
-  await userInteraction.click(disclosure);
   const row = await screen.findByRole("button", { name: "Cedar.docx", description: "Operations · Page 1 · Lines 5–7" });
-  await screen.findByText("Material unavailable");
+  const unavailable = await screen.findByRole("button", { name: "Maple.docx", description: "Material unavailable" });
+  expect((unavailable as HTMLButtonElement).disabled).toBe(true);
   expect(requests).toHaveBeenCalledTimes(3);
   expect(screen.queryByText("Different-run.docx")).toBeNull();
   await userInteraction.click(row);
-  expect(fixture.show).toHaveBeenCalledWith(first, { elementId: row.id }, expect.objectContaining({ previewUrl: `${first.sourceUrl}/preview` }));
+  expect(fixture.show).toHaveBeenCalledWith(first, { elementId: row.id }, expect.objectContaining({ previewUrl: `${first.sourceUrl}/preview` }), [first]);
   expect(fixture.show.mock.calls[0][2]).not.toHaveProperty("downloadUrl");
 
   mapleAvailable = true;
@@ -89,6 +90,61 @@ test("verified rows load on expansion, retain locator and origin, and survive an
   await screen.findByRole("button", { name: "Maple.docx", description: "Operations · Pages 3–4" });
   expect(screen.getByRole("button", { name: /Cedar\.docx/ })).toBe(row);
   expect(requests).toHaveBeenCalledTimes(4);
+});
+
+test("answer cards use the first verified location per version, not per citation or filename", async () => {
+  const first = reference("Guide");
+  const next = { ...reference("second-location"), inputRef: first.inputRef, displayName: first.displayName };
+  const later = { ...reference("third-location"), inputRef: first.inputRef, displayName: first.displayName };
+  const otherVersion = { ...reference("second-version"), displayName: first.displayName };
+  const requests = vi.fn(async (input: string) => {
+    const { pathname } = new URL(input);
+    if (pathname.endsWith("transcript/citations")) return Response.json({ sessionId: "session", bindings: [
+      { sourceSequence: "2", sourceToolCallId: first.sourceToolCallId, snapshot: runSnapshot("session", "run", [first, next, later, otherVersion]) },
+    ] });
+    if (pathname === next.sourceUrl) return detailResponse(next, { pageStart: 2, pageEnd: 2 });
+    if (pathname === otherVersion.sourceUrl) return detailResponse(otherVersion, { pageStart: 1, pageEnd: 1 });
+    return Response.json({ error: "citation_not_found" }, { status: 404 });
+  });
+  vi.stubGlobal("fetch", requests);
+  const fixture = chat("session", [user, tool, answer()]);
+  render(fixture.view);
+  const row = await screen.findByRole("button", { name: "Guide.docx", description: "Operations · Page 2" });
+  await screen.findByRole("button", { name: "Guide.docx", description: "Operations · Page 1" });
+  expect(screen.getAllByRole("button", { name: "Guide.docx" })).toHaveLength(2);
+  expect(requests).toHaveBeenCalledTimes(4);
+  await userEvent.click(row);
+  expect(fixture.show).toHaveBeenCalledWith(next, { elementId: row.id }, expect.objectContaining({ previewUrl: `${next.sourceUrl}/preview` }), [first, next, later]);
+});
+
+test("the original preview lists each verified location once and can retry a missing location", async () => {
+  const first = reference("Guide");
+  const peer = (id: string) => ({ ...reference(id), inputRef: first.inputRef, displayName: first.displayName });
+  const duplicate = peer("duplicate");
+  const next = peer("next");
+  const retry = peer("retry");
+  const locator = { pageStart: 1, pageEnd: 1 };
+  let available = false;
+  vi.stubGlobal("fetch", vi.fn(async (input: string) => {
+    const { pathname } = new URL(input);
+    if (pathname === duplicate.sourceUrl) return detailResponse(duplicate, { pageEnd: 1, pageStart: 1 });
+    if (pathname === next.sourceUrl) return detailResponse(next, { startLine: 9, endLine: 12 });
+    if (pathname === retry.sourceUrl && available) return detailResponse(retry, { pageStart: 3, pageEnd: 4 });
+    return Response.json({ error: "citation_not_found" }, { status: 404 });
+  }));
+  const change = vi.fn();
+  render(<CitationLocationPicker currentId={first.citationId} onChange={change} navigation={{
+    citations: [first, duplicate, next, retry], allowDownload: false,
+    initial: { citation: first, detail: { displayName: first.displayName, originLabel: "Operations", locator, previewUrl: `${first.sourceUrl}/preview` } },
+  }} />);
+  const picker = screen.getByRole("combobox", { name: "Citation location" });
+  await screen.findByRole("option", { name: "Lines 9–12" });
+  expect(screen.getAllByRole("option").map(option => option.textContent)).toEqual(["Page 1", "Lines 9–12"]);
+  await userEvent.selectOptions(picker, next.citationId);
+  expect(change).toHaveBeenCalledWith(next);
+  available = true;
+  await userEvent.click(await screen.findByRole("button", { name: "Retry" }));
+  await screen.findByRole("option", { name: "Pages 3–4" });
 });
 
 test("a leading partial answer uses its committed run and cancels detail reads when changing sessions", async () => {
@@ -106,15 +162,15 @@ test("a leading partial answer uses its committed run and cancels detail reads w
   });
   vi.stubGlobal("fetch", requests);
   const view = render(chat("without-run", [answer(null)], true).view);
-  expect(screen.queryByRole("button", { name: "Consulted materials" })).toBeNull();
+  expect(screen.queryByRole("region", { name: "Attachments" })).toBeNull();
   expect(requests).not.toHaveBeenCalled();
   view.rerender(chat("partial", [answer()], true).view);
-  await userEvent.click(await screen.findByRole("button", { name: "Consulted materials" }));
+  await screen.findByRole("region", { name: "Attachments" });
   await waitFor(() => expect(outstanding?.aborted).toBe(false));
   view.rerender(chat("another", [answer()], true, false).view);
   expect(outstanding?.aborted).toBe(true);
   await act(async () => finish(detailResponse(row, { startLine: 3, endLine: 3 })));
-  expect(screen.queryByRole("button", { name: "Consulted materials" })).toBeNull();
+  expect(screen.queryByRole("region", { name: "Attachments" })).toBeNull();
   expect(requests).toHaveBeenCalledTimes(2);
 });
 
@@ -122,14 +178,16 @@ test("a failed partial-run snapshot can be retried without reopening the convers
   const row = reference("Older", "older-call");
   const path = "https://example.test/api/sessions/partial/agent-runs/run/citations";
   const requests = vi.fn().mockResolvedValueOnce(Response.json({ error: "internal_error" }, { status: 500 }))
-    .mockResolvedValueOnce(Response.json(runSnapshot("partial", "run", [row])));
+    .mockResolvedValueOnce(Response.json(runSnapshot("partial", "run", [row])))
+    .mockResolvedValueOnce(detailResponse(row, { startLine: 3, endLine: 3 }));
   vi.stubGlobal("fetch", requests);
   render(chat("partial", [answer()], true).view);
 
   const retry = await screen.findByRole("button", { name: "Retry" });
-  expect(screen.queryByRole("button", { name: "Consulted materials" })).toBeNull();
+  expect(screen.queryByRole("region", { name: "Attachments" })).toBeNull();
   await userEvent.click(retry);
-  await screen.findByRole("button", { name: "Consulted materials", expanded: false });
+  await screen.findByRole("region", { name: "Attachments" });
+  await screen.findByRole("button", { name: "Older.docx", description: "Operations · Line 3" });
   expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
-  expect(requests.mock.calls.map(([input]) => input)).toEqual([path, path]);
+  expect(requests.mock.calls.map(([input]) => input)).toEqual([path, path, `https://example.test${row.sourceUrl}`]);
 });

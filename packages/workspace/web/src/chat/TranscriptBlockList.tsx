@@ -683,8 +683,9 @@ export const TranscriptBlockList = memo(function TranscriptBlockList({
                 response={turnLive ? <TranscriptLiveTail live={turnLive} mode="text" /> : null}
                 startedAtMs={isPending || (runKey && runKey === pendingRunKey) ? pendingStartedAt : submitted?.startedAtMs ?? time?.startedAtMs ?? (isLast ? startedAtMs : undefined)} completedAtMs={isPending ? pendingUserMessage?.completedAtMs : turnCompletedAt}>
               </WorkProgress> : null}
-              {turn.answerIds.map((blockId) => <TranscriptBlockRow store={store} blockId={blockId} searchQuery={blockId === targetBlockId ? targetQuery : undefined} key={blockId} />)}
-              {showAnswerCitation && answerCitations.length ? <TranscriptAnswerSources citations={answerCitations} onShowCitation={showAnswerCitation} /> : null}
+              {turn.answerIds.map((blockId) => <TranscriptBlockRow store={store} blockId={blockId} searchQuery={blockId === targetBlockId ? targetQuery : undefined} key={blockId}
+                answerAttachments={blockId === answerId && showAnswerCitation && answerCitations.length
+                  ? <TranscriptAnswerSources citations={answerCitations} onShowCitation={showAnswerCitation} /> : undefined} />)}
               {time?.artifacts.length ? <div className="workspaceArtifactInline" aria-label={t("agentRunRow.generatedFiles")}>
                 {time.artifacts.map((artifact) => <FileLinkCard key={artifact.artifactRef} id={`artifact:${artifact.artifactRef}`} filename={artifact.filename} href={artifact.downloadUrl} onClick={onShowArtifact ? (event) => {
                     event.preventDefault();

@@ -1344,10 +1344,21 @@ export function AppPageContent({ initialSession = null, dockContainer = null, do
     setFilePreviewOpen(true);
   }
 
-  async function showCitation(citation, origin, loadedDetail) {
+  function showCitation(citation, origin, loadedDetail, locations) {
     if (!sessionId) return;
     transcriptRef.current?.preserveReadingPosition(origin.elementId);
     setFilePreviewOpen(true);
+    const navigation = locations?.length > 1 ? { citations: locations, allowDownload: !loadedDetail } : null;
+    return loadCitationPreview(citation, origin, loadedDetail, navigation);
+  }
+
+  function selectCitationLocation(citation) {
+    const navigation = contextPanel.citationNavigation;
+    if (!navigation?.citations.includes(citation)) return;
+    void loadCitationPreview(citation, contextPanel.origin, undefined, navigation, true);
+  }
+
+  async function loadCitationPreview(citation, origin, loadedDetail, navigation, switching = false) {
     const requestId = previewRequestIdRef.current + 1;
     previewRequestIdRef.current = requestId;
     citationPreviewRequestRef.current?.abort();
@@ -1356,15 +1367,13 @@ export function AppPageContent({ initialSession = null, dockContainer = null, do
     const isCurrent = () => !controller.signal.aborted && previewRequestIdRef.current === requestId
       && activeSessionIdRef.current === sessionId;
     const displayName = loadedDetail?.displayName ?? citation.displayName;
-    setContextPanel({
-      mode: "filePreview",
-      citationId: citation.citationId,
-      displayName,
-      origin,
-      status: "loading",
-    });
+    const identity = { mode: "filePreview", citationId: citation.citationId, displayName, origin };
+    let citationNavigation = navigation;
+    setContextPanel({ ...identity, citationNavigation: switching ? navigation : null, status: "loading" });
     try {
-      const detail = loadedDetail ?? await readCitationDetail(citation, controller.signal, { includeDownload: true });
+      const allowDownload = navigation?.allowDownload ?? !loadedDetail;
+      const detail = loadedDetail ?? await readCitationDetail(citation, controller.signal, { includeDownload: allowDownload });
+      if (navigation && !switching) citationNavigation = { ...navigation, initial: { citation, detail } };
       const previewResponse = await apiResponse(detail.previewUrl, { signal: controller.signal, cache: "no-store" });
       const contentType = (previewResponse.headers.get("Content-Type") || "").split(";", 1)[0].trim().toLowerCase();
       let preview;
@@ -1390,12 +1399,11 @@ export function AppPageContent({ initialSession = null, dockContainer = null, do
         return;
       }
       setContextPanel({
-        mode: "filePreview",
-        citationId: citation.citationId,
-        origin,
+        ...identity,
+        citationNavigation,
         status: "ready",
         ...detail,
-        downloadUrl: loadedDetail ? undefined : detail.downloadUrl,
+        downloadUrl: allowDownload ? detail.downloadUrl : undefined,
         preview,
         objectUrl: preview.objectUrl || "",
       });
@@ -1410,10 +1418,8 @@ export function AppPageContent({ initialSession = null, dockContainer = null, do
             ? t("appRoute.theReferenceFileIsMissingDeletedOrInaccessible")
             : t("appRoute.unableToLoadTheReferenceFile");
       setContextPanel({
-        mode: "filePreview",
-        citationId: citation.citationId,
-        displayName,
-        origin,
+        ...identity,
+        citationNavigation,
         status: "error",
         error: message,
       });
@@ -1736,6 +1742,7 @@ export function AppPageContent({ initialSession = null, dockContainer = null, do
         open={filePreviewOpen}
         browserWidthPx={browserPanelWidthPx}
         onBrowserWidthChange={updateBrowserPanelWidth}
+        onCitationLocationChange={selectCitationLocation}
         onClose={closeFilePreview}
       /> : null}
       <ConfirmDialog

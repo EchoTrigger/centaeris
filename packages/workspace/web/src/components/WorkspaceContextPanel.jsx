@@ -5,6 +5,7 @@ import { useId, useLayoutEffect, useRef, useState } from "react";
 import { apiUrl } from "../api";
 import { DocumentPreview } from "./DocumentPreview";
 import { TextFilePreview } from "./TextFilePreview";
+import { CitationLocationPicker } from "../chat/CitationLocationPicker";
 import { AgentGridMark } from "../chat/SessionSubagentPresentation";
 import { SessionSubagentPreview } from "../chat/SessionSubagentPreview";
 
@@ -19,13 +20,20 @@ export function WorkspacePreviewToggle({ panelId, open, onToggle, ref }) {
   );
 }
 
-function PreviewPanel({ panel, subagentsRevision, browserWidthPx, onBrowserWidthChange, onClose }) {
+function PreviewPanel({ panel, subagentsRevision, browserWidthPx, onBrowserWidthChange, onCitationLocationChange, onClose }) {
   const { t } = useTranslation();
   const isSubagent = panel.mode === "subagentPreview";
   const tabId = useId();
   const contentId = useId();
   const dragRef = useRef(null);
   const handleRef = useRef(null);
+  const previewBodyRef = useRef(null);
+  useLayoutEffect(() => {
+    if (panel.status !== "ready" || !panel.citationId || panel.preview.kind !== "text") return;
+    const body = previewBodyRef.current;
+    const mark = body?.querySelector(".documentTextPreview > pre > mark");
+    if (mark) body.scrollTop += mark.getBoundingClientRect().top - body.getBoundingClientRect().top - 16;
+  }, [panel]);
   const [geometry, setGeometry] = useState({ width: browserWidthPx ?? 270, min: 270, max: 270 });
   useLayoutEffect(() => {
     const panel = handleRef.current.parentElement;
@@ -109,12 +117,15 @@ function PreviewPanel({ panel, subagentsRevision, browserWidthPx, onBrowserWidth
         </div>
       </header>
       <div className="filePreviewLayout" id={contentId} role="tabpanel" aria-labelledby={tabId} tabIndex={0}>
+        {panel.citationNavigation && onCitationLocationChange ? <CitationLocationPicker
+          key={`${panel.origin.elementId}:${panel.citationNavigation.citations[0].citationId}`} navigation={panel.citationNavigation}
+          currentId={panel.citationId} onChange={onCitationLocationChange} /> : null}
         {isSubagent ? <SessionSubagentPreview key={`${panel.sessionId}:${panel.agent.runtimeJobId}`}
           sessionId={panel.sessionId} agent={panel.agent} revision={subagentsRevision} /> : null}
         {panel.status === "loading" ? <div className="filePreviewState">{t("workspaceContextPanel.loadingReferenceFile")}</div> : null}
         {panel.status === "error" ? <div className="filePreviewState isError" role="alert">{panel.error}</div> : null}
         {panel.status === "ready" ? (
-          <div className="filePreviewBody">
+          <div className="filePreviewBody" ref={previewBodyRef}>
             {panel.preview.kind === "text" ? <TextFilePreview content={panel.preview.content} contentType={panel.preview.contentType} title={panel.displayName} locator={panel.locator} renderMarkdown={!panel.locator} /> : null}
             {panel.preview.kind === "pdf" ? <iframe src={panel.preview.src} title={panel.displayName} /> : null}
             {panel.preview.kind === "office" ? <DocumentPreview src={panel.preview.src} title={panel.displayName} /> : null}
@@ -129,10 +140,11 @@ function PreviewPanel({ panel, subagentsRevision, browserWidthPx, onBrowserWidth
   );
 }
 
-export function WorkspaceContextPanel({ id, panel, open, subagentsRevision = "0", browserWidthPx, onBrowserWidthChange, onClose }) {
+export function WorkspaceContextPanel({ id, panel, open, subagentsRevision = "0", browserWidthPx, onBrowserWidthChange, onCitationLocationChange = undefined, onClose }) {
   const { t } = useTranslation();
   return <aside id={id} className="workspaceContextPanel workspaceFilePreviewPanel" aria-label={t(panel.mode === "subagentPreview" ? "sessionSubagent.conversations" : "workspaceContextPanel.filePreview")}
     inert={!open} aria-hidden={!open}>
-    {panel.mode === "filePreview" || panel.mode === "subagentPreview" ? <PreviewPanel panel={panel} subagentsRevision={subagentsRevision} browserWidthPx={browserWidthPx} onBrowserWidthChange={onBrowserWidthChange} onClose={onClose} /> : null}
+    {panel.mode === "filePreview" || panel.mode === "subagentPreview" ? <PreviewPanel panel={panel} subagentsRevision={subagentsRevision} browserWidthPx={browserWidthPx}
+      onBrowserWidthChange={onBrowserWidthChange} onCitationLocationChange={onCitationLocationChange} onClose={onClose} /> : null}
   </aside>;
 }

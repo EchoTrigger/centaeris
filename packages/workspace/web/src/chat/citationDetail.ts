@@ -16,7 +16,14 @@ export type CitationDetail = Readonly<{
   previewUrl: string;
 }>;
 
-export type ShowCitation = (citation: CitationSummary, origin: { elementId: string }, detail?: CitationDetail) => void;
+export type ShowCitation = (citation: CitationSummary, origin: { elementId: string }, detail?: CitationDetail,
+  locations?: readonly CitationSummary[]) => void;
+
+export type CitationNavigation = Readonly<{
+  citations: readonly CitationSummary[];
+  initial?: { citation: CitationSummary; detail: CitationDetail };
+  allowDownload: boolean;
+}>;
 
 function isRange(start: unknown, end: unknown, minimum = 1) {
   return typeof start === "number" && typeof end === "number"

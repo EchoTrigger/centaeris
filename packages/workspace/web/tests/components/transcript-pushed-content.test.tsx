@@ -37,15 +37,17 @@ for (const delivery of ['content', 'execution_file']) test(`material ${delivery}
     previewTruncated: false, sourceEventId: 'call-event' });
   read.mockResolvedValue({ content: output, startOffset: '0', endOffset: byteLength, hasMore: false });
   const citation = { citationId: 'citation:report', inputRef: 'library:report', displayName: 'Report', sourceToolCallId: 'call', sourceUrl: '/api/citations/citation:report' };
+  const later = { ...citation, citationId: 'citation:later', sourceUrl: '/api/citations/citation:later' };
   const onShowCitation = vi.fn();
   render(<TranscriptToolGroupCard store={store} blockIds={['material']} toolOperations={toolOperations}
-    citations={new Map(delivery === 'content' ? [['3', { agentRunId: 'run', citations: [citation] }]] : [])} onShowCitation={onShowCitation} />);
+    citations={new Map(delivery === 'content' ? [['3', { agentRunId: 'run', citations: [citation, later] }]] : [])} onShowCitation={onShowCitation} />);
   const heading = delivery === 'execution_file' ? /materialTool.executionFileReady/ : /toolGroup.read.completed/;
+  expect(screen.queryByRole('button', { name: 'Report' })).toBeNull();
   await user.click(screen.getByRole('button', { name: heading }));
   await waitFor(() => expect(screen.getByText(output)).toBeTruthy());
   if (delivery === 'content') {
     await user.click(screen.getByRole('button', { name: 'Report' }));
-    expect(onShowCitation).toHaveBeenCalledWith(citation, expect.anything());
+    expect(onShowCitation).toHaveBeenCalledWith(citation, expect.anything(), undefined, [citation, later]);
   } else {
     expect(screen.queryByText('transcriptBlockContent.toolSources')).toBeNull();
     expect(screen.getByText(output).textContent).toContain('/workspace/inputs/report.zip');
