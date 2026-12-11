@@ -118,6 +118,43 @@ class WorkspaceSnapshotGcTests(TestCase):
         )
         return output.getvalue()
 
+    def test_purged_session_retires_an_unlinked_native_upload(self):
+        import json
+        import sys
+        from .models import WorkspaceSnapshotObject, WorkspaceSnapshotUpload
+        from .workspace_directory import RECEIPT_SCHEMA
+        from .workspace_snapshot_publication import collect_key
+
+        if sys.platform != "linux" or os.geteuid() != 0:
+            self.skipTest("requires trusted root-owned Linux paths")
+        native = self.root / "native"
+        version = native / "pool-1" / ("a" * 32)
+        version.mkdir(parents=True)
+        receipt = json.dumps({"schema": RECEIPT_SCHEMA, "pool": "pool-1",
+            "version": version.name, "expandedSizeBytes": 1, "fileCount": 1}).encode()
+        (version / "receipt").write_bytes(receipt)
+        os.utime(version, (self.old.timestamp(), self.old.timestamp()))
+        prefix = f"workspaces/{self.workspace.pk}/sessions/{self.session.pk}/snapshots/1/"
+        key = prefix + hashlib.sha256(receipt).hexdigest() + ".snapshot"
+        final = collect_key(self.session, key, kind="snapshot")
+        WorkspaceSnapshotObject.objects.filter(pk=final.pk).update(
+            state="live", collectedAt=None, registered=True, snapshotEncoding="directoryV1",
+        )
+        temporary = collect_key(self.session, prefix + ".centaeris-immutable-abcdefgh.tmp", kind="temporary")
+        upload = WorkspaceSnapshotUpload.objects.create(
+            id="c" * 32, finalObject=final, temporaryObject=temporary, agent_run=self.run,
+            jobId="finished", leaseOwner="lost", authorizationDigest="sha256:" + "0" * 64,
+            finalPublicationToken=final.publicationToken, temporaryPublicationToken=temporary.publicationToken,
+        )
+        WorkspaceSnapshotUpload.objects.filter(pk=upload.pk).update(updatedAt=self.old)
+        with patch.dict(os.environ, {"CENTAERIS_WORKSPACE_DIRECTORY_ROOT": str(native),
+                                    "CENTAERIS_WORKSPACE_DIRECTORY_POOL": "pool-1"}):
+            self.collect()
+        final.refresh_from_db()
+        self.assertEqual(final.state, "collected")
+        self.assertFalse(version.exists())
+        self.assertFalse(WorkspaceSnapshotUpload.objects.filter(pk=upload.pk).exists())
+
     def test_restarted_gc_settles_a_claim_after_the_media_was_unlinked(self):
         from .storage_gc_retry import claim_storage_key
         from .workspace_snapshot_publication import collect_key

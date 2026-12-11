@@ -22,7 +22,7 @@ from django.db.models import Q
 from django.utils import timezone
 
 from .assets import delete_stored_object_for_gc
-from .models import AgentRun, Session, StorageCleanupRetry, WorkspaceSnapshotObject
+from .models import AgentRun, Session, StorageCleanupRetry, WorkspaceSnapshotObject, WorkspaceSnapshotUpload
 from .storage_gc_retry import claim_storage_key, clean_storage_key
 from . import workspace_observations as protection_observations
 
@@ -126,7 +126,16 @@ def _collect_purged_workspace_snapshot_gc(cutoff, dry_run: bool, *, legacy_files
     for session in sessions.order_by("id").iterator():
         try:
             prefix = _session_prefix(session)
-        except WorkspaceSnapshotGcError as error:
+            if not dry_run and not legacy_files_only and WorkspaceSnapshotUpload.objects.filter(
+                finalObject__session=session, updatedAt__lte=cutoff,
+            ).exists():
+                from .workspace_snapshot_publication import pin_job_ownership, retire_upload_metadata
+                with transaction.atomic():
+                    owner = Session.objects.select_for_update().get(pk=session.pk)
+                    if _owner_reclaimable(owner, session, cutoff):
+                        pin_job_ownership(owner)
+                        retire_upload_metadata(owner, cutoff)
+        except Exception as error:
             report.failures.append(f"session:{session.id}: {error}")
             continue
         keys = (_legacy_file_keys(root, prefix, report) if legacy_files_only
