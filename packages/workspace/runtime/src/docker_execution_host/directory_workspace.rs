@@ -72,7 +72,7 @@ impl Pool {
     }
 }
 
-struct WorkspaceMount {
+pub(super) struct WorkspaceMount {
     path: PathBuf,
     volume: String,
     subpath: String,
@@ -422,6 +422,7 @@ pub(super) fn restore(
             },
         )
         .map_err(|error| error.to_string())?;
+    mount.mark_ready()?;
     mount.finish_restore()
 }
 
@@ -433,12 +434,50 @@ pub(super) fn recover_unfinished_restore(runner: &DockerExecutionHostRunner) -> 
 }
 
 impl WorkspaceMount {
-    fn restore_journal(&self) -> Result<PathBuf, String> {
+    fn sibling_state(&self, kind: &str) -> Result<PathBuf, String> {
         Ok(self
             .path
             .parent()
             .ok_or("workspace_directory_pool_unavailable")?
-            .join(format!(".restore-{}", self.subpath)))
+            .join(format!(".{kind}-{}", self.subpath)))
+    }
+
+    fn restore_journal(&self) -> Result<PathBuf, String> {
+        self.sibling_state("restore")
+    }
+
+    fn inode_identity(&self) -> Result<(u64, u64), String> {
+        let metadata = fs::symlink_metadata(&self.path).map_err(|error| error.to_string())?;
+        if !metadata.is_dir() {
+            return Err("workspace directory identity rejected".into());
+        }
+        Ok((metadata.dev(), metadata.ino()))
+    }
+
+    fn mark_ready(&self) -> Result<(), String> {
+        let ready = self.sibling_state("ready")?;
+        let evidence =
+            serde_json::to_vec(&self.inode_identity()?).map_err(|error| error.to_string())?;
+        if fs::read(&ready).is_ok_and(|stored| stored == evidence) {
+            return Ok(());
+        }
+        let mut file = tempfile::NamedTempFile::new_in(
+            ready
+                .parent()
+                .ok_or("workspace_directory_pool_unavailable")?,
+        )
+        .map_err(|error| error.to_string())?;
+        file.write_all(&evidence)
+            .and_then(|_| file.as_file().sync_all())
+            .map_err(|error| error.to_string())?;
+        file.persist_noclobber(&ready)
+            .map_err(|error| error.error.to_string())?;
+        crate::workspace_directory::sync_parent(&ready).map_err(|error| error.to_string())
+    }
+
+    pub(super) fn complete_portable_restore(&self) -> Result<(), String> {
+        self.mark_ready()?;
+        self.finish_restore()
     }
 
     fn begin_restore(&self) -> Result<(), String> {
@@ -481,6 +520,13 @@ impl WorkspaceMount {
         let metadata = fs::symlink_metadata(&self.path).map_err(|error| error.to_string())?;
         if (metadata.dev(), metadata.ino()) != evidence || !metadata.is_dir() {
             return Err("workspace restore journal identity rejected".into());
+        }
+        let ready = self.sibling_state("ready")?;
+        match fs::remove_file(&ready) {
+            Ok(()) => crate::workspace_directory::sync_parent(&ready)
+                .map_err(|error| error.to_string())?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+            Err(error) => return Err(error.to_string()),
         }
         for entry in fs::read_dir(&self.path).map_err(|error| error.to_string())? {
             let entry = entry.map_err(|error| error.to_string())?;
@@ -593,10 +639,12 @@ pub(crate) fn finish_retirement(id: &str) -> Result<(), String> {
         return Err("workspace_directory_retirement_identity_rejected".into());
     }
     retire_path(&pool.root.join(&relative))?;
-    match fs::remove_file(pool.root.join(format!(".restore-{relative}"))) {
-        Ok(()) => (),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
-        Err(error) => return Err(error.to_string()),
+    for kind in ["ready", "restore"] {
+        match fs::remove_file(pool.root.join(format!(".{kind}-{relative}"))) {
+            Ok(()) => (),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+            Err(error) => return Err(error.to_string()),
+        }
     }
     match fs::remove_file(&journal) {
         Ok(()) => {
@@ -623,4 +671,110 @@ pub(super) fn advertise_for(
         return advertise(request);
     }
     request
+}
+
+pub(super) fn needs_initial_restore(runner: &DockerExecutionHostRunner) -> Result<bool, String> {
+    let Some((_, mount)) = bound_workspace(runner)? else {
+        return Ok(false);
+    };
+    if mount.restore_journal()?.exists() {
+        return Ok(true);
+    }
+    let ready = mount.sibling_state("ready")?;
+    let stored = match fs::read(&ready) {
+        Ok(stored) => stored,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(true),
+        Err(error) => return Err(error.to_string()),
+    };
+    let evidence = mount.inode_identity()?;
+    let observed: (u64, u64) =
+        serde_json::from_slice(&stored).map_err(|_| "workspace readiness identity rejected")?;
+    if evidence != observed {
+        return Err("workspace readiness identity rejected".into());
+    }
+    Ok(false)
+}
+
+pub(super) fn confirm_admission(runner: &DockerExecutionHostRunner) -> Result<(), String> {
+    if let Some((_, mount)) = bound_workspace(runner)? {
+        if mount.restore_journal()?.exists() {
+            return Err("workspace restore is still in progress".into());
+        }
+        mount.mark_ready()?;
+    }
+    Ok(())
+}
+
+pub(super) fn begin_portable_restore(
+    runner: &DockerExecutionHostRunner,
+) -> Result<Option<WorkspaceMount>, String> {
+    let Some((_, mount)) = bound_workspace(runner)? else {
+        return Ok(None);
+    };
+    if fs::read_dir(&mount.path)
+        .map_err(|error| error.to_string())?
+        .next()
+        .is_some()
+    {
+        return Ok(None);
+    }
+    mount.begin_restore()?;
+    Ok(Some(mount))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn interrupted_restore_discards_partial_contents_and_readiness() {
+        let pool = tempfile::tempdir().unwrap();
+        let path = pool.path().join("active-test");
+        fs::create_dir(&path).unwrap();
+        let original = path.metadata().unwrap();
+        let mount = WorkspaceMount {
+            path: path.clone(),
+            volume: "unused".into(),
+            subpath: "active-test".into(),
+            guest_root: "/workspace".into(),
+            owner: TreeOwner {
+                uid: original.uid(),
+                gid: original.gid(),
+            },
+        };
+        mount.begin_restore().unwrap();
+        fs::write(path.join("partially-installed"), b"partial").unwrap();
+        mount.mark_ready().unwrap();
+        assert!(mount.restore_journal().unwrap().is_file());
+        mount.recover_restore().unwrap();
+        assert!(fs::read_dir(&path).unwrap().next().is_none());
+        assert_eq!(path.metadata().unwrap().ino(), original.ino());
+        assert!(!mount.restore_journal().unwrap().exists());
+        assert!(!mount.sibling_state("ready").unwrap().exists());
+    }
+
+    #[test]
+    fn fresh_restore_does_not_claim_a_workspace_with_existing_inputs() {
+        let pool = tempfile::tempdir().unwrap();
+        let path = pool.path().join("active-test");
+        fs::create_dir(&path).unwrap();
+        fs::write(path.join("existing-input"), b"authorized").unwrap();
+        let original = path.metadata().unwrap();
+        let mount = WorkspaceMount {
+            path: path.clone(),
+            volume: "unused".into(),
+            subpath: "active-test".into(),
+            guest_root: "/workspace".into(),
+            owner: TreeOwner {
+                uid: original.uid(),
+                gid: original.gid(),
+            },
+        };
+        assert!(mount.begin_restore().is_err());
+        assert_eq!(
+            fs::read(path.join("existing-input")).unwrap(),
+            b"authorized"
+        );
+        assert!(!mount.restore_journal().unwrap().exists());
+    }
 }

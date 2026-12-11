@@ -1227,13 +1227,29 @@ impl DockerExecutionHostRunner {
         }
     }
 
+    pub(crate) fn needs_workspace_baseline(&self) -> Result<bool, String> {
+        #[cfg(target_os = "linux")]
+        return directory_workspace::needs_initial_restore(self);
+        #[cfg(not(target_os = "linux"))]
+        Ok(false)
+    }
+
+    pub(crate) fn confirm_workspace_admission(&self) -> Result<(), String> {
+        #[cfg(target_os = "linux")]
+        return directory_workspace::confirm_admission(self);
+        #[cfg(not(target_os = "linux"))]
+        Ok(())
+    }
+
     pub(crate) fn restore_session_workspace(
         &self,
         lease: &SessionWorkspaceLease,
         frozen: &SessionWorkspace,
         input_upper_bound_bytes: u64,
     ) -> Result<SessionWorkspaceResolution, SessionWorkspaceApiError> {
-        if self.is_hot_reuse() {
+        if self.is_hot_reuse()
+            && !self.needs_workspace_baseline().map_err(SessionWorkspaceApiError::Unavailable)?
+        {
             return Ok(SessionWorkspaceResolution::RetainedLive);
         }
         let resolution = self.resolve_workspace_restore_baseline(lease, frozen)?;
@@ -1968,6 +1984,8 @@ impl DockerExecutionHostRunner {
             {
                 return Err("snapshot_restore_limit_exceeded".into());
             }
+            #[cfg(target_os = "linux")]
+            let native_stage = directory_workspace::begin_portable_restore(self)?;
             artifact
                 .file
                 .rewind()
@@ -1985,6 +2003,10 @@ impl DockerExecutionHostRunner {
                     &stderr,
                 );
                 return Err("snapshot_restore_failed".into());
+            }
+            #[cfg(target_os = "linux")]
+            if let Some(stage) = native_stage {
+                stage.complete_portable_restore()?;
             }
             Ok(())
         })

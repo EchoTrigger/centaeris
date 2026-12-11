@@ -2653,7 +2653,8 @@ fn execute_agent_run(
     }
     let completing_recovery = completed_projection.is_some();
     let workspace_restore_started = Instant::now();
-    let workspace_resolution = match if docker_execution.is_hot_reuse() {
+    let needs_workspace_baseline = docker_execution.needs_workspace_baseline()?;
+    let workspace_resolution = match if docker_execution.is_hot_reuse() && !needs_workspace_baseline {
         resolve_instance_workspace(true, || unreachable!("hot reuse cannot restore old files"))
     } else if let Some(prepared) = prepared_recovery_restore.as_mut() {
         docker_execution
@@ -2678,7 +2679,7 @@ fn execute_agent_run(
                 )
                 .map(|_| SessionWorkspaceResolution::Download)
         }
-    } else if requires_session_workspace_restore(has_started_fact, completing_recovery) {
+    } else if needs_workspace_baseline || requires_session_workspace_restore(has_started_fact, completing_recovery) {
         docker_execution.restore_session_workspace(
             &workspace_lease,
             &agent_run_start.authorization.session_workspace,
@@ -2720,6 +2721,9 @@ fn execute_agent_run(
             );
         }
     };
+    if workspace_resolution != SessionWorkspaceResolution::Advanced {
+        docker_execution.confirm_workspace_admission()?;
+    }
     let workspace_restore_ms = workspace_restore_started.elapsed().as_millis();
     match completed_projection {
         Some(projection) => {
