@@ -456,6 +456,83 @@ pub(super) fn recover_unfinished_restore(runner: &DockerExecutionHostRunner) -> 
     Ok(())
 }
 
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RestoreJournal {
+    inode: (u64, u64),
+    existing: BTreeMap<PathBuf, bool>,
+}
+
+fn record_existing(
+    directory: &Path,
+    prefix: &Path,
+    existing: &mut BTreeMap<PathBuf, bool>,
+) -> std::io::Result<()> {
+    for entry in fs::read_dir(directory)? {
+        let entry = entry?;
+        if existing.len() >= MAX_NODES as usize {
+            return Err(std::io::Error::other(
+                "workspace restore journal exceeds node budget",
+            ));
+        }
+        let relative = prefix.join(entry.file_name());
+        if relative.components().count() > 64
+            || relative.as_os_str().as_encoded_bytes().len() > 4096
+        {
+            return Err(std::io::Error::other(
+                "workspace restore journal path exceeds its budget",
+            ));
+        }
+        let directory = entry.file_type()?.is_dir();
+        existing.insert(relative.clone(), directory);
+        if directory {
+            record_existing(&entry.path(), &relative, existing)?;
+        }
+    }
+    Ok(())
+}
+
+fn discard_partial_restore(
+    directory: &Path,
+    prefix: &Path,
+    existing: &BTreeMap<PathBuf, bool>,
+) -> std::io::Result<()> {
+    let mut changed = false;
+    for entry in fs::read_dir(directory)? {
+        let entry = entry?;
+        let relative = prefix.join(entry.file_name());
+        if relative.components().count() > 64
+            || relative.as_os_str().as_encoded_bytes().len() > 4096
+        {
+            return Err(std::io::Error::other(
+                "workspace restore journal path exceeds its budget",
+            ));
+        }
+        let is_directory = entry.file_type()?.is_dir();
+        match existing.get(&relative) {
+            Some(expected) if *expected != is_directory => {
+                return Err(std::io::Error::other(
+                    "existing workspace node changed during restore",
+                ));
+            }
+            Some(true) => discard_partial_restore(&entry.path(), &relative, existing)?,
+            Some(false) => (),
+            None => {
+                if is_directory {
+                    fs::remove_dir_all(entry.path())?;
+                } else {
+                    fs::remove_file(entry.path())?;
+                }
+                changed = true;
+            }
+        }
+    }
+    if changed {
+        crate::workspace_directory::sync_parent(&directory.join("restore"))?;
+    }
+    Ok(())
+}
+
 impl WorkspaceMount {
     fn sibling_state(&self, kind: &str) -> Result<PathBuf, String> {
         Ok(self
@@ -511,7 +588,21 @@ impl WorkspaceMount {
         {
             return Err("workspace reflink restore requires a fresh writable tree".into());
         }
-        let metadata = fs::symlink_metadata(&self.path).map_err(|error| error.to_string())?;
+        self.install_restore_journal(BTreeMap::new())
+    }
+
+    fn begin_portable_restore(&self) -> Result<(), String> {
+        let mut existing = BTreeMap::new();
+        record_existing(&self.path, Path::new(""), &mut existing)
+            .map_err(|error| error.to_string())?;
+        self.install_restore_journal(existing)
+    }
+
+    fn install_restore_journal(&self, existing: BTreeMap<PathBuf, bool>) -> Result<(), String> {
+        let evidence = RestoreJournal {
+            inode: self.inode_identity()?,
+            existing,
+        };
         let journal = self.restore_journal()?;
         let mut pending = tempfile::NamedTempFile::new_in(
             journal
@@ -519,8 +610,7 @@ impl WorkspaceMount {
                 .ok_or("workspace_directory_pool_unavailable")?,
         )
         .map_err(|error| error.to_string())?;
-        serde_json::to_writer(&mut pending, &(metadata.dev(), metadata.ino()))
-            .map_err(|error| error.to_string())?;
+        serde_json::to_writer(&mut pending, &evidence).map_err(|error| error.to_string())?;
         pending
             .as_file()
             .sync_all()
@@ -538,10 +628,10 @@ impl WorkspaceMount {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             Err(error) => return Err(error.to_string()),
         };
-        let evidence: (u64, u64) = serde_json::from_slice(&prior)
+        let evidence: RestoreJournal = serde_json::from_slice(&prior)
             .map_err(|_| "workspace restore journal identity rejected")?;
         let metadata = fs::symlink_metadata(&self.path).map_err(|error| error.to_string())?;
-        if (metadata.dev(), metadata.ino()) != evidence || !metadata.is_dir() {
+        if (metadata.dev(), metadata.ino()) != evidence.inode || !metadata.is_dir() {
             return Err("workspace restore journal identity rejected".into());
         }
         let ready = self.sibling_state("ready")?;
@@ -551,19 +641,7 @@ impl WorkspaceMount {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
             Err(error) => return Err(error.to_string()),
         }
-        for entry in fs::read_dir(&self.path).map_err(|error| error.to_string())? {
-            let entry = entry.map_err(|error| error.to_string())?;
-            if entry
-                .file_type()
-                .map_err(|error| error.to_string())?
-                .is_dir()
-            {
-                fs::remove_dir_all(entry.path()).map_err(|error| error.to_string())?;
-            } else {
-                fs::remove_file(entry.path()).map_err(|error| error.to_string())?;
-            }
-        }
-        crate::workspace_directory::sync_parent(&self.path.join("recovery"))
+        discard_partial_restore(&self.path, Path::new(""), &evidence.existing)
             .map_err(|error| error.to_string())?;
         self.finish_restore()
     }
@@ -734,14 +812,7 @@ pub(super) fn begin_portable_restore(
     let Some((_, mount)) = bound_workspace(runner)? else {
         return Ok(None);
     };
-    if fs::read_dir(&mount.path)
-        .map_err(|error| error.to_string())?
-        .next()
-        .is_some()
-    {
-        return Ok(None);
-    }
-    mount.begin_restore()?;
+    mount.begin_portable_restore()?;
     Ok(Some(mount))
 }
 
@@ -798,6 +869,35 @@ mod tests {
             fs::read(path.join("existing-input")).unwrap(),
             b"authorized"
         );
+        assert!(!mount.restore_journal().unwrap().exists());
+    }
+
+    #[test]
+    fn interrupted_portable_restore_keeps_existing_protected_entries() {
+        let pool = tempfile::tempdir().unwrap();
+        let path = pool.path().join("active-test");
+        fs::create_dir(&path).unwrap();
+        let parent = path.join("inputs");
+        fs::create_dir(&parent).unwrap();
+        fs::write(parent.join("protected"), b"authorized").unwrap();
+        let original = path.metadata().unwrap();
+        let mount = WorkspaceMount {
+            path: path.clone(),
+            volume: "unused".into(),
+            subpath: "active-test".into(),
+            guest_root: "/workspace".into(),
+            owner: TreeOwner {
+                uid: original.uid(),
+                gid: original.gid(),
+            },
+        };
+        mount.begin_portable_restore().unwrap();
+        fs::write(parent.join("partial-sibling"), b"partial").unwrap();
+        fs::create_dir(path.join("partial-directory")).unwrap();
+        mount.recover_restore().unwrap();
+        assert_eq!(fs::read(parent.join("protected")).unwrap(), b"authorized");
+        assert!(!parent.join("partial-sibling").exists());
+        assert!(!path.join("partial-directory").exists());
         assert!(!mount.restore_journal().unwrap().exists());
     }
 }
