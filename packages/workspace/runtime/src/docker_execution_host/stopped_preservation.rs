@@ -161,7 +161,7 @@ fn upload_blocking(
     let request = PreservationRequest {
         commit: SessionWorkspaceCommitRequest {
             schema: PRESERVATION_SCHEMA,
-            snapshot_encoding: portable_snapshot::encoding(descriptor.size_bytes),
+            snapshot_encoding: artifact.encoding,
             job_id: &lease.job_id,
             lease_owner: &lease.lease_owner,
             agent_run_id: &cleanup.agent_run_id,

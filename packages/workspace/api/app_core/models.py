@@ -1082,7 +1082,7 @@ class Session(models.Model):
             ),
             models.CheckConstraint(
                 condition=(
-                    (models.Q(workspaceSnapshotEncoding__in=["frameV1", "tarZstdV1"])
+                    (models.Q(workspaceSnapshotEncoding__in=["frameV1", "tarZstdV1", "directoryV1"])
                      | models.Q(workspaceSnapshotEncoding="fileManifestV1", purgedAt__isnull=False))
                     & (models.Q(workspaceSnapshotEncoding="frameV1")
                        | models.Q(workspaceSnapshotSizeBytes__gt=0))

@@ -16,6 +16,8 @@ mod snapshot_capture;
 mod stopped_preservation;
 pub(crate) mod stopped_recovery;
 mod stopped_workspace;
+#[cfg(target_os = "linux")]
+pub(crate) mod directory_workspace;
 mod workspace_resolution;
 mod workspace_restore;
 pub(crate) use maintenance::{
@@ -1255,7 +1257,7 @@ impl DockerExecutionHostRunner {
         if resolution != SessionWorkspaceResolution::Download {
             return Ok(resolution);
         }
-        let mut response = self
+        let request = self
             .api_client
             .post(format!(
                 "{}/internal/agent-runs/session-workspace/download",
@@ -1267,8 +1269,10 @@ impl DockerExecutionHostRunner {
                 self,
                 lease,
             ))
-            .timeout(Duration::from_secs(30))
-            .send()
+            .timeout(Duration::from_secs(300));
+        #[cfg(target_os = "linux")]
+        let request = directory_workspace::advertise(request);
+        let mut response = request.send()
             .map_err(|error| {
                 SessionWorkspaceApiError::Unavailable(format!(
                     "download session workspace failed: {error}"
@@ -1294,7 +1298,7 @@ impl DockerExecutionHostRunner {
             response.headers(),
             response.content_length(),
             &WorkspaceSnapshotDescriptor::from(frozen),
-            false,
+            true,
         )
         .map_err(SessionWorkspaceApiError::Rejected)?;
         let mut prepared = observation
@@ -1366,7 +1370,7 @@ impl DockerExecutionHostRunner {
             candidate.validate()?;
             let metadata = SessionWorkspaceCommitRequest {
                 schema: SESSION_WORKSPACE_COMMIT_SCHEMA,
-                snapshot_encoding: portable_snapshot::encoding(descriptor.size_bytes),
+                snapshot_encoding: artifact.encoding,
                 job_id: lease.job_id.as_str(),
                 lease_owner: lease.lease_owner.as_str(),
                 agent_run_id: self.agent_run_id.as_str(),
@@ -1727,7 +1731,7 @@ impl DockerExecutionHostRunner {
             crate::observations::timed("workspaceSnapshotUpload", || {
                 let metadata = ExecutionWorkspaceStageRequest {
                     schema: EXECUTION_WORKSPACE_STAGE_SCHEMA,
-                    snapshot_encoding: portable_snapshot::encoding(descriptor.size_bytes),
+                    snapshot_encoding: artifact.encoding,
                     job_id: lease.job_id.as_str(),
                     lease_owner: lease.lease_owner.as_str(),
                     agent_run_id: self.agent_run_id.as_str(),
@@ -1856,7 +1860,7 @@ impl DockerExecutionHostRunner {
             authorization_digest: self.authorization_digest.as_str(),
             checkpoint_id,
         };
-        let mut response = self
+        let request = self
             .api_client
             .post(format!(
                 "{}/internal/agent-runs/execution-workspace/download",
@@ -1864,8 +1868,10 @@ impl DockerExecutionHostRunner {
             ))
             .header("X-Internal-Token", self.api_token.as_str())
             .json(&request)
-            .timeout(Duration::from_secs(30))
-            .send()
+            .timeout(Duration::from_secs(300));
+        #[cfg(target_os = "linux")]
+        let request = directory_workspace::advertise(request);
+        let mut response = request.send()
             .map_err(|error| {
                 SessionWorkspaceApiError::Unavailable(format!(
                     "download execution workspace failed: {error}"
@@ -1951,6 +1957,10 @@ impl DockerExecutionHostRunner {
         observation.timed(ProtectionMetric::RestoreApplyElapsedMs, || {
             self.begin_snapshot_restore()?;
             let _ = capture;
+            #[cfg(target_os = "linux")]
+            if artifact.encoding == directory_workspace::ENCODING {
+                return directory_workspace::restore(self, &mut artifact.file);
+            }
             if artifact.descriptor.size_bytes
                 > hosted_execution::host_supervisor::HELPER_STREAM_LIMIT
             {
@@ -2831,7 +2841,19 @@ fn ensure_container_inner(
     use crate::postgres_store::execution_instances::InstancePreparationFailure;
     let body = container_create_body(expected)?;
     crate::docker_engine::sandbox_info()?;
-    if let Some(facts) = inspect_container(expected.name)? {
+    let existing = inspect_container(expected.name)?;
+    #[cfg(target_os = "linux")]
+    let body = {
+        let mut body = body;
+        if existing.is_none() || existing.as_ref().is_some_and(|f| {
+            f.labels.get(environment_container::WORKSPACE_BACKING_LABEL).map(String::as_str)
+                == Some(directory_workspace::BACKING)
+        }) {
+            directory_workspace::apply(expected, &mut body, !has_execution_fact)?;
+        }
+        body
+    };
+    if let Some(facts) = existing {
         require_plugin_mounts_match(
             &facts.mounts,
             expected.plugin_volume_name,
@@ -3172,6 +3194,13 @@ impl ContainerFacts {
                 return false;
             };
             labels.remove(environment_container::WORKSPACE_BACKING_LABEL);
+            #[cfg(target_os = "linux")]
+            if self.labels.get(environment_container::WORKSPACE_BACKING_LABEL).map(String::as_str)
+                == Some(directory_workspace::BACKING)
+                && directory_workspace::apply(expected, &mut body, false).is_err()
+            {
+                return false;
+            }
             crate::docker_engine::verify_created(&self.raw, &body).is_ok()
         }) && (if let Some(owner) = expected.allocation_owner {
             self.labels
@@ -3602,6 +3631,7 @@ impl WorkspaceSnapshotDescriptor {
 
 struct ImmutableWorkspaceSnapshot {
     file: fs::File,
+    encoding: &'static str,
     output_consumers: Vec<String>,
     descriptor: WorkspaceSnapshotDescriptor,
     observation: WorkspaceProtection,
@@ -3711,9 +3741,11 @@ pub(crate) fn prepare_recovery_workspace_restore(
                 checkpoint_id: binding.checkpoint_id,
             })
     };
+    #[cfg(target_os = "linux")]
+    let request = directory_workspace::advertise(request);
     let mut response = request
         .header("X-Internal-Token", binding.api_token)
-        .timeout(Duration::from_secs(30))
+        .timeout(Duration::from_secs(300))
         .send()
         .map_err(|error| SessionWorkspaceApiError::Unavailable(error.to_string()))?;
     if !response.status().is_success() {
@@ -3731,7 +3763,7 @@ pub(crate) fn prepare_recovery_workspace_restore(
         response.headers(),
         response.content_length(),
         &WorkspaceSnapshotDescriptor::from(snapshot),
-        session_workspace.is_none(),
+        true,
     )
     .map_err(SessionWorkspaceApiError::Rejected)?;
     let artifact = prepare_recovery_restore_artifact(
@@ -3884,6 +3916,7 @@ fn capture_snapshot_artifact_observed(
     file.rewind()
         .map_err(|error| format!("rewind snapshot spool failed: {error}"))?;
     Ok(ImmutableWorkspaceSnapshot {
+        encoding: "frameV1",
         file,
         output_consumers: Vec::new(),
         descriptor,
@@ -4142,7 +4175,7 @@ pub(crate) fn validate_workspace_snapshot_manifest(
     Ok(expanded_size_bytes)
 }
 
-fn validate_workspace_snapshot_path(path: &str) -> Result<(), String> {
+pub(crate) fn validate_workspace_snapshot_path(path: &str) -> Result<(), String> {
     if path.is_empty()
         || path.trim() != path
         || path.len() > 4 * 1024

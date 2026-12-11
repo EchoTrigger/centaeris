@@ -167,6 +167,12 @@ def _delete_observed_snapshot(key, *, session_id):
                     protection_observations.unavailable("gcReclaimedBytes")
         with protection_observations.elapsed("gcElapsedMs"):
             try:
+                from . import workspace_directory
+                from .models import WorkspaceSnapshotObject
+                if WorkspaceSnapshotObject.objects.filter(
+                        storageKey=key, snapshotEncoding=workspace_directory.ENCODING).exists():
+                    workspace_directory.remove_registered_directory(key)
+                    workspace_directory.remove_portable_archive(key)
                 delete_stored_object_for_gc(key)
             finally:
                 if measured:

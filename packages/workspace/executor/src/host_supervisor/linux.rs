@@ -1,11 +1,12 @@
 use super::*;
-use crate::task_service::linux::{launcher::OciTarget, HelperBinary, NativeManager};
+use crate::task_service::linux::{HelperBinary, NativeManager, launcher::OciTarget};
 pub(crate) mod commands;
 pub(crate) mod helpers;
 mod idle_pause;
 pub(crate) mod probe;
 mod resource_sampler;
 mod retirement;
+mod workspace_project;
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
@@ -40,6 +41,8 @@ struct Registration {
     cgroup: String,
     spec_digest: String,
     process: serde_json::Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    workspace_project: Option<workspace_project::WorkspaceProject>,
 }
 
 pub(crate) fn protected(path: &Path, directory: bool) -> Result<(), String> {
@@ -455,6 +458,7 @@ fn attest_power_with_budget(
                 Sha256::digest(serde_json::to_vec(&spec).map_err(|_| "host_state_invalid")?)
             ),
             process,
+            workspace_project: workspace_project::WorkspaceProject::observe(value)?,
         },
         paused,
     ))
@@ -509,6 +513,9 @@ impl Host {
                 return Err("host_registered_target_changed".into());
             }
             return Ok(manager.clone());
+        }
+        if let Some(project) = &actual.workspace_project {
+            project.attach()?;
         }
         let path = self.registration_path(&target.environment_instance_id);
         if path.exists() {

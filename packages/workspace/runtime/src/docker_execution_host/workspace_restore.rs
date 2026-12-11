@@ -30,6 +30,8 @@ fn response_encoding(headers: &HeaderMap) -> Result<&str, String> {
 fn require_encoding(encoding: Option<&str>) -> Result<&str, String> {
     match encoding {
         Some(value @ ("frameV1" | "tarZstdV1")) => Ok(value),
+        #[cfg(target_os = "linux")]
+        Some(value @ directory_workspace::ENCODING) => Ok(value),
         _ => Err("workspace_restore_encoding_rejected".into()),
     }
 }
@@ -83,6 +85,10 @@ pub(super) fn prepare(
     if stored.expanded_size_bytes > expanded_limit || stored.size_bytes > HELPER_STREAM_LIMIT {
         return Err("workspace_restore_budget_exceeded".into());
     }
+    #[cfg(target_os = "linux")]
+    if encoding == directory_workspace::ENCODING {
+        return directory_workspace::prepare_receipt(source, stored, observation);
+    }
     if encoding == "frameV1" {
         let artifact = capture_snapshot_artifact_observed(source, stored.size_bytes, observation)?;
         if &artifact.descriptor != stored {
@@ -121,6 +127,7 @@ pub(super) fn prepare(
     file.rewind()
         .map_err(|_| "workspace_restore_spool_unavailable")?;
     Ok(ImmutableWorkspaceSnapshot {
+        encoding: "frameV1",
         file,
         output_consumers: Vec::new(),
         descriptor: WorkspaceSnapshotDescriptor {

@@ -75,6 +75,21 @@ fn capture_with(
         .filter(|id| id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit()))
         .ok_or("stopped_workspace_identity_missing")?;
     let before = io.observe(allocation, profile)?;
+    #[cfg(target_os = "linux")]
+    if before["Config"]["Labels"][environment_container::WORKSPACE_BACKING_LABEL] == directory_workspace::BACKING {
+        if runsc_power::physical_state(&before, allocation, profile)? != runsc_power::RunscPowerObservation::Stopped {
+            return Err("stopped_workspace_target_required".into());
+        }
+        let protected = protected_input_paths(io.inventory(id)?.as_mut())?;
+        let artifact = directory_workspace::capture_stopped(&before, profile, &protected)?;
+        let after = io.observe(allocation, profile)?;
+        if runsc_power::physical_state(&after, allocation, profile)? != runsc_power::RunscPowerObservation::Stopped
+            || after["Mounts"] != before["Mounts"] || after["HostConfig"]["Mounts"] != before["HostConfig"]["Mounts"]
+            || after["Config"]["Labels"] != before["Config"]["Labels"] {
+            return Err("stopped_workspace_backing_changed".into());
+        }
+        return Ok(artifact);
+    }
     validate_stopped_backing(&before, allocation, profile)?;
     let protected_paths = protected_input_paths(io.inventory(id)?.as_mut())?;
     let mut archive = io.download(id, &profile.workspace_root, input_limit)?;

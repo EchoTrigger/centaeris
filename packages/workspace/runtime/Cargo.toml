@@ -40,6 +40,9 @@ tokio = { workspace = true, features = ["fs", "io-util", "net", "process", "rt-m
 unicode-normalization.workspace = true
 zstd.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+libc.workspace = true
+
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
 centaeris-runtime-sqlite.workspace = true

@@ -159,6 +159,7 @@ mod tests {
             fs::create_dir(&config.control_root).unwrap();
             fs::create_dir(&config.output_root).unwrap();
             let registration = Registration {
+                workspace_project: None,
                 target: HostLaunchTarget {
                     environment_instance_id: format!("instance_{}", "a".repeat(64)),
                     container_id: "b".repeat(64),

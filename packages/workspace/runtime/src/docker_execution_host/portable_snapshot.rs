@@ -6,14 +6,6 @@ use hosted_execution::host_supervisor::HELPER_STREAM_LIMIT;
 pub(crate) const ARCHIVE_INVALID: &str = "workspace_archive_invalid";
 pub(crate) const ARCHIVE_BUDGET_EXCEEDED: &str = "workspace_archive_budget_exceeded";
 
-pub(super) fn encoding(size_bytes: u64) -> &'static str {
-    if size_bytes == 0 {
-        "frameV1"
-    } else {
-        "tarZstdV1"
-    }
-}
-
 pub(super) fn capture_ordered(
     source: &mut impl Read,
     workspace_limit: u64,
@@ -72,6 +64,7 @@ pub(super) fn spool(
     file.rewind()
         .map_err(|_| "workspace_archive_spool_unavailable")?;
     Ok(ImmutableWorkspaceSnapshot {
+        encoding: "tarZstdV1",
         descriptor: WorkspaceSnapshotDescriptor {
             size_bytes: summary.compressed_bytes,
             sha256: summary.compressed_sha256,
@@ -90,6 +83,7 @@ pub(super) fn empty(
 ) -> Result<ImmutableWorkspaceSnapshot, String> {
     observation.count(ProtectionMetric::SpoolWrittenBytes, 0, true);
     Ok(ImmutableWorkspaceSnapshot {
+        encoding: "frameV1",
         file: tempfile::tempfile().map_err(|_| "workspace_archive_spool_unavailable")?,
         descriptor: WorkspaceSnapshotDescriptor::empty(),
         output_consumers: Vec::new(),

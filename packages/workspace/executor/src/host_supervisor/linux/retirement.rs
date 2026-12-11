@@ -437,6 +437,7 @@ mod tests {
                 image_digest: format!("sha256:{}", "d".repeat(64)),
             };
             let registration = Registration {
+                workspace_project: None,
                 target,
                 init_pid: 123,
                 init_start_time: 456,

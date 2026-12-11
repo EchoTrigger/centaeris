@@ -32,6 +32,7 @@ from app_core.deferred_input import (
     input_storage_batch,
 )
 from app_core.models import Session, AgentRun
+from app_core import workspace_directory
 from app_core.material_contract import KnowledgeError
 from app_core.runtime_contract import (
     MAX_PROJECTED_INPUTS,
@@ -186,8 +187,8 @@ def _workspace_snapshot_upload_request(
     }
     try:
         validate_session_workspace(candidate)
-        expected_encoding = "tarZstdV1" if candidate["snapshotSizeBytes"] else "frameV1"
-        if body["snapshotEncoding"] != expected_encoding:
+        expected_encodings = {"tarZstdV1", workspace_directory.ENCODING} if candidate["snapshotSizeBytes"] else {"frameV1"}
+        if body["snapshotEncoding"] not in expected_encodings:
             raise ValueError
         if (candidate["snapshotSizeBytes"] > MAX_WORKSPACE_SNAPSHOT_BYTES
                 or candidate["fileCount"] > MAX_SESSION_WORKSPACE_FILE_COUNT):
@@ -273,9 +274,18 @@ def _store_workspace_snapshot(
 
     def validate(output=None):
         try:
+            if descriptor["encoding"] == workspace_directory.ENCODING:
+                if descriptor["snapshotSizeBytes"] > workspace_directory.RECEIPT_LIMIT:
+                    raise SnapshotValidationError("workspace directory receipt exceeds its budget")
+                data = _read_workspace_bytes(request, descriptor["snapshotSizeBytes"])
+                _require_workspace_eof(request)
+                workspace_directory.verify_receipt(data, descriptor)
+                if output is not None:
+                    output.write(data)
+                return
             validate_snapshot_stream(request, descriptor, output=output,
                 on_read=lambda count: protection_observations.increment("apiReceivedBytes", count))
-        except SnapshotValidationError:
+        except (SnapshotValidationError, FileNotFoundError):
             raise SessionWorkspaceError("session_workspace_snapshot_invalid", 400) from None
 
     if default_storage.exists(storage_key):
@@ -617,11 +627,17 @@ async def download_session_workspace(request):
     if isinstance(prepared, JsonResponse):
         return prepared
     frozen, storage_key, encoding = prepared
+    served = {}
     async def authorized_open():
         _frozen, handle, current_encoding = await _prepare_session_workspace_download(request, open_file=True)
         if current_encoding != encoding:
             handle.close()
             raise SessionWorkspaceError("session_workspace_baseline_conflict")
+        if encoding == workspace_directory.ENCODING:
+            handle, representation = await sync_to_async(workspace_directory.select_download, thread_sensitive=False)(
+                handle, frozen, request.headers.get("X-Workspace-Directory-Pool"), storage_key,
+            )
+            served.update(representation)
         return handle
 
     try:
@@ -630,7 +646,7 @@ async def download_session_workspace(request):
             "application/vnd.centaeris.workspace-snapshot",
             f"workspace-{frozen['generation']}.snapshot",
             as_attachment=False,
-            content_length=frozen["snapshotSizeBytes"],
+            content_length=None if encoding == workspace_directory.ENCODING else frozen["snapshotSizeBytes"],
             authorized_open=authorized_open,
         )
     except SessionWorkspaceError as error:
@@ -641,6 +657,8 @@ async def download_session_workspace(request):
     if response.status_code == 200:
         response["X-Content-Sha256"] = frozen["snapshotSha256"]
         response["X-Workspace-Snapshot-Encoding"] = encoding
+        if served:
+            _set_workspace_representation(response, frozen, served)
     return response
 
 
@@ -660,7 +678,7 @@ def _prepare_session_workspace_download(request, *, open_file=False):
             if frozen["snapshotSizeBytes"] == 0 or not session.workspaceStorageKey:
                 raise SessionWorkspaceError("session_workspace_snapshot_empty")
             encoding = session.workspaceSnapshotEncoding
-            if encoding not in {"frameV1", "tarZstdV1"}:
+            if encoding not in {"frameV1", "tarZstdV1", workspace_directory.ENCODING}:
                 raise SessionWorkspaceError("session_workspace_encoding_invalid")
             if open_file:
                 handle = _open_workspace_snapshot_handle(session.workspaceStorageKey)
@@ -812,11 +830,17 @@ async def download_execution_workspace(request):
     if isinstance(prepared, JsonResponse):
         return prepared
     body = prepared
+    served = {}
     async def authorized_open():
         authorized, handle = await _prepare_execution_workspace_download(request, open_file=True)
         if authorized != body:
             handle.close()
             raise SessionWorkspaceError("execution_workspace_snapshot_changed")
+        if body["snapshotEncoding"] == workspace_directory.ENCODING:
+            handle, representation = await sync_to_async(workspace_directory.select_download, thread_sensitive=False)(
+                handle, body, request.headers.get("X-Workspace-Directory-Pool"), body["objectRef"],
+            )
+            served.update(representation)
         return handle
 
     try:
@@ -825,7 +849,7 @@ async def download_execution_workspace(request):
             "application/vnd.centaeris.workspace-snapshot",
             "execution-workspace.snapshot",
             as_attachment=False,
-            content_length=body["snapshotSizeBytes"],
+            content_length=None if body["snapshotEncoding"] == workspace_directory.ENCODING else body["snapshotSizeBytes"],
             authorized_open=authorized_open,
         )
     except SessionWorkspaceError as error:
@@ -841,7 +865,18 @@ async def download_execution_workspace(request):
         if "originalSnapshotSha256" in body:
             response["X-Workspace-Snapshot-Original-Sha256"] = body["originalSnapshotSha256"]
             response["X-Workspace-Snapshot-Original-Size-Bytes"] = str(body["originalSnapshotSizeBytes"])
+        if served:
+            _set_workspace_representation(response, body, served)
     return response
+
+
+def _set_workspace_representation(response, authorized, served):
+    response["Content-Length"] = str(served["snapshotSizeBytes"])
+    response["X-Content-Sha256"] = served["snapshotSha256"]
+    response["X-Workspace-Snapshot-Encoding"] = served["encoding"]
+    if served["encoding"] != workspace_directory.ENCODING:
+        response["X-Workspace-Snapshot-Original-Sha256"] = authorized["snapshotSha256"]
+        response["X-Workspace-Snapshot-Original-Size-Bytes"] = str(authorized["snapshotSizeBytes"])
 
 
 def _execution_download_archive(session, snapshot):
@@ -855,7 +890,7 @@ def _execution_download_archive(session, snapshot):
     if migration is None:
         encoding = WorkspaceSnapshotObject.objects.filter(session=session, storageKey=key,
             kind="snapshot", state="live").values_list("snapshotEncoding", flat=True).first()
-        if encoding not in {"frameV1", "tarZstdV1"}:
+        if encoding not in {"frameV1", "tarZstdV1", workspace_directory.ENCODING}:
             raise SessionWorkspaceError("execution_workspace_encoding_unavailable", 503)
         return {"snapshotEncoding": encoding}
 

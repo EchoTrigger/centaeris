@@ -52,6 +52,8 @@ mod transcript_protocol;
 mod transient_stream;
 mod wait_recovery;
 pub mod workspace_archive;
+#[cfg(target_os = "linux")]
+mod workspace_directory;
 mod workspace_tools;
 
 use std::collections::{HashMap, HashSet};

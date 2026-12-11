@@ -33,6 +33,7 @@ impl Fixture {
             image_digest: format!("sha256:{}", "d".repeat(64)),
         };
         let reg = Registration {
+            workspace_project: None,
             target,
             init_pid: 100,
             init_start_time: 12,

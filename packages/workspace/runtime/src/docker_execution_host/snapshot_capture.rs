@@ -125,6 +125,10 @@ impl DockerExecutionHostRunner {
         capture_request: &SandboxSnapshotCaptureRequest,
         observation: &WorkspaceProtection,
     ) -> Result<SnapshotCaptureResult, String> {
+        #[cfg(target_os = "linux")]
+        if let Some(captured) = directory_workspace::capture(self, observation)? {
+            return Ok(SnapshotCaptureResult::Snapshot(captured));
+        }
         let bytes =
             serde_json::to_vec(capture_request).map_err(|_| "snapshot_capture_request_invalid")?;
         let mut input = tempfile::tempfile().map_err(|_| "snapshot_capture_spool_unavailable")?;

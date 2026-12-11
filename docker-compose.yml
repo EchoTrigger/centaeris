@@ -13,6 +13,7 @@ x-api-build: &api-build
 x-document-processor-image: &document-processor-image centaeris-document-processor:local
 x-processor-device: &processor-device ${KNOWLEDGE_PROCESSOR_DEVICE:?KNOWLEDGE_PROCESSOR_DEVICE is required}
 x-storage-root: &storage-root /var/lib/centaeris-storage
+x-workspace-directory-root: &workspace-directory-root /var/lib/centaeris-workspace-directory
 x-upload-temp-mount: &upload-temp-mount
   type: volume
   source: upload-temp
@@ -251,6 +252,9 @@ services:
       RUNTIME_POSTGRES_CHECKOUT_TIMEOUT_MS: ${RUNTIME_POSTGRES_CHECKOUT_TIMEOUT_MS-5000}
       RUNTIME_POSTGRES_CONNECT_TIMEOUT_MS: ${RUNTIME_POSTGRES_CONNECT_TIMEOUT_MS-3000}
       RUNTIME_STATE_ROOT: /var/lib/centaeris-runtime/state
+      CENTAERIS_WORKSPACE_DIRECTORY_ROOT: *workspace-directory-root
+      CENTAERIS_WORKSPACE_DIRECTORY_POOL: ${CENTAERIS_WORKSPACE_DIRECTORY_POOL:-}
+      CENTAERIS_WORKSPACE_DIRECTORY_VOLUME: ${COMPOSE_PROJECT_NAME:-centaeris-workspace}_workspace-directory
       REDIS_URL: *redis-url
       RUNTIME_STREAM_TTL_SECONDS: ${RUNTIME_STREAM_TTL_SECONDS}
       RUNTIME_LIVE_STATE_TTL_SECONDS: ${RUNTIME_LIVE_STATE_TTL_SECONDS}
@@ -271,6 +275,9 @@ services:
         target: ${ENVIRONMENT_EXECUTION_HELPER:?Set the sealed host execution_agent absolute path}
         read_only: true
       - runtime-data:/var/lib/centaeris-runtime
+      - type: volume
+        source: workspace-directory
+        target: *workspace-directory-root
       - agent-memory:/var/lib/centaeris-agent-memory
       - type: volume
         source: plugin-data
@@ -346,6 +353,9 @@ services:
     volumes:
       - *upload-temp-mount
       - type: volume
+        source: storage-data
+        target: *storage-root
+      - type: volume
         source: plugin-data
         target: *plugin-root
 
@@ -360,6 +370,8 @@ services:
     networks: *artifact-networks
     environment:
       <<: [*api-environment, *artifact-storage-environment]
+      CENTAERIS_WORKSPACE_DIRECTORY_ROOT: *workspace-directory-root
+      CENTAERIS_WORKSPACE_DIRECTORY_POOL: ${CENTAERIS_WORKSPACE_DIRECTORY_POOL:-}
       API_POSTGRES_POOL_MAX_SIZE: ${API_POSTGRES_POOL_MAX_SIZE:-10}
       CENTAERIS_SOURCE_REVISION: ${CENTAERIS_SOURCE_REVISION:?Use scripts/workspace/build.py to set the checkout SHA}
       MALLOC_ARENA_MAX: "${API_MALLOC_ARENA_MAX-8}"
@@ -375,6 +387,9 @@ services:
       - type: volume
         source: storage-data
         target: *storage-root
+      - type: volume
+        source: workspace-directory
+        target: *workspace-directory-root
       - type: volume
         source: plugin-data
         target: *plugin-root
@@ -531,6 +546,7 @@ volumes:
   material-broker-data:
   runtime-data:
   storage-data:
+  workspace-directory:
   plugin-data:
   agent-memory:
   upload-temp:

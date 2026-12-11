@@ -1,0 +1,427 @@
+//! Workspace backing and native snapshot operations for a managed Docker target.
+
+use super::*;
+use crate::workspace_directory::{DirectoryVersions, TreeBudget, TreeOwner, VersionReceipt};
+use std::collections::BTreeSet;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::path::PathBuf;
+
+pub(super) const ROOT_ENV: &str = "CENTAERIS_WORKSPACE_DIRECTORY_ROOT";
+const VOLUME_ENV: &str = "CENTAERIS_WORKSPACE_DIRECTORY_VOLUME";
+const POOL_ENV: &str = "CENTAERIS_WORKSPACE_DIRECTORY_POOL";
+pub(super) const BACKING: &str = "xfsDirectory";
+pub(super) const ENCODING: &str = "directoryV1";
+const SUBPATH_LABEL: &str = "centaeris.workspace_directory";
+const MAX_NODES: u32 = SESSION_WORKSPACE_MANIFEST_LIMIT as u32 / 32;
+
+struct Pool {
+    root: PathBuf,
+    volume: String,
+    name: String,
+}
+
+impl Pool {
+    fn configured() -> Result<Option<Self>, String> {
+        let Ok(name) = env::var(POOL_ENV) else {
+            return Ok(None);
+        };
+        if name.is_empty() {
+            return Ok(None);
+        }
+        let root = env::var_os(ROOT_ENV)
+            .filter(|value| !value.is_empty())
+            .ok_or("workspace_directory_pool_required")?;
+        let root = PathBuf::from(root);
+        let metadata = fs::symlink_metadata(&root).map_err(|e| e.to_string())?;
+        if !root.is_absolute()
+            || metadata.uid() != 0
+            || !metadata.is_dir()
+            || metadata.mode() & 0o022 != 0
+            || root.canonicalize().map_err(|e| e.to_string())? != root
+        {
+            return Err("workspace_directory_pool_untrusted".into());
+        }
+        Ok(Some(Self {
+            root,
+            volume: docker_volume_name_from_environment(VOLUME_ENV)?,
+            name,
+        }))
+    }
+
+    fn versions(&self) -> Result<DirectoryVersions, String> {
+        DirectoryVersions::open(&self.root, &self.name).map_err(|err| err.to_string())
+    }
+
+    fn mount(&self, expected: &ContainerExpectation<'_>) -> Result<WorkspaceMount, String> {
+        let profile = expected
+            .environment_profile
+            .ok_or("environment_profile_required")?;
+        if profile.workspace_root == "/" {
+            return Err("workspace_directory_requires_an_independent_guest_root".into());
+        }
+        let identity = serde_json::to_vec(&(expected.execution_id, expected.instance_id))
+            .map_err(|_| "workspace_directory_identity_invalid")?;
+        let subpath = format!("active-{:x}", Sha256::digest(identity));
+        Ok(WorkspaceMount {
+            path: self.root.join(&subpath),
+            volume: self.volume.clone(),
+            subpath,
+            guest_root: profile.workspace_root.clone(),
+            owner: identity_owner(profile)?,
+        })
+    }
+}
+
+struct WorkspaceMount {
+    path: PathBuf,
+    volume: String,
+    subpath: String,
+    guest_root: String,
+    owner: TreeOwner,
+}
+
+fn identity_owner(profile: &EnvironmentProfile) -> Result<TreeOwner, String> {
+    let (uid, gid) = profile
+        .user
+        .split_once(':')
+        .ok_or("workspace_directory_owner_invalid")?;
+    Ok(TreeOwner {
+        uid: uid
+            .parse()
+            .map_err(|_| "workspace_directory_owner_invalid")?,
+        gid: gid
+            .parse()
+            .map_err(|_| "workspace_directory_owner_invalid")?,
+    })
+}
+
+impl WorkspaceMount {
+    fn prepare(&self) -> Result<(), String> {
+        match fs::create_dir(&self.path) {
+            Ok(()) => {
+                fs::set_permissions(&self.path, fs::Permissions::from_mode(0o755))
+                    .and_then(|_| {
+                        std::os::unix::fs::chown(
+                            &self.path,
+                            Some(self.owner.uid),
+                            Some(self.owner.gid),
+                        )
+                    })
+                    .and_then(|_| crate::workspace_directory::sync_parent(&self.path))
+                    .map_err(|error| error.to_string())?;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => (),
+            Err(error) => return Err(error.to_string()),
+        }
+        self.check_source()
+    }
+
+    fn check_source(&self) -> Result<(), String> {
+        let metadata =
+            fs::symlink_metadata(&self.path).map_err(|_| "workspace_directory_source_missing")?;
+        if metadata.is_dir() && (metadata.uid(), metadata.gid()) == (self.owner.uid, self.owner.gid)
+        {
+            return Ok(());
+        }
+        Err("workspace_directory_source_identity_rejected".into())
+    }
+
+    fn append(&self, body: &mut serde_json::Value) -> Result<(), String> {
+        let mounts = body["HostConfig"]["Mounts"]
+            .as_array_mut()
+            .ok_or("workspace_mounts_unavailable")?;
+        if mounts.iter().any(|mount| {
+            mount["Target"]
+                .as_str()
+                .is_some_and(|target| paths_overlap(target, &self.guest_root))
+        }) {
+            return Err("workspace_directory_conflicts_with_an_existing_mount".into());
+        }
+        mounts.push(serde_json::json!({
+            "Type":"volume","Source":self.volume,"Target":self.guest_root,"ReadOnly":false,
+            "VolumeOptions":{"Subpath":self.subpath,"NoCopy":true}
+        }));
+        body["Labels"][environment_container::WORKSPACE_BACKING_LABEL] = BACKING.into();
+        body["Labels"][SUBPATH_LABEL] = self.subpath.clone().into();
+        Ok(())
+    }
+}
+
+fn paths_overlap(left: &str, right: &str) -> bool {
+    left == right
+        || left
+            .strip_prefix(right)
+            .is_some_and(|tail| tail.starts_with('/'))
+        || right
+            .strip_prefix(left)
+            .is_some_and(|tail| tail.starts_with('/'))
+}
+
+pub(super) fn apply(
+    expected: &ContainerExpectation<'_>,
+    body: &mut serde_json::Value,
+    prepare: bool,
+) -> Result<(), String> {
+    let Some(pool) = Pool::configured()? else {
+        return Ok(());
+    };
+    let mount = pool.mount(expected)?;
+    if prepare {
+        pool.versions()?;
+        mount.prepare()?;
+    }
+    mount.append(body)
+}
+
+fn bound_workspace(
+    runner: &DockerExecutionHostRunner,
+) -> Result<Option<(Pool, WorkspaceMount)>, String> {
+    let Some(pool) = Pool::configured()? else {
+        return Ok(None);
+    };
+    let expected = runner.container_expectation();
+    let facts = inspect_container(expected.name)?.ok_or("workspace_directory_container_missing")?;
+    if facts
+        .labels
+        .get(environment_container::WORKSPACE_BACKING_LABEL)
+        .map(String::as_str)
+        != Some(BACKING)
+    {
+        return Ok(None);
+    }
+    let mount = pool.mount(&expected)?;
+    if !mount_matches(&facts.raw, &mount) || !facts.matches_configuration(&expected) {
+        return Err("workspace_directory_mount_identity_rejected".into());
+    }
+    mount.check_source()?;
+    Ok(Some((pool, mount)))
+}
+
+fn mount_matches(facts: &serde_json::Value, mount: &WorkspaceMount) -> bool {
+    let active = &facts["Mounts"];
+    active.as_array().is_some_and(|mounts| {
+        mounts.iter().any(|observed| {
+            observed["Type"] == "volume"
+                && observed["Name"] == mount.volume
+                && observed["Destination"] == mount.guest_root
+                && observed["RW"] == true
+                && observed["Source"].as_str().is_some_and(|source| {
+                    Path::new(source).ends_with(&mount.subpath)
+                        || Path::new(source).ends_with("_data")
+                })
+        })
+    })
+}
+
+pub(super) fn capture(
+    runner: &DockerExecutionHostRunner,
+    observation: &WorkspaceProtection,
+) -> Result<Option<ImmutableWorkspaceSnapshot>, String> {
+    let Some((pool, mount)) = bound_workspace(runner)? else {
+        return Ok(None);
+    };
+    let inventory = runner.helper_inner("input-inventory", None, &[], HELPER_JSON_LIMIT)?;
+    let protected = decode_input_inventory(&inventory)?
+        .inputs
+        .into_iter()
+        .map(|input| input.virtual_path)
+        .collect::<BTreeSet<_>>();
+    capture_mount(
+        &pool,
+        &mount,
+        &protected,
+        runner.resources.workspace_bytes,
+        observation,
+    )
+    .map(Some)
+}
+
+fn capture_mount(
+    pool: &Pool,
+    mount: &WorkspaceMount,
+    protected: &BTreeSet<String>,
+    workspace_budget: u64,
+    observation: &WorkspaceProtection,
+) -> Result<ImmutableWorkspaceSnapshot, String> {
+    let before =
+        fs::symlink_metadata(&mount.path).map_err(|_| "workspace_directory_source_missing")?;
+    let receipt = pool
+        .versions()?
+        .publish(
+            &mount.path,
+            mount.owner.uid,
+            protected,
+            TreeBudget {
+                expanded_bytes: workspace_budget.min(
+                    hosted_execution::host_supervisor::HELPER_STREAM_LIMIT
+                        - 2 * SESSION_WORKSPACE_MANIFEST_LIMIT as u64,
+                ),
+                nodes: MAX_NODES,
+            },
+        )
+        .map_err(|error| error.to_string())?;
+    let after =
+        fs::symlink_metadata(&mount.path).map_err(|_| "workspace_directory_source_missing")?;
+    if (before.dev(), before.ino()) != (after.dev(), after.ino()) || !after.is_dir() {
+        return Err("workspace_directory_source_changed".into());
+    }
+    let Some(receipt) = receipt else {
+        return portable_snapshot::empty(observation.clone());
+    };
+    let bytes = receipt.encode().map_err(|error| error.to_string())?;
+    let descriptor = WorkspaceSnapshotDescriptor {
+        size_bytes: bytes.len() as u64,
+        sha256: format!("sha256:{:x}", Sha256::digest(&bytes)),
+        expanded_size_bytes: receipt.expanded_size_bytes,
+        file_count: receipt.file_count,
+    };
+    prepare_receipt(&mut bytes.as_slice(), &descriptor, observation.clone())
+}
+
+pub(super) fn capture_stopped(
+    facts: &serde_json::Value,
+    profile: &EnvironmentProfile,
+    protected: &BTreeSet<String>,
+) -> Result<ImmutableWorkspaceSnapshot, String> {
+    let pool = Pool::configured()?.ok_or("workspace_directory_pool_unavailable")?;
+    let labels = &facts["Config"]["Labels"];
+    let execution = labels["centaeris.execution_id"]
+        .as_str()
+        .ok_or("workspace_directory_identity_invalid")?;
+    let instance = labels["centaeris.instance_id"]
+        .as_str()
+        .ok_or("workspace_directory_identity_invalid")?;
+    let identity = serde_json::to_vec(&(execution, instance))
+        .map_err(|_| "workspace_directory_identity_invalid")?;
+    let subpath = format!("active-{:x}", Sha256::digest(identity));
+    if labels[SUBPATH_LABEL] != subpath {
+        return Err("workspace_directory_identity_invalid".into());
+    }
+    let mount = WorkspaceMount {
+        path: pool.root.join(&subpath),
+        volume: pool.volume.clone(),
+        subpath,
+        guest_root: profile.workspace_root.clone(),
+        owner: identity_owner(profile)?,
+    };
+    if !mount_matches(facts, &mount) {
+        return Err("workspace_directory_mount_identity_rejected".into());
+    }
+    mount.check_source()?;
+    capture_mount(
+        &pool,
+        &mount,
+        protected,
+        profile.resources.workspace_bytes,
+        &WorkspaceProtection::new(),
+    )
+}
+
+pub(super) fn prepare_receipt(
+    source: &mut impl Read,
+    descriptor: &WorkspaceSnapshotDescriptor,
+    observation: WorkspaceProtection,
+) -> Result<ImmutableWorkspaceSnapshot, String> {
+    const RECEIPT_LIMIT: u64 = 4096;
+    if descriptor.size_bytes > RECEIPT_LIMIT {
+        return Err("workspace_directory_receipt_invalid".into());
+    }
+    let mut bytes = Vec::new();
+    source
+        .take(descriptor.size_bytes + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| "workspace_directory_receipt_unavailable")?;
+    let receipt = VersionReceipt::decode(bytes.as_slice()).map_err(|error| error.to_string())?;
+    if bytes.len() as u64 != descriptor.size_bytes
+        || format!("sha256:{:x}", Sha256::digest(&bytes)) != descriptor.sha256
+        || receipt.expanded_size_bytes != descriptor.expanded_size_bytes
+        || receipt.file_count != descriptor.file_count
+    {
+        return Err("workspace_directory_receipt_mismatch".into());
+    }
+    let mut file = tempfile::tempfile().map_err(|_| "workspace_directory_receipt_unavailable")?;
+    file.write_all(&bytes)
+        .and_then(|_| file.rewind())
+        .map_err(|_| "workspace_directory_receipt_unavailable")?;
+    observation.count(
+        ProtectionMetric::SpoolWrittenBytes,
+        bytes.len() as u64,
+        true,
+    );
+    Ok(ImmutableWorkspaceSnapshot {
+        file,
+        encoding: ENCODING,
+        output_consumers: Vec::new(),
+        descriptor: descriptor.clone(),
+        manifest: None,
+        observation,
+    })
+}
+
+pub(super) fn advertise(
+    request: reqwest::blocking::RequestBuilder,
+) -> reqwest::blocking::RequestBuilder {
+    match env::var(POOL_ENV) {
+        Ok(pool) if !pool.is_empty() => request.header("X-Workspace-Directory-Pool", pool),
+        _ => request,
+    }
+}
+
+pub(super) fn restore(
+    runner: &DockerExecutionHostRunner,
+    receipt_file: &mut fs::File,
+) -> Result<(), String> {
+    let (pool, mount) =
+        bound_workspace(runner)?.ok_or("workspace_directory_restore_backing_unavailable")?;
+    receipt_file
+        .rewind()
+        .map_err(|_| "workspace_directory_receipt_unavailable")?;
+    let receipt = VersionReceipt::decode(receipt_file).map_err(|error| error.to_string())?;
+    pool.versions()?
+        .restore(
+            &receipt,
+            &mount.path,
+            mount.owner,
+            TreeBudget {
+                expanded_bytes: runner.resources.workspace_bytes,
+                nodes: MAX_NODES,
+            },
+        )
+        .map_err(|error| error.to_string())
+}
+
+/// Compute the owned active path before deleting the immutable container.
+/// The version pool never derives a deletion path from a sandbox-provided path.
+pub(crate) fn retired_path(facts: &serde_json::Value) -> Result<Option<PathBuf>, String> {
+    let labels = &facts["Config"]["Labels"];
+    if labels["centaeris.managed"] != "true"
+        || labels[environment_container::WORKSPACE_BACKING_LABEL] != BACKING
+    {
+        return Ok(None);
+    }
+    let pool = Pool::configured()?.ok_or("workspace_directory_pool_unavailable")?;
+    let execution = labels["centaeris.execution_id"]
+        .as_str()
+        .ok_or("workspace_directory_identity_invalid")?;
+    let instance = labels["centaeris.instance_id"]
+        .as_str()
+        .ok_or("workspace_directory_identity_invalid")?;
+    let identity = serde_json::to_vec(&(execution, instance))
+        .map_err(|_| "workspace_directory_identity_invalid")?;
+    let subpath = format!("active-{:x}", Sha256::digest(identity));
+    if labels[SUBPATH_LABEL] != subpath {
+        return Err("workspace_directory_identity_invalid".into());
+    }
+    Ok(Some(pool.root.join(subpath)))
+}
+
+pub(crate) fn retire_path(path: &Path) -> Result<(), String> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_dir() => {
+            fs::remove_dir_all(path).map_err(|error| error.to_string())?;
+            crate::workspace_directory::sync_parent(path).map_err(|error| error.to_string())
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        _ => Err("workspace_directory_retirement_identity_rejected".into()),
+    }
+}
