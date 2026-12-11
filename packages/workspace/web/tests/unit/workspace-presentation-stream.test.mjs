@@ -7,6 +7,7 @@ import { streamWorkspacePresentation } from '../../src/chat/workspacePresentatio
 import { createTranscriptViewStore } from '../../src/chat/transcriptViewStore.ts';
 import { ApiError } from '../../src/api.ts';
 
+const tick = () => new Promise(resolve => setImmediate(resolve));
 const identity = { workspaceId: 'workspace', sessionId: 'session' };
 const envelope = (kind, extra = {}) => ({ schema: 'workspace.presentation.v1', ...identity, kind, ...extra });
 const entry = (kind, extra = {}, cursor = null) => ({ cursor, item: envelope(kind, extra) });
@@ -105,9 +106,10 @@ test('a lost live baseline reconnects from the durable cursor and restores a com
     },
   };
   await streamWorkspacePresentation({ ...identity, controller: wrapped, signal: abort.signal,
-    onConnection() {}, wait: async () => {}, retryLimit: 1,
+    wait: async () => {},
     request: async (_path, options) => {
       cursors.push(options.headers?.['Last-Event-ID']);
+      if (cursors.length > 2) abort.abort();
       const frames = cursors.length === 1
         ? [entry('checkpoint', checkpoint(), 'applied:0'), entry('live', live('流🙂')),
           entry('liveDelta', liveDelta({ textOffset: 6 }))]
@@ -292,7 +294,7 @@ test('clean EOF reconnects from the applied cursor and does not mark a running t
   const { controller } = fixture();
   const abort = new AbortController();
   const paths = [], cursors = [], delays = [];
-  await streamWorkspacePresentation({ ...identity, controller, signal: abort.signal, onConnection() {},
+  await streamWorkspacePresentation({ ...identity, controller, signal: abort.signal,
     request: async (path, options) => {
       paths.push(path); cursors.push(options.headers?.['Last-Event-ID']);
       if (paths.length === 1) return new Response(wire([entry('snapshot', { page: page() }), entry('checkpoint', checkpoint(), 'applied:0')]), { headers: { 'content-type': 'text/event-stream' } });
@@ -306,11 +308,12 @@ test('clean EOF reconnects from the applied cursor and does not mark a running t
   assert.equal(delays.length, 1);
 });
 
-for (const stage of ['headers', 'body']) test(`${stage} silence has a deadline and releases the attempt before reconnect`, async () => {
+for (const stage of ['headers', 'body']) test(`${stage} silence has a deadline and releases the attempt before reconnect`, { timeout: 5_000 }, async context => {
+  context.mock.timers.enable({ apis: ['setTimeout'] });
   const { controller } = fixture();
   const abort = new AbortController();
   let requests = 0, firstSignal, cancelled = false;
-  const promise = streamWorkspacePresentation({ ...identity, controller, signal: abort.signal, onConnection() {}, headersTimeoutMs: 5, silenceTimeoutMs: 5,
+  const promise = streamWorkspacePresentation({ ...identity, controller, signal: abort.signal, headersTimeoutMs: 5_000, silenceTimeoutMs: 5_000,
     request: async (_path, options) => {
       requests++;
       if (requests > 1) { abort.abort(); throw new DOMException('Aborted', 'AbortError'); }
@@ -319,7 +322,11 @@ for (const stage of ['headers', 'body']) test(`${stage} silence has a deadline a
       return new Response(new ReadableStream({ cancel() { cancelled = true; } }), { headers: { 'content-type': 'text/event-stream' } });
     }, wait: async () => {},
   });
-  await assert.rejects(promise, { name: 'AbortError' });
+  const rejected = assert.rejects(promise, { name: 'AbortError' });
+  await tick();
+  assert.equal(requests, 1);
+  context.mock.timers.tick(5_000);
+  await rejected;
   assert.equal(firstSignal.aborted, true);
   assert.equal(requests, 2);
   if (stage === 'body') assert.equal(cancelled, true);
@@ -328,7 +335,7 @@ for (const stage of ['headers', 'body']) test(`${stage} silence has a deadline a
 test('authorization rejection is permanent and never reconnects', async () => {
   const { controller } = fixture();
   let requests = 0;
-  await assert.rejects(streamWorkspacePresentation({ ...identity, controller, signal: new AbortController().signal, onConnection() {},
+  await assert.rejects(streamWorkspacePresentation({ ...identity, controller, signal: new AbortController().signal,
     request: async () => { requests++; throw new ApiError('forbidden', 403); }, wait: async () => { throw new Error('must not retry'); },
   }), /forbidden/);
   assert.equal(requests, 1);
@@ -388,25 +395,13 @@ test('immutable UTF-8 content replays idempotently and conflicting bytes fail wi
   assert.equal(controller.lastCursor, null);
 });
 
-test('repeated clean EOF without an applied checkpoint exhausts bounded retry instead of spinning forever', async () => {
-  const { controller } = fixture();
-  let requests = 0;
-  const delays = [];
-  await assert.rejects(streamWorkspacePresentation({ ...identity, controller, signal: new AbortController().signal, onConnection() {}, retryLimit: 2, random: () => 0.5,
-    request: async () => { requests++; return new Response('', { headers: { 'content-type': 'text/event-stream' } }); },
-    wait: async ms => { delays.push(ms); },
-  }), /repeatedly ended/);
-  assert.equal(requests, 3);
-  assert.deepEqual(delays, [500, 1000]);
-});
-
 test('online recovery interrupts backoff and resumes the same applied view', async () => {
   const { controller } = fixture();
   controller.lastCursor = 'retained:cursor';
   const abort = new AbortController();
   const cursors = [];
   let wake, unsubscribed = false;
-  await assert.rejects(streamWorkspacePresentation({ ...identity, controller, signal: abort.signal, onConnection() {},
+  await assert.rejects(streamWorkspacePresentation({ ...identity, controller, signal: abort.signal,
     subscribeWake: callback => { wake = callback; return () => { unsubscribed = true; }; },
     request: async (_path, options) => {
       cursors.push(options.headers['Last-Event-ID']);
@@ -422,17 +417,20 @@ test('online recovery interrupts backoff and resumes the same applied view', asy
   assert.equal(unsubscribed, true);
 });
 
-test('comment heartbeats keep a silent model connected without inventing task progress or advancing a cursor', async () => {
+test('comment heartbeats keep a silent model connected without inventing task progress or advancing a cursor', { timeout: 5_000 }, async context => {
+  context.mock.timers.enable({ apis: ['setTimeout'] });
   const { controller, checkpoints } = fixture();
   const abort = new AbortController();
   let requests = 0, stream;
   const encoding = new TextEncoder();
-  const pending = streamWorkspacePresentation({ ...identity, controller, signal: abort.signal, onConnection() {}, silenceTimeoutMs: 80,
+  const pending = streamWorkspacePresentation({ ...identity, controller, signal: abort.signal, silenceTimeoutMs: 30_000,
     request: async () => { requests++; return new Response(new ReadableStream({ start(value) { stream = value; } }), { headers: { 'content-type': 'text/event-stream' } }); },
   });
+  await tick();
   for (let index = 0; index < 6; index++) {
-    await new Promise(resolve => setTimeout(resolve, 20));
+    context.mock.timers.tick(10_000);
     stream.enqueue(encoding.encode(': heartbeat\n\n'));
+    await tick();
   }
   abort.abort();
   await assert.rejects(pending, { name: 'AbortError' });
@@ -498,14 +496,13 @@ test('the API emitted public presentation fixtures are accepted without a second
   assert.equal(store.getBlockSnapshot('message').body.content.inlineContent, 'Ready');
 });
 
-test('stable navigation-only connections replenish consecutive retries after sustained liveness', async () => {
+test('stable navigation-only connections reset exponential backoff after sustained liveness', async () => {
   const store = createTranscriptViewStore();
   const controller = new WorkspacePresentationController({ ...identity, sessionId: null, store });
   const abort = new AbortController();
   const delays = [];
   let requests = 0, now = 0;
   await assert.rejects(streamWorkspacePresentation({ ...identity, sessionId: null, controller, signal: abort.signal, now: () => now, random: () => 0.5,
-    onConnection() {}, retryLimit: 1,
     request: async () => {
       if (++requests === 4) { abort.abort(); throw new DOMException('Aborted', 'AbortError'); }
       const item = { ...envelope('navigation', { snapshotId: 'navigation', offset: 0, hasMore: false, sessions: [] }), sessionId: null };
@@ -525,14 +522,13 @@ test('visibility wake reconnects only a stale connection and fresh heartbeat byt
   const cursors = [];
   let now = 0, wake, writer;
   context.mock.method(Date, 'now', () => now);
-  const reading = streamWorkspacePresentation({ ...identity, controller, signal: abort.signal, onConnection() {},
+  const reading = streamWorkspacePresentation({ ...identity, controller, signal: abort.signal,
     subscribeWake: callback => { wake = callback; return () => {}; },
     request: async (_path, options) => {
       cursors.push(options.headers['Last-Event-ID']);
       return new Response(new ReadableStream({ start(value) { writer = value; } }), { headers: { 'content-type': 'text/event-stream' } });
     }, wait: async () => {},
   });
-  const tick = () => new Promise(resolve => setImmediate(resolve));
   await tick();
   wake(false); await tick();
   assert.equal(cursors.length, 1, 'visible focus alone does not reconnect a fresh connection');
@@ -562,10 +558,10 @@ test('browser online and visibility listeners are removed when their subscriptio
   const { controller } = fixture();
   const abort = new AbortController();
   let requests = 0;
-  const reading = streamWorkspacePresentation({ ...identity, controller, signal: abort.signal, onConnection() {},
+  const reading = streamWorkspacePresentation({ ...identity, controller, signal: abort.signal,
     request: async () => { requests++; return new Response(new ReadableStream({}), { headers: { 'content-type': 'text/event-stream' } }); },
   });
-  await new Promise(resolve => setImmediate(resolve));
+  await tick();
   assert.equal(windowSurface.registered.has('online'), true);
   assert.equal(documentSurface.registered.has('visibilitychange'), true);
   abort.abort();

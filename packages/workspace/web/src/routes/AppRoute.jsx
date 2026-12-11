@@ -195,7 +195,6 @@ export function AppPageContent({ initialSession = null, dockContainer = null, do
   const [modelId, setModelId] = useState("");
   const [thinkingMode, setThinkingMode] = useState("");
   const [sessionId, setSessionId] = useState(() => workspaceDraft || startFresh ? "" : requestedSessionId);
-  const [presentationAttempt, setPresentationAttempt] = useState(0);
   const [runControlAttempt, setRunControlAttempt] = useState(0);
   const [contextVersion, setContextVersion] = useState(null);
   const [subagentsVersion, setSubagentsVersion] = useState(null);
@@ -205,6 +204,7 @@ export function AppPageContent({ initialSession = null, dockContainer = null, do
   const enteredReadRef = useRef({ sessionId: "", handled: false });
   if (enteredReadRef.current.sessionId !== sessionId) enteredReadRef.current = { sessionId, handled: false };
   const presentationScopeKey = JSON.stringify([workspace.id, sessionId]);
+  const presentationAllowed = workspaceDraft || startFresh || !requestedSessionId || sessionId === requestedSessionId;
   const presentationScopeRef = useRef(presentationScopeKey);
   presentationScopeRef.current = presentationScopeKey;
   const [assets, setAssets] = useState([]);
@@ -238,7 +238,6 @@ export function AppPageContent({ initialSession = null, dockContainer = null, do
   const contextPanelAvailable = visible && !chatFloating && !browsing;
   const [navigationLoaded, setNavigationLoaded] = useState(false);
   const [olderHistoryError, setOlderHistoryError] = useState(false);
-  const [streamIssue, setStreamIssue] = useState(null);
   const [sending, setSending] = useState(false);
   const [uploadingAttachment, setUploadingAttachment] = useState(false);
   const [attachmentPreview, setAttachmentPreview] = useState(null);
@@ -246,7 +245,6 @@ export function AppPageContent({ initialSession = null, dockContainer = null, do
   const rowActions = useNavigationRowActions(sessionActions);
   const { deletingSessionId, deleteConfirmationSessionId, setDeleteConfirmationSessionId, setEditingSessionId, setOpenSessionMenuId, markSessionRead, deleteSession } = sessionActions;
   const [loadingHistory, setLoadingHistory] = useState(!workspaceDraft);
-  const [presentationReady, setPresentationReady] = useState(false);
   const [loadingOlderHistory, setLoadingOlderHistory] = useState(false);
   const [activeTranscriptRun, setActiveTranscriptRun] = useState(null);
   const [contextPanel, setContextPanel] = useState(CLOSED_CONTEXT_PANEL);
@@ -350,7 +348,8 @@ export function AppPageContent({ initialSession = null, dockContainer = null, do
   const submissionIsVisible = submissionSnapshot.target
     ? submissionSnapshot.target.sessionId === sessionId || (!sessionId && submissionOriginRef.current?.scope === requestScopeRef.current)
     : submissionOriginRef.current?.scope === requestScopeRef.current;
-  const useSubmissionControl = submissionIsVisible && (!activeAgentRunId || submissionSnapshot.target?.agentRunId === activeAgentRunId);
+  const useSubmissionControl = requestScopeRef.current.active && submissionIsVisible
+    && (!activeAgentRunId || submissionSnapshot.target?.agentRunId === activeAgentRunId);
   const currentControl = useSubmissionControl ? submissionControl : knownRunControl;
   const controlSnapshot = useSubmissionControl ? submissionSnapshot : knownRunSnapshot;
   const controlApplies = useSubmissionControl || Boolean(activeAgentRunId && sessionId);
@@ -403,7 +402,7 @@ export function AppPageContent({ initialSession = null, dockContainer = null, do
     runControlRevisionRef.current += 1;
     terminalRunIdsRef.current.add(target.agentRunId);
     if (currentRunIdentityRef.current === target.agentRunId) currentRunIdentityRef.current = null;
-    setPresentationAttempt(value => value + 1);
+    setRunControlAttempt(value => value + 1);
   }, [controlApplies, controlSnapshot.phase, controlSnapshot.target, controlSnapshot.terminal, recordRunTerminal, updateActiveTranscriptRun]);
   const pendingAttachments = useMemo(
     () => pendingAttachmentIds
@@ -529,7 +528,6 @@ export function AppPageContent({ initialSession = null, dockContainer = null, do
     clearConversationProjection();
     resumedViewRef.current = !workspaceDraft && !startFresh && requestedSessionId ? sessionViewCache.get(requestedSessionId) ?? null : null;
     resumedViewRef.current?.restore();
-    setPresentationReady(Boolean(resumedViewRef.current));
     setReadableThrough("0");
     setReadingLatest(true);
     setSending(false);
@@ -542,6 +540,11 @@ export function AppPageContent({ initialSession = null, dockContainer = null, do
     if (!workspaceDraft && !startFresh && !requestedSessionId && !activeSessionIdRef.current) {
       setSessionId(navigation[0]?.id || "");
       if (!navigation.length) setLoadingHistory(false);
+    }
+  });
+  const selectPushedDirectory = useEffectEvent(navigation => {
+    if (!workspaceDraft && !startFresh) {
+      setSessionId(navigation.find(session => session.id === requestedSessionId)?.id || navigation[0]?.id || "");
     }
   });
   useEffect(() => {
@@ -617,23 +620,22 @@ export function AppPageContent({ initialSession = null, dockContainer = null, do
 
   const handlePresentationFailure = useCallback((errorValue, targetSessionId) => {
     if (errorValue?.name === "AbortError" || (targetSessionId || "") !== activeSessionIdRef.current) return;
+    stopActiveStream();
     const accessDenied = [401, 403].includes(errorValue?.status)
       || (errorValue?.status === 404 && errorValue.message === "presentation_scope_not_found");
     if (accessDenied) {
       requestScopeRef.current.active = false;
-      stopActiveStream();
       readController.dispose();
       sessionViewCache.clear();
       resumedViewRef.current = null;
-      setPresentationReady(false);
       navigationSnapshotRef.current.sessions = [];
       setSessions([]); setProjects([]); setReadableThrough("0");
-      clearConversationProjection(); clearRunControl(); setStreamIssue(null); setWorkTime(null); setLoadingHistory(false);
-      setConversationError("appRoute.unableToLoadConversationHistoryRefreshThePageAnd");
-      return;
+      clearConversationProjection(); clearRunControl(); setWorkTime(null);
+      setSending(false);
     }
     setLoadingHistory(false);
-    setStreamIssue({ sessionId: targetSessionId || "", error: errorValue, reconnecting: false });
+    if (accessDenied) setConversationError("appRoute.conversationAccessLost");
+    else setConversationError(value => value === "operations.acceptedReadFailed" ? value : "appRoute.historyUnavailable");
   }, [clearConversationProjection, clearRunControl, stopActiveStream, readController, sessionViewCache, setSessions, setProjects]);
 
   const restorePresentationSnapshot = useCallback(async (tail, signal, isCurrent) => {
@@ -667,10 +669,8 @@ export function AppPageContent({ initialSession = null, dockContainer = null, do
     return transcriptStore.openTail(tail, olderPages);
   }, [transcriptStore, transcriptTransport]);
 
-  // biome-ignore lint/correctness/useExhaustiveDependencies: presentationAttempt intentionally restarts the same subscription when Retry is chosen.
   useEffect(() => {
-    if (!workspaceDraft && !startFresh && requestedSessionId && sessionId !== requestedSessionId) return undefined;
-    stopActiveStream();
+    if (!presentationAllowed) return undefined;
     const abortController = new AbortController();
     streamAbortRef.current = abortController;
     let active = true;
@@ -692,10 +692,14 @@ export function AppPageContent({ initialSession = null, dockContainer = null, do
         if (!isCurrent()) return;
         if (sessionData.session?.id !== selectedSessionId || sessionData.session.workspaceId !== workspace.id) throw new Error("session_response_invalid");
         setSessions(items => sortSessions(upsertBy(items, "id", sessionData.session)));
-        setConversationError(value => value === "appRoute.sessionDetailsUnavailable" ? "" : value);
       }).catch(errorValue => {
-        if (isCurrent() && [401, 403].includes(errorValue?.status)) { handlePresentationFailure(errorValue, selectedSessionId); return; }
-        if (isCurrent() && errorValue?.name !== "AbortError") setConversationError("appRoute.sessionDetailsUnavailable");
+        if (!isCurrent() || errorValue?.name === "AbortError") return;
+        const status = errorValue?.status;
+        if ([401, 403].includes(status)) { handlePresentationFailure(errorValue, selectedSessionId); return; }
+        // Presentation navigation also provides the Session summary.
+        if (errorValue instanceof TypeError || errorValue?.name === "TimeoutError"
+          || status === 408 || status === 429 || status >= 500) return;
+        setConversationError(value => value || "appRoute.sessionDetailsUnavailable");
       });
       apiResponse(`${url}/assets`, options).then(response => response.json()).then(assetData => {
         if (!isCurrent()) return;
@@ -728,9 +732,7 @@ export function AppPageContent({ initialSession = null, dockContainer = null, do
         navigationSnapshotRef.current.sessions = next;
         setSessions(next);
         setNavigationError(false);
-        if (selectedSessionId === null && !workspaceDraft && !startFresh) {
-          setSessionId(next.find(session => session.id === requestedSessionId)?.id || next[0]?.id || "");
-        }
+        if (selectedSessionId === null) selectPushedDirectory(next);
       },
       onViewRevision: revision => {
         if (!isCurrent()) return;
@@ -793,7 +795,6 @@ export function AppPageContent({ initialSession = null, dockContainer = null, do
         if (!isCurrent()) return;
         const view = controller.captureAppliedView();
         if (view && selectedSessionId) sessionViewCache.set(selectedSessionId, view);
-        setPresentationReady(true);
         if (hasCommittedPendingMessage(pendingUserMessageRef.current, selectedSessionId, transcriptStore.getListSnapshot().blockIds, transcriptStore.getBlockSnapshot)) setPendingUserMessage(null);
         setPendingSupplements(items => {
           const remaining = items.filter(item => !hasCommittedSupplement(item, selectedSessionId, transcriptStore.getListSnapshot().blockIds, transcriptStore.getBlockSnapshot));
@@ -801,23 +802,18 @@ export function AppPageContent({ initialSession = null, dockContainer = null, do
         });
         setReadableThrough(checkpoint.sourceHighWater);
         setLoadingHistory(false);
-        setStreamIssue(null);
       },
-      onReset: () => { if (selectedSessionId) sessionViewCache.delete(selectedSessionId); resumedViewRef.current = null; setPresentationReady(false); },
+      onReset: () => { if (selectedSessionId) sessionViewCache.delete(selectedSessionId); resumedViewRef.current = null; },
     });
     chatControllerRef.current = controller;
     void streamWorkspacePresentation({
       workspaceId: workspace.id, sessionId: selectedSessionId,
       controller, signal: abortController.signal,
-      onConnection: connection => {
-        if (isCurrent()) setStreamIssue(connection === "reconnecting"
-          ? { sessionId: selectedSessionId || "", reconnecting: true } : null);
-      },
     }).catch(errorValue => { if (isCurrent()) handlePresentationFailure(errorValue, selectedSessionId); });
     return () => { active = false; abortController.abort(); controller.dispose(); };
-  }, [presentationScopeKey, presentationAttempt, sessionId, workspace.id, operations, transcriptStore, toolOperations, clearConversationProjection, stopActiveStream, updateActiveTranscriptRun, restorePresentationSnapshot, handlePresentationFailure, recordRunTerminal, workspaceDraft, startFresh, requestedSessionId, sessionViewCache, setSessions]);
+  }, [presentationAllowed, presentationScopeKey, sessionId, workspace.id, operations, transcriptStore, toolOperations, clearConversationProjection, updateActiveTranscriptRun, restorePresentationSnapshot, handlePresentationFailure, recordRunTerminal, sessionViewCache, setSessions]);
 
-  // biome-ignore lint/correctness/useExhaustiveDependencies: Route ownership, Retry, and conflicting Run metadata each require a fresh authoritative read.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: Route ownership and Run reconciliation require fresh reads; pending input is captured at each read.
   useEffect(() => {
     if (!sessionId || !requestScopeRef.current.active) return;
     const controller = new AbortController();
@@ -857,12 +853,7 @@ export function AppPageContent({ initialSession = null, dockContainer = null, do
         // A failed supplementary read cannot retire its current Run or scope.
       });
     return () => controller.abort();
-  }, [sessionId, requestScopeKey, presentationAttempt, runControlAttempt, transcriptTransport, transcriptStore, updateActiveTranscriptRun]);
-
-  function retryTranscriptStream() {
-    if (streamIssue?.reconnecting) return;
-    setPresentationAttempt(value => value + 1);
-  }
+  }, [sessionId, requestScopeKey, runControlAttempt, transcriptTransport, transcriptStore, updateActiveTranscriptRun]);
 
   function startNewChat(projectId = "") {
     if (sending) return;
@@ -872,7 +863,7 @@ export function AppPageContent({ initialSession = null, dockContainer = null, do
     }
     clearRunControl();
     acceptedRouteSessionIdRef.current = "";
-    stopActiveStream();
+    if (sessionId) stopActiveStream();
     setSessionId("");
     setLoadingHistory(false);
     clearConversationProjection();
@@ -931,11 +922,11 @@ export function AppPageContent({ initialSession = null, dockContainer = null, do
       currentControl.setTarget({ sessionId: targetSessionId, agentRunId: activeAgentRunId });
     }
     if (!controlApplies && !messageRequestRef.current) {
-      setPresentationAttempt(value => value + 1);
+      setRunControlAttempt(value => value + 1);
       return;
     }
     try { await currentControl.stop(); }
-    catch { setPresentationAttempt(value => value + 1); }
+    catch { setRunControlAttempt(value => value + 1); }
   }
 
   function setSubmissionRejected(rejected) {
@@ -952,11 +943,11 @@ export function AppPageContent({ initialSession = null, dockContainer = null, do
     event?.preventDefault();
     const submittedDraft = draft;
     const text = submittedDraft.trim();
-    if (!workspace) return;
+    if (!workspace || !requestScopeRef.current.active) return;
     if (!text) { document.getElementById?.("messageDraft")?.focus(); return; }
     if (searchEventId) returnToLatest();
     if (messageRequestRef.current || auxiliaryRequestRef.current) return;
-    if (loadingHistory) { setPresentationAttempt(value => value + 1); return; }
+    if (loadingHistory) return;
     const requestScope = requestScopeRef.current;
     let ownedSubmission = null;
     const isCurrentRequest = () => {
@@ -1086,7 +1077,6 @@ export function AppPageContent({ initialSession = null, dockContainer = null, do
         onSessionAccepted(sessionChatPath(workspace.id, resolvedSessionId), acceptedSession);
       } else {
         operations.complete(messageData.operationId);
-        if (streamIssue && !streamIssue.reconnecting) setPresentationAttempt(value => value + 1);
       }
     } catch (errorValue) {
       if (!isCurrentRequest()) return;
@@ -1149,7 +1139,7 @@ export function AppPageContent({ initialSession = null, dockContainer = null, do
   }
 
   async function checkPendingOperation(preserveChangedDraft = false) {
-    if (auxiliaryRequestRef.current) return;
+    if (!requestScopeRef.current.active || auxiliaryRequestRef.current) return;
     const auxiliaryToken = {};
     auxiliaryRequestRef.current = auxiliaryToken;
     const operationId = operations.pending()?.operationId;
@@ -1188,7 +1178,7 @@ export function AppPageContent({ initialSession = null, dockContainer = null, do
         if (session.id === activeSessionIdRef.current) {
           operations.complete(accepted.operationId);
           setComposerError(preserveChangedDraft ? t("operations.inputUnconfirmed") : "");
-          setPresentationAttempt(value => value + 1);
+          setRunControlAttempt(value => value + 1);
         } else {
           setOperationReviewLink({ operationId: accepted.operationId, ...acceptedConversationReviewLink(workspace.id, session) });
           setComposerError(t("operations.inputUnconfirmed"));
@@ -1496,11 +1486,9 @@ export function AppPageContent({ initialSession = null, dockContainer = null, do
   const visiblePendingMessage = pendingUserMessage && (pendingUserMessage.sessionId === sessionId
     || (pendingUserMessage.sessionId === null && submissionOriginRef.current?.scope === requestScopeRef.current)) ? pendingUserMessage : null;
   const isHome = !requestedSessionId && !sessionId && !visiblePendingMessage;
-  const streamPaused = streamIssue?.sessionId === sessionId && !streamIssue.reconnecting;
   const acceptedReadFailed = conversationError === "operations.acceptedReadFailed";
-  const readFeedbackProps = { store: transcriptStore, error: conversationError, paused: streamPaused,
-    reconnecting: streamIssue?.sessionId === sessionId && streamIssue.reconnecting, ready: presentationReady, loading: loadingHistory,
-    checking: sending, onCheck: () => void checkPendingOperation(), onRetry: () => void retryTranscriptStream() };
+  const readFeedbackProps = { store: transcriptStore, error: conversationError, loading: loadingHistory,
+    checking: sending, onCheck: () => void checkPendingOperation() };
   useLayoutEffect(() => {
     const startRect = composerStartRectRef.current;
     if (isHome || !startRect) return;

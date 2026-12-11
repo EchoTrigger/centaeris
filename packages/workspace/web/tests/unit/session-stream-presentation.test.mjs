@@ -18,9 +18,9 @@ const loader = subjectLoader({ extraOverrides: [
 ] });
 const { AppPageContent } = await import(await loader(fileURLToPath(new URL("../../src/routes/AppRoute.jsx", import.meta.url))));
 const component = (tree, name) => nodes(tree, node => node.type.name === name)[0];
-function retryFeedback(subject, env) {
+function readFeedback(subject, env) {
   const feedback = component(subject.tree, 'ConversationReadFeedback');
-  return { feedback, retry: button(renderer(feedback.type, feedback.props, env).render(), 'appRoute.retryStream') };
+  return renderer(feedback.type, feedback.props, env).render();
 }
 const page = text => ({
   schema: "transcript.page.v1", sessionId: "session", projectionVersion: "transcript.projection.v1",
@@ -29,7 +29,7 @@ const page = text => ({
     body: { kind: "assistantText", content: { inlineContent: text, sourceRef: null }, status: "completed" } }],
 });
 
-async function setup(context, tailPage = page("Retained authoritative answer"), idle = false, runRead, bootstrap) {
+async function setup(context, tailPage = page("Retained authoritative answer"), idle = false, { runRead, bootstrap, metadata } = {}) {
   const oldStorage = globalThis.sessionStorage;
   const stored = new Map();
   globalThis.sessionStorage = { getItem:key=>stored.get(key)??null, setItem:(key,value)=>stored.set(key,value), removeItem:key=>stored.delete(key) };
@@ -40,12 +40,13 @@ async function setup(context, tailPage = page("Retained authoritative answer"), 
   const attempt = deferred();
   const session = { id: "session", workspaceId: "workspace", projectId: null, title: "Synthetic Session", origin: "user", status: "active", deletedAt: null, isPinned: false, isUnread: false, hasActiveAgentRun: true, updatedAt: "2026-10-05T00:00:00Z",  currentEnvironmentId: null, executionMode: "perRun", latestAttentionSequence: "0", readThroughSequence: "0", attentionRevision: "0", isManuallyUnread: false };
   const env = environment({ location: { search: "", state: null },
-    request: async path => path === "/api/workspaces/workspace/sessions" && bootstrap ? bootstrap.promise : ({ json: async () => path === "/api/models?workspaceId=workspace" ? { models: idle ? [{ id: "model", providerId: "provider", modelName: "synthetic", displayName: "Synthetic", thinkingModes: [] }] : [] }
+    request: async path => path === "/api/workspaces/workspace/sessions" && bootstrap ? bootstrap.promise
+      : path === "/api/sessions/session" && metadata ? metadata.promise : ({ json: async () => path === "/api/models?workspaceId=workspace" ? { models: idle ? [{ id: "model", providerId: "provider", modelName: "synthetic", displayName: "Synthetic", thinkingModes: [] }] : [] }
       : path.includes("session-projects") ? { projects: [] }
       : path.endsWith("/assets") ? { assets: [] }
       : path === "/api/sessions/session" ? { session } : { sessions: [session] } }),
     transport: { loadActiveAgentRun: runRead ?? (async () => ({agentRun: idle ? null : {agentRunId:"run",status:"running",streamCursor:"cursor:0"}})), loadOlder: async () => { throw new Error("unexpected older history request"); } },
-    stream: options => { env.streamOptions = options; const pending = env.nextAttempt ?? attempt; env.nextAttempt = null; return pending.promise; },
+    stream: options => { env.streamOptions = options; return attempt.promise; },
   });
   const subject = renderer(AppPageContent, { initialSession: session, workspaceDraft: false, location: env.location, modelsVersion: 0 }, env);
   context.after(() => {
@@ -73,7 +74,7 @@ async function setup(context, tailPage = page("Retained authoritative answer"), 
     assert.equal(store.getBlockSnapshot("answer").body.content.inlineContent, "Retained authoritative answer");
     assert.equal(composer().props.draft, "Unsent draft");
   };
-  return { subject, env, attempt, preserved, store, list, composer, send, frame };
+  return { subject, env, attempt, preserved, store, list, composer, send, frame, session };
 }
 
 test("Session send binds its pending input to the accepted run before the stream replaces a shorter tail", async context => {
@@ -108,7 +109,7 @@ test("normal submission receipt states never add a status banner or recovery but
 });
 
 test("current Run activity restores independently of transcript water and clears at terminal", async context => {
-  const { env, send, list, preserved, subject } = await setup(context);
+  const { send, list, preserved } = await setup(context);
   const activity = value => ({ agentRunId: "run", sourceHighWater: "99", activity: value });
   await send("activity", activity("waitingInput"));
   assert.equal(list().props.activity, "waitingInput", "a fresh connection can restore an already waiting Run");
@@ -121,8 +122,6 @@ test("current Run activity restores independently of transcript water and clears
   }
   await send("activity", { ...activity("thinking"), agentRunId: "another-run" });
   assert.equal(list().props.activity, "waitingInput", "another Run cannot replace the current activity");
-  env.streamOptions.onConnection("reconnecting"); await subject.settle();
-  assert.equal(list().props.activity, "waitingInput");
   await send("checkpoint", { projectionGeneration: "generation", sourceHighWater: "99",
     agentRun: { agentRunId: "run", status: "completed", startedAt: null, completedAt: "2026-11-01T00:00:01Z" } });
   assert.equal(list().props.activity, undefined);
@@ -131,24 +130,24 @@ test("current Run activity restores independently of transcript water and clears
 });
 
 test("a missing Run lookup does not stop the conversation stream", async context => {
-  const { env, subject, preserved, list, send } = await setup(context, undefined, false, async () => {
+  const { env, subject, preserved, list, send } = await setup(context, undefined, false, { runRead: async () => {
     throw Object.assign(new Error("session_not_found"), { status: 404 });
-  });
+  } });
   preserved();
   assert.equal(env.streamOptions.signal.aborted, false);
-  assert.equal(button(subject.tree, "appRoute.retryStream"), undefined);
+  assert.equal(readFeedback(subject, env), null);
   await send("activity", { agentRunId: "run", sourceHighWater: "99", activity: "thinking" });
   assert.equal(list().props.activity, "thinking");
 });
 
-test("transient Session reconnects preserve content and draft without a visible status banner", async context => {
-  const { subject, env, preserved } = await setup(context);
-  for (const connection of ["reconnecting", "running", "reconnecting"]) {
-    env.streamOptions.onConnection(connection); await subject.settle();
-    preserved();
-    assert.equal(nodes(subject.tree, node => node.props.className === "transcriptStreamStatus").length, 0);
-    assert.equal(button(subject.tree, "appRoute.retryStream"), undefined);
-  }
+test("a failed background Session read does not leave an alert after presentation applies", async context => {
+  const metadata = deferred();
+  const { subject, env, preserved, send, session } = await setup(context, undefined, false, { metadata });
+  await send("navigation", { snapshotId: "live", offset: 0, hasMore: false, sessions: [session] });
+  metadata.reject(new TypeError("synthetic connection loss")); await subject.settle();
+  preserved();
+  assert.equal(component(subject.tree, "ShellSidebar").props.sessionProps.sessions[0].id, session.id);
+  assert.equal(readFeedback(subject, env), null);
 });
 
 function historyBlock(id, sequence, text, revision = "1") {
@@ -257,45 +256,33 @@ test("successful resynchronization cancels an older request and ignores its late
   assert.equal(store.getListSnapshot().olderCursor, "fresh-3");
 });
 
-for (const unavailable of ["snapshot", "checkpoint"]) test(`failed ${unavailable} recovery keeps the snapshot and offers a retry in the conversation`, async context => {
+test("fatal presentation failure preserves readable history and reports an error without offering a reconnect", async context => {
   const { subject, env, attempt, preserved, store, frame } = await setup(context);
-  const stopped = new Error("presentation_stream_unavailable");
-  attempt.reject(stopped); await subject.settle();
+  const { controller, signal } = env.streamOptions;
+  const before = store.getListSnapshot();
+  const invalid = frame("checkpoint", { projectionGeneration: "wrong-generation", sourceHighWater: "99", agentRun: null }, "unapplied");
+  await assert.rejects(controller.acceptWithBackpressure(invalid), error => {
+    attempt.reject(error);
+    return true;
+  });
+  await subject.settle();
+  assert.equal(signal.aborted, true);
+  await controller.acceptWithBackpressure(frame("snapshot", { page: page("Uncommitted replacement answer") }));
   preserved();
-  const { feedback, retry } = retryFeedback(subject, env);
-  const conversation = nodes(subject.tree, node => node.type === "section" && node.props.className === "workspaceChatColumn")[0];
-  assert.ok(retry, "exhausted recovery remains actionable");
-  assert.ok(nodes(conversation, node => node === feedback).length, "retry belongs in the conversation");
-  assert.equal(nodes(subject.tree, node => node.props.className === "transcriptStreamStatus").length, 0);
-  const before = store.getListSnapshot().viewEpoch;
-  const next = deferred(); env.nextAttempt = next;
-  await retry.props.onClick(); await subject.settle();
-  const invalid = unavailable === "snapshot"
-    ? frame("snapshot", { page: { ...page("Uncommitted replacement answer"), sourceHighWater: "unsupported" } })
-    : frame("checkpoint", { projectionGeneration: "wrong-generation", sourceHighWater: "99", agentRun: null }, "unapplied");
-  await assert.rejects(env.streamOptions.controller.acceptWithBackpressure(invalid));
-  next.reject(stopped); await subject.settle();
-  preserved();
-  assert.equal(store.getListSnapshot().viewEpoch, before, "failed replacement delivery does not publish a new view");
-  assert.ok(retryFeedback(subject, env).retry);
+  assert.equal(store.getListSnapshot(), before);
+  const feedback = readFeedback(subject, env);
+  assert.equal(feedback.props.role, "alert");
+  assert.ok(nodes(feedback, node => node.props.children === "appRoute.historyUnavailable").length);
+  assert.equal(nodes(feedback, node => node.type === "button").length, 0);
 });
 
 
 test("revoked selected delivery cannot be restored by late Session metadata", async context => {
-  const { subject, env, attempt, store } = await setup(context);
-  attempt.reject(new TypeError("synthetic connection loss")); await subject.settle();
-  const metadata = deferred(), retry = deferred();
-  const request = env.request;
-  const original = await (await request("/api/sessions/session")).json();
-  let waiting = false;
-  env.request = path => path === "/api/sessions/session"
-    ? (waiting = true, metadata.promise) : request(path);
-  env.nextAttempt = retry;
-  retryFeedback(subject, env).retry.props.onClick(); await subject.settle();
-  assert.equal(waiting, true);
-  retry.reject(Object.assign(new Error("synthetic authority revoked"), { status: 403 })); await subject.settle();
+  const metadata = deferred();
+  const { subject, attempt, store, session } = await setup(context, undefined, false, { metadata });
+  attempt.reject(Object.assign(new Error("synthetic authority revoked"), { status: 403 })); await subject.settle();
   assert.equal(store.getListSnapshot().blockIds.length, 0);
-  metadata.resolve({ json: async () => ({ session: { ...original.session, title: "Late private Session" } }) });
+  metadata.resolve({ json: async () => ({ session: { ...session, title: "Late private Session" } }) });
   await subject.settle();
   assert.deepEqual({ sessions: component(subject.tree, "ShellSidebar").props.sessionProps.sessions.map(row => row.id) },
   { sessions: [] }, "a rejected authority retires both pending metadata and cached navigation");
@@ -303,7 +290,7 @@ test("revoked selected delivery cannot be restored by late Session metadata", as
 
 test("revoked navigation-only delivery cannot be restored by late bootstrap HTTP", async context => {
   const bootstrap = deferred(), navigation = deferred();
-  const { subject, env } = await setup(context, page('Retained authoritative answer'), false, undefined, bootstrap);
+  const { subject, env } = await setup(context, page('Retained authoritative answer'), false, { bootstrap });
   const request = env.request;
   const original = await (await request("/api/sessions/session")).json();
   let additionalBootstrap = false;
