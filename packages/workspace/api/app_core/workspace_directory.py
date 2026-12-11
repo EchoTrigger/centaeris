@@ -227,8 +227,8 @@ def remove_registered_directory(key):
             filename = key.rsplit("/", 1)[-1]
             aliases = WorkspaceSnapshotObject.objects.filter(
                 snapshotEncoding=ENCODING, storageKey__endswith="/" + filename,
-            ).exclude(storageKey=key).values_list("storageKey", flat=True)
-            if any(default_storage.exists(alias) for alias in aliases):
+            ).exclude(storageKey=key).values_list("storageKey", "state")
+            if any(state == "live" or default_storage.exists(alias) for alias, state in aliases):
                 return
             os.rename(path, tomb)
             _sync_directory(os.fspath(path.parent))
@@ -237,11 +237,31 @@ def remove_registered_directory(key):
         raise StorageCleanupDeferred from error
     except FileNotFoundError:
         # A crash can leave an already-detached tree after the receipt was fenced.
-        if tomb.exists():
-            shutil.rmtree(tomb)
-        elif path.exists():
+        try:
+            _remove_detached_directory(tomb)
+        except BlockingIOError as error:
+            raise StorageCleanupDeferred from error
+        if path.exists():
             raise
     _sync_directory(os.fspath(path.parent))
+
+
+def _remove_detached_directory(path):
+    import fcntl
+
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except FileNotFoundError:
+        return
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            shutil.rmtree(path)
+        except FileNotFoundError:
+            pass
+    finally:
+        os.close(fd)
+
 
 def remove_portable_archive(key):
     from django.core.files.storage import default_storage
@@ -295,9 +315,9 @@ def collect_unregistered_directories(cutoff, dry_run, report):
         return
 
     registered = {
-        key.rsplit("/", 1)[-1] for key in WorkspaceSnapshotObject.objects.filter(
-            snapshotEncoding=ENCODING).values_list("storageKey", flat=True)
-        if default_storage.exists(key)
+        key.rsplit("/", 1)[-1] for key, state in WorkspaceSnapshotObject.objects.filter(
+            snapshotEncoding=ENCODING).values_list("storageKey", "state")
+        if state == "live" or default_storage.exists(key)
     }
     for path in paths:
         version = re.fullmatch(r"[0-9a-f]{32}", path.name)
@@ -331,7 +351,8 @@ def collect_unregistered_directories(cutoff, dry_run, report):
                         storageKey__endswith="/" + filename,
                     ).select_related("session")
                     if any(default_storage.exists(obj.storageKey)
-                           or (obj.state == "live" and obj.storageKey in live_upload_keys(obj.session))
+                           or (obj.state == "live" and (obj.snapshotEncoding == ENCODING
+                               or obj.storageKey in live_upload_keys(obj.session)))
                            for obj in aliases):
                         continue
                 if dry_run:

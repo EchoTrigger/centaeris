@@ -159,7 +159,12 @@ def retire_upload_metadata(session, cutoff):
         if upload.finalObject.storageKey in live or upload.temporaryObject.storageKey in live:
             continue
         final = upload.finalObject
-        if final.snapshotEncoding == "directoryV1" and not default_storage.exists(final.storageKey):
+        if (final.snapshotEncoding == "directoryV1" and upload.state in ("streaming", "abandoned")
+                and session.workspaceStorageKey != final.storageKey
+                and not default_storage.exists(final.storageKey)
+                and not final.finalUploads.filter(
+                    finalPublicationToken=upload.finalPublicationToken, state__in=("staged", "committed"),
+                ).exists()):
             WorkspaceSnapshotObject.objects.filter(
                 pk=final.pk, state="live", publicationToken=upload.finalPublicationToken,
             ).update(state="collected", collectedAt=cutoff, updatedAt=cutoff)
