@@ -19,7 +19,7 @@ from .assets import delete_stored_object_for_gc
 from .runtime_client import build_agent_run_control
 from .runtime_http import request_json
 from .workspace_snapshot_gc import (
-    WorkspaceSnapshotGcReport, _checked_path, _local_storage_root, _session_prefix, _snapshot_keys,
+    WorkspaceSnapshotGcReport, _checked_path, _legacy_file_keys, _local_storage_root, _session_prefix, _snapshot_keys,
 )
 
 
@@ -76,8 +76,9 @@ def _owned_rows(session):
                         raise ValueError("agent_run_api_cross_session_reference")
                 if model is models.Session and rows.exclude(pk=session.pk).exists():
                     raise ValueError("agent_run_api_cross_session_reference")
-                if model is models.WorkspaceSnapshotFileReference and rows.exclude(snapshot__session=session).exists():
-                    raise ValueError("agent_run_api_cross_session_file_reference")
+                if model is models.WorkspaceSnapshotMigration and rows.exclude(
+                        source__session=session, archive__session=session).exists():
+                    raise ValueError("agent_run_api_cross_session_snapshot_reference")
                 identities.update(rows.values_list("pk", flat=True))
             if identities != doomed.get(model, set()):
                 doomed[model] = identities
@@ -108,7 +109,8 @@ def _storage_objects(session, artifact_ids):
     if root is None:
         raise ValueError("agent_run_api_workspace_storage_enumeration_unavailable")
     report = WorkspaceSnapshotGcReport([], [], [], [])
-    for key in _snapshot_keys(root, _session_prefix(session), session.pk, report):
+    prefix = _session_prefix(session)
+    for key in (*_legacy_file_keys(root, prefix, report), *_snapshot_keys(root, prefix, session.pk, report)):
         _checked_path(root, key, directory=False)
         keys.add(key)
     if report.failures or report.blocked:

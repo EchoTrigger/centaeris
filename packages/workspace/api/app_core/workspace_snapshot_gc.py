@@ -48,17 +48,17 @@ class WorkspaceSnapshotGcReport:
     failures: list[str]
 
 
-def collect_workspace_snapshot_gc(cutoff, dry_run: bool) -> WorkspaceSnapshotGcReport:
-    report = _collect_purged_workspace_snapshot_gc(cutoff, dry_run)
+def collect_workspace_snapshot_gc(cutoff, dry_run: bool, *, legacy_files_only=False) -> WorkspaceSnapshotGcReport:
+    report = _collect_purged_workspace_snapshot_gc(cutoff, dry_run, legacy_files_only=legacy_files_only)
     root = _local_storage_root()
     if root is not None:
         from .workspace_snapshot_reachability_gc import collect_reachable_workspace_gc
-        collect_reachable_workspace_gc(root, cutoff, dry_run, report)
+        collect_reachable_workspace_gc(root, cutoff, dry_run, report, legacy_files_only=legacy_files_only)
     return report
 
 
-def _collect_purged_workspace_snapshot_gc(cutoff, dry_run: bool) -> WorkspaceSnapshotGcReport:
-    """Collect canonical workspace snapshot and file objects of permanently deleted Sessions.
+def _collect_purged_workspace_snapshot_gc(cutoff, dry_run: bool, *, legacy_files_only) -> WorkspaceSnapshotGcReport:
+    """Collect exact storage keys of permanently deleted Sessions.
 
     The Session tombstone and object modification time must precede cutoff.
     Agent configuration retirement cannot reclaim Session-owned data.
@@ -78,7 +78,9 @@ def _collect_purged_workspace_snapshot_gc(cutoff, dry_run: bool) -> WorkspaceSna
         except WorkspaceSnapshotGcError as error:
             report.failures.append(f"session:{session.id}: {error}")
             continue
-        for key in _snapshot_keys(root, prefix, session.id, report):
+        keys = (_legacy_file_keys(root, prefix, report) if legacy_files_only
+                else _snapshot_keys(root, prefix, session.id, report))
+        for key in keys:
             try:
                 # Persist the attempt before the deletion transaction. A crash
                 # while unlinking must leave a reclaimable lease, not reset it.
@@ -279,7 +281,7 @@ def _directory_files(root: Path, prefix: str, report: WorkspaceSnapshotGcReport)
             yield f"{prefix}/{name}"
 
 
-def _snapshot_keys(root: Path, prefix: str, session_id: str, report: WorkspaceSnapshotGcReport):
+def _legacy_file_keys(root: Path, prefix: str, report: WorkspaceSnapshotGcReport):
     files = f"{prefix}/files"
     for shard in _children(root, files, report):
         if len(shard) == 2 and all(char in "0123456789abcdef" for char in shard):
@@ -293,6 +295,8 @@ def _snapshot_keys(root: Path, prefix: str, session_id: str, report: WorkspaceSn
         if _FILE_PACK.fullmatch(name) or _TEMPORARY_FILE.fullmatch(name):
             yield f"{packs}/{name}"
 
+
+def _snapshot_keys(root: Path, prefix: str, session_id: str, report: WorkspaceSnapshotGcReport):
     snapshots = f"{prefix}/snapshots"
     for generation in _children(root, snapshots, report):
         if _GENERATION.fullmatch(generation):

@@ -18,7 +18,7 @@ from .models import AgentRun, Session, SessionAssetLink, SessionEvent, Workspace
 from .test_hosted_operations import OperationFixture
 from .testing import leased_lifecycle_job_fixture
 from .workspace_snapshot_gc import collect_workspace_snapshot_gc
-from .test_execution_publication_fencing import prepare_workspace_files
+from .test_workspace_snapshot_archive import compress, manifest_for, tar_bytes
 
 
 class SessionWorkspaceRetentionTests(OperationFixture, TransactionTestCase):
@@ -46,21 +46,16 @@ class SessionWorkspaceRetentionTests(OperationFixture, TransactionTestCase):
         }})
         lease_owner = leased_lifecycle_job_fixture(self, run)
         content = b"authoritative committed workspace"
-        manifest = json.dumps({"schema": "workspace.snapshot.v1", "files": [{
-            "path": "notes.txt", "sizeBytes": len(content),
-            "sha256": "sha256:" + hashlib.sha256(content).hexdigest(), "executable": False,
-        }]}, separators=(",", ":")).encode()
-        snapshot = manifest
-        self._workspace_file_contents = {"sha256:" + hashlib.sha256(content).hexdigest(): content}
+        manifest = manifest_for(content, "notes.txt")
+        snapshot = compress(tar_bytes(manifest, [content]))
         metadata = json.dumps({
             "schema": "runtime.session_workspace.commit.v2",
-            "snapshotEncoding": "fileManifestV1",
+            "snapshotEncoding": "tarZstdV1",
             "jobId": f"agent_run.lifecycle:{run.pk}", "leaseOwner": lease_owner,
             "agentRunId": run.pk, "authorizationDigest": run.authorization.digest,
             "snapshotSha256": "sha256:" + hashlib.sha256(snapshot).hexdigest(),
             "snapshotSizeBytes": len(snapshot), "expandedSizeBytes": len(content), "fileCount": 1,
         }, separators=(",", ":")).encode()
-        prepare_workspace_files(self, len(metadata).to_bytes(4, "big") + metadata + snapshot)
         committed = self.client.post("/internal/agent-runs/session-workspace/commit",
             data=len(metadata).to_bytes(4, "big") + metadata + snapshot,
             content_type="application/octet-stream", HTTP_X_INTERNAL_TOKEN=settings.INTERNAL_API_TOKEN)

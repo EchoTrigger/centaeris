@@ -14,7 +14,7 @@ from django.db import DatabaseError, connection
 from django.test import RequestFactory, SimpleTestCase, TransactionTestCase, override_settings
 
 from .http import internal
-from .test_execution_publication_fencing import ExecutionPublicationFixture, prepare_workspace_files
+from .test_execution_publication_fencing import ExecutionPublicationFixture
 from . import workspace_observations, workspace_snapshot_gc
 
 
@@ -85,7 +85,7 @@ class WorkspaceProtectionObservationTests(SimpleTestCase):
                     internal._store_workspace_snapshot(io.BytesIO(damaged), candidate, "invalid.snapshot", upload, {"snapshotEncoding": "frameV1"})
         records = protection_records(output)
         self.assertEqual(total(records, "apiReceivedBytes"), len(damaged))
-        self.assertEqual(total(records, "apiWrittenBytes"), 128 * 1024)
+        self.assertEqual(total(records, "apiWrittenBytes"), len(damaged))
         self.assertTrue(all(row["outcome"] == "error" for row in records))
         self.assertFalse((self.root / "invalid.snapshot").exists())
         self.assertEqual(list(self.root.iterdir()), [])
@@ -110,7 +110,10 @@ class WorkspaceProtectionObservationTests(SimpleTestCase):
             def __exit__(self, *_args):
                 self.handle.close()
             def write(self, chunk):
-                self.handle.write(chunk[:37])
+                remaining = 37 - self.handle.tell()
+                if len(chunk) <= remaining:
+                    return self.handle.write(chunk)
+                self.handle.write(chunk[:remaining])
                 self.handle.flush()
                 raise OSError("injected partial write")
         output = io.StringIO()
@@ -120,7 +123,8 @@ class WorkspaceProtectionObservationTests(SimpleTestCase):
                     with patch.object(os, "fdopen", side_effect=PartialWriter):
                         internal._store_workspace_snapshot(io.BytesIO(body), candidate, "partial.snapshot", upload, {"snapshotEncoding": "frameV1"})
         records = protection_records(output)
-        self.assertEqual(total(records, "apiReceivedBytes"), len(body))
+        self.assertLess(total(records, "apiReceivedBytes"), len(body))
+        self.assertGreaterEqual(total(records, "apiReceivedBytes"), 37)
         self.assertEqual(total(records, "apiWrittenBytes"), 37)
         self.assertEqual(list(self.root.iterdir()), [])
 
@@ -216,7 +220,6 @@ class ExecutionProtectionObservationTests(ExecutionPublicationFixture, Transacti
 
     def test_stage_then_replay_measures_upload_without_advancing_session_head(self):
         body, snapshot_body = self._body(b"staged recovery contents")
-        prepare_workspace_files(self, body)
         metadata_size = int.from_bytes(body[:4], "big")
         metadata = json.loads(body[4:4 + metadata_size])
         metadata.update(schema="runtime.execution_workspace.stage.v2", checkpointId="checkpoint:observations")
@@ -260,7 +263,6 @@ class ExecutionProtectionObservationTests(ExecutionPublicationFixture, Transacti
 
     def test_commit_then_replay_reports_actual_transfer_storage_and_link_cost(self):
         body, snapshot_body = self._body(b"protected contents")
-        prepare_workspace_files(self, body)
         outputs = []
         with patch.dict(os.environ, {"WORKSPACE_PERF_OBSERVATIONS": "1"}):
             for expected_status in (201, 200):
@@ -289,7 +291,6 @@ class ExecutionProtectionObservationTests(ExecutionPublicationFixture, Transacti
 
     def test_database_commit_failure_keeps_commit_result_unmeasured(self):
         body, snapshot_body = self._body(b"uploaded before commit failure")
-        prepare_workspace_files(self, body)
         real_commit = connection.commit
         commits = 0
         def fail_publication_commit():
@@ -315,7 +316,6 @@ class ExecutionProtectionObservationTests(ExecutionPublicationFixture, Transacti
 
     def test_lost_commit_acknowledgement_does_not_report_zero_committed_snapshots(self):
         body, snapshot_body = self._body(b"DO-NOT-LOG-COMMITTED-BODY")
-        prepare_workspace_files(self, body)
         real_commit = connection.commit
         commits = 0
         def lose_publication_acknowledgement():

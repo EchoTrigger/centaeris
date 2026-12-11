@@ -12,11 +12,12 @@ from django.test import TransactionTestCase
 
 from .agent_run_authorization_factory import create_agent_run_authorization
 from .http import internal
-from .models import Session, WorkspaceSnapshotObject, WorkspaceSnapshotUpload
+from .models import Session, WorkspaceSnapshotMigration, WorkspaceSnapshotObject, WorkspaceSnapshotUpload
 from .runtime_schema_test_helpers import isolate_runtime_schema
 from . import test_workspace_snapshot_gc as fixtures
 from .workspace_snapshot_gc import collect_workspace_snapshot_gc
-from .test_execution_publication_fencing import prepare_workspace_files, post_workspace_snapshot
+from .workspace_snapshot_publication import key_digest
+from .test_execution_publication_fencing import post_workspace_snapshot
 
 
 class WorkspaceSnapshotReachabilityTests(TransactionTestCase):
@@ -105,6 +106,28 @@ class WorkspaceSnapshotReachabilityTests(TransactionTestCase):
         self.assertEqual(self.collect().cleaned,[])
         self.assertTrue((self.root/final).exists(),"an HTTP-complete stage without a Core reference remains pending across lease handoff")
         self.assertTrue(WorkspaceSnapshotUpload.objects.filter(pk=upload.pk).exists())
+
+    def test_retained_historical_checkpoint_roots_its_whole_archive(self):
+        original_key = self.checkpoint(content=b"legacy manifest")
+        archive_key = self.checkpoint(content=b"complete archive")
+        source = WorkspaceSnapshotObject.objects.create(keyDigest=key_digest(original_key),
+            storageKey=original_key, session=self.session, kind="snapshot", snapshotEncoding="fileManifestV1")
+        archive = WorkspaceSnapshotObject.objects.create(keyDigest=key_digest(archive_key),
+            storageKey=archive_key, session=self.session, kind="snapshot", snapshotEncoding="tarZstdV1")
+        WorkspaceSnapshotMigration.objects.create(source=source, archive=archive, sourceSizeBytes=15,
+            archiveSizeBytes=16, expandedSizeBytes=10, fileCount=1)
+        WorkspaceSnapshotObject.objects.update(createdAt=self.old, updatedAt=self.old)
+        self.manifest["roots"] = [{"objectRef": original_key}]
+        report = self.collect()
+        self.assertEqual(report.failures, [])
+        self.assertEqual(report.cleaned, [])
+        self.assertTrue((self.root / archive_key).exists())
+
+        self.manifest["roots"] = []
+        report = self.collect()
+        self.assertEqual(report.failures, [])
+        self.assertEqual(set(report.cleaned), {original_key, archive_key})
+        self.assertFalse((self.root / archive_key).exists())
 
     def test_active_session_retains_only_current_head_and_selected_runtime_root(self):
         old = self.snapshot(generation=1, content=b"unreachable old generation")

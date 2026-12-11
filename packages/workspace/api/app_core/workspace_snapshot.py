@@ -52,6 +52,61 @@ def validate_snapshot_stream(source, candidate, *, output=None, on_read=None):
     return manifest
 
 
+def write_snapshot_archive(output, manifest_bytes, descriptor, open_file):
+    """Write a complete tarZstdV1 to a private sink and return its descriptor.
+
+    The caller supplies canonical manifest bytes and a context manager for
+    each regular file. Content is verified as it is read. A failed call leaves a
+    partial sink that the caller must discard.
+    """
+    manifest = _manifest(manifest_bytes, descriptor, canonical_order=True)
+    encoder = zstd.ZstdCompressor(options={
+        zstd.CompressionParameter.window_log: MAX_WINDOW_LOG,
+        zstd.CompressionParameter.checksum_flag: 1,
+    })
+    digest = hashlib.sha256()
+    stored_size = 0
+
+    def write(data):
+        nonlocal stored_size
+        if data:
+            if output.write(data) != len(data):
+                raise OSError("snapshot staging sink did not write bytes")
+            stored_size += len(data)
+            digest.update(data)
+
+    def emit(data):
+        write(encoder.compress(data))
+
+    def header(name, size, mode):
+        entry = tarfile.TarInfo(name)
+        entry.size = size
+        entry.mode = mode
+        emit(entry.tobuf(format=tarfile.GNU_FORMAT))
+
+    header(MANIFEST_PATH, len(manifest_bytes), 0o644)
+    emit(manifest_bytes)
+    emit(b"\0" * (-len(manifest_bytes) % 512))
+    for file in manifest["files"]:
+        size = file["sizeBytes"]
+        header(CONTENT_PREFIX + file["path"], size, 0o755 if file["executable"] else 0o644)
+        file_digest = hashlib.sha256()
+        with open_file(file) as source:
+            remaining = size
+            while remaining:
+                data = _read_exact(source, min(remaining, IO_BYTES))
+                remaining -= len(data)
+                file_digest.update(data)
+                emit(data)
+        if "sha256:" + file_digest.hexdigest() != file["sha256"]:
+            raise SnapshotValidationError("snapshot file integrity mismatch")
+        emit(b"\0" * (-size % 512))
+    emit(b"\0" * 1024)
+    write(encoder.flush())
+    return descriptor | {"encoding": "tarZstdV1", "snapshotSizeBytes": stored_size,
+                         "snapshotSha256": "sha256:" + digest.hexdigest()}
+
+
 def _validate_descriptor(candidate):
     if (not isinstance(candidate.get("encoding"), str)
             or candidate["encoding"] not in {"frameV1", "tarZstdV1"}):

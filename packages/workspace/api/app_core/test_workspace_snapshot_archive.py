@@ -55,30 +55,8 @@ def compress(content, *, window=20):
     return encoder.compress(content) + encoder.flush()
 
 
-class LegacyFrameCharacterization(SimpleTestCase):
-    def test_existing_reader_accepts_reordered_manifest_and_rejects_bad_bodies(self):
-        from app_core.http.internal import _WorkspaceSnapshotReader, SessionWorkspaceError
-        manifest = manifest_for()
-        reordered = {"files": manifest["files"], "schema": manifest["schema"]}
-        for document in [manifest, reordered]:
-            encoded = canonical(document)
-            frame = len(encoded).to_bytes(4, "big") + encoded + b"abc"
-            candidate = descriptor(frame, manifest, "frameV1")
-            reader = _WorkspaceSnapshotReader(io.BytesIO(frame), candidate)
-            copied = b"".join(iter(lambda: reader.read(5), b""))
-            reader.require_complete()
-            self.assertEqual(copied, frame)
-            for invalid in [frame[:-1], frame + b"extra", frame[:-1] + b"d"]:
-                with self.subTest(document=document, invalid=invalid[-4:]), self.assertRaises(SessionWorkspaceError):
-                    reader = _WorkspaceSnapshotReader(io.BytesIO(invalid), candidate)
-                    while reader.read(5):
-                        pass
-                    reader.require_complete()
-
-
 class WorkspaceSnapshotArchiveTests(SimpleTestCase):
     def test_v2_nodes_keep_exact_bytes_and_only_regular_files_are_content_objects(self):
-        from app_core.http.internal import _WorkspaceSnapshotReader, _workspace_snapshot_manifest
         for files, bodies in [([], []), (manifest_for()["files"], [b"abc"])]:
             manifest = {"schema": "workspace.snapshot.v2", "files": files,
                 "directories": ["empty", "links"], "symlinks": [
@@ -94,16 +72,9 @@ class WorkspaceSnapshotArchiveTests(SimpleTestCase):
                 sink = io.BytesIO()
                 self.assertEqual(validate_snapshot_stream(io.BytesIO(content), candidate, output=sink), manifest)
                 self.assertEqual(sink.getvalue(), content)
-            candidate = descriptor(frame, manifest, "frameV1")
-            reader = _WorkspaceSnapshotReader(io.BytesIO(frame), candidate)
-            copied = b"".join(iter(lambda: reader.read(7), b""))
-            reader.require_complete()
-            self.assertEqual(copied, frame)
-            self.assertEqual(_workspace_snapshot_manifest(encoded, candidate), files)
-
     def test_v2_rejects_invalid_fields_node_conflicts_targets_order_and_count(self):
         from copy import deepcopy
-        from app_core.http.internal import _workspace_snapshot_manifest, SessionWorkspaceError
+        from app_core.workspace_snapshot import manifest_files
         manifest = {"schema": "workspace.snapshot.v2", "files": [],
             "directories": ["empty"], "symlinks": [{"path": "link", "target": "/etc/passwd"}]}
         variants = []
@@ -133,11 +104,11 @@ class WorkspaceSnapshotArchiveTests(SimpleTestCase):
             candidate = {"fileCount": sum(len(document.get(name, []))
                 for name in ("files", "directories", "symlinks") if isinstance(document.get(name, []), list)),
                 "expandedSizeBytes": sum(file["sizeBytes"] for file in document.get("files", []))}
-            with self.subTest(document=document), self.assertRaises(SessionWorkspaceError):
-                _workspace_snapshot_manifest(encoded, candidate)
+            with self.subTest(document=document), self.assertRaises(SnapshotValidationError):
+                manifest_files(encoded, candidate)
         encoded = canonical(manifest)
-        with self.assertRaises(SessionWorkspaceError):
-            _workspace_snapshot_manifest(encoded, {"fileCount": 1, "expandedSizeBytes": 0})
+        with self.assertRaises(SnapshotValidationError):
+            manifest_files(encoded, {"fileCount": 1, "expandedSizeBytes": 0})
 
     def test_accepts_rust_vectors_and_copies_exact_stored_bytes(self):
         path = Path(__file__).resolve().parents[4] / "tests/workspace/fixtures/workspace_archive/v1/valid.json"
@@ -164,20 +135,13 @@ class WorkspaceSnapshotArchiveTests(SimpleTestCase):
         with self.assertRaises(SnapshotValidationError):
             validate_snapshot_stream(io.BytesIO(), empty)
 
-    def test_legacy_reader_and_new_validator_agree_on_damaged_frames(self):
-        from app_core.http.internal import _WorkspaceSnapshotReader, SessionWorkspaceError
+    def test_legacy_frame_rejects_damaged_bodies_and_trailing_bytes(self):
         manifest = manifest_for()
-        json_bytes = canonical(manifest)
-        frame = len(json_bytes).to_bytes(4, "big") + json_bytes + b"abc"
+        encoded = canonical(manifest)
+        frame = len(encoded).to_bytes(4, "big") + encoded + b"abc"
         for invalid in [frame[:2], frame[:-1], frame + b"extra", frame[:-1] + b"d"]:
-            candidate = descriptor(invalid, manifest, "frameV1")
-            with self.subTest(size=len(invalid)), self.assertRaises(SessionWorkspaceError):
-                reader = _WorkspaceSnapshotReader(io.BytesIO(invalid), candidate)
-                while reader.read(5):
-                    pass
-                reader.require_complete()
-            with self.subTest(size=len(invalid)), self.assertRaises(SnapshotValidationError):
-                validate_snapshot_stream(io.BytesIO(invalid), candidate)
+            with self.subTest(invalid=invalid[-4:]), self.assertRaises(SnapshotValidationError):
+                validate_snapshot_stream(io.BytesIO(invalid), descriptor(invalid, manifest, "frameV1"))
 
     def test_legacy_frame_retains_existing_key_order_behavior(self):
         manifest = manifest_for()

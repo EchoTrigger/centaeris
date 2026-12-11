@@ -18,7 +18,6 @@ from .environment_authorization import build_environment_authorization
 from .environment_lifecycle import _authority, _locked_binding
 from .models import AgentRun, AgentRunAuthorization, SessionWorkspacePreservation
 from .resource_commit import require_durable_commit
-from .workspace_file_objects import WorkspaceFileError
 from .runtime_contract import (
     agent_run_binding_matches, authorization_digest, require_opaque_ref, require_sha256,
     session_workspace_for_session, validate_session_workspace, verify_agent_run_authorization_signature,
@@ -162,7 +161,7 @@ def preserve_session_workspace(request):
                 advance_session=True, lock_workspace=_locked_preservation, record_commit=record,
                 is_commit_replay=lambda run, session, candidate, key:
                     _is_preservation_replay(body, run, session, candidate, key))
-    except (internal.SessionWorkspaceError, WorkspaceFileError) as error:
+    except internal.SessionWorkspaceError as error:
         return JsonResponse({"error": error.code}, status=error.status)
     except DatabaseError as error:
         code = "environment_controller_busy" if getattr(error.__cause__, "sqlstate", None) == "55P03" else "session_workspace_preserve_unavailable"
