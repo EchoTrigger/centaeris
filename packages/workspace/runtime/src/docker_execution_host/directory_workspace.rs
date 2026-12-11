@@ -231,6 +231,7 @@ fn mount_matches(facts: &serde_json::Value, mount: &WorkspaceMount) -> bool {
 pub(super) fn capture(
     runner: &DockerExecutionHostRunner,
     observation: &WorkspaceProtection,
+    terminal: bool,
 ) -> Result<Option<ImmutableWorkspaceSnapshot>, String> {
     let Some((pool, mount)) = bound_workspace(runner)? else {
         return Ok(None);
@@ -241,13 +242,31 @@ pub(super) fn capture(
         .into_iter()
         .map(|input| input.virtual_path)
         .collect::<BTreeSet<_>>();
+    // The terminal commit and later preservation of this quiesced allocation
+    // must name the same version, including after a lost receipt.
+    let preservation = if terminal {
+        let allocated = runner
+            .retained_allocation
+            .as_ref()
+            .ok_or("workspace_directory_identity_invalid")?;
+        Some(preservation_identity(
+            allocated
+                .container_id
+                .as_deref()
+                .ok_or("workspace_directory_identity_invalid")?,
+            &allocated.instance_id,
+            &allocated.allocation_execution_id,
+        )?)
+    } else {
+        None
+    };
     capture_mount(
         &pool,
         &mount,
         &protected,
         runner.resources.workspace_bytes,
         observation,
-        None,
+        preservation.as_deref(),
     )
     .map(Some)
 }
@@ -332,21 +351,25 @@ pub(super) fn capture_stopped(
     let container = facts["Id"]
         .as_str()
         .ok_or("workspace_directory_identity_invalid")?;
-    let preservation = format!(
-        "{:x}",
-        Sha256::digest(
-            serde_json::to_vec(&("stopped-workspace-v1", container, instance, execution,))
-                .map_err(|_| "workspace_directory_identity_invalid")?
-        )
-    );
+    let preservation = preservation_identity(container, instance, execution)?;
     capture_mount(
         &pool,
         &mount,
         protected,
         profile.resources.workspace_bytes,
         &WorkspaceProtection::new(),
-        Some(&preservation[..32]),
+        Some(&preservation),
     )
+}
+
+fn preservation_identity(
+    container: &str,
+    instance: &str,
+    execution: &str,
+) -> Result<String, String> {
+    let identity = serde_json::to_vec(&("stopped-workspace-v1", container, instance, execution))
+        .map_err(|_| "workspace_directory_identity_invalid")?;
+    Ok(format!("{:x}", Sha256::digest(identity))[..32].to_owned())
 }
 
 pub(super) fn prepare_receipt(

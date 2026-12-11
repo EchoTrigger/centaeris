@@ -83,7 +83,11 @@ impl DockerExecutionHostRunner {
         let observation =
             WorkspaceProtection::new().with_context(trigger, &self.agent_run_id, Some(job_id));
         self.capture_snapshot_using(capture, expected, &observation, |request| {
-            self.capture_snapshot_command(request, &observation)
+            self.capture_snapshot_command(
+                request,
+                &observation,
+                matches!(trigger, ProtectionTrigger::TerminalCommit),
+            )
         })
     }
 
@@ -124,9 +128,12 @@ impl DockerExecutionHostRunner {
         &self,
         capture_request: &SandboxSnapshotCaptureRequest,
         observation: &WorkspaceProtection,
+        terminal: bool,
     ) -> Result<SnapshotCaptureResult, String> {
+        #[cfg(not(target_os = "linux"))]
+        let _ = terminal;
         #[cfg(target_os = "linux")]
-        if let Some(captured) = directory_workspace::capture(self, observation)? {
+        if let Some(captured) = directory_workspace::capture(self, observation, terminal)? {
             return Ok(SnapshotCaptureResult::Snapshot(captured));
         }
         let bytes =
