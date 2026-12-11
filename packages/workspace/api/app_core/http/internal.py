@@ -68,7 +68,7 @@ from app_core.session_event import (
 )
 from app_core.workspace_access import agent_run_membership_is_current
 from app_core import workspace_observations as protection_observations
-from app_core.workspace_snapshot import SnapshotValidationError, validate_snapshot_stream
+from app_core.workspace_snapshot import MAX_WORKSPACE_SNAPSHOT_BYTES, SnapshotValidationError, validate_snapshot_stream
 
 from .json_body import decode_json_object
 from .security import internal_token_auth
@@ -189,7 +189,8 @@ def _workspace_snapshot_upload_request(
         expected_encoding = "tarZstdV1" if candidate["snapshotSizeBytes"] else "frameV1"
         if body["snapshotEncoding"] != expected_encoding:
             raise ValueError
-        if candidate["fileCount"] > MAX_SESSION_WORKSPACE_FILE_COUNT:
+        if (candidate["snapshotSizeBytes"] > MAX_WORKSPACE_SNAPSHOT_BYTES
+                or candidate["fileCount"] > MAX_SESSION_WORKSPACE_FILE_COUNT):
             raise ValueError
         if content_length != 4 + metadata_length + candidate["snapshotSizeBytes"]:
             raise ValueError

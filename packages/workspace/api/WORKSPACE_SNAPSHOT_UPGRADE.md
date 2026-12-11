@@ -2,8 +2,8 @@
 
 This upgrade converts released per-file snapshots to standalone tar.zst archives. Existing frame and tar.zst snapshots continue to use their original bytes. An empty version still has no stored object.
 
-1. Pause API admission and Runtime workers. Stop garbage collectors and other writers to the Workspace database and storage. Keep the database and snapshot storage mounted for the migration command.
-2. Settle any active lifecycle lease for an affected Session. Complete or cancel active Runs whose Session still has a legacy head. Finish any pending cleanup still bound to the exact stopped allocation in an old preservation receipt. Use the old deployment's lifecycle controls to resolve those responsibilities.
+1. Pause admission of new Runs. Use the old release to complete or cancel active Runs on Sessions that still have a legacy head. Finish pending cleanup for allocations bound to a legacy preservation receipt.
+2. Stop the API, Runtime workers, and garbage collectors. Wait for outstanding lifecycle leases on affected Sessions to settle or expire. Keep PostgreSQL and snapshot storage available to the migration command.
 3. Run the Workspace API's Django migrations with its normal PostgreSQL connection and storage settings. If migration reports a pending owner or missing bytes, leave writers paused, resolve the reported dependency, and rerun migrations. It can resume from Sessions whose whole versions already committed.
 4. Start the matching API and Runtime. Verify that the current head restores and that any retained recovery checkpoint restores across the new download path, preserving paths, contents, executable bits, empty directories and links.
 

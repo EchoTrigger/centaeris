@@ -8,7 +8,7 @@ from unittest.mock import patch
 from backports import zstd
 from django.test import SimpleTestCase
 
-from app_core.workspace_snapshot import SnapshotValidationError, validate_snapshot_stream
+from app_core.workspace_snapshot import MAX_WORKSPACE_SNAPSHOT_BYTES, SnapshotValidationError, validate_snapshot_stream
 
 
 def sha(content):
@@ -151,6 +151,13 @@ class WorkspaceSnapshotArchiveTests(SimpleTestCase):
         self.assertEqual(validate_snapshot_stream(io.BytesIO(frame), descriptor(frame, manifest, "frameV1")), document)
         archive = compress(tar_bytes(manifest, [b"abc"], manifest_bytes=encoded))
         with self.assertRaises(SnapshotValidationError):
+            validate_snapshot_stream(io.BytesIO(archive), descriptor(archive, manifest))
+
+    def test_restore_frame_budget_includes_manifest_and_prefix(self):
+        manifest = manifest_for()
+        manifest["files"][0]["sizeBytes"] = MAX_WORKSPACE_SNAPSHOT_BYTES - 4
+        archive = compress(entry("workspace-manifest.json", canonical(manifest)))
+        with self.assertRaisesRegex(SnapshotValidationError, "helper frame exceeds restore budget"):
             validate_snapshot_stream(io.BytesIO(archive), descriptor(archive, manifest))
 
     def test_rejects_truncation_corruption_extra_zstd_frames_and_trailing_tar(self):

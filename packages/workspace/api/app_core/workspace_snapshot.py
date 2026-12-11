@@ -16,6 +16,8 @@ from .runtime_contract import require_sha256, validate_virtual_path
 
 IO_BYTES = 64 * 1024
 MAX_MANIFEST_BYTES = 1024 * 1024
+# Match the Executor's HELPER_STREAM_LIMIT for both stored bytes and restore frames.
+MAX_WORKSPACE_SNAPSHOT_BYTES = 1024 * 1024 * 1024
 MAX_PATH_BYTES = 4096
 MAX_PATH_DEPTH = 64
 MAX_WINDOW_LOG = 20
@@ -59,6 +61,7 @@ def write_snapshot_archive(output, manifest_bytes, descriptor, open_file):
     each regular file. Content is verified as it is read. A failed call leaves a
     partial sink that the caller must discard.
     """
+    _require_restore_frame_budget(len(manifest_bytes), descriptor)
     manifest = _manifest(manifest_bytes, descriptor, canonical_order=True)
     encoder = zstd.ZstdCompressor(options={
         zstd.CompressionParameter.window_log: MAX_WINDOW_LOG,
@@ -70,6 +73,8 @@ def write_snapshot_archive(output, manifest_bytes, descriptor, open_file):
     def write(data):
         nonlocal stored_size
         if data:
+            if stored_size + len(data) > MAX_WORKSPACE_SNAPSHOT_BYTES:
+                raise SnapshotValidationError("snapshot stored size exceeds restore budget")
             if output.write(data) != len(data):
                 raise OSError("snapshot staging sink did not write bytes")
             stored_size += len(data)
@@ -114,6 +119,8 @@ def _validate_descriptor(candidate):
     for key in ["snapshotSizeBytes", "expandedSizeBytes", "fileCount"]:
         if type(candidate.get(key)) is not int or candidate[key] < 0:
             raise SnapshotValidationError("snapshot descriptor is invalid")
+    if candidate["snapshotSizeBytes"] > MAX_WORKSPACE_SNAPSHOT_BYTES:
+        raise SnapshotValidationError("snapshot stored size exceeds restore budget")
     if candidate["snapshotSizeBytes"] == 0:
         if (candidate.get("snapshotSha256") != "" or candidate["expandedSizeBytes"]
                 or candidate["fileCount"] or candidate["encoding"] != "frameV1"):
@@ -328,11 +335,17 @@ def _padding(source, size):
     _read_exact(source, -size % 512)
 
 
+def _require_restore_frame_budget(manifest_size, candidate):
+    if 4 + manifest_size + candidate["expandedSizeBytes"] > MAX_WORKSPACE_SNAPSHOT_BYTES:
+        raise SnapshotValidationError("snapshot helper frame exceeds restore budget")
+
+
 def _validate_archive(source, candidate):
     header = _header(source)
     _regular(header, 0o644)
     if header.name != MANIFEST_PATH or not 0 < header.size <= MAX_MANIFEST_BYTES:
         raise SnapshotValidationError("snapshot archive manifest is invalid")
+    _require_restore_frame_budget(header.size, candidate)
     manifest = _manifest(_read_exact(source, header.size), candidate, canonical_order=True)
     _padding(source, header.size)
     for file in manifest["files"]:
