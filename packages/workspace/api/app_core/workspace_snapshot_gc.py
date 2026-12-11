@@ -54,6 +54,9 @@ def collect_workspace_snapshot_gc(cutoff, dry_run: bool, *, legacy_files_only=Fa
     if root is not None:
         from .workspace_snapshot_reachability_gc import collect_reachable_workspace_gc
         collect_reachable_workspace_gc(root, cutoff, dry_run, report, legacy_files_only=legacy_files_only)
+        if not legacy_files_only:
+            from .workspace_directory import collect_unregistered_directories
+            collect_unregistered_directories(cutoff, dry_run, report)
     return report
 
 

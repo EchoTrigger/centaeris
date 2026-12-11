@@ -12,6 +12,9 @@ use std::sync::{Arc, Condvar, LazyLock, Mutex};
 const WORKSPACE_SYNC_WORKERS: usize = 4;
 const DEVICE_SYNC_PERMITS: usize = 32;
 const FICLONE: libc::c_ulong = 0x4004_9409;
+const EMPTY_V2_MANIFEST: usize =
+    br#"{"schema":"workspace.snapshot.v2","files":[],"directories":[],"symlinks":[]}"#.len();
+const TAR_END_BYTES: u64 = 1024;
 
 static DEVICES: LazyLock<Mutex<HashMap<u64, Arc<DeviceSync>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
@@ -112,6 +115,8 @@ pub(crate) fn clone_tree(
         });
         drop(receipt);
         let mut clone = TreeClone {
+            manifest_bytes: EMPTY_V2_MANIFEST,
+            tar_payload_bytes: TAR_END_BYTES,
             device,
             source_uid,
             destination_owner,
@@ -148,6 +153,8 @@ struct TreeClone<'a> {
     protected_inputs: &'a BTreeSet<String>,
     budget: TreeBudget,
     stats: TreeStats,
+    manifest_bytes: usize,
+    tar_payload_bytes: u64,
     sync: &'a DeviceSync,
     workers: [SyncSender<File>; WORKSPACE_SYNC_WORKERS],
     results: Receiver<io::Result<()>>,
@@ -182,6 +189,7 @@ impl TreeClone<'_> {
             }
             self.count_node()?;
             if metadata.is_dir() {
+                self.reserve_portable(&relative, 0)?;
                 let source_child = open_directory(&source_path)?;
                 require_same_device(&source_child.metadata()?, self.device)?;
                 fs::create_dir(&destination_path)?;
@@ -192,7 +200,7 @@ impl TreeClone<'_> {
                 set_owner(&destination_child, self.destination_owner)?;
                 self.sync.sync(&destination_child)?;
             } else if metadata.is_file() {
-                self.file(&source_path, &destination_path)?;
+                self.file(&source_path, &destination_path, &relative)?;
             } else if metadata.file_type().is_symlink() {
                 let target = fs::read_link(&source_path)?;
                 let target_bytes = target.as_os_str().as_encoded_bytes();
@@ -200,6 +208,14 @@ impl TreeClone<'_> {
                 {
                     return Err(invalid("workspace symlink target is invalid"));
                 }
+                let symlink = hosted_execution::protocol::SandboxWorkspaceSnapshotSymlink {
+                    path: relative,
+                    target: target
+                        .to_str()
+                        .ok_or_else(|| invalid("workspace symlink target is invalid"))?
+                        .into(),
+                };
+                self.reserve_portable(&symlink, 0)?;
                 std::os::unix::fs::symlink(&target, &destination_path)?;
                 std::os::unix::fs::lchown(
                     &destination_path,
@@ -215,7 +231,7 @@ impl TreeClone<'_> {
         Ok(())
     }
 
-    fn file(&mut self, source: &Path, destination: &Path) -> io::Result<()> {
+    fn file(&mut self, source: &Path, destination: &Path, relative: &str) -> io::Result<()> {
         let source = OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -231,6 +247,20 @@ impl TreeClone<'_> {
             .checked_add(metadata.len())
             .filter(|bytes| *bytes <= self.budget.expanded_bytes)
             .ok_or_else(|| invalid("workspace snapshot byte budget exceeded"))?;
+        let executable = metadata.mode() & 0o111 != 0;
+        let entry = hosted_execution::protocol::SandboxWorkspaceSnapshotFile {
+            path: relative.to_owned(),
+            size_bytes: metadata.len(),
+            sha256: format!("sha256:{:064x}", 0),
+            executable,
+        };
+        let tar_path_bytes = ("workspace/".len() + relative.len()) as u64;
+        let long_name = if tar_path_bytes > 100 {
+            512 + tar_block_bytes(tar_path_bytes + 1)
+        } else {
+            0
+        };
+        self.reserve_portable(&entry, 512 + long_name + tar_block_bytes(metadata.len()))?;
         let output = OpenOptions::new()
             .read(true)
             .write(true)
@@ -238,14 +268,10 @@ impl TreeClone<'_> {
             .mode(0o600)
             .open(destination)?;
         // SAFETY: both owned descriptors remain open for the Linux FICLONE ioctl.
-        if unsafe { libc::ioctl(output.as_raw_fd(), FICLONE, source.as_raw_fd()) } == -1 {
+        if unsafe { libc::ioctl(output.as_raw_fd(), FICLONE as _, source.as_raw_fd()) } == -1 {
             return Err(io::Error::last_os_error());
         }
-        let mode = if metadata.mode() & 0o111 == 0 {
-            0o644
-        } else {
-            0o755
-        };
+        let mode = if !executable { 0o644 } else { 0o755 };
         output.set_permissions(Permissions::from_mode(mode))?;
         set_owner(&output, self.destination_owner)?;
         self.workers[self.next_worker]
@@ -255,6 +281,33 @@ impl TreeClone<'_> {
         self.pending += 1;
         if self.pending == WORKSPACE_SYNC_WORKERS * 2 {
             self.finish_file()?;
+        }
+        Ok(())
+    }
+
+    fn reserve_portable(&mut self, node: &impl serde::Serialize, tar_bytes: u64) -> io::Result<()> {
+        let node_bytes = serde_json::to_vec(node).map_err(io::Error::other)?.len();
+        // Allow a comma for every node, including the first. The small
+        // overestimate keeps archive validation a strict subset of capture.
+        self.manifest_bytes += node_bytes + 1;
+        self.tar_payload_bytes = self.tar_payload_bytes.saturating_add(tar_bytes);
+        let limit = hosted_execution::host_supervisor::HELPER_STREAM_LIMIT;
+        let archive_input = self
+            .tar_payload_bytes
+            .saturating_add(512 + tar_block_bytes(self.manifest_bytes as u64));
+        if self.manifest_bytes > 1024 * 1024
+            || self
+                .stats
+                .expanded_bytes
+                .saturating_add(4 + self.manifest_bytes as u64)
+                > limit
+            || usize::try_from(archive_input).map_or(true, |bytes| {
+                zstd::zstd_safe::compress_bound(bytes) as u64 > limit
+            })
+        {
+            return Err(invalid(
+                "workspace snapshot exceeds portable archive budget",
+            ));
         }
         Ok(())
     }
@@ -282,6 +335,10 @@ impl TreeClone<'_> {
         }
         Ok(())
     }
+}
+
+fn tar_block_bytes(bytes: u64) -> u64 {
+    bytes.div_ceil(512).saturating_mul(512)
 }
 
 fn require_same_device(metadata: &Metadata, device: u64) -> io::Result<()> {
@@ -359,6 +416,11 @@ pub(crate) struct DirectoryVersions {
     pool: String,
 }
 
+pub(crate) struct SealedDirectoryVersion {
+    pub receipt: VersionReceipt,
+    pub pin: File,
+}
+
 impl DirectoryVersions {
     /// Both Runtime and API must address this same trusted, private XFS pool.
     pub(crate) fn open(root: &Path, pool: &str) -> io::Result<Self> {
@@ -404,10 +466,26 @@ impl DirectoryVersions {
         source_uid: u32,
         protected_inputs: &BTreeSet<String>,
         budget: TreeBudget,
-    ) -> io::Result<Option<VersionReceipt>> {
+        preservation_id: Option<&str>,
+    ) -> io::Result<Option<SealedDirectoryVersion>> {
+        let version = match preservation_id {
+            Some(id) if valid_component(id) => id.to_owned(),
+            Some(_) => return Err(invalid("invalid workspace preservation identity")),
+            None => version_id()?,
+        };
+        let installed = self.root.join(&version);
+        if preservation_id.is_some() {
+            match self.reopen(&installed, &version) {
+                Ok(version) => return Ok(Some(version)),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+                Err(error) => return Err(error),
+            }
+        }
         let stage = tempfile::Builder::new()
             .prefix(".stage-")
             .tempdir_in(&self.root)?;
+        let pin = open_directory(stage.path())?;
+        pin_directory(&pin)?;
         let root_owner = TreeOwner { uid: 0, gid: 0 };
         let tree = stage.path().join("tree");
         fs::create_dir(&tree)?;
@@ -426,7 +504,7 @@ impl DirectoryVersions {
         let receipt = VersionReceipt {
             schema: DIRECTORY_RECEIPT_SCHEMA.to_owned(),
             pool: self.pool.clone(),
-            version: version_id()?,
+            version: version.clone(),
             expanded_size_bytes: stats.expanded_bytes,
             file_count: stats.nodes,
         };
@@ -439,10 +517,33 @@ impl DirectoryVersions {
         let device = DeviceSync::for_device(file.metadata()?.dev());
         device.sync(&file)?;
         device.sync(&open_directory(stage.path())?)?;
-        let installed = self.root.join(&receipt.version);
-        rename_new(stage.path(), &installed)?;
+        match rename_new(stage.path(), &installed) {
+            Ok(()) => (),
+            Err(error)
+                if error.kind() == io::ErrorKind::AlreadyExists && preservation_id.is_some() =>
+            {
+                return self.reopen(&installed, &version).map(Some);
+            }
+            Err(error) => return Err(error),
+        }
         sync_parent(&installed)?;
-        Ok(Some(receipt))
+        Ok(Some(SealedDirectoryVersion { receipt, pin }))
+    }
+
+    fn reopen(&self, directory: &Path, version: &str) -> io::Result<SealedDirectoryVersion> {
+        let pin = open_directory(directory)?;
+        pin_directory(&pin)?;
+        let receipt = VersionReceipt::decode(
+            OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(fd_path(&pin).join("receipt"))?,
+        )?;
+        if receipt.pool != self.pool || receipt.version != version {
+            return Err(invalid("workspace preservation receipt identity mismatch"));
+        }
+        sync_parent(directory)?;
+        Ok(SealedDirectoryVersion { receipt, pin })
     }
 
     /// Clone the authenticated version into a new, empty, independently
@@ -460,6 +561,7 @@ impl DirectoryVersions {
         }
         let version = self.root.join(&receipt.version);
         let opened = open_directory(&version)?;
+        pin_directory(&opened)?;
         let stored = VersionReceipt::decode(
             OpenOptions::new()
                 .read(true)
@@ -469,10 +571,19 @@ impl DirectoryVersions {
         if stored != *receipt {
             return Err(invalid("workspace directory receipt mismatch"));
         }
-        let _read_pin = DirectoryReadPin::lock(&opened)?;
+        if fs::read_dir(target)?.next().is_some() {
+            return Err(invalid(
+                "workspace reflink restore requires a fresh writable tree",
+            ));
+        }
+        // Materialize inside the destination project before exposing any file.
+        // The Runtime activity gate excludes guest reads and writes.
+        let stage = tempfile::Builder::new()
+            .prefix(".restore-")
+            .tempdir_in(target)?;
         let stats = clone_tree(
             &fd_path(&opened).join("tree"),
-            target,
+            stage.path(),
             0,
             owner,
             &BTreeSet::new(),
@@ -484,27 +595,37 @@ impl DirectoryVersions {
                 "workspace directory contents do not match its receipt",
             ));
         }
-        sync_parent(target)
-    }
-}
-
-struct DirectoryReadPin<'a>(&'a File);
-
-impl<'a> DirectoryReadPin<'a> {
-    fn lock(directory: &'a File) -> io::Result<Self> {
-        // SAFETY: directory is a live descriptor into the trusted immutable version.
-        if unsafe { libc::flock(directory.as_raw_fd(), libc::LOCK_SH) } != 0 {
-            return Err(io::Error::last_os_error());
+        let mut installed = Vec::new();
+        for entry in fs::read_dir(stage.path())? {
+            let from = entry?.path();
+            let name = from
+                .file_name()
+                .ok_or_else(|| invalid("workspace restore entry is invalid"))?;
+            let destination = target.join(name);
+            if let Err(error) = rename_new(&from, &destination) {
+                for previous in installed.into_iter().rev() {
+                    let previous: PathBuf = previous;
+                    if let Some(name) = previous.file_name() {
+                        fs::rename(&previous, stage.path().join(name))?;
+                    }
+                }
+                return Err(error);
+            }
+            installed.push(destination);
         }
-        Ok(Self(directory))
+        stage.close()?;
+        let target = open_directory(target)?;
+        DeviceSync::for_device(target.metadata()?.dev()).sync(&target)
     }
 }
 
-impl Drop for DirectoryReadPin<'_> {
-    fn drop(&mut self) {
-        // SAFETY: the DirectoryReadPin borrows the live locked descriptor.
-        unsafe { libc::flock(self.0.as_raw_fd(), libc::LOCK_UN) };
+fn pin_directory(directory: &File) -> io::Result<()> {
+    // SAFETY: the borrowed descriptor stays open for the flock operation
+    // and afterwards for as long as the caller owns the version pin.
+    if unsafe { libc::flock(directory.as_raw_fd(), libc::LOCK_SH) } != 0 {
+        return Err(io::Error::last_os_error());
     }
+    Ok(())
 }
 
 fn valid_component(value: &str) -> bool {

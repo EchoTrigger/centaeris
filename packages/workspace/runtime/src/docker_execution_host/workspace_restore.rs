@@ -128,6 +128,8 @@ pub(super) fn prepare(
         .map_err(|_| "workspace_restore_spool_unavailable")?;
     Ok(ImmutableWorkspaceSnapshot {
         encoding: "frameV1",
+        #[cfg(target_os = "linux")]
+        _version_pin: None,
         file,
         output_consumers: Vec::new(),
         descriptor: WorkspaceSnapshotDescriptor {

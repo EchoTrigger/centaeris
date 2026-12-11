@@ -65,6 +65,8 @@ pub(super) fn spool(
         .map_err(|_| "workspace_archive_spool_unavailable")?;
     Ok(ImmutableWorkspaceSnapshot {
         encoding: "tarZstdV1",
+        #[cfg(target_os = "linux")]
+        _version_pin: None,
         descriptor: WorkspaceSnapshotDescriptor {
             size_bytes: summary.compressed_bytes,
             sha256: summary.compressed_sha256,
@@ -84,6 +86,8 @@ pub(super) fn empty(
     observation.count(ProtectionMetric::SpoolWrittenBytes, 0, true);
     Ok(ImmutableWorkspaceSnapshot {
         encoding: "frameV1",
+        #[cfg(target_os = "linux")]
+        _version_pin: None,
         file: tempfile::tempfile().map_err(|_| "workspace_archive_spool_unavailable")?,
         descriptor: WorkspaceSnapshotDescriptor::empty(),
         output_consumers: Vec::new(),

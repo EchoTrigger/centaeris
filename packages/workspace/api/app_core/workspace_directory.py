@@ -38,19 +38,23 @@ def _receipt(data, descriptor):
     return value
 
 
-def _path(data, descriptor):
-    receipt = _receipt(data, descriptor)
+def _configured_pool(name):
     root = os.environ.get("CENTAERIS_WORKSPACE_DIRECTORY_ROOT")
-    if not root or not os.path.isabs(root) or receipt["pool"] != os.environ.get("CENTAERIS_WORKSPACE_DIRECTORY_POOL"):
+    if not root or not os.path.isabs(root) or name != os.environ.get("CENTAERIS_WORKSPACE_DIRECTORY_POOL"):
         raise SnapshotValidationError("workspace directory pool unavailable")
     base = Path(root)
     if base.resolve(strict=True) != base or base == Path("/"):
         raise SnapshotValidationError("workspace directory pool path is invalid")
-    pool = base / receipt["pool"]
+    pool = base / name
     facts = pool.lstat()
     if not stat.S_ISDIR(facts.st_mode) or facts.st_uid != 0 or facts.st_mode & 0o022:
         raise SnapshotValidationError("workspace directory pool is mutable")
-    return pool / receipt["version"]
+    return pool
+
+
+def _path(data, descriptor):
+    receipt = _receipt(data, descriptor)
+    return _configured_pool(receipt["pool"]) / receipt["version"]
 
 
 @contextmanager
@@ -233,3 +237,69 @@ def remove_portable_archive(key):
     archive = Path(default_storage.path(key + ".portable"))
     archive.unlink(missing_ok=True)
     _sync_directory(os.fspath(archive.parent))
+
+def collect_unregistered_directories(cutoff, dry_run, report):
+    """Recover staged or unregistered trees whose publisher no longer holds its pin."""
+    from .assets import _sync_directory
+    from .models import WorkspaceSnapshotObject
+
+    name = os.environ.get("CENTAERIS_WORKSPACE_DIRECTORY_POOL")
+    if not name or not COMPONENT.fullmatch(name):
+        return
+    import fcntl
+
+    try:
+        pool = _configured_pool(name)
+        paths = list(pool.iterdir())
+    except FileNotFoundError:
+        return
+    except (OSError, SnapshotValidationError) as error:
+        report.failures.append(f"workspace directory pool: {error}")
+        return
+
+    registered = {
+        key.rsplit("/", 1)[-1] for key in WorkspaceSnapshotObject.objects.filter(
+            snapshotEncoding=ENCODING).values_list("storageKey", flat=True)
+    }
+    for path in paths:
+        version = re.fullmatch(r"[0-9a-f]{32}", path.name)
+        stage = re.fullmatch(r"\.stage-[A-Za-z0-9_]+", path.name)
+        if not version and not stage:
+            continue
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+            try:
+                if os.fstat(fd).st_mtime > cutoff.timestamp():
+                    continue
+                if version:
+                    with os.fdopen(os.open("receipt", os.O_RDONLY | os.O_NOFOLLOW, dir_fd=fd), "rb") as seal:
+                        data = seal.read(RECEIPT_LIMIT + 1)
+                    raw = json.loads(data)
+                    descriptor = {key: raw[key] for key in ("expandedSizeBytes", "fileCount")}
+                    receipt = _receipt(data, descriptor)
+                    if receipt["pool"] != name or receipt["version"] != path.name:
+                        raise SnapshotValidationError("unregistered directory identity mismatch")
+                    filename = hashlib.sha256(data).hexdigest() + ".snapshot"
+                    if filename in registered:
+                        continue
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                observed = path.lstat()
+                opened = os.fstat(fd)
+                if (observed.st_dev, observed.st_ino) != (opened.st_dev, opened.st_ino):
+                    continue
+                if version and WorkspaceSnapshotObject.objects.filter(storageKey__endswith="/" + filename).exists():
+                    continue
+                if dry_run:
+                    report.planned.append(path.name)
+                else:
+                    shutil.rmtree(path)
+                    _sync_directory(os.fspath(pool))
+                    report.cleaned.append(path.name)
+            finally:
+                os.close(fd)
+        except FileNotFoundError:
+            continue
+        except BlockingIOError:
+            report.blocked.append(path.name)
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            report.failures.append(f"{path.name}: {error}")

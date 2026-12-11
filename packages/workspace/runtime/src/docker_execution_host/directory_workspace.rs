@@ -165,6 +165,21 @@ pub(super) fn apply(
     let Some(pool) = Pool::configured()? else {
         return Ok(());
     };
+    let profile = expected
+        .environment_profile
+        .ok_or("environment_profile_required")?;
+    let overlaps_mount = body["HostConfig"]["Mounts"]
+        .as_array()
+        .is_some_and(|mounts| {
+            mounts.iter().any(|entry| {
+                entry["Target"]
+                    .as_str()
+                    .is_some_and(|target| paths_overlap(target, &profile.workspace_root))
+            })
+        });
+    if profile.workspace_root == "/" || overlaps_mount {
+        return Ok(());
+    }
     let mount = pool.mount(expected)?;
     if prepare {
         pool.versions()?;
@@ -232,6 +247,7 @@ pub(super) fn capture(
         &protected,
         runner.resources.workspace_bytes,
         observation,
+        None,
     )
     .map(Some)
 }
@@ -242,6 +258,7 @@ fn capture_mount(
     protected: &BTreeSet<String>,
     workspace_budget: u64,
     observation: &WorkspaceProtection,
+    preservation_id: Option<&str>,
 ) -> Result<ImmutableWorkspaceSnapshot, String> {
     let before =
         fs::symlink_metadata(&mount.path).map_err(|_| "workspace_directory_source_missing")?;
@@ -258,6 +275,7 @@ fn capture_mount(
                 ),
                 nodes: MAX_NODES,
             },
+            preservation_id,
         )
         .map_err(|error| error.to_string())?;
     let after =
@@ -265,9 +283,10 @@ fn capture_mount(
     if (before.dev(), before.ino()) != (after.dev(), after.ino()) || !after.is_dir() {
         return Err("workspace_directory_source_changed".into());
     }
-    let Some(receipt) = receipt else {
+    let Some(reopened) = receipt else {
         return portable_snapshot::empty(observation.clone());
     };
+    let receipt = reopened.receipt;
     let bytes = receipt.encode().map_err(|error| error.to_string())?;
     let descriptor = WorkspaceSnapshotDescriptor {
         size_bytes: bytes.len() as u64,
@@ -275,7 +294,9 @@ fn capture_mount(
         expanded_size_bytes: receipt.expanded_size_bytes,
         file_count: receipt.file_count,
     };
-    prepare_receipt(&mut bytes.as_slice(), &descriptor, observation.clone())
+    let mut artifact = prepare_receipt(&mut bytes.as_slice(), &descriptor, observation.clone())?;
+    artifact._version_pin = Some(reopened.pin);
+    Ok(artifact)
 }
 
 pub(super) fn capture_stopped(
@@ -308,12 +329,23 @@ pub(super) fn capture_stopped(
         return Err("workspace_directory_mount_identity_rejected".into());
     }
     mount.check_source()?;
+    let container = facts["Id"]
+        .as_str()
+        .ok_or("workspace_directory_identity_invalid")?;
+    let preservation = format!(
+        "{:x}",
+        Sha256::digest(
+            serde_json::to_vec(&("stopped-workspace-v1", container, instance, execution,))
+                .map_err(|_| "workspace_directory_identity_invalid")?
+        )
+    );
     capture_mount(
         &pool,
         &mount,
         protected,
         profile.resources.workspace_bytes,
         &WorkspaceProtection::new(),
+        Some(&preservation[..32]),
     )
 }
 
@@ -351,6 +383,7 @@ pub(super) fn prepare_receipt(
     Ok(ImmutableWorkspaceSnapshot {
         file,
         encoding: ENCODING,
+        _version_pin: None,
         output_consumers: Vec::new(),
         descriptor: descriptor.clone(),
         manifest: None,
@@ -392,7 +425,7 @@ pub(super) fn restore(
 
 /// Compute the owned active path before deleting the immutable container.
 /// The version pool never derives a deletion path from a sandbox-provided path.
-pub(crate) fn retired_path(facts: &serde_json::Value) -> Result<Option<PathBuf>, String> {
+fn retired_path(facts: &serde_json::Value) -> Result<Option<PathBuf>, String> {
     let labels = &facts["Config"]["Labels"];
     if labels["centaeris.managed"] != "true"
         || labels[environment_container::WORKSPACE_BACKING_LABEL] != BACKING
@@ -415,7 +448,7 @@ pub(crate) fn retired_path(facts: &serde_json::Value) -> Result<Option<PathBuf>,
     Ok(Some(pool.root.join(subpath)))
 }
 
-pub(crate) fn retire_path(path: &Path) -> Result<(), String> {
+fn retire_path(path: &Path) -> Result<(), String> {
     match fs::symlink_metadata(path) {
         Ok(metadata) if metadata.is_dir() => {
             fs::remove_dir_all(path).map_err(|error| error.to_string())?;
@@ -424,4 +457,82 @@ pub(crate) fn retire_path(path: &Path) -> Result<(), String> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         _ => Err("workspace_directory_retirement_identity_rejected".into()),
     }
+}
+
+pub(crate) fn journal_retirement(
+    id: &str,
+    facts: Option<&serde_json::Value>,
+) -> Result<(), String> {
+    let Some(path) = facts.map(retired_path).transpose()?.flatten() else {
+        return Ok(());
+    };
+    let pool = path
+        .parent()
+        .ok_or("workspace_directory_pool_unavailable")?;
+    let journal = pool.join(format!(".retire-{id}"));
+    let component = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or("workspace_directory_identity_invalid")?;
+    let mut pending = tempfile::NamedTempFile::new_in(pool).map_err(|error| error.to_string())?;
+    pending
+        .write_all(component.as_bytes())
+        .and_then(|_| pending.as_file().sync_all())
+        .map_err(|error| error.to_string())?;
+    match pending.persist_noclobber(&journal) {
+        Ok(_) => {
+            crate::workspace_directory::sync_parent(&journal).map_err(|error| error.to_string())
+        }
+        Err(error)
+            if error.error.kind() == std::io::ErrorKind::AlreadyExists
+                && fs::read_to_string(&journal).is_ok_and(|value| value == component) =>
+        {
+            Ok(())
+        }
+        Err(error) => Err(error.error.to_string()),
+    }
+}
+
+pub(crate) fn finish_retirement(id: &str) -> Result<(), String> {
+    let Some(pool) = Pool::configured()? else {
+        return Ok(());
+    };
+    let journal = pool.root.join(format!(".retire-{id}"));
+    let relative = match fs::read_to_string(&journal) {
+        Ok(relative) => relative,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.to_string()),
+    };
+    if !relative
+        .strip_prefix("active-")
+        .is_some_and(|hash| hash.len() == 64 && hash.bytes().all(|byte| byte.is_ascii_hexdigit()))
+    {
+        return Err("workspace_directory_retirement_identity_rejected".into());
+    }
+    retire_path(&pool.root.join(relative))?;
+    match fs::remove_file(&journal) {
+        Ok(()) => {
+            crate::workspace_directory::sync_parent(&journal).map_err(|error| error.to_string())
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+pub(super) fn advertise_for(
+    runner: &DockerExecutionHostRunner,
+    request: reqwest::blocking::RequestBuilder,
+) -> reqwest::blocking::RequestBuilder {
+    // Existing protected inputs and disrupted restorations use the portable
+    // helper's established in-place replacement semantics.
+    if bound_workspace(runner)
+        .ok()
+        .flatten()
+        .is_some_and(|(_, mount)| {
+            fs::read_dir(mount.path).is_ok_and(|mut entries| entries.next().is_none())
+        })
+    {
+        return advertise(request);
+    }
+    request
 }

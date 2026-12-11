@@ -81,7 +81,7 @@ impl DiskQuota {
 fn attributes(file: &File) -> io::Result<FsXAttr> {
     let mut attributes = FsXAttr::default();
     // SAFETY: the kernel writes an fsxattr into the initialized ABI record.
-    if unsafe { libc::ioctl(file.as_raw_fd(), FS_IOC_FSGETXATTR, &mut attributes) } != 0 {
+    if unsafe { libc::ioctl(file.as_raw_fd(), FS_IOC_FSGETXATTR as _, &mut attributes) } != 0 {
         return Err(io::Error::last_os_error());
     }
     Ok(attributes)
@@ -162,7 +162,7 @@ impl WorkspaceProject {
             .ok_or_else(invalid)?;
         if project == 0
             || signed < 512
-            || quota.block_hard > signed / 512
+            || quota.block_hard != signed / 512
             || quota.block_hard == 0
             || upper_attrs.flags & FS_XFLAG_PROJINHERIT == 0
         {
@@ -199,7 +199,7 @@ impl WorkspaceProject {
         attrs.flags |= FS_XFLAG_PROJINHERIT;
         // SAFETY: this descriptor refers to the attested empty workspace inode
         // and the initialized fsxattr remains live through the ioctl.
-        if unsafe { libc::ioctl(directory.as_raw_fd(), FS_IOC_FSSETXATTR, &attrs) } != 0 {
+        if unsafe { libc::ioctl(directory.as_raw_fd(), FS_IOC_FSSETXATTR as _, &attrs) } != 0 {
             return Err(invalid());
         }
         let observed = attributes(&directory).map_err(|_| invalid())?;

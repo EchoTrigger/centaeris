@@ -1271,7 +1271,7 @@ impl DockerExecutionHostRunner {
             ))
             .timeout(Duration::from_secs(300));
         #[cfg(target_os = "linux")]
-        let request = directory_workspace::advertise(request);
+        let request = directory_workspace::advertise_for(self, request);
         let mut response = request.send()
             .map_err(|error| {
                 SessionWorkspaceApiError::Unavailable(format!(
@@ -1870,7 +1870,7 @@ impl DockerExecutionHostRunner {
             .json(&request)
             .timeout(Duration::from_secs(300));
         #[cfg(target_os = "linux")]
-        let request = directory_workspace::advertise(request);
+        let request = directory_workspace::advertise_for(self, request);
         let mut response = request.send()
             .map_err(|error| {
                 SessionWorkspaceApiError::Unavailable(format!(
@@ -3632,6 +3632,8 @@ impl WorkspaceSnapshotDescriptor {
 struct ImmutableWorkspaceSnapshot {
     file: fs::File,
     encoding: &'static str,
+    #[cfg(target_os = "linux")]
+    _version_pin: Option<fs::File>,
     output_consumers: Vec<String>,
     descriptor: WorkspaceSnapshotDescriptor,
     observation: WorkspaceProtection,
@@ -3917,6 +3919,8 @@ fn capture_snapshot_artifact_observed(
         .map_err(|error| format!("rewind snapshot spool failed: {error}"))?;
     Ok(ImmutableWorkspaceSnapshot {
         encoding: "frameV1",
+        #[cfg(target_os = "linux")]
+        _version_pin: None,
         file,
         output_consumers: Vec::new(),
         descriptor,
@@ -4180,7 +4184,7 @@ pub(crate) fn validate_workspace_snapshot_path(path: &str) -> Result<(), String>
         || path.trim() != path
         || path.len() > 4 * 1024
         || path.split('/').count() > 64
-        || path.contains('\\')
+        || path.contains(['\\', ':'])
         || path.starts_with('/')
         || path.chars().any(char::is_control)
         || path.split('/').any(|part| matches!(part, "" | "." | ".."))
