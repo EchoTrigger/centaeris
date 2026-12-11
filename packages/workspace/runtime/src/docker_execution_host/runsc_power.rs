@@ -22,10 +22,14 @@ trait PowerIo {
     fn change(&mut self, id: &str, action: RunscPowerAction) -> Result<(), String>;
     fn remove_stopped(&mut self, id: &str) -> Result<(), String>;
     fn stop(&mut self, id: &str) -> Result<(), String>;
+    fn finish_removed_workspace(&mut self, id: &str) -> Result<(), String>;
 }
 
 struct DockerPowerIo;
 impl PowerIo for DockerPowerIo {
+    fn finish_removed_workspace(&mut self, id: &str) -> Result<(), String> {
+        crate::docker_engine::finish_removed_workspace(id)
+    }
     fn stop(&mut self, id: &str) -> Result<(), String> {
         crate::docker_engine::stop(id)
     }
@@ -348,7 +352,10 @@ fn remove_stopped_after_preservation_with(
         container_id: id.into(),
     };
     match observe_recovery_target_with(io, allocation, profile)? {
-        None => return Ok(removed()),
+        None => {
+            io.finish_removed_workspace(id)?;
+            return Ok(removed());
+        }
         Some(RunscPowerObservation::Stopped) => {}
         Some(_) => return Err("cleanup_stopped_target_required".into()),
     }
@@ -356,7 +363,10 @@ fn remove_stopped_after_preservation_with(
     // Preservation can take time. Revalidate immutable host/configuration and
     // power afterwards; a raced start must never be forcefully terminated.
     match observe_recovery_target_with(io, allocation, profile)? {
-        None => return Ok(removed()),
+        None => {
+            io.finish_removed_workspace(id)?;
+            return Ok(removed());
+        }
         Some(RunscPowerObservation::Stopped) => {}
         Some(_) => return Err("cleanup_stopped_target_required".into()),
     }
@@ -364,6 +374,7 @@ fn remove_stopped_after_preservation_with(
     if observe_recovery_target_with(io, allocation, profile)?.is_some() {
         return Err("cleanup_physical_absence_unconfirmed".into());
     }
+    io.finish_removed_workspace(id)?;
     Ok(removed())
 }
 #[cfg(test)]

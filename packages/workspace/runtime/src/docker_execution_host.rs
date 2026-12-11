@@ -1958,6 +1958,8 @@ impl DockerExecutionHostRunner {
             self.begin_snapshot_restore()?;
             let _ = capture;
             #[cfg(target_os = "linux")]
+            directory_workspace::recover_unfinished_restore(self)?;
+            #[cfg(target_os = "linux")]
             if artifact.encoding == directory_workspace::ENCODING {
                 return directory_workspace::restore(self, &mut artifact.file);
             }
@@ -3743,8 +3745,8 @@ pub(crate) fn prepare_recovery_workspace_restore(
                 checkpoint_id: binding.checkpoint_id,
             })
     };
-    #[cfg(target_os = "linux")]
-    let request = directory_workspace::advertise(request);
+    // Validate a complete portable payload before retiring the old recovery
+    // allocation. The new target's mounted workspace is not yet known.
     let mut response = request
         .header("X-Internal-Token", binding.api_token)
         .timeout(Duration::from_secs(300))
@@ -4180,13 +4182,14 @@ pub(crate) fn validate_workspace_snapshot_manifest(
 }
 
 pub(crate) fn validate_workspace_snapshot_path(path: &str) -> Result<(), String> {
+    use unicode_properties::{GeneralCategoryGroup, UnicodeGeneralCategory};
     if path.is_empty()
         || path.trim() != path
         || path.len() > 4 * 1024
         || path.split('/').count() > 64
         || path.contains(['\\', ':'])
         || path.starts_with('/')
-        || path.chars().any(char::is_control)
+        || path.chars().any(|character| character.general_category_group() == GeneralCategoryGroup::Other)
         || path.split('/').any(|part| matches!(part, "" | "." | ".."))
         || path.nfc().collect::<String>() != path
     {

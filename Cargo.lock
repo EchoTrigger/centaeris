@@ -2661,6 +2661,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "unicode-normalization",
+ "unicode-properties",
  "zstd",
 ]
 

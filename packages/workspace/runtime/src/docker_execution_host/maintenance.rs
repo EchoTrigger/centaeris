@@ -268,6 +268,7 @@ pub(crate) fn remove_cleaned_environment(
     if crate::docker_engine::inspect(id)?.is_some() {
         return Err("cleanup_physical_absence_unconfirmed".into());
     }
+    crate::docker_engine::finish_removed_workspace(id)?;
     Ok(
         crate::postgres_store::cleanup_receipts::CleanupPhysicalResult::Removed {
             instance_id: a.instance_id.clone(),

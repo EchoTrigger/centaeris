@@ -410,6 +410,7 @@ pub(super) fn restore(
         .rewind()
         .map_err(|_| "workspace_directory_receipt_unavailable")?;
     let receipt = VersionReceipt::decode(receipt_file).map_err(|error| error.to_string())?;
+    mount.begin_restore()?;
     pool.versions()?
         .restore(
             &receipt,
@@ -420,7 +421,89 @@ pub(super) fn restore(
                 nodes: MAX_NODES,
             },
         )
-        .map_err(|error| error.to_string())
+        .map_err(|error| error.to_string())?;
+    mount.finish_restore()
+}
+
+pub(super) fn recover_unfinished_restore(runner: &DockerExecutionHostRunner) -> Result<(), String> {
+    if let Some((_, mount)) = bound_workspace(runner)? {
+        mount.recover_restore()?;
+    }
+    Ok(())
+}
+
+impl WorkspaceMount {
+    fn restore_journal(&self) -> Result<PathBuf, String> {
+        Ok(self
+            .path
+            .parent()
+            .ok_or("workspace_directory_pool_unavailable")?
+            .join(format!(".restore-{}", self.subpath)))
+    }
+
+    fn begin_restore(&self) -> Result<(), String> {
+        if fs::read_dir(&self.path)
+            .map_err(|error| error.to_string())?
+            .next()
+            .is_some()
+        {
+            return Err("workspace reflink restore requires a fresh writable tree".into());
+        }
+        let metadata = fs::symlink_metadata(&self.path).map_err(|error| error.to_string())?;
+        let journal = self.restore_journal()?;
+        let mut pending = tempfile::NamedTempFile::new_in(
+            journal
+                .parent()
+                .ok_or("workspace_directory_pool_unavailable")?,
+        )
+        .map_err(|error| error.to_string())?;
+        serde_json::to_writer(&mut pending, &(metadata.dev(), metadata.ino()))
+            .map_err(|error| error.to_string())?;
+        pending
+            .as_file()
+            .sync_all()
+            .map_err(|error| error.to_string())?;
+        pending
+            .persist_noclobber(&journal)
+            .map_err(|error| error.error.to_string())?;
+        crate::workspace_directory::sync_parent(&journal).map_err(|error| error.to_string())
+    }
+
+    fn recover_restore(&self) -> Result<(), String> {
+        let journal = self.restore_journal()?;
+        let prior = match fs::read(&journal) {
+            Ok(data) => data,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error.to_string()),
+        };
+        let evidence: (u64, u64) = serde_json::from_slice(&prior)
+            .map_err(|_| "workspace restore journal identity rejected")?;
+        let metadata = fs::symlink_metadata(&self.path).map_err(|error| error.to_string())?;
+        if (metadata.dev(), metadata.ino()) != evidence || !metadata.is_dir() {
+            return Err("workspace restore journal identity rejected".into());
+        }
+        for entry in fs::read_dir(&self.path).map_err(|error| error.to_string())? {
+            let entry = entry.map_err(|error| error.to_string())?;
+            if entry
+                .file_type()
+                .map_err(|error| error.to_string())?
+                .is_dir()
+            {
+                fs::remove_dir_all(entry.path()).map_err(|error| error.to_string())?;
+            } else {
+                fs::remove_file(entry.path()).map_err(|error| error.to_string())?;
+            }
+        }
+        crate::workspace_directory::sync_parent(&self.path.join("recovery"))
+            .map_err(|error| error.to_string())?;
+        self.finish_restore()
+    }
+
+    fn finish_restore(&self) -> Result<(), String> {
+        let journal = self.restore_journal()?;
+        fs::remove_file(&journal).map_err(|error| error.to_string())?;
+        crate::workspace_directory::sync_parent(&journal).map_err(|error| error.to_string())
+    }
 }
 
 /// Compute the owned active path before deleting the immutable container.
@@ -509,7 +592,12 @@ pub(crate) fn finish_retirement(id: &str) -> Result<(), String> {
     {
         return Err("workspace_directory_retirement_identity_rejected".into());
     }
-    retire_path(&pool.root.join(relative))?;
+    retire_path(&pool.root.join(&relative))?;
+    match fs::remove_file(pool.root.join(format!(".restore-{relative}"))) {
+        Ok(()) => (),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+        Err(error) => return Err(error.to_string()),
+    }
     match fs::remove_file(&journal) {
         Ok(()) => {
             crate::workspace_directory::sync_parent(&journal).map_err(|error| error.to_string())

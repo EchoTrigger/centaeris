@@ -38,6 +38,7 @@ serde_json.workspace = true
 sha2.workspace = true
 tokio = { workspace = true, features = ["fs", "io-util", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
 unicode-normalization.workspace = true
+unicode-properties = { version = "=0.1.4", default-features = false, features = ["general-category"] }
 zstd.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
