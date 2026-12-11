@@ -19,6 +19,7 @@ import stat
 from django.core.files.storage import default_storage
 from django.db import transaction
 from django.db.models import Q
+from django.utils import timezone
 
 from .assets import delete_stored_object_for_gc
 from .models import AgentRun, Session, StorageCleanupRetry, WorkspaceSnapshotObject
@@ -77,20 +78,23 @@ def _settle_unlinked_claims(root, report):
         try:
             if _media_present(root, key):
                 continue
-            claim = claim_storage_key(key, "workspaceSnapshot", publication_token=obj.publicationToken)
-            if claim is None:
-                continue
             with transaction.atomic():
                 from .workspace_snapshot_publication import require_collected_incarnation
                 owner = Session.objects.select_for_update().get(pk=obj.session_id)
                 if (_media_present(root, key)
                         or not require_collected_incarnation(owner, key, obj.publicationToken)):
                     continue
-                result = clean_storage_key(
-                    key, "workspaceSnapshot", lambda _: None,
-                    claim=claim, publication_token=obj.publicationToken,
+                now = timezone.now()
+                finished = StorageCleanupRetry.objects.filter(
+                    pk=retry.pk, collector="workspaceSnapshot", publicationToken=obj.publicationToken,
+                ).filter(
+                    Q(state="cleaning", leaseExpiresAt__lte=now)
+                    | Q(state="failed", nextCleanupAt__lte=now)
+                ).update(
+                    state="cleaned", lastFailure="", leaseOwner="", leaseExpiresAt=None,
+                    nextCleanupAt=None, quarantinedAt=None, cleanedAt=now, updatedAt=now,
                 )
-                if result.state == "cleaned":
+                if finished:
                     report.cleaned.append(key)
         except Exception as error:
             report.failures.append(f"{key}: {error}")

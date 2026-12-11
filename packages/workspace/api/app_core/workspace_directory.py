@@ -222,6 +222,7 @@ def remove_registered_directory(key):
     path = _path(data, descriptor)
     tomb = path.with_name(".collect-" + path.name)
     try:
+        _remove_detached_directory(tomb)
         with pin_directory(data, descriptor, exclusive=True):
             filename = key.rsplit("/", 1)[-1]
             if WorkspaceSnapshotObject.objects.filter(
@@ -300,7 +301,7 @@ def collect_unregistered_directories(cutoff, dry_run, report):
     for path in paths:
         version = re.fullmatch(r"[0-9a-f]{32}", path.name)
         stage = re.fullmatch(r"\.stage-[A-Za-z0-9_]+", path.name)
-        discarded = re.fullmatch(r"\.discard-(?:[0-9a-f]{32}|\.stage-[A-Za-z0-9_]+)", path.name)
+        discarded = re.fullmatch(r"\.(?:discard|collect)-[0-9a-f]{32}|\.discard-\.stage-[A-Za-z0-9_]+", path.name)
         if not version and not stage and not discarded:
             continue
         try:

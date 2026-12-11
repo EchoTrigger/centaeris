@@ -127,13 +127,15 @@ class WorkspaceSnapshotGcTests(TestCase):
         claim = claim_storage_key(key, "workspaceSnapshot", publication_token=obj.publicationToken)
         self.assertIsNotNone(claim)
         (self.root / key).unlink()
-        StorageCleanupRetry.objects.filter(pk=claim.pk).update(leaseExpiresAt=self.old)
+        StorageCleanupRetry.objects.filter(pk=claim.pk).update(
+            leaseExpiresAt=self.old, cleanupAttempts=5,
+        )
 
         self.collect()
 
         claim.refresh_from_db()
         self.assertEqual(claim.state, "cleaned")
-        self.assertEqual(claim.cleanupAttempts, 2)
+        self.assertEqual(claim.cleanupAttempts, 5)
         self.assertFalse((self.root / key).exists())
 
     def session_pair(self):
