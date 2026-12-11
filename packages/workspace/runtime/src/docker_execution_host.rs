@@ -6,6 +6,7 @@ mod execution_inputs;
 mod maintenance;
 mod network;
 mod output_consumption;
+pub(crate) mod portable_snapshot;
 mod projected_input_authority;
 mod retained;
 mod retained_commands;
@@ -15,7 +16,6 @@ mod snapshot_capture;
 mod stopped_preservation;
 pub(crate) mod stopped_recovery;
 mod stopped_workspace;
-mod workspace_files;
 mod workspace_resolution;
 mod workspace_restore;
 pub(crate) use maintenance::{
@@ -1280,16 +1280,9 @@ impl DockerExecutionHostRunner {
                 response.status().as_u16()
             )));
         }
-        if !response.status().is_success()
-            || response.content_length() != Some(frozen.snapshot_size_bytes)
-            || response
-                .headers()
-                .get("x-content-sha256")
-                .and_then(|value| value.to_str().ok())
-                != Some(frozen.snapshot_sha256.as_str())
-        {
+        if !response.status().is_success() {
             return Err(SessionWorkspaceApiError::Rejected(
-                "session workspace download binding mismatch".to_string(),
+                "session workspace download binding mismatch".into(),
             ));
         }
         let observation = WorkspaceProtection::new().with_context(
@@ -1297,23 +1290,25 @@ impl DockerExecutionHostRunner {
             &self.agent_run_id,
             Some(&lease.job_id),
         );
-        let encoding = workspace_restore::response_encoding(response.headers())
-            .map_err(SessionWorkspaceApiError::Rejected)?;
-        let stored = WorkspaceSnapshotDescriptor::from(frozen);
-        let file_access = self.workspace_file_access(lease, None);
+        let (encoding, stored) = workspace_restore::download_binding(
+            response.headers(),
+            response.content_length(),
+            &WorkspaceSnapshotDescriptor::from(frozen),
+            false,
+        )
+        .map_err(SessionWorkspaceApiError::Rejected)?;
         let mut prepared = observation
             .download(&mut response, |source| {
-                workspace_restore::prepare_with_files(
+                workspace_restore::prepare(
                     source,
                     &stored,
                     Some(&encoding),
                     self.resources.workspace_bytes,
                     observation.clone(),
-                    Some(&file_access),
                 )
             })
             .map_err(SessionWorkspaceApiError::Rejected)?;
-        self.restore_snapshot_artifact(&mut prepared.helper_frame, &capture)
+        self.restore_snapshot_artifact(&mut prepared, &capture)
             .map_err(SessionWorkspaceApiError::Rejected)?;
         Ok(resolution)
     }
@@ -1329,7 +1324,7 @@ impl DockerExecutionHostRunner {
             return Ok(SessionWorkspaceCommitOutcome::Unchanged);
         }
         self.with_terminal_collection(|capture| {
-            let mut artifact = match self.capture_snapshot(
+            let artifact = match self.capture_snapshot(
                 capture,
                 &WorkspaceSnapshotDescriptor::from(frozen),
                 ProtectionTrigger::TerminalCommit,
@@ -1358,8 +1353,6 @@ impl DockerExecutionHostRunner {
                     .count(ProtectionMetric::UploadedBytes, 0, true);
                 return Ok(SessionWorkspaceCommitOutcome::Unchanged);
             }
-            self.workspace_file_access(lease, None)
-                .upload_missing(&mut artifact)?;
             let candidate = SessionWorkspace {
                 generation: frozen
                     .generation
@@ -1373,7 +1366,7 @@ impl DockerExecutionHostRunner {
             candidate.validate()?;
             let metadata = SessionWorkspaceCommitRequest {
                 schema: SESSION_WORKSPACE_COMMIT_SCHEMA,
-                snapshot_encoding: workspace_files::encoding(descriptor.size_bytes),
+                snapshot_encoding: portable_snapshot::encoding(descriptor.size_bytes),
                 job_id: lease.job_id.as_str(),
                 lease_owner: lease.lease_owner.as_str(),
                 agent_run_id: self.agent_run_id.as_str(),
@@ -1702,7 +1695,7 @@ impl DockerExecutionHostRunner {
         &self,
         prepared: PreparedRecoveryWorkspace,
     ) -> Result<RecoveryWorkspaceSnapshotV1, String> {
-        let (mut artifact, lease, checkpoint_id) = match prepared.content {
+        let (artifact, lease, checkpoint_id) = match prepared.content {
             PreparedRecoveryContent::Upload {
                 artifact,
                 lease,
@@ -1724,8 +1717,6 @@ impl DockerExecutionHostRunner {
                 return Ok(snapshot);
             }
         };
-        self.workspace_file_access(&lease, Some(&checkpoint_id))
-            .upload_missing(&mut artifact)?;
         let descriptor = &artifact.descriptor;
         let observation = artifact.observation.clone().with_context(
             ProtectionTrigger::RecoveryCheckpoint,
@@ -1736,7 +1727,7 @@ impl DockerExecutionHostRunner {
             crate::observations::timed("workspaceSnapshotUpload", || {
                 let metadata = ExecutionWorkspaceStageRequest {
                     schema: EXECUTION_WORKSPACE_STAGE_SCHEMA,
-                    snapshot_encoding: workspace_files::encoding(descriptor.size_bytes),
+                    snapshot_encoding: portable_snapshot::encoding(descriptor.size_bytes),
                     job_id: lease.job_id.as_str(),
                     lease_owner: lease.lease_owner.as_str(),
                     agent_run_id: self.agent_run_id.as_str(),
@@ -1886,16 +1877,9 @@ impl DockerExecutionHostRunner {
                 response.status().as_u16()
             )));
         }
-        if !response.status().is_success()
-            || response.content_length() != Some(snapshot.snapshot_size_bytes)
-            || response
-                .headers()
-                .get("x-content-sha256")
-                .and_then(|value| value.to_str().ok())
-                != Some(snapshot.snapshot_sha256.as_str())
-        {
+        if !response.status().is_success() {
             return Err(SessionWorkspaceApiError::Rejected(
-                "execution workspace download binding mismatch".to_string(),
+                "execution workspace download binding mismatch".into(),
             ));
         }
         let observation = WorkspaceProtection::new().with_context(
@@ -1903,16 +1887,19 @@ impl DockerExecutionHostRunner {
             &self.agent_run_id,
             Some(&lease.job_id),
         );
-        let encoding = workspace_restore::response_encoding(response.headers())
-            .map_err(SessionWorkspaceApiError::Rejected)?;
-        let file_access = self.workspace_file_access(lease, Some(checkpoint_id));
+        let (encoding, stored) = workspace_restore::download_binding(
+            response.headers(),
+            response.content_length(),
+            &WorkspaceSnapshotDescriptor::from(snapshot),
+            true,
+        )
+        .map_err(SessionWorkspaceApiError::Rejected)?;
         let mut artifact = prepare_recovery_restore_artifact(
             &mut response,
-            snapshot,
+            &stored,
             Some(&encoding),
             self.resources.workspace_bytes,
             observation,
-            Some(&file_access),
         )?;
         self.restore_snapshot_artifact(&mut artifact, &capture)
             .map_err(SessionWorkspaceApiError::Rejected)
@@ -1939,22 +1926,6 @@ impl DockerExecutionHostRunner {
                 Ok(SessionWorkspaceCommitOutcome::Rejected(reason))
             }
         }
-    }
-
-    fn workspace_file_access<'a>(
-        &'a self,
-        lease: &'a SessionWorkspaceLease,
-        checkpoint_id: Option<&'a str>,
-    ) -> workspace_files::FileAccess<'a> {
-        workspace_files::FileAccess::new(
-            &self.api_client,
-            &self.api_url,
-            &self.api_token,
-            &self.agent_run_id,
-            &self.authorization_digest,
-            lease,
-            checkpoint_id,
-        )
     }
 
     fn require_workspace_capacity(
@@ -3618,9 +3589,19 @@ struct WorkspaceSnapshotDescriptor {
     file_count: u32,
 }
 
+impl WorkspaceSnapshotDescriptor {
+    fn empty() -> Self {
+        Self {
+            sha256: String::new(),
+            size_bytes: 0,
+            expanded_size_bytes: 0,
+            file_count: 0,
+        }
+    }
+}
+
 struct ImmutableWorkspaceSnapshot {
     file: fs::File,
-    file_source: Option<Box<workspace_files::CapturedFiles>>,
     output_consumers: Vec<String>,
     descriptor: WorkspaceSnapshotDescriptor,
     observation: WorkspaceProtection,
@@ -3741,44 +3722,24 @@ pub(crate) fn prepare_recovery_workspace_restore(
             response.status()
         )));
     }
-    if response.content_length() != Some(snapshot.snapshot_size_bytes)
-        || response
-            .headers()
-            .get("x-content-sha256")
-            .and_then(|value| value.to_str().ok())
-            != Some(snapshot.snapshot_sha256.as_str())
-    {
-        return Err(SessionWorkspaceApiError::Rejected(
-            "recovery workspace download binding mismatch".into(),
-        ));
-    }
     let observation = WorkspaceProtection::new().with_context(
         ProtectionTrigger::RecoveryRestore,
         binding.agent_run_id,
         Some(&binding.lease.job_id),
     );
-    let encoding = workspace_restore::response_encoding(response.headers())
-        .map_err(SessionWorkspaceApiError::Rejected)?;
-    let file_access = workspace_files::FileAccess::new(
-        &client,
-        binding.api_url,
-        binding.api_token,
-        binding.agent_run_id,
-        binding.authorization_digest,
-        binding.lease,
-        if session_workspace.is_some() {
-            None
-        } else {
-            Some(binding.checkpoint_id)
-        },
-    );
+    let (encoding, stored) = workspace_restore::download_binding(
+        response.headers(),
+        response.content_length(),
+        &WorkspaceSnapshotDescriptor::from(snapshot),
+        session_workspace.is_none(),
+    )
+    .map_err(SessionWorkspaceApiError::Rejected)?;
     let artifact = prepare_recovery_restore_artifact(
         &mut response,
-        snapshot,
+        &stored,
         Some(&encoding),
         binding.workspace_bytes,
         observation,
-        Some(&file_access),
     )?;
     Ok(PreparedRecoveryWorkspaceRestore {
         artifact: Some(artifact),
@@ -3788,31 +3749,22 @@ pub(crate) fn prepare_recovery_workspace_restore(
 
 fn prepare_recovery_restore_artifact(
     source: &mut impl Read,
-    snapshot: &RecoveryWorkspaceSnapshotV1,
+    stored: &WorkspaceSnapshotDescriptor,
     encoding: Option<&str>,
     expanded_limit: u64,
     observation: WorkspaceProtection,
-    file_access: Option<&workspace_files::FileAccess<'_>>,
 ) -> Result<ImmutableWorkspaceSnapshot, SessionWorkspaceApiError> {
-    let stored = WorkspaceSnapshotDescriptor::from(snapshot);
-    let prepared = observation
+    observation
         .download(source, |source| {
-            workspace_restore::prepare_with_files(
+            workspace_restore::prepare(
                 source,
-                &stored,
+                stored,
                 encoding,
                 expanded_limit,
                 observation.clone(),
-                file_access,
             )
         })
-        .map_err(SessionWorkspaceApiError::Unavailable)?;
-    if !snapshot_matches_recovery_workspace(&prepared.stored_descriptor, snapshot) {
-        return Err(SessionWorkspaceApiError::Rejected(
-            "recovery workspace artifact binding mismatch".into(),
-        ));
-    }
-    Ok(prepared.helper_frame)
+        .map_err(SessionWorkspaceApiError::Unavailable)
 }
 fn require_workspace_capacity_for_limit(
     expanded_size_bytes: u64,
@@ -3933,7 +3885,6 @@ fn capture_snapshot_artifact_observed(
         .map_err(|error| format!("rewind snapshot spool failed: {error}"))?;
     Ok(ImmutableWorkspaceSnapshot {
         file,
-        file_source: None,
         output_consumers: Vec::new(),
         descriptor,
         observation,
@@ -4012,39 +3963,13 @@ fn inspect_workspace_snapshot_with_manifest(
     ),
     String,
 > {
-    let mut header = [0_u8; 4];
-    let first = source
-        .read(&mut header)
-        .map_err(|error| format!("read snapshot collect frame failed: {error}"))?;
-    if first == 0 {
-        return Ok((
-            WorkspaceSnapshotDescriptor {
-                sha256: String::new(),
-                size_bytes: 0,
-                expanded_size_bytes: 0,
-                file_count: 0,
-            },
-            None,
-        ));
-    }
+    let Some((manifest, manifest_bytes)) = read_snapshot_manifest(source)? else {
+        return Ok((WorkspaceSnapshotDescriptor::empty(), None));
+    };
+    let manifest_length = manifest_bytes.len();
     let mut digest = Sha256::new();
-    digest.update(&header[..first]);
-    read_snapshot_exact(source, &mut header[first..], &mut digest)?;
-    let manifest_length = u32::from_be_bytes(header) as usize;
-    if manifest_length == 0 || manifest_length > SESSION_WORKSPACE_MANIFEST_LIMIT {
-        return Err("snapshot manifest length is invalid".to_string());
-    }
-    let mut manifest_bytes = vec![0_u8; manifest_length];
-    read_snapshot_exact(source, manifest_bytes.as_mut_slice(), &mut digest)?;
-    let manifest =
-        serde_json::from_slice::<SandboxWorkspaceSnapshotManifest>(manifest_bytes.as_slice())
-            .map_err(|error| format!("decode snapshot manifest failed: {error}"))?;
-    if serde_json::to_vec(&manifest)
-        .map_err(|error| format!("encode snapshot manifest failed: {error}"))?
-        != manifest_bytes
-    {
-        return Err("snapshot manifest is not canonical".to_string());
-    }
+    digest.update((manifest_length as u32).to_be_bytes());
+    digest.update(&manifest_bytes);
     let expanded_size_bytes = validate_workspace_snapshot_manifest(&manifest)?;
     for file in &manifest.files {
         let mut file_digest = Sha256::new();
@@ -4083,6 +4008,38 @@ fn inspect_workspace_snapshot_with_manifest(
         },
         Some(manifest),
     ))
+}
+
+fn read_snapshot_manifest(
+    source: &mut impl Read,
+) -> Result<Option<(SandboxWorkspaceSnapshotManifest, Vec<u8>)>, String> {
+    let mut header = [0_u8; 4];
+    let first = source
+        .read(&mut header[..1])
+        .map_err(|error| format!("read snapshot collect frame failed: {error}"))?;
+    if first == 0 {
+        return Ok(None);
+    }
+    source
+        .read_exact(&mut header[1..])
+        .map_err(|error| format!("read snapshot manifest length failed: {error}"))?;
+    let length = u32::from_be_bytes(header) as usize;
+    if length == 0 || length > SESSION_WORKSPACE_MANIFEST_LIMIT {
+        return Err("snapshot manifest length is invalid".into());
+    }
+    let mut bytes = vec![0; length];
+    source
+        .read_exact(&mut bytes)
+        .map_err(|error| format!("read snapshot manifest failed: {error}"))?;
+    let manifest = serde_json::from_slice(&bytes)
+        .map_err(|error| format!("decode snapshot manifest failed: {error}"))?;
+    if serde_json::to_vec(&manifest)
+        .map_err(|error| format!("encode snapshot manifest failed: {error}"))?
+        != bytes
+    {
+        return Err("snapshot manifest is not canonical".into());
+    }
+    Ok(Some((manifest, bytes)))
 }
 
 fn snapshot_matches_frozen_workspace(
@@ -4207,42 +4164,6 @@ fn is_workspace_sha256(value: &str) -> bool {
         && value[7..]
             .bytes()
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-}
-
-fn copy_exact(
-    source: &mut impl Read,
-    target: &mut impl Write,
-    expected_size_bytes: u64,
-    expected_sha256: &str,
-) -> Result<(), String> {
-    let mut digest = Sha256::new();
-    let mut remaining = expected_size_bytes;
-    let mut buffer = [0_u8; SESSION_WORKSPACE_IO_BUFFER_BYTES];
-    while remaining != 0 {
-        let wanted = usize::try_from(remaining.min(buffer.len() as u64))
-            .map_err(|_| "snapshot download size is invalid".to_string())?;
-        let count = source
-            .read(&mut buffer[..wanted])
-            .map_err(|error| format!("read snapshot download failed: {error}"))?;
-        if count == 0 {
-            return Err("snapshot download is truncated".to_string());
-        }
-        target
-            .write_all(&buffer[..count])
-            .map_err(|error| format!("write snapshot restore input failed: {error}"))?;
-        digest.update(&buffer[..count]);
-        remaining -= count as u64;
-    }
-    let mut trailing = [0_u8; 1];
-    if source
-        .read(&mut trailing)
-        .map_err(|error| format!("read snapshot download trailing bytes failed: {error}"))?
-        != 0
-        || format!("sha256:{:x}", digest.finalize()) != expected_sha256
-    {
-        return Err("snapshot download integrity mismatch".to_string());
-    }
-    Ok(())
 }
 
 #[derive(Serialize)]
@@ -4900,7 +4821,7 @@ mod tests {
                     .unwrap();
                 let mut request_body = vec![0; length];
                 socket.read_exact(&mut request_body).unwrap();
-                write!(socket, "HTTP/1.1 200 fixture\r\nContent-Length: {}\r\nX-Content-Sha256: {hash}\r\nX-Workspace-Snapshot-Encoding: frameV1\r\nConnection: close\r\n\r\n", body.len()).unwrap();
+                write!(socket, "HTTP/1.1 200 fixture\r\nContent-Length: {}\r\nX-Content-Sha256: {hash}\r\nX-Workspace-Snapshot-Encoding: tarZstdV1\r\nConnection: close\r\n\r\n", body.len()).unwrap();
                 socket.write_all(&body).unwrap();
             }
         });
@@ -5672,9 +5593,10 @@ mod tests {
                     |_| Ok(0),
                     |_| {
                         Ok(PreparedRecoveryContent::Upload {
-                            artifact: capture_snapshot_artifact(
-                                &mut Cursor::new(frame.clone()),
-                                frame.len() as u64,
+                            artifact: portable_snapshot::capture_ordered(
+                                &mut Cursor::new(&frame),
+                                4096,
+                                WorkspaceProtection::new(),
                             )?,
                             lease: SessionWorkspaceLease {
                                 job_id: "job".into(),
@@ -5715,7 +5637,24 @@ mod tests {
                 let metadata_length = u32::from_be_bytes(body[..4].try_into().unwrap()) as usize;
                 let metadata: serde_json::Value =
                     serde_json::from_slice(&body[4..4 + metadata_length]).unwrap();
-                assert_eq!(&body[4 + metadata_length..], frame.as_slice());
+                assert_eq!(metadata["snapshotEncoding"], "tarZstdV1");
+                let stored = WorkspaceSnapshotDescriptor {
+                    sha256: metadata["snapshotSha256"].as_str().unwrap().to_string(),
+                    size_bytes: metadata["snapshotSizeBytes"].as_u64().unwrap(),
+                    expanded_size_bytes: metadata["expandedSizeBytes"].as_u64().unwrap(),
+                    file_count: metadata["fileCount"].as_u64().unwrap() as u32,
+                };
+                let mut restored = workspace_restore::prepare(
+                    &mut &body[4 + metadata_length..],
+                    &stored,
+                    Some("tarZstdV1"),
+                    4096,
+                    WorkspaceProtection::new(),
+                )
+                .unwrap();
+                let mut restored_frame = Vec::new();
+                restored.file.read_to_end(&mut restored_frame).unwrap();
+                assert_eq!(restored_frame, frame);
                 started.send(length).unwrap();
                 wait.recv_timeout(Duration::from_secs(5)).unwrap();
                 let response = serde_json::json!({
@@ -5853,7 +5792,7 @@ mod tests {
         let (result, events) = crate::observations::capture_protection(|| {
             prepare_recovery_restore_artifact(
                 &mut source,
-                &snapshot,
+                &WorkspaceSnapshotDescriptor::from(&snapshot),
                 Some("frameV1"),
                 snapshot.expanded_size_bytes,
                 WorkspaceProtection::new().with_context(
@@ -5861,7 +5800,6 @@ mod tests {
                     "run-restored",
                     Some("job-restored"),
                 ),
-                None,
             )
         });
         let mut artifact = result.unwrap();
@@ -5878,22 +5816,20 @@ mod tests {
         assert_eq!(held, frame);
         assert!(prepare_recovery_restore_artifact(
             &mut source,
-            &snapshot,
+            &WorkspaceSnapshotDescriptor::from(&snapshot),
             Some("frameV1"),
             snapshot.expanded_size_bytes,
             WorkspaceProtection::new(),
-            None,
         )
         .is_err());
         let mut wrong_binding = snapshot.clone();
         wrong_binding.file_count = 2;
         assert!(prepare_recovery_restore_artifact(
             &mut Cursor::new(frame),
-            &wrong_binding,
+            &WorkspaceSnapshotDescriptor::from(&wrong_binding),
             Some("frameV1"),
             wrong_binding.expanded_size_bytes,
             WorkspaceProtection::new(),
-            None,
         )
         .is_err());
     }

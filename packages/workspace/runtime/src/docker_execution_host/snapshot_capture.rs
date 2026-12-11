@@ -150,15 +150,11 @@ impl DockerExecutionHostRunner {
             Some(&consumer_id),
         )?;
         let result = read_capture(&mut output, capture_request, |source| {
-            let mut artifact = capture_snapshot_artifact_observed(
+            portable_snapshot::capture_ordered(
                 source,
-                self.resources
-                    .workspace_bytes
-                    .saturating_add(SESSION_WORKSPACE_MANIFEST_LIMIT as u64 + 4),
+                self.resources.workspace_bytes,
                 observation.clone(),
-            )?;
-            workspace_files::prepare(&mut artifact)?;
-            Ok(artifact)
+            )
         });
         let mut result = finish_observed_capture(result, Ok(exit), &stderr, observation)?;
         // Both outcomes retain only a link; a committed recovery checkpoint
@@ -358,7 +354,12 @@ mod tests {
     }
 
     fn artifact() -> ImmutableWorkspaceSnapshot {
-        capture_snapshot_artifact(&mut Cursor::new(frame(&manifest(), b"abc")), 4096).unwrap()
+        portable_snapshot::capture_ordered(
+            &mut Cursor::new(frame(&manifest(), b"abc")),
+            4096,
+            WorkspaceProtection::new(),
+        )
+        .unwrap()
     }
 
     fn full_response(
@@ -421,7 +422,7 @@ mod tests {
     }
 
     #[test]
-    fn full_capture_keeps_exact_v1_bytes_and_rejects_forged_manifest_or_content() {
+    fn full_capture_publishes_whole_verified_archive_and_rejects_forged_manifest_or_content() {
         let request = request();
         let response = full_response(&request, &manifest());
         let frame = frame(&manifest(), b"abc");
@@ -431,27 +432,39 @@ mod tests {
         let SnapshotCaptureResult::Snapshot(mut artifact) =
             read_capture(&mut Cursor::new(&bytes), &request, |source| {
                 spools += 1;
-                capture_snapshot_artifact(source, 4096)
+                portable_snapshot::capture_ordered(source, 4096, WorkspaceProtection::new())
             })
             .unwrap()
         else {
             panic!("must provide full frame")
         };
-        let mut persisted = vec![];
-        artifact.file.read_to_end(&mut persisted).unwrap();
-        assert_eq!(persisted, frame);
+        let archive = workspace_restore::prepare(
+            &mut artifact.file,
+            &artifact.descriptor,
+            Some("tarZstdV1"),
+            4096,
+            WorkspaceProtection::new(),
+        )
+        .unwrap();
+        let mut restored = vec![];
+        archive
+            .file
+            .take(archive.descriptor.size_bytes)
+            .read_to_end(&mut restored)
+            .unwrap();
+        assert_eq!(restored, frame);
         assert_eq!(spools, 1);
         let mut forged = response;
         forged.manifest_sha256 = format!("sha256:{}", "f".repeat(64));
         let mut bad = encoded(&forged);
         bad.extend(&frame);
         assert!(read_capture(&mut Cursor::new(bad), &request, |source| {
-            capture_snapshot_artifact(source, 4096)
+            portable_snapshot::capture_ordered(source, 4096, WorkspaceProtection::new())
         })
         .is_err());
         *bytes.last_mut().unwrap() = b'x';
         assert!(read_capture(&mut Cursor::new(bytes), &request, |source| {
-            capture_snapshot_artifact(source, 4096)
+            portable_snapshot::capture_ordered(source, 4096, WorkspaceProtection::new())
         })
         .is_err());
     }
@@ -468,7 +481,7 @@ mod tests {
         let bytes = encoded(&full_response(&request, &empty));
         let SnapshotCaptureResult::Snapshot(artifact) =
             read_capture(&mut Cursor::new(bytes), &request, |source| {
-                capture_snapshot_artifact(source, 4096)
+                portable_snapshot::capture_ordered(source, 4096, WorkspaceProtection::new())
             })
             .unwrap()
         else {
@@ -524,9 +537,12 @@ mod tests {
         .unwrap();
         let mut changed_manifest = manifest();
         changed_manifest.files[0].executable = true;
-        let replacement =
-            capture_snapshot_artifact(&mut Cursor::new(frame(&changed_manifest, b"abc")), 4096)
-                .unwrap();
+        let replacement = portable_snapshot::capture_ordered(
+            &mut Cursor::new(frame(&changed_manifest, b"abc")),
+            4096,
+            WorkspaceProtection::new(),
+        )
+        .unwrap();
         let replacement_descriptor = replacement.descriptor.clone();
         capture_and_cache(&cache, &descriptor, |_| {
             Ok(SnapshotCaptureResult::Snapshot(replacement))
@@ -593,7 +609,11 @@ mod tests {
                                         !expect_baseline,
                                         "a warm capture must not create a spool"
                                     );
-                                    capture_snapshot_artifact(source, 4096)
+                                    portable_snapshot::capture_ordered(
+                                        source,
+                                        4096,
+                                        WorkspaceProtection::new(),
+                                    )
                                 })
                             },
                         )?;
@@ -686,7 +706,7 @@ mod tests {
                             bytes.extend(frame(&manifest(), b"abc"));
                         }
                         read_capture(&mut Cursor::new(bytes), request, |source| {
-                            capture_snapshot_artifact_observed(source, 4096, observation.clone())
+                            portable_snapshot::capture_ordered(source, 4096, observation.clone())
                         })
                     })
                     .unwrap();

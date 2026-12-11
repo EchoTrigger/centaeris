@@ -1,4 +1,4 @@
-//! Tar/zstd workspace codec used by the host restore adapter. Stored identities remain unchanged.
+//! Canonical tar/zstd codec for portable workspace versions.
 //!
 //! Consumers must write to an isolated destination and publish only after the
 //! entire decode succeeds. An error can leave partial output. This module does
@@ -7,11 +7,12 @@
 
 use hosted_execution::protocol::{SandboxWorkspaceSnapshotFile, SandboxWorkspaceSnapshotManifest};
 use sha2::{Digest, Sha256};
-use std::io::{self, BufReader, Read, Write};
+use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
 
 const MANIFEST_PATH: &str = "workspace-manifest.json";
 const CONTENT_PREFIX: &str = "workspace/";
 const IO_BYTES: usize = 64 * 1024;
+pub const MAX_WINDOW_LOG: u32 = 20;
 const MAX_MANIFEST_BYTES: usize = 1024 * 1024;
 const MAX_LONG_NAME_BYTES: u64 = (4096 + CONTENT_PREFIX.len() + 1) as u64;
 
@@ -34,6 +35,8 @@ pub struct ArchiveSummary {
     pub compressed_bytes: u64,
     /// Sum of file body bytes only; excludes manifest, tar headers/padding, and zstd framing.
     pub expanded_bytes: u64,
+    /// Size of the helper frame, including its manifest prefix.
+    pub frame_bytes: u64,
     /// Workspace nodes; excludes the manifest and GNU long-name entries.
     pub file_count: u32,
     pub manifest: SandboxWorkspaceSnapshotManifest,
@@ -55,7 +58,6 @@ pub fn encode<R: Read>(
 /// an uncompressed frame. The entire body must end at the last declared byte.
 /// Keep output isolated until success: even a final source error can leave a
 /// complete-looking compressed archive in the destination.
-#[cfg(test)]
 pub fn encode_ordered(
     manifest: &SandboxWorkspaceSnapshotManifest,
     mut body: impl Read,
@@ -71,10 +73,37 @@ pub fn encode_ordered(
     Ok(summary)
 }
 
-#[cfg(test)]
+/// Read file bodies from the private, previously hashed Docker archive spool.
+pub(crate) fn encode_prehashed_ranges(
+    manifest: &SandboxWorkspaceSnapshotManifest,
+    source: &mut (impl Read + Seek),
+    mut offsets: impl Iterator<Item = u64>,
+    output: impl Write,
+    limits: ArchiveLimits,
+) -> io::Result<ArchiveSummary> {
+    encode_with(manifest, output, limits, |archive, file| {
+        source.seek(SeekFrom::Start(
+            offsets
+                .next()
+                .ok_or_else(|| invalid("missing archive file offset"))?,
+        ))?;
+        let mut body = (&mut *source).take(file.size_bytes);
+        append_file(
+            archive,
+            &format!("{CONTENT_PREFIX}{}", file.path),
+            file.size_bytes,
+            file.executable,
+            &mut body,
+        )?;
+        if body.limit() != 0 {
+            return Err(invalid("archive file is truncated"));
+        }
+        Ok(())
+    })
+}
+
 type ArchiveWriter<W> = tar::Builder<zstd::stream::write::Encoder<'static, MeasuredWriter<W>>>;
 
-#[cfg(test)]
 fn encode_with<W: Write>(
     manifest: &SandboxWorkspaceSnapshotManifest,
     output: W,
@@ -104,6 +133,7 @@ fn encode_with<W: Write>(
     Ok(summary(
         manifest.clone(),
         expanded,
+        json.len(),
         output.bytes,
         output.digest,
     ))
@@ -191,6 +221,7 @@ fn decode_with(
     let mut archive = tar::Archive::new(decoder);
     let manifest;
     let expanded;
+    let manifest_len;
     {
         // Raw iteration exposes extension headers instead of allowing the tar
         // library to allocate arbitrary PAX/long-name payloads on our behalf.
@@ -205,7 +236,8 @@ fn decode_with(
         {
             return Err(invalid("archive manifest entry is invalid"));
         }
-        let mut json = vec![0; entry.size() as usize];
+        manifest_len = entry.size() as usize;
+        let mut json = vec![0; manifest_len];
         entry.read_exact(&mut json)?;
         manifest =
             serde_json::from_slice::<SandboxWorkspaceSnapshotManifest>(&json).map_err(invalid)?;
@@ -268,7 +300,13 @@ fn decode_with(
         return Err(invalid("archive has trailing compressed bytes"));
     }
     let input = input.into_inner();
-    Ok(summary(manifest, expanded, input.bytes, input.digest))
+    Ok(summary(
+        manifest,
+        expanded,
+        manifest_len,
+        input.bytes,
+        input.digest,
+    ))
 }
 
 fn invalid(message: impl std::fmt::Display) -> io::Error {
@@ -297,7 +335,10 @@ fn validate_manifest(
     if manifest.node_count() as u64 > u64::from(limits.file_count)
         || expanded > limits.expanded_bytes
     {
-        return Err(invalid("archive exceeds declared workspace limits"));
+        return Err(io::Error::new(
+            io::ErrorKind::FileTooLarge,
+            "archive exceeds declared workspace limits",
+        ));
     }
     Ok(expanded)
 }
@@ -305,6 +346,7 @@ fn validate_manifest(
 fn summary(
     manifest: SandboxWorkspaceSnapshotManifest,
     expanded: u64,
+    manifest_len: usize,
     bytes: u64,
     digest: Sha256,
 ) -> ArchiveSummary {
@@ -312,12 +354,12 @@ fn summary(
         compressed_sha256: format!("sha256:{:x}", digest.finalize()),
         compressed_bytes: bytes,
         expanded_bytes: expanded,
+        frame_bytes: expanded.saturating_add(4 + manifest_len as u64),
         file_count: manifest.node_count() as u32,
         manifest,
     }
 }
 
-#[cfg(test)]
 fn append_file<W: Write>(
     archive: &mut tar::Builder<W>,
     path: &str,
@@ -335,7 +377,6 @@ fn append_file<W: Write>(
     archive.append_data(&mut header, path, source)
 }
 
-#[cfg(test)]
 fn append_verified_file<W: Write>(
     archive: &mut tar::Builder<W>,
     file: &SandboxWorkspaceSnapshotFile,
@@ -419,17 +460,15 @@ impl<R: Read> Read for VerifiedReader<'_, R> {
     }
 }
 
-#[cfg(test)]
-struct MeasuredWriter<W> {
+pub(crate) struct MeasuredWriter<W> {
     inner: W,
     limit: u64,
     bytes: u64,
     digest: Sha256,
 }
 
-#[cfg(test)]
 impl<W> MeasuredWriter<W> {
-    fn new(inner: W, limit: u64) -> Self {
+    pub(crate) fn new(inner: W, limit: u64) -> Self {
         Self {
             inner,
             limit,
@@ -437,13 +476,23 @@ impl<W> MeasuredWriter<W> {
             digest: Sha256::new(),
         }
     }
+
+    pub(crate) fn bytes_written(&self) -> u64 {
+        self.bytes
+    }
+
+    pub(crate) fn finish(self) -> String {
+        format!("sha256:{:x}", self.digest.finalize())
+    }
 }
 
-#[cfg(test)]
 impl<W: Write> Write for MeasuredWriter<W> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         if bytes.len() as u64 > self.limit - self.bytes {
-            return Err(invalid("archive output exceeds byte limit"));
+            return Err(io::Error::new(
+                io::ErrorKind::FileTooLarge,
+                "archive output exceeds byte limit",
+            ));
         }
         let count = self.inner.write(bytes)?;
         self.bytes += count as u64;

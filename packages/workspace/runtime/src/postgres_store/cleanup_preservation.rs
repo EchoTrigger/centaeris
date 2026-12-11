@@ -59,7 +59,7 @@ fn receipt_id_valid(id: &str) -> bool {
 fn supported_encoding(encoding: &str, workspace: &SessionWorkspace) -> bool {
     match encoding {
         "frameV1" => true,
-        "tarZstdV1" | "fileManifestV1" => workspace.snapshot_size_bytes != 0,
+        "tarZstdV1" => workspace.snapshot_size_bytes != 0,
         _ => false,
     }
 }
