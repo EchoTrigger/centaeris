@@ -225,9 +225,10 @@ def remove_registered_directory(key):
         _remove_detached_directory(tomb)
         with pin_directory(data, descriptor, exclusive=True):
             filename = key.rsplit("/", 1)[-1]
-            if WorkspaceSnapshotObject.objects.filter(
-                snapshotEncoding=ENCODING, state="live", storageKey__endswith="/" + filename,
-            ).exclude(storageKey=key).exists():
+            aliases = WorkspaceSnapshotObject.objects.filter(
+                snapshotEncoding=ENCODING, storageKey__endswith="/" + filename,
+            ).exclude(storageKey=key).values_list("storageKey", flat=True)
+            if any(default_storage.exists(alias) for alias in aliases):
                 return
             os.rename(path, tomb)
             _sync_directory(os.fspath(path.parent))

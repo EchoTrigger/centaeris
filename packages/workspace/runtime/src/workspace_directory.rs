@@ -642,11 +642,17 @@ fn version_id() -> io::Result<String> {
     Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
-pub(crate) fn probe_reflink(root: &Path) -> io::Result<()> {
-    require_xfs(&open_directory(root)?)?;
-    let mut source = tempfile::tempfile_in(root)?;
+pub(crate) fn probe_reflink(active: &Path, versions: &Path) -> io::Result<()> {
+    let active_directory = open_directory(active)?;
+    require_xfs(&active_directory)?;
+    let versions_directory = open_directory(versions)?;
+    require_same_device(
+        &versions_directory.metadata()?,
+        active_directory.metadata()?.dev(),
+    )?;
+    let mut source = tempfile::tempfile_in(fd_path(&active_directory))?;
     source.write_all(b"centaeris")?;
-    let destination = tempfile::tempfile_in(root)?;
+    let destination = tempfile::tempfile_in(fd_path(&versions_directory))?;
     reflink(&source, &destination)
 }
 

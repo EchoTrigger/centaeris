@@ -82,9 +82,9 @@ pub(super) fn validate_startup() -> Result<(), String> {
         metadata.dev(),
         metadata.ino(),
     )?;
-    crate::workspace_directory::probe_reflink(&pool.root)
-        .map_err(|error| format!("workspace_directory_reflink_unavailable: {error}"))?;
     pool.versions()?;
+    crate::workspace_directory::probe_reflink(&pool.root, &pool.root.join(&pool.name))
+        .map_err(|error| format!("workspace_directory_reflink_unavailable: {error}"))?;
     Ok(())
 }
 

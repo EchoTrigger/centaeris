@@ -43,8 +43,11 @@ def register_upload(session, run, body, final_key, temporary_path):
     require_durable_commit(connection, SessionWorkspaceError("session_workspace_durability_required"))
     temporary_key = Path(temporary_path).relative_to(Path(default_storage.path(""))).as_posix()
     final = _object(session, run, final_key, "snapshot")
-    if body.get("snapshotEncoding") == "directoryV1" and final.snapshotEncoding != "directoryV1":
-        final.snapshotEncoding = "directoryV1"
+    encoding = body["snapshotEncoding"]
+    if encoding != final.snapshotEncoding:
+        if default_storage.exists(final_key):
+            raise SessionWorkspaceError("session_workspace_publication_encoding_changed")
+        final.snapshotEncoding = encoding
         final.save(update_fields=["snapshotEncoding", "updatedAt"])
     temporary = _object(session, run, temporary_key, "temporary")
     return WorkspaceSnapshotUpload.objects.create(id=uuid.uuid4().hex, finalObject=final,
