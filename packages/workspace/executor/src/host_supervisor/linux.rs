@@ -675,6 +675,14 @@ impl Host {
     ) -> Result<HostSupervisorResult, String> {
         envelope.validate()?;
         match envelope.request {
+            HostSupervisorRequest::ValidateWorkspaceVolume {
+                volume,
+                device,
+                inode,
+            } => {
+                workspace_project::validate_volume(&self.config, &volume, device, inode, budget)?;
+                Ok(HostSupervisorResult::WorkspaceVolumeValidated)
+            }
             HostSupervisorRequest::ObserveResources {
                 expected_host_id,
                 targets,

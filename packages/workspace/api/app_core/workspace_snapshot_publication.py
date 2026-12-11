@@ -43,6 +43,9 @@ def register_upload(session, run, body, final_key, temporary_path):
     require_durable_commit(connection, SessionWorkspaceError("session_workspace_durability_required"))
     temporary_key = Path(temporary_path).relative_to(Path(default_storage.path(""))).as_posix()
     final = _object(session, run, final_key, "snapshot")
+    if body.get("snapshotEncoding") == "directoryV1" and final.snapshotEncoding != "directoryV1":
+        final.snapshotEncoding = "directoryV1"
+        final.save(update_fields=["snapshotEncoding", "updatedAt"])
     temporary = _object(session, run, temporary_key, "temporary")
     return WorkspaceSnapshotUpload.objects.create(id=uuid.uuid4().hex, finalObject=final,
         temporaryObject=temporary, agent_run=run, jobId=body["jobId"], leaseOwner=body["leaseOwner"],
@@ -154,6 +157,11 @@ def retire_upload_metadata(session, cutoff):
     for upload in uploads.select_related("finalObject","temporaryObject"):
         if upload.finalObject.storageKey in live or upload.temporaryObject.storageKey in live:
             continue
+        final = upload.finalObject
+        if final.snapshotEncoding == "directoryV1" and not default_storage.exists(final.storageKey):
+            WorkspaceSnapshotObject.objects.filter(
+                pk=final.pk, state="live", publicationToken=upload.finalPublicationToken,
+            ).update(state="collected", collectedAt=cutoff, updatedAt=cutoff)
         upload.delete()
     temporary=WorkspaceSnapshotObject.objects.filter(session=session,kind="temporary",state="collected",
         collectedAt__lte=cutoff,temporaryUpload__isnull=True,finalUploads__isnull=True)

@@ -267,10 +267,7 @@ impl TreeClone<'_> {
             .create_new(true)
             .mode(0o600)
             .open(destination)?;
-        // SAFETY: both owned descriptors remain open for the Linux FICLONE ioctl.
-        if unsafe { libc::ioctl(output.as_raw_fd(), FICLONE as _, source.as_raw_fd()) } == -1 {
-            return Err(io::Error::last_os_error());
-        }
+        reflink(&source, &output)?;
         let mode = if !executable { 0o644 } else { 0o755 };
         output.set_permissions(Permissions::from_mode(mode))?;
         set_owner(&output, self.destination_owner)?;
@@ -643,6 +640,22 @@ fn version_id() -> io::Result<String> {
         .fill(&mut bytes)
         .map_err(|_| io::Error::other("workspace version identity unavailable"))?;
     Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
+pub(crate) fn probe_reflink(root: &Path) -> io::Result<()> {
+    require_xfs(&open_directory(root)?)?;
+    let mut source = tempfile::tempfile_in(root)?;
+    source.write_all(b"centaeris")?;
+    let destination = tempfile::tempfile_in(root)?;
+    reflink(&source, &destination)
+}
+
+fn reflink(source: &File, destination: &File) -> io::Result<()> {
+    // SAFETY: both borrowed descriptors remain open, and FICLONE takes the source fd by value.
+    if unsafe { libc::ioctl(destination.as_raw_fd(), FICLONE as _, source.as_raw_fd()) } == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 fn require_xfs(file: &File) -> io::Result<()> {

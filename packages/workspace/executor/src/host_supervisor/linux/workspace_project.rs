@@ -1,12 +1,100 @@
 //! Share the signed Docker XFS project between rootfs and workspace.
 
-use super::protected;
+use super::{command_json_with_budget, probe::ProbeBudget, protected, HostSupervisorConfig};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+
+/// Compare the Runtime's open volume with the configured daemon's backing filesystem.
+pub(super) fn validate_volume(
+    config: &HostSupervisorConfig,
+    volume: &str,
+    device: u64,
+    inode: u64,
+    budget: &ProbeBudget<'_>,
+) -> Result<(), String> {
+    let endpoint = format!("unix://{}", config.docker_socket);
+    let daemon = command_json_with_budget(
+        &config.docker_path,
+        &["--host", &endpoint, "info", "--format", "{{json .}}"],
+        Some(budget),
+    )?;
+    if daemon["Driver"] != "overlay2" {
+        return Err("workspace_directory_docker_requires_overlay2".into());
+    }
+    let root = daemon["DockerRootDir"]
+        .as_str()
+        .ok_or("workspace_directory_docker_root_missing")?;
+    let volumes = command_json_with_budget(
+        &config.docker_path,
+        &["--host", &endpoint, "volume", "inspect", volume],
+        Some(budget),
+    )?;
+    let mount = &volumes[0];
+    if mount["Name"] != volume || mount["Driver"] != "local" {
+        return Err("workspace_directory_volume_not_local".into());
+    }
+    let source = mount["Mountpoint"]
+        .as_str()
+        .ok_or("workspace_directory_volume_mount_missing")?;
+    protected(Path::new(root), true)?;
+    protected(Path::new(source), true)?;
+    let root = open_directory(Path::new(root))
+        .and_then(|file| file.metadata())
+        .map_err(|e| e.to_string())?;
+    let mount = open_directory(Path::new(source))
+        .and_then(|file| file.metadata())
+        .map_err(|e| e.to_string())?;
+    if (mount.dev(), mount.ino()) != (device, inode) {
+        return Err("workspace_directory_runtime_mount_mismatch".into());
+    }
+    if root.dev() != device {
+        return Err("workspace_directory_docker_cross_device".into());
+    }
+    let device = format!("{}:{}", libc::major(device), libc::minor(device));
+    let mountinfo = fs::read_to_string("/proc/self/mountinfo").map_err(|e| e.to_string())?;
+    if !project_quota_enabled(&mountinfo, &device) {
+        return Err("workspace_directory_xfs_project_quota_required".into());
+    }
+    Ok(())
+}
+
+fn project_quota_enabled(mountinfo: &str, device: &str) -> bool {
+    mountinfo.lines().any(|line| {
+        let Some((mount, superblock)) = line.split_once(" - ") else {
+            return false;
+        };
+        let mut fields = superblock.split_whitespace();
+        mount.split_whitespace().nth(2) == Some(device)
+            && fields.next() == Some("xfs")
+            && fields
+                .nth(1)
+                .is_some_and(|options| options.split(',').any(|flag| flag == "prjquota"))
+    })
+}
+
+#[cfg(test)]
+mod startup_tests {
+    use super::project_quota_enabled;
+
+    #[test]
+    fn project_quota_requires_xfs_on_the_attested_device_with_enforcement() {
+        let quota = "22 1 8:18 / /data rw - xfs /dev/sdb2 rw,attr2,prjquota";
+        assert!(project_quota_enabled(quota, "8:18"));
+        assert!(!project_quota_enabled(quota, "8:19"));
+        assert!(!project_quota_enabled(
+            &quota.replace("prjquota", "pqnoenforce"),
+            "8:18"
+        ));
+        assert!(!project_quota_enabled(
+            &quota.replace("xfs", "ext4"),
+            "8:18"
+        ));
+    }
+}
 
 const FS_IOC_FSGETXATTR: libc::c_ulong = 0x801c_581f;
 const FS_IOC_FSSETXATTR: libc::c_ulong = 0x401c_5820;

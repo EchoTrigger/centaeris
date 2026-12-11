@@ -285,6 +285,19 @@ sys.stdout.write(re.sub(pattern,replace,text))
         del config["services"]["material-worker"]["depends_on"]["document-processor"]
         self.assertNotEqual(validate(config).returncode, 0)
 
+    def test_workspace_gc_must_share_the_runtime_directory_pool(self):
+        config = compose_config(CENTAERIS_WORKSPACE_DIRECTORY_POOL="test-pool")
+        command = [os.sys.executable, str(ROOT / "scripts/workspace/verify-deployment-compose.py")]
+        def validate():
+            return subprocess.run(command, input=json.dumps(config), capture_output=True, text=True)
+        self.assertEqual(validate().returncode, 0)
+        gc = config["services"]["gc"]
+        gc["environment"]["CENTAERIS_WORKSPACE_DIRECTORY_POOL"] = "other-pool"
+        self.assertIn("workspace directory pool differs", validate().stderr)
+        gc["environment"]["CENTAERIS_WORKSPACE_DIRECTORY_POOL"] = "test-pool"
+        gc["volumes"] = [mount for mount in gc["volumes"] if mount["source"] != "workspace-directory"]
+        self.assertIn("gc: workspace directory volume differs", validate().stderr)
+
     def test_material_delivery_uses_one_persistent_broker_for_all_participants(self):
         services = compose_config()["services"]
         broker = services["material-broker"]

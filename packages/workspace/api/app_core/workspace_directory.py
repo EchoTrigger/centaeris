@@ -117,6 +117,8 @@ def portable_archive(data, descriptor, key):
         pass
     with pin_directory(data, descriptor) as (root, _):
         with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".workspace-portable-") as output:
+            import fcntl
+            fcntl.flock(output.fileno(), fcntl.LOCK_EX)
             manifest = _read_manifest(root, descriptor)
             result = write_snapshot_archive(
                 output, manifest, descriptor, lambda entry: _open_file(root / entry["path"]))
@@ -202,6 +204,8 @@ def remove_registered_directory(key):
     """Collect the sealed version after the caller verifies root and incarnation fences."""
     from django.core.files.storage import default_storage
     from .assets import _sync_directory
+    from .models import WorkspaceSnapshotObject
+    from .storage_gc_retry import StorageCleanupDeferred
 
     try:
         with default_storage.open(key, "rb") as handle:
@@ -219,9 +223,16 @@ def remove_registered_directory(key):
     tomb = path.with_name(".collect-" + path.name)
     try:
         with pin_directory(data, descriptor, exclusive=True):
+            filename = key.rsplit("/", 1)[-1]
+            if WorkspaceSnapshotObject.objects.filter(
+                snapshotEncoding=ENCODING, state="live", storageKey__endswith="/" + filename,
+            ).exclude(storageKey=key).exists():
+                return
             os.rename(path, tomb)
             _sync_directory(os.fspath(path.parent))
             shutil.rmtree(tomb)
+    except BlockingIOError as error:
+        raise StorageCleanupDeferred from error
     except FileNotFoundError:
         # A crash can leave an already-detached tree after the receipt was fenced.
         if tomb.exists():
@@ -238,10 +249,34 @@ def remove_portable_archive(key):
     archive.unlink(missing_ok=True)
     _sync_directory(os.fspath(archive.parent))
 
+def remove_portable_temporary(key):
+    import fcntl
+    from django.core.files.storage import default_storage
+    from .assets import _sync_directory
+    from .storage_gc_retry import StorageCleanupDeferred
+
+    path = Path(default_storage.path(key))
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except FileNotFoundError:
+        return
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            raise StorageCleanupDeferred from error
+        path.unlink(missing_ok=True)
+        _sync_directory(os.fspath(path.parent))
+    finally:
+        os.close(fd)
+
+
 def collect_unregistered_directories(cutoff, dry_run, report):
     """Recover staged or unregistered trees whose publisher no longer holds its pin."""
     from .assets import _sync_directory
     from .models import WorkspaceSnapshotObject
+    from .workspace_snapshot_publication import live_upload_keys
+    from django.core.files.storage import default_storage
 
     name = os.environ.get("CENTAERIS_WORKSPACE_DIRECTORY_POOL")
     if not name or not COMPONENT.fullmatch(name):
@@ -260,16 +295,18 @@ def collect_unregistered_directories(cutoff, dry_run, report):
     registered = {
         key.rsplit("/", 1)[-1] for key in WorkspaceSnapshotObject.objects.filter(
             snapshotEncoding=ENCODING).values_list("storageKey", flat=True)
+        if default_storage.exists(key)
     }
     for path in paths:
         version = re.fullmatch(r"[0-9a-f]{32}", path.name)
         stage = re.fullmatch(r"\.stage-[A-Za-z0-9_]+", path.name)
-        if not version and not stage:
+        discarded = re.fullmatch(r"\.discard-(?:[0-9a-f]{32}|\.stage-[A-Za-z0-9_]+)", path.name)
+        if not version and not stage and not discarded:
             continue
         try:
             fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
             try:
-                if os.fstat(fd).st_mtime > cutoff.timestamp():
+                if not discarded and os.fstat(fd).st_mtime > cutoff.timestamp():
                     continue
                 if version:
                     with os.fdopen(os.open("receipt", os.O_RDONLY | os.O_NOFOLLOW, dir_fd=fd), "rb") as seal:
@@ -287,11 +324,22 @@ def collect_unregistered_directories(cutoff, dry_run, report):
                 opened = os.fstat(fd)
                 if (observed.st_dev, observed.st_ino) != (opened.st_dev, opened.st_ino):
                     continue
-                if version and WorkspaceSnapshotObject.objects.filter(storageKey__endswith="/" + filename).exists():
-                    continue
+                if version:
+                    aliases = WorkspaceSnapshotObject.objects.filter(
+                        storageKey__endswith="/" + filename,
+                    ).select_related("session")
+                    if any(default_storage.exists(obj.storageKey)
+                           or (obj.state == "live" and obj.storageKey in live_upload_keys(obj.session))
+                           for obj in aliases):
+                        continue
                 if dry_run:
                     report.planned.append(path.name)
                 else:
+                    if not discarded:
+                        tomb = path.with_name(".discard-" + path.name)
+                        os.rename(path, tomb)
+                        _sync_directory(os.fspath(pool))
+                        path = tomb
                     shutil.rmtree(path)
                     _sync_directory(os.fspath(pool))
                     report.cleaned.append(path.name)

@@ -72,6 +72,22 @@ impl Pool {
     }
 }
 
+pub(super) fn validate_startup() -> Result<(), String> {
+    let Some(pool) = Pool::configured()? else {
+        return Ok(());
+    };
+    let metadata = fs::metadata(&pool.root).map_err(|error| error.to_string())?;
+    crate::environment_supervisor::validate_workspace_volume(
+        &pool.volume,
+        metadata.dev(),
+        metadata.ino(),
+    )?;
+    crate::workspace_directory::probe_reflink(&pool.root)
+        .map_err(|error| format!("workspace_directory_reflink_unavailable: {error}"))?;
+    pool.versions()?;
+    Ok(())
+}
+
 pub(super) struct WorkspaceMount {
     path: PathBuf,
     volume: String,

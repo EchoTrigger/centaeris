@@ -172,6 +172,25 @@ The production override is a topology baseline, not a complete infrastructure
 product. TLS certificates, host firewall, backups, monitoring, and secret
 injection remain deployment responsibilities.
 
+## Workspace version storage
+
+Leave the pool setting empty to save and restore complete tar.zst archives.
+To enable native directory versions, set `CENTAERIS_WORKSPACE_DIRECTORY_POOL`
+to a stable identifier made of lowercase ASCII letters, digits and hyphens.
+Each independently writable storage pool needs its own identifier.
+
+Compose mounts its `workspace-directory` named volume at
+`/var/lib/centaeris-workspace-directory` in Runtime, API, and GC. The daemon
+stores a default local volume under its configured data root. Runtime compares
+its mounted volume identity with the host supervisor's Docker volume observation.
+Startup requires the same XFS device as the Docker data root, active project
+quota enforcement, and a successful reflink of a nonempty file. Never reuse a
+pool identifier for a replacement volume with different contents.
+
+Keep the volume and the shared snapshot media available to GC through upgrades.
+See [directory versions](../../../packages/workspace/api/WORKSPACE_DIRECTORY_VERSIONS.md)
+for integrity and reference retention.
+
 ## Artifact storage on the single host
 
 The default Compose project runs RustFS on a private Docker network. Its

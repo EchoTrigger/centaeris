@@ -141,14 +141,14 @@ def collect_reachable_workspace_gc(root, cutoff, dry_run, report, *, legacy_file
                             report.planned.append(key)
                             continue
                         obj = collect_key(owner, key, kind=gc._object_kind(path.name))
-                        pending.append((key, obj.publicationToken))
+                        pending.append((key, obj.publicationToken, obj.snapshotEncoding))
                 claimed = []
-                for key, token in pending:
+                for key, token, encoding in pending:
                     claim = claim_storage_key(key, "workspaceSnapshot", publication_token=token)
                     if claim is None:
                         report.blocked.append(key)
                     else:
-                        claimed.append((key, token, claim))
+                        claimed.append((key, token, encoding, claim))
                 if not claimed:
                     continue
                 # Revalidate mutable roots once for this bounded deletion batch.
@@ -156,7 +156,7 @@ def collect_reachable_workspace_gc(root, cutoff, dry_run, report, *, legacy_file
                 with transaction.atomic():
                     owner = _lock_owner(session, manifest)
                     roots = _batch_roots(owner, manifest, batch, cutoff)
-                    for key, token, claim in claimed:
+                    for key, token, encoding, claim in claimed:
                         if (key in roots or not require_collected_incarnation(owner, key, token)):
                             report.blocked.append(key)
                             continue
@@ -165,7 +165,7 @@ def collect_reachable_workspace_gc(root, cutoff, dry_run, report, *, legacy_file
                         except FileNotFoundError:
                             continue
                         result = clean_storage_key(key, "workspaceSnapshot",
-                            partial(gc._delete_observed_snapshot, session_id=str(owner.pk)),
+                            partial(gc._delete_observed_snapshot, session_id=str(owner.pk), encoding=encoding),
                             claim=claim, publication_token=token)
                         if result.state == "cleaned":
                             report.cleaned.append(key)

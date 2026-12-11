@@ -857,6 +857,13 @@ impl DockerExecutionHostRunner {
             ));
         }
         crate::docker_storage::require_workspace_backing(runtime_name, &runtimes[runtime_name])?;
+        #[cfg(target_os = "linux")]
+        directory_workspace::validate_startup()?;
+        #[cfg(not(target_os = "linux"))]
+        if env::var_os("CENTAERIS_WORKSPACE_DIRECTORY_POOL").is_some_and(|value| !value.is_empty())
+        {
+            return Err("workspace_directory_requires_linux".into());
+        }
         Ok(())
     }
 

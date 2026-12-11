@@ -118,6 +118,24 @@ class WorkspaceSnapshotGcTests(TestCase):
         )
         return output.getvalue()
 
+    def test_restarted_gc_settles_a_claim_after_the_media_was_unlinked(self):
+        from .storage_gc_retry import claim_storage_key
+        from .workspace_snapshot_publication import collect_key
+
+        key = self.snapshot()
+        obj = collect_key(self.session, key, kind="snapshot")
+        claim = claim_storage_key(key, "workspaceSnapshot", publication_token=obj.publicationToken)
+        self.assertIsNotNone(claim)
+        (self.root / key).unlink()
+        StorageCleanupRetry.objects.filter(pk=claim.pk).update(leaseExpiresAt=self.old)
+
+        self.collect()
+
+        claim.refresh_from_db()
+        self.assertEqual(claim.state, "cleaned")
+        self.assertEqual(claim.cleanupAttempts, 2)
+        self.assertFalse((self.root / key).exists())
+
     def session_pair(self):
         children = []
         for deleted in (False, True):

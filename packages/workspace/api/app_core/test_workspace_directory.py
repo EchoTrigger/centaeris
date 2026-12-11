@@ -10,14 +10,15 @@ from unittest import skipUnless
 from unittest.mock import patch
 
 from django.conf import settings
-from django.test import SimpleTestCase, override_settings
+from django.test import TestCase, override_settings
 
 from . import workspace_directory
+from .storage_gc_retry import StorageCleanupDeferred
 from .workspace_snapshot import SnapshotValidationError, validate_snapshot_stream
 
 
 @skipUnless(sys.platform == "linux" and os.geteuid() == 0, "trusted Linux storage")
-class WorkspaceDirectoryTests(SimpleTestCase):
+class WorkspaceDirectoryTests(TestCase):
     @contextmanager
     def version(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -72,7 +73,7 @@ class WorkspaceDirectoryTests(SimpleTestCase):
             foreign, _ = workspace_directory.select_download(io.BytesIO(data), descriptor, "pool-2", key)
             foreign.close()
             with workspace_directory.pin_directory(data, descriptor):
-                with self.assertRaises(BlockingIOError):
+                with self.assertRaises(StorageCleanupDeferred):
                     workspace_directory.remove_registered_directory(key)
             self.assertTrue(tree.exists())
             workspace_directory.remove_registered_directory(key)

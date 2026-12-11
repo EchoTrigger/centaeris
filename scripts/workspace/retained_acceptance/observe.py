@@ -94,7 +94,6 @@ from django.conf import settings
 from django.db import connection
 
 from app_core.models import AgentRun, AgentRunEnvironmentRelease, SessionEvent
-from app_core.session_payload import decode_session_payload
 
 assert settings.DATABASES['default']['NAME']=='retained_acceptance'
 
@@ -120,6 +119,7 @@ workload_observation=None
 if run.prompt=='ACCEPTANCE_HISTORY':
  workload_observation=command_facts(records,'acceptance-history-ok',70)
 elif run.prompt=='ACCEPTANCE_LONG_RUN':
+ from app_core.session_payload import decode_session_payload
  workload_observation=command_facts(records,'acceptance-long-',1000)
  with connection.cursor() as c:
   rows=read_observation_rows(c,run.session_id,records[-1].sequence)
