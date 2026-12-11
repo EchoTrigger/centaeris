@@ -1,5 +1,7 @@
 mod admission_wait;
 mod artifact;
+#[cfg(target_os = "linux")]
+pub(crate) mod directory_workspace;
 mod environment;
 mod environment_container;
 mod execution_inputs;
@@ -16,8 +18,6 @@ mod snapshot_capture;
 mod stopped_preservation;
 pub(crate) mod stopped_recovery;
 mod stopped_workspace;
-#[cfg(target_os = "linux")]
-pub(crate) mod directory_workspace;
 mod workspace_resolution;
 mod workspace_restore;
 pub(crate) use maintenance::{
@@ -1248,7 +1248,9 @@ impl DockerExecutionHostRunner {
         input_upper_bound_bytes: u64,
     ) -> Result<SessionWorkspaceResolution, SessionWorkspaceApiError> {
         if self.is_hot_reuse()
-            && !self.needs_workspace_baseline().map_err(SessionWorkspaceApiError::Unavailable)?
+            && !self
+                .needs_workspace_baseline()
+                .map_err(SessionWorkspaceApiError::Unavailable)?
         {
             return Ok(SessionWorkspaceResolution::RetainedLive);
         }
@@ -1288,12 +1290,11 @@ impl DockerExecutionHostRunner {
             .timeout(Duration::from_secs(300));
         #[cfg(target_os = "linux")]
         let request = directory_workspace::advertise_for(self, request);
-        let mut response = request.send()
-            .map_err(|error| {
-                SessionWorkspaceApiError::Unavailable(format!(
-                    "download session workspace failed: {error}"
-                ))
-            })?;
+        let mut response = request.send().map_err(|error| {
+            SessionWorkspaceApiError::Unavailable(format!(
+                "download session workspace failed: {error}"
+            ))
+        })?;
         if response.status().is_server_error() {
             return Err(SessionWorkspaceApiError::Unavailable(format!(
                 "download session workspace returned {}",
@@ -1887,12 +1888,11 @@ impl DockerExecutionHostRunner {
             .timeout(Duration::from_secs(300));
         #[cfg(target_os = "linux")]
         let request = directory_workspace::advertise_for(self, request);
-        let mut response = request.send()
-            .map_err(|error| {
-                SessionWorkspaceApiError::Unavailable(format!(
-                    "download execution workspace failed: {error}"
-                ))
-            })?;
+        let mut response = request.send().map_err(|error| {
+            SessionWorkspaceApiError::Unavailable(format!(
+                "download execution workspace failed: {error}"
+            ))
+        })?;
         if response.status().is_server_error() {
             return Err(SessionWorkspaceApiError::Unavailable(format!(
                 "download execution workspace returned {}",
@@ -2869,10 +2869,14 @@ fn ensure_container_inner(
     #[cfg(target_os = "linux")]
     let body = {
         let mut body = body;
-        if existing.is_none() || existing.as_ref().is_some_and(|f| {
-            f.labels.get(environment_container::WORKSPACE_BACKING_LABEL).map(String::as_str)
-                == Some(directory_workspace::BACKING)
-        }) {
+        if existing.is_none()
+            || existing.as_ref().is_some_and(|f| {
+                f.labels
+                    .get(environment_container::WORKSPACE_BACKING_LABEL)
+                    .map(String::as_str)
+                    == Some(directory_workspace::BACKING)
+            })
+        {
             directory_workspace::apply(expected, &mut body, !has_execution_fact)?;
         }
         body
@@ -3219,7 +3223,10 @@ impl ContainerFacts {
             };
             labels.remove(environment_container::WORKSPACE_BACKING_LABEL);
             #[cfg(target_os = "linux")]
-            if self.labels.get(environment_container::WORKSPACE_BACKING_LABEL).map(String::as_str)
+            if self
+                .labels
+                .get(environment_container::WORKSPACE_BACKING_LABEL)
+                .map(String::as_str)
                 == Some(directory_workspace::BACKING)
                 && directory_workspace::apply(expected, &mut body, false).is_err()
             {
@@ -4211,7 +4218,9 @@ pub(crate) fn validate_workspace_snapshot_path(path: &str) -> Result<(), String>
         || path.split('/').count() > 64
         || path.contains(['\\', ':'])
         || path.starts_with('/')
-        || path.chars().any(|character| character.general_category_group() == GeneralCategoryGroup::Other)
+        || path
+            .chars()
+            .any(|character| character.general_category_group() == GeneralCategoryGroup::Other)
         || path.split('/').any(|part| matches!(part, "" | "." | ".."))
         || path.nfc().collect::<String>() != path
     {
