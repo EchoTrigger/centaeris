@@ -14,6 +14,7 @@ from .workspace_snapshot import MAX_MANIFEST_BYTES, SnapshotValidationError, wri
 
 ENCODING = "directoryV1"
 RECEIPT_LIMIT = 4096
+_TRUSTED_OWNER_UID = 0
 RECEIPT_SCHEMA = "runtime.workspace.directory.v1"
 COMPONENT = re.compile(r"[a-z0-9-]{1,64}", re.ASCII)
 
@@ -47,7 +48,7 @@ def _configured_pool(name):
         raise SnapshotValidationError("workspace directory pool path is invalid")
     pool = base / name
     facts = pool.lstat()
-    if not stat.S_ISDIR(facts.st_mode) or facts.st_uid != 0 or facts.st_mode & 0o022:
+    if not stat.S_ISDIR(facts.st_mode) or facts.st_uid != _TRUSTED_OWNER_UID or facts.st_mode & 0o022:
         raise SnapshotValidationError("workspace directory pool is mutable")
     return pool
 
@@ -65,7 +66,7 @@ def pin_directory(data, descriptor, *, exclusive=False):
     fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
     try:
         facts = os.fstat(fd)
-        if facts.st_uid != 0 or facts.st_mode & 0o022:
+        if facts.st_uid != _TRUSTED_OWNER_UID or facts.st_mode & 0o022:
             raise SnapshotValidationError("workspace directory version is mutable")
         fcntl.flock(fd, (fcntl.LOCK_EX | fcntl.LOCK_NB) if exclusive else fcntl.LOCK_SH)
         directory = Path(f"/proc/self/fd/{fd}")
@@ -140,7 +141,7 @@ def _open_file(path):
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
     try:
         metadata = os.fstat(fd)
-        if not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != 0 or metadata.st_nlink != 1:
+        if not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != _TRUSTED_OWNER_UID or metadata.st_nlink != 1:
             raise SnapshotValidationError("workspace directory has an unsafe file")
         return os.fdopen(fd, "rb")
     except BaseException:

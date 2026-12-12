@@ -4,6 +4,8 @@ from datetime import timedelta
 import hashlib
 import json
 import os
+import sys
+from unittest import skipUnless
 from unittest.mock import patch
 
 from django.conf import settings
@@ -15,6 +17,7 @@ from .http import internal
 from .models import Session, WorkspaceSnapshotMigration, WorkspaceSnapshotObject, WorkspaceSnapshotUpload
 from .runtime_schema_test_helpers import isolate_runtime_schema
 from . import test_workspace_snapshot_gc as fixtures
+from . import workspace_directory
 from .workspace_snapshot_gc import collect_workspace_snapshot_gc
 from .workspace_snapshot_publication import key_digest
 from .test_execution_publication_fencing import post_workspace_snapshot
@@ -52,18 +55,15 @@ class WorkspaceSnapshotReachabilityTests(TransactionTestCase):
     def collect(self, *, dry_run=False):
         return collect_workspace_snapshot_gc(self.now-timedelta(days=1),dry_run)
 
+    @skipUnless(sys.platform == "linux", "requires Linux directory pins")
     def test_purged_session_retires_an_unlinked_native_upload(self):
-        import sys
-        from .workspace_directory import RECEIPT_SCHEMA
         from .workspace_snapshot_publication import collect_key
 
-        if sys.platform != "linux" or os.geteuid() != 0:
-            self.skipTest("requires trusted root-owned Linux paths")
         self.session, self.run = self.create_owner(purged=True)
         native = self.root / "native"
         version = native / "pool-1" / ("a" * 32)
         version.mkdir(parents=True)
-        receipt = json.dumps({"schema": RECEIPT_SCHEMA, "pool": "pool-1",
+        receipt = json.dumps({"schema": workspace_directory.RECEIPT_SCHEMA, "pool": "pool-1",
             "version": version.name, "expandedSizeBytes": 1, "fileCount": 1}).encode()
         (version / "receipt").write_bytes(receipt)
         os.utime(version, (self.old.timestamp(), self.old.timestamp()))
@@ -80,8 +80,11 @@ class WorkspaceSnapshotReachabilityTests(TransactionTestCase):
             finalPublicationToken=final.publicationToken, temporaryPublicationToken=temporary.publicationToken,
         )
         WorkspaceSnapshotUpload.objects.filter(pk=upload.pk).update(updatedAt=self.old)
-        with patch.dict(os.environ, {"CENTAERIS_WORKSPACE_DIRECTORY_ROOT": str(native),
-                                    "CENTAERIS_WORKSPACE_DIRECTORY_POOL": "pool-1"}):
+        with (
+            patch.dict(os.environ, {"CENTAERIS_WORKSPACE_DIRECTORY_ROOT": str(native),
+                                   "CENTAERIS_WORKSPACE_DIRECTORY_POOL": "pool-1"}),
+            patch.object(workspace_directory, "_TRUSTED_OWNER_UID", native.stat().st_uid),
+        ):
             self.assertEqual(self.collect().failures, [])
         final.refresh_from_db()
         self.assertEqual(final.state, "collected")

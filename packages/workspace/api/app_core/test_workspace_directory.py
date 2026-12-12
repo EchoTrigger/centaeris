@@ -17,7 +17,7 @@ from .storage_gc_retry import StorageCleanupDeferred
 from .workspace_snapshot import SnapshotValidationError, validate_snapshot_stream
 
 
-@skipUnless(sys.platform == "linux" and os.geteuid() == 0, "trusted Linux storage")
+@skipUnless(sys.platform == "linux", "requires Linux directory pins and xattrs")
 class WorkspaceDirectoryTests(TestCase):
     @contextmanager
     def version(self):
@@ -39,11 +39,16 @@ class WorkspaceDirectoryTests(TestCase):
             media = root / "media"
             (media / key).parent.mkdir(parents=True)
             (media / key).write_bytes(data)
-            with patch.dict(os.environ, {
-                "CENTAERIS_WORKSPACE_DIRECTORY_ROOT": directory, "CENTAERIS_WORKSPACE_DIRECTORY_POOL": pool,
-            }), override_settings(MEDIA_ROOT=media, STORAGES={
-                **settings.STORAGES, "default": {"BACKEND": "django.core.files.storage.FileSystemStorage"},
-            }):
+            with (
+                patch.dict(os.environ, {
+                    "CENTAERIS_WORKSPACE_DIRECTORY_ROOT": directory,
+                    "CENTAERIS_WORKSPACE_DIRECTORY_POOL": pool,
+                }),
+                patch.object(workspace_directory, "_TRUSTED_OWNER_UID", root.stat().st_uid),
+                override_settings(MEDIA_ROOT=media, STORAGES={
+                    **settings.STORAGES, "default": {"BACKEND": "django.core.files.storage.FileSystemStorage"},
+                }),
+            ):
                 yield tree, data, key, {
                     "snapshotSha256": "sha256:" + sha, "snapshotSizeBytes": len(data),
                     "expandedSizeBytes": 7, "fileCount": 3,
@@ -85,3 +90,10 @@ class WorkspaceDirectoryTests(TestCase):
         with self.version() as (_tree, data, _key, descriptor):
             with self.assertRaises(SnapshotValidationError):
                 workspace_directory.verify_receipt(data, descriptor | {"fileCount": 1})
+
+    def test_receipt_rejects_untrusted_pool_owner(self):
+        with self.version() as (tree, data, _key, descriptor):
+            owner = tree.parent.parent.stat().st_uid
+            with patch.object(workspace_directory, "_TRUSTED_OWNER_UID", owner + 1):
+                with self.assertRaisesRegex(SnapshotValidationError, "workspace directory pool is mutable"):
+                    workspace_directory.verify_receipt(data, descriptor)
