@@ -145,9 +145,9 @@ Linux process/ownership checks and actual transferred-byte evidence remain a
 separate isolated acceptance. Existing generation-witness skips must not be
 counted as new capture savings.
 
-Immutable snapshot upload acceptance must verify that one collected frame is
-validated and uploaded unchanged even after the live workspace changes. Corrupt
-frames and spool capacity overflow must be rejected. A blocked recovery upload
+Snapshot upload acceptance must verify that the validated capture stays
+immutable while the live workspace changes. Upload the exact staged archive or
+directory receipt. Reject corrupt frames and spool capacity overflow. A blocked recovery upload
 must not hold the workspace dispatch gate or delay the model request; the next
 tool's publication fence still waits for upload completion. Verify checkpoint
 publication after intervening model reasoning uses the actual reference sequence

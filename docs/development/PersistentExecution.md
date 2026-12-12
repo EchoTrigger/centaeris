@@ -216,12 +216,14 @@ source generation, consistency method and covered filesystem scopes. Read-only
 mounting alone does not establish a consistent point in time. Existing active
 writer checks remain until a tested replacement covers the same boundary.
 
-Snapshot transports identify their encoding explicitly: `frameV1`, `tarZstdV1`
-or `fileManifestV1`. New canonical `workspace.snapshot.v2` manifests retain
-regular files, directories and literal symlink targets; released v1 manifests
-remain readable without changing their stored byte identities. Transport names
-do not imply the manifest schema version. Changing the writer does not migrate
-previously published objects.
+New nonempty versions use `directoryV1` on a configured XFS reflink pool or a
+complete `tarZstdV1` archive. The helper frame and `workspace.snapshot.v2`
+archive manifests preserve regular files, directories and literal symlink
+targets. `frameV1` remains the historical frame reader and empty-workspace
+representation. Migrate `fileManifestV1` through
+[the legacy snapshot migration](../../packages/workspace/api/WORKSPACE_SNAPSHOT_UPGRADE.md)
+before enabling the new Runtime. The migration preserves historical descriptor
+identity and supplies verified archive backing.
 
 Implement bounded streaming tar plus zstd
 from a supported consistent view through tar encoding and zstd compression,

@@ -8,6 +8,26 @@ A quiescent capture clones supported nodes into a private staging tree. After sy
 
 The API returns a complete tar.zst to a Runtime without access to the source pool. It durably installs that archive in the platform snapshot store on first transfer. The new representation binds the original receipt and includes its own byte digest and length. A remote Runtime can continue saving and restoring full archives using the same API. A platform API instance accepts native writes from its configured pool. A second native writer pool requires its own placement configuration and routing.
 
+## Publication generation
+
+The Session generation increases once for each accepted head publication.
+The generation fences concurrent writers and binds recovery to a committed
+head. A read-only Run can advance the head when final capture or stopped
+preservation publishes another version with equivalent content.
+
+A new allocation can publish a different directory receipt even when the
+paths, bodies and portable metadata match the previous version. A stopped
+instance may publish the same archive bytes under a new generation to bind
+its exact allocation to the durable preservation proof. Replays of an
+accepted publication retain its recorded generation. Compare file paths,
+bodies, executable bits, directories and literal symlink targets to establish
+content equality.
+
+A second archive retains another full compressed object until collection.
+A second directory version retains another receipt, tree and filesystem
+metadata. Reflink allows versions to share physical blocks while each version
+consumes logical quota. A portable export adds a full archive for that receipt.
+
 ## Integrity and reclamation
 
 - On the same pool, XFS reflink isolates writes between versions and restored trees. Runtime validates the version receipt and the restored tree's size and node count. PostgreSQL publishes the head atomically and tracks recovery references.

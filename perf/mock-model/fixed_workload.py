@@ -134,28 +134,63 @@ def recovery_expectation(case_id):
             'sha256': 'sha256:' + hashlib.sha256(data).hexdigest()}
 
 
-def recovery_command(sample, *, output_directory='/mnt/data'):
+def recovery_tree(sample):
+    validate_recovery(sample)
+    name = recovery_expectation(sample['caseId'])['filename']
+    directory = name + '.tree'
+    churn = b'first\n' if sample['phase'] == 'write' else b'second\n'
+    files = [(name, recovery_bytes(sample['caseId']), False), (name + '.churn', churn, False),
+             (directory + '/command.sh', b'#!/bin/sh\nexit 0\n', True)]
+    return {'files': [{'path': path, 'sizeBytes': len(data), 'sha256': 'sha256:' + hashlib.sha256(data).hexdigest(),
+                       'executable': executable} for path, data, executable in files],
+            'directories': [directory, directory + '/empty'], 'symlinks': []}
+
+
+def recovery_command(sample, *, output_directory='/mnt/data', read_after_advance=True):
     validate_recovery(sample)
     expected = recovery_expectation(sample['caseId'])
     if sample['phase'] == 'write':
         program = """import pathlib,sys
 root=pathlib.Path(sys.argv[1]);name,data=sys.argv[2:]
-with (root/name).open('xb') as stream:stream.write(bytes.fromhex(data))
-(root/(name+'.churn')).write_bytes(b'first\\n')
+sentinel=root/name
+with sentinel.open('xb') as stream:stream.write(bytes.fromhex(data))
+sentinel.chmod(0o644)
+churn=root/(name+'.churn')
+churn.write_bytes(b'first\\n')
+churn.chmod(0o644)
+nested=root/(name+'.tree')
+nested.mkdir(mode=0o755)
+nested.chmod(0o755)
+empty=nested/'empty'
+empty.mkdir(mode=0o755)
+empty.chmod(0o755)
+command=nested/'command.sh'
+command.write_bytes(b'#!/bin/sh\\nexit 0\\n')
+command.chmod(0o755)
 """
         arguments = [output_directory, expected['filename'], recovery_bytes(sample['caseId']).hex()]
     else:
-        # Reader commands receive only a digest, never the bytes needed to reconstruct a missing file.
-        program = """import hashlib,pathlib,sys
-root=pathlib.Path(sys.argv[1]);name,digest,phase=sys.argv[2:]
-data=(root/name).read_bytes()
-if hashlib.sha256(data).hexdigest()!=digest:raise RuntimeError('restored sentinel digest mismatch')
-if phase=='readAndAdvance':(root/(name+'.churn')).write_bytes(b'second\\n')
-print('WORKSPACE_RECOVERY_READ '+hashlib.sha256(data).hexdigest())
+        # Reader commands receive only the original sentinel digest.
+        program = """import hashlib,os,pathlib,stat,sys
+root=pathlib.Path(sys.argv[1]);name,digest,phase,churn_before=sys.argv[2:]
+sentinel=root/name
+churn=root/(name+'.churn')
+nested=root/(name+'.tree')
+command=nested/'command.sh'
+empty=nested/'empty'
+if hashlib.sha256(sentinel.read_bytes()).hexdigest()!=digest:raise RuntimeError('restored sentinel digest mismatch')
+if churn.read_bytes()!=(churn_before+'\\n').encode():raise RuntimeError('restored churn version mismatch')
+if command.read_bytes()!=b'#!/bin/sh\\nexit 0\\n' or not empty.is_dir() or any(empty.iterdir()):
+ raise RuntimeError('restored directory structure mismatch')
+if os.name=='posix':
+ for path,mode in ((sentinel,0o644),(churn,0o644),(nested,0o755),(empty,0o755),(command,0o755)):
+  if stat.S_IMODE(path.lstat().st_mode)!=mode:raise RuntimeError('restored permissions mismatch: '+path.name)
+if phase=='readAndAdvance':churn.write_bytes(b'second\\n')
+print('WORKSPACE_RECOVERY_READ '+digest)
 """
-        arguments = [output_directory, expected['filename'], expected['sha256'][7:], sample['phase']]
+        churn = 'second' if sample['phase'] == 'read' and read_after_advance else 'first'
+        arguments = [output_directory, expected['filename'], expected['sha256'][7:], sample['phase'], churn]
     return shlex.join(['python3', '-c', program, *arguments])
-
 
 TERMINAL_MARKER = 'PERF_TERMINAL_WORKSPACE '
 
@@ -189,7 +224,7 @@ def terminal_action(sample, rounds):
         if rounds == 0:
             recovery = {'schema': 'workspace.recovery.fixture.v1', 'caseId': sample['caseId'],
                         'phase': 'read' if phase == 'read' else 'write'}
-            return 'bash', {'command': recovery_command(recovery), 'timeout_ms': 10000}
+            return 'bash', {'command': recovery_command(recovery, read_after_advance=False), 'timeout_ms': 10000}
         if phase != 'read':
             return ('hold' if phase == 'writeHold' else 'fail'), None
         path = '/mnt/data/' + recovery_expectation(sample['caseId'])['filename']
