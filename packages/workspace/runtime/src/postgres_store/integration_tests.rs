@@ -492,9 +492,13 @@ pub(crate) fn reset_store(url: &str) {
     let mut client = Client::connect(url, NoTls).expect("connect test Postgres");
     owned_database::require_owned_database(&mut client);
     client.batch_execute("CREATE TABLE IF NOT EXISTS public.app_core_agentrun(id text PRIMARY KEY, session_id text NOT NULL, \"preAdmissionCancelledAt\" timestamptz); ALTER TABLE public.app_core_agentrun ADD COLUMN IF NOT EXISTS environment_id text; DELETE FROM public.app_core_agentrun;").expect("reset hosted run receipts");
+    // Historical migrations scan public Session events as well as the runtime schema.
     client
-        .batch_execute("DROP INDEX IF EXISTS public.session_tool_call_origins; DROP SCHEMA IF EXISTS runtime CASCADE")
-        .expect("reset runtime schema");
+        .batch_execute(
+            "DROP TABLE IF EXISTS public.app_core_sessionevent CASCADE;
+             DROP SCHEMA IF EXISTS runtime CASCADE;",
+        )
+        .expect("reset Session event fixture and runtime schema");
     client
         .batch_execute(
             r#"
