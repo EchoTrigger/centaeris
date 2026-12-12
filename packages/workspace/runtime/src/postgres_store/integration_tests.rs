@@ -3151,6 +3151,40 @@ fn postgres_runtime_store_pool_can_drop_inside_tokio_runtime() {
     );
 }
 
+fn create_recovery_event_table(client: &mut impl postgres::GenericClient) {
+    client
+        .batch_execute(
+            r#"CREATE TABLE public.app_core_sessionevent(
+                "eventId" text PRIMARY KEY,
+                workspace_id text NOT NULL,
+                session_id text NOT NULL,
+                agent_run_id text NOT NULL,
+                sequence integer NOT NULL,
+                payload jsonb NOT NULL,
+                UNIQUE(session_id, sequence)
+            )"#,
+        )
+        .expect("create recovery event table");
+}
+
+fn insert_recovery_event(
+    client: &mut impl postgres::GenericClient,
+    record: &SequencedSessionRecord,
+) -> serde_json::Value {
+    let wire = centaeris_core::session::wire_record_value(record).expect("encode recovery wire");
+    let stored = super::session_payload::encode(&wire).expect("encode recovery payload");
+    let sequence = i32::try_from(record.sequence).expect("recovery fixture sequence");
+    let event = &record.event;
+    client
+        .execute(
+            r#"INSERT INTO public.app_core_sessionevent("eventId",workspace_id,session_id,agent_run_id,sequence,payload)
+               VALUES($1,'workspace_recovery',$2,$3,$4,$5::text::jsonb)"#,
+            &[&event.event_id, &event.session_id, &event.agent_run_id, &sequence, &stored.to_string()],
+        )
+        .expect("insert recovery event");
+    wire
+}
+
 #[test]
 #[ignore = "requires destructive dedicated Postgres test database"]
 fn recovery_orchestration_releases_capacity_before_followup_store_work() {
@@ -3160,12 +3194,7 @@ fn recovery_orchestration_releases_capacity_before_followup_store_work() {
     let store = PostgresRuntimeStore::new_with_pool_limits(&url, 1, Duration::from_millis(50))
         .expect("open capacity-one Postgres store");
     let mut setup = Client::connect(&url, NoTls).expect("connect recovery setup");
-    setup
-        .batch_execute(
-            "CREATE TABLE runtime.app_core_sessionevent(\
-             sequence integer NOT NULL, session_id varchar(64) NOT NULL, payload jsonb NOT NULL)",
-        )
-        .expect("create recovery event table");
+    create_recovery_event_table(&mut setup);
     let event = session_record(
         "agent_run_recovery_pool",
         "session_recovery_pool",
@@ -3174,13 +3203,7 @@ fn recovery_orchestration_releases_capacity_before_followup_store_work() {
         serde_json::json!({"userObjective":"recover"}),
         1,
     );
-    let wire = centaeris_core::session::wire_record_value(&event).expect("encode recovery wire");
-    setup
-        .execute(
-            "INSERT INTO runtime.app_core_sessionevent(sequence,session_id,payload) VALUES(1,$1,$2::text::jsonb)",
-            &[&"session_recovery_pool", &wire.to_string()],
-        )
-        .expect("insert recovery event");
+    insert_recovery_event(&mut setup, &event);
     drop(setup);
     crate::with_recovery_session_events(&store, "session_recovery_pool", 1, |events| {
         assert_eq!(events.len(), 1);
@@ -5856,45 +5879,55 @@ fn postgres_runtime_store_recovery_pages_preserve_bytes_and_fixed_watermark() {
     let url = test_url();
     reset_store(&url);
     let store = PostgresRuntimeStore::new(&url).unwrap();
-    store.with_client(|client| {
-    client.batch_execute("CREATE TABLE runtime.app_core_sessionevent(sequence integer NOT NULL, session_id varchar(64) NOT NULL, payload jsonb NOT NULL)").unwrap();
-    let originals = (1..=70)
-        .map(|sequence| {
-            let bytes = match sequence {
-                1 | 2 => 500_000,
-                3 => 1_100_000,
-                _ => 40,
+    store
+        .with_client(|client| {
+            create_recovery_event_table(client);
+            let session_id = "paged-recovery";
+            let record = |sequence, bytes| {
+                let objective = format!("{}\0\u{96ea}-{sequence}", "x".repeat(bytes));
+                session_record(
+                    &format!("page-run-{sequence}"),
+                    session_id,
+                    sequence,
+                    SessionRecordType::AgentRunStarted,
+                    serde_json::json!({"userObjective": objective}),
+                    1,
+                )
             };
-            serde_json::json!({"text":format!("{}\0雪-{sequence}", "x".repeat(bytes))})
-        })
-        .collect::<Vec<_>>();
-    for (index, wire) in originals.iter().enumerate() {
-        let stored = super::session_payload::encode(wire).unwrap();
-        client.execute("INSERT INTO runtime.app_core_sessionevent(sequence,session_id,payload) VALUES($1,'paged-recovery',$2::text::jsonb)", &[&((index + 1) as i32), &stored.to_string()]).unwrap();
-    }
-    let mut seen = Vec::new();
-    crate::recovery_read::visit(client, crate::recovery_read::Scope::Session("paged-recovery"), 70,
-        |client, sequence, wire| {
-            if sequence == 1 {
-                client.execute("INSERT INTO runtime.app_core_sessionevent(sequence,session_id,payload) VALUES(71,'paged-recovery','{}')", &[]).unwrap();
-            }
-            assert_eq!(sequence as usize, seen.len() + 1);
-            seen.push(wire);
+            let originals = (1..=70)
+                .map(|sequence| {
+                    let bytes = match sequence {
+                        1 | 2 => 500_000,
+                        3 => 1_100_000,
+                        _ => 40,
+                    };
+                    insert_recovery_event(client, &record(sequence, bytes))
+                })
+                .collect::<Vec<_>>();
+            let scope = crate::recovery_read::Scope::Session(session_id);
+            let mut seen = Vec::new();
+            crate::recovery_read::visit(client, scope, 70, |client, sequence, wire| {
+                if sequence == 1 {
+                    insert_recovery_event(client, &record(71, 40));
+                }
+                assert_eq!(sequence as usize, seen.len() + 1);
+                seen.push(wire);
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(
+                seen, originals,
+                "all original UTF-8/control-byte bodies must survive page boundaries; writes above the fixed upper bound stay excluded"
+            );
+            assert_eq!(
+                crate::recovery_read::visit(client, scope, 72, |_, _, _| Ok(()))
+                    .err()
+                    .as_deref(),
+                Some("recovery high-water mark is missing")
+            );
             Ok(())
-        }).unwrap();
-    assert_eq!(seen, originals, "all original UTF-8/control-byte bodies must survive page boundaries; writes above the fixed upper bound stay excluded");
-    assert!(
-        crate::recovery_read::visit(
-            client,
-            crate::recovery_read::Scope::Session("paged-recovery"),
-            72,
-            |_, _, _| Ok(())
-        )
-        .is_err(),
-        "a missing declared high-water record must reject"
-    );
-    Ok(())
-    }).unwrap();
+        })
+        .unwrap();
 }
 
 /// Require an explicitly owned database before restoring migration fixtures.
