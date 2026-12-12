@@ -152,7 +152,11 @@ Rust and hosted Python adapters consume the same synthetic protocol corpus at
 stream completion, interruption, visible text separation, empty or opaque
 reasoning, malformed text, and tool calls. Schema versions remain unchanged.
 
-One `model_request_started` record owns the ordered observations for one request; standalone `model_observation` records are not supported. Storage-private content/manifest references must be hydrated before Core decodes the record and must not enter host history or streams. A local Session document consists of its `.jsonl` file and matching `.observations` directory; copy or back up both. Missing or corrupted content fails loudly.
+One `model_request_started` record owns the ordered observations for one request.
+The Host expands its stored observation changes before handing the record to
+Core or returning it in a model request query. The public `observations` field
+remains an ordered array. The local `.jsonl` file contains the full Session
+record history. The decoder reports missing bases and failed integrity checks.
 
 Automatic prompt compaction is driven by token pressure, not message count; explicit manual compaction remains available. There is no message-count truncation or ceiling. Requests use the full active projection, including any compaction summary/replay prefix, which remains pinned until the next compaction. Compaction preserves atomic tool groups. Compaction failure must not silently discard history, and the hard token budget can reject an oversized request. Reusable-prefix measurements describe projection stability, not a guarantee of a provider's cache-hit rate. The protocol remains v1 with no compatibility aliases.
 

@@ -22,9 +22,25 @@ def verify_compose(config, workspace):
     for name in ("runtime", "workspace-general"):
         if services[name]["build"].get("additional_contexts"):
             raise ValueError(f"{name}: unexpected additional build context")
-    expected = {"agent-memory", "artifact-data", "material-broker-data", "plugin-data", "postgres-data", "runtime-data", "storage-data", "upload-temp"}
+    expected = {"agent-memory", "artifact-data", "material-broker-data", "plugin-data", "postgres-data", "runtime-data", "storage-data", "upload-temp", "workspace-directory"}
     if set(config["volumes"]) != expected:
         raise ValueError("deployment volume ownership differs")
+    directory = "/var/lib/centaeris-workspace-directory"
+    pools = set()
+    for name in ("runtime", "api", "gc"):
+        service = services[name]
+        env = service["environment"]
+        pools.add(env["CENTAERIS_WORKSPACE_DIRECTORY_POOL"])
+        if env["CENTAERIS_WORKSPACE_DIRECTORY_ROOT"] != directory or not any(
+            mount["type"] == "volume" and mount["source"] == "workspace-directory"
+            and mount["target"] == directory and not mount.get("read_only", False)
+            for mount in service["volumes"]
+        ):
+            raise ValueError(f"{name}: workspace directory volume differs")
+    if len(pools) != 1:
+        raise ValueError("workspace directory pool differs across services")
+    if services["runtime"]["environment"]["CENTAERIS_WORKSPACE_DIRECTORY_VOLUME"] != config["volumes"]["workspace-directory"]["name"]:
+        raise ValueError("Runtime workspace directory volume differs")
     for name, volume in config["volumes"].items():
         if volume["name"] != f"centaeris-workspace_{name}":
             raise ValueError(f"{name}: volume belongs to another project")

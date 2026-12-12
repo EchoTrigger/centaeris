@@ -5,7 +5,7 @@ use centaeris_core::runtime::subagent::{
 };
 use postgres::{Client, GenericClient};
 
-pub(super) const STORE_SCHEMA_VERSION: i64 = 26;
+pub(super) const STORE_SCHEMA_VERSION: i64 = 27;
 const SUBAGENT_JOB_BINDINGS_DDL: &str = "
 CREATE TABLE runtime.subagent_job_bindings (
     job_id text PRIMARY KEY REFERENCES runtime.runtime_jobs(job_id) ON DELETE CASCADE,
@@ -422,11 +422,55 @@ pub(super) fn ensure_schema(client: &mut Client) -> Result<(), String> {
         upgrade_session_source_checkpoints(client)?;
         upgrade_prompt_usage_anchors(client)?;
         upgrade_subagent_job_bindings(client)?;
+        upgrade_model_observation_records(client)?;
     } else {
         create_schema(client)?;
     }
     validate_schema_version(client)?;
     validate_schema(client, CURRENT_OBSERVATION_KINDS)
+}
+
+fn upgrade_model_observation_records(client: &mut Client) -> Result<(), String> {
+    let previous = (1..=26).collect::<Vec<_>>();
+    if schema_versions(client)? != previous {
+        return Ok(());
+    }
+    let mut tx = client.transaction().map_err(|error| error.to_string())?;
+    super::resource_commit::require_durable_resource_commit(&mut tx)?;
+    tx.batch_execute("LOCK TABLE runtime.schema_migrations IN ACCESS EXCLUSIVE MODE")
+        .map_err(|error| error.to_string())?;
+    if schema_versions(&mut tx)? != previous {
+        return Ok(());
+    }
+    validate_schema(&mut tx, CURRENT_OBSERVATION_KINDS)?;
+    let migration = super::runtime::model_observation_upgrade::migrate;
+    migration(&mut tx)?;
+    tx.batch_execute(super::runtime::model_observation_upgrade::DROP_LEGACY_DDL)
+        .map_err(|error| format!("remove migrated observation storage failed: {error}"))?;
+    create_observation_indexes(&mut tx)?;
+    tx.execute(
+        "INSERT INTO runtime.schema_migrations(version,applied_at_ms) VALUES(27,$1)",
+        &[&now_ms()?],
+    )
+    .map_err(|error| error.to_string())?;
+    validate_schema(&mut tx, CURRENT_OBSERVATION_KINDS)?;
+    tx.commit()
+        .map_err(|error| format!("commit ordered model observation migration failed: {error}"))
+}
+
+fn create_observation_indexes(client: &mut impl GenericClient) -> Result<(), String> {
+    let source_exists: bool = client.query_one(
+        "SELECT to_regclass('public.app_core_sessionevent') IS NOT NULL
+           AND EXISTS(SELECT 1 FROM information_schema.columns
+                      WHERE table_schema='public' AND table_name='app_core_sessionevent' AND column_name='sequence')",
+        &[],
+    ).map_err(|error| error.to_string())?.get(0);
+    if source_exists {
+        client
+            .batch_execute(super::runtime::session_source::OBSERVATION_INDEX_DDL)
+            .map_err(|error| format!("create ordered observation indexes failed: {error}"))?;
+    }
+    Ok(())
 }
 
 fn upgrade_subagent_job_bindings(client: &mut Client) -> Result<(), String> {
@@ -571,10 +615,18 @@ fn upgrade_prompt_usage_anchors(client: &mut Client) -> Result<(), String> {
     tx.commit().map_err(|error| error.to_string())
 }
 
-fn create_source_checkpoint_schema(client: &mut impl GenericClient) -> Result<(), String> {
+fn create_source_checkpoint_schema(
+    client: &mut impl GenericClient,
+    historical: bool,
+) -> Result<(), String> {
     client
         .batch_execute(super::runtime::session_source::DDL)
         .map_err(|error| error.to_string())?;
+    if historical {
+        client
+            .batch_execute(super::runtime::session_source::LEGACY_DDL)
+            .map_err(|error| error.to_string())?;
+    }
     let source_exists: bool = client
         .query_one(
             "SELECT to_regclass('public.app_core_sessionevent') IS NOT NULL",
@@ -602,7 +654,7 @@ fn upgrade_session_source_checkpoints(client: &mut Client) -> Result<(), String>
         return Ok(());
     }
     validate_schema(&mut tx, CURRENT_OBSERVATION_KINDS)?;
-    create_source_checkpoint_schema(&mut tx)?;
+    create_source_checkpoint_schema(&mut tx, true)?;
     tx.execute(
         "INSERT INTO runtime.schema_migrations(version,applied_at_ms) VALUES(24,$1)",
         &[&now_ms()?],
@@ -1189,7 +1241,8 @@ fn create_schema(client: &mut Client) -> Result<(), String> {
         .map_err(|e| e.to_string())?;
     tx.batch_execute(SESSION_HISTORY_DDL)
         .map_err(|e| e.to_string())?;
-    create_source_checkpoint_schema(&mut tx)?;
+    create_source_checkpoint_schema(&mut tx, false)?;
+    create_observation_indexes(&mut tx)?;
     tx.batch_execute(SUBAGENT_JOB_BINDINGS_DDL)
         .map_err(|error| format!("create Postgres subagent Job bindings failed: {error}"))?;
     for version in 1..=STORE_SCHEMA_VERSION {
@@ -1258,8 +1311,25 @@ pub(super) fn restore_model_input_image_fixture(client: &mut Client) {
 }
 
 #[cfg(test)]
+pub(super) fn restore_legacy_observation_fixture(client: &mut Client) {
+    super::integration_tests::require_owned_migration_fixture(client);
+    if !schema_versions(client).unwrap().contains(&27) {
+        return;
+    }
+    let mut tx = client.transaction().unwrap();
+    super::runtime::model_observation_upgrade::fixtures::restore_source(&mut tx).unwrap();
+    tx.execute(
+        "DELETE FROM runtime.schema_migrations WHERE version=27",
+        &[],
+    )
+    .unwrap();
+    tx.commit().unwrap();
+}
+
+#[cfg(test)]
 pub(super) fn restore_session_history_fixture(client: &mut Client) {
     super::integration_tests::require_owned_migration_fixture(client);
+    restore_legacy_observation_fixture(client);
     if !schema_versions(client).unwrap().contains(&23) {
         return;
     }
@@ -1325,12 +1395,18 @@ fn validate_schema_with_resource_budgets(
     let session_history = versions.contains(&23);
     let source_checkpoints = versions.contains(&24);
     let subagent_job_bindings = versions.contains(&26);
+    let legacy_observations = !versions.contains(&27);
     let tables = object_names(client, "BASE TABLE")?;
     let expected_tables = RUNTIME_TABLES
         .iter()
         .copied()
         .filter(|table| {
-            (sandbox_deployment || *table != "sandbox_deployment")
+            (legacy_observations
+                || !matches!(
+                    *table,
+                    "model_observation_contents" | "model_observation_manifests"
+                ))
+                && (sandbox_deployment || *table != "sandbox_deployment")
                 && (subagent_job_bindings || *table != "subagent_job_bindings")
                 && (source_checkpoints
                     || !matches!(
@@ -1363,11 +1439,16 @@ fn validate_schema_with_resource_budgets(
         return Err(format!("Postgres runtime table set mismatch: {tables:?}"));
     }
     for (table, expected) in TABLE_SHAPES {
-        if (!source_checkpoints
+        if (!legacy_observations
             && matches!(
                 *table,
-                "session_source_mutations" | "session_source_checkpoints"
+                "model_observation_contents" | "model_observation_manifests"
             ))
+            || (!source_checkpoints
+                && matches!(
+                    *table,
+                    "session_source_mutations" | "session_source_checkpoints"
+                ))
             || (!session_history
                 && matches!(
                     *table,
@@ -1392,7 +1473,11 @@ fn validate_schema_with_resource_budgets(
         {
             continue;
         }
-        let expected = if *table == "runtime_jobs" && !reclaim_budget {
+        let expected = if *table == "session_source_checkpoints" && !legacy_observations {
+            expected
+                .strip_suffix(",observations_json:text:NO")
+                .ok_or("historical Session source checkpoint shape missing")?
+        } else if *table == "runtime_jobs" && !reclaim_budget {
             expected
                 .strip_suffix(LEASE_RECLAIM_COLUMNS)
                 .ok_or("previous runtime job shape missing")?
@@ -1612,15 +1697,17 @@ fn validate_schema_with_resource_budgets(
             return Err("Postgres lease reclaim budget default mismatch".into());
         }
     }
-    let observation_kind_check = client.query_opt(
+    if legacy_observations {
+        let observation_kind_check = client.query_opt(
         "SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid='runtime.model_observation_contents'::regclass AND conname='model_observation_contents_kind_check' AND contype='c'",
         &[],
     ).map_err(|error| format!("query model observation kind constraint failed: {error}"))?
         .map(|row| row.get::<_, String>(0));
-    if observation_kind_check.as_deref()
-        != Some(format!("CHECK ((kind = ANY (ARRAY[{kinds}])))").as_str())
-    {
-        return Err("Postgres model observation kind constraint mismatch".into());
+        if observation_kind_check.as_deref()
+            != Some(format!("CHECK ((kind = ANY (ARRAY[{kinds}])))").as_str())
+        {
+            return Err("Postgres model observation kind constraint mismatch".into());
+        }
     }
     let waiter_constraints = client.query_one(
         "SELECT COUNT(*) FILTER (WHERE contype='f' AND confrelid='runtime.checkpoints'::regclass AND confdeltype='c' AND conkey=ARRAY[1]::smallint[] AND confkey=ARRAY[1]::smallint[]), COUNT(*) FILTER (WHERE contype='p' AND conkey=ARRAY[1,2]::smallint[]) FROM pg_constraint WHERE conrelid='runtime.runtime_job_waiters'::regclass",
@@ -1916,20 +2003,23 @@ fn validate_schema_with_resource_budgets(
         if actual != body {
             return Err("Session source mutation function mismatch".into());
         }
-        for (table, trigger) in [
-            (
-                "model_observation_contents",
-                "model_observation_content_source_mutation",
-            ),
-            (
-                "model_observation_manifests",
-                "model_observation_manifest_source_mutation",
-            ),
-            (
-                "session_model_input_images",
-                "model_input_image_source_mutation",
-            ),
-        ] {
+        let mut guarded = vec![(
+            "session_model_input_images",
+            "model_input_image_source_mutation",
+        )];
+        if legacy_observations {
+            guarded.extend([
+                (
+                    "model_observation_contents",
+                    "model_observation_content_source_mutation",
+                ),
+                (
+                    "model_observation_manifests",
+                    "model_observation_manifest_source_mutation",
+                ),
+            ]);
+        }
+        for (table, trigger) in guarded {
             let found: bool = client.query_one("SELECT EXISTS(SELECT 1 FROM pg_trigger WHERE tgrelid=('runtime.'||$1)::regclass AND tgname=$2 AND tgenabled='O' AND NOT tgisinternal AND tgtype=25 AND tgfoid='runtime.record_session_source_mutation()'::regprocedure)",&[&table,&trigger]).map_err(|error| error.to_string())?.get(0);
             if !found {
                 return Err(format!(
@@ -1966,11 +2056,13 @@ fn validate_schema_with_resource_budgets(
         expected_triggers.insert("session_message_history_entry_facts".into());
     }
     if source_checkpoints {
-        expected_triggers.extend([
-            "model_observation_content_source_mutation".into(),
-            "model_observation_manifest_source_mutation".into(),
-            "model_input_image_source_mutation".into(),
-        ]);
+        expected_triggers.insert("model_input_image_source_mutation".into());
+        if legacy_observations {
+            expected_triggers.extend([
+                "model_observation_content_source_mutation".into(),
+                "model_observation_manifest_source_mutation".into(),
+            ]);
+        }
     }
     if subagent_presentation {
         expected_triggers.insert("runtime_subagent_presentation_v1".into());
@@ -2050,8 +2142,6 @@ CREATE TABLE runtime.resource_claims(resource_kind text NOT NULL, resource_key t
 CREATE TABLE runtime.dead_letters(dead_letter_id text PRIMARY KEY, original_job_id text NOT NULL UNIQUE, job_kind text NOT NULL, status text NOT NULL, session_id text, branch_id text, checkpoint_id text, payload_ref text, idempotency_key text NOT NULL, failure_reason text NOT NULL, last_error text NOT NULL, attempts bigint NOT NULL DEFAULT 0, first_failed_at_ms bigint NOT NULL, last_failed_at_ms bigint NOT NULL, replay_policy_json text NOT NULL, replayed_job_id text, dismissed_by text, dismissed_reason text, updated_at_ms bigint NOT NULL);
 CREATE TABLE runtime.external_context_objects(object_id text PRIMARY KEY, schema_version text NOT NULL, object_kind text NOT NULL, source_provider_id text NOT NULL, source_tool_name text NOT NULL, title text NOT NULL, content text NOT NULL, metadata_json text NOT NULL, updated_at_ms bigint NOT NULL, inserted_at_ms bigint NOT NULL);
 CREATE TABLE runtime.external_context_links(session_id text NOT NULL, object_id text NOT NULL, turn_id text NOT NULL DEFAULT '', tool_call_id text NOT NULL DEFAULT '', source_provider_id text NOT NULL, source_tool_name text NOT NULL, linked_at_ms bigint NOT NULL, PRIMARY KEY(session_id, object_id, turn_id, tool_call_id));
-CREATE TABLE runtime.model_observation_contents(session_id text NOT NULL, content_digest text NOT NULL CHECK(content_digest ~ '^sha256:[0-9a-f]{64}$'), kind text NOT NULL CHECK(kind IN('system_prompt','message','input_image','tool_catalog','compaction_prompt','input_uptake','required_completion_delivery')), content_json text NOT NULL, content_bytes bigint NOT NULL CHECK(content_bytes >= 0), first_seen_at_ms bigint NOT NULL, PRIMARY KEY(session_id, content_digest));
-CREATE TABLE runtime.model_observation_manifests(session_id text NOT NULL, manifest_digest text NOT NULL CHECK(manifest_digest ~ '^sha256:[0-9a-f]{64}$'), parent_digest text CHECK(parent_digest ~ '^sha256:[0-9a-f]{64}$'), manifest_json text NOT NULL, manifest_bytes bigint NOT NULL CHECK(manifest_bytes >= 0), first_seen_at_ms bigint NOT NULL, PRIMARY KEY(session_id, manifest_digest));
 CREATE FUNCTION runtime.notify_runtime_job_ready_v1() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
     IF TG_OP = 'UPDATE' THEN
@@ -2168,7 +2258,7 @@ mod tests {
 
     #[test]
     fn transcript_read_model_and_wait_handoff_have_explicit_store_schema() {
-        assert_eq!(STORE_SCHEMA_VERSION, 26);
+        assert_eq!(STORE_SCHEMA_VERSION, 27);
         for table in [
             "transcript_projection_heads",
             "transcript_projection_current_generations",

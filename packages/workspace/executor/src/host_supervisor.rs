@@ -65,6 +65,11 @@ pub struct HostSupervisorEnvelope {
     deny_unknown_fields
 )]
 pub enum HostSupervisorRequest {
+    ValidateWorkspaceVolume {
+        volume: String,
+        device: u64,
+        inode: u64,
+    },
     PauseIfIdle {
         target: HostLaunchTarget,
     },
@@ -119,6 +124,7 @@ pub enum HostSupervisorResponse {
     deny_unknown_fields
 )]
 pub enum HostSupervisorResult {
+    WorkspaceVolumeValidated,
     IdlePause {
         target: HostLaunchTarget,
         outcome: IdlePauseOutcome,
@@ -229,6 +235,21 @@ impl HostSupervisorEnvelope {
             return Err("host_schema_unsupported".into());
         }
         match &self.request {
+            HostSupervisorRequest::ValidateWorkspaceVolume { volume, inode, .. } => {
+                if *inode == 0
+                    || volume.len() > 255
+                    || !volume
+                        .as_bytes()
+                        .first()
+                        .is_some_and(u8::is_ascii_alphanumeric)
+                    || !volume
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+                {
+                    return Err("workspace_directory_volume_identity_invalid".into());
+                }
+                Ok(())
+            }
             HostSupervisorRequest::ObserveResources {
                 expected_host_id,
                 targets,

@@ -14,9 +14,10 @@ from django.test import TransactionTestCase
 from .environment_authorization import build_environment_authorization
 from .agent_run_authorization_factory import create_agent_run_authorization
 from .environment_lifecycle import acquire_environment_cleanup_controller, acquire_environment_controller, release_environment_controller
-from .models import AgentRun, Session, SessionWorkspacePreservation, WorkspaceSnapshotFileReference
+from .models import AgentRun, Session, SessionWorkspacePreservation
 from .runtime_contract import session_workspace_for_session
-from .test_execution_publication_fencing import ExecutionPublicationFixture, prepare_workspace_files
+from .test_execution_publication_fencing import ExecutionPublicationFixture
+from .test_workspace_snapshot_archive import compress, manifest_for, tar_bytes
 
 
 class SessionWorkspacePreservationTests(ExecutionPublicationFixture, TransactionTestCase):
@@ -56,27 +57,21 @@ class SessionWorkspacePreservationTests(ExecutionPublicationFixture, Transaction
     def preserve_body(self, content=b"stopped workspace", **changes):
         snapshot = b""
         if content is not None:
-            manifest = json.dumps({"schema":"workspace.snapshot.v1","files":[{"path":"notes.txt",
-                "sizeBytes":len(content),"sha256":"sha256:"+hashlib.sha256(content).hexdigest(),"executable":False}]},
-                separators=(",",":")).encode()
-            snapshot = manifest
-            contents = getattr(self, "_workspace_file_contents", {})
-            contents["sha256:"+hashlib.sha256(content).hexdigest()] = content
-            self._workspace_file_contents = contents
+            manifest = manifest_for(content, "notes.txt")
+            snapshot = compress(tar_bytes(manifest, [content]))
         metadata = {"schema":"runtime.session_workspace.preserve.v2","jobId":self.job_id,"leaseOwner":self.owner,
             "agentRunId":self.run.pk,"authorizationDigest":self.authorization.digest,
             "environmentAuthorization":self.environment_authorization,"allocationExecutionId":self.allocation,
             "instanceId":self.instance,"containerId":self.container,
             "profileDigest":self.authorization.payload["environmentProfileDigest"],"baseline":self.baseline,
             "snapshotSha256":"sha256:"+hashlib.sha256(snapshot).hexdigest() if snapshot else "",
-            "snapshotEncoding":"fileManifestV1" if snapshot else "frameV1",
+            "snapshotEncoding":"tarZstdV1" if snapshot else "frameV1",
             "snapshotSizeBytes":len(snapshot),"expandedSizeBytes":len(content) if content is not None else 0,
             "fileCount":1 if content is not None else 0,**changes}
         encoded=json.dumps(metadata,separators=(",",":")).encode()
         return len(encoded).to_bytes(4,"big")+encoded+snapshot,snapshot
 
     def preserve(self, body):
-        prepare_workspace_files(self, body)
         return self.client.post("/internal/agent-runs/session-workspace/preserve",data=body,
             content_type="application/octet-stream",HTTP_X_INTERNAL_TOKEN=settings.INTERNAL_API_TOKEN)
 
@@ -133,51 +128,49 @@ class SessionWorkspacePreservationTests(ExecutionPublicationFixture, Transaction
             self.assertEqual(response.status_code, 201, response.content)
         self.session.refresh_from_db()
         self.assertEqual(self.session.workspaceGeneration, 2)
-        self.assertEqual(self.session.workspaceSnapshotEncoding, "fileManifestV1" if content is not None else "frameV1")
+        self.assertEqual(self.session.workspaceSnapshotEncoding, "tarZstdV1" if content is not None else "frameV1")
         self.assertEqual(response.json()["sessionWorkspace"], session_workspace_for_session(self.session))
         if preserve:
             receipt = SessionWorkspacePreservation.objects.get(pk=response.json()["preservationReceiptId"])
-            self.assertEqual(receipt.snapshot_encoding, "fileManifestV1" if content is not None else "frameV1")
+            self.assertEqual(receipt.snapshot_encoding, "tarZstdV1" if content is not None else "frameV1")
             self.assertEqual(receipt.workspace, response.json()["sessionWorkspace"])
         with default_storage.open(original_key, "rb") as stored:
             self.assertEqual(stored.read(), archive)
 
-    def test_regular_manifest_commit_replaces_legacy_archive_encoding(self):
+    def test_regular_archive_commit_replaces_legacy_archive_encoding(self):
         self.assert_snapshot_publication(preserve=False, content=b"new frame")
 
     def test_regular_empty_commit_replaces_legacy_archive_encoding(self):
         self.assert_snapshot_publication(preserve=False, content=None)
 
-    def test_preserved_manifest_replaces_legacy_archive_encoding(self):
+    def test_preserved_archive_replaces_legacy_archive_encoding(self):
         self.assert_snapshot_publication(preserve=True, content=b"new stopped frame")
 
     def test_preserved_empty_root_replaces_legacy_archive_encoding(self):
         self.assert_snapshot_publication(preserve=True, content=None)
 
-    def test_preserved_v2_links_and_empty_directories_publish_without_file_objects(self):
+    def test_preserved_v2_links_and_empty_directories_publish_an_archive(self):
         manifest = {"schema": "workspace.snapshot.v2", "files": [],
             "directories": ["_t", "empty"], "symlinks": [
                 {"path": "_t/escape.docx", "target": "/etc/hostname"},
                 {"path": "_t/leak.txt", "target": "/etc/passwd"}]}
-        snapshot = json.dumps(manifest, ensure_ascii=False, separators=(",", ":")).encode()
+        snapshot = compress(tar_bytes(manifest, []))
         body, _ = self.preserve_body(content=None)
         length = int.from_bytes(body[:4], "big")
         metadata = json.loads(body[4:4 + length])
-        metadata.update(snapshotEncoding="fileManifestV1", snapshotSizeBytes=len(snapshot),
+        metadata.update(snapshotEncoding="tarZstdV1", snapshotSizeBytes=len(snapshot),
             snapshotSha256="sha256:" + hashlib.sha256(snapshot).hexdigest(),
             expandedSizeBytes=0, fileCount=4)
         encoded = json.dumps(metadata, separators=(",", ":")).encode()
         response = self.preserve(len(encoded).to_bytes(4, "big") + encoded + snapshot)
         self.assertEqual(response.status_code, 200, response.content)
         self.session.refresh_from_db()
-        self.assertEqual(self.session.workspaceSnapshotEncoding, "fileManifestV1")
+        self.assertEqual(self.session.workspaceSnapshotEncoding, "tarZstdV1")
         self.assertEqual(self.session.workspaceFileCount, 4)
         self.assertEqual(self.session.workspaceExpandedSizeBytes, 0)
         self.assertEqual(response.json()["sessionWorkspace"], session_workspace_for_session(self.session))
         receipt = SessionWorkspacePreservation.objects.get(pk=response.json()["preservationReceiptId"])
         self.assertEqual(receipt.workspace, response.json()["sessionWorkspace"])
-        self.assertFalse(WorkspaceSnapshotFileReference.objects.filter(
-            snapshot__storageKey=self.session.workspaceStorageKey).exists())
         with default_storage.open(self.session.workspaceStorageKey, "rb") as stored:
             self.assertEqual(stored.read(), snapshot)
 
@@ -232,8 +225,7 @@ class SessionWorkspacePreservationTests(ExecutionPublicationFixture, Transaction
         self.assertTrue(self.session.workspaceBaselineKnown)
         self.assertEqual(self.session.workspaceStorageKey, "")
 
-    def test_control_cleanup_lease_preserves_and_pins_nonempty_file_content(self):
-        from .workspace_file_objects import file_key, live_reservation_keys
+    def test_control_cleanup_lease_preserves_complete_nonempty_workspace(self):
         with connection.cursor() as cursor:
             cursor.execute("UPDATE runtime.runtime_jobs SET lease_purpose='control' WHERE job_id=%s", [self.job_id])
         content = b"control cleanup file"
@@ -241,8 +233,9 @@ class SessionWorkspacePreservationTests(ExecutionPublicationFixture, Transaction
         response = self.preserve(body)
         self.assertEqual(response.status_code, 200, response.content)
         self._assert_snapshot(snapshot)
-        self.assertIn(file_key(self.session, "sha256:"+hashlib.sha256(content).hexdigest()),
-                      live_reservation_keys(self.session))
+        receipt = SessionWorkspacePreservation.objects.get(pk=response.json()["preservationReceiptId"])
+        self.assertEqual(receipt.storage_key, self.session.workspaceStorageKey)
+        self.assertEqual(receipt.snapshot_encoding, "tarZstdV1")
 
     def test_per_run_cleanup_authority_can_preserve_the_exact_releasing_retained_instance(self):
         self.environment_authorization = build_environment_authorization(self.run, self.authorization,

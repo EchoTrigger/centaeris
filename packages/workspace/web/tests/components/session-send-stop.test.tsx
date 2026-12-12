@@ -54,7 +54,6 @@ vi.mock("../../src/chat/transcriptTransport", () => ({
 vi.mock("../../src/chat/workspacePresentationTransport", () => ({
   streamWorkspacePresentation: (options: Subscription) => {
     fixture.subscriptions.push(options);
-    options.onConnection("running");
     return new Promise<void>(resolve => options.signal.addEventListener("abort", () => resolve(), { once: true }));
   },
 }));

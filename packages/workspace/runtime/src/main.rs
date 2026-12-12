@@ -52,6 +52,8 @@ mod transcript_protocol;
 mod transient_stream;
 mod wait_recovery;
 pub mod workspace_archive;
+#[cfg(target_os = "linux")]
+mod workspace_directory;
 mod workspace_tools;
 
 use std::collections::{HashMap, HashSet};
@@ -2651,7 +2653,9 @@ fn execute_agent_run(
     }
     let completing_recovery = completed_projection.is_some();
     let workspace_restore_started = Instant::now();
-    let workspace_resolution = match if docker_execution.is_hot_reuse() {
+    let needs_workspace_baseline = docker_execution.needs_workspace_baseline()?;
+    let workspace_resolution = match if docker_execution.is_hot_reuse() && !needs_workspace_baseline
+    {
         resolve_instance_workspace(true, || unreachable!("hot reuse cannot restore old files"))
     } else if let Some(prepared) = prepared_recovery_restore.as_mut() {
         docker_execution
@@ -2676,7 +2680,9 @@ fn execute_agent_run(
                 )
                 .map(|_| SessionWorkspaceResolution::Download)
         }
-    } else if requires_session_workspace_restore(has_started_fact, completing_recovery) {
+    } else if needs_workspace_baseline
+        || requires_session_workspace_restore(has_started_fact, completing_recovery)
+    {
         docker_execution.restore_session_workspace(
             &workspace_lease,
             &agent_run_start.authorization.session_workspace,
@@ -2718,6 +2724,9 @@ fn execute_agent_run(
             );
         }
     };
+    if workspace_resolution != SessionWorkspaceResolution::Advanced {
+        docker_execution.confirm_workspace_admission()?;
+    }
     let workspace_restore_ms = workspace_restore_started.elapsed().as_millis();
     match completed_projection {
         Some(projection) => {
@@ -5091,47 +5100,46 @@ fn commit_new_user_turn_admission(
     })?;
     let source_sequence =
         u64::try_from(session_head).map_err(|_| "admission session head is invalid".to_string())?;
-    let (snapshot, witness, observations, retired_message_ids) = match job_store
-        .load_session_source_checkpoint(session_id, source_sequence)?
-    {
-        Some((snapshot, witness, observations)) => (snapshot, witness, observations, Vec::new()),
-        None => {
-            let revision = job_store.session_source_revision(session_id)?;
-            let (snapshot, observations, retired) = if session_head == 0 {
+    let (snapshot, witness, observations, retired_message_ids) =
+        match job_store.load_session_source_checkpoint(session_id, source_sequence)? {
+            Some((snapshot, witness)) => (snapshot, witness, None, Vec::new()),
+            None => {
+                let revision = job_store.session_source_revision(session_id)?;
+                let (snapshot, observations, retired) = if session_head == 0 {
+                    (
+                        centaeris_core::session::state::SessionStateSnapshot::new(
+                            session_id.into(),
+                            now_ms,
+                        ),
+                        Default::default(),
+                        Vec::new(),
+                    )
+                } else {
+                    let (recovery, observations) = load_recovery_session_state_with_observations(
+                        job_store,
+                        session_id,
+                        session_head,
+                    )?;
+                    (
+                        recovery.snapshot,
+                        Some(observations),
+                        recovery.retired_message_ids,
+                    )
+                };
+                if job_store.session_source_revision(session_id)? != revision {
+                    return Err("admission recovery source changed during validation".into());
+                }
                 (
-                    centaeris_core::session::state::SessionStateSnapshot::new(
-                        session_id.into(),
-                        now_ms,
-                    ),
-                    Default::default(),
-                    Vec::new(),
-                )
-            } else {
-                let (recovery, observations) = load_recovery_session_state_with_observations(
-                    job_store,
-                    session_id,
-                    session_head,
-                )?;
-                (
-                    recovery.snapshot,
+                    snapshot,
+                    postgres_store::SessionSourceWitness {
+                        sequence: source_sequence,
+                        mutation_revision: revision,
+                    },
                     observations,
-                    recovery.retired_message_ids,
+                    retired,
                 )
-            };
-            if job_store.session_source_revision(session_id)? != revision {
-                return Err("admission recovery source changed during validation".into());
             }
-            (
-                snapshot,
-                postgres_store::SessionSourceWitness {
-                    sequence: source_sequence,
-                    mutation_revision: revision,
-                },
-                observations,
-                retired,
-            )
-        }
-    };
+        };
     let call_ids = snapshot
         .model_semantics
         .values()
@@ -6033,7 +6041,7 @@ fn load_recovery_session_state_with_observations(
 ) -> Result<
     (
         centaeris_core::session::recovery::SessionRecoveryResult,
-        postgres_store::SessionSourceObservations,
+        postgres_store::WorkspaceObservationLog,
     ),
     String,
 > {
@@ -6057,7 +6065,7 @@ fn load_recovery_session_state_with_observations(
         )?;
         let mut recovery =
             centaeris_core::session::recovery::SessionRecoveryAccumulator::new(session_id);
-        let mut hydrator = postgres_store::SessionWireHydrator::default();
+        let mut hydrator = postgres_store::SessionWireHydrator::ordered();
         recovery_read::visit(
             client,
             recovery_read::Scope::Session(session_id),
@@ -6071,8 +6079,8 @@ fn load_recovery_session_state_with_observations(
                 }
                 let id = wire["eventId"].as_str().ok_or("recovery eventId missing")?;
                 let inactive = filter.is_inactive(id);
-                // Tombstones do not exempt old records from their original CAS
-                // and schema validation. Validate, then release inactive bodies.
+                // Validate every original observation and schema before releasing
+                // tombstoned record bodies.
                 let event = recovery_read::validate_for_replay(wire, |wire| {
                     hydrator.hydrate_record(client, wire)
                 })?;

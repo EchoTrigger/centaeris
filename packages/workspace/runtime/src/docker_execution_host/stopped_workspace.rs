@@ -75,6 +75,28 @@ fn capture_with(
         .filter(|id| id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit()))
         .ok_or("stopped_workspace_identity_missing")?;
     let before = io.observe(allocation, profile)?;
+    #[cfg(target_os = "linux")]
+    if before["Config"]["Labels"][environment_container::WORKSPACE_BACKING_LABEL]
+        == directory_workspace::BACKING
+    {
+        if runsc_power::physical_state(&before, allocation, profile)?
+            != runsc_power::RunscPowerObservation::Stopped
+        {
+            return Err("stopped_workspace_target_required".into());
+        }
+        let protected = protected_input_paths(io.inventory(id)?.as_mut())?;
+        let artifact = directory_workspace::capture_stopped(&before, profile, &protected)?;
+        let after = io.observe(allocation, profile)?;
+        if runsc_power::physical_state(&after, allocation, profile)?
+            != runsc_power::RunscPowerObservation::Stopped
+            || after["Mounts"] != before["Mounts"]
+            || after["HostConfig"]["Mounts"] != before["HostConfig"]["Mounts"]
+            || after["Config"]["Labels"] != before["Config"]["Labels"]
+        {
+            return Err("stopped_workspace_backing_changed".into());
+        }
+        return Ok(artifact);
+    }
     validate_stopped_backing(&before, allocation, profile)?;
     let protected_paths = protected_input_paths(io.inventory(id)?.as_mut())?;
     let mut archive = io.download(id, &profile.workspace_root, input_limit)?;
@@ -488,43 +510,18 @@ fn snapshot_from_tar(
         directories,
         symlinks,
     };
-    let mut frame = tempfile::tempfile().map_err(|_| "stopped_workspace_spool_unavailable")?;
-    if !manifest.is_empty() {
-        validate_workspace_snapshot_manifest(&manifest)?;
-        let bytes =
-            serde_json::to_vec(&manifest).map_err(|_| "stopped_workspace_manifest_invalid")?;
-        if bytes.len() > SESSION_WORKSPACE_MANIFEST_LIMIT {
-            return Err("stopped_workspace_manifest_budget_exceeded".into());
-        }
-        frame
-            .write_all(&(bytes.len() as u32).to_be_bytes())
-            .and_then(|_| frame.write_all(&bytes))
-            .map_err(|_| "stopped_workspace_spool_unavailable")?;
-        for (file, offset) in files.values() {
-            raw.seek(std::io::SeekFrom::Start(*offset))
-                .map_err(|_| "stopped_workspace_archive_unavailable")?;
-            copy_exact(
-                &mut (&mut *raw).take(file.size_bytes),
-                &mut frame,
-                file.size_bytes,
-                &file.sha256,
-            )?;
-        }
+    let observation = WorkspaceProtection::new();
+    if manifest.is_empty() {
+        return portable_snapshot::empty(observation);
     }
-    frame
-        .rewind()
-        .map_err(|_| "stopped_workspace_spool_unavailable")?;
-    let (descriptor, manifest) = inspect_workspace_snapshot_with_manifest(&mut frame)?;
-    frame
-        .rewind()
-        .map_err(|_| "stopped_workspace_spool_unavailable")?;
-    Ok(ImmutableWorkspaceSnapshot {
-        file: frame,
-        descriptor,
-        manifest,
-        file_source: None,
-        output_consumers: Vec::new(),
-        observation: WorkspaceProtection::new(),
+    portable_snapshot::spool(expanded_limit, observation, |output, limits| {
+        crate::workspace_archive::encode_prehashed_ranges(
+            &manifest,
+            raw,
+            files.values().map(|(_, offset)| *offset),
+            output,
+            limits,
+        )
     })
 }
 
@@ -795,7 +792,7 @@ mod tests {
     }
 
     #[test]
-    fn canonical_frame_preserves_sorted_binary_contents_hashes_and_execute_bit() {
+    fn canonical_archive_preserves_sorted_binary_contents_hashes_and_execute_bit() {
         let (a, p, facts) = fixture();
         let bytes = archive(&[
             ("app/", tar::EntryType::Directory, b"", 0o755),
@@ -824,10 +821,22 @@ mod tests {
             format!("sha256:{:x}", Sha256::digest(b"\0\xff\x80"))
         );
         assert_eq!(artifact.descriptor.expanded_size_bytes, 11);
-        assert_eq!(
-            inspect_workspace_snapshot(&mut artifact.file).unwrap(),
-            artifact.descriptor
-        );
+        let mut helper_frame = workspace_restore::prepare(
+            &mut artifact.file,
+            &artifact.descriptor,
+            Some("tarZstdV1"),
+            p.resources.workspace_bytes,
+            WorkspaceProtection::new(),
+        )
+        .unwrap();
+        assert_eq!(helper_frame.manifest.as_ref(), Some(manifest));
+        let recaptured = portable_snapshot::capture_ordered(
+            &mut helper_frame.file,
+            p.resources.workspace_bytes,
+            WorkspaceProtection::new(),
+        )
+        .unwrap();
+        assert_eq!(recaptured.descriptor, artifact.descriptor);
     }
     #[test]
     fn stopped_capture_preserves_literal_links_and_empty_directories_without_target_bytes() {

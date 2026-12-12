@@ -1,4 +1,5 @@
 use super::{reset_store, test_url, PostgresRuntimeStore, TEST_LOCK};
+use crate::postgres_store::schema::STORE_SCHEMA_VERSION;
 use postgres::{error::SqlState, Client, NoTls};
 
 fn setup() -> (String, Client) {
@@ -120,7 +121,7 @@ fn postgres_cleanup_migration_fresh_store_creates_receipt_table() {
         receipt_table_exists(&mut db),
         "fresh store must persist cleanup receipts"
     );
-    assert_eq!(history(&mut db).last().unwrap().0, 26);
+    assert_eq!(history(&mut db).last().unwrap().0, STORE_SCHEMA_VERSION);
 }
 
 #[test]
@@ -141,8 +142,14 @@ fn postgres_cleanup_migration_preserves_allocations_resources_and_receipts_on_re
     assert_eq!(allocation_facts(&mut db), before_facts);
     let migrated_history = history(&mut db);
     assert_eq!(&migrated_history[..9], before_history.as_slice());
-    assert_eq!(migrated_history.len(), 26);
-    assert_eq!(migrated_history[9].0, 10);
+    let migrated_versions: Vec<_> = migrated_history[9..]
+        .iter()
+        .map(|&(version, _)| version)
+        .collect();
+    assert_eq!(
+        migrated_versions,
+        (10..=STORE_SCHEMA_VERSION).collect::<Vec<_>>()
+    );
 
     insert_receipt(&mut db, serde_json::json!({})).unwrap();
     insert_receipt(

@@ -587,7 +587,8 @@ class ApiVerticalSliceTests(TransactionTestCase):
                     {
                         "requestId": "request-secret",
                         "observations": {
-                            "manifestDigest": "sha256:" + "a" * 64,
+                            "observationDigest": "sha256:" + "a" * 64,
+                            "dispatchMessageDigest": "sha256:" + "b" * 64,
                         },
                     },
                 ),
@@ -620,8 +621,8 @@ class ApiVerticalSliceTests(TransactionTestCase):
 
         self.assertEqual(stream_response.status_code, 200)
         self.assertNotIn("request-secret", stream)
-        self.assertNotIn("manifestDigest", stream)
-        self.assertNotIn("contentDigest", stream)
+        self.assertNotIn("observationDigest", stream)
+        self.assertNotIn("dispatchMessageDigest", stream)
         self.assertIn('"type":"assistant_message"', stream)
 
 
@@ -1202,26 +1203,14 @@ class ApiVerticalSliceTests(TransactionTestCase):
         self.assertEqual(resolved.json()["disposition"], "empty")
 
         content = b"session workspace snapshot"
-        manifest = {
-            "schema": "workspace.snapshot.v1",
-            "files": [
-                {
-                    "path": "notes.txt",
-                    "sizeBytes": len(content),
-                    "sha256": f"sha256:{hashlib.sha256(content).hexdigest()}",
-                    "executable": False,
-                }
-            ],
-        }
-        manifest_bytes = json.dumps(
-            manifest, ensure_ascii=False, separators=(",", ":")
-        ).encode()
-        snapshot = manifest_bytes
-        self._workspace_file_contents = {"sha256:" + hashlib.sha256(content).hexdigest(): content}
+        from .test_workspace_snapshot_archive import compress, manifest_for, tar_bytes
+
+        manifest = manifest_for(content, "notes.txt")
+        snapshot = compress(tar_bytes(manifest, [content]))
         metadata = lease_request(
             "runtime.session_workspace.commit.v2", agent_run, authorization
         ) | {
-            "snapshotEncoding": "fileManifestV1",
+            "snapshotEncoding": "tarZstdV1",
             "snapshotSha256": f"sha256:{hashlib.sha256(snapshot).hexdigest()}",
             "snapshotSizeBytes": len(snapshot),
             "expandedSizeBytes": len(content),
@@ -1233,7 +1222,7 @@ class ApiVerticalSliceTests(TransactionTestCase):
         staged_metadata = lease_request(
             "runtime.execution_workspace.stage.v2", agent_run, authorization
         ) | {
-            "snapshotEncoding": "fileManifestV1",
+            "snapshotEncoding": "tarZstdV1",
             "checkpointId": checkpoint_id,
             "snapshotSha256": metadata["snapshotSha256"],
             "snapshotSizeBytes": metadata["snapshotSizeBytes"],
@@ -1241,8 +1230,6 @@ class ApiVerticalSliceTests(TransactionTestCase):
             "fileCount": metadata["fileCount"],
         }
         staged_encoded = json.dumps(staged_metadata, separators=(",", ":")).encode()
-        from .test_execution_publication_fencing import prepare_workspace_files
-        prepare_workspace_files(self, body)
         staged = self.client.post(
             "/internal/agent-runs/execution-workspace/stage",
             data=len(staged_encoded).to_bytes(4, "big") + staged_encoded + snapshot,

@@ -145,9 +145,9 @@ Linux process/ownership checks and actual transferred-byte evidence remain a
 separate isolated acceptance. Existing generation-witness skips must not be
 counted as new capture savings.
 
-Immutable snapshot upload acceptance must verify that one collected frame is
-validated and uploaded unchanged even after the live workspace changes. Corrupt
-frames and spool capacity overflow must be rejected. A blocked recovery upload
+Snapshot upload acceptance must verify that the validated capture stays
+immutable while the live workspace changes. Upload the exact staged archive or
+directory receipt. Reject corrupt frames and spool capacity overflow. A blocked recovery upload
 must not hold the workspace dispatch gate or delay the model request; the next
 tool's publication fence still waits for upload completion. Verify checkpoint
 publication after intervening model reasoning uses the actual reference sequence
@@ -257,12 +257,12 @@ and reloads, and distinguish receipt recovery from downstream projection or
 material-link failures.
 
 1. `python scripts/workspace/ci.py`
-2. `node scripts/workspace/performance-eval.mjs`; review the independent phase report in
-   [PerformanceEvaluation.md](PerformanceEvaluation.md). The 4,095-observation
-   storage-growth tests are intentionally excluded from the normal test suite;
-   this command runs each one exactly once. The checked-in `Performance`
-   workflow runs it for relevant pull requests and `main` changes, and supports
-   an explicit manual run.
+2. Run `node scripts/workspace/performance-eval.mjs` and review
+   [PerformanceEvaluation.md](PerformanceEvaluation.md). The Hosted Performance
+   workflow checks ordered observation growth through 4,095 observations for
+   relevant pull requests and `main` changes. It also supports a manual run.
+   Use `--postgres` with a dedicated test database to include actual PostgreSQL
+   event and receipt storage.
 3. Populate a private `.env`, then run `docker compose config --quiet`.
 4. On fresh Postgres, apply all migrations and confirm the Workspace app starts.
    Verify the complete current model schema, foreign keys, checks, unique

@@ -179,6 +179,16 @@ def _dispatch_message_digest(messages):
     return "sha256:" + hashlib.sha256(b"workspace.model_dispatch_messages.v1\0" + encoded).hexdigest()
 
 
+def _observation_record_digest(sequence, wire, observations):
+    fields = [
+        wire.get("sessionId"), wire.get("agentRunId"), wire.get("eventId"), wire["payload"].get("purpose"),
+        sequence, observations["baseSequence"], observations["previousSequence"],
+        observations["observationCount"], observations["changes"], observations["dispatchMessageDigest"],
+    ]
+    encoded = json.dumps(fields, ensure_ascii=False, separators=(",", ":")).encode()
+    return "sha256:" + hashlib.sha256(b"centaeris.model_observation_record.v1\0" + encoded).hexdigest()
+
+
 def _active_subagent_dispatch(run, job_id):
     if not isinstance(job_id, str) or not 1 <= len(job_id) <= 160:
         return False
@@ -212,10 +222,7 @@ def _valid_shared_material_binding(run, body, messages):
     event_id = _stable_session_event_id("model_request_started", [request_id])
     with connection.cursor() as cursor:
         cursor.execute(
-            "SELECT event.payload::text, manifest.manifest_digest, manifest.manifest_json "
-            "FROM public.app_core_sessionevent event "
-            "JOIN runtime.model_observation_manifests manifest ON manifest.session_id=event.session_id "
-            "AND manifest.manifest_digest=event.payload#>>'{payload,observations,manifestDigest}' "
+            "SELECT event.sequence, event.payload::text FROM public.app_core_sessionevent event "
             "WHERE event.\"eventId\"=%s AND event.session_id=%s AND event.agent_run_id=%s "
             "AND event.payload->>'type'='model_request_started'",
             [event_id, run.session_id, run.pk],
@@ -223,25 +230,39 @@ def _valid_shared_material_binding(run, body, messages):
         record = cursor.fetchone()
     if record is None:
         return False
-    event_json, manifest_digest, manifest_json = record
-    # The reference authenticates the Runtime's exact manifest bytes.
-    actual_digest = "sha256:" + hashlib.sha256(
-        b"centaeris.model_observation_manifest.v1\0" + manifest_json.encode()
-    ).hexdigest()
-    if actual_digest != manifest_digest:
-        return False
+    sequence, event_json = record
     try:
-        fact = decode_session_payload(json.loads(event_json))["payload"]
-        manifest = json.loads(manifest_json)
-    except ValueError:
+        wire = decode_session_payload(json.loads(event_json))
+        fact = wire["payload"]
+    except (KeyError, TypeError, ValueError):
         return False
-    if (fact.get("observations") != {"manifestDigest": manifest_digest}
-            or not isinstance(manifest, dict)
-            or set(manifest) != {"parentDigest", "observationCount", "changes", "dispatchMessageDigest"}
-            or manifest["dispatchMessageDigest"] != _dispatch_message_digest(messages)):
+    if (not isinstance(fact, dict) or fact.get("requestId") != request_id
+            or type(wire.get("sequence")) is not int or wire["sequence"] != sequence
+            or wire.get("sessionId") != run.session_id or wire.get("agentRunId") != run.pk
+            or wire.get("eventId") != event_id):
+        return False
+    observations = fact.get("observations")
+    if (not isinstance(observations, dict)
+            or set(observations) != {
+                "baseSequence", "previousSequence", "observationCount", "changes",
+                "observationDigest", "dispatchMessageDigest",
+            }
+            or type(observations["baseSequence"]) is not int
+            or not 0 < observations["baseSequence"] <= sequence
+            or type(observations["observationCount"]) is not int
+            or observations["observationCount"] < 0
+            or not isinstance(observations["changes"], str)
+            or observations["dispatchMessageDigest"] != _dispatch_message_digest(messages)
+            or observations["observationDigest"] != _observation_record_digest(sequence, wire, observations)):
+        return False
+    base, previous = observations["baseSequence"], observations["previousSequence"]
+    if base == sequence:
+        if previous is not None:
+            return False
+    elif type(previous) is not int or not base <= previous < sequence:
         return False
     if fact.get("purpose") == "compaction":
-        return not expected and "sharedMaterialContext" not in body
+        return base == sequence and not expected and "sharedMaterialContext" not in body
     if fact.get("purpose") != "main":
         return False
     binding = body.get("sharedMaterialContext")

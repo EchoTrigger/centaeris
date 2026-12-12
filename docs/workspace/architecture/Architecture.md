@@ -554,68 +554,40 @@ Physical removal must independently revalidate current cleanup authority and
 the exact stopped target against the durable proof.
 
 New nonempty Session commits, execution checkpoints and stopped-instance
-preservation publish `fileManifestV1`: canonical `workspace.snapshot.v2` manifest
-JSON whose file bodies are immutable, Session-scoped SHA-256 content objects.
-The manifest also records directories, including empty ones, and literal symlink
-targets. Capture never follows symlinks; restore rejects a file or symlink as a
-parent and cannot replace protected inputs. `fileCount` counts all manifest nodes,
-while expanded byte size counts only regular file bodies. Released v1 manifests
-remain readable with their original canonical bytes and identities.
-A snapshot stores the complete node listing; unchanged bodies are shared across
-snapshots, and removed paths are absent from the next manifest. Restoration
-requires one manifest and its content objects rather than a chain of deltas.
-Empty workspaces retain the explicit `frameV1` no-object representation.
+preservation store complete workspace versions. A Runtime with access to its
+configured XFS pool publishes a `directoryV1` receipt for an immutable reflink
+tree. Other Runtimes publish a complete `tarZstdV1` archive. Empty workspaces use
+the explicit `frameV1` no-object representation. The helper frame and archive
+manifest preserve regular files, empty directories and literal symlink targets.
+`fileCount` counts all nodes and `expandedSizeBytes` sums regular file bodies.
+Restore cannot overwrite protected inputs.
 
-Small content objects may share a Session-scoped immutable physical pack. A pack
-contains 2–32 files of at most 16 KiB each and at most 512 KiB in total; a lone
-small file or a larger file remains a loose object. File identities in manifests
-stay the SHA256 of their individual bytes. The file index records its pack and
-byte offset, and the API exposes the same bounded file stream to Runtime. This
-reduces physical publication/fsync count without changing the public manifest,
-file hashes, file transport schemas, or helper frame protocol. A transport batch
-may contain multiple bounded physical packs; streaming transfer does not load
-the entire batch into memory.
+`snapshotSha256` and `snapshotSizeBytes` describe the exact stored bytes.
+For a directory version those bytes are the placement receipt. The receipt
+identifies the pool, version, expanded size and node count. An archive binds
+its full encoded bytes and includes each file body hash in its manifest.
+A download for a Runtime outside the pool returns a complete archive under its
+own digest and binds the original receipt.
 
-`snapshotSha256` and `snapshotSizeBytes` identify the exact stored manifest bytes;
-`expandedSizeBytes` sums file bodies across paths, including repeated content.
-The referenced unique-object bytes and PostgreSQL indexes are reported separately
-when measuring storage. `workspaceBytes` limits expanded workspace data plus the
-existing input and restore allowance, regardless of deduplication or compression.
+`workspaceGeneration` is the Session head publication counter used by the
+generation compare-and-swap. Each accepted advance publishes exactly the next
+generation. Retrying the same accepted commit keeps its head and receipt.
+An independent execution can publish an equivalent tree under a new generation.
+A native capture gives a fresh allocation its own version receipt. A stopped
+allocation that still owns the signed baseline can publish identical archive
+bytes under the next generation and atomically record its preservation proof.
 
-The helper continues to produce and consume framed snapshot streams. Runtime
-retains the validated capture source while uploading only missing file objects,
-then publishes the manifest under the existing Session generation CAS. Current
-Job/lease reservations protect both reused and new objects before publication.
-The publication transaction records indexed manifest-to-file references without
-reading or hashing those immutable file bodies again. The reservation does not
-grant execution authority; every upload/publication uses its existing authority
-boundary, including the distinct terminal-cleanup path.
+Reachability collection follows Session heads, Runtime recovery roots and
+in-flight publications. A directory reader pins the version it uses. An old
+directory remains while a live receipt refers to the same physical version.
+Collection removes the stored receipt, the unreferenced tree and its portable
+copy after the relevant pins and grace period expire.
 
-Successful downloads return `X-Workspace-Snapshot-Encoding` as `fileManifestV1`,
-`frameV1` or `tarZstdV1`. New manifest bytes retain their stored identity while
-Runtime reconstructs a separate private helper frame from authorized content.
-Existing complete framed or tar/zstd archives retain their original bytes,
-encoding, signatures and reader paths. Tar/zstd remains a complete archive codec;
-it is not the backing store for new file-level incremental snapshots.
-
-Reachability collection expands retained manifest roots through indexed file
-references and current canonical file reservations. It does not open manifests
-or read file bodies to compute reachability. Root/witness and ownership checks
-run once per bounded collection batch; exact publication incarnations remain
-individually fenced. A recent manifest also retains its referenced content for
-the grace period. Expired reservations and collected manifest edges are retired
-as scheduling metadata once their responsibility ends.
-
-For candidate packs, GC expands only their bounded member index, finds members
-referenced by the actual retained roots, and maps those members back to physical
-storage. Current lease reservations and grace-period logical registrations also
-protect their packs. A live logical file registry row or a historical snapshot
-edge does not independently root a pack. Any reachable member retains the whole
-pack; it is reclaimed only when no member remains reachable, through the same
-owner/witness and exact publication-token fences. The collector does not compact
-partly live packs or delete their virtual file names one by one. Measurements
-therefore count physical pack bytes, including any retained dead members, rather
-than treating logical deduplication alone as reclaimed disk space.
+`fileManifestV1`, file objects and packs are inputs to
+[the legacy snapshot migration](../../../packages/workspace/api/WORKSPACE_SNAPSHOT_UPGRADE.md).
+The migration reconstructs complete archives while retaining historical descriptor
+identity. The [workspace directory versions contract](../../../packages/workspace/api/WORKSPACE_DIRECTORY_VERSIONS.md)
+describes current placement, integrity and reclamation.
 
 `gc_deleted_resources` also collects local workspace bytes of Sessions with
 `status=deleted` and a non-null `purgedAt`. Both the purge time and the file mtime

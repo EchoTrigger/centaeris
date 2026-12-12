@@ -11,6 +11,9 @@ on:
       - Cargo.toml
       - rust-toolchain.toml
       - docs/workspace/eval/fixtures/performance-repair-v1.json
+      - packages/cli/runtime/src/message_log.rs
+      - packages/cli/runtime/src/message_log/**
+      - packages/core/src/session/observation_log.rs
       - packages/workspace/runtime/Cargo.toml
       - packages/workspace/runtime/src/postgres_store.rs
       - packages/workspace/runtime/src/postgres_store/**
@@ -26,6 +29,9 @@ on:
       - Cargo.toml
       - rust-toolchain.toml
       - docs/workspace/eval/fixtures/performance-repair-v1.json
+      - packages/cli/runtime/src/message_log.rs
+      - packages/cli/runtime/src/message_log/**
+      - packages/core/src/session/observation_log.rs
       - packages/workspace/runtime/Cargo.toml
       - packages/workspace/runtime/src/postgres_store.rs
       - packages/workspace/runtime/src/postgres_store/**

@@ -308,7 +308,9 @@ pub(crate) fn failure(error: &str) -> Failure {
 fn preservation_blocked(error: &str) -> bool {
     matches!(
         error,
-        "stopped_workspace_node_unsupported"
+        crate::docker_execution_host::portable_snapshot::ARCHIVE_INVALID
+            | crate::docker_execution_host::portable_snapshot::ARCHIVE_BUDGET_EXCEEDED
+            | "stopped_workspace_node_unsupported"
             | "stopped_workspace_symlink_invalid"
             | "stopped_workspace_protected_input_node_rejected"
             | "stopped_input_inventory_invalid"

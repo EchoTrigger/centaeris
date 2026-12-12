@@ -19,9 +19,10 @@ import stat
 from django.core.files.storage import default_storage
 from django.db import transaction
 from django.db.models import Q
+from django.utils import timezone
 
 from .assets import delete_stored_object_for_gc
-from .models import AgentRun, Session
+from .models import AgentRun, Session, StorageCleanupRetry, WorkspaceSnapshotObject, WorkspaceSnapshotUpload
 from .storage_gc_retry import claim_storage_key, clean_storage_key
 from . import workspace_observations as protection_observations
 
@@ -33,7 +34,7 @@ _FILE_OBJECT = re.compile(r"[0-9a-f]{64}\.file\Z")
 _FILE_PACK = re.compile(r"[0-9a-f]{32}\.pack\Z")
 # tempfile.mkstemp currently uses eight lower-case alphanumeric/underscore
 # characters. Keep unrelated temporary names outside this collector's scope.
-_TEMPORARY_FILE = re.compile(r"\.centaeris-immutable-[a-z0-9_]{8}\.tmp\Z")
+_TEMPORARY_FILE = re.compile(r"(?:\.centaeris-immutable-[a-z0-9_]{8}\.tmp|\.workspace-portable-[a-z0-9_]{8})\Z")
 
 
 class WorkspaceSnapshotGcError(RuntimeError):
@@ -48,17 +49,67 @@ class WorkspaceSnapshotGcReport:
     failures: list[str]
 
 
-def collect_workspace_snapshot_gc(cutoff, dry_run: bool) -> WorkspaceSnapshotGcReport:
-    report = _collect_purged_workspace_snapshot_gc(cutoff, dry_run)
+def collect_workspace_snapshot_gc(cutoff, dry_run: bool, *, legacy_files_only=False) -> WorkspaceSnapshotGcReport:
+    report = _collect_purged_workspace_snapshot_gc(cutoff, dry_run, legacy_files_only=legacy_files_only)
     root = _local_storage_root()
     if root is not None:
         from .workspace_snapshot_reachability_gc import collect_reachable_workspace_gc
-        collect_reachable_workspace_gc(root, cutoff, dry_run, report)
+        collect_reachable_workspace_gc(root, cutoff, dry_run, report, legacy_files_only=legacy_files_only)
+        if not dry_run and not legacy_files_only:
+            _settle_unlinked_claims(root, report)
+    if not legacy_files_only:
+        from .workspace_directory import collect_unregistered_directories
+        collect_unregistered_directories(cutoff, dry_run, report)
     return report
 
 
-def _collect_purged_workspace_snapshot_gc(cutoff, dry_run: bool) -> WorkspaceSnapshotGcReport:
-    """Collect canonical workspace snapshot and file objects of permanently deleted Sessions.
+def _settle_unlinked_claims(root, report):
+    """Finish a durable claim left behind after the last media unlink."""
+    retries = StorageCleanupRetry.objects.filter(
+        collector="workspaceSnapshot", state__in=("cleaning", "failed"),
+    )
+    for retry in retries.iterator():
+        key = retry.storageKey
+        obj = WorkspaceSnapshotObject.objects.filter(
+            pk=retry.pk, state="collected", publicationToken=retry.publicationToken,
+        ).first()
+        if obj is None:
+            continue
+        try:
+            if _media_present(root, key):
+                continue
+            with transaction.atomic():
+                from .workspace_snapshot_publication import require_collected_incarnation
+                owner = Session.objects.select_for_update().get(pk=obj.session_id)
+                if (_media_present(root, key)
+                        or not require_collected_incarnation(owner, key, obj.publicationToken)):
+                    continue
+                now = timezone.now()
+                finished = StorageCleanupRetry.objects.filter(
+                    pk=retry.pk, collector="workspaceSnapshot", publicationToken=obj.publicationToken,
+                ).filter(
+                    Q(state="cleaning", leaseExpiresAt__lte=now)
+                    | Q(state="failed", nextCleanupAt__lte=now)
+                ).update(
+                    state="cleaned", lastFailure="", leaseOwner="", leaseExpiresAt=None,
+                    nextCleanupAt=None, quarantinedAt=None, cleanedAt=now, updatedAt=now,
+                )
+                if finished:
+                    report.cleaned.append(key)
+        except Exception as error:
+            report.failures.append(f"{key}: {error}")
+
+
+def _media_present(root, key):
+    try:
+        _checked_path(root, key, directory=False)
+    except FileNotFoundError:
+        return False
+    return True
+
+
+def _collect_purged_workspace_snapshot_gc(cutoff, dry_run: bool, *, legacy_files_only) -> WorkspaceSnapshotGcReport:
+    """Collect exact storage keys of permanently deleted Sessions.
 
     The Session tombstone and object modification time must precede cutoff.
     Agent configuration retirement cannot reclaim Session-owned data.
@@ -75,10 +126,21 @@ def _collect_purged_workspace_snapshot_gc(cutoff, dry_run: bool) -> WorkspaceSna
     for session in sessions.order_by("id").iterator():
         try:
             prefix = _session_prefix(session)
-        except WorkspaceSnapshotGcError as error:
+            if not dry_run and not legacy_files_only and WorkspaceSnapshotUpload.objects.filter(
+                finalObject__session=session, updatedAt__lte=cutoff,
+            ).exists():
+                from .workspace_snapshot_publication import pin_job_ownership, retire_upload_metadata
+                with transaction.atomic():
+                    owner = Session.objects.select_for_update().get(pk=session.pk)
+                    if _owner_reclaimable(owner, session, cutoff):
+                        pin_job_ownership(owner)
+                        retire_upload_metadata(owner, cutoff)
+        except Exception as error:
             report.failures.append(f"session:{session.id}: {error}")
             continue
-        for key in _snapshot_keys(root, prefix, session.id, report):
+        keys = (_legacy_file_keys(root, prefix, report) if legacy_files_only
+                else _snapshot_keys(root, prefix, session.id, report))
+        for key in keys:
             try:
                 # Persist the attempt before the deletion transaction. A crash
                 # while unlinking must leave a reclaimable lease, not reset it.
@@ -127,7 +189,7 @@ def _collect_purged_workspace_snapshot_gc(cutoff, dry_run: bool) -> WorkspaceSna
                         if not require_collected_incarnation(owner,key,token):
                             report.blocked.append(key)
                             continue
-                        delete = partial(_delete_observed_snapshot, session_id=str(session.id))
+                        delete = partial(_delete_observed_snapshot, session_id=str(session.id), encoding=object.snapshotEncoding)
                         result = clean_storage_key(key, "workspaceSnapshot", delete, claim=claim,publication_token=token)
                         if result.state == "cleaned":
                             report.cleaned.append(key)
@@ -144,7 +206,7 @@ def _collect_purged_workspace_snapshot_gc(cutoff, dry_run: bool) -> WorkspaceSna
     return report
 
 
-def _delete_observed_snapshot(key, *, session_id):
+def _delete_observed_snapshot(key, *, session_id, encoding=None):
     with protection_observations.operation("snapshotGc"):
         protection_observations.bind(sessionId=session_id)
         measured = False
@@ -165,7 +227,14 @@ def _delete_observed_snapshot(key, *, session_id):
                     protection_observations.unavailable("gcReclaimedBytes")
         with protection_observations.elapsed("gcElapsedMs"):
             try:
-                delete_stored_object_for_gc(key)
+                from . import workspace_directory
+                if encoding == workspace_directory.ENCODING:
+                    workspace_directory.remove_registered_directory(key)
+                    workspace_directory.remove_portable_archive(key)
+                if key.rsplit("/", 1)[-1].startswith(".workspace-portable-"):
+                    workspace_directory.remove_portable_temporary(key)
+                else:
+                    delete_stored_object_for_gc(key)
             finally:
                 if measured:
                     try:
@@ -279,7 +348,7 @@ def _directory_files(root: Path, prefix: str, report: WorkspaceSnapshotGcReport)
             yield f"{prefix}/{name}"
 
 
-def _snapshot_keys(root: Path, prefix: str, session_id: str, report: WorkspaceSnapshotGcReport):
+def _legacy_file_keys(root: Path, prefix: str, report: WorkspaceSnapshotGcReport):
     files = f"{prefix}/files"
     for shard in _children(root, files, report):
         if len(shard) == 2 and all(char in "0123456789abcdef" for char in shard):
@@ -293,6 +362,8 @@ def _snapshot_keys(root: Path, prefix: str, session_id: str, report: WorkspaceSn
         if _FILE_PACK.fullmatch(name) or _TEMPORARY_FILE.fullmatch(name):
             yield f"{packs}/{name}"
 
+
+def _snapshot_keys(root: Path, prefix: str, session_id: str, report: WorkspaceSnapshotGcReport):
     snapshots = f"{prefix}/snapshots"
     for generation in _children(root, snapshots, report):
         if _GENERATION.fullmatch(generation):

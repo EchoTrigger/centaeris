@@ -600,27 +600,7 @@ fn page_with_read_only_presentation(
         return Ok(page);
     }
     let target = parse_waterline(&page.source_high_water, "read-only presentation")?;
-    let mut cursor = None;
-    let mut records = Vec::new();
-    while records.last().map_or(
-        0,
-        |record: &centaeris_core::session::SequencedSessionRecord| record.sequence,
-    ) < target
-    {
-        let slice =
-            message_log::read_transcript_source_slice(path, &page.session_id, cursor.as_ref())?;
-        let before = records.len();
-        for (record, next) in slice.records.into_iter().zip(slice.cursors_after_records) {
-            if record.sequence > target {
-                break;
-            }
-            records.push(record);
-            cursor = Some(next);
-        }
-        if records.len() == before {
-            return Err("read-only transcript source ended before the requested page".into());
-        }
-    }
+    let records = message_log::read_transcript_display_prefix(path, &page.session_id, target)?;
     let mut refreshed =
         centaeris_core::session::transcript::read_only_transcript_page_from_records(
             &TranscriptPageReadRequestV1 {
@@ -799,7 +779,7 @@ fn project_one_source_slice<S: TranscriptProjectionStorePort + ?Sized>(
                 .iter()
                 .zip(recovery_slice.cursors_after_records.iter())
             {
-                if record.sequence > head_high_water {
+                if record.sequence() > head_high_water {
                     break;
                 }
                 recovered_events = recovered_events.saturating_add(1);
@@ -809,11 +789,19 @@ fn project_one_source_slice<S: TranscriptProjectionStorePort + ?Sized>(
                             .to_string(),
                     );
                 }
-                projector.apply(
-                    record,
-                    TRANSCRIPT_SOURCE_STREAM_ID,
-                    next_cursor.encode().as_str(),
-                )?;
+                let applied_cursor = next_cursor.encode();
+                match record {
+                    message_log::TranscriptSourceRecord::Record(record) => {
+                        projector.apply(record, TRANSCRIPT_SOURCE_STREAM_ID, &applied_cursor)?;
+                    }
+                    message_log::TranscriptSourceRecord::Envelope(envelope) => {
+                        projector.apply_envelope(
+                            envelope,
+                            TRANSCRIPT_SOURCE_STREAM_ID,
+                            &applied_cursor,
+                        )?;
+                    }
+                }
                 cursor = Some(next_cursor.clone());
                 advanced = true;
             }
@@ -837,7 +825,8 @@ fn project_one_source_slice<S: TranscriptProjectionStorePort + ?Sized>(
         .zip(slice.cursors_after_records.iter())
         .zip(slice.source_bytes_after_records.iter())
     {
-        if record.sequence > target_source_high_water {
+        let sequence = record.sequence();
+        if sequence > target_source_high_water {
             break;
         }
         let checkpoint_refs = Some(TranscriptCheckpointRefsV1 {
@@ -845,30 +834,45 @@ fn project_one_source_slice<S: TranscriptProjectionStorePort + ?Sized>(
                 "transcript-frontier-v1",
                 session_id,
                 projection_generation,
-                record.sequence,
+                sequence,
             ),
             block_index_ref: projection_record_identity(
                 "transcript-block-index-v1",
                 session_id,
                 projection_generation,
-                record.sequence,
+                sequence,
             ),
         });
-        projector.apply_and_commit(
-            record,
-            TRANSCRIPT_SOURCE_STREAM_ID,
-            next_cursor.encode().as_str(),
-            projection_record_identity(
-                "transcript-commit-v1",
-                session_id,
-                projection_generation,
-                record.sequence,
-            )
-            .as_str(),
-            checkpoint_refs,
-            store,
-        )?;
-        projected_source_high_water = record.sequence;
+        let cursor = next_cursor.encode();
+        let commit_id = projection_record_identity(
+            "transcript-commit-v1",
+            session_id,
+            projection_generation,
+            sequence,
+        );
+        match record {
+            message_log::TranscriptSourceRecord::Record(record) => {
+                projector.apply_and_commit(
+                    record,
+                    TRANSCRIPT_SOURCE_STREAM_ID,
+                    &cursor,
+                    &commit_id,
+                    checkpoint_refs,
+                    store,
+                )?;
+            }
+            message_log::TranscriptSourceRecord::Envelope(envelope) => {
+                projector.apply_envelope_and_commit(
+                    envelope,
+                    TRANSCRIPT_SOURCE_STREAM_ID,
+                    &cursor,
+                    &commit_id,
+                    checkpoint_refs,
+                    store,
+                )?;
+            }
+        }
+        projected_source_high_water = sequence;
         projected_events = projected_events.saturating_add(1);
         projected_source_bytes = *cumulative_source_bytes;
         if started.elapsed().as_micros() >= u128::from(TRANSCRIPT_PROJECTION_SLICE_MAX_MICROS) {
@@ -1461,6 +1465,8 @@ mod tests {
         fs::create_dir(&observations).unwrap();
         fs::write(observations.join("manifest-608038e10859b6eeaef30ed2702ab70bcaec9ea9b5d9cd044f5fa9313d0e854b.json"),
             include_bytes!("tests/fixtures/transcript/session-1.observations/manifest-608038e10859b6eeaef30ed2702ab70bcaec9ea9b5d9cd044f5fa9313d0e854b.json")).unwrap();
+        message_log::migrate_legacy_observation_document(&fixture.log_path).unwrap();
+        assert!(!observations.exists());
         fixture
     }
 
@@ -1470,7 +1476,7 @@ mod tests {
         use centaeris_core::session::state::SessionStateSnapshot;
         use centaeris_core::session::store::AgentRuntimeSnapshotStorePort;
         let mut fixture = persisted_transcript_fixture();
-        let source = include_bytes!("tests/fixtures/transcript/session.jsonl");
+        let source = fs::read(&fixture.log_path).unwrap();
         let store = SqliteRuntimeStore::new(&fixture.database_path).expect("create current store");
         store
             .upsert_external_context_object(
@@ -1546,7 +1552,7 @@ mod tests {
         );
         assert_eq!(fs::read(&fixture.log_path).unwrap(), source);
         let document = message_log::read_session_document(&fixture.log_path)
-            .expect("hydrate persisted observation manifest and records");
+            .expect("restore migrated observation records");
         let citation = document
             .records
             .iter()
@@ -1791,6 +1797,12 @@ mod tests {
         for block in &mut old.blocks {
             block.presentation = None;
         }
+        OpenOptions::new()
+            .append(true)
+            .open(&fixture.log_path)
+            .unwrap()
+            .write_all(b"incomplete future event")
+            .unwrap();
         let before = fs::read(&fixture.log_path).unwrap();
         let hydrated = page_with_read_only_presentation(&fixture.log_path, None, old).unwrap();
         assert_eq!(hydrated, current);

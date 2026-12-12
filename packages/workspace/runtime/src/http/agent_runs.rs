@@ -417,6 +417,16 @@ mod cleanup_receipt_http_tests {
                 "workspace_preservation_blocked",
             ),
             (
+                "workspace_archive_budget_exceeded",
+                422,
+                "workspace_preservation_blocked",
+            ),
+            (
+                "workspace_archive_invalid",
+                422,
+                "workspace_preservation_blocked",
+            ),
+            (
                 "stopped_workspace_archive_unavailable",
                 503,
                 "retained_cleanup_unconfirmed",

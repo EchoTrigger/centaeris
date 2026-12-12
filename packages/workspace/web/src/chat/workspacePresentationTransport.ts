@@ -9,12 +9,10 @@ type PresentationController = Readonly<{
 type Options = PresentationIdentity & Readonly<{
   controller: PresentationController;
   signal: AbortSignal;
-  onConnection(connection: 'running' | 'reconnecting'): void;
   request?: typeof apiResponse;
   wait?: typeof abortableDelay;
   headersTimeoutMs?: number;
   silenceTimeoutMs?: number;
-  retryLimit?: number;
   now?: () => number;
   random?: () => number;
   isOnline?: () => boolean;
@@ -97,33 +95,27 @@ function browserWake(wake: (force?: boolean) => void) {
 }
 
 const STABLE_CONNECTION_MS = 30_000;
-const RETRY_WINDOW_MS = 60_000;
-const RETRY_WINDOW_LIMIT = 5;
-const MAX_SERVER_DELAY_MS = 60_000;
+const INITIAL_BACKOFF_MS = 500;
+const MAX_CLIENT_BACKOFF_MS = 8_000;
+const MAX_TIMER_DELAY_MS = 2_147_483_647;
 
 function browserOnline() { return typeof navigator === 'undefined' || navigator.onLine !== false; }
-function retryAfterDelay(value: string | null, now: number) {
+function retryAfterDeadline(value: string | null, now: number) {
   if (!value) return 0;
-  const seconds = /^\d+$/.test(value.trim()) ? Number(value) : null;
-  if (seconds !== null) return seconds * 1000;
+  if (/^\d+$/.test(value.trim())) return now + Number(value) * 1000;
   const deadline = Date.parse(value);
-  return Number.isFinite(deadline) ? Math.max(0, deadline - now) : 0;
-}
-function exhausted(cause?: unknown) {
-  return new Error('presentation stream repeatedly ended or failed; automatic reconnect budget exhausted', { cause });
+  return Number.isFinite(deadline) ? deadline : 0;
 }
 
-export async function streamWorkspacePresentation({ workspaceId, sessionId, controller, signal, onConnection,
-  request = apiResponse, wait = abortableDelay, headersTimeoutMs = 15_000, silenceTimeoutMs = 30_000, retryLimit = 5,
+export async function streamWorkspacePresentation({ workspaceId, sessionId, controller, signal,
+  request = apiResponse, wait = abortableDelay, headersTimeoutMs = 15_000, silenceTimeoutMs = 30_000,
   subscribeWake = browserWake, now = Date.now, random = Math.random, isOnline = browserOnline }: Options) {
   if (![headersTimeoutMs, silenceTimeoutMs].every(value => Number.isFinite(value) && value > 0)) throw new Error('presentation deadlines must be positive');
-  if (!Number.isSafeInteger(retryLimit) || retryLimit < 0) throw new Error('presentation retry limit must be a nonnegative integer');
   const identity = { workspaceId, sessionId };
   const query = new URLSearchParams();
   if (sessionId !== null) query.set('sessionId', sessionId);
   const path = `/api/workspaces/${encodeURIComponent(workspaceId)}/presentation/events${query.size ? `?${query}` : ""}`;
-  let failures = 0, lastActivity = 0, attempted = false;
-  let retryStarts: number[] = [];
+  let retryDelay = INITIAL_BACKOFF_MS, lastActivity = 0;
   let activeAttempt: AbortController | null = null;
   let backoff: AbortController | null = null;
   let resumeOffline: (() => void) | null = null;
@@ -134,10 +126,6 @@ export async function streamWorkspacePresentation({ workspaceId, sessionId, cont
     activeAttempt?.abort();
     backoff?.abort();
   });
-  const checkBudget = (cause?: unknown) => {
-    retryStarts = retryStarts.filter(started => now() - started < RETRY_WINDOW_MS);
-    if (failures > retryLimit || retryStarts.length >= RETRY_WINDOW_LIMIT) throw exhausted(cause);
-  };
   const waitUntilOnline = async () => {
     while (!isOnline()) {
       if (signal.aborted) throw abortError();
@@ -153,14 +141,11 @@ export async function streamWorkspacePresentation({ workspaceId, sessionId, cont
     while (!signal.aborted) {
       await waitUntilOnline();
       if (signal.aborted) throw abortError();
-      if (attempted) { checkBudget(); retryStarts.push(now()); }
-      attempted = true;
       const attempt = new AbortController();
       activeAttempt = attempt;
       lastActivity = now();
       const attemptSignal = AbortSignal.any([signal, attempt.signal]);
-      let serverDelay = 0;
-      let failure: unknown;
+      let serverNotBefore = 0;
       try {
         const headers: Record<string, string> = { Accept: 'text/event-stream' };
         if (controller.lastCursor !== null) headers['Last-Event-ID'] = controller.lastCursor;
@@ -171,41 +156,31 @@ export async function streamWorkspacePresentation({ workspaceId, sessionId, cont
         const response = await bounded(pending, headersTimeoutMs, attemptSignal, () => attempt.abort());
         if (!response.ok) throw new ApiError('presentation stream request failed', response.status, null, response.headers.get('Retry-After'));
         const connectedAt = now();
-        onConnection('running');
         await readPresentationStream(response, identity, controller, attemptSignal, silenceTimeoutMs, () => attempt.abort(), () => {
           lastActivity = now();
-          // Received bytes after a sustained connection prove recovery. Applying
-          // the same navigation snapshot or cursor again never buys new retries.
-          if (lastActivity - connectedAt >= STABLE_CONNECTION_MS) failures = 0;
+          if (lastActivity - connectedAt >= STABLE_CONNECTION_MS) retryDelay = INITIAL_BACKOFF_MS;
         });
-        // This subscription outlives an individual run. Clean EOF is a transport
-        // interruption too; resume rather than inventing a terminal state.
+        // Clean EOF also resumes the subscription from the applied cursor.
       } catch (error) {
         if (signal.aborted) throw abortError();
         if (error instanceof ApiError && [400, 401, 403, 404].includes(error.status)) throw error;
         if (error instanceof PresentationProtocolError) throw error;
-        if (error instanceof ApiError) serverDelay = retryAfterDelay(error.retryAfter, now());
-        failure = error;
+        if (error instanceof ApiError) serverNotBefore = retryAfterDeadline(error.retryAfter, now());
       } finally { attempt.abort(); activeAttempt = null; }
-      failures++;
-      checkBudget(failure);
-      // A long server cooldown must not be shortened to fit a client timer.
-      // Return to the existing manual recovery UI instead of retrying early.
-      if (serverDelay > MAX_SERVER_DELAY_MS) throw exhausted(failure);
-      onConnection('reconnecting');
-      const serverNotBefore = now() + serverDelay;
       const jitter = 0.5 + Math.max(0, Math.min(1, random()));
-      let delay = Math.max(serverDelay, Math.round(Math.min(500 * 2 ** Math.max(0, failures - 1), 8000) * jitter));
-      do {
+      const clientDelay = Math.min(Math.round(retryDelay * jitter), MAX_CLIENT_BACKOFF_MS);
+      retryDelay = Math.min(retryDelay * 2, MAX_CLIENT_BACKOFF_MS);
+      let delay = Math.max(clientDelay, serverNotBefore - now());
+      while (delay > 0) {
         backoff = new AbortController();
-        try { await wait(delay, AbortSignal.any([signal, backoff.signal])); break; }
+        try { await wait(Math.min(delay, MAX_TIMER_DELAY_MS), AbortSignal.any([signal, backoff.signal])); }
         catch (error) {
           if (signal.aborted || !backoff.signal.aborted) throw error;
-          // Online/visible wakes may expedite our backoff, but never a server's
-          // Retry-After floor or either automatic connection budget.
-          delay = Math.max(0, serverNotBefore - now());
         } finally { backoff = null; }
-      } while (delay > 0);
+        // Wakes can skip client backoff. Keep waiting out the server cooldown
+        // after every wake or timer chunk, even when it exceeds one timer's range.
+        delay = Math.max(0, serverNotBefore - now());
+      }
     }
     throw abortError();
   } finally { unsubscribe(); }

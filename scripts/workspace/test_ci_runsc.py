@@ -89,7 +89,22 @@ if args[0] == "compose":
             services["material-worker"] = {"depends_on": {"document-processor": {}}}
             services["rustfs"] = {}
             services["api-init"] = {"depends_on": {"rustfs": {"condition": "service_started"}}}
-            volumes = {name: {"name": "centaeris-workspace_" + name} for name in ["agent-memory", "artifact-data", "material-broker-data", "plugin-data", "postgres-data", "runtime-data", "storage-data", "upload-temp"]}
+            volume_names = (
+                "agent-memory", "artifact-data", "material-broker-data", "plugin-data",
+                "postgres-data", "runtime-data", "storage-data", "upload-temp", "workspace-directory",
+            )
+            volumes = {name: {"name": "centaeris-workspace_" + name} for name in volume_names}
+            root = "/var/lib/centaeris-workspace-directory"
+            services["gc"] = {}
+            for name in ("runtime", "api", "gc"):
+                services[name]["environment"] = {
+                    "CENTAERIS_WORKSPACE_DIRECTORY_ROOT": root,
+                    "CENTAERIS_WORKSPACE_DIRECTORY_POOL": values.get("CENTAERIS_WORKSPACE_DIRECTORY_POOL", ""),
+                }
+                services[name]["volumes"] = [
+                    {"type": "volume", "source": "workspace-directory", "target": root}
+                ]
+            services["runtime"]["environment"]["CENTAERIS_WORKSPACE_DIRECTORY_VOLUME"] = volumes["workspace-directory"]["name"]
             print(json.dumps({"name": "centaeris-workspace", "services": services, "volumes": volumes}))
     elif args[0] == "images":
         print("built-" + args[-1])

@@ -1,143 +1,145 @@
-//! Translate verified stored workspace bytes into the sealed helper's frame.
+//! Validate one authorized stored workspace and prepare its sealed helper input.
 use super::*;
-
-pub(super) struct PreparedWorkspaceRestore {
-    pub(super) stored_descriptor: WorkspaceSnapshotDescriptor,
-    pub(super) helper_frame: ImmutableWorkspaceSnapshot,
-}
+use crate::workspace_archive::{self, ArchiveLimits};
+use hosted_execution::host_supervisor::HELPER_STREAM_LIMIT;
+use reqwest::header::HeaderMap;
 
 const ENCODING_HEADER: &str = "x-workspace-snapshot-encoding";
-const ARCHIVE_WINDOW_LOG_MAX: u32 = 20;
+const ORIGINAL_SHA256: &str = "x-workspace-snapshot-original-sha256";
+const ORIGINAL_SIZE: &str = "x-workspace-snapshot-original-size-bytes";
+const DOWNLOAD_BINDING_ERROR: &str = "workspace_restore_download_binding_rejected";
 
-pub(super) fn response_encoding(headers: &reqwest::header::HeaderMap) -> Result<String, String> {
-    let mut values = headers.get_all(ENCODING_HEADER).iter();
-    let value = values.next().ok_or("workspace_restore_encoding_rejected")?;
+fn single_header<'a>(
+    headers: &'a HeaderMap,
+    name: &'static str,
+) -> Result<Option<&'a str>, String> {
+    let mut values = headers.get_all(name).iter();
+    let value = values.next();
     if values.next().is_some() {
-        return Err("workspace_restore_encoding_rejected".into());
+        return Err(DOWNLOAD_BINDING_ERROR.into());
     }
-    let value = value
-        .to_str()
-        .map_err(|_| "workspace_restore_encoding_rejected")?;
-    require_encoding(Some(value))?;
-    Ok(value.into())
+    value
+        .map(|value| value.to_str().map_err(|_| DOWNLOAD_BINDING_ERROR.into()))
+        .transpose()
 }
+
+fn response_encoding(headers: &HeaderMap) -> Result<&str, String> {
+    require_encoding(single_header(headers, ENCODING_HEADER)?)
+}
+
 fn require_encoding(encoding: Option<&str>) -> Result<&str, String> {
     match encoding {
-        Some(value @ ("frameV1" | "tarZstdV1" | "fileManifestV1")) => Ok(value),
+        Some(value @ ("frameV1" | "tarZstdV1")) => Ok(value),
+        #[cfg(target_os = "linux")]
+        Some(value @ directory_workspace::ENCODING) => Ok(value),
         _ => Err("workspace_restore_encoding_rejected".into()),
     }
 }
 
-pub(super) fn prepare_with_files(
-    source: &mut impl Read,
-    stored: &WorkspaceSnapshotDescriptor,
-    encoding: Option<&str>,
-    expanded_limit: u64,
-    observation: WorkspaceProtection,
-    access: Option<&workspace_files::FileAccess<'_>>,
-) -> Result<PreparedWorkspaceRestore, String> {
-    if require_encoding(encoding)? == workspace_files::ENCODING {
-        return workspace_files::restore_from_api(
-            source,
-            stored,
-            expanded_limit,
-            observation,
-            access.ok_or("workspace_restore_file_authority_missing")?,
-        );
+/// The API can serve a migrated checkpoint only after it has authorized the
+/// original signed object. The headers bind that original to today's bytes.
+pub(super) fn download_binding(
+    headers: &HeaderMap,
+    content_length: Option<u64>,
+    authorized: &WorkspaceSnapshotDescriptor,
+    allow_migrated_checkpoint: bool,
+) -> Result<(String, WorkspaceSnapshotDescriptor), String> {
+    let encoding = response_encoding(headers)?;
+    let sha256 = single_header(headers, "x-content-sha256")?
+        .filter(|value| is_workspace_sha256(value))
+        .ok_or(DOWNLOAD_BINDING_ERROR)?;
+    let size_bytes = content_length
+        .filter(|size| *size != 0)
+        .ok_or(DOWNLOAD_BINDING_ERROR)?;
+    let original_sha256 = single_header(headers, ORIGINAL_SHA256)?;
+    let original_size = single_header(headers, ORIGINAL_SIZE)?;
+    match (original_sha256, original_size) {
+        (None, None) if sha256 == authorized.sha256 && size_bytes == authorized.size_bytes => {}
+        (Some(original_sha256), Some(original_size))
+            if allow_migrated_checkpoint
+                && encoding == "tarZstdV1"
+                && original_sha256 == authorized.sha256
+                && original_size == authorized.size_bytes.to_string() => {}
+        _ => return Err(DOWNLOAD_BINDING_ERROR.into()),
     }
-    prepare(source, stored, encoding, expanded_limit, observation)
+    Ok((
+        encoding.into(),
+        WorkspaceSnapshotDescriptor {
+            sha256: sha256.into(),
+            size_bytes,
+            ..authorized.clone()
+        },
+    ))
 }
 
-/// Validate the complete stored object before decoding into a private helper
-/// frame. The API/Core descriptor remains the original stored-byte identity.
+/// Publish the private helper frame only once the full stored identity and all
+/// manifest/file content verify. The API checkpoint keeps its original identity.
 pub(super) fn prepare(
     source: &mut impl Read,
     stored: &WorkspaceSnapshotDescriptor,
     encoding: Option<&str>,
     expanded_limit: u64,
     observation: WorkspaceProtection,
-) -> Result<PreparedWorkspaceRestore, String> {
+) -> Result<ImmutableWorkspaceSnapshot, String> {
     let encoding = require_encoding(encoding)?;
-    let helper_limit = hosted_execution::host_supervisor::HELPER_STREAM_LIMIT;
-    if stored.expanded_size_bytes > expanded_limit || stored.size_bytes > helper_limit {
+    if stored.expanded_size_bytes > expanded_limit || stored.size_bytes > HELPER_STREAM_LIMIT {
         return Err("workspace_restore_budget_exceeded".into());
     }
-    let mut input = tempfile::tempfile().map_err(|_| "workspace_restore_spool_unavailable")?;
-    let mut measured = MeasuredWriter {
-        inner: &mut input,
-        written: 0,
-    };
-    let verified = copy_exact(source, &mut measured, stored.size_bytes, &stored.sha256);
+    #[cfg(target_os = "linux")]
+    if encoding == directory_workspace::ENCODING {
+        return directory_workspace::prepare_receipt(source, stored, observation);
+    }
+    if encoding == "frameV1" {
+        let artifact = capture_snapshot_artifact_observed(source, stored.size_bytes, observation)?;
+        if &artifact.descriptor != stored {
+            return Err("workspace_restore_stored_binding_rejected".into());
+        }
+        return Ok(artifact);
+    }
+    let mut file = tempfile::tempfile().map_err(|_| "workspace_restore_spool_unavailable")?;
+    let mut output = workspace_archive::MeasuredWriter::new(&mut file, HELPER_STREAM_LIMIT);
+    let decoded = workspace_archive::decode_to_v1(
+        source,
+        &mut output,
+        ArchiveLimits {
+            compressed_bytes: stored.size_bytes,
+            expanded_bytes: stored.expanded_size_bytes,
+            file_count: stored.file_count,
+            manifest_bytes: SESSION_WORKSPACE_MANIFEST_LIMIT,
+            window_log_max: workspace_archive::MAX_WINDOW_LOG,
+        },
+    );
+    let bytes_written = output.bytes_written();
     observation.count(
         ProtectionMetric::SpoolWrittenBytes,
-        measured.written,
-        verified.is_ok(),
+        bytes_written,
+        decoded.is_ok(),
     );
-    verified.map_err(|_| "workspace_restore_stored_binding_rejected")?;
-    input
-        .rewind()
-        .map_err(|_| "workspace_restore_spool_unavailable")?;
-    let mut frame = match encoding {
-        "frameV1" => input,
-        "tarZstdV1" => {
-            let mut frame =
-                tempfile::tempfile().map_err(|_| "workspace_restore_spool_unavailable")?;
-            let mut measured = MeasuredWriter {
-                inner: &mut frame,
-                written: 0,
-            };
-            let decoded = crate::workspace_archive::decode_to_v1(
-                &mut input,
-                &mut measured,
-                crate::workspace_archive::ArchiveLimits {
-                    compressed_bytes: stored.size_bytes,
-                    expanded_bytes: stored.expanded_size_bytes,
-                    file_count: stored.file_count,
-                    manifest_bytes: SESSION_WORKSPACE_MANIFEST_LIMIT,
-                    window_log_max: ARCHIVE_WINDOW_LOG_MAX,
-                },
-            );
-            observation.count(
-                ProtectionMetric::SpoolWrittenBytes,
-                measured.written,
-                decoded.is_ok(),
-            );
-            let decoded = decoded.map_err(|_| "workspace_restore_archive_rejected")?;
-            if decoded.compressed_bytes != stored.size_bytes
-                || decoded.compressed_sha256 != stored.sha256
-                || decoded.expanded_bytes != stored.expanded_size_bytes
-                || decoded.file_count != stored.file_count
-            {
-                return Err("workspace_restore_stored_binding_rejected".into());
-            }
-            frame
-                .rewind()
-                .map_err(|_| "workspace_restore_spool_unavailable")?;
-            frame
-        }
-        _ => return Err("workspace_restore_encoding_rejected".into()),
-    };
-    let (descriptor, manifest) = inspect_workspace_snapshot_with_manifest(&mut frame)?;
-    if descriptor.size_bytes > helper_limit
-        || descriptor.expanded_size_bytes != stored.expanded_size_bytes
-        || descriptor.file_count != stored.file_count
-        || (encoding == "frameV1" && &descriptor != stored)
+    let decoded = decoded.map_err(|_| "workspace_restore_archive_rejected")?;
+    if decoded.compressed_bytes != stored.size_bytes
+        || decoded.compressed_sha256 != stored.sha256
+        || decoded.expanded_bytes != stored.expanded_size_bytes
+        || decoded.file_count != stored.file_count
     {
         return Err("workspace_restore_stored_binding_rejected".into());
     }
-    frame
-        .rewind()
+    let sha256 = output.finish();
+    file.rewind()
         .map_err(|_| "workspace_restore_spool_unavailable")?;
-    Ok(PreparedWorkspaceRestore {
-        stored_descriptor: stored.clone(),
-        helper_frame: ImmutableWorkspaceSnapshot {
-            file: frame,
-            file_source: None,
-            output_consumers: Vec::new(),
-            descriptor,
-            manifest,
-            observation,
+    Ok(ImmutableWorkspaceSnapshot {
+        encoding: "frameV1",
+        #[cfg(target_os = "linux")]
+        _version_pin: None,
+        file,
+        output_consumers: Vec::new(),
+        descriptor: WorkspaceSnapshotDescriptor {
+            sha256,
+            size_bytes: bytes_written,
+            expanded_size_bytes: decoded.expanded_bytes,
+            file_count: decoded.file_count,
         },
+        manifest: Some(decoded.manifest),
+        observation,
     })
 }
 #[cfg(test)]
@@ -171,9 +173,9 @@ mod tests {
             ..frame.clone()
         }
     }
-    fn frame_bytes(mut prepared: PreparedWorkspaceRestore) -> Vec<u8> {
+    fn frame_bytes(mut artifact: ImmutableWorkspaceSnapshot) -> Vec<u8> {
         let mut bytes = Vec::new();
-        prepared.helper_frame.file.read_to_end(&mut bytes).unwrap();
+        artifact.file.read_to_end(&mut bytes).unwrap();
         bytes
     }
 
@@ -189,15 +191,8 @@ mod tests {
             WorkspaceProtection::new(),
         )
         .expect("valid legacy tarZstdV1 must reach the helper as frameV1");
-        assert_eq!(
-            prepared.stored_descriptor, stored,
-            "the API/Core object identity must remain the compressed bytes"
-        );
-        assert_eq!(prepared.helper_frame.descriptor, frame_descriptor);
-        assert_ne!(
-            prepared.helper_frame.descriptor.sha256,
-            prepared.stored_descriptor.sha256
-        );
+        assert_eq!(prepared.descriptor, frame_descriptor);
+        assert_ne!(prepared.descriptor.sha256, stored.sha256);
         assert_eq!(
             frame_bytes(prepared),
             frame,
@@ -218,11 +213,10 @@ mod tests {
         let original = snapshot.clone();
         let mut artifact = prepare_recovery_restore_artifact(
             &mut Cursor::new(&archive),
-            &snapshot,
+            &WorkspaceSnapshotDescriptor::from(&snapshot),
             Some("tarZstdV1"),
             frame_descriptor.expanded_size_bytes,
             WorkspaceProtection::new(),
-            None,
         )
         .expect("recovery preparation must not parse compressed archive bytes as a frame header");
         let mut bytes = Vec::new();
@@ -245,8 +239,7 @@ mod tests {
             WorkspaceProtection::new(),
         )
         .unwrap();
-        assert_eq!(prepared.stored_descriptor, stored);
-        assert_eq!(prepared.helper_frame.descriptor, stored);
+        assert_eq!(prepared.descriptor, stored);
         assert_eq!(frame_bytes(prepared), frame);
     }
     #[test]
@@ -258,6 +251,7 @@ mod tests {
             Some("FrameV1"),
             Some("frameV1 "),
             Some("zipV1"),
+            Some("fileManifestV1"),
         ] {
             let mut source = Cursor::new(&frame);
             assert!(
@@ -359,6 +353,59 @@ mod tests {
         );
     }
     #[test]
+    fn migrated_checkpoint_download_requires_both_original_fields_and_verifies_actual_archive() {
+        let (frame, archive, frame_descriptor) = fixture();
+        let mut authorized = frame_descriptor.clone();
+        authorized.sha256 = format!("sha256:{}", "b".repeat(64));
+        authorized.size_bytes += 1;
+        let actual = stored_archive(&frame_descriptor, &archive);
+        let mut headers = HeaderMap::new();
+        headers.insert(ENCODING_HEADER, "tarZstdV1".parse().unwrap());
+        headers.insert("x-content-sha256", actual.sha256.parse().unwrap());
+        let content_length = Some(actual.size_bytes);
+        assert!(download_binding(&headers, content_length, &authorized, true).is_err());
+
+        headers.insert(ORIGINAL_SHA256, authorized.sha256.parse().unwrap());
+        assert!(download_binding(&headers, content_length, &authorized, true).is_err());
+        headers.insert(
+            ORIGINAL_SIZE,
+            authorized.size_bytes.to_string().parse().unwrap(),
+        );
+        assert!(download_binding(&headers, content_length, &authorized, false).is_err());
+        let (encoding, received) =
+            download_binding(&headers, content_length, &authorized, true).unwrap();
+        assert_eq!(received, actual);
+        let prepared = prepare(
+            &mut archive.as_slice(),
+            &received,
+            Some(&encoding),
+            authorized.expanded_size_bytes,
+            WorkspaceProtection::new(),
+        )
+        .unwrap();
+        assert_eq!(prepared.descriptor, frame_descriptor);
+        assert_eq!(frame_bytes(prepared), frame);
+        let corrupt = vec![0; archive.len()];
+        assert!(prepare(
+            &mut corrupt.as_slice(),
+            &received,
+            Some(&encoding),
+            authorized.expanded_size_bytes,
+            WorkspaceProtection::new(),
+        )
+        .is_err());
+
+        let mut wrong = headers.clone();
+        wrong.insert(ORIGINAL_SIZE, "1".parse().unwrap());
+        assert!(download_binding(&wrong, content_length, &authorized, true).is_err());
+        wrong = headers.clone();
+        wrong.append(ORIGINAL_SHA256, authorized.sha256.parse().unwrap());
+        assert!(download_binding(&wrong, content_length, &authorized, true).is_err());
+        headers.insert(ENCODING_HEADER, "frameV1".parse().unwrap());
+        assert!(download_binding(&headers, content_length, &authorized, true).is_err());
+    }
+
+    #[test]
     fn authenticated_download_encoding_header_is_exact_unique_and_required() {
         use reqwest::header::{HeaderMap, HeaderValue};
         let mut headers = HeaderMap::new();
@@ -367,7 +414,7 @@ mod tests {
             headers.insert(ENCODING_HEADER, HeaderValue::from_static(encoding));
             assert_eq!(response_encoding(&headers).unwrap(), encoding);
         }
-        for encoding in ["", "FrameV1", "frameV1 ", "zipV1"] {
+        for encoding in ["", "FrameV1", "frameV1 ", "zipV1", "fileManifestV1"] {
             headers.insert(ENCODING_HEADER, HeaderValue::from_static(encoding));
             assert!(response_encoding(&headers).is_err());
         }

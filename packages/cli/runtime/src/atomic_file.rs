@@ -28,6 +28,24 @@ pub fn write_file_atomically(path: &Path, content: &[u8], label: &str) -> Result
     })
 }
 
+/// Preserves the existing Session file's Unix access mode on replacement.
+pub(crate) fn replace_session_file_atomically(
+    path: &Path,
+    content: &[u8],
+    label: &str,
+) -> Result<(), String> {
+    #[cfg(unix)]
+    let permissions = fs::symlink_metadata(path)
+        .map_err(|error| format!("stat existing {label} failed: {error}"))?
+        .permissions();
+    write_file_with_temporary(path, content, label, |parent| {
+        let temporary = NamedTempFile::new_in(parent)?;
+        #[cfg(unix)]
+        temporary.as_file().set_permissions(permissions)?;
+        Ok(temporary)
+    })
+}
+
 fn write_file_with_temporary(
     path: &Path,
     content: &[u8],
@@ -236,6 +254,39 @@ fn move_windows_file(source: &Path, target: &Path, flags: u32) -> std::io::Resul
     } else {
         Ok(())
     }
+}
+
+pub(crate) fn sync_parent_directory(path: &Path, label: &str) -> Result<(), String> {
+    let parent = path.parent().ok_or_else(|| format!("{label} is missing"))?;
+    sync_directory(parent, label)
+}
+
+#[cfg(windows)]
+fn sync_directory(path: &Path, label: &str) -> Result<(), String> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
+
+    let directory = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)
+        .map_err(|error| format!("open {label} failed for {}: {error}", path.display()))?;
+    match directory.sync_all() {
+        Ok(()) => Ok(()),
+        // Windows replacement already uses a write-through rename.
+        Err(error) if error.raw_os_error() == Some(5) => Ok(()),
+        Err(error) => Err(format!(
+            "sync {label} failed for {}: {error}",
+            path.display()
+        )),
+    }
+}
+
+#[cfg(not(windows))]
+fn sync_directory(path: &Path, label: &str) -> Result<(), String> {
+    fs::File::open(path)
+        .and_then(|directory| directory.sync_all())
+        .map_err(|error| format!("sync {label} failed for {}: {error}", path.display()))
 }
 
 #[cfg(test)]

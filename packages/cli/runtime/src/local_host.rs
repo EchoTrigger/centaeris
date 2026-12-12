@@ -139,6 +139,15 @@ where
     crate::user_data_layout::ensure_runtime_directory(&data_root)
         .map_err(|error| RuntimeHostError::new("runtime_endpoint_layout_init_failed", error))?;
     let profile_lock = writer_lock_path(&data_root)?;
+    if session_writers
+        && crate::user_data_layout::layout_upgrade_required(&data_root)
+            .map_err(|error| RuntimeHostError::new("user_data_layout_init_failed", error))?
+    {
+        // Stop an older shared Runtime from remaining active across the layout fence.
+        let _upgrade_owner = RuntimeServerSingleton::acquire_profile(&profile_lock, false)?;
+        crate::user_data_layout::ensure_user_data_layout()
+            .map_err(|error| RuntimeHostError::new("user_data_layout_init_failed", error))?;
+    }
     let singleton = RuntimeServerSingleton::acquire_profile(&profile_lock, session_writers)?;
     PROCESS_SINGLETON.set(singleton).map_err(|_| {
         RuntimeHostError::new(
@@ -187,7 +196,7 @@ where
     {
         let _initialization =
             lock_profile_file("initialize", false).map_err(RuntimeHostError::transport)?;
-        crate::user_data_layout::ensure_user_data_layout()
+        crate::user_data_layout::ensure_user_data_layout_on_start()
             .map_err(|error| RuntimeHostError::new("user_data_layout_init_failed", error))?;
         crate::system_skills_deployment::deploy();
         agent_runtime::agent_runtime_store_actor()

@@ -2,6 +2,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import urllib.error
 import tempfile
 from contextlib import ExitStack, contextmanager
@@ -31,6 +32,7 @@ from app_core.deferred_input import (
     input_storage_batch,
 )
 from app_core.models import Session, AgentRun
+from app_core import workspace_directory
 from app_core.material_contract import KnowledgeError
 from app_core.runtime_contract import (
     MAX_PROJECTED_INPUTS,
@@ -67,11 +69,12 @@ from app_core.session_event import (
 )
 from app_core.workspace_access import agent_run_membership_is_current
 from app_core import workspace_observations as protection_observations
-from app_core.workspace_file_objects import WorkspaceFileError
+from app_core.workspace_snapshot import MAX_WORKSPACE_SNAPSHOT_BYTES, SnapshotValidationError, validate_snapshot_stream
 
 from .json_body import decode_json_object
 from .security import internal_token_auth
 from .storage_stream import StoredObjectUnavailable, stored_file_response
+from .stream_response import stream_database_call
 
 
 logger = logging.getLogger(__name__)
@@ -111,7 +114,6 @@ EXECUTION_WORKSPACE_DOWNLOAD_FIELDS = SESSION_WORKSPACE_LEASE_FIELDS | {
 }
 MAX_SESSION_WORKSPACE_METADATA_BYTES = 64 * 1024
 MAX_SESSION_WORKSPACE_FILE_COUNT = 2_147_483_647
-MAX_SESSION_WORKSPACE_MANIFEST_BYTES = 1024 * 1024
 SESSION_WORKSPACE_RESTORE_OVERHEAD_BYTES = 64 * 1024
 
 
@@ -185,12 +187,11 @@ def _workspace_snapshot_upload_request(
     }
     try:
         validate_session_workspace(candidate)
-        expected_encoding = "fileManifestV1" if candidate["snapshotSizeBytes"] else "frameV1"
-        if body["snapshotEncoding"] != expected_encoding:
+        expected_encodings = {"tarZstdV1", workspace_directory.ENCODING} if candidate["snapshotSizeBytes"] else {"frameV1"}
+        if body["snapshotEncoding"] not in expected_encodings:
             raise ValueError
-        if candidate["snapshotSizeBytes"] > MAX_SESSION_WORKSPACE_MANIFEST_BYTES:
-            raise ValueError
-        if candidate["fileCount"] > MAX_SESSION_WORKSPACE_FILE_COUNT:
+        if (candidate["snapshotSizeBytes"] > MAX_WORKSPACE_SNAPSHOT_BYTES
+                or candidate["fileCount"] > MAX_SESSION_WORKSPACE_FILE_COUNT):
             raise ValueError
         if content_length != 4 + metadata_length + candidate["snapshotSizeBytes"]:
             raise ValueError
@@ -221,98 +222,6 @@ def _read_workspace_bytes(request, size: int) -> bytes:
     return b"".join(chunks)
 
 
-class _WorkspaceSnapshotReader:
-    def __init__(self, source, candidate: dict):
-        self.source = source
-        self.candidate = candidate
-        self.remaining = candidate["snapshotSizeBytes"]
-        self.digest = hashlib.sha256()
-        self.header = bytearray()
-        self.manifest = bytearray()
-        self.manifestLength = None
-        self.files = None
-        self.fileIndex = 0
-        self.fileRemaining = 0
-        self.fileDigest = None
-
-    def read(self, size: int = -1) -> bytes:
-        if self.remaining == 0:
-            return b""
-        requested = self.remaining if size is None or size < 0 else min(size, self.remaining)
-        chunk = self.source.read(requested)
-        protection_observations.increment("apiReceivedBytes", len(chunk))
-        if not chunk:
-            raise SessionWorkspaceError("session_workspace_snapshot_invalid", 400)
-        self.remaining -= len(chunk)
-        self.digest.update(chunk)
-        self._consume(chunk)
-        return chunk
-
-    def _consume(self, chunk: bytes) -> None:
-        offset = 0
-        while offset < len(chunk):
-            if len(self.header) < 4:
-                count = min(4 - len(self.header), len(chunk) - offset)
-                self.header.extend(chunk[offset : offset + count])
-                offset += count
-                if len(self.header) != 4:
-                    continue
-                self.manifestLength = int.from_bytes(self.header, "big")
-                if not 0 < self.manifestLength <= MAX_SESSION_WORKSPACE_MANIFEST_BYTES:
-                    raise SessionWorkspaceError("session_workspace_snapshot_invalid", 400)
-                if 4 + self.manifestLength > self.candidate["snapshotSizeBytes"]:
-                    raise SessionWorkspaceError("session_workspace_snapshot_invalid", 400)
-            if len(self.manifest) < self.manifestLength:
-                count = min(self.manifestLength - len(self.manifest), len(chunk) - offset)
-                self.manifest.extend(chunk[offset : offset + count])
-                offset += count
-                if len(self.manifest) != self.manifestLength:
-                    continue
-                self.files = _workspace_snapshot_manifest(
-                    bytes(self.manifest), self.candidate
-                )
-                self._advance_empty_files()
-                continue
-            self._advance_empty_files()
-            if self.fileIndex == len(self.files):
-                raise SessionWorkspaceError("session_workspace_snapshot_invalid", 400)
-            count = min(self.fileRemaining, len(chunk) - offset)
-            self.fileDigest.update(chunk[offset : offset + count])
-            self.fileRemaining -= count
-            offset += count
-            self._advance_empty_files()
-
-    def _advance_empty_files(self) -> None:
-        while self.files is not None and self.fileIndex < len(self.files):
-            if self.fileDigest is None:
-                self.fileRemaining = self.files[self.fileIndex]["sizeBytes"]
-                self.fileDigest = hashlib.sha256()
-            if self.fileRemaining != 0:
-                return
-            if (
-                f"sha256:{self.fileDigest.hexdigest()}"
-                != self.files[self.fileIndex]["sha256"]
-            ):
-                raise SessionWorkspaceError("session_workspace_snapshot_invalid", 400)
-            self.fileIndex += 1
-            self.fileDigest = None
-
-    def require_complete(self) -> None:
-        if (
-            self.remaining != 0
-            or self.files is None
-            or self.fileIndex != len(self.files)
-            or f"sha256:{self.digest.hexdigest()}" != self.candidate["snapshotSha256"]
-            or self._extra_byte()
-        ):
-            raise SessionWorkspaceError("session_workspace_snapshot_invalid", 400)
-
-    def _extra_byte(self):
-        chunk = self.source.read(1)
-        protection_observations.increment("apiReceivedBytes", len(chunk))
-        return chunk
-
-
 @dataclass
 class _WorkspaceSnapshotUpload:
     descriptor: int
@@ -320,7 +229,6 @@ class _WorkspaceSnapshotUpload:
     validated: bool = False
     existing_verified: bool = False
     publication_id: str | None = None
-    manifest_files: list[dict] | None = None
 
 
 @contextmanager
@@ -362,47 +270,34 @@ def _store_workspace_snapshot(
     if not candidate["snapshotSizeBytes"]:
         _require_workspace_eof(request)
         return
-    if body["snapshotEncoding"] == "fileManifestV1":
-        manifest_bytes = _read_workspace_bytes(request, candidate["snapshotSizeBytes"])
-        _require_workspace_eof(request)
-        if "sha256:" + hashlib.sha256(manifest_bytes).hexdigest() != candidate["snapshotSha256"]:
-            raise SessionWorkspaceError("session_workspace_snapshot_invalid", 400)
-        upload.manifest_files = _workspace_snapshot_manifest(manifest_bytes, candidate)
-        if default_storage.exists(storage_key):
-            _verify_owned_workspace_snapshot(body, candidate, storage_key, lock_workspace=lock_workspace)
-            upload.validated = upload.existing_verified = True
-            return
-        descriptor, upload.descriptor = upload.descriptor, -1
+    descriptor = candidate | {"encoding": body["snapshotEncoding"]}
+
+    def validate(output=None):
         try:
-            with os.fdopen(descriptor, "wb") as temporary:
-                temporary.write(manifest_bytes)
-                temporary.flush()
-                os.fsync(temporary.fileno())
-        except Exception:
-            protection_observations.unavailable("apiWrittenBytes")
-            protection_observations.unavailable("temporaryBytes")
-            raise
-        protection_observations.increment("apiWrittenBytes", len(manifest_bytes))
-        protection_observations.gauge("temporaryBytes", len(manifest_bytes))
-        upload.validated = True
-        return
-    reader = _WorkspaceSnapshotReader(request, candidate)
+            if descriptor["encoding"] == workspace_directory.ENCODING:
+                if descriptor["snapshotSizeBytes"] > workspace_directory.RECEIPT_LIMIT:
+                    raise SnapshotValidationError("workspace directory receipt exceeds its budget")
+                data = _read_workspace_bytes(request, descriptor["snapshotSizeBytes"])
+                _require_workspace_eof(request)
+                workspace_directory.verify_receipt(data, descriptor)
+                if output is not None:
+                    output.write(data)
+                return
+            validate_snapshot_stream(request, descriptor, output=output,
+                on_read=lambda count: protection_observations.increment("apiReceivedBytes", count))
+        except (SnapshotValidationError, FileNotFoundError):
+            raise SessionWorkspaceError("session_workspace_snapshot_invalid", 400) from None
+
     if default_storage.exists(storage_key):
         _verify_owned_workspace_snapshot(body, candidate, storage_key, lock_workspace=lock_workspace)
-        while reader.read(64 * 1024):
-            pass
-        reader.require_complete()
-        upload.validated = True
-        upload.existing_verified = True
+        validate()
+        upload.validated = upload.existing_verified = True
         return
 
-    descriptor = upload.descriptor
-    upload.descriptor = -1
+    temporary_fd, upload.descriptor = upload.descriptor, -1
     try:
-        with os.fdopen(descriptor, "wb") as temporary:
-            while chunk := reader.read(64 * 1024):
-                temporary.write(chunk)
-            reader.require_complete()
+        with os.fdopen(temporary_fd, "wb") as temporary:
+            validate(temporary)
             temporary.flush()
             os.fsync(temporary.fileno())
     finally:
@@ -456,17 +351,12 @@ def _publish_workspace_snapshot(
                 replay = is_commit_replay(agent_run, session, candidate, storage_key)
             if advance_session and not replay:
                 _require_workspace_baseline(session, frozen)
-            if upload is not None and upload.manifest_files is not None:
-                from app_core.workspace_file_objects import require_manifest_files, register_snapshot_files
-                from app_core.models import WorkspaceSnapshotObject
-                files = require_manifest_files(session, agent_run, body, {"files": upload.manifest_files})
             if not _link_workspace_snapshot(storage_key, upload):
                 return None
-            if upload is not None and upload.manifest_files is not None:
-                snapshot_object = WorkspaceSnapshotObject.objects.get(storageKey=storage_key, session=session)
-                snapshot_object.snapshotEncoding = body["snapshotEncoding"]
-                snapshot_object.save(update_fields=["snapshotEncoding", "updatedAt"])
-                register_snapshot_files(snapshot_object, files)
+            if upload is not None:
+                from app_core.models import WorkspaceSnapshotObject
+                WorkspaceSnapshotObject.objects.filter(storageKey=storage_key, session=session).exclude(
+                    snapshotEncoding=body["snapshotEncoding"]).update(snapshotEncoding=body["snapshotEncoding"])
             if upload is not None and upload.publication_id is not None:
                 from app_core.workspace_snapshot_publication import mark_published
                 mark_published(upload.publication_id, "committed" if advance_session else "staged")
@@ -546,14 +436,6 @@ def _verify_workspace_snapshot(candidate: dict, storage_key: str) -> None:
         or f"sha256:{digest.hexdigest()}" != candidate["snapshotSha256"]
     ):
         raise SessionWorkspaceError("session_workspace_snapshot_invalid")
-
-
-def _workspace_snapshot_manifest(manifest_bytes: bytes, candidate: dict) -> list[dict]:
-    from app_core.workspace_snapshot import SnapshotValidationError, manifest_files
-    try:
-        return manifest_files(manifest_bytes, candidate)
-    except SnapshotValidationError:
-        raise SessionWorkspaceError("session_workspace_snapshot_invalid", 400) from None
 
 
 def _require_workspace_eof(request) -> None:
@@ -719,7 +601,7 @@ def resolve_session_workspace(request):
                 _require_workspace_baseline(session, frozen)
                 disposition = "empty" if frozen["snapshotSizeBytes"] == 0 else "download"
                 resolved = frozen
-    except (SessionWorkspaceError, WorkspaceFileError) as error:
+    except SessionWorkspaceError as error:
         return JsonResponse({"error": error.code}, status=error.status)
     except Exception:
         logger.exception("Session workspace resolve failed")
@@ -745,11 +627,17 @@ async def download_session_workspace(request):
     if isinstance(prepared, JsonResponse):
         return prepared
     frozen, storage_key, encoding = prepared
+    served = {}
     async def authorized_open():
         _frozen, handle, current_encoding = await _prepare_session_workspace_download(request, open_file=True)
         if current_encoding != encoding:
             handle.close()
             raise SessionWorkspaceError("session_workspace_baseline_conflict")
+        if encoding == workspace_directory.ENCODING:
+            handle, representation = await sync_to_async(workspace_directory.select_download, thread_sensitive=False)(
+                handle, frozen, request.headers.get("X-Workspace-Directory-Pool"), storage_key,
+            )
+            served.update(representation)
         return handle
 
     try:
@@ -758,10 +646,10 @@ async def download_session_workspace(request):
             "application/vnd.centaeris.workspace-snapshot",
             f"workspace-{frozen['generation']}.snapshot",
             as_attachment=False,
-            content_length=frozen["snapshotSizeBytes"],
+            content_length=None if encoding == workspace_directory.ENCODING else frozen["snapshotSizeBytes"],
             authorized_open=authorized_open,
         )
-    except (SessionWorkspaceError, WorkspaceFileError) as error:
+    except SessionWorkspaceError as error:
         return JsonResponse({"error": error.code}, status=error.status)
     except Exception:
         logger.exception("Session workspace download preparation failed")
@@ -769,10 +657,12 @@ async def download_session_workspace(request):
     if response.status_code == 200:
         response["X-Content-Sha256"] = frozen["snapshotSha256"]
         response["X-Workspace-Snapshot-Encoding"] = encoding
+        if served:
+            _set_workspace_representation(response, frozen, served)
     return response
 
 
-@sync_to_async(thread_sensitive=True)
+@stream_database_call
 def _prepare_session_workspace_download(request, *, open_file=False):
     handle = None
     transferred = False
@@ -788,13 +678,13 @@ def _prepare_session_workspace_download(request, *, open_file=False):
             if frozen["snapshotSizeBytes"] == 0 or not session.workspaceStorageKey:
                 raise SessionWorkspaceError("session_workspace_snapshot_empty")
             encoding = session.workspaceSnapshotEncoding
-            if encoding not in {"frameV1", "tarZstdV1", "fileManifestV1"}:
+            if encoding not in {"frameV1", "tarZstdV1", workspace_directory.ENCODING}:
                 raise SessionWorkspaceError("session_workspace_encoding_invalid")
             if open_file:
                 handle = _open_workspace_snapshot_handle(session.workspaceStorageKey)
         transferred = True
         return frozen, handle if open_file else session.workspaceStorageKey, encoding
-    except (SessionWorkspaceError, WorkspaceFileError) as error:
+    except SessionWorkspaceError as error:
         if open_file:
             raise
         return JsonResponse({"error": error.code}, status=error.status)
@@ -859,7 +749,7 @@ def commit_session_workspace(request):
             disposition = _publish_workspace_snapshot(
                 body, candidate, storage_key, upload, advance_session=True,
             )
-    except (SessionWorkspaceError, WorkspaceFileError) as error:
+    except SessionWorkspaceError as error:
         return JsonResponse({"error": error.code}, status=error.status)
     except Exception:
         logger.exception("Session workspace commit failed")
@@ -896,7 +786,9 @@ def stage_execution_workspace(request):
             with transaction.atomic():
                 agent_run, session, _frozen = _locked_session_workspace_agent_run(body)
                 protection_observations.bind(sessionId=str(session.id), runId=str(agent_run.id), jobId=body["jobId"])
-                if not _workspace_budget_fits(agent_run, body["expandedSizeBytes"]):
+                max_bytes = agent_run.authorization.payload["environmentProfile"]["resources"]["workspaceBytes"]
+                if (candidate["snapshotSizeBytes"] > max_bytes
+                        or not _workspace_budget_fits(agent_run, candidate["expandedSizeBytes"])):
                     raise SessionWorkspaceError("execution_workspace_stage_invalid", 400)
                 storage_key = ""
                 if candidate["snapshotSizeBytes"]:
@@ -912,7 +804,7 @@ def stage_execution_workspace(request):
             _publish_workspace_snapshot(
                 body, candidate, storage_key, upload, advance_session=False,
             )
-    except (SessionWorkspaceError, WorkspaceFileError) as error:
+    except SessionWorkspaceError as error:
         return JsonResponse({"error": error.code}, status=error.status)
     except (TypeError, ValueError):
         return JsonResponse({"error": "execution_workspace_stage_invalid"}, status=400)
@@ -938,8 +830,17 @@ async def download_execution_workspace(request):
     if isinstance(prepared, JsonResponse):
         return prepared
     body = prepared
+    served = {}
     async def authorized_open():
-        _body, handle = await _prepare_execution_workspace_download(request, open_file=True)
+        authorized, handle = await _prepare_execution_workspace_download(request, open_file=True)
+        if authorized != body:
+            handle.close()
+            raise SessionWorkspaceError("execution_workspace_snapshot_changed")
+        if body["snapshotEncoding"] == workspace_directory.ENCODING:
+            handle, representation = await sync_to_async(workspace_directory.select_download, thread_sensitive=False)(
+                handle, body, request.headers.get("X-Workspace-Directory-Pool"), body["objectRef"],
+            )
+            served.update(representation)
         return handle
 
     try:
@@ -948,10 +849,10 @@ async def download_execution_workspace(request):
             "application/vnd.centaeris.workspace-snapshot",
             "execution-workspace.snapshot",
             as_attachment=False,
-            content_length=body["snapshotSizeBytes"],
+            content_length=None if body["snapshotEncoding"] == workspace_directory.ENCODING else body["snapshotSizeBytes"],
             authorized_open=authorized_open,
         )
-    except (SessionWorkspaceError, WorkspaceFileError) as error:
+    except SessionWorkspaceError as error:
         return JsonResponse({"error": error.code}, status=error.status)
     except (TypeError, ValueError):
         return JsonResponse({"error": "execution_workspace_download_invalid"}, status=400)
@@ -961,10 +862,58 @@ async def download_execution_workspace(request):
     if response.status_code == 200:
         response["X-Content-Sha256"] = body["snapshotSha256"]
         response["X-Workspace-Snapshot-Encoding"] = body["snapshotEncoding"]
+        if "originalSnapshotSha256" in body:
+            response["X-Workspace-Snapshot-Original-Sha256"] = body["originalSnapshotSha256"]
+            response["X-Workspace-Snapshot-Original-Size-Bytes"] = str(body["originalSnapshotSizeBytes"])
+        if served:
+            _set_workspace_representation(response, body, served)
     return response
 
 
-@sync_to_async(thread_sensitive=True)
+def _set_workspace_representation(response, authorized, served):
+    response["Content-Length"] = str(served["snapshotSizeBytes"])
+    response["X-Content-Sha256"] = served["snapshotSha256"]
+    response["X-Workspace-Snapshot-Encoding"] = served["encoding"]
+    if served["encoding"] != workspace_directory.ENCODING:
+        response["X-Workspace-Snapshot-Original-Sha256"] = authorized["snapshotSha256"]
+        response["X-Workspace-Snapshot-Original-Size-Bytes"] = str(authorized["snapshotSizeBytes"])
+
+
+def _execution_download_archive(session, snapshot):
+    from app_core.models import WorkspaceSnapshotMigration, WorkspaceSnapshotObject
+
+    key = snapshot["objectRef"]
+    migration = WorkspaceSnapshotMigration.objects.select_related("archive").filter(
+        source__session=session, source__storageKey=key, source__kind="snapshot",
+        source__snapshotEncoding="fileManifestV1",
+    ).first()
+    if migration is None:
+        encoding = WorkspaceSnapshotObject.objects.filter(session=session, storageKey=key,
+            kind="snapshot", state="live").values_list("snapshotEncoding", flat=True).first()
+        if encoding not in {"frameV1", "tarZstdV1", workspace_directory.ENCODING}:
+            raise SessionWorkspaceError("execution_workspace_encoding_unavailable", 503)
+        return {"snapshotEncoding": encoding}
+
+    archive = migration.archive
+    directory, _, filename = archive.storageKey.rpartition("/")
+    if (archive.session_id != session.pk or archive.kind != "snapshot"
+            or archive.snapshotEncoding != "tarZstdV1" or archive.state != "live" or not archive.registered
+            or directory != key.rsplit("/", 1)[0] or not re.fullmatch(r"[0-9a-f]{64}\.snapshot", filename)
+            or migration.sourceSizeBytes != snapshot["snapshotSizeBytes"]
+            or migration.expandedSizeBytes != snapshot["expandedSizeBytes"]
+            or migration.fileCount != snapshot["fileCount"] or not migration.archiveSizeBytes):
+        raise SessionWorkspaceError("execution_workspace_migration_unavailable", 503)
+    return {
+        "objectRef": archive.storageKey,
+        "snapshotEncoding": archive.snapshotEncoding,
+        "snapshotSha256": "sha256:" + filename.removesuffix(".snapshot"),
+        "snapshotSizeBytes": migration.archiveSizeBytes,
+        "originalSnapshotSha256": snapshot["snapshotSha256"],
+        "originalSnapshotSizeBytes": snapshot["snapshotSizeBytes"],
+    }
+
+
+@stream_database_call
 def _prepare_execution_workspace_download(request, *, open_file=False):
     handle = None
     transferred = False
@@ -1012,25 +961,20 @@ def _prepare_execution_workspace_download(request, *, open_file=False):
                 or any(character not in "0123456789abcdef" for character in checkpoint_key)
                 or len(object_ref_parts) != 2
                 or object_ref_parts[1] != expected_file
-                or not default_storage.exists(body["objectRef"])
             ):
                 raise SessionWorkspaceError("execution_workspace_download_invalid", 400)
             selected = {"agentRunId":agent_run.pk,"authorizationDigest":body["authorizationDigest"],
                 "checkpointId":body["checkpointId"],**snapshot}
             if selected not in roots["roots"]:
                 raise SessionWorkspaceError("execution_workspace_checkpoint_unreachable")
-            from app_core.models import WorkspaceSnapshotObject
-            encoding = WorkspaceSnapshotObject.objects.filter(session=session,
-                storageKey=snapshot["objectRef"], kind="snapshot", state="live").values_list(
-                    "snapshotEncoding", flat=True).first()
-            if encoding not in {"frameV1", "tarZstdV1", "fileManifestV1"}:
-                raise SessionWorkspaceError("execution_workspace_encoding_unavailable", 503)
-            body["snapshotEncoding"] = encoding
+            body.update(_execution_download_archive(session, snapshot))
+            if not default_storage.exists(body["objectRef"]):
+                raise SessionWorkspaceError("execution_workspace_download_invalid", 400)
             if open_file:
                 handle = _open_workspace_snapshot_handle(body["objectRef"])
         transferred = True
         return (body, handle) if open_file else body
-    except (SessionWorkspaceError, WorkspaceFileError) as error:
+    except SessionWorkspaceError as error:
         if open_file:
             raise
         return JsonResponse({"error": error.code}, status=error.status)
@@ -1046,25 +990,6 @@ def _prepare_execution_workspace_download(request, *, open_file=False):
     finally:
         if handle is not None and not transferred:
             handle.close()
-
-
-@_internal_post("/agent-runs/workspace-files/missing")
-def workspace_files_missing(request):
-    from .workspace_files import missing_files
-    return missing_files(request)
-
-
-@_internal_post("/agent-runs/workspace-files/upload")
-@protection_observations.observe_request("workspaceFileUpload")
-def workspace_files_upload(request):
-    from .workspace_files import upload_file
-    return upload_file(request)
-
-
-@_internal_post("/agent-runs/workspace-files/download")
-async def workspace_files_download(request):
-    from .workspace_files import download_file
-    return await download_file(request)
 
 
 @_internal_post("/artifacts/publish")

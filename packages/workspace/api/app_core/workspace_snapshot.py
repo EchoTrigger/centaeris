@@ -16,6 +16,8 @@ from .runtime_contract import require_sha256, validate_virtual_path
 
 IO_BYTES = 64 * 1024
 MAX_MANIFEST_BYTES = 1024 * 1024
+# Match the Executor's HELPER_STREAM_LIMIT for both stored bytes and restore frames.
+MAX_WORKSPACE_SNAPSHOT_BYTES = 1024 * 1024 * 1024
 MAX_PATH_BYTES = 4096
 MAX_PATH_DEPTH = 64
 MAX_WINDOW_LOG = 20
@@ -52,6 +54,64 @@ def validate_snapshot_stream(source, candidate, *, output=None, on_read=None):
     return manifest
 
 
+def write_snapshot_archive(output, manifest_bytes, descriptor, open_file):
+    """Write a complete tarZstdV1 to a private sink and return its descriptor.
+
+    The caller supplies canonical manifest bytes and a context manager for
+    each regular file. Content is verified as it is read. A failed call leaves a
+    partial sink that the caller must discard.
+    """
+    _require_restore_frame_budget(len(manifest_bytes), descriptor)
+    manifest = _manifest(manifest_bytes, descriptor, canonical_order=True)
+    encoder = zstd.ZstdCompressor(options={
+        zstd.CompressionParameter.window_log: MAX_WINDOW_LOG,
+        zstd.CompressionParameter.checksum_flag: 1,
+    })
+    digest = hashlib.sha256()
+    stored_size = 0
+
+    def write(data):
+        nonlocal stored_size
+        if data:
+            if stored_size + len(data) > MAX_WORKSPACE_SNAPSHOT_BYTES:
+                raise SnapshotValidationError("snapshot stored size exceeds restore budget")
+            if output.write(data) != len(data):
+                raise OSError("snapshot staging sink did not write bytes")
+            stored_size += len(data)
+            digest.update(data)
+
+    def emit(data):
+        write(encoder.compress(data))
+
+    def header(name, size, mode):
+        entry = tarfile.TarInfo(name)
+        entry.size = size
+        entry.mode = mode
+        emit(entry.tobuf(format=tarfile.GNU_FORMAT))
+
+    header(MANIFEST_PATH, len(manifest_bytes), 0o644)
+    emit(manifest_bytes)
+    emit(b"\0" * (-len(manifest_bytes) % 512))
+    for file in manifest["files"]:
+        size = file["sizeBytes"]
+        header(CONTENT_PREFIX + file["path"], size, 0o755 if file["executable"] else 0o644)
+        file_digest = hashlib.sha256()
+        with open_file(file) as source:
+            remaining = size
+            while remaining:
+                data = _read_exact(source, min(remaining, IO_BYTES))
+                remaining -= len(data)
+                file_digest.update(data)
+                emit(data)
+        if "sha256:" + file_digest.hexdigest() != file["sha256"]:
+            raise SnapshotValidationError("snapshot file integrity mismatch")
+        emit(b"\0" * (-size % 512))
+    emit(b"\0" * 1024)
+    write(encoder.flush())
+    return descriptor | {"encoding": "tarZstdV1", "snapshotSizeBytes": stored_size,
+                         "snapshotSha256": "sha256:" + digest.hexdigest()}
+
+
 def _validate_descriptor(candidate):
     if (not isinstance(candidate.get("encoding"), str)
             or candidate["encoding"] not in {"frameV1", "tarZstdV1"}):
@@ -59,6 +119,8 @@ def _validate_descriptor(candidate):
     for key in ["snapshotSizeBytes", "expandedSizeBytes", "fileCount"]:
         if type(candidate.get(key)) is not int or candidate[key] < 0:
             raise SnapshotValidationError("snapshot descriptor is invalid")
+    if candidate["snapshotSizeBytes"] > MAX_WORKSPACE_SNAPSHOT_BYTES:
+        raise SnapshotValidationError("snapshot stored size exceeds restore budget")
     if candidate["snapshotSizeBytes"] == 0:
         if (candidate.get("snapshotSha256") != "" or candidate["expandedSizeBytes"]
                 or candidate["fileCount"] or candidate["encoding"] != "frameV1"):
@@ -273,11 +335,17 @@ def _padding(source, size):
     _read_exact(source, -size % 512)
 
 
+def _require_restore_frame_budget(manifest_size, candidate):
+    if 4 + manifest_size + candidate["expandedSizeBytes"] > MAX_WORKSPACE_SNAPSHOT_BYTES:
+        raise SnapshotValidationError("snapshot helper frame exceeds restore budget")
+
+
 def _validate_archive(source, candidate):
     header = _header(source)
     _regular(header, 0o644)
     if header.name != MANIFEST_PATH or not 0 < header.size <= MAX_MANIFEST_BYTES:
         raise SnapshotValidationError("snapshot archive manifest is invalid")
+    _require_restore_frame_budget(header.size, candidate)
     manifest = _manifest(_read_exact(source, header.size), candidate, canonical_order=True)
     _padding(source, header.size)
     for file in manifest["files"]:

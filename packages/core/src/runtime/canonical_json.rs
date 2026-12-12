@@ -1,3 +1,5 @@
+//! Canonical JSON serialization and domain-separated SHA-256 digests.
+
 use serde::Serialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};

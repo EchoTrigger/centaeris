@@ -513,7 +513,7 @@ fn postgres_recovery_cleanup_absence_requires_physical_removed_without_fabricati
 
 #[test]
 #[ignore = "requires owned disposable PostgreSQL cleanup database"]
-fn postgres_recovery_cleanup_binds_manifest_encoding_and_preserves_advanced_head_identity() {
+fn postgres_recovery_cleanup_binds_archive_encoding_and_preserves_advanced_head_identity() {
     let _guard = TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
     let (_, store, mut db) = setup();
     let mut run = per_run(&store, &mut db, "manifest-preservation");
@@ -528,9 +528,9 @@ fn postgres_recovery_cleanup_binds_manifest_encoding_and_preserves_advanced_head
         lease: &run.fence,
         host_id: "host",
     };
-    // Both old committed frames and new manifests reach the physical boundary
+    // Both committed frames and portable archives reach the physical boundary
     // under current authority, without rewriting their recorded identity.
-    for encoding in ["frameV1", "fileManifestV1"] {
+    for encoding in ["frameV1", "tarZstdV1"] {
         db.execute(
             "UPDATE public.app_core_sessionworkspacepreservation SET snapshot_encoding=$1",
             &[&encoding],
@@ -612,6 +612,6 @@ fn postgres_recovery_cleanup_binds_manifest_encoding_and_preserves_advanced_head
         )
         .unwrap()
         .get::<_, String>(0),
-        "fileManifestV1"
+        "tarZstdV1"
     );
 }

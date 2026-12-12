@@ -76,14 +76,20 @@ unshare --net python3 "$SOURCE/scripts/workspace/runsc_acceptance/launch.py" \
 Two fixture slots are configured, but this correctness gate admits one Session
 and three Runs; it makes no concurrency/overlap claim. The deterministic
 `perf-workspace-recovery` model makes two actual tool requests per Run (`bash`,
-`publish_artifact`) followed by a final response. Reader commands receive only
-the sentinel digest and fail on absent/corrupt bytes. The existing public admit
-driver creates each Run; existing k6 smoke/common helpers independently verify
-the exact command, committed tool facts and downloaded artifact bytes.
+`publish_artifact`) followed by a final response. Reader commands check the sentinel digest, version marker, nested and empty
+directories, and normalized permissions. The public driver creates each Run.
+The k6 smoke verifies the command, committed tool facts and downloaded bytes.
 
-GC uses a real one-second cutoff after a two-second grace, first dry-run and then
-collection. It must actually remove the first committed head and preserve the
-second, with no timestamp rewriting or manually created orphan. The full report
-is `results/workspace-recovery-report.json` inside the owned root. Failure keeps
-the fixture and resource responsibility available for diagnosis. No real model
-credentials or external model bridge are used.
+The standard launcher expects `tarZstdV1`. For a fixture prepared with the
+production Compose directory pool and volume, invoke `workspace_recovery.py`
+against that fixture with `--encoding directoryV1`. The gate verifies the
+archive and file hashes or the native receipt and the separate pinned tree.
+The third Run must preserve the complete tree. A new head must advance exactly
+once and bind the stopped instance to its baseline and new descriptor. The
+report records the publication endpoint and the content comparison.
+
+GC uses a one-second cutoff after a two-second grace, first dry-run and then
+collection. It removes the first stored object and its directory when native.
+The second stays live and available for recovery. The machine-readable result
+is `results/workspace-recovery-report.json` inside the owned root. Failure
+retains the fixture for diagnosis. The model uses local synthetic traffic.

@@ -81,10 +81,10 @@ Unix timestamp in milliseconds. v1 supports no `requiredFeatures`; a non-empty
 array therefore means the reader does not implement the document. Unknown
 manifest fields fail.
 
-Storage-private model observation content may live in the matching
-`.observations` directory. A Host must hydrate those references before handing
-the record to Core. A local Session backup consists of both the JSONL document
-and that directory.
+The CLI and Workspace Runtime use the Core Session codec to store and expand
+model observation bases and ordered changes. The local JSONL document is
+self-contained. Profiles from older Runtime versions migrate their observation
+directories before retiring them.
 
 ## Wire record
 

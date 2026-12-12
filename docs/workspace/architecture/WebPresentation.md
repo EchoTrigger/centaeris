@@ -114,7 +114,7 @@ retrieved as an authenticated attachment through the operation download route.
 These limits bound delivery memory; they do not truncate authoritative storage.
 
 A single ephemeral live snapshot has a 4 MiB frame limit. A larger accumulated
-snapshot explicitly ends delivery and enters bounded reconnect recovery; it is
+snapshot explicitly ends delivery and triggers automatic reconnection. It is
 not silently truncated. Committed normal content still recovers through the
 range stream. Arbitrarily large live-snapshot fragmentation is outside this
 contract. Navigation discovery also reads the current scoped list and retains
@@ -261,15 +261,13 @@ liveness only; they do not mean execution progressed and do not acknowledge data
 A clean EOF is an interruption of this long-lived subscription, including after
 an individual Run has completed.
 
-Recoverable interruptions resume from the last applied cursor with jittered
-exponential backoff. The default permits at most five automatic reconnects in
-one minute and five consecutive unsuccessful reconnects. Duplicate navigation,
-checkpoints and immediate EOF do not replenish that budget. Only a connection
-that stays live for at least 30 seconds can reset consecutive failures.
-Online/visibility wakeups use the same budget. Offline tabs wait for an online
-signal. Retry-After is respected; a server delay above 60 seconds stops automatic
-recovery. Authorization, protocol rejection and an exhausted budget surface an
-explicit retry instead of an automatic request loop.
+On recoverable interruptions, the client keeps the current transcript readable
+and reconnects from the last applied cursor. Jittered exponential backoff has a
+maximum client delay. A server Retry-After can require a longer wait, including
+after the browser wakes. Offline pages wait until the browser comes online.
+Retries continue while the page owns the subscription. Leaving the page or
+switching Sessions cancels the corresponding subscription. Authorization failure
+and protocol rejection end the stream and surface a read error.
 The producer has one pending frame, and the fetch reader awaits each application,
 so slow rendering cannot create an unbounded application event queue.
 
@@ -332,7 +330,7 @@ uv run --frozen --package api python packages/workspace/api/manage.py test \
 
 pnpm --filter web exec node --test \
   tests/unit/workspace-presentation-stream.test.mjs \
-  tests/unit/workspace-presentation-reconnect-budget.test.mjs \
+  tests/unit/workspace-presentation-reconnect.test.mjs \
   tests/unit/presentation-view-revision.test.mjs \
   tests/unit/api-deadlines.test.ts tests/unit/operation-receipts.test.mjs \
   tests/unit/session-read-state.test.ts
@@ -342,13 +340,13 @@ pnpm --filter web run test:components
 | Injected condition | Protected result |
 | --- | --- |
 | Accepted command loses its response | Original receipt is recovered without a second automatic submission. |
-| Silent headers/body, clean EOF, or lost final checkpoint | Bounded recovery resumes from applied water; no invented Run failure. |
+| Silent headers/body, clean EOF, or lost final checkpoint | Automatic recovery resumes from the last applied cursor without changing Run status. |
 | Terminal metadata arrives before a hung projection/content read | Timer can end; missing content is not acknowledged or skipped. |
 | Patch applied but its checkpoint lost; duplicate/conflicting UTF-8 ranges | Safe replay succeeds; contradictory bytes cannot advance a cursor. |
 | Invalid binding/generation or projection rebuild | Explicit reset; no cross-Session application. |
 | Redis unavailable, slow consumer, or cancellation | Durable state remains authoritative; bounded work and owned resources are released. |
 | Grant revoked during a pending read | No subsequent protected payload is emitted. |
-| Duplicate successful frames followed by EOF | The shared reconnect budget still exhausts. |
+| Duplicate successful frames followed by EOF | The page reconnects with capped backoff until delivery recovers or the subscription ends. |
 | Quiet or duplicate-hint subscriptions | Business data is read once until its scoped version changes. |
 | Concurrent relay, source rollback, missed notification or forward migration | Durable invalidation commits atomically and resumes without cross-source lock ordering. |
 | Two readers switch active Runs concurrently | One owned live waiter survives, and old-Run text cannot populate the new-Run cache. |

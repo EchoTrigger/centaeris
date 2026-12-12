@@ -89,11 +89,20 @@ tombstoned original request cannot reappear through later compaction replay.
 Ordinary new turns reuse a source-bound working state. Desktop keeps the binding
 in its existing active read cache, including the validation generation; eviction,
 source replacement or an independently changed SQLite state requires cold recovery.
-PostgreSQL retains one bounded source checkpoint and the latest verified model
-observation references per Session. Its source sequence, mutation revision and
-contiguous append receipts bind that checkpoint to the canonical log. Canonical
-or CAS mutation invalidates reuse; normal appends advance the verified references
-without recursively loading historical manifest ancestors.
+PostgreSQL binds its bounded Session checkpoint to the canonical log by source
+sequence and mutation revision. Runtime caches the latest verified model
+observations at that source. On a cache miss, it reads the current ordered
+observation epoch. Ordinary appends store only changed positions or moves from
+the previous observation view. A committed compaction resets the main request
+base. The compaction request itself has a standalone view. Historical queries
+start at the recorded base and return the original expanded observation values.
+
+Workspace upgrades the API and Runtime together. Drain active Runs before the
+upgrade. Runtime migrates old inline and content-addressed observations in a
+transaction and removes the old tables only after it validates the retained
+events. A failed upgrade rolls back the event rewrites. The new API reads the
+dispatch proof on the committed event. A coordinated downgrade requires data
+in the older stored format.
 
 Compaction reads older original user requests only after pressure requires a
 plan, under the existing replay budget. Original input anchors, complete tool
@@ -207,12 +216,14 @@ source generation, consistency method and covered filesystem scopes. Read-only
 mounting alone does not establish a consistent point in time. Existing active
 writer checks remain until a tested replacement covers the same boundary.
 
-Snapshot transports identify their encoding explicitly: `frameV1`, `tarZstdV1`
-or `fileManifestV1`. New canonical `workspace.snapshot.v2` manifests retain
-regular files, directories and literal symlink targets; released v1 manifests
-remain readable without changing their stored byte identities. Transport names
-do not imply the manifest schema version. Changing the writer does not migrate
-previously published objects.
+New nonempty versions use `directoryV1` on a configured XFS reflink pool or a
+complete `tarZstdV1` archive. The helper frame and `workspace.snapshot.v2`
+archive manifests preserve regular files, directories and literal symlink
+targets. `frameV1` remains the historical frame reader and empty-workspace
+representation. Migrate `fileManifestV1` through
+[the legacy snapshot migration](../../packages/workspace/api/WORKSPACE_SNAPSHOT_UPGRADE.md)
+before enabling the new Runtime. The migration preserves historical descriptor
+identity and supplies verified archive backing.
 
 Implement bounded streaming tar plus zstd
 from a supported consistent view through tar encoding and zstd compression,

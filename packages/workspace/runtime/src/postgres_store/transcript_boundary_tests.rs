@@ -161,7 +161,7 @@ fn boundary_envelope(session: &str, sequence: i32) -> serde_json::Value {
         "turnId": "turn-fixture", "agentRunId": format!("{session}-run"),
         "createdAtMs": sequence,
         "payload": {"requestId": format!("request-{sequence}"),
-            "observations": {"manifestDigest": format!("sha256:{}", "a".repeat(64))}}
+            "observations": {"baseSequence": sequence, "previousSequence": null, "observationCount": 0, "changes": "[]", "observationDigest": "envelope-only", "dispatchMessageDigest": "envelope-only"}}
     })
 }
 

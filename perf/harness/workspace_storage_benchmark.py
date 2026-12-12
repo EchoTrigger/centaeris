@@ -1,4 +1,6 @@
-"""Measure workspace API/storage/PG costs on one explicit source revision.
+"""Reproduce the historical file-CAS benchmark on a revision before its removal.
+
+The fixture uses legacy file and pack models. Run it from the baseline checkout.
 
 This is a storage-special benchmark, not a model, helper, network or k6 workload.
 It uses the repository's existing authenticated HTTP fixtures and a disposable

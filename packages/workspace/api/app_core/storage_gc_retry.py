@@ -30,6 +30,10 @@ def next_cleanup_time(attempts, now):
     return now + timedelta(seconds=seconds)
 
 
+class StorageCleanupDeferred(Exception):
+    """A reader holds the bytes. Waiting does not spend a cleanup attempt."""
+
+
 @dataclass(frozen=True)
 class StorageCleanupResult:
     state: str
@@ -118,6 +122,15 @@ def clean_storage_key(storage_key, collector, delete, *, claim=None, publication
     failure = ""
     try:
         delete(storage_key)
+    except StorageCleanupDeferred:
+        changed = StorageCleanupRetry.objects.filter(
+            pk=retry.pk, state="cleaning", leaseOwner=retry.leaseOwner,
+            publicationToken=retry.publicationToken,
+        ).update(state="pending", cleanupAttempts=retry.cleanupAttempts - 1,
+                 leaseOwner="", leaseExpiresAt=None, updatedAt=timezone.now())
+        if changed != 1:
+            raise RuntimeError("storage_cleanup_lease_lost")
+        return StorageCleanupResult("blocked")
     except Exception as error:
         failure = (str(error) or type(error).__name__)[:4000]
     now = timezone.now()

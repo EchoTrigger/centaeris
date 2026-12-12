@@ -14,6 +14,9 @@ struct FakeIo {
     events: std::rc::Rc<std::cell::RefCell<Vec<&'static str>>>,
 }
 impl PowerIo for FakeIo {
+    fn finish_removed_workspace(&mut self, _id: &str) -> Result<(), String> {
+        Ok(())
+    }
     fn stop(&mut self, id: &str) -> Result<(), String> {
         self.events.borrow_mut().push("stop");
         self.inspected_ids.push(id.into());

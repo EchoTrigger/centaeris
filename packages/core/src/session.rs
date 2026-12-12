@@ -11,6 +11,7 @@ pub mod fork;
 pub mod history;
 pub mod host_event_input;
 pub mod manager;
+pub mod observation_log;
 pub mod recovery;
 pub mod reliability;
 pub mod state;

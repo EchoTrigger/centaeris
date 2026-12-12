@@ -26,48 +26,12 @@ from .agent_run_authorization_factory import create_agent_run_authorization
 from .http import internal, workspaces
 from .models import AgentRun, ModelConfig, StorageCleanupRetry, Workspace
 from .testing import create_session
+from .test_workspace_snapshot_archive import compress, manifest_for, tar_bytes
 
-
-
-def prepare_workspace_files(test, body):
-    """Drive the current file API before publishing this test's manifest."""
-    try:
-        length = int.from_bytes(body[:4], "big")
-        metadata = json.loads(body[4:4 + length])
-        snapshot = body[4 + length:]
-        if not snapshot:
-            return
-        manifest = json.loads(snapshot)
-        files = [{"sha256": file["sha256"], "sizeBytes": file["sizeBytes"]} for file in manifest["files"]]
-    except (ValueError, KeyError, TypeError):
-        return  # The snapshot endpoint must reject the malformed request itself.
-    identity = {key: metadata[key] for key in ("jobId", "leaseOwner", "agentRunId", "authorizationDigest")}
-    if metadata["schema"] == "runtime.session_workspace.preserve.v2":
-        identity["preservation"] = metadata
-    response = Client().post("/internal/agent-runs/workspace-files/missing",
-        data=json.dumps({"schema": "runtime.workspace_files.missing.v1", **identity, "files": files}),
-        content_type="application/json", HTTP_X_INTERNAL_TOKEN=settings.INTERNAL_API_TOKEN)
-    if response.status_code != 200:
-        return  # Retain the original endpoint's authority-rejection assertions.
-    contents = getattr(test, "_workspace_file_contents", {})
-    missing = response.json()["missing"]
-    if any(sha256 not in contents for sha256 in missing):
-        return
-    for offset in range(0, len(missing), 32):
-        batch = [contents[sha256] for sha256 in missing[offset:offset + 32]]
-        files = [{"sha256": "sha256:"+hashlib.sha256(content).hexdigest(), "sizeBytes": len(content)}
-                 for content in batch]
-        encoded = json.dumps({"schema": "runtime.workspace_files.upload.v1", **identity,
-            "files": files}, separators=(",", ":")).encode()
-        uploaded = Client().post("/internal/agent-runs/workspace-files/upload",
-            data=len(encoded).to_bytes(4, "big") + encoded + b"".join(batch),
-            content_type="application/octet-stream", HTTP_X_INTERNAL_TOKEN=settings.INTERNAL_API_TOKEN)
-        test.assertEqual(uploaded.status_code, 201, uploaded.content)
 
 
 def post_workspace_snapshot(test, body, endpoint="/internal/agent-runs/session-workspace/commit"):
-    prepare_workspace_files(test, body)
-    return Client().post(endpoint, data=body, content_type="application/octet-stream",
+    return test.client.post(endpoint, data=body, content_type="application/octet-stream",
                          HTTP_X_INTERNAL_TOKEN=settings.INTERNAL_API_TOKEN)
 
 class ExecutionPublicationFixture:
@@ -128,19 +92,11 @@ class ExecutionPublicationFixture:
             )
 
     def _body(self, content=b"AAA", *, owner=None):
-        manifest = json.dumps({
-            "schema": "workspace.snapshot.v1",
-            "files": [{"path": "notes.txt", "sizeBytes": len(content),
-                       "sha256": "sha256:" + hashlib.sha256(content).hexdigest(),
-                       "executable": False}],
-        }, separators=(",", ":")).encode()
-        snapshot = manifest
-        contents = getattr(self, "_workspace_file_contents", {})
-        contents["sha256:" + hashlib.sha256(content).hexdigest()] = content
-        self._workspace_file_contents = contents
+        manifest = manifest_for(content, "notes.txt")
+        snapshot = compress(tar_bytes(manifest, [content]))
         metadata = json.dumps({
             "schema": "runtime.session_workspace.commit.v2",
-            "snapshotEncoding": "fileManifestV1",
+            "snapshotEncoding": "tarZstdV1",
             "jobId": self.job_id, "leaseOwner": owner or self.owner,
             "agentRunId": self.run.id, "authorizationDigest": self.authorization.digest,
             "snapshotSha256": "sha256:" + hashlib.sha256(snapshot).hexdigest(),
@@ -789,20 +745,22 @@ class ExecutionPublicationFencingTests(ExecutionPublicationFixture, TransactionT
 
     def test_interrupted_upload_cleans_partial_bytes_and_valid_retry_succeeds(self):
         body, snapshot = self._body(b"A" * (128 * 1024))
-        real_read = internal._read_workspace_bytes
+        from app_core.workspace_snapshot import _StoredReader
+
+        real_read = _StoredReader._read
         chunks_read = 0
 
-        def interrupted_read(request, size):
+        def interrupted_read(reader, size):
             nonlocal chunks_read
-            if request.path == "/internal/agent-runs/session-workspace/commit" and size == len(snapshot):
-                chunk = request.read(max(1, size // 2))
-                self.assertTrue(chunk)
-                self.assertLess(len(chunk), size)
-                chunks_read += 1
-                raise OSError("Simulated manifest upload disconnect after one chunk")
-            return real_read(request, size)
+            if chunks_read:
+                raise OSError("Simulated snapshot upload disconnect after one chunk")
+            chunk = real_read(reader, max(1, size // 2))
+            self.assertTrue(chunk)
+            self.assertLess(len(chunk), size)
+            chunks_read += 1
+            return chunk
 
-        with patch.object(internal, "_read_workspace_bytes", interrupted_read):
+        with patch.object(_StoredReader, "_read", interrupted_read):
             with self.assertLogs(internal.logger, level="ERROR"):
                 failed = self._post(body)
         self.assertEqual(failed.status_code, 500, failed.content)

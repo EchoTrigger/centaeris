@@ -153,30 +153,38 @@ fn postgres_fresh_logger_failure_and_cancel_handlers_rebuild_bounded_history() {
 
 #[test]
 #[ignore = "requires destructive dedicated Postgres test database"]
-fn postgres_cold_append_rejects_corrupt_middle_content_and_retries_without_partial_cache() {
+fn postgres_cold_append_rejects_corrupt_middle_observation_and_retries_without_partial_cache() {
     let _guard = TEST_LOCK.lock().unwrap();
     let fixture = fixture(100);
     let mut db = Client::connect(&test_url(), NoTls).unwrap();
-    let row = db.query_one("SELECT content_digest,content_json,kind,content_bytes FROM runtime.model_observation_contents WHERE session_id=$1 AND content_json::jsonb #>> '{message,messageId}'=$2", &[&SESSION, &"context-70"]).unwrap();
-    let digest: String = row.get(0);
+    let row = db.query_one(
+        "SELECT \"eventId\", payload::text FROM public.app_core_sessionevent WHERE agent_run_id=$1 AND agent_run_sequence=143",
+        &[&RUN],
+    ).unwrap();
+    let event_id: String = row.get(0);
     let original: String = row.get(1);
-    let kind: String = row.get(2);
-    let bytes: i64 = row.get(3);
     let cold = fixture.fresh_log();
     let event = control_record(fixture.next_sequence);
-    for mutation in [
-        "content_json=content_json || ' '",
-        "kind='system_prompt'",
-        "content_bytes=content_bytes+1",
+    for (path, value) in [
+        ("{payload,observations,changes}", "\"[]\""),
+        ("{payload,observations,baseSequence}", "9999"),
+        ("{payload,observations,observationCount}", "0"),
     ] {
-        db.execute(&format!("UPDATE runtime.model_observation_contents SET {mutation} WHERE session_id=$1 AND content_digest=$2"), &[&SESSION, &digest]).unwrap();
+        db.execute(
+            "UPDATE public.app_core_sessionevent SET payload=jsonb_set(payload, $2::text::text[], $3::text::jsonb) WHERE \"eventId\"=$1",
+            &[&event_id, &path, &value],
+        ).unwrap();
         assert!(fixture
             .runtime
             .block_on(cold.append_session_records(RUN, std::slice::from_ref(&event)))
             .is_err());
         assert!(!cold.has_append_cache(RUN));
         assert_eq!(db.query_one("SELECT COUNT(*) FROM public.app_core_sessionevent WHERE agent_run_id=$1 AND agent_run_sequence=$2", &[&RUN, &(fixture.next_sequence as i32)]).unwrap().get::<_,i64>(0), 0);
-        db.execute("UPDATE runtime.model_observation_contents SET content_json=$3,kind=$4,content_bytes=$5 WHERE session_id=$1 AND content_digest=$2", &[&SESSION, &digest, &original, &kind, &bytes]).unwrap();
+        db.execute(
+            "UPDATE public.app_core_sessionevent SET payload=$2::text::jsonb WHERE \"eventId\"=$1",
+            &[&event_id, &original],
+        )
+        .unwrap();
     }
     fixture
         .runtime
@@ -212,25 +220,24 @@ fn postgres_cold_append_transaction_failure_discards_rebuilt_cache_before_retry(
 
 #[test]
 #[ignore = "requires destructive dedicated Postgres test database"]
-fn postgres_cold_append_validates_middle_page_ownership_sequences_and_missing_content() {
+fn postgres_cold_append_validates_middle_page_ownership_sequences_and_observation_binding() {
     let _guard = TEST_LOCK.lock().unwrap();
     let fixture = fixture(100);
     let mut db = Client::connect(&test_url(), NoTls).unwrap();
-    let row = db.query_one("SELECT content_digest,kind,content_json,content_bytes,first_seen_at_ms FROM runtime.model_observation_contents WHERE session_id=$1 AND content_json::jsonb #>> '{message,messageId}'=$2", &[&SESSION, &"context-70"]).unwrap();
-    let digest: String = row.get(0);
-    let kind: String = row.get(1);
-    let body: String = row.get(2);
-    let bytes: i64 = row.get(3);
-    let first_seen: i64 = row.get(4);
     // This exact middle-page event is beyond the first two 64-record pages.
-    // Retain only its identity and one CAS body, never an expanded history copy.
-    let event_id: String = db.query_one("SELECT \"eventId\" FROM public.app_core_sessionevent WHERE agent_run_id=$1 AND agent_run_sequence=143", &[&RUN]).unwrap().get(0);
+    let row = db.query_one(
+        "SELECT \"eventId\", payload::text FROM public.app_core_sessionevent WHERE agent_run_id=$1 AND agent_run_sequence=143",
+        &[&RUN],
+    ).unwrap();
+    let event_id: String = row.get(0);
+    let original: String = row.get(1);
     for (offset, mutation) in [
         "workspace",
         "sequence_hole",
         "sequence_null",
-        "missing_content",
-        "foreign_content",
+        "missing_observations",
+        "missing_predecessor",
+        "foreign_observation",
     ]
     .into_iter()
     .enumerate()
@@ -245,11 +252,21 @@ fn postgres_cold_append_validates_middle_page_ownership_sequences_and_missing_co
             "sequence_null" => {
                 db.execute("UPDATE public.app_core_sessionevent SET agent_run_sequence=NULL WHERE \"eventId\"=$1", &[&event_id]).unwrap();
             }
-            "missing_content" => {
-                db.execute("DELETE FROM runtime.model_observation_contents WHERE session_id=$1 AND content_digest=$2", &[&SESSION, &digest]).unwrap();
+            "missing_observations" => {
+                db.execute("UPDATE public.app_core_sessionevent SET payload=payload #- '{payload,observations}' WHERE \"eventId\"=$1", &[&event_id]).unwrap();
             }
-            "foreign_content" => {
-                db.execute("UPDATE runtime.model_observation_contents SET session_id='foreign-session' WHERE session_id=$1 AND content_digest=$2", &[&SESSION, &digest]).unwrap();
+            "missing_predecessor" => {
+                db.execute(
+                    r#"UPDATE public.app_core_sessionevent SET payload=jsonb_set(
+                        jsonb_set(payload,'{type}',to_jsonb('phase_event'::text)),
+                        '{payload}','{"stage":"model_process_summary","message":"intervening fact"}'
+                    ) WHERE "eventId"=$1"#,
+                    &[&event_id],
+                )
+                .unwrap();
+            }
+            "foreign_observation" => {
+                db.execute("UPDATE public.app_core_sessionevent SET payload=jsonb_set(payload,'{sessionId}','\"foreign-session\"') WHERE \"eventId\"=$1", &[&event_id]).unwrap();
             }
             _ => unreachable!(),
         }
@@ -276,11 +293,8 @@ fn postgres_cold_append_validates_middle_page_ownership_sequences_and_missing_co
             "sequence_hole" | "sequence_null" => {
                 db.execute("UPDATE public.app_core_sessionevent SET agent_run_sequence=143 WHERE \"eventId\"=$1", &[&event_id]).unwrap();
             }
-            "missing_content" => {
-                db.execute("INSERT INTO runtime.model_observation_contents(session_id,content_digest,kind,content_json,content_bytes,first_seen_at_ms) VALUES($1,$2,$3,$4,$5,$6)", &[&SESSION, &digest, &kind, &body, &bytes, &first_seen]).unwrap();
-            }
-            "foreign_content" => {
-                db.execute("UPDATE runtime.model_observation_contents SET session_id=$1 WHERE session_id='foreign-session' AND content_digest=$2", &[&SESSION, &digest]).unwrap();
+            "missing_observations" | "missing_predecessor" | "foreign_observation" => {
+                db.execute("UPDATE public.app_core_sessionevent SET payload=$2::text::jsonb WHERE \"eventId\"=$1", &[&event_id, &original]).unwrap();
             }
             _ => unreachable!(),
         }

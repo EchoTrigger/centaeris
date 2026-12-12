@@ -1,4 +1,4 @@
-pub(crate) mod canonical_json;
+pub mod canonical_json;
 mod checkpoint;
 mod config;
 pub(crate) mod context_window;

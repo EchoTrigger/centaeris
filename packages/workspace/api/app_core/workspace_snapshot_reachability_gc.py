@@ -4,7 +4,7 @@ from functools import partial
 from django.db import connection, transaction
 from django.db.models import Q
 
-from .models import AgentRunAuthorization, Session, SessionWorkspacePreservation, WorkspaceSnapshotObject, WorkspaceSnapshotUpload
+from .models import AgentRunAuthorization, Session, SessionWorkspacePreservation, WorkspaceSnapshotMigration, WorkspaceSnapshotObject, WorkspaceSnapshotUpload
 from .runtime_contract import validate_session_workspace
 from .storage_gc_retry import claim_storage_key, clean_storage_key
 from .workspace_snapshot_publication import collect_key, live_upload_keys, pin_job_ownership, unregistered_key_has_live_owner, require_collected_incarnation, retire_upload_metadata
@@ -72,20 +72,10 @@ BATCH_SIZE = 32
 
 
 def _batch_roots(session, manifest, keys, cutoff):
-    from .workspace_file_objects import (
-        referenced_file_keys, live_reservation_keys, logical_file_keys, physical_file_keys,
-    )
     roots = _api_roots(session, manifest, None)
-    # Grace-period manifests retain their content as well as their own bytes.
     roots.update(_recent_registry_keys(session, cutoff))
-    roots.update(live_reservation_keys(session))
-    # A physical candidate pack has at most 32 logical members. Expand only this
-    # bounded batch before querying references from actual retained manifests.
-    logical_candidates = set(keys) | logical_file_keys(keys)
-    roots.update(referenced_file_keys(roots, logical_candidates))
-    # Only rooted logical members keep a pack. Live historical registration or
-    # an unrooted manifest edge alone does not make its content reachable.
-    roots.update(physical_file_keys(roots, candidate_keys=keys))
+    roots.update(WorkspaceSnapshotMigration.objects.filter(source__session=session,
+        source__storageKey__in=roots, archive__session=session).values_list("archive__storageKey", flat=True))
     registered = set(WorkspaceSnapshotObject.objects.filter(session=session, storageKey__in=keys,
         registered=True).values_list("storageKey", flat=True))
     for key in set(keys) - registered:
@@ -103,32 +93,21 @@ def _lock_owner(session, manifest):
     return owner
 
 
-def _retire_file_reservations(session):
-    from .models import WorkspaceFileReservation
-    from .workspace_file_objects import live_reservation_keys
-    # Expired ownership is not durable history; current manifest references are.
-    live = live_reservation_keys(session)
-    WorkspaceFileReservation.objects.filter(file__object__session=session).exclude(
-        file__object__storageKey__in=live).delete()
-
-
-def collect_reachable_workspace_gc(root, cutoff, dry_run, report):
+def collect_reachable_workspace_gc(root, cutoff, dry_run, report, *, legacy_files_only=False):
     from . import workspace_snapshot_gc as gc
     owners = Session.objects.filter(purgedAt__isnull=True).only(
         "id", "workspace_id", "workspaceBaselineKnown")
     for session in owners.order_by("id").iterator():
         prefix = gc._session_prefix(session)
-        from .models import WorkspaceFileReservation
         needs_retirement = (WorkspaceSnapshotUpload.objects.filter(finalObject__session=session).exists()
-            or WorkspaceFileReservation.objects.filter(file__object__session=session).exists()
             or WorkspaceSnapshotObject.objects.filter(session=session, kind="temporary", state="collected").exists())
-        if not dry_run and needs_retirement:
+        if not dry_run and not legacy_files_only and needs_retirement:
             with transaction.atomic():
                 owner = Session.objects.select_for_update().get(pk=session.pk)
                 pin_job_ownership(owner)
                 retire_upload_metadata(owner, cutoff)
-                _retire_file_reservations(owner)
-        keys = list(gc._snapshot_keys(root, prefix, session.pk, report))
+        keys = list(gc._legacy_file_keys(root, prefix, report) if legacy_files_only
+                    else gc._snapshot_keys(root, prefix, session.pk, report))
         if not keys:
             continue
         if set(keys).issubset({session.workspaceStorageKey}):
@@ -162,14 +141,14 @@ def collect_reachable_workspace_gc(root, cutoff, dry_run, report):
                             report.planned.append(key)
                             continue
                         obj = collect_key(owner, key, kind=gc._object_kind(path.name))
-                        pending.append((key, obj.publicationToken))
+                        pending.append((key, obj.publicationToken, obj.snapshotEncoding))
                 claimed = []
-                for key, token in pending:
+                for key, token, encoding in pending:
                     claim = claim_storage_key(key, "workspaceSnapshot", publication_token=token)
                     if claim is None:
                         report.blocked.append(key)
                     else:
-                        claimed.append((key, token, claim))
+                        claimed.append((key, token, encoding, claim))
                 if not claimed:
                     continue
                 # Revalidate mutable roots once for this bounded deletion batch.
@@ -177,7 +156,7 @@ def collect_reachable_workspace_gc(root, cutoff, dry_run, report):
                 with transaction.atomic():
                     owner = _lock_owner(session, manifest)
                     roots = _batch_roots(owner, manifest, batch, cutoff)
-                    for key, token, claim in claimed:
+                    for key, token, encoding, claim in claimed:
                         if (key in roots or not require_collected_incarnation(owner, key, token)):
                             report.blocked.append(key)
                             continue
@@ -186,13 +165,10 @@ def collect_reachable_workspace_gc(root, cutoff, dry_run, report):
                         except FileNotFoundError:
                             continue
                         result = clean_storage_key(key, "workspaceSnapshot",
-                            partial(gc._delete_observed_snapshot, session_id=str(owner.pk)),
+                            partial(gc._delete_observed_snapshot, session_id=str(owner.pk), encoding=encoding),
                             claim=claim, publication_token=token)
                         if result.state == "cleaned":
                             report.cleaned.append(key)
-                            from .models import WorkspaceSnapshotFileReference
-                            WorkspaceSnapshotFileReference.objects.filter(
-                                snapshot__storageKey=key, snapshot__state="collected").delete()
                         elif result.state == "blocked":
                             report.blocked.append(key)
                         else:

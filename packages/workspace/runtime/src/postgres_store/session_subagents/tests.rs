@@ -1,4 +1,5 @@
 use super::*;
+use crate::postgres_store::schema::STORE_SCHEMA_VERSION;
 use centaeris_core::runtime::subagent::{build_subagent_run_job, SubagentRunJobRequest};
 use centaeris_core::session::external_context::{ExternalContextObject, ExternalContextStorePort};
 use centaeris_core::session::history::SessionHistoryEntryV1;
@@ -108,8 +109,11 @@ fn postgres_subagent_presentation_migrates_nineteen_forward_and_rejects_trigger_
         .map(|row| (row.get::<_, i64>(0), row.get::<_, i64>(1)))
         .collect::<Vec<_>>();
     assert_eq!(&after[..19], before.as_slice());
-    assert_eq!(after.len(), 26);
-    assert_eq!(after[19].0, 20);
+    let migrated_versions: Vec<_> = after[19..].iter().map(|&(version, _)| version).collect();
+    assert_eq!(
+        migrated_versions,
+        (20..=STORE_SCHEMA_VERSION).collect::<Vec<_>>()
+    );
     assert_eq!(reopened.get_runtime_job(&job.job_id).unwrap().unwrap(), job);
     db.batch_execute(
         "ALTER TABLE runtime.runtime_jobs DISABLE TRIGGER runtime_subagent_presentation_v1",
@@ -188,6 +192,7 @@ fn postgres_subagent_binding_backfills_historical_work_packet_and_rejects_lineag
         &[&job.job_id, &replay.job_id],
     )
     .unwrap();
+    super::super::schema::restore_legacy_observation_fixture(&mut db);
     db.batch_execute(
         "DROP TABLE runtime.subagent_job_bindings; DELETE FROM runtime.schema_migrations WHERE version=26;",
     ).unwrap();

@@ -1,7 +1,7 @@
 use super::{
     existing_session_log_file_path, find_session_log_file_path, lock_session_logs_for_read,
-    lock_session_logs_for_write, observation_cas, read_session_document_unlocked,
-    session_metadata_record, SessionDocument,
+    lock_session_logs_for_write, read_session_document_unlocked, session_metadata_record,
+    validate_session_log_path, ObservationLog, SessionDocument,
 };
 use crate::errors::RuntimeHostError;
 use crate::local_attachments::LocalModelInputImageResolver;
@@ -366,21 +366,24 @@ fn publish_unlocked(
         .collect::<HashSet<_>>();
     let manifest_wire = serde_json::to_value(&manifest)
         .map_err(|error| format!("serialize fork manifest failed: {error}"))?;
-    let mut wires = records
+    let mut observations = ObservationLog::default();
+    let wires = records
         .iter()
         .enumerate()
         .map(|(index, record)| {
             let sequence = u64::try_from(index + 1).map_err(|_| "fork sequence overflow")?;
-            wire_record_value(&SequencedSessionRecord {
+            let mut wire = wire_record_value(&SequencedSessionRecord {
                 sequence,
                 event: record.clone(),
             })
-            .map_err(|error| error.to_string())
+            .map_err(|error| error.to_string())?;
+            observations.encode(&mut wire, sequence)?;
+            Ok(wire)
         })
         .collect::<Result<Vec<_>, String>>()?;
     let forked = sessions.project_document(&path, SessionDocument { manifest, records })?;
 
-    observation_cas::validate_session_log_path(&path, session_id)?;
+    validate_session_log_path(&path, session_id)?;
     let parent = path.parent().ok_or("Fork log path has no parent")?;
     fs::create_dir_all(parent)
         .map_err(|error| format!("create fork log parent failed: {error}"))?;
@@ -389,7 +392,6 @@ fn publish_unlocked(
     }
     let run_ids = run_ids.iter().map(String::as_str).collect::<Vec<_>>();
     crate::session_catalog::mark_dirty(&path, &run_ids)?;
-    observation_cas::compact_and_install_new_wires(&path, session_id, &mut wires)?;
     let mut temporary = tempfile::NamedTempFile::new_in(parent)
         .map_err(|error| format!("create temporary fork log failed: {error}"))?;
     {
@@ -415,25 +417,4 @@ fn publish_unlocked(
         .persist_noclobber(path)
         .map_err(|error| format!("publish fork log failed: {error}"))?;
     Ok(forked)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn fresh_fork_observations_can_be_installed_before_log_publication() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("forked-session.jsonl");
-        let mut wire = [json!({
-            "type": "model_request_started", "sessionId": "forked-session",
-            "payload": {"observations": [{"kind": "system_prompt", "content": "remembered"}]},
-        })];
-        let original = wire.clone();
-        observation_cas::compact_and_install_new_wires(&path, "forked-session", &mut wire).unwrap();
-        assert!(!path.exists());
-        assert!(wire[0]["payload"]["observations"]["manifestDigest"].is_string());
-        observation_cas::hydrate_wires(&path, "forked-session", &mut wire).unwrap();
-        assert_eq!(wire, original);
-    }
 }

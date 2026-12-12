@@ -3,10 +3,11 @@
 Hosted recovery preparation and final workspace collection use
 `execution_agent snapshot-capture`. A repeated capture can return a small
 unchanged receipt instead of sending file content through Docker and writing
-another Runtime spool. New manifests use `workspace.snapshot.v2` inside the
-existing frame or file-manifest transport. Released v1 manifests retain their
-canonical bytes and remain readable. Object references and authorization retain
-their existing contracts.
+another Runtime spool. The helper frame uses a `workspace.snapshot.v2` manifest.
+Runtime can encode a full frame as `tarZstdV1` before publication.
+Native `directoryV1` uses the separate
+[XFS directory capture path](../../../packages/workspace/api/WORKSPACE_DIRECTORY_VERSIONS.md).
+Released framed v1 manifests retain their byte identity.
 
 ## When this saves I/O
 

@@ -5,7 +5,7 @@ import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { postgresSources, validateCachePrefixMeasurement, validateCapturedPostgres, validatePostgresMeasurement } from "./performance-eval-artifact.mjs";
+import { postgresSources, validateCachePrefixMeasurement, validateCapturedPostgres, validateOrderedObservationGrowth, validatePostgresMeasurement } from "./performance-eval-artifact.mjs";
 
 const workspace = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 const core = resolveCoreSource({ allowLocal: false });
@@ -51,18 +51,23 @@ const cache = cacheOutput.match(/query_loop_cache_80_threshold_metrics\r?\n(\{[^
 assert(cache, "current Core cache gate must emit structured measurements");
 const cachePrefix = validateCachePrefixMeasurement(JSON.parse(cache[1]));
 
-const local = [
-  ...observationArtifacts(gate(workspace, "centaeris-cli-runtime", "message_log::tests::local_model_request_cas_round_trips_rewrites_copies_and_deletes_with_quantified_growth", ["--exact"])),
-  ...observationArtifacts(gate(workspace, "centaeris-cli-runtime", "message_log::observation_cas::tests::observation_manifest_growth_is_linear_with_early_changes_through_4095_observations", ["--exact", "--ignored"])),
-];
-const postgres = [
-  ...observationArtifacts(gate(workspace, "runtime_server", "postgres_store::runtime::tests::twenty_round_model_request_storage_amplification_is_quantified", ["--exact"])),
-  ...observationArtifacts(gate(workspace, "runtime_server", "postgres_store::runtime::tests::model_observation_manifest_growth_and_validation_through_4095_observations", ["--exact", "--ignored"])),
-];
-const modelObservations = [...local, ...postgres].map((artifact) => ({ ...artifact, executedThisInvocation: true }));
+const modelObservations = [
+  ...observationArtifacts(gate(workspace, "centaeris-cli-runtime", "message_log::tests::local_ordered_model_requests_round_trip_rewrite_and_copy_with_bounded_growth", ["--exact"])),
+  ...observationArtifacts(gate(workspace, "runtime_server", "postgres_store::runtime::tests::ordered_observation_storage_amplification_is_quantified", ["--exact"])),
+].map((artifact) => ({ ...artifact, executedThisInvocation: true }));
 assert.deepEqual(modelObservations.map((artifact) => artifact.gate).sort(),
-  ["local_storage_lifecycle_20_round", "local_manifest_linear_growth", "postgres_storage_projection_20_round", "postgres_manifest_linear_growth"].sort(),
-  "current gates must emit exactly the four known artifacts");
+  ["local_storage_lifecycle_20_round", "ordered_observation_growth"]);
+const [local, projected] = modelObservations;
+assert.equal(local.measurement, "actual_jsonl_file_bytes");
+assert.equal(local.rounds, 20);
+assert.equal(local.newModelRows, local.rounds);
+assert(local.oldModelRows > local.newModelRows);
+assert.equal(local.oldPhysicalObjects, local.oldModelRows);
+assert.equal(local.newPhysicalObjects, 1);
+assert.equal(local.newPhysicalBytes, local.newJsonlModelBytes);
+assert(local.newPhysicalBytes < local.oldModelBytes);
+assert.equal(projected.measurement, "estimated_canonical_event_payload_bytes");
+validateOrderedObservationGrowth(projected.curve);
 if (args.includes("--postgres")) {
   assert.equal(process.env.CENTAERIS_ALLOW_POSTGRES_TEST_RESET, "1", "--postgres requires an explicitly authorized disposable test database");
   assert(process.env.CENTAERIS_TEST_POSTGRES_URL, "--postgres requires CENTAERIS_TEST_POSTGRES_URL");
@@ -75,24 +80,6 @@ if (capturedPostgres) {
   const captured = capturedPostgres;
   modelObservations.push({ ...captured.measurement, executedThisInvocation: false, completedAt: captured.completedAt,
     sourceHashes: captured.sourceHashes, source: "validatedSameSourceCapturedIntegrationGate" });
-}
-
-for (const artifact of modelObservations.filter((item) => item.curve)) {
-  assert.deepEqual(artifact.curve.map((point) => point.rounds), [20, 81, 512, 2046]);
-  for (const point of artifact.curve) {
-    assert.equal(point.manifestNodes, point.rounds);
-    assert.equal(point.manifestRefs, point.rounds * 3 + 2);
-    assert.equal(point.uniqueContents, point.rounds * 3 + 2);
-    if (point.submittedCasContentBytes !== undefined) {
-      assert.equal(point.submittedCasContentBytes, point.contentBytes ?? point.casBytes - point.manifestBytes);
-    }
-  }
-  const small = artifact.curve[1];
-  const large = artifact.curve.at(-1);
-  assert.equal(large.observationCount, 4095);
-  const payloadBytes = (point) => point.physicalPayloadBytes ?? point.physicalBytes;
-  assert(payloadBytes(large) * small.rounds * 100 < payloadBytes(small) * large.rounds * 115,
-    `${artifact.gate}: payload bytes per round must remain within 15% as integer widths grow`);
 }
 
 const report = {

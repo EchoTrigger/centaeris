@@ -13,7 +13,7 @@ node scripts/workspace/performance-eval.mjs --output test-results/performance-re
 ```
 
 The default evaluator executes current Core continuation and context gates,
-local JSONL/content-addressed storage gates, and PostgreSQL serialization gates.
+local JSONL persistence gates, and PostgreSQL ordered observation gates.
 A checked-in fixture is reference-only and cannot replace current observations.
 
 ## Real PostgreSQL
@@ -49,8 +49,8 @@ authorization for the credential, request count, model, and cost boundary.
 
 ## Storage growth
 
-Observation tests separately report logical events, physical rows, manifest
-nodes, content bytes, and submitted payload bytes. Results from different
+Observation tests separately report logical events, physical rows, ordered
+observation payloads, and submitted bytes. Results from different
 workloads are not compared as though they shared a baseline. Claims of linear
 growth apply only to the named workload and measured quantity.
 

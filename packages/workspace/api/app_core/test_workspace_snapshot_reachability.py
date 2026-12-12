@@ -4,6 +4,8 @@ from datetime import timedelta
 import hashlib
 import json
 import os
+import sys
+from unittest import skipUnless
 from unittest.mock import patch
 
 from django.conf import settings
@@ -12,11 +14,13 @@ from django.test import TransactionTestCase
 
 from .agent_run_authorization_factory import create_agent_run_authorization
 from .http import internal
-from .models import Session, WorkspaceSnapshotObject, WorkspaceSnapshotUpload
+from .models import Session, WorkspaceSnapshotMigration, WorkspaceSnapshotObject, WorkspaceSnapshotUpload
 from .runtime_schema_test_helpers import isolate_runtime_schema
 from . import test_workspace_snapshot_gc as fixtures
+from . import workspace_directory
 from .workspace_snapshot_gc import collect_workspace_snapshot_gc
-from .test_execution_publication_fencing import prepare_workspace_files, post_workspace_snapshot
+from .workspace_snapshot_publication import key_digest
+from .test_execution_publication_fencing import post_workspace_snapshot
 
 
 class WorkspaceSnapshotReachabilityTests(TransactionTestCase):
@@ -50,6 +54,42 @@ class WorkspaceSnapshotReachabilityTests(TransactionTestCase):
 
     def collect(self, *, dry_run=False):
         return collect_workspace_snapshot_gc(self.now-timedelta(days=1),dry_run)
+
+    @skipUnless(sys.platform == "linux", "requires Linux directory pins")
+    def test_purged_session_retires_an_unlinked_native_upload(self):
+        from .workspace_snapshot_publication import collect_key
+
+        self.session, self.run = self.create_owner(purged=True)
+        native = self.root / "native"
+        version = native / "pool-1" / ("a" * 32)
+        version.mkdir(parents=True)
+        receipt = json.dumps({"schema": workspace_directory.RECEIPT_SCHEMA, "pool": "pool-1",
+            "version": version.name, "expandedSizeBytes": 1, "fileCount": 1}).encode()
+        (version / "receipt").write_bytes(receipt)
+        os.utime(version, (self.old.timestamp(), self.old.timestamp()))
+        prefix = f"workspaces/{self.workspace.pk}/sessions/{self.session.pk}/snapshots/1/"
+        key = prefix + hashlib.sha256(receipt).hexdigest() + ".snapshot"
+        final = collect_key(self.session, key, kind="snapshot")
+        WorkspaceSnapshotObject.objects.filter(pk=final.pk).update(
+            state="live", collectedAt=None, registered=True, snapshotEncoding="directoryV1",
+        )
+        temporary = collect_key(self.session, prefix + ".centaeris-immutable-abcdefgh.tmp", kind="temporary")
+        upload = WorkspaceSnapshotUpload.objects.create(
+            id="c" * 32, finalObject=final, temporaryObject=temporary, agent_run=self.run,
+            jobId="finished", leaseOwner="lost", authorizationDigest="sha256:" + "0" * 64,
+            finalPublicationToken=final.publicationToken, temporaryPublicationToken=temporary.publicationToken,
+        )
+        WorkspaceSnapshotUpload.objects.filter(pk=upload.pk).update(updatedAt=self.old)
+        with (
+            patch.dict(os.environ, {"CENTAERIS_WORKSPACE_DIRECTORY_ROOT": str(native),
+                                   "CENTAERIS_WORKSPACE_DIRECTORY_POOL": "pool-1"}),
+            patch.object(workspace_directory, "_TRUSTED_OWNER_UID", native.stat().st_uid),
+        ):
+            self.assertEqual(self.collect().failures, [])
+        final.refresh_from_db()
+        self.assertEqual(final.state, "collected")
+        self.assertFalse(version.exists())
+        self.assertFalse(WorkspaceSnapshotUpload.objects.filter(pk=upload.pk).exists())
 
     def live_upload_job(self):
         from .models import AgentRun
@@ -105,6 +145,28 @@ class WorkspaceSnapshotReachabilityTests(TransactionTestCase):
         self.assertEqual(self.collect().cleaned,[])
         self.assertTrue((self.root/final).exists(),"an HTTP-complete stage without a Core reference remains pending across lease handoff")
         self.assertTrue(WorkspaceSnapshotUpload.objects.filter(pk=upload.pk).exists())
+
+    def test_retained_historical_checkpoint_roots_its_whole_archive(self):
+        original_key = self.checkpoint(content=b"legacy manifest")
+        archive_key = self.checkpoint(content=b"complete archive")
+        source = WorkspaceSnapshotObject.objects.create(keyDigest=key_digest(original_key),
+            storageKey=original_key, session=self.session, kind="snapshot", snapshotEncoding="fileManifestV1")
+        archive = WorkspaceSnapshotObject.objects.create(keyDigest=key_digest(archive_key),
+            storageKey=archive_key, session=self.session, kind="snapshot", snapshotEncoding="tarZstdV1")
+        WorkspaceSnapshotMigration.objects.create(source=source, archive=archive, sourceSizeBytes=15,
+            archiveSizeBytes=16, expandedSizeBytes=10, fileCount=1)
+        WorkspaceSnapshotObject.objects.update(createdAt=self.old, updatedAt=self.old)
+        self.manifest["roots"] = [{"objectRef": original_key}]
+        report = self.collect()
+        self.assertEqual(report.failures, [])
+        self.assertEqual(report.cleaned, [])
+        self.assertTrue((self.root / archive_key).exists())
+
+        self.manifest["roots"] = []
+        report = self.collect()
+        self.assertEqual(report.failures, [])
+        self.assertEqual(set(report.cleaned), {original_key, archive_key})
+        self.assertFalse((self.root / archive_key).exists())
 
     def test_active_session_retains_only_current_head_and_selected_runtime_root(self):
         old = self.snapshot(generation=1, content=b"unreachable old generation")

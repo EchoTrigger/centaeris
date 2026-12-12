@@ -128,8 +128,8 @@ fence's Start/Input/Terminate/EndRun before confirming the background survives.
 A later cleanup epoch or completed Run cannot substitute for this mid-Run reclaim.
 Each command appends a unique marker before returning output; a bounded read
 must contain exactly the ordered 1000 markers, proving no duplicated side effect.
-Actual Core model-request observation manifests must bind the exact AGENTS.md
-content. Metadata from the actual model HTTP requests must independently cover
+Model-request observations reconstructed from the ordered Session log must
+bind the exact AGENTS.md content. Metadata from the actual model HTTP requests must independently cover
 all 1000 command indices and match the physical file digest. Neither model
 metadata nor command intent substitutes for authoritative tool-result evidence.
 Live measurements enforce the 8 MiB control-directory and 72 MiB output-directory

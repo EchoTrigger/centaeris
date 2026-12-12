@@ -39,7 +39,6 @@ async function setup(t, draft=false, navigationRead=null, controls={}) {
     options=value;
     controls.connections = (controls.connections || 0) + 1;
     if (controls.presentation) return controls.presentation(value);
-    value.onConnection("running");
     return new Promise(resolve=>value.signal.addEventListener("abort",resolve,{once:true}));
   }});
   const props={initialSession:draft?null:row(),workspaceDraft:draft,location:{search:draft?"?new=1":"",state:null},modelsVersion:0,onSessionAccepted:path=>controls.accepted?.(path)};
@@ -200,14 +199,21 @@ test("a terminal checkpoint arriving before a receipt cannot resurrect the Run",
   assert.equal(composer(f).hasActiveAgentRun,false);
 });
 
-test("an already terminal cancellation refreshes presentation without reporting failure",async t=>{
-  const controls={request:async(path)=>path.endsWith("/cancel")?{json:async()=>({agentRunId:"run-new",status:"cancelled",disposition:"terminal"})}:undefined};
+test("an already terminal cancellation refreshes Run state on the existing presentation subscription",async t=>{
+  let runReads=0;
+  const controls={
+    activeRun:async()=>{runReads++;return {agentRun:null,pendingSupplements:[]};},
+    request:async(path)=>path.endsWith("/cancel")?{json:async()=>({agentRunId:"run-new",status:"cancelled",disposition:"terminal"})}:undefined,
+  };
   const f=await setup(t,false,null,controls);
   await f.send("snapshot",{page});await f.send("checkpoint",checkpoint(run()),"queued");
-  const before=controls.connections;
+  const before=runReads;
+  const subscription=f.getOptions();
   await composer(f).onCancelActiveAgentRun();await f.subject.settle();
   assert.equal(nodes(f.subject.tree,n=>n.props.role==="alert").length,0);
-  assert.ok(controls.connections>before,"terminal acknowledgement requests fresh presentation");
+  assert.equal(runReads,before+1);
+  assert.equal(controls.connections,1);
+  assert.equal(subscription.signal.aborted,false);
   assert.equal(composer(f).hasActiveAgentRun,false);
 });
 
@@ -238,14 +244,20 @@ test("new Session acceptance exposes Stop before its follow-up read and preserve
     },
   });
   await startSend(f,()=>Boolean(releaseRead));
+  const draftSubscription=f.getOptions();
   assert.equal(composer(f).sessionId,"");
   assert.equal(composer(f).activeAgentRunId,"run-new");
   await composer(f).onCancelActiveAgentRun();
   assert.equal(f.calls.filter(([path])=>path==="/api/sessions/session/agent-runs/run-new/cancel").length,1);
   releaseRead({json:async()=>({session:row()})});await tick();await f.subject.settle();
   assert.ok(acceptedPath.endsWith("/sessions/session"));
+  const acceptedSubscription=f.getOptions();
+  assert.equal(draftSubscription.signal.aborted,true);
+  assert.equal(acceptedSubscription.sessionId,"session");
   f.props.workspaceDraft=false;f.props.initialSession=row();f.props.location.search="";
   await f.subject.settle();
+  assert.equal(f.getOptions(),acceptedSubscription);
+  assert.equal(acceptedSubscription.signal.aborted,false);
   assert.equal(composer(f).activeAgentRunId,"run-new");
 });
 
@@ -302,12 +314,21 @@ test("a late permission denial cannot discard a newer known cancellation target"
 });
 
 
-test("a current presentation permission denial clears the cancellation target",async t=>{
-  let deny;
-  const f=await setup(t,false,null,{presentation:()=>new Promise((_resolve,reject)=>{deny=()=>reject(new ApiError("forbidden",403));})});
-  await f.send("snapshot",{page});await f.send("checkpoint",checkpoint(run()),"queued");
+test("a presentation permission denial clears the accepted cancellation target and replaces the receipt error",async t=>{
+  let deny;let submitted=false;
+  const f=await setup(t,false,null,{
+    presentation:()=>new Promise((_resolve,reject)=>{deny=()=>reject(new ApiError("forbidden",403));}),
+    request:async(path,request)=>{
+      if(path.endsWith("/messages")){submitted=true;return receipt(request);}
+      if(path==="/api/sessions/session"&&submitted)throw new TypeError("receipt follow-up failed");
+    },
+  });
+  const feedback=()=>nodes(f.subject.tree,n=>n.type.name==="ConversationReadFeedback")[0].props;
+  await f.send("snapshot",{page});await startSend(f,()=>feedback().error==="operations.acceptedReadFailed");
+  assert.equal(composer(f).hasActiveAgentRun,true);
   deny();await tick();await f.subject.settle();
   assert.equal(composer(f).hasActiveAgentRun,false);
+  assert.equal(feedback().error,"appRoute.conversationAccessLost");
 });
 
 test("an accepted target converges when presentation skips directly to a later Run",async t=>{
@@ -497,13 +518,13 @@ test("terminal without a new snapshot retires its receipt so a new submission ca
   if(path==="/api/sessions/session"&&posts===1)return new Promise(resolve=>{finishMetadata=()=>resolve({json:async()=>({session:row()})});});
  }});
  await f.send("snapshot",{page});await startSend(f,()=>Boolean(finishMetadata));
- t.after(()=>finishMetadata?.());
  await f.send("checkpoint",checkpoint(run("run-new","failed")),"failed-no-snapshot");
  assert.equal(sessionStorage.getItem('centaeris.pendingOperation.v1:["user","workspace","submitMessage"]'),null);
  composer(f).onDraftChange("synthetic input");await f.subject.settle();
  assert.equal(composer(f).draft,"synthetic input");
  composer(f).onSubmit({preventDefault(){}});await settleUntil(f,()=>posts===2&&!composer(f).sending);
  assert.notEqual(ids[0],ids[1]);
+ finishMetadata();await tick();await f.subject.settle();
  assert.equal(composer(f).activeAgentRunId,"run-retry");
 });
 

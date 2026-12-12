@@ -44,6 +44,20 @@ class SessionPayloadCodecTests(unittest.TestCase):
         self.assertEqual(stored["payload"]["resultState"], "successWithOutput")
         self.assertEqual(decode_session_payload(json.loads(json.dumps(stored))), wire)
 
+    def test_ordered_observation_storage_matches_rust_fixture(self):
+        from pathlib import Path
+        from app_core.http import internal_model
+
+        fixture = Path(__file__).resolve().parents[4] / "tests/workspace/fixtures/model_observation_record.json"
+        source = json.loads(fixture.read_text(encoding="utf-8"))
+        stored = source["encoded"]
+        messages = [value["message"] for value in source["wire"]["payload"]["observations"] if value["kind"] == "message"]
+        self.assertEqual(internal_model._dispatch_message_digest(messages), stored["dispatchMessageDigest"])
+        self.assertEqual(
+            internal_model._observation_record_digest(source["sequence"], source["wire"], stored),
+            stored["observationDigest"],
+        )
+
     def test_normal_wire_is_unchanged(self):
         wire = {"type": "tool_result", "payload": {"modelContent": "Literal \\u0000", "resultState": "error"}}
         self.assertEqual(encode_session_payload(wire), wire)

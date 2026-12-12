@@ -239,6 +239,22 @@ fn connection() -> Result<Box<dyn HostStream>, String> {
 fn send(request: HostSupervisorRequest) -> Result<HostSupervisorResult, String> {
     exchange(&mut *connection()?, request)
 }
+#[cfg(target_os = "linux")]
+pub(crate) fn validate_workspace_volume(
+    volume: &str,
+    device: u64,
+    inode: u64,
+) -> Result<(), String> {
+    match send(HostSupervisorRequest::ValidateWorkspaceVolume {
+        volume: volume.into(),
+        device,
+        inode,
+    })? {
+        HostSupervisorResult::WorkspaceVolumeValidated => Ok(()),
+        _ => Err("workspace_directory_host_validation_response_invalid".into()),
+    }
+}
+
 /// Fetch a bounded sample over the existing trusted host channel.
 pub(crate) fn observe_resources(
     host: &str,

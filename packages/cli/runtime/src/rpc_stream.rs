@@ -536,7 +536,9 @@ mod tests {
         use crate::operation_receipts;
         use crate::session_files::SessionFiles;
         use centaeris_core::runtime::contracts::current_timestamp_ms;
-        use centaeris_core::session::recovery::recover_session_records;
+        use centaeris_core::session::{
+            canonical_session_record, recovery::recover_session_records, SessionRecordType,
+        };
         use serde_json::{json, Value};
         use tokio::io::{AsyncBufReadExt, BufReader};
 
@@ -556,7 +558,9 @@ mod tests {
             )
             .unwrap();
         let source_path = profile.root.join(&source.session_path);
-        let commit_turn = |operation_id: &str, user_text: &str, reply: &str, at_ms| {
+        let observation = json!({"kind":"system_prompt","content":"inherited observation"});
+        let mut observed_context = vec![observation.clone()];
+        let mut commit_turn = |operation_id: &str, user_text: &str, reply: &str, at_ms| {
             let run = operation_receipts::deterministic_identity(
                 "agent-run-",
                 "session/prompt",
@@ -573,6 +577,29 @@ mod tests {
             .unwrap();
             message_log::append_agent_run_started(&source.id, &turn, &run, user_text, at_ms)
                 .unwrap();
+            observed_context.push(json!({
+                "kind":"message",
+                "message":{"messageId":format!("message:{turn}:user"),"role":"user","content":user_text}
+            }));
+            let request_id = format!("request-{operation_id}");
+            let model_request = canonical_session_record(
+                format!("event:{request_id}"),
+                SessionRecordType::ModelRequestStarted,
+                &source.id,
+                Some(turn.clone()),
+                Some(run.clone()),
+                at_ms,
+                message_log::test_model_request_payload(observed_context.clone(), &request_id),
+            )
+            .unwrap();
+            message_log::append_agent_run_records(
+                &source.id,
+                vec![centaeris_core::session::SequencedSessionRecord {
+                    sequence: 1,
+                    event: model_request,
+                }],
+            )
+            .unwrap();
             message_log::append_assistant_message(
                 &source.id,
                 &turn,
@@ -591,6 +618,10 @@ mod tests {
                 at_ms + 2,
             )
             .unwrap();
+            observed_context.push(json!({
+                "kind":"message",
+                "message":{"messageId":format!("message:{turn}:assistant"),"role":"assistant","content":reply}
+            }));
             turn
         };
         let first = commit_turn("first", "first prompt", "first reply", now + 1);
@@ -727,6 +758,23 @@ mod tests {
             let child = sessions.get(child_id).unwrap();
             let child_path = profile.root.join(&child.session_path);
             let document = message_log::read_session_document(&child_path).unwrap();
+            let observations = document
+                .records
+                .iter()
+                .filter(|record| record.event_type == SessionRecordType::ModelRequestStarted)
+                .map(|record| &record.payload["observations"])
+                .collect::<Vec<_>>();
+            assert_eq!(observations.len(), expected_messages.len() / 2);
+            for (index, request) in observations.into_iter().enumerate() {
+                let request = request.as_array().unwrap();
+                assert_eq!(request[0], observation);
+                let observed = request[1..]
+                    .iter()
+                    .map(|item| item["message"]["content"].as_str().unwrap())
+                    .collect::<Vec<_>>();
+                assert_eq!(observed, expected_messages[..index * 2 + 1]);
+            }
+            assert!(!child_path.with_extension("observations").exists());
             let restored = recover_session_records(child_id, &document.records).unwrap();
             let messages = restored
                 .snapshot

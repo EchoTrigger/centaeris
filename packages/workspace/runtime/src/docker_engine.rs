@@ -622,11 +622,25 @@ pub(crate) fn stop(id: &str) -> Result<(), String> {
     })
 }
 
+pub(crate) fn finish_removed_workspace(id: &str) -> Result<(), String> {
+    if id.len() != 64 || !id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err("Docker workspace retirement requires an immutable container ID".into());
+    }
+    #[cfg(target_os = "linux")]
+    crate::docker_execution_host::directory_workspace::finish_retirement(id)?;
+    Ok(())
+}
+
 fn remove_inner(id: &str, volumes: bool, force: bool) -> Result<(), String> {
     // Callers verify ownership and pass the immutable ID, never a mutable name.
     if id.len() != 64 || !id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return Err("Docker removal requires an immutable container ID".to_string());
     }
+    #[cfg(target_os = "linux")]
+    crate::docker_execution_host::directory_workspace::journal_retirement(
+        id,
+        inspect(id)?.as_ref(),
+    )?;
     let engine = shared()?;
     let removed = engine.run(MUTATION_TIMEOUT, async {
         let mut span = crate::observations::Span::new("dockerDaemonRemove");
@@ -646,7 +660,7 @@ fn remove_inner(id: &str, volumes: bool, force: bool) -> Result<(), String> {
         result
     });
     if inspect(id)?.is_none() {
-        Ok(())
+        finish_removed_workspace(id)
     } else {
         Err(removed
             .err()
