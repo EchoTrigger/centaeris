@@ -43,7 +43,7 @@ from app_core.runtime_contract import (
     require_opaque_ref,
     validate_agent_run_authorization_payload,
 )
-from app_core.runtime_client import _validate_agent_run_binding, agent_run_lifecycle_job_id
+from app_core.runtime_client import _validate_agent_run_binding, agent_run_lifecycle_job_id, has_execution_lease
 from app_core.shared_source_scope import (
     render_shared_material_message, shared_material_context,
     shared_material_context_digest, shared_source_ids_for_run,
@@ -594,15 +594,8 @@ def _validate_model_run(body):
     from app_core.workspace_resources import models_for_workspace
     if not models_for_workspace(run.workspace_id).filter(pk=run.modelConfig_id).exists():
         return JsonResponse({"error":"model_workspace_rejected"},status=409)
-    job_id = f"agent_run.lifecycle:{run.pk}"
-    with connection.cursor() as cursor:
-        cursor.execute("SELECT 1 FROM runtime.runtime_jobs WHERE job_id=%s "
-            "AND job_kind='agent_run.lifecycle' AND lease_purpose='execute' AND status='running' "
-            "AND session_id=%s AND idempotency_key=%s "
-            "AND lease_expires_at_ms>(EXTRACT(EPOCH FROM clock_timestamp())*1000)::bigint",
-            [job_id, run.session_id, f"{job_id}:{authorization.digest}"])
-        if cursor.fetchone() is None:
-            return JsonResponse({"error": "model_execution_lease_required"}, status=409)
+    if not has_execution_lease(run, authorization.digest):
+        return JsonResponse({"error": "model_execution_lease_required"}, status=409)
     max_output_tokens = body.get("maxOutputTokens")
     if (
         not isinstance(max_output_tokens, int)

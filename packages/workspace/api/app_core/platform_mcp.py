@@ -66,7 +66,15 @@ def execute_tool(context, name, arguments):
     if result is None:
         if name == "search_materials":
             from .material_library_search import search_library_materials
-            result = save_search_response(access, call, search_library_materials(access, **arguments))
+
+            def refresh():
+                fresh = authorize_context(context)
+                if authorize_call(fresh, call_id, name, arguments).pk != call.pk:
+                    raise KnowledgeError("material_search_refresh_required")
+                return fresh, call.pk
+
+            search = search_library_materials(access, refresh if call is not None else None, **arguments)
+            result = save_search_response(access, call, search)
         elif name == "read_material":
             result = _read_material(access, call, arguments)
         else:
@@ -104,7 +112,10 @@ async def _call_tool(context, params):
         trusted = request_context.get()
         if trusted is None:
             raise CredentialRejected()
-        result = await sync_to_async(_database_call, thread_sensitive=True)(execute_tool, trusted, params.name, arguments)
+        # A provider wait must not block the shared thread-sensitive MCP executor.
+        external = params.name == "search_materials" and bool(settings.MATERIAL_RERANK_PROVIDER_ID)
+        result = await sync_to_async(_database_call, thread_sensitive=not external)(
+            execute_tool, trusted, params.name, arguments)
         return types.CallToolResult(content=[], structuredContent=result)
     except (ValidationError, ValueError, KnowledgeError) as error:
         # Never serialize validator instances, token claims, paths or model values.

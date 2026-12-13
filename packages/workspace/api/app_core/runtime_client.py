@@ -3,6 +3,7 @@ import time
 import urllib.error
 
 from django.conf import settings
+from django.db import connection
 
 from .runtime_http import request_json
 
@@ -94,6 +95,17 @@ def agent_run_lifecycle_job_id(agent_run_id: str) -> str:
     ):
         raise ValueError("agent_run_lifecycle_agent_run_id_invalid")
     return f"agent_run.lifecycle:{agent_run_id}"
+
+
+def has_execution_lease(run, digest):
+    job_id = agent_run_lifecycle_job_id(run.pk)
+    with connection.cursor() as cursor:
+        cursor.execute("SELECT 1 FROM runtime.runtime_jobs WHERE job_id=%s "
+            "AND job_kind='agent_run.lifecycle' AND lease_purpose='execute' AND status='running' "
+            "AND session_id=%s AND idempotency_key=%s "
+            "AND lease_expires_at_ms>(EXTRACT(EPOCH FROM clock_timestamp())*1000)::bigint",
+            [job_id, run.session_id, f"{job_id}:{digest}"])
+        return cursor.fetchone() is not None
 
 
 def _validate_agent_run_binding(agent_run, *, require_current_authority=True):

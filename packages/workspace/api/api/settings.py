@@ -40,6 +40,13 @@ WORK_RETURN_AUDIT_INTERVAL_SECONDS = positive_capacity_env(
 SECRET_KEY = required_env("DJANGO_SECRET_KEY")
 DEBUG = os.environ.get("DJANGO_DEBUG") == "1"
 MATERIAL_BM25_ENABLED = boolean_env("MATERIAL_BM25_ENABLED")
+MATERIAL_RERANK_PROVIDER_ID = os.environ.get("MATERIAL_RERANK_PROVIDER_ID", "")
+MATERIAL_RERANK_API_BASE = os.environ.get("MATERIAL_RERANK_API_BASE", "")
+MATERIAL_RERANK_MODEL = os.environ.get("MATERIAL_RERANK_MODEL", "")
+if any((MATERIAL_RERANK_PROVIDER_ID, MATERIAL_RERANK_API_BASE, MATERIAL_RERANK_MODEL)):
+    if not (MATERIAL_BM25_ENABLED and MATERIAL_RERANK_PROVIDER_ID.strip() and MATERIAL_RERANK_MODEL.strip()
+            and MATERIAL_RERANK_API_BASE.startswith("https://") and urlsplit(MATERIAL_RERANK_API_BASE).hostname):
+        raise RuntimeError("Material reranking requires BM25, provider ID, HTTPS API base and model")
 ALLOWED_HOSTS = os.environ.get("DJANGO_ALLOWED_HOSTS", "localhost,127.0.0.1").split(",")
 
 INSTALLED_APPS = [

@@ -8,7 +8,7 @@ from django.db.models import (BigIntegerField, Case, DateTimeField, Exists, F, F
 from django.db.models.functions import Collate
 from django.utils.dateparse import parse_datetime
 
-from . import material_access, material_evidence
+from . import material_access, material_evidence, material_rerank
 from .library_materials import library_descriptor, personal_library_allowed
 from .material_contract import BoundInput, KnowledgeError, sha256_bytes
 from .material_delivery import fits_page
@@ -111,13 +111,17 @@ def _decode_cursor(token, schema):
         raise KnowledgeError("material_search_cursor_invalid", 400) from None
 
 
-def _cursor(schema, selection, authorization, as_of, after, search=None, revision=None):
+def _cursor(schema, selection, authorization, as_of, after, search=None, revision=None,
+            *, reranked=False, ordering=None):
     payload = {"selection": selection.payload(), "authorization": authorization,
                "asOf": as_of.isoformat(), "after": after}
     if search is not None:
         payload["search"] = search.payload()
     if revision is not None:
         payload["rankingRevision"] = revision
+    if reranked:
+        payload["reranked"] = True
+        payload["ordering"] = ordering
     return _cursor_signer(schema).sign_object(payload, compress=True)
 
 
@@ -330,7 +334,7 @@ def _ranked_segments(representations, query):
     ).filter(_score__gt=0)
 
 
-def search_library_materials(access, *, query=None, scope=None, input_refs=None, ranking=None, limit=None,
+def search_library_materials(access, refresh=None, /, *, query=None, scope=None, input_refs=None, ranking=None, limit=None,
                              cursor=None, processing_cursor=None):
     if cursor is not None or processing_cursor is not None:
         if ((cursor is not None and processing_cursor is not None)
@@ -387,14 +391,39 @@ def search_library_materials(access, *, query=None, scope=None, input_refs=None,
         if coverage["searchedMaterials"]:
             searchable = _searchable_representations(representations, as_of)
             after = position["after"] if position else None
+            rerank = use_bm25 and refresh is not None and material_rerank.enabled(access.agent_run)
+            if position and rerank != position.get("reranked", False):
+                raise KnowledgeError("material_search_refresh_required")
+            if rerank:
+                search = RankedSearch(search.query, search.ranking, min(search.limit, material_rerank.PAGE))
+            ordering = tail = None
             if use_bm25:
                 from .material_bm25 import load_window
 
-                window, revision = load_window(searchable, search.query, limit=search.limit + 1,
-                                               after=after, expected=revision)
+                resume = position.get("ordering") if position else None
+                first_pool = rerank and (not position or resume is not None)
+                window, revision = load_window(
+                    searchable, search.query, limit=(material_rerank.POOL if first_pool else search.limit) + 1,
+                    after=None if first_pool else after, expected=revision)
+                if first_pool:
+                    def revalidate():
+                        current, call_pk = refresh()
+                        scope_now = _scope(current, selection)
+                        if _selection_digest(current, scope_now) != authorization:
+                            raise KnowledgeError("material_search_refresh_required")
+                        live = _searchable_representations(_representations(current, scope_now), as_of)
+                        candidates, _ = load_window(live, search.query, limit=material_rerank.POOL, expected=revision)
+                        material_rerank.verify_inputs(candidates, scope_now.attachments, current.spec_digest)
+                        return current, candidates, call_pk
+
+                    # Resume the ordinary keyset at the original pool boundary.
+                    if len(window) > material_rerank.POOL:
+                        tail = window[material_rerank.POOL - 1]
+                    window, ordering = material_rerank.order_window(window, search.query, resume, revalidate)
             else:
                 window = _lexical_window(searchable, search, after)
-            result = _ranked_page(access, sources, window, search, selection, authorization, as_of, result, revision)
+            result = _ranked_page(access, sources, window, search, selection, authorization, as_of, result, revision,
+                                  rerank, ordering, tail)
     if (sources.shared_source_ids is not None
             and current_shared_source_ids(access.agent_run) != sources.shared_source_ids):
         raise KnowledgeError("material_search_refresh_required", 409)
@@ -425,7 +454,8 @@ def _lexical_window(searchable, search, after):
     )[:search.limit + 1])
 
 
-def _ranked_page(access, sources, window, search, selection, authorization, as_of, result, revision):
+def _ranked_page(access, sources, window, search, selection, authorization, as_of, result, revision,
+                 rerank, ordering, tail):
     selected = window[:search.limit]
     representation_fields = ("representationId", "ownerKind", "ownerId", "ownerContentGeneration",
                              "ownerSha256", "processingSpecification", "manifest")
@@ -452,14 +482,18 @@ def _ranked_page(access, sources, window, search, selection, authorization, as_o
                 [{"inputRef": ref, "representationId": representation.pk}], access.spec_digest)[0]
             bindings[representation.pk] = bound
         require_representation_input(representation, bound)
-        hit = material_evidence.search_evidence(segment, bound, representation, segment._score)
+        snippet = {"max_bytes": material_rerank.SNIPPET_BYTES} if rerank else {}
+        hit = material_evidence.search_evidence(segment, bound, representation, segment._score, **snippet)
         locator = hit["locator"]
         hit["readMaterial"] = {"input_ref": hit["inputRef"], "representation_id": hit["representationId"],
                                "start_line": locator["startLine"]}
         next_cursor = None
-        if index + 1 < len(window):
+        more = index + 1 < len(window)
+        if more or tail is not None:
+            anchor = segment if more else tail
             next_cursor = _cursor(SEARCH_CURSOR_SCHEMA, selection, authorization, as_of,
-                                  [segment._score, segment._source_updated_at.isoformat(), segment.pk], search, revision)
+                                  [anchor._score, anchor._source_updated_at.isoformat(), anchor.pk], search, revision,
+                                  reranked=rerank, ordering=ordering.advance(index + 1) if ordering and more else None)
         candidate = {**result, "hits": [*result["hits"], hit], "page": {"nextCursor": next_cursor}}
         if not fits_page(candidate):
             if not result["hits"]:
