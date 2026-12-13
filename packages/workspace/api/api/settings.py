@@ -39,6 +39,7 @@ WORK_RETURN_AUDIT_INTERVAL_SECONDS = positive_capacity_env(
 
 SECRET_KEY = required_env("DJANGO_SECRET_KEY")
 DEBUG = os.environ.get("DJANGO_DEBUG") == "1"
+MATERIAL_BM25_ENABLED = boolean_env("MATERIAL_BM25_ENABLED")
 ALLOWED_HOSTS = os.environ.get("DJANGO_ALLOWED_HOSTS", "localhost,127.0.0.1").split(",")
 
 INSTALLED_APPS = [

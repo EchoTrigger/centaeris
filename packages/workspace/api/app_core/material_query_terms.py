@@ -1,4 +1,5 @@
-"""Extract ordered, distinct literal terms for material search."""
+"""Tokenize material text and extract distinct query terms."""
+from collections.abc import Iterator
 import re
 
 import jieba
@@ -59,12 +60,16 @@ def _filter_terms(folded_query: str, original_terms: list[str]) -> list[str]:
     return kept or original_terms
 
 
-def query_terms(folded_query: str) -> list[str]:
-    terms = []
-    for span in re.findall(r"\w+", folded_query):
+def iter_terms(folded_text: str) -> Iterator[str]:
+    """Preserve occurrences, including overlapping search terms, before query filtering."""
+    for span in re.findall(r"\w+", folded_text):
         for part in _HAN_RUN.split(span):
             if _HAN_RUN.fullmatch(part):
-                terms.extend(term for term in jieba.cut_for_search(part) if term)
+                yield from (term for term in jieba.cut_for_search(part) if term)
             elif part:
-                terms.append(part)
-    return _filter_terms(folded_query, list(dict.fromkeys(terms)) or [folded_query])
+                yield part
+
+
+def query_terms(folded_query: str) -> list[str]:
+    terms = list(dict.fromkeys(iter_terms(folded_query)))
+    return _filter_terms(folded_query, terms or [folded_query])

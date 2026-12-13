@@ -121,11 +121,36 @@ the processing specification digest, so new processing does not reuse an older
 image's representation identity or rewrite the original material.
 
 Implicit search uses current authorized owners, generations, content hashes
-and processing specifications. PostgreSQL 18 uses an existing pg_bigm extension
-and a GIN index to select segments containing a case-folded literal term or the
-full query. The existing occurrence score and tie-breakers rank those candidates
-before the bounded hit window is fetched. Each hit is rebound to current
-permissions before it is returned.
+and processing specifications. Each delivered hit is rebound to current
+permissions. By default, PostgreSQL 18 uses pg_bigm and GIN to find literal
+terms and the full case-folded query. Results use occurrence counts, with a
+bonus of two for a full-query match.
+
+**Optional BM25 relevance ranking**
+
+With `MATERIAL_BM25_ENABLED=1`, relevance search uses the shared Jieba token
+stream. The index preserves repeated terms in each segment. The query applies
+the existing short-query, identifier and number rules and counts each query
+term once. Document frequency and mean length use **all searchable segments
+in the authorized scope**, including segments outside the returned page.
+BM25 uses k1 = 1.2 and b = 0.75 and retains the full-query bonus. The tool
+returns the resulting score in billionths. Scores only order hits within a
+search. The recent sort continues to use the literal search path.
+
+A signed cursor binds the scoring version and the visible segment set.
+Refresh a search after the ranking mode, index generation or scope changes.
+A missing term index or a mismatched segment digest produces
+`material_search_index_unavailable`. No partial ranking is returned.
+
+Before enabling BM25, apply the schema migration and finish any legacy
+`reindex_material_search` work. Run `backfill_material_terms` with the same
+dictionary and runtime as the API. Both commands accept `--limit` and repeated
+`--representation-id` options. For a complete rollout, pause publication
+during the final unrestricted backfill, check for zero failed and remaining
+representations, switch all readers and writers together, then resume
+publication. New segments and their frequencies are published in one
+transaction. Disabling the setting restores literal relevance ranking.
+Backfill again before re-enabling after new material or a dictionary change.
 
 Unprocessed materials are admitted through the existing shared processing tasks
 and Run-owned operation handles, at most 20 materials per preparation page.

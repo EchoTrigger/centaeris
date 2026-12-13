@@ -1,6 +1,7 @@
 """PostgreSQL 18 search over current authorized representations, with bounded preparation."""
 from dataclasses import dataclass
 
+from django.conf import settings
 from django.core import signing
 from django.db.models import (BigIntegerField, Case, DateTimeField, Exists, F, Func, JSONField,
                              OuterRef, Q, QuerySet, Subquery, TextField, Value, When)
@@ -110,11 +111,13 @@ def _decode_cursor(token, schema):
         raise KnowledgeError("material_search_cursor_invalid", 400) from None
 
 
-def _cursor(schema, selection, authorization, as_of, after, search=None):
+def _cursor(schema, selection, authorization, as_of, after, search=None, revision=None):
     payload = {"selection": selection.payload(), "authorization": authorization,
                "asOf": as_of.isoformat(), "after": after}
     if search is not None:
         payload["search"] = search.payload()
+    if revision is not None:
+        payload["rankingRevision"] = revision
     return _cursor_signer(schema).sign_object(payload, compress=True)
 
 
@@ -376,11 +379,22 @@ def search_library_materials(access, *, query=None, scope=None, input_refs=None,
     if search is not None:
         result.update(status="not_searchable", query=search.query, ranking=search.ranking,
                       hits=[], page={"nextCursor": None})
+        revision = position.get("rankingRevision") if position else None
+        use_bm25 = settings.MATERIAL_BM25_ENABLED and search.ranking == "relevance"
+        if cursor is not None and (use_bm25 != (revision is not None)
+                                   or (use_bm25 and not coverage["searchedMaterials"])):
+            raise KnowledgeError("material_search_refresh_required")
         if coverage["searchedMaterials"]:
             searchable = _searchable_representations(representations, as_of)
-            result = _ranked_page(access, sources, searchable, search,
-                                  position["after"] if position else None,
-                                  selection, authorization, as_of, result)
+            after = position["after"] if position else None
+            if use_bm25:
+                from .material_bm25 import load_window
+
+                window, revision = load_window(searchable, search.query, limit=search.limit + 1,
+                                               after=after, expected=revision)
+            else:
+                window = _lexical_window(searchable, search, after)
+            result = _ranked_page(access, sources, window, search, selection, authorization, as_of, result, revision)
     if (sources.shared_source_ids is not None
             and current_shared_source_ids(access.agent_run) != sources.shared_source_ids):
         raise KnowledgeError("material_search_refresh_required", 409)
@@ -394,7 +408,7 @@ def search_library_materials(access, *, query=None, scope=None, input_refs=None,
     return result
 
 
-def _ranked_page(access, sources, searchable, search, after, selection, authorization, as_of, result):
+def _lexical_window(searchable, search, after):
     matches = _ranked_segments(searchable, search.query)
     recent = search.ranking == "recent"
     if after:
@@ -406,9 +420,12 @@ def _ranked_page(access, sources, searchable, search, after, selection, authoriz
             matches = matches.filter(Q(_score__lt=score) | Q(_score=score, _source_updated_at__lt=updated)
                                      | Q(_score=score, _source_updated_at=updated, segmentId__gt=segment_id))
     order = ("-_source_updated_at", "-_score", "segmentId") if recent else ("-_score", "-_source_updated_at", "segmentId")
-    window = list(matches.order_by(*order).only(
+    return list(matches.order_by(*order).only(
         "segmentId", "representation", "ordinal", "boundedText", "canonicalSpanText", "locator", "textSha256",
     )[:search.limit + 1])
+
+
+def _ranked_page(access, sources, window, search, selection, authorization, as_of, result, revision):
     selected = window[:search.limit]
     representation_fields = ("representationId", "ownerKind", "ownerId", "ownerContentGeneration",
                              "ownerSha256", "processingSpecification", "manifest")
@@ -442,7 +459,7 @@ def _ranked_page(access, sources, searchable, search, after, selection, authoriz
         next_cursor = None
         if index + 1 < len(window):
             next_cursor = _cursor(SEARCH_CURSOR_SCHEMA, selection, authorization, as_of,
-                                  [segment._score, segment._source_updated_at.isoformat(), segment.pk], search)
+                                  [segment._score, segment._source_updated_at.isoformat(), segment.pk], search, revision)
         candidate = {**result, "hits": [*result["hits"], hit], "page": {"nextCursor": next_cursor}}
         if not fits_page(candidate):
             if not result["hits"]:

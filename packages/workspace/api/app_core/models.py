@@ -2399,6 +2399,22 @@ class KnowledgeSegment(models.Model):
         ]
 
 
+class KnowledgeSegmentTerms(models.Model):
+    segment = models.ForeignKey(KnowledgeSegment, on_delete=models.CASCADE, related_name="termIndexes")
+    version = models.CharField(max_length=71)
+    textSha256 = models.CharField(max_length=71)
+    length = models.PositiveIntegerField()
+    frequencies = models.JSONField()
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=["segment", "version"], name="unique_segment_term_version"),
+        ]
+        indexes = [
+            GinIndex(fields=["frequencies"], name="segment_term_frequencies_gin"),
+        ]
+
+
 class SessionAssetLink(models.Model):
     id = models.CharField(
         primary_key=True, max_length=64, default=new_session_asset_link_id

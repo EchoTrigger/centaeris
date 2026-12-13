@@ -10,7 +10,7 @@ from unittest.mock import patch
 from django.core.files.storage import FileSystemStorage
 from django.test import SimpleTestCase
 
-from . import material_access, material_commit, material_storage
+from . import material_access, material_commit, material_search_index, material_storage
 from .material_contract import BoundInput, KnowledgeError, sha256_bytes
 
 
@@ -66,12 +66,12 @@ class MaterialCommitContractTests(SimpleTestCase):
             "existing": patch.object(material_commit.DerivedRepresentation.objects, "filter"),
             "create": patch.object(material_commit.DerivedRepresentation.objects, "create", return_value=self.row),
             "specification": patch.object(material_commit.ProcessingSpecification.objects, "get_or_create", return_value=(SimpleNamespace(payload=self.spec), True)),
-            "segments": patch.object(material_commit.KnowledgeSegment.objects, "bulk_create"),
+            "segments": patch.object(material_search_index.KnowledgeSegment.objects, "bulk_create"),
             "resources": patch.object(material_commit, "register_derived_resource"),
             "mark_chunks": patch.object(material_commit, "mark_search_chunks_published"),
             "delete": patch.object(material_commit, "delete_stored_object", side_effect=self.storage.delete),
             "atomic": patch.object(material_commit.transaction, "atomic", side_effect=nullcontext),
-            "segment_model": patch.object(material_commit, "KnowledgeSegment", side_effect=lambda **fields: fields),
+            "segment_model": patch.object(material_search_index, "KnowledgeSegment", side_effect=lambda **fields: fields),
         }
         for name, patcher in patches.items():
             setattr(self, name, patcher.start())

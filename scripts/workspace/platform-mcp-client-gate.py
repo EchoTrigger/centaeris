@@ -100,21 +100,20 @@ def main():
                 identity = authorization.payload["assetRefs"][0]["inputIdentity"]
 
             def store_representation(identity, content, key):
-                from app_core.material_search_index import mark_search_chunks_published
+                from app_core.material_search_index import mark_search_chunks_published, store_search_segments
                 from app_core.material_segments import build_search_segments
-                from app_core.models import KnowledgeSegment
 
                 manifest = {"pages": [{"pageText": {"page": 1, "route": "nativeText", "text": content.decode("utf-8")},
-                    "canonicalStartLine": 1, "canonicalStartByte": 0, "canonicalEndByte": len(content)}]}
+                    "canonicalStartLine": 1, "canonicalEndLine": 1 + content.count(b"\n"),
+                    "canonicalStartByte": 0, "canonicalEndByte": len(content)}]}
                 with transaction.atomic():
                     representation = DerivedRepresentation.objects.create(representationId=representation_id(identity, digest),
                         ownerKind=identity["ownerKind"], ownerId=identity["ownerId"],
                         ownerContentGeneration=identity["generation"], ownerSha256=identity["sha256"],
                         processingSpecification=spec, pageCount=1, canonicalTextKey=key, canonicalTextSizeBytes=len(content),
                         canonicalTextSha256=sha256_bytes(content), manifest=manifest)
-                    KnowledgeSegment.objects.bulk_create(
-                        [KnowledgeSegment(representation=representation, **segment) for segment in
-                         build_search_segments(representation.pk, manifest, content)]
+                    store_search_segments(
+                        representation, build_search_segments(representation.pk, manifest, content),
                     )
                     mark_search_chunks_published(representation.pk)
 
