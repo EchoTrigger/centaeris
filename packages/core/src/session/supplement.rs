@@ -12,6 +12,7 @@ pub struct DurableTurnSupplement {
     pub supplement_id: String,
     pub sequence: u64,
     pub message: String,
+    pub attachments: Vec<super::turn_input::attachments::UserInputAttachment>,
     pub created_at_ms: i64,
     pub claim_token: Option<String>,
     pub claim_lease_owner: Option<String>,
@@ -45,12 +46,14 @@ pub struct EnqueueTurnSupplementResult {
 pub enum TurnSupplementValidationError {
     MessageRequired,
     MessageTooLarge,
+    AttachmentInvalid,
     IdInvalid,
 }
 
 impl fmt::Display for TurnSupplementValidationError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::AttachmentInvalid => formatter.write_str("turn_supplement_attachment_invalid"),
             Self::MessageRequired => formatter.write_str("turn_supplement_message_required"),
             Self::MessageTooLarge => write!(
                 formatter,

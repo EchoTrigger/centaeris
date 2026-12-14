@@ -55,14 +55,17 @@ response retains its elapsed-time label as static text, with no disclosure body,
 arrow or divider. Live reasoning also counts as process content. Work headers use
 no divider in either state.
 
-Running-turn user supplements appear immediately as right-aligned message bubbles
-with a small Steer label and icon. They remain visible when surrounding process
-details fold. The accepted supplement and its durable transcript record reconcile
-by input identity, with no delivery or model-processing state labels. A rejected
-send retains the composer draft and uses the existing composer error feedback.
-Opening or refreshing a Session restores accepted supplements from Runtime's
-durable queue through the existing active-Run read. Restoration does not consume
-the input and reconciles by supplement identity when its transcript record arrives.
+During a Run, the composer queues a message for the next turn. **Send now**
+submits its text and uploaded attachments together to the current Run. A message
+can contain attachments alone. Retrying an uncertain submission uses the same
+Run, supplement ID and attachment references.
+
+Opening or refreshing a Session restores accepted supplements from the active
+Run's queue without consuming them. Each pending message carries its own
+`attachmentRefs`. The client reconciles it with the `turn_supplement` notice
+by supplement ID. Both that notice and an ordinary `userText` block carry
+`attachmentRefs` when files are present. A supplement never inherits the
+initial message's attachments.
 
 ## Live delivery
 

@@ -7,6 +7,7 @@ type Scope = { userId: string; workspaceId: string; command: Command };
 export type OperationReceipt = { operationId: string; command: Command; status: "accepted"; sessionId: string; agentRunId: string | null; turnId: string | null };
 type Receipt = OperationReceipt;
 export type OperationSubmissionHooks = {
+  operationId?: string;
   shouldDispatch?: () => boolean;
   onOperationId?: (operationId: string) => void;
   onDispatch?: () => void;
@@ -119,6 +120,7 @@ export class OperationClient {
     const fingerprint = await digest(new TextEncoder().encode(JSON.stringify(canonical({ path, input, uploads, assetIds }))).buffer);
     if (hooks.shouldDispatch?.() === false) throw new Error("operation_dispatch_stopped");
     let item = this.pending();
+    if (item && hooks.operationId && item.operationId !== hooks.operationId) throw new Error("operation_pending_input_changed");
     const previouslyPending = item !== null;
     if (item) hooks.onOperationId?.(item.operationId);
     const replacing = item !== null && item.fingerprint !== fingerprint && replaceUnconfirmedInput && item.receipt === null && this.scope.command === "submitMessage";
@@ -142,7 +144,7 @@ export class OperationClient {
         item = { ...item, fingerprint, inputChanged: true };
       }
     } else {
-      item = { operationId: crypto.randomUUID(), fingerprint, assetIds: [...assetIds], inputChanged: false, receipt: null };
+      item = { operationId: hooks.operationId ?? crypto.randomUUID(), fingerprint, assetIds: [...assetIds], inputChanged: false, receipt: null };
       // Storage failure stops the request before the server can accept it.
       this.save(item);
       hooks.onOperationId?.(item.operationId);

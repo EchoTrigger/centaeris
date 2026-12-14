@@ -5,6 +5,12 @@
         {
           "additionalProperties": false,
           "properties": {
+            "attachmentRefs": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
             "content": {
               "$ref": "#/$defs/TranscriptTextContentV1"
             },
@@ -122,6 +128,12 @@
         {
           "additionalProperties": false,
           "properties": {
+            "attachmentRefs": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
             "content": {
               "$ref": "#/$defs/TranscriptTextContentV1"
             },

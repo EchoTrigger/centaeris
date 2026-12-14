@@ -152,6 +152,8 @@ pub enum TranscriptBlockStatusV1 {
 pub enum TranscriptBlockBodyV1 {
     UserText {
         content: TranscriptTextContentV1,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        attachment_refs: Vec<String>,
     },
     AssistantText {
         content: TranscriptTextContentV1,
@@ -172,6 +174,8 @@ pub enum TranscriptBlockBodyV1 {
     },
     Notice {
         notice_type: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        attachment_refs: Vec<String>,
         content: TranscriptTextContentV1,
         status: TranscriptBlockStatusV1,
     },
@@ -180,7 +184,7 @@ pub enum TranscriptBlockBodyV1 {
 impl TranscriptBlockBodyV1 {
     pub fn inline_content_bytes(&self) -> usize {
         match self {
-            Self::UserText { content }
+            Self::UserText { content, .. }
             | Self::AssistantText { content, .. }
             | Self::Reasoning { content, .. }
             | Self::Notice { content, .. } => content.inline_content_bytes(),
@@ -291,17 +295,39 @@ impl TranscriptBlockV1 {
             }
             TranscriptBlockBodyV1::Notice {
                 notice_type,
+                attachment_refs,
                 content,
                 ..
             } => {
                 require_identifier(notice_type, "transcript noticeType")?;
+                if notice_type != "turn_supplement" && !attachment_refs.is_empty() {
+                    return Err("unexpected transcript notice attachments".into());
+                }
+                validate_attachment_refs(attachment_refs)?;
                 content.validate()?;
             }
-            TranscriptBlockBodyV1::UserText { content }
-            | TranscriptBlockBodyV1::AssistantText { content, .. } => content.validate()?,
+            TranscriptBlockBodyV1::UserText {
+                content,
+                attachment_refs,
+            } => {
+                validate_attachment_refs(attachment_refs)?;
+                content.validate()?;
+            }
+            TranscriptBlockBodyV1::AssistantText { content, .. } => content.validate()?,
         }
         Ok(())
     }
+}
+
+fn validate_attachment_refs(refs: &[String]) -> Result<(), String> {
+    let mut seen = HashSet::new();
+    for id in refs {
+        require_identifier(id, "transcript attachmentRef")?;
+        if !seen.insert(id) {
+            return Err("duplicate transcript attachmentRef".into());
+        }
+    }
+    Ok(())
 }
 
 impl TranscriptContentRefV1 {

@@ -28,6 +28,29 @@ function page() {
     ] };
 }
 
+test("attachment-only input and pending or restored supplements each render their own files", () => {
+  const store = createTranscriptViewStore();
+  const initial = page();
+  const text = { inlineContent: "", sourceRef: null };
+  const original = { ...initial.blocks[0], body: { kind: "userText", attachmentRefs: ["original.txt"], content: text } };
+  const received = { ...initial.blocks[1], blockId: "message:turn:supplement:photo",
+    body: { kind: "notice", noticeType: "turn_supplement", status: "completed", attachmentRefs: ["photo.png"], content: text } };
+  store.openTail({ ...initial, blocks: [original, received] });
+  render(<TranscriptBlockList store={store} sessionId="session" loadingHistory={false} loadingOlderHistory={false}
+    onLoadOlderHistory={async () => {}} pendingSupplements={[
+      { supplementId: "photo", agentRunId: "run", sessionId: "session", text: "", attachmentRefs: ["photo.png"] },
+      { supplementId: "notes", agentRunId: "run", sessionId: "session", text: "Read this", attachmentRefs: ["notes.txt"] },
+    ]}
+    renderUserAttachments={(_, message) => message?.attachmentRefs?.map(ref => <span key={ref}>{ref}</span>)} />);
+  expect(screen.getAllByText("original.txt")).toHaveLength(1);
+  expect(screen.getAllByText("photo.png")).toHaveLength(1);
+  expect(screen.getAllByText("chat.steer")).toHaveLength(2);
+  const block = (id: string) => within(document.querySelector<HTMLElement>(`[data-block-id="${id}"]`)!);
+  expect(block("message:turn:supplement:photo").getByText("photo.png")).toBeTruthy();
+  expect(block("pending:supplement:notes").getByText("notes.txt")).toBeTruthy();
+  expect(block("pending:supplement:notes").getByText("Read this")).toBeTruthy();
+});
+
 test("pending history reserves the conversation without substituting loading or empty text", () => {
   const store = createTranscriptViewStore();
   const props = { store, sessionId: "session", loadingHistory: true, loadingOlderHistory: false,
@@ -41,7 +64,7 @@ test("pending history reserves the conversation without substituting loading or 
   expect(screen.getByText("Authoritative empty conversation")).toBeTruthy();
 });
 
-test("a stage hit expands its process, highlights only the hit block and pauses latest reading", async () => {
+test("an inline stage hit highlights only the hit block and pauses latest reading", async () => {
   const store = createTranscriptViewStore();
   store.openTail(page());
   const reading = vi.fn();
@@ -54,8 +77,7 @@ test("a stage hit expands its process, highlights only the hit block and pauses 
   expect(within(target).getAllByText("权限", { selector: "mark" })).toHaveLength(3);
   expect(within(target).getByRole("link", { name: "权限说明" }).getAttribute("href")).toBe("/help");
   expect(view.container.querySelector('[data-block-id="answer"] mark')).toBeNull();
-  const disclosure = screen.getByRole("button", { expanded: true });
-  expect(disclosure).toBeTruthy();
+  expect(screen.queryByRole("button", { expanded: true })).toBeNull();
   expect(reading.mock.calls.every(([, latest]) => latest === false)).toBe(true);
   screen.getByRole("button", { name: "virtualAgentRunList.jumpToLatest" }).focus();
   const retried = createTranscriptViewStore();

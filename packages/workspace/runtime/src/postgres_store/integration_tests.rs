@@ -1,5 +1,6 @@
 mod execution_capacity_tests;
 mod session_history_tests;
+mod supplement_inputs;
 use centaeris_core::runtime::contracts::{CheckpointRecord, EventVisibility, RuntimeEvent};
 use centaeris_core::session::external_context::{
     ExternalContextObject, ExternalContextObjectLink, ExternalContextStorePort,
@@ -846,6 +847,7 @@ fn postgres_transcript_purge_rejects_projection_from_previously_read_content() {
                         ordinal: 0,
                     },
                     body: TranscriptBlockBodyV1::UserText {
+                        attachment_refs: Vec::new(),
                         content: TranscriptTextContentV1::inline(content),
                     },
                 },
@@ -951,6 +953,7 @@ fn transcript_patch_budget_patch(sequence: usize, text: String) -> TranscriptPat
                 ordinal: 0,
             },
             body: TranscriptBlockBodyV1::UserText {
+                attachment_refs: Vec::new(),
                 content: TranscriptTextContentV1::inline(text),
             },
         }],

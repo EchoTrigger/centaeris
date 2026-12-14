@@ -13,7 +13,8 @@ from ninja import Router, Status
 from ninja.responses import codes_4xx
 from pydantic import Field, ValidationError, field_validator, model_validator
 
-from app_core.assets import captured_input_fields
+from app_core.assets import captured_input_fields, DeferredInputResolutionError
+from app_core.supplement_inputs import capture_supplement_inputs
 from app_core.app_delegations import require_delegated_session, require_request_delegation
 from app_core.hosted_operations import (
     OPERATION_ID_PATTERN,
@@ -194,7 +195,11 @@ class SessionProjectCreateRequest(StrictSchema):
 
 class AgentRunSupplementRequest(StrictSchema):
     supplement_id: str = Field(min_length=1, max_length=64)
-    message: str = Field(min_length=1)
+    message: str = ""
+    attachment_refs: list[Annotated[str, Field(min_length=1, max_length=64)]] = Field(
+        default_factory=list, max_length=50, json_schema_extra={"uniqueItems": True},
+        description="Session asset IDs already uploaded for this supplement.",
+    )
 
     @field_validator("supplement_id")
     @classmethod
@@ -214,11 +219,21 @@ class AgentRunSupplementRequest(StrictSchema):
     @classmethod
     def validate_message(cls, value: str) -> str:
         value = value.strip()
-        if not value:
-            raise ValueError("turn_supplement_message_required")
+        if "\0" in value:
+            raise ValueError("turn_supplement_message_invalid")
         if len(value.encode()) > 65_536:
             raise ValueError("turn_supplement_message_too_large")
         return value
+
+    @model_validator(mode="after")
+    def validate_input(self):
+        if not self.message and not self.attachment_refs:
+            raise ValueError("turn_supplement_content_required")
+        if len(set(self.attachment_refs)) != len(self.attachment_refs) or any(
+            ref != ref.strip() or not ref.isprintable() for ref in self.attachment_refs
+        ):
+            raise ValueError("invalid_attachment_refs")
+        return self
 
 
 class SessionReadRequest(StrictSchema):
@@ -1329,7 +1344,7 @@ def _accept_session_message(request, workspace, session, payload, prompt, attach
         raise AgentSessionCreationError(error.status, error.code) from error
     if initial_title is not None:
         session.title = initial_title
-    elif session.title == "New chat" and session.titleRevision == 0:
+    elif prompt and session.title == "New chat" and session.titleRevision == 0:
         session.title = prompt[:80]
     session.updatedAt = timezone.now()
     session.save(update_fields=["title", "updatedAt"])
@@ -1354,8 +1369,8 @@ def _schedule_accepted_agent_run(agent_run):
         )
 
 
-MESSAGE_FORM_REQUIRED_FIELDS = ("operationId", "text", "modelConfigRef")
-MESSAGE_FORM_FIELDS = {*MESSAGE_FORM_REQUIRED_FIELDS, "projectId", "thinkingMode", "sourceIds"}
+MESSAGE_FORM_REQUIRED_FIELDS = ("operationId", "modelConfigRef")
+MESSAGE_FORM_FIELDS = {*MESSAGE_FORM_REQUIRED_FIELDS, "text", "projectId", "thinkingMode", "sourceIds"}
 
 
 def _session_message_openapi():
@@ -1398,7 +1413,7 @@ def create_session_message(
     if request_error:
         return Status(400, {"error": request_error})
     prompt = payload.text.strip()
-    if not prompt:
+    if not prompt and not payload.attachment_refs and not uploads:
         return Status(400, {"error": "empty_message"})
     attachment_refs = payload.attachment_refs
     if (
@@ -1599,13 +1614,14 @@ def _parse_session_message_request(request):
             return None, uploads, str(error)
         if (
             any(len(request.POST.getlist(name)) != 1 for name in MESSAGE_FORM_REQUIRED_FIELDS)
+            or len(request.POST.getlist("text")) > 1
             or len(request.POST.getlist("projectId")) > 1
             or len(request.POST.getlist("thinkingMode")) > 1
         ):
             return None, uploads, "message_fields_invalid"
         value = {
             "operationId": request.POST["operationId"],
-            "text": request.POST["text"],
+            "text": request.POST.get("text", ""),
             "modelConfigRef": request.POST["modelConfigRef"],
             "sourceIds": request.POST.getlist("sourceIds"),
         }
@@ -1676,10 +1692,7 @@ def respond_question(request, session_id: str, agent_run_id: str, question_id: s
 @router.post(
     "/sessions/{session_id}/agent-runs/{agent_run_id}/supplements",
     auth=usage_auth("messages:submit"),
-    response={
-        202: AgentRunSupplementResponse,
-        codes_4xx: ErrorResponse,
-    },
+    response={202: AgentRunSupplementResponse} | COMMON_ERROR_RESPONSES,
 )
 def supplement_agent_run(
     request,
@@ -1687,6 +1700,7 @@ def supplement_agent_run(
     agent_run_id: str,
     payload: AgentRunSupplementRequest,
 ):
+    """Queue one input for this Run. Acceptance does not confirm model delivery."""
     try:
         agent_run = AgentRun.objects.select_related(
             "authorization", "modelConfig", "session"
@@ -1696,15 +1710,25 @@ def supplement_agent_run(
             status__in={"queued", "running"},
             session__owner=request.user,
             session__purpose="interactive",
+            session__status="active",
+            user=request.user,
         )
     except AgentRun.DoesNotExist:
         return Status(404, {"error": "active_agent_run_not_found"})
     if not agent_run_membership_is_current(agent_run):
         return Status(404, {"error": "active_agent_run_not_found"})
     require_request_delegation(request, "messages:submit", session_id=session_id)
+    if payload.supplement_id == agent_run.id:
+        return Status(400, {"error": "turn_supplement_id_invalid"})
     try:
-        result = request_agent_run_supplement(agent_run, payload.supplement_id, payload.message)
+        attachments = capture_supplement_inputs(agent_run, payload.attachment_refs)
+    except (DeferredInputResolutionError, ValueError, OSError):
+        return Status(400, {"error": "invalid_attachment_refs"})
+    try:
+        result = request_agent_run_supplement(agent_run, payload.supplement_id, payload.message, attachments)
     except ValueError as error:
+        if str(error) == "turn_supplement_attachment_invalid":
+            return Status(400, {"error": "invalid_attachment_refs"})
         return Status(409, {"error": str(error)})
     except RuntimeError:
         logger.exception(

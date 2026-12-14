@@ -145,13 +145,13 @@ Session. `Stream` says whether the record is projected into AgentRun replay.
 | `type` | Run identity | Stream | Exact payload fields |
 | --- | --- | --- | --- |
 | `session_meta` | none | no | `recordId`, `title`, `cwd`, `sessionKind`, `parentSessionId`, `runtimeJobId`, `sortOrder`, `isPinned`, `isUnread` |
-| `agent_run_started` | turn + run | yes | `userObjective` |
+| `agent_run_started` | turn + run | yes | `userObjective` preserves the accepted prompt, including empty text for attachment-only input |
 | `agent_run_execution_started` | turn + run | no | `executionId`, `authorizationDigest`, `recoveredFromCheckpointId` |
 | `agent_run_execution_ended` | turn + run | no | `executionId`, `outcome`, `reasonCode`, `retryable`, `lastCheckpointId`, `indeterminateToolCallIds` |
 | `agent_run_recovery_attempted` | turn + run | no | `attempt`, `checkpointId` |
 | `user_message` | turn + run | yes | `messageId`, `text`, `attachments` |
 | `host_event_input` | turn + run | no | `inputId`, `messageId`, `source`, `content` |
-| `turn_supplement` | turn + run | yes | `supplementId`, `messageId`, `message` |
+| `turn_supplement` | turn + run | yes | `supplementId`, `messageId`, `message`, optional `attachments` |
 | `assistant_message` | turn + run | yes | `messageId`, `modelMarkdown`, `artifactRefs`, `status` |
 | `tool_call` | turn + run | yes | `callId`, `toolName`, `toolContractDigest`, `providerId`, `normalizedInput`, `displayTarget` |
 | `tool_result` | turn + run | yes | `callId`, `toolName`, `resultState`, `modelContent`, `fullOutputPath`, `outputStartByte`, `outputByteLength`, `outputComplete`, `summary`, `operations`, `modelInputImages`, `latencyMs` |

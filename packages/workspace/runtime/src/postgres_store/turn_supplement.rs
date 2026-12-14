@@ -1,25 +1,50 @@
 use postgres::{GenericClient, Row, Transaction};
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 
 use centaeris_core::session::reliability::{
     agent_run_lifecycle_job_id, AGENT_RUN_LIFECYCLE_JOB_KIND,
 };
 use centaeris_core::session::supplement::{
-    turn_supplement_message_digest, validate_turn_supplement_id, validate_turn_supplement_message,
-    AcknowledgeTurnSupplementsRequest, ClaimTurnSupplementsRequest,
-    CloseTurnSupplementQueueRequest, DurableTurnSupplement, EnqueueTurnSupplementDisposition,
-    EnqueueTurnSupplementRequest, EnqueueTurnSupplementResult, TurnSupplementStoreError,
-    TurnSupplementStorePort, MAX_PENDING_TURN_SUPPLEMENTS,
+    turn_supplement_message_digest, validate_turn_supplement_id, AcknowledgeTurnSupplementsRequest,
+    ClaimTurnSupplementsRequest, CloseTurnSupplementQueueRequest, DurableTurnSupplement,
+    EnqueueTurnSupplementDisposition, EnqueueTurnSupplementRequest, EnqueueTurnSupplementResult,
+    TurnSupplementStoreError, TurnSupplementStorePort, TurnSupplementValidationError,
+    MAX_PENDING_TURN_SUPPLEMENTS,
 };
 
 use super::PostgresRuntimeStore;
+use crate::agent_run_authorization::MAX_DECLARED_INPUTS;
+use crate::contract::validate_supplement_content;
+use crate::product_inputs::DeclaredInput;
 
-impl TurnSupplementStorePort for PostgresRuntimeStore {
-    fn enqueue_turn_supplement(
+impl PostgresRuntimeStore {
+    pub(crate) fn supplement_inputs(
+        &self,
+        agent_run_id: &str,
+        session_id: &str,
+        authorization_digest: &str,
+    ) -> Result<Vec<DeclaredInput>, String> {
+        self.with_client(|client| {
+            load_supplement_inputs(client, agent_run_id, session_id, authorization_digest)
+        })
+    }
+
+    pub(crate) fn enqueue_with_attachments(
         &self,
         mut request: EnqueueTurnSupplementRequest,
+        attachments: &[DeclaredInput],
+        initial_inputs: &[DeclaredInput],
+        byte_limit: u64,
     ) -> Result<EnqueueTurnSupplementResult, TurnSupplementStoreError> {
-        request.message = validate_turn_supplement_message(request.message.as_str())?;
+        // The initial user input reserves the run ID in Core's uptake history.
+        if request.supplement_id == request.agent_run_id {
+            return Err(TurnSupplementValidationError::IdInvalid.into());
+        }
+        request.message = request.message.trim().to_owned();
+        let metadata = validate_supplement_content(&request.message, attachments)?;
         validate_turn_supplement_id(request.supplement_id.as_str())?;
+        let message_digest = supplement_digest(&request.message, attachments)?;
         validate_common_identity(
             &request.agent_run_id,
             &request.lifecycle_job_id,
@@ -58,7 +83,6 @@ impl TurnSupplementStorePort for PostgresRuntimeStore {
                 }
                 None => (0, 1, true, Vec::new(), std::collections::BTreeMap::new()),
             };
-            let message_digest = turn_supplement_message_digest(request.message.as_str());
             if let Some(existing_digest) = dedupe.get(request.supplement_id.as_str()) {
                 if existing_digest != &message_digest {
                     return Err(TurnSupplementStoreError::IdempotencyConflict);
@@ -82,6 +106,7 @@ impl TurnSupplementStorePort for PostgresRuntimeStore {
                 supplement_id: request.supplement_id.clone(),
                 sequence: next_sequence,
                 message: request.message.clone(),
+                attachments: metadata,
                 created_at_ms: request.created_at_ms,
                 claim_token: None,
                 claim_lease_owner: None,
@@ -104,6 +129,9 @@ impl TurnSupplementStorePort for PostgresRuntimeStore {
                     return Err(TurnSupplementStoreError::QueueCasConflict);
                 }
             }
+            if !attachments.is_empty() {
+                bind_supplement_inputs(&mut tx, &request, initial_inputs, attachments, byte_limit)?;
+            }
             tx.execute(
                 "UPDATE runtime_jobs SET run_at_ms=LEAST(run_at_ms,$1),updated_at_ms=$1 WHERE job_id=$2 AND status='queued' AND NOT EXISTS(SELECT 1 FROM checkpoints WHERE session_id=$3 AND done_reason IN('approval','question','runtime_job'))",
                 &[&request.created_at_ms, &request.lifecycle_job_id, &request.session_id],
@@ -117,6 +145,93 @@ impl TurnSupplementStorePort for PostgresRuntimeStore {
                 revision: next_revision,
             })
         })
+    }
+}
+
+fn supplement_digest(message: &str, attachments: &[DeclaredInput]) -> Result<String, String> {
+    if attachments.is_empty() {
+        return Ok(turn_supplement_message_digest(message));
+    }
+    let mut sorted: Vec<_> = attachments.iter().collect();
+    sorted.sort_unstable_by_key(|input| &input.input_ref);
+    let body = serde_json::to_vec(&(message, sorted)).map_err(|error| error.to_string())?;
+    Ok(format!("attachments.v1:sha256:{:x}", Sha256::digest(body)))
+}
+
+fn load_supplement_inputs(
+    client: &mut impl GenericClient,
+    agent_run_id: &str,
+    session_id: &str,
+    authorization_digest: &str,
+) -> Result<Vec<DeclaredInput>, String> {
+    let rows = client
+        .query(
+            "SELECT i.declared_json FROM runtime_turn_supplement_inputs i
+         JOIN runtime_turn_supplement_queues q USING (agent_run_id)
+         WHERE i.agent_run_id=$1 AND q.session_id=$2 AND q.authorization_digest=$3
+         ORDER BY i.input_ref COLLATE \"C\"",
+            &[&agent_run_id, &session_id, &authorization_digest],
+        )
+        .map_err(|error| format!("load supplement inputs failed: {error}"))?;
+    rows.iter()
+        .map(|row| {
+            let declaration: DeclaredInput = serde_json::from_str(row.get::<_, &str>(0))
+                .map_err(|error| format!("decode supplement input failed: {error}"))?;
+            declaration.validate()?;
+            Ok(declaration)
+        })
+        .collect()
+}
+
+fn bind_supplement_inputs(
+    tx: &mut Transaction<'_>,
+    request: &EnqueueTurnSupplementRequest,
+    initial_inputs: &[DeclaredInput],
+    attachments: &[DeclaredInput],
+    byte_limit: u64,
+) -> Result<(), TurnSupplementStoreError> {
+    // The lifecycle job and queue rows are locked for this entire transaction.
+    let admitted = load_supplement_inputs(
+        tx,
+        &request.agent_run_id,
+        &request.session_id,
+        &request.authorization_digest,
+    )?;
+    let mut all = BTreeMap::new();
+    for input in initial_inputs.iter().chain(&admitted).chain(attachments) {
+        if let Some(previous) = all.insert(&input.input_ref, input) {
+            if previous != input {
+                return Err(TurnSupplementStoreError::IdempotencyConflict);
+            }
+        }
+    }
+    if all.len() > MAX_DECLARED_INPUTS
+        || all
+            .values()
+            .try_fold(0u64, |total, input| total.checked_add(input.size_bytes))
+            .is_none_or(|total| total > byte_limit)
+    {
+        return Err(TurnSupplementValidationError::AttachmentInvalid.into());
+    }
+    for input in attachments {
+        if admitted.contains(input) {
+            continue;
+        }
+        let json = serde_json::to_string(input).map_err(|error| error.to_string())?;
+        tx.execute(
+            "INSERT INTO runtime_turn_supplement_inputs(agent_run_id,input_ref,declared_json) VALUES($1,$2,$3)",
+            &[&request.agent_run_id, &input.input_ref, &json],
+        ).map_err(|error| format!("bind supplement input failed: {error}"))?;
+    }
+    Ok(())
+}
+
+impl TurnSupplementStorePort for PostgresRuntimeStore {
+    fn enqueue_turn_supplement(
+        &self,
+        request: EnqueueTurnSupplementRequest,
+    ) -> Result<EnqueueTurnSupplementResult, TurnSupplementStoreError> {
+        self.enqueue_with_attachments(request, &[], &[], 0)
     }
 
     fn claim_turn_supplements(
@@ -408,6 +523,15 @@ pub(crate) fn validate_active_job<C: GenericClient>(
     lease: Option<(&str, i64)>,
     reject_cancelled: bool,
 ) -> Result<(), TurnSupplementStoreError> {
+    // Cancellation takes this same lock before publishing its event. Check the
+    // event after the lock, including when the first supplement has no queue yet.
+    let row = client
+        .query_opt(
+            "SELECT job_kind,status,session_id,payload_ref,idempotency_key,lease_owner,lease_expires_at_ms FROM runtime_jobs WHERE job_id=$1 FOR UPDATE",
+            &[&job_id],
+        )
+        .map_err(|error| format!("load Postgres turn supplement lifecycle job failed: {error}"))?
+        .ok_or(TurnSupplementStoreError::AgentRunNotActive)?;
     if reject_cancelled {
         let cancelled = client
             .query_one(
@@ -420,13 +544,6 @@ pub(crate) fn validate_active_job<C: GenericClient>(
             return Err(TurnSupplementStoreError::AdmissionClosed);
         }
     }
-    let row = client
-        .query_opt(
-            "SELECT job_kind,status,session_id,payload_ref,idempotency_key,lease_owner,lease_expires_at_ms FROM runtime_jobs WHERE job_id=$1 FOR UPDATE",
-            &[&job_id],
-        )
-        .map_err(|error| format!("load Postgres turn supplement lifecycle job failed: {error}"))?
-        .ok_or(TurnSupplementStoreError::AgentRunNotActive)?;
     let status = row.get::<_, String>(1);
     if row.get::<_, String>(0) != AGENT_RUN_LIFECYCLE_JOB_KIND
         || !matches!(status.as_str(), "queued" | "leased" | "running")

@@ -770,6 +770,7 @@ impl TurnControl {
                     supplement_id: supplement.supplement_id.clone(),
                     sequence: 0,
                     message: supplement.message.clone(),
+                    attachments: supplement.attachments.clone(),
                     created_at_ms: supplement.created_at_ms,
                     claim_token: None,
                     claim_lease_owner: None,

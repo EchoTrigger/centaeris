@@ -19,10 +19,11 @@ import {
   type Ref,
 } from "react";
 import { useTranscriptTurnMetadata } from "./useTranscriptTurnMetadata";
-import { WorkProgress, type WorkProgressSegment } from "./WorkProgress";
+import { TranscriptQueuedMessage } from "./TranscriptQueuedMessage";
 import { TranscriptSupplement } from "./TranscriptSupplement";
 import { FileLinkCard } from "./FileLinkCard";
 import { TranscriptActivity, type TranscriptActivityState } from "./TranscriptActivity";
+import type { QueuedMessage } from "../shell/workspaceChatState";
 import { groupTranscriptTurns, hasCommittedPendingMessage, hasCommittedSupplement, shouldLoadEarlier, shouldReleaseLoadedHistory, type PendingTranscriptMessage, type PendingSupplement } from "./transcriptTurns";
 import { ChevronDown } from "lucide-react";
 import { useTranslation } from "../i18n";
@@ -46,6 +47,15 @@ type Props = Readonly<{
   emptyState?: ReactNode;
   pendingUserMessage?: PendingTranscriptMessage | null;
   pendingSupplements?: readonly PendingSupplement[];
+  queuedMessages?: readonly QueuedMessage[];
+  renderUserAttachments?(agentRunId?: string | null, message?: { attachmentRefs?: readonly string[]; localAttachments?: readonly File[] }): ReactNode;
+  queueBusy?: boolean;
+  queueCanSendNow?: boolean;
+  queueCanContinue?: boolean;
+  queueRunId?: string;
+  onSendQueuedNow?(item: QueuedMessage): void;
+  onContinueQueued?(item: QueuedMessage): void;
+  onRemoveQueued?(id: string): void;
   submissionRejected?: boolean;
   historyMemoryPressure?: boolean;
   onReleaseLoadedHistory?(): void;
@@ -84,34 +94,34 @@ function innerCanScroll(target: EventTarget | null, outer: HTMLElement | null, d
 }
 
 type TranscriptListEntry =
-  | Readonly<{ kind: "block"; blockId: string }>
-  | Readonly<{ kind: "tool"; blockIds: string[] }>;
+  | Readonly<{ kind: "block"; blockId: string; attachmentRefs?: readonly string[] }>
+  | Readonly<{ kind: "tool"; blockIds: string[]; anchor: string | null }>;
 
-// Consecutive tool blocks share one card, mirroring how the desktop host
-// groups consecutive tool tasks.
-function groupTranscriptBlocks(
-  store: TranscriptViewStore,
-  blockIds: readonly string[],
-): TranscriptListEntry[] {
+function groupTranscriptBlocks(store: TranscriptViewStore, blockIds: readonly string[], active: boolean): TranscriptListEntry[] {
   const entries: TranscriptListEntry[] = [];
   let pendingTools: string[] = [];
+  let anchor: string | null = null;
   const flushTools = () => {
-    if (pendingTools.length > 0) {
-      entries.push({ kind: "tool", blockIds: pendingTools });
+    if (pendingTools.length) {
+      entries.push({ kind: "tool", blockIds: pendingTools, anchor });
       pendingTools = [];
     }
   };
   for (const blockId of blockIds) {
-    const block = store.getBlockSnapshot(blockId);
-    const body = block?.body as { kind?: unknown } | undefined;
-    if (body && body.kind === "tool") {
+    const body = store.getBlockSnapshot(blockId)?.body;
+    if (!body || body.kind === "reasoning") continue;
+    if (body.kind === "tool") {
       pendingTools.push(blockId);
       continue;
     }
     flushTools();
-    entries.push({ kind: "block", blockId });
+    const attachmentRefs = body.noticeType === "turn_supplement" && Array.isArray(body.attachmentRefs)
+      ? body.attachmentRefs : undefined;
+    entries.push({ kind: "block", blockId, attachmentRefs });
+    anchor = blockId;
   }
   flushTools();
+  if (active && entries.at(-1)?.kind !== "tool") entries.push({ kind: "tool", blockIds: [], anchor });
   return entries;
 }
 
@@ -128,6 +138,15 @@ export const TranscriptBlockList = memo(function TranscriptBlockList({
   emptyState,
   pendingUserMessage,
   pendingSupplements = [],
+  queuedMessages = [],
+  renderUserAttachments,
+  queueBusy = false,
+  queueCanSendNow = false,
+  queueCanContinue = false,
+  queueRunId,
+  onSendQueuedNow,
+  onContinueQueued,
+  onRemoveQueued,
   submissionRejected = false,
   historyMemoryPressure: reportedMemoryPressure = false,
   onReleaseLoadedHistory,
@@ -220,9 +239,10 @@ export const TranscriptBlockList = memo(function TranscriptBlockList({
   const pendingTerminal = pendingUserMessage?.status === "completed" || pendingUserMessage?.status === "failed" || pendingUserMessage?.status === "cancelled";
   const visibleSupplements = pendingSupplements.filter(item => item.sessionId === sessionId
     && !hasCommittedSupplement(item, sessionId, blockIds, store.getBlockSnapshot));
-  const renderedTurns = pendingVisible
-    ? [...turns, { id: "pending:user", userBlockId: null, processIds: [], answerIds: [] }]
-    : turns;
+  const renderedTurns = [...turns,
+    ...(pendingVisible ? [{ id: "pending:user", userBlockId: null, processIds: [], answerIds: [] }] : []),
+    ...queuedMessages.filter(item => item.id !== pendingUserMessage?.queueId).map(queued => ({ queued })),
+  ];
 
   const applyTailPadding = useCallback(() => {
     if (spacerRef.current) spacerRef.current.style.height = `${Math.max(controllerPaddingRef.current, readingPaddingRef.current)}px`;
@@ -325,7 +345,8 @@ export const TranscriptBlockList = memo(function TranscriptBlockList({
     },
   }), [getController, restoreReadingAnchor]);
   const pendingStartedAt = pendingUserMessage?.startedAtMs;
-  const pendingTurnKey = pendingStartedAt === undefined ? null : `pending:${pendingStartedAt}`;
+  const pendingQueueId = pendingUserMessage?.queueId;
+  const pendingTurnKey = pendingStartedAt === undefined ? null : pendingQueueId ?? `pending:${pendingStartedAt}`;
   const pendingRunKey = pendingUserMessage?.agentRunId && pendingUserMessage.sessionId
     ? `${pendingUserMessage.sessionId}:${pendingUserMessage.agentRunId}` : null;
 
@@ -363,14 +384,16 @@ export const TranscriptBlockList = memo(function TranscriptBlockList({
   useLayoutEffect(() => {
     if (pendingStartedAt !== undefined && lastSentRef.current !== pendingStartedAt) {
       lastSentRef.current = pendingStartedAt;
-      pendingAnchorRef.current = { userId: lastUserId };
-      getController().anchor();
+      if (!pendingQueueId || followingLatestRef.current) {
+        pendingAnchorRef.current = { userId: lastUserId };
+        getController().anchor();
+      }
     } else if (pendingStartedAt === undefined && pendingAnchorRef.current) {
       if (pendingAnchorRef.current.userId === lastUserId) getController().jump();
       else getController().update();
       pendingAnchorRef.current = null;
     }
-  }, [pendingStartedAt, lastUserId, getController]);
+  }, [pendingStartedAt, pendingQueueId, lastUserId, getController]);
 
   // Managed content is published before row/list subscribers render. Capture
   // the old DOM against the new authoritative identity while it is still visible.
@@ -545,10 +568,14 @@ export const TranscriptBlockList = memo(function TranscriptBlockList({
   }
 
   function recordScrollInput() {
-    // A passive wheel handler can run after Chromium already moved the scroll
-    // offset. Keep the last observed/programmatic baseline until scroll arrives.
     userScrollInputRef.current = performance.now();
   }
+
+  const lastTurn = turns.at(-1);
+  const tailEntry = lastTurn && groupTranscriptBlocks(store, lastTurn.processIds, true).at(-1);
+  const activeTailBelowQueue = running && !loadingHistory && !pendingVisible && !lastTurn?.answerIds.length
+    && renderedTurns.some(turn => "queued" in turn)
+    && (!tailEntry || (tailEntry.kind === "tool" && tailEntry.blockIds.length === 0));
 
   return (
     <div className="workspaceAgentRunList">
@@ -624,7 +651,7 @@ export const TranscriptBlockList = memo(function TranscriptBlockList({
         aria-label={t("virtualAgentRunList.conversationMessages")}
         aria-busy={loadingHistory}
       >
-        {!loadingHistory && blockIds.length === 0 && live === null && !pendingVisible ? (emptyState || null) : null}
+        {!loadingHistory && !running && blockIds.length === 0 && live === null && !pendingVisible && !queuedMessages.length ? (emptyState || null) : null}
         {citations.error || partialAnswerCitations.error ? <div role="status" className="workspaceToolOutputStatus">
           {t("appRoute.citationRefreshFailed")}
           <button type="button" onClick={() => {
@@ -637,10 +664,24 @@ export const TranscriptBlockList = memo(function TranscriptBlockList({
             <span>{t("appRoute.unableToLoadEarlierMessagesPleaseTryAgain")}</span>
             <button type="button" disabled={loadingOlderHistory} onClick={() => void requestOlder()}>{t("agentChat.retry")}</button>
           </div> : null}
+          {!loadingHistory && running && !turns.length && !pendingVisible && !activeTailBelowQueue
+            ? <TranscriptActivity activity={activity} startedAtMs={startedAtMs} /> : null}
           {renderedTurns.map((turn, index) => {
+            if ("queued" in turn) {
+              const item = turn.queued;
+              const head = queuedMessages[0]?.id === item.id;
+              return <div className="workspaceTranscriptTurn" key={item.id}>
+                <TranscriptQueuedMessage item={item} attachments={renderUserAttachments?.(null, item)} busy={queueBusy}
+                  canSendNow={head && queueCanSendNow && item.state !== "submitting" && (!item.supplementRunId || item.supplementRunId === queueRunId)}
+                  canContinue={head && queueCanContinue && item.state !== "supplement"}
+                  onSendNow={onSendQueuedNow} onContinue={onContinueQueued} onRemove={onRemoveQueued} />
+              </div>;
+            }
             const isPending = pendingVisible && index === turns.length;
-            const isLast = index === renderedTurns.length - 1;
-            const runId = turn.userBlockId && store.getBlockSnapshot(turn.userBlockId)?.presentation?.agentRunId;
+            const isLast = index === turns.length - (pendingVisible ? 0 : 1);
+            const userBlock = turn.userBlockId ? store.getBlockSnapshot(turn.userBlockId) : null;
+            const runId = userBlock?.presentation?.agentRunId;
+            const refs = userBlock?.body.attachmentRefs;
             const runKey = runId ? `${sessionId}:${runId}` : null;
             const submitted = runKey ? submittedTurnsRef.current.get(runKey) : undefined;
             const rowKey = isPending || (runKey && runKey === pendingRunKey)
@@ -654,35 +695,28 @@ export const TranscriptBlockList = memo(function TranscriptBlockList({
               ? (turn === leadingPartial ? partialAnswerCitations.citations : undefined)
                 ?? citationsForAnswer(store.getBlockSnapshot(answerId), turn.processIds, store.getBlockSnapshot, citations.bindings)
               : [];
-            const hasWork = isPending || submitted !== undefined || (isLast && running) || turnLive !== null || turn.processIds.length > 0
-              || turn.answerIds.length > 0 || time !== undefined;
-            const segments: WorkProgressSegment[] = [];
-            let processIds: string[] = [];
-            const flushProcess = () => {
-              if (!processIds.length) return;
-              segments.push({ key: processIds[0], kind: "process", content: groupTranscriptBlocks(store, processIds).map(entry => entry.kind === "tool"
-                ? <TranscriptToolGroupCard store={store} blockIds={entry.blockIds} toolOperations={toolOperations} citations={citations.bindings} onShowCitation={onShowCitation} runEnded={runEnded} subagents={subagents} onOpenSubagent={onOpenSubagent} key={`tool:${entry.blockIds[0]}`} />
-                : <TranscriptBlockRow store={store} blockId={entry.blockId} searchQuery={entry.blockId === targetBlockId ? targetQuery : undefined} key={entry.blockId} />) });
-              processIds = [];
-            };
-            for (const blockId of turn.processIds) {
-              const body = store.getBlockSnapshot(blockId)?.body;
-              if (body?.kind === "notice" && body.noticeType === "turn_supplement") {
-                flushProcess();
-                segments.push({ key: blockId, kind: "input", content: <TranscriptBlockRow store={store} blockId={blockId} searchQuery={blockId === targetBlockId ? targetQuery : undefined} /> });
-              } else processIds.push(blockId);
-            }
-            flushProcess();
-            if (turnLive?.reasoning?.text) segments.push({ key: "live-reasoning", kind: "process", content: <TranscriptLiveTail live={turnLive} mode="reasoning" /> });
+            const active = Boolean(isLast && (isPending ? !pendingTerminal : running) && !answerId);
+            const entries = groupTranscriptBlocks(store, turn.processIds, active);
+            const turnStart = (isPending || (runKey && runKey === pendingRunKey) ? pendingStartedAt : submitted?.startedAtMs)
+              ?? time?.startedAtMs ?? (isLast ? startedAtMs : undefined);
             return <div className="workspaceTranscriptTurn" data-send-anchor={turn.userBlockId || isPending ? "" : undefined} key={rowKey}>
               {isPending ? <div className="workspaceTranscriptBlock workspaceTranscriptUser" data-block-id="pending:user">
-                <div className="workspaceUserMessage">{pendingUserMessage?.text}</div>
+                {renderUserAttachments?.(runId, pendingUserMessage ?? undefined)}
+                {pendingUserMessage?.text ? <div className="workspaceUserMessage">{pendingUserMessage.text}</div> : null}
                 <div className="workspaceUserMessageMeta workspaceUserMessageMetaPlaceholder" aria-hidden="true" />
-              </div> : turn.userBlockId ? <TranscriptBlockRow store={store} blockId={turn.userBlockId} searchQuery={turn.userBlockId === targetBlockId ? targetQuery : undefined} /> : null}
-              {hasWork ? <WorkProgress key="work" hasProcess={segments.some(segment => segment.kind === "process")} segments={segments} revealKey={turn.processIds.includes(targetBlockId) ? targetBlockId : undefined} running={Boolean(isPending ? !pendingTerminal : isLast && (running || (submitted && !runEnded)))} finalStarted={turn.answerIds.length > 0}
-                response={turnLive ? <TranscriptLiveTail live={turnLive} mode="text" /> : null}
-                startedAtMs={isPending || (runKey && runKey === pendingRunKey) ? pendingStartedAt : submitted?.startedAtMs ?? time?.startedAtMs ?? (isLast ? startedAtMs : undefined)} completedAtMs={isPending ? pendingUserMessage?.completedAtMs : turnCompletedAt}>
-              </WorkProgress> : null}
+              </div> : turn.userBlockId ? <TranscriptBlockRow store={store} blockId={turn.userBlockId}
+                userAttachments={renderUserAttachments?.(runId || null, Array.isArray(refs) ? { attachmentRefs: refs } : undefined)}
+                searchQuery={turn.userBlockId === targetBlockId ? targetQuery : undefined} /> : null}
+              {entries.map((entry, entryIndex) => entry.kind === "block"
+                ? <TranscriptBlockRow store={store} blockId={entry.blockId} searchQuery={entry.blockId === targetBlockId ? targetQuery : undefined} key={entry.blockId}
+                  userAttachments={entry.attachmentRefs?.length ? renderUserAttachments?.(null, entry) : null} />
+                : activeTailBelowQueue && active && entry.blockIds.length === 0 ? null
+                : <TranscriptToolGroupCard store={store} blockIds={entry.blockIds} toolOperations={toolOperations} citations={citations.bindings}
+                  onShowCitation={onShowCitation} runEnded={runEnded} subagents={subagents} onOpenSubagent={onOpenSubagent}
+                  active={active && entryIndex === entries.length - 1} activity={activity} reveal={entry.blockIds.includes(targetBlockId)}
+                  startedAtMs={(entry.anchor ? store.getBlockSnapshot(entry.anchor)?.presentation?.observedAtMs : undefined) ?? turnStart}
+                  key={`group:${entry.anchor ?? "start"}`} />)}
+              {turnLive?.text ? <TranscriptLiveTail live={turnLive} /> : null}
               {turn.answerIds.map((blockId) => <TranscriptBlockRow store={store} blockId={blockId} searchQuery={blockId === targetBlockId ? targetQuery : undefined} key={blockId}
                 answerAttachments={blockId === answerId && showAnswerCitation && answerCitations.length
                   ? <TranscriptAnswerSources citations={answerCitations} onShowCitation={showAnswerCitation} /> : undefined} />)}
@@ -692,10 +726,11 @@ export const TranscriptBlockList = memo(function TranscriptBlockList({
                     onShowArtifact(artifact, { elementId: event.currentTarget.id });
                   } : undefined} />)}
               </div> : null}
-              {isLast && (isPending ? !pendingTerminal : running) ? <TranscriptActivity activity={activity} /> : null}
             </div>;
           })}
-          {visibleSupplements.map(item => <TranscriptSupplement key={item.supplementId} blockId={`pending:supplement:${item.supplementId}`}>{item.text}</TranscriptSupplement>)}
+          {visibleSupplements.map(item => <TranscriptSupplement key={item.supplementId} blockId={`pending:supplement:${item.supplementId}`}
+            attachments={renderUserAttachments?.(null, item)}>{item.text}</TranscriptSupplement>)}
+          {activeTailBelowQueue ? <TranscriptActivity activity={activity} startedAtMs={startedAtMs} /> : null}
           {submissionRejected ? <TranscriptFailureNotice message={t("appRoute.messageNotSent")} /> : null}
         </div>
         <div ref={spacerRef} aria-hidden="true" style={{ height: 0, flexShrink: 0, transitionProperty: "none" }} />

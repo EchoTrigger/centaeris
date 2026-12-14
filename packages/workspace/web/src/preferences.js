@@ -48,7 +48,7 @@ export function readModelThinkingMode(userId, workspaceId, model) {
   } catch {
     // Fall back to the model's initial configuration.
   }
-  return modes.includes(model.thinkingMode) ? model.thinkingMode : "";
+  return modes[0] ?? "";
 }
 
 export function writeModelThinkingMode(userId, workspaceId, model, mode) {

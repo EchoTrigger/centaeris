@@ -26,28 +26,14 @@ test('ordinary streamed answer is visible even when the model has no reasoning',
   expect(screen.queryByText('First streamed answer')).toBeNull();
 });
 
-test('answer streams beside the existing manually controlled reasoning disclosure', async () => {
-  const user = userEvent.setup();
+test('live reasoning never renders or offers a disclosure, with or without an answer', () => {
   const reasoning = { blockId: 'reasoning:request', requestId: 'request', text: 'Reasoning in progress' };
-  render(<TranscriptLiveTail live={{ ...live, reasoning }} />);
-  const disclosure = screen.getByRole('button', { name: 'reasoningBlock.thinking' });
-  expect(disclosure.getAttribute('aria-expanded')).toBe('false');
+  const view = render(<TranscriptLiveTail live={{ ...live, reasoning }} />);
   expect(screen.getByText('First streamed answer')).toBeTruthy();
-  expect(screen.queryByRole('region')).toBeNull();
-  await user.click(disclosure);
-  expect(disclosure.getAttribute('aria-expanded')).toBe('true');
-  expect(screen.getByRole('region').textContent).toContain('Reasoning in progress');
-  expect(screen.getByText('First streamed answer')).toBeTruthy();
-});
-
-test('live answer can occupy the persistent response area while reasoning keeps its disclosure', () => {
-  const reasoning = { blockId: 'reasoning:request', requestId: 'request', text: 'Reasoning in progress' };
-  const view = render(<TranscriptLiveTail live={{ ...live, reasoning }} mode="text" />);
-  expect(screen.getByText('First streamed answer')).toBeTruthy();
+  expect(screen.queryByText(reasoning.text)).toBeNull();
   expect(screen.queryByRole('button')).toBeNull();
-  view.rerender(<TranscriptLiveTail live={{ ...live, reasoning }} mode="reasoning" />);
-  expect(screen.queryByText('First streamed answer')).toBeNull();
-  expect(screen.getByRole('button', { name: 'reasoningBlock.thinking' })).toBeTruthy();
+  view.rerender(<TranscriptLiveTail live={{ ...live, text: '', reasoning }} />);
+  expect(view.container.textContent).toBe('');
 });
 
 
@@ -66,7 +52,7 @@ for (const replacement of ['answer', 'tool-call commentary', 'batched tool-call 
   const blockId = processSummary ? 'notice:process-summary' : 'answer';
   function View() {
     const current = useSyncExternalStore(store.subscribeLive, store.getLiveSnapshot, store.getLiveSnapshot);
-    return <><TranscriptBlockRow store={store} blockId={blockId} /><TranscriptBlockRow store={store} blockId="notice:later-summary" />{current ? <TranscriptLiveTail live={current} mode="text" /> : null}</>;
+    return <><TranscriptBlockRow store={store} blockId={blockId} /><TranscriptBlockRow store={store} blockId="notice:later-summary" />{current ? <TranscriptLiveTail live={current} /> : null}</>;
   }
   render(<View />);
   const once = () => {
@@ -150,7 +136,8 @@ test('each tool opens directly to its command and output while failures stay vis
   }] as const);
   vi.spyOn(registry, 'getSnapshot').mockReturnValue({ version: 1, records: new Map(records) });
   render(<TranscriptToolGroupCard store={store} blockIds={['first', 'second']} toolOperations={registry} />);
-  expect(screen.getAllByRole('button')).toHaveLength(2);
+  expect(screen.queryByRole('button', { name: /echo first/ })).toBeNull();
+  await user.click(screen.getByRole('button', { expanded: false }));
   expect(screen.getByText('transcriptTool.status.failed')).toBeTruthy();
   expect(screen.queryByText('first output')).toBeNull();
   await user.click(screen.getByRole('button', { name: /echo first/ }));

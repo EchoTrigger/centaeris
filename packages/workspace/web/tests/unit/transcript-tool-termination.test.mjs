@@ -17,7 +17,7 @@ function render(status, runEnded) {
   store.openTail({ schema: "transcript.page.v1", sessionId: "session", projectionVersion: "transcript.projection.v1",
     projectionGeneration: "generation", sourceHighWater: "3", blocks: [block(status)], hasOlder: false, olderCursor: null,
     resumeCursors: [{ streamId: "workspace-transcript.v1", cursor: "3" }] });
-  return renderToStaticMarkup(createElement(TranscriptToolGroupCard, { store, blockIds: ["tool"], runEnded }));
+  return renderToStaticMarkup(createElement(TranscriptToolGroupCard, { store, blockIds: ["tool"], runEnded, active: !runEnded && status === "running", reveal: true }));
 }
 test("a terminal Run displays unresolved tool results without claiming they are still running", () => {
   const markup = render("running", true);

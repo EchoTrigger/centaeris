@@ -46,9 +46,9 @@ function CopyCode({ code }: { code: string }) {
   </>;
 }
 
-export const CodeBlock = memo(function CodeBlock({ code, language, streaming }: { code: string; language: string; streaming: boolean }) {
+export const CodeBlock = memo(function CodeBlock({ code, language, streaming, showToolbar = true }: { code: string; language: string; streaming: boolean; showToolbar?: boolean }) {
   const { t } = useTranslation();
-  const isMermaid = language.toLowerCase() === "mermaid";
+  const isMermaid = showToolbar && language.toLowerCase() === "mermaid";
   const [showSource, setShowSource] = useState(false);
   const [syntax, setSyntax] = useState<{ code: string; ranges: readonly SyntaxRange[] } | null>(null);
   useEffect(() => {
@@ -60,6 +60,7 @@ export const CodeBlock = memo(function CodeBlock({ code, language, streaming }: 
     return () => { cancelled = true; };
   }, [code, isMermaid, language, showSource]);
   const plainCode = <pre className="markdownCode"><code data-language={language}><CodeText code={code} ranges={syntax?.code === code ? syntax.ranges : noRanges} /></code></pre>;
+  if (!showToolbar) return plainCode;
   return <section className="markdownCodeBlock">
     <div className="markdownCodeToolbar">
       {isMermaid ? <div className="markdownCodeModes" aria-label={t("markdown.mermaidView")}>

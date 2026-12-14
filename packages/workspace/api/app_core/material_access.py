@@ -65,6 +65,9 @@ def _discovered_input(run, digest, ref, *, include_content):
         result = (resolve_shared_input(run, digest, ref, include_content=include_content)
                   if ref.startswith(SHARED_REF_PREFIX)
                   else resolve_library_input(run, ref, include_content=include_content))
+        if result is None and SessionAssetLink.objects.filter(session_id=run.session_id, pk=ref).exists():
+            resolved, source = input_storage_batch(run, digest)(ref)
+            return resolved, source if include_content else None, _input_owner(run, ref, resolved)
     except DeferredInputResolutionError as error:
         raise KnowledgeError(error.errorCode, 403) from error
     except DeferredInputBindingError as error:

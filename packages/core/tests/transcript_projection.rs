@@ -239,7 +239,7 @@ fn oversized_text_and_tool_summary_project_to_stable_refs_without_stalling_the_p
         .page_at(3, None, TranscriptPagePolicyV1::default())
         .expect("oversized blocks remain pageable");
     assert_eq!(page.blocks.len(), 2);
-    let TranscriptBlockBodyV1::UserText { content } = &page.blocks[0].body else {
+    let TranscriptBlockBodyV1::UserText { content, .. } = &page.blocks[0].body else {
         panic!("first block must be user text")
     };
     assert_eq!(
@@ -623,6 +623,47 @@ fn long_answer_reference_round_trips_exact_markdown_and_rejects_foreign_sources(
     wrong = request;
     wrong.revision = "2".into();
     assert!(transcript_event_content_range(&wrong, &answer.event).is_err());
+}
+
+#[test]
+fn attachment_only_messages_keep_their_own_references_on_replay() {
+    let mut projector =
+        TranscriptProjectorV1::new("session-1".into(), "generation-1".into()).unwrap();
+    for (seq, kind, id, payload, expected) in [
+        (
+            1,
+            "user_message",
+            "first",
+            json!({
+                "messageId":"message:turn-1:user", "text":"",
+                "attachments":[{"inputRef":"original","displayName":"plan.txt","contentType":"text/plain"}]
+            }),
+            json!(["original"]),
+        ),
+        (
+            2,
+            "turn_supplement",
+            "later",
+            json!({
+                "supplementId":"late", "messageId":"message:turn-1:supplement:late", "message":"",
+                "attachments":[
+                    {"inputRef":"photo","displayName":"photo.png","contentType":"image/png"},
+                    {"inputRef":"document","displayName":"plan.txt","contentType":"text/plain"}
+                ]
+            }),
+            json!(["photo", "document"]),
+        ),
+    ] {
+        let event = record(seq, kind, id, payload);
+        let TranscriptProjectionUpdateV1::Patch(patch) =
+            projector.apply(&event, "run-1", id).unwrap()
+        else {
+            panic!("attachment-only input must have a visible block")
+        };
+        let body = serde_json::to_value(&patch.upserts[0].body).unwrap();
+        assert_eq!(body["attachmentRefs"], expected);
+        assert_eq!(body["content"]["inlineContent"], "");
+    }
 }
 
 #[test]

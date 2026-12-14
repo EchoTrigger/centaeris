@@ -1668,7 +1668,7 @@ class ApiVerticalSliceTests(TransactionTestCase):
             },
         )
         supplement.assert_called_once_with(
-            agent_run, "supplement-1", "check the cancellation edge"
+            agent_run, "supplement-1", "check the cancellation edge", []
         )
 
         with patch("app_core.http.workspaces.request_agent_run_supplement") as rejected:
@@ -3548,6 +3548,7 @@ class ApiVerticalSliceTests(TransactionTestCase):
         append_started(run)
         authorization = create_agent_run_authorization(run)
         supplement = {"supplementId": "refresh-steer", "sequence": 1, "message": "直接给结果",
+            "attachments": [{"inputRef": "image-one", "displayName": "one.png", "contentType": "image/png"}],
             "createdAtMs": 3, "claimToken": None, "claimLeaseOwner": None}
         with connection.cursor() as cursor:
             cursor.execute("INSERT INTO runtime.runtime_turn_supplement_queues VALUES("
@@ -3566,7 +3567,8 @@ class ApiVerticalSliceTests(TransactionTestCase):
             {
                 "schema": "workspace.transcript.active_agent_run.v1",
                 "sessionId": session.id,
-                "pendingSupplements": [{"supplementId": "refresh-steer", "message": "直接给结果"}],
+                "pendingSupplements": [{"supplementId": "refresh-steer", "message": "直接给结果",
+                                        "attachmentRefs": ["image-one"]}],
                 "agentRun": {
                     "agentRunId": run.id,
                     "status": "running",

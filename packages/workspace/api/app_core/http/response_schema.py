@@ -827,6 +827,7 @@ class AgentRunSupplementResponse(StrictSchema):
 class PendingTranscriptSupplement(StrictSchema):
     supplement_id: str
     message: str
+    attachment_refs: list[str] = Field(max_length=50, json_schema_extra={"uniqueItems": True})
 
 
 class ActiveTranscriptAgentRun(StrictSchema):

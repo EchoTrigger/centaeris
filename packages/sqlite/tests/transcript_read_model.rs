@@ -96,6 +96,7 @@ fn text_block(block_id: &str, source_sequence: u64, text: &str) -> TranscriptBlo
             ordinal: 0,
         },
         body: TranscriptBlockBodyV1::UserText {
+            attachment_refs: Vec::new(),
             content: TranscriptTextContentV1::inline(text.to_string()),
         },
     }

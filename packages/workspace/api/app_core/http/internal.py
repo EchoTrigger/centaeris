@@ -1112,15 +1112,41 @@ async def read_deferred_input(request):
     prepared = await _prepare_deferred_input_read(request)
     if isinstance(prepared, JsonResponse):
         return prepared
-    resolved_input, storage_key = prepared
-    from app_core.note_content import content_response
-    response = await content_response(
-        storage_key,
-        resolved_input["contentType"],
-        resolved_input["displayName"],
-        as_attachment=False,
-        content_length=resolved_input["sizeBytes"],
-    )
+    resolved_input, storage_key, supplemental = prepared
+    if supplemental:
+        from app_core.supplement_inputs import verified_copy
+        from .storage_stream import StoredObjectUnavailable, stored_file_response
+
+        async def open_verified():
+            spool = await sync_to_async(verified_copy, thread_sensitive=False)(
+                storage_key, resolved_input["sizeBytes"], resolved_input["sha256"],
+            )
+            try:
+                # A slow storage read can race with a source or membership revocation.
+                current = await _prepare_deferred_input_read(request)
+                if isinstance(current, JsonResponse) or current[0] != resolved_input:
+                    raise StoredObjectUnavailable("stored_object_not_available")
+                return spool
+            except BaseException:
+                spool.close()
+                raise
+
+        try:
+            response = await stored_file_response(
+                "", resolved_input["contentType"], resolved_input["displayName"], as_attachment=False,
+                content_length=resolved_input["sizeBytes"], authorized_open=open_verified,
+            )
+        except (DeferredInputResolutionError, OSError):
+            return JsonResponse({"error": "stale_generation"}, status=409)
+    else:
+        from app_core.note_content import content_response
+        response = await content_response(
+            storage_key,
+            resolved_input["contentType"],
+            resolved_input["displayName"],
+            as_attachment=False,
+            content_length=resolved_input["sizeBytes"],
+        )
     if response.status_code == 200:
         response["X-Content-Sha256"] = resolved_input["sha256"]
         response["X-Source-Version"] = resolved_input["sourceVersion"]
@@ -1155,9 +1181,10 @@ def _prepare_deferred_input_read(request):
                 str(body["inputRef"]),
                 str(body["authorizationDigest"]),
             )
+            supplemental = False
             if not any(item["inputRef"] == body["inputRef"] for item in agent_run.authorization.payload["assetRefs"]):
                 from app_core.library_materials import resolve_library_input
-                resolve_library_input(agent_run, str(body["inputRef"]), require_admission=True)
+                supplemental = resolve_library_input(agent_run, str(body["inputRef"]), require_admission=True) is None
             if (
                 resolved_input["sourceVersion"] != body["sourceVersion"]
                 or resolved_input["sha256"] != body["sha256"]
@@ -1169,7 +1196,7 @@ def _prepare_deferred_input_read(request):
         return JsonResponse({"error": error.errorCode}, status=409)
     except (DeferredInputBindingError, ValueError, TypeError):
         return JsonResponse({"error": "deferred_input_read_invalid"}, status=400)
-    return resolved_input, storage_key
+    return resolved_input, storage_key, supplemental
 
 
 @_internal_post("/agent-runs/validate-inputs")

@@ -13,7 +13,7 @@ pub const AGENT_RUN_AUTHORIZATION_SCHEMA: &str = "workspace.agent_run_authorizat
 const AGENT_RUN_AUTHORIZATION_SIGNATURE_DOMAIN: &str = "workspace:agent-run-authorization:v2\0";
 pub const AGENT_RUN_API_AUTHORIZATION_SCHEMA: &str = "workspace.agent_run_authorization.v3";
 const AGENT_RUN_API_AUTHORIZATION_SIGNATURE_DOMAIN: &str = "workspace:agent-run-authorization:v3\0";
-const MAX_DECLARED_INPUTS: usize = 64;
+pub(crate) const MAX_DECLARED_INPUTS: usize = 64;
 
 mod environment_profile;
 pub use environment_profile::EnvironmentProfile;
