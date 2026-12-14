@@ -396,6 +396,33 @@ certification.
 The Docker release gate compares actual built/runtime image IDs and the image's
 embedded device, so an existing stale image cannot satisfy the check.
 
+## Material search
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `MATERIAL_BM25_ENABLED` | `0` | Use BM25 for relevance search. Set `0` for literal search. Compose passes this setting to the API, initialization, and material workers. |
+| `MATERIAL_RERANK_CONFIG` | empty | JSON object keyed by Workspace ID. Compose passes it only to the API. Each entry enables passage scoring for that Workspace and requires BM25. |
+
+An empty or unset value means `{}`. Workspaces without an entry keep BM25
+order. Each entry selects a `providerId` and `model` pair from the Runtime
+catalog's `decisionModels`. The catalog supplies the System One endpoint.
+The Run's chat model can use another provider.
+
+Each entry requires exactly one credential source.
+
+- `credentialProviderId` is the database ID of an active provider in the same Workspace. Its template must match the selected provider. GOAT and OpenCode Go support this option. The API reuses the provider's encrypted credential.
+- `apiKey` supplies a dedicated key for the selected provider. TypeSafe requires this option. Protect the environment file and keep rendered Compose output private.
+
+The following `.env` example uses placeholder IDs and a placeholder key.
+
+```dotenv
+MATERIAL_RERANK_CONFIG='{"workspace-a":{"providerId":"command-code-goat.default","model":"typesafe/jev-1.14.0","credentialProviderId":"provider-test"},"workspace-b":{"providerId":"typesafe.default","model":"jev-1.14.0","apiKey":"replace-with-dedicated-key"}}'
+```
+
+See the [available model IDs](../../reference/ProviderCatalog.md#decision-models)
+and [scoring and disclosure limits](../architecture/PlatformMaterials.md#personal-library-and-shared-source-search)
+before enabling reranking.
+
 ## Docker Engine transport
 
 Runtime container management, exec and archives use one shared local Docker Engine client and

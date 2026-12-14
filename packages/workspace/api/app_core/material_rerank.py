@@ -1,18 +1,20 @@
 """Optional single-pass ranking for a bound Workspace material tool call."""
 
 from dataclasses import dataclass
+from http.client import HTTPException
+import time
 
 from django.conf import settings
 import redis
 
+from .credentials import CredentialDecryptionError, decrypt_credential_secret
 from .material_contract import KnowledgeError, sha256_bytes
 from .material_evidence import _bounded_utf8_prefix
 from .material_identity import canonical_json, representation_id, require_representation_input
-from .models import DerivedRepresentation, MaterialResultSnapshot
-from .model_adapter.common import ModelProviderError, resolve_model_secret
+from .model_adapter.common import release_model_connection
 from .model_adapter.material_relevance import score_passages
-from .runtime_client import has_execution_lease
-from .workspace_resources import models_for_workspace
+from .models import DerivedRepresentation, MaterialResultSnapshot, ProviderCredential
+from .runtime_client import has_execution_lease, request_model_catalog
 
 
 POOL = 50
@@ -20,17 +22,36 @@ PAGE = 8
 SNIPPET_BYTES = 900
 
 
-def _model(run):
-    return models_for_workspace(run.workspace_id).select_related("provider").filter(
-        pk=run.modelConfig_id, provider_id=settings.MATERIAL_RERANK_PROVIDER_ID,
-        provider__enabled=True, provider__archivedAt__isnull=True,
-        provider__apiBase=settings.MATERIAL_RERANK_API_BASE,
-        resolvedApiBase=settings.MATERIAL_RERANK_API_BASE,
-    ).first()
-
-
 def enabled(run):
-    return bool(settings.MATERIAL_RERANK_PROVIDER_ID and _model(run) is not None)
+    return run.workspace_id in settings.MATERIAL_RERANK_CONFIG
+
+
+@dataclass(frozen=True)
+class DecisionRoute:
+    endpoint: str
+    template_id: str | None = None
+    api_base: str | None = None
+
+
+def _route(binding):
+    try:
+        catalog = request_model_catalog(timeout=1.0)
+    except (RuntimeError, OSError, HTTPException, UnicodeError):
+        return None
+    routes = catalog.get("decisionModels")
+    if not isinstance(routes, list):
+        return None
+    route = next((row for row in routes if isinstance(row, dict)
+                  and row.get("providerId") == binding.provider_id and row.get("model") == binding.model), None)
+    if not route or route.get("api") != "systemone" or not isinstance(route.get("endpoint"), str):
+        return None
+    if binding.api_key is not None:
+        return DecisionRoute(route["endpoint"])
+    provider = next((row for row in catalog["providers"] if isinstance(row, dict)
+                     and row.get("providerId") == binding.provider_id), None)
+    if not provider or not provider.get("catalogId") or not provider.get("apiBase"):
+        return None
+    return DecisionRoute(route["endpoint"], provider["catalogId"], provider["apiBase"])
 
 
 def verify_inputs(candidates, attachments, spec_digest):
@@ -82,7 +103,7 @@ class Ordering:
         return {"indices": self.indices, "digest": self.digest, "offset": self.offset + count}
 
 
-def order_window(window, query, resume, refresh):
+def order_window(window, query, resume, refresh, workspace_id):
     """Keep the BM25 tail separate. Only a fresh first page may dispatch."""
     pool = window[:POOL]
     digest = _fingerprint(pool)
@@ -93,34 +114,63 @@ def order_window(window, query, resume, refresh):
             raise KnowledgeError("material_search_refresh_required")
         order = Ordering(**resume)
     else:
-        def check():
-            access, current, call_pk = refresh()
-            run = access.agent_run
-            model = _model(run)
-            if (model is None or run.status != "running" or not has_execution_lease(run, access.authorization_digest)
-                    or _fingerprint(current[:POOL]) != digest):
-                raise KnowledgeError("material_search_refresh_required")
-            return model, call_pk
-
-        def authorize():
-            model, call_pk = check()
-            reserve_dispatch(call_pk)
-            try:
-                secret = resolve_model_secret(model)
-            except ModelProviderError:
-                return None
-            # Provider configuration or a source grant may change during lookup.
-            check()
-            return secret
-
         if len(pool) > 1:
-            scores = score_passages(
-                api_base=settings.MATERIAL_RERANK_API_BASE, model=settings.MATERIAL_RERANK_MODEL,
-                query=query, passages=[_bounded_utf8_prefix(row.boundedText, SNIPPET_BYTES) for row in pool],
-                authorize=authorize,
-            )
-            check()
+            scores = _score(pool, query, refresh, digest, workspace_id)
             if scores is not None:
                 indices.sort(key=scores.__getitem__, reverse=True)
         order = Ordering(indices, digest)
     return [pool[i] for i in order.indices[order.offset:]], order
+
+
+def _score(pool, query, refresh, digest, workspace_id):
+    started_at = time.monotonic()
+    binding = settings.MATERIAL_RERANK_CONFIG[workspace_id]
+    credentials = None
+
+    def check():
+        access, current, call_pk = refresh()
+        run = access.agent_run
+        if (run.workspace_id != workspace_id or run.status != "running"
+                or not has_execution_lease(run, access.authorization_digest)
+                or _fingerprint(current[:POOL]) != digest
+                or (credentials is not None and not credentials.exists())):
+            raise KnowledgeError("material_search_refresh_required")
+        return call_pk
+
+    release_model_connection()
+    route = _route(binding)
+    if route is None:
+        check()
+        return None
+    if binding.credential_provider_id:
+        available = ProviderCredential.objects.filter(
+            provider_id=binding.credential_provider_id, provider__workspace_id=workspace_id,
+            provider__enabled=True, provider__archivedAt__isnull=True,
+            provider__template_id=route.template_id, provider__apiBase=route.api_base,
+        )
+        identity = available.values("pk", "version").first()
+        if not identity:
+            check()
+            return None
+        credentials = available.filter(**identity)
+
+    def authorize():
+        reserve_dispatch(check())
+        secret = binding.api_key
+        if credentials is not None:
+            try:
+                secret = decrypt_credential_secret(credentials.get().encryptedSecret)
+            except ProviderCredential.DoesNotExist:
+                raise KnowledgeError("material_search_refresh_required") from None
+            except CredentialDecryptionError:
+                return None
+        check()
+        return secret
+
+    scores = score_passages(
+        endpoint=route.endpoint, model=binding.model, started_at=started_at,
+        query=query, passages=[_bounded_utf8_prefix(row.boundedText, SNIPPET_BYTES) for row in pool],
+        authorize=authorize,
+    )
+    check()
+    return scores

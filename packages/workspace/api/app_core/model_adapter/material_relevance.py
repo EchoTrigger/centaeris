@@ -120,10 +120,11 @@ def _tokens(usage, key, alternate):
 
 
 def score_passages(
-    *, api_base: str, model: str, query: str, passages: list[str], authorize: Callable[[], str]
+    *, endpoint: str, model: str, query: str, passages: list[str], authorize: Callable[[], str | None],
+    started_at: float | None = None,
 ) -> list[float] | None:
     """Call once from a synchronous worker. Authorization failures must reach the caller."""
-    start = time.monotonic()
+    start = time.monotonic() if started_at is None else started_at
     usage = None
 
     def finish(code, scores=None):
@@ -136,10 +137,10 @@ def score_passages(
         return scores
 
     try:
-        validate_model_endpoint(api_base)
-        if any(c in api_base for c in ("?", "#", "\\")) or not api_base.isprintable():
+        validate_model_endpoint(endpoint)
+        if any(c in endpoint for c in ("?", "#", "\\")) or not endpoint.isprintable():
             raise ValueError
-        url = httpx.URL(api_base.rstrip("/") + "/systemone")
+        url = httpx.URL(endpoint)
         body, refs = _request(model, query, passages)
     except (ValueError, httpx.InvalidURL):
         return finish("invalid_request")

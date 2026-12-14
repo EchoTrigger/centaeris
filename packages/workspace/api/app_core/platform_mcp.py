@@ -113,7 +113,7 @@ async def _call_tool(context, params):
         if trusted is None:
             raise CredentialRejected()
         # A provider wait must not block the shared thread-sensitive MCP executor.
-        external = params.name == "search_materials" and bool(settings.MATERIAL_RERANK_PROVIDER_ID)
+        external = params.name == "search_materials" and bool(settings.MATERIAL_RERANK_CONFIG)
         result = await sync_to_async(_database_call, thread_sensitive=not external)(
             execute_tool, trusted, params.name, arguments)
         return types.CallToolResult(content=[], structuredContent=result)

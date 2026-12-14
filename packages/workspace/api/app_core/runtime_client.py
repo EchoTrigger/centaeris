@@ -59,11 +59,11 @@ def request_execution_profile() -> dict:
     return result
 
 
-def request_model_catalog() -> dict:
+def request_model_catalog(*, timeout: float | None = None) -> dict:
     try:
         result = request_json(
             '/internal/model-catalog',
-            timeout=settings.RUNTIME_START_TIMEOUT_SECONDS,
+            timeout=timeout if timeout is not None else settings.RUNTIME_START_TIMEOUT_SECONDS,
         )
     except (urllib.error.HTTPError, urllib.error.URLError, json.JSONDecodeError) as error:
         raise RuntimeError("workspace_model_catalog_request_failed") from error

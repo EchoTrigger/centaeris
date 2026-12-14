@@ -40,6 +40,17 @@ PREPARED_PROMPT_FIELDS = {"schema", "systemPrompt", "messages", "toolDefinitions
 logger = logging.getLogger(__name__)
 
 
+def release_model_connection():
+    # A caller-owned transaction cannot surrender its connection here.
+    # Inspect an open connection first: get_autocommit() can connect.
+    if (
+        connection.connection is not None
+        and not connection.in_atomic_block
+        and connection.get_autocommit()
+    ):
+        connection.close()
+
+
 def model_database_operation(operation):
     """Finish one ordinary ORM fragment before the model's next external wait."""
     @wraps(operation)
@@ -47,14 +58,7 @@ def model_database_operation(operation):
         try:
             return operation(*args, **kwargs)
         finally:
-            # A caller-owned transaction cannot surrender its connection here.
-            # Inspect an open connection first: get_autocommit() can connect.
-            if (
-                connection.connection is not None
-                and not connection.in_atomic_block
-                and connection.get_autocommit()
-            ):
-                connection.close()
+            release_model_connection()
 
     return call
 

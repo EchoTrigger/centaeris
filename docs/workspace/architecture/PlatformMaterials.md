@@ -154,16 +154,13 @@ Backfill again before re-enabling after new material or a dictionary change.
 
 **Optional passage reranking**
 
-With BM25 enabled, set all three API settings together to opt in.
+[Optional reranking](../reference/Configuration.md#material-search) requires
+BM25. Each Workspace can select a decision model independently of the
+Run's chat model. The API uses the System One endpoint in the Runtime
+catalog and the credential configured for that Workspace. Without a
+configured route, relevance searches keep BM25 order.
 
-| Setting | Meaning |
-|---|---|
-| `MATERIAL_RERANK_PROVIDER_ID` | ID of the enabled provider used by the Run's model in this Workspace. |
-| `MATERIAL_RERANK_API_BASE` | HTTPS base URL. Both the provider and the Run's resolved model endpoint must match it exactly. |
-| `MATERIAL_RERANK_MODEL` | Model that accepts typed `noul` questions at `/systemone`. |
-
-Enabling this option lets the API send the query and up to 50 authorized
-excerpts to the configured provider using its stored credential. Each excerpt
+The API sends the query and up to 50 authorized excerpts. Each excerpt
 contains up to 900 UTF-8 bytes of indexed text. The request uses temporary
 ordinal references. It omits owner, file, Run and citation metadata. Review the
 provider's data handling terms before enabling it for a Workspace.
@@ -181,13 +178,12 @@ An unavailable credential, provider failure, timeout or invalid response
 keeps the original BM25 order. The public `score` remains the BM25 value.
 Use the hit order to read the final ranking.
 
-Each page delivers up to eight hits and up to 900 UTF-8 bytes of canonical
+Each reranked page delivers up to eight hits and up to 900 UTF-8 bytes of canonical
 text per hit. Smaller requested limits still apply. Use `read_material` for
 more context. The signed cursor preserves the initial ordering and resumes
 BM25 after the first 50 hits. Continuing a search does not request more
 scores. Each new query from the Agent can incur another request. There is
-no automatic query expansion. Leave all three settings unset to disable
-reranking.
+no automatic query expansion.
 
 Unprocessed materials are admitted through the existing shared processing tasks
 and Run-owned operation handles, at most 20 materials per preparation page.

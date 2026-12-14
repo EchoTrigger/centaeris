@@ -298,6 +298,33 @@ sys.stdout.write(re.sub(pattern,replace,text))
         gc["volumes"] = [mount for mount in gc["volumes"] if mount["source"] != "workspace-directory"]
         self.assertIn("gc: workspace directory volume differs", validate().stderr)
 
+    def test_material_search_settings_reach_index_writers_and_scope_reranking_to_api(self):
+        routes = {
+            "workspace-a": {
+                "providerId": "command-code-goat.default",
+                "model": "typesafe/jev-1.14.0",
+                "credentialProviderId": "provider-test",
+            },
+            "workspace-b": {
+                "providerId": "typesafe.default",
+                "model": "jev-1.14.0",
+                "apiKey": "synthetic-test-only",
+            },
+        }
+        for overlays in ((), ("docker-compose.prod.yml",)):
+            for flag, expected in ((None, "0"), ("0", "0"), ("1", "1")):
+                with self.subTest(overlays=overlays, flag=flag):
+                    config = json.dumps(routes) if flag == "1" else ""
+                    services = compose_config(
+                        overlays=overlays, MATERIAL_BM25_ENABLED=flag, MATERIAL_RERANK_CONFIG=config,
+                    )["services"]
+                    for name in ("api-init", "api", "material-worker"):
+                        self.assertEqual(services[name]["environment"]["MATERIAL_BM25_ENABLED"], expected)
+                    self.assertEqual(services["api"]["environment"]["MATERIAL_RERANK_CONFIG"], config)
+                    for name, service in services.items():
+                        if name != "api":
+                            self.assertNotIn("MATERIAL_RERANK_CONFIG", service.get("environment", {}), name)
+
     def test_material_delivery_uses_one_persistent_broker_for_all_participants(self):
         services = compose_config()["services"]
         broker = services["material-broker"]

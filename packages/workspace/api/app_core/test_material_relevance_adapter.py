@@ -27,7 +27,7 @@ class PassageScoringTests(TestCase):
     def setUp(self):
         self.authorize = Mock(return_value="private-token")
         self.args = dict(
-            api_base="https://provider.invalid/v1/", model="test-model",
+            endpoint="https://provider.invalid/v1/systemone", model="test-model",
             query="private-query", passages=["private-text"], authorize=self.authorize,
         )
         self.connection = Mock(connection=object(), in_atomic_block=False)
@@ -96,7 +96,7 @@ class PassageScoringTests(TestCase):
             "https://provider.invalid:65536", "https://provider.invalid\\other",
         ):
             with self.subTest(url=url):
-                self.assertIsNone(self.score(api_base=url))
+                self.assertIsNone(self.score(endpoint=url))
         self.assertIsNone(self.score(model=" "))
         self.assertIsNone(self.score(passages=[]))
         self.assertIsNone(self.score(passages=["x"] * 51))

@@ -419,7 +419,9 @@ def search_library_materials(access, refresh=None, /, *, query=None, scope=None,
                     # Resume the ordinary keyset at the original pool boundary.
                     if len(window) > material_rerank.POOL:
                         tail = window[material_rerank.POOL - 1]
-                    window, ordering = material_rerank.order_window(window, search.query, resume, revalidate)
+                    window, ordering = material_rerank.order_window(
+                        window, search.query, resume, revalidate, access.agent_run.workspace_id,
+                    )
             else:
                 window = _lexical_window(searchable, search, after)
             result = _ranked_page(access, sources, window, search, selection, authorization, as_of, result, revision,
