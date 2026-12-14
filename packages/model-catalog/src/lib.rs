@@ -10,6 +10,25 @@ pub const MODEL_CATALOG_SCHEMA: &str = "centaeris.model_catalog.v1";
 pub struct ModelCatalog {
     pub schema: String,
     pub providers: Vec<ModelProviderDefinition>,
+    pub decision_models: Vec<DecisionModelDefinition>,
+}
+
+/// A typed decision route. Its endpoint can differ from the provider's chat API.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DecisionModelDefinition {
+    pub provider_id: String,
+    pub model: String,
+    pub display_name: String,
+    pub api: DecisionApi,
+    pub endpoint: String,
+    pub credential_env: String,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub enum DecisionApi {
+    #[serde(rename = "systemone")]
+    SystemOne,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -117,6 +136,26 @@ pub fn logo_svg(logo_id: &str) -> Option<&'static str> {
 mod tests {
     use super::*;
     use std::collections::HashSet;
+
+    #[test]
+    fn decision_routes_are_distinct_from_chat_models() {
+        let catalog = model_catalog();
+        let mut ids = HashSet::new();
+        for route in &catalog.decision_models {
+            assert!(ids.insert((&route.provider_id, &route.model)));
+            assert!(route.endpoint.starts_with("https://"));
+            assert!(route.endpoint.ends_with("/systemone"));
+            assert!(!route.display_name.is_empty());
+            if let Some(provider) = catalog
+                .providers
+                .iter()
+                .find(|p| p.provider_id == route.provider_id)
+            {
+                assert_eq!(route.credential_env, provider.credential.env);
+                assert!(provider.models.iter().all(|m| m.model != route.model));
+            }
+        }
+    }
 
     #[test]
     fn catalog_identity_and_routes_are_unique_and_bounded() {

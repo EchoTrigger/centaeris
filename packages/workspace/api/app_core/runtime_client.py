@@ -76,9 +76,8 @@ def request_model_catalog() -> dict:
     catalog = result["catalog"]
     if (
         not isinstance(catalog, dict)
-        or set(catalog) != {"schema", "providers"}
-        or catalog["schema"] != "centaeris.model_catalog.v1"
-        or not isinstance(catalog["providers"], list)
+        or catalog.get("schema") != "centaeris.model_catalog.v1"
+        or not isinstance(catalog.get("providers"), list)
     ):
         raise RuntimeError("workspace_model_catalog_response_invalid")
     return catalog

@@ -90,21 +90,42 @@ struct TypedModelConfig {
 
 impl TypedModelConfig {
     fn from_env() -> Result<Self, RuntimeHostError> {
+        Self::from_settings(|name| std::env::var(name).ok())
+    }
+
+    fn from_settings(get: impl Fn(&str) -> Option<String>) -> Result<Self, RuntimeHostError> {
         let required = |name: &str| {
-            std::env::var(name)
-                .ok()
-                .filter(|s| !s.trim().is_empty())
-                .ok_or_else(|| {
-                    RuntimeHostError::new(
-                        "typed_model_not_configured",
-                        format!("{name} is required for the dedicated typed-model process"),
-                    )
-                })
+            get(name).filter(|s| !s.trim().is_empty()).ok_or_else(|| {
+                RuntimeHostError::new(
+                    "typed_model_not_configured",
+                    format!("{name} is required for the dedicated typed-model process"),
+                )
+            })
         };
+        let model = required("CENTAERIS_TYPED_MODEL_MODEL")?;
+        if let Some(provider) = get("CENTAERIS_TYPED_MODEL_PROVIDER") {
+            if get("CENTAERIS_TYPED_MODEL_URL").is_some()
+                || get("CENTAERIS_TYPED_MODEL_KEY").is_some()
+            {
+                return Err(RuntimeHostError::invalid_request(
+                    "a catalog decision provider cannot use a custom URL or key",
+                ));
+            }
+            let route = centaeris_model_catalog::model_catalog()
+                .decision_models
+                .iter()
+                .find(|route| route.provider_id == provider && route.model == model)
+                .ok_or_else(|| RuntimeHostError::invalid_request("unknown decision model route"))?;
+            return Ok(Self {
+                url: route.endpoint.clone(),
+                key: required(&route.credential_env)?,
+                model,
+            });
+        }
         Ok(Self {
             url: required("CENTAERIS_TYPED_MODEL_URL")?,
-            key: std::env::var("CENTAERIS_TYPED_MODEL_KEY").unwrap_or_default(),
-            model: required("CENTAERIS_TYPED_MODEL_MODEL")?,
+            key: get("CENTAERIS_TYPED_MODEL_KEY").unwrap_or_default(),
+            model,
         })
     }
 }
