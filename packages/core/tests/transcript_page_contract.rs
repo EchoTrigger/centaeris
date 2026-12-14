@@ -78,6 +78,7 @@ fn transcript_json_uses_camel_case_and_explicit_null_content_fields() {
         ),
         (
             TranscriptBlockBodyV1::Notice {
+                attachment_refs: Vec::new(),
                 notice_type: "error".into(),
                 content,
                 status: TranscriptBlockStatusV1::Failed,

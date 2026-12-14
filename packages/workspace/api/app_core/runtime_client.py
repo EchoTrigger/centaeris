@@ -291,12 +291,13 @@ def request_agent_run_cancellation(agent_run, *, require_current_authority=True)
     return result
 
 
-def request_agent_run_supplement(agent_run, supplement_id: str, message: str) -> dict:
+def request_agent_run_supplement(agent_run, supplement_id: str, message: str, attachments: list[dict]) -> dict:
     body = {
         "schema": "runtime.agent_run.supplement.v1",
         "supplementId": supplement_id,
         "jobId": agent_run_lifecycle_job_id(agent_run.id),
         "message": message,
+        "attachments": attachments,
         "agentRunControl": build_agent_run_control(agent_run),
     }
     try:
@@ -313,15 +314,15 @@ def request_agent_run_supplement(agent_run, supplement_id: str, message: str) ->
         finally:
             error.close()
         if (
-            error.code == 409
-            and isinstance(payload, dict)
+            isinstance(payload, dict)
+            and (error.code == 409 or (error.code == 400 and payload.get("error") == "turn_supplement_attachment_invalid"))
             and set(payload) == {"error"}
             and isinstance(payload["error"], str)
             and payload["error"]
         ):
             raise ValueError(payload["error"]) from error
         raise RuntimeError("agent_run_supplement_request_failed") from error
-    except (urllib.error.URLError, json.JSONDecodeError) as error:
+    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as error:
         raise RuntimeError("agent_run_supplement_request_failed") from error
     if (
         not isinstance(result, dict)
@@ -784,6 +785,11 @@ def _valid_transcript_block(block: object) -> bool:
         return False
     if kind == "notice" and not body["noticeType"].strip():
         return False
+    if "attachmentRefs" in body:
+        refs = body["attachmentRefs"]
+        if (kind != "userText" and body.get("noticeType") != "turn_supplement"
+                or not refs or len(set(refs)) != len(refs) or not all(ref.strip() for ref in refs)):
+            return False
     return _valid_transcript_content(body.get("content"))
 
 

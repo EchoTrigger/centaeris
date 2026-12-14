@@ -37,7 +37,6 @@ function modelValues(model) {
     apiOverride: model.apiOverride || "",
     contextTokens: String(model.contextTokens || 128000),
     maxOutputTokens: String(model.maxOutputTokens || 16384),
-    thinkingMode: model.thinkingMode || "",
     thinkingModes: (model.thinkingModes || []).join(", "),
     enabled: model.enabled !== false,
   };
@@ -324,8 +323,7 @@ export default function ModelSettings({ workspace, onModelsChanged }) {
       if (maxOutputTokens >= contextTokens) throw new Error("max_output_tokens_must_be_smaller_than_context_tokens");
       const thinkingModes = selectedModelForm.thinkingModes.split(",").map((value) => value.trim()).filter(Boolean);
       if (new Set(thinkingModes).size !== thinkingModes.length) throw new Error("thinking_modes_must_be_unique");
-      const thinkingMode = selectedModelForm.thinkingMode.trim() || null;
-      if (thinkingMode && !thinkingModes.includes(thinkingMode)) throw new Error("thinking_mode_must_be_supported");
+      const thinkingMode = thinkingModes[0] ?? null;
       const payload = {
         displayName: selectedModelForm.displayName.trim(),
         providerId: selectedModel.providerId,
@@ -501,7 +499,7 @@ export default function ModelSettings({ workspace, onModelsChanged }) {
           </div>
           <label className="workspaceModelsField"><span>{t("interface.apiOverride")}</span><select value={selectedModelForm.apiOverride} onChange={(event) => updateModelForm(selectedModel.id, { apiOverride: event.target.value })}><option value="">{t("interface.inheritNone")}</option>{API_OPTIONS.map((api) => <option key={api} value={api}>{api}</option>)}</select></label>
           <div className="workspaceModelsFormGrid"><label className="workspaceModelsField"><span>{t("interface.contextWindowTokens")}</span><input inputMode="numeric" value={selectedModelForm.contextTokens} onChange={(event) => updateModelForm(selectedModel.id, { contextTokens: event.target.value })} /></label><label className="workspaceModelsField"><span>{t("interface.maxOutputTokens")}</span><input inputMode="numeric" value={selectedModelForm.maxOutputTokens} onChange={(event) => updateModelForm(selectedModel.id, { maxOutputTokens: event.target.value })} /></label></div>
-          <div className="workspaceModelsFormGrid"><label className="workspaceModelsField"><span>{t("interface.defaultThinkingEffort")}</span><input value={selectedModelForm.thinkingMode} onChange={(event) => updateModelForm(selectedModel.id, { thinkingMode: event.target.value })} placeholder={t("interface.highOptional")} /></label><label className="workspaceModelsField"><span>{t("interface.supportedEfforts")}</span><input value={selectedModelForm.thinkingModes} onChange={(event) => updateModelForm(selectedModel.id, { thinkingModes: event.target.value })} placeholder="low, medium, high" /></label></div>
+          <label className="workspaceModelsField"><span>{t("interface.supportedEfforts")}</span><input value={selectedModelForm.thinkingModes} onChange={(event) => updateModelForm(selectedModel.id, { thinkingModes: event.target.value })} placeholder="low, medium, high" /></label>
         </fieldset> : null}
       </div>
       {selection.kind !== "empty" && !(selectedProvider?.templateId && selection.kind === "provider") ? <footer className="workspaceModelsActions">

@@ -2484,7 +2484,9 @@ fn execute_agent_run(
             resolved_inputs.clone(),
         )?);
         let personal_library = execution_delivery.restore().await?;
-        if agent_run_start.authorization.asset_refs.is_empty() && !personal_library {
+        let late_uploads_only =
+            agent_run_start.authorization.asset_refs.is_empty() && !personal_library;
+        if late_uploads_only && agent_run_start.authorization.execution_policy.is_some() {
             return Ok(None);
         }
         platform_materials::PlatformMaterialsProvider::connect_current(
@@ -2494,7 +2496,16 @@ fn execute_agent_run(
             agent_run_start.authorization_digest.clone(),
         )
         .await
-        .map(|provider| {
+        .map(|mut provider| {
+            if late_uploads_only {
+                // A chat can receive its first document after this tool registry is frozen.
+                provider.contracts.retain(|tool| {
+                    matches!(
+                        tool.name.as_str(),
+                        "read_material" | "get_operation" | "cancel_operation"
+                    )
+                });
+            }
             Some(Arc::new(
                 provider.with_execution_delivery(execution_delivery),
             ))
@@ -3058,8 +3069,12 @@ fn execute_agent_run(
             now_ms()?
         ),
     };
-    let turn_control =
-        agent_inputs::turn_control(job_store.clone(), input_binding, materialize_supplements)?;
+    let turn_control = agent_inputs::turn_control(
+        job_store.clone(),
+        input_binding,
+        resolved_inputs.clone(),
+        materialize_supplements,
+    )?;
     let live_degraded = Arc::new(AtomicBool::new(false));
     let mut stream_error = None;
     let safe_point_sequence = session_record_sequence.clone();
@@ -4800,6 +4815,35 @@ fn model_initial_input(
     states: &HashMap<String, DeferredInputResolutionFailureKind>,
 ) -> Result<AgentRunInitialInput, String> {
     match start.initial_input {
+        contract::AgentRunStartInitialInput::UserMessage {} if start.prompt.trim().is_empty() => {
+            let attachments = start
+                .authorization
+                .message_asset_refs
+                .iter()
+                .map(|id| {
+                    let input = inputs
+                        .declared_input_by_ref(id)
+                        .filter(|_| !states.contains_key(id))
+                        .ok_or("message_attachment_unavailable")?;
+                    Ok::<_, String>(
+                        centaeris_core::session::turn_input::attachments::UserInputAttachment {
+                            input_ref: input.input_ref,
+                            display_name: input.display_name,
+                            content_type: input.content_type,
+                        },
+                    )
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            centaeris_core::session::turn_input::attachments::validate_user_input(
+                "",
+                &attachments,
+            )?;
+            Ok(AgentRunInitialInput::UserInput {
+                input_id: start.agent_run_id.clone(),
+                message: String::new(),
+                attachments,
+            })
+        }
         contract::AgentRunStartInitialInput::UserMessage {} => {
             model_user_message(start, inputs, states).map(AgentRunInitialInput::UserMessage)
         }
@@ -9512,6 +9556,26 @@ mod tests {
             events[1].event.payload["attachments"][0]["displayName"],
             "notice.md"
         );
+        agent_run_start.prompt.clear();
+        let events = started_session_records(
+            &agent_run_start,
+            &mut agent_run_session_state(&agent_run_start),
+            1,
+        )
+        .unwrap();
+        assert_eq!(events[0].event.payload["userObjective"], "");
+        assert_eq!(events[1].event.payload["text"], "");
+        let AgentRunInitialInput::UserInput {
+            message,
+            attachments,
+            ..
+        } = model_initial_input(&agent_run_start, &resolved_inputs, &HashMap::new()).unwrap()
+        else {
+            panic!("attachment-only request must reach the model")
+        };
+        assert!(message.is_empty());
+        assert_eq!(attachments.len(), 1);
+        assert_eq!(attachments[0].input_ref, "input_1");
     }
 
     #[test]

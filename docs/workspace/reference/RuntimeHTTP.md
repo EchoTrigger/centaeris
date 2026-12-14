@@ -57,6 +57,19 @@ identity, lifecycle binding and current storage fences remain domain checks.
 | POST | `/internal/agent-runs/question-response` | Persist an idempotent answer or skip under original signed Run control and wake its existing lifecycle Job | 200 |
 | POST | `/agent-runs/teardown` | Require a valid lifecycle lease and terminal Run, close supplements, settle child jobs and remove the sandbox/context | 200 |
 
+The public `POST /api/sessions/{session_id}/agent-runs/{agent_run_id}/supplements`
+accepts `supplementId`, `message` and `attachmentRefs`. At least one of text
+or attachments must be present. Choose a supplement ID distinct from the
+Run ID. Upload attachments to the Session before submitting their references.
+The API checks each selected version and sends the declarations to Runtime
+in `attachments`, an empty array for text alone. The queue stores the input
+and its Run-scoped grants atomically. Reusing the same ID with different text
+or attachment versions fails with a conflict.
+
+HTTP 202 confirms admission or a duplicate retry. The model can receive
+the input at the next eligible request boundary in that Run. Closing the
+queue prevents new admissions. A retry never starts a new Run.
+
 ### Jobs
 
 Request types, schema identities, hosted Job-kind restrictions and transition

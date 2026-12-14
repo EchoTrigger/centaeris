@@ -36,9 +36,9 @@ class AgentRunControlTests(OperationFixture, TestCase):
             'agentRunId': run.pk, 'sessionId': run.session_id, 'supplementId': 'supplement-one',
             'queuedCount': 1, 'queueRevision': 1}
         with patch('app_core.runtime_client.request_json', return_value=result) as request:
-            request_agent_run_supplement(run, 'supplement-one', 'continue')
+            request_agent_run_supplement(run, 'supplement-one', 'continue', [])
         self.assertEqual(request.call_args.args[1], {'schema': 'runtime.agent_run.supplement.v1',
             'supplementId': 'supplement-one', 'jobId': f'agent_run.lifecycle:{run.pk}', 'message': 'continue',
-            'agentRunControl': self.expected(run)})
+            'agentRunControl': self.expected(run), 'attachments': []})
         run.environment.refresh_from_db()
         self.assertEqual(run.environment.controller_epoch, 0)

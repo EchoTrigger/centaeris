@@ -25,7 +25,7 @@ for (const scenario of [{ width: 1280, language: "en", locale: "en-US" }, { widt
       assert.equal((await state("stage")).time, "2026-10-04T06:35:00.000Z", "immutable stage summary retains authoritative event time");
       assert.equal((await state("no-time")).time, null, "history without source time has no fabricated time");
       assert.equal((await state("running")).buttons, 0, "streaming text has no sealed actions/time");
-      assert.equal((await state("reasoning")).buttons, 0, "reasoning has no public-message copy");
+      assert.equal(await evaluate("messageActionsFixture.row('reasoning')"), null, "raw reasoning is not rendered");
       const hover = await evaluate("(() => { const r = messageActionsFixture.row('answer').getBoundingClientRect(); return { x: r.left + 10, y: r.top + 10 }; })()");
       if (scenario.width === 1280) assert.equal((await state("answer")).opacity, "0", "desktop actions begin hidden");
       await send("Input.dispatchMouseEvent", { type: "mouseMoved", ...hover });

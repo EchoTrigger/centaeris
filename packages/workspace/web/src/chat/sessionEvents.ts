@@ -252,8 +252,8 @@ function applySessionEvent(
   }
   if (event.type === "user_message") {
     requireString(payload.messageId, "user messageId");
-    requireString(payload.text, "user text");
     if (!Array.isArray(payload.attachments)) throw new Error("user attachments are invalid");
+    requireString(payload.text, "user text", payload.attachments.length > 0);
     return {
       ...view,
       messages: upsertBy(view.messages, "messageId", {
@@ -265,12 +265,15 @@ function applySessionEvent(
   }
   if (event.type === "turn_supplement") {
     requireString(payload.messageId, "supplement messageId");
-    requireString(payload.message, "supplement message");
+    const attachments = Object.hasOwn(payload, "attachments") ? payload.attachments : [];
+    if (!Array.isArray(attachments)) throw new Error("supplement attachments are invalid");
+    requireString(payload.message, "supplement message", attachments.length > 0);
     return {
       ...view,
       messages: upsertBy(view.messages, "messageId", {
         messageId: payload.messageId, turnId: event.turnId, sequence, role: "user", phase: "user",
-        status: "done", text: payload.message, createdAtMs: event.createdAtMs, attachments: [], artifacts: [],
+        status: "done", text: payload.message, createdAtMs: event.createdAtMs,
+        attachments: attachments.map((item) => ({ ...item })), artifacts: [],
       }),
     };
   }

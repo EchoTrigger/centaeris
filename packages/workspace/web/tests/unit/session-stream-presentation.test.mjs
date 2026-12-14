@@ -89,7 +89,7 @@ test("Session send binds its pending input to the accepted run before the stream
   assert.equal(list().props.pendingUserMessage.agentRunId, null);
   acceptance.resolve({ sessionId: "session", agentRunId: "accepted-run", operationId: "operation" });
   await submission; await subject.settle();
-  assert.deepEqual(list().props.pendingUserMessage, { text: "same input", startedAtMs, sessionId: "session", agentRunId: "accepted-run" });
+  assert.deepEqual(list().props.pendingUserMessage, { text: "same input", startedAtMs, sessionId: "session", agentRunId: "accepted-run", attachmentRefs: [], localAttachments: [] });
   assert.equal(store.getListSnapshot().blockIds.length, 3, "acceptance alone preserves the displayed history and pending input");
   await send("snapshot", { page: historyPage([{ ...previous[0], blockId: "new:user", orderKey: { sourceSequence: "100", ordinal: 0 },
     presentation: { agentRunId: "accepted-run", sourceType: "user_message", observedAtMs: 1000, displayTarget: null, durationMs: null, operation: null } }], null, "100") });

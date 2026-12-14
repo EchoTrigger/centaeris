@@ -34,6 +34,54 @@ const TOOL_CATEGORIES: Record<string, ToolGroupCategory> = {
   task_output: "taskOutput",
 };
 
+type RecordedTool = Readonly<{
+  callId: string;
+  toolName: string;
+  status: string;
+  operations: readonly Record<string, unknown>[];
+}>;
+
+const SUCCESS = new Set(["successWithOutput", "successNoOutput", "successNoMatches"]);
+
+export function formatCompletedActivity(entries: readonly RecordedTool[], t: Translate) {
+  const reads = new Set<string>();
+  const edits = new Set<string>();
+  const commands = new Set<string>();
+  const other = new Set<string>();
+  const failed = new Set<string>();
+  for (const entry of entries) {
+    if (entry.status !== "completed") {
+      if (entry.status === "failed" || entry.status === "interrupted") failed.add(entry.callId);
+      else other.add(entry.callId);
+      continue;
+    }
+    let counted = false;
+    for (const operation of entry.operations) {
+      if (operation.callId !== entry.callId || operation.toolName !== entry.toolName || !SUCCESS.has(String(operation.resultState))) continue;
+      const path = typeof operation.path === "string" ? operation.path : "";
+      if (path && entry.toolName === "read" && Number.isSafeInteger(operation.totalLines)) {
+        reads.add(path); counted = true;
+      } else if (path && (entry.toolName === "edit" || entry.toolName === "write")
+        && (Number.isSafeInteger(operation.added) || Number.isSafeInteger(operation.removed))) {
+        edits.add(path); counted = true;
+      } else if (entry.toolName === "bash" && operation.kind === "command" && operation.exitCode === 0) {
+        commands.add(entry.callId); counted = true;
+      }
+    }
+    if (!counted) other.add(entry.callId);
+  }
+  const clauses: string[] = [];
+  for (const [name, count] of [["read", reads.size], ["edit", edits.size], ["command", commands.size]] as const) {
+    if (!count) continue;
+    const action = clauses.length ? "continued" : "completed";
+    const noun = count === 1 ? "one" : "other";
+    clauses.push(`${t(`toolGroup.${name}.${action}`)} ${count} ${t(`toolGroup.${name}.${noun}`)}`);
+  }
+  if (other.size) clauses.push(t("toolGroup.calls", { count: other.size }));
+  if (failed.size) clauses.push(t("toolGroup.failed", { count: failed.size }));
+  return clauses.join(t("toolGroup.join")) || t("toolGroup.unknown");
+}
+
 // Categories merge into a single clause and always render in this order, not in
 // call order. Anything unrecognized is treated as a command (CLI or MCP tool).
 export const TOOL_GROUP_CATEGORY_ORDER: readonly ToolGroupCategory[] = [

@@ -3,7 +3,7 @@
 .workspaceUserMessageOrigin { color: var(--process-text); font-size: var(--chat-meta-size); line-height: var(--chat-meta-leading); text-align: end; overflow-wrap: anywhere; }
 .workspaceTranscriptBlock:hover > .transcriptMessageMeta,
 .workspaceTranscriptBlock:focus-within > .transcriptMessageMeta,
-.transcriptMessageMeta.isFailed { opacity: 1; pointer-events: auto; }
+.transcriptMessageMeta:has(.transcriptMessageCopyStatus, .transcriptMessageCopyError) { opacity: 1; pointer-events: auto; }
 .transcriptMessageMeta { flex-wrap: wrap; }
 .workspaceTranscriptUser > .transcriptMessageMeta { justify-content: flex-end; }
 .transcriptMessageMeta button:focus-visible { outline: 1px solid var(--outline); outline-offset: 2px; }

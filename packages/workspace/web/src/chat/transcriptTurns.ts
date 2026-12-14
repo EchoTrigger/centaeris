@@ -5,6 +5,9 @@ export type PendingTranscriptMessage = Readonly<{
   startedAtMs: number;
   sessionId: string | null;
   agentRunId: string | null;
+  queueId?: string;
+  attachmentRefs?: readonly string[];
+  localAttachments?: readonly File[];
   status?: "pending" | "completed" | "failed" | "cancelled";
   completedAtMs?: number;
 }>;
@@ -14,10 +17,11 @@ export type PendingSupplement = Readonly<{
   sessionId: string;
   agentRunId: string;
   text: string;
+  attachmentRefs: readonly string[];
 }>;
 
 export function hasCommittedSupplement(
-  pending: PendingSupplement,
+  pending: Pick<PendingSupplement, "supplementId" | "sessionId">,
   sessionId: string | null,
   blockIds: readonly string[],
   read: (id: string) => TranscriptBlock | null | undefined,

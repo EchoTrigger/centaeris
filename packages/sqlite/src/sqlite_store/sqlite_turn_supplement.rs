@@ -65,7 +65,7 @@ impl TurnSupplementStorePort for SqliteRuntimeStore {
             if entries.len() >= MAX_PENDING_TURN_SUPPLEMENTS {
                 return Err(TurnSupplementStoreError::QueueFull);
             }
-            entries.push(DurableTurnSupplement {
+            entries.push(StoredTextSupplement {
                 supplement_id: request.supplement_id.clone(),
                 sequence: next_sequence,
                 message: request.message.clone(),
@@ -145,7 +145,15 @@ impl TurnSupplementStorePort for SqliteRuntimeStore {
                 }
                 entry.claim_token = Some(request.claim_token.clone());
                 entry.claim_lease_owner = Some(request.lease_owner.clone());
-                claimed.push(entry.clone());
+                claimed.push(DurableTurnSupplement {
+                    supplement_id: entry.supplement_id.clone(),
+                    sequence: entry.sequence,
+                    message: entry.message.clone(),
+                    attachments: Vec::new(),
+                    created_at_ms: entry.created_at_ms,
+                    claim_token: entry.claim_token.clone(),
+                    claim_lease_owner: entry.claim_lease_owner.clone(),
+                });
                 if claimed.len() == request.limit {
                     break;
                 }
@@ -273,6 +281,18 @@ impl TurnSupplementStorePort for SqliteRuntimeStore {
     }
 }
 
+// SQLite's text-only queue retains its original on-disk record format.
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct StoredTextSupplement {
+    pub(super) supplement_id: String,
+    sequence: u64,
+    pub(super) message: String,
+    created_at_ms: i64,
+    claim_token: Option<String>,
+    claim_lease_owner: Option<String>,
+}
+
 #[derive(Debug)]
 struct StoredQueue {
     lifecycle_job_id: String,
@@ -281,7 +301,7 @@ struct StoredQueue {
     revision: u64,
     next_sequence: u64,
     accepting: bool,
-    entries: Vec<DurableTurnSupplement>,
+    entries: Vec<StoredTextSupplement>,
     dedupe: std::collections::BTreeMap<String, String>,
     closed_reason: Option<String>,
 }
@@ -355,7 +375,7 @@ fn insert_closed_queue(
     Ok(())
 }
 
-fn encode_entries(entries: &[DurableTurnSupplement]) -> Result<String, String> {
+fn encode_entries(entries: &[StoredTextSupplement]) -> Result<String, String> {
     serde_json::to_string(entries)
         .map_err(|error| format!("encode turn supplement queue failed: {error}"))
 }

@@ -10,6 +10,7 @@ fn main() {
         };
         let bodies = vec![
             TranscriptBlockBodyV1::UserText {
+                attachment_refs: Vec::new(),
                 content: text.clone(),
             },
             TranscriptBlockBodyV1::AssistantText {
@@ -38,6 +39,7 @@ fn main() {
                 output_ref: None,
             },
             TranscriptBlockBodyV1::Notice {
+                attachment_refs: Vec::new(),
                 notice_type: "info".into(),
                 content: TranscriptTextContentV1::referenced(reference),
                 status: TranscriptBlockStatusV1::Interrupted,

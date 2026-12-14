@@ -28,6 +28,10 @@ def _inspect(image):
         raise ValueError("prepared_prompt_image_base64_invalid") from error
     if not data or base64.b64encode(data).decode("ascii") != encoded:
         raise ValueError("prepared_prompt_image_base64_invalid")
+    validate_image_bytes(data, image["contentType"])
+
+
+def validate_image_bytes(data, expected_type):
     if len(data) > MODEL_INPUT_IMAGE_MAX_BYTES:
         raise ValueError("model_input_image_byte_length_invalid")
     try:
@@ -40,7 +44,7 @@ def _inspect(image):
         raise ValueError("prepared_prompt_image_content_invalid") from error
     if width <= 0 or height <= 0 or width * height > MODEL_INPUT_IMAGE_MAX_PIXELS:
         raise ValueError("model_input_image_dimensions_invalid")
-    if content_type != image["contentType"]:
+    if content_type != expected_type:
         raise ValueError("prepared_prompt_image_content_type_mismatch")
 
 

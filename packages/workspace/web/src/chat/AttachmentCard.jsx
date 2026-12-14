@@ -33,7 +33,7 @@ export function localAttachmentKey(file) {
   return localFileKeys.get(file);
 }
 
-export function LocalAttachmentCard({ file, onRemove }) {
+export function LocalAttachmentCard({ file, onRemove, className = "workspaceComposerAttachment" }) {
   const { t } = useTranslation();
   const [imageUrl, setImageUrl] = useState("");
   const [previewOpen, setPreviewOpen] = useState(false);
@@ -45,7 +45,7 @@ export function LocalAttachmentCard({ file, onRemove }) {
     return () => URL.revokeObjectURL(url);
   }, [file]);
   return <>
-    <AttachmentCard className="workspaceComposerAttachment" attachment={{ displayName: file.name, contentType: file.type }} imageUrl={imageUrl} onPreview={imageUrl ? () => setPreviewOpen(true) : undefined} onRemove={onRemove} />
+    <AttachmentCard className={className} attachment={{ displayName: file.name, contentType: file.type }} imageUrl={imageUrl} onPreview={imageUrl ? () => setPreviewOpen(true) : undefined} onRemove={onRemove} />
     {previewOpen ? createPortal(<div className="attachmentPreviewBackdrop" role="presentation" onMouseDown={() => setPreviewOpen(false)}>
       <section className="attachmentPreviewDialog" ref={dialogRef} role="dialog" aria-modal="true" aria-label={t("attachmentCard.previewValue", { value1: file.name })} tabIndex={-1} onMouseDown={(event) => event.stopPropagation()}>
         <header><strong>{file.name}</strong><button type="button" onClick={() => setPreviewOpen(false)} aria-label={t("attachmentCard.closePreview")}><X aria-hidden="true" /></button></header>

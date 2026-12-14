@@ -215,15 +215,21 @@ pub(super) fn supplement(
             return json_error_response(400, error.as_str());
         }
     };
-    let result = job_store.enqueue_turn_supplement(EnqueueTurnSupplementRequest {
-        agent_run_id: request.agent_run_control.agent_run_id.clone(),
-        lifecycle_job_id: request.job_id,
-        session_id: request.agent_run_control.authorization.session_id.clone(),
-        authorization_digest: request.agent_run_control.authorization_digest.clone(),
-        supplement_id: request.supplement_id.clone(),
-        message: request.message,
-        created_at_ms: now_ms()?,
-    });
+    let authorization = &request.agent_run_control.authorization;
+    let result = job_store.enqueue_with_attachments(
+        EnqueueTurnSupplementRequest {
+            agent_run_id: request.agent_run_control.agent_run_id.clone(),
+            lifecycle_job_id: request.job_id,
+            session_id: request.agent_run_control.authorization.session_id.clone(),
+            authorization_digest: request.agent_run_control.authorization_digest.clone(),
+            supplement_id: request.supplement_id.clone(),
+            message: request.message,
+            created_at_ms: now_ms()?,
+        },
+        &request.attachments,
+        &authorization.asset_refs,
+        authorization.environment_profile.resources.workspace_bytes / 2,
+    );
     let result = match result {
         Ok(value) => value,
         Err(error) => {

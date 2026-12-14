@@ -47,7 +47,7 @@ export function ComposerAdd({ isHome, catalog, ids, disabled, uploading, fileInp
   const [panel, setPanel] = useState(null);
   const returning = useRef(false);
   const triggerRef = useRef(null);
-  const composerAnchor = useCallback(() => triggerRef.current?.form ?? null, []);
+  const composerAnchor = useCallback(() => triggerRef.current?.closest(".workspaceComposerSurface") ?? null, []);
 
   const focusSourceSearch = useCallback(input => { input?.focus(); }, []);
   const restoreSourceAction = useCallback(button => {

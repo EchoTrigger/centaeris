@@ -2,7 +2,6 @@ import { useEffect, useState } from "react";
 import { apiResponse } from "../api";
 import { useTranslation } from "../i18n";
 import { MarkdownContent } from "./MarkdownContent";
-import { ReasoningBlock } from "./ReasoningBlock";
 import { SessionSubagentStatus } from "./SessionSubagentPresentation";
 import { TranscriptMessageMeta } from "./TranscriptMessageMeta";
 import { TranscriptToolNode, type ToolDisplayStatus } from "./TranscriptBlockContent";
@@ -21,12 +20,6 @@ function UserMessage({ text, createdAtMs }: { text: string; createdAtMs: number 
   </div>;
 }
 
-function ChildReasoning({ message }: { message: SessionSubagentMessage }) {
-  const [expanded, setExpanded] = useState(false);
-  return <ReasoningBlock block={{ id: message.messageId, sequence: 0, text: message.reasoningContent ?? "", status: "done" }}
-    expanded={expanded} onToggle={() => setExpanded(value => !value)} />;
-}
-
 function ChildMessage({ message, toolResults, running, answer = false }: {
   message: SessionSubagentMessage;
   toolResults: ReadonlyMap<string, SessionSubagentMessage>;
@@ -35,8 +28,8 @@ function ChildMessage({ message, toolResults, running, answer = false }: {
 }) {
   if (message.role === "tool" && message.toolCallId && toolResults.get(message.toolCallId) === message) return null;
   if (message.role === "user") return <UserMessage text={message.content} createdAtMs={message.createdAtMs} />;
+  if (!message.content && !message.toolCalls.length) return null;
   return <div className="workspaceTranscriptBlock workspaceTranscriptAssistant">
-    {message.reasoningContent ? <ChildReasoning message={message} /> : null}
     {message.content ? <>
       <div className={answer ? "workspaceTerminalAnswer" : "workspaceStageSummary"}><MarkdownContent text={message.content} allowVisuals /></div>
       {answer ? <TranscriptMessageMeta answer text={message.content} reference={null} sessionId={null} projectionGeneration={null} observedAtMs={message.createdAtMs} /> : null}
@@ -102,7 +95,7 @@ export function SessionSubagentPreview({ sessionId, agent, revision }: {
       <SessionSubagentStatus agent={currentAgent} />
       <UserMessage text={currentAgent.prompt} createdAtMs={currentAgent.createdAtMs} />
       <WorkProgress running={running} finalStarted={answer !== null}
-        hasProcess={initialUser >= 0 || messages.some(message => message !== answer && (Boolean(message.content || message.reasoningContent) || message.toolCalls.length > 0))}
+        hasProcess={initialUser >= 0 || messages.some(message => message !== answer && (Boolean(message.content) || message.toolCalls.length > 0))}
         startedAtMs={currentAgent.createdAtMs}
         completedAtMs={running ? undefined : currentAgent.updatedAtMs}
         response={answer ? <ChildMessage message={answer} toolResults={toolResults} running={false} answer /> : undefined}>

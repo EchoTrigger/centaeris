@@ -6,6 +6,7 @@ import {
   type TranscriptPatchPage,
 } from "./transcriptViewStore.ts";
 import {
+  validAttachmentRefs,
   validateTranscriptContentRange,
   type TranscriptContentRef,
   type TranscriptContentRange,
@@ -38,7 +39,7 @@ export type ActiveTranscriptAgentRunEnvelope = Readonly<{
   schema: "workspace.transcript.active_agent_run.v1";
   sessionId: string;
   agentRun: ActiveTranscriptAgentRun | null;
-  pendingSupplements: readonly Readonly<{ supplementId: string; message: string }>[];
+  pendingSupplements: readonly Readonly<{ supplementId: string; message: string; attachmentRefs: readonly string[] }>[];
 }>;
 
 function abortableWait(delayMs: number, signal: AbortSignal) {
@@ -92,9 +93,10 @@ function validateActiveAgentRun(value: unknown, sessionId: string): ActiveTransc
     || envelope.sessionId !== sessionId) throw new Error("invalid active transcript AgentRun");
   if (!Array.isArray(envelope.pendingSupplements) || envelope.pendingSupplements.length > 8
     || envelope.pendingSupplements.some(item => typeof item !== "object" || item === null || Array.isArray(item)
-      || Object.keys(item).sort().join("|") !== "message|supplementId"
+      || Object.keys(item).sort().join("|") !== "attachmentRefs|message|supplementId"
       || typeof item.supplementId !== "string" || !item.supplementId
-      || typeof item.message !== "string" || !item.message.trim())
+      || !validAttachmentRefs(item.attachmentRefs) || item.attachmentRefs.length > 50
+      || typeof item.message !== "string" || (!item.message.trim() && !item.attachmentRefs.length))
     || new Set(envelope.pendingSupplements.map(item => item.supplementId)).size !== envelope.pendingSupplements.length) {
     throw new Error("invalid pending transcript supplements");
   }

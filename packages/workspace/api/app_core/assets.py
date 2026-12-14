@@ -398,32 +398,31 @@ class DeferredInputResolutionError(RuntimeError):
         self.errorCode = error_code
 
 
+def declared_input_for_link(link: SessionAssetLink) -> dict:
+    if not (link.sourceObject or link.userLibraryObject or link.artifact):
+        raise ValueError(f"session asset link has no owner: {link.id}")
+    return {
+        "schema": "runtime.declared_input.v1",
+        "inputRef": link.id,
+        "displayName": link.capturedDisplayName,
+        "contentType": link.capturedContentType,
+        "inputIdentity": {
+            "ownerKind": link.capturedOwnerKind,
+            "ownerId": link.capturedOwnerId,
+            "generation": link.capturedContentGeneration,
+            "sha256": link.capturedSha256,
+        },
+        "sizeBytes": link.capturedSizeBytes,
+    }
+
+
 def deferred_input_refs(agent_run) -> list[dict]:
-    references = []
     links = SessionAssetLink.objects.filter(session=agent_run.session).select_related(
         "sourceObject__source",
         "userLibraryObject",
         "artifact",
     )
-    for link in links:
-        if not (link.sourceObject or link.userLibraryObject or link.artifact):
-            raise ValueError(f"session asset link has no owner: {link.id}")
-        references.append(
-            {
-                "schema": "runtime.declared_input.v1",
-                "inputRef": link.id,
-                "displayName": link.capturedDisplayName,
-                "contentType": link.capturedContentType,
-                "inputIdentity": {
-                    "ownerKind": link.capturedOwnerKind,
-                    "ownerId": link.capturedOwnerId,
-                    "generation": link.capturedContentGeneration,
-                    "sha256": link.capturedSha256,
-                },
-                "sizeBytes": link.capturedSizeBytes,
-            }
-        )
-    return sorted(references, key=lambda item: item["inputRef"])
+    return sorted((declared_input_for_link(link) for link in links), key=lambda item: item["inputRef"])
 
 
 def resolved_input_for_link(agent_run, link: SessionAssetLink, virtual_path: str):

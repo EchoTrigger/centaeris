@@ -41,8 +41,9 @@ for (const delivery of ['content', 'execution_file']) test(`material ${delivery}
   const onShowCitation = vi.fn();
   render(<TranscriptToolGroupCard store={store} blockIds={['material']} toolOperations={toolOperations}
     citations={new Map(delivery === 'content' ? [['3', { agentRunId: 'run', citations: [citation, later] }]] : [])} onShowCitation={onShowCitation} />);
-  const heading = delivery === 'execution_file' ? /materialTool.executionFileReady/ : /toolGroup.read.completed/;
+  const heading = delivery === 'execution_file' ? /materialTool.executionFileReady/ : /materialTool.readAction/;
   expect(screen.queryByRole('button', { name: 'Report' })).toBeNull();
+  await user.click(screen.getByRole('button', { expanded: false }));
   await user.click(screen.getByRole('button', { name: heading }));
   await waitFor(() => expect(screen.getByText(output)).toBeTruthy());
   if (delivery === 'content') {
@@ -57,6 +58,40 @@ for (const delivery of ['content', 'execution_file']) test(`material ${delivery}
     expect(screen.queryByRole('button', { name: /materialTool.executionFileReady/ })).toBeNull();
     expect(screen.getByRole('button', { name: /materialTool.executionFileAction/ })).toBeTruthy();
   }
+});
+
+test('a file read opens its verified byte span with the recorded line range', async () => {
+  vi.stubGlobal('matchMedia', () => ({ matches: true }));
+  const user = userEvent.setup();
+  const store = createTranscriptViewStore();
+  const operations = new TranscriptToolOperationRegistry();
+  const prefix = '读取 src/sample.rs\n';
+  const snippet = 'const x = "文字";\nreturn x;';
+  const output = `${prefix}${snippet}\nRead complete`;
+  const length = (value: string) => new TextEncoder().encode(value).byteLength;
+  const reference = { refId: 'tool-output:read-call', revision: '2', byteLength: String(length(output)) };
+  store.openTail({ schema: 'transcript.page.v1', sessionId: 'session', projectionVersion: 'transcript.projection.v1', projectionGeneration: 'generation',
+    sourceHighWater: '2', olderCursor: null, hasOlder: false, resumeCursors: [{ streamId: 'workspace-transcript.v1', cursor: '2' }],
+    blocks: [{ blockId: 'read', blockRevision: '2', orderKey: { sourceSequence: '2', ordinal: 0 }, body: {
+      kind: 'tool', callId: 'read-call', toolName: 'read', status: 'completed', summary: 'Read sample.rs', summaryRef: null, outputRef: reference,
+    } }],
+  });
+  operations.applyPresentationDetail({ kind: 'result', callId: 'read-call', toolName: 'read', normalizedInput: null,
+    resultState: 'successWithOutput', previewTruncated: false, sourceEventId: 'read-result', operations: [{
+      callId: 'read-call', toolName: 'read', status: 'completed', resultState: 'successWithOutput', path: 'src/sample.rs',
+      startLine: 7, endLine: 8, totalLines: 25, contentStartByte: length(prefix), contentByteLength: length(snippet),
+    }],
+  });
+  read.mockResolvedValue({ content: output, startOffset: '0', endOffset: reference.byteLength, hasMore: false });
+  render(<TranscriptToolGroupCard store={store} blockIds={['read']} toolOperations={operations} />);
+  await user.click(screen.getByRole('button', { expanded: false }));
+  expect(read).not.toHaveBeenCalled();
+  await user.click(screen.getByRole('button', { name: 'toolGroup.read.completed sample.rs (7–8)' }));
+  const detail = screen.getByRole('region', { name: 'src/sample.rs' });
+  await waitFor(() => expect(detail.textContent).toContain(snippet));
+  expect(detail.textContent).toContain('7\n8');
+  expect(detail.textContent).not.toContain(prefix);
+  expect(detail.textContent).not.toContain('Read complete');
 });
 
 test('evicted historical content waits until it becomes visible before demand reading', async () => {

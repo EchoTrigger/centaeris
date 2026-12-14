@@ -442,6 +442,7 @@ dependencies = [
  "centaeris-core",
  "centaeris-model-http",
  "rusqlite",
+ "serde",
  "serde_json",
  "sha2 0.10.9",
  "tempfile",

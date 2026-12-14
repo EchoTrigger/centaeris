@@ -11,7 +11,7 @@ function formatTokens(value) {
   return String(value);
 }
 
-export function ContextUsagePicker({ sessionId, contextRevision = "0" }) {
+export function ContextUsagePicker({ sessionId, contextRevision = "0", inline = false }) {
   const { t } = useTranslation();
   const [snapshot, setSnapshot] = useState(null);
   const contextUsage = snapshot?.sessionId === sessionId ? snapshot.value : null;
@@ -51,12 +51,8 @@ export function ContextUsagePicker({ sessionId, contextRevision = "0" }) {
   ] : [];
   const rows = segments.filter(([, , kind]) => kind !== "buffer");
 
-  return (
-    <details className="workspaceContextUsage" ref={pickerRef}>
-      <summary aria-label={t("context.Context window")}>
-        <span style={{ "--context-used": `${usedPercentage * 3.6}deg` }} />
-      </summary>
-      <div className="workspaceContextUsagePanel">
+  const panel = (
+      <div className={`workspaceContextUsagePanel${inline ? " isInline" : ""}`}>
         <header>
           <span>{t("context.Context window")}</span>
           <strong>{contextUsage ? `${formatTokens(usedTokens)} / ${formatTokens(maxContextTokens)} (${usedPercentage}%)` : t("contextUsagePicker.waitingForTheFirstRequest")}</strong>
@@ -94,6 +90,10 @@ export function ContextUsagePicker({ sessionId, contextRevision = "0" }) {
           </>
         ) : null}
       </div>
-    </details>
   );
+  if (inline) return panel;
+  return <details className="workspaceContextUsage" ref={pickerRef}>
+    <summary aria-label={t("context.Context window")}><span style={{ "--context-used": `${usedPercentage * 3.6}deg` }} /></summary>
+    {panel}
+  </details>;
 }

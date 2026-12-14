@@ -86,6 +86,10 @@ try {
   const opening = host.getAnimations()[0] ?? host.getAnimations({ subtree: true })[0];
   check("opening animates", Boolean(opening), !matchMedia("(prefers-reduced-motion: reduce)").matches);
   await finishAnimations();
+  const disclosure = host.firstElementChild!;
+  const initialHeight = disclosure.getBoundingClientRect().height;
+  render(<AnimatedDisclosure expanded><Detail /><p style={{ height: 40 }}>Loaded source</p></AnimatedDisclosure>);
+  check("open disclosure grows with late content", disclosure.getBoundingClientRect().height >= initialHeight + 40, true);
   render(<AnimatedDisclosure expanded={false}><Detail /></AnimatedDisclosure>);
   check("closing is immediately inert", host.querySelector(".chatDisclosure")?.hasAttribute("inert"), true);
   const closing = host.getAnimations({ subtree: true })[0];

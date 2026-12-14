@@ -606,7 +606,10 @@ test("editing a new draft during supplemental input keeps it after the old respo
  }});
  await f.send("snapshot",{page});await f.send("checkpoint",checkpoint(run()),"active");
  composer(f).onDraftChange("extra note");await f.subject.settle();
- composer(f).onSubmit({preventDefault(){}});await settleUntil(f,()=>Boolean(finish));
+ composer(f).onSubmit({preventDefault(){}});await f.subject.settle();
+ const transcript=()=>nodes(f.subject.tree,node=>Array.isArray(node.props.queuedMessages))[0].props;
+ assert.equal(requests,0);
+ transcript().onSendQueuedNow(transcript().queuedMessages[0]);await settleUntil(f,()=>Boolean(finish));
  composer(f).onDraftChange("next draft");await f.subject.settle();
  composer(f).onSubmit({preventDefault(){}});await f.subject.settle();
  assert.equal(requests,1);assert.equal(composer(f).draft,"next draft");
