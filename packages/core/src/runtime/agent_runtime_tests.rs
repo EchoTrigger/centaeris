@@ -6014,6 +6014,7 @@ fn assert_model_tool_definitions_match_default_projection(
         "wait_agent",
         "interrupt_agent",
         "list_agents",
+        "update_plan",
     ];
     assert_eq!(actual, expected);
     for definition in tool_definitions
@@ -11970,6 +11971,10 @@ fn edit_observability_preserves_executor_diff_preview() {
 
 #[test]
 fn write_observability_preserves_executor_diff_preview() {
+    let expected = format!(
+        "--- src/lib.rs\n+++ src/lib.rs\n@@ -1 +1 @@\n-old\r\n+new{}  \r\n",
+        "长".repeat(4_000)
+    );
     let report = ToolExecutionResult {
         tool_call_id: "call-write".to_string(),
         tool_name: "write".to_string(),
@@ -11981,7 +11986,7 @@ fn write_observability_preserves_executor_diff_preview() {
             "created": false,
             "addedLines": 1,
             "removedLines": 1,
-            "diffPreview": "--- src/lib.rs\n+++ src/lib.rs\n@@ -1,1 +1,1 @@\n-old\n+new"
+            "diffPreview": expected
         }),
         facts: Vec::new(),
         error: None,
@@ -12004,8 +12009,7 @@ fn write_observability_preserves_executor_diff_preview() {
         .get("diffPreview")
         .and_then(Value::as_str)
         .expect("diff preview");
-    assert!(diff_preview.contains("-old"));
-    assert!(diff_preview.contains("+new"));
+    assert_eq!(diff_preview, expected);
 }
 
 #[test]

@@ -78,11 +78,12 @@ Exact HTTP fields and citation response schemas are documented in
 
 The current catalog contains five tools. Names and model parameters use
 `lower_snake_case`; public JSON fields use `camelCase`. Unknown arguments fail
-validation.
+validation. For an invalid enum, the tool reports the parameter name and allowed
+values without echoing the supplied value.
 
 | Tool | Behavior |
 | --- | --- |
-| `list_materials` | Discover authorized metadata with `scope` (`all`, `library`, `attached`), name `query`, `folder`, opaque `cursor` and `limit` up to 100. `all` includes currently readable files under the Run's selected shared Sources. |
+| `list_materials` | Discover authorized metadata in `all` (default), `library`, `attached`, or `shared` scope. Use `query` to filter names, `cursor` to continue and `limit` up to 100. Omit `folder` for `shared`, which lists only readable files from the Run's selected shared Sources. |
 | `read_material` | Read canonical text by `input_ref`, with optional `representation_id`, `start_line` (one-based), and `max_lines` (up to 2,000). Pass only `cursor` to continue. Set `delivery: "execution_file"` with `input_ref` to install the original for Python or Skills. |
 | `search_materials` | Search authorized content in `all` (default), `library`, `attached`, or `shared` scope. Use `input_refs` as an alternative to explicit scope to select at most 128 versions. Ranking is `relevance` or `recent`, and `limit` is at most 20. Pass only `cursor` for ranked hits or only `processing_cursor` for preparation. |
 | `get_operation` | Read the status of an `operation_id` owned by this run. |
@@ -121,11 +122,72 @@ the processing specification digest, so new processing does not reuse an older
 image's representation identity or rewrite the original material.
 
 Implicit search uses current authorized owners, generations, content hashes
-and processing specifications. PostgreSQL 18 uses an existing pg_bigm extension
-and a GIN index to select segments containing a case-folded literal term or the
-full query. The existing occurrence score and tie-breakers rank those candidates
-before the bounded hit window is fetched. Each hit is rebound to current
-permissions before it is returned.
+and processing specifications. Each delivered hit is rebound to current
+permissions.
+
+**BM25 relevance ranking**
+
+Relevance search defaults to BM25. The index and the query use the same
+Jieba token stream. The index preserves repeated terms in each segment.
+The query applies the existing short-query, identifier, and number rules.
+It counts each query term once. Document frequency and mean length use **all searchable segments
+in the authorized scope**, including segments outside the returned page.
+BM25 uses k1 = 1.2 and b = 0.75. A full-query match adds two points.
+The tool returns the resulting score in billionths. Scores only order hits
+within a search.
+
+The recent sort always uses literal search. Setting `MATERIAL_BM25_ENABLED=0`
+also selects literal search for relevance. PostgreSQL 18 uses pg_bigm and
+GIN to find literal terms and the full case-folded query. Literal ranking
+counts occurrences and adds two points for a full-query match.
+
+A signed cursor binds the scoring version and the visible segment set.
+Refresh a search after the ranking mode, index generation or scope changes.
+A missing term index or a mismatched segment digest produces
+`material_search_index_unavailable`. No partial ranking is returned.
+
+When BM25 is enabled, the material worker publishes new segments and their
+term frequencies in one transaction. See [material index initialization](../operations/Deployment.md#material-search-index)
+for existing data and dictionary changes.
+
+**Optional passage reranking**
+
+[Optional reranking](../reference/Configuration.md#material-search) requires
+BM25. Each Workspace can select a decision model independently of the
+Run's chat model. The API uses the System One endpoint in the Runtime
+catalog and the credential configured for that Workspace. Without a
+configured route, relevance searches keep BM25 order.
+
+The API sends the query and up to 50 authorized excerpts. Each excerpt
+contains up to 900 UTF-8 bytes of indexed text. The request uses temporary
+ordinal references. It omits owner, file, Run and citation metadata. Review the
+provider's data handling terms before enabling it for a Workspace.
+
+Each material provider can run two `search_materials` calls at once, with
+or without reranking. It opens a second MCP connection only when searches
+overlap. Waiting for a connection counts toward the 30-second tool timeout.
+Each search gets its own credential, call ID and evidence receipt when it
+returns citable hits. Other material tools run serially.
+
+Only a bound `search_materials` relevance call can request scores. The API
+checks the signed Run, tool call, execution lease, provider and candidate set
+before dispatch and again before delivery. Redis reserves the call for
+60 seconds to reject overlapping dispatches. A completed call replays its
+saved response. A reservation failure or an authorization change stops the
+request. Empty and single-hit pools need no provider call.
+
+The API asks for one score per candidate in a single request with an
+eight-second budget. Higher scores come first. Ties keep BM25 order.
+An unavailable credential, provider failure, timeout or invalid response
+keeps the original BM25 order. The public `score` remains the BM25 value.
+Use the hit order to read the final ranking.
+
+Each reranked page delivers up to eight hits and up to 900 UTF-8 bytes of canonical
+text per hit. Smaller requested limits still apply. Use `read_material` for
+more context. The signed cursor preserves the initial ordering and resumes
+BM25 after the first 50 hits. Continuing a search does not request more
+scores. Each new query from the Agent can incur another request. There is
+no automatic query expansion.
 
 Unprocessed materials are admitted through the existing shared processing tasks
 and Run-owned operation handles, at most 20 materials per preparation page.

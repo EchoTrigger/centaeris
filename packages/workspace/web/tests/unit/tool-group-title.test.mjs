@@ -4,6 +4,7 @@ import test from "node:test";
 import {
   TOOL_GROUP_CATEGORY_ORDER,
   formatToolGroupTitle,
+  formatCompletedActivity,
   toolGroupIconCategory,
 } from "../../src/chat/toolGroupTitle.ts";
 
@@ -83,6 +84,28 @@ test("a single operation keeps the desktop inline shortcuts", () => {
     formatToolGroupTitle([operation("web_search", "running")], translator("en")),
     "Searching the web",
   );
+});
+
+test("completed activity counts distinct files only from matching successful file facts", () => {
+  const fact = (callId, toolName, fields = {}, status = "completed") => ({ callId, toolName, status,
+    operations: [{ callId, toolName, resultState: "successWithOutput", ...fields }] });
+  const entries = [
+    fact("read-1", "read", { path: "a.md", totalLines: 22 }),
+    fact("read-2", "read", { path: "a.md", totalLines: 22 }),
+    fact("read-3", "read", { path: "b.md", totalLines: 0 }),
+    fact("dir", "read", { path: "docs" }),
+    fact("edit-1", "edit", { path: "a.md", added: 1 }),
+    fact("write-1", "write", { path: "a.md", added: 4, removed: 2 }),
+    fact("edit-rejected", "edit", { path: "c.md", added: 1, resultState: "failed" }, "failed"),
+    fact("mcp", "mcp__workspace__read", { path: "extension.md", totalLines: 10 }),
+    fact("material", "read_material", { path: "material.md", totalLines: 10 }),
+    fact("mismatch", "read", { callId: "other-call", path: "unrelated.md", totalLines: 10 }),
+  ];
+  assert.equal(formatCompletedActivity(entries), "Read 2 files, edited 1 file, read materials, 3 tool calls, 1 tool call failed");
+  assert.equal(formatCompletedActivity([
+    fact("find", "glob"), fact("query", "grep"), fact("again", "grep"), fact("search", "search_materials"),
+    fact("web", "web_search"), fact("stop", "read", {}, "interrupted"),
+  ]), "Searched for files, searched code, searched materials, searched the web, 1 tool call interrupted");
 });
 
 test("the header icon follows the first category in display order", () => {

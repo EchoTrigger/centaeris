@@ -1,4 +1,5 @@
 """Publish a replacement search index without replacing the material representation."""
+from django.conf import settings
 from django.db import connection, transaction
 from django.db.models.functions import Now
 
@@ -16,6 +17,18 @@ def search_snapshot_time():
         db.execute("SELECT pg_advisory_xact_lock_shared(%s)", [_SEARCH_INDEX_LOCK])
         db.execute("SELECT statement_timestamp()")
         return db.fetchone()[0]
+
+
+def store_search_segments(representation, segments):
+    """Write both indexes in the caller's publication transaction."""
+    created = KnowledgeSegment.objects.bulk_create(
+        [KnowledgeSegment(representation=representation, **segment) for segment in segments],
+        batch_size=500,
+    )
+    if settings.MATERIAL_BM25_ENABLED:
+        from .material_term_index import build_term_index
+
+        build_term_index(created)
 
 
 def mark_search_chunks_published(identity):
@@ -43,9 +56,6 @@ def rebuild_legacy_representation(identity):
     _validate_manifest(representation.manifest, canonical)
     segments = build_search_segments(identity, representation.manifest, canonical)
     representation.segments.all().delete()
-    KnowledgeSegment.objects.bulk_create(
-        [KnowledgeSegment(representation=representation, **segment) for segment in segments],
-        batch_size=500,
-    )
+    store_search_segments(representation, segments)
     mark_search_chunks_published(identity)
     return True

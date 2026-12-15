@@ -6,7 +6,7 @@ from unittest.mock import patch
 from asgiref.sync import async_to_sync
 from django.core.management import call_command
 from django.db import transaction
-from django.test import TestCase
+from django.test import TestCase, override_settings
 
 from . import platform_mcp
 from .agent_run_authorization_factory import create_agent_run_authorization
@@ -14,6 +14,7 @@ from .assets import captured_input_fields, store_bytes, tombstone_stored_object
 from .material_access import MaterialAccessContext
 from .material_contract import KnowledgeError, sha256_bytes
 from .material_identity import representation_id
+from .material_search_index import mark_search_chunks_published, store_search_segments
 from .models import (AgentRun, DerivedRepresentation, KnowledgeSegment, MaterialProcessingTask,
                      ProcessingSpecification, SessionAssetLink, SessionEvent, Source, SourceGrant,
                      SourceObject, WorkspaceGroup, WorkspaceMembership)
@@ -71,7 +72,7 @@ class SharedMaterialRetrievalTests(PersonalLibraryMaterialFixture, TestCase):
         owner.save(update_fields=["storageKey", "sha256", "sizeBytes", "sourceVersion", "contentGeneration", "updatedAt"])
         self.index(owner, text)
 
-    def index(self, owner, text="共享材料"):
+    def index(self, owner, text="共享材料", *, legacy=False):
         identity = {"ownerKind": "sourceObject", "ownerId": owner.pk,
                     "generation": owner.contentGeneration, "sha256": owner.sha256}
         key = representation_id(identity, self.spec.pk)
@@ -80,10 +81,14 @@ class SharedMaterialRetrievalTests(PersonalLibraryMaterialFixture, TestCase):
             ownerId=owner.pk, ownerContentGeneration=owner.contentGeneration, ownerSha256=owner.sha256,
             processingSpecification=self.spec, pageCount=1, canonicalTextKey=canonical["storageKey"],
             canonicalTextSizeBytes=canonical["sizeBytes"], canonicalTextSha256=canonical["sha256"], manifest={"pages": []})
-        KnowledgeSegment.objects.create(segmentId="segment:" + sha256_bytes(key.encode())[7:],
-            representation=representation, ordinal=0, boundedText=text, textSha256=canonical["sha256"],
+        store_search_segments(representation, [dict(
+            segmentId="segment:" + sha256_bytes(key.encode())[7:],
+            ordinal=0, boundedText=text, textSha256=canonical["sha256"],
             locator={"kind": "textSpan", "startByte": 0, "endByte": canonical["sizeBytes"],
-                     "startLine": 1, "endLine": 1, "pageStart": 1, "pageEnd": 1})
+                     "startLine": 1, "endLine": 1, "pageStart": 1, "pageEnd": 1},
+        )])
+        if not legacy:
+            mark_search_chunks_published(key)
         return representation
 
     def tool(self, name, args=None, *, run=None, save=False, call_id=None):
@@ -108,10 +113,11 @@ class SharedMaterialRetrievalTests(PersonalLibraryMaterialFixture, TestCase):
             projects_to_agent_run_stream=True, createdAtMs=sequence,
             payload={"type": event_type, "turnId": run.turn_id, "payload": payload})
 
+    @override_settings(MATERIAL_BM25_ENABLED=False)
     def test_reindex_keeps_old_citations_and_publishes_exact_cross_page_evidence(self):
         owner = self.file("Cross-page source.txt")
         first, second = "共同段首甲", "乙共同段尾。"
-        representation = self.index(owner, first)
+        representation = self.index(owner, first, legacy=True)
         initial_segment = representation.segments.get()
         canonical = b"# Cross-page source\n\n"
         pages = []
@@ -210,6 +216,56 @@ class SharedMaterialRetrievalTests(PersonalLibraryMaterialFixture, TestCase):
         self.grant.delete()
         with self.assertRaises(KnowledgeError):
             self.tool("search_materials", query, call_id=call_id)
+
+    def test_shared_list_only_returns_selected_files_and_preserves_attachment_refs(self):
+        from .platform_mcp_auth import issue_credential
+        from .test_platform_mcp import call_material_tool
+
+        selected = self.file("Selected.txt")
+        link = self.attach_source(selected)
+        other = self.new_source("Readable but unselected")
+        self.grant_source(other)
+        self.attach_source(self.file("Outside.txt", source=other))
+        self.attach(self.note)
+        run = self.shared_run(self.source)
+        access = self.access(run)
+        context = MaterialAccessContext(run.pk, access.authorization_digest, access.processing_specification, access.spec_digest)
+        token = issue_credential(context)["accessToken"]
+        args = {"scope": "shared"}
+        self.event(run, "tool_call", {"providerId": "workspace.materials", "toolName": "list_materials",
+                                      "callId": "list-shared", "normalizedInput": args})
+        response = async_to_sync(call_material_tool)(token, "list_materials", args, call_id="list-shared")
+        result = response.json()["result"]
+        self.assertFalse(result.get("isError"), result)
+        listing = result["structuredContent"]
+        self.assertEqual(listing["scope"], "shared")
+        item, = listing["items"]
+        self.assertEqual((item["objectRef"], item["inputRef"]), (selected.pk, link.pk))
+        self.assertIn("shared", item["sources"])
+        empty, _ = self.tool("list_materials", args, run=self.new_run())
+        self.assertEqual(empty["items"], [])
+
+    def test_shared_list_binds_cursor_to_filters_and_current_access(self):
+        files = [self.file(f"Policy {i}.txt") for i in range(2)]
+        self.file("Unrelated.txt")
+        args = {"scope": "shared", "query": "policy", "limit": 1}
+        first, _ = self.tool("list_materials", args)
+        self.assertIsNotNone(first["nextCursor"])
+        continuation = {**args, "cursor": first["nextCursor"]}
+        second, _ = self.tool("list_materials", continuation)
+        self.assertIsNone(second["nextCursor"])
+        self.assertCountEqual([item["objectRef"] for item in first["items"] + second["items"]],
+                              [owner.pk for owner in files])
+        for change in ({"scope": "all"}, {"query": "other"}):
+            with self.assertRaisesRegex(KnowledgeError, "material_list_cursor_invalid"):
+                self.tool("list_materials", continuation | change)
+        with self.assertRaisesRegex(KnowledgeError, "material_list_arguments_invalid"):
+            self.tool("list_materials", args | {"folder": "personal-folder"})
+        self.grant.delete()
+        with self.assertRaisesRegex(KnowledgeError, "material_list_refresh_required"):
+            self.tool("list_materials", continuation)
+        refreshed, _ = self.tool("list_materials", args)
+        self.assertEqual(refreshed["items"], [])
 
     def test_all_is_explicit_and_reuses_a_captured_attachment_ref(self):
         attached = self.file("Already attached.txt")
@@ -438,6 +494,7 @@ class SharedMaterialRetrievalTests(PersonalLibraryMaterialFixture, TestCase):
         with self.assertRaisesRegex(KnowledgeError, "access_revoked"):
             self.tool("search_materials", args, call_id=call)
 
+    @override_settings(MATERIAL_BM25_ENABLED=False)
     def test_deleted_shared_file_refreshes_cursor_and_cannot_be_relisted_or_read(self):
         for index in range(2):
             self.index(self.file(f"Shared {index}.txt"))

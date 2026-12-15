@@ -291,6 +291,12 @@ def validate_model_endpoint(
         raise ModelEndpointValidationError("model_endpoint_https_required")
 
 
+def model_endpoint_origin(api_base: str) -> tuple[str, str, int]:
+    validate_model_endpoint(api_base)
+    parsed = urlsplit(api_base)
+    return parsed.scheme, parsed.hostname, parsed.port or 443
+
+
 class ResourceQuerySet(models.QuerySet):
     def create(self, **kwargs):
         if "id" in kwargs or "pk" in kwargs:
@@ -648,6 +654,35 @@ class WorkspaceModelDefaults(models.Model):
     workspace = models.OneToOneField("Workspace", on_delete=models.CASCADE)
     titleModelConfig = models.ForeignKey("ModelConfig", null=True, blank=True, on_delete=models.PROTECT)
     titleThinkingMode = models.CharField(max_length=64, default="low", blank=True)
+
+
+class WorkspaceMaterialRanking(models.Model):
+    workspace = models.OneToOneField("Workspace", on_delete=models.CASCADE)
+    enabled = models.BooleanField(default=False)
+    providerId = models.CharField(max_length=128, blank=True, default="")
+    model = models.CharField(max_length=256, blank=True, default="")
+    credentialProvider = models.ForeignKey("ModelProvider", null=True, blank=True, on_delete=models.PROTECT)
+    encryptedSecret = models.TextField(blank=True, default="")
+    revision = models.PositiveBigIntegerField(default=1)
+    updatedAt = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        constraints = [
+            models.CheckConstraint(
+                name="material_ranking_revision_positive",
+                condition=models.Q(revision__gt=0),
+            ),
+            models.CheckConstraint(
+                name="material_ranking_credential_source",
+                condition=(
+                    models.Q(enabled=False, providerId="", model="", credentialProvider__isnull=True, encryptedSecret="")
+                    | (~models.Q(providerId="") & ~models.Q(model="") & (
+                        models.Q(credentialProvider__isnull=False, encryptedSecret="")
+                        | (models.Q(credentialProvider__isnull=True) & ~models.Q(encryptedSecret=""))
+                    ))
+                ),
+            ),
+        ]
 
 
 class SessionTitleJob(models.Model):
@@ -2396,6 +2431,22 @@ class KnowledgeSegment(models.Model):
                         name="gin_bigm_ops"),
                 name="knowledge_segment_search_bigm",
             ),
+        ]
+
+
+class KnowledgeSegmentTerms(models.Model):
+    segment = models.ForeignKey(KnowledgeSegment, on_delete=models.CASCADE, related_name="termIndexes")
+    version = models.CharField(max_length=71)
+    textSha256 = models.CharField(max_length=71)
+    length = models.PositiveIntegerField()
+    frequencies = models.JSONField()
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=["segment", "version"], name="unique_segment_term_version"),
+        ]
+        indexes = [
+            GinIndex(fields=["frequencies"], name="segment_term_frequencies_gin"),
         ]
 
 

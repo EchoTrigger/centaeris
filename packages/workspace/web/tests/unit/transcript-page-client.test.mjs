@@ -383,7 +383,8 @@ test("active AgentRun discovery is bound to the page waterline", async () => {
       return new Response(JSON.stringify({
         schema: "workspace.transcript.active_agent_run.v1",
         sessionId,
-        pendingSupplements: [{ supplementId: "accepted-input", message: "直接交付" }],
+        pendingSupplements: [{ supplementId: "accepted-input", message: "直接交付", attachmentRefs: ["notes"] },
+          { supplementId: "photo", message: "", attachmentRefs: ["image"] }],
         agentRun: {
           agentRunId: "run:1",
           status: "running",
@@ -399,7 +400,8 @@ test("active AgentRun discovery is bound to the page waterline", async () => {
     sourceHighWater: "10",
   }, new AbortController().signal);
   assert.equal(active.agentRun.agentRunId, "run:1");
-  assert.deepEqual(active.pendingSupplements, [{ supplementId: "accepted-input", message: "直接交付" }]);
+  assert.deepEqual(active.pendingSupplements, [{ supplementId: "accepted-input", message: "直接交付", attachmentRefs: ["notes"] },
+    { supplementId: "photo", message: "", attachmentRefs: ["image"] }]);
   assert.deepEqual(paths, [
     `/api/sessions/${sessionId}/transcript/active-agent-run?sourceHighWater=10`,
   ]);
@@ -419,7 +421,7 @@ test("current queued Run discovery works before a transcript page is available",
 });
 
 test("active Run discovery rejects unbound, duplicate, and malformed restored Steer", async () => {
-  const entry = { supplementId: "accepted", message: "Keep this input" };
+  const entry = { supplementId: "accepted", message: "Keep this input", attachmentRefs: [] };
   const base = { schema: "workspace.transcript.active_agent_run.v1", sessionId,
     agentRun: { agentRunId: "run:1", status: "running", streamCursor: "cursor:0" }, pendingSupplements: [entry] };
   for (const envelope of [
@@ -427,6 +429,9 @@ test("active Run discovery rejects unbound, duplicate, and malformed restored St
     { ...base, pendingSupplements: [entry, entry] },
     { ...base, pendingSupplements: [{ ...entry, status: "received" }] },
     { ...base, pendingSupplements: [{ ...entry, message: "" }] },
+    { ...base, pendingSupplements: [{ ...entry, attachmentRefs: ["file", "file"] }] },
+    { ...base, pendingSupplements: [{ ...entry, attachmentRefs: [" "] }] },
+    { ...base, pendingSupplements: [{ ...entry, attachmentRefs: null }] },
   ]) {
     const transport = createWorkspaceTranscriptTransport({ request: async () => Response.json(envelope) });
     await assert.rejects(transport.loadActiveAgentRun({ sessionId, sourceHighWater: "0" }, new AbortController().signal));

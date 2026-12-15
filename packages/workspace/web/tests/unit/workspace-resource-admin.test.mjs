@@ -14,14 +14,14 @@ const { default: ModelSettings } = await import(await load(fileURLToPath(new URL
 const { default: PluginSettings } = await import(await load(fileURLToPath(new URL("../../src/routes/PluginSettings.jsx", import.meta.url))));
 const provider = { id: "local-provider", displayName: "Local provider", api: "openai-completions", apiBase: "https://example.test", credentialVersion: 2, scope: "workspace", writable: true };
 const plugin = { name: "example", displayName: "Example", packageDigest: "digest", enabled: true, errors: [], capabilities: ["skills", "mcp"], hooks: [], scope: "workspace", writable: true, mcpServers: [{ id: "service", transport: { type: "streamableHttp" }, auth: { type: "bearer", credentialRef: "service-key" }, tools: [] }] };
-function modelEnvironment(catalog = provider) {
+function modelEnvironment(catalog = provider, save = () => ({ provider: catalog })) {
   const requests = [];
   const env = environment({ workspace: { id: "one", role: "admin" }, request: async (url, options) => {
     requests.push([url, options]);
     if (url.endsWith("/model-providers")) return { providers: [catalog] };
     if (url.endsWith("/models")) return { models: [] };
     if (url.endsWith("/model-provider-templates")) return { templates: [] };
-    return { provider: catalog };
+    return save(url, options);
   } });
   return { env, requests };
 }
@@ -38,8 +38,74 @@ test("workspace administrator loads scoped model metadata and replaces only a ne
   key.props.onChange({ target: { value: "new-secret" } }); await subject.settle();
   button(subject.tree, "modelSettings.save").props.onClick(); await subject.settle();
   assert.equal(requests.find(([url]) => url.endsWith("/credential/rotate"))[0], "/api/workspaces/one/model-providers/local-provider/credential/rotate");
-  assert.deepEqual(JSON.parse(requests.find(([url]) => url.endsWith("/credential/rotate"))[1].body), { secret: "new-secret" });
+  assert.deepEqual(JSON.parse(requests.find(([url]) => url.endsWith("/credential/rotate"))[1].body), { secret: "new-secret", expectedApiBase: provider.apiBase });
   assert.equal(nodes(subject.tree, node => node.type === "input" && node.props.name === "providerApiKey")[0].props.value, "");
+  subject.unmount();
+});
+test("a provider address and replacement key are saved together, including on retry", async () => {
+  const { env, requests } = modelEnvironment(provider, (_, options) => {
+    if (!JSON.parse(options.body).secret) throw new Error("provider_api_key_required");
+    return { provider };
+  });
+  const changed = [];
+  const subject = renderer(ModelSettings, { workspace: env.workspace, onModelsChanged: async () => changed.push(true) }, env);
+  await subject.settle();
+  button(subject.tree, provider.displayName).props.onClick(); await subject.settle();
+  const field = type => nodes(subject.tree, node => node.type === "input" && node.props.type === type)[0];
+  const apiBase = "https://another.test/v1";
+  field("url").props.onChange({ target: { value: apiBase } }); await subject.settle();
+  button(subject.tree, "modelSettings.save").props.onClick(); await subject.settle();
+  assert.equal(nodes(subject.tree, node => node.props.role === "alert")[0].props.children, "modelSettings.enterApiKey");
+  assert.equal(changed.length, 0);
+  assert.equal(field("url").props.value, apiBase);
+  field("password").props.onChange({ target: { value: " new-secret " } }); await subject.settle();
+  button(subject.tree, "modelSettings.save").props.onClick(); await subject.settle();
+  const endpoint = "/api/workspaces/one/model-providers/local-provider";
+  assert.deepEqual(requests.filter(([, options]) => options?.method).map(([url, options]) => [url, options.method, JSON.parse(options.body)]), [
+    [endpoint, "PATCH", { apiBase }],
+    [endpoint, "PATCH", { apiBase, secret: "new-secret", expectedApiBase: provider.apiBase }],
+  ]);
+  assert.equal(changed.length, 1);
+  assert.equal(field("password").props.value, "");
+  subject.unmount();
+});
+test("a key update from a stale provider form asks to refresh without retrying", async () => {
+  const { env, requests } = modelEnvironment(provider, () => { throw new Error("provider_address_changed"); });
+  const subject = renderer(ModelSettings, { workspace: env.workspace, onModelsChanged: async () => {} }, env);
+  await subject.settle();
+  button(subject.tree, provider.displayName).props.onClick(); await subject.settle();
+  const key = nodes(subject.tree, node => node.type === "input" && node.props.name === "providerApiKey")[0];
+  key.props.onChange({ target: { value: "new-secret" } }); await subject.settle();
+  button(subject.tree, "modelSettings.save").props.onClick(); await subject.settle();
+  assert.equal(requests.filter(([, options]) => options?.method).length, 1);
+  assert.equal(nodes(subject.tree, node => node.props.role === "alert")[0].props.children, "modelSettings.providerAddressChanged");
+  subject.unmount();
+});
+test("saving a model uses the recommended effort instead of the first supported value", async () => {
+  const model = { id: "custom", providerId: provider.id, displayName: "Custom", modelName: "Custom", scope: "workspace",
+    writable: true, thinkingMode: "low", thinkingModes: ["low", "high", "max"] };
+  const requests = [];
+  const env = environment({ workspace: { id: "one", role: "admin" }, request: async (url, options) => {
+    if (url.endsWith("/model-providers")) return { providers: [provider] };
+    if (url.endsWith("/model-provider-templates")) return { templates: [] };
+    if (url.endsWith("/models")) return { models: [model] };
+    if (url.endsWith("/models/custom") && options.method === "PATCH") {
+      requests.push(JSON.parse(options.body));
+      return { model: { ...model, ...requests[0] } };
+    }
+    throw new Error("Unexpected model request");
+  } });
+  const subject = renderer(ModelSettings, { workspace: env.workspace, onModelsChanged: async () => {} }, env);
+  await subject.settle();
+  button(subject.tree, provider.displayName).props.onClick();
+  await subject.settle();
+  const [edit] = nodes(subject.tree, node => node.type === "button"
+    && nodes(node, child => child.props.children === model.displayName).length > 0);
+  edit.props.onClick();
+  await subject.settle();
+  button(subject.tree, "modelSettings.save").props.onClick();
+  await subject.settle();
+  assert.deepEqual(requests.map(body => body.thinkingMode), ["high"]);
   subject.unmount();
 });
 test("model probe shows upstream HTTP status on success and failure", async () => {

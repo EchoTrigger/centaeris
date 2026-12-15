@@ -16,48 +16,28 @@ import {
   type ReactNode,
 } from "react";
 import {
-  Bot,
-  Brain,
-  ChevronDown,
+  ChevronRight,
   CircleAlert,
-  FileOutput,
   FileText,
-  Globe,
-  ListChecks,
-  Search,
-  SquarePen,
-  SquareTerminal,
-  type LucideIcon,
 } from "lucide-react";
 import { useTranslation } from "../i18n";
 import { apiUrl } from "../api";
 import { modelFailureDetail } from "../modelErrors";
 import { MarkdownContent } from "./MarkdownContent";
-import { reasoningPreview } from "./reasoningPreview";
-import { useStickToBottom } from "./useStickToBottom";
+import { CodeBlock } from "./markdown/CodeBlock";
+import { ToolCodePreview, toolLanguage } from "./ToolCodePreview";
+import { DeferredDiff, operationDetailPath, type DiffSource } from "./DeferredDiff";
+import { TranscriptActivity, type TranscriptActivityState } from "./TranscriptActivity";
 import { TranscriptContentReader } from "./transcriptContentReader";
 import { loadTranscriptContentRange } from "./transcriptContentRanges";
 import { TranscriptReferencedContent } from "./TranscriptReferencedContent";
 import { TranscriptMessageMeta } from "./TranscriptMessageMeta";
-import { TranscriptSupplement } from "./TranscriptSupplement";
-import { toolGroupIconCategory, type ToolGroupCategory } from "./toolGroupTitle";
+import { formatCompletedActivity, isSuccessfulOperation, TOOL_ACTIONS } from "./toolGroupTitle";
 import type { TranscriptContentRef } from "./transcriptContract";
 import type { TranscriptToolOperationRegistry } from "./transcriptToolOperations";
 import type { TranscriptLiveOverlay, TranscriptViewStore } from "./transcriptViewStore";
 import { SessionSubagentTags } from "./SessionSubagentPresentation";
 import { matchedSubagentWait, type SessionSubagent } from "./sessionSubagents";
-
-
-const TOOL_GROUP_ICONS: Record<ToolGroupCategory, LucideIcon> = {
-  edit: SquarePen,
-  publishArtifact: FileOutput,
-  command: SquareTerminal,
-  read: Search,
-  webSearch: Globe,
-  agent: Bot,
-  taskOutput: ListChecks,
-};
-
 export function TranscriptFailureNotice({ blockId, message }: Readonly<{ blockId?: string; message: string }>) {
   return <div className="workspaceTranscriptBlock workspaceRunError" data-block-id={blockId} role="status">
     <span className="workspaceRunErrorIcon" aria-hidden="true"><CircleAlert /></span>
@@ -154,47 +134,26 @@ function ReferencedContent({ store, reference, mode = "markdown", allowVisuals =
   />;
 }
 
-function TranscriptReasoning({ store, body }: Readonly<{
-  store: TranscriptViewStore; body: Record<string, unknown>;
-}>) {
-  const { t } = useTranslation();
-  const [expanded, setExpanded] = useState(false);
-  const bodyRef = useStickToBottom<HTMLDivElement>(expanded);
-  const { text, reference } = textSource(body);
-  const running = body.status === "queued" || body.status === "running";
-  const label = running ? t("reasoningBlock.thinking") : t("reasoningBlock.thoughts");
-  const preview = text ? reasoningPreview(text) : "";
-  return (
-    <div className="workspaceReasoning">
-      <button
-        type="button"
-        className="workspaceActivityGroup"
-        aria-label={label}
-        aria-expanded={expanded}
-        onClick={() => setExpanded((value) => !value)}
-      >
-        <Brain aria-hidden="true" />
-        <span className={`workspaceReasoningLabel${running ? " statusShimmer" : ""}`}>{label}</span>
-        <ChevronDown className={`workspaceActivityGroupChevron ${expanded ? "isExpanded" : ""}`} aria-hidden="true" />
-        {!expanded && preview ? (
-          <span className="reasoningPreview" aria-hidden="true">
-            <span className="reasoningPreviewText">{preview}</span>
-          </span>
-        ) : null}
-      </button>
-      <AnimatedDisclosure expanded={expanded}>
-        <div className="workspaceReasoningBody" role="region" aria-label={t("reasoningBlock.thinkingContent")} tabIndex={0} ref={bodyRef}>
-          {text === null
-            ? (reference ? <ReferencedContent store={store} reference={reference} mode="markdown" /> : null)
-            : <MarkdownContent text={text} />}
-        </div>
-      </AnimatedDisclosure>
-    </div>
-  );
+function positiveInteger(value: unknown) {
+  return typeof value === "number" && Number.isSafeInteger(value) && value > 0 ? value : null;
 }
 
-function TranscriptToolOutput({ store, reference, failed }: Readonly<{
-  store: TranscriptViewStore; reference: TranscriptContentRef; failed: boolean;
+type FileExcerpt = Readonly<{ startLine: number; startByte: number; endByte: number; language: string | null }>;
+
+function fileExcerpt(operation: Record<string, unknown>, reference: TranscriptContentRef | null, path: string): FileExcerpt | undefined {
+  const startLine = positiveInteger(operation.startLine);
+  const startByte = operation.contentStartByte;
+  const length = positiveInteger(operation.contentByteLength);
+  if (!reference || reference.refId !== `tool-output:${operation.callId}` || !startLine || !length
+    || typeof startByte !== "number" || !Number.isSafeInteger(startByte) || startByte < 0) return;
+  const endByte = startByte + length;
+  if (Number.isSafeInteger(endByte) && BigInt(endByte) <= BigInt(reference.byteLength)) {
+    return { startLine, startByte, endByte, language: toolLanguage(path) };
+  }
+}
+
+function TranscriptToolOutput({ store, reference, failed, excerpt, preview }: Readonly<{
+  store: TranscriptViewStore; reference: TranscriptContentRef; failed: boolean; excerpt?: FileExcerpt; preview?: string;
 }>) {
   const identity = useTranscriptIdentity(store);
   const { refId, revision, byteLength } = reference;
@@ -211,37 +170,41 @@ function TranscriptToolOutput({ store, reference, failed }: Readonly<{
     return () => { next.dispose(); };
   }, [sessionId, projectionGeneration, refId, revision, byteLength]);
 
-  if (!reader) return null;
-  return <ToolOutputBody reader={reader} failed={failed} />;
+  if (!reader) return preview ? <pre className="agent-tool-output-block">{preview}</pre> : null;
+  return <ToolOutputBody reader={reader} failed={failed} excerpt={excerpt} preview={preview} />;
 }
 
-function ToolOutputBody({ reader, failed }: Readonly<{ reader: TranscriptContentReader; failed: boolean }>) {
+function ToolOutputBody({ reader, failed, excerpt, preview }: Readonly<{ reader: TranscriptContentReader; failed: boolean; excerpt?: FileExcerpt; preview?: string }>) {
   const { t } = useTranslation();
   const state = useSyncExternalStore(reader.subscribe, reader.getSnapshot, reader.getSnapshot);
-  const scrollRef = useRef<HTMLPreElement>(null);
-  const loadedBytes = state.content.length;
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const bytes = excerpt ? new TextEncoder().encode(state.content) : null;
+  const content = excerpt && bytes ? new TextDecoder().decode(bytes.subarray(excerpt.startByte, excerpt.endByte)) : state.content;
+  const hasMore = state.hasMore && (!excerpt || !bytes || bytes.length < excerpt.endByte);
+  const loadedLength = state.content.length;
 
-  // Fill the viewport: while the output box is not yet scrollable and more
-  // content exists, keep loading instead of waiting for a scroll event.
   useEffect(() => {
     const element = scrollRef.current;
-    if (!element || !state.hasMore || state.loading || loadedBytes === 0) return;
+    if (!element || !hasMore || state.loading || loadedLength === 0) return;
     if (element.scrollHeight <= element.clientHeight + 1) void reader.loadMore();
-  }, [reader, loadedBytes, state.hasMore, state.loading]);
+  }, [reader, loadedLength, hasMore, state.loading]);
 
   function handleScroll() {
     const element = scrollRef.current;
-    if (!element || !state.hasMore || state.loading) return;
+    if (!element || !hasMore || state.loading) return;
     if (element.scrollHeight - element.clientHeight - element.scrollTop <= 24) void reader.loadMore();
   }
 
   return (
     <div className="workspaceToolOutput">
-      <pre
-        ref={scrollRef}
-        className={`workspaceToolOutputScroll${failed ? " isError" : ""}`}
-        onScroll={handleScroll}
-      >{state.content}</pre>
+      <div ref={scrollRef} className={`workspaceToolOutputScroll${failed ? " isError" : ""}`} onScroll={handleScroll}>
+        {excerpt && content && content.length <= 32768
+          ? <ToolCodePreview content={content} language={excerpt.language} startLine={excerpt.startLine} />
+          : excerpt && content ? <div className="toolLargeExcerpt">
+            <pre aria-hidden="true">{content.replace(/\r?\n$/, "").split("\n").map((_, i) => excerpt.startLine + i).join("\n")}</pre>
+            <pre>{content}</pre>
+          </div> : <pre>{content || preview}</pre>}
+      </div>
       {state.unavailable ? <span className="workspaceToolOutputStatus isError" role="alert">
         {t("transcriptBlockContent.unableToLoadContent")}
       </span> : null}
@@ -249,16 +212,41 @@ function ToolOutputBody({ reader, failed }: Readonly<{ reader: TranscriptContent
   );
 }
 
-function operationInlineSummary(operation: Record<string, unknown>, call: Record<string, unknown>) {
-  const toolName = opText(operation.toolName) || opText(call.toolName);
-  const input = opObject(call.normalizedInput);
-  const description = opText(input?.description);
-  const command = opText(input?.command);
-  const target = opText(operation.path) || opText(input?.path)
-    || opText(operation.query)
-    || opText(operation.text)
-    || opText(call.displayTarget);
-  return [command, target || opText(input?.path), description, toolName].find((value) => value.length > 0) || toolName;
+function pathName(path: string) {
+  return path.split(/[\\/]/).filter(Boolean).at(-1) ?? path;
+}
+
+function toolMetadata(toolName: string, operation: Record<string, unknown>) {
+  const start = positiveInteger(operation.startLine);
+  const end = positiveInteger(operation.endLine);
+  const matchCount = operation.matchCount;
+  const range = toolName === "read" && start && end && end >= start ? `(${start}–${end})` : "";
+  const matches = toolName === "grep" && typeof matchCount === "number" && Number.isSafeInteger(matchCount) && matchCount >= 0
+    ? `${matchCount} ${matchCount === 1 ? "match" : "matches"}` : "";
+  return range || (matches ? `· ${matches}` : "");
+}
+
+function mutationVerb(name: string, operation?: Record<string, unknown>) {
+  if (name !== "write") return undefined;
+  if (operation?.diffDeferred === true) return operation.created ? "Created" : "Edited";
+  if (typeof operation?.diffPreview !== "string") return undefined;
+  if (operation.diffPreview.startsWith("--- /dev/null\n")) return "Created";
+  return operation.diffPreview.startsWith("--- ") ? "Edited" : undefined;
+}
+
+function ChangeCounts({ operations }: { operations: readonly Record<string, unknown>[] }) {
+  let added = 0, removed = 0;
+  for (const op of operations) {
+    if (op.toolName !== "write" && op.toolName !== "edit") continue;
+    added += positiveInteger(op.added) ?? 0;
+    removed += positiveInteger(op.removed) ?? 0;
+  }
+  if (!added && !removed) return null;
+  return <span className="toolChangeCounts">
+    {added > 0 && <span>+{added}</span>}
+    {added > 0 && removed > 0 ? " " : null}
+    {removed > 0 && <span className="toolRemovedCount">−{removed}</span>}
+  </span>;
 }
 
 export type ToolDisplayStatus = "running" | "completed" | "failed" | "interrupted" | "unconfirmed";
@@ -279,61 +267,95 @@ function ToolCitationFiles({ citations, onShowCitation }: { citations: readonly 
   </ul>;
 }
 
-export function TranscriptToolNode({ store, call, operation, outputRef, status, sources }: Readonly<{
+export function TranscriptToolNode({ store, call, operation, outputRef, status, sources, sourceName, diffSource }: Readonly<{
   call: Record<string, unknown>;
   operation: Record<string, unknown>;
   status: ToolDisplayStatus;
   sources?: ReactNode;
+  sourceName?: string;
+  diffSource?: DiffSource;
 } & ({ store: TranscriptViewStore; outputRef: TranscriptContentRef | null } | { store?: never; outputRef: null })>) {
   const { t } = useTranslation();
   const failed = status === "failed" || status === "interrupted";
   const [expanded, setExpanded] = useState(false);
   const input = opObject(call.normalizedInput);
-  const command = opText(input?.command);
+  const command = typeof input?.command === "string" ? input.command : "";
   const kind = opText(operation.kind) || opText(operation.toolName) || opText(call.toolName);
   const isCommand = kind === "command" || kind === "bash" || Boolean(command);
-  const summary = operationInlineSummary(operation, call);
-  const toolName = opText(operation.toolName) || opText(call.toolName);
+  const toolName = opText(call.toolName) || opText(operation.toolName);
   const delivery = opText(input?.delivery);
   const executionFile = toolName === "read_material" && delivery === "execution_file";
-  const category = toolGroupIconCategory([{ toolName, delivery, description: "", target: "", status: status === "running" ? "running" : failed ? "error" : "completed" }]) ?? "command";
-  const ActivityIcon = TOOL_GROUP_ICONS[category];
-  const executionFileReady = status === "completed" && !["failed", "denied", "aborted"].includes(opText(operation.resultState));
-  const title = executionFile
-    ? t(executionFileReady ? "materialTool.executionFileReady" : "materialTool.executionFileAction")
-    : `${t(`toolGroup.${category}.${status === "running" ? "running" : "completed"}`)} ${summary}`;
-  const diff = opText(operation.diffPreview);
+  const path = opText(operation.path) || opText(input?.path);
+  const description = opText(input?.description);
+  const target = (isCommand ? description || command.trim() : "") || (path && pathName(path)) || opText(operation.query) || opText(input?.query)
+    || opText(input?.pattern) || opText(input?.displayName) || (toolName === "read_material" ? sourceName : "")
+    || opText(call.displayTarget) || description;
+  const action = TOOL_ACTIONS.get(toolName);
+  const succeeded = status === "completed" && !["failed", "denied", "aborted"].includes(opText(operation.resultState));
+  const completedVerb = (succeeded ? mutationVerb(toolName, operation) : undefined) ?? action?.completed;
+  const verb = executionFile ? (succeeded ? "Original available for execution" : "Fetch original")
+    : (status === "running" ? action?.running : completedVerb) ?? toolName;
+  const metadata = toolMetadata(toolName, operation);
+  const diff = typeof operation.diffPreview === "string" ? operation.diffPreview : "";
   const text = opText(operation.modelContent) || opText(operation.outputPreview);
+  const commandPreview = isCommand && !operation.modelContent && outputRef ? text : undefined;
   const error = opText(operation.error);
-  const hasDetail = Boolean((isCommand && command) || diff || text || error || outputRef || sources);
+  const excerpt = toolName === "read" && path && !failed ? fileExcerpt(operation, outputRef, path) : undefined;
+  const hasDetail = Boolean((isCommand && command) || diff || diffSource || text || error || outputRef || sources);
   const Header = hasDetail ? "button" : "div";
+  const summary = opText(operation.text);
+  const fallback = !target && !executionFile && !["read_material", "search_materials", "list_materials"].includes(toolName) && summary !== toolName ? summary : "";
   return (
     <div className={`agent-operation-group agent-tool-node ${status}${failed ? " error" : ""}`}>
       <Header
         className="agent-operation-summary agent-tool-node-summary"
         {...(hasDetail ? { type: "button", "aria-expanded": expanded, onClick: () => setExpanded((value) => !value) } : {})}
       >
-        <ActivityIcon className="agent-tool-node-icon" aria-hidden="true" />
-        <span className="agent-tool-node-action is-inline-summary" title={title}>{title}</span>
-        <span className="agent-tool-node-status">{t(`transcriptTool.status.${status}`)}</span>
-        {hasDetail ? <span className={`agent-operation-chevron ${expanded ? "open" : ""}`} aria-hidden="true" /> : null}
+        <span className="agent-tool-node-action">
+          {isCommand && description ? <span className="workspaceToolRowVerb isOnly" title={description}>{description}</span> : fallback ? <>
+            {!action && verb ? <span className="workspaceToolRowVerb">{verb}</span> : null}{" "}
+            <span className="workspaceToolRowTarget" title={fallback}>{fallback}</span>
+          </> : <>
+            <span className={`workspaceToolRowVerb${target ? "" : " isOnly"}`}>{verb}</span>
+            {target ? <> <span className="workspaceToolRowTarget" title={path || target}>{target}</span></> : null}
+          </>}
+          {succeeded ? <> <ChangeCounts operations={[operation]} /></> : null}
+          {metadata ? <> <span className="workspaceToolRowMeta">{metadata}</span></> : null}
+        </span>
+        {status !== "completed" ? <span className="agent-tool-node-status">{status === "running" ? "Running" : t(`transcriptTool.status.${status}`)}</span> : null}
+        {hasDetail ? <ChevronRight className="workspaceToolRowChevron" aria-hidden="true" /> : null}
       </Header>
       <AnimatedDisclosure expanded={hasDetail && expanded}>
         <div className="agent-operation-body agent-tool-node-body">
           <div className="agent-tool-command-card agent-tool-detail-card">
-            {isCommand && command ? <section className="agent-tool-detail-section is-command" aria-label={t("transcriptTool.command")}>
-              <div className="agent-tool-detail-section-header"><span className="agent-tool-detail-section-title">{t("transcriptTool.command")}</span></div>
-              <div className="agent-tool-command-viewport"><pre className="agent-tool-bash-command">{`$ ${command}`}</pre></div>
+            {isCommand && command ? <section className="agent-tool-detail-section is-command" aria-label="Command">
+              <div className="agent-tool-command-viewport workspaceToolExcerpt">
+                <span aria-hidden="true">$</span>
+                {command.length <= 32768
+                  ? <CodeBlock code={command} language="shell" streaming={false} showToolbar={false} />
+                  : <pre>{command}</pre>}
+              </div>
             </section> : null}
-            {diff ? <section className="agent-tool-detail-section is-diff" aria-label={t("transcriptTool.changes")}>
-              <div className="agent-tool-detail-section-header"><span className="agent-tool-detail-section-title">{t("transcriptTool.changes")}</span></div>
-              <pre className="agent-tool-output-block is-diff">{diff}</pre>
+            {diff || diffSource ? <section className="workspaceToolFilePreview" aria-label="Diff">
+              {path && <div className="workspaceToolFilePath">{path}</div>}
+              <div className="workspaceToolOutputScroll">
+                {diffSource
+                  ? <DeferredDiff key={JSON.stringify([diffSource.sessionId, diffSource.eventId, diffSource.index])}
+                      source={diffSource} operation={operation} path={path} />
+                  : <ToolCodePreview content={diff} language={toolLanguage(path)} />}
+              </div>
             </section> : null}
-            {text || error || outputRef ? <section className="agent-tool-detail-section is-output" aria-label={t("transcriptTool.output")}>
-              <div className="agent-tool-detail-section-header"><span className="agent-tool-detail-section-title">{t("transcriptTool.output")}</span></div>
-              {text ? <pre className={`agent-tool-output-block${failed ? " is-error" : ""}`}>{text}</pre> : null}
+            {excerpt && outputRef ? <section className="workspaceToolFilePreview" aria-label={path}>
+              <div className="workspaceToolFilePath">{path}</div>
+              <TranscriptToolOutput store={store} reference={outputRef} failed={false} excerpt={excerpt} />
+            </section> : null}
+            {text || error || (outputRef && !excerpt) ? <section className="agent-tool-detail-section is-output" aria-label="Output">
+              {!command && !diff && !diffSource && !excerpt ? <div className="agent-tool-detail-section-header">
+                <span className="agent-tool-detail-section-title">Output</span>
+              </div> : null}
+              {text && !commandPreview ? <pre className={`agent-tool-output-block${failed ? " is-error" : ""}`}>{text}</pre> : null}
               {error ? <pre className="agent-tool-output-block is-error" role="alert">{error}</pre> : null}
-              {outputRef ? <TranscriptToolOutput store={store} reference={outputRef} failed={failed} /> : null}
+              {outputRef && !excerpt ? <TranscriptToolOutput store={store} reference={outputRef} failed={failed} preview={commandPreview} /> : null}
             </section> : null}
             {sources}
           </div>
@@ -355,9 +377,8 @@ function useToolOperationsSnapshot(registry: TranscriptToolOperationRegistry | u
   return useSyncExternalStore(subscribe, snapshot, snapshot);
 }
 
-// Consecutive tool blocks share one card (desktop groups consecutive tool
-// tasks the same way); each call contributes one or more operation nodes.
-export function TranscriptToolGroupCard({ store, blockIds, toolOperations, citations, onShowCitation, runEnded = false, subagents = [], onOpenSubagent }: Readonly<{
+export function TranscriptToolGroupCard({ store, blockIds, toolOperations, citations, onShowCitation, runEnded = false, subagents = [], onOpenSubagent,
+  active = false, activity = "working", startedAtMs, reveal = false }: Readonly<{
   store: TranscriptViewStore;
   blockIds: readonly string[];
   citations?: CitationBindings;
@@ -365,19 +386,23 @@ export function TranscriptToolGroupCard({ store, blockIds, toolOperations, citat
   toolOperations?: TranscriptToolOperationRegistry;
   runEnded?: boolean;
   subagents?: readonly SessionSubagent[];
+  active?: boolean;
+  activity?: TranscriptActivityState;
+  startedAtMs?: number;
+  reveal?: boolean;
   onOpenSubagent?(agent: SessionSubagent, origin: { elementId: string }): void;
 }>) {
   const { t } = useTranslation();
+  const [expanded, setExpanded] = useState(reveal);
+  useEffect(() => { if (reveal) setExpanded(true); }, [reveal]);
   const listIdentity = useTranscriptIdentity(store);
-  const listViewEpoch = listIdentity.viewEpoch;
   const registrySnapshot = useToolOperationsSnapshot(toolOperations);
-  const managedBytes = useSyncExternalStore(
-    store.subscribeManagedContent,
-    store.managedContentBytes,
-    store.managedContentBytes,
-  );
-  void listViewEpoch;
-  void managedBytes;
+  const subscribeTools = useCallback((listener: () => void) => {
+    const unsubscribe = blockIds.map(id => store.subscribeBlock(id, listener));
+    return () => unsubscribe.forEach(stop => stop());
+  }, [blockIds, store]);
+  const readToolRevisions = useCallback(() => blockIds.map(id => store.getBlockSnapshot(id)?.blockRevision ?? "").join(":"), [blockIds, store]);
+  useSyncExternalStore(subscribeTools, readToolRevisions, readToolRevisions);
   const entries = blockIds
     .map((blockId) => {
       const block = store.getBlockSnapshot(blockId);
@@ -393,8 +418,9 @@ export function TranscriptToolGroupCard({ store, blockIds, toolOperations, citat
         resultState: opText(record?.result?.resultState),
         operations: (record?.operations ?? []) as readonly Record<string, unknown>[],
         outputRef: contentReference(body.outputRef),
-        detailSourceEventId: record?.previewTruncated ? opText(record.detailSourceEventId) : "",
-        unconfirmed: runEnded && (body.status === "running" || body.status === "queued"),
+        detailSourceEventId: record?.detailSourceEventId,
+        previewTruncated: record?.previewTruncated,
+        unconfirmed: (runEnded || !active) && (body.status === "running" || body.status === "queued"),
       };
     })
     .filter((entry): entry is NonNullable<typeof entry> => entry !== null);
@@ -407,13 +433,44 @@ export function TranscriptToolGroupCard({ store, blockIds, toolOperations, citat
     const waitingFor = matchedSubagentWait(entry.call.normalizedInput, subagents);
     return !waitingFor || !onOpenSubagent || !listIdentity.blockIds.some(blockId => store.getBlockSnapshot(blockId)?.body.callId === waitingFor.callId);
   });
-  if (visibleEntries.length === 0 && groupAgents.length === 0) return null;
+  const hasDetails = visibleEntries.length > 0 || groupAgents.length > 0;
+  if (!hasDetails && !active) return null;
+  const runningTool = activity === "working" ? entries.filter(entry => entry.body.status === "running").at(-1) : undefined;
+  const single = !active && entries.length === 1 && entries[0].body.status === "completed"
+    && !["failed", "denied", "aborted"].includes(entries[0].resultState) ? entries[0] : undefined;
+  const current = runningTool ?? single;
+  const toolName = opText(current?.body.toolName);
+  const input = opObject(current?.call.normalizedInput);
+  const action = TOOL_ACTIONS.get(toolName);
+  const operation = single?.operations.find(op => isSuccessfulOperation(op, single.callId, toolName));
+  const target = toolName === "bash" ? opText(input?.description) || opText(input?.command)
+    : pathName(opText(operation?.path) || opText(input?.path)) || opText(operation?.query) || opText(input?.query)
+      || opText(input?.pattern) || opText(input?.displayName);
+  const verb = active ? action?.running : mutationVerb(toolName, operation) ?? action?.completed;
+  const summaryLabel = verb && target && (active || (operation && single?.operations.length === 1))
+    ? <>{verb} <strong>{target}</strong> {operation ? toolMetadata(toolName, operation) : null}</>
+    : active ? (runningTool ? verb ?? `Running ${toolName}` : undefined)
+    : formatCompletedActivity(entries.map(entry => ({ callId: entry.callId, status: opText(entry.body.status),
+      toolName: opText(entry.body.toolName), resultState: entry.resultState, operations: entry.operations })));
+  const changes = active ? [] : entries.flatMap(entry => {
+    const name = opText(entry.body.toolName);
+    if ((name !== "write" && name !== "edit") || entry.body.status !== "completed"
+      || ["failed", "denied", "aborted"].includes(entry.resultState)) return [];
+    return entry.operations.filter(op => isSuccessfulOperation(op, entry.callId, name));
+  });
+  const label = changes.length ? <>{summaryLabel} <ChangeCounts operations={changes} /></> : summaryLabel;
   return (
-    <div className="workspaceActivityGroupRecord">
+    <div className={`workspaceActivityGroupRecord${active ? " isActive" : ""}`}>
+      <TranscriptActivity activity={activity} label={label} active={active} startedAtMs={startedAtMs} expanded={expanded}
+        onToggle={hasDetails ? () => setExpanded(value => !value) : undefined} />
+      <AnimatedDisclosure expanded={hasDetails && expanded}>
+      <div className="workspaceActivityGroupDetails">
       {groupAgents.length && onOpenSubagent ? <SessionSubagentTags agents={groupAgents} onOpen={onOpenSubagent} /> : null}
       {visibleEntries.length ? <div className="agent-tool-node-list">
               {visibleEntries.flatMap((entry) => {
                 const evidence = citations?.get(entry.sourceSequence)?.citations;
+                const citationFiles = evidence ? groupCitationFiles(evidence) : [];
+                const sourceName = citationFiles.length === 1 ? citationFiles[0]?.[0]?.displayName : undefined;
                 const sources = evidence?.length && onShowCitation
                   ? <ToolCitationFiles citations={evidence} onShowCitation={onShowCitation} /> : undefined;
                 const sourceIndex = Math.max(0, entry.operations.findIndex(operation => opText(operation.callId) === entry.callId));
@@ -425,6 +482,7 @@ export function TranscriptToolGroupCard({ store, blockIds, toolOperations, citat
                       operation={{ callId: entry.callId, toolName: opText(entry.body.toolName), text: opText(entry.body.summary), resultState: entry.resultState }}
                       outputRef={entry.outputRef}
                       sources={sources}
+                      sourceName={sourceName}
                       status={entry.unconfirmed ? "unconfirmed" : (entry.body.status === "queued" ? "running" : entry.body.status) as ToolDisplayStatus}
                       key={entry.callId}
                     />,
@@ -435,18 +493,23 @@ export function TranscriptToolGroupCard({ store, blockIds, toolOperations, citat
                     store={store}
                     call={{ ...entry.call, toolName: opText(entry.body.toolName) }}
                     operation={operation}
+                    diffSource={operation.diffDeferred && listIdentity.sessionId && entry.detailSourceEventId
+                      ? { sessionId: listIdentity.sessionId, eventId: entry.detailSourceEventId, index } : undefined}
                     outputRef={opText(operation.callId) === entry.callId ? entry.outputRef : null}
                     sources={index === sourceIndex ? sources : undefined}
+                    sourceName={index === sourceIndex ? sourceName : undefined}
                     status={entry.unconfirmed ? "unconfirmed" : (entry.body.status === "queued" ? "running" : entry.body.status) as ToolDisplayStatus}
                     key={`${entry.callId}:${opText(operation.toolName)}:${index}`}
                   />
                 ));
               })}
       </div> : null}
-      {listIdentity.sessionId ? entries.filter(entry => entry.detailSourceEventId).map(entry => <a key={entry.callId}
-              href={apiUrl(`/api/sessions/${encodeURIComponent(listIdentity.sessionId as string)}/presentation/operation?sourceEventId=${encodeURIComponent(entry.detailSourceEventId)}`)} download>
+      {listIdentity.sessionId ? entries.map(entry => entry.previewTruncated && entry.detailSourceEventId && <a key={entry.callId}
+              href={apiUrl(operationDetailPath(listIdentity.sessionId as string, entry.detailSourceEventId))} download>
               {t("libraryObjectRoute.downloadFile")}
             </a>) : null}
+      </div>
+      </AnimatedDisclosure>
     </div>
   );
 }
@@ -456,18 +519,20 @@ export const TranscriptBlockRow = memo(function TranscriptBlockRow({
   blockId,
   searchQuery,
   answerAttachments,
+  userAttachments,
 }: Readonly<{
   store: TranscriptViewStore;
   blockId: string;
   searchQuery?: string;
   answerAttachments?: ReactNode;
+  userAttachments?: ReactNode;
 }>) {
   return <TranscriptSearchQuery value={searchQuery ?? ""}><TranscriptBlockBody store={store} blockId={blockId}
-    searchHit={searchQuery !== undefined} answerAttachments={answerAttachments} /></TranscriptSearchQuery>;
+    searchHit={searchQuery !== undefined} answerAttachments={answerAttachments} userAttachments={userAttachments} /></TranscriptSearchQuery>;
 });
 
-function TranscriptBlockBody({ store, blockId, searchHit, answerAttachments }: {
-  store: TranscriptViewStore; blockId: string; searchHit: boolean; answerAttachments?: ReactNode;
+function TranscriptBlockBody({ store, blockId, searchHit, answerAttachments, userAttachments }: {
+  store: TranscriptViewStore; blockId: string; searchHit: boolean; answerAttachments?: ReactNode; userAttachments?: ReactNode;
 }) {
   const { t } = useTranslation();
   const block = useTranscriptBlock(store, blockId);
@@ -482,12 +547,13 @@ function TranscriptBlockBody({ store, blockId, searchHit, answerAttachments }: {
   if (kind === "notice" && body.noticeType === "run_boundary" && failedRun) {
     return <TranscriptFailureNotice blockId={block.blockId} message={modelFailureDetail(text, t, block.presentation?.reasonType)} />;
   }
-  if (kind === "userText") {
+  if (kind === "userText" || (kind === "notice" && body.noticeType === "turn_supplement")) {
     return (
       <div className="workspaceTranscriptBlock workspaceTranscriptUser" data-block-id={block.blockId} data-search-hit={searchHit || undefined} tabIndex={searchHit ? -1 : undefined}>
-        <div className="workspaceUserMessage">
+        {userAttachments}
+        {text || reference ? <div className="workspaceUserMessage">
           {text !== null ? <HighlightedTranscriptText text={text} /> : (reference ? <ReferencedContent store={store} reference={reference} mode="plain" /> : null)}
-        </div>
+        </div> : null}
         <TranscriptMessageMeta key={`${viewEpoch}:${block.blockRevision}`} user text={text} reference={reference}
           sessionId={identity.sessionId} projectionGeneration={identity.projectionGeneration} observedAtMs={block.presentation?.observedAtMs} />
       </div>
@@ -507,20 +573,7 @@ function TranscriptBlockBody({ store, blockId, searchHit, answerAttachments }: {
       </div>
     );
   }
-  if (kind === "reasoning") {
-    return (
-      <div className="workspaceTranscriptBlock" data-block-id={block.blockId}>
-        <TranscriptReasoning store={store} body={body} />
-      </div>
-    );
-  }
-  if (kind === "notice" && body.noticeType === "turn_supplement") {
-    return <TranscriptSupplement blockId={block.blockId}>
-      {text === null
-        ? (reference ? <ReferencedContent store={store} reference={reference} mode="plain" /> : null)
-        : <HighlightedTranscriptText text={text} />}
-    </TranscriptSupplement>;
-  }
+  if (kind === "reasoning") return null;
   return (
     <div className="workspaceTranscriptBlock workspaceStageSummary" data-block-id={block.blockId} data-search-hit={searchHit || undefined} tabIndex={searchHit ? -1 : undefined}>
       {text === null
@@ -532,47 +585,9 @@ function TranscriptBlockBody({ store, blockId, searchHit, answerAttachments }: {
   );
 }
 
-export const TranscriptLiveTail = memo(function TranscriptLiveTail({ live, mode = "all" }: Readonly<{
-  live: TranscriptLiveOverlay;
-  mode?: "all" | "reasoning" | "text";
-}>) {
-  const { t } = useTranslation();
-  const [expanded, setExpanded] = useState(false);
-  const reasoningBodyRef = useStickToBottom<HTMLDivElement>(expanded);
-  const reasoningText = mode === "text" ? "" : live.reasoning?.text ?? "";
-  const text = mode === "reasoning" ? "" : live.text;
-  const preview = reasoningText ? reasoningPreview(reasoningText) : "";
-  if (!reasoningText && !text) return null;
-  return (
-    <div className="workspaceTranscriptLive" data-block-id={`live:${live.messageId}:reasoning`}>
-      {reasoningText ? (
-        <div className="workspaceReasoning">
-          <button
-            type="button"
-            className="workspaceActivityGroup"
-            aria-label={t("reasoningBlock.thinking")}
-            aria-expanded={expanded}
-            onClick={() => setExpanded((value) => !value)}
-          >
-            <Brain aria-hidden="true" />
-            <span className="workspaceReasoningLabel statusShimmer">{t("reasoningBlock.thinking")}</span>
-            <ChevronDown className={`workspaceActivityGroupChevron ${expanded ? "isExpanded" : ""}`} aria-hidden="true" />
-            {!expanded && preview ? (
-              <span className="reasoningPreview" aria-hidden="true">
-                <span className="reasoningPreviewText">{preview}</span>
-              </span>
-            ) : null}
-          </button>
-          <AnimatedDisclosure expanded={expanded}>
-            <div className="workspaceReasoningBody" role="region" aria-label={t("reasoningBlock.thinkingContent")} tabIndex={0} ref={reasoningBodyRef}>
-              <MarkdownContent text={reasoningText} />
-            </div>
-          </AnimatedDisclosure>
-        </div>
-      ) : null}
-      {text ? <div className="workspaceTranscriptAssistant workspaceTerminalAnswer" data-block-id={`live:${live.messageId}`}>
-        <MarkdownContent text={text} allowVisuals isStreaming />
-      </div> : null}
-    </div>
-  );
+export const TranscriptLiveTail = memo(function TranscriptLiveTail({ live }: Readonly<{ live: TranscriptLiveOverlay }>) {
+  if (!live.text) return null;
+  return <div className="workspaceTranscriptLive workspaceTranscriptAssistant workspaceTerminalAnswer" data-block-id={`live:${live.messageId}`}>
+    <MarkdownContent text={live.text} allowVisuals isStreaming />
+  </div>;
 });

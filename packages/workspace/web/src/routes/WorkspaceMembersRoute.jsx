@@ -266,7 +266,7 @@ export default function WorkspaceMembersRoute({ embedded = false } = {}) {
     <div className={`shWorkspaceSettingsPage ${embedded ? "isEmbedded" : ""}`}>
       <header className="shWorkspaceSettingsHeader">
         <div>
-          <span>{workspace.name}{" "}{t("workspaceGroupsRoute.workspaceSettings")}</span>
+          <span>{workspace.name}</span>
           <h1>{t("settingsRoute.membersAndPermissions")}</h1>
         </div>
         <button className="shPrimaryButton" type="button" disabled={loading || Boolean(pageError)} onClick={() => { setDialogError(""); setInviteDialog({ email: "", role: "member", inviteUrl: "" }); }}>
@@ -285,7 +285,7 @@ export default function WorkspaceMembersRoute({ embedded = false } = {}) {
 
       {!loading && !pageError && members ? <>
         <section className="shWorkspaceSettingsSection">
-          <header><div><h2>{t("invitationActivationRoute.member")}</h2><p>{t("members.count", { count: members.length })}</p></div></header>
+          <header><h2>{t("members.count", { count: members.length })}</h2></header>
           <div className="settingsPanel settingsListPanel shWorkspaceMemberList">
             {members.map((member) => {
               const isCurrent = member.userId === String(user.id);
@@ -342,7 +342,7 @@ export default function WorkspaceMembersRoute({ embedded = false } = {}) {
         <footer><button type="button" disabled={copyBusy} onClick={() => setInviteDialog(null)}>{t("workspaceMembersRoute.done")}</button><button className="isPrimary" type="button" disabled={copyBusy} onClick={() => void copyInviteUrl()}><Copy aria-hidden="true" />{t("workspaceMembersRoute.copyLink")}</button></footer>
       </div> : <form onSubmit={(event) => { event.preventDefault(); void issueInvitation(inviteDialog.email, inviteDialog.role); }}>
         <label>{t("loginForm.email")}<input autoFocus type="email" required disabled={inviteBusy} value={inviteDialog.email} onChange={(event) => { setDialogError(""); setInviteDialog({ ...inviteDialog, email: event.target.value }); }} /></label>
-        <label>{t("invitationActivationRoute.role")}<select disabled={inviteBusy} value={inviteDialog.role} onChange={(event) => { setDialogError(""); setInviteDialog({ ...inviteDialog, role: event.target.value }); }}><option value="member">{t("invitationActivationRoute.member")}</option>{actorRole === "owner" ? <option value="admin">{t("invitationActivationRoute.administrator")}</option> : null}</select></label>
+        <div className="selectField">{t("invitationActivationRoute.role")}<select aria-label={t("invitationActivationRoute.role")} disabled={inviteBusy} value={inviteDialog.role} onChange={(event) => { setDialogError(""); setInviteDialog({ ...inviteDialog, role: event.target.value }); }}><option value="member">{t("invitationActivationRoute.member")}</option>{actorRole === "owner" ? <option value="admin">{t("invitationActivationRoute.administrator")}</option> : null}</select></div>
         <footer><button type="button" disabled={inviteBusy} onClick={() => setInviteDialog(null)}>{t("agentRunRow.cancel")}</button><button className="isPrimary" type="submit" disabled={inviteBusy || !inviteDialog.email.trim()}>{inviteBusy ? t("workspaceMembersRoute.creating") : t("workspaceMembersRoute.createInvitationLink")}</button></footer>
       </form>}
     </WorkspaceDialog> : null}

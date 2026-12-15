@@ -14,6 +14,7 @@ workspace = true
 async-trait = "=0.1.89"
 centaeris-core.workspace = true
 rusqlite.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 zstd.workspace = true

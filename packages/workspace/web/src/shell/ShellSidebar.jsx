@@ -1,12 +1,12 @@
 import { Menu } from "@centaeris/ui/primitives/menu";
 import { useTranslation } from "../i18n";
-import { memo, useId, useState } from "react";
+import { memo, useId, useRef, useState } from "react";
 import { AnimatePresence, motion, useReducedMotion } from "@centaeris/ui/motion-react";
 import { Link, useLocation, useNavigate, useRouteLoaderData } from "react-router";
 import { ChevronDown, ChevronRight, PanelLeft, Search, SquarePen } from "lucide-react";
 import { apiResponse, clearCsrfToken } from "../api";
 import { WorkspaceAvatar } from "../components/WorkspaceAvatar";
-import { useCollapsedNavigation, useWorkspaceNavigation } from "./workspaceNavigationState";
+import { useCollapsedNavigation, useNavigationScroll, useWorkspaceNavigation } from "./workspaceNavigationState";
 import { sessionChatPath } from "./sessionNavigation.mjs";
 import { clearWorkspaceIdentityCache } from "./workspaceIdentityCache";
 import {
@@ -66,7 +66,7 @@ function WorkspaceHeader({ onNewConversation, workspace, workspaces, logoutBusy,
   );
 }
 
-export const ShellSidebar = memo(function ShellSidebar({ workspace, agentPath, onStartNewChat, onCollapse, search, menuContainer, sessionProps }) {
+export const ShellSidebar = memo(function ShellSidebar({ workspace, agentPath, onStartNewChat, onCollapse, search, menuContainer, sessionProps, navigationVisible }) {
   const { user } = useRouteLoaderData("authenticated");
   const navigation = useWorkspaceNavigation(user.id, workspace.id);
   const collapsed = useCollapsedNavigation(navigation);
@@ -90,6 +90,9 @@ export const ShellSidebar = memo(function ShellSidebar({ workspace, agentPath, o
     ? (sessionProps?.sessions || []).filter(session => session.isPinned)
     : [];
   const showNavigation = primaryItems.length > 0 || teamItems.length > 0 || favoriteSessions.length > 0;
+
+  const navRef = useRef(null);
+  useNavigationScroll(navRef, navigation, "conversations", showNavigation && !inSettings && navigationVisible && sessionProps?.ready !== false);
 
   function newConversation() {
     if (isHome) {
@@ -127,7 +130,7 @@ export const ShellSidebar = memo(function ShellSidebar({ workspace, agentPath, o
     <aside className="workspaceSidebar shSidebar" aria-label={t("shellSidebar.conversationNavigation")}>
       <WorkspaceHeader onNewConversation={newConversation} workspace={workspace} workspaces={workspaces} logoutBusy={logoutBusy} logoutError={logoutError} onLogout={logout} menuContainer={menuContainer}
         search={search} onCollapse={onCollapse} returnTo={location.pathname + location.search + location.hash} />
-      {showNavigation ? <nav className="shPrimaryNav workPrimaryNav" aria-label={t("shellSidebar.mainView")}>
+      {showNavigation ? <nav ref={navRef} className="shPrimaryNav workPrimaryNav" aria-label={t("shellSidebar.mainView")}>
         {primaryItems.length ? <div className="shNavGroup">
           <SidebarLinks items={primaryItems} base={base} pathname={location.pathname} agentPath={agentPath} />
         </div> : null}

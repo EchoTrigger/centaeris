@@ -162,6 +162,24 @@ def _scan_orphaned_library_keys(cutoff) -> list[str]:
     return orphaned
 
 
+def _retained_library_resource(resource):
+    if resource.ownerKind != "userLibraryObject":
+        return False
+    from .models import SessionCitationProjection
+    # Recheck even pending resources. Purge still removes every generation.
+    owner = UserLibraryObject.objects.filter(
+        pk=resource.ownerId, objectKind__in=("file", "savedArtifact"), purgedAt__isnull=True,
+    ).only("storageKey", "contentGeneration").first()
+    if not owner or owner.contentGeneration <= resource.ownerContentGeneration:
+        return False
+    if owner.storageKey == resource.resourceKey:
+        return True
+    return SessionCitationProjection.objects.filter(
+        ownerKind=resource.ownerKind, ownerRef=resource.ownerId,
+        ownerGeneration=resource.ownerContentGeneration,
+    ).exclude(representationId="").exists()
+
+
 def collect_deleted_resource_gc(cutoff, dry_run: bool) -> DeletedResourceGcReport:
     lease_owner = f"gc_{uuid.uuid4().hex}"
     due = sorted(
@@ -179,6 +197,9 @@ def collect_deleted_resource_gc(cutoff, dry_run: bool) -> DeletedResourceGcRepor
     blocked = []
     failures = []
     for resource in due:
+        if _retained_library_resource(resource):
+            blocked.append(resource)
+            continue
         if resource.resourceKind == "storageObject" and _has_uncleaned_derived_resources(resource):
             blocked.append(resource)
             continue

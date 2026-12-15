@@ -1,8 +1,13 @@
 use centaeris_core::model::prompt::system::validate_agent_instructions;
 use centaeris_core::session::host_event_input::HostEventInput;
+use centaeris_core::session::supplement::{
+    TurnSupplementValidationError, MAX_TURN_SUPPLEMENT_BYTES,
+};
+use centaeris_core::session::turn_input::attachments::{validate_user_input, UserInputAttachment};
 use serde::{Deserialize, Serialize};
 
 use crate::agent_run_authorization::WorkspaceAgentRunAuthorization;
+use crate::product_inputs::DeclaredInput;
 use crate::shared_material_context::{deserialize_shared_material_context, SharedMaterialContext};
 
 pub const AGENT_RUN_START_SCHEMA: &str = "workspace.agent_run.start.v1";
@@ -243,7 +248,36 @@ pub struct AgentRunSupplementRequest {
     pub supplement_id: String,
     pub job_id: String,
     pub message: String,
+    pub attachments: Vec<DeclaredInput>,
     pub agent_run_control: AgentRunControl,
+}
+
+pub(crate) fn validate_supplement_content(
+    message: &str,
+    attachments: &[DeclaredInput],
+) -> Result<Vec<UserInputAttachment>, TurnSupplementValidationError> {
+    use TurnSupplementValidationError::{AttachmentInvalid, MessageRequired, MessageTooLarge};
+
+    if message.is_empty() && attachments.is_empty() {
+        return Err(MessageRequired);
+    }
+    if message.len() > MAX_TURN_SUPPLEMENT_BYTES {
+        return Err(MessageTooLarge);
+    }
+    let mut metadata = Vec::with_capacity(attachments.len());
+    for input in attachments {
+        input.validate().map_err(|_| AttachmentInvalid)?;
+        if input.size_bytes > centaeris_core::execution::MAX_EXECUTION_INPUT_BYTES {
+            return Err(AttachmentInvalid);
+        }
+        metadata.push(UserInputAttachment {
+            input_ref: input.input_ref.clone(),
+            display_name: input.display_name.clone(),
+            content_type: input.content_type.clone(),
+        });
+    }
+    validate_user_input(message, &metadata).map_err(|_| AttachmentInvalid)?;
+    Ok(metadata)
 }
 
 impl AgentRunSupplementRequest {
@@ -255,10 +289,8 @@ impl AgentRunSupplementRequest {
             self.supplement_id.as_str(),
         )
         .map_err(|error| error.to_string())?;
-        centaeris_core::session::supplement::validate_turn_supplement_message(
-            self.message.as_str(),
-        )
-        .map_err(|error| error.to_string())?;
+        validate_supplement_content(self.message.trim(), &self.attachments)
+            .map_err(|error| error.to_string())?;
         if self.job_id.trim().is_empty() {
             return Err("agent_run_supplement_job_id_required".to_string());
         }
@@ -437,7 +469,7 @@ mod tests {
         .validate(key)
         .unwrap();
         serde_json::from_value::<AgentRunSupplementRequest>(serde_json::json!({"schema":AGENT_RUN_SUPPLEMENT_SCHEMA,
-            "agentRunControl":control,"supplementId":"supplement-1","jobId":"agent_run.lifecycle:agent_run_1","message":"continue"}))
+            "agentRunControl":control,"supplementId":"supplement-1","jobId":"agent_run.lifecycle:agent_run_1","message":"continue","attachments":[]}))
             .unwrap().validate(key).unwrap();
         let mut changed = control.clone();
         changed["authorization"]["workspaceId"] = "other-workspace".into();
@@ -670,12 +702,54 @@ mod tests {
     }
 
     #[test]
+    fn agent_run_supplement_preserves_attachments_and_rejects_invalid_batches() {
+        let key = b"test-run-authorization-signing-key";
+        let mut body = serde_json::json!({
+            "schema": AGENT_RUN_SUPPLEMENT_SCHEMA,
+            "supplementId": "only-file",
+            "jobId": "agent_run.lifecycle:agent_run_1",
+            "message": "",
+            "agentRunControl": valid_agent_run_control(),
+        });
+        assert!(serde_json::from_value::<AgentRunSupplementRequest>(body.clone()).is_err());
+        let declaration = serde_json::json!({
+            "schema": "runtime.declared_input.v1",
+            "inputRef": "image",
+            "displayName": "photo.png",
+            "contentType": "image/png",
+            "sizeBytes": 40,
+            "inputIdentity": {
+                "ownerKind":"userLibraryObject", "ownerId":"asset", "generation":2,
+                "sha256":format!("sha256:{}", "b".repeat(64))
+            }
+        });
+        let mut decode = |attachments| {
+            body["attachments"] = attachments;
+            serde_json::from_value::<AgentRunSupplementRequest>(body.clone())
+                .unwrap()
+                .validate(key)
+        };
+        assert!(decode(serde_json::json!([])).is_err());
+        let admitted = decode(serde_json::json!([declaration])).unwrap();
+        assert_eq!(admitted.attachments[0].input_identity.generation, 2);
+        assert!(decode(serde_json::json!([declaration, declaration])).is_err());
+        let mut changed = declaration.clone();
+        changed["inputRef"] = "different".into();
+        changed["inputIdentity"]["generation"] = 0.into();
+        assert!(decode(serde_json::json!([declaration, changed])).is_err());
+        changed["inputIdentity"]["generation"] = 2.into();
+        changed["contentType"] = "image/svg+xml".into();
+        assert!(decode(serde_json::json!([declaration, changed])).is_err());
+    }
+
+    #[test]
     fn agent_run_supplement_contract_is_strict_and_signed() {
         AgentRunSupplementRequest {
             schema: AGENT_RUN_SUPPLEMENT_SCHEMA.to_string(),
             supplement_id: "supplement-1".to_string(),
             job_id: "agent_run.lifecycle:agent_run_1".to_string(),
             message: "check the cancellation edge".to_string(),
+            attachments: vec![],
             agent_run_control: valid_agent_run_control(),
         }
         .validate(b"test-run-authorization-signing-key")
@@ -686,6 +760,7 @@ mod tests {
             supplement_id: "supplement-1".to_string(),
             job_id: "agent_run.lifecycle:banana".to_string(),
             message: "banana".to_string(),
+            attachments: vec![],
             agent_run_control: valid_agent_run_control(),
         }
         .validate(b"test-run-authorization-signing-key")
@@ -697,6 +772,7 @@ mod tests {
             "supplementId": "supplement-1",
             "jobId": "agent_run.lifecycle:agent_run_1",
             "message": "banana",
+            "attachments": [],
             "agentRunControl": valid_agent_run_control(),
             "unexpected": true
         }))

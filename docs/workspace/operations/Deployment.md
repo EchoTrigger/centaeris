@@ -125,6 +125,35 @@ enabling rotation does not turn it into cross-Run retained execution. The
 dense-memory fixture separately overrides the Workspace memory budget to 8 GiB. See
 [configuration](../reference/Configuration.md#resident-sandbox-capacity) for limits.
 
+## Material search index
+
+[BM25 relevance search](../reference/Configuration.md#material-search) is on
+by default. With BM25 enabled, `api-init` runs `reindex_material_search` after
+migrations to rebuild legacy segments. It then runs `backfill_material_terms`
+to index published segments for the current dictionary.
+
+When upgrading an existing database, changing the dictionary, or enabling
+BM25 again, keep readers and writers on the same index version.
+
+1. Drain active material processing and stop old API replicas and material workers before initialization.
+2. Run `api-init` with the new image and the same settings as the material workers.
+3. Check that both commands report `failed=0` and `remaining=0`. Resolve any failures and rerun initialization before serving searches.
+4. Start the API and material workers from the same release, then resume publication.
+
+For a staged backfill, both commands accept `--limit` and repeated
+`--representation-id` options. Run the final initialization without filters.
+
+If your deployment uses [Workspace reranking](../reference/Configuration.md#material-search),
+keep `MATERIAL_RERANK_CONFIG` and `MATERIAL_BM25_ENABLED=1` through migration `0079`.
+The migration imports existing bindings once. Check the selections in
+**Settings** → **Models** and clear the variable. Manage subsequent changes in
+**Retrieval enhancement**.
+
+To switch to literal search, set `MATERIAL_BM25_ENABLED=0` and recreate the API
+and material workers together. Saved rankings remain inactive until BM25 resumes.
+This preserves existing indexes. New materials published in this mode need
+a backfill when you re-enable BM25.
+
 ## Initialization
 
 `api-init` runs before API replicas. It validates or creates the installed
@@ -132,8 +161,7 @@ Plugin catalog, applies Django migrations, and bootstraps the configured
 administrator. Initialization failure blocks rollout and must not clear the
 Plugin volume.
 
-For this native runsc revision, `api-init` applies the forward Django migration
-chain through `0034_workspace_snapshot_publication`. Migration
+The Django migration chain includes `0078_knowledge_segment_terms`. Migration
 `0033_session_workspace_authority` distinguishes an unknown legacy file baseline
 from a committed empty workspace; `0034` fences snapshot publication and GC. Run
 the same migration chain against fresh and existing supported databases. Runtime performs its own

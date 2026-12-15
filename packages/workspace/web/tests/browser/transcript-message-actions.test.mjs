@@ -25,7 +25,7 @@ for (const scenario of [{ width: 1280, language: "en", locale: "en-US" }, { widt
       assert.equal((await state("stage")).time, "2026-10-04T06:35:00.000Z", "immutable stage summary retains authoritative event time");
       assert.equal((await state("no-time")).time, null, "history without source time has no fabricated time");
       assert.equal((await state("running")).buttons, 0, "streaming text has no sealed actions/time");
-      assert.equal((await state("reasoning")).buttons, 0, "reasoning has no public-message copy");
+      assert.equal(await evaluate("messageActionsFixture.row('reasoning')"), null, "raw reasoning is not rendered");
       const hover = await evaluate("(() => { const r = messageActionsFixture.row('answer').getBoundingClientRect(); return { x: r.left + 10, y: r.top + 10 }; })()");
       if (scenario.width === 1280) assert.equal((await state("answer")).opacity, "0", "desktop actions begin hidden");
       await send("Input.dispatchMouseEvent", { type: "mouseMoved", ...hover });
@@ -96,6 +96,48 @@ for (const scenario of [{ width: 1280, language: "en", locale: "en-US" }, { widt
       await evaluate(`messageActionsFixture.resolve(${cancelledRequest})`); await frame();
       assert.equal(await evaluate("messageActionsFixture.copied.length"), 6, "late old-view content cannot reach clipboard");
       assert.equal(await evaluate("document.getElementById('host').textContent"), "", "changing view releases copied state and content");
+      await evaluate("messageActionsFixture.activity('initial')");
+      assert.match(await evaluate("document.querySelector('#host [role=status]').textContent"), /^1m [0-9]+s$/);
+      await evaluate("messageActionsFixture.activity('reading')");
+      const header = () => evaluate("document.querySelector('#host button[aria-expanded]').textContent");
+      assert.match(await header(), /^Reading LongFilename.*1m [0-9]+s$/);
+      const geometry = await evaluate(() => {
+        const row = document.querySelector("#host button[aria-expanded]");
+        const timer = Array.from(row.children).find(child => /^1m /.test(child.textContent));
+        return { right: timer.getBoundingClientRect().right, row: row.getBoundingClientRect().right,
+          width: document.documentElement.scrollWidth, viewport: innerWidth };
+      });
+      assert.ok(geometry.right <= geometry.row && geometry.row <= geometry.viewport && geometry.width <= geometry.viewport,
+        `the timer stays visible next to long filenames: ${JSON.stringify(geometry)}`);
+      await evaluate("document.querySelector('#host button[aria-expanded]').click()");
+      await frame();
+      await evaluate("messageActionsFixture.activity('thinking')");
+      assert.match(await header(), /^Thinking1m [0-9]+s$/);
+      await evaluate("messageActionsFixture.activity('done')");
+      assert.match(await header(), /^Read LongFilename.*\(7–9\)$/);
+      assert.equal(await evaluate("document.querySelector('#host button').getAttribute('aria-expanded')"), "true");
+      const beforeDiff = await evaluate("messageActionsFixture.requests.length");
+      await evaluate("messageActionsFixture.change()");
+      assert.equal((await header()).replace(/\s+/g, " "), "Created notes.txt +101");
+      assert.equal(await evaluate("messageActionsFixture.requests.length"), beforeDiff);
+      await evaluate("document.querySelector('#host button[aria-expanded=false]').focus()");
+      await press("Enter");
+      await waitFor(() => evaluate("!!document.querySelector('[aria-label=Diff] [role=status]')"), "deferred Diff loading");
+      assert.equal(await evaluate("messageActionsFixture.requests.at(-1).url.searchParams.get('sourceEventId')"), "write-event");
+      await evaluate("messageActionsFixture.resolveChange()");
+      await waitFor(() => evaluate("document.querySelector('[aria-label=Diff]')?.textContent.includes('last line')"), "change beyond 2400 characters");
+      await waitFor(() => evaluate(() => !document.getAnimations().some(a => a.playState === "running" && a.effect.getTiming().iterations === 1)), "expanded change");
+      const scrolled = await evaluate(() => {
+        const region = document.querySelector('[aria-label="Diff"]');
+        const scroll = Array.from(region.querySelectorAll("*")).find(el => getComputedStyle(el).overflowY === "auto");
+        scroll.scrollTop = scroll.scrollHeight;
+        const end = Array.from(scroll.querySelectorAll("*")).findLast(el => el.textContent === "last line");
+        const last = end.getBoundingClientRect(), box = scroll.getBoundingClientRect();
+        return scroll.scrollTop > 0 && last.top >= box.top && last.bottom <= box.bottom && document.documentElement.scrollWidth <= innerWidth;
+      });
+      assert.equal(scrolled, true, "the final line scrolls into view without widening the transcript");
+      await press("Enter");
+      await waitFor(() => evaluate("!document.querySelector('[aria-label=Diff]')"), "closing the file change");
     });
   } finally {
     await server.close();

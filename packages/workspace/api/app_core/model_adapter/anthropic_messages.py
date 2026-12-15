@@ -1,7 +1,7 @@
 import asyncio
 import json
 
-from anthropic import Anthropic, AsyncAnthropic
+from anthropic import Anthropic, AsyncAnthropic, DefaultAsyncHttpxClient, DefaultHttpxClient
 from asgiref.sync import sync_to_async
 from django.conf import settings
 
@@ -36,6 +36,7 @@ def anthropic_messages_client(model: ModelConfig, request_body: dict | None = No
     return Anthropic(
         api_key=api_key,
         base_url=api_base,
+        http_client=DefaultHttpxClient(follow_redirects=False),
         timeout=settings.MODEL_PROVIDER_TIMEOUT_SECONDS,
         max_retries=0,
         **options,
@@ -47,6 +48,7 @@ async def async_anthropic_messages_client(model: ModelConfig, request_body: dict
     return AsyncAnthropic(
         api_key=api_key,
         base_url=api_base,
+        http_client=DefaultAsyncHttpxClient(follow_redirects=False),
         timeout=settings.MODEL_PROVIDER_TIMEOUT_SECONDS,
         max_retries=0,
         **options,

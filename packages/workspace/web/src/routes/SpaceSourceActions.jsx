@@ -17,9 +17,9 @@ const IMPORT_ERRORS = new Map([
 
 function AccessSelect({ level, disabled, onChange }) {
   const { t } = useTranslation();
-  return <label><span>{t("space.access")}</span><select value={level} disabled={disabled} onChange={event => onChange(event.target.value)}>
+  return <div className="selectField"><span>{t("space.access")}</span><select aria-label={t("space.access")} value={level} disabled={disabled} onChange={event => onChange(event.target.value)}>
     {ACCESS_LEVELS.map(value => <option key={value} value={value}>{t(`space.access.${value}`)}</option>)}
-  </select></label>;
+  </select></div>;
 }
 
 export function SourceGroupAccess({ endpoint, workspaceEndpoint, onChange }) {
@@ -121,10 +121,10 @@ export function SourceGroupAccess({ endpoint, workspaceEndpoint, onChange }) {
       </li>)}</ul> : <p className="catalogDescription">{t("space.grantNone")}</p>}
       {view.groups.length === 0 && <p className="catalogDescription">{t("space.grantNoGroups")}</p>}
       {availableGroups.length > 0 && <form className="spaceSourceForm" onSubmit={grantAccess}>
-        <label><span>{t("space.grantGroup")}</span><select value={groupId} required disabled={pending} onChange={event => { setGroupId(event.target.value); setFeedback(""); clearError(); }}>
+        <div className="selectField"><span>{t("space.grantGroup")}</span><select aria-label={t("space.grantGroup")} value={groupId} required disabled={pending} onChange={event => { setGroupId(event.target.value); setFeedback(""); clearError(); }}>
           <option value="">{t("space.grantChooseGroup")}</option>
           {availableGroups.map(group => <option key={group.id} value={group.id}>{group.name}</option>)}
-        </select></label>
+        </select></div>
         <AccessSelect level={level} disabled={pending} onChange={value => { setLevel(value); clearError(); }} />
         <button className="workspacePageSecondaryButton" type="submit" disabled={!groupId || pending}>{t("space.grantSubmit")}</button>
       </form>}

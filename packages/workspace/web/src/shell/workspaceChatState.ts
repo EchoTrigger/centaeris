@@ -116,6 +116,60 @@ export function createChatDraft(userId: string, workspaceId: string, scope: stri
   };
 }
 
+export function readSentAttachmentRefs(userId: string, workspaceId: string, sessionId: string, agentRunId: string): string[] {
+  const refs = read(storageKey(userId, workspaceId, "sent-attachments", JSON.stringify([sessionId, agentRunId])));
+  return Array.isArray(refs) ? refs.filter((ref): ref is string => typeof ref === "string") : [];
+}
+
+export function rememberSentAttachmentRefs(userId: string, workspaceId: string, sessionId: string, agentRunId: string, refs: readonly string[]) {
+  if (refs.length) write(storageKey(userId, workspaceId, "sent-attachments", JSON.stringify([sessionId, agentRunId])), refs);
+}
+
+export type QueuedMessage = Readonly<{
+  id: string;
+  text: string;
+  attachmentRefs: readonly string[];
+  sourceIds: readonly string[];
+  modelId: string;
+  thinkingMode: string;
+  waitForRunId: string;
+  state: "queued" | "paused" | "submitting" | "supplement";
+  supplementRunId?: string;
+  retryAt?: number;
+  retries?: number;
+}>;
+
+function isQueuedMessage(value: unknown): value is QueuedMessage {
+  if (!value || typeof value !== "object") return false;
+  const message = value as QueuedMessage;
+  const { id, text, attachmentRefs, sourceIds, modelId, thinkingMode, waitForRunId, state, supplementRunId, retryAt, retries } = message;
+  return typeof id === "string" && /^queued-[0-9a-f-]{36}$/.test(id)
+    && typeof text === "string" && Boolean(text.trim() || attachmentRefs?.length) && typeof modelId === "string" && Boolean(modelId)
+    && typeof thinkingMode === "string" && typeof waitForRunId === "string"
+    && ["queued", "paused", "submitting", "supplement"].includes(state)
+    && (state === "supplement" ? typeof supplementRunId === "string" && Boolean(supplementRunId) : supplementRunId === undefined)
+    && [attachmentRefs, sourceIds].every(ids => Array.isArray(ids) && ids.every(ref => typeof ref === "string" && Boolean(ref)))
+    && (retryAt === undefined || Number.isSafeInteger(retryAt)) && (retries === undefined || Number.isSafeInteger(retries));
+}
+
+export function createChatQueue(userId: string, workspaceId: string, sessionId: string) {
+  const key = storageKey(userId, workspaceId, "queue", sessionId);
+  const saved = sessionId ? read(key) : null;
+  let snapshot: readonly QueuedMessage[] = Array.isArray(saved) ? saved.filter(isQueuedMessage) : [];
+  const listeners = new Set<() => void>();
+  return {
+    getSnapshot: () => snapshot,
+    subscribe(listener: () => void) { listeners.add(listener); return () => { listeners.delete(listener); }; },
+    update(update: (messages: readonly QueuedMessage[]) => readonly QueuedMessage[]) {
+      const next = update(snapshot);
+      if (next === snapshot) return;
+      snapshot = next;
+      if (sessionId) write(key, next.length ? next : "");
+      for (const listener of listeners) listener();
+    },
+  };
+}
+
 export function clearBrowserChatState() {
   try {
     const keys = Object.keys(sessionStorage).filter(key => key.startsWith(prefix));

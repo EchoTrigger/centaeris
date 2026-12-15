@@ -263,7 +263,14 @@ only a user selection aid.
 `sessionId=new` creates a Session while accepting its first message. A
 `projectId` is allowed only for this new-Session path. Existing Session messages
 use explicit `attachmentRefs`; new-Session multipart messages can upload their
-initial files. Existing upload, transcript, cancellation, operation recovery and
+initial files. A message without text takes up to 50 attachments. Its images
+must be PNG, JPEG or WebP and fit the model input limits.
+
+Session asset responses include a nullable `materialInputRef`. Match transcript
+attachments by link `id` first, then by this alias when the same library revision
+already had a session input reference. Use the link `id` for submission.
+
+Existing upload, transcript, cancellation, operation recovery and
 file access contracts continue to use Session ownership and current resource
 authorization. Creating or selecting a Session does not mount an entire Library.
 
@@ -1182,7 +1189,7 @@ require current owner/admin membership and browser authentication; PATCH also
 requires CSRF. References must select an available authorized current model and
 supported reasoning mode. Stored selection follows the same model family's
 revisions, never a different model or provider. Web exposes one optional
-**Default purpose** selector, using low reasoning (or no reasoning for models
+**Title generation** selector, using low reasoning (or no reasoning for models
 without that capability), independently of chat preferences.
 
 Null selection creates no title job or provider call. The first accepted message
@@ -1193,6 +1200,30 @@ initial title. Clearing the selection, losing authority or manually renaming the
 session prevents pending publication. Successful title publication updates the
 existing navigation stream without changing session ordering. Existing named
 sessions are protected by the forward migration.
+
+## Retrieval enhancement
+
+Under `/api/workspaces/{workspaceId}`, the following endpoints require a current
+owner or administrator session. Writes and connection tests also require CSRF.
+
+- `GET /decision-models` lists native decision routes. Each entry in `models`
+  includes `providerId`, `providerName`, `model`, `displayName`, and the matching
+  workspace `credentialProviderId` if available.
+- `GET /material-ranking` returns `bm25Enabled` and `ranking`. The initial
+  selection has `enabled: false` and `revision: 0`. A saved selection includes
+  the route, the linked credential reference or `hasApiKey`, and its revision.
+  The API never returns key material.
+- `PUT /material-ranking` accepts the current `revision` and `enabled`. To enable
+  reranking, include `providerId`, `model`, and either `credentialProviderId` or
+  `apiKey`. Omit both credentials to reuse the saved dedicated key for the same
+  route. Disabling preserves the selection and credential. Reload after a
+  `409 material_ranking_changed` response.
+- `POST /material-ranking/test` accepts an enabled configuration and returns
+  `{ok: boolean}`. It scores a fixed sample without saving the configuration
+  or sending workspace material.
+
+When enabled, new BM25 searches can send the query and candidate excerpts to
+the selected provider. A failed scoring request leaves the BM25 order intact.
 
 The title worker runs `celery -A api.title_queue:app worker -Q session_titles`,
 using `MATERIAL_BROKER_URL` and its own queue. `SESSION_TITLE_TIMEOUT_SECONDS`

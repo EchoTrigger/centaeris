@@ -77,14 +77,12 @@ function SourceDirectory({ endpoint, catalogUrl, canCreate, showCreateForm, onCa
         <div className="libraryList spaceSourceList" role="table" aria-label={t("space.sources")}>
           <div className="libraryListHeader" role="row">
             <span role="columnheader">{t("libraryRoute.name")}</span>
-            <span role="columnheader">{t("space.agentSelection")}</span>
             <span role="columnheader">{t("space.access")}</span>
           </div>
           {directory.sources.map(item => <div className="libraryRow" role="row" key={item.id}>
             <span role="cell"><Link className="libraryName" to={`${catalogUrl}&source=${encodeURIComponent(item.id)}`}>
               <LibraryBig aria-hidden="true" /><span>{item.name}</span>
             </Link></span>
-            <span role="cell">{t(item.status === "ready" ? "space.sourceSelectable" : "space.sourceNotSelectable")}</span>
             <span role="cell">{t(`space.access.${item.accessLevel}`)}</span>
           </div>)}
         </div>}

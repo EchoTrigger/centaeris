@@ -6,6 +6,7 @@ use centaeris_core::session::history::{
     SessionHistoryEntryV1, SessionHistoryRecordV1, SessionHistorySelectionV1,
     SessionSnapshotWriteV1,
 };
+#[cfg(test)]
 use centaeris_core::session::state::SessionStateSnapshot;
 
 /// The snapshot write has already locked the Session row. Keep its head changes
@@ -159,6 +160,7 @@ fn decode_history_record(row: Row) -> Result<SessionHistoryRecordV1, String> {
 
 /// Explicit history consumers may hydrate the transcript; execution uses only
 /// the bounded snapshot and never calls this function.
+#[cfg(test)]
 pub(in crate::postgres_store) fn hydrate_session_history(
     client: &mut impl GenericClient,
     session_id: &str,

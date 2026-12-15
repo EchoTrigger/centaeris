@@ -22,7 +22,7 @@ export function IssueForm({ issue, assignees, defaultAssigneeId, templates, init
   const definition = issue?.templateSnapshot?.definition || templates?.find(template => template.key === templateKey)?.definition;
   const change = (field, value) => setDraft(previous => ({ ...previous, [field]: value }));
   return <form className="issueForm" onSubmit={event => { event.preventDefault(); onSave({ ...draft, ...(!issue ? { templateKey } : {}), ...(templateKey ? { properties } : {}) }); }}>
-    {!issue && templates?.length ? <label>{t("issueTemplate.template")}<select value={templateKey} disabled={pending} onChange={event => { setTemplateKey(event.target.value); setProperties({}); }}><option value="">{t("issueTemplate.general")}</option>{templates.map(template => <option key={template.key} value={template.key}>{template.name}</option>)}</select></label> : null}
+    {!issue && templates?.length ? <div className="selectField">{t("issueTemplate.template")}<select aria-label={t("issueTemplate.template")} value={templateKey} disabled={pending} onChange={event => { setTemplateKey(event.target.value); setProperties({}); }}><option value="">{t("issueTemplate.general")}</option>{templates.map(template => <option key={template.key} value={template.key}>{template.name}</option>)}</select></div> : null}
     <label>{t("issues.title")}<Input required autoFocus maxLength={240} value={draft.title} onChange={event => change("title", event.target.value)} /></label>
     <label>{t("issues.description")}<Textarea rows={6} value={draft.description} onChange={event => change("description", event.target.value)} /></label>
     {definition ? <IssueTemplateFields fields={definition.fields} values={properties} onChange={setProperties} disabled={pending} /> : null}

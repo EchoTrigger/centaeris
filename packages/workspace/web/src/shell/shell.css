@@ -175,7 +175,7 @@
 .shDivider { height: 1px; margin: 10px 6px; background: color-mix(in srgb, var(--on-surface) 6%, transparent); }
 .shPrimaryNav { display: grid; gap: var(--workspace-list-row-gap); flex: none; margin: 0 10px 12px; }
 .shSearchButton[aria-pressed="true"], .shSearchFilters button[aria-pressed="true"], .shSearchResults button[aria-selected="true"] { font-weight: var(--navigation-selected-weight); }
-.workPrimaryNav { min-height:0; flex:1; grid-template-columns:minmax(0,1fr); overflow-y:auto; align-content:start; gap:0; }
+.workPrimaryNav { min-height:0; flex:1; grid-template-columns:minmax(0,1fr); grid-auto-rows:max-content; overflow-y:auto; align-content:start; gap:0; }
 .shNavGroup { display:grid; min-width:0; gap:var(--workspace-list-row-gap); }
 .shTeams { min-width:0; margin-top:18px; }
 .workPrimaryNav > .shFavorites { min-width:0; padding:0; overflow:hidden; }
@@ -271,8 +271,6 @@
 }
 .shQuickAction:hover { color: var(--on-surface); }
 .shQuickAction svg { width: 15px; color: var(--process-text); }
-.workspaceComposer.shComposerHero { min-height: 108px; padding-block: 12px; }
-.workspaceComposer.shComposerHero textarea { min-height: 54px; }
 
 .workspaceSearchPanel { display: flex; min-width: 0; min-height: 0; flex-direction: column; overflow: hidden; background: var(--surface-color); }
 .workspaceWorkbench.isSearching::before { visibility: hidden; }
@@ -529,7 +527,7 @@
 .shWorkspaceDialog > header > button { display: grid; width: var(--control-height-compact); min-height: var(--control-height-compact); flex: none; place-items: center; padding: 0; border: 0; }
 .shWorkspaceDialog > header > button svg { width: 15px; }
 .shWorkspaceDialog form { display: grid; gap: 13px; }
-.shWorkspaceDialog form label { display: grid; gap: 6px; color: var(--on-surface); font-size: 13px; line-height: 20px; }
+.shWorkspaceDialog form :is(label, .selectField) { display: grid; gap: 6px; color: var(--on-surface); font-size: 13px; line-height: 20px; }
 .shWorkspaceDialog form input, .shWorkspaceDialog form select { width: 100%; height: var(--control-height); border:1px solid transparent; border-radius: var(--control-radius); background:var(--surface-input); color: var(--on-surface); padding: 0 10px; font-size: 13px; }
 .shWorkspaceDialog form footer, .shWorkspaceInviteResult footer { display: flex; justify-content: flex-end; gap: 8px; margin-top: 8px; }
 .shWorkspaceDialog button.isPrimary { background: var(--solid-surface); color: var(--solid-text); }
@@ -542,7 +540,7 @@
 }
 .shWorkspaceGroupLayout { display: grid; grid-template-columns: 230px minmax(0, 1fr); min-height: 440px;  }
 .shWorkspaceGroupLayout > aside { padding: 16px 15px 0 0;  }
-.shWorkspaceGroupLayout > aside > header { display: flex; align-items: center; justify-content: space-between; padding: 0 5px 10px; font-size: 12px; }
+.shWorkspaceGroupLayout > aside > header { display: flex; justify-content: flex-end; padding: 0 5px 10px; }
 .shWorkspaceGroupLayout > aside > header button { display: grid; width: 28px; height: 28px; place-items: center; border: 0; border-radius: 6px; background: transparent; }
 .shWorkspaceGroupLayout > aside > header svg { width: 14px; }
 .shWorkspaceGroupLayout > aside > form { display: grid; gap: 6px; padding: 0 4px 10px; }
@@ -588,11 +586,11 @@
 .shTrashSearch > input { min-width: 0; width: 100%; height: 32px; border: 0; outline: 0; background: transparent; color: var(--on-surface); padding: 0; font: inherit; }
 .shTrashSearch:focus-within { border-color: var(--outline); }
 .shTrashFilters { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 9px 10px; }
-.shTrashFilters > label { display: grid; position: relative; min-width: 0; gap: 4px; }
-.shTrashFilters > label > span { padding-left: 1px; color: var(--process-text); font-size: 12px; }
+.shTrashFilters > div { display: grid; position: relative; min-width: 0; gap: 4px; }
+.shTrashFilters > div > span { padding-left: 1px; color: var(--process-text); font-size: 12px; }
 .shTrashFilters select { appearance: none; width: 100%; min-width: 0; height: 29px; border: 1px solid transparent; border-radius: 6px; background: var(--surface-variant); color: var(--process-text); padding: 0 23px 0 8px; font: inherit; font-size: 12px; text-overflow: ellipsis; cursor: pointer; }
-.shTrashFilters > label > svg { position: absolute; right: 7px; bottom: 8px; width: 12px; height: 12px; pointer-events: none; color: var(--process-text); }
-.shTrashFilters > label[data-active="true"] select { font-weight: 500; border-color: var(--outline-variant); color: var(--on-surface); }
+.shTrashFilters > div > svg { position: absolute; right: 7px; bottom: 8px; width: 12px; height: 12px; pointer-events: none; color: var(--process-text); }
+.shTrashFilters > div[data-active="true"] select { font-weight: 500; border-color: var(--outline-variant); color: var(--on-surface); }
 .shTrashFilters select:focus-visible { outline: 1px solid var(--outline); outline-offset: 2px; }
 .shTrashPopoverBody { min-height: 0; padding: 6px 0; }
 .shTrashPage > footer { padding: 7px 0 10px; color: var(--process-text); font-size: 12px; }

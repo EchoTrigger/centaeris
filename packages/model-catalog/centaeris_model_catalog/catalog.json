@@ -16,8 +16,8 @@
       "httpHeaders": {},
       "models": [
         {
-          "model": "gpt-6.1-sol",
-          "displayName": "GPT-6.1 Sol",
+          "model": "gpt-6.2-sol",
+          "displayName": "GPT-6.2 Sol",
           "contextTokens": 1050000,
           "maxOutputTokens": 128000,
           "thinkingMode": "high",
@@ -51,8 +51,8 @@
           "apiBaseOverride": null
         },
         {
-          "model": "gpt-6-astra",
-          "displayName": "GPT-6 Astra",
+          "model": "gpt-6.3-astra",
+          "displayName": "GPT-6.3 Astra",
           "contextTokens": 1050000,
           "maxOutputTokens": 128000,
           "thinkingMode": "high",
@@ -140,8 +140,8 @@
           "apiBaseOverride": null
         },
         {
-          "model": "claude-fable-5-1",
-          "displayName": "Claude Fable 5.1",
+          "model": "claude-fable-5-2",
+          "displayName": "Claude Fable 5.2",
           "contextTokens": 1000000,
           "maxOutputTokens": 128000,
           "thinkingMode": "high",
@@ -240,28 +240,6 @@
       "httpHeaders": {},
       "models": [
         {
-          "model": "kimi-k2.7-code",
-          "displayName": "Kimi K2.7 Code",
-          "contextTokens": 262144,
-          "maxOutputTokens": 131072,
-          "thinkingMode": null,
-          "thinkingModes": [],
-          "supportsVision": true,
-          "apiOverride": null,
-          "apiBaseOverride": null
-        },
-        {
-          "model": "kimi-k2.6",
-          "displayName": "Kimi K2.6",
-          "contextTokens": 262144,
-          "maxOutputTokens": 131072,
-          "thinkingMode": null,
-          "thinkingModes": [],
-          "supportsVision": true,
-          "apiOverride": null,
-          "apiBaseOverride": null
-        },
-        {
           "model": "kimi-k3",
           "displayName": "Kimi K3",
           "contextTokens": 1048576,
@@ -324,28 +302,6 @@
       },
       "httpHeaders": {},
       "models": [
-        {
-          "model": "kimi-k2.7-code",
-          "displayName": "Kimi K2.7 Code",
-          "contextTokens": 262144,
-          "maxOutputTokens": 131072,
-          "thinkingMode": null,
-          "thinkingModes": [],
-          "supportsVision": true,
-          "apiOverride": null,
-          "apiBaseOverride": null
-        },
-        {
-          "model": "kimi-k2.6",
-          "displayName": "Kimi K2.6",
-          "contextTokens": 262144,
-          "maxOutputTokens": 131072,
-          "thinkingMode": null,
-          "thinkingModes": [],
-          "supportsVision": true,
-          "apiOverride": null,
-          "apiBaseOverride": null
-        },
         {
           "model": "kimi-k3",
           "displayName": "Kimi K3",
@@ -423,13 +379,19 @@
           "apiBaseOverride": null
         },
         {
-          "model": "MiniMax-M2.7",
-          "displayName": "MiniMax M2.7",
-          "contextTokens": 204800,
+          "model": "MiniMax-M4",
+          "displayName": "MiniMax M4",
+          "contextTokens": 1000000,
           "maxOutputTokens": 131072,
-          "thinkingMode": null,
-          "thinkingModes": [],
-          "supportsVision": false,
+          "thinkingMode": "max",
+          "thinkingModes": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ],
+          "supportsVision": true,
           "apiOverride": null,
           "apiBaseOverride": null
         },
@@ -482,13 +444,19 @@
           "apiBaseOverride": null
         },
         {
-          "model": "MiniMax-M2.7",
-          "displayName": "MiniMax M2.7",
-          "contextTokens": 204800,
+          "model": "MiniMax-M4",
+          "displayName": "MiniMax M4",
+          "contextTokens": 1000000,
           "maxOutputTokens": 131072,
-          "thinkingMode": null,
-          "thinkingModes": [],
-          "supportsVision": false,
+          "thinkingMode": "max",
+          "thinkingModes": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ],
+          "supportsVision": true,
           "apiOverride": null,
           "apiBaseOverride": null
         },
@@ -579,6 +547,21 @@
       "httpHeaders": {},
       "models": [
         {
+          "model": "glm-5.4",
+          "displayName": "GLM-5.4",
+          "contextTokens": 1000000,
+          "maxOutputTokens": 131072,
+          "thinkingMode": "high",
+          "thinkingModes": [
+            "low",
+            "high",
+            "max"
+          ],
+          "supportsVision": true,
+          "apiOverride": null,
+          "apiBaseOverride": null
+        },
+        {
           "model": "glm-5.3-flash",
           "displayName": "GLM-5.3 Flash",
           "contextTokens": 1000000,
@@ -611,21 +594,6 @@
         {
           "model": "glm-5.3-flashx",
           "displayName": "GLM-5.3 FlashX",
-          "contextTokens": 1000000,
-          "maxOutputTokens": 131072,
-          "thinkingMode": "high",
-          "thinkingModes": [
-            "low",
-            "high",
-            "max"
-          ],
-          "supportsVision": true,
-          "apiOverride": null,
-          "apiBaseOverride": null
-        },
-        {
-          "model": "glm-5.3-flashx-legal",
-          "displayName": "GLM-5.3 FlashX Legal",
           "contextTokens": 1000000,
           "maxOutputTokens": 131072,
           "thinkingMode": "high",
@@ -657,6 +625,21 @@
       "httpHeaders": {},
       "models": [
         {
+          "model": "glm-5.4",
+          "displayName": "GLM-5.4",
+          "contextTokens": 1000000,
+          "maxOutputTokens": 131072,
+          "thinkingMode": "high",
+          "thinkingModes": [
+            "low",
+            "high",
+            "max"
+          ],
+          "supportsVision": true,
+          "apiOverride": null,
+          "apiBaseOverride": null
+        },
+        {
           "model": "glm-5.3-flash",
           "displayName": "GLM-5.3 Flash",
           "contextTokens": 1000000,
@@ -689,21 +672,6 @@
         {
           "model": "glm-5.3-flashx",
           "displayName": "GLM-5.3 FlashX",
-          "contextTokens": 1000000,
-          "maxOutputTokens": 131072,
-          "thinkingMode": "high",
-          "thinkingModes": [
-            "low",
-            "high",
-            "max"
-          ],
-          "supportsVision": true,
-          "apiOverride": null,
-          "apiBaseOverride": null
-        },
-        {
-          "model": "glm-5.3-flashx-legal",
-          "displayName": "GLM-5.3 FlashX Legal",
           "contextTokens": 1000000,
           "maxOutputTokens": 131072,
           "thinkingMode": "high",
@@ -739,19 +707,27 @@
           "displayName": "Qwen 3.8 Flash",
           "contextTokens": 1000000,
           "maxOutputTokens": 131072,
-          "thinkingMode": null,
-          "thinkingModes": [],
+          "thinkingMode": "xhigh",
+          "thinkingModes": [
+            "low",
+            "medium",
+            "xhigh"
+          ],
           "supportsVision": true,
           "apiOverride": null,
           "apiBaseOverride": null
         },
         {
-          "model": "qwen3.8-max",
-          "displayName": "Qwen 3.8 Max",
+          "model": "qwen4-max",
+          "displayName": "Qwen 4 Max",
           "contextTokens": 1000000,
           "maxOutputTokens": 131072,
-          "thinkingMode": null,
-          "thinkingModes": [],
+          "thinkingMode": "high",
+          "thinkingModes": [
+            "low",
+            "high",
+            "xhigh"
+          ],
           "supportsVision": true,
           "apiOverride": null,
           "apiBaseOverride": null
@@ -779,19 +755,27 @@
           "displayName": "Qwen 3.8 Flash",
           "contextTokens": 1000000,
           "maxOutputTokens": 131072,
-          "thinkingMode": null,
-          "thinkingModes": [],
+          "thinkingMode": "xhigh",
+          "thinkingModes": [
+            "low",
+            "medium",
+            "xhigh"
+          ],
           "supportsVision": true,
           "apiOverride": null,
           "apiBaseOverride": null
         },
         {
-          "model": "qwen3.8-max",
-          "displayName": "Qwen 3.8 Max",
+          "model": "qwen4-max",
+          "displayName": "Qwen 4 Max",
           "contextTokens": 1000000,
           "maxOutputTokens": 131072,
-          "thinkingMode": null,
-          "thinkingModes": [],
+          "thinkingMode": "high",
+          "thinkingModes": [
+            "low",
+            "high",
+            "xhigh"
+          ],
           "supportsVision": true,
           "apiOverride": null,
           "apiBaseOverride": null
@@ -860,17 +844,6 @@
           "apiBaseOverride": null
         },
         {
-          "model": "mistral-medium-3-5",
-          "displayName": "Mistral Medium 3.5",
-          "contextTokens": 256000,
-          "maxOutputTokens": 32768,
-          "thinkingMode": null,
-          "thinkingModes": [],
-          "supportsVision": true,
-          "apiOverride": null,
-          "apiBaseOverride": null
-        },
-        {
           "model": "mistral-large-4",
           "displayName": "Mistral Large 4",
           "contextTokens": 1000000,
@@ -900,11 +873,11 @@
       "httpHeaders": {},
       "models": [
         {
-          "model": "gemini-3.8-flash",
-          "displayName": "Gemini 3.8 Flash",
+          "model": "gemini-4-carbon",
+          "displayName": "Gemini 4 Carbon",
           "contextTokens": 1048576,
           "maxOutputTokens": 65536,
-          "thinkingMode": "medium",
+          "thinkingMode": "high",
           "thinkingModes": [
             "low",
             "medium",
@@ -915,15 +888,32 @@
           "apiBaseOverride": null
         },
         {
-          "model": "gemini-4-argon",
-          "displayName": "Gemini 4 Argon",
+          "model": "gemini-4-neon",
+          "displayName": "Gemini 4 Neon",
           "contextTokens": 1048576,
           "maxOutputTokens": 65536,
           "thinkingMode": "high",
           "thinkingModes": [
             "low",
             "medium",
-            "high"
+            "high",
+            "xhigh"
+          ],
+          "supportsVision": true,
+          "apiOverride": null,
+          "apiBaseOverride": null
+        },
+        {
+          "model": "gemini-4-hydrogen",
+          "displayName": "Gemini 4 Hydrogen",
+          "contextTokens": 1048576,
+          "maxOutputTokens": 65536,
+          "thinkingMode": "high",
+          "thinkingModes": [
+            "low",
+            "medium",
+            "high",
+            "xhigh"
           ],
           "supportsVision": true,
           "apiOverride": null,
@@ -947,21 +937,6 @@
       },
       "httpHeaders": {},
       "models": [
-        {
-          "model": "k3",
-          "displayName": "Kimi K3",
-          "contextTokens": 1048576,
-          "maxOutputTokens": 131072,
-          "thinkingMode": "high",
-          "thinkingModes": [
-            "low",
-            "high",
-            "max"
-          ],
-          "supportsVision": true,
-          "apiOverride": null,
-          "apiBaseOverride": null
-        },
         {
           "model": "kimi-for-coding",
           "displayName": "Kimi K2.8 Preview",
@@ -1008,21 +983,6 @@
           "apiBaseOverride": null
         },
         {
-          "model": "k3-256k",
-          "displayName": "Kimi K3 256K",
-          "contextTokens": 262144,
-          "maxOutputTokens": 131072,
-          "thinkingMode": "high",
-          "thinkingModes": [
-            "low",
-            "high",
-            "max"
-          ],
-          "supportsVision": true,
-          "apiOverride": null,
-          "apiBaseOverride": null
-        },
-        {
           "model": "kimi-for-coding-highspeed",
           "displayName": "Kimi K2.7 Code Highspeed",
           "contextTokens": 262144,
@@ -1054,7 +1014,7 @@
         {
           "model": "glm-5.3-flash",
           "displayName": "GLM-5.3 Flash",
-          "contextTokens": 1048576,
+          "contextTokens": 1000000,
           "maxOutputTokens": 131072,
           "thinkingMode": "high",
           "thinkingModes": [
@@ -1069,7 +1029,7 @@
         {
           "model": "deepseek-v4.1-flash",
           "displayName": "DeepSeek V4.1 Flash",
-          "contextTokens": 1048576,
+          "contextTokens": 1000000,
           "maxOutputTokens": 384000,
           "thinkingMode": "high",
           "thinkingModes": [
@@ -1084,11 +1044,10 @@
         {
           "model": "deepseek-v4-pro",
           "displayName": "DeepSeek V4 Pro",
-          "contextTokens": 1048576,
+          "contextTokens": 1000000,
           "maxOutputTokens": 384000,
           "thinkingMode": "high",
           "thinkingModes": [
-            "low",
             "high",
             "max"
           ],
@@ -1115,8 +1074,8 @@
       "httpHeaders": {},
       "models": [
         {
-          "model": "glm-5.3",
-          "displayName": "GLM-5.3",
+          "model": "glm-5.4",
+          "displayName": "GLM-5.4",
           "contextTokens": 1000000,
           "maxOutputTokens": 131072,
           "thinkingMode": "high",
@@ -1125,18 +1084,18 @@
             "high",
             "max"
           ],
-          "supportsVision": false,
+          "supportsVision": true,
           "apiOverride": null,
           "apiBaseOverride": null
         },
         {
-          "model": "glm-5.2-highspeed",
-          "displayName": "GLM-5.2 Highspeed",
+          "model": "glm-5.3",
+          "displayName": "GLM-5.3",
           "contextTokens": 1000000,
           "maxOutputTokens": 131072,
           "thinkingMode": "high",
           "thinkingModes": [
-            "none",
+            "low",
             "high",
             "max"
           ],
@@ -1177,6 +1136,21 @@
       },
       "httpHeaders": {},
       "models": [
+        {
+          "model": "glm-5.4",
+          "displayName": "GLM-5.4",
+          "contextTokens": 512000,
+          "maxOutputTokens": 131072,
+          "thinkingMode": "high",
+          "thinkingModes": [
+            "low",
+            "high",
+            "max"
+          ],
+          "supportsVision": true,
+          "apiOverride": null,
+          "apiBaseOverride": null
+        },
         {
           "model": "glm-5.3",
           "displayName": "GLM-5.3",
@@ -1228,7 +1202,7 @@
         {
           "model": "deepseek/deepseek-v4.1-flash",
           "displayName": "DeepSeek V4.1 Flash",
-          "contextTokens": 1048576,
+          "contextTokens": 1000000,
           "maxOutputTokens": 384000,
           "thinkingMode": "high",
           "thinkingModes": [
@@ -1258,7 +1232,7 @@
         {
           "model": "deepseek/deepseek-v4-pro",
           "displayName": "DeepSeek V4 Pro",
-          "contextTokens": 1048576,
+          "contextTokens": 1000000,
           "maxOutputTokens": 384000,
           "thinkingMode": "high",
           "thinkingModes": [
@@ -1289,39 +1263,17 @@
       "httpHeaders": {},
       "models": [
         {
-          "model": "qwen3.8-max",
-          "displayName": "Qwen 3.8 Max",
+          "model": "qwen4-max",
+          "displayName": "Qwen 4 Max",
           "contextTokens": 1000000,
           "maxOutputTokens": 131072,
-          "thinkingMode": null,
+          "thinkingMode": "high",
           "thinkingModes": [
             "low",
-            "medium",
+            "high",
             "xhigh"
           ],
           "supportsVision": true,
-          "apiOverride": null,
-          "apiBaseOverride": null
-        },
-        {
-          "model": "qwen3.7-plus",
-          "displayName": "Qwen 3.7 Plus",
-          "contextTokens": 1000000,
-          "maxOutputTokens": 65536,
-          "thinkingMode": null,
-          "thinkingModes": [],
-          "supportsVision": true,
-          "apiOverride": null,
-          "apiBaseOverride": null
-        },
-        {
-          "model": "qwen3.7-max",
-          "displayName": "Qwen 3.7 Max",
-          "contextTokens": 1000000,
-          "maxOutputTokens": 131072,
-          "thinkingMode": null,
-          "thinkingModes": [],
-          "supportsVision": false,
           "apiOverride": null,
           "apiBaseOverride": null
         },
@@ -1330,8 +1282,12 @@
           "displayName": "Qwen 3.8 Flash",
           "contextTokens": 1000000,
           "maxOutputTokens": 131072,
-          "thinkingMode": null,
-          "thinkingModes": [],
+          "thinkingMode": "xhigh",
+          "thinkingModes": [
+            "low",
+            "medium",
+            "xhigh"
+          ],
           "supportsVision": true,
           "apiOverride": null,
           "apiBaseOverride": null
@@ -1355,39 +1311,17 @@
       "httpHeaders": {},
       "models": [
         {
-          "model": "qwen3.8-max",
-          "displayName": "Qwen 3.8 Max",
+          "model": "qwen4-max",
+          "displayName": "Qwen 4 Max",
           "contextTokens": 1000000,
           "maxOutputTokens": 131072,
-          "thinkingMode": null,
+          "thinkingMode": "high",
           "thinkingModes": [
             "low",
-            "medium",
+            "high",
             "xhigh"
           ],
           "supportsVision": true,
-          "apiOverride": null,
-          "apiBaseOverride": null
-        },
-        {
-          "model": "qwen3.7-plus",
-          "displayName": "Qwen 3.7 Plus",
-          "contextTokens": 1000000,
-          "maxOutputTokens": 65536,
-          "thinkingMode": null,
-          "thinkingModes": [],
-          "supportsVision": true,
-          "apiOverride": null,
-          "apiBaseOverride": null
-        },
-        {
-          "model": "qwen3.7-max",
-          "displayName": "Qwen 3.7 Max",
-          "contextTokens": 1000000,
-          "maxOutputTokens": 131072,
-          "thinkingMode": null,
-          "thinkingModes": [],
-          "supportsVision": false,
           "apiOverride": null,
           "apiBaseOverride": null
         },
@@ -1396,8 +1330,12 @@
           "displayName": "Qwen 3.8 Flash",
           "contextTokens": 1000000,
           "maxOutputTokens": 131072,
-          "thinkingMode": null,
-          "thinkingModes": [],
+          "thinkingMode": "xhigh",
+          "thinkingModes": [
+            "low",
+            "medium",
+            "xhigh"
+          ],
           "supportsVision": true,
           "apiOverride": null,
           "apiBaseOverride": null
@@ -1405,6 +1343,32 @@
       ],
       "tier": "token_plan",
       "logoId": "qwen"
+    }
+  ],
+  "decisionModels": [
+    {
+      "providerId": "typesafe.default",
+      "model": "jev-1.14.0",
+      "displayName": "Jev 1.14.0",
+      "api": "systemone",
+      "endpoint": "https://api.typesafe.ai/v1/systemone",
+      "credentialEnv": "TYPESAFE_API_KEY"
+    },
+    {
+      "providerId": "command-code-goat.default",
+      "model": "typesafe/jev-1.14.0",
+      "displayName": "Jev 1.14.0",
+      "api": "systemone",
+      "endpoint": "https://api.commandcode.ai/provider/v1/systemone",
+      "credentialEnv": "COMMAND_CODE_API_KEY"
+    },
+    {
+      "providerId": "opencode-go.default",
+      "model": "jev-1.14",
+      "displayName": "Jev 1.14",
+      "api": "systemone",
+      "endpoint": "https://opencode.ai/inference/go/systemone/v1/systemone",
+      "credentialEnv": "OPENCODE_API_KEY"
     }
   ]
 }

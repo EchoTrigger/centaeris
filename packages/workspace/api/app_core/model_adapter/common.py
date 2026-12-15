@@ -30,6 +30,7 @@ from ..models import (
     ModelProvider,
     ModelRunLog,
     ProviderCredential,
+    model_endpoint_origin,
     validate_thinking_mode,
     validate_model_endpoint,
 )
@@ -40,6 +41,17 @@ PREPARED_PROMPT_FIELDS = {"schema", "systemPrompt", "messages", "toolDefinitions
 logger = logging.getLogger(__name__)
 
 
+def release_model_connection():
+    # A caller-owned transaction cannot surrender its connection here.
+    # Inspect an open connection first: get_autocommit() can connect.
+    if (
+        connection.connection is not None
+        and not connection.in_atomic_block
+        and connection.get_autocommit()
+    ):
+        connection.close()
+
+
 def model_database_operation(operation):
     """Finish one ordinary ORM fragment before the model's next external wait."""
     @wraps(operation)
@@ -47,14 +59,7 @@ def model_database_operation(operation):
         try:
             return operation(*args, **kwargs)
         finally:
-            # A caller-owned transaction cannot surrender its connection here.
-            # Inspect an open connection first: get_autocommit() can connect.
-            if (
-                connection.connection is not None
-                and not connection.in_atomic_block
-                and connection.get_autocommit()
-            ):
-                connection.close()
+            release_model_connection()
 
     return call
 
@@ -215,11 +220,25 @@ def credential_for_provider(provider: ModelProvider, lock: bool = False) -> Prov
 def credential_for_model(model: ModelConfig, lock: bool = False) -> ProviderCredential:
     if model.provider_id is None:
         raise ModelProviderError("provider_secret_unavailable")
+    # Read the route and secret in one snapshot even if the caller cached a provider.
+    query = ProviderCredential.objects.select_related("provider")
+    if lock:
+        query = query.select_for_update()
     try:
-        provider = ModelProvider.objects.get(id=model.provider_id)
-    except ModelProvider.DoesNotExist as error:
-        raise ModelProviderError("provider_unavailable") from error
-    return credential_for_provider(provider, lock=lock)
+        credential = query.get(provider_id=model.provider_id)
+    except ProviderCredential.DoesNotExist as error:
+        raise ModelProviderError("provider_secret_unavailable") from error
+    provider = credential.provider
+    if not provider.enabled or provider.archivedAt is not None:
+        raise ModelProviderError("provider_unavailable")
+    # Immutable catalog templates may explicitly route individual models to other hosts.
+    if provider.template_id is None:
+        try:
+            if model_endpoint_origin(model.resolvedApiBase) != model_endpoint_origin(provider.apiBase):
+                raise ModelProviderError("provider_unavailable")
+        except ModelEndpointValidationError as error:
+            raise ModelProviderError(error.code) from error
+    return credential
 
 
 def resolve_model_secret(model: ModelConfig) -> str:

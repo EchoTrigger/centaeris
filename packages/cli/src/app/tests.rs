@@ -129,6 +129,7 @@ fn transcript_paging_materializes_tail_then_prepends_at_the_fixed_waterline() {
             1,
             2,
             TranscriptBlockBodyV1::UserText {
+                attachment_refs: Vec::new(),
                 content: TranscriptTextContentV1::inline("earlier".to_string()),
             },
         )],
@@ -7450,6 +7451,7 @@ fn history_run_page(terminal: Option<&str>) -> TranscriptPageV1 {
             "run",
             "phase_event",
             TranscriptBlockBodyV1::Notice {
+                attachment_refs: Vec::new(),
                 notice_type: "model_process_summary".into(),
                 content: TranscriptTextContentV1::inline("Inspecting source".into()),
                 status: TranscriptBlockStatusV1::Running,
@@ -7473,6 +7475,7 @@ fn history_run_page(terminal: Option<&str>) -> TranscriptPageV1 {
             "run",
             source,
             TranscriptBlockBodyV1::Notice {
+                attachment_refs: Vec::new(),
                 notice_type: "run_boundary".into(),
                 content: TranscriptTextContentV1::inline(
                     if source == "agent_run_failed" {
@@ -7796,6 +7799,7 @@ fn completed_run_structure_survives_older_page() {
                 "run",
                 "phase_event",
                 TranscriptBlockBodyV1::Notice {
+                    attachment_refs: Vec::new(),
                     notice_type: "model_process_summary".into(),
                     content: TranscriptTextContentV1::inline("Earlier stage".into()),
                     status: TranscriptBlockStatusV1::Running,
@@ -7838,6 +7842,7 @@ fn prepending_history_preserves_live_stream_replacement_boundary() {
                 1,
                 1,
                 TranscriptBlockBodyV1::UserText {
+                    attachment_refs: Vec::new(),
                     content: TranscriptTextContentV1::inline("Historical question".into()),
                 },
             )],

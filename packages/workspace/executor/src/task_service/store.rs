@@ -1335,6 +1335,15 @@ mod output_consumption_migration_tests {
             Some("durable-result")
         );
         assert!(consume_output(&root, &id, "another-result").is_err());
+        assert!(output_operations_complete(&root, &id).unwrap());
+        assert_eq!(
+            consumed_outputs(&root, "").unwrap(),
+            std::slice::from_ref(&id)
+        );
+        assert!(!output_consumption(&root, &id).unwrap().unwrap().reclaimed);
+        mark_output_reclaimed(&root, &id).unwrap();
+        assert!(consumed_outputs(&root, "").unwrap().is_empty());
+        assert!(output_consumption(&root, &id).unwrap().unwrap().reclaimed);
         let reopened = Journal::open(&root, "instance").unwrap();
         assert_eq!(
             reopened.existing(&id, &record.digest).unwrap(),

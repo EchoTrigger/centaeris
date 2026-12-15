@@ -81,11 +81,12 @@ def citation_detail(request, response: HttpResponse, citation_id: str):
     citation, shared_owner = visible
     download_path = {
         "sourceObject": "source-objects",
-        "userLibraryObject": "library",
+        "userLibraryObject": "citations",
         "artifact": "artifacts",
     }.get(citation.ownerKind)
     if download_path is None:
         return Status(409, {"error": "citation_owner_kind_invalid"})
+    download_id = citation.citationId if citation.ownerKind == "userLibraryObject" else citation.ownerRef
     locator = citation.locator
     if (is_shared_citation(citation) and shared_owner.contentType in NATIVE_TEXT_TYPES
             and citation.representationId and locator.get("kind") == "textSpan"):
@@ -114,7 +115,7 @@ def citation_detail(request, response: HttpResponse, citation_id: str):
             "locator": locator,
             "sourceUrl": f"/api/citations/{citation.citationId}",
             "previewUrl": f"/api/citations/{citation.citationId}/preview",
-            "downloadUrl": f"/api/{download_path}/{citation.ownerRef}/download",
+            "downloadUrl": f"/api/{download_path}/{download_id}/download",
             "originLabel": shared_owner.source.name if is_shared_citation(citation) else "库",
         }
     }

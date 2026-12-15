@@ -1,13 +1,10 @@
 import { useLayoutEffect, useRef, useState, type ReactNode } from "react";
-import { animate } from "@centaeris/ui/motion-mini";
 
-// Mount lazily, retain content during closure, and release readers afterwards.
-// Initial/history renders settle immediately; only a changed disclosure animates.
 export function AnimatedDisclosure({ expanded, children }: { expanded: boolean; children: ReactNode }) {
   const [present, setPresent] = useState(expanded);
   const elementRef = useRef<HTMLDivElement>(null);
   const previousExpanded = useRef(expanded);
-  const animationRef = useRef<ReturnType<typeof animate> | null>(null);
+  const animationRef = useRef<Animation | null>(null);
   if (expanded && !present) setPresent(true);
 
   useLayoutEffect(() => {
@@ -23,33 +20,26 @@ export function AnimatedDisclosure({ expanded, children }: { expanded: boolean; 
     const finish = () => {
       const completedAnimation = animationRef.current;
       animationRef.current = null;
-      // Keep the finished close clipped until React releases the children.
-      // Cancel only after hiding, so the old content cannot repaint at full height.
       if (!expanded) element.hidden = true;
       setPresent(expanded);
       completedAnimation?.cancel();
-      element.style.height = "";
-      element.style.opacity = "";
     };
     if (preference.matches) { finish(); return; }
-    // A just-mounted process can still contain skipped transcript rows with
-    // intrinsic height estimates. Measure their natural layout synchronously,
-    // then restore normal visibility before the browser paints the animation.
     let targetHeight = 0;
     if (expanded) {
       element.style.setProperty("--disclosure-content-visibility", "visible");
       try { targetHeight = element.scrollHeight; }
       finally { element.style.removeProperty("--disclosure-content-visibility"); }
     }
-    const animation = animate(element, {
-      height: [`${height}px`, `${targetHeight}px`],
-      opacity: [Number(opacity), expanded ? 1 : 0],
-    }, { duration: 0.18, ease: [0.2, 0, 0, 1] });
+    const animation = element.animate([
+      { height: `${height}px`, opacity },
+      { height: `${targetHeight}px`, opacity: expanded ? 1 : 0 },
+    ], { duration: 180, easing: "cubic-bezier(0.2, 0, 0, 1)", fill: "both" });
     animationRef.current = animation;
-    void animation.then(() => {
+    void animation.finished.then(() => {
       if (animationRef.current === animation) finish();
-    }, () => { /* Cancellation leaves completion to the replacement animation. */ });
-    const reduce = () => { if (preference.matches) animation.complete(); };
+    }, () => {});
+    const reduce = () => { if (preference.matches) animation.finish(); };
     preference.addEventListener("change", reduce);
     return () => { preference.removeEventListener("change", reduce); };
   }, [expanded]);

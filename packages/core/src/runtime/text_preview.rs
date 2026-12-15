@@ -17,15 +17,3 @@ pub(super) fn compact_text(value: &str, limit: usize) -> String {
     truncated.push_str("...");
     truncated
 }
-
-pub(super) fn compact_multiline_text(value: &str, limit: usize) -> String {
-    let normalized = value.replace("\r\n", "\n").replace('\r', "\n");
-    let trimmed = normalized.trim();
-    if trimmed.chars().count() <= limit {
-        return trimmed.to_string();
-    }
-    let keep = limit.saturating_sub(3);
-    let mut truncated: String = trimmed.chars().take(keep).collect();
-    truncated.push_str("...");
-    truncated
-}

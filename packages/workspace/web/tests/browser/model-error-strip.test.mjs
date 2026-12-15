@@ -30,8 +30,8 @@ for (const width of [736, 320]) for (const theme of ["light", "dark"]) test(`err
         assert.equal(item.iconWidth, item.iconHeight, "wrapping must not distort the icon");
         assert.ok(item.fits);
       }
-      assert.ok(geometry[0].text.includes("provider_timeout"));
-      assert.equal(geometry[1].text, "exceeded retry limit, last status: 429 Too Many Requests");
+      assert.equal(geometry[0].text, "The model took too long to respond. Retry the request.");
+      assert.equal(geometry[1].text, "The model service is limiting requests. Try again later.");
       if (width === 320) assert.ok(geometry[1].wraps, "long error wraps without moving the icon from the first line");
     });
   } finally {

@@ -164,7 +164,7 @@ impl From<DurableTurnSupplement> for DurableTurnInput {
             payload: TurnInputPayload::UserSupplement {
                 supplement_id: input.supplement_id,
                 message: input.message,
-                attachments: Vec::new(),
+                attachments: input.attachments,
             },
             sequence: input.sequence,
             created_at_ms: input.created_at_ms,
@@ -181,15 +181,41 @@ impl DurableTurnInput {
                 supplement_id,
                 message,
                 attachments,
-            } if attachments.is_empty() => Some(DurableTurnSupplement {
+            } => Some(DurableTurnSupplement {
                 supplement_id: supplement_id.clone(),
                 message: message.clone(),
+                attachments: attachments.clone(),
                 sequence: self.sequence,
                 created_at_ms: self.created_at_ms,
                 claim_token: self.claim_token.clone(),
                 claim_lease_owner: self.claim_lease_owner.clone(),
             }),
-            TurnInputPayload::HostEvent(_) | TurnInputPayload::UserSupplement { .. } => None,
+            TurnInputPayload::HostEvent(_) => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn durable_supplement_preserves_attachments_at_materialization() {
+        let queued = DurableTurnSupplement {
+            supplement_id: "supplement".into(),
+            sequence: 3,
+            message: String::new(),
+            attachments: vec![attachments::UserInputAttachment {
+                input_ref: "input".into(),
+                display_name: "sample.png".into(),
+                content_type: "image/png".into(),
+            }],
+            created_at_ms: 8,
+            claim_token: Some("claim".into()),
+            claim_lease_owner: Some("worker".into()),
+        };
+        let input = DurableTurnInput::from(queued.clone());
+        input.payload.validate("session").unwrap();
+        assert_eq!(input.user_supplement(), Some(queued));
     }
 }

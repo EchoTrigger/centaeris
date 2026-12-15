@@ -25,7 +25,7 @@ pub(super) fn build_tool_use_summary(tool_results: &[ToolExecutionResult]) -> St
 }
 
 #[derive(Debug, Clone, Serialize)]
-struct ToolOperationPayload {
+struct ToolOperationPayload<'a> {
     #[serde(rename = "callId")]
     call_id: String,
     #[serde(rename = "toolName")]
@@ -35,6 +35,8 @@ struct ToolOperationPayload {
     status: String,
     #[serde(rename = "resultState")]
     result_state: String,
+    #[serde(rename = "taskPlan", skip_serializing_if = "Option::is_none")]
+    task_plan: Option<crate::tool::task_plan::TaskPlan>,
     #[serde(rename = "path", skip_serializing_if = "Option::is_none")]
     path: Option<String>,
     #[serde(rename = "startLine", skip_serializing_if = "Option::is_none")]
@@ -58,7 +60,7 @@ struct ToolOperationPayload {
     #[serde(rename = "contentByteLength", skip_serializing_if = "Option::is_none")]
     content_byte_length: Option<usize>,
     #[serde(rename = "diffPreview", skip_serializing_if = "Option::is_none")]
-    diff_preview: Option<String>,
+    diff_preview: Option<&'a str>,
     #[serde(rename = "error", skip_serializing_if = "Option::is_none")]
     error: Option<String>,
     #[serde(rename = "exitCode", skip_serializing_if = "Option::is_none")]
@@ -70,11 +72,19 @@ pub fn project_tool_operations_json(tool_results: &[ToolExecutionResult]) -> Opt
         return None;
     }
 
-    let mut operations: Vec<ToolOperationPayload> = Vec::with_capacity(tool_results.len());
+    let mut operations = Vec::with_capacity(tool_results.len());
     for report in tool_results {
         let details = &report.details;
         let result_state = report.result_state();
         let operation_succeeded = result_state.is_success();
+        // Only the built-in receipt may publish a checklist. Never infer one
+        // from model text, attempted arguments or another tool's details.
+        let task_plan =
+            if report.tool_name == crate::tool::task_plan::TOOL_NAME && operation_succeeded {
+                Some(serde_json::from_value(details.get("taskPlan")?.clone()).ok()?)
+            } else {
+                None
+            };
         let kind = (report.tool_name == "bash").then_some("command");
         let path = match report.tool_name.as_str() {
             "read" | "write" => operation_string(details, "path"),
@@ -111,9 +121,9 @@ pub fn project_tool_operations_json(tool_results: &[ToolExecutionResult]) -> Opt
         let output_preview = tool_operation_output_preview(report);
         let diff_preview = (["write", "edit"].contains(&report.tool_name.as_str())
             && operation_succeeded)
-            .then(|| operation_string(details, "diffPreview"))
+            .then(|| details.get("diffPreview").and_then(Value::as_str))
             .flatten()
-            .map(|item| compact_multiline_text(item.as_str(), 2_400));
+            .filter(|value| !value.is_empty());
         let exit_code = (report.tool_name == "bash")
             .then(|| operation_i32(details, "exitCode"))
             .flatten();
@@ -128,6 +138,7 @@ pub fn project_tool_operations_json(tool_results: &[ToolExecutionResult]) -> Opt
             kind,
             status,
             result_state: result_state.as_str().to_string(),
+            task_plan,
             path,
             start_line,
             end_line,

@@ -442,7 +442,8 @@ export function createTranscriptViewStore() {
     setLiveSnapshot(nextLive);
     if (retainPendingLive) settlePresentationLive();
     if (stagedBlocks.size > 0) notifyManagedContent();
-    if (structuralChange) notifyList();
+    // A plan result changes the checklist outside the tool row, even if the block ID is unchanged.
+    if (structuralChange || [...stagedBlocks.values()].some(block => block?.body.toolName === "update_plan")) notifyList();
     notifyBlocks(changed);
     return true;
   }

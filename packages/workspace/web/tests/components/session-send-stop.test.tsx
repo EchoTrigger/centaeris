@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { webcrypto } from "node:crypto";
+import { createHash, webcrypto } from "node:crypto";
 import { act, cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter, useLocation } from "react-router";
@@ -7,9 +7,12 @@ import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import WorkspaceChatLayout from "../../src/routes/WorkspaceHomeRoute";
 import type { SessionSummary } from "../../src/router";
 import { AppPageContent } from "../../src/routes/AppRoute";
-import { ApiError } from "../../src/api";
-import { TranscriptFailureNotice } from "../../src/chat/TranscriptBlockContent";
+import { ApiError, configureApi } from "../../src/api";
+import { TranscriptBlockRow, TranscriptFailureNotice } from "../../src/chat/TranscriptBlockContent";
+import { useEnterStartsNewLine } from "../../src/preferences";
 import { TranscriptSupplement } from "../../src/chat/TranscriptSupplement";
+import { TranscriptQueuedMessage } from "../../src/chat/TranscriptQueuedMessage";
+import type { QueuedMessage } from "../../src/shell/workspaceChatState";
 import type { streamWorkspacePresentation } from "../../src/chat/workspacePresentationTransport";
 import type { TranscriptPage } from "../../src/chat/transcriptContract";
 import type { TranscriptViewStore } from "../../src/chat/transcriptViewStore";
@@ -23,8 +26,8 @@ const fixture = vi.hoisted(() => ({
   selectedSession: null as SessionSummary | null,
   user: { id: "user" }, workspace: { id: "workspace", name: "Synthetic workspace", avatarUrl: null as string | null },
   activeRun: null as { agentRunId: string; status: string; streamCursor: string } | null,
-  pendingSupplements: [] as { supplementId: string; message: string }[],
-  activeRead: null as Promise<{ agentRun: { agentRunId: string; status: string; streamCursor: string } | null; pendingSupplements: { supplementId: string; message: string }[] }> | null,
+  pendingSupplements: [] as { supplementId: string; message: string; attachmentRefs: string[] }[],
+  activeRead: null as Promise<{ agentRun: { agentRunId: string; status: string; streamCursor: string } | null; pendingSupplements: { supplementId: string; message: string; attachmentRefs: string[] }[] }> | null,
 }));
 
 vi.mock("../../src/api", async original => ({
@@ -44,9 +47,8 @@ vi.mock("../../src/i18n", () => {
   const t = (key: string) => key;
   return { t, i18n: { language: "en" }, useTranslation: () => ({ t, i18n: { language: "en" } }) };
 });
-vi.mock("../../src/preferences", () => ({
-  useEnterStartsNewLine: () => false, readModelThinkingMode: () => "", readPreferredModelIdentity: () => "",
-  writeModelThinkingMode: () => {}, writePreferredModelIdentity: () => {},
+vi.mock("../../src/preferences", async original => ({ ...await original<object>(),
+  useEnterStartsNewLine: vi.fn(() => false),
 }));
 vi.mock("../../src/chat/transcriptTransport", () => ({
   createWorkspaceTranscriptTransport: () => ({ loadActiveAgentRun: async ({ sessionId }: { sessionId: string }) => (sessionId === "session" ? fixture.activeRead : null) ?? ({ agentRun: fixture.activeRun, pendingSupplements: fixture.pendingSupplements }) }),
@@ -57,14 +59,25 @@ vi.mock("../../src/chat/workspacePresentationTransport", () => ({
     return new Promise<void>(resolve => options.signal.addEventListener("abort", () => resolve(), { once: true }));
   },
 }));
+type TranscriptFixtureProps = {
+  store: TranscriptViewStore; pendingUserMessage: PendingTranscriptMessage | null; pendingSupplements?: readonly PendingSupplement[];
+  running: boolean; activity?: string; submissionRejected?: boolean; queuedMessages?: readonly QueuedMessage[];
+  queueCanSendNow: boolean; queueCanContinue: boolean; queueBusy: boolean; queueRunId: string;
+  onSendQueuedNow(item: QueuedMessage): void; onContinueQueued(item: QueuedMessage): void; onRemoveQueued(id: string): void;
+};
 vi.mock("../../src/chat/TranscriptBlockList", () => ({
-  TranscriptBlockList: ({ store, pendingUserMessage, pendingSupplements = [], running, activity, submissionRejected }: { store: TranscriptViewStore; pendingUserMessage: PendingTranscriptMessage | null; pendingSupplements?: readonly PendingSupplement[]; running: boolean; activity?: string; submissionRejected?: boolean }) =>
+  TranscriptBlockList: ({ store, pendingUserMessage, pendingSupplements = [], running, activity, submissionRejected,
+    queuedMessages = [], queueCanSendNow, queueCanContinue, queueBusy, queueRunId, onSendQueuedNow, onContinueQueued, onRemoveQueued }: TranscriptFixtureProps) =>
     <section aria-label="Synthetic transcript" data-running={String(running)} data-activity={activity}>
-      {store.getListSnapshot().blockIds.map(id => { const block = store.getBlockSnapshot(id); return block?.body.kind === "userText" ? <p key={id}>{block.body.content.inlineContent}</p> : block?.body.noticeType === "turn_supplement" ? <TranscriptSupplement key={id}>{String((block.body.content as { inlineContent: string }).inlineContent)}</TranscriptSupplement> : null; })}
+      {store.getListSnapshot().blockIds.map(id => { const block = store.getBlockSnapshot(id); return block?.body.kind === "userText" ? <p key={id}>{block.body.content.inlineContent}</p> : block?.body.noticeType === "turn_supplement" ? <TranscriptBlockRow store={store} blockId={id} key={id} /> : null; })}
       {pendingUserMessage ? <p data-submission-status={pendingUserMessage.status ?? "pending"} data-completed-at={pendingUserMessage.completedAtMs}>
         {pendingUserMessage.text}
       </p> : null}
-      {pendingSupplements.map(item => <TranscriptSupplement key={item.supplementId}>{item.text}</TranscriptSupplement>)}
+      {pendingSupplements.map(item => <TranscriptSupplement key={item.supplementId} blockId={`pending:supplement:${item.supplementId}`} text={item.text} />)}
+      {queuedMessages.filter(item => item.id !== pendingUserMessage?.queueId).map(item => <TranscriptQueuedMessage key={item.id} item={item}
+        busy={queueBusy} canSendNow={queueCanSendNow && queuedMessages[0] === item && item.state !== "submitting" && (!item.supplementRunId || item.supplementRunId === queueRunId)}
+        canContinue={queueCanContinue && queuedMessages[0] === item && item.state !== "supplement"}
+        onSendNow={onSendQueuedNow} onContinue={onContinueQueued} onRemove={onRemoveQueued} />)}
       {submissionRejected ? <TranscriptFailureNotice message="appRoute.messageNotSent" /> : null}
     </section>,
 }));
@@ -122,6 +135,16 @@ async function openWorkspaceSources(user: ReturnType<typeof userEvent.setup>) {
   return screen.findByRole("dialog", { name: "composerSources.label" });
 }
 
+async function queueDraft(user: ReturnType<typeof userEvent.setup>, text: string) {
+  return submitDraft(user, text, "chatQueue.add");
+}
+async function submitDraft(user: ReturnType<typeof userEvent.setup>, text: string, name = "appRoute.send") {
+  const draft = screen.getByRole("textbox", { name: "appRoute.message" }) as HTMLTextAreaElement;
+  await user.type(draft, text);
+  await user.click(screen.getByRole("button", { name }));
+  return draft;
+}
+
 async function chooseModel() {
   const user = userEvent.setup();
   await user.click(screen.getByRole("button", { name: "appRoute.aiModel" }));
@@ -129,6 +152,7 @@ async function chooseModel() {
 }
 
 beforeEach(() => {
+  configureApi({ apiBaseUrl: window.location.origin });
   sessionStorage.clear(); localStorage.clear(); fixture.activeRun = null; fixture.selectedSession = null; fixture.pendingSupplements = []; fixture.activeRead = null;
   fixture.workspace = { id: "workspace", name: "Synthetic workspace", avatarUrl: null };
   vi.stubGlobal("crypto", webcrypto);
@@ -327,11 +351,12 @@ test("an active Run receives text-only supplemental input with remembered source
   fixture.activeRun = { agentRunId: "original-run", status: "running", streamCursor: "0" };
   await sendCheckpoint("running");
   await screen.findByRole("button", { name: "appRoute.stop" });
-  await user.type(screen.getByRole("textbox", { name: "appRoute.message" }), "Please continue with the current notes");
-  await user.click(screen.getByRole("button", { name: "appRoute.send" }));
+  await queueDraft(user, "Please continue with the current notes");
+  expect(callsFor("/supplements")).toHaveLength(0);
+  await user.click(screen.getByRole("button", { name: "chatQueue.sendNow" }));
   await waitFor(() => expect(callsFor("/supplements")).toHaveLength(1));
   const supplement = JSON.parse(String(callsFor("/supplements")[0][1]?.body));
-  expect(supplement).toEqual({ supplementId: expect.any(String), message: "Please continue with the current notes" });
+  expect(supplement).toEqual({ supplementId: expect.any(String), message: "Please continue with the current notes", attachmentRefs: [] });
   expect(callsFor("/messages")).toHaveLength(0);
   expect(within(screen.getByRole("list", { name: "composerSources.selected" })).getByText("Notes")).toBeTruthy();
 });
@@ -397,80 +422,347 @@ test("refreshing workspace profile retains the current Run subscription and conv
   expect(fixture.subscriptions).toHaveLength(count);
   expect(current.signal.aborted).toBe(false);
   expect((screen.getByRole("textbox", { name: "appRoute.message" }) as HTMLTextAreaElement).value).toBe("Keep this draft");
-  expect(screen.getByRole("button", { name: "appRoute.send" })).toBeTruthy();
+  expect(screen.getByRole("button", { name: "chatQueue.add" })).toBeTruthy();
 });
 
-test("an active Run shows Send for a draft and sends it to that Run as a supplement", async () => {
+test.each([false, true])("the queue hint follows the configured submit chord (Enter inserts a newline: %s)", async newline => {
+  const user = userEvent.setup();
+  fixture.activeRun = { agentRunId: "original-run", status: "running", streamCursor: "0" };
+  const preference = vi.mocked(useEnterStartsNewLine).mockReturnValue(newline);
+  try {
+    await mountConversation();
+    const draft = screen.getByRole<HTMLTextAreaElement>("textbox", { name: "appRoute.message" });
+    expect(draft.placeholder).toBe(newline ? "chatQueue.ctrlEnterToQueue" : "chatQueue.enterToQueue");
+    await user.type(draft, "Extra detail");
+    if (newline) {
+      await user.keyboard("{Enter}");
+      expect(draft.value).toBe("Extra detail\n");
+    }
+    await user.keyboard(newline ? "{Control>}{Enter}{/Control}" : "{Enter}");
+    await screen.findByRole("button", { name: "chatQueue.sendNow" });
+    expect(draft.value).toBe("");
+    expect(callsFor("/supplements")).toHaveLength(0);
+    expect(callsFor("/messages")).toHaveLength(0);
+  } finally {
+    preference.mockReset();
+  }
+});
+
+test("queue sends one normal message after a successful predecessor and leaves the draft alone", async () => {
   const user = userEvent.setup();
   const initial = fixture.request.getMockImplementation()!;
   fixture.request.mockImplementation(async (path, options) => {
-    if (path.endsWith("/messages")) return receiptFor(options);
-    if (path.endsWith("/supplements")) return {
-      sessionId: "session", agentRunId: "original-run",
-      supplementId: JSON.parse(String(options?.body)).supplementId, disposition: "accepted", queuedCount: 1,
-    };
+    if (path.endsWith("/messages")) return { ...receiptFor(options), agentRunId: "next-run", turnId: "next-turn" };
     return initial(path, options);
   });
+  fixture.activeRun = { agentRunId: "original-run", status: "running", streamCursor: "0" };
   await mountConversation();
-  const draft = screen.getByRole("textbox", { name: "appRoute.message" });
-  await user.type(draft, "Original input");
-  await user.click(screen.getByRole("button", { name: "appRoute.send" }));
-  await screen.findByRole("button", { name: "appRoute.stop" });
-
-  await user.type(draft, "One more detail");
-  expect(screen.queryByRole("button", { name: "appRoute.stop" })).toBeNull();
-  await user.click(screen.getByRole("button", { name: "appRoute.send" }));
-  await screen.findByRole("button", { name: "appRoute.stop" });
-
-  const [supplement] = callsFor("/supplements");
-  expect(supplement[0]).toBe("/api/sessions/session/agent-runs/original-run/supplements");
-  expect(JSON.parse(String(supplement[1]?.body)).message).toBe("One more detail");
-  expect((draft as HTMLTextAreaElement).value).toBe("");
-  expect(screen.getByText("chat.steer")).toBeTruthy();
+  const draft = await queueDraft(user, "One more detail");
+  expect(screen.getByRole("button", { name: "appRoute.stop" })).toBeTruthy();
   expect(screen.getByText("One more detail")).toBeTruthy();
+  expect(draft.value).toBe("");
+  expect(callsFor("/messages")).toHaveLength(0);
+  expect(callsFor("/supplements")).toHaveLength(0);
+  await user.type(draft, "Separate draft");
+  fixture.activeRun = null;
+  await sendCheckpoint("completed");
+  await waitFor(() => expect(screen.queryByText("chatQueue.queued")).toBeNull());
   expect(callsFor("/messages")).toHaveLength(1);
+  expect(JSON.parse(String(callsFor("/messages")[0][1]?.body))).toMatchObject({
+    operationId: expect.stringMatching(/^queued-/), text: "One more detail", modelConfigRef: "model", attachmentRefs: [],
+  });
+  expect(screen.getAllByText("One more detail")).toHaveLength(1);
+  expect(screen.queryByRole("button", { name: "chatQueue.sendNow" })).toBeNull();
+  expect(draft.value).toBe("Separate draft");
   expect(callsFor("/cancel")).toHaveLength(0);
 });
 
-test("Steer appears immediately and is replaced once by its durable input identity", async () => {
+test("copy and removal act only on the selected queued message", async () => {
+  const user = userEvent.setup();
+  fixture.activeRun = { agentRunId: "original-run", status: "running", streamCursor: "0" };
+  await mountConversation();
+  await queueDraft(user, "Remove this message");
+  const draft = await queueDraft(user, "Leave this one queued");
+  await user.type(draft, "Keep this draft");
+  const first = screen.getAllByRole("button", { name: "agentRunRow.copy" })[0];
+  const remove = screen.getAllByRole("button", { name: "chatQueue.remove" })[0];
+  const sendNow = screen.getByRole("button", { name: "chatQueue.sendNow" });
+  expect(first.compareDocumentPosition(remove) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  expect(remove.compareDocumentPosition(sendNow) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  await user.click(first);
+  await waitFor(async () => expect(await navigator.clipboard.readText()).toBe("Remove this message"));
+  await user.click(remove);
+  expect(screen.queryByText("Remove this message")).toBeNull();
+  expect(screen.getByText("Leave this one queued")).toBeTruthy();
+  expect(draft.value).toBe("Keep this draft");
+  expect(screen.getByRole("button", { name: "chatQueue.add" })).toBeTruthy();
+  expect(screen.queryByRole("button", { name: "appRoute.stop" })).toBeNull();
+  await user.clear(draft);
+  expect(screen.getByRole("button", { name: "appRoute.stop" })).toBeTruthy();
+  for (const path of ["/cancel", "/messages", "/supplements"]) expect(callsFor(path)).toHaveLength(0);
+});
+
+test("preservation retries the same queued command without posting a supplement", async () => {
+  const user = userEvent.setup();
+  const initial = fixture.request.getMockImplementation()!;
+  let attempts = 0;
+  fixture.request.mockImplementation(async (path, options) => {
+    if (path.endsWith("/messages")) {
+      if (++attempts === 1) throw new ApiError("session_workspace_preservation_pending", 409);
+      return { ...receiptFor(options), agentRunId: "next-run", turnId: "next-turn" };
+    }
+    return initial(path, options);
+  });
+  fixture.activeRun = { agentRunId: "original-run", status: "running", streamCursor: "0" };
+  await mountConversation();
+  await queueDraft(user, "Keep the handoff intact");
+  fixture.activeRun = null;
+  await sendCheckpoint("completed");
+  await waitFor(() => expect(callsFor("/messages")).toHaveLength(2), { timeout: 2500 });
+  expect(callsFor("/messages")[0][1]?.body).toBe(callsFor("/messages")[1][1]?.body);
+  expect(callsFor("/supplements")).toHaveLength(0);
+  expect(screen.getAllByText("Keep the handoff intact")).toHaveLength(1);
+});
+
+const uploadBatch = () => {
+  const libraryObjects = [
+    { id: "notes", displayName: "notes.txt", contentType: "text/plain", sizeBytes: 4 },
+    { id: "image", displayName: "photo.png", contentType: "image/png", sizeBytes: 4 },
+  ];
+  return { libraryObjects, assets: libraryObjects.map(asset => ({
+    id: "link-" + asset.id, asset, assetKind: "userLibraryObject", displayName: asset.displayName, contentType: asset.contentType,
+  })) };
+};
+
+test.each([
+  { name: "content reused with its original name", names: ["renamed.txt"], values: ["alpha"], returned: ["alpha"], accepted: true },
+  { name: "automatically numbered name", names: ["notes.txt"], values: ["beta"], returned: ["beta"], accepted: true },
+  { name: "same content collapsed in first-occurrence order", names: ["notes.txt", "copy.txt", "other.txt"], values: ["alpha", "alpha", "beta"], returned: ["alpha", "beta"], accepted: true },
+  { name: "partial response", names: ["notes.txt", "other.txt"], values: ["alpha", "beta"], returned: ["alpha"], accepted: false },
+  { name: "wrong bytes under a different name", names: ["renamed.txt"], values: ["wrong"], returned: ["alpha"], accepted: false },
+  { name: "unrelated session link", names: ["renamed.txt"], values: ["alpha"], returned: ["alpha"], accepted: false, wrongLink: true },
+])("session uploads handle $name", async ({ names, values, returned, accepted, wrongLink }) => {
+  const user = userEvent.setup();
+  const initial = fixture.request.getMockImplementation()!;
+  const libraryObjects = returned.map(value => ({
+    id: value, displayName: value === "alpha" ? "notes.txt" : "notes (1).txt", contentType: "text/plain",
+    sha256: "sha256:" + createHash("sha256").update(value).digest("hex"), sizeBytes: value.length,
+  }));
+  const assets = libraryObjects.map(asset => ({
+    id: "link-" + asset.id, asset: wrongLink ? { ...asset, id: "unrelated" } : asset,
+    assetKind: "userLibraryObject", displayName: asset.displayName, contentType: asset.contentType,
+  }));
+  fixture.request.mockImplementation(async (path, options) => {
+    if (path.endsWith("/uploads")) return { libraryObjects, assets };
+    if (path.endsWith("/supplements")) return {
+      sessionId: "session", agentRunId: "original-run", disposition: "accepted", queuedCount: 1,
+      supplementId: JSON.parse(String(options?.body)).supplementId,
+    };
+    return initial(path, options);
+  });
+  fixture.activeRun = { agentRunId: "original-run", status: "running", streamCursor: "0" };
+  await mountConversation();
+  const files = names.map((name, index) => Object.assign(new File([values[index]], name, { type: "text/plain" }), {
+    arrayBuffer: async () => new TextEncoder().encode(values[index]).buffer,
+  }));
+  await user.upload(screen.getByLabelText("appRoute.selectOneOrMoreMaterials"), files);
+  if (!accepted) {
+    await screen.findByText("appRoute.attachmentUploadFailed");
+    for (const item of libraryObjects) expect(screen.queryByText(item.displayName)).toBeNull();
+    expect(callsFor("/supplements")).toHaveLength(0);
+    return;
+  }
+  for (const item of libraryObjects) await screen.findByText(item.displayName);
+  await user.click(screen.getByRole("button", { name: "chatQueue.add" }));
+  await user.click(screen.getByRole("button", { name: "chatQueue.sendNow" }));
+  await screen.findByText("chatQueue.accepted");
+  expect(JSON.parse(String(callsFor("/supplements")[0][1]?.body)).attachmentRefs).toEqual(assets.map(asset => asset.id));
+});
+
+async function uploadNotesAndPhoto(user: ReturnType<typeof userEvent.setup>) {
+  await user.upload(screen.getByLabelText("appRoute.selectOneOrMoreMaterials"), uploadBatch().libraryObjects.map(
+    asset => new File(["data"], asset.displayName, { type: asset.contentType }),
+  ));
+  await screen.findByText("notes.txt");
+}
+
+test.each(["Read these", ""])("Send now keeps uploaded image and file with message %j across an uncertain retry", async text => {
+  const user = userEvent.setup();
+  const initial = fixture.request.getMockImplementation()!;
+  let attempts = 0;
+  fixture.request.mockImplementation(async (path, options) => {
+    if (path.endsWith("/uploads")) return uploadBatch();
+    if (path.endsWith("/supplements")) {
+      if (!attempts++) throw new ApiError("agent_run_supplement_unavailable", 503);
+      return { sessionId: "session", agentRunId: "original-run", disposition: "duplicate", queuedCount: 1,
+        supplementId: JSON.parse(String(options?.body)).supplementId };
+    }
+    return initial(path, options);
+  });
+  fixture.activeRun = { agentRunId: "original-run", status: "running", streamCursor: "0" };
+  await mountConversation();
+  await uploadNotesAndPhoto(user);
+  if (text) await queueDraft(user, text);
+  else await user.click(screen.getByRole("button", { name: "chatQueue.add" }));
+  await user.click(screen.getByRole("button", { name: "chatQueue.sendNow" }));
+  await screen.findByText("chatQueue.unconfirmed");
+  await user.click(screen.getByRole("button", { name: "chatQueue.sendNow" }));
+  await screen.findByText("chatQueue.accepted");
+  const posts = callsFor("/supplements");
+  expect(posts).toHaveLength(2);
+  expect(posts[0]).toEqual(posts[1]);
+  expect(posts[0][0]).toBe("/api/sessions/session/agent-runs/original-run/supplements");
+  expect(JSON.parse(String(posts[0][1]?.body))).toEqual({
+    supplementId: expect.stringMatching(/^queued-/), message: text, attachmentRefs: ["link-image", "link-notes"],
+  });
+  expect(callsFor("/uploads")).toHaveLength(1);
+  expect(callsFor("/messages")).toHaveLength(0);
+  expect(callsFor("/cancel")).toHaveLength(0);
+});
+
+test("a new session submits local files without requiring a text prompt", async ({ onTestFinished }) => {
+  const user = userEvent.setup();
+  vi.stubGlobal("matchMedia", () => ({ matches: true }));
+  const preview = vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:test-preview");
+  const revoke = vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => {});
+  onTestFinished(() => { preview.mockRestore(); revoke.mockRestore(); });
+  window.history.replaceState({}, "", "/w/workspace/app");
+  const initial = fixture.request.getMockImplementation()!;
+  fixture.request.mockImplementation(async (path, options) => {
+    if (path.endsWith("/messages")) {
+      const form = options?.body as FormData;
+      return receiptFor({ body: JSON.stringify({ operationId: form.get("operationId") }) });
+    }
+    return initial(path, options);
+  });
+  render(<MemoryRouter><AppPageContent initialSession={null} workspaceDraft={true}
+    location={{ search: "", state: null }} modelsVersion={0} onSessionAccepted={() => {}} /></MemoryRouter>);
+  await chooseModel();
+  expect(screen.queryByRole("button", { name: "appRoute.send" })).toBeNull();
+  await user.click(screen.getByRole("textbox", { name: "appRoute.message" }));
+  await user.keyboard("{Enter}");
+  expect(callsFor("/messages")).toHaveLength(0);
+  await uploadNotesAndPhoto(user);
+  await user.click(screen.getByRole("button", { name: "appRoute.send" }));
+  await waitFor(() => expect(callsFor("/messages")).toHaveLength(1));
+  const [path, options] = callsFor("/messages")[0];
+  expect(path).toBe("/api/workspaces/workspace/sessions/new/messages");
+  const form = options?.body as FormData;
+  expect(form.get("text")).toBe("");
+  expect(form.getAll("files").map(file => (file as File).name)).toEqual(["notes.txt", "photo.png"]);
+  expect(callsFor("/uploads")).toHaveLength(0);
+});
+
+test.each(["Read my note", ""])("without Send now the next turn retains the attachment and message %j", async text => {
+  const user = userEvent.setup();
+  const initial = fixture.request.getMockImplementation()!;
+  const object = { id: "library-object", displayName: "notes.txt", contentType: "text/plain", sizeBytes: 0 };
+  const asset = { id: "session-link", asset: object, assetKind: "userLibraryObject", displayName: object.displayName, contentType: object.contentType };
+  fixture.request.mockImplementation(async (path, options) => {
+    if (path.endsWith("/uploads")) return { libraryObjects: [object], assets: [asset] };
+    if (path.endsWith("/assets")) return { assets: [asset] };
+    if (path.endsWith("/messages")) return { ...receiptFor(options), agentRunId: "next-run", turnId: "next-turn" };
+    return initial(path, options);
+  });
+  fixture.activeRun = { agentRunId: "original-run", status: "running", streamCursor: "0" };
+  await mountConversation();
+  await user.upload(screen.getByLabelText("appRoute.selectOneOrMoreMaterials"), new File([""], "notes.txt", { type: "text/plain" }));
+  await screen.findByText("notes.txt");
+  if (text) await queueDraft(user, text);
+  else await user.click(screen.getByRole("button", { name: "chatQueue.add" }));
+  const sendNow = screen.getByRole<HTMLButtonElement>("button", { name: "chatQueue.sendNow" });
+  expect(sendNow.disabled).toBe(false);
+  expect(callsFor("/supplements")).toHaveLength(0);
+  expect(callsFor("/messages")).toHaveLength(0);
+  fixture.activeRun = null;
+  await sendCheckpoint("completed");
+  await waitFor(() => expect(callsFor("/messages")).toHaveLength(1));
+  expect(JSON.parse(String(callsFor("/messages")[0][1]?.body))).toMatchObject({ text, attachmentRefs: [asset.id] });
+});
+
+test("Stop pauses queued input even when the Run wins the race and completes", async () => {
+  const user = userEvent.setup();
+  const initial = fixture.request.getMockImplementation()!;
+  fixture.request.mockImplementation(async (path, options) => {
+    if (path.endsWith("/cancel")) return { agentRunId: "original-run", status: "running", disposition: "requested" };
+    if (path.endsWith("/messages")) return { ...receiptFor(options), agentRunId: "next-run", turnId: "next-turn" };
+    return initial(path, options);
+  });
+  fixture.activeRun = { agentRunId: "original-run", status: "running", streamCursor: "0" };
+  await mountConversation();
+  await queueDraft(user, "Wait until I resume");
+  await user.click(screen.getByRole("button", { name: "appRoute.stop" }));
+  fixture.activeRun = null;
+  await sendCheckpoint("completed");
+  const resume = await screen.findByRole("button", { name: "chatQueue.continue" });
+  expect(callsFor("/cancel")).toHaveLength(1);
+  expect(callsFor("/messages")).toHaveLength(0);
+  await user.click(resume);
+  await waitFor(() => expect(callsFor("/messages")).toHaveLength(1));
+});
+
+function supplementPresentation(agentRunId: string) {
+  return { agentRunId, sourceType: "turn_supplement", observedAtMs: 1, displayTarget: null, durationMs: null, operation: null };
+}
+
+test("Send now retains one bubble through admission and durable input reconciliation", async () => {
   const user = userEvent.setup(); const accepted = deferred<unknown>();
   const initial = fixture.request.getMockImplementation()!;
   fixture.request.mockImplementation((path, options) => path.endsWith("/messages") ? Promise.resolve(receiptFor(options))
     : path.endsWith("/supplements") ? accepted.promise : initial(path, options));
   await mountConversation();
-  const draft = screen.getByRole("textbox", { name: "appRoute.message" });
-  await user.type(draft, "Original input"); await user.click(screen.getByRole("button", { name: "appRoute.send" }));
+  await submitDraft(user, "Original input");
   await screen.findByRole("button", { name: "appRoute.stop" });
-  await user.type(draft, "直接给结果"); await user.click(screen.getByRole("button", { name: "appRoute.send" }));
-  expect(screen.getByText("chat.steer")).toBeTruthy();
+  await queueDraft(user, "直接给结果");
+  await user.click(screen.getByRole("button", { name: "chatQueue.sendNow" }));
+  expect(screen.getByText("chatQueue.sending")).toBeTruthy();
   expect(within(screen.getByRole("region", { name: "Synthetic transcript" })).getByText("直接给结果")).toBeTruthy();
-  const supplementId = JSON.parse(String(callsFor("/supplements")[0][1]?.body)).supplementId;
+  const [path, request] = callsFor("/supplements")[0];
+  expect(path).toBe("/api/sessions/session/agent-runs/original-run/supplements");
+  expect(callsFor("/cancel")).toHaveLength(0);
+  const supplementId = JSON.parse(String(request?.body)).supplementId;
   await act(async () => accepted.resolve({ sessionId: "session", agentRunId: "original-run", supplementId, disposition: "accepted", queuedCount: 1 }));
+  expect(screen.getByText("chatQueue.accepted")).toBeTruthy();
+  expect(screen.queryByRole("button", { name: "chatQueue.sendNow" })).toBeNull();
   const subscription = fixture.subscriptions.findLast(item => item.sessionId === "session" && !item.signal.aborted)!;
   await act(async () => subscription.controller.acceptWithBackpressure({ cursor: null, item: {
     schema: "workspace.presentation.v1", workspaceId: "workspace", sessionId: "session", kind: "snapshot",
     page: { ...page, sourceHighWater: "2", resumeCursors: [{ streamId: "workspace-transcript.v1", cursor: "2" }], blocks: [{ blockId: `message:turn:supplement:${supplementId}`, blockRevision: "1", orderKey: { sourceSequence: "2", ordinal: 0 },
+      presentation: supplementPresentation("original-run"),
       body: { kind: "notice", noticeType: "turn_supplement", content: { inlineContent: "直接给结果", sourceRef: null }, status: "completed" } }] },
   } }));
   expect(screen.getAllByText("直接给结果")).toHaveLength(1);
-  expect(screen.getAllByText("chat.steer")).toHaveLength(1);
+  expect(screen.queryByText("chatQueue.accepted")).toBeNull();
+  const received = within(document.querySelector<HTMLElement>(`[data-block-id="message:turn:supplement:${supplementId}"]`)!);
+  expect(received.getByRole("button", { name: "agentRunRow.copy" })).toBeTruthy();
   expect(callsFor("/messages")).toHaveLength(1);
 });
 
 test("refresh restores accepted Steer before Core consumes it, then reconciles the same identity", async () => {
   fixture.activeRun = { agentRunId: "original-run", status: "running", streamCursor: "0" };
-  fixture.pendingSupplements = [{ supplementId: "restored-steer", message: "立即给出结果" }];
+  fixture.pendingSupplements = [{ supplementId: "restored-steer", message: "立即给出结果", attachmentRefs: [] }];
   const props = { initialSession: row, workspaceDraft: false, location: { search: "", state: null }, modelsVersion: 0, onSessionAccepted: () => {} };
   const firstView = render(<MemoryRouter><AppPageContent {...props} /></MemoryRouter>);
   await screen.findByText("立即给出结果");
   firstView.unmount();
   render(<MemoryRouter><AppPageContent {...props} /></MemoryRouter>);
   await screen.findByText("立即给出结果");
-  expect(screen.getAllByText("chat.steer")).toHaveLength(1);
+  expect(screen.getAllByText("chatQueue.accepted")).toHaveLength(1);
   const subscription = fixture.subscriptions.findLast(item => item.sessionId === "session" && !item.signal.aborted)!;
   await act(async () => subscription.controller.acceptWithBackpressure({ cursor: null, item: {
     schema: "workspace.presentation.v1", workspaceId: "workspace", sessionId: "session", kind: "snapshot",
+    page: { ...page, sourceHighWater: "1", resumeCursors: [{ streamId: "workspace-transcript.v1", cursor: "1" }], blocks: [{
+      blockId: "message:previous-turn:supplement:restored-steer", blockRevision: "1", orderKey: { sourceSequence: "1", ordinal: 0 },
+      presentation: supplementPresentation("previous-run"),
+      body: { kind: "notice", noticeType: "turn_supplement", content: { inlineContent: "Previous instruction", sourceRef: null }, status: "completed" } }] },
+  } }));
+  expect(screen.getByText("Previous instruction")).toBeTruthy();
+  expect(screen.getByText("立即给出结果")).toBeTruthy();
+  expect(screen.getByText("chatQueue.accepted")).toBeTruthy();
+  await act(async () => subscription.controller.acceptWithBackpressure({ cursor: null, item: {
+    schema: "workspace.presentation.v1", workspaceId: "workspace", sessionId: "session", kind: "snapshot",
     page: { ...page, sourceHighWater: "2", resumeCursors: [{ streamId: "workspace-transcript.v1", cursor: "2" }], blocks: [{ blockId: "message:turn:supplement:restored-steer", blockRevision: "1", orderKey: { sourceSequence: "2", ordinal: 0 },
+      presentation: supplementPresentation("original-run"),
       body: { kind: "notice", noticeType: "turn_supplement", content: { inlineContent: "立即给出结果", sourceRef: null }, status: "completed" } }] },
   } }));
   expect(screen.getAllByText("立即给出结果")).toHaveLength(1);
@@ -495,19 +787,19 @@ test.each([false, true])("a late Steer restore survives a checkpoint but respect
     view.rerender(<MemoryRouter><AppPageContent {...props} initialSession={{ ...row, id: "other", title: "Other Session" }} /></MemoryRouter>);
   }
   await act(async () => read.resolve({ agentRun: { agentRunId: "original-run", status: "running", streamCursor: "0" },
-    pendingSupplements: [{ supplementId: "delayed-steer", message: "迟到的追加" }] }));
+    pendingSupplements: [{ supplementId: "delayed-steer", message: "迟到的追加", attachmentRefs: [] }] }));
   if (changeSession) expect(screen.queryByText("迟到的追加")).toBeNull();
   else expect(await screen.findByText("迟到的追加")).toBeTruthy();
 });
 
 test.each(["cancelled", "completed", "failed"] as const)("a %s Run retires its pending Steer without refreshing", async status => {
   fixture.activeRun = { agentRunId: "original-run", status: "running", streamCursor: "0" };
-  fixture.pendingSupplements = [{ supplementId: "pending-steer", message: "Pending old instruction" }];
+  fixture.pendingSupplements = [{ supplementId: "pending-steer", message: "Pending old instruction", attachmentRefs: [] }];
   await mountConversation();
   expect(screen.getByText("Pending old instruction")).toBeTruthy();
   await sendCheckpoint(status);
   expect(screen.queryByText("Pending old instruction")).toBeNull();
-  expect(screen.queryByText("chat.steer")).toBeNull();
+  expect(screen.queryByText("chatQueue.accepted")).toBeNull();
 });
 
 test("a late active Run read cannot restore Steer after its terminal checkpoint", async () => {
@@ -516,17 +808,17 @@ test("a late active Run read cannot restore Steer after its terminal checkpoint"
   await mountConversation();
   await sendCheckpoint("cancelled");
   await act(async () => read.resolve({ agentRun: { agentRunId: "original-run", status: "running", streamCursor: "0" },
-    pendingSupplements: [{ supplementId: "late-steer", message: "Already cancelled instruction" }] }));
+    pendingSupplements: [{ supplementId: "late-steer", message: "Already cancelled instruction", attachmentRefs: [] }] }));
   expect(screen.queryByText("Already cancelled instruction")).toBeNull();
   expect(screen.queryByRole("button", { name: "appRoute.stop" })).toBeNull();
 });
 
 test("an older Run terminal checkpoint preserves the newer Run's pending Steer", async () => {
   fixture.activeRun = { agentRunId: "original-run", status: "running", streamCursor: "0" };
-  fixture.pendingSupplements = [{ supplementId: "old-steer", message: "Old Run instruction" }];
+  fixture.pendingSupplements = [{ supplementId: "old-steer", message: "Old Run instruction", attachmentRefs: [] }];
   await mountConversation();
   fixture.activeRun = { agentRunId: "new-run", status: "running", streamCursor: "0" };
-  fixture.pendingSupplements = [{ supplementId: "new-steer", message: "New Run instruction" }];
+  fixture.pendingSupplements = [{ supplementId: "new-steer", message: "New Run instruction", attachmentRefs: [] }];
   await sendCheckpoint("running", "0", "new-run");
   await screen.findByText("New Run instruction");
   await sendCheckpoint("cancelled");
@@ -537,7 +829,7 @@ test("an older Run terminal checkpoint preserves the newer Run's pending Steer",
 
 test("an authoritative empty read retires old pending Steer and preserves input sent after the read began", async () => {
   fixture.activeRun = { agentRunId: "original-run", status: "running", streamCursor: "0" };
-  fixture.pendingSupplements = [{ supplementId: "old-steer", message: "Old queued instruction" }];
+  fixture.pendingSupplements = [{ supplementId: "old-steer", message: "Old queued instruction", attachmentRefs: [] }];
   const request = fixture.request.getMockImplementation()!;
   fixture.request.mockImplementation((path, options) => path.endsWith("/supplements")
     ? Promise.resolve({ sessionId: "session", agentRunId: "original-run",
@@ -548,9 +840,9 @@ test("an authoritative empty read retires old pending Steer and preserves input 
   fixture.activeRead = read.promise;
   await sendCheckpoint(null);
   const user = userEvent.setup();
-  await user.type(screen.getByRole("textbox", { name: "appRoute.message" }), "Newly sent instruction");
-  await user.click(screen.getByRole("button", { name: "appRoute.send" }));
-  await screen.findByText("Newly sent instruction");
+  await queueDraft(user, "Newly sent instruction");
+  await user.click(screen.getByRole("button", { name: "chatQueue.sendNow" }));
+  await waitFor(() => expect(screen.getAllByText("chatQueue.accepted")).toHaveLength(2));
   await act(async () => read.resolve({ agentRun: null, pendingSupplements: [] }));
   expect(screen.queryByText("Old queued instruction")).toBeNull();
   expect(screen.getByText("Newly sent instruction")).toBeTruthy();
@@ -558,7 +850,7 @@ test("an authoritative empty read retires old pending Steer and preserves input 
 
 test("a stale empty read cannot retire Steer after a newer active Run checkpoint", async () => {
   fixture.activeRun = { agentRunId: "original-run", status: "running", streamCursor: "0" };
-  fixture.pendingSupplements = [{ supplementId: "pending-steer", message: "Still queued instruction" }];
+  fixture.pendingSupplements = [{ supplementId: "pending-steer", message: "Still queued instruction", attachmentRefs: [] }];
   await mountConversation();
   const read = deferred<Awaited<NonNullable<typeof fixture.activeRead>>>();
   fixture.activeRead = read.promise;
@@ -569,18 +861,27 @@ test("a stale empty read cannot retire Steer after a newer active Run checkpoint
   expect(screen.getByRole("button", { name: "appRoute.stop" })).toBeTruthy();
 });
 
-test("rejected Steer preserves its draft and does not leave a sent message behind", async () => {
+test("an unconfirmed Send now retries only the same input and never becomes a next turn", async () => {
   const user = userEvent.setup(); const initial = fixture.request.getMockImplementation()!;
   fixture.request.mockImplementation((path, options) => path.endsWith("/messages") ? Promise.resolve(receiptFor(options))
     : path.endsWith("/supplements") ? Promise.reject(new ApiError("agent_run_supplement_unavailable", 503)) : initial(path, options));
   await mountConversation();
-  const draft = screen.getByRole("textbox", { name: "appRoute.message" });
-  await user.type(draft, "Original input"); await user.click(screen.getByRole("button", { name: "appRoute.send" }));
+  await submitDraft(user, "Original input");
   await screen.findByRole("button", { name: "appRoute.stop" });
-  await user.type(draft, "Keep this instruction"); await user.click(screen.getByRole("button", { name: "appRoute.send" }));
-  await screen.findByText("appRoute.unableToDeliverSupplementalInputRightNowPleaseTry");
-  expect((draft as HTMLTextAreaElement).value).toBe("Keep this instruction");
-  expect(screen.queryByText("chat.steer")).toBeNull();
+  const draft = await queueDraft(user, "Keep this instruction");
+  await user.type(draft, "Keep this draft too");
+  for (let attempt = 0; attempt < 2; attempt++) {
+    await user.click(screen.getByRole("button", { name: "chatQueue.sendNow" }));
+    await screen.findByText("chatQueue.unconfirmed");
+  }
+  expect(callsFor("/supplements")).toHaveLength(2);
+  expect(callsFor("/supplements")[0]).toEqual(callsFor("/supplements")[1]);
+  await sendCheckpoint("completed");
+  expect(screen.queryByRole("button", { name: "chatQueue.continue" })).toBeNull();
+  expect(screen.getByText("Keep this instruction")).toBeTruthy();
+  expect(screen.queryByText("chatQueue.accepted")).toBeNull();
+  expect(draft.value).toBe("Keep this draft too");
+  expect(callsFor("/messages")).toHaveLength(1);
   expect(callsFor("/cancel")).toHaveLength(0);
 });
 
@@ -776,10 +1077,12 @@ test("a new Session submits the model and thinking mode chosen by its user", asy
   await user.click(modelPicker);
   await user.click(await screen.findByRole("menuitemradio", { name: "Alternate model" }));
   expect(modelPicker.textContent).toContain("Alternate model");
-  const thinkingPicker = screen.getByRole("button", { name: "appRoute.reasoningEffort" });
-  expect((thinkingPicker as HTMLButtonElement).disabled).toBe(false);
-  await user.click(thinkingPicker);
-  await user.click(await screen.findByRole("menuitemradio", { name: "appRoute.high" }));
+  expect(modelPicker.textContent).toContain("High");
+  await user.click(modelPicker);
+  (await screen.findByRole("menuitem", { name: /Effort/ })).focus();
+  await user.keyboard("{ArrowRight}");
+  (await screen.findByRole("menuitemradio", { name: "Low" })).focus();
+  await user.keyboard("{Enter}");
   await user.type(screen.getByRole("textbox", { name: "appRoute.message" }), "Use my selected model");
   await user.click(screen.getByRole("button", { name: "appRoute.send" }));
   await waitFor(() => expect(callsFor("/messages")).toHaveLength(1));
@@ -788,7 +1091,7 @@ test("a new Session submits the model and thinking mode chosen by its user", asy
   expect(path).toBe("/api/workspaces/workspace/sessions/new/messages");
   expect(body).not.toHaveProperty("agentId");
   expect(body.modelConfigRef).toBe("alternate");
-  expect(body.thinkingMode).toBe("high");
+  expect(body.thinkingMode).toBe("low");
 });
 
 test("sending immediately after opening a Session targets that Session while navigation data is pending", async () => {

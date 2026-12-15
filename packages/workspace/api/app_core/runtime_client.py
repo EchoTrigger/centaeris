@@ -3,6 +3,7 @@ import time
 import urllib.error
 
 from django.conf import settings
+from django.db import connection
 
 from .runtime_http import request_json
 
@@ -58,11 +59,11 @@ def request_execution_profile() -> dict:
     return result
 
 
-def request_model_catalog() -> dict:
+def request_model_catalog(*, timeout: float | None = None) -> dict:
     try:
         result = request_json(
             '/internal/model-catalog',
-            timeout=settings.RUNTIME_START_TIMEOUT_SECONDS,
+            timeout=timeout if timeout is not None else settings.RUNTIME_START_TIMEOUT_SECONDS,
         )
     except (urllib.error.HTTPError, urllib.error.URLError, json.JSONDecodeError) as error:
         raise RuntimeError("workspace_model_catalog_request_failed") from error
@@ -75,9 +76,8 @@ def request_model_catalog() -> dict:
     catalog = result["catalog"]
     if (
         not isinstance(catalog, dict)
-        or set(catalog) != {"schema", "providers"}
-        or catalog["schema"] != "centaeris.model_catalog.v1"
-        or not isinstance(catalog["providers"], list)
+        or catalog.get("schema") != "centaeris.model_catalog.v1"
+        or not isinstance(catalog.get("providers"), list)
     ):
         raise RuntimeError("workspace_model_catalog_response_invalid")
     return catalog
@@ -94,6 +94,27 @@ def agent_run_lifecycle_job_id(agent_run_id: str) -> str:
     ):
         raise ValueError("agent_run_lifecycle_agent_run_id_invalid")
     return f"agent_run.lifecycle:{agent_run_id}"
+
+
+def has_execution_lease(run, digest, *, reject_cancelled=False):
+    job_id = agent_run_lifecycle_job_id(run.pk)
+    sql = (
+        "SELECT 1 FROM runtime.runtime_jobs WHERE job_id=%s "
+        "AND job_kind='agent_run.lifecycle' AND lease_purpose='execute' AND status='running' "
+        "AND session_id=%s AND idempotency_key=%s "
+        "AND lease_expires_at_ms>(EXTRACT(EPOCH FROM clock_timestamp())*1000)::bigint"
+    )
+    params = [job_id, run.session_id, f"{job_id}:{digest}"]
+    if reject_cancelled:
+        # Stop is durable before the running worker relinquishes its lease.
+        sql += (
+            " AND NOT EXISTS (SELECT 1 FROM runtime.runtime_events WHERE event_id=%s "
+            "AND event_type='runtime.agent_run.cancel_requested.v1')"
+        )
+        params.append(f"agent_run_cancel_requested:{run.pk}")
+    with connection.cursor() as cursor:
+        cursor.execute(sql, params)
+        return cursor.fetchone() is not None
 
 
 def _validate_agent_run_binding(agent_run, *, require_current_authority=True):
@@ -291,12 +312,13 @@ def request_agent_run_cancellation(agent_run, *, require_current_authority=True)
     return result
 
 
-def request_agent_run_supplement(agent_run, supplement_id: str, message: str) -> dict:
+def request_agent_run_supplement(agent_run, supplement_id: str, message: str, attachments: list[dict]) -> dict:
     body = {
         "schema": "runtime.agent_run.supplement.v1",
         "supplementId": supplement_id,
         "jobId": agent_run_lifecycle_job_id(agent_run.id),
         "message": message,
+        "attachments": attachments,
         "agentRunControl": build_agent_run_control(agent_run),
     }
     try:
@@ -313,15 +335,15 @@ def request_agent_run_supplement(agent_run, supplement_id: str, message: str) ->
         finally:
             error.close()
         if (
-            error.code == 409
-            and isinstance(payload, dict)
+            isinstance(payload, dict)
+            and (error.code == 409 or (error.code == 400 and payload.get("error") == "turn_supplement_attachment_invalid"))
             and set(payload) == {"error"}
             and isinstance(payload["error"], str)
             and payload["error"]
         ):
             raise ValueError(payload["error"]) from error
         raise RuntimeError("agent_run_supplement_request_failed") from error
-    except (urllib.error.URLError, json.JSONDecodeError) as error:
+    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as error:
         raise RuntimeError("agent_run_supplement_request_failed") from error
     if (
         not isinstance(result, dict)
@@ -784,6 +806,11 @@ def _valid_transcript_block(block: object) -> bool:
         return False
     if kind == "notice" and not body["noticeType"].strip():
         return False
+    if "attachmentRefs" in body:
+        refs = body["attachmentRefs"]
+        if (kind != "userText" and body.get("noticeType") != "turn_supplement"
+                or not refs or len(set(refs)) != len(refs) or not all(ref.strip() for ref in refs)):
+            return False
     return _valid_transcript_content(body.get("content"))
 
 

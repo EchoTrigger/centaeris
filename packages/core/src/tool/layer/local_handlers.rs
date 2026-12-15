@@ -993,7 +993,8 @@ mod tests {
             .canonicalize()
             .expect("canonicalize workspace root");
         let target = workspace_root.join("existing.txt");
-        fs::write(target.as_path(), "original").expect("write existing file");
+        let original = format!("original{}\r\n", "x".repeat(65_536));
+        fs::write(target.as_path(), &original).expect("write existing file");
         let commit_port = RecordingFileMutationCommitPort::shared();
         let runtime_context = ToolRuntimeContext::with_cwd(workspace_root.clone())
             .expect("workspace root context")
@@ -1010,7 +1011,14 @@ mod tests {
             &runtime_context,
         )
         .expect("overwrite existing file");
-        let payload = output.details;
+        let report = super::super::local_tool_execution_result(
+            "call-write-stale".to_string(),
+            "write".to_string(),
+            output,
+            0,
+        );
+        assert!(!report.content.contains("original"));
+        let payload = &report.details;
         assert_eq!(payload.get("created").and_then(Value::as_bool), Some(false));
         assert_eq!(
             payload.get("fileHash").and_then(Value::as_str),
@@ -1022,8 +1030,12 @@ mod tests {
             .get("diffPreview")
             .and_then(Value::as_str)
             .expect("write diff preview");
-        assert!(diff_preview.contains("-original"));
+        assert!(diff_preview.contains(&format!("-{original}")));
         assert!(diff_preview.contains("+replacement"));
+        let projected = crate::runtime::project_tool_operations_json(std::slice::from_ref(&report))
+            .expect("project write operation");
+        let operations: Vec<Value> = serde_json::from_str(&projected).expect("parse operations");
+        assert_eq!(operations[0]["diffPreview"], diff_preview);
         let requests = commit_port.requests();
         assert_eq!(requests.len(), 1);
         assert_eq!(requests[0].tool_call_id, "call-write-stale");

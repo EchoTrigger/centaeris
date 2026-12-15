@@ -1,5 +1,6 @@
 use serde_json::{json, Value};
 
+use super::task_plan;
 use super::types::{ToolContract, ToolTurnBehavior};
 
 pub const BUILTIN_TOOL_PROVIDER_ID: &str = "centaeris.builtin";
@@ -27,6 +28,7 @@ pub(crate) const AGENT_CONTROL_TOOL_NAMES: &[&str] = &[
     "wait_agent",
     "interrupt_agent",
     "list_agents",
+    task_plan::TOOL_NAME,
 ];
 pub(crate) const MODEL_TOOL_CATALOG_ORDER: &[&str] = &[
     "read",
@@ -38,6 +40,7 @@ pub(crate) const MODEL_TOOL_CATALOG_ORDER: &[&str] = &[
     "wait_agent",
     "interrupt_agent",
     "list_agents",
+    task_plan::TOOL_NAME,
 ];
 
 pub(crate) const READ_MAX_LINES: usize = 2_000;
@@ -264,6 +267,12 @@ fn tool_contract(tool_name: &str) -> (&'static str, &'static str, Value, bool) {
             }),
             false,
         ),
+        task_plan::TOOL_NAME => (
+            "runtime.plan",
+            task_plan::DESCRIPTION,
+            task_plan::input_schema(),
+            false,
+        ),
         "list_agents" => (
             "runtime.agent",
             "List this Session's delegated agents and their tasks with the exact IDs, descriptions, and statuses.",
@@ -366,7 +375,8 @@ mod tests {
                 "followup_task",
                 "wait_agent",
                 "interrupt_agent",
-                "list_agents"
+                "list_agents",
+                "update_plan"
             ]
         );
         assert_eq!(canonicalize_tool_name("banana"), None);

@@ -1838,6 +1838,7 @@ mod tests {
 
     #[test]
     fn model_effort_choice_survives_switching_models_and_reloading_settings() {
+        let google_model = "gemini-4-carbon";
         let mut state = PersistedRuntimeConfigState::default();
         let mut secrets = PersistedRuntimeSecretState::default();
         persist_model_api_key(&mut secrets, "google.default", "test-google".to_string());
@@ -1864,7 +1865,7 @@ mod tests {
             )
             .expect("set effort");
         };
-        select(&mut state, "google.default", "gemini-4-argon");
+        select(&mut state, "google.default", google_model);
         assert_eq!(
             default_record(&state).model_thinking_mode.as_deref(),
             Some("high")
@@ -1882,9 +1883,7 @@ mod tests {
             .as_array()
             .unwrap()
             .iter()
-            .find(|item| {
-                item["providerId"] == "google.default" && item["model"] == "gemini-4-argon"
-            })
+            .find(|item| item["providerId"] == "google.default" && item["model"] == google_model)
             .unwrap();
         assert_eq!(
             inactive["modelThinkingMode"], "high",
@@ -1901,10 +1900,10 @@ mod tests {
             .as_array()
             .unwrap()
             .iter()
-            .find(|item| item["model"] == "gemini-4-argon")
+            .find(|item| item["model"] == google_model)
             .unwrap();
         assert_eq!(catalog_item["preferredThinkingMode"], "low");
-        select(&mut state, "google.default", "gemini-4-argon");
+        select(&mut state, "google.default", google_model);
         assert_eq!(
             default_record(&state).model_thinking_mode.as_deref(),
             Some("low")

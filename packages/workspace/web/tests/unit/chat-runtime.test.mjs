@@ -97,6 +97,21 @@ test("committed reasoning survives history reconstruction and separates tools", 
   }
 });
 
+test("attachment-only messages and supplements replay separately without an empty input", () => {
+  const first = { inputRef: "image", displayName: "input.png", contentType: "image/png" };
+  const second = { inputRef: "note", displayName: "later.txt", contentType: "text/plain" };
+  const input = event("user_message", 1, { messageId: "message:user", text: "", attachments: [first] });
+  const supplement = event("turn_supplement", 2, {
+    messageId: "message:turn_1:supplement:later", supplementId: "later", message: "", attachments: [second],
+  });
+  const replay = events => validateHistoryPage(page(historyAgentRun(events))).agentRuns[0];
+  assert.deepEqual(replay([input, supplement]).messages.map(({ text, attachments }) => [text, attachments]),
+    [["", [first]], ["", [second]]]);
+  for (const item of [input, supplement]) {
+    assert.equal(replay([event(item.event.type, 1, { ...item.event.payload, attachments: [] })]).projectionError, "session_projection_invalid");
+  }
+});
+
 function event(type, sequence, payload, turnId = "turn_1") {
   return {
     sequence,

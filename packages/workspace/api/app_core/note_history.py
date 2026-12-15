@@ -9,7 +9,7 @@ from django.db import transaction
 from django.utils import timezone
 
 from .library_notes import NoteSaveError, _receipt, _replay, _revision, request_digest, validate_save, require_current_revision
-from .models import LibraryNoteRevision, UserLibraryObject
+from .models import LibraryNoteRevision, SessionAssetLink, SessionCitationProjection, UserLibraryObject
 
 logger = logging.getLogger(__name__)
 
@@ -36,7 +36,16 @@ def _plan(note):
                 and size + revision.sizeBytes <= max_bytes):
             retained.add(revision.id)
             size += revision.sizeBytes
-    return [item.id for item in revisions if item.id not in retained]
+    # Sent files have a lifetime independent of the editor's undo and history budgets.
+    candidates = [item for item in revisions if item.id not in retained]
+    if candidates and note.objectKind in {"file", "savedArtifact"}:
+        pinned = set(SessionAssetLink.objects.filter(userLibraryObject=note).values_list(
+            "capturedContentGeneration", flat=True))
+        pinned.update(SessionCitationProjection.objects.filter(
+            ownerKind="userLibraryObject", ownerRef=note.pk,
+        ).values_list("ownerGeneration", flat=True))
+        candidates = [item for item in candidates if item.generation not in pinned]
+    return [item.id for item in candidates]
 
 
 def prune_history(note, *, dry_run=False):
@@ -63,7 +72,7 @@ def collect_history(note_id, *, dry_run=False):
 
 def collect_note_history_gc(dry_run=False):
     count, failures = 0, 0
-    ids = UserLibraryObject.objects.filter(objectKind="note", noteHead__isnull=False).values_list("id", flat=True)
+    ids = UserLibraryObject.objects.filter(noteHead__isnull=False).values_list("id", flat=True)
     for note_id in ids.iterator(chunk_size=100):
         try:
             count += len(collect_history(note_id, dry_run=dry_run))
@@ -76,7 +85,7 @@ def collect_note_history_gc(dry_run=False):
 def protect_revision(owner, note_id, generation, protected):
     with transaction.atomic():
         get_user_model().objects.select_for_update().get(pk=owner.pk)
-        note = UserLibraryObject.objects.select_for_update().get(pk=note_id, owner=owner, status="ready")
+        note = UserLibraryObject.objects.select_for_update().get(pk=note_id, owner=owner, status="ready", objectKind="note")
         revision = note.noteRevisions.get(generation=generation)
         if protected:
             others = list(note.noteRevisions.filter(protected=True).exclude(pk=revision.pk).only("id", "sizeBytes"))

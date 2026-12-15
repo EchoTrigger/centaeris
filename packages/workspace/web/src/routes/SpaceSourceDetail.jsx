@@ -142,7 +142,10 @@ export function SpaceSourceDetail({ workspaceEndpoint, sourceId, catalogUrl, bre
     {source && <>
       {canWrite && <div id={uploadId} ref={uploadSection} hidden={!showUpload}>{showUpload && <SourceDocumentImport endpoint={endpoint} source={source} objects={objects} initialUpload={initialUpload} onChange={refresh} />}</div>}
       <section className="spaceSourceSection">
-        <header className="spaceSourceSectionHeading"><div><h3>{t("space.sourceFiles")}</h3><small>{t(source.status === "ready" ? "space.sourceSelectable" : "space.sourceNotSelectable")}</small></div><button className="workspacePageSecondaryButton" type="button" disabled={refreshing} onClick={refresh}>{t("space.sourceRefresh")}</button></header>
+        <header className="spaceSourceSectionHeading">
+          <h3>{t("space.sourceFiles")}</h3>
+          <button className="workspacePageSecondaryButton" type="button" disabled={refreshing} onClick={refresh}>{t("space.sourceRefresh")}</button>
+        </header>
         {canWrite && index?.processingSpecDigest === null && objects.some(isSourceDocument) && <p className="catalogDescription">{t("space.importProcessorUnavailable")}</p>}
         {objects.length === 0 ? <p className="catalogDescription">{t("space.sourceNoFiles")}</p> :
           <div className="catalogTable" role="table" aria-label={t("space.sourceFiles")}>

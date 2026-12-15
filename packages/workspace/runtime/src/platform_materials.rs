@@ -13,6 +13,7 @@ use centaeris_core::tool::{DynamicToolContract, DynamicToolRegistry, ToolTurnBeh
 use centaeris_mcp::HttpMcpClient;
 use serde::Deserialize;
 use serde_json::{json, Value};
+use tokio::sync::{Mutex, OnceCell};
 
 pub(crate) const PROVIDER_ID: &str = "workspace.materials";
 const TIMEOUT: Duration = Duration::from_secs(30);
@@ -25,6 +26,9 @@ pub(crate) struct PlatformMaterialsProvider {
     http: reqwest::Client,
     pub(crate) contracts: Vec<DynamicToolContract>,
     client: HttpMcpClient,
+    primary_slot: Mutex<()>,
+    secondary_slot: Mutex<()>,
+    secondary_client: OnceCell<HttpMcpClient>,
     catalog_digest: String,
     execution_delivery: Option<Arc<crate::material_execution::MaterialExecutionDelivery>>,
 }
@@ -103,6 +107,20 @@ impl PlatformMaterialsProvider {
         .await
     }
 
+    async fn connect_client(
+        api_url: &str,
+        credential: &Credential,
+    ) -> Result<HttpMcpClient, String> {
+        HttpMcpClient::connect(
+            &format!("{}/internal/mcp", api_url.trim_end_matches('/')),
+            &credential.access_token,
+            &[],
+            TIMEOUT,
+        )
+        .await
+        .map_err(|_| "platform MCP connection failed".to_string())
+    }
+
     pub(crate) async fn connect(
         api_url: String,
         internal_token: String,
@@ -120,14 +138,7 @@ impl PlatformMaterialsProvider {
             "authorizationDigest":authorization_digest,"processingSpecification":specification,"specDigest":spec_digest});
         let (credential, catalog_digest) =
             Self::issue_credential(&http, &api_url, &internal_token, &credential_request).await?;
-        let client = HttpMcpClient::connect(
-            &format!("{}/internal/mcp", api_url.trim_end_matches('/')),
-            &credential.access_token,
-            &[],
-            TIMEOUT,
-        )
-        .await
-        .map_err(|_| "platform MCP connection failed".to_string())?;
+        let client = Self::connect_client(&api_url, &credential).await?;
         validate_tool_names(
             &client
                 .tools()
@@ -149,7 +160,7 @@ impl PlatformMaterialsProvider {
                 input_schema: Value::Object(tool.input_schema.as_ref().clone()),
                 provider_id: PROVIDER_ID.into(),
                 scopes: Vec::new(),
-                concurrency_safe: false,
+                concurrency_safe: tool.name == "search_materials",
                 turn_behavior: ToolTurnBehavior::ContinueTurn,
             })
             .collect();
@@ -161,6 +172,9 @@ impl PlatformMaterialsProvider {
             http,
             contracts,
             client,
+            primary_slot: Mutex::new(()),
+            secondary_slot: Mutex::new(()),
+            secondary_client: OnceCell::new(),
             catalog_digest,
             execution_delivery: None,
         })
@@ -238,6 +252,14 @@ impl PlatformMaterialsProvider {
         {
             return Err("platform material invocation binding invalid".into());
         }
+        // A single MCP HTTP worker waits for the JSON response before its next POST.
+        // Reserve a connection before issuing the call's short-lived credential.
+        let (_slot, secondary) = tokio::select! {
+            biased;
+            slot = self.primary_slot.lock() => (slot, false),
+            slot = self.secondary_slot.lock(), if request.tool_name == "search_materials" => (slot, true),
+        };
+        ensure_active(request)?;
         let (credential, catalog) = Self::issue_credential(
             &self.http,
             &self.api_url,
@@ -277,8 +299,21 @@ impl PlatformMaterialsProvider {
                 transition_reason: Some("material_execution_delivery".into()),
             });
         }
-        let result = self
-            .client
+        let client = if secondary {
+            self.secondary_client
+                .get_or_try_init(|| async {
+                    let client = Self::connect_client(&self.api_url, &credential).await?;
+                    if client.tools() != self.client.tools() {
+                        return Err("platform material catalog changed during run".to_string());
+                    }
+                    Ok(client)
+                })
+                .await?
+        } else {
+            &self.client
+        };
+        ensure_active(request)?;
+        let result = client
             .call_scoped(
                 &request.tool_name,
                 arguments,
@@ -293,6 +328,15 @@ impl PlatformMaterialsProvider {
         }
         Ok(result)
     }
+}
+
+fn ensure_active(request: &DynamicToolProviderRequest) -> Result<(), String> {
+    if let Some(probe) = &request.cancellation_probe {
+        if probe()?.is_some() {
+            return Err("platform material call cancelled".into());
+        }
+    }
+    Ok(())
 }
 
 impl DynamicToolProvider for PlatformMaterialsProvider {
@@ -316,29 +360,11 @@ impl DynamicToolProvider for PlatformMaterialsProvider {
                     .as_deref()
                     == Some("execution_file");
             if execution_file {
-                if request
-                    .cancellation_probe
-                    .as_ref()
-                    .map(|probe| probe())
-                    .transpose()?
-                    .flatten()
-                    .is_some()
-                {
-                    return Err("platform material call cancelled".into());
-                }
+                ensure_active(&request)?;
                 // A started installation must settle its host/API responsibility.
                 // Dropping a blocking helper future would leave an unacknowledged file.
                 let result = self.invoke(&request).await;
-                if request
-                    .cancellation_probe
-                    .as_ref()
-                    .map(|probe| probe())
-                    .transpose()?
-                    .flatten()
-                    .is_some()
-                {
-                    return Err("platform material call cancelled".into());
-                }
+                ensure_active(&request)?;
                 return result;
             }
             tokio::select! {
@@ -366,6 +392,9 @@ fn validate_tool_names(names: &[String]) -> Result<(), String> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod search_tests;
 
 #[cfg(test)]
 mod tests {

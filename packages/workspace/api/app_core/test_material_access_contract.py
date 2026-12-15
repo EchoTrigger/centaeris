@@ -26,7 +26,7 @@ class MaterialAccessContractTests(SimpleTestCase):
             payload={"assetRefs": [{"inputRef": "input_1", "inputIdentity": self.identity}]},
         )
         self.run = SimpleNamespace(
-            authorization=self.authorization, session="session_1", workspace="workspace_1",
+            authorization=self.authorization, session="session_1", session_id="session_1", workspace="workspace_1",
         )
         self.binding = {"inputRef": "input_1", "representationId": self.representation}
         self.body = {
@@ -93,7 +93,8 @@ class MaterialAccessContractTests(SimpleTestCase):
 
     def test_only_declared_input_refs_can_be_bound(self):
         self.binding["inputRef"] = "another_users_input"
-        with self.assertRaises(KnowledgeError) as caught:
+        with patch.object(access.SessionAssetLink.objects, "filter") as links, self.assertRaises(KnowledgeError) as caught:
+            links.return_value.exists.return_value = False
             self.bind()
         self.assertEqual((caught.exception.code, caught.exception.status), ("knowledge_input_not_authorized", 403))
         self.storage.assert_not_called()

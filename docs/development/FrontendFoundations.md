@@ -51,6 +51,17 @@ and close on navigation; they share folding and scroll without changing the
 desktop preference. Account settings without a Workspace have their own user
 scope. Storage restrictions retain usable state in the current document.
 
+## Interface copy
+
+In Web and Desktop, show each fact once. Use spacing and alignment to group
+related controls. Add a heading only when it helps users find or distinguish
+content. Skip instructions that repeat a control's label or explain a routine
+action.
+
+Put essential guidance beside the action. Keep scope, permissions, credential
+rules, and destructive consequences explicit. Explain how to recover from errors.
+Preserve heading structure and accessible names when removing visible text.
+
 ## Web interface roles
 
 Home owns the removable getting-started guide. Its steps link to real features,
@@ -64,7 +75,7 @@ state copy; active searches report a compact result count beside the query.
 Loading, errors and actionable configuration or authorization blockers remain
 separate feedback. Guide actions do not generate sample business records.
 
-Workspace Models exposes one optional Default purpose model selection. Clearing
+The **Title generation** selector in **Models** is optional. Clearing
 it disables asynchronous session titles; selecting it uses low reasoning when
 supported, independently of conversation model preferences. Issue execution opens
 a caller-owned interactive conversation through the same acceptance and navigation
@@ -175,11 +186,8 @@ controller's reconciled order. Native file upload uses browser file interfaces.
 
 ## Desktop pages and interactions
 
-Use a restrained tool interface: preserve familiar information structure and
-icon meanings, show each fact once, and keep routine surfaces free of tutorial
-copy. Instructions belong beside the action that needs them; failures, scope,
-credential rules and destructive consequences remain explicit. Adopting mature
-components improves interaction quality without introducing new entry points.
+Preserve familiar layouts and icon meanings when adopting new components.
+Keep existing entry points.
 
 Settings categories occupy the existing application sidebar slot. The toolbar
 Back and Forward controls own return navigation; settings has no separate Back

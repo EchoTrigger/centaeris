@@ -4,7 +4,7 @@ let loading: Promise<typeof import("mermaid").default> | undefined;
 let queue = Promise.resolve();
 let nextId = 0;
 
-export function renderMermaid(code: string, dark: boolean, cancelled: () => boolean): Promise<string | null> {
+export function renderMermaid(code: string, dark: boolean, cancelled: () => boolean, ganttWidth?: number): Promise<string | null> {
   const drawing = queue.then(async () => {
     if (cancelled()) return null;
     loading ??= import("mermaid").then(module => module.default);
@@ -18,9 +18,11 @@ export function renderMermaid(code: string, dark: boolean, cancelled: () => bool
     mermaid.initialize({
       theme: "base", look: "classic", startOnLoad: false, securityLevel: "strict",
       htmlLabels: false, flowchart: { htmlLabels: false }, suppressErrorRendering: true,
+      gantt: { useWidth: ganttWidth, fontSize: 13, sectionFontSize: 13 },
       fontFamily: style.fontFamily,
       // Mindmaps derive their own palette; pin it to the same readable surfaces.
       themeCSS: `
+        .grid .tick text { font-size: 12px; fill: ${text}; }
         .mindmap-node.node rect, .mindmap-node.node path,
         .mindmap-node.node circle, .mindmap-node.node polygon { fill: ${raised}; }
         .mindmap-node.node text { fill: ${text}; }

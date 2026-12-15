@@ -1,7 +1,9 @@
+import { i18n } from "../../src/i18n";
 import { createRoot } from "react-dom/client";
 import { TranscriptBlockRow } from "../../src/chat/TranscriptBlockContent";
 import { createTranscriptViewStore } from "../../src/chat/transcriptViewStore";
 
+await i18n.changeLanguage("en");
 document.documentElement.dataset.theme = new URLSearchParams(location.search).get("theme") || "light";
 const store = createTranscriptViewStore();
 store.openTail({
@@ -10,7 +12,7 @@ store.openTail({
   blocks: ["provider_timeout", "exceeded retry limit, last status: 429 Too Many Requests"].map((text, index) => ({
     blockId: `error-${index}`, blockRevision: "1", orderKey: { sourceSequence: String(index + 1), ordinal: 0 },
     body: { kind: "notice", noticeType: "run_boundary", status: "completed", content: { inlineContent: text, sourceRef: null } },
-    presentation: { sourceType: "agent_run_failed", agentRunId: "fixture", observedAtMs: 1000, displayTarget: null, durationMs: null, operation: null },
+    presentation: { sourceType: "agent_run_failed", reasonType: index === 0 ? "provider_timeout" : "provider_rate_limited", agentRunId: "fixture", observedAtMs: 1000, displayTarget: null, durationMs: null, operation: null },
   })),
 });
 createRoot(document.getElementById("fixture")!).render(

@@ -3,15 +3,17 @@ import { useState } from "react";
 import { cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, expect, test, vi } from "vitest";
-import { ModelPicker, ThinkingPicker } from "../../src/components/ModelSelectionPickers";
+import { ModelPicker } from "../../src/components/ModelSelectionPickers";
 import { ConfirmDialog } from "../../src/components/ConfirmDialog";
 import { WorkspaceComposer } from "../../src/chat/WorkspaceComposer";
+import { AttachmentPreviewHeader } from "../../src/chat/AttachmentCard";
+import { TranscriptAttachments } from "../../src/chat/TranscriptAttachments";
+import { configureApi } from "../../src/api";
 
 vi.mock("../../src/i18n", () => {
   const labels: Record<string, string> = {
-    "appRoute.aiModel": "AI model", "appRoute.reasoningEffort": "Reasoning effort",
-    "appRoute.selectReasoningEffort": "Choose effort", "appRoute.selectAiModel": "Choose model",
-    "appRoute.low": "Low", "appRoute.high": "High", "agentRunRow.cancel": "Cancel",
+    "appRoute.aiModel": "AI model", "appRoute.selectAiModel": "Choose model",
+    "agentRunRow.cancel": "Cancel",
     "confirmDialog.confirm": "Confirm",
   };
   const t = (key: string) => labels[key] ?? key;
@@ -21,8 +23,8 @@ vi.mock("../../src/i18n", () => {
 afterEach(cleanup);
 
 const models = [
-  { id: "a", displayName: "Model A", thinkingModes: ["low", "high"] },
-  { id: "b", displayName: "Model B", thinkingModes: ["low", "high"] },
+  { id: "a", displayName: "Model A", modelName: "model-a", thinkingModes: ["low", "high"] },
+  { id: "b", displayName: "Model B", modelName: "model-b", thinkingMode: "low", thinkingModes: ["low", "high"] },
 ];
 const groups = [{ provider: "provider", label: "Provider", models }];
 
@@ -34,7 +36,7 @@ const composerProps = {
   sessionId: null,
 };
 
-test("empty send remains reachable by mouse and keyboard while the draft stays editable during submission", async () => {
+test("send appears with content and remains reachable by mouse and keyboard during submission", async () => {
   const user = userEvent.setup(), submit = vi.fn();
   function Harness() {
     const [draft, setDraft] = useState("");
@@ -42,13 +44,17 @@ test("empty send remains reachable by mouse and keyboard while the draft stays e
       controlBusy onSubmit={event => { event.preventDefault(); submit(); }} />;
   }
   render(<Harness />);
-  const send = screen.getByRole("button", { name: "appRoute.send" });
+  expect(screen.queryByRole("button", { name: "appRoute.send" })).toBeNull();
   const draft = screen.getByRole("textbox", { name: "appRoute.message" }) as HTMLTextAreaElement;
+  await user.type(draft, "Draft");
+  const send = screen.getByRole("button", { name: "appRoute.send" });
   await user.click(send);
   send.focus(); await user.keyboard("{Enter}"); await user.keyboard(" ");
   expect(submit).toHaveBeenCalledTimes(3);
   expect(send.getAttribute("aria-busy")).toBe("true");
   expect(screen.queryByRole("status")).toBeNull();
+  await user.clear(draft);
+  expect(screen.queryByRole("button", { name: "appRoute.send" })).toBeNull();
   await user.type(draft, "Next draft");
   expect(draft.value).toBe("Next draft");
   await user.keyboard("{Enter}");
@@ -99,6 +105,38 @@ test("Add offers keyboard navigation, dismisses outside, and opens the original 
   expect(screen.queryByRole("dialog", { name: "appRoute.add" })).toBeNull();
 });
 
+test("preview actions keep their accessible names and only offer a download for saved files", async () => {
+  const user = userEvent.setup(), close = vi.fn();
+  const { rerender } = render(<AttachmentPreviewHeader name="photo.png" downloadUrl="/files/photo" onClose={close} />);
+  expect(screen.getByRole("link", { name: "libraryObjectRoute.downloadFile" }).getAttribute("href")).toBe("/files/photo");
+  await user.tab();
+  expect(document.activeElement).toBe(screen.getByRole("link"));
+  await user.tab();
+  expect(document.activeElement).toBe(screen.getByRole("button", { name: "attachmentCard.closePreview" }));
+  await user.keyboard("{Enter}");
+  expect(close).toHaveBeenCalledOnce();
+  rerender(<AttachmentPreviewHeader name="local.png" onClose={close} />);
+  expect(screen.queryByRole("link")).toBeNull();
+  await user.click(screen.getByRole("button", { name: "attachmentCard.closePreview" }));
+  expect(close).toHaveBeenCalledTimes(2);
+});
+
+test("sent images precede compact file links and each preview receives its own attachment", async () => {
+  configureApi({ apiBaseUrl: "https://example.test" });
+  const user = userEvent.setup(), preview = vi.fn();
+  const asset = (id: string, displayName: string, contentType: string) => ({ id, displayName, contentType,
+    assetKind: "userLibraryObject", asset: { id: `object-${id}`, contentType } });
+  const document = asset("note", "notes.txt", "text/plain");
+  const images = [asset("image-1", "first.png", "image/png"), asset("image-2", "second.png", "image/png")];
+  render(<TranscriptAttachments attachments={[document, ...images]} onPreview={preview} />);
+  const buttons = screen.getAllByRole("button");
+  expect(buttons.map(button => button.querySelector("img")?.getAttribute("src") ?? button.textContent)).toEqual([
+    expect.stringContaining("/api/library/object-image-1/preview"), expect.stringContaining("/api/library/object-image-2/preview"), expect.stringContaining("notes.txt"),
+  ]);
+  await user.click(buttons[2]);
+  expect(preview).toHaveBeenCalledExactlyOnceWith(document);
+});
+
 test("model and effort keep separate choices and preserve the draft", async () => {
   const user = userEvent.setup();
   const chooseModel = vi.fn(), chooseEffort = vi.fn();
@@ -107,25 +145,60 @@ test("model and effort keep separate choices and preserve the draft", async () =
     const [draft, setDraft] = useState("Keep this draft");
     const model = models.find(item => item.id === id)!;
     return <><label>Draft<input value={draft} onChange={event => setDraft(event.target.value)} /></label>
-      <ThinkingPicker model={model} value={effort} disabled={false} onChange={(next: string) => { chooseEffort(next); setEffort(next); }} />
-      <ModelPicker groups={groups} model={model} value={id} disabled={false} onChange={(next: string) => { chooseModel(next); setId(next); }} />
+      <ModelPicker groups={groups} model={model} value={id} disabled={false} onChange={(next: string) => { chooseModel(next); setId(next); }}
+        thinkingMode={effort} onThinkingModeChange={(next: string) => { chooseEffort(next); setEffort(next); }} />
     </>;
   }
   render(<Harness />);
   expect(chooseModel).not.toHaveBeenCalled();
   expect(chooseEffort).not.toHaveBeenCalled();
   await user.click(screen.getByRole("button", { name: "AI model" }));
-  await user.click(await screen.findByText("Model B"));
+  await screen.findByRole("menuitemradio", { name: "Model A", description: "Provider · model-a", checked: true });
+  await user.click(screen.getByRole("menuitemradio", { name: "Model B", description: "Provider · model-b" }));
   await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
   expect(chooseModel).toHaveBeenCalledExactlyOnceWith("b");
   expect(chooseEffort).not.toHaveBeenCalled();
-  expect(screen.getByRole("button", { name: "AI model" }).textContent).toContain("Model B");
-  await user.click(screen.getByRole("button", { name: "Reasoning effort" }));
-  await user.click(await screen.findByText("Low"));
+  const trigger = screen.getByRole("button", { name: "AI model" });
+  expect(trigger.textContent).toContain("Model B");
+  expect(trigger.textContent).toContain("High");
+  await user.click(trigger);
+  const effortTrigger = await screen.findByRole("menuitem", { name: /Effort/ });
+  effortTrigger.focus();
+  await user.keyboard("{ArrowRight}");
+  const effortMenu = await screen.findByRole("menu", { name: "Effort" });
+  within(effortMenu).getByRole("menuitemradio", { name: "Low", checked: false, description: "" });
+  within(effortMenu).getByRole("menuitemradio", { name: "High", checked: true, description: "Recommended" });
+  await user.keyboard("{ArrowLeft}");
+  await waitFor(() => expect(document.activeElement).toBe(effortTrigger));
+  await user.keyboard("{ArrowRight}");
+  within(effortMenu).getByRole("menuitemradio", { name: "Low" }).focus();
+  await user.keyboard("{Enter}");
   await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
   expect(chooseEffort).toHaveBeenCalledExactlyOnceWith("low");
   expect(chooseModel).toHaveBeenCalledOnce();
   expect((screen.getByRole("textbox", { name: "Draft" }) as HTMLInputElement).value).toBe("Keep this draft");
+});
+
+test.each([undefined, "max"])("Effort recommends High independently of a manual selection and unavailable default (%s)", async thinkingMode => {
+  const user = userEvent.setup();
+  const model = { ...models[0], thinkingMode };
+  render(<ModelPicker groups={[{ ...groups[0], models: [model] }]} model={model} value="a"
+    thinkingMode="low" onChange={vi.fn()} onThinkingModeChange={vi.fn()} />);
+  await user.click(screen.getByRole("button", { name: "AI model" }));
+  (await screen.findByRole("menuitem", { name: /Effort/ })).focus();
+  await user.keyboard("{ArrowRight}");
+  const menu = within(await screen.findByRole("menu", { name: "Effort" }));
+  menu.getByRole("menuitemradio", { name: "Low", checked: true, description: "" });
+  menu.getByRole("menuitemradio", { name: "High", checked: false, description: "Recommended" });
+});
+
+test("a model without supported modes has no Effort menu", async () => {
+  const user = userEvent.setup();
+  const model = { ...models[0], thinkingModes: [] };
+  render(<ModelPicker groups={[{ ...groups[0], models: [model] }]} model={model} value="a" onChange={vi.fn()} />);
+  await user.click(screen.getByRole("button", { name: "AI model" }));
+  await screen.findByRole("menuitemradio", { name: "Model A" });
+  expect(screen.queryByRole("menuitem", { name: /Effort/ })).toBeNull();
 });
 
 test("choosing the current model still reports the explicit choice and closes its menu", async () => {

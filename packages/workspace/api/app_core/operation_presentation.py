@@ -9,19 +9,36 @@ from .session_payload import decode_session_payload
 
 OPERATION_PREVIEW_BYTES = 512 * 1024
 OPERATION_PREVIEW_STRING_BYTES = 65536
+_CREATED_HEADER = "--- /dev/null\n"
 
 
-def operation_records(query):
+def operation_details(query, *, preview):
+    return [operation_detail(record, preview=preview) for record in operation_records(query, preview=preview)]
+
+
+def operation_records(query, *, preview):
     # Query only display fields. In particular a multi-megabyte modelContent or
     # private output path must not be fetched to draw an ordinary tool node.
     # PostgreSQL cannot traverse a JSON object containing escaped U+0000, even
     # with the json rather than jsonb type. Only those exceptional envelope
     # records need the existing application-side lossless decoder; ordinary
     # records select display fields without transferring modelContent.
-    fields = ("callId", "toolName", "normalizedInput", "resultState", "operations")
+    fields = ("callId", "toolName", "normalizedInput", "resultState")
+    operations = "payload #> '{payload,operations}'"
+    if preview:
+        # The presentation only needs the creation header. Keep the full diff
+        # in the committed event for the authorized, event-specific download.
+        operations = f"""CASE WHEN payload #>> '{{payload,toolName}}' IN ('write','edit')
+            AND jsonb_typeof({operations}) = 'array' THEN
+            (SELECT coalesce(jsonb_agg(
+                CASE WHEN jsonb_typeof(op->'diffPreview') = 'string'
+                    THEN jsonb_set(op, '{{diffPreview}}', to_jsonb(left(op->>'diffPreview', {len(_CREATED_HEADER)})))
+                    ELSE op END ORDER BY ordinal), '[]'::jsonb)
+             FROM jsonb_array_elements({operations}) WITH ORDINALITY AS items(op, ordinal))
+            ELSE {operations} END"""
     expression = "jsonb_build_object('type', payload->'type', " + ", ".join(
         "'%s', payload #> '{payload,%s}'" % (field, field) for field in fields
-    ) + ")"
+    ) + f", 'operations', {operations})"
     return query.annotate(display=RawSQL(expression, (), output_field=JSONField()),
         canonicalRecord=RawSQL("CASE WHEN payload ? '__centaerisSessionStorage' THEN payload ELSE NULL END", (), output_field=JSONField()),
     ).values("eventId", "display", "canonicalRecord")
@@ -48,6 +65,9 @@ def operation_detail(record, *, preview=True):
         "operations": operations or [], "previewTruncated": False, "sourceEventId": record["eventId"]}
     if not preview:
         return detail
+    if tool_name in {"write", "edit"} and event_type == "tool_result":
+        # Also applies to canonical records decoded outside PostgreSQL.
+        detail["operations"] = [_mutation_summary(op) for op in detail["operations"]]
     string_limit = OPERATION_PREVIEW_STRING_BYTES
     while True:
         truncated = False
@@ -94,3 +114,11 @@ def operation_detail(record, *, preview=True):
             # structural overhead exceeds the display budget is not a valid
             # preview; the explicit download remains available from its id.
             return {**detail, "normalizedInput": None, "operations": [], "previewTruncated": True}
+
+
+def _mutation_summary(operation):
+    if not isinstance(operation, dict) or not isinstance(operation.get("diffPreview"), str):
+        return operation
+    summary = operation.copy()
+    diff = summary.pop("diffPreview")
+    return {**summary, "diffDeferred": True, "created": diff.startswith(_CREATED_HEADER)}

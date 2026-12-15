@@ -10,7 +10,8 @@ from django.utils import timezone
 
 from .material_contract import sha256_bytes
 from .material_identity import processing_spec_digest, representation_id
-from .models import (DerivedRepresentation, Issue, IssueDeliverable, IssueExecution, KnowledgeSegment,
+from .material_search_index import store_search_segments
+from .models import (DerivedRepresentation, Issue, IssueDeliverable, IssueExecution,
                      ProcessingSpecification, Source, SourceGrant, SourceObject, UserLibraryObject,
                      WorkspaceGroup, WorkspaceMembership)
 from .session_record_test_fixtures import SessionRecordFixture
@@ -43,14 +44,16 @@ class WorkspaceSearchTests(SessionRecordFixture, TestCase):
         key = representation_id({"ownerKind": kind, "ownerId": owner.pk, "generation": owner.contentGeneration,
                                  "sha256": owner.sha256}, self.spec.pk)
         content = text.encode()
-        stored = default_storage.save(f"search/{key}/canonical.txt", ContentFile(content))
+        stored = default_storage.save(f"search/{key.rsplit(':', 1)[-1]}/canonical.txt", ContentFile(content))
         representation = DerivedRepresentation.objects.create(representationId=key, ownerKind=kind, ownerId=owner.pk,
             ownerContentGeneration=owner.contentGeneration, ownerSha256=owner.sha256, processingSpecification=self.spec,
             pageCount=1, canonicalTextKey=stored, canonicalTextSizeBytes=len(content), canonicalTextSha256=sha256_bytes(content), manifest={"pages": []})
-        KnowledgeSegment.objects.create(segmentId="segment:" + sha256_bytes(key.encode())[7:], representation=representation,
+        store_search_segments(representation, [dict(
+            segmentId="segment:" + sha256_bytes(key.encode())[7:],
             ordinal=0, boundedText=text, textSha256=sha256_bytes(content),
             locator={"kind": "textSpan", "startByte": 0, "endByte": len(content), "startLine": start_line,
-                     "endLine": start_line + text.count("\n"), "pageStart": None, "pageEnd": None})
+                     "endLine": start_line + text.count("\n"), "pageStart": None, "pageEnd": None},
+        )])
         return representation
 
     def search(self, query, **extra):

@@ -1,61 +1,68 @@
-import { memo } from "react";
-import { ChartNoAxesColumnIncreasing, Check, ChevronDown } from "lucide-react";
+import { memo, useId } from "react";
+import { Check, ChevronDown, ChevronRight } from "lucide-react";
 import { Menu } from "@centaeris/ui/primitives/menu";
 import { useTranslation } from "../i18n";
+import { recommendedEffort } from "../modelEffort.js";
 
-export const thinkingModeLabels = (t) => Object.freeze({
-  none: t("workspaceContextPanel.close"), low: t("appRoute.low"), medium: t("appRoute.medium"),
-  high: t("appRoute.high"), xhigh: t("appRoute.veryHigh"), max: t("appRoute.maximum"),
-});
+const effortLabels = new Map([
+  ["none", "Off"], ["low", "Low"], ["medium", "Medium"],
+  ["high", "High"], ["xhigh", "Extra"], ["max", "Max"],
+]);
 
-function PickerPanel({ className, label, children }) {
-  return <Menu.Portal>
-    <Menu.Positioner side="top" align="end" sideOffset={7} className="workspaceComposerPickerPositioner">
-      <Menu.Popup className={`workspaceComposerPickerPanel ${className}`} aria-label={label}>{children}</Menu.Popup>
-    </Menu.Positioner>
-  </Menu.Portal>;
-}
-
-function Choice({ value, selected, onChange, children }) {
-  return <Menu.RadioItem value={value} nativeButton closeOnClick render={<button type="button" aria-pressed={selected} />}
+function Choice({ value, selected, onChange, label, description, recommended }) {
+  const detailId = useId();
+  return <Menu.RadioItem value={value} nativeButton closeOnClick render={<button type="button" />}
+    label={label} aria-label={label} aria-describedby={description || recommended ? detailId : undefined}
     onClick={() => onChange(value)}>
-    <span>{children}</span>{selected ? <Check aria-hidden="true" /> : null}
+    <span className="workspacePickerChoice">
+      <span>{label}</span>
+      {description ? <small id={detailId}>{description}</small> : null}
+    </span>
+    {recommended ? <span id={detailId} className="workspaceEffortBadge">Recommended</span> : null}
+    {selected ? <Check aria-hidden="true" /> : null}
   </Menu.RadioItem>;
 }
 
-export const ThinkingPicker = memo(function ThinkingPicker({ model, value, onChange, disabled }) {
+export const ModelPicker = memo(function ModelPicker({ groups, model, value, onChange, disabled,
+  thinkingMode, onThinkingModeChange }) {
   const { t } = useTranslation();
-  const labels = thinkingModeLabels(t), modes = model?.thinkingModes || [];
-  return <div className="workspaceComposerPicker workspaceComposerThinking">
-    <Menu.Root modal={false}>
-      <Menu.Trigger className="workspaceComposerPickerTrigger" disabled={disabled} aria-label={t("appRoute.reasoningEffort")}>
-        <ChartNoAxesColumnIncreasing aria-hidden="true" />
-      </Menu.Trigger>
-      <PickerPanel className="is-thinking" label={t("appRoute.selectReasoningEffort")}>
-        <small>{t("appRoute.reasoningEffort")}</small>
-        <Menu.RadioGroup value={value}>
-          {modes.map(mode => <Choice value={mode} selected={value === mode} onChange={onChange} key={mode}>{labels[mode] || mode}</Choice>)}
-        </Menu.RadioGroup>
-      </PickerPanel>
-    </Menu.Root>
-  </div>;
-});
-
-export const ModelPicker = memo(function ModelPicker({ groups, model, value, onChange, disabled }) {
-  const { t } = useTranslation();
+  const modes = model?.thinkingModes ?? [];
+  const recommendation = recommendedEffort(modes);
+  const effort = modes.includes(thinkingMode) ? effortLabels.get(thinkingMode) ?? thinkingMode : "";
   return <div className="workspaceComposerPicker workspaceComposerModel">
     <Menu.Root modal={false}>
       <Menu.Trigger className="workspaceComposerPickerTrigger" disabled={disabled} aria-label={t("appRoute.aiModel")}>
-        <span>{model?.displayName || (groups.length ? t("appRoute.selectModel") : t("appRoute.notConfigured"))}</span><ChevronDown aria-hidden="true" />
+        <span>{model?.displayName || (groups.length ? t("appRoute.selectModel") : t("appRoute.notConfigured"))}</span>
+        {effort ? <span className="workspaceComposerEffort">{effort}</span> : null}<ChevronDown aria-hidden="true" />
       </Menu.Trigger>
-      <PickerPanel className="is-model" label={t("appRoute.selectAiModel")}>
-        <Menu.RadioGroup value={value}>
-          {groups.map(group => <section key={group.provider}>
-            <small>{group.label}</small>
-            {group.models.map(option => <Choice value={option.id} selected={value === option.id} onChange={onChange} key={option.id}>{option.displayName}</Choice>)}
-          </section>)}
-        </Menu.RadioGroup>
-      </PickerPanel>
+      <Menu.Portal>
+        <Menu.Positioner side="top" align="end" sideOffset={7} className="workspaceComposerPickerPositioner">
+          <Menu.Popup className="workspaceComposerPickerPanel" aria-label={t("appRoute.selectAiModel")}>
+            <Menu.RadioGroup value={value} className="workspaceModelChoices">
+              {groups.flatMap(group => group.models.map(option => (
+                <Choice key={option.id} value={option.id} selected={value === option.id} onChange={onChange}
+                  label={option.displayName} description={[group.label, option.modelName].filter(Boolean).join(" · ")} />
+              )))}
+            </Menu.RadioGroup>
+            {modes.length ? <Menu.SubmenuRoot>
+              <Menu.SubmenuTrigger>
+                <span>Effort</span><span className="workspaceComposerEffort">{effort}</span><ChevronRight aria-hidden="true" />
+              </Menu.SubmenuTrigger>
+              <Menu.Portal>
+                <Menu.Positioner side="right" align="end" sideOffset={8} className="workspaceComposerPickerPositioner">
+                  <Menu.Popup className="workspaceComposerPickerPanel" aria-label="Effort">
+                    <Menu.RadioGroup value={thinkingMode}>
+                      {modes.map(mode => <Choice key={mode} value={mode} selected={thinkingMode === mode}
+                        onChange={onThinkingModeChange} label={effortLabels.get(mode) ?? mode}
+                        recommended={recommendation === mode} />)}
+                    </Menu.RadioGroup>
+                  </Menu.Popup>
+                </Menu.Positioner>
+              </Menu.Portal>
+            </Menu.SubmenuRoot> : null}
+          </Menu.Popup>
+        </Menu.Positioner>
+      </Menu.Portal>
     </Menu.Root>
   </div>;
 });

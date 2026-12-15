@@ -25,9 +25,7 @@ use centaeris_core::session::reliability::{
     ScheduleRuntimeJobRequest, AGENT_RUN_LIFECYCLE_JOB_KIND,
 };
 use centaeris_core::session::state::ModelMessageSemanticsV1;
-use centaeris_core::session::supplement::{
-    DurableTurnSupplement, EnqueueTurnSupplementRequest, TurnSupplementStorePort,
-};
+use centaeris_core::session::supplement::{EnqueueTurnSupplementRequest, TurnSupplementStorePort};
 use centaeris_core::tool::layer::{
     DynamicToolProvider, DynamicToolProviderRequest, DynamicToolProviderResponse, ToolLayer,
 };
@@ -356,12 +354,11 @@ async fn durable_turn_supplement_is_not_acked_when_prompt_snapshot_fails() {
                 )
                 .map_err(|error| error.to_string())?;
             assert_eq!(accepting, 1);
-            assert_eq!(
-                serde_json::from_str::<Vec<DurableTurnSupplement>>(&entries_json)
-                    .map_err(|error| error.to_string())?
-                    .len(),
-                1
-            );
+            let entries = serde_json::from_str::<Vec<crate::sqlite_turn_supplement::StoredTextSupplement>>(&entries_json)
+                .map_err(|error| error.to_string())?;
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0].supplement_id, "supplement-snapshot-failure");
+            assert_eq!(entries[0].message, "Preserve this after a snapshot failure.");
             Ok(())
         })
         .expect("supplement remains durable after snapshot failure");

@@ -58,6 +58,46 @@ class ModelCatalogRuntimeClientTests(SimpleTestCase):
             request_model_catalog()
 
     @patch("app_core.runtime_client.urllib.request.urlopen")
+    def test_chat_templates_ignore_unrelated_catalog_fields(self, urlopen):
+        from .http.model_management import _catalog_templates
+
+        response = urlopen.return_value.__enter__.return_value
+        catalog = {
+            "schema": "centaeris.model_catalog.v1",
+            "providers": [{
+                "catalogId": "chat",
+                "displayName": "Chat",
+                "api": "openai-responses",
+                "apiBase": "https://example.org/v1",
+                "models": [],
+            }],
+            "decisionModels": [{"providerId": "decision.default", "model": "jev-1.14.0"}],
+            "revision": 2,
+        }
+        result = {"schema": "workspace.model_catalog.result.v1", "catalog": catalog}
+        response.read.return_value = json.dumps(result).encode()
+        templates, overrides = _catalog_templates()
+        self.assertEqual(set(templates), {"chat"})
+        self.assertEqual(templates["chat"]["models"], [])
+        self.assertEqual(overrides, {})
+
+    @patch("app_core.runtime_client.urllib.request.urlopen")
+    def test_model_catalog_requires_supported_schema_and_provider_list(self, urlopen):
+        response = urlopen.return_value.__enter__.return_value
+        for catalog in (
+            None,
+            {"providers": []},
+            {"schema": "centaeris.model_catalog.v2", "providers": []},
+            {"schema": "centaeris.model_catalog.v1"},
+            {"schema": "centaeris.model_catalog.v1", "providers": {}},
+        ):
+            with self.subTest(catalog=catalog):
+                result = {"schema": "workspace.model_catalog.result.v1", "catalog": catalog}
+                response.read.return_value = json.dumps(result).encode()
+                with self.assertRaisesRegex(RuntimeError, "workspace_model_catalog_response_invalid"):
+                    request_model_catalog()
+
+    @patch("app_core.runtime_client.urllib.request.urlopen")
     def test_execution_profile_requires_exact_runtime_v1_envelope(self, urlopen):
         response = urlopen.return_value.__enter__.return_value
         digest = f"sha256:{'a' * 64}"
@@ -255,6 +295,7 @@ class NinjaContractTests(TestCase):
             "/api/library/{library_object_id}/download",
             "/api/library/{library_object_id}/preview",
             "/api/citations/{citation_id}/preview",
+            "/api/citations/{citation_id}/download",
             "/api/sessions/{session_id}/agent-runs/{agent_run_id}/events",
             "/api/workspaces/{workspace_id}/presentation/events",
             "/api/sessions/{session_id}/transcript",

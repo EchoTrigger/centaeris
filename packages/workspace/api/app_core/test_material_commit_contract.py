@@ -66,12 +66,11 @@ class MaterialCommitContractTests(SimpleTestCase):
             "existing": patch.object(material_commit.DerivedRepresentation.objects, "filter"),
             "create": patch.object(material_commit.DerivedRepresentation.objects, "create", return_value=self.row),
             "specification": patch.object(material_commit.ProcessingSpecification.objects, "get_or_create", return_value=(SimpleNamespace(payload=self.spec), True)),
-            "segments": patch.object(material_commit.KnowledgeSegment.objects, "bulk_create"),
+            "segments": patch.object(material_commit, "store_search_segments"),
             "resources": patch.object(material_commit, "register_derived_resource"),
             "mark_chunks": patch.object(material_commit, "mark_search_chunks_published"),
             "delete": patch.object(material_commit, "delete_stored_object", side_effect=self.storage.delete),
             "atomic": patch.object(material_commit.transaction, "atomic", side_effect=nullcontext),
-            "segment_model": patch.object(material_commit, "KnowledgeSegment", side_effect=lambda **fields: fields),
         }
         for name, patcher in patches.items():
             setattr(self, name, patcher.start())
@@ -103,6 +102,7 @@ class MaterialCommitContractTests(SimpleTestCase):
         self.existing.return_value.first.return_value = self.row
         self.assertEqual(self.commit(), first)
         self.create.assert_not_called()
+        self.segments.assert_called_once()
         self.assertEqual(self.resources.call_count, 2)
         self.mark_chunks.assert_called_once_with(self.representation_id)
 

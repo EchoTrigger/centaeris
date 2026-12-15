@@ -1,7 +1,27 @@
-"""Extract ordered, distinct literal terms for material search."""
+"""Tokenize material text and extract distinct query terms."""
+from collections.abc import Iterator
+from hashlib import sha256
+from io import BytesIO
 import re
 
 import jieba
+
+
+# Jieba's default cache can outlive its dictionary. Fingerprint and parse
+# the same immutable bytes, even if the installed file later changes.
+_TOKENIZER = jieba.Tokenizer()
+with _TOKENIZER.get_dict_file() as _dictionary:
+    _DICTIONARY_BYTES = _dictionary.read()
+DICTIONARY_DIGEST = sha256(_DICTIONARY_BYTES).hexdigest()
+
+
+def _cut_for_search(text: str) -> Iterator[str]:
+    if not _TOKENIZER.initialized:
+        with _TOKENIZER.lock:
+            if not _TOKENIZER.initialized:
+                _TOKENIZER.FREQ, _TOKENIZER.total = _TOKENIZER.gen_pfdict(BytesIO(_DICTIONARY_BYTES))
+                _TOKENIZER.initialized = True
+    return _TOKENIZER.cut_for_search(text)
 
 
 _HAN = re.compile(
@@ -59,12 +79,16 @@ def _filter_terms(folded_query: str, original_terms: list[str]) -> list[str]:
     return kept or original_terms
 
 
-def query_terms(folded_query: str) -> list[str]:
-    terms = []
-    for span in re.findall(r"\w+", folded_query):
+def iter_terms(folded_text: str) -> Iterator[str]:
+    """Preserve occurrences, including overlapping search terms, before query filtering."""
+    for span in re.findall(r"\w+", folded_text):
         for part in _HAN_RUN.split(span):
             if _HAN_RUN.fullmatch(part):
-                terms.extend(term for term in jieba.cut_for_search(part) if term)
+                yield from (term for term in _cut_for_search(part) if term)
             elif part:
-                terms.append(part)
-    return _filter_terms(folded_query, list(dict.fromkeys(terms)) or [folded_query])
+                yield part
+
+
+def query_terms(folded_query: str) -> list[str]:
+    terms = list(dict.fromkeys(iter_terms(folded_query)))
+    return _filter_terms(folded_query, terms or [folded_query])

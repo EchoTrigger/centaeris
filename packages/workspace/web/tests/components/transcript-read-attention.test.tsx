@@ -8,7 +8,7 @@ import { SessionReadController, type SessionAttention } from "../../src/shell/se
 
 vi.mock("../../src/i18n", () => ({ useTranslation: () => ({ t: (key: string) => key }) }));
 vi.mock("../../src/chat/useTranscriptCitations", () => ({ useTranscriptCitations: () => ({ bindings: new Map(), error: false }) }));
-vi.mock("../../src/chat/useTranscriptTurnMetadata", () => ({ useTranscriptTurnMetadata: () => new Map() }));
+vi.mock("../../src/chat/useTranscriptTurnMetadata", () => ({ useTranscriptTurnMetadata: () => ({ times: new Map() }) }));
 vi.mock("../../src/chat/WorkProgress", () => ({ WorkProgress: ({ children }: { children: React.ReactNode }) => <div>{children}</div> }));
 vi.mock("../../src/chat/TranscriptBlockContent", () => ({
   TranscriptBlockRow: () => <div data-block-id="answer"><p>Completed answer</p><button type="button" id="inspect" aria-expanded="false">Inspect details</button></div>,

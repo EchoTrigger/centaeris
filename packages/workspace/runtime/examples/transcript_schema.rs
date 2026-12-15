@@ -62,6 +62,7 @@ fn main() {
             ordinal: 0,
         },
         body: TranscriptBlockBodyV1::UserText {
+            attachment_refs: Vec::new(),
             content: TranscriptTextContentV1::inline("中".into()),
         },
     };

@@ -5,6 +5,9 @@ export type PendingTranscriptMessage = Readonly<{
   startedAtMs: number;
   sessionId: string | null;
   agentRunId: string | null;
+  queueId?: string;
+  attachmentRefs?: readonly string[];
+  localAttachments?: readonly File[];
   status?: "pending" | "completed" | "failed" | "cancelled";
   completedAtMs?: number;
 }>;
@@ -14,19 +17,26 @@ export type PendingSupplement = Readonly<{
   sessionId: string;
   agentRunId: string;
   text: string;
+  attachmentRefs: readonly string[];
 }>;
 
 export function hasCommittedSupplement(
-  pending: PendingSupplement,
+  pending: Pick<PendingSupplement, "supplementId" | "sessionId" | "agentRunId">,
   sessionId: string | null,
   blockIds: readonly string[],
   read: (id: string) => TranscriptBlock | null | undefined,
 ): boolean {
-  if (pending.sessionId !== sessionId) return false;
-  // Core constructs and validates message:{turnId}:supplement:{supplementId}.
-  // Browser supplement IDs are UUIDs; reconcile their identity, never message text.
-  return blockIds.some(id => id.endsWith(`:supplement:${pending.supplementId}`)
-    && read(id)?.body.kind === "notice" && read(id)?.body.noticeType === "turn_supplement");
+  if (!pending.agentRunId || pending.sessionId !== sessionId) return false;
+  // A supplement ID is unique only within its Run.
+  return blockIds.some(id => {
+    // The external ID can itself contain ":supplement:".
+    const marker = ":supplement:";
+    const start = id.indexOf(marker);
+    if (start === -1 || id.slice(start + marker.length) !== pending.supplementId) return false;
+    const block = read(id);
+    return block?.presentation?.agentRunId === pending.agentRunId
+      && block.body.kind === "notice" && block.body.noticeType === "turn_supplement";
+  });
 }
 
 export function hasCommittedPendingMessage(

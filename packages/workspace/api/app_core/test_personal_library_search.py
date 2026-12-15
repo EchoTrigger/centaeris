@@ -4,10 +4,11 @@ from types import SimpleNamespace
 from unittest.mock import patch
 from uuid import uuid4
 
-from django.test import SimpleTestCase, TestCase
+from django.test import SimpleTestCase, TestCase, override_settings
 
 from .material_contract import KnowledgeError, sha256_bytes
 from .material_identity import representation_id
+from .material_search_index import store_search_segments
 from . import material_library_search as search
 from .assets import tombstone_stored_object
 from .library_notes import save_note
@@ -122,14 +123,14 @@ class PersonalLibrarySearchTests(PersonalLibraryMaterialFixture, TestCase):
         segments = []
         for ordinal, text in enumerate(texts):
             size = len(text.encode())
-            segments.append(KnowledgeSegment(segmentId="segment:" + sha256_bytes(f"{key}:{ordinal}".encode())[7:],
-                representation=representation, ordinal=ordinal, boundedText=text, textSha256=sha256_bytes(text.encode()),
+            segments.append(dict(segmentId="segment:" + sha256_bytes(f"{key}:{ordinal}".encode())[7:],
+                ordinal=ordinal, boundedText=text, textSha256=sha256_bytes(text.encode()),
                 locator={"kind": "textSpan", "startByte": offset, "endByte": offset + size,
                          "startLine": line, "endLine": line + text.count("\n") - int(text.endswith("\n")),
                          "pageStart": 1, "pageEnd": 1}))
             offset += size + 1
             line += text.count("\n") + 1
-        KnowledgeSegment.objects.bulk_create(segments)
+        store_search_segments(representation, segments)
         return representation
 
     def query(self, text="exact", **kwargs):
@@ -172,6 +173,7 @@ class PersonalLibrarySearchTests(PersonalLibraryMaterialFixture, TestCase):
         self.assertIsNotNone(result["page"]["nextCursor"])
         self.assertTrue(result["coverage"]["complete"])
 
+    @override_settings(MATERIAL_BM25_ENABLED=False)
     def test_unicode_casefold_matches_sharp_s_greek_sigma_and_chinese_without_changing_evidence(self):
         for index, (content, query, score) in enumerate([("Straße", "STRASSE", 3), ("ΟΣ ος οσ", "οσ", 5), ("中文片段", "中文", 3)]):
             owner = self.new_note(f"Unicode {index}", content)
@@ -202,6 +204,7 @@ class PersonalLibrarySearchTests(PersonalLibraryMaterialFixture, TestCase):
                 self.assertEqual([(hit["ownerRef"], hit["content"]) for hit in hits], [(owner.pk, content)])
         self.assertEqual(self.query("中文١٢٣")["hits"], [])
 
+    @override_settings(MATERIAL_BM25_ENABLED=False)
     def test_literal_symbols_preserve_matches_and_phrase_boost(self):
         exact_text = "合同进度 100% \\ 确认"
         other_text = "合同进度 100X \\ 确认"
@@ -298,6 +301,31 @@ class PersonalLibrarySearchTests(PersonalLibraryMaterialFixture, TestCase):
         for ref in (old_ref, search.library_descriptor(self.agent_run, foreign)["inputRef"]):
             with self.subTest(ref=ref), self.assertRaises(KnowledgeError):
                 self.query("private needle", input_refs=[ref])
+
+    def test_edit_excludes_old_hits_and_prepares_from_new_bytes(self):
+        from django.core.files.base import ContentFile
+        from django.core.files.storage import default_storage
+        from .library_text import save_text
+        from .material_task_source import resolve_task_source
+
+        raw = b"oldneedle"
+        key = default_storage.save("library-search.txt", ContentFile(raw))
+        self.addCleanup(default_storage.delete, key)
+        owner = UserLibraryObject.objects.create(owner=self.user, displayName="Library.txt", objectKind="file",
+            contentType="text/plain", sizeBytes=len(raw), sha256=sha256_bytes(raw), storageKey=key,
+            contentGeneration=1, status="ready")
+        self.index(owner, [raw.decode()])
+        self.assertEqual(len(self.query("oldneedle")["hits"]), 1)
+        save_text(self.user, owner.pk, save_id=uuid4().hex, base_generation=1, text="newneedle")
+        result = self.query("oldneedle")
+        self.assertEqual(result["hits"], [])
+        self.assertEqual(len(result["preparation"]["operations"]), 1)
+        source = resolve_task_source(MaterialProcessingTask.objects.get())
+        with source.content_source.open() as stream:
+            self.assertEqual(stream.read(), b"newneedle")
+        owner.refresh_from_db()
+        self.index(owner, ["newneedle"])
+        self.assertEqual(len(self.query("newneedle")["hits"]), 1)
 
     def test_missing_preparation_advances_independently_in_bounded_pages(self):
         for index in range(21):

@@ -13,6 +13,7 @@ from pydantic import Field
 from app_core.assets import (
     MAX_DIRECT_INPUT_BYTES,
     captured_input_fields,
+    declared_input_for_link,
     delete_stored_object,
     delete_stored_object_for_gc,
     safe_filename,
@@ -21,11 +22,14 @@ from app_core.assets import (
     tombstone_stored_object,
 )
 from app_core.app_delegations import DelegationRejected, require_request_delegation
+from app_core.library_materials import identity_key
 from app_core.models import (
     Artifact,
     DerivedResource,
+    LibraryNoteRevision,
     Session,
     SessionAssetLink,
+    SessionMaterialInput,
     SourceObject,
     UserLibraryLink,
     UserLibraryObject,
@@ -42,11 +46,12 @@ from .response_schema import (
     LibraryNoteHistoryEnvelope,
     LibraryObjectEnvelope,
     LibraryObjectsEnvelope,
+    LibraryTextEnvelope,
     SessionAssetEnvelope,
     SessionAssetsEnvelope,
     SessionUploadEnvelope,
 )
-from .schema import StrictSchema
+from .schema import ErrorResponse, StrictSchema
 from .security import session_auth, usage_auth
 from .serialization import (
     serialize_artifact,
@@ -76,6 +81,12 @@ class UpdateLibraryObjectRequest(StrictSchema):
     base_generation: int | None = None
     display_name: str | None = Field(default=None)
     parent_folder_id: str | None = Field(default=None)
+
+
+class UpdateLibraryTextRequest(StrictSchema):
+    save_id: str
+    base_generation: int = Field(ge=1, strict=True)
+    text: str
 
 
 class UpdateLibraryNoteRequest(StrictSchema):
@@ -380,7 +391,7 @@ def restore_library_object(request, library_object_id: str):
             item.deletedBy = None
             item.purgedAt = None
             item.deletedFromStatus = ""
-            if item.objectKind == "note" and item.noteHead_id:
+            if item.noteHead_id:
                 from app_core.library_notes import _revision
                 markdown = item.noteHead.markdown
                 _revision(item, display_name, markdown, markdown.encode("utf-8"), request.user,
@@ -432,6 +443,36 @@ def permanently_delete_library_object(request, library_object_id: str):
     except UserLibraryObject.DoesNotExist:
         return Status(404, {"error": "library_object_not_found"})
     return {"deleted": True}
+
+
+@router.get(
+    "/library/{library_object_id}/text",
+    auth=session_auth,
+    response={200: LibraryTextEnvelope, 415: ErrorResponse} | COMMON_ERROR_RESPONSES,
+)
+def get_library_text(request, library_object_id: str):
+    from app_core.library_notes import NoteSaveError
+    from app_core.library_text import read_text
+    try:
+        item, text = read_text(request.user, library_object_id)
+    except NoteSaveError as error:
+        return Status(error.status, {"error": error.code})
+    return {"object": serialize_library_object(item), "text": text}
+
+
+@router.put(
+    "/library/{library_object_id}/text",
+    auth=session_auth,
+    response={200: LibraryNoteSaveEnvelope, 413: ErrorResponse, 415: ErrorResponse} | COMMON_ERROR_RESPONSES,
+)
+def update_library_text(request, library_object_id: str, payload: UpdateLibraryTextRequest):
+    from app_core.library_notes import NoteSaveError
+    from app_core.library_text import save_text
+    try:
+        return save_text(request.user, library_object_id, save_id=payload.save_id,
+                         base_generation=payload.base_generation, text=payload.text)
+    except NoteSaveError as error:
+        return Status(error.status, {"error": error.code})
 
 
 @router.get(
@@ -582,7 +623,7 @@ def upload_session_library_objects(request, session_id: str):
             "libraryObjects": [
                 serialize_library_object(item) for item in library_objects
             ],
-            "assets": [_serialize_session_asset_link(item) for item in asset_links],
+            "assets": _serialize_session_assets(session, asset_links),
         },
     )
 
@@ -596,11 +637,8 @@ def list_session_assets(request, session_id: str):
     session = _session_for_assets(request.user, session_id)
     if session is None:
         return Status(404, {"error": "session_not_found"})
-    return {
-        "assets": [
-            _serialize_session_asset_link(link) for link in session.assetLinks.all()
-        ]
-    }
+    links = session.assetLinks.select_related("sourceObject", "userLibraryObject", "artifact")
+    return {"assets": _serialize_session_assets(session, links)}
 
 
 @router.post(
@@ -641,7 +679,7 @@ def attach_session_asset(
         },
         **{field: asset},
     )
-    return Status(201, {"asset": _serialize_session_asset_link(link)})
+    return Status(201, {"asset": _serialize_session_assets(session, [link])[0]})
 
 
 @router.delete(
@@ -853,9 +891,10 @@ def _available_numbered_library_name(
 
 
 def _prepare_library_storage_restore(item: UserLibraryObject) -> str:
-    if item.objectKind == "note" and item.noteHead_id:
+    if item.noteHead_id:
         content_source(item)
-        return ""
+        if item.objectKind == "note":
+            return ""
     if not item.storageKey:
         return ""
     resources = list(
@@ -970,6 +1009,40 @@ def _resolve_linkable_asset(user, session, asset_kind, asset_id):
     ) as error:
         raise ValueError("asset_not_accessible") from error
     raise ValueError("unsupported_asset_kind")
+
+
+def _serialize_session_assets(session, links):
+    # A previously installed library item keeps its original inputRef in the
+    # transcript. Only expose that alias for this session and the same revision.
+    links = list(links)
+    keys = {}
+    historical = {}
+    for link in links:
+        owner = link.userLibraryObject
+        if not owner or owner.owner_id != session.owner_id or owner.status != "ready":
+            continue
+        if (owner.contentGeneration == link.capturedContentGeneration
+                and owner.sha256 == link.capturedSha256 and owner.sizeBytes == link.capturedSizeBytes):
+            keys[link.pk] = identity_key(declared_input_for_link(link)["inputIdentity"])
+        elif (owner.noteHead_id and owner.objectKind in {"file", "savedArtifact"}
+              and link.capturedContentGeneration < owner.contentGeneration):
+            historical[link] = (owner.id, link.capturedContentGeneration, link.capturedSha256, link.capturedSizeBytes)
+    if historical:
+        revisions = set(LibraryNoteRevision.objects.filter(
+            note_id__in={key[0] for key in historical.values()},
+            generation__in={key[1] for key in historical.values()},
+        ).values_list("note_id", "generation", "sha256", "sizeBytes"))
+        for link, key in historical.items():
+            if key in revisions:
+                keys[link.pk] = identity_key(declared_input_for_link(link)["inputIdentity"])
+    aliases = dict(SessionMaterialInput.objects.filter(
+        session=session, identity_key__in=keys.values(),
+    ).values_list("identity_key", "input_ref"))
+    assets = []
+    for link in links:
+        alias = aliases.get(keys.get(link.pk))
+        assets.append({**_serialize_session_asset_link(link), "materialInputRef": alias if alias != link.pk else None})
+    return assets
 
 
 def _serialize_session_asset_link(link: SessionAssetLink) -> dict:

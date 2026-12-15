@@ -1,14 +1,19 @@
 import type { ReactNode } from "react";
-import { Redo2 } from "lucide-react";
+import { TranscriptCopyAction } from "./TranscriptMessageMeta";
 import { useTranslation } from "../i18n";
 
-export function TranscriptSupplement({ children, blockId }: Readonly<{
-  children: ReactNode;
-  blockId?: string;
+export function TranscriptSupplement({ text, blockId, attachments }: Readonly<{
+  text: string;
+  blockId: string;
+  attachments?: ReactNode;
 }>) {
   const { t } = useTranslation();
-  return <div className="workspaceTranscriptBlock workspaceTranscriptUser workspaceSupplement" data-block-id={blockId}>
-    <div className="workspaceSupplementHeading"><Redo2 aria-hidden="true" /><span>{t("chat.steer")}</span></div>
-    <div className="workspaceUserMessage">{children}</div>
+  return <div className="workspaceTranscriptBlock workspaceTranscriptUser" data-block-id={blockId}>
+    {attachments}
+    {text ? <div className="workspaceUserMessage">{text}</div> : null}
+    <div className="workspaceUserMessageMeta transcriptMessageMeta">
+      <span role="status">{t("chatQueue.accepted")}</span>
+      {text ? <TranscriptCopyAction text={text} /> : null}
+    </div>
   </div>;
 }

@@ -52,17 +52,19 @@ test("durable children stay at their creator group, with running children first 
   render(<><section aria-label="Original group"><TranscriptToolGroupCard {...props} blockIds={[done.callId, running.callId]} subagents={[done, running, later]} onOpenSubagent={open} /></section>
     <section aria-label="Later group"><TranscriptToolGroupCard {...props} blockIds={[later.callId]} subagents={[done, running, later]} onOpenSubagent={open} /></section></>);
   const original = within(screen.getByRole("region", { name: "Original group" }));
-  expect(original.getAllByRole("button").map(button => button.getAttribute("aria-label"))).toEqual([
+  await userEvent.click(original.getByRole("button", { expanded: false }));
+  expect(original.getAllByRole("button", { name: /^Agent/ }).map(button => button.getAttribute("aria-label"))).toEqual([
     "Agent Inspect running: sessionSubagent.status.running", "Agent Inspect done: sessionSubagent.status.succeeded",
   ]);
   expect(original.queryByRole("button", { name: /Inspect later/ })).toBeNull();
   const last = within(screen.getByRole("region", { name: "Later group" }));
-  expect(last.getAllByRole("button")).toHaveLength(1);
+  await userEvent.click(last.getByRole("button", { expanded: false }));
+  expect(last.getAllByRole("button", { name: /^Agent/ })).toHaveLength(1);
   await userEvent.click(last.getByRole("button", { name: /Inspect later/ }));
   expect(open).toHaveBeenCalledWith(later, { elementId: `subagent-${later.runtimeJobId}` });
 });
 
-test("only a successful canonical wait for the exact known child is folded into its visible Agent", () => {
+test("only a successful canonical wait for the exact known child is folded into its visible Agent", async () => {
   const known = child("known");
   const ref = outputRef(known);
   const tools = [
@@ -74,19 +76,21 @@ test("only a successful canonical wait for the exact known child is folded into 
   ];
   const props = fixture(tools);
   render(<TranscriptToolGroupCard {...props} blockIds={tools.map(tool => tool.id)} subagents={[known]} onOpenSubagent={() => {}} />);
+  await userEvent.click(screen.getByRole("button", { expanded: false }));
   expect(screen.getByRole("button", { name: /Agent Inspect known/ })).toBeTruthy();
-  expect(screen.queryByText(/completed matched/)).toBeNull();
+  expect(screen.queryByText("matched", { exact: true })).toBeNull();
   expect(screen.getByText(/wrong-job/)).toBeTruthy();
   expect(screen.getByText(/wrong-schema/)).toBeTruthy();
   expect(screen.getByText(/failed-wait/)).toBeTruthy();
   expect(screen.getByText("transcriptTool.status.failed")).toBeTruthy();
 });
 
-test("a wait remains visible when its creator is outside the loaded transcript", () => {
+test("a wait remains visible when its creator is outside the loaded transcript", async () => {
   const known = child("older");
   const props = fixture([{ id: "wait", toolName: "task_output", normalizedInput: { output_ref: outputRef(known) } }]);
   render(<TranscriptToolGroupCard {...props} blockIds={["wait"]} subagents={[known]} onOpenSubagent={() => {}} />);
-  expect(screen.getByText(/completed wait/)).toBeTruthy();
+  await userEvent.click(screen.getByRole("button", { expanded: false }));
+  expect(screen.getByText("wait", { exact: true })).toBeTruthy();
 });
 
 test("opening an Agent tag shows a read-only conversation tab with every tool round and final answer", async () => {
@@ -126,12 +130,13 @@ test("opening an Agent tag shows a read-only conversation tab with every tool ro
   expect(within(tabpanel).queryByRole("combobox")).toBeNull();
   expect(fetcher.mock.calls[0][0]).toBe("https://example.test/api/sessions/session/subagents/subagent.run%3Adetail");
   expect(within(tabpanel).getByText("Task detail")).toBeTruthy();
-  await userEvent.click(within(tabpanel).getByRole("button", { name: /^workProgress.worked/ }));
-  expect(within(tabpanel).getAllByText("transcriptTool.status.completed")).toHaveLength(2);
+  await userEvent.click(within(tabpanel).getByRole("button", { name: /^Worked/ }));
+  expect(within(tabpanel).getByText("Checking the file")).toBeTruthy();
+  expect(within(tabpanel).getByText("Verifying")).toBeTruthy();
   await userEvent.click(within(tabpanel).getByText("sessionSubagent.taskContext"));
   expect(within(tabpanel).getByText("internal WorkPacket envelope")).toBeTruthy();
-  await userEvent.click(within(tabpanel).getByRole("button", { name: "reasoningBlock.thoughts" }));
-  expect(within(tabpanel).getByRole("region", { name: "reasoningBlock.thinkingContent" }).textContent).toBe("First reasoning");
+  expect(within(tabpanel).queryByText("First reasoning")).toBeNull();
+  expect(within(tabpanel).queryByRole("button", { name: "reasoningBlock.thoughts" })).toBeNull();
   for (const tool of within(tabpanel).getAllByRole("button", { name: /demo.txt/ })) await userEvent.click(tool);
   expect(within(tabpanel).getByText("File written")).toBeTruthy();
   expect(within(tabpanel).getByText("Verified contents")).toBeTruthy();
@@ -180,11 +185,11 @@ test("malformed model arguments remain inspectable without hiding other tools or
   ] }))));
   render(<SessionSubagentPreview sessionId="session" agent={agent} revision="0" />);
   await waitFor(() => expect(screen.getByText("The remaining answer is readable")).toBeTruthy());
-  await userEvent.click(screen.getByRole("button", { name: /^workProgress.worked/ }));
+  const process = screen.getByRole("button", { name: /^Worked/ });
+  await userEvent.click(process);
   expect(screen.getByText("transcriptTool.status.failed")).toBeTruthy();
   expect(screen.getByText("transcriptTool.status.unconfirmed")).toBeTruthy();
-  const calls = screen.getAllByRole("button").filter(button => button.textContent?.includes("transcriptTool.status."));
-  for (const call of calls) await userEvent.click(call);
+  for (const call of screen.getAllByRole("button", { expanded: false })) await userEvent.click(call);
   expect(screen.getByText(/\{"path": broken/)).toBeTruthy();
   expect(screen.getByText(/\{"path": unfinished/)).toBeTruthy();
   expect(screen.getByText("malformed_tool_call_arguments: rejected")).toBeTruthy();

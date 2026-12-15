@@ -97,6 +97,7 @@ x-api-environment: &api-environment
   PLUGIN_CATALOG_ROOT: *plugin-root
   REDIS_URL: *redis-url
   MATERIAL_BROKER_URL: *material-broker-url
+  MATERIAL_BM25_ENABLED: ${MATERIAL_BM25_ENABLED-1}
 
 services:
   postgres:
@@ -347,6 +348,7 @@ services:
       <<: [*api-environment, *artifact-storage-environment]
       BOOTSTRAP_SUPERADMIN_EMAIL: ${BOOTSTRAP_SUPERADMIN_EMAIL}
       BOOTSTRAP_SUPERADMIN_PASSWORD: ${BOOTSTRAP_SUPERADMIN_PASSWORD}
+      MATERIAL_RERANK_CONFIG: ${MATERIAL_RERANK_CONFIG:-}
       POSTGRES_APPLICATION_NAME: centaeris-api-init
     depends_on:
       rustfs:

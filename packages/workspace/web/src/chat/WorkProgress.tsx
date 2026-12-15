@@ -1,6 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { ChevronRight } from "lucide-react";
-import { useTranslation } from "../i18n";
 import { AnimatedDisclosure } from "./AnimatedDisclosure";
 import { initialWorkDisclosure, observeFinalAnswer, toggleWorkDisclosure, preserveWorkDisclosure, type WorkDisclosure } from "./workDisclosure";
 import { formatWorkDuration } from "./workDuration";
@@ -21,7 +20,6 @@ export function WorkProgress({ running, finalStarted, hasProcess, startedAtMs, c
   response?: ReactNode;
   responseIsProcess?: boolean;
 }) {
-  const { t } = useTranslation();
   const [now, setNow] = useState(Date.now);
   const displayedElapsedRef = useRef(0);
   const elapsedMs = Math.max(displayedElapsedRef.current, startedAtMs === undefined ? 0 : (completedAtMs ?? now) - startedAtMs);
@@ -39,11 +37,8 @@ export function WorkProgress({ running, finalStarted, hasProcess, startedAtMs, c
     const interval = setInterval(() => setNow(Date.now()), 1000);
     return () => clearInterval(interval);
   }, [running]);
-  const elapsed = startedAtMs === undefined ? "" : formatWorkDuration(
-    elapsedMs, t,
-  );
-  const statusKey = running ? "workProgress.working" : "workProgress.worked";
-  const label = [t(statusKey), elapsed].filter(Boolean).join(" ");
+  const elapsed = startedAtMs === undefined ? "" : formatWorkDuration(elapsedMs);
+  const label = [running ? "Working" : "Worked", elapsed].filter(Boolean).join(" ");
   return <div className="workProgress">
     {hasProcess && disclosure.finalSeen ? <button className="workProgressSummary workProgressHeader" type="button" aria-label={label}
       aria-expanded={disclosure.expanded}

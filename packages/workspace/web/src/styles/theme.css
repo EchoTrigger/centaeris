@@ -34,6 +34,7 @@
   --outline-variant: #dedede;
   --workspace-frame-edge: transparent;
   --workspace-floating-shadow: 0 8px 24px rgba(0, 0, 0, .12);
+  --workspace-dock-shadow-color: rgb(8 8 8 / 10%);
   --background: 0 0% 96.86%;
   --foreground: 0 0% 3.14%;
   --primary: 0 0% 3.14%;
@@ -65,7 +66,8 @@
   --outline: #8a8a8a;
   --outline-variant: #343434;
   --workspace-frame-edge: transparent;
-  --workspace-floating-shadow: 0 8px 24px rgba(0, 0, 0, .28);
+  --workspace-dock-shadow-color: rgb(0 0 0 / 28%);
+  --workspace-floating-shadow: 0 8px 24px var(--workspace-dock-shadow-color);
   --background: 0 0% 6.67%;
   --foreground: 0 0% 93%;
   --primary: 0 0% 100%;

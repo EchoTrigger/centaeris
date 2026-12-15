@@ -94,8 +94,6 @@ def _current_input(
         ),
         None,
     )
-    if declared is None:
-        raise DeferredInputResolutionError("asset_unavailable")
     links = SessionAssetLink.objects.select_related(
         "sourceObject__source",
         "userLibraryObject__noteHead",
@@ -112,6 +110,9 @@ def _current_input(
         )
     except SessionAssetLink.DoesNotExist as error:
         raise DeferredInputResolutionError("asset_unavailable") from error
+    if declared is None:
+        from .supplement_inputs import admitted_supplement_input
+        declared = admitted_supplement_input(agent_run, input_ref, expected_authorization_digest)
     if agent_run.session.purpose == "agentRunApi":
         from .agent_run_api_credentials import credential_for_run
         credential = credential_for_run(agent_run)

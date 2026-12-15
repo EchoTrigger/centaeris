@@ -23,7 +23,7 @@ for (const scenario of scenarios.filter(value => !longOnly || (value.width === 1
       };
       const diagramButton = label => "Array.from(document.querySelectorAll('[aria-label=\"Diagram example\"] button')).find(button => button.textContent === " + JSON.stringify(label) + ")";
       const assertDiagramSize = async (region = "Diagram example", nodeCount = 2, edgeCount = 1) => {
-        const diagrams = await evaluate(() => [...document.querySelectorAll('.markdownMermaid > svg')].map(svg => {
+        const diagrams = await evaluate(() => [...document.querySelectorAll('[aria-label="Diagram example"] [role=img] > svg, [aria-label="Wide diagram example"] [role=img] > svg')].map(svg => {
           const container = svg.parentElement;
           const style = getComputedStyle(container);
           const bounds = svg.getBoundingClientRect();
@@ -49,7 +49,7 @@ for (const scenario of scenarios.filter(value => !longOnly || (value.width === 1
         }));
         const size = diagrams.find(diagram => diagram.region === region);
         assert.ok(size, "the requested diagram renders");
-        assert.ok(size.available > 0 && Math.abs(size.width - Math.min(size.available, size.naturalWidth)) <= 1, "the diagram keeps its natural width and shrinks to fit the content area");
+        assert.ok(size.available > 0 && Math.abs(size.width - Math.min(size.naturalWidth, Math.max(size.naturalWidth * .75, size.available))) <= 1, "the diagram fits without shrinking 16px labels below 12px");
         assert.ok(Math.abs(size.height - size.width * size.ratio) <= 1, "the diagram preserves its viewBox aspect ratio");
         assert.equal(size.nodes.length, nodeCount, "all expected diagram nodes render");
         for (const node of size.nodes) {
@@ -84,8 +84,47 @@ for (const scenario of scenarios.filter(value => !longOnly || (value.width === 1
       await evaluate("document.fonts.ready");
       await assertDiagramSize();
       await waitFor(() => evaluate(() => Boolean(document.querySelector('[aria-label="Wide diagram example"] [role=img] > svg'))), "wide Mermaid diagram");
-      const wideDiagram = await assertDiagramSize("Wide diagram example", 5, 4);
-      assert.ok(wideDiagram.naturalWidth > wideDiagram.available, "the wide fixture exercises shrinking rather than natural-size display");
+      const wideDiagram = await assertDiagramSize("Wide diagram example", 7, 6);
+      assert.ok(wideDiagram.width > wideDiagram.available + 64, "the wide graph scrolls inside the message");
+      await waitFor(() => evaluate(() => Boolean(document.querySelector('[aria-label="Schedule example"] [role=img] svg'))), "schedule");
+      const schedule = await evaluate(() => {
+        const image = document.querySelector('[aria-label="Schedule example"] [role=img] svg');
+        return { width: image.viewBox.baseVal.width, content: image.parentElement.clientWidth,
+          dates: [...image.querySelectorAll("text")].filter(text => /^2026-/.test(text.textContent) && getComputedStyle(text).visibility !== "hidden")
+            .map(text => ({ left: text.getBoundingClientRect().left, right: text.getBoundingClientRect().right, font: parseFloat(getComputedStyle(text).fontSize) * text.getScreenCTM().a })) };
+      });
+      assert.ok(schedule.width <= Math.max(640, schedule.content), "Gantt uses the card rather than the browser width");
+      assert.ok(schedule.dates.length >= 2 && schedule.dates.every((date, i) => date.font >= 11.9 && (!i || date.left > schedule.dates[i - 1].right)), JSON.stringify(schedule));
+      const wide = 'document.querySelector(\'[aria-label="Wide diagram example"]\')';
+      const expand = wide + '.querySelector(\'button[aria-label="Expand diagram"]\')';
+      await evaluate(wide + '.querySelector("[role=img]").scrollLeft = 64');
+      await evaluate(expand + '.scrollIntoView({block:"center"})');
+      const top = await evaluate("scrollY");
+      await click(expand);
+      const viewWidth = () => evaluate(() => document.querySelector("dialog[open] [role=img] svg").getBoundingClientRect().width);
+      const fitted = await viewWidth();
+      assert.ok(fitted <= scenario.width && fitted > 0);
+      const point = { x: scenario.width / 2, y: 280 };
+      await send("Input.dispatchMouseEvent", { type: "mouseWheel", deltaX: 0, deltaY: -120, ...point });
+      await waitFor(async () => await viewWidth() > fitted, "wheel zoom");
+      await click("document.querySelector('dialog [aria-label=\"Zoom in\"]')");
+      assert.ok(await viewWidth() > scenario.width + 80, "enough overhang to pan 40px from the center");
+      const xPosition = () => evaluate(() => document.querySelector("dialog [role=img]").getBoundingClientRect().x);
+      const x = await xPosition();
+      await send("Input.dispatchMouseEvent", { type: "mousePressed", button: "left", clickCount: 1, ...point });
+      await send("Input.dispatchMouseEvent", { type: "mouseMoved", button: "left", buttons: 1, ...point, x: point.x - 40 });
+      await send("Input.dispatchMouseEvent", { type: "mouseReleased", button: "left", clickCount: 1, ...point, x: point.x - 40 });
+      assert.ok(await xPosition() < x - 35, "drag pans zoomed diagram");
+      await click("document.querySelector('dialog [aria-label=\"Actual size\"]')");
+      assert.ok(Math.abs(await viewWidth() - wideDiagram.naturalWidth) < 1);
+      await click("document.querySelector('dialog [aria-label=\"Fit to window\"]')");
+      assert.equal(await viewWidth(), fitted);
+      await press("Escape");
+      await frame();
+      assert.equal(await evaluate('document.querySelector("dialog[open]") === null'), true);
+      assert.equal(await evaluate("scrollY"), top, "reading position survives the overlay");
+      assert.equal(await evaluate(wide + '.querySelector("[role=img]").scrollLeft'), 64);
+      assert.equal(await evaluate("document.activeElement === " + expand), true);
       assert.deepEqual(await evaluate(() => {
         const section = document.querySelector('[aria-label="AST example"]');
         return {

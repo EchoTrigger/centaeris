@@ -1,0 +1,449 @@
+"""Exercise opt-in passage scoring through authenticated material tool calls."""
+import json
+import os
+from pathlib import Path
+from unittest import skipUnless
+from unittest.mock import patch
+from uuid import uuid4
+
+from django.db import connection
+from django.test import SimpleTestCase, TestCase, override_settings
+
+from . import material_rerank, runtime_client, test_shared_material_retrieval as shared
+from .testing import leased_lifecycle_job_fixture
+from .credentials import decrypt_credential_secret, encrypt_credential_secret
+from .material_rerank_config import material_rerank_config
+from .model_adapter.material_relevance import score_passages
+from .material_contract import KnowledgeError, sha256_bytes
+from .models import (
+    KnowledgeSegment, MaterialEvidenceReceipt, ModelConfig, ModelProvider, ProviderCredential,
+    SourceObject, Workspace, WorkspaceMaterialRanking,
+)
+
+
+CATALOG = json.loads((Path(__file__).resolve().parents[3] /
+                      "model-catalog/centaeris_model_catalog/catalog.json").read_text(encoding="utf-8"))
+BASE = "https://api.commandcode.ai/provider/v1"
+MODEL = "typesafe/jev-1.14.0"
+GOAT = "command-code-goat.default"
+
+
+class DecisionConfigurationTests(SimpleTestCase):
+    def test_explicit_workspace_key_or_provider_required(self):
+        dedicated = {"providerId": GOAT, "model": MODEL, "apiKey": "private-token"}
+        stored = {"providerId": GOAT, "model": MODEL, "credentialProviderId": "provider"}
+        self.assertEqual(material_rerank_config("", bm25=False), {})
+        config = material_rerank_config(json.dumps({"a": dedicated, "b": stored}), bm25=True)
+        self.assertEqual(config["a"].api_key, "private-token")
+        self.assertNotIn("private-token", repr(config))
+        self.assertEqual(config["b"].credential_provider_id, "provider")
+        for raw in ("[", "[]", '{"a": {}, "a": {}}', *(
+            json.dumps({"a": route}) for route in (
+                {}, dedicated | stored, dict(stored, endpoint=BASE), dict(dedicated, apiKey=" "),
+            )
+        )):
+            with self.assertRaisesRegex(RuntimeError, "MATERIAL_RERANK_CONFIG"):
+                material_rerank_config(raw, bm25=True)
+        with self.assertRaisesRegex(RuntimeError, "BM25"):
+            material_rerank_config(json.dumps({"a": dedicated}), bm25=False)
+
+
+@override_settings(MATERIAL_BM25_ENABLED=True)
+class MaterialRerankTests(TestCase):
+    def setUp(self):
+        fixture = self.fixture = shared.SharedMaterialRetrievalTests()
+        fixture.setUp()
+        provider = ModelProvider.objects.create(
+            workspace=fixture.workspace, displayName="Writer", api="openai-completions", apiBase="https://writer.example.org",
+        )
+        fixture.model = ModelConfig.objects.create(provider=provider, displayName="Writer", modelName="writer")
+        fixture.run = fixture.shared_run(fixture.source, personal=False)
+        fixture.run.status = "running"
+        fixture.run.save(update_fields=["status"])
+        self.provider = ModelProvider.objects.create(
+            workspace=fixture.workspace, displayName="Reranker", template_id="command_code_goat",
+            api="openai-completions", apiBase=BASE,
+        )
+        self.credential = ProviderCredential.objects.create(
+            provider=self.provider, displayName="Rank", encryptedSecret=encrypt_credential_secret("test"),
+            createdBy=fixture.user, updatedBy=fixture.user,
+        )
+        self.binding = WorkspaceMaterialRanking.objects.create(
+            workspace=fixture.workspace, enabled=True, providerId=GOAT,
+            model=MODEL, credentialProvider=self.provider,
+        )
+        self.catalog = self.enterContext(patch.object(material_rerank, "request_model_catalog", return_value=CATALOG))
+        self.reserve = self.enterContext(patch.object(material_rerank, "reserve_dispatch"))
+        self.lease = self.enterContext(patch.object(material_rerank, "has_execution_lease", return_value=True))
+        self.secret = self.enterContext(patch.object(material_rerank, "decrypt_credential_secret", wraps=decrypt_credential_secret))
+        self.score = self.enterContext(patch.object(material_rerank, "score_passages", side_effect=self.reverse))
+
+    def reverse(self, *, endpoint, model, query, passages, authorize, started_at):
+        self.assertEqual((endpoint, model, query), (BASE + "/systemone", MODEL, "ledger"))
+        self.assertEqual(authorize(), "test")
+        return [i / len(passages) for i in range(len(passages))]
+
+    def index(self, name, text, source=None):
+        owner = self.fixture.file(name, text, source=source)
+        return self.fixture.index(owner, text).segments.get()
+
+    def search(self, **args):
+        return self.fixture.tool("search_materials", args or {"query": "ledger"}, save=True)[0]
+
+    def test_only_first_fifty_authorized_candidates_scored_once_across_pages_and_replay(self):
+        segments = [self.index(f"{i}.txt", f"ledger {i:02d}") for i in range(53)]
+        other = self.fixture.new_source("Not selected")
+        self.fixture.grant_source(other)
+        self.index("excluded.txt", "ledger " * 30, source=other)
+        # Equal scores and timestamps give an unambiguous BM25 order by segment id.
+        owners = SourceObject.objects.filter(source=self.fixture.source)
+        owners.update(updatedAt=owners.earliest("updatedAt").updatedAt)
+        segments.sort(key=lambda s: s.pk)
+        args = {"query": "ledger", "limit": 20}
+        first, call = self.fixture.tool("search_materials", args, save=True)
+        self.assertEqual(self.score.call_args.kwargs["passages"], [s.boundedText for s in segments[:50]])
+        self.assertEqual(len(first["hits"]), 8)
+        self.assertEqual(len(MaterialEvidenceReceipt.objects.get(pk=first["receiptId"]).evidence), 8)
+        replay, _ = self.fixture.tool("search_materials", args, call_id=call)
+        self.assertEqual(replay, first)
+        hits = list(first["hits"])
+        cursor = first["page"]["nextCursor"]
+        while cursor:
+            page = self.search(cursor=cursor)
+            self.assertTrue(page["hits"])
+            self.assertLessEqual(len(page["hits"]), 8)
+            hits.extend(page["hits"])
+            self.assertLessEqual(len(hits), len(segments))
+            cursor = page["page"]["nextCursor"]
+        expected = segments[:50][::-1] + segments[50:]
+        self.assertEqual([hit["segmentId"] for hit in hits], [s.pk for s in expected])
+        self.score.assert_called_once()
+
+    def test_excerpt_limit_is_utf8_safe_and_receipt_covers_only_delivered_bytes(self):
+        text = "ledger " + "青" * 400
+        self.index("long.txt", text)
+        self.index("short.txt", "ledger")
+        page = self.search(query="ledger", limit=1)
+        excerpt = text.encode()[:900].decode(errors="ignore")
+        self.assertIn(excerpt, self.score.call_args.kwargs["passages"])
+        hit, = page["hits"]
+        self.assertEqual(hit["content"], excerpt)
+        evidence, = MaterialEvidenceReceipt.objects.get(pk=page["receiptId"]).evidence
+        self.assertEqual(evidence["evidenceSha256"], sha256_bytes(excerpt.encode()))
+        self.assertEqual(evidence["locator"]["endByte"], len(excerpt.encode()))
+        read, _ = self.fixture.tool("read_material", hit["readMaterial"])
+        self.assertEqual(read["items"][0]["content"], text)
+
+    def test_recent_unbound_and_other_provider_never_dispatch(self):
+        self.index("one.txt", "ledger")
+        self.index("two.txt", "ledger ledger")
+        self.assertEqual(len(self.search(query="ledger", ranking="recent")["hits"]), 2)
+        unbound, _ = self.fixture.tool("search_materials", {"query": "ledger"})
+        self.binding.workspace = Workspace.objects.create(name="Other", createdBy=self.fixture.user)
+        self.binding.save()
+        self.assertEqual(self.search()["hits"], unbound["hits"])
+        self.score.assert_not_called()
+        self.secret.assert_not_called()
+
+    def test_dedicated_routes_use_catalog_endpoint_and_never_read_chat_key(self):
+        self.index("one.txt", "ledger")
+        self.index("two.txt", "ledger ledger")
+        for route in CATALOG["decisionModels"]:
+            with self.subTest(route=route["providerId"]):
+                self.binding.providerId = route["providerId"]
+                self.binding.model = route["model"]
+                self.binding.credentialProvider = None
+                self.binding.encryptedSecret = encrypt_credential_secret("isolated")
+                self.binding.revision += 1
+                self.binding.save()
+                self.score.side_effect = score_passages
+                with patch("app_core.model_adapter.material_relevance._post", return_value=(503, None)) as post:
+                    self.assertEqual(len(self.search()["hits"]), 2)
+                    url, token, body, _ = post.call_args.args
+                    self.assertEqual(str(url), route["endpoint"])
+                    self.assertEqual(token, "isolated")
+                    self.assertEqual(json.loads(body)["model"], route["model"])
+                self.secret.assert_called_once_with(self.binding.encryptedSecret)
+                self.secret.reset_mock()
+
+    def test_disable_retains_credentials_and_changes_next_search(self):
+        self.index("one.txt", "ledger")
+        self.index("two.txt", "ledger ledger")
+        self.binding.enabled = False
+        self.binding.revision += 1
+        self.binding.save()
+        self.assertEqual(len(self.search()["hits"]), 2)
+        self.catalog.assert_not_called()
+        self.score.assert_not_called()
+        self.secret.assert_not_called()
+        self.binding.refresh_from_db()
+        self.assertEqual(self.binding.credentialProvider_id, self.provider.pk)
+        self.binding.enabled = True
+        self.binding.revision += 1
+        self.binding.save()
+        self.assertEqual(len(self.search()["hits"]), 2)
+        self.score.assert_called_once()
+
+    def test_changed_ranking_during_reservation_blocks_secret_and_dispatch(self):
+        self.index("one.txt", "ledger")
+        self.index("two.txt", "ledger ledger")
+        self.score.side_effect = score_passages
+        self.reserve.side_effect = lambda _: WorkspaceMaterialRanking.objects.filter(pk=self.binding.pk).update(
+            enabled=False, revision=2,
+        )
+        with patch("app_core.model_adapter.material_relevance._post") as post:
+            with self.assertRaisesRegex(KnowledgeError, "material_search_refresh_required"):
+                self.search()
+            post.assert_not_called()
+        self.secret.assert_not_called()
+        self.assertFalse(MaterialEvidenceReceipt.objects.exists())
+
+    def test_dedicated_key_rotation_during_lookup_blocks_dispatch(self):
+        self.index("one.txt", "ledger")
+        self.index("two.txt", "ledger ledger")
+        self.binding.credentialProvider = None
+        self.binding.encryptedSecret = encrypt_credential_secret("first")
+        self.binding.save()
+
+        def rotate(value):
+            WorkspaceMaterialRanking.objects.filter(pk=self.binding.pk).update(
+                revision=2, encryptedSecret=encrypt_credential_secret("second"),
+            )
+            return decrypt_credential_secret(value)
+
+        self.secret.side_effect = rotate
+        self.score.side_effect = score_passages
+        with patch("app_core.model_adapter.material_relevance._post") as post:
+            with self.assertRaisesRegex(KnowledgeError, "material_search_refresh_required"):
+                self.search()
+            post.assert_not_called()
+        self.secret.assert_called_once()
+        self.assertFalse(MaterialEvidenceReceipt.objects.exists())
+
+    def test_cross_workspace_and_wrong_template_never_release_credentials(self):
+        self.index("one.txt", "ledger")
+        self.index("two.txt", "ledger ledger")
+        baseline, _ = self.fixture.tool("search_materials", {"query": "ledger"})
+        other = Workspace.objects.create(name="Other", createdBy=self.fixture.user)
+        for change in ({"workspace_id": other.pk}, {"template_id": "opencode_zen_go"}, {"apiBase": "https://wrong.example.org"},
+                       {"enabled": False}, {"workspace_id": None}):
+            with self.subTest(change=change):
+                ModelProvider.objects.filter(pk=self.provider.pk).update(**change)
+                self.assertEqual(self.search()["hits"], baseline["hits"])
+                self.provider.save()
+        self.secret.assert_not_called()
+        self.score.assert_not_called()
+
+    def test_key_rotation_during_lookup_stops_dispatch(self):
+        self.index("one.txt", "ledger")
+        self.index("two.txt", "ledger ledger")
+
+        def rotate(encrypted):
+            ProviderCredential.objects.filter(pk=self.credential.pk).update(version=2)
+            return decrypt_credential_secret(encrypted)
+
+        self.secret.side_effect = rotate
+        self.score.side_effect = score_passages
+        with patch("app_core.model_adapter.material_relevance._post") as post:
+            with self.assertRaisesRegex(KnowledgeError, "material_search_refresh_required"):
+                self.search()
+            self.secret.assert_called_once()
+            post.assert_not_called()
+        self.assertFalse(MaterialEvidenceReceipt.objects.exists())
+
+    def test_catalog_failure_or_unknown_route_does_not_dispatch(self):
+        self.index("one.txt", "ledger")
+        self.index("two.txt", "ledger ledger")
+        self.catalog.side_effect = [TimeoutError(), {"providers": []}, {"decisionModels": []}]
+        for _ in range(3):
+            self.assertEqual(len(self.search()["hits"]), 2)
+        self.secret.assert_not_called()
+        self.score.assert_not_called()
+
+    def test_timeout_keeps_bm25_order_without_retry(self):
+        self.index("one.txt", "ledger")
+        self.index("two.txt", "ledger ledger")
+        baseline, _ = self.fixture.tool("search_materials", {"query": "ledger"})
+        self.score.side_effect = score_passages
+        with patch("app_core.model_adapter.material_relevance._post", side_effect=TimeoutError()) as post:
+            self.assertEqual(self.search()["hits"], baseline["hits"])
+            post.assert_awaited_once()
+            self.assertEqual(post.call_args.args[1], "test")
+
+    def test_unavailable_scores_keep_bm25_order_across_pages(self):
+        self.index("one.txt", "ledger")
+        self.index("two.txt", "ledger ledger")
+        baseline, _ = self.fixture.tool("search_materials", {"query": "ledger"})
+
+        def unavailable(**request):
+            request["authorize"]()
+            return None
+
+        self.score.side_effect = unavailable
+        first = self.search(query="ledger", limit=1)
+        second = self.search(cursor=first["page"]["nextCursor"])
+        self.assertEqual(first["hits"] + second["hits"], baseline["hits"])
+        self.score.assert_called_once()
+
+    def test_revoked_grant_during_reservation_prevents_dedicated_dispatch(self):
+        self.index("one.txt", "ledger")
+        self.index("two.txt", "ledger ledger")
+        self.reserve.side_effect = lambda _: self.fixture.grant.delete()
+        self.score.side_effect = score_passages
+        self.binding.credentialProvider = None
+        self.binding.encryptedSecret = encrypt_credential_secret("isolated")
+        self.binding.save()
+        with patch("app_core.model_adapter.material_relevance._post") as post:
+            with self.assertRaises(KnowledgeError):
+                self.search()
+            self.reserve.assert_called_once()
+            post.assert_not_called()
+        self.assertFalse(MaterialEvidenceReceipt.objects.exists())
+
+    def test_catalog_timeout_cannot_deliver_after_lease_expires(self):
+        self.index("one.txt", "ledger")
+        self.index("two.txt", "ledger ledger")
+
+        def timeout(**kwargs):
+            self.lease.return_value = False
+            raise TimeoutError
+
+        self.catalog.side_effect = timeout
+        with self.assertRaisesRegex(KnowledgeError, "material_search_refresh_required"):
+            self.search()
+        self.score.assert_not_called()
+        self.assertFalse(MaterialEvidenceReceipt.objects.exists())
+
+    def install_live_lease(self):
+        run = self.fixture.run
+        leased_lifecycle_job_fixture(self, run)
+        with connection.cursor() as cursor:
+            cursor.execute("CREATE TABLE runtime.runtime_events(event_id text PRIMARY KEY, event_type text NOT NULL)")
+        self.lease.side_effect = runtime_client.has_execution_lease
+
+    def cancel_run(self):
+        with connection.cursor() as cursor:
+            cursor.execute(
+                "INSERT INTO runtime.runtime_events(event_id, event_type) VALUES (%s, %s)",
+                [f"agent_run_cancel_requested:{self.fixture.run.pk}", "runtime.agent_run.cancel_requested.v1"],
+            )
+
+    def test_stop_during_reservation_blocks_dispatch_with_valid_lease(self):
+        self.install_live_lease()
+        self.index("one.txt", "ledger")
+        self.index("two.txt", "ledger ledger")
+        self.reserve.side_effect = lambda *_: self.cancel_run()
+        with self.assertRaises(KnowledgeError):
+            self.search()
+        self.reserve.assert_called_once()
+        self.secret.assert_not_called()
+        self.assertFalse(MaterialEvidenceReceipt.objects.exists())
+
+    def test_stop_during_scoring_blocks_delivery_with_valid_lease(self):
+        self.install_live_lease()
+        self.index("one.txt", "ledger")
+        self.index("two.txt", "ledger ledger")
+
+        def score_then_stop(**kwargs):
+            scores = self.reverse(**kwargs)
+            self.cancel_run()
+            return scores
+
+        self.score.side_effect = score_then_stop
+        with self.assertRaises(KnowledgeError):
+            self.search()
+        self.secret.assert_called_once()
+        self.assertFalse(MaterialEvidenceReceipt.objects.exists())
+
+    def test_expired_execution_lease_cannot_release_credentials(self):
+        self.index("one.txt", "ledger")
+        self.index("two.txt", "ledger ledger")
+        self.lease.return_value = False
+        with self.assertRaises(KnowledgeError):
+            self.search()
+        self.secret.assert_not_called()
+        self.assertFalse(MaterialEvidenceReceipt.objects.exists())
+
+    def test_grant_revoked_before_dispatch_blocks_request_and_receipt(self):
+        self.index("one.txt", "ledger")
+        self.index("two.txt", "ledger ledger")
+
+        def revoke(**request):
+            self.fixture.grant.delete()
+            request["authorize"]()
+            self.fail("Revoked scope reached provider dispatch")
+
+        self.score.side_effect = revoke
+        with self.assertRaises(KnowledgeError):
+            self.search()
+        self.score.assert_called_once()
+        self.assertFalse(MaterialEvidenceReceipt.objects.exists())
+
+    def test_revocation_during_credential_lookup_prevents_dispatch(self):
+        self.index("one.txt", "ledger")
+        self.index("two.txt", "ledger ledger")
+
+        def revoke(encrypted):
+            ModelProvider.objects.filter(pk=self.provider.pk).update(enabled=False)
+            return "test"
+
+        def dispatch(**request):
+            request["authorize"]()
+            self.fail("Disabled provider reached dispatch")
+
+        self.secret.side_effect = revoke
+        self.score.side_effect = dispatch
+        with self.assertRaises(KnowledgeError):
+            self.search()
+        self.secret.assert_called_once()
+        self.assertFalse(MaterialEvidenceReceipt.objects.exists())
+
+    def test_overlapping_dispatch_rejected_before_credential_lookup(self):
+        self.index("one.txt", "ledger")
+        self.index("two.txt", "ledger ledger")
+        self.reserve.side_effect = KnowledgeError("material_search_dispatch_conflict")
+        with self.assertRaisesRegex(KnowledgeError, "material_search_dispatch_conflict"):
+            self.search()
+        self.secret.assert_not_called()
+
+    def test_changed_locator_invalidates_signed_ranking_before_continuation(self):
+        segment = self.index("one.txt", "ledger")
+        self.index("two.txt", "ledger ledger")
+        page = self.search(query="ledger", limit=1)
+        KnowledgeSegment.objects.filter(pk=segment.pk).update(locator={**segment.locator, "startByte": 1})
+        with self.assertRaisesRegex(KnowledgeError, "material_search_refresh_required"):
+            self.search(cursor=page["page"]["nextCursor"])
+        self.score.assert_called_once()
+
+    def test_changed_bytes_during_scoring_prevent_fallback_delivery(self):
+        segment = self.index("one.txt", "ledger")
+        self.index("two.txt", "ledger ledger")
+
+        def corrupt(**request):
+            request["authorize"]()
+            KnowledgeSegment.objects.filter(pk=segment.pk).update(boundedText="ledger edited")
+            return None
+
+        self.score.side_effect = corrupt
+        with self.assertRaises(KnowledgeError):
+            self.search()
+        self.score.assert_called_once()
+        self.assertFalse(MaterialEvidenceReceipt.objects.exists())
+
+
+class MaterialDispatchTests(TestCase):
+    @skipUnless(os.environ.get("TEST_REASONING_REDIS_URL"), "requires isolated TEST_REASONING_REDIS_URL")
+    def test_two_clients_cannot_reserve_the_same_call(self):
+        call_pk = "test-" + uuid4().hex
+        with override_settings(REDIS_URL=os.environ["TEST_REASONING_REDIS_URL"]):
+            material_rerank.reserve_dispatch(call_pk)
+            with self.assertRaisesRegex(KnowledgeError, "material_search_dispatch_conflict"):
+                material_rerank.reserve_dispatch(call_pk)
+
+    def test_redis_failure_cannot_expose_transport_diagnostics(self):
+        with patch.object(material_rerank.redis.Redis, "from_url",
+                          side_effect=material_rerank.redis.RedisError("private")):
+            with self.assertRaises(KnowledgeError) as error:
+                material_rerank.reserve_dispatch("test")
+        self.assertEqual(str(error.exception), "material_search_dispatch_unavailable")
+        self.assertEqual(error.exception.status, 503)

@@ -92,6 +92,9 @@ api.add_router("/api", issue_execution_read_router)
 from app_core.http.model_defaults import router as model_defaults_router
 api.add_router("/api", model_defaults_router)
 
+from app_core.http.material_ranking import router as material_ranking_router
+api.add_router("/api", material_ranking_router)
+
 from app_core.http.issue_templates import router as issue_templates_router
 api.add_router("/api", issue_templates_router)
 

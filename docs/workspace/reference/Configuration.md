@@ -396,6 +396,38 @@ certification.
 The Docker release gate compares actual built/runtime image IDs and the image's
 embedded device, so an existing stale image cannot satisfy the check.
 
+## Material search
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `MATERIAL_BM25_ENABLED` | `1` | Use BM25 for relevance search. Set `0` for literal search. Compose passes this setting to the API, initialization, and material workers. |
+| `MATERIAL_RERANK_CONFIG` | empty | Legacy JSON bindings keyed by Workspace ID. Only `api-init` receives them for migration `0079`. |
+
+Workspaces use BM25 by default. Administrators can enable **Retrieval enhancement**
+in **Settings** → **Models**. The Runtime catalog supplies the System One endpoint
+for the selected decision model. The chat model can use another provider.
+
+For an upgrade from environment-based reranking, keep the existing JSON through
+migration `0079`. Each entry selects a `providerId` and `model` from the catalog's
+`decisionModels` and requires exactly one credential source.
+
+- `credentialProviderId` references a provider in the same Workspace. The API reuses the credential only for an active provider with the matching template and API base.
+- `apiKey` supplies a dedicated key. The migration encrypts the key before storing it. Protect the environment file and rendered Compose output.
+
+Clear the variable after migration. Subsequent changes to the variable have no effect.
+
+The following `.env` example uses placeholder IDs and a placeholder key.
+
+```dotenv
+MATERIAL_RERANK_CONFIG='{"workspace-a":{"providerId":"command-code-goat.default","model":"typesafe/jev-1.14.0","credentialProviderId":"provider-test"},"workspace-b":{"providerId":"typesafe.default","model":"jev-1.14.0","apiKey":"replace-with-dedicated-key"}}'
+```
+
+See the [available model IDs](../../reference/ProviderCatalog.md#decision-models)
+and [scoring and disclosure limits](../architecture/PlatformMaterials.md#personal-library-and-shared-source-search)
+before enabling reranking.
+
+For an existing database, follow the [material index upgrade procedure](../operations/Deployment.md#material-search-index).
+
 ## Docker Engine transport
 
 Runtime container management, exec and archives use one shared local Docker Engine client and

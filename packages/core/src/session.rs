@@ -3582,7 +3582,9 @@ fn validate_agent_run_started(event: &SessionLogRecord) -> Result<(), String> {
     required_event_agent_run_id(event)?;
     let payload = payload_object(event)?;
     require_exact_payload_fields(payload, &["userObjective"], event)?;
-    required_payload_string(payload, "userObjective", event)?;
+    // Attachment-only turns retain the exact accepted prompt. The user message
+    // validates that a blank prompt is accompanied by at least one attachment.
+    required_payload_string_allow_empty(payload, "userObjective", event)?;
     Ok(())
 }
 
@@ -3682,7 +3684,10 @@ fn validate_user_message(event: &SessionLogRecord) -> Result<(), String> {
     let payload = payload_object(event)?;
     require_exact_payload_fields(payload, &["messageId", "text", "attachments"], event)?;
     required_payload_string(payload, "messageId", event)?;
-    let text = required_payload_string(payload, "text", event)?;
+    let text = required_payload_string_allow_empty(payload, "text", event)?;
+    if text.trim().is_empty() && payload["attachments"].as_array().is_none_or(Vec::is_empty) {
+        return Err("user_input_content_invalid".into());
+    }
     validate_message_attachment_array(payload.get("attachments"), text.as_str(), event)
 }
 
@@ -4709,7 +4714,9 @@ fn reduce_user_message(
 ) -> Result<(), String> {
     let payload = payload_object(event)?;
     let message_id = required_payload_string(payload, "messageId", event)?;
-    let text = required_payload_string(payload, "text", event)?;
+    let text = required_payload_string_allow_empty(payload, "text", event)?
+        .trim()
+        .to_owned();
     projection.messages.insert(
         message_id.clone(),
         ReducedMessage {

@@ -28,7 +28,7 @@
 .issueMetadata { color:var(--process-text); }
 .issueDescription { white-space:pre-wrap; overflow-wrap:anywhere; line-height:1.7; margin-block:24px !important; }
 .issueForm { display:grid; gap:20px; }
-.issueForm label { display:grid; gap:8px; }
+.issueForm :is(label, .selectField) { display:grid; gap:8px; }
 .issueFormProperties,.issueForm footer,.issuePagination { display:flex; gap:12px; align-items:center; }
 .issueForm footer,.issuePagination { justify-content:flex-end; }
 .issueActivity { grid-column:1; min-width:0; margin-top:28px; }
@@ -48,7 +48,7 @@
 .issueExecutionActions { display:flex; gap:5px; align-items:center; }
 .issueExecutions .issueExecutionNew { background:var(--surface-variant); }
 .issueExecutionForm { display: flex; flex-wrap: wrap; align-items: end; gap: 12px; padding-block: 12px; }
-.issueExecutionForm label { display: grid; gap: 6px; color: var(--process-text); }
+.issueExecutionForm :is(label, .selectField) { display: grid; gap: 6px; color: var(--process-text); }
 .issueExecutionForm .issueExecutionInstructions { flex-basis:100%; min-width:0; }
 .issueExecutionInstructions textarea { width:100%; resize:vertical; }
 .issueExecutionForm select { color: var(--on-surface); background: var(--surface-input); border: 0; border-radius: 6px; padding: 8px; font: inherit; max-width: 100%; }
@@ -73,7 +73,7 @@
 .issueMaterialList li > svg { flex:none; color:var(--process-text); }
 .issueMaterialsEmpty { color:var(--process-text); font-size:12px; }
 .issueMaterialChooser { display:grid; gap:12px; padding-block:12px; }
-.issueMaterialChooser label { display:flex; align-items:center; gap:12px; flex-wrap:wrap; }
+.issueMaterialChooser :is(label, .selectField) { display:flex; align-items:center; gap:12px; flex-wrap:wrap; }
 .issueMaterialChooser select,.issueUpload input { max-width:100%; font:inherit; }
 .issueExecutionResults { padding:12px; }
 .issueExecutionResults p { white-space:pre-wrap; overflow-wrap:anywhere; line-height:1.6; }
@@ -85,7 +85,7 @@
 .issueTemplateFields fieldset { border:0; margin:0; padding:0; min-width:0; }
 .issueTemplateItem { margin-block:12px; padding:12px; border-radius:8px; background:var(--surface-color); }
 .issueTemplateItem > .issueTemplateFields { grid-template-columns:repeat(auto-fit,minmax(min(180px,100%),1fr)); }
-.issueForm > label > select { background:var(--surface-input); border:0; border-radius:6px; padding:8px; color:var(--on-surface); font:inherit; }
+.issueForm > .selectField > select { background:var(--surface-input); border:0; border-radius:6px; padding:8px; color:var(--on-surface); font:inherit; }
 .issueTemplateValues { display:grid; gap:12px; margin-block:20px; }
 .issueTemplateValues dt { font-size:12px; color:var(--process-text); }
 .issueTemplateValues dd { margin:4px 0 0; overflow-wrap:anywhere; white-space:pre-wrap; }

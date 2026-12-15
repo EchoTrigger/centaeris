@@ -11,6 +11,19 @@ vi.mock("../../src/api", async original => ({ ...await original<typeof import(".
 beforeEach(async () => { await i18n.changeLanguage("en"); });
 afterEach(() => { cleanup(); vi.clearAllMocks(); });
 
+test("show more appends the rest of the document and disappears at the end", async () => {
+  await i18n.changeLanguage("zh-CN");
+  const user = userEvent.setup();
+  const material = { displayName: "Policy" };
+  vi.mocked(apiJson).mockImplementation(async path => path.includes("offset=2")
+    ? { material, content: "Second", representationId: "rep", nextOffset: null }
+    : { material, content: "First ", representationId: "rep", nextOffset: 2 });
+  render(<MemoryRouter><SpaceMaterialView workspaceId="one" sourceId="source" objectId="object" offset={0} /></MemoryRouter>);
+  await user.click(await screen.findByRole("button", { name: "显示更多" }));
+  await screen.findByText("First Second");
+  expect(screen.queryByRole("button", { name: "显示更多" })).toBeNull();
+});
+
 test("material results open the matched lines and remove content after permission is revoked", async () => {
   const user = userEvent.setup();
   vi.mocked(apiJson).mockImplementation(async path => {
@@ -22,7 +35,7 @@ test("material results open the matched lines and remove content after permissio
   expect(vi.mocked(apiJson).mock.calls[0][0]).toContain("offset=3");
   expect(vi.mocked(apiJson).mock.calls[0][0]).toContain("representationId=rep");
   expect(screen.getByText("rule").tagName).toBe("MARK");
-  await user.click(screen.getByRole("button", { name: "Load more materials and results" }));
+  await user.click(screen.getByRole("button", { name: "Show more" }));
   await screen.findByRole("alert");
   expect(screen.queryByText("rule")).toBeNull();
   expect(screen.getByRole("link").getAttribute("href")).toContain("source=source");

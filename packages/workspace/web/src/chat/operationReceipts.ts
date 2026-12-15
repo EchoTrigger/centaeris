@@ -1,3 +1,4 @@
+import { sha256Hex as digest } from "../upload.ts";
 import { ApiError, apiJson } from "../api.ts";
 import type { ActiveTranscriptAgentRun, createWorkspaceTranscriptTransport } from "./transcriptTransport.ts";
 import type { TranscriptViewStore } from "./transcriptViewStore.ts";
@@ -7,6 +8,7 @@ type Scope = { userId: string; workspaceId: string; command: Command };
 export type OperationReceipt = { operationId: string; command: Command; status: "accepted"; sessionId: string; agentRunId: string | null; turnId: string | null };
 type Receipt = OperationReceipt;
 export type OperationSubmissionHooks = {
+  operationId?: string;
   shouldDispatch?: () => boolean;
   onOperationId?: (operationId: string) => void;
   onDispatch?: () => void;
@@ -19,10 +21,6 @@ function canonical(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(canonical);
   if (value && typeof value === "object") return Object.fromEntries(Object.entries(value).filter(([, item]) => item !== undefined).sort(([left], [right]) => left.localeCompare(right)).map(([key, item]) => [key, canonical(item)]));
   return value;
-}
-
-async function digest(bytes: ArrayBuffer): Promise<string> {
-  return Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", bytes)), (byte) => byte.toString(16).padStart(2, "0")).join("");
 }
 
 function receipt(value: unknown, command: Command, operationId: string): Receipt {
@@ -119,6 +117,7 @@ export class OperationClient {
     const fingerprint = await digest(new TextEncoder().encode(JSON.stringify(canonical({ path, input, uploads, assetIds }))).buffer);
     if (hooks.shouldDispatch?.() === false) throw new Error("operation_dispatch_stopped");
     let item = this.pending();
+    if (item && hooks.operationId && item.operationId !== hooks.operationId) throw new Error("operation_pending_input_changed");
     const previouslyPending = item !== null;
     if (item) hooks.onOperationId?.(item.operationId);
     const replacing = item !== null && item.fingerprint !== fingerprint && replaceUnconfirmedInput && item.receipt === null && this.scope.command === "submitMessage";
@@ -142,7 +141,7 @@ export class OperationClient {
         item = { ...item, fingerprint, inputChanged: true };
       }
     } else {
-      item = { operationId: crypto.randomUUID(), fingerprint, assetIds: [...assetIds], inputChanged: false, receipt: null };
+      item = { operationId: hooks.operationId ?? crypto.randomUUID(), fingerprint, assetIds: [...assetIds], inputChanged: false, receipt: null };
       // Storage failure stops the request before the server can accept it.
       this.save(item);
       hooks.onOperationId?.(item.operationId);

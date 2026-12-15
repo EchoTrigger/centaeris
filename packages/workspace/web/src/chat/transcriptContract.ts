@@ -1,3 +1,5 @@
+import { isTaskPlan } from "./taskPlan.ts";
+
 const PAGE_SCHEMA = "transcript.page.v1";
 const PATCH_PAGE_SCHEMA = "transcript.patch.page.v1";
 const PATCH_SCHEMA = "transcript.patch.v1";
@@ -171,6 +173,11 @@ function identifier(value: unknown): value is string {
   return typeof value === "string" && value.trim().length > 0;
 }
 
+export function validAttachmentRefs(value: unknown): value is string[] {
+  return Array.isArray(value) && value.every(identifier)
+    && new Set(value).size === value.length;
+}
+
 function decimal(value: unknown): value is string {
   return typeof value === "string"
     && /^(0|[1-9][0-9]*)$/.test(value)
@@ -238,8 +245,15 @@ function validBlock(value: unknown): value is TranscriptBlock {
     || Number(value.orderKey.ordinal) > 4_294_967_295
     || !isRecord(value.body)) return false;
   const body = value.body;
+  const operation = isRecord(value.presentation) ? value.presentation.operation : null;
+  const completedPlan = body.kind === "tool" && body.toolName === "update_plan" && body.status === "completed";
+  if (completedPlan || (isRecord(operation) && Object.hasOwn(operation, "taskPlan"))) {
+    if (!completedPlan || !isRecord(operation) || !isTaskPlan(operation.taskPlan)) return false;
+  }
   if (body.kind === "userText") {
-    return exactKeys(body, ["kind", "content"]) && validTextContent(body.content);
+    const refs = Object.hasOwn(body, "attachmentRefs");
+    return exactKeys(body, ["kind", "content", ...(refs ? ["attachmentRefs"] : [])])
+      && (!refs || validAttachmentRefs(body.attachmentRefs)) && validTextContent(body.content);
   }
   if (body.kind === "assistantText") {
     return exactKeys(body, ["kind", "content", "status"])
@@ -250,7 +264,9 @@ function validBlock(value: unknown): value is TranscriptBlock {
       && identifier(body.requestId) && validTextContent(body.content) && validStatus(body.status);
   }
   if (body.kind === "notice") {
-    return exactKeys(body, ["kind", "noticeType", "content", "status"])
+    const refs = body.noticeType === "turn_supplement" && Object.hasOwn(body, "attachmentRefs");
+    return exactKeys(body, ["kind", "noticeType", "content", "status", ...(refs ? ["attachmentRefs"] : [])])
+      && (!refs || validAttachmentRefs(body.attachmentRefs))
       && identifier(body.noticeType) && validTextContent(body.content) && validStatus(body.status);
   }
   if (body.kind !== "tool" || !exactKeys(body, [

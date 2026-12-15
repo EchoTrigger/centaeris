@@ -1,3 +1,8 @@
+@media (prefers-reduced-motion: no-preference) and (forced-colors: none) {
+  .workspaceTranscriptLive .markdownAppend { animation: markdownAppend 240ms ease-out; }
+}
+@keyframes markdownAppend { from { opacity: .2; } to { opacity: 1; } }
+
 .markdownContent :is(h4,h5,h6) { margin: 18px 0 8px; font-size: inherit; font-weight: 650; }
 .markdownContent blockquote { margin: 12px 0; padding-left: 16px; border-left: 2px solid var(--outline-variant); color: var(--on-surface-variant); }
 .markdownContent li > input[type="checkbox"] { margin: 0 7px 0 -2px; accent-color: var(--on-surface); }
@@ -17,11 +22,27 @@
 .markdownCodeNotice { flex-basis: 100%; }
 .markdownCodeBlock > .markdownCode { border: 0; border-radius: 0; margin: 0; background: transparent; }
 .markdownContent .markdownCode code { white-space: pre; }
-.markdownMermaid { padding: 16px; overflow-x: auto; text-align: center; }
+.workspaceToolExcerpt > .markdownCode { border: 0; border-radius: 0; background: transparent; padding: 0; overflow: visible; }
+.workspaceToolExcerpt > .markdownCode code { font: inherit; }
+.markdownDiagramHost { contain: inline-size; }
+.markdownDiagramHost > .markdownCode { margin: 0; border: 0; }
+.markdownMermaid { padding: 16px; overflow-x: auto; overscroll-behavior-x: contain; text-align: center; }
+.diagramViewer { width: 100%; height: 100%; max-width: none; max-height: none; box-sizing: border-box; padding: 0; margin: 0; border: 0; background: var(--surface-color); color: var(--on-surface); overflow: hidden; }
+.diagramViewer[open] { display: flex; flex-direction: column; }
+.diagramControls { display: flex; align-items: center; justify-content: center; gap: 4px; padding: 8px; position: relative; }
+.diagramControls button { display: grid; place-items: center; height: 34px; min-width: 34px; padding: 0 8px; color: var(--on-surface-variant); background: transparent; border: 0; border-radius: 7px; font: 13px var(--font-ui, sans-serif); font-variant-numeric: tabular-nums; cursor: pointer; }
+.diagramControls button:hover { background: var(--surface-hover); color: var(--on-surface); }
+.diagramControls button:nth-child(2) { min-width: 62px; }
+.diagramControls button:last-child { position: absolute; right: 10px; }
+.diagramControls svg { width: 17px; height: 17px; }
+.diagramViewport { flex: 1; min-height: 0; display: flex; overflow: auto; overscroll-behavior: contain; touch-action: none; user-select: none; margin: 0 16px 16px; cursor: grab; }
+.diagramViewport:active { cursor: grabbing; }
+.diagramViewport > div { margin: auto; flex: none; }
+.diagramDrawing, .diagramDrawing > svg { display: block; width: 100%; height: 100%; max-width: none !important; pointer-events: none; }
 .markdownMermaid > svg { display: block; width: 100%; max-width: 100%; height: auto; margin: 0 auto; }
 .markdownContent .markdownDiagramError { margin: 0; padding: 8px 14px 12px; color: var(--on-surface-variant); font-size: 13px; }
-.markdownCodeBlock { --md-keyword: #075985; --md-string: #166534; --md-number: #9a3412; --md-comment: #707070; --md-type: #6b21a8; }
-:root[data-theme="dark"] .markdownCodeBlock { --md-keyword: #8ac5fa; --md-string: #a1d4a0; --md-number: #e5b67e; --md-comment: #9b9b9b; --md-type: #d2b3ed; }
+:is(.markdownCodeBlock, .workspaceToolExcerpt) { --md-keyword: #075985; --md-string: #166534; --md-number: #9a3412; --md-comment: #707070; --md-type: #6b21a8; }
+:root[data-theme="dark"] :is(.markdownCodeBlock, .workspaceToolExcerpt) { --md-keyword: #8ac5fa; --md-string: #a1d4a0; --md-number: #e5b67e; --md-comment: #9b9b9b; --md-type: #d2b3ed; }
 .markdownCode .tok-keyword, .markdownCode .tok-operator { color: var(--md-keyword); }
 .markdownCode .tok-string, .markdownCode .tok-string2 { color: var(--md-string); }
 .markdownCode .tok-number, .markdownCode .tok-bool, .markdownCode .tok-null { color: var(--md-number); }

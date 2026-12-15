@@ -854,7 +854,7 @@ class PresentationRouteContractTests(SimpleTestCase):
 
 
 class OperationPresentationTests(SimpleTestCase):
-    def test_normal_command_and_successful_diff_are_not_changed_by_the_host_dto(self):
+    def test_mutation_summary_retains_identity_and_defers_only_the_diff(self):
         from .operation_presentation import operation_detail
         payload = {"type": "tool_result", "callId": "call", "toolName": "edit", "normalizedInput": {"path": "a.py"},
             "resultState": "successWithOutput", "operations": [{"callId": "call", "toolName": "edit",
@@ -862,10 +862,21 @@ class OperationPresentationTests(SimpleTestCase):
             "modelContent": "large output is never part of the DTO", "fullOutputPath": "/private/path"}
         detail = operation_detail({"eventId": "event", "display": payload})
         self.assertEqual(detail["normalizedInput"], {"path": "a.py"})
-        self.assertEqual(detail["operations"], payload["operations"])
+        self.assertEqual(detail["operations"], [{"callId": "call", "toolName": "edit",
+            "status": "completed", "resultState": "successWithOutput", "path": "a.py",
+            "created": False, "diffDeferred": True}])
+        self.assertEqual(operation_detail({"eventId": "event", "display": payload}, preview=False)
+            ["operations"][0]["diffPreview"], "+fixed")
         self.assertFalse(detail["previewTruncated"])
         self.assertNotIn("modelContent", detail)
         self.assertNotIn("fullOutputPath", detail)
+
+    def test_failed_mutation_has_no_deferred_diff(self):
+        from .operation_presentation import operation_detail
+        failed = {"toolName": "edit", "error": "not found", "status": "failed"}
+        record = {"eventId": "event", "display": {"type": "tool_result", "toolName": "edit",
+            "callId": "call", "resultState": "failed", "operations": [failed]}}
+        self.assertEqual(operation_detail(record)["operations"], [failed])
 
     def test_large_preview_is_explicit_and_the_download_dto_retains_original_data(self):
         from .operation_presentation import operation_detail
@@ -1027,6 +1038,58 @@ class PresentationHttpTests(OperationFixture, TransactionTestCase):
         self.assertEqual(run.status, "queued")
         self.assertIsNone(run.preAdmissionCancelledAt)
         self.assertEqual(SessionEvent.objects.count(), before)
+
+    def test_large_diff_is_deferred_on_replay_and_scoped_to_the_committed_event(self):
+        from django.test import RequestFactory
+        from .models import AgentRun, SessionEvent
+        from .http.presentation import PresentationLoader
+        from .operation_presentation import operation_records
+        accepted = self.post(self.create_url + f"/{self.session_id}/messages").json()
+        run = AgentRun.objects.get(pk=accepted["agentRunId"])
+        request = RequestFactory().get("/")
+        request.user = self.user
+        loader = PresentationLoader(request, PresentationScope(self.workspace.pk, self.session_id))
+        other = self.create("other-diff-session").json()["sessionId"]
+
+        async def read(response):
+            return json.loads(b"".join([chunk async for chunk in response]))
+
+        for sequence, suffix in enumerate(("end", "nul\0end"), start=1):
+            call = f"write-{sequence}"
+            diff = "--- /dev/null\n+++ a.py\n@@ -0,0 +1,2 @@\n+" + "大" * 200_000 + "\n+" + suffix + "\n"
+            operation = {"callId": call, "toolName": "write", "status": "completed",
+                "resultState": "successWithOutput", "path": "a.py", "added": 2, "removed": 0,
+                "diffPreview": diff}
+            event = SessionEvent.objects.create(eventId=call, workspace=self.workspace, session_id=self.session_id,
+                agent_run=run, sequence=sequence, agent_run_sequence=sequence, projects_to_agent_run_stream=True,
+                createdAtMs=1, payload={"schemaVersion": "session.event.v1", "eventVersion": 1, "eventId": call,
+                    "sequence": sequence, "sessionId": self.session_id, "agentRunId": run.pk, "turnId": run.turn_id,
+                    "createdAtMs": 1, "type": "tool_result", "payload": {"callId": call, "toolName": "write",
+                        "resultState": "successWithOutput", "operations": [operation]}})
+            if sequence == 1:
+                record = operation_records(SessionEvent.objects.filter(pk=event.pk), preview=True).get()
+                self.assertNotIn("大", json.dumps(record, ensure_ascii=False))
+            summary, = async_to_sync(loader.operations)(call, str(sequence))
+            self.assertEqual(summary["sourceEventId"], call)
+            self.assertFalse(summary["previewTruncated"])
+            expected = operation.copy()
+            del expected["diffPreview"]
+            self.assertEqual(summary["operations"], [{**expected, "diffDeferred": True, "created": True}])
+            self.assertEqual(async_to_sync(loader.operations)(call, str(sequence)), [summary])
+            query = {"sourceEventId": event.pk}
+            self.assertEqual(self.client.get(f"/api/sessions/{other}/presentation/operation", query).status_code, 404)
+            response = self.client.get(f"/api/sessions/{self.session_id}/presentation/operation", query)
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(async_to_sync(read)(response)["operations"], [operation])
+
+        # Revocation after the first chunk must not deliver the rest of the patch.
+        async def consume_revoked(response):
+            return [chunk async for chunk in response]
+        with patch.object(PresentationLoader, "authorized", AsyncMock(side_effect=[True, False])):
+            response = self.client.get(f"/api/sessions/{self.session_id}/presentation/operation", query)
+            chunks = async_to_sync(consume_revoked)(response)
+            self.assertEqual(len(chunks), 1)
+            self.assertNotIn(b"nul\\u0000end", chunks[0])
 
     def test_operation_download_rejects_another_session_and_preserves_canonical_nul(self):
         from .models import AgentRun, SessionEvent

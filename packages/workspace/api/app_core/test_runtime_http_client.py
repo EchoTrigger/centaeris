@@ -112,8 +112,10 @@ class RuntimeHttpClientTests(SimpleTestCase):
              {"error": "skill_not_found"}, LookupError, "skill_not_found"),
             (lambda: runtime_client.request_plugin_inspection("upload/package"), 400,
              {"error": "plugin_package_invalid"}, ValueError, "plugin_package_invalid"),
-            (lambda: runtime_client.request_agent_run_supplement(run, "supplement", "hello"), 409,
+            (lambda: runtime_client.request_agent_run_supplement(run, "supplement", "hello", []), 409,
              {"error": "queue_full"}, ValueError, "queue_full"),
+            (lambda: runtime_client.request_agent_run_supplement(run, "supplement", "hello", []), 400,
+             {"error": "turn_supplement_attachment_invalid"}, ValueError, "turn_supplement_attachment_invalid"),
             (lambda: runtime_job_client.schedule_runtime_job({"jobId": "job_1"}), 503,
              {"error": "busy"}, RuntimeError, "runtime_job_schedule_failed"),
         ]:

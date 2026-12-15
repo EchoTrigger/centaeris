@@ -228,6 +228,91 @@ class PersonalLibraryContentTests(PersonalLibraryMaterialFixture, TestCase):
         self.client.force_login(self.user)
         self.assertEqual(len(self.snapshot(run)["citations"]), 1)
 
+    @override_settings(NOTE_HISTORY_MAX_VERSIONS=1)
+    def test_edited_file_preserves_historical_attachment_alias_and_citation(self):
+        from django.utils import timezone
+        from .deleted_resource_gc import collect_deleted_resource_gc
+        from .library_text import save_text
+        from .tests import streaming_response_bytes
+
+        content = "Original evidence 资料"
+        raw = b"\xef\xbb\xbf" + content.encode() + b"\r\n"
+        key = default_storage.save("historical-original.txt", ContentFile(raw))
+        owner = UserLibraryObject.objects.create(owner=self.user, objectKind="file", displayName="Original.txt",
+            contentType="text/plain", sizeBytes=len(raw), sha256=sha256_bytes(raw), storageKey=key,
+            contentGeneration=1, status="ready")
+        run, page, call, _operation = self.ready(owner, content)
+        self.finish(run, call, page)
+        self.client.force_login(self.user)
+        citation = self.snapshot(run)["citations"][0]
+        source = citation["sourceUrl"]
+        detail = self.client.get(source).json()["citation"]
+        self.assertEqual(detail["downloadUrl"], source + "/download")
+        self.prepare(run, owner)
+        link = self.attach(owner)
+        assets = f"/api/sessions/{self.session.pk}/assets"
+        base = f"/api/library/{owner.pk}"
+        urls = {
+            f"{base}/preview?attachmentId={link.pk}": raw,
+            f"{base}/download?attachmentId={link.pk}": raw,
+            detail["previewUrl"]: content.encode(),
+            detail["downloadUrl"]: raw,
+        }
+        save_text(self.user, owner.pk, save_id=uuid4().hex, base_generation=1, text="new body")
+        collect_deleted_resource_gc(timezone.now(), dry_run=False)
+        self.assertEqual(self.client.get(assets).json()["assets"][0]["materialInputRef"], citation["inputRef"])
+        self.assertEqual(streaming_response_bytes(self.client.get(f"{base}/download")), b"\xef\xbb\xbfnew body")
+        for path, body in urls.items():
+            with self.subTest(path=path):
+                result = self.client.get(path)
+                self.assertEqual(result.status_code, 200)
+                self.assertEqual("attachment" in result["Content-Disposition"], "/download" in path)
+                self.assertEqual(streaming_response_bytes(result), body)
+        for query in ("attachmentId=", "attachment_id=wrong", "attachmentId=a&attachmentId=b"):
+            self.assertEqual(self.client.get(f"{base}/preview?{query}").status_code, 400)
+        self.assertEqual(self.client.get(f"{base}/preview?attachmentId=missing").status_code, 404)
+        self.assertEqual(self.client.get(f"/api/library/{self.note.pk}/download?attachmentId={link.pk}").status_code, 404)
+        self.client.force_login(self.other)
+        for path in urls:
+            self.assertEqual(self.client.get(path).status_code, 404)
+        self.client.force_login(self.user)
+        WorkspaceMembership.objects.filter(user=self.user, workspace=self.workspace).delete()
+        for path in urls:
+            self.assertEqual(self.client.get(path).status_code, 404)
+
+    def test_historical_attachment_rejects_wrong_digest_and_missing_version(self):
+        from .library_text import save_text
+        from .models import SessionCitationProjection
+
+        raw = b"original"
+        key = default_storage.save("historical.txt", ContentFile(raw))
+        owner = UserLibraryObject.objects.create(owner=self.user, objectKind="file", displayName="File.txt",
+            contentType="text/plain", sizeBytes=len(raw), sha256=sha256_bytes(raw), storageKey=key,
+            contentGeneration=1, status="ready")
+        link = self.attach(owner)
+        citation = SessionCitationProjection.objects.create(
+            citationId="citation:raw", workspace=self.workspace, session=self.session, agent_run=self.new_run(),
+            sequence=1, inputRef=link.pk, ownerRef=owner.pk, ownerKind="userLibraryObject",
+            ownerGeneration=1, displayName=owner.displayName, evidenceKind="userProvided",
+            ownerSha256=owner.sha256, sourceToolCallId="cite-call", locator={"startLine": 1, "endLine": 1},
+        )
+        save_text(self.user, owner.pk, save_id=uuid4().hex, base_generation=1, text="edited")
+        self.client.force_login(self.user)
+        url = f"/api/library/{owner.pk}/download?attachmentId={link.pk}"
+        source = f"/api/citations/{citation.pk}"
+        from .tests import streaming_response_bytes
+        self.assertEqual(streaming_response_bytes(self.client.get(source + "/preview")), raw)
+        wrong_digest = sha256_bytes(b"unproven")
+        SessionAssetLink.objects.filter(pk=link.pk).update(capturedSha256=wrong_digest)
+        SessionCitationProjection.objects.filter(pk=citation.pk).update(ownerSha256=wrong_digest)
+        for path in (url, source + "/preview", source + "/download"):
+            self.assertEqual(self.client.get(path).status_code, 409)
+        SessionAssetLink.objects.filter(pk=link.pk).update(capturedSha256=owner.sha256)
+        SessionCitationProjection.objects.filter(pk=citation.pk).update(ownerSha256=owner.sha256)
+        owner.noteRevisions.filter(generation=1).delete()
+        for path in (url, source + "/preview", source + "/download"):
+            self.assertEqual(self.client.get(path).status_code, 409)
+
     def long_note_page(self):
         note = self.new_note("Versioned", "正文😀" * 20000)
         run, page, call, operation = self.ready(note, note.noteHead.markdown)

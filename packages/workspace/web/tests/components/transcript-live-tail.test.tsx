@@ -7,13 +7,13 @@ import { configureApi } from '../../src/api';
 import { createTranscriptViewStore } from '../../src/chat/transcriptViewStore';
 import { WorkspacePresentationController } from '../../src/chat/workspacePresentationController';
 import { TranscriptToolOperationRegistry } from '../../src/chat/transcriptToolOperations';
-import { TranscriptBlockRow, TranscriptLiveTail, TranscriptToolGroupCard } from '../../src/chat/TranscriptBlockContent';
+import { TranscriptBlockRow, TranscriptLiveTail, TranscriptToolGroupCard, TranscriptToolNode } from '../../src/chat/TranscriptBlockContent';
 
 vi.mock('../../src/i18n', () => ({ useTranslation: () => ({ t: (key: string) => key, i18n: { language: 'en' } }) }));
 vi.mock('../../src/chat/MarkdownContent', () => ({ MarkdownContent: ({ text }: { text: string }) => <div data-testid="markdown-body">{text}</div> }));
 vi.mock('../../src/chat/useStickToBottom', () => ({ useStickToBottom: () => ({ current: null }) }));
 vi.mock('../../src/chat/AnimatedDisclosure', () => ({ AnimatedDisclosure: ({ expanded, children }: { expanded: boolean; children: React.ReactNode }) => expanded ? children : null }));
-afterEach(cleanup);
+afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
 
 const live = { messageId: 'answer', turnId: 'turn', afterSourceHighWater: '0', revision: 1,
   text: 'First streamed answer', reasoning: null };
@@ -26,28 +26,14 @@ test('ordinary streamed answer is visible even when the model has no reasoning',
   expect(screen.queryByText('First streamed answer')).toBeNull();
 });
 
-test('answer streams beside the existing manually controlled reasoning disclosure', async () => {
-  const user = userEvent.setup();
+test('live reasoning never renders or offers a disclosure, with or without an answer', () => {
   const reasoning = { blockId: 'reasoning:request', requestId: 'request', text: 'Reasoning in progress' };
-  render(<TranscriptLiveTail live={{ ...live, reasoning }} />);
-  const disclosure = screen.getByRole('button', { name: 'reasoningBlock.thinking' });
-  expect(disclosure.getAttribute('aria-expanded')).toBe('false');
+  const view = render(<TranscriptLiveTail live={{ ...live, reasoning }} />);
   expect(screen.getByText('First streamed answer')).toBeTruthy();
-  expect(screen.queryByRole('region')).toBeNull();
-  await user.click(disclosure);
-  expect(disclosure.getAttribute('aria-expanded')).toBe('true');
-  expect(screen.getByRole('region').textContent).toContain('Reasoning in progress');
-  expect(screen.getByText('First streamed answer')).toBeTruthy();
-});
-
-test('live answer can occupy the persistent response area while reasoning keeps its disclosure', () => {
-  const reasoning = { blockId: 'reasoning:request', requestId: 'request', text: 'Reasoning in progress' };
-  const view = render(<TranscriptLiveTail live={{ ...live, reasoning }} mode="text" />);
-  expect(screen.getByText('First streamed answer')).toBeTruthy();
+  expect(screen.queryByText(reasoning.text)).toBeNull();
   expect(screen.queryByRole('button')).toBeNull();
-  view.rerender(<TranscriptLiveTail live={{ ...live, reasoning }} mode="reasoning" />);
-  expect(screen.queryByText('First streamed answer')).toBeNull();
-  expect(screen.getByRole('button', { name: 'reasoningBlock.thinking' })).toBeTruthy();
+  view.rerender(<TranscriptLiveTail live={{ ...live, text: '', reasoning }} />);
+  expect(view.container.textContent).toBe('');
 });
 
 
@@ -66,7 +52,7 @@ for (const replacement of ['answer', 'tool-call commentary', 'batched tool-call 
   const blockId = processSummary ? 'notice:process-summary' : 'answer';
   function View() {
     const current = useSyncExternalStore(store.subscribeLive, store.getLiveSnapshot, store.getLiveSnapshot);
-    return <><TranscriptBlockRow store={store} blockId={blockId} /><TranscriptBlockRow store={store} blockId="notice:later-summary" />{current ? <TranscriptLiveTail live={current} mode="text" /> : null}</>;
+    return <><TranscriptBlockRow store={store} blockId={blockId} /><TranscriptBlockRow store={store} blockId="notice:later-summary" />{current ? <TranscriptLiveTail live={current} /> : null}</>;
   }
   render(<View />);
   const once = () => {
@@ -150,12 +136,15 @@ test('each tool opens directly to its command and output while failures stay vis
   }] as const);
   vi.spyOn(registry, 'getSnapshot').mockReturnValue({ version: 1, records: new Map(records) });
   render(<TranscriptToolGroupCard store={store} blockIds={['first', 'second']} toolOperations={registry} />);
-  expect(screen.getAllByRole('button')).toHaveLength(2);
+  expect(screen.queryByRole('button', { name: /echo first/ })).toBeNull();
+  await user.click(screen.getByRole('button', { expanded: false }));
   expect(screen.getByText('transcriptTool.status.failed')).toBeTruthy();
   expect(screen.queryByText('first output')).toBeNull();
   await user.click(screen.getByRole('button', { name: /echo first/ }));
-  expect(within(screen.getByRole('region', { name: 'transcriptTool.command' })).getByText('$ echo first')).toBeTruthy();
-  expect(within(screen.getByRole('region', { name: 'transcriptTool.output' })).getByText('first output')).toBeTruthy();
+  const command = screen.getByRole('region', { name: 'Command' });
+  expect(command.textContent).toBe('$echo first');
+  expect(screen.queryByText('Output')).toBeNull();
+  expect(within(screen.getByRole('region', { name: 'Output' })).getByText('first output')).toBeTruthy();
   expect(screen.queryByText('second output')).toBeNull();
   await user.click(screen.getByRole('button', { name: /echo second/ }));
   expect(screen.getByText('first output')).toBeTruthy();
@@ -164,4 +153,128 @@ test('each tool opens directly to its command and output while failures stay vis
   await user.click(screen.getByRole('button', { name: /echo first/ }));
   expect(screen.queryByText('first output')).toBeNull();
   expect(screen.getByText('second output')).toBeTruthy();
+});
+
+test('a new file has a path, a positive count and numbered content without redundant headings', async () => {
+  const user = userEvent.setup();
+  render(<TranscriptToolNode call={{ toolName: 'write', normalizedInput: { path: 'src/demo.txt' } }}
+    operation={{ toolName: 'write', added: 2, removed: 0, diffPreview: '--- /dev/null\n+++ src/demo.txt\n@@ -0,0 +1,2 @@\n+hello\n+world',
+      outputPreview: 'Wrote demo.txt' }} outputRef={null} status="completed" />);
+  await user.click(screen.getByRole('button', { name: 'Created demo.txt +2' }));
+  const diff = within(screen.getByRole('region', { name: 'Diff' }));
+  expect(diff.getByText('src/demo.txt')).toBeTruthy();
+  expect(diff.getAllByRole('code').map(item => item.textContent)).toEqual(['hello', 'world']);
+  expect(diff.getByText('2')).toBeTruthy();
+  expect(screen.queryByText('Diff')).toBeNull();
+  expect(screen.queryByText('Output')).toBeNull();
+  expect(screen.getByRole('region', { name: 'Output' }).textContent).toBe('Wrote demo.txt');
+});
+
+test('edits track both coordinate systems and never invent missing context', async () => {
+  render(<TranscriptToolNode call={{ toolName: 'edit' }}
+    operation={{ toolName: 'edit', path: 'a.py', added: 2, removed: 1,
+      diffPreview: '--- a.py\n+++ a.py\n@@ -3,3 +3,4 @@\n before\n+added\n-old\n+replacement\n after' }}
+    outputRef={null} status="completed" />);
+  await userEvent.click(screen.getByRole('button', { name: /Edited a.py \+2\s*−1/ }));
+  const diff = within(screen.getByRole('region', { name: 'Diff' }));
+  expect(diff.getAllByRole('code').map(item => item.textContent)).toEqual(['before', 'added', 'old', 'replacement', 'after']);
+  expect(diff.getAllByText(/^\d+$/).map(item => item.textContent)).toEqual(['3', '4', '4', '5', '6']);
+});
+
+test('a shortened diff retains the raw preview and the full recorded counts', async () => {
+  const diffPreview = '--- a.py\n+++ a.py\n@@ -12,2 +12,30 @@\n-old\n...';
+  render(<TranscriptToolNode call={{ toolName: 'write' }} operation={{ toolName: 'write', path: 'a.py', added: 30, removed: 2, diffPreview }}
+    outputRef={null} status="completed" />);
+  await userEvent.click(screen.getByRole('button', { name: /Edited a.py \+30\s*−2/ }));
+  expect(screen.getByRole('region', { name: 'Diff' }).textContent).toContain(diffPreview);
+});
+
+const edit = { callId: 'change', path: 'docs/message.txt', toolName: 'edit', status: 'ok',
+  resultState: 'successWithOutput', added: 2, removed: 2 };
+const editResult = { kind: 'result' as const, callId: edit.callId, toolName: edit.toolName, normalizedInput: null,
+  resultState: edit.resultState, previewTruncated: false, sourceEventId: 'result:1/edit' };
+const deferredEdit = { ...edit, diffDeferred: true, created: false };
+const patch = '--- docs/message.txt\n+++ docs/message.txt\n@@ -3,2 +3,2 @@\n context\n-before\n+after\n@@ -90 +90 @@\n-old line\n\\ No newline at end of file\n+new line\n';
+
+test('the file row fetches its own full result only when expanded and renders multiple hunks', async () => {
+  configureApi({ apiBaseUrl: 'https://example.test' });
+  const request = vi.fn().mockResolvedValue(Response.json({ ...editResult, operations: [{ ...edit, diffPreview: patch }] }));
+  vi.stubGlobal('fetch', request);
+  const user = userEvent.setup();
+  const store = createTranscriptViewStore();
+  store.openTail({ schema: 'transcript.page.v1', sessionId: 'session/one', projectionVersion: 'transcript.projection.v1', projectionGeneration: 'generation',
+    sourceHighWater: '1', olderCursor: null, hasOlder: false, resumeCursors: [{ streamId: 'workspace-transcript.v1', cursor: '1' }],
+    blocks: [{ blockId: 'tool', blockRevision: '1', orderKey: { sourceSequence: '1', ordinal: 0 }, body: {
+      kind: 'tool', callId: edit.callId, toolName: edit.toolName, status: 'completed', summary: 'edit', summaryRef: null, outputRef: null,
+    } }],
+  });
+  const registry = new TranscriptToolOperationRegistry();
+  registry.applyPresentationDetail({ ...editResult, kind: 'call', sourceEventId: 'call-event', resultState: null, operations: [] });
+  registry.applyPresentationDetail({ ...editResult, operations: [deferredEdit] });
+  render(<TranscriptToolGroupCard store={store} blockIds={['tool']} toolOperations={registry} />);
+  await user.click(screen.getByRole('button', { expanded: false }));
+  expect(request).not.toHaveBeenCalled();
+  expect(screen.queryByRole('link')).toBeNull();
+  const button = screen.getByRole('button', { expanded: false, name: /Edited message.txt \+2\s*−2/ });
+  button.focus();
+  await user.keyboard('{Enter}');
+  expect(await screen.findByText('new line')).toBeTruthy();
+  expect(request).toHaveBeenCalledTimes(1);
+  expect(request).toHaveBeenCalledWith('https://example.test/api/sessions/session%2Fone/presentation/operation?sourceEventId=result%3A1%2Fedit',
+    expect.objectContaining({ credentials: 'include' }));
+  const diff = within(screen.getByRole('region', { name: 'Diff' }));
+  expect(diff.getAllByText(/^\d+$/).map(el => el.textContent)).toEqual(['3', '4', '4', '90', '90']);
+  expect(diff.getByText('\\ No newline at end of file')).toBeTruthy();
+});
+
+test('closing or replacing a pending diff releases the request and never displays a foreign result', async () => {
+  configureApi({ apiBaseUrl: 'https://example.test' });
+  const request = vi.fn().mockImplementationOnce(() => new Promise(() => {}))
+    .mockResolvedValueOnce(Response.json({ ...editResult, operations: [{ ...edit, diffPreview: patch }] }))
+    .mockResolvedValueOnce(Response.json({ error: 'forbidden' }, { status: 403 }));
+  vi.stubGlobal('fetch', request);
+  const row = (eventId: string) => <TranscriptToolNode call={edit} operation={deferredEdit} outputRef={null} status="completed"
+    diffSource={{ sessionId: 'session', eventId, index: 0 }} />;
+  const view = render(row(editResult.sourceEventId));
+  await userEvent.click(screen.getByRole('button'));
+  expect(screen.getByRole('status').textContent).toBe('transcriptBlockContent.loading');
+  view.rerender(row('second'));
+  expect(request.mock.calls[0][1].signal.aborted).toBe(true);
+  expect((await screen.findByRole('alert')).textContent).toBe('transcriptBlockContent.unableToLoadContent');
+  expect(screen.queryByText('new line')).toBeNull();
+  await userEvent.click(screen.getByRole('button'));
+  await userEvent.click(screen.getByRole('button'));
+  expect(request).toHaveBeenCalledTimes(3);
+  expect((await screen.findByRole('alert')).textContent).toBe('transcriptBlockContent.unableToLoadContent');
+});
+
+test('large changes keep the full unhighlighted diff including the last line', async () => {
+  const diffPreview = '--- /dev/null\n+++ big.py\n@@ -0,0 +1,10001 @@\n' + '+line\n'.repeat(10000) + '+final line\n';
+  render(<TranscriptToolNode call={{ toolName: 'write' }} operation={{ toolName: 'write', path: 'big.py', added: 10001, diffPreview }}
+    outputRef={null} status="completed" />);
+  await userEvent.click(screen.getByRole('button', { name: /Created big.py \+10001/ }));
+  expect(screen.getByRole('region', { name: 'Diff' }).textContent).toContain(diffPreview);
+});
+
+test.each([
+  ['Created', '--- /dev/null\n+++ file.txt\n'],
+  ['Edited', '--- file.txt\n+++ file.txt\n'],
+  ['Edited', '--- file.txt\n+++ file.txt\n@@ binary content replaced @@\n-<previous content is not UTF-8>\n+new text\n'],
+])('preserves raw %s headers and non-text metadata for %j', async (verb, diffPreview) => {
+  render(<TranscriptToolNode call={{ toolName: 'write' }} operation={{ toolName: 'write', path: 'file.txt', diffPreview }}
+    outputRef={null} status="completed" />);
+  await userEvent.click(screen.getByRole('button', { name: `${verb} file.txt` }));
+  expect(screen.getByRole('region', { name: 'Diff' }).textContent).toContain(diffPreview);
+});
+
+test('a command description is the summary and an unstructured result keeps its Output label', async () => {
+  render(<><TranscriptToolNode call={{ toolName: 'bash', normalizedInput: { description: 'Inspect files', command: 'ls -l' } }}
+    operation={{ toolName: 'bash' }} outputRef={null} status="completed" />
+    <TranscriptToolNode call={{ toolName: 'read' }} operation={{ path: 'docs', outputPreview: 'Directory listing' }}
+      outputRef={null} status="completed" /></>);
+  await userEvent.click(screen.getByRole('button', { name: 'Inspect files' }));
+  expect(screen.getByRole('region', { name: 'Command' }).textContent).toContain('ls -l');
+  expect(screen.queryByText('Command')).toBeNull();
+  await userEvent.click(screen.getByRole('button', { name: 'Read docs' }));
+  expect(within(screen.getByRole('region', { name: 'Output' })).getByText('Output')).toBeTruthy();
 });

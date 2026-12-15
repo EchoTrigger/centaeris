@@ -563,6 +563,10 @@ class TrashEnvelope(StrictSchema):
     has_more: bool
 
 
+class LibraryTextEnvelope(LibraryObjectEnvelope):
+    text: str
+
+
 class LibraryNoteEnvelope(LibraryObjectEnvelope):
     markdown: str
 
@@ -602,6 +606,7 @@ class ArtifactResponse(StrictSchema):
 
 class SessionAssetResponse(StrictSchema):
     id: str
+    material_input_ref: str | None
     asset_kind: str
     display_name: str
     content_type: str
@@ -827,6 +832,7 @@ class AgentRunSupplementResponse(StrictSchema):
 class PendingTranscriptSupplement(StrictSchema):
     supplement_id: str
     message: str
+    attachment_refs: list[str] = Field(max_length=50, json_schema_extra={"uniqueItems": True})
 
 
 class ActiveTranscriptAgentRun(StrictSchema):
@@ -848,6 +854,16 @@ class TranscriptPublishedArtifact(StrictSchema):
     download_url: str
 
 
+class SessionOutput(TranscriptPublishedArtifact):
+    published_at: str = Field(json_schema_extra={"format": "date-time"})
+
+
+class SessionOutputsEnvelope(StrictSchema):
+    session_id: str
+    outputs: list[SessionOutput] = Field(max_length=5)
+    next_cursor: str | None
+
+
 class TranscriptTurnMetadata(StrictSchema):
     anchor_sequence: str
     started_at_ms: int
@@ -855,8 +871,26 @@ class TranscriptTurnMetadata(StrictSchema):
     artifacts: list[TranscriptPublishedArtifact]
 
 
+class TranscriptTaskStep(StrictSchema):
+    step: str = Field(min_length=1)
+    status: Literal["pending", "in_progress", "completed"]
+
+
+class TranscriptTaskPlan(StrictSchema):
+    explanation: str | None = None
+    plan: list[TranscriptTaskStep] = Field(min_length=1, max_length=12)
+
+
+class LastTranscriptTaskPlan(StrictSchema):
+    agent_run_id: str
+    source_sequence: str
+    latest_user_sequence: str
+    task_plan: TranscriptTaskPlan
+
+
 class TranscriptTurnMetadataResponse(StrictSchema):
     turns: list[TranscriptTurnMetadata]
+    last_task_plan: LastTranscriptTaskPlan | None = None
 
 
 class PresentationOperationResponse(StrictSchema):

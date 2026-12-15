@@ -29,14 +29,25 @@ def pending_agent_run_supplements(run):
     if row is None:
         return []
     entries = json.loads(row[0])
-    fields = {"supplementId", "sequence", "message", "createdAtMs", "claimToken", "claimLeaseOwner"}
-    if (not isinstance(entries, list) or len(entries) > 8
-            or any(not isinstance(item, dict) or set(item) != fields
-                or not isinstance(item["supplementId"], str) or not item["supplementId"]
-                or not isinstance(item["message"], str) or not item["message"].strip()
-                for item in entries)):
+    fields = {"supplementId", "sequence", "message", "createdAtMs", "claimToken", "claimLeaseOwner", "attachments"}
+    if not isinstance(entries, list) or len(entries) > 8:
         raise RuntimeError("presentation_supplement_queue_invalid")
-    return [{"supplementId": item["supplementId"], "message": item["message"]} for item in entries]
+    pending = []
+    for item in entries:
+        if (not isinstance(item, dict) or set(item) != fields
+                or not isinstance(item["supplementId"], str) or not item["supplementId"]
+                or not isinstance(item["message"], str) or not isinstance(item["attachments"], list)
+                or len(item["attachments"]) > 50 or not (item["message"].strip() or item["attachments"])):
+            raise RuntimeError("presentation_supplement_queue_invalid")
+        refs = []
+        for attachment in item["attachments"]:
+            if (not isinstance(attachment, dict) or set(attachment) != {"inputRef", "displayName", "contentType"}
+                    or not isinstance(attachment["inputRef"], str) or not attachment["inputRef"].strip()
+                    or attachment["inputRef"] in refs):
+                raise RuntimeError("presentation_supplement_queue_invalid")
+            refs.append(attachment["inputRef"])
+        pending.append({"supplementId": item["supplementId"], "message": item["message"], "attachmentRefs": refs})
+    return pending
 
 
 def presentation_question(run):

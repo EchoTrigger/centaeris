@@ -506,7 +506,7 @@ fn materialize_block_body(
     block: &centaeris_core::session::transcript::TranscriptBlockV1,
 ) -> TranscriptLine {
     match &block.body {
-        TranscriptBlockBodyV1::UserText { content } => {
+        TranscriptBlockBodyV1::UserText { content, .. } => {
             TranscriptLine::User(materialize_text(content))
         }
         TranscriptBlockBodyV1::AssistantText { content, .. } => {
@@ -548,6 +548,7 @@ fn materialize_block_body(
             notice_type,
             content,
             status,
+            ..
         } => {
             let text = materialize_text(content);
             if *status == TranscriptBlockStatusV1::Failed {

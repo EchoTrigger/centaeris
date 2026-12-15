@@ -5,7 +5,22 @@ use centaeris_core::runtime::subagent::{
 };
 use postgres::{Client, GenericClient};
 
-pub(super) const STORE_SCHEMA_VERSION: i64 = 27;
+pub(super) const STORE_SCHEMA_VERSION: i64 = 28;
+const SUPPLEMENT_INPUTS_DDL: &str = r#"
+CREATE TABLE runtime.runtime_turn_supplement_inputs (
+    agent_run_id text NOT NULL REFERENCES runtime.runtime_turn_supplement_queues(agent_run_id) ON DELETE CASCADE,
+    input_ref text NOT NULL,
+    declared_json text NOT NULL,
+    PRIMARY KEY(agent_run_id, input_ref),
+    CHECK ((declared_json::jsonb->>'inputRef') IS NOT DISTINCT FROM input_ref)
+);
+UPDATE runtime.runtime_turn_supplement_queues q
+SET entries_json = (
+    SELECT jsonb_agg(entry || '{"attachments":[]}'::jsonb ORDER BY position)::text
+    FROM jsonb_array_elements(q.entries_json::jsonb) WITH ORDINALITY AS items(entry, position)
+)
+WHERE jsonb_array_length(q.entries_json::jsonb) > 0;
+"#;
 const SUBAGENT_JOB_BINDINGS_DDL: &str = "
 CREATE TABLE runtime.subagent_job_bindings (
     job_id text PRIMARY KEY REFERENCES runtime.runtime_jobs(job_id) ON DELETE CASCADE,
@@ -111,6 +126,7 @@ pub(super) const RUNTIME_TABLES: &[&str] = &[
     "runtime_job_outbox",
     "runtime_job_waiters",
     "runtime_turn_supplement_queues",
+    "runtime_turn_supplement_inputs",
     "schema_migrations",
     "session_runtime_snapshots",
     "session_message_history_entries",
@@ -246,6 +262,10 @@ const TABLE_SHAPES: &[(&str, &str)] = &[
     (
         "runtime_turn_supplement_queues",
         "agent_run_id:text:NO,lifecycle_job_id:text:NO,session_id:text:NO,authorization_digest:text:NO,revision:bigint:NO,next_sequence:bigint:NO,accepting:bigint:NO,entries_json:text:NO,dedupe_json:text:NO,closed_reason:text:YES,updated_at_ms:bigint:NO",
+    ),
+    (
+        "runtime_turn_supplement_inputs",
+        "agent_run_id:text:NO,input_ref:text:NO,declared_json:text:NO",
     ),
     (
         "resource_claims",
@@ -423,6 +443,7 @@ pub(super) fn ensure_schema(client: &mut Client) -> Result<(), String> {
         upgrade_prompt_usage_anchors(client)?;
         upgrade_subagent_job_bindings(client)?;
         upgrade_model_observation_records(client)?;
+        upgrade_dispatch_schema(client, 28, SUPPLEMENT_INPUTS_DDL)?;
     } else {
         create_schema(client)?;
     }
@@ -1245,6 +1266,8 @@ fn create_schema(client: &mut Client) -> Result<(), String> {
     create_observation_indexes(&mut tx)?;
     tx.batch_execute(SUBAGENT_JOB_BINDINGS_DDL)
         .map_err(|error| format!("create Postgres subagent Job bindings failed: {error}"))?;
+    tx.batch_execute(SUPPLEMENT_INPUTS_DDL)
+        .map_err(|error| format!("create Postgres supplement inputs failed: {error}"))?;
     for version in 1..=STORE_SCHEMA_VERSION {
         tx.execute(
             "INSERT INTO runtime.schema_migrations(version, applied_at_ms) VALUES($1, $2)",
@@ -1311,8 +1334,28 @@ pub(super) fn restore_model_input_image_fixture(client: &mut Client) {
 }
 
 #[cfg(test)]
+pub(super) fn restore_text_supplement_fixture(client: &mut Client) {
+    super::integration_tests::require_owned_migration_fixture(client);
+    if !schema_versions(client).unwrap().contains(&28) {
+        return;
+    }
+    assert_eq!(
+        client
+            .query_one(
+                "SELECT count(*) FROM runtime.runtime_turn_supplement_inputs",
+                &[]
+            )
+            .unwrap()
+            .get::<_, i64>(0),
+        0
+    );
+    client.batch_execute("DROP TABLE runtime.runtime_turn_supplement_inputs; DELETE FROM runtime.schema_migrations WHERE version=28;").unwrap();
+}
+
+#[cfg(test)]
 pub(super) fn restore_legacy_observation_fixture(client: &mut Client) {
     super::integration_tests::require_owned_migration_fixture(client);
+    restore_text_supplement_fixture(client);
     if !schema_versions(client).unwrap().contains(&27) {
         return;
     }
@@ -1396,6 +1439,7 @@ fn validate_schema_with_resource_budgets(
     let source_checkpoints = versions.contains(&24);
     let subagent_job_bindings = versions.contains(&26);
     let legacy_observations = !versions.contains(&27);
+    let supplement_inputs = versions.contains(&28);
     let tables = object_names(client, "BASE TABLE")?;
     let expected_tables = RUNTIME_TABLES
         .iter()
@@ -1407,6 +1451,7 @@ fn validate_schema_with_resource_budgets(
                     "model_observation_contents" | "model_observation_manifests"
                 ))
                 && (sandbox_deployment || *table != "sandbox_deployment")
+                && (supplement_inputs || *table != "runtime_turn_supplement_inputs")
                 && (subagent_job_bindings || *table != "subagent_job_bindings")
                 && (source_checkpoints
                     || !matches!(
@@ -1455,6 +1500,7 @@ fn validate_schema_with_resource_budgets(
                     "session_message_history_entries" | "session_message_history_heads"
                 ))
             || (*table == "subagent_job_bindings" && !subagent_job_bindings)
+            || (*table == "runtime_turn_supplement_inputs" && !supplement_inputs)
             || (*table == "session_model_input_images" && !model_input_images)
             || (*table == "sandbox_deployment" && !sandbox_deployment)
             || (*table == "runsc_environment_power" && !runsc_rotation)
@@ -2258,7 +2304,7 @@ mod tests {
 
     #[test]
     fn transcript_read_model_and_wait_handoff_have_explicit_store_schema() {
-        assert_eq!(STORE_SCHEMA_VERSION, 27);
+        assert_eq!(STORE_SCHEMA_VERSION, 28);
         for table in [
             "transcript_projection_heads",
             "transcript_projection_current_generations",

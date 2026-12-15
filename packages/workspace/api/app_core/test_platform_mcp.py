@@ -172,6 +172,29 @@ class PlatformMcpTransportTests(SimpleTestCase):
                 self.assertEqual(response.status_code, 401)
                 self.assertEqual(response.headers["cache-control"], "no-store")
 
+    async def test_enum_errors_only_reveal_public_choices(self):
+        from . import platform_mcp as server
+        context = MaterialAccessContext("run_1", "digest", {}, "spec")
+        with patch.object(server, "verify_credential", return_value=context), patch.object(server, "execute_tool") as execute:
+            for tool, args, field, choices in (
+                ("list_materials", {}, "scope", ("all", "library", "attached", "shared")),
+                ("search_materials", {"query": "private-query"}, "ranking", ("recent", "relevance")),
+                ("read_material", {"input_ref": "private-ref"}, "delivery", ("execution_file",)),
+            ):
+                with self.subTest(tool=tool):
+                    response = await call_material_tool("scoped", tool, args | {field: "private-value"})
+                    result = response.json()["result"]
+                    self.assertTrue(result["isError"])
+                    message = result["content"][0]["text"]
+                    self.assertIn(field, message)
+                    for choice in choices:
+                        self.assertIn(choice, message)
+                    self.assertNotIn("private", response.text)
+            response = await call_material_tool("scoped", "list_materials", {"private-field": "private-value"})
+            self.assertEqual(response.json()["result"]["content"][0]["text"], "platform_mcp_tool_rejected")
+            self.assertNotIn("private", response.text)
+            execute.assert_not_called()
+
     async def test_initialize_discovery_strict_arguments_and_context_cleanup(self):
         from . import platform_mcp as server
         app = server.create_mcp_app()

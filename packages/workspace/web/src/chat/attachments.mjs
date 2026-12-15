@@ -1,5 +1,6 @@
 import { apiUrl } from "../api";
 import { i18n } from "../i18n";
+import { codePreviewCanRender } from "./codePreviewFormats.mjs";
 import { officeFileType } from "./officeFormats.mjs";
 
 export function officePreviewUrl(kind, id) {
@@ -7,8 +8,12 @@ export function officePreviewUrl(kind, id) {
   return previewUrl;
 }
 
+function libraryAttachmentUrl(link, action) {
+  return apiUrl(`/api/library/${encodeURIComponent(link.asset.id)}/${action}?attachmentId=${encodeURIComponent(link.id)}`);
+}
+
 export function attachmentDownloadUrl(link) {
-  if (link.assetKind === "userLibraryObject") return apiUrl(`/api/library/${link.asset.id}/download`);
+  if (link.assetKind === "userLibraryObject") return libraryAttachmentUrl(link, "download");
   if (link.assetKind === "sourceObject") return apiUrl(`/api/source-objects/${link.asset.id}/download`);
   if (link.assetKind === "artifact") return apiUrl(`/api/artifacts/${link.asset.id}/download`);
   throw new Error(`unsupported attachment assetKind: ${link.assetKind}`);
@@ -17,7 +22,7 @@ export function attachmentDownloadUrl(link) {
 export function attachmentPreviewUrl(link) {
   if (officeFileType(link.displayName || link.asset?.displayName || "")) return officePreviewUrl(link.assetKind, link.asset.id);
   return link.assetKind === "userLibraryObject"
-    ? apiUrl(`/api/library/${link.asset.id}/preview`)
+    ? libraryAttachmentUrl(link, "preview")
     : attachmentDownloadUrl(link);
 }
 
@@ -29,5 +34,6 @@ export function attachmentCanPreview(link) {
   const contentType = link.contentType || link.asset?.contentType || "";
   return attachmentIsImage(link)
     || Boolean(officeFileType(link.displayName || link.asset?.displayName || ""))
-    || (link.assetKind === "userLibraryObject" && (contentType === "application/pdf" || contentType.startsWith("text/")));
+    || (link.assetKind === "userLibraryObject" && (contentType === "application/pdf" || contentType.startsWith("text/")
+      || codePreviewCanRender(link.displayName || link.asset?.displayName, contentType)));
 }

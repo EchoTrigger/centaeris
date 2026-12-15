@@ -7,7 +7,7 @@ import type { SyntaxRange } from "./highlight";
 const MermaidDiagram = lazy(() => import("./MermaidDiagram"));
 const noRanges: readonly SyntaxRange[] = [];
 
-function CodeText({ code, ranges }: { code: string; ranges: readonly SyntaxRange[] }) {
+export function CodeText({ code, ranges }: { code: string; ranges: readonly SyntaxRange[] }) {
   const query = useContext(TranscriptSearchQuery);
   return useMemo(() => {
     const matches: { from: number; to: number }[] = [];
@@ -46,28 +46,35 @@ function CopyCode({ code }: { code: string }) {
   </>;
 }
 
-export const CodeBlock = memo(function CodeBlock({ code, language, streaming }: { code: string; language: string; streaming: boolean }) {
-  const { t } = useTranslation();
-  const isMermaid = language.toLowerCase() === "mermaid";
-  const [showSource, setShowSource] = useState(false);
-  const [syntax, setSyntax] = useState<{ code: string; ranges: readonly SyntaxRange[] } | null>(null);
+export function useCodeSyntax(code: string, language: string | null) {
+  const [syntax, setSyntax] = useState<{ language: string; code: string; ranges: readonly SyntaxRange[] } | null>(null);
   useEffect(() => {
-    if (isMermaid && !showSource) return;
+    if (!language) return;
     let cancelled = false;
     void import("./highlight").then(module => module.highlightCode(code, language)).then(ranges => {
-      if (!cancelled) setSyntax({ code, ranges });
+      if (!cancelled) setSyntax({ code, language, ranges });
     }, () => { if (!cancelled) setSyntax(null); });
     return () => { cancelled = true; };
-  }, [code, isMermaid, language, showSource]);
-  const plainCode = <pre className="markdownCode"><code data-language={language}><CodeText code={code} ranges={syntax?.code === code ? syntax.ranges : noRanges} /></code></pre>;
+  }, [code, language]);
+  return syntax?.code === code && syntax.language === language ? syntax.ranges : noRanges;
+}
+
+export const CodeBlock = memo(function CodeBlock({ code, language, streaming, showToolbar = true }: { code: string; language: string; streaming: boolean; showToolbar?: boolean }) {
+  const { t } = useTranslation();
+  const isMermaid = showToolbar && language.toLowerCase() === "mermaid";
+  const [showSource, setShowSource] = useState(false);
+  const [toolbar, setToolbar] = useState<HTMLDivElement | null>(null);
+  const ranges = useCodeSyntax(code, isMermaid && !showSource ? null : language);
+  const plainCode = <pre className="markdownCode"><code data-language={language}><CodeText code={code} ranges={ranges} /></code></pre>;
+  if (!showToolbar) return plainCode;
   return <section className="markdownCodeBlock">
-    <div className="markdownCodeToolbar">
+    <div className="markdownCodeToolbar" ref={isMermaid ? setToolbar : undefined}>
       {isMermaid ? <div className="markdownCodeModes" aria-label={t("markdown.mermaidView")}>
         <button type="button" className="markdownCodeAction" aria-pressed={!showSource} onClick={() => setShowSource(false)}>{t("markdown.diagram")}</button>
         <button type="button" className="markdownCodeAction" aria-pressed={showSource} onClick={() => setShowSource(true)}>{t("markdown.source")}</button>
       </div> : <span className="markdownCodeLanguage">{language}</span>}
       <CopyCode code={code} />
     </div>
-    {isMermaid && !showSource ? <Suspense fallback={plainCode}><MermaidDiagram code={code} streaming={streaming} /></Suspense> : plainCode}
+    {isMermaid && !showSource ? <Suspense fallback={plainCode}><MermaidDiagram toolbar={toolbar} code={code} streaming={streaming} /></Suspense> : plainCode}
   </section>;
 });

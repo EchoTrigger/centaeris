@@ -6,9 +6,7 @@ import { elements, createJsxSubjectLoader } from "./jsxSubject.mjs";
 // Composition stays controlled by Web; mounted menu interactions are covered
 // separately in tests/components/frontend-controls.test.tsx.
 const pickers = `import { createElement } from ${JSON.stringify(import.meta.resolve("react"))};
-  export const thinkingModeLabels=t=>({low:t('appRoute.low'),high:t('appRoute.high')});
-  export const ModelPicker=props=>createElement('model-picker',props);
-  export const ThinkingPicker=props=>createElement('thinking-picker',props);`;
+  export const ModelPicker=props=>createElement('model-picker',props);`;
 const sourcePicker = 'export const ComposerSourceChips = () => null; export const ComposerAdd = () => null;';
 const load = createJsxSubjectLoader(new Map([
   ["../components/ModelSelectionPickers", pickers],
@@ -21,13 +19,13 @@ function subject(overrides = {}) {
 }
 const control = (tree, kind) => elements(tree, node => node.type === `${kind}-picker`)[0];
 
-test("ordinary Session model and effort pickers are controlled and never choose during render", () => {
+test("the combined model picker is controlled and never chooses during render", () => {
   const choices = [];
   const tree = subject({ onModelIdChange: id => choices.push(id), onThinkingModeChange: mode => choices.push(mode) });
   assert.deepEqual(choices, []);
   assert.equal(control(tree, "model").props.value, model.id);
   assert.equal(control(tree, "model").props.model, model);
-  assert.equal(control(tree, "thinking").props.value, "high");
+  assert.equal(control(tree, "model").props.thinkingMode, "high");
   assert.equal(elements(tree, node => node.type === "textarea")[0].props.value, "Retained draft");
 });
 
@@ -37,16 +35,14 @@ test("ordinary Session model and effort choices retain separate callbacks", () =
   control(tree, "model").props.onChange("model-next");
   assert.deepEqual(models, ["model-next"]);
   assert.deepEqual(efforts, []);
-  control(tree, "thinking").props.onChange("low");
+  control(tree, "model").props.onThinkingModeChange("low");
   assert.deepEqual(efforts, ["low"]);
 });
 
-test("ordinary Session sending and active-Run states retain existing picker restrictions", () => {
-  assert.equal(control(subject({ hasActiveAgentRun: true }), "thinking").props.disabled, true);
+test("model and effort remain configurable for a future turn while the current run is active", () => {
   assert.equal(Boolean(control(subject({ hasActiveAgentRun: true }), "model").props.disabled), false);
-  for (const kind of ["model", "thinking"]) assert.equal(control(subject({ sending: true }), kind).props.disabled, true);
+  assert.equal(control(subject({ sending: true }), "model").props.disabled, true);
   assert.equal(control(subject({ modelGroups: [], currentModel: undefined }), "model").props.disabled, true);
-  assert.equal(control(subject({ currentModel: { ...model, thinkingModes: [] } }), "thinking").props.disabled, true);
 });
 
 
@@ -70,8 +66,24 @@ test("a pending cancellation remains actionable with the existing compact contro
   assert.equal(elements(tree,node=>node.props?.role==="status").length,0);
 });
 
+test("the composer offers only the action for the current Run and draft", () => {
+  for (const isHome of [false, true]) {
+    for (const active of [false, true]) {
+      const actions = overrides => elements(subject({ isHome, draft: "  ", hasActiveAgentRun: active,
+        queueOnSubmit: active, ...overrides }), node => node.type === "button").map(node => node.props["aria-label"]);
+      const empty = active ? ["appRoute.stop"] : [];
+      const ready = active ? ["chatQueue.add"] : ["appRoute.send"];
+      assert.deepEqual(actions({}), empty);
+      assert.deepEqual(actions({ selectedSourceIds: ["library"] }), empty);
+      assert.deepEqual(actions({ draft: "Next" }), ready);
+      assert.deepEqual(actions({ pendingAttachments: [{ id: "file" }] }), ready);
+      assert.deepEqual(actions({ pendingUploadFiles: [new File(["x"], "file.txt")] }), ready);
+    }
+  }
+});
+
 test("send and draft remain actionable while validation or submission is pending", () => {
-  for (const state of [{draft:""}, {modelId:""}, {sending:true}, {loadingHistory:true}, {workspaceAvailable:false}]) {
+  for (const state of [{modelId:""}, {sending:true}, {loadingHistory:true}, {workspaceAvailable:false}]) {
     const tree=subject(state);
     const send=elements(tree,node=>node.type==="button" && node.props.type==="submit")[0];
     assert.equal(Boolean(send.props.disabled),false);

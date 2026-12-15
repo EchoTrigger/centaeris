@@ -87,9 +87,10 @@ def read_evidence(content: str, bound: BoundInput, representation, offset: int, 
     }
 
 
-def search_evidence(segment, bound: BoundInput, representation, score: int, *, full_window=False) -> dict:
+def search_evidence(segment, bound: BoundInput, representation, score: int, *, full_window=False,
+                    max_bytes=MAX_SEARCH_SNIPPET_BYTES) -> dict:
     canonical_text = segment.canonicalSpanText if segment.canonicalSpanText is not None else segment.boundedText
-    content = canonical_text if full_window else _bounded_utf8_prefix(canonical_text, MAX_SEARCH_SNIPPET_BYTES)
+    content = canonical_text if full_window else _bounded_utf8_prefix(canonical_text, max_bytes)
     locator = dict(segment.locator)
     locator["endByte"] = locator["startByte"] + len(content.encode("utf-8"))
     locator["endLine"] = locator["startLine"] + content.count("\n") - int(content.endswith("\n"))

@@ -3,6 +3,87 @@ use std::path::PathBuf;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
+#[test]
+fn catalog_routes_send_native_questions_only_to_their_configured_provider() {
+    for (provider, model, endpoint, key_name) in [
+        (
+            "typesafe.default",
+            "jev-1.14.0",
+            "https://api.typesafe.ai/v1/systemone",
+            "TYPESAFE_API_KEY",
+        ),
+        (
+            "opencode-go.default",
+            "jev-1.14",
+            "https://opencode.ai/inference/go/systemone/v1/systemone",
+            "OPENCODE_API_KEY",
+        ),
+        (
+            "command-code-goat.default",
+            "typesafe/jev-1.14.0",
+            "https://api.commandcode.ai/provider/v1/systemone",
+            "COMMAND_CODE_API_KEY",
+        ),
+    ] {
+        let env = BTreeMap::from([
+            ("CENTAERIS_TYPED_MODEL_PROVIDER", provider),
+            ("CENTAERIS_TYPED_MODEL_MODEL", model),
+            (key_name, "fixture-key"),
+        ]);
+        let config =
+            TypedModelConfig::from_settings(|name| env.get(name).map(|v| v.to_string())).unwrap();
+        let request = TypedModelRequest {
+            model: config.model,
+            state: json!({"query": "ledger"}),
+            questions: BTreeMap::from([(
+                "support".into(),
+                TypedQuestion::Noul {
+                    instructions: json!("Does the excerpt support the query?"),
+                    criteria: BTreeMap::from([
+                        ("true".into(), "yes".into()),
+                        ("false".into(), "no".into()),
+                    ]),
+                },
+            )]),
+        };
+        let wire = request
+            .http_request(&config.url, &config.key, "test")
+            .unwrap();
+        assert_eq!(wire.url, endpoint);
+        assert_eq!(wire.headers["Authorization"], "Bearer fixture-key");
+        let body: Value = serde_json::from_str(&wire.body_json).unwrap();
+        assert_eq!(body["model"], model);
+        assert_eq!(body["questions"]["support"]["type"], "noul");
+        assert!(body.get("messages").is_none());
+    }
+}
+
+#[test]
+fn catalog_routes_reject_mixed_credentials_and_wrong_models() {
+    let settings = BTreeMap::from([
+        ("CENTAERIS_TYPED_MODEL_PROVIDER", "typesafe.default"),
+        ("CENTAERIS_TYPED_MODEL_MODEL", "jev-1.14.0"),
+        ("COMMAND_CODE_API_KEY", "unrelated-secret"),
+    ]);
+    let load = |env: &BTreeMap<&str, &str>| {
+        TypedModelConfig::from_settings(|name| env.get(name).map(|v| v.to_string()))
+    };
+    assert!(matches!(load(&settings), Err(e) if e.code() == "typed_model_not_configured"));
+    for (name, value) in [
+        ("CENTAERIS_TYPED_MODEL_URL", "https://wrong.example.org/"),
+        ("CENTAERIS_TYPED_MODEL_KEY", "custom-secret"),
+        ("CENTAERIS_TYPED_MODEL_PROVIDER", "unknown.default"),
+        ("CENTAERIS_TYPED_MODEL_MODEL", "typesafe/jev-1.14.0"),
+    ] {
+        let mut env = settings.clone();
+        env.insert("TYPESAFE_API_KEY", "native-secret");
+        env.insert(name, value);
+        assert!(
+            matches!(load(&env), Err(e) if e.code() == "invalid_request" && !e.message().contains("secret"))
+        );
+    }
+}
+
 fn input(operation: &str) -> EvaluateTypedRequest {
     serde_json::from_value(json!({
         "operationId":operation,"sessionId":"session-typed","state":"{\"task\":\"inspect\"}",

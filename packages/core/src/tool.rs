@@ -8,6 +8,7 @@ pub mod limits;
 pub mod permission;
 mod policy;
 mod projection;
+pub mod task_plan;
 mod types;
 
 pub use catalog::{canonicalize_tool_name, list_tool_contracts, BUILTIN_TOOL_PROVIDER_ID};

@@ -28,8 +28,10 @@ class AuthorizationFlowTests(SimpleTestCase):
         return inputs.resolved_input_storage(self.run, "undeclared", self.digest)
 
     def test_valid_authorization_reaches_resource_scope_check(self):
-        with self.assertRaisesRegex(inputs.DeferredInputResolutionError, "asset_unavailable"):
-            self.resolve()
+        with patch.object(inputs.SessionAssetLink.objects, "select_related") as links:
+            links.return_value.get.side_effect = inputs.SessionAssetLink.DoesNotExist
+            with self.assertRaisesRegex(inputs.DeferredInputResolutionError, "asset_unavailable"):
+                self.resolve()
         self.resource_lookup.assert_called_once_with(self.run, "undeclared")
 
     def test_historical_grant_cannot_authorize_a_changed_network_snapshot(self):

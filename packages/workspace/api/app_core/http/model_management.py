@@ -21,6 +21,7 @@ from app_core.models import (
     ModelEndpointValidationError,
     ModelProvider,
     ProviderCredential,
+    model_endpoint_origin,
 )
 from app_core.runtime_client import request_model_catalog
 from app_core.workspace_resources import workspace_resource_admin
@@ -87,7 +88,7 @@ class CreateModelProviderRequest(StrictSchema):
     display_name: str
     api: str
     api_base: str
-    secret: str
+    secret: str = Field(repr=False, json_schema_extra={"writeOnly": True})
 
 
 class UpdateModelProviderRequest(StrictSchema):
@@ -95,10 +96,16 @@ class UpdateModelProviderRequest(StrictSchema):
     api: str = None
     api_base: str = Field(default=None)
     enabled: bool = None
+    secret: str = Field(default=None, repr=False, json_schema_extra={"writeOnly": True})
+    expected_api_base: str = Field(default=None)
 
 
-class RotateProviderCredentialRequest(StrictSchema):
-    secret: str
+class ProviderSecretRequest(StrictSchema):
+    secret: str = Field(repr=False, json_schema_extra={"writeOnly": True})
+
+
+class RotateProviderCredentialRequest(ProviderSecretRequest):
+    expected_api_base: str = Field(default=None)
 
 
 class CreateModelRequest(StrictSchema):
@@ -139,7 +146,7 @@ def list_model_provider_templates(request):
 def instantiate_model_provider_template(
     request,
     template_id: str,
-    payload: RotateProviderCredentialRequest,
+    payload: ProviderSecretRequest,
 ):
     templates, route_overrides = _catalog_templates()
     template = templates.get(template_id)
@@ -205,8 +212,9 @@ def create_model_provider(request, payload: CreateModelProviderRequest):
 @_model_resource_authority
 def update_model_provider(request, provider_id: str, payload: UpdateModelProviderRequest):
     try:
-        if not payload.model_fields_set:
+        if payload.model_fields_set <= {"expected_api_base"}:
             raise ValueError
+        secret = _validated_secret(payload.secret) if "secret" in payload.model_fields_set else None
         with transaction.atomic():
             provider = ModelProvider.objects.select_for_update().get(
                 id=provider_id,
@@ -215,17 +223,24 @@ def update_model_provider(request, provider_id: str, payload: UpdateModelProvide
             )
             if provider.template_id is not None and payload.model_fields_set != {"enabled"}:
                 return Status(400, {"error": "preset_model_provider_read_only"})
+            if payload.expected_api_base is not None and payload.expected_api_base != provider.apiBase:
+                return Status(409, {"error": "provider_address_changed"})
             old_route = (provider.api, provider.apiBase)
             if "display_name" in payload.model_fields_set:
                 provider.displayName = payload.display_name.strip()
             if "api" in payload.model_fields_set:
                 provider.api = payload.api.strip()
             if "api_base" in payload.model_fields_set:
-                provider.apiBase = payload.api_base.strip()
+                new_base = payload.api_base.strip()
+                if secret is None and model_endpoint_origin(new_base) != model_endpoint_origin(provider.apiBase):
+                    return Status(400, {"error": "provider_api_key_required"})
+                provider.apiBase = new_base
             if "enabled" in payload.model_fields_set:
                 provider.enabled = payload.enabled
             provider.save()
-            credential_for_provider(provider, lock=True)
+            credential = credential_for_provider(provider, lock=True)
+            if secret is not None:
+                _rotate_credential(credential, secret, request.user)
             if old_route != (provider.api, provider.apiBase):
                 _replace_provider_model_revisions(provider)
     except ModelProvider.DoesNotExist:
@@ -253,12 +268,9 @@ def rotate_model_provider_credential(
                 workspace=getattr(request, "resource_workspace", None),
                 archivedAt__isnull=True,
             )
-            credential = credential_for_provider(provider, lock=True)
-            credential.encryptedSecret = encrypt_credential_secret(secret)
-            credential.version += 1
-            credential.updatedBy = request.user
-            credential.save(update_fields=["encryptedSecret", "version", "updatedBy", "updatedAt"])
-            _record_credential_audit(credential, "rotated", request.user)
+            if payload.expected_api_base is not None and payload.expected_api_base != provider.apiBase:
+                return Status(409, {"error": "provider_address_changed"})
+            _rotate_credential(credential_for_provider(provider, lock=True), secret, request.user)
     except ModelProvider.DoesNotExist:
         return Status(404, {"error": "model_provider_not_found"})
     except ModelProviderError:
@@ -416,6 +428,14 @@ def test_model(request, model_id: str, payload: EmptyRequest | None = None):
         return _test_result(error=ModelProviderError(safe_model_error_reason(error)), started_at=started_at)
     _record_credential_audit(credential, "tested", request.user)
     return _test_result(http_status=http_status, started_at=started_at)
+
+
+def _rotate_credential(credential: ProviderCredential, secret: str, actor) -> None:
+    credential.encryptedSecret = encrypt_credential_secret(secret)
+    credential.version += 1
+    credential.updatedBy = actor
+    credential.save(update_fields=["encryptedSecret", "version", "updatedBy", "updatedAt"])
+    _record_credential_audit(credential, "rotated", actor)
 
 
 def _validated_secret(secret: str) -> str:

@@ -57,10 +57,10 @@ def note_revision_body_identity_is_enforced() -> bool:
 
 
 def content_source(owner, *, include_note_body=True) -> ContentSource | None:
-    if isinstance(owner, UserLibraryObject) and owner.objectKind == "note" and owner.noteHead_id:
+    if isinstance(owner, UserLibraryObject) and owner.objectKind in {"note", "file", "savedArtifact"} and owner.noteHead_id:
         revision = owner.noteHead
         if (revision.note_id != owner.id or revision.generation != owner.contentGeneration or revision.sha256 != owner.sha256
-                or revision.sizeBytes != owner.sizeBytes or revision.displayName != owner.displayName):
+                or revision.sizeBytes != owner.sizeBytes or (owner.objectKind == "note" and revision.displayName != owner.displayName)):
             raise ValueError("note_head_identity_mismatch")
         if not include_note_body:
             return None

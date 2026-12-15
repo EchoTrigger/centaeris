@@ -3,6 +3,8 @@ import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { configureApi } from "../../src/api";
+import { attachmentCanPreview, attachmentPreviewUrl, attachmentDownloadUrl } from "../../src/chat/attachments.mjs";
+import { readCitationDetail } from "../../src/chat/citationDetail";
 import { changeLanguage } from "../../src/i18n";
 import { TranscriptBlockList } from "../../src/chat/TranscriptBlockList";
 import { CitationLocationPicker } from "../../src/chat/CitationLocationPicker";
@@ -11,7 +13,7 @@ import type { TranscriptBlock } from "../../src/chat/transcriptContract";
 import { createTranscriptViewStore } from "../../src/chat/transcriptViewStore";
 
 vi.mock("../../src/chat/MarkdownContent", () => ({ MarkdownContent: ({ text }: { text: string }) => <p>{text}</p> }));
-vi.mock("../../src/chat/useTranscriptTurnMetadata", () => ({ useTranscriptTurnMetadata: () => new Map() }));
+vi.mock("../../src/chat/useTranscriptTurnMetadata", () => ({ useTranscriptTurnMetadata: () => ({ times: new Map() }) }));
 
 beforeEach(async () => {
   configureApi({ apiBaseUrl: "https://example.test" });
@@ -31,8 +33,26 @@ const runSnapshot = (sessionId: string, agentRunId: string, citations: ReturnTyp
 });
 
 const detailResponse = (row: ReturnType<typeof reference>, locator: CitationLocator) => Response.json({ citation: {
-  ...row, originLabel: "Operations", locator, previewUrl: `${row.sourceUrl}/preview`, downloadUrl: "/api/library/current/download",
+  ...row, originLabel: "Operations", locator, previewUrl: `${row.sourceUrl}/preview`, downloadUrl: `${row.sourceUrl}/download`,
 } });
+
+test("file previews and downloads keep the original attachment or citation identity", async () => {
+  const link = { id: "link:1", assetKind: "userLibraryObject", displayName: "data.json", contentType: "application/json",
+    asset: { id: "file" } };
+  expect(attachmentCanPreview(link)).toBe(true);
+  expect(attachmentPreviewUrl(link)).toBe("https://example.test/api/library/file/preview?attachmentId=link%3A1");
+  expect(attachmentDownloadUrl(link)).toBe("https://example.test/api/library/file/download?attachmentId=link%3A1");
+  const row = reference("pinned");
+  const signal = new AbortController().signal;
+  vi.stubGlobal("fetch", vi.fn(async () => detailResponse(row, { startLine: 1, endLine: 2 })));
+  expect((await readCitationDetail(row, signal, { includeDownload: true })).downloadUrl).toBe(`${row.sourceUrl}/download`);
+  for (const downloadUrl of ["/api/citations/another/download", "/api/library/current/download"]) {
+    vi.stubGlobal("fetch", vi.fn(async () => Response.json({ citation: {
+      ...row, originLabel: "Library", locator: { startLine: 1, endLine: 2 }, previewUrl: `${row.sourceUrl}/preview`, downloadUrl,
+    } })));
+    expect((await readCitationDetail(row, signal, { includeDownload: true })).downloadUrl).toBeUndefined();
+  }
+});
 
 function block(sequence: string, body: TranscriptBlock["body"], agentRunId: string | null = "run"): TranscriptBlock {
   return { blockId: sequence, blockRevision: "1", orderKey: { sourceSequence: sequence, ordinal: 0 }, body,

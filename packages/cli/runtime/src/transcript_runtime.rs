@@ -1115,7 +1115,7 @@ mod tests {
             .expect("load page after oversized record")
             .page;
         assert_eq!(page.blocks.len(), 1);
-        let TranscriptBlockBodyV1::UserText { content } = &page.blocks[0].body else {
+        let TranscriptBlockBodyV1::UserText { content, .. } = &page.blocks[0].body else {
             panic!("oversized fixture projects user text")
         };
         assert!(content.inline_content.is_none());

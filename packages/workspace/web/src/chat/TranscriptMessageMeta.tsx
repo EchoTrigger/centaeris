@@ -5,16 +5,16 @@ import type { TranscriptContentRef } from "./transcriptContract";
 import { loadTranscriptContentRange } from "./transcriptContentRanges";
 import "./transcript-message-meta.css";
 
-export function TranscriptMessageMeta({ text, reference, sessionId, projectionGeneration, observedAtMs, user = false, answer = false }: Readonly<{
+type CopySource = Readonly<{
   text: string | null;
-  reference: TranscriptContentRef | null;
-  sessionId: string | null;
-  projectionGeneration: string | null;
-  observedAtMs?: number;
-  user?: boolean;
+  reference?: TranscriptContentRef | null;
+  sessionId?: string | null;
+  projectionGeneration?: string | null;
   answer?: boolean;
-}>) {
-  const { t, i18n } = useTranslation();
+}>;
+
+export function TranscriptCopyAction({ text, reference, sessionId, projectionGeneration, answer = false }: CopySource) {
+  const { t } = useTranslation();
   const [result, setResult] = useState<"idle" | "copying" | "copied" | "failed">("idle");
   const controllerRef = useRef<AbortController | null>(null);
   const resetTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -24,9 +24,6 @@ export function TranscriptMessageMeta({ text, reference, sessionId, projectionGe
     if (resetTimerRef.current !== null) clearTimeout(resetTimerRef.current);
   }, []);
 
-  const timestamp = Number.isSafeInteger(observedAtMs) && Number(observedAtMs) >= 0
-    && Number(observedAtMs) <= 8_640_000_000_000_000 ? new Date(Number(observedAtMs)) : null;
-  const time = timestamp ? new Intl.DateTimeFormat(i18n.language, { hour: "2-digit", minute: "2-digit", hour12: false }).format(timestamp) : "";
   const label = answer ? t("agentRunRow.copyAnswer") : t("agentRunRow.copy");
 
   async function copy() {
@@ -63,12 +60,33 @@ export function TranscriptMessageMeta({ text, reference, sessionId, projectionGe
     }
   }
 
-  return <div className={`${user ? "workspaceUserMessageMeta" : "workspaceAssistantMessageMeta"} transcriptMessageMeta${result === "copied" ? " isCopied" : ""}${result === "failed" ? " isFailed" : ""}`}>
-    {timestamp ? <time dateTime={timestamp.toISOString()} title={new Intl.DateTimeFormat(i18n.language, { dateStyle: "medium", timeStyle: "short" }).format(timestamp)}>{time}</time> : null}
+  return <>
     <button type="button" onClick={() => void copy()} aria-label={label} title={label} aria-busy={result === "copying"} aria-disabled={result === "copying"}>
       {result === "copied" ? <Check aria-hidden="true" /> : <Copy aria-hidden="true" />}
     </button>
     {result === "copied" ? <span className="transcriptMessageCopyStatus" role="status">{t("transcriptBlockContent.copied")}</span> : null}
     {result === "failed" ? <span className="transcriptMessageCopyError" role="alert">{t("transcriptBlockContent.copyFailed")}</span> : null}
+  </>;
+}
+
+export function TranscriptMessageMeta({ observedAtMs, user = false, ...copySource }: CopySource & Readonly<{
+  observedAtMs?: number;
+  user?: boolean;
+}>) {
+  const { t, i18n } = useTranslation();
+  const [, refreshTime] = useState(0);
+  const timestamp = Number.isSafeInteger(observedAtMs) && Number(observedAtMs) >= 0
+    && Number(observedAtMs) <= 8_640_000_000_000_000 ? new Date(Number(observedAtMs)) : null;
+  const age = timestamp ? Date.now() - timestamp.getTime() : Infinity;
+  const recent = user && age >= 0 && age < 60_000;
+  useEffect(() => {
+    if (!recent) return;
+    const timer = setTimeout(() => refreshTime(value => value + 1), 60_000 - age);
+    return () => clearTimeout(timer);
+  }, [age, recent]);
+  const time = timestamp && new Intl.DateTimeFormat(i18n.language, { hour: "2-digit", minute: "2-digit", hour12: false }).format(timestamp);
+  return <div className={`${user ? "workspaceUserMessageMeta" : "workspaceAssistantMessageMeta"} transcriptMessageMeta`}>
+    {timestamp ? <time dateTime={timestamp.toISOString()} title={new Intl.DateTimeFormat(i18n.language, { dateStyle: "medium", timeStyle: "short" }).format(timestamp)}>{recent ? t("transcriptBlockContent.justNow") : time}</time> : null}
+    {copySource.text || copySource.reference ? <TranscriptCopyAction {...copySource} /> : null}
   </div>;
 }

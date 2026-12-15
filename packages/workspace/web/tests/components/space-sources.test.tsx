@@ -32,6 +32,14 @@ function openCatalog(query = "", role = "owner") {
 beforeEach(async () => { await i18n.changeLanguage("en"); });
 afterEach(() => { cleanup(); vi.useRealTimers(); vi.resetAllMocks(); });
 
+test("shared libraries show the library name and access level", async () => {
+  request.mockResolvedValue({ sources: [{ ...source, status: "ready" }] });
+  openCatalog();
+  const list = within(await screen.findByRole("table", { name: "Shared libraries" }));
+  expect(list.getAllByRole("columnheader").map(header => header.textContent)).toEqual(["Name", "Access"]);
+  expect(list.getAllByRole("cell").map(cell => cell.textContent)).toEqual(["Policies", i18n.t("space.access.control")]);
+});
+
 test("an owner creates an uploaded source and opens it without granting access automatically", async () => {
   const user = userEvent.setup();
   let created = false;
@@ -217,7 +225,8 @@ test("grants one group access, retains a rejected Word selection, and reads the 
 
   await user.click(screen.getByRole("button", { name: "Retry upload" }));
   await screen.findByText("Upload accepted for 2 files. See their index status below.");
-  expect(screen.getByText("Available to select in Agent")).toBeTruthy();
+  expect(screen.getByRole("heading", { name: "Library files" })).toBeTruthy();
+  expect(screen.queryByText("Available to select in Agent")).toBeNull();
   expect(screen.queryByRole("list", { name: "Files to upload" })).toBeNull();
   const appendixRow = (await screen.findByRole("link", { name: "Appendix.doc" })).closest<HTMLElement>("[role=row]")!;
   const currentRow = screen.getByRole("link", { name: wordPath }).closest<HTMLElement>("[role=row]")!;

@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, realpath, rm } from "node:fs/promises";
+import { mkdtemp, realpath, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { dirname, basename, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createServer } from "vite";
@@ -8,10 +9,9 @@ import { runBrowser, waitFor } from "./browserHarness.mjs";
 
 async function fixture(inspect) {
   const root = fileURLToPath(new URL("../..", import.meta.url));
-  const profiles = join(root, "../../.local");
-  await mkdir(profiles, { recursive: true });
+  const profiles = tmpdir();
   const profile = await mkdtemp(join(profiles, "note-browser-"));
-  const server = await createServer({ root, server: { port: 0, host: "127.0.0.1" } });
+  const server = await createServer({ root, server: { port: 0, host: "127.0.0.1", strictPort: false } });
   try {
     await server.listen();
     await runBrowser(`${server.resolvedUrls.local[0]}tests/browser/library-notes.html`, { width: 360 }, profile,
@@ -71,5 +71,35 @@ test("quota failure blocks navigation until explicit choice or successful local 
     await send("Storage.overrideQuotaForOrigin", { origin });
     await evaluate('window.fixtureNavigate("/w/fixture/library/other-note")');
     await waitFor(() => evaluate('document.querySelector("textarea")?.value === "Other body"'), "safe navigation after draft persistence");
+  });
+});
+
+test("personal files keep undo across autosave and Markdown preview, and reset on switch", async () => {
+  await fixture(async ({ evaluate, send }) => {
+    await waitFor(() => evaluate('Boolean(document.querySelector("textarea"))'), "note editor");
+    await evaluate('window.fixtureNavigate("/w/fixture/library/fixture-file-txt")');
+    await waitFor(() => evaluate('document.querySelector("textarea")?.value === "# Example"'), "personal text");
+    await evaluate('document.querySelector("textarea").select()');
+    await send("Input.insertText", { text: "中文修改" });
+    await waitFor(() => evaluate('JSON.parse(sessionStorage.getItem("fixture-file-txt"))?.text === "中文修改"'), "automatic file save");
+    const click = name => evaluate('document.querySelector("button[aria-label=' + name + ']").click()');
+    await click("Undo");
+    assert.equal(await evaluate('document.querySelector("textarea").value'), "# Example");
+    await click("Redo");
+    assert.equal(await evaluate('document.querySelector("textarea").value'), "中文修改");
+    await evaluate('window.fixtureNavigate("/w/fixture/library/fixture-file-md")');
+    await waitFor(() => evaluate('document.querySelector("h1")?.textContent === "Example"'), "rendered Markdown");
+    await click("Edit");
+    assert.equal(await evaluate('document.querySelector("button[aria-label=Undo]").disabled'), true);
+    await evaluate('document.querySelector("textarea").select()');
+    await send("Input.insertText", { text: "# 修改" });
+    await click("Preview");
+    await waitFor(() => evaluate('document.querySelector("h1")?.textContent === "修改"'), "preview of draft");
+    await click("Edit");
+    await click("Undo");
+    assert.equal(await evaluate('document.querySelector("textarea").value'), "# Example");
+    await evaluate('window.fixtureNavigate("/w/fixture/library/fixture-file-log")');
+    await waitFor(() => evaluate('document.body.textContent.includes("example.log") && !document.querySelector("textarea")'), "binary fallback");
+    assert.equal(await evaluate('Boolean(document.querySelector("button[aria-label=Undo]"))'), false);
   });
 });

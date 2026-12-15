@@ -14,10 +14,10 @@ from django.db import transaction
 from .assets import delete_stored_object, register_derived_resource
 from .material_contract import KnowledgeError, sha256_bytes
 from .material_identity import MAX_OUTPUT_BYTES, require_representation_input
-from .material_search_index import mark_search_chunks_published
+from .material_search_index import mark_search_chunks_published, store_search_segments
 from .material_segments import build_search_segments
 from .material_storage import read_stored, store_stream
-from .models import DerivedRepresentation, KnowledgeSegment, ProcessingSpecification
+from .models import DerivedRepresentation, ProcessingSpecification
 from .runtime_contract import require_sha256
 
 
@@ -147,9 +147,7 @@ def commit_bound_material(bound, specification, spec_digest, commit, stream, *, 
                 workbookPreviewSha256=commit.workbook_sha256 or "",
                 manifest=manifest,
             )
-            KnowledgeSegment.objects.bulk_create(
-                [KnowledgeSegment(representation=representation, **segment) for segment in segments]
-            )
+            store_search_segments(representation, segments)
             register_derived_resource(bound.owner, "storageObject", canonical_key)
             if preview_key:
                 register_derived_resource(bound.owner, "storageObject", preview_key)

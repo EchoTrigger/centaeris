@@ -31,7 +31,7 @@ test("real process content remains expandable without hiding the final response"
   vi.stubGlobal("matchMedia", () => ({ matches: true }));
   const user = userEvent.setup();
   render(<WorkProgress hasProcess running={false} finalStarted response={<p>Final answer</p>}><p>Process details</p></WorkProgress>);
-  const toggle = screen.getByRole("button", { name: "workProgress.worked" });
+  const toggle = screen.getByRole("button", { name: "Worked" });
   expect(screen.queryByText("Process details")).toBeNull();
   await user.click(toggle);
   expect(screen.getByText("Process details")).toBeTruthy();
@@ -48,20 +48,20 @@ test("activity moves below output while its work clock remains uninterrupted", a
     return <><WorkProgress hasProcess={false} {...props} running={running} completedAtMs={running ? undefined : 14000} /><p>Latest output</p>{running ? <TranscriptActivity activity={activity} /> : null}</>;
   }
   const { container, rerender } = render(<View activity="thinking" />);
-  expect(screen.getByRole("status").textContent).toBe("transcriptActivity.thinking");
-  expect(screen.getByText("workProgress.working workProgress.seconds:9")).toBeTruthy();
+  expect(screen.getByRole("status", { name: "Thinking" }).textContent).toBe("");
+  expect(screen.getByText("Working 9s")).toBeTruthy();
   await act(async () => { vi.advanceTimersByTime(2000); });
   rerender(<View activity="working" />);
-  expect(screen.getByText("workProgress.working workProgress.seconds:11")).toBeTruthy();
-  expect(screen.getByRole("status").textContent).toBe("transcriptActivity.working");
+  expect(screen.getByText("Working 11s")).toBeTruthy();
+  expect(screen.getByRole("status", { name: "Working" }).textContent).toBe("");
   await act(async () => { vi.advanceTimersByTime(2000); });
   rerender(<View activity="waitingInput" />);
-  expect(screen.getByText("workProgress.working workProgress.seconds:13")).toBeTruthy();
+  expect(screen.getByText("Working 13s")).toBeTruthy();
   expect(screen.getByRole("status").textContent).toBe("transcriptActivity.waitingInput");
   expect(container.lastElementChild).toBe(screen.getByRole("status"));
   rerender(<View activity="thinking" running={false} />);
   expect(screen.queryByRole("status")).toBeNull();
-  expect(screen.getByText("workProgress.worked workProgress.seconds:13")).toBeTruthy();
+  expect(screen.getByText("Worked 13s")).toBeTruthy();
 });
 
 test("delayed completion keeps the elapsed seconds already shown while history uses its recorded duration", async () => {
@@ -69,32 +69,28 @@ test("delayed completion keeps the elapsed seconds already shown while history u
   vi.stubGlobal("matchMedia", () => ({ matches: true }));
   const { rerender, unmount } = render(<WorkProgress hasProcess={false} running finalStarted={false} startedAtMs={1000} />);
   await act(async () => { vi.advanceTimersByTime(3000); });
-  expect(screen.getByText("workProgress.working workProgress.seconds:12")).toBeTruthy();
+  expect(screen.getByText("Working 12s")).toBeTruthy();
   rerender(<WorkProgress hasProcess={false} running={false} finalStarted startedAtMs={1000} completedAtMs={11000} />);
-  expect(screen.getByText("workProgress.worked workProgress.seconds:12")).toBeTruthy();
+  expect(screen.getByText("Worked 12s")).toBeTruthy();
   await act(async () => { vi.advanceTimersByTime(5000); });
-  expect(screen.getByText("workProgress.worked workProgress.seconds:12")).toBeTruthy();
+  expect(screen.getByText("Worked 12s")).toBeTruthy();
   unmount();
   render(<WorkProgress hasProcess={false} running={false} finalStarted startedAtMs={1000} completedAtMs={11000} />);
-  expect(screen.getByText("workProgress.worked workProgress.seconds:10")).toBeTruthy();
+  expect(screen.getByText("Worked 10s")).toBeTruthy();
 });
 
-test.each(["failed", "cancelled", "completed"] as const)("%s submissions retain the original message and elapsed time without adding notices or actions", async (status) => {
+test.each(["failed", "cancelled", "completed"] as const)("%s submissions retain the original message and retire the running clock", async (status) => {
   vi.useFakeTimers(); vi.setSystemTime(10000);
   vi.stubGlobal("ResizeObserver", class { observe() {} disconnect() {} });
   const store = createTranscriptViewStore();
   const pending = { text: "Retain the exact uncommitted input", sessionId: null, agentRunId: "run", startedAtMs: 1000 };
   const props = { store, sessionId: null, loadingHistory: false, loadingOlderHistory: false, onLoadOlderHistory: async () => {} };
-  const { container, rerender } = render(<TranscriptBlockList {...props} pendingUserMessage={pending} running />);
-  expect(container.textContent).toContain("workProgress.working");
+  const { rerender } = render(<TranscriptBlockList {...props} pendingUserMessage={pending} running />);
+  expect(screen.getByRole("status", { name: "Working" }).textContent).toBe("9s");
   await act(async () => { vi.advanceTimersByTime(2000); });
+  expect(screen.getByRole("status").textContent).toContain("11s");
   rerender(<TranscriptBlockList {...props} pendingUserMessage={{ ...pending, status, completedAtMs: 12000 }} />);
   expect(screen.queryByRole("status")).toBeNull();
   expect(screen.queryByRole("button", { name: "agentChat.retry" })).toBeNull();
-  expect(container.textContent).toContain(pending.text);
-  expect(container.textContent).not.toContain("workProgress.working");
-  const completed = container.querySelector(".workProgressHeader")!.textContent;
-  expect(completed).toContain("workProgress.seconds:11");
-  await act(async () => { vi.advanceTimersByTime(5000); });
-  expect(container.querySelector(".workProgressHeader")!.textContent).toBe(completed);
+  expect(screen.getByText(pending.text)).toBeTruthy();
 });

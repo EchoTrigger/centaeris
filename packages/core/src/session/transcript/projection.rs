@@ -619,6 +619,7 @@ impl TranscriptProjectorV1 {
                     presentation: Some(presentation.clone()),
                     order_key,
                     body: TranscriptBlockBodyV1::UserText {
+                        attachment_refs: attachment_refs(payload)?,
                         content: text_content(event, "text", text, 1),
                     },
                 })
@@ -781,6 +782,7 @@ impl TranscriptProjectorV1 {
                 order_key,
                 body: TranscriptBlockBodyV1::Notice {
                     notice_type: payload_string(payload, "stage")?,
+                    attachment_refs: Vec::new(),
                     content: text_content(event, "message", payload_string(payload, "message")?, 1),
                     status: TranscriptBlockStatusV1::Running,
                 },
@@ -792,7 +794,13 @@ impl TranscriptProjectorV1 {
                 order_key,
                 body: TranscriptBlockBodyV1::Notice {
                     notice_type: "turn_supplement".to_string(),
-                    content: text_content(event, "message", payload_string(payload, "message")?, 1),
+                    attachment_refs: attachment_refs(payload)?,
+                    content: text_content(
+                        event,
+                        "message",
+                        payload_string_allow_empty(payload, "message")?,
+                        1,
+                    ),
                     status: TranscriptBlockStatusV1::Completed,
                 },
             }),
@@ -806,6 +814,7 @@ impl TranscriptProjectorV1 {
                 order_key,
                 body: TranscriptBlockBodyV1::Notice {
                     notice_type: "run_boundary".into(),
+                    attachment_refs: Vec::new(),
                     content: match payload.get("message").and_then(|value| value.as_str()) {
                         _ if event.event_type == SessionRecordType::AgentRunInterrupted
                             && payload.get("reasonType").and_then(|value| value.as_str())
@@ -916,6 +925,23 @@ fn bounded_text(
             }),
         )
     }
+}
+
+fn attachment_refs(
+    payload: &serde_json::Map<String, serde_json::Value>,
+) -> Result<Vec<String>, String> {
+    payload
+        .get("attachments")
+        .and_then(|items| items.as_array())
+        .into_iter()
+        .flatten()
+        .map(|item| {
+            item.get("inputRef")
+                .and_then(|id| id.as_str())
+                .map(str::to_owned)
+                .ok_or_else(|| "missing transcript attachment inputRef".to_string())
+        })
+        .collect()
 }
 
 fn payload_string(

@@ -4,7 +4,8 @@ import { flushSync } from "react-dom";
 import "../../src/globals.css";
 import { i18n } from "../../src/i18n";
 import { configureApi } from "../../src/api";
-import { TranscriptBlockRow } from "../../src/chat/TranscriptBlockContent";
+import { TranscriptToolOperationRegistry } from "../../src/chat/transcriptToolOperations";
+import { TranscriptBlockRow, TranscriptToolGroupCard } from "../../src/chat/TranscriptBlockContent";
 import { createTranscriptViewStore } from "../../src/chat/transcriptViewStore";
 import { clearTranscriptContentRangeCache } from "../../src/chat/transcriptContentRanges";
 import type { TranscriptBlock } from "../../src/chat/transcriptContract";
@@ -33,7 +34,9 @@ Object.defineProperty(navigator, "clipboard", { configurable: true, value: {
 const requests: { url: URL; signal: AbortSignal; resolve(value: Response): void }[] = [];
 window.fetch = ((input: RequestInfo | URL, options?: RequestInit) => {
   const url = new URL(String(input), location.href);
-  if (!url.pathname.endsWith("/transcript/content")) throw new Error(`Unexpected request: ${url.pathname}`);
+  if (!url.pathname.endsWith("/transcript/content") && !url.pathname.endsWith("/presentation/operation")) {
+    throw new Error(`Unexpected request: ${url.pathname}`);
+  }
   return new Promise<Response>((resolve, reject) => {
     const signal = options?.signal as AbortSignal;
     signal.addEventListener("abort", () => reject(new DOMException("Aborted", "AbortError")), { once: true });
@@ -76,8 +79,57 @@ function resolve(index: number, failure = false) {
     projectionGeneration: "generation-1", refId: reference.refId, revision: "1", byteLength: reference.byteLength,
     startOffset: start, endOffset: String(end), content, hasMore: end < Number(reference.byteLength) }));
 }
+const write = { toolName: "write", callId: "write", resultState: "successWithOutput", status: "ok",
+  path: "workspace/notes.txt", added: 101, removed: 0 };
+const result = { kind: "result" as const, toolName: write.toolName, callId: write.callId, resultState: write.resultState,
+  sourceEventId: "write-event", previewTruncated: false, normalizedInput: null };
 Object.assign(window, { messageActionsFixture: {
+  change() {
+    const operations = new TranscriptToolOperationRegistry();
+    store.openTail(page([block("write", 1, {
+      kind: "tool", callId: write.callId, toolName: write.toolName, summary: "write", status: "completed",
+      summaryRef: null, outputRef: null,
+    })]));
+    operations.applyPresentationDetail({ ...result, operations: [{ ...write, diffDeferred: true, created: true }] });
+    flushSync(() => root.render(<TranscriptToolGroupCard key="change" store={store} blockIds={["write"]}
+      reveal toolOperations={operations} />));
+  },
+  resolveChange() {
+    const diffPreview = "--- /dev/null\n+++ workspace/notes.txt\n@@ -0,0 +1,101 @@\n"
+      + "+a long line for the change preview\n".repeat(100) + "+last line\n";
+    requests.at(-1)!.resolve(Response.json({ ...result, operations: [{ ...write, diffPreview }] }));
+  },
+  activity(state: "initial" | "reading" | "thinking" | "done") {
+    const operations = new TranscriptToolOperationRegistry();
+    const file = "workspace/" + "LongFilename".repeat(12) + ".tsx";
+    const reading = state === "reading";
+    const blocks = state === "initial" ? [] : [block("read", 1, {
+      kind: "tool", callId: "call", toolName: "read", summary: "read", status: reading ? "running" : "completed",
+      summaryRef: null, outputRef: null,
+    })];
+    store.openTail(page(blocks));
+    operations.applyPresentationDetail({ kind: "call", callId: "call", toolName: "read", normalizedInput: { path: file },
+      resultState: null, operations: [], previewTruncated: false, sourceEventId: "call-event" });
+    if (!reading) operations.applyPresentationDetail({ kind: "result", callId: "call", toolName: "read", normalizedInput: null,
+      resultState: "successWithOutput", previewTruncated: false, sourceEventId: "result-event",
+      operations: [{ callId: "call", toolName: "read", status: "completed", resultState: "successWithOutput",
+        path: file, startLine: 7, endLine: 9, totalLines: 10 }] });
+    flushSync(() => root.render(<TranscriptToolGroupCard store={store} blockIds={blocks.map(item => item.blockId)}
+      active={state !== "done"} activity={state === "thinking" ? "thinking" : "working"}
+      startedAtMs={Date.now() - 65000} toolOperations={operations} />));
+  },
   ready: true, row, copied, requests, rawReference, parts, resolve,
+  messages() {
+    store.openTail(page([
+      block("timed", 1, { kind: "userText", content: inline("Hi") }),
+      block("untimed", 2, { kind: "userText", content: inline("Hi") }, null),
+      block("attachment", 3, { kind: "userText", content: inline(""), attachmentRefs: ["link-1"] }, null),
+      block("lengthy", 4, { kind: "userText", content: inline("example".repeat(50)) }),
+    ]));
+    flushSync(() => root.render(<StrictMode>{store.getListSnapshot().blockIds.map(id =>
+      <TranscriptBlockRow key={id} store={store} blockId={id}
+        userAttachments={id === "attachment" ? <span>notes.txt</span> : null} />)}</StrictMode>));
+  },
   clipboardFailure(value: boolean) { clipboardError = value; },
   completeRunning() {
     const next = { ...initial[4], blockRevision: "2", body: { kind: "assistantText", content: inline("流式完成 **完整回答**"), status: "completed" } };

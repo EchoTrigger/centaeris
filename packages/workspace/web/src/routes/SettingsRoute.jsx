@@ -229,10 +229,6 @@ export default function SettingsPage() {
       : section === "groups" ? <WorkspaceGroupsRoute embedded />
         : section === "models" ? <ModelSettings key={workspace.id} workspace={workspace} onModelsChanged={() => chat?.onModelsChanged?.()} />
           : <GeneralSettings />;
-  const content = section === "models" ? <div className="workspaceSettingsFeature">
-    <header><h1>{selected.title}</h1></header>
-    <div>{body}</div>
-  </div> : body;
   return (
     <div className="workspaceSettingsPage">
       <aside className="workspaceSettingsNav">
@@ -274,7 +270,7 @@ export default function SettingsPage() {
       </aside>
       <main className="workspaceSettingsContent" aria-label={docTopic ? t(`developer.doc.${docTopic}.title`) : selected.title}
         ref={focusSettingsContent} tabIndex={-1} key={docTopic || section}>
-        <div className="workspaceSettingsScroll">{content}</div>
+        <div className="workspaceSettingsScroll">{body}</div>
       </main>
     </div>
   );

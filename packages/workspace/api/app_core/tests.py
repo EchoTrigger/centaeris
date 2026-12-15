@@ -40,6 +40,7 @@ from .model_adapter import (
     ModelProviderError,
     encrypt_credential_secret,
     fake_model_response,
+    resolve_model_secret,
     stream_model_async,
 )
 from .model_adapter.openai_completions import (
@@ -1668,7 +1669,7 @@ class ApiVerticalSliceTests(TransactionTestCase):
             },
         )
         supplement.assert_called_once_with(
-            agent_run, "supplement-1", "check the cancellation edge"
+            agent_run, "supplement-1", "check the cancellation edge", []
         )
 
         with patch("app_core.http.workspaces.request_agent_run_supplement") as rejected:
@@ -3548,6 +3549,7 @@ class ApiVerticalSliceTests(TransactionTestCase):
         append_started(run)
         authorization = create_agent_run_authorization(run)
         supplement = {"supplementId": "refresh-steer", "sequence": 1, "message": "直接给结果",
+            "attachments": [{"inputRef": "image-one", "displayName": "one.png", "contentType": "image/png"}],
             "createdAtMs": 3, "claimToken": None, "claimLeaseOwner": None}
         with connection.cursor() as cursor:
             cursor.execute("INSERT INTO runtime.runtime_turn_supplement_queues VALUES("
@@ -3566,7 +3568,8 @@ class ApiVerticalSliceTests(TransactionTestCase):
             {
                 "schema": "workspace.transcript.active_agent_run.v1",
                 "sessionId": session.id,
-                "pendingSupplements": [{"supplementId": "refresh-steer", "message": "直接给结果"}],
+                "pendingSupplements": [{"supplementId": "refresh-steer", "message": "直接给结果",
+                                        "attachmentRefs": ["image-one"]}],
                 "agentRun": {
                     "agentRunId": run.id,
                     "status": "running",
@@ -4906,6 +4909,7 @@ class ModelAdminAcceptanceTests(ModelAdminFixture, TestCase):
             modelName="banana-code",
             isCurrent=True,
         )
+        self.assertEqual(resolve_model_secret(preset_model), "test-provider-secret")
         preset_delete = self.client.delete(f"{self.resource_base}/models/{preset_model.id}")
         self.assertEqual(preset_delete.status_code, 400)
         self.assertEqual(
@@ -5643,7 +5647,7 @@ class RuntimeJobProjectionTests(TestCase):
             )
 
 
-class WorkspaceAssetAcceptanceTests(TestCase):
+class WorkspaceAssetFixture:
     def setUp(self):
         self.admin = User.objects.create_user(
             username="admin@example.com",
@@ -5732,6 +5736,8 @@ class WorkspaceAssetAcceptanceTests(TestCase):
             **captured_input_fields(self.allowedObject),
         )
 
+
+class WorkspaceAssetAcceptanceTests(WorkspaceAssetFixture, TestCase):
     def test_knowledge_processor_device_identity_is_exact(self):
         specification = {
             "schema": "knowledge.processing_specification.v1",
@@ -6100,6 +6106,7 @@ class WorkspaceAssetAcceptanceTests(TestCase):
             owner=self.member,
             displayName="个人依据.txt",
             objectKind="file",
+            contentGeneration=1,
             contentType="text/plain",
             sizeBytes=sizeBytes,
             sha256=sha256,
@@ -8164,6 +8171,11 @@ class WorkspaceAssetAcceptanceTests(TestCase):
         with self.assertRaises(CredentialRejected):
             verify_credential(token)
 
+
+class WorkspaceMaterialTransportTests(WorkspaceAssetFixture, TransactionTestCase):
+    serialized_rollback = True
+
+    # The MCP search worker uses a separate connection and must see committed fixtures.
     def test_platform_commit_read_and_search_use_one_derived_representation(self):
         link = self.prepare_allowed_source_input(b"policy source")
         agent_run = AgentRun.objects.create(

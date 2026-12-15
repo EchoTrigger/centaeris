@@ -4,6 +4,7 @@ use crate::session::host_event_input::{host_event_origin, HostEventInput};
 use crate::session::turn_input::*;
 
 mod recovery_tests;
+mod task_plan_tests;
 
 struct IntakeModelClient {
     requests: Mutex<Vec<ModelClientRequest>>,
