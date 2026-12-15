@@ -39,14 +39,14 @@ def validate_save(save_id, display_name, markdown):
     return display_name, body
 
 
-def _replay(owner, save_id, digest):
+def _replay(owner, save_id, digest, *, object_kind="note"):
     receipt = LibraryNoteSaveReceipt.objects.filter(owner=owner, saveId=save_id).first()
     if receipt is None:
         return None
     if receipt.requestDigest != digest:
         raise NoteSaveError("note_save_id_conflict")
     if not UserLibraryObject.objects.filter(pk=receipt.noteId, owner=owner, status="ready",
-                                           objectKind="note", purgedAt__isnull=True).exists():
+                                           objectKind=object_kind, purgedAt__isnull=True).exists():
         raise NoteSaveError("library_note_not_found", 404)
     return receipt.resultMetadata
 

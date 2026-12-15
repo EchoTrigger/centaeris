@@ -153,6 +153,11 @@
 .libraryFileView .libraryPreviewMain { min-height:0; height:auto; }
 .libraryFileView .libraryPreviewHeader { padding:0; gap:12px; flex-wrap:wrap; margin-bottom:24px; }
 .libraryFileView .libraryPreviewActions { margin-inline-start:auto; }
+.libraryPreviewActions > small { color:var(--process-text); font-size:12px; }
+.libraryPreviewActions :is(a,button) { border-radius:6px; }
+.libraryPreviewActions :is(a,button:enabled):hover { background:var(--surface-variant); }
+.libraryNoteEditor > [hidden] { display:none; }
+.libraryNoteEditor .libraryMarkdownPreview { padding:0 0 80px; min-height:0; }
 .libraryFileTitle { flex:1; min-width:0; overflow-wrap:anywhere; font-size:20px; }
 .libraryFileTitle strong { font-weight:500; }
 .libraryFileView .libraryPreviewBody { min-height:400px; padding:0; }

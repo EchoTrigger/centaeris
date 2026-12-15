@@ -19,6 +19,24 @@ window.fetch = async (input, options = {}) => {
   if (url.pathname === "/api/csrf") return json({ csrfToken: "fixture" });
   if (url.pathname === "/api/library") return json({ objects: [] });
   if (url.pathname.includes("/other-note")) return json({ object: { ...initial, id: "other-note", displayName: "Other note" }, markdown: "Other body" });
+  if (url.pathname.startsWith("/api/library/fixture-file")) {
+    const id = url.pathname.split("/")[3];
+    const ext = id.split("-").pop();
+    const file = JSON.parse(sessionStorage.getItem(id) || JSON.stringify({
+      object: { ...initial, id, objectKind: "file", displayName: "example." + ext, sizeBytes: 20,
+        contentType: ext === "md" ? "text/markdown" : "text/plain" },
+      text: "# Example",
+    }));
+    if (!url.pathname.endsWith("/text")) return json({ object: file.object });
+    if (ext === "log") return new Response(JSON.stringify({ error: "library_text_unsupported" }), { status: 415 });
+    if (options.method !== "PUT") return json(file);
+    const body = JSON.parse(String(options.body));
+    if (body.baseGeneration !== file.object.contentGeneration) return new Response(JSON.stringify({ error: "note_generation_conflict" }), { status: 409 });
+    file.text = body.text;
+    file.object.contentGeneration++;
+    sessionStorage.setItem(id, JSON.stringify(file));
+    return json({ object: file.object, saveId: body.saveId, appliedGeneration: file.object.contentGeneration });
+  }
   if (options.method === "PUT") {
     if (sessionStorage.getItem("fixture.offline") === "1") throw new TypeError("offline");
     const body = JSON.parse(String(options.body));

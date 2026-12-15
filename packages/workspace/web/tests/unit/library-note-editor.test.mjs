@@ -9,6 +9,8 @@ const url = source => `data:text/javascript;base64,${Buffer.from(source).toStrin
 const load = subjectLoader({ extraOverrides: [
   ["../i18n", url('export const t=key=>key; export const useTranslation=()=>({t}); export const i18n={language:"en"};')],
   ["react-router", url(`import {context} from ${JSON.stringify(harness)}; export const useBlocker=()=>context.blocker; export const useNavigate=()=>context.navigate; export const useLocation=()=>context.location; export const useOutletContext=()=>null; export const Link=()=>null; export const useParams=()=>({libraryObjectId:context.noteId}); export const useRouteLoaderData=id=>id==="authenticated"?{user:context.user}:{workspace:context.workspace}; export const useSearchParams=()=>[new URLSearchParams(context.location.search)];`)],
+  ["../library/LibraryTextEditor", url('export const LibraryHistoryButtons=()=>null; export const LibraryTextEditor="text-editor";')],
+  ["../chat/MarkdownContent", url('export const MarkdownContent="markdown-preview";')],
   ["../components/SpreadsheetPreview", url("export default ()=>null;")],
   ["./SpaceMaterialView", url("export const SpaceMaterialView=()=>null;")],
 ] });
@@ -32,7 +34,7 @@ function fixture() {
 async function settled(subject) {
   for (let i = 0; i < 12; i++) { await subject.settle(); await new Promise(resolve => setImmediate(resolve)); }
 }
-const editor = subject => nodes(subject.tree, n => n.type === "textarea" && !n.props.readOnly)[0];
+const editor = subject => nodes(subject.tree, n => n.type === "text-editor")[0];
 const saveStatus = subject => nodes(subject.tree, node => node.type === "span" && node.props.role === "status")[0].props.children;
 async function seedRecovery(f, document, baseGeneration = 1) {
   const userId = f.env.user.id;
@@ -80,7 +82,7 @@ test("title is independent and opening preserves the entire Markdown body", asyn
 test("failed save retry sends the draft again and never reloads it over local edits", async () => {
   const f = fixture();
   await settled(f.subject);
-  editor(f.subject).props.onChange({ target: { value: "local changes" } });
+  editor(f.subject).props.onChange("local changes");
   await f.subject.settle();
   const save = button(f.subject.tree, "libraryObjectRoute.saveNow");
   if (save) save.props.onClick();
@@ -108,7 +110,7 @@ test("switching notes isolates a late save response from the new editor", async 
     return request(path, options);
   };
   await settled(f.subject);
-  editor(f.subject).props.onChange({ target: { value: "saved first body" } });
+  editor(f.subject).props.onChange("saved first body");
   await f.subject.settle();
   button(f.subject.tree, "libraryObjectRoute.saveNow").props.onClick();
   await settled(f.subject);
@@ -159,7 +161,7 @@ for (const renameFirst of [false, true]) {
       await settled(f.subject);
       assert.equal(saveStatus(f.subject), "libraryObjectRoute.saveState.saved");
     }
-    editor(f.subject).props.onChange({ target: { value: recovered.document.markdown } });
+    editor(f.subject).props.onChange(recovered.document.markdown);
     await settled(f.subject);
     button(f.subject.tree, "libraryObjectRoute.recoverDraft").props.onClick();
     await settled(f.subject);
@@ -199,7 +201,7 @@ test("recovering during an older save serializes requests and a late receipt can
     return final.promise;
   };
   await settled(f.subject);
-  editor(f.subject).props.onChange({ target: { value: "older in-flight B" } });
+  editor(f.subject).props.onChange("older in-flight B");
   await settled(f.subject);
   button(f.subject.tree, "libraryObjectRoute.saveNow").props.onClick();
   await settled(f.subject);

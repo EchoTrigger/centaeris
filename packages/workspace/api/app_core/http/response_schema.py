@@ -563,6 +563,10 @@ class TrashEnvelope(StrictSchema):
     has_more: bool
 
 
+class LibraryTextEnvelope(LibraryObjectEnvelope):
+    text: str
+
+
 class LibraryNoteEnvelope(LibraryObjectEnvelope):
     markdown: str
 

@@ -302,6 +302,31 @@ class PersonalLibrarySearchTests(PersonalLibraryMaterialFixture, TestCase):
             with self.subTest(ref=ref), self.assertRaises(KnowledgeError):
                 self.query("private needle", input_refs=[ref])
 
+    def test_edit_excludes_old_hits_and_prepares_from_new_bytes(self):
+        from django.core.files.base import ContentFile
+        from django.core.files.storage import default_storage
+        from .library_text import save_text
+        from .material_task_source import resolve_task_source
+
+        raw = b"oldneedle"
+        key = default_storage.save("library-search.txt", ContentFile(raw))
+        self.addCleanup(default_storage.delete, key)
+        owner = UserLibraryObject.objects.create(owner=self.user, displayName="Library.txt", objectKind="file",
+            contentType="text/plain", sizeBytes=len(raw), sha256=sha256_bytes(raw), storageKey=key,
+            contentGeneration=1, status="ready")
+        self.index(owner, [raw.decode()])
+        self.assertEqual(len(self.query("oldneedle")["hits"]), 1)
+        save_text(self.user, owner.pk, save_id=uuid4().hex, base_generation=1, text="newneedle")
+        result = self.query("oldneedle")
+        self.assertEqual(result["hits"], [])
+        self.assertEqual(len(result["preparation"]["operations"]), 1)
+        source = resolve_task_source(MaterialProcessingTask.objects.get())
+        with source.content_source.open() as stream:
+            self.assertEqual(stream.read(), b"newneedle")
+        owner.refresh_from_db()
+        self.index(owner, ["newneedle"])
+        self.assertEqual(len(self.query("newneedle")["hits"]), 1)
+
     def test_missing_preparation_advances_independently_in_bounded_pages(self):
         for index in range(21):
             self.new_note(f"Missing {index}", "not indexed")

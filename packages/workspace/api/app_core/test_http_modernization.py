@@ -295,6 +295,7 @@ class NinjaContractTests(TestCase):
             "/api/library/{library_object_id}/download",
             "/api/library/{library_object_id}/preview",
             "/api/citations/{citation_id}/preview",
+            "/api/citations/{citation_id}/download",
             "/api/sessions/{session_id}/agent-runs/{agent_run_id}/events",
             "/api/workspaces/{workspace_id}/presentation/events",
             "/api/sessions/{session_id}/transcript",

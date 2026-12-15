@@ -1,0 +1,42 @@
+.libraryPreviewHeader .libraryHistoryButton {
+  border-radius: 6px;
+  color: var(--on-surface);
+}
+
+.libraryPreviewHeader .libraryHistoryButton:disabled {
+  opacity: .35;
+  cursor: default;
+}
+
+.libraryPreviewHeader .libraryHistoryButton:enabled:hover {
+  background: var(--surface-hover);
+}
+
+.libraryStructuredEditor .cm-content {
+  min-height: calc(100dvh - 190px);
+  padding: 0;
+}
+
+.libraryStructuredEditor .cm-line {
+  padding: 0;
+}
+
+.libraryStructuredEditor {
+  --property: #075985;
+  --string: #166534;
+  --number: #9a3412;
+  --literal: #6b21a8;
+}
+
+:root[data-theme="dark"] .libraryStructuredEditor {
+  --property: #8ac5fa;
+  --string: #a1d4a0;
+  --number: #e5b67e;
+  --literal: #d2b3ed;
+}
+
+.libraryStructuredEditor :is(.tok-propertyName, .tok-attributeName, .tok-variableName.tok-definition, .tok-heading) { color: var(--property); }
+.libraryStructuredEditor :is(.tok-string, .tok-string2) { color: var(--string); }
+.libraryStructuredEditor .tok-number { color: var(--number); }
+.libraryStructuredEditor :is(.tok-keyword, .tok-literal, .tok-atom) { color: var(--literal); }
+.libraryStructuredEditor .tok-comment { color: var(--process-text); }

@@ -6106,6 +6106,7 @@ class WorkspaceAssetAcceptanceTests(WorkspaceAssetFixture, TestCase):
             owner=self.member,
             displayName="个人依据.txt",
             objectKind="file",
+            contentGeneration=1,
             contentType="text/plain",
             sizeBytes=sizeBytes,
             sha256=sha256,

@@ -63,7 +63,8 @@ export async function readCitationDetail(citation: CitationSummary, signal: Abor
     throw new Error("invalid citation detail");
   }
   const { displayName, originLabel, locator, previewUrl, downloadUrl } = detail;
-  if (includeDownload && typeof downloadUrl === "string" && /^\/api\/(source-objects|library|artifacts)\/[^/?#]+\/download$/.test(downloadUrl)) {
+  if (includeDownload && typeof downloadUrl === "string"
+      && (downloadUrl === `${citation.sourceUrl}/download` || /^\/api\/(source-objects|artifacts)\/[^/?#]+\/download$/.test(downloadUrl))) {
     return { displayName, originLabel, locator, previewUrl, downloadUrl };
   }
   return { displayName, originLabel, locator, previewUrl };

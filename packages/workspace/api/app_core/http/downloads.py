@@ -14,6 +14,7 @@ from app_core.shared_materials import is_shared_citation, resolve_shared_input
 from app_core.models import (
     Artifact,
     DerivedRepresentation,
+    SessionAssetLink,
     SessionCitationProjection,
     SourceObject,
     UserLibraryObject,
@@ -108,11 +109,13 @@ async def source_object_download(request, source_object_id: str):
     auth=usage_auth("artifacts:read"),
     response=None,
 )
-async def library_download(request, library_object_id: str):
+async def library_download(request, library_object_id: str, attachmentId: str | None = None):
+    if not _valid_attachment_query(request, attachmentId):
+        return JsonResponse({"error": "library_attachment_query_invalid"}, status=400)
     selected = await _select_library_object(
         request.user.id,
         library_object_id,
-        preview=False,
+        preview=False, attachment_id=attachmentId,
     )
     return await _stream_selected(selected)
 
@@ -122,11 +125,13 @@ async def library_download(request, library_object_id: str):
     auth=usage_auth("artifacts:read"),
     response=None,
 )
-async def library_preview(request, library_object_id: str):
+async def library_preview(request, library_object_id: str, attachmentId: str | None = None):
+    if not _valid_attachment_query(request, attachmentId):
+        return JsonResponse({"error": "library_attachment_query_invalid"}, status=400)
     selected = await _select_library_object(
         request.user.id,
         library_object_id,
-        preview=True,
+        preview=True, attachment_id=attachmentId,
     )
     return await _stream_selected(selected)
 
@@ -137,7 +142,17 @@ async def library_preview(request, library_object_id: str):
     response=None,
 )
 async def citation_preview(request, citation_id: str):
-    selected = await _select_citation_preview(request.user.id, citation_id)
+    selected = await _select_citation_content(request.user.id, citation_id, download=False)
+    return await _stream_selected(selected)
+
+
+@router.get(
+    "/citations/{citation_id}/download",
+    auth=usage_auth("artifacts:read"),
+    response=None,
+)
+async def citation_download(request, citation_id: str):
+    selected = await _select_citation_content(request.user.id, citation_id, download=True)
     return await _stream_selected(selected)
 
 
@@ -204,13 +219,40 @@ def _select_source_object_download(user_id: int, source_object_id: str):
     return item.storageKey, item.contentType, item.displayName, True, item.sizeBytes
 
 
+def _valid_attachment_query(request, attachment_id):
+    return not request.GET or (
+        set(request.GET) == {"attachmentId"}
+        and bool(attachment_id)
+        and request.GET.getlist("attachmentId") == [attachment_id]
+    )
+
+
+def _library_version(item, generation, sha256):
+    """Select only an identity captured by an already authorized link or citation."""
+    if generation == item.contentGeneration:
+        return item if item.sha256 == sha256 else None
+    if (item.objectKind not in {"file", "savedArtifact"} or not item.noteHead_id
+            or generation >= item.contentGeneration):
+        return None
+    revision = item.noteRevisions.filter(generation=generation, sha256=sha256).first()
+    if revision is None:
+        return None
+    # This object is local to the read. content_source verifies the captured bytes.
+    item.noteHead = revision
+    item.contentGeneration = generation
+    item.sha256 = sha256
+    item.sizeBytes = revision.sizeBytes
+    item.displayName = revision.displayName
+    return item
+
+
 @sync_to_async(thread_sensitive=True)
-def _select_library_object(user_id: int, library_object_id: str, *, preview: bool):
+def _select_library_object(user_id: int, library_object_id: str, *, preview: bool, attachment_id=None):
     filters = {
         "id": library_object_id,
         "owner_id": user_id,
     }
-    if preview:
+    if preview or attachment_id is not None:
         filters |= {
             "status": "ready",
             "objectKind__in": {"file", "image", "note", "savedArtifact"},
@@ -221,36 +263,50 @@ def _select_library_object(user_id: int, library_object_id: str, *, preview: boo
         item = UserLibraryObject.objects.select_related("noteHead").get(**filters)
     except UserLibraryObject.DoesNotExist:
         return JsonResponse({"error": "library_object_not_found"}, status=404)
+    filename = item.displayName
+    if attachment_id is not None:
+        link = SessionAssetLink.objects.filter(
+            pk=attachment_id, userLibraryObject=item, attachedBy_id=user_id,
+            capturedOwnerKind="userLibraryObject", capturedOwnerId=item.id,
+            session__owner_id=user_id, session__purpose="interactive",
+        ).select_related("session").first()
+        if (not link or link.workspace_id != link.session.workspace_id
+                or workspace_membership_for(_user_for_id(user_id), link.workspace_id) is None):
+            return JsonResponse({"error": "library_object_not_found"}, status=404)
+        item = _library_version(item, link.capturedContentGeneration, link.capturedSha256)
+        if not item or item.sizeBytes != link.capturedSizeBytes:
+            return JsonResponse({"error": "attachment_source_stale"}, status=409)
+        filename = link.capturedDisplayName
     content_type = item.contentType
-    if preview and _is_code_preview(item.displayName, content_type):
+    if preview and _is_code_preview(filename, content_type):
         content_type = "text/plain"
     from app_core.note_content import content_source
     try:
         source = content_source(item)
-    except FileNotFoundError:
+    except (FileNotFoundError, ValueError):
         return JsonResponse({"error": "stored_object_not_available"}, status=409)
     return (
         source,
         content_type,
-        item.displayName,
+        filename,
         not preview,
         item.sizeBytes,
     )
 
 
 @sync_to_async(thread_sensitive=True)
-def _select_citation_preview(user_id: int, citation_id: str):
+def _select_citation_content(user_id: int, citation_id: str, *, download: bool):
     user = _user_for_id(user_id)
     try:
         citation = SessionCitationProjection.objects.select_related("workspace", "session").get(
-            citationId=citation_id,
+            citationId=citation_id, session__owner_id=user_id,
             agent_run__user_id=user_id,
             session__purpose="interactive",
         )
     except SessionCitationProjection.DoesNotExist:
         return JsonResponse({"error": "citation_not_found"}, status=404)
     membership = workspace_membership_for(user, citation.workspace_id)
-    if membership is None:
+    if membership is None or (download and citation.ownerKind != "userLibraryObject"):
         return JsonResponse({"error": "citation_not_found"}, status=404)
 
     if is_shared_citation(citation):
@@ -306,6 +362,9 @@ def _select_citation_preview(user_id: int, citation_id: str):
                 {"error": "citation_source_not_available"},
                 status=404,
             )
+        item = _library_version(item, citation.ownerGeneration, citation.ownerSha256)
+        if not item:
+            return JsonResponse({"error": "citation_source_stale"}, status=409)
     elif citation.ownerKind == "artifact":
         try:
             item = Artifact.objects.get(
@@ -332,7 +391,7 @@ def _select_citation_preview(user_id: int, citation_id: str):
 
     if item.sha256 != citation.ownerSha256:
         return JsonResponse({"error": "citation_source_stale"}, status=409)
-    if citation.representationId:
+    if citation.representationId and not download:
         if item.contentGeneration != citation.ownerGeneration:
             return JsonResponse({"error": "citation_source_stale"}, status=409)
         try:
@@ -372,8 +431,10 @@ def _select_citation_preview(user_id: int, citation_id: str):
     from app_core.note_content import content_source
     try:
         source = content_source(item)
-    except FileNotFoundError:
+    except (FileNotFoundError, ValueError):
         return JsonResponse({"error": "citation_source_not_available"}, status=404)
+    if download:
+        return source, content_type, citation.displayName, True, item.sizeBytes
     if content_type in CITATION_PREVIEW_CONTENT_TYPES:
         return source, content_type, item.displayName, False, item.sizeBytes
     if _is_code_preview(item.displayName, content_type):
