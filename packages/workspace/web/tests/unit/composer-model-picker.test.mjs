@@ -66,8 +66,24 @@ test("a pending cancellation remains actionable with the existing compact contro
   assert.equal(elements(tree,node=>node.props?.role==="status").length,0);
 });
 
+test("the composer offers only the action for the current Run and draft", () => {
+  for (const isHome of [false, true]) {
+    for (const active of [false, true]) {
+      const actions = overrides => elements(subject({ isHome, draft: "  ", hasActiveAgentRun: active,
+        queueOnSubmit: active, ...overrides }), node => node.type === "button").map(node => node.props["aria-label"]);
+      const empty = active ? ["appRoute.stop"] : [];
+      const ready = active ? ["chatQueue.add"] : ["appRoute.send"];
+      assert.deepEqual(actions({}), empty);
+      assert.deepEqual(actions({ selectedSourceIds: ["library"] }), empty);
+      assert.deepEqual(actions({ draft: "Next" }), ready);
+      assert.deepEqual(actions({ pendingAttachments: [{ id: "file" }] }), ready);
+      assert.deepEqual(actions({ pendingUploadFiles: [new File(["x"], "file.txt")] }), ready);
+    }
+  }
+});
+
 test("send and draft remain actionable while validation or submission is pending", () => {
-  for (const state of [{draft:""}, {modelId:""}, {sending:true}, {loadingHistory:true}, {workspaceAvailable:false}]) {
+  for (const state of [{modelId:""}, {sending:true}, {loadingHistory:true}, {workspaceAvailable:false}]) {
     const tree=subject(state);
     const send=elements(tree,node=>node.type==="button" && node.props.type==="submit")[0];
     assert.equal(Boolean(send.props.disabled),false);

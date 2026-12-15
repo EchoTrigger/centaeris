@@ -35,7 +35,7 @@ const composerProps = {
   sessionId: null,
 };
 
-test("empty send remains reachable by mouse and keyboard while the draft stays editable during submission", async () => {
+test("send appears with content and remains reachable by mouse and keyboard during submission", async () => {
   const user = userEvent.setup(), submit = vi.fn();
   function Harness() {
     const [draft, setDraft] = useState("");
@@ -43,13 +43,17 @@ test("empty send remains reachable by mouse and keyboard while the draft stays e
       controlBusy onSubmit={event => { event.preventDefault(); submit(); }} />;
   }
   render(<Harness />);
-  const send = screen.getByRole("button", { name: "appRoute.send" });
+  expect(screen.queryByRole("button", { name: "appRoute.send" })).toBeNull();
   const draft = screen.getByRole("textbox", { name: "appRoute.message" }) as HTMLTextAreaElement;
+  await user.type(draft, "Draft");
+  const send = screen.getByRole("button", { name: "appRoute.send" });
   await user.click(send);
   send.focus(); await user.keyboard("{Enter}"); await user.keyboard(" ");
   expect(submit).toHaveBeenCalledTimes(3);
   expect(send.getAttribute("aria-busy")).toBe("true");
   expect(screen.queryByRole("status")).toBeNull();
+  await user.clear(draft);
+  expect(screen.queryByRole("button", { name: "appRoute.send" })).toBeNull();
   await user.type(draft, "Next draft");
   expect(draft.value).toBe("Next draft");
   await user.keyboard("{Enter}");

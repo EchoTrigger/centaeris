@@ -47,12 +47,18 @@ export const WorkspaceComposer = memo(function WorkspaceComposer({
   const placeholder = queueOnSubmit
     ? t(enterStartsNewLine ? "chatQueue.ctrlEnterToQueue" : "chatQueue.enterToQueue")
     : t(isHome ? "appRoute.skillsPlaceholder" : "appRoute.reply");
-  const SendIcon = isHome || enterStartsNewLine ? ArrowUp : CornerDownLeft;
+  const hasContent = Boolean(draft.trim() || pendingAttachments.length || pendingUploadFiles.length);
+  const showStop = hasActiveAgentRun && (!hasContent || sending);
+  const actionLabel = showStop ? t("appRoute.stop") : sendLabel;
+  const pending = showStop ? Boolean(cancellingAgentRunId) : sending;
+  const SendIcon = enterStartsNewLine ? ArrowUp : CornerDownLeft;
   return (
     <form ref={formRef} className={`workspaceComposer ${isHome ? "shComposerHero" : ""}`} onSubmit={onSubmit}>
       <div className="workspaceComposerSurface">
-        {pendingAttachments.length || pendingUploadFiles.length ? (
+        {selectedSourceIds.length || pendingAttachments.length || pendingUploadFiles.length ? (
           <div className="workspaceComposerAttachments" aria-label={t("appRoute.referenceMaterialsForThisConversation")}>
+            {selectedSourceIds.length > 0 ? <ComposerSourceChips catalog={composerSources} ids={selectedSourceIds}
+              disabled={sending} onChange={onSourceIdsChange} /> : null}
             {pendingAttachments.map((link) => (
               <AttachmentCard className="workspaceComposerAttachment" attachment={link} onPreview={() => onPreviewAttachment(link)} onRemove={() => onRemoveAttachment(link)} key={link.id} />
             ))}
@@ -61,8 +67,6 @@ export const WorkspaceComposer = memo(function WorkspaceComposer({
             ))}
           </div>
         ) : null}
-        {selectedSourceIds.length > 0 ? <ComposerSourceChips catalog={composerSources} ids={selectedSourceIds}
-          disabled={sending} onChange={onSourceIdsChange} /> : null}
         <div className="workspaceComposerAdd">
           <ComposerAdd isHome={isHome} catalog={composerSources} ids={selectedSourceIds} onChange={onSourceIdsChange}
             disabled={sending} uploading={uploadingAttachment} fileInputRef={fileInputRef} />
@@ -85,15 +89,16 @@ export const WorkspaceComposer = memo(function WorkspaceComposer({
           placeholder={placeholder}
         />
         <div className="workspaceComposerSendActions">
-          {hasActiveAgentRun ? <button className="workspaceSendButton isStop" type="button"
-            aria-label={t("appRoute.stop")} title={t("appRoute.stop")}
-            aria-busy={controlBusy || Boolean(cancellingAgentRunId)} onClick={onCancelActiveAgentRun}>
-            {cancellingAgentRunId ? <LoaderCircle className="statusIcon" aria-hidden="true" /> : <Square aria-hidden="true" />}
-          </button> : null}
-          {!hasActiveAgentRun || draft.trim() || pendingAttachments.length || pendingUploadFiles.length ? <button className="workspaceSendButton" type="submit"
-            aria-label={sendLabel} title={sendLabel} aria-busy={controlBusy || sending}>
-            {sending ? <LoaderCircle className="statusIcon" aria-hidden="true" /> : <SendIcon aria-hidden="true" />}
-          </button> : null}
+          {hasContent || showStop ? (
+            <button className="workspaceSendButton" type={showStop ? "button" : "submit"}
+              aria-label={actionLabel} title={actionLabel} aria-busy={controlBusy || pending}
+              onClick={showStop ? onCancelActiveAgentRun : undefined}>
+              {pending ? <LoaderCircle className="statusIcon" aria-hidden="true" /> : <>
+                <SendIcon className="composerSendIcon" aria-hidden="true" />
+                <Square className="composerStopIcon" fill="currentColor" aria-hidden="true" />
+              </>}
+            </button>
+          ) : null}
         </div>
         {feedback}
       </div>

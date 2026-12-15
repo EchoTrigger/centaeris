@@ -84,6 +84,22 @@ test("shared controls retain Web composer proportions, floating menus, draft and
             const text = document.querySelector("textarea").getBoundingClientRect();
             return attachments.bottom <= text.top && attachments.left === text.left;
           }), "welcome attachments sit above the full-width text area");
+          await click('[name="composerAdd"]');
+          await click('.workspaceComposerAddPanel button:last-child');
+          await click('.workspaceComposerSourceOptions button');
+          await press("Escape");
+          const libraryBeforeFile = () => evaluate(() => {
+            const library = document.querySelector('[title="规章制度"]').closest("li").getBoundingClientRect();
+            const file = document.querySelector(".workspaceComposerAttachment").getBoundingClientRect();
+            return library.right < file.left && library.top === file.top && library.height < file.height
+              && file.right <= document.querySelector("form").getBoundingClientRect().right;
+          });
+          assert(await libraryBeforeFile(), "a selected library precedes the welcome attachment and stays compact");
+          await click('[data-action="toggle-empty"]');
+          assert(await libraryBeforeFile(), "the conversation also keeps the library and file on one row");
+          await click('[data-action="toggle-empty"]');
+          await click('.workspaceComposerSourceChip button');
+          await waitFor(() => evaluate(() => !document.querySelector('[title="规章制度"]')), "library removed");
           const card = await evaluate(() => {
             const rect = document.querySelector(".workspaceComposerAttachment").getBoundingClientRect();
             return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
@@ -239,6 +255,53 @@ test("shared controls retain Web composer proportions, floating menus, draft and
         assert.deepEqual(dialog, { visible: true, centered: true, contained: true });
         await press("Escape");
         await waitFor(() => evaluate("!document.querySelector('[role=dialog]')"), "confirmation dismissal");
+        if (!scenario.floating) {
+          const action = ".workspaceComposerSendActions button";
+          const actions = () => evaluate(`Array.from(document.querySelectorAll("${action}"), button => button.type)`);
+          const width = () => evaluate("document.querySelector('textarea').getBoundingClientRect().width");
+          let conversationIcon;
+          for (const page of ["conversation", "welcome"]) {
+            if (page === "welcome") {
+              await click('[data-action="toggle-empty"]');
+              assert.deepEqual(await actions(), []);
+              await click("textarea");
+              await send("Input.insertText", { text: "Start" });
+              await frame();
+            }
+            const before = await width();
+            assert.deepEqual(await actions(), ["submit"]);
+            const icon = await evaluate(() => {
+              const button = document.querySelector(".workspaceComposerSendActions button");
+              const svg = Array.from(button.querySelectorAll("svg")).find(node => getComputedStyle(node).opacity === "1");
+              return { background: getComputedStyle(button).backgroundColor, color: getComputedStyle(svg).color,
+                width: svg.getBoundingClientRect().width, height: svg.getBoundingClientRect().height };
+            });
+            assert.equal(icon.background, "rgba(0, 0, 0, 0)");
+            if (page === "conversation") conversationIcon = icon;
+            else assert.deepEqual(icon, conversationIcon);
+            await click(action);
+            assert.deepEqual(await actions(), ["button"]);
+            await click("textarea");
+            await evaluate(() => {
+              window.fadingIcons = new Set();
+              document.querySelector(".workspaceComposerSendActions button").addEventListener("transitionrun", event => {
+                if (event.propertyName === "opacity") window.fadingIcons.add(event.target);
+              });
+            });
+            await send("Input.insertText", { text: "Queue" });
+            await frame();
+            assert.deepEqual(await actions(), ["submit"]);
+            if (!scenario.reduced) {
+              await waitFor(() => evaluate("window.fadingIcons.size === 2"), "stop and queue crossfade");
+            }
+            assert.equal(await width(), before);
+            await click(action);
+            assert.deepEqual(await actions(), ["button"]);
+            await click(action);
+            assert.deepEqual(await actions(), []);
+            assert.equal(await width(), before);
+          }
+        }
         assert.deepEqual(await evaluate("frontendControlsFixture.failures"), []);
       });
     }

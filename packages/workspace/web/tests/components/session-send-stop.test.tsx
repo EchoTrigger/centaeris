@@ -495,6 +495,9 @@ test("copy and removal act only on the selected queued message", async () => {
   expect(screen.queryByText("Remove this message")).toBeNull();
   expect(screen.getByText("Leave this one queued")).toBeTruthy();
   expect(draft.value).toBe("Keep this draft");
+  expect(screen.getByRole("button", { name: "chatQueue.add" })).toBeTruthy();
+  expect(screen.queryByRole("button", { name: "appRoute.stop" })).toBeNull();
+  await user.clear(draft);
   expect(screen.getByRole("button", { name: "appRoute.stop" })).toBeTruthy();
   for (const path of ["/cancel", "/messages", "/supplements"]) expect(callsFor(path)).toHaveLength(0);
 });
@@ -635,7 +638,9 @@ test("a new session submits local files without requiring a text prompt", async 
   render(<MemoryRouter><AppPageContent initialSession={null} workspaceDraft={true}
     location={{ search: "", state: null }} modelsVersion={0} onSessionAccepted={() => {}} /></MemoryRouter>);
   await chooseModel();
-  await user.click(screen.getByRole("button", { name: "appRoute.send" }));
+  expect(screen.queryByRole("button", { name: "appRoute.send" })).toBeNull();
+  await user.click(screen.getByRole("textbox", { name: "appRoute.message" }));
+  await user.keyboard("{Enter}");
   expect(callsFor("/messages")).toHaveLength(0);
   await uploadNotesAndPhoto(user);
   await user.click(screen.getByRole("button", { name: "appRoute.send" }));
