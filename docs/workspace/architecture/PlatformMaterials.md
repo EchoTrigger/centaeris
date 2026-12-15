@@ -78,11 +78,12 @@ Exact HTTP fields and citation response schemas are documented in
 
 The current catalog contains five tools. Names and model parameters use
 `lower_snake_case`; public JSON fields use `camelCase`. Unknown arguments fail
-validation.
+validation. For an invalid enum, the tool reports the parameter name and allowed
+values without echoing the supplied value.
 
 | Tool | Behavior |
 | --- | --- |
-| `list_materials` | Discover authorized metadata with `scope` (`all`, `library`, `attached`), name `query`, `folder`, opaque `cursor` and `limit` up to 100. `all` includes currently readable files under the Run's selected shared Sources. |
+| `list_materials` | Discover authorized metadata in `all` (default), `library`, `attached`, or `shared` scope. Use `query` to filter names, `cursor` to continue and `limit` up to 100. Omit `folder` for `shared`, which lists only readable files from the Run's selected shared Sources. |
 | `read_material` | Read canonical text by `input_ref`, with optional `representation_id`, `start_line` (one-based), and `max_lines` (up to 2,000). Pass only `cursor` to continue. Set `delivery: "execution_file"` with `input_ref` to install the original for Python or Skills. |
 | `search_materials` | Search authorized content in `all` (default), `library`, `attached`, or `shared` scope. Use `input_refs` as an alternative to explicit scope to select at most 128 versions. Ranking is `relevance` or `recent`, and `limit` is at most 20. Pass only `cursor` for ranked hits or only `processing_cursor` for preparation. |
 | `get_operation` | Read the status of an `operation_id` owned by this run. |

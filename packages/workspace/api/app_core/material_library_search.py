@@ -10,7 +10,7 @@ from django.utils.dateparse import parse_datetime
 
 from . import material_access, material_evidence, material_rerank
 from .library_materials import library_descriptor, personal_library_allowed
-from .material_contract import BoundInput, KnowledgeError, sha256_bytes
+from .material_contract import MATERIAL_SCOPES, BoundInput, KnowledgeError, sha256_bytes
 from .material_delivery import fits_page
 from .material_identity import canonical_json, representation_id, require_representation_input
 from .material_operations import create_operations
@@ -349,7 +349,7 @@ def search_library_materials(access, refresh=None, /, *, query=None, scope=None,
         limit = 10 if limit is None else limit
         if (not isinstance(query, str) or not query.strip() or len(query.encode("utf-8")) > 2048
                 or ranking not in {"relevance", "recent"} or type(limit) is not int or not 1 <= limit <= 20
-                or (scope is not None and scope not in {"all", "library", "attached", "shared"})
+                or (scope is not None and scope not in MATERIAL_SCOPES)
                 or (scope is not None and input_refs is not None)):
             raise KnowledgeError("knowledge_search_arguments_invalid", 400)
         if input_refs is not None and (

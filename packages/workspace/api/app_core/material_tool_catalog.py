@@ -6,6 +6,8 @@ import json
 from jsonschema import Draft202012Validator, validators
 from mcp import types
 
+from .material_contract import MATERIAL_SCOPES
+
 
 def _schema(properties, required=()):
     return {"type": "object", "properties": properties, "required": list(required), "additionalProperties": False}
@@ -25,10 +27,10 @@ TOOLS = (
     types.Tool(name="list_materials", description=(
         "List authorized material metadata. The default scope (all) includes attachments, personal library items "
         "and readable files from shared sources selected for this run. Omit folder to discover shared files. "
-        "Use scope=library or scope=attached to narrow the list. query filters names only. "
+        "Use scope=shared, scope=library or scope=attached to narrow the list. query filters names only. "
         "Pass nextCursor as cursor with the same filters to continue."
     ), inputSchema=_schema({
-        "scope": {"enum": ["library", "attached", "all"]},
+        "scope": {"enum": list(MATERIAL_SCOPES)},
         "query": {"type": "string", "minLength": 1, "maxLength": 2048},
         "folder": {"type": "string", "maxLength": 64},
         "cursor": {"type": "string", "minLength": 1, "maxLength": 4096},
@@ -54,7 +56,7 @@ TOOLS = (
     ), inputSchema=_variants(
         {**_schema({
             "query": {"type": "string", "minLength": 1, "maxLength": 2048},
-            "scope": {"enum": ["all", "library", "attached", "shared"]},
+            "scope": {"enum": list(MATERIAL_SCOPES)},
             "input_refs": {"type": "array", "items": _INPUT_REF, "uniqueItems": True, "maxItems": 128},
             "ranking": {"enum": ["relevance", "recent"]},
             "limit": {"type": "integer", "minimum": 1, "maximum": 20},

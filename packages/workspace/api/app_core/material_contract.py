@@ -8,6 +8,7 @@ if TYPE_CHECKING:
     from .note_content import ContentSource
 
 
+MATERIAL_SCOPES = ("all", "library", "attached", "shared")
 MAX_READ_BYTES = 50 * 1024
 MAX_READ_LINES = 2_000
 MAX_SEARCH_SNIPPET_BYTES = 8 * 1024

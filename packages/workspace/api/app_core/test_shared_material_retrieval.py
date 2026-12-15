@@ -217,6 +217,56 @@ class SharedMaterialRetrievalTests(PersonalLibraryMaterialFixture, TestCase):
         with self.assertRaises(KnowledgeError):
             self.tool("search_materials", query, call_id=call_id)
 
+    def test_shared_list_only_returns_selected_files_and_preserves_attachment_refs(self):
+        from .platform_mcp_auth import issue_credential
+        from .test_platform_mcp import call_material_tool
+
+        selected = self.file("Selected.txt")
+        link = self.attach_source(selected)
+        other = self.new_source("Readable but unselected")
+        self.grant_source(other)
+        self.attach_source(self.file("Outside.txt", source=other))
+        self.attach(self.note)
+        run = self.shared_run(self.source)
+        access = self.access(run)
+        context = MaterialAccessContext(run.pk, access.authorization_digest, access.processing_specification, access.spec_digest)
+        token = issue_credential(context)["accessToken"]
+        args = {"scope": "shared"}
+        self.event(run, "tool_call", {"providerId": "workspace.materials", "toolName": "list_materials",
+                                      "callId": "list-shared", "normalizedInput": args})
+        response = async_to_sync(call_material_tool)(token, "list_materials", args, call_id="list-shared")
+        result = response.json()["result"]
+        self.assertFalse(result.get("isError"), result)
+        listing = result["structuredContent"]
+        self.assertEqual(listing["scope"], "shared")
+        item, = listing["items"]
+        self.assertEqual((item["objectRef"], item["inputRef"]), (selected.pk, link.pk))
+        self.assertIn("shared", item["sources"])
+        empty, _ = self.tool("list_materials", args, run=self.new_run())
+        self.assertEqual(empty["items"], [])
+
+    def test_shared_list_binds_cursor_to_filters_and_current_access(self):
+        files = [self.file(f"Policy {i}.txt") for i in range(2)]
+        self.file("Unrelated.txt")
+        args = {"scope": "shared", "query": "policy", "limit": 1}
+        first, _ = self.tool("list_materials", args)
+        self.assertIsNotNone(first["nextCursor"])
+        continuation = {**args, "cursor": first["nextCursor"]}
+        second, _ = self.tool("list_materials", continuation)
+        self.assertIsNone(second["nextCursor"])
+        self.assertCountEqual([item["objectRef"] for item in first["items"] + second["items"]],
+                              [owner.pk for owner in files])
+        for change in ({"scope": "all"}, {"query": "other"}):
+            with self.assertRaisesRegex(KnowledgeError, "material_list_cursor_invalid"):
+                self.tool("list_materials", continuation | change)
+        with self.assertRaisesRegex(KnowledgeError, "material_list_arguments_invalid"):
+            self.tool("list_materials", args | {"folder": "personal-folder"})
+        self.grant.delete()
+        with self.assertRaisesRegex(KnowledgeError, "material_list_refresh_required"):
+            self.tool("list_materials", continuation)
+        refreshed, _ = self.tool("list_materials", args)
+        self.assertEqual(refreshed["items"], [])
+
     def test_all_is_explicit_and_reuses_a_captured_attachment_ref(self):
         attached = self.file("Already attached.txt")
         self.index(attached)

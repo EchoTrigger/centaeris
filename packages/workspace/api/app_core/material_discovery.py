@@ -6,7 +6,7 @@ from django.utils.dateparse import parse_datetime
 from .assets import MAX_DIRECT_INPUT_BYTES, DeferredInputResolutionError, resolved_input_for_link, allocated_virtual_paths
 from .library_materials import library_descriptor, personal_library_allowed, resolve_library_input, input_identity
 from .material_access import declared_inputs_for_run
-from .material_contract import KnowledgeError
+from .material_contract import MATERIAL_SCOPES, KnowledgeError
 from .models import UserLibraryObject, SessionAssetLink
 from .shared_materials import (current_shared_source_ids, shared_descriptor, shared_material_objects,
                                shared_materials_changed, shared_source_digest, is_unavailable_attachment_from_selected_source)
@@ -32,7 +32,8 @@ def _attached_metadata(run, ref, declared):
 
 
 def list_materials(access, *, scope="all", query=None, folder=None, cursor=None, limit=50):
-    if scope not in {"library", "attached", "all"} or type(limit) is not int or not 1 <= limit <= 100:
+    if (scope not in MATERIAL_SCOPES or type(limit) is not int or not 1 <= limit <= 100
+            or (scope == "shared" and folder is not None)):
         raise KnowledgeError("material_list_arguments_invalid", 400)
     run = access.agent_run
     personal = personal_library_allowed(run)
@@ -41,7 +42,7 @@ def list_materials(access, *, scope="all", query=None, folder=None, cursor=None,
     selection = {"run": run.pk, "scope": scope, "query": query, "folder": folder}
     after = ""
     as_of = timezone.now()
-    shared_enabled = scope == "all" and not folder
+    shared_enabled = scope in {"all", "shared"} and not folder
     source_ids = current_shared_source_ids(run) if shared_enabled else ()
     shared_digest = shared_source_digest(source_ids)
     if cursor is not None:
@@ -72,20 +73,23 @@ def list_materials(access, *, scope="all", query=None, folder=None, cursor=None,
         captured_ids = {version[0] for version in captured_source_versions}
         shared_attachments = {version[0] for version in shared.filter(pk__in=captured_ids).values_list(
             "pk", "contentGeneration", "sha256", "sizeBytes") if version in captured_source_versions}
-    if scope in {"attached", "all"}:
+    if scope in {"attached", "all", "shared"}:
         for ref, item in declared.items():
+            identity = item["inputIdentity"]
+            if scope == "shared" and (identity["ownerKind"] != "sourceObject" or identity["ownerId"] not in shared_attachments):
+                continue
             if query and query.casefold() not in item["displayName"].casefold():
                 continue
             try:
                 _resolved, owner = _attached_metadata(run, ref, item)
             except KnowledgeError as error:
-                if scope == "all" and is_unavailable_attachment_from_selected_source(run, item, error.code):
+                if scope in {"all", "shared"} and is_unavailable_attachment_from_selected_source(run, item, error.code):
                     continue
                 raise
             if folder is not None and getattr(owner, "parentFolder_id", None) != (folder or None):
                 continue
             sources = ["attached", "library"] if scope == "all" and personal and item["inputIdentity"]["ownerKind"] == "userLibraryObject" else ["attached"]
-            if item["inputIdentity"]["ownerId"] in shared_attachments:
+            if identity["ownerKind"] == "sourceObject" and identity["ownerId"] in shared_attachments:
                 sources.append("shared")
             items[ref] = {"inputRef": ref, "displayName": item["displayName"], "contentType": item["contentType"],
                           "sizeBytes": item["sizeBytes"], "objectRef": item["inputIdentity"]["ownerId"],

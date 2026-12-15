@@ -102,13 +102,27 @@ async def _list_tools(context, params):
     return types.ListToolsResult(tools=list(TOOLS))
 
 
+def _argument_error(error):
+    # Only the published schema may supply field names and choices.
+    path = error.absolute_schema_path
+    if len(path) == 3 and path[0] == "properties":
+        if path[2] == "enum":
+            return f"{path[1]} must be one of {', '.join(error.validator_value)}."
+        if path[2] == "const":
+            return f"{path[1]} must be {error.validator_value}."
+    return "platform_mcp_tool_rejected"
+
+
 async def _call_tool(context, params):
     try:
         validator = VALIDATORS.get(params.name)
         if validator is None:
             raise ValueError("unknown_tool")
         arguments = params.arguments if params.arguments is not None else {}
-        validator.validate(arguments)
+        try:
+            validator.validate(arguments)
+        except ValidationError as error:
+            return types.CallToolResult(isError=True, content=[types.TextContent(type="text", text=_argument_error(error))])
         trusted = request_context.get()
         if trusted is None:
             raise CredentialRejected()
