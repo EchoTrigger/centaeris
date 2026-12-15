@@ -6,6 +6,7 @@ import { afterEach, expect, test, vi } from "vitest";
 import { ModelPicker } from "../../src/components/ModelSelectionPickers";
 import { ConfirmDialog } from "../../src/components/ConfirmDialog";
 import { WorkspaceComposer } from "../../src/chat/WorkspaceComposer";
+import { AttachmentPreviewHeader } from "../../src/chat/AttachmentCard";
 import { TranscriptAttachments } from "../../src/chat/TranscriptAttachments";
 import { configureApi } from "../../src/api";
 
@@ -102,6 +103,22 @@ test("Add offers keyboard navigation, dismisses outside, and opens the original 
   await user.click(await screen.findByRole("button", { name: "composerSources.uploadFiles" }));
   expect(openFileDialog).toHaveBeenCalledOnce();
   expect(screen.queryByRole("dialog", { name: "appRoute.add" })).toBeNull();
+});
+
+test("preview actions keep their accessible names and only offer a download for saved files", async () => {
+  const user = userEvent.setup(), close = vi.fn();
+  const { rerender } = render(<AttachmentPreviewHeader name="photo.png" downloadUrl="/files/photo" onClose={close} />);
+  expect(screen.getByRole("link", { name: "libraryObjectRoute.downloadFile" }).getAttribute("href")).toBe("/files/photo");
+  await user.tab();
+  expect(document.activeElement).toBe(screen.getByRole("link"));
+  await user.tab();
+  expect(document.activeElement).toBe(screen.getByRole("button", { name: "attachmentCard.closePreview" }));
+  await user.keyboard("{Enter}");
+  expect(close).toHaveBeenCalledOnce();
+  rerender(<AttachmentPreviewHeader name="local.png" onClose={close} />);
+  expect(screen.queryByRole("link")).toBeNull();
+  await user.click(screen.getByRole("button", { name: "attachmentCard.closePreview" }));
+  expect(close).toHaveBeenCalledTimes(2);
 });
 
 test("sent images precede compact file links and each preview receives its own attachment", async () => {

@@ -1,5 +1,6 @@
 import { ConversationDockContext } from "../shell/ConversationDock";
 import { createChatDraft, createChatQueue, createChatSourceSelection, readSentAttachmentRefs, rememberSentAttachmentRefs } from "../shell/workspaceChatState";
+import { AttachmentPreviewHeader } from "../chat/AttachmentCard";
 import { TranscriptAttachments } from "../chat/TranscriptAttachments";
 import { createPortal } from "react-dom";
 import { ConversationTabs } from "../shell/ConversationTabs";
@@ -1855,7 +1856,7 @@ export function AppPageContent({ initialSession = null, dockContainer = null, do
       {visible && attachmentPreview ? (
         <div className="attachmentPreviewBackdrop" role="presentation" onMouseDown={() => setAttachmentPreview(null)}>
           <section className="attachmentPreviewDialog" ref={attachmentDialogRef} role="dialog" aria-modal="true" aria-label={t("attachmentCard.previewValue", { value1: attachmentPreview.displayName })} tabIndex={-1} onMouseDown={(event) => event.stopPropagation()}>
-            <header><strong>{attachmentPreview.displayName}</strong><a href={attachmentDownloadUrl(attachmentPreview)}>{t("libraryObjectRoute.downloadFile")}</a><button type="button" onClick={() => setAttachmentPreview(null)} aria-label={t("attachmentCard.closePreview")}><X aria-hidden="true" /></button></header>
+            <AttachmentPreviewHeader name={attachmentPreview.displayName} downloadUrl={attachmentDownloadUrl(attachmentPreview)} onClose={() => setAttachmentPreview(null)} />
             {attachmentCanPreview(attachmentPreview) ? attachmentIsImage(attachmentPreview) ? <img src={attachmentPreviewUrl(attachmentPreview)} alt={attachmentPreview.displayName} /> : <DocumentPreview src={attachmentPreviewUrl(attachmentPreview)} title={attachmentPreview.displayName} contentType={attachmentPreview.contentType || attachmentPreview.asset?.contentType || ""} /> : <div className="attachmentPreviewUnavailable"><ImageIcon aria-hidden="true" /><span>{t("appRoute.onlinePreviewIsUnavailableForThisMaterial")}</span><a href={attachmentDownloadUrl(attachmentPreview)}>{t("appRoute.downloadMaterial")}</a></div>}
           </section>
         </div>

@@ -27,7 +27,7 @@ export function createJsxSubjectLoader(overrides = new Map()) {
       if (overrides.has(specifier)) target = overrides.get(specifier);
       else if (specifier.endsWith(".css")) target = dataUrl("");
       else if (specifier.endsWith("/i18n")) target = dataUrl('export const t=key=>key; export const useTranslation=()=>({t});');
-      else if (specifier.endsWith("/AttachmentCard")) target = dataUrl('export const AttachmentCard=()=>null; export const LocalAttachmentCard=()=>null; export const localAttachmentKey=file=>file.name;');
+      else if (specifier.endsWith("/AttachmentCard")) target = dataUrl('export const AttachmentCard=()=>null; export const AttachmentPreviewHeader=()=>null; export const LocalAttachmentCard=()=>null; export const localAttachmentKey=file=>file.name;');
       else if (specifier.startsWith(".")) {
         const base = resolve(dirname(file), specifier);
         const child = [base, ...[".jsx", ".js", ".tsx", ".ts"].map(extension => base + extension)].find(existsSync);

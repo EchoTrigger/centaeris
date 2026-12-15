@@ -950,12 +950,12 @@ button.agent-operation-summary:focus-visible { outline: 1px solid var(--outline)
 .shComposerHero .workspaceComposerAdd { width: 28px; height: 28px; }
 .shComposerHero .workspaceComposerSendActions { grid-column: 2; width: 28px; height: 28px; }
 .shComposerHero .workspaceSendButton { width: 28px; height: 28px; }
-.attachmentPreviewBackdrop { position: fixed; z-index: 70; inset: 0; display: grid; place-items: center; padding: 30px; background: rgba(12, 15, 18, .72); }
-.attachmentPreviewDialog { display: grid; width: min(1040px, 100%); max-height: calc(100vh - 60px); gap: 12px; overflow: hidden; border-radius: 18px; background:var(--surface-raised); padding: 14px; box-shadow:var(--workspace-floating-shadow); }
-.attachmentPreviewDialog header { display: flex; min-width: 0; align-items: center; justify-content: space-between; gap: 12px; }
-.attachmentPreviewDialog header strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 14px; }
-.attachmentPreviewDialog header button { display: grid; width: 32px; height: 32px; flex: none; place-items: center; border: 0; border-radius: 50%; background: var(--solid-surface); color: var(--solid-text); }
-.attachmentPreviewDialog header svg { width: 16px; height: 16px; }
+.attachmentPreviewBackdrop { position: fixed; z-index: 70; inset: 0; display: grid; grid-template-columns: minmax(0, 1fr); place-items: center; padding: 30px; background: rgba(12, 15, 18, .72); }
+.attachmentPreviewDialog { display: grid; grid-template-columns: minmax(0, 1fr); width: min(1040px, 100%); max-height: calc(100vh - 60px); gap: 12px; overflow: hidden; border-radius: 18px; background:var(--surface-raised); padding: 14px; box-shadow:var(--workspace-floating-shadow); }
+.attachmentPreviewDialog > header { display: flex; align-items: center; gap: 12px; }
+.attachmentPreviewDialog > header strong { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 14px; }
+.attachmentPreviewDialog .filePreviewActions :is(a, button) { width: 32px; height: 32px; padding: 0; color: var(--process-text); }
+.attachmentPreviewDialog .filePreviewActions :is(a, button):hover { background: var(--surface-hover); color: var(--on-surface); }
 .attachmentPreviewDialog > img { display: block; width: 100%; max-height: calc(100vh - 150px); object-fit: contain; }
 .attachmentPreviewDialog > iframe { width: 100%; height: min(760px, calc(100vh - 150px)); border: 0; }
 .documentTextPreview { padding: 24px; overflow: auto; min-width: 0; color: var(--text); }
