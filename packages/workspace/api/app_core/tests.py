@@ -40,6 +40,7 @@ from .model_adapter import (
     ModelProviderError,
     encrypt_credential_secret,
     fake_model_response,
+    resolve_model_secret,
     stream_model_async,
 )
 from .model_adapter.openai_completions import (
@@ -4908,6 +4909,7 @@ class ModelAdminAcceptanceTests(ModelAdminFixture, TestCase):
             modelName="banana-code",
             isCurrent=True,
         )
+        self.assertEqual(resolve_model_secret(preset_model), "test-provider-secret")
         preset_delete = self.client.delete(f"{self.resource_base}/models/{preset_model.id}")
         self.assertEqual(preset_delete.status_code, 400)
         self.assertEqual(

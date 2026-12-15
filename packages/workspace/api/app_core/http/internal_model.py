@@ -18,6 +18,7 @@ from app_core.api_memory import bind_agent_run
 from app_core.credentials import CredentialDecryptionError, decrypt_credential_secret
 from app_core.model_adapter import (
     ModelProviderError,
+    credential_for_model,
     encode_model_stream_event,
     run_model,
     safe_model_error_reason,
@@ -28,7 +29,6 @@ from app_core.models import (
     AgentRunAuthorization,
     ModelConfig,
     ModelEndpointValidationError,
-    ProviderCredential,
     validate_model_endpoint,
 )
 from app_core.model_adapter.common import PREPARED_PROMPT_FIELDS
@@ -374,11 +374,13 @@ def _resolve_native_model_grant(values, proof):
     except ModelEndpointValidationError as error:
         return JsonResponse({"error": error.code}, status=409)
     try:
-        encrypted_secret = ProviderCredential.objects.values_list("encryptedSecret", flat=True).get(
-            id=authority["credentialId"], provider_id=provider_id, version=authority["credentialVersion"],
-        )
-        token = decrypt_credential_secret(encrypted_secret)
-    except ProviderCredential.DoesNotExist:
+        credential = credential_for_model(model)
+        if (authority["apiBase"] != model.resolvedApiBase
+                or authority["credentialId"] != credential.id
+                or authority["credentialVersion"] != credential.version):
+            return JsonResponse(denied, status=409)
+        token = decrypt_credential_secret(credential.encryptedSecret)
+    except ModelProviderError:
         return JsonResponse({"error": "provider_secret_unavailable"}, status=409)
     except CredentialDecryptionError:
         return JsonResponse({"error": "provider_secret_decryption_failed"}, status=409)

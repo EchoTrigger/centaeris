@@ -341,6 +341,7 @@
   "modelSettings.notConfiguredYet": "尚未配置",
   "modelSettings.enterANewKeyToReplaceIt": "输入新 Key 以替换…",
   "modelSettings.enterApiKey": "输入 API Key…",
+  "modelSettings.providerAddressChanged": "供应商地址已更改，请刷新页面后重试。",
   "modelSettings.providerNameRequired": "请输入提供商名称。",
   "modelSettings.saveProviderBeforeModel": "请先保存提供商，再添加模型。",
   "modelSettings.contextLimitsInvalid": "请输入正整数。输出上限须小于上下文上限。",

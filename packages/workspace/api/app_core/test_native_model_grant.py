@@ -167,6 +167,20 @@ class NativeModelGrantAuthorityTests(TransactionTestCase):
         self.assertEqual(second["bearerToken"], "rotated-synthetic-bearer")
         self.assertNotEqual(second["authorityDigest"], first["authorityDigest"])
 
+    def test_pinned_route_can_only_receive_a_key_for_its_own_origin(self):
+        self.provider.apiBase = "https://MODELS.example.invalid:443/v2"
+        self.provider.save()
+        self.assertEqual(self.grant().status_code, 200)
+        self.provider.apiBase = "https://other.example.invalid/v1"
+        self.provider.save()
+        self.credential.encryptedSecret = encrypt_credential_secret("new-origin-secret")
+        self.credential.version += 1
+        self.credential.save()
+        with patch.object(internal_model, "_seal_native_model_grant") as seal:
+            response = self.grant()
+            self.assertEqual(response.status_code, 409)
+            seal.assert_not_called()
+
     def test_only_valid_unselected_route_can_return_fallback(self):
         self.assertEqual(self.grant(providerId="different_provider").status_code, 204)
         self.assertEqual(self.grant(leaseOwner="worker:fixture:wrong-owner").status_code, 409)

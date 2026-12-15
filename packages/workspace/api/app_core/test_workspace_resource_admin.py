@@ -2,10 +2,14 @@ import json
 from unittest.mock import patch
 from contextlib import nullcontext
 from django.contrib.auth.models import User
-from django.test import TestCase
+from django.test import Client, TestCase
+from api.ninja_api import api
+from app_core.model_adapter import ModelProviderError, resolve_model_secret
 from app_core.models import (
     Workspace,
     WorkspaceMembership,
+    CredentialAuditEvent,
+    ModelConfig,
     ModelProvider,
     McpBearerCredential,
 )
@@ -84,6 +88,77 @@ class WorkspaceResourceAdminTests(TestCase):
                 decrypt_credential_secret(saved.credential.encryptedSecret),
                 "replacement-only",
             )
+
+    def test_custom_provider_origin_requires_atomic_key_replacement(self):
+        source = self.provider()
+        path = self.base + f"/model-providers/{source['id']}"
+        provider = ModelProvider.objects.get(pk=source["id"])
+        pinned = ModelConfig.objects.create(provider=provider, modelName="fixture")
+        for address in ("https://other.invalid/v1", "https://api.example.invalid:8443/v1"):
+            with self.subTest(address=address):
+                response = self.call(self.admin, "patch", path, {"apiBase": address})
+                self.assertEqual(response.status_code, 400)
+                self.assertEqual(response.json()["error"], "provider_api_key_required")
+        provider.refresh_from_db()
+        self.assertEqual(provider.apiBase, source["apiBase"])
+        same_origin = "https://API.example.invalid:443/alternate"
+        response = self.call(self.admin, "patch", path, {"apiBase": same_origin})
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["provider"]["credentialVersion"], 1)
+        self.assertEqual(resolve_model_secret(pinned), "new-local-secret")
+
+        change = {"apiBase": "https://other.invalid/v2", "secret": "fresh-key", "expectedApiBase": same_origin}
+        with patch("app_core.http.model_management._replace_provider_model_revisions", side_effect=ValueError):
+            response = self.call(self.admin, "patch", path, change)
+        self.assertEqual(response.status_code, 400)
+        provider.refresh_from_db()
+        self.assertEqual(provider.apiBase, same_origin)
+        self.assertEqual(provider.credential.version, 1)
+        self.assertEqual(resolve_model_secret(pinned), "new-local-secret")
+        audit = CredentialAuditEvent.objects.filter(provider=provider.id, action="rotated")
+        self.assertFalse(audit.exists())
+
+        response = self.call(self.admin, "patch", path, change)
+        self.assertEqual(response.status_code, 200, response.content)
+        self.assertNotIn(b"fresh-key", response.content)
+        self.assertEqual(response.json()["provider"]["credentialVersion"], 2)
+        self.assertEqual(audit.get().actor, self.admin)
+        current = ModelConfig.objects.get(provider=provider, isCurrent=True)
+        self.assertEqual(current.resolvedApiBase, change["apiBase"])
+        self.assertEqual(resolve_model_secret(current), "fresh-key")
+        with self.assertRaises(ModelProviderError):
+            resolve_model_secret(pinned)
+        for method, url in (("patch", path), ("post", path + "/credential/rotate")):
+            response = self.call(self.admin, method, url, {
+                "secret": "stale-key", "expectedApiBase": same_origin,
+            })
+            self.assertEqual(response.status_code, 409)
+            self.assertEqual(response.json(), {"error": "provider_address_changed"})
+        self.assertEqual(resolve_model_secret(current), "fresh-key")
+
+    def test_provider_patch_protects_write_only_key(self):
+        source = self.provider()
+        path = self.base + f"/model-providers/{source['id']}"
+        change = {"apiBase": "https://other.invalid/v2", "secret": "fresh-key"}
+        client = Client(enforce_csrf_checks=True)
+        client.force_login(self.admin)
+        response = client.patch(path, json.dumps(change), content_type="application/json")
+        self.assertEqual(response.status_code, 403)
+        self.assertIn(self.call(self.member, "patch", path, change).status_code, (403, 404))
+        for invalid in ({"secret": "  "}, {"secret": "a" * 4097}, {"secret": None}, {"expected_api_base": "x"}):
+            response = self.call(self.admin, "patch", path, change | invalid)
+            self.assertEqual(response.status_code, 400)
+            self.assertNotIn(b"fresh-key", response.content)
+        provider = ModelProvider.objects.get(pk=source["id"])
+        self.assertEqual(provider.apiBase, source["apiBase"])
+        self.assertEqual(provider.credential.version, 1)
+        schema = api.get_openapi_schema()
+        operation = schema["paths"]["/api/workspaces/{workspace_id}/model-providers/{provider_id}"]["patch"]
+        ref = operation["requestBody"]["content"]["application/json"]["schema"]["$ref"]
+        fields = schema["components"]["schemas"][ref.split("/")[-1]]["properties"]
+        self.assertTrue(fields["secret"]["writeOnly"])
+        self.assertIn("expectedApiBase", fields)
+        self.assertTrue({200, 400, 403, 409}.issubset(operation["responses"]))
 
     def test_member_foreign_admin_and_id_substitution_are_rejected(self):
         provider = self.provider()

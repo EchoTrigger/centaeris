@@ -320,7 +320,7 @@ def instantiate_provider(
     request,
     workspace_id: str,
     template_id: str,
-    payload: mm.RotateProviderCredentialRequest,
+    payload: mm.ProviderSecretRequest,
 ):
     return model_action(
         request,

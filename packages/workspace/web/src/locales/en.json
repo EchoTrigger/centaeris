@@ -341,6 +341,7 @@
   "modelSettings.notConfiguredYet": "Not configured yet",
   "modelSettings.enterANewKeyToReplaceIt": "Enter a new key to replace it…",
   "modelSettings.enterApiKey": "Enter API key…",
+  "modelSettings.providerAddressChanged": "The provider URL changed. Refresh the page and try again.",
   "modelSettings.providerNameRequired": "Enter a provider name.",
   "modelSettings.saveProviderBeforeModel": "Save the provider before adding a model.",
   "modelSettings.contextLimitsInvalid": "Enter positive token limits. The output limit must be below the context limit.",

@@ -30,6 +30,7 @@ from ..models import (
     ModelProvider,
     ModelRunLog,
     ProviderCredential,
+    model_endpoint_origin,
     validate_thinking_mode,
     validate_model_endpoint,
 )
@@ -219,11 +220,25 @@ def credential_for_provider(provider: ModelProvider, lock: bool = False) -> Prov
 def credential_for_model(model: ModelConfig, lock: bool = False) -> ProviderCredential:
     if model.provider_id is None:
         raise ModelProviderError("provider_secret_unavailable")
+    # Read the route and secret in one snapshot even if the caller cached a provider.
+    query = ProviderCredential.objects.select_related("provider")
+    if lock:
+        query = query.select_for_update()
     try:
-        provider = ModelProvider.objects.get(id=model.provider_id)
-    except ModelProvider.DoesNotExist as error:
-        raise ModelProviderError("provider_unavailable") from error
-    return credential_for_provider(provider, lock=lock)
+        credential = query.get(provider_id=model.provider_id)
+    except ProviderCredential.DoesNotExist as error:
+        raise ModelProviderError("provider_secret_unavailable") from error
+    provider = credential.provider
+    if not provider.enabled or provider.archivedAt is not None:
+        raise ModelProviderError("provider_unavailable")
+    # Immutable catalog templates may explicitly route individual models to other hosts.
+    if provider.template_id is None:
+        try:
+            if model_endpoint_origin(model.resolvedApiBase) != model_endpoint_origin(provider.apiBase):
+                raise ModelProviderError("provider_unavailable")
+        except ModelEndpointValidationError as error:
+            raise ModelProviderError(error.code) from error
+    return credential
 
 
 def resolve_model_secret(model: ModelConfig) -> str:

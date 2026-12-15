@@ -60,6 +60,7 @@ function testSummary(result, t) {
 
 const MODEL_FORM_ERRORS = new Map([
   ["provider_api_key_required", "modelSettings.enterApiKey"],
+  ["provider_address_changed", "modelSettings.providerAddressChanged"],
   ["context_tokens_invalid", "modelSettings.contextLimitsInvalid"],
   ["max_output_tokens_invalid", "modelSettings.contextLimitsInvalid"],
   ["max_output_tokens_must_be_smaller_than_context_tokens", "modelSettings.contextLimitsInvalid"],
@@ -285,16 +286,17 @@ export default function ModelSettings({ workspace, onModelsChanged }) {
         if (form.displayName !== selectedProvider.displayName) patch.displayName = form.displayName.trim();
         if (form.api !== selectedProvider.api) patch.api = form.api;
         if (form.apiBase !== selectedProvider.apiBase) patch.apiBase = form.apiBase.trim();
+        const secret = form.secret.trim();
+        const credential = selectedProvider.templateId ? { secret } : { secret, expectedApiBase: selectedProvider.apiBase };
         if (Object.keys(patch).length) {
           saved = (await api(`${apiBase}/model-providers/${selectedProvider.id}`, {
             method: "PATCH",
-            body: JSON.stringify(patch),
+            body: JSON.stringify(secret ? { ...patch, ...credential } : patch),
           })).provider;
-        }
-        if (form.secret.trim()) {
+        } else if (secret) {
           saved = (await api(`${apiBase}/model-providers/${selectedProvider.id}/credential/rotate`, {
             method: "POST",
-            body: JSON.stringify({ secret: form.secret.trim() }),
+            body: JSON.stringify(credential),
           })).provider;
         }
         if (!saved) saved = selectedProvider;

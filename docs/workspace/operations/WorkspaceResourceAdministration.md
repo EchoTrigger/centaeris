@@ -43,6 +43,17 @@ Workspace model selection checks current membership before listing the workspace
 models. Providers, installed Plugins, and connector credentials belong to one
 workspace.
 
+To change a custom provider's HTTPS host or port, send the new `apiBase` and
+a write-only `secret` in one `PATCH /api/workspaces/{workspaceId}/model-providers/{providerId}`.
+The API saves both changes together. A path-only change can keep the current key.
+Runs pinned to the previous origin cannot use the replacement key.
+
+When updating a key through PATCH or `POST .../credential/rotate`, include
+the original `apiBase` as `expectedApiBase` to detect concurrent edits. On HTTP
+409 `provider_address_changed`, reload the provider and check its address
+before submitting the key again. For Anthropic Messages, use the final HTTPS
+endpoint. The client does not follow redirects.
+
 Upload a Skill ZIP or complete Plugin ZIP to workspace Plugin settings. A Skill
 ZIP contains a root `SKILL.md` or one enclosing Skill directory; the extractor
 wraps it in a validated Plugin. Its directory name or ZIP basename must be a

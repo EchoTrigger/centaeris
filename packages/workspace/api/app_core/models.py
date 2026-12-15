@@ -291,6 +291,12 @@ def validate_model_endpoint(
         raise ModelEndpointValidationError("model_endpoint_https_required")
 
 
+def model_endpoint_origin(api_base: str) -> tuple[str, str, int]:
+    validate_model_endpoint(api_base)
+    parsed = urlsplit(api_base)
+    return parsed.scheme, parsed.hostname, parsed.port or 443
+
+
 class ResourceQuerySet(models.QuerySet):
     def create(self, **kwargs):
         if "id" in kwargs or "pk" in kwargs:
