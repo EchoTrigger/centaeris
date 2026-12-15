@@ -1,5 +1,4 @@
-.workspaceTranscriptUser { justify-items: end; gap: 7px; }
-.workspaceTranscriptUser > .workspaceUserMessage { width: fit-content; }
+.workspaceTranscriptUser > .workspaceUserMessage { width: fit-content; max-width: 100%; }
 .workspaceUserMessageOrigin { color: var(--process-text); font-size: var(--chat-meta-size); line-height: var(--chat-meta-leading); text-align: end; overflow-wrap: anywhere; }
 .workspaceTranscriptBlock:hover > .transcriptMessageMeta,
 .workspaceTranscriptBlock:focus-within > .transcriptMessageMeta,

@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, realpath, rm } from "node:fs/promises";
+import { mkdtemp, realpath, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { dirname, basename, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createServer } from "vite";
@@ -8,10 +9,9 @@ import { runBrowser, waitFor } from "./browserHarness.mjs";
 
 async function fixture(inspect) {
   const root = fileURLToPath(new URL("../..", import.meta.url));
-  const profiles = join(root, "../../.local");
-  await mkdir(profiles, { recursive: true });
+  const profiles = tmpdir();
   const profile = await mkdtemp(join(profiles, "note-browser-"));
-  const server = await createServer({ root, server: { port: 0, host: "127.0.0.1" } });
+  const server = await createServer({ root, server: { port: 0, host: "127.0.0.1", strictPort: false } });
   try {
     await server.listen();
     await runBrowser(`${server.resolvedUrls.local[0]}tests/browser/library-notes.html`, { width: 360 }, profile,

@@ -33,7 +33,7 @@ export function ConversationHistory({ sessionProps, workspaceId, currentSessionI
     <Popover.Portal><Popover.Positioner side={side} align="start" sideOffset={5} className="conversationHistoryPositioner">
       <Popover.Popup className="conversationHistory" aria-label={t("work.conversation.history")}>
         <button className="conversationHistoryNew" onClick={() => { setOpen(false); onStartNewChat(); }}><Plus aria-hidden="true" />{t("work.conversation.new")}</button>
-        <nav className="conversationHistoryList" aria-label={t("work.conversation.list")}>
+        {sessions.length > 0 && <nav className="conversationHistoryList" aria-label={t("work.conversation.list")}>
           {groups.map((group, index) => group.length ? <section key={index} className="conversationHistoryGroup" aria-label={index === 1 ? t("chat.group.lastWeek") : undefined}>
             {index === 1 ? <h2>{t("chat.group.lastWeek")}</h2> : null}
             {group.map(session => <Link key={session.id} className="conversationHistoryRow" data-session-id={session.id}
@@ -47,7 +47,7 @@ export function ConversationHistory({ sessionProps, workspaceId, currentSessionI
               {session.updatedAt ? <time dateTime={session.updatedAt} title={new Date(session.updatedAt).toLocaleString(i18n.language)}>{elapsedTime(session.updatedAt, now, t)}</time> : null}
             </Link>)}
           </section> : null)}
-        </nav>
+        </nav>}
         {recentNavigation?.loading ? <p role="status">{t("work.conversation.loading")}</p> : recentNavigation?.error ? <p role="alert">{t("work.conversation.error")}</p> : null}
       </Popover.Popup>
     </Popover.Positioner></Popover.Portal>

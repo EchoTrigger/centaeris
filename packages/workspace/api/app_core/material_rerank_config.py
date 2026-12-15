@@ -1,4 +1,4 @@
-"""Deployment-owned decision model bindings, keyed by workspace ID."""
+"""Legacy deployment binding parser for migration 0079."""
 from dataclasses import dataclass, field
 import json
 

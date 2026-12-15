@@ -38,26 +38,62 @@ type RecordedTool = Readonly<{
   callId: string;
   toolName: string;
   status: string;
+  resultState?: string;
   operations: readonly Record<string, unknown>[];
 }>;
 
 const SUCCESS = new Set(["successWithOutput", "successNoOutput", "successNoMatches"]);
 
-export function formatCompletedActivity(entries: readonly RecordedTool[], t: Translate) {
+export function isSuccessfulOperation(op: Record<string, unknown>, callId: string, toolName: string) {
+  return op.callId === callId && op.toolName === toolName && SUCCESS.has(String(op.resultState));
+}
+
+const AGENT_ACTION = { running: "Running agent", completed: "Ran agent", summary: "ran an agent" };
+
+export const TOOL_ACTIONS = new Map<string, { running: string; completed: string; summary?: string }>([
+  ["read", { running: "Reading", completed: "Read" }],
+  ["write", { running: "Writing", completed: "Wrote" }],
+  ["edit", { running: "Editing", completed: "Edited" }],
+  ["bash", { running: "Running", completed: "Ran" }],
+  ["grep", { running: "Searching", completed: "Searched", summary: "searched code" }],
+  ["glob", { running: "Searching files", completed: "Searched files", summary: "searched for files" }],
+  ["web_search", { running: "Searching the web", completed: "Searched the web", summary: "searched the web" }],
+  ["search_materials", { running: "Searching materials", completed: "Searched materials", summary: "searched materials" }],
+  ["list_materials", { running: "Listing materials", completed: "Listed materials", summary: "listed materials" }],
+  ["read_material", { running: "Reading", completed: "Read material", summary: "read materials" }],
+  ["publish_artifact", { running: "Publishing", completed: "Published", summary: "published artifacts" }],
+  ["agent", AGENT_ACTION], ["spawn_agent", AGENT_ACTION], ["followup_task", AGENT_ACTION],
+  ["wait_agent", { running: "Waiting for agent", completed: "Waited for agent", summary: "waited for agents" }],
+  ["task_output", { running: "Reading task result", completed: "Read task result", summary: "read task results" }],
+]);
+
+function countNoun(count: number, noun: string) {
+  return `${count} ${noun}${count === 1 ? "" : "s"}`;
+}
+
+export function formatCompletedActivity(entries: readonly RecordedTool[]) {
   const reads = new Set<string>();
   const edits = new Set<string>();
   const commands = new Set<string>();
+  const categories = new Set<string>();
   const other = new Set<string>();
   const failed = new Set<string>();
+  const interrupted = new Set<string>();
   for (const entry of entries) {
+    if (entry.resultState && ["failed", "denied", "aborted"].includes(entry.resultState) && entry.status === "completed") {
+      failed.add(entry.callId);
+      continue;
+    }
     if (entry.status !== "completed") {
-      if (entry.status === "failed" || entry.status === "interrupted") failed.add(entry.callId);
+      if (entry.status === "failed") failed.add(entry.callId);
+      else if (entry.status === "interrupted") interrupted.add(entry.callId);
       else other.add(entry.callId);
       continue;
     }
+    const summary = TOOL_ACTIONS.get(entry.toolName)?.summary;
     let counted = false;
     for (const operation of entry.operations) {
-      if (operation.callId !== entry.callId || operation.toolName !== entry.toolName || !SUCCESS.has(String(operation.resultState))) continue;
+      if (!isSuccessfulOperation(operation, entry.callId, entry.toolName)) continue;
       const path = typeof operation.path === "string" ? operation.path : "";
       if (path && entry.toolName === "read" && Number.isSafeInteger(operation.totalLines)) {
         reads.add(path); counted = true;
@@ -66,20 +102,23 @@ export function formatCompletedActivity(entries: readonly RecordedTool[], t: Tra
         edits.add(path); counted = true;
       } else if (entry.toolName === "bash" && operation.kind === "command" && operation.exitCode === 0) {
         commands.add(entry.callId); counted = true;
+      } else if (summary) {
+        categories.add(summary); counted = true;
       }
     }
-    if (!counted) other.add(entry.callId);
+    if (!entry.operations.length && summary) categories.add(summary);
+    else if (!counted) other.add(entry.callId);
   }
-  const clauses: string[] = [];
-  for (const [name, count] of [["read", reads.size], ["edit", edits.size], ["command", commands.size]] as const) {
-    if (!count) continue;
-    const action = clauses.length ? "continued" : "completed";
-    const noun = count === 1 ? "one" : "other";
-    clauses.push(`${t(`toolGroup.${name}.${action}`)} ${count} ${t(`toolGroup.${name}.${noun}`)}`);
-  }
-  if (other.size) clauses.push(t("toolGroup.calls", { count: other.size }));
-  if (failed.size) clauses.push(t("toolGroup.failed", { count: failed.size }));
-  return clauses.join(t("toolGroup.join")) || t("toolGroup.unknown");
+  const clauses = [
+    reads.size && `read ${countNoun(reads.size, "file")}`,
+    edits.size && `edited ${countNoun(edits.size, "file")}`,
+    commands.size && `ran ${countNoun(commands.size, "command")}`,
+    ...categories,
+    other.size && countNoun(other.size, "tool call"),
+    failed.size && `${countNoun(failed.size, "tool call")} failed`,
+    interrupted.size && `${countNoun(interrupted.size, "tool call")} interrupted`,
+  ].filter(Boolean).join(", ");
+  return clauses ? clauses.charAt(0).toUpperCase() + clauses.slice(1) : "Tool calls";
 }
 
 // Categories merge into a single clause and always render in this order, not in

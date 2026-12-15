@@ -15,7 +15,7 @@ from ninja import Router
 from app_core.agent_run_stream import LiveTextRead, load_live_text_update, _capture_signal_tail, _redis_stream_client, agent_run_signal_key
 from app_core.app_delegations import session_authority_is_current
 from app_core.models import AgentRun, Session, SessionEvent, WorkspaceMembership
-from app_core.operation_presentation import operation_records, operation_detail
+from app_core.operation_presentation import operation_details
 from app_core.presentation_activity import presentation_activity, presentation_question
 from app_core.presentation_stream import PresentationScope, PROJECTION_VERSION, stream_presentation
 from app_core.presentation_service import create_presentation_hub
@@ -123,10 +123,10 @@ class PresentationLoader:
     @stream_database_call
     def operations(self, call_id, through):
         with _database_deadline():
-            records = operation_records(SessionEvent.objects.filter(session_id=self.scope.session_id,
+            records = SessionEvent.objects.filter(session_id=self.scope.session_id,
                 sequence__lte=int(through), payload__type__in=("tool_call", "tool_result"),
-                payload__payload__callId=call_id).order_by("sequence"))[:2]
-            return [operation_detail(record) for record in records]
+                payload__payload__callId=call_id).order_by("sequence")[:2]
+            return operation_details(records, preview=True)
 
     async def live_signal_tail(self, run_id):
         async with asyncio.timeout(5):
@@ -201,9 +201,10 @@ def _operation_download(request, session_id, event_id):
         # retaining the existing Session ownership and membership checks.
         if not session_authority_is_current(request.user.id, session_id):
             return None
-        record = operation_records(SessionEvent.objects.filter(session_id=session_id,
-            eventId=event_id, payload__type__in=("tool_call", "tool_result"))).first()
-        return (loader, operation_detail(record, preview=False)) if record is not None else None
+        records = SessionEvent.objects.filter(session_id=session_id, eventId=event_id,
+            payload__type__in=("tool_call", "tool_result"))
+        details = operation_details(records, preview=False)
+        return (loader, details[0]) if details else None
 
 
 @router.get("/sessions/{session_id}/presentation/operation", auth=usage_auth("sessions:read"),

@@ -13,6 +13,7 @@ import { matchPath, useNavigate, useRouteLoaderData } from "react-router";
 import { apiJson, apiResponse } from "../api";
 import { OperationClient, acceptedConversationReviewLink, consumeReviewedOperation, isDefiniteSubmissionRejection, isWorkspacePreservationPending } from "../chat/operationReceipts";
 import { WorkspaceContextPanel, WorkspacePreviewToggle } from "../components/WorkspaceContextPanel";
+import { SessionInfo } from "../components/SessionInfo";
 import { DocumentPreview } from "../components/DocumentPreview";
 import { officeFileType } from "../chat/officeFormats.mjs";
 import { officePreviewUrl } from "../chat/attachments.mjs";
@@ -42,7 +43,7 @@ import {
   attachmentIsImage,
   attachmentPreviewUrl,
 } from "../chat/attachments.mjs";
-import { MAX_UPLOAD_BATCH_FILES } from "../upload";
+import { MAX_UPLOAD_BATCH_FILES, sessionUploadMatches } from "../upload";
 import {
   readModelThinkingMode,
   readPreferredModelIdentity,
@@ -61,6 +62,7 @@ import { createSessionNavigationStore } from "../shell/sessionNavigationStore";
 import { useNavigationRowActions, useLatestCallback } from "../shell/useNavigationRowActions";
 import {
   Image as ImageIcon,
+  List,
   ChevronDown,
   Minimize2,
   Minus,
@@ -232,7 +234,7 @@ export function AppPageContent({ initialSession = null, dockContainer = null, do
   const reconcileQueuedSupplements = useCallback((selectedSessionId) => {
     queueStore.update(items => {
       const remaining = items.filter(item => item.state !== "supplement" || !hasCommittedSupplement(
-        { supplementId: item.id, sessionId: selectedSessionId }, selectedSessionId,
+        { supplementId: item.id, sessionId: selectedSessionId, agentRunId: item.supplementRunId }, selectedSessionId,
         transcriptStore.getListSnapshot().blockIds, transcriptStore.getBlockSnapshot));
       return remaining.length === items.length ? items : remaining;
     });
@@ -272,6 +274,10 @@ export function AppPageContent({ initialSession = null, dockContainer = null, do
   const [activeTranscriptRun, setActiveTranscriptRun] = useState(null);
   const [contextPanel, setContextPanel] = useState(CLOSED_CONTEXT_PANEL);
   const [filePreviewOpen, setFilePreviewOpen] = useState(false);
+  const [infoSessionId, setInfoSessionId] = useState(null);
+  const infoPanelId = useId();
+  const infoAvailable = contextPanelAvailable && Boolean(sessionId);
+  const infoOpen = infoAvailable && infoSessionId === sessionId;
   const previewPanelId = useId();
   const previewToggleRef = useRef(null);
   const [browserPanelWidthPx, setBrowserPanelWidthPx] = useState(null);
@@ -548,6 +554,7 @@ export function AppPageContent({ initialSession = null, dockContainer = null, do
     clearRunControl();
     acceptedRouteSessionIdRef.current = "";
     setSessionId(workspaceDraft || startFresh ? "" : requestedSessionId);
+    setInfoSessionId(null);
     clearConversationProjection();
     resumedViewRef.current = !workspaceDraft && !startFresh && requestedSessionId ? sessionViewCache.get(requestedSessionId) ?? null : null;
     resumedViewRef.current?.restore();
@@ -847,7 +854,7 @@ export function AppPageContent({ initialSession = null, dockContainer = null, do
     const controller = new AbortController();
     const scope = requestScopeRef.current;
     const revision = runControlRevisionRef.current;
-    const pendingAtRead = new Set(pendingSupplements.filter(item => item.sessionId === sessionId).map(item => item.supplementId));
+    const pendingAtRead = new Set(pendingSupplements.filter(item => item.sessionId === sessionId));
     const isCurrentScope = () => !controller.signal.aborted && scope.active && requestScopeRef.current === scope
       && activeSessionIdRef.current === sessionId;
     const isCurrentRead = () => isCurrentScope() && runControlRevisionRef.current === revision;
@@ -873,7 +880,7 @@ export function AppPageContent({ initialSession = null, dockContainer = null, do
         if (!agentRun && pendingAtRead.size) setPendingSupplements(items => {
           // An empty read cannot retire input submitted after it started or after a newer Run fact.
           if (!isCurrentRead()) return items;
-          return items.filter(item => item.sessionId !== sessionId || !pendingAtRead.has(item.supplementId));
+          return items.filter(item => !pendingAtRead.has(item));
         });
         if (!isCurrentRead()) return;
         const currentRun = agentRun && !terminalRunIdsRef.current.has(agentRun.agentRunId) ? agentRun : null;
@@ -1003,7 +1010,8 @@ export function AppPageContent({ initialSession = null, dockContainer = null, do
       }
       if (isCurrent() && !terminalFactsRef.current.has(JSON.stringify([sessionId, target.agentRunId]))
         && !hasCommittedSupplement(target, sessionId, transcriptStore.getListSnapshot().blockIds, transcriptStore.getBlockSnapshot)) {
-        setPendingSupplements(items => items.some(value => value.supplementId === item.id) ? items : [...items, target]);
+        setPendingSupplements(items => items.some(value => value.sessionId === target.sessionId
+          && value.agentRunId === target.agentRunId && value.supplementId === target.supplementId) ? items : [...items, target]);
       }
       queueStore.update(items => items.filter(value => value.id !== item.id));
     } catch (error) {
@@ -1360,21 +1368,7 @@ export function AppPageContent({ initialSession = null, dockContainer = null, do
     try {
       const response = await apiResponse(`/api/sessions/${sessionId}/uploads`, { method: "POST", body });
       const uploaded = await response.json();
-      if (
-        !Array.isArray(uploaded.libraryObjects)
-        || !Array.isArray(uploaded.assets)
-        || uploaded.libraryObjects.length !== files.length
-        || uploaded.assets.length !== files.length
-        || uploaded.assets.some((asset, index) => (
-          !asset?.id
-          || !uploaded.libraryObjects[index]?.id
-          || asset.asset?.id !== uploaded.libraryObjects[index].id
-          || asset.assetKind !== "userLibraryObject"
-          || asset.displayName !== files[index].name
-          || uploaded.libraryObjects[index].displayName !== files[index].name
-        ))
-        || new Set(uploaded.assets.map((asset) => asset.id)).size !== files.length
-      ) {
+      if (!await sessionUploadMatches(files, uploaded)) {
         throw new Error("attachment_upload_response_invalid");
       }
       if (activeSessionIdRef.current !== uploadSessionId) return;
@@ -1643,7 +1637,8 @@ export function AppPageContent({ initialSession = null, dockContainer = null, do
   function renderUserAttachments(agentRunId, message) {
     const refs = message?.attachmentRefs ?? (agentRunId && sessionId
       ? readSentAttachmentRefs(user.id, workspace.id, sessionId, agentRunId) : []);
-    const links = refs.map(id => assets.find(link => link.id === id)).filter(Boolean);
+    const links = refs.map(id => assets.find(link => link.id === id)
+      ?? assets.find(link => link.materialInputRef === id)).filter(Boolean);
     const fileBatch = message?.localAttachments ?? (!links.length && agentRunId && recentLocalAttachments?.sessionId === sessionId
       && recentLocalAttachments?.agentRunId === agentRunId ? recentLocalAttachments.files : []);
     return <TranscriptAttachments attachments={links} files={fileBatch} onPreview={setAttachmentPreview} />;
@@ -1718,6 +1713,13 @@ export function AppPageContent({ initialSession = null, dockContainer = null, do
         </div>
         <div className="conversationWindowActions">
           {chatFloating ? <><button className="workspacePanelToggle" aria-label={t("work.conversation.minimize")} onClick={() => { keepChatTab(); onMinimizeChat(); }}><Minus /></button><button className="workspacePanelToggle" aria-label={t("work.conversation.expand")} onClick={onExpandChat}><Maximize2 /></button><button className="workspacePanelToggle" aria-label={t("work.conversation.close")} onClick={() => onCloseChatTab(activeSession?.id || "draft")}><X /></button></> : !browsing ? <button className="workspacePanelToggle" aria-label={t("work.conversation.dock")} onClick={() => { keepChatTab(); onDockChat(); }}><Minimize2 /></button> : null}
+          {infoAvailable ? <button type="button" className="workspacePanelToggle"
+            aria-label={t("sessionInfo.title")} title={t("sessionInfo.title")}
+            aria-expanded={infoOpen} aria-controls={infoOpen ? infoPanelId : undefined}
+            onClick={() => {
+              transcriptRef.current?.preserveReadingPosition();
+              setInfoSessionId(infoOpen ? null : sessionId);
+            }}><List aria-hidden="true" /></button> : null}
         </div>
         {contextPanelAvailable && contextPanel.mode !== "closed" ? <WorkspacePreviewToggle
           ref={previewToggleRef} panelId={previewPanelId} open={filePreviewOpen} onToggle={toggleFilePreview}
@@ -1809,8 +1811,6 @@ export function AppPageContent({ initialSession = null, dockContainer = null, do
             controlBusy={controlApplies && ["preparing", "submitting", "recovering", "cancelling"].includes(controlSnapshot.phase)}
             uploadingAttachment={uploadingAttachment}
             onUploadAttachment={uploadAttachment}
-            sessionId={sessionId}
-            contextRevision={contextVersion?.sessionId === sessionId ? contextVersion.revision : "0"}
             currentModel={currentModel}
             thinkingMode={thinkingMode}
             onThinkingModeChange={selectThinkingMode}
@@ -1822,7 +1822,10 @@ export function AppPageContent({ initialSession = null, dockContainer = null, do
             onCancelActiveAgentRun={cancelActiveAgentRun}
           />
           </div>
-
+          {infoOpen ? <SessionInfo key={sessionId} id={infoPanelId} sessionId={sessionId}
+            floating={filePreviewOpen || compactLayout}
+            contextRevision={contextVersion?.sessionId === sessionId ? contextVersion.revision : "0"}
+            activeRunId={activeAgentRunId} onShowArtifact={showArtifact} /> : null}
         </div>
       </section>
 

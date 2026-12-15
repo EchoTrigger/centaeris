@@ -1,3 +1,4 @@
+import { AnimatePresence } from "@centaeris/ui/motion-react";
 import { useTranscriptCitations } from "./useTranscriptCitations";
 import { useAnswerRunCitations } from "./useAnswerRunCitations";
 import { citationsForAnswer } from "./transcriptCitations";
@@ -21,6 +22,8 @@ import {
 import { useTranscriptTurnMetadata } from "./useTranscriptTurnMetadata";
 import { TranscriptQueuedMessage } from "./TranscriptQueuedMessage";
 import { TranscriptSupplement } from "./TranscriptSupplement";
+import { TranscriptTaskPlan } from "./TranscriptTaskPlan";
+import { visibleTaskPlan } from "./taskPlan";
 import { FileLinkCard } from "./FileLinkCard";
 import { TranscriptActivity, type TranscriptActivityState } from "./TranscriptActivity";
 import type { QueuedMessage } from "../shell/workspaceChatState";
@@ -94,6 +97,8 @@ function innerCanScroll(target: EventTarget | null, outer: HTMLElement | null, d
 }
 
 type TranscriptListEntry =
+  | Readonly<{ kind: "live" }>
+  | Readonly<{ kind: "plan" }>
   | Readonly<{ kind: "block"; blockId: string; attachmentRefs?: readonly string[] }>
   | Readonly<{ kind: "tool"; blockIds: string[]; anchor: string | null }>;
 
@@ -111,6 +116,7 @@ function groupTranscriptBlocks(store: TranscriptViewStore, blockIds: readonly st
     const body = store.getBlockSnapshot(blockId)?.body;
     if (!body || body.kind === "reasoning") continue;
     if (body.kind === "tool") {
+      if (body.toolName === "update_plan" && !["failed", "interrupted"].includes(String(body.status))) continue;
       pendingTools.push(blockId);
       continue;
     }
@@ -164,7 +170,8 @@ export const TranscriptBlockList = memo(function TranscriptBlockList({
   const { t } = useTranslation();
   const measuredMemoryPressure = useTranscriptMemoryPressure(store);
   const historyMemoryPressure = reportedMemoryPressure || measuredMemoryPressure;
-  const { blockIds, hasOlder, viewEpoch, sourceHighWater, appliedSourceHighWater } = useTranscriptList(store);
+  const list = useTranscriptList(store);
+  const { blockIds, hasOlder, viewEpoch, sourceHighWater, appliedSourceHighWater } = list;
   const hasAgentTools = blockIds.some(blockId => {
     const body = store.getBlockSnapshot(blockId)?.body;
     return body?.kind === "tool" && ["agent", "task_output", "spawn_agent", "followup_task", "wait_agent"].includes(String(body.toolName));
@@ -183,14 +190,15 @@ export const TranscriptBlockList = memo(function TranscriptBlockList({
   const partialAnswerCitations = useAnswerRunCitations(sessionId, partialAnswerRunId, viewEpoch,
     leadingPartial === turns.at(-1) ? appliedSourceHighWater : "");
   const turnAnchors = turns.map((turn) => store.getBlockSnapshot(turn.userBlockId ?? turn.processIds[0] ?? turn.answerIds[0])?.orderKey.sourceSequence ?? "");
-  const workTimes = useTranscriptTurnMetadata(sessionId, turnAnchors.filter(Boolean).join(","), running);
+  const { times: workTimes, lastTaskPlan } = useTranscriptTurnMetadata(sessionId, turnAnchors.filter(Boolean).join(","), running);
+  const plan = useMemo(() => searchTarget ? null : visibleTaskPlan(list.blockIds, store.getBlockSnapshot,
+    list.hasOlder ? lastTaskPlan : undefined), [list, store, lastTaskPlan, searchTarget]);
   const scrollRef = useRef<HTMLDivElement>(null);
   const contentRef = useRef<HTMLDivElement>(null);
   const spacerRef = useRef<HTMLDivElement>(null);
   const controllerRef = useRef<ReturnType<typeof createMessageScroll> | null>(null);
   const lastSentRef = useRef<number | null>(null);
   const submittedTurnsRef = useRef(new Map<string, { key: string; startedAtMs: number }>());
-  const pendingAnchorRef = useRef<{ userId: string | null } | null>(null);
   const userScrollInputRef = useRef(0);
   const observedScrollTopRef = useRef(0);
   const scrollbarDragRef = useRef(false);
@@ -206,7 +214,6 @@ export const TranscriptBlockList = memo(function TranscriptBlockList({
     closingContentEnd: number | null;
   } | null>(null);
   const readingPaddingRef = useRef(0);
-  const controllerPaddingRef = useRef(0);
   const renderedViewEpochRef = useRef(viewEpoch);
   const followingLatestRef = useRef(true);
   const previousCountRef = useRef(blockIds.length);
@@ -231,8 +238,6 @@ export const TranscriptBlockList = memo(function TranscriptBlockList({
     if (shouldReleaseLoadedHistory(historyMemoryPressure, followingLatest, loadingOlderHistory)) onReleaseLoadedHistory?.();
   }, [historyMemoryPressure, followingLatest, loadingOlderHistory, onReleaseLoadedHistory]);
   const resetIdentity = sessionId ?? "";
-  const userTurns = turns.filter((turn) => turn.userBlockId);
-  const lastUserId = userTurns[userTurns.length - 1]?.userBlockId ?? null;
   const pendingVisible = pendingUserMessage
     && (pendingUserMessage.sessionId === null || pendingUserMessage.sessionId === sessionId)
     && !hasCommittedPendingMessage(pendingUserMessage, sessionId, blockIds, store.getBlockSnapshot);
@@ -241,11 +246,12 @@ export const TranscriptBlockList = memo(function TranscriptBlockList({
     && !hasCommittedSupplement(item, sessionId, blockIds, store.getBlockSnapshot));
   const renderedTurns = [...turns,
     ...(pendingVisible ? [{ id: "pending:user", userBlockId: null, processIds: [], answerIds: [] }] : []),
+    ...visibleSupplements.map(supplement => ({ supplement })),
     ...queuedMessages.filter(item => item.id !== pendingUserMessage?.queueId).map(queued => ({ queued })),
   ];
 
   const applyTailPadding = useCallback(() => {
-    if (spacerRef.current) spacerRef.current.style.height = `${Math.max(controllerPaddingRef.current, readingPaddingRef.current)}px`;
+    if (spacerRef.current) spacerRef.current.style.height = `${readingPaddingRef.current}px`;
   }, []);
 
   const reclaimReadingPadding = useCallback(() => {
@@ -286,14 +292,9 @@ export const TranscriptBlockList = memo(function TranscriptBlockList({
         const element = scrollRef.current;
         const content = contentRef.current;
         if (!element || !content) return null;
-        const top = element.getBoundingClientRect().top;
-        const anchors = content.querySelectorAll<HTMLElement>("[data-send-anchor]");
-        const anchor = anchors[anchors.length - 1];
         return { height: element.clientHeight, scrollTop: element.scrollTop,
-          contentEnd: measuredContentEnd(element, content),
-          anchorTop: anchor ? anchor.getBoundingClientRect().top - top + element.scrollTop : 0 };
+          contentEnd: measuredContentEnd(element, content) };
       },
-      setPadding: (value) => { controllerPaddingRef.current = value; applyTailPadding(); },
       scrollTo: (top) => { if (scrollRef.current) setProgrammaticScrollTop(scrollRef.current, top); },
       requestFrame: (callback) => requestAnimationFrame(callback),
       cancelFrame: (id) => cancelAnimationFrame(id),
@@ -366,7 +367,7 @@ export const TranscriptBlockList = memo(function TranscriptBlockList({
     }
   }, [pendingRunKey, pendingTurnKey, pendingStartedAt, sessionId, store, turns]);
 
-  // biome-ignore lint/correctness/useExhaustiveDependencies: only identity changes reset scrolling; pending admission must preserve the anchor.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: only identity changes reset scrolling; admission must respect ongoing scroll input.
   useLayoutEffect(() => {
     void resetIdentity;
     anchorRef.current = null;
@@ -384,16 +385,9 @@ export const TranscriptBlockList = memo(function TranscriptBlockList({
   useLayoutEffect(() => {
     if (pendingStartedAt !== undefined && lastSentRef.current !== pendingStartedAt) {
       lastSentRef.current = pendingStartedAt;
-      if (!pendingQueueId || followingLatestRef.current) {
-        pendingAnchorRef.current = { userId: lastUserId };
-        getController().anchor();
-      }
-    } else if (pendingStartedAt === undefined && pendingAnchorRef.current) {
-      if (pendingAnchorRef.current.userId === lastUserId) getController().jump();
-      else getController().update();
-      pendingAnchorRef.current = null;
+      if (!pendingQueueId || followingLatestRef.current) getController().followSend();
     }
-  }, [pendingStartedAt, pendingQueueId, lastUserId, getController]);
+  }, [pendingStartedAt, pendingQueueId, getController]);
 
   // Managed content is published before row/list subscribers render. Capture
   // the old DOM against the new authoritative identity while it is still visible.
@@ -574,7 +568,7 @@ export const TranscriptBlockList = memo(function TranscriptBlockList({
   const lastTurn = turns.at(-1);
   const tailEntry = lastTurn && groupTranscriptBlocks(store, lastTurn.processIds, true).at(-1);
   const activeTailBelowQueue = running && !loadingHistory && !pendingVisible && !lastTurn?.answerIds.length
-    && renderedTurns.some(turn => "queued" in turn)
+    && renderedTurns.some(turn => "queued" in turn || "supplement" in turn)
     && (!tailEntry || (tailEntry.kind === "tool" && tailEntry.blockIds.length === 0));
 
   return (
@@ -667,6 +661,12 @@ export const TranscriptBlockList = memo(function TranscriptBlockList({
           {!loadingHistory && running && !turns.length && !pendingVisible && !activeTailBelowQueue
             ? <TranscriptActivity activity={activity} startedAtMs={startedAtMs} /> : null}
           {renderedTurns.map((turn, index) => {
+            if ("supplement" in turn) {
+              const item = turn.supplement;
+              const blockId = `pending:supplement:${item.agentRunId}:${item.supplementId}`;
+              return <TranscriptSupplement key={blockId} blockId={blockId}
+                attachments={renderUserAttachments?.(null, item)} text={item.text} />;
+            }
             if ("queued" in turn) {
               const item = turn.queued;
               const head = queuedMessages[0]?.id === item.id;
@@ -696,10 +696,18 @@ export const TranscriptBlockList = memo(function TranscriptBlockList({
                 ?? citationsForAnswer(store.getBlockSnapshot(answerId), turn.processIds, store.getBlockSnapshot, citations.bindings)
               : [];
             const active = Boolean(isLast && (isPending ? !pendingTerminal : running) && !answerId);
-            const entries = groupTranscriptBlocks(store, turn.processIds, active);
+            const writing = Boolean(turnLive?.text);
+            const entries = groupTranscriptBlocks(store, turn.processIds, active && !writing);
+            // Keep the same keyed plan and tool group while the answer grows between them.
+            if (writing) entries.push({ kind: "live" });
+            const exitingPlan = isLast && answerId && !plan && globalThis.matchMedia?.("(prefers-reduced-motion: reduce)").matches === false;
+            if ((isLast && plan) || exitingPlan) {
+              const position = active && !writing && entries.at(-1)?.kind === "tool" ? entries.length - 1 : entries.length;
+              entries.splice(position, 0, { kind: "plan" });
+            }
             const turnStart = (isPending || (runKey && runKey === pendingRunKey) ? pendingStartedAt : submitted?.startedAtMs)
               ?? time?.startedAtMs ?? (isLast ? startedAtMs : undefined);
-            return <div className="workspaceTranscriptTurn" data-send-anchor={turn.userBlockId || isPending ? "" : undefined} key={rowKey}>
+            return <div className="workspaceTranscriptTurn" key={rowKey} data-plan-settled={exitingPlan ? "" : undefined}>
               {isPending ? <div className="workspaceTranscriptBlock workspaceTranscriptUser" data-block-id="pending:user">
                 {renderUserAttachments?.(runId, pendingUserMessage ?? undefined)}
                 {pendingUserMessage?.text ? <div className="workspaceUserMessage">{pendingUserMessage.text}</div> : null}
@@ -707,7 +715,14 @@ export const TranscriptBlockList = memo(function TranscriptBlockList({
               </div> : turn.userBlockId ? <TranscriptBlockRow store={store} blockId={turn.userBlockId}
                 userAttachments={renderUserAttachments?.(runId || null, Array.isArray(refs) ? { attachmentRefs: refs } : undefined)}
                 searchQuery={turn.userBlockId === targetBlockId ? targetQuery : undefined} /> : null}
-              {entries.map((entry, entryIndex) => entry.kind === "block"
+              {entries.map((entry, entryIndex) => entry.kind === "live"
+                ? turnLive && <TranscriptLiveTail key={`live:${turnLive.messageId}`} live={turnLive} />
+                : entry.kind === "plan"
+                ? <AnimatePresence key="plan">
+                  {plan ? <TranscriptTaskPlan key="card" taskPlan={plan.taskPlan}
+                    active={active && !plan.previousTurn && !isPending} previous={plan.previous || Boolean(isPending)} /> : null}
+                </AnimatePresence>
+                : entry.kind === "block"
                 ? <TranscriptBlockRow store={store} blockId={entry.blockId} searchQuery={entry.blockId === targetBlockId ? targetQuery : undefined} key={entry.blockId}
                   userAttachments={entry.attachmentRefs?.length ? renderUserAttachments?.(null, entry) : null} />
                 : activeTailBelowQueue && active && entry.blockIds.length === 0 ? null
@@ -716,7 +731,8 @@ export const TranscriptBlockList = memo(function TranscriptBlockList({
                   active={active && entryIndex === entries.length - 1} activity={activity} reveal={entry.blockIds.includes(targetBlockId)}
                   startedAtMs={(entry.anchor ? store.getBlockSnapshot(entry.anchor)?.presentation?.observedAtMs : undefined) ?? turnStart}
                   key={`group:${entry.anchor ?? "start"}`} />)}
-              {turnLive?.text ? <TranscriptLiveTail live={turnLive} /> : null}
+              {writing && active && !activeTailBelowQueue
+                ? <TranscriptActivity activity={activity} startedAtMs={turnStart} /> : null}
               {turn.answerIds.map((blockId) => <TranscriptBlockRow store={store} blockId={blockId} searchQuery={blockId === targetBlockId ? targetQuery : undefined} key={blockId}
                 answerAttachments={blockId === answerId && showAnswerCitation && answerCitations.length
                   ? <TranscriptAnswerSources citations={answerCitations} onShowCitation={showAnswerCitation} /> : undefined} />)}
@@ -728,9 +744,8 @@ export const TranscriptBlockList = memo(function TranscriptBlockList({
               </div> : null}
             </div>;
           })}
-          {visibleSupplements.map(item => <TranscriptSupplement key={item.supplementId} blockId={`pending:supplement:${item.supplementId}`}
-            attachments={renderUserAttachments?.(null, item)}>{item.text}</TranscriptSupplement>)}
-          {activeTailBelowQueue ? <TranscriptActivity activity={activity} startedAtMs={startedAtMs} /> : null}
+          {activeTailBelowQueue ? <TranscriptActivity activity={activity}
+            startedAtMs={(tailEntry?.kind === "tool" && tailEntry.anchor ? store.getBlockSnapshot(tailEntry.anchor)?.presentation?.observedAtMs : undefined) ?? startedAtMs} /> : null}
           {submissionRejected ? <TranscriptFailureNotice message={t("appRoute.messageNotSent")} /> : null}
         </div>
         <div ref={spacerRef} aria-hidden="true" style={{ height: 0, flexShrink: 0, transitionProperty: "none" }} />

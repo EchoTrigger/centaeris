@@ -165,7 +165,10 @@ fn postgres_subagent_binding_backfills_historical_work_packet_and_rejects_lineag
             })
             .unwrap()
     };
-    assert_eq!(cancellable(&store, "parent-run"), [job.job_id.clone()]);
+    assert_eq!(
+        cancellable(&store, "parent-run"),
+        std::slice::from_ref(&job.job_id)
+    );
     let replay = RuntimeJobRecord {
         job_id: "runtime_job_replay:letter:manual".into(),
         idempotency_key: "dlq_replay:letter:manual".into(),
@@ -197,7 +200,10 @@ fn postgres_subagent_binding_backfills_historical_work_packet_and_rejects_lineag
         "DROP TABLE runtime.subagent_job_bindings; DELETE FROM runtime.schema_migrations WHERE version=26;",
     ).unwrap();
     let reopened = PostgresRuntimeStore::new(&url).unwrap();
-    assert_eq!(cancellable(&reopened, "parent-run"), [job.job_id.clone()]);
+    assert_eq!(
+        cancellable(&reopened, "parent-run"),
+        std::slice::from_ref(&job.job_id)
+    );
     assert!(cancellable(&reopened, "another-run").is_empty());
     assert_eq!(
         reopened.get_runtime_job(&replay.job_id).unwrap(),
@@ -222,7 +228,10 @@ fn postgres_subagent_binding_backfills_historical_work_packet_and_rejects_lineag
         },)
         .unwrap_err()
         .contains("subagent Job binding conflict"));
-    assert_eq!(cancellable(&reopened, "parent-run"), [job.job_id.clone()]);
+    assert_eq!(
+        cancellable(&reopened, "parent-run"),
+        std::slice::from_ref(&job.job_id)
+    );
     assert_eq!(reopened.get_runtime_job(&job.job_id).unwrap(), Some(job));
     assert_eq!(
         reopened

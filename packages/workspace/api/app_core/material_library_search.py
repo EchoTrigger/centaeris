@@ -136,22 +136,21 @@ def _scope(access, selection):
     personal = personal_library_allowed(access.agent_run)
     if scope == "library" and not personal:
         raise KnowledgeError("knowledge_input_not_authorized", 403)
-    declared = material_access.declared_inputs_for_run(access.agent_run)
     if refs is not None:
         selected = _bindings(access, list(refs))
         bindings = {}
-        for item in selected:
-            if item.representation_id not in bindings or item.resolved["inputRef"] in declared:
-                bindings[item.representation_id] = item
         effective = set()
         for item in selected:
-            if item.resolved["inputRef"] in declared:
+            if item.representation_id not in bindings or item.is_attachment:
+                bindings[item.representation_id] = item
+            if item.is_attachment:
                 effective.add("attached")
             elif item.input_identity["ownerKind"] == "sourceObject":
                 effective.add("shared")
             else:
                 effective.add("library")
         return SearchScope({}, bindings, {"selection": "explicit", "sources": sorted(effective)})
+    declared = material_access.declared_inputs_for_run(access.agent_run)
     owners = {}
     if personal and scope in {"all", "library"}:
         owners["userLibraryObject"] = ("library", UserLibraryObject.objects.filter(

@@ -34,7 +34,17 @@ test("Issue starts a real operation and opens its accepted conversation in the e
   await user.type(screen.getByRole("textbox", { name: "Instructions (optional)" }), "Inspect the public API");
   const select = await screen.findByRole("combobox", { name: "Model" });
   await waitFor(() => expect((select as HTMLSelectElement).disabled).toBe(false));
+  await user.click(screen.getByText("Model"));
+  expect(document.activeElement).not.toBe(select);
+  await user.click(screen.getByRole("textbox", { name: "Instructions (optional)" }));
+  await user.tab();
+  expect(document.activeElement).toBe(select);
   await user.selectOptions(select, "model");
+  const effort = screen.getByRole("combobox", { name: "Reasoning" }) as HTMLSelectElement;
+  expect(effort.value).toBe("high");
+  await user.click(screen.getByText("Reasoning"));
+  expect(document.activeElement).not.toBe(effort);
+  await user.selectOptions(effort, "low");
   await user.click(screen.getByRole("button", { name: "Start" }));
   await waitFor(() => expect(openSession).toHaveBeenCalledExactlyOnceWith(session));
   expect(submitted).toMatchObject({ version: 3, modelConfigRef: "model", thinkingMode: "low", instructions: "Inspect the public API" });

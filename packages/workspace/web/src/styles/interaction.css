@@ -70,6 +70,16 @@
   border-color: transparent;
   box-shadow: var(--workspace-floating-shadow);
 }
+:root[data-theme="dark"] :is(
+  .themeConfirmDialog, .workspaceSessionMenu, .libraryNewMenuPanel, .workspaceComposerPickerPanel,
+  .workspaceComposerAddPanel, .workspaceComposerSourcePanel, .workspaceJumpToLatest,
+  .workspaceHistoryLoading, .codePreviewLanguageError, .shWorkspaceToast,
+  .workspaceWorkbench.isBrowsing.isChatFloating > :is(.workspaceTopbar, .workspaceChatColumn)
+) {
+  border-color: transparent;
+}
+:root[data-theme="dark"] [data-slot="dropdown-menu-sub-content"] { box-shadow: var(--workspace-floating-shadow); }
+:root[data-theme="dark"] [data-slot="card"] { box-shadow: none; }
 :root :is([data-slot="input"], [data-slot="textarea"]) {
   background-color: var(--surface-input);
   border-color: transparent;

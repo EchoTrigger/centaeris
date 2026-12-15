@@ -32,8 +32,6 @@ export const WorkspaceComposer = memo(function WorkspaceComposer({
   queueOnSubmit = false,
   uploadingAttachment,
   onUploadAttachment,
-  sessionId,
-  contextRevision,
   currentModel,
   thinkingMode,
   onThinkingModeChange,
@@ -46,7 +44,10 @@ export const WorkspaceComposer = memo(function WorkspaceComposer({
 }) {
   const { t } = useTranslation();
   const sendLabel = t(queueOnSubmit ? "chatQueue.add" : "appRoute.send");
-  const SendIcon = enterStartsNewLine ? ArrowUp : CornerDownLeft;
+  const placeholder = queueOnSubmit
+    ? t(enterStartsNewLine ? "chatQueue.ctrlEnterToQueue" : "chatQueue.enterToQueue")
+    : t(isHome ? "appRoute.skillsPlaceholder" : "appRoute.reply");
+  const SendIcon = isHome || enterStartsNewLine ? ArrowUp : CornerDownLeft;
   return (
     <form ref={formRef} className={`workspaceComposer ${isHome ? "shComposerHero" : ""}`} onSubmit={onSubmit}>
       <div className="workspaceComposerSurface">
@@ -81,7 +82,7 @@ export const WorkspaceComposer = memo(function WorkspaceComposer({
               event.currentTarget.form?.requestSubmit();
             }
           }}
-          placeholder={t(isHome ? "appRoute.describeATask" : "appRoute.reply")}
+          placeholder={placeholder}
         />
         <div className="workspaceComposerSendActions">
           {hasActiveAgentRun ? <button className="workspaceSendButton isStop" type="button"
@@ -98,8 +99,8 @@ export const WorkspaceComposer = memo(function WorkspaceComposer({
       </div>
       <div className="workspaceComposerFooter">
         <ModelPicker groups={modelGroups} model={currentModel} value={modelId} onChange={onModelIdChange}
-          thinkingMode={thinkingMode} onThinkingModeChange={onThinkingModeChange} sessionId={sessionId} contextRevision={contextRevision}
-          disabled={(!modelGroups.length && !sessionId) || sending} />
+          thinkingMode={thinkingMode} onThinkingModeChange={onThinkingModeChange}
+          disabled={!modelGroups.length || sending} />
       </div>
     </form>
   );

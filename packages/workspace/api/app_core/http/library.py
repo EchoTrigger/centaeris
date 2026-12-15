@@ -13,6 +13,7 @@ from pydantic import Field
 from app_core.assets import (
     MAX_DIRECT_INPUT_BYTES,
     captured_input_fields,
+    declared_input_for_link,
     delete_stored_object,
     delete_stored_object_for_gc,
     safe_filename,
@@ -21,11 +22,13 @@ from app_core.assets import (
     tombstone_stored_object,
 )
 from app_core.app_delegations import DelegationRejected, require_request_delegation
+from app_core.library_materials import identity_key
 from app_core.models import (
     Artifact,
     DerivedResource,
     Session,
     SessionAssetLink,
+    SessionMaterialInput,
     SourceObject,
     UserLibraryLink,
     UserLibraryObject,
@@ -582,7 +585,7 @@ def upload_session_library_objects(request, session_id: str):
             "libraryObjects": [
                 serialize_library_object(item) for item in library_objects
             ],
-            "assets": [_serialize_session_asset_link(item) for item in asset_links],
+            "assets": _serialize_session_assets(session, asset_links),
         },
     )
 
@@ -596,11 +599,8 @@ def list_session_assets(request, session_id: str):
     session = _session_for_assets(request.user, session_id)
     if session is None:
         return Status(404, {"error": "session_not_found"})
-    return {
-        "assets": [
-            _serialize_session_asset_link(link) for link in session.assetLinks.all()
-        ]
-    }
+    links = session.assetLinks.select_related("sourceObject", "userLibraryObject", "artifact")
+    return {"assets": _serialize_session_assets(session, links)}
 
 
 @router.post(
@@ -641,7 +641,7 @@ def attach_session_asset(
         },
         **{field: asset},
     )
-    return Status(201, {"asset": _serialize_session_asset_link(link)})
+    return Status(201, {"asset": _serialize_session_assets(session, [link])[0]})
 
 
 @router.delete(
@@ -970,6 +970,27 @@ def _resolve_linkable_asset(user, session, asset_kind, asset_id):
     ) as error:
         raise ValueError("asset_not_accessible") from error
     raise ValueError("unsupported_asset_kind")
+
+
+def _serialize_session_assets(session, links):
+    # A previously installed library item keeps its original inputRef in the
+    # transcript. Only expose that alias for this session and the same revision.
+    links = list(links)
+    keys = {}
+    for link in links:
+        owner = link.userLibraryObject
+        if (owner and owner.owner_id == session.owner_id and owner.status == "ready"
+                and owner.contentGeneration == link.capturedContentGeneration
+                and owner.sha256 == link.capturedSha256 and owner.sizeBytes == link.capturedSizeBytes):
+            keys[link.pk] = identity_key(declared_input_for_link(link)["inputIdentity"])
+    aliases = dict(SessionMaterialInput.objects.filter(
+        session=session, identity_key__in=keys.values(),
+    ).values_list("identity_key", "input_ref"))
+    assets = []
+    for link in links:
+        alias = aliases.get(keys.get(link.pk))
+        assets.append({**_serialize_session_asset_link(link), "materialInputRef": alias if alias != link.pk else None})
+    return assets
 
 
 def _serialize_session_asset_link(link: SessionAssetLink) -> dict:

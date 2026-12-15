@@ -49,6 +49,22 @@ def verified_copy(source, size, sha256):
         raise
 
 
+def validate_attachment_only_images(run):
+    from .deferred_input import input_storage_batch
+
+    authorization = run.authorization
+    selected = set(authorization.payload["messageAssetRefs"])
+    resolve = input_storage_batch(run, authorization.digest)
+    for item in authorization.payload["assetRefs"]:
+        if item["inputRef"] not in selected or not item["contentType"].startswith("image/"):
+            continue
+        if item["sizeBytes"] > MODEL_INPUT_IMAGE_MAX_BYTES:
+            raise DeferredInputResolutionError("attachment_too_large")
+        _, source = resolve(item["inputRef"])
+        with verified_copy(source, item["sizeBytes"], item["inputIdentity"]["sha256"]) as verified:
+            validate_image_bytes(verified.read(), item["contentType"])
+
+
 def capture_supplement_inputs(run, refs):
     if not refs:
         return []

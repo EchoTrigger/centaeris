@@ -42,6 +42,33 @@ test("workspace administrator loads scoped model metadata and replaces only a ne
   assert.equal(nodes(subject.tree, node => node.type === "input" && node.props.name === "providerApiKey")[0].props.value, "");
   subject.unmount();
 });
+test("saving a model uses the recommended effort instead of the first supported value", async () => {
+  const model = { id: "custom", providerId: provider.id, displayName: "Custom", modelName: "Custom", scope: "workspace",
+    writable: true, thinkingMode: "low", thinkingModes: ["low", "high", "max"] };
+  const requests = [];
+  const env = environment({ workspace: { id: "one", role: "admin" }, request: async (url, options) => {
+    if (url.endsWith("/model-providers")) return { providers: [provider] };
+    if (url.endsWith("/model-provider-templates")) return { templates: [] };
+    if (url.endsWith("/models")) return { models: [model] };
+    if (url.endsWith("/models/custom") && options.method === "PATCH") {
+      requests.push(JSON.parse(options.body));
+      return { model: { ...model, ...requests[0] } };
+    }
+    throw new Error("Unexpected model request");
+  } });
+  const subject = renderer(ModelSettings, { workspace: env.workspace, onModelsChanged: async () => {} }, env);
+  await subject.settle();
+  button(subject.tree, provider.displayName).props.onClick();
+  await subject.settle();
+  const [edit] = nodes(subject.tree, node => node.type === "button"
+    && nodes(node, child => child.props.children === model.displayName).length > 0);
+  edit.props.onClick();
+  await subject.settle();
+  button(subject.tree, "modelSettings.save").props.onClick();
+  await subject.settle();
+  assert.deepEqual(requests.map(body => body.thinkingMode), ["high"]);
+  subject.unmount();
+});
 test("model probe shows upstream HTTP status on success and failure", async () => {
   const env = environment({ workspace: { id: "one", role: "admin" }, request: async (url) => {
     if (url.endsWith("/model-providers")) return { providers: [provider] };

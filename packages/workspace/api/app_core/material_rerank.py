@@ -8,12 +8,13 @@ from django.conf import settings
 import redis
 
 from .credentials import CredentialDecryptionError, decrypt_credential_secret
+from .decision_models import decision_routes, linked_credentials
 from .material_contract import KnowledgeError, sha256_bytes
 from .material_evidence import _bounded_utf8_prefix
 from .material_identity import canonical_json, representation_id, require_representation_input
 from .model_adapter.common import release_model_connection
 from .model_adapter.material_relevance import score_passages
-from .models import DerivedRepresentation, MaterialResultSnapshot, ProviderCredential
+from .models import DerivedRepresentation, MaterialResultSnapshot, ProviderCredential, WorkspaceMaterialRanking
 from .runtime_client import has_execution_lease, request_model_catalog
 
 
@@ -23,14 +24,7 @@ SNIPPET_BYTES = 900
 
 
 def enabled(run):
-    return run.workspace_id in settings.MATERIAL_RERANK_CONFIG
-
-
-@dataclass(frozen=True)
-class DecisionRoute:
-    endpoint: str
-    template_id: str | None = None
-    api_base: str | None = None
+    return WorkspaceMaterialRanking.objects.filter(workspace_id=run.workspace_id, enabled=True).exists()
 
 
 def _route(binding):
@@ -38,20 +32,8 @@ def _route(binding):
         catalog = request_model_catalog(timeout=1.0)
     except (RuntimeError, OSError, HTTPException, UnicodeError):
         return None
-    routes = catalog.get("decisionModels")
-    if not isinstance(routes, list):
-        return None
-    route = next((row for row in routes if isinstance(row, dict)
-                  and row.get("providerId") == binding.provider_id and row.get("model") == binding.model), None)
-    if not route or route.get("api") != "systemone" or not isinstance(route.get("endpoint"), str):
-        return None
-    if binding.api_key is not None:
-        return DecisionRoute(route["endpoint"])
-    provider = next((row for row in catalog["providers"] if isinstance(row, dict)
-                     and row.get("providerId") == binding.provider_id), None)
-    if not provider or not provider.get("catalogId") or not provider.get("apiBase"):
-        return None
-    return DecisionRoute(route["endpoint"], provider["catalogId"], provider["apiBase"])
+    return next((route for route in decision_routes(catalog)
+                 if route.provider_id == binding.providerId and route.model == binding.model), None)
 
 
 def verify_inputs(candidates, attachments, spec_digest):
@@ -124,15 +106,23 @@ def order_window(window, query, resume, refresh, workspace_id):
 
 def _score(pool, query, refresh, digest, workspace_id):
     started_at = time.monotonic()
-    binding = settings.MATERIAL_RERANK_CONFIG[workspace_id]
+    active = WorkspaceMaterialRanking.objects.filter(workspace_id=workspace_id, enabled=True)
+    binding = active.defer("encryptedSecret").first()
+    if binding is None:
+        raise KnowledgeError("material_search_refresh_required")
+    selected = active.filter(
+        pk=binding.pk, revision=binding.revision, providerId=binding.providerId, model=binding.model,
+        credentialProvider_id=binding.credentialProvider_id,
+    )
     credentials = None
 
     def check():
         access, current, call_pk = refresh()
         run = access.agent_run
         if (run.workspace_id != workspace_id or run.status != "running"
-                or not has_execution_lease(run, access.authorization_digest)
+                or not has_execution_lease(run, access.authorization_digest, reject_cancelled=True)
                 or _fingerprint(current[:POOL]) != digest
+                or not selected.exists()
                 or (credentials is not None and not credentials.exists())):
             raise KnowledgeError("material_search_refresh_required")
         return call_pk
@@ -142,12 +132,8 @@ def _score(pool, query, refresh, digest, workspace_id):
     if route is None:
         check()
         return None
-    if binding.credential_provider_id:
-        available = ProviderCredential.objects.filter(
-            provider_id=binding.credential_provider_id, provider__workspace_id=workspace_id,
-            provider__enabled=True, provider__archivedAt__isnull=True,
-            provider__template_id=route.template_id, provider__apiBase=route.api_base,
-        )
+    if binding.credentialProvider_id:
+        available = linked_credentials(workspace_id, route).filter(provider_id=binding.credentialProvider_id)
         identity = available.values("pk", "version").first()
         if not identity:
             check()
@@ -156,14 +142,14 @@ def _score(pool, query, refresh, digest, workspace_id):
 
     def authorize():
         reserve_dispatch(check())
-        secret = binding.api_key
-        if credentials is not None:
-            try:
-                secret = decrypt_credential_secret(credentials.get().encryptedSecret)
-            except ProviderCredential.DoesNotExist:
-                raise KnowledgeError("material_search_refresh_required") from None
-            except CredentialDecryptionError:
-                return None
+        check()
+        try:
+            source = credentials if credentials is not None else selected
+            secret = decrypt_credential_secret(source.values_list("encryptedSecret", flat=True).get())
+        except (ProviderCredential.DoesNotExist, WorkspaceMaterialRanking.DoesNotExist):
+            raise KnowledgeError("material_search_refresh_required") from None
+        except CredentialDecryptionError:
+            return None
         check()
         return secret
 

@@ -34,6 +34,7 @@ centaeris-model-catalog.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 semver.workspace = true
+similar = "=2.7.0"
 sha2.workspace = true
 hmac.workspace = true
 httpdate.workspace = true

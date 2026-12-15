@@ -11,7 +11,7 @@ import { hasCommittedSupplement } from "../../src/chat/transcriptTurns.ts";
 const stub = code => `data:text/javascript;base64,${Buffer.from(code).toString("base64")}`;
 const loader = createJsxSubjectLoader(new Map([
   ["./useTranscriptCitations", stub('export const useTranscriptCitations=()=>({bindings:new Map(),error:false});')],
-  ["./useTranscriptTurnMetadata", stub('export const useTranscriptTurnMetadata=()=>new Map();')],
+  ["./useTranscriptTurnMetadata", stub('export const useTranscriptTurnMetadata=()=>({times:new Map()});')],
   ["./TranscriptBlockContent", stub('import {createElement} from "' + import.meta.resolve("react") + '"; export const TranscriptBlockRow=({blockId})=>createElement("span",null,blockId); export const TranscriptFailureNotice=()=>null; export const TranscriptLiveTail=()=>null; export const TranscriptToolGroupCard=({runEnded,active,blockIds})=>createElement("span",{"data-tool-run-ended":String(runEnded),"data-activity":active?"active":undefined},blockIds.join(" "));')],
 ]));
 const { TranscriptBlockList } = await import(await loader(fileURLToPath(new URL("../../src/chat/TranscriptBlockList.tsx", import.meta.url))));
@@ -53,7 +53,7 @@ test("admission preserves the timer reconciliation identity and start time, incl
   const lifecycleLoader = createJsxSubjectLoader(new Map([
     ["react", stub(`export * from ${JSON.stringify(import.meta.resolve("react"))}; export {useState,useRef,useMemo,useCallback,useEffect,useLayoutEffect} from ${JSON.stringify(harness)}; export const useImperativeHandle=()=>{}; export const useSyncExternalStore=(_subscribe,read)=>read();`)],
     ["./useTranscriptCitations", stub('export const useTranscriptCitations=()=>({bindings:new Map(),error:false});')],
-    ["./useTranscriptTurnMetadata", stub(`import {context} from ${JSON.stringify(harness)}; export const useTranscriptTurnMetadata=()=>context.workTimes;`)],
+    ["./useTranscriptTurnMetadata", stub(`import {context} from ${JSON.stringify(harness)}; export const useTranscriptTurnMetadata=()=>({times:context.workTimes});`)],
     ["./TranscriptBlockContent", stub('export const TranscriptBlockRow=()=>null; export const TranscriptFailureNotice=()=>null; export const TranscriptLiveTail=()=>null; export const TranscriptToolGroupCard=()=>null;')],
   ]));
   const { TranscriptBlockList: List } = await import(await lifecycleLoader(fileURLToPath(new URL("../../src/chat/TranscriptBlockList.tsx", import.meta.url))));
@@ -196,10 +196,15 @@ test("interim text and supplements keep their place between tool groups while ra
 test("a pending Steer is scoped to its Session and reconciles by identity rather than text", () => {
   const pendingInput = { supplementId: "current-input", sessionId: "session", agentRunId: "run", text: "追加内容" };
   const old = { blockId: "message:turn:supplement:older-input", body: { kind: "notice", noticeType: "turn_supplement", content: { inlineContent: pendingInput.text, sourceRef: null } } };
-  const current = { ...old, blockId: "message:turn:supplement:current-input" };
-  const read = id => [old, current].find(block => block.blockId === id);
+  const current = { ...old, blockId: "message:turn:supplement:current-input", presentation: { agentRunId: "run" } };
+  const reused = { ...current, blockId: "message:previous-turn:supplement:current-input", presentation: { agentRunId: "previous-run" } };
+  const nested = { ...current, blockId: "message:turn:supplement:x:supplement:current-input" };
+  const read = id => [old, reused, current, nested].find(block => block.blockId === id);
+  assert.equal(hasCommittedSupplement(pendingInput, "session", [nested.blockId], read), false);
+  assert.equal(hasCommittedSupplement({ ...pendingInput, supplementId: "x:supplement:current-input" }, "session", [nested.blockId], read), true);
   assert.equal(hasCommittedSupplement(pendingInput, "session", [old.blockId], read), false);
-  assert.equal(hasCommittedSupplement(pendingInput, "session", [current.blockId], read), true);
+  assert.equal(hasCommittedSupplement(pendingInput, "session", [reused.blockId], read), false);
+  assert.equal(hasCommittedSupplement(pendingInput, "session", [reused.blockId, current.blockId], read), true);
   assert.equal(hasCommittedSupplement(pendingInput, "other", [current.blockId], read), false);
   assert.ok(render([user], { pendingSupplements: [pendingInput], running: true }).includes(pendingInput.text));
   assert.ok(!render([user], { sessionId: "other", pendingSupplements: [pendingInput] }).includes(pendingInput.text));

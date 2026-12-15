@@ -55,6 +55,8 @@ async function until(predicate: () => boolean) {
   }
   return false;
 }
+// Use a byte-heavy single line that stays narrow even with soft wrapping.
+const singleLine = "a" + "\u200b".repeat(21845) + "b" + "\u200b".repeat(1487) + "cd";
 function complete(request: typeof requests[number]) {
   const start = Number(request.url.searchParams.get("offset"));
   const end = Math.min(start + 65536, 70000);
@@ -62,12 +64,12 @@ function complete(request: typeof requests[number]) {
     schema: "transcript.content.range.v1", sessionId: "test-session",
     projectionVersion: "transcript.projection.v1", projectionGeneration: "generation-1",
     refId: "tool-output:single-line", revision: "1", byteLength: "70000",
-    startOffset: String(start), endOffset: String(end), content: "a".repeat(end - start), hasMore: end < 70000,
+    startOffset: String(start), endOffset: String(end), content: start === 0 ? singleLine.slice(0, 21846) : singleLine.slice(21846), hasMore: end < 70000,
   }));
 }
 try {
   flushSync(() => root.render(<TranscriptToolGroupCard store={store} blockIds={["tool:single-line"]} />));
-  flushSync(() => (host.querySelector(".workspaceActivityGroup") as HTMLButtonElement).click());
+  flushSync(() => (host.querySelector("button[aria-expanded]") as HTMLButtonElement).click());
   flushSync(() => (host.querySelector(".agent-operation-summary") as HTMLButtonElement).click());
   await until(() => requests.length === 1 && subscribed);
   for (const animation of host.getAnimations({ subtree: true })) animation.finish();
@@ -75,15 +77,15 @@ try {
   check("output component is subscribed before the pending first response arrives", subscribed, true);
   check("first tool page starts at zero", requests[0]?.url.searchParams.get("offset"), "0");
   complete(requests[0]);
-  await until(() => host.querySelector(".workspaceToolOutputScroll")?.textContent?.length === 65536);
+  await until(() => host.querySelector(".workspaceToolOutputScroll")?.textContent?.length === 21846);
   const output = host.querySelector(".workspaceToolOutputScroll") as HTMLPreElement;
   check("single-line output has a visible viewport without vertical scrolling", output.clientHeight > 0 && output.scrollHeight <= output.clientHeight + 1, true);
   const continued = await until(() => requests.length > 1);
   check("the component automatically requests the next page", continued, true);
   check("automatic tool continuation uses offset 65536", requests[1]?.url.searchParams.get("offset"), "65536");
   if (continued) complete(requests[1]);
-  await until(() => output.textContent?.length === 70000);
-  check("the tool viewport automatically receives the complete single line", output.textContent === "a".repeat(70000), true);
+  await until(() => output.textContent?.length === singleLine.length);
+  check("the tool viewport automatically receives the complete single line", output.textContent === singleLine, true);
   check("there are exactly two page requests", requests.length, 2);
 } catch (error) {
   check("tool component exception", String(error), "no exception");

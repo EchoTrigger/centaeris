@@ -1,4 +1,5 @@
 import { validateCitationSnapshot } from "./citationSnapshot.ts";
+import { isTaskPlan } from "./taskPlan.ts";
 import type {
   SessionStreamEvent,
   StreamEntry,
@@ -149,7 +150,9 @@ export type HistoryPage = UnknownRecord & {
 const AGENT_RUN_STATUSES = new Set(["queued", "running", "completed", "failed", "cancelled"]);
 export const HISTORY_PAGE_SCHEMA = "session.history.page.v1";
 
-export function validateOperation(operation: unknown, callId: string): UnknownRecord {
+export function validateOperation(operation: unknown, callId: string, presentationResult?: {
+  toolName: string; resultState: string | null;
+}): UnknownRecord {
   requireObject(operation, "tool operation");
   for (const field of ["callId", "toolName", "status", "resultState"]) {
     requireString(operation[field], `tool operation ${field}`);
@@ -157,13 +160,25 @@ export function validateOperation(operation: unknown, callId: string): UnknownRe
   requireString(operation.toolName, "tool operation toolName");
   requireString(operation.resultState, "tool operation resultState");
   if (operation.callId !== callId) throw new Error("tool operation call binding mismatch");
+  const planResult = operation.toolName === "update_plan" && ["successWithOutput", "successNoOutput", "successNoMatches"].includes(operation.resultState);
+  if (planResult || Object.hasOwn(operation, "taskPlan")) {
+    if (!planResult || !isTaskPlan(operation.taskPlan) || (presentationResult &&
+      (presentationResult.toolName !== operation.toolName || presentationResult.resultState !== operation.resultState))) {
+      throw new Error("invalid task plan operation");
+    }
+  }
   if (Object.hasOwn(operation, "title")) throw new Error("tool operation title is removed");
   if (operation.toolName === "bash") {
     if (operation.kind !== "command") throw new Error("bash tool operation kind must be command");
   } else if (Object.hasOwn(operation, "kind")) {
     throw new Error("non-bash tool operation kind is removed");
   }
-  if (["write", "edit"].includes(operation.toolName)) {
+  if (Object.hasOwn(operation, "diffDeferred")) {
+    if (!presentationResult || operation.diffDeferred !== true || typeof operation.created !== "boolean"
+      || !["write", "edit"].includes(operation.toolName) || operation.toolName !== presentationResult.toolName
+      || operation.resultState !== presentationResult.resultState || !["successWithOutput", "successNoOutput", "successNoMatches"].includes(operation.resultState)
+      || Object.hasOwn(operation, "diffPreview")) throw new Error("invalid deferred mutation diff");
+  } else if (["write", "edit"].includes(operation.toolName)) {
     const failed = ["failed", "denied", "aborted"].includes(operation.resultState);
     if (failed && Object.hasOwn(operation, "diffPreview")) throw new Error("failed mutation operation must not carry diffPreview");
     if (!failed) requireString(operation.diffPreview, "successful mutation diffPreview");

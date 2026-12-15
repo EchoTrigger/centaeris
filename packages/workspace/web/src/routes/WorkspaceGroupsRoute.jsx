@@ -215,7 +215,7 @@ export default function WorkspaceGroupsRoute({ embedded = false } = {}) {
 
   const content = <>
     <div className={`shWorkspaceSettingsPage ${embedded ? "isEmbedded" : ""}`}>
-      <header className="shWorkspaceSettingsHeader"><div><span>{workspace.name}{" "}{t("workspaceGroupsRoute.workspaceSettings")}</span><h1>{t("settingsRoute.groups")}</h1></div></header>
+      <header className="shWorkspaceSettingsHeader"><div><span>{workspace.name}</span><h1>{t("settingsRoute.groups")}</h1></div></header>
       <nav className="shWorkspaceSettingsTabs" aria-label={t("workspaceGroupsRoute.permissionSettings")}>
         <Link to={`${base}/settings/members`}>{t("workspaceGroupsRoute.membersAndInvitations")}</Link>
         <span className="isActive" aria-current="page">{t("settingsRoute.groups")}</span>
@@ -225,7 +225,7 @@ export default function WorkspaceGroupsRoute({ embedded = false } = {}) {
       {!loading && pageError ? <div className="shWorkspaceSettingsState isError" role="alert">{t("workspaceGroupsRoute.unableToLoadGroups")}{pageError}<button type="button" onClick={() => void load()}>{t("router.reloadPage")}</button></div> : null}
       {!loading && !pageError && groups && members ? <div className="shWorkspaceGroupLayout">
         <aside aria-label={t("workspaceGroupsRoute.groupList")}>
-          <header><strong>{t("settingsRoute.groups")}</strong><button type="button" aria-label={t("workspaceGroupsRoute.newGroup")} onClick={() => setCreating(true)}><Plus aria-hidden="true" /></button></header>
+          <header><button type="button" aria-label={t("workspaceGroupsRoute.newGroup")} onClick={() => setCreating(true)}><Plus aria-hidden="true" /></button></header>
           {creating ? <form onSubmit={createGroup}><input autoFocus maxLength={160} required aria-label={t("workspaceGroupsRoute.newGroupName")} value={createName} onChange={(event) => setCreateName(event.target.value)} /><span><button type="button" onClick={() => { setCreating(false); setCreateName(""); }}>{t("agentRunRow.cancel")}</button><button type="submit" disabled={busyKeys.has("create") || !createName.trim()}>{t("libraryRoute.create")}</button></span></form> : null}
           <nav>{groups.map((group) => <button className={group.id === selectedId ? "isActive" : ""} type="button" key={group.id} onClick={() => { setSelectedId(group.id); setRenaming(false); }}><span>{group.kind === "all_members" ? <ShieldCheck aria-hidden="true" /> : <UsersRound aria-hidden="true" />}{group.name}</span><small>{group.kind === "all_members" ? t("libraryRoute.system") : t("workspaceGroupsRoute.custom")}</small></button>)}</nav>
         </aside>

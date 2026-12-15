@@ -134,7 +134,7 @@ impl DockerExecutionHostRunner {
         let _ = terminal;
         #[cfg(target_os = "linux")]
         if let Some(captured) = directory_workspace::capture(self, observation, terminal)? {
-            return Ok(SnapshotCaptureResult::Snapshot(captured));
+            return Ok(SnapshotCaptureResult::Snapshot(Box::new(captured)));
         }
         let bytes =
             serde_json::to_vec(capture_request).map_err(|_| "snapshot_capture_request_invalid")?;
@@ -228,7 +228,7 @@ impl From<&RecoveryWorkspaceSnapshotV1> for WorkspaceSnapshotDescriptor {
 }
 
 pub(super) enum SnapshotCaptureResult {
-    Snapshot(ImmutableWorkspaceSnapshot),
+    Snapshot(Box<ImmutableWorkspaceSnapshot>),
     Unchanged(Vec<String>),
 }
 
@@ -294,7 +294,7 @@ fn read_capture<R: Read>(
             {
                 return Err("snapshot capture manifest binding mismatch".into());
             }
-            Ok(SnapshotCaptureResult::Snapshot(artifact))
+            Ok(SnapshotCaptureResult::Snapshot(Box::new(artifact)))
         }
     }
 }
@@ -509,7 +509,7 @@ mod tests {
         let descriptor = artifact().descriptor;
         capture_and_cache(&cache, &descriptor, |request| {
             assert!(request.baseline.is_none());
-            Ok(SnapshotCaptureResult::Snapshot(artifact()))
+            Ok(SnapshotCaptureResult::Snapshot(Box::new(artifact())))
         })
         .unwrap();
         assert!(cache.lock().unwrap().is_some());
@@ -529,7 +529,7 @@ mod tests {
         assert!(capture_and_cache(&cache, &descriptor, |request| {
             assert_ne!(request.capture_id, first_capture);
             finish_capture(
-                Ok(SnapshotCaptureResult::Snapshot(artifact())),
+                Ok(SnapshotCaptureResult::Snapshot(Box::new(artifact()))),
                 Some(7),
                 &[],
             )
@@ -537,13 +537,13 @@ mod tests {
         .is_err());
         assert!(cache.lock().unwrap().is_none());
         capture_and_cache(&cache, &descriptor, |_| {
-            Ok(SnapshotCaptureResult::Snapshot(artifact()))
+            Ok(SnapshotCaptureResult::Snapshot(Box::new(artifact())))
         })
         .unwrap();
         let other_runner_cache = Mutex::new(None);
         capture_and_cache(&other_runner_cache, &descriptor, |request| {
             assert!(request.baseline.is_none());
-            Ok(SnapshotCaptureResult::Snapshot(artifact()))
+            Ok(SnapshotCaptureResult::Snapshot(Box::new(artifact())))
         })
         .unwrap();
         let mut changed_manifest = manifest();
@@ -556,7 +556,7 @@ mod tests {
         .unwrap();
         let replacement_descriptor = replacement.descriptor.clone();
         capture_and_cache(&cache, &descriptor, |_| {
-            Ok(SnapshotCaptureResult::Snapshot(replacement))
+            Ok(SnapshotCaptureResult::Snapshot(Box::new(replacement)))
         })
         .unwrap();
         let guard = cache.lock().unwrap();

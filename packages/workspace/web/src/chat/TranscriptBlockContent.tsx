@@ -25,14 +25,14 @@ import { apiUrl } from "../api";
 import { modelFailureDetail } from "../modelErrors";
 import { MarkdownContent } from "./MarkdownContent";
 import { CodeBlock } from "./markdown/CodeBlock";
-import { codePreviewLanguage } from "./codePreviewFormats.mjs";
+import { ToolCodePreview, toolLanguage } from "./ToolCodePreview";
+import { DeferredDiff, operationDetailPath, type DiffSource } from "./DeferredDiff";
 import { TranscriptActivity, type TranscriptActivityState } from "./TranscriptActivity";
 import { TranscriptContentReader } from "./transcriptContentReader";
 import { loadTranscriptContentRange } from "./transcriptContentRanges";
 import { TranscriptReferencedContent } from "./TranscriptReferencedContent";
 import { TranscriptMessageMeta } from "./TranscriptMessageMeta";
-import { TranscriptSupplement } from "./TranscriptSupplement";
-import { formatCompletedActivity } from "./toolGroupTitle";
+import { formatCompletedActivity, isSuccessfulOperation, TOOL_ACTIONS } from "./toolGroupTitle";
 import type { TranscriptContentRef } from "./transcriptContract";
 import type { TranscriptToolOperationRegistry } from "./transcriptToolOperations";
 import type { TranscriptLiveOverlay, TranscriptViewStore } from "./transcriptViewStore";
@@ -148,12 +148,12 @@ function fileExcerpt(operation: Record<string, unknown>, reference: TranscriptCo
     || typeof startByte !== "number" || !Number.isSafeInteger(startByte) || startByte < 0) return;
   const endByte = startByte + length;
   if (Number.isSafeInteger(endByte) && BigInt(endByte) <= BigInt(reference.byteLength)) {
-    return { startLine, startByte, endByte, language: codePreviewLanguage(pathName(path)) };
+    return { startLine, startByte, endByte, language: toolLanguage(path) };
   }
 }
 
-function TranscriptToolOutput({ store, reference, failed, excerpt }: Readonly<{
-  store: TranscriptViewStore; reference: TranscriptContentRef; failed: boolean; excerpt?: FileExcerpt;
+function TranscriptToolOutput({ store, reference, failed, excerpt, preview }: Readonly<{
+  store: TranscriptViewStore; reference: TranscriptContentRef; failed: boolean; excerpt?: FileExcerpt; preview?: string;
 }>) {
   const identity = useTranscriptIdentity(store);
   const { refId, revision, byteLength } = reference;
@@ -170,11 +170,11 @@ function TranscriptToolOutput({ store, reference, failed, excerpt }: Readonly<{
     return () => { next.dispose(); };
   }, [sessionId, projectionGeneration, refId, revision, byteLength]);
 
-  if (!reader) return null;
-  return <ToolOutputBody reader={reader} failed={failed} excerpt={excerpt} />;
+  if (!reader) return preview ? <pre className="agent-tool-output-block">{preview}</pre> : null;
+  return <ToolOutputBody reader={reader} failed={failed} excerpt={excerpt} preview={preview} />;
 }
 
-function ToolOutputBody({ reader, failed, excerpt }: Readonly<{ reader: TranscriptContentReader; failed: boolean; excerpt?: FileExcerpt }>) {
+function ToolOutputBody({ reader, failed, excerpt, preview }: Readonly<{ reader: TranscriptContentReader; failed: boolean; excerpt?: FileExcerpt; preview?: string }>) {
   const { t } = useTranslation();
   const state = useSyncExternalStore(reader.subscribe, reader.getSnapshot, reader.getSnapshot);
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -198,12 +198,12 @@ function ToolOutputBody({ reader, failed, excerpt }: Readonly<{ reader: Transcri
   return (
     <div className="workspaceToolOutput">
       <div ref={scrollRef} className={`workspaceToolOutputScroll${failed ? " isError" : ""}`} onScroll={handleScroll}>
-        {excerpt && content ? <div className="workspaceToolExcerpt">
-          <pre aria-hidden="true">{content.replace(/\r?\n$/, "").split("\n").map((_, i) => excerpt.startLine + i).join("\n")}</pre>
-          {excerpt.language && content.length <= 32 * 1024
-            ? <CodeBlock code={content} language={excerpt.language} streaming={hasMore} showToolbar={false} />
-            : <pre>{content}</pre>}
-        </div> : <pre>{content}</pre>}
+        {excerpt && content && content.length <= 32768
+          ? <ToolCodePreview content={content} language={excerpt.language} startLine={excerpt.startLine} />
+          : excerpt && content ? <div className="toolLargeExcerpt">
+            <pre aria-hidden="true">{content.replace(/\r?\n$/, "").split("\n").map((_, i) => excerpt.startLine + i).join("\n")}</pre>
+            <pre>{content}</pre>
+          </div> : <pre>{content || preview}</pre>}
       </div>
       {state.unavailable ? <span className="workspaceToolOutputStatus isError" role="alert">
         {t("transcriptBlockContent.unableToLoadContent")}
@@ -212,15 +212,41 @@ function ToolOutputBody({ reader, failed, excerpt }: Readonly<{ reader: Transcri
   );
 }
 
-const TOOL_ROW_VERBS: ReadonlyMap<string, string> = new Map([
-  ["read", "toolGroup.read.completed"], ["edit", "toolGroup.edit.completed"], ["write", "transcriptTool.wrote"],
-  ["bash", "toolGroup.command.completed"], ["grep", "transcriptTool.searched"], ["glob", "transcriptTool.searchedFiles"],
-  ["web_search", "toolGroup.webSearch.completed"], ["search_materials", "materialTool.searchAction"],
-  ["list_materials", "materialTool.listAction"], ["read_material", "materialTool.readAction"],
-]);
-
 function pathName(path: string) {
   return path.split(/[\\/]/).filter(Boolean).at(-1) ?? path;
+}
+
+function toolMetadata(toolName: string, operation: Record<string, unknown>) {
+  const start = positiveInteger(operation.startLine);
+  const end = positiveInteger(operation.endLine);
+  const matchCount = operation.matchCount;
+  const range = toolName === "read" && start && end && end >= start ? `(${start}–${end})` : "";
+  const matches = toolName === "grep" && typeof matchCount === "number" && Number.isSafeInteger(matchCount) && matchCount >= 0
+    ? `${matchCount} ${matchCount === 1 ? "match" : "matches"}` : "";
+  return range || (matches ? `· ${matches}` : "");
+}
+
+function mutationVerb(name: string, operation?: Record<string, unknown>) {
+  if (name !== "write") return undefined;
+  if (operation?.diffDeferred === true) return operation.created ? "Created" : "Edited";
+  if (typeof operation?.diffPreview !== "string") return undefined;
+  if (operation.diffPreview.startsWith("--- /dev/null\n")) return "Created";
+  return operation.diffPreview.startsWith("--- ") ? "Edited" : undefined;
+}
+
+function ChangeCounts({ operations }: { operations: readonly Record<string, unknown>[] }) {
+  let added = 0, removed = 0;
+  for (const op of operations) {
+    if (op.toolName !== "write" && op.toolName !== "edit") continue;
+    added += positiveInteger(op.added) ?? 0;
+    removed += positiveInteger(op.removed) ?? 0;
+  }
+  if (!added && !removed) return null;
+  return <span className="toolChangeCounts">
+    {added > 0 && <span>+{added}</span>}
+    {added > 0 && removed > 0 ? " " : null}
+    {removed > 0 && <span className="toolRemovedCount">−{removed}</span>}
+  </span>;
 }
 
 export type ToolDisplayStatus = "running" | "completed" | "failed" | "interrupted" | "unconfirmed";
@@ -241,46 +267,44 @@ function ToolCitationFiles({ citations, onShowCitation }: { citations: readonly 
   </ul>;
 }
 
-export function TranscriptToolNode({ store, call, operation, outputRef, status, sources, sourceName }: Readonly<{
+export function TranscriptToolNode({ store, call, operation, outputRef, status, sources, sourceName, diffSource }: Readonly<{
   call: Record<string, unknown>;
   operation: Record<string, unknown>;
   status: ToolDisplayStatus;
   sources?: ReactNode;
   sourceName?: string;
+  diffSource?: DiffSource;
 } & ({ store: TranscriptViewStore; outputRef: TranscriptContentRef | null } | { store?: never; outputRef: null })>) {
   const { t } = useTranslation();
   const failed = status === "failed" || status === "interrupted";
   const [expanded, setExpanded] = useState(false);
   const input = opObject(call.normalizedInput);
-  const command = opText(input?.command);
+  const command = typeof input?.command === "string" ? input.command : "";
   const kind = opText(operation.kind) || opText(operation.toolName) || opText(call.toolName);
   const isCommand = kind === "command" || kind === "bash" || Boolean(command);
   const toolName = opText(call.toolName) || opText(operation.toolName);
   const delivery = opText(input?.delivery);
   const executionFile = toolName === "read_material" && delivery === "execution_file";
-  const executionFileReady = status === "completed" && !["failed", "denied", "aborted"].includes(opText(operation.resultState));
   const path = opText(operation.path) || opText(input?.path);
   const description = opText(input?.description);
-  const target = (isCommand ? description || command : "") || (path && pathName(path)) || opText(operation.query) || opText(input?.query)
+  const target = (isCommand ? description || command.trim() : "") || (path && pathName(path)) || opText(operation.query) || opText(input?.query)
     || opText(input?.pattern) || opText(input?.displayName) || (toolName === "read_material" ? sourceName : "")
     || opText(call.displayTarget) || description;
-  const verbKey = TOOL_ROW_VERBS.get(toolName);
-  const verb = executionFile ? t(executionFileReady ? "materialTool.executionFileReady" : "materialTool.executionFileAction") : verbKey ? t(verbKey) : toolName;
-  const start = positiveInteger(operation.startLine);
-  const end = positiveInteger(operation.endLine);
-  const matchCount = operation.matchCount;
-  const range = toolName === "read" && start && end && end >= start ? `(${start}–${end})` : "";
-  const matches = toolName === "grep" && typeof matchCount === "number" && Number.isSafeInteger(matchCount) && matchCount >= 0
-    ? t("transcriptTool.matches", { count: matchCount }) : "";
-  const metadata = range || (matches ? `· ${matches}` : "");
-  const diff = opText(operation.diffPreview);
+  const action = TOOL_ACTIONS.get(toolName);
+  const succeeded = status === "completed" && !["failed", "denied", "aborted"].includes(opText(operation.resultState));
+  const completedVerb = (succeeded ? mutationVerb(toolName, operation) : undefined) ?? action?.completed;
+  const verb = executionFile ? (succeeded ? "Original available for execution" : "Fetch original")
+    : (status === "running" ? action?.running : completedVerb) ?? toolName;
+  const metadata = toolMetadata(toolName, operation);
+  const diff = typeof operation.diffPreview === "string" ? operation.diffPreview : "";
   const text = opText(operation.modelContent) || opText(operation.outputPreview);
+  const commandPreview = isCommand && !operation.modelContent && outputRef ? text : undefined;
   const error = opText(operation.error);
   const excerpt = toolName === "read" && path && !failed ? fileExcerpt(operation, outputRef, path) : undefined;
-  const hasDetail = Boolean((isCommand && command) || diff || text || error || outputRef || sources);
+  const hasDetail = Boolean((isCommand && command) || diff || diffSource || text || error || outputRef || sources);
   const Header = hasDetail ? "button" : "div";
   const summary = opText(operation.text);
-  const fallback = !target && !executionFile && !verbKey?.startsWith("materialTool.") && summary !== toolName ? summary : "";
+  const fallback = !target && !executionFile && !["read_material", "search_materials", "list_materials"].includes(toolName) && summary !== toolName ? summary : "";
   return (
     <div className={`agent-operation-group agent-tool-node ${status}${failed ? " error" : ""}`}>
       <Header
@@ -288,38 +312,50 @@ export function TranscriptToolNode({ store, call, operation, outputRef, status, 
         {...(hasDetail ? { type: "button", "aria-expanded": expanded, onClick: () => setExpanded((value) => !value) } : {})}
       >
         <span className="agent-tool-node-action">
-          {fallback ? <>
-            {!verbKey && verb ? <span className="workspaceToolRowVerb">{verb}</span> : null}{" "}
+          {isCommand && description ? <span className="workspaceToolRowVerb isOnly" title={description}>{description}</span> : fallback ? <>
+            {!action && verb ? <span className="workspaceToolRowVerb">{verb}</span> : null}{" "}
             <span className="workspaceToolRowTarget" title={fallback}>{fallback}</span>
           </> : <>
             <span className={`workspaceToolRowVerb${target ? "" : " isOnly"}`}>{verb}</span>
             {target ? <> <span className="workspaceToolRowTarget" title={path || target}>{target}</span></> : null}
           </>}
+          {succeeded ? <> <ChangeCounts operations={[operation]} /></> : null}
           {metadata ? <> <span className="workspaceToolRowMeta">{metadata}</span></> : null}
         </span>
-        {status !== "completed" ? <span className="agent-tool-node-status">{t(`transcriptTool.status.${status}`)}</span> : null}
+        {status !== "completed" ? <span className="agent-tool-node-status">{status === "running" ? "Running" : t(`transcriptTool.status.${status}`)}</span> : null}
         {hasDetail ? <ChevronRight className="workspaceToolRowChevron" aria-hidden="true" /> : null}
       </Header>
       <AnimatedDisclosure expanded={hasDetail && expanded}>
         <div className="agent-operation-body agent-tool-node-body">
           <div className="agent-tool-command-card agent-tool-detail-card">
-            {isCommand && command ? <section className="agent-tool-detail-section is-command" aria-label={t("transcriptTool.command")}>
-              <div className="agent-tool-detail-section-header"><span className="agent-tool-detail-section-title">{t("transcriptTool.command")}</span></div>
-              <div className="agent-tool-command-viewport"><pre className="agent-tool-bash-command">{`$ ${command}`}</pre></div>
+            {isCommand && command ? <section className="agent-tool-detail-section is-command" aria-label="Command">
+              <div className="agent-tool-command-viewport workspaceToolExcerpt">
+                <span aria-hidden="true">$</span>
+                {command.length <= 32768
+                  ? <CodeBlock code={command} language="shell" streaming={false} showToolbar={false} />
+                  : <pre>{command}</pre>}
+              </div>
             </section> : null}
-            {diff ? <section className="agent-tool-detail-section is-diff" aria-label={t("transcriptTool.changes")}>
-              <div className="agent-tool-detail-section-header"><span className="agent-tool-detail-section-title">{t("transcriptTool.changes")}</span></div>
-              <pre className="agent-tool-output-block is-diff">{diff}</pre>
+            {diff || diffSource ? <section className="workspaceToolFilePreview" aria-label="Diff">
+              {path && <div className="workspaceToolFilePath">{path}</div>}
+              <div className="workspaceToolOutputScroll">
+                {diffSource
+                  ? <DeferredDiff key={JSON.stringify([diffSource.sessionId, diffSource.eventId, diffSource.index])}
+                      source={diffSource} operation={operation} path={path} />
+                  : <ToolCodePreview content={diff} language={toolLanguage(path)} />}
+              </div>
             </section> : null}
             {excerpt && outputRef ? <section className="workspaceToolFilePreview" aria-label={path}>
               <div className="workspaceToolFilePath">{path}</div>
               <TranscriptToolOutput store={store} reference={outputRef} failed={false} excerpt={excerpt} />
             </section> : null}
-            {text || error || (outputRef && !excerpt) ? <section className="agent-tool-detail-section is-output" aria-label={t("transcriptTool.output")}>
-              <div className="agent-tool-detail-section-header"><span className="agent-tool-detail-section-title">{t("transcriptTool.output")}</span></div>
-              {text ? <pre className={`agent-tool-output-block${failed ? " is-error" : ""}`}>{text}</pre> : null}
+            {text || error || (outputRef && !excerpt) ? <section className="agent-tool-detail-section is-output" aria-label="Output">
+              {!command && !diff && !diffSource && !excerpt ? <div className="agent-tool-detail-section-header">
+                <span className="agent-tool-detail-section-title">Output</span>
+              </div> : null}
+              {text && !commandPreview ? <pre className={`agent-tool-output-block${failed ? " is-error" : ""}`}>{text}</pre> : null}
               {error ? <pre className="agent-tool-output-block is-error" role="alert">{error}</pre> : null}
-              {outputRef && !excerpt ? <TranscriptToolOutput store={store} reference={outputRef} failed={failed} /> : null}
+              {outputRef && !excerpt ? <TranscriptToolOutput store={store} reference={outputRef} failed={failed} preview={commandPreview} /> : null}
             </section> : null}
             {sources}
           </div>
@@ -382,7 +418,8 @@ export function TranscriptToolGroupCard({ store, blockIds, toolOperations, citat
         resultState: opText(record?.result?.resultState),
         operations: (record?.operations ?? []) as readonly Record<string, unknown>[],
         outputRef: contentReference(body.outputRef),
-        detailSourceEventId: record?.previewTruncated ? opText(record.detailSourceEventId) : "",
+        detailSourceEventId: record?.detailSourceEventId,
+        previewTruncated: record?.previewTruncated,
         unconfirmed: (runEnded || !active) && (body.status === "running" || body.status === "queued"),
       };
     })
@@ -399,16 +436,29 @@ export function TranscriptToolGroupCard({ store, blockIds, toolOperations, citat
   const hasDetails = visibleEntries.length > 0 || groupAgents.length > 0;
   if (!hasDetails && !active) return null;
   const runningTool = activity === "working" ? entries.filter(entry => entry.body.status === "running").at(-1) : undefined;
-  const toolName = opText(runningTool?.body.toolName);
-  const runningInput = opObject(runningTool?.call.normalizedInput);
-  const action = toolName === "read" ? "toolGroup.read.running" : toolName === "edit" || toolName === "write" ? "toolGroup.edit.running"
-    : toolName === "grep" ? "transcriptTool.searching" : toolName === "glob" ? "transcriptTool.searchingFiles" : "";
-  const target = toolName === "grep" || toolName === "glob" ? opText(runningInput?.query) || opText(runningInput?.pattern)
-    : pathName(opText(runningInput?.path));
-  const label = active ? (action && target ? <>{t(action)} <strong>{target}</strong></>
-    : runningTool && toolName ? t("toolGroup.runningTool", { name: toolName }) : undefined)
+  const single = !active && entries.length === 1 && entries[0].body.status === "completed"
+    && !["failed", "denied", "aborted"].includes(entries[0].resultState) ? entries[0] : undefined;
+  const current = runningTool ?? single;
+  const toolName = opText(current?.body.toolName);
+  const input = opObject(current?.call.normalizedInput);
+  const action = TOOL_ACTIONS.get(toolName);
+  const operation = single?.operations.find(op => isSuccessfulOperation(op, single.callId, toolName));
+  const target = toolName === "bash" ? opText(input?.description) || opText(input?.command)
+    : pathName(opText(operation?.path) || opText(input?.path)) || opText(operation?.query) || opText(input?.query)
+      || opText(input?.pattern) || opText(input?.displayName);
+  const verb = active ? action?.running : mutationVerb(toolName, operation) ?? action?.completed;
+  const summaryLabel = verb && target && (active || (operation && single?.operations.length === 1))
+    ? <>{verb} <strong>{target}</strong> {operation ? toolMetadata(toolName, operation) : null}</>
+    : active ? (runningTool ? verb ?? `Running ${toolName}` : undefined)
     : formatCompletedActivity(entries.map(entry => ({ callId: entry.callId, status: opText(entry.body.status),
-      toolName: opText(entry.body.toolName), operations: entry.operations })), t);
+      toolName: opText(entry.body.toolName), resultState: entry.resultState, operations: entry.operations })));
+  const changes = active ? [] : entries.flatMap(entry => {
+    const name = opText(entry.body.toolName);
+    if ((name !== "write" && name !== "edit") || entry.body.status !== "completed"
+      || ["failed", "denied", "aborted"].includes(entry.resultState)) return [];
+    return entry.operations.filter(op => isSuccessfulOperation(op, entry.callId, name));
+  });
+  const label = changes.length ? <>{summaryLabel} <ChangeCounts operations={changes} /></> : summaryLabel;
   return (
     <div className={`workspaceActivityGroupRecord${active ? " isActive" : ""}`}>
       <TranscriptActivity activity={activity} label={label} active={active} startedAtMs={startedAtMs} expanded={expanded}
@@ -443,6 +493,8 @@ export function TranscriptToolGroupCard({ store, blockIds, toolOperations, citat
                     store={store}
                     call={{ ...entry.call, toolName: opText(entry.body.toolName) }}
                     operation={operation}
+                    diffSource={operation.diffDeferred && listIdentity.sessionId && entry.detailSourceEventId
+                      ? { sessionId: listIdentity.sessionId, eventId: entry.detailSourceEventId, index } : undefined}
                     outputRef={opText(operation.callId) === entry.callId ? entry.outputRef : null}
                     sources={index === sourceIndex ? sources : undefined}
                     sourceName={index === sourceIndex ? sourceName : undefined}
@@ -452,8 +504,8 @@ export function TranscriptToolGroupCard({ store, blockIds, toolOperations, citat
                 ));
               })}
       </div> : null}
-      {listIdentity.sessionId ? entries.filter(entry => entry.detailSourceEventId).map(entry => <a key={entry.callId}
-              href={apiUrl(`/api/sessions/${encodeURIComponent(listIdentity.sessionId as string)}/presentation/operation?sourceEventId=${encodeURIComponent(entry.detailSourceEventId)}`)} download>
+      {listIdentity.sessionId ? entries.map(entry => entry.previewTruncated && entry.detailSourceEventId && <a key={entry.callId}
+              href={apiUrl(operationDetailPath(listIdentity.sessionId as string, entry.detailSourceEventId))} download>
               {t("libraryObjectRoute.downloadFile")}
             </a>) : null}
       </div>
@@ -495,7 +547,7 @@ function TranscriptBlockBody({ store, blockId, searchHit, answerAttachments, use
   if (kind === "notice" && body.noticeType === "run_boundary" && failedRun) {
     return <TranscriptFailureNotice blockId={block.blockId} message={modelFailureDetail(text, t, block.presentation?.reasonType)} />;
   }
-  if (kind === "userText") {
+  if (kind === "userText" || (kind === "notice" && body.noticeType === "turn_supplement")) {
     return (
       <div className="workspaceTranscriptBlock workspaceTranscriptUser" data-block-id={block.blockId} data-search-hit={searchHit || undefined} tabIndex={searchHit ? -1 : undefined}>
         {userAttachments}
@@ -522,13 +574,6 @@ function TranscriptBlockBody({ store, blockId, searchHit, answerAttachments, use
     );
   }
   if (kind === "reasoning") return null;
-  if (kind === "notice" && body.noticeType === "turn_supplement") {
-    return <TranscriptSupplement blockId={block.blockId} attachments={userAttachments}>
-      {text === null
-        ? (reference ? <ReferencedContent store={store} reference={reference} mode="plain" /> : null)
-        : text ? <HighlightedTranscriptText text={text} /> : null}
-    </TranscriptSupplement>;
-  }
   return (
     <div className="workspaceTranscriptBlock workspaceStageSummary" data-block-id={block.blockId} data-search-hit={searchHit || undefined} tabIndex={searchHit ? -1 : undefined}>
       {text === null

@@ -1,10 +1,12 @@
 
 import { useTranslation } from "../i18n";
+import { recommendedEffort } from "../modelEffort.js";
 import { useEffect, useMemo, useState } from "react";
 import { ArrowLeft, ChevronRight, KeyRound, Plus } from "lucide-react";
 import { ApiError, apiJson as api } from "../api";
 import { ConfirmDialog } from "../components/ConfirmDialog";
 import { ProviderLogo } from "../components/ProviderLogo";
+import { MaterialRankingEditor, MaterialRankingRow } from "../components/MaterialRanking";
 import { ModelDefaults } from "../components/ModelDefaults";
 import { localizedModelError, modelErrorText } from "../modelErrors";
 
@@ -323,7 +325,7 @@ export default function ModelSettings({ workspace, onModelsChanged }) {
       if (maxOutputTokens >= contextTokens) throw new Error("max_output_tokens_must_be_smaller_than_context_tokens");
       const thinkingModes = selectedModelForm.thinkingModes.split(",").map((value) => value.trim()).filter(Boolean);
       if (new Set(thinkingModes).size !== thinkingModes.length) throw new Error("thinking_modes_must_be_unique");
-      const thinkingMode = thinkingModes[0] ?? null;
+      const thinkingMode = recommendedEffort(thinkingModes);
       const payload = {
         displayName: selectedModelForm.displayName.trim(),
         providerId: selectedModel.providerId,
@@ -418,16 +420,25 @@ export default function ModelSettings({ workspace, onModelsChanged }) {
 
   return <div className="workspaceModelsLayout">
     <section className="workspaceModelsEditor">
-      {pickerOpen ? <section className="workspaceModelsPicker" aria-label={t("interface.addProvider")}>
-        <header className="workspaceModelsPickerHeader"><button type="button" aria-label={t("interface.backToModels")} onClick={() => setPickerOpen(false)}><ArrowLeft aria-hidden="true" /></button><strong>{t("interface.addProvider")}</strong></header>
+      {selection.kind === "ranking" ? <MaterialRankingEditor apiBase={apiBase} config={selection.config}
+        onBack={() => setSelection({ kind: "empty", focusRanking: true })} /> : pickerOpen ? <section className="workspaceModelsPicker" aria-label={t("interface.addProvider")}>
+        <header className="workspaceModelsHeading"><button className="managementBack" type="button" aria-label={t("interface.backToModels")} onClick={() => setPickerOpen(false)}><ArrowLeft aria-hidden="true" /></button><h1>{t("interface.addProvider")}</h1></header>
         <div className="workspaceModelsPickerContent"><section><div>{t("interface.custom")}</div><button type="button" className="workspaceModelsCustomCard" onClick={addCustomProvider}><span><strong>{t("interface.custom")}</strong><small>OpenAI / Anthropic</small></span><Plus aria-hidden="true" /></button></section>{PROVIDER_TIERS.map((tier) => {
           const tierTemplates = availableTemplates.filter((template) => template.tier === tier.id);
           return tierTemplates.length ? <section key={tier.id}><div>{tier.label}</div><div className="workspaceModelsPickerGrid">{tierTemplates.map((template) => <button type="button" key={template.id} onClick={() => addTemplateProvider(template)}><span className="workspaceModelsProviderIdentity"><ProviderLogo svg={template.logoSvg} name={template.displayName} /><strong>{template.displayName}</strong></span><span>{t("models.count", { count: template.models.length })}</span></button>)}</div></section> : null;
         })}</div>
       </section> : <>
+      <header className="workspaceModelsHeading">
+        {selection.kind === "empty" ? <h1>{t("appRoute.models")}</h1> : <>
+          <button type="button" className="managementBack" onClick={back} disabled={Boolean(busyAction)} aria-label={t(selection.kind === "model" ? "interface.backToModels" : "interface.modelProviders")}><ArrowLeft aria-hidden="true" /></button>
+          <h1>{selection.kind === "model" ? selectedModelForm?.displayName || selectedModelForm?.modelName || t("interface.newModel") : selectedProviderForm?.displayName || selectedProvider?.displayName}</h1>
+        </>}
+      </header>
       <div className="workspaceModelsEditorScroll">
         {selection.kind === "empty" ? <>
-          <ModelDefaults key={workspace.id} workspaceId={workspace.id} models={models} />
+          <ModelDefaults key={workspace.id} workspaceId={workspace.id} models={models}>
+            <MaterialRankingRow apiBase={apiBase} restoreFocus={selection.focusRanking} onOpen={config => setSelection({ kind: "ranking", config })} />
+          </ModelDefaults>
           <div className="managementToolbar workspaceModelsListToolbar"><button type="button" className="workspaceModelsAddProvider" disabled={Boolean(busyAction)} onClick={openPicker}><Plus aria-hidden="true" />{t("interface.addProvider")}</button></div>
           {busyAction === "load" ? <p role="status">{t("agentChat.loading")}</p> : null}
           {error ? <div className="workspaceModelsEmpty" role="alert">{error}</div> : null}
@@ -441,10 +452,7 @@ export default function ModelSettings({ workspace, onModelsChanged }) {
               </button>
             </div>;
           })}</div> : null}
-        </> : <header className="managementDetailHeading">
-          <button type="button" className="managementBack" onClick={back} disabled={Boolean(busyAction)} aria-label={t(selection.kind === "model" ? "interface.backToModels" : "interface.modelProviders")}><ArrowLeft aria-hidden="true" /></button>
-          <h2>{selection.kind === "model" ? selectedModelForm?.displayName || selectedModelForm?.modelName || t("interface.newModel") : selectedProviderForm?.displayName || selectedProvider?.displayName}</h2>
-        </header>}
+        </> : null}
 
         {selection.kind === "provider" && selectedProvider && selectedProviderForm ? !writable(selectedProvider) ? <p role="alert">{t("workspaceResources.sharedReadOnly")}</p> : selectedProvider.templateId ? <section className="settingsPanel workspaceModelsPreset">
           <div className="workspaceModelsSectionHeader"><span>{t("interface.apiKey")}</span><small className={selectedProvider.credentialVersion ? "is-configured" : ""}><i aria-hidden="true" />{selectedProvider.credentialVersion ? t("modelSettings.configured") : t("modelSettings.notConfiguredYet")}</small></div>
@@ -462,7 +470,7 @@ export default function ModelSettings({ workspace, onModelsChanged }) {
           <label className="workspaceModelsField"><span>{t("modelSettings.providerName")}</span><input value={selectedProviderForm.nameInput} onChange={(event) => updateProviderForm(selectedProvider.id, { nameInput: event.target.value })} /></label>
           <button type="button" className="workspaceModelsRename" disabled={Boolean(busyAction)} onClick={() => void renameProvider()}>{busyAction === "rename" ? t("modelSettings.saving") : t("appRoute.rename")}</button>
           <label className="workspaceModelsField"><span>{t("interface.baseUrl")}</span><input type="url" value={selectedProviderForm.apiBase} onChange={(event) => updateProviderForm(selectedProvider.id, { apiBase: event.target.value })} placeholder="https://api.example.com/v1" /></label>
-          <label className="workspaceModelsField"><span>{t("modelSettings.apiProtocol")}</span><select value={selectedProviderForm.api} onChange={(event) => updateProviderForm(selectedProvider.id, { api: event.target.value })}>{API_OPTIONS.map((api) => <option key={api} value={api}>{api}</option>)}</select></label>
+          <div className="workspaceModelsField"><span>{t("modelSettings.apiProtocol")}</span><select aria-label={t("modelSettings.apiProtocol")} value={selectedProviderForm.api} onChange={(event) => updateProviderForm(selectedProvider.id, { api: event.target.value })}>{API_OPTIONS.map((api) => <option key={api} value={api}>{api}</option>)}</select></div>
           <section className="workspaceModelsKeySection">
             <div className="workspaceModelsSectionHeader"><span>{t("interface.apiKey")}</span><small className={selectedProvider.credentialVersion ? "is-configured" : ""}>{selectedProvider.credentialVersion ? t("modelSettings.configured") : t("modelSettings.notConfiguredYet")}</small></div>
             <div className="workspaceModelsKeyInput"><KeyRound aria-hidden="true" /><input id={providerKeyInputId} name="providerApiKey" aria-label={t("interface.apiKey")} type="password" autoComplete="new-password" spellCheck={false} value={selectedProviderForm.secret} onChange={(event) => updateProviderForm(selectedProvider.id, { secret: event.target.value })} placeholder={selectedProvider.credentialVersion ? t("modelSettings.enterANewKeyToReplaceIt") : t("modelSettings.enterApiKey")} /></div>
@@ -497,7 +505,7 @@ export default function ModelSettings({ workspace, onModelsChanged }) {
             <label className="workspaceModelsField"><span>ID *</span><input value={selectedModelForm.modelName} onChange={(event) => updateModelForm(selectedModel.id, { modelName: event.target.value })} placeholder="model-id" /></label>
             <label className="workspaceModelsField"><span>{t("interface.name")}</span><input value={selectedModelForm.displayName} onChange={(event) => updateModelForm(selectedModel.id, { displayName: event.target.value })} placeholder={t("interface.displayName")} /></label>
           </div>
-          <label className="workspaceModelsField"><span>{t("interface.apiOverride")}</span><select value={selectedModelForm.apiOverride} onChange={(event) => updateModelForm(selectedModel.id, { apiOverride: event.target.value })}><option value="">{t("interface.inheritNone")}</option>{API_OPTIONS.map((api) => <option key={api} value={api}>{api}</option>)}</select></label>
+          <div className="workspaceModelsField"><span>{t("interface.apiOverride")}</span><select aria-label={t("interface.apiOverride")} value={selectedModelForm.apiOverride} onChange={(event) => updateModelForm(selectedModel.id, { apiOverride: event.target.value })}><option value="">{t("interface.inheritNone")}</option>{API_OPTIONS.map((api) => <option key={api} value={api}>{api}</option>)}</select></div>
           <div className="workspaceModelsFormGrid"><label className="workspaceModelsField"><span>{t("interface.contextWindowTokens")}</span><input inputMode="numeric" value={selectedModelForm.contextTokens} onChange={(event) => updateModelForm(selectedModel.id, { contextTokens: event.target.value })} /></label><label className="workspaceModelsField"><span>{t("interface.maxOutputTokens")}</span><input inputMode="numeric" value={selectedModelForm.maxOutputTokens} onChange={(event) => updateModelForm(selectedModel.id, { maxOutputTokens: event.target.value })} /></label></div>
           <label className="workspaceModelsField"><span>{t("interface.supportedEfforts")}</span><input value={selectedModelForm.thinkingModes} onChange={(event) => updateModelForm(selectedModel.id, { thinkingModes: event.target.value })} placeholder="low, medium, high" /></label>
         </fieldset> : null}

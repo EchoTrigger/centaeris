@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { apiJson, jsonOptions } from "../api";
 import { useTranslation } from "../i18n";
 
-export function ModelDefaults({ workspaceId, models }) {
+export function ModelDefaults({ workspaceId, models, children }) {
   const { t } = useTranslation();
   const endpoint = `/api/workspaces/${encodeURIComponent(workspaceId)}/model-defaults`;
   const [defaults, setDefaults] = useState(null);
@@ -32,12 +32,15 @@ export function ModelDefaults({ workspaceId, models }) {
     finally { setPending(false); }
   }
   return <section className="settingsPanel modelDefaults" aria-busy={pending}>
-    <label htmlFor="workspace-model-defaults">{t("modelSettings.defaultPurpose")}</label>
-    <select id="workspace-model-defaults" value={defaults?.titleModelConfigRef || ""} disabled={!defaults || pending} onChange={event => void save(event.target.value)}>
-      <option value="">{t("modelSettings.noDefaultPurpose")}</option>
-      {defaults?.titleModelConfigRef && !available.some(model => model.id === defaults.titleModelConfigRef) ? <option value={defaults.titleModelConfigRef} disabled>{t("modelSettings.unavailableDefault")}</option> : null}
-      {available.map(model => <option key={model.id} value={model.id}>{model.displayName || model.modelName}</option>)}
-    </select>
-    {error ? <div role="alert"><span>{error}</span><button type="button" disabled={pending} onClick={() => setRevision(value => value + 1)}>{t("agentChat.retry")}</button></div> : null}
+    <div className="modelSettingRow">
+      <span id="workspace-title-generation">{t("modelSettings.titleGeneration")}</span>
+      <select aria-labelledby="workspace-title-generation" value={defaults?.titleModelConfigRef || ""} disabled={!defaults || pending} onChange={event => void save(event.target.value)}>
+        <option value="">{t("modelSettings.noTitleModel")}</option>
+        {defaults?.titleModelConfigRef && !available.some(model => model.id === defaults.titleModelConfigRef) ? <option value={defaults.titleModelConfigRef} disabled>{t("modelSettings.unavailableDefault")}</option> : null}
+        {available.map(model => <option key={model.id} value={model.id}>{model.displayName || model.modelName}</option>)}
+      </select>
+    </div>
+    {error ? <div className="modelDefaultsError" role="alert"><span>{error}</span><button type="button" disabled={pending} onClick={() => setRevision(value => value + 1)}>{t("agentChat.retry")}</button></div> : null}
+    {children}
   </section>;
 }

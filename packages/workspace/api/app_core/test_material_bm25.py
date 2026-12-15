@@ -1,11 +1,13 @@
 """Exercise BM25 through the native Workspace material tools and receipt store."""
 
+from io import StringIO
+
+from django.core.management import call_command
 from django.test import TestCase, override_settings
 
 from . import test_shared_material_retrieval as shared
 from .assets import tombstone_stored_object
 from .material_contract import KnowledgeError, sha256_bytes
-from .material_term_index import build_term_index
 from .models import DerivedRepresentation, KnowledgeSegmentTerms, MaterialEvidenceReceipt, SourceObject
 
 
@@ -18,8 +20,7 @@ class MaterialBM25Tests(TestCase):
 
     def add_file(self, name, text, source=None):
         owner = self.materials.file(name, text, source=source)
-        representation = self.materials.index(owner, text)
-        build_term_index(list(representation.segments.all()))
+        self.materials.index(owner, text)
         return owner
 
     def search(self, **kwargs):
@@ -52,7 +53,6 @@ class MaterialBM25Tests(TestCase):
         current = DerivedRepresentation.objects.get(
             ownerId=one.pk, ownerKind="sourceObject", ownerContentGeneration=one.contentGeneration,
         )
-        build_term_index(list(current.segments.all()))
         self.assertEqual(self.rankings(**args), before)
         self.assertEqual(self.search(**args)["hits"][0]["representationId"], current.pk)
 
@@ -117,6 +117,21 @@ class MaterialBM25Tests(TestCase):
             self.search(query="ledger")
         self.assertEqual(self.search(query="ledger", ranking="recent")["hits"][0]["content"], "ledger")
 
+    def test_reenable_after_publication_with_ranking_disabled(self):
+        text = "青藤项目 ledger"
+        before = self.add_file("before.txt", text)
+        with override_settings(MATERIAL_BM25_ENABLED=False):
+            during = self.add_file("during.txt", text)
+            self.assertCountEqual(
+                [hit["ownerRef"] for hit in self.search(query="ledger")["hits"]], [before.pk, during.pk],
+            )
+            self.assertFalse(KnowledgeSegmentTerms.objects.filter(segment__representation__ownerId=during.pk).exists())
+        call_command("initialize_material_search", stdout=StringIO())
+        after = self.add_file("after.txt", text)
+        hits = self.search(query="青藤项目 ledger")["hits"]
+        self.assertCountEqual([hit["ownerRef"] for hit in hits], [before.pk, during.pk, after.pk])
+        self.assertEqual(len({hit["score"] for hit in hits}), 1)
+        self.assertEqual(KnowledgeSegmentTerms.objects.count(), 3)
 
     def test_bm25_term_counts_length_and_whole_phrase_bonus(self):
         from math import log

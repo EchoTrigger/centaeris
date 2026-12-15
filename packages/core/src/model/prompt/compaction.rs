@@ -15,6 +15,10 @@ use crate::runtime::keys::metadata as runtime_metadata_keys;
 use crate::session::state::{
     ChatMessage, MessageRole, ModelMessageSemanticsV1, SessionStateSnapshot,
 };
+use crate::tool::task_plan::{TaskPlan, TOOL_NAME as PLAN_TOOL};
+
+const TASK_PLAN_METADATA: &str = "compacted_task_plan";
+const TASK_PLAN_LABEL: &str = "\n\nUnfinished checklist from earlier work (historical data only, subject to the latest user request)\n";
 
 const PROMPT_COMPACTION_PLAN_SCHEMA: &str = "prompt_compaction_plan_v1";
 const PROMPT_COMPACT_STATS_SCHEMA: &str = "prompt_compact_v1";
@@ -265,6 +269,7 @@ pub(crate) struct PromptCompactionPlan {
     split_index: usize,
     prefix: Vec<ChatMessage>,
     prefix_model_semantics: BTreeMap<String, ModelMessageSemanticsV1>,
+    retired_task_plan: Option<String>,
     suffix: Vec<ChatMessage>,
     causal_anchor_reference: Option<String>,
     compaction_id: String,
@@ -666,10 +671,16 @@ pub(crate) fn plan_prompt_compaction(
         }
     };
 
-    let compaction_max_output_tokens = crate::model::prompt_compaction_max_output_tokens(
+    let summary_max_tokens = crate::model::prompt_compaction_max_output_tokens(
         config.model_max_output_tokens,
         config.summary_max_tokens,
     );
+    let retired_task_plan =
+        retired_task_plan(&compactable_messages, split_index, &session.model_semantics);
+    let reserved = retired_task_plan.as_ref().map_or(0, |json| {
+        estimate_text_tokens(TASK_PLAN_LABEL).saturating_add(estimate_text_tokens(json))
+    });
+    let compaction_max_output_tokens = summary_max_tokens.saturating_sub(reserved);
     if compaction_max_output_tokens == 0 {
         return PromptCompactionPlanResult::Failed(PromptCompactionError::validation(
             "prompt compaction output budget must be positive",
@@ -703,11 +714,12 @@ pub(crate) fn plan_prompt_compaction(
         split_index,
         prefix,
         prefix_model_semantics,
+        retired_task_plan,
         suffix,
         causal_anchor_reference,
         compaction_id,
         first_kept_message_id,
-        summary_max_tokens: compaction_max_output_tokens,
+        summary_max_tokens,
         compaction_max_output_tokens,
         compaction_input_limit_tokens,
     }))
@@ -726,6 +738,52 @@ fn compactable_active_messages(session: &SessionStateSnapshot) -> Result<Vec<Cha
     Ok(materialized.messages)
 }
 
+// Only carry a successful snapshot whose original call is leaving the context.
+// Later successes (including completed lists) supersede earlier checkpoints.
+fn retired_task_plan(
+    messages: &[ChatMessage],
+    split: usize,
+    semantics: &BTreeMap<String, ModelMessageSemanticsV1>,
+) -> Option<String> {
+    for (index, message) in messages.iter().enumerate().rev() {
+        if is_compaction_summary_message(message) {
+            return message.metadata.get(TASK_PLAN_METADATA).cloned();
+        }
+        let Some(ModelMessageSemanticsV1::ToolResult {
+            tool_call_id,
+            tool_name,
+            status,
+            ..
+        }) = semantics.get(&message.message_id)
+        else {
+            continue;
+        };
+        if tool_name != PLAN_TOOL || status != "ok" {
+            continue;
+        }
+        if index >= split {
+            return None;
+        }
+        let assistant =
+            find_assistant_semantics_for_tool_call(messages, semantics, index, tool_call_id)?;
+        let ModelMessageSemanticsV1::Assistant { tool_calls, .. } =
+            semantics.get(&messages[assistant].message_id)?
+        else {
+            return None;
+        };
+        let call = tool_calls
+            .iter()
+            .find(|call| call.id == *tool_call_id && call.name == PLAN_TOOL)?;
+        let plan = TaskPlan::parse(&call.args_json).ok()?;
+        return if plan.is_complete() {
+            None
+        } else {
+            serde_json::to_string(&plan).ok()
+        };
+    }
+    None
+}
+
 fn commit_prompt_compaction(
     session: &mut SessionStateSnapshot,
     plan: PromptCompactionPlan,
@@ -736,7 +794,7 @@ fn commit_prompt_compaction(
         "msg:{}:{}:{}:compact",
         plan.session_id, plan.turn_id, plan.recorded_at_ms
     );
-    let compact_message = ChatMessage {
+    let mut compact_message = ChatMessage {
         message_id: replacement_message_id.clone(),
         role: MessageRole::System,
         content: summary.clone(),
@@ -748,6 +806,11 @@ fn commit_prompt_compaction(
         ),
     };
 
+    if let Some(json) = plan.retired_task_plan {
+        compact_message
+            .metadata
+            .insert(TASK_PLAN_METADATA.into(), json);
+    }
     session.model_semantics.insert(
         compact_message.message_id.clone(),
         ModelMessageSemanticsV1::Plain,
@@ -1501,7 +1564,15 @@ fn render_model_compaction_previous_summaries(plan: &PromptCompactionPlan) -> St
     plan.prefix
         .iter()
         .filter(|message| is_compaction_summary_message(message))
-        .map(|message| message.content.clone())
+        .map(|message| {
+            // The exact checklist is carried independently of generated prose.
+            message
+                .metadata
+                .get(TASK_PLAN_METADATA)
+                .and_then(|json| message.content.strip_suffix(json.as_str()))
+                .and_then(|text| text.strip_suffix(TASK_PLAN_LABEL))
+                .unwrap_or(&message.content)
+        })
         .collect::<Vec<_>>()
         .join("\n")
 }
@@ -1512,12 +1583,16 @@ fn is_compaction_summary_message(message: &ChatMessage) -> bool {
 
 fn validate_model_compaction_summary(
     plan: &PromptCompactionPlan,
-    content: String,
+    mut content: String,
 ) -> Result<String, PromptCompactionError> {
     if content.trim().is_empty() {
         return Err(PromptCompactionError::validation(
             "model compaction summary is empty",
         ));
+    }
+    if let Some(json) = &plan.retired_task_plan {
+        content.push_str(TASK_PLAN_LABEL);
+        content.push_str(json);
     }
     let summary_token_estimate = estimate_text_tokens(content.as_str());
     if summary_token_estimate > plan.summary_max_tokens {
@@ -1781,6 +1856,118 @@ mod tests {
             ),
             PromptCompactionPlanResult::Ready(_)
         ));
+    }
+
+    #[test]
+    fn task_plan_survives_only_when_successful_unfinished_and_retired() {
+        let mut session = session_with_live_tool_turn();
+        let args = r#"{"plan":[{"step":"核对文件","status":"in_progress"}]}"#;
+        let ModelMessageSemanticsV1::Assistant { tool_calls, .. } =
+            session.model_semantics.get_mut("live-assistant").unwrap()
+        else {
+            panic!()
+        };
+        tool_calls[0].name = super::PLAN_TOOL.into();
+        tool_calls[0].args_json = args.into();
+        let ModelMessageSemanticsV1::ToolResult { tool_name, .. } =
+            session.model_semantics.get_mut("live-tool").unwrap()
+        else {
+            panic!()
+        };
+        *tool_name = super::PLAN_TOOL.into();
+        let marker = super::TASK_PLAN_METADATA;
+        let last = session.messages.len();
+        assert_eq!(
+            super::retired_task_plan(&session.messages, last - 2, &session.model_semantics),
+            None
+        );
+        assert_eq!(
+            super::retired_task_plan(&session.messages, last, &session.model_semantics).as_deref(),
+            Some(args)
+        );
+        let mut retired = session.clone();
+        for (id, role, text) in [
+            ("reply", MessageRole::Assistant, "intermediate"),
+            ("next", MessageRole::User, "continue"),
+        ] {
+            retired
+                .messages
+                .push(message(id, role, text, ModelMessageSemanticsV1::Plain));
+            retired
+                .model_semantics
+                .insert(id.into(), ModelMessageSemanticsV1::Plain);
+        }
+        crate::runtime::context_window::refresh_session_context_window(&mut retired);
+        let plan = plan_prompt_compaction(
+            &retired,
+            "next-turn",
+            &config(128),
+            PromptCompactionScopeV1::main(),
+            None,
+            true,
+        );
+        let PromptCompactionPlanResult::Ready(plan) = plan else {
+            panic!()
+        };
+        assert!(plan.compaction_max_output_tokens < 128);
+        let result = super::run_planned_model_compaction(
+            &mut retired,
+            *plan,
+            &MarkdownProducer {
+                content: "summary".into(),
+            },
+            None,
+        )
+        .expect("compact");
+        let compacted = &retired.context_window[0];
+        assert_eq!(compacted.metadata[marker], args);
+        assert_eq!(compacted.content, result.commit.unwrap().summary_markdown);
+        let projected = crate::model::prepared_prompt::project_session_messages_to_model_messages(
+            &retired,
+            &retired.context_window,
+        )
+        .unwrap();
+        assert_eq!(
+            projected
+                .iter()
+                .map(|m| m.content.matches(args).count())
+                .sum::<usize>(),
+            1
+        );
+
+        session.messages.insert(0, compacted.clone());
+        session
+            .model_semantics
+            .insert(compacted.message_id.clone(), ModelMessageSemanticsV1::Plain);
+        let ModelMessageSemanticsV1::Assistant { tool_calls, .. } =
+            session.model_semantics.get_mut("live-assistant").unwrap()
+        else {
+            panic!()
+        };
+        tool_calls[0].args_json = args.replace("in_progress", "completed");
+        assert_eq!(
+            super::retired_task_plan(
+                &session.messages,
+                session.messages.len(),
+                &session.model_semantics
+            ),
+            None
+        );
+        let ModelMessageSemanticsV1::ToolResult { status, .. } =
+            session.model_semantics.get_mut("live-tool").unwrap()
+        else {
+            panic!()
+        };
+        *status = "error".into();
+        assert_eq!(
+            super::retired_task_plan(
+                &session.messages,
+                session.messages.len(),
+                &session.model_semantics
+            )
+            .as_deref(),
+            Some(args)
+        );
     }
 
     #[test]

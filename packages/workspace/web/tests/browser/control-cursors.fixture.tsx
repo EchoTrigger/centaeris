@@ -5,10 +5,12 @@ import { Textarea } from "@centaeris/ui/textarea";
 import { Checkbox } from "@centaeris/ui/checkbox";
 import { Switch } from "@centaeris/ui/switch";
 import { Select, SelectTrigger, SelectValue } from "@centaeris/ui/select";
+import { LanguageSelector } from "../../src/components/LanguageSelector";
 import "../../src/globals.css";
 
 createRoot(document.getElementById("fixture")!).render(<FrontendProvider>
   <main>
+    <LanguageSelector />
     <button data-cursor-sample="web-global" disabled>Unavailable action</button>
     <div className="librarySelectionBar"><button data-cursor-sample="library-selection" disabled>Select</button></div>
     <div className="libraryDialogActions"><button data-cursor-sample="library-dialog" disabled>Confirm</button></div>

@@ -1,8 +1,11 @@
 use std::collections::HashMap;
+use std::fmt::Write;
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
 
 use serde_json::json;
 use sha2::{Digest, Sha256};
+use similar::{DiffTag, TextDiff};
 
 use super::outcome::{FileToolError, FileToolErrorKind, FileToolOutcome};
 use super::{now_ms, FileMutationCommitRequest, ToolRuntimeContext};
@@ -304,8 +307,6 @@ pub(super) fn sha256_bytes(bytes: &[u8]) -> String {
     format!("sha256:{hex}")
 }
 
-const WRITE_DIFF_PREVIEW_MAX_CHARS: usize = 2_400;
-
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct WriteDiffPreview {
     pub text: String,
@@ -318,146 +319,123 @@ pub(super) fn write_diff_preview(
     previous_content: Option<&[u8]>,
     content: &str,
 ) -> WriteDiffPreview {
-    let new_lines = content.lines().collect::<Vec<_>>();
-    let Some(previous_content) = previous_content else {
+    let old_path = if previous_content.is_some() {
+        path
+    } else {
+        "/dev/null"
+    };
+    let mut text = format!("--- {old_path}\n+++ {path}\n");
+    let previous = previous_content.unwrap_or_default();
+    let Ok(previous_text) = std::str::from_utf8(previous) else {
+        text.push_str("@@ binary content replaced @@\n-<previous content is not UTF-8>\n");
+        for line in content.split_inclusive('\n') {
+            text.push('+');
+            text.push_str(line);
+        }
         return WriteDiffPreview {
-            text: bounded_diff(
-                format!(
-                    "--- /dev/null\n+++ {path}\n@@ -0,0 +1,{} @@\n{}",
-                    new_lines.len(),
-                    prefixed_block(new_lines.as_slice(), '+', WRITE_DIFF_PREVIEW_MAX_CHARS)
-                )
-                .as_str(),
-                WRITE_DIFF_PREVIEW_MAX_CHARS,
-            ),
-            added_lines: new_lines.len(),
-            removed_lines: 0,
+            text,
+            added_lines: byte_line_count(content.as_bytes()),
+            removed_lines: byte_line_count(previous),
         };
     };
-    let Ok(previous_text) = std::str::from_utf8(previous_content) else {
-        return WriteDiffPreview {
-            text: bounded_diff(
-                format!(
-                    "--- {path}\n+++ {path}\n@@ binary content replaced @@\n-<previous content is not UTF-8>\n{}",
-                    prefixed_block(new_lines.as_slice(), '+', WRITE_DIFF_PREVIEW_MAX_CHARS)
-                )
-                .as_str(),
-                WRITE_DIFF_PREVIEW_MAX_CHARS,
-            ),
-            added_lines: new_lines.len(),
-            removed_lines: byte_line_count(previous_content),
-        };
-    };
-    let old_lines = previous_text.lines().collect::<Vec<_>>();
-    let force_full_replacement = previous_text != content && old_lines == new_lines;
-    let prefix = if force_full_replacement {
-        0
-    } else {
-        old_lines
-            .iter()
-            .zip(new_lines.iter())
-            .take_while(|(old, new)| old == new)
-            .count()
-    };
-    let suffix = if force_full_replacement {
-        0
-    } else {
-        old_lines[prefix..]
-            .iter()
-            .rev()
-            .zip(new_lines[prefix..].iter().rev())
-            .take_while(|(old, new)| old == new)
-            .count()
-    };
-    let old_changed = &old_lines[prefix..old_lines.len().saturating_sub(suffix)];
-    let new_changed = &new_lines[prefix..new_lines.len().saturating_sub(suffix)];
-    let header = format!(
-        "--- {path}\n+++ {path}\n@@ -{},{} +{},{} @@\n",
-        prefix.saturating_add(1),
-        old_changed.len(),
-        prefix.saturating_add(1),
-        new_changed.len(),
-    );
-    let remaining_chars = WRITE_DIFF_PREVIEW_MAX_CHARS.saturating_sub(header.chars().count());
-    let (old_budget, new_budget) = if old_changed.is_empty() {
-        (0, remaining_chars)
-    } else if new_changed.is_empty() {
-        (remaining_chars, 0)
-    } else {
-        (
-            remaining_chars / 2,
-            remaining_chars.saturating_sub(remaining_chars / 2),
-        )
-    };
-    let old_block = prefixed_block(old_changed, '-', old_budget);
-    let new_block = prefixed_block(new_changed, '+', new_budget);
-    let body = if old_block.is_empty() && new_block.is_empty() {
-        " <no textual changes>".to_string()
-    } else {
-        [old_block, new_block]
-            .into_iter()
-            .filter(|block| !block.is_empty())
-            .collect::<Vec<_>>()
-            .join("\n")
-    };
+
+    // Bound the search for a minimal edit script, never the resulting patch.
+    let diff = TextDiff::configure()
+        .timeout(Duration::from_millis(100))
+        .diff_lines(previous_text, content);
+    let mut added_lines = 0;
+    let mut removed_lines = 0;
+    for op in diff.ops() {
+        if op.tag() != DiffTag::Equal {
+            added_lines += op.new_range().len();
+            removed_lines += op.old_range().len();
+        }
+    }
+    write!(text, "{}", diff.unified_diff().context_radius(3)).expect("write to string");
     WriteDiffPreview {
-        text: bounded_diff(
-            format!("{header}{body}").as_str(),
-            WRITE_DIFF_PREVIEW_MAX_CHARS,
-        ),
-        added_lines: new_changed.len(),
-        removed_lines: old_changed.len(),
+        text,
+        added_lines,
+        removed_lines,
     }
 }
 
 fn byte_line_count(bytes: &[u8]) -> usize {
-    if bytes.is_empty() {
-        return 0;
-    }
     let separators = bytes.iter().filter(|byte| **byte == b'\n').count();
-    separators + usize::from(!bytes.ends_with(b"\n"))
-}
-
-fn prefixed_block(lines: &[&str], prefix: char, max_chars: usize) -> String {
-    if lines.is_empty() || max_chars == 0 {
-        return String::new();
-    }
-    let full = lines
-        .iter()
-        .map(|line| format!("{prefix}{line}"))
-        .collect::<Vec<_>>()
-        .join("\n");
-    bounded_diff(full.as_str(), max_chars)
-}
-
-fn bounded_diff(value: &str, max_chars: usize) -> String {
-    if value.chars().count() <= max_chars {
-        return value.to_string();
-    }
-    let keep = max_chars.saturating_sub(3);
-    let mut bounded = value.chars().take(keep).collect::<String>();
-    bounded.push_str("...");
-    bounded
+    separators + usize::from(!bytes.is_empty() && !bytes.ends_with(b"\n"))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{write_diff_preview, WRITE_DIFF_PREVIEW_MAX_CHARS};
+    use super::write_diff_preview;
 
     #[test]
-    fn write_diff_is_bounded_and_preserves_both_sides() {
-        let previous = format!("head\n{}\ntail\n", "old\n".repeat(2_000));
-        let content = format!("head\n{}\ntail\n", "new\n".repeat(2_000));
-        let preview = write_diff_preview("banana.txt", Some(previous.as_bytes()), content.as_str());
+    fn write_diff_keeps_entire_large_replacement() {
+        let previous = format!("head\n{}tail\n", "old\n".repeat(2_000));
+        let content = format!("head\n{}tail\n", "new\n".repeat(2_000));
+        let diff = write_diff_preview("banana.txt", Some(previous.as_bytes()), &content);
+        assert_eq!(
+            diff.text,
+            format!(
+                "--- banana.txt\n+++ banana.txt\n@@ -1,2002 +1,2002 @@\n head\n{}{} tail\n",
+                "-old\n".repeat(2_000),
+                "+new\n".repeat(2_000)
+            )
+        );
+        assert_eq!((diff.removed_lines, diff.added_lines), (2_000, 2_000));
+    }
 
-        assert!(preview.text.chars().count() <= WRITE_DIFF_PREVIEW_MAX_CHARS);
-        assert!(preview.text.contains("-old"));
-        assert!(preview.text.contains("+new"));
-        assert_eq!(preview.removed_lines, 2_000);
-        assert_eq!(preview.added_lines, 2_000);
+    #[test]
+    fn write_diff_separates_distant_edits_with_three_context_lines() {
+        let previous = "0\n1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n11\n12\n13\n14\n15\n16\n17\n";
+        let content = previous
+            .replace("\n4\n", "\nA\nB\n")
+            .replace("\n13\n", "\nC\n");
+        let diff = write_diff_preview("a", Some(previous.as_bytes()), &content);
+        assert_eq!((diff.removed_lines, diff.added_lines), (2, 3));
+        assert_eq!(
+            diff.text,
+            concat!(
+                "--- a\n+++ a\n",
+                "@@ -2,7 +2,8 @@\n 1\n 2\n 3\n-4\n+A\n+B\n 5\n 6\n 7\n",
+                "@@ -11,7 +12,7 @@\n 10\n 11\n 12\n-13\n+C\n 14\n 15\n 16\n"
+            )
+        );
+    }
 
-        let newline_only = write_diff_preview("banana.txt", Some(b"same"), "same\n");
-        assert!(newline_only.text.contains("-same"));
-        assert!(newline_only.text.contains("+same"));
+    #[test]
+    fn write_diff_preserves_line_endings_and_unterminated_lines() {
+        let diff = write_diff_preview("a", Some(b"same\r\nlast"), "same\r\nlast\n");
+        assert_eq!((diff.removed_lines, diff.added_lines), (1, 1));
+        assert_eq!(
+            diff.text,
+            "--- a\n+++ a\n@@ -1,2 +1,2 @@\n same\r\n-last\n\\ No newline at end of file\n+last\n"
+        );
+        let created = write_diff_preview("a", None, "你好  ");
+        assert_eq!((created.removed_lines, created.added_lines), (0, 1));
+        assert_eq!(
+            created.text,
+            "--- /dev/null\n+++ a\n@@ -0,0 +1 @@\n+你好  \n\\ No newline at end of file\n"
+        );
+    }
+
+    #[test]
+    fn write_diff_preserves_identity_without_textual_changes() {
+        assert_eq!(
+            write_diff_preview("a", None, "").text,
+            "--- /dev/null\n+++ a\n"
+        );
+        let unchanged = write_diff_preview("a", Some(b"hello"), "hello");
+        assert_eq!(unchanged.text, "--- a\n+++ a\n");
+        assert_eq!((unchanged.removed_lines, unchanged.added_lines), (0, 0));
+    }
+
+    #[test]
+    fn write_diff_does_not_decode_binary_input_as_text() {
+        let diff = write_diff_preview("a", Some(b"\xff\n\xfe"), "ab\r\ncd\nef");
+        assert_eq!((diff.removed_lines, diff.added_lines), (2, 3));
+        assert_eq!(
+            diff.text,
+            "--- a\n+++ a\n@@ binary content replaced @@\n-<previous content is not UTF-8>\n+ab\r\n+cd\n+ef"
+        );
     }
 }

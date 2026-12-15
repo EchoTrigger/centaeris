@@ -469,7 +469,7 @@ mod tests {
         .validate(key)
         .unwrap();
         serde_json::from_value::<AgentRunSupplementRequest>(serde_json::json!({"schema":AGENT_RUN_SUPPLEMENT_SCHEMA,
-            "agentRunControl":control,"supplementId":"supplement-1","jobId":"agent_run.lifecycle:agent_run_1","message":"continue"}))
+            "agentRunControl":control,"supplementId":"supplement-1","jobId":"agent_run.lifecycle:agent_run_1","message":"continue","attachments":[]}))
             .unwrap().validate(key).unwrap();
         let mut changed = control.clone();
         changed["authorization"]["workspaceId"] = "other-workspace".into();

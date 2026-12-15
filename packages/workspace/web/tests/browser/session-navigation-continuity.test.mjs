@@ -12,20 +12,26 @@ test('Session switching keeps actual sidebar DOM, scroll, disclosure and focus w
   const server = await createServer({ root: fileURLToPath(new URL('../..', import.meta.url)), server: { port: 0, strictPort: false, host: '127.0.0.1' } });
   try {
     await server.listen();
-    await runBrowser(`${server.resolvedUrls.local[0]}tests/browser/session-navigation-continuity.html`, { width: 1280, height: 900 }, profile, async ({ evaluate, frame, press, send }) => {
+    await runBrowser(`${server.resolvedUrls.local[0]}tests/browser/session-navigation-continuity.html?favorites=1`, { width: 1280, height: 900 }, profile, async ({ evaluate, frame, press, send }) => {
       await waitFor(() => evaluate('window.sessionNavigationFixture?.ready()'), 'actual workspace route');
       await evaluate("sessionNavigationFixture.hydrate('session-4')");
       await waitFor(() => evaluate("document.body.textContent.includes('Readable session-4')"), 'first readable conversation');
+      const favoritesFit = () => evaluate(() => {
+        const group = document.querySelector(".shFavorites");
+        const nav = document.querySelector(".workPrimaryNav");
+        return group && group.scrollHeight <= group.clientHeight + 1 && nav.scrollHeight > nav.clientHeight + 210;
+      });
+      await waitFor(favoritesFit, "long favorites list can scroll to the last item");
       await evaluate(`(() => {
-        const scroll = document.querySelector('.shScroll');
-        const project = document.querySelector('.shProjectDisclosure');
-        const row = document.querySelector('[data-session-id="session-20"]');
-        project.open = false; scroll.scrollTop = 210; row.focus({preventScroll:true});
-        window.retainedNavigation = {scroll, project, row, top:scroll.scrollTop, changes:0, blank:false};
+        const scroll = document.querySelector('.workPrimaryNav');
+        const teams = document.querySelector('.shTeams .shNavGroupToggle');
+        const row = document.querySelector('.shFavorites a[href$="/session-20"]');
+        teams.click(); scroll.scrollTop = 210; row.focus({preventScroll:true});
+        window.retainedNavigation = {scroll, teams, row, top:scroll.scrollTop, changes:0, blank:false};
         const observer = new MutationObserver(records => { retainedNavigation.changes += records.filter(record=>record.type==='childList').length; });
         observer.observe(scroll,{subtree:true,childList:true});
         window.navigationObserver=observer;
-        window.observeNavigationFrame=()=> { retainedNavigation.blank ||= !document.querySelector('[data-session-id="session-20"]'); requestAnimationFrame(observeNavigationFrame); };
+        window.observeNavigationFrame=()=> { retainedNavigation.blank ||= !document.querySelector('.shFavorites a[href$="/session-20"]'); requestAnimationFrame(observeNavigationFrame); };
         requestAnimationFrame(observeNavigationFrame);
       })()`);
       await evaluate("sessionNavigationFixture.navigate('session-5')");
@@ -39,18 +45,18 @@ test('Session switching keeps actual sidebar DOM, scroll, disclosure and focus w
       await evaluate("sessionNavigationFixture.navigate('session-4')");
       await waitFor(() => evaluate("sessionNavigationFixture.connected('session-4')"), 'cached Session transport');
       await frame();
-      const state = await evaluate(`({ sameScroll:retainedNavigation.scroll===document.querySelector('.shScroll'),
-        sameProject:retainedNavigation.project===document.querySelector('.shProjectDisclosure'),
-        sameRow:retainedNavigation.row===document.querySelector('[data-session-id="session-20"]'),
-        folded:!retainedNavigation.project.open, scroll:retainedNavigation.scroll.scrollTop, top:retainedNavigation.top,
+      const state = await evaluate(`({ sameScroll:retainedNavigation.scroll===document.querySelector('.workPrimaryNav'),
+        sameTeams:retainedNavigation.teams===document.querySelector('.shTeams .shNavGroupToggle'),
+        sameRow:retainedNavigation.row===document.querySelector('.shFavorites a[href$="/session-20"]'),
+        folded:retainedNavigation.teams.getAttribute("aria-expanded")==="false", scroll:retainedNavigation.scroll.scrollTop, top:retainedNavigation.top,
         focused:document.activeElement===retainedNavigation.row, blank:retainedNavigation.blank,
         cached:document.body.textContent.includes('Readable session-4'), changes:retainedNavigation.changes,
         listReads:sessionNavigationFixture.requests.filter(path=>path==='/api/workspaces/workspace/sessions').length,
         projectReads:sessionNavigationFixture.requests.filter(path=>path.endsWith('/session-projects')).length,
         failures:sessionNavigationFixture.failures })`);
-      assert.deepEqual({ ...state, changes:changesBefore, scroll:state.top }, { sameScroll:true,sameProject:true,sameRow:true,folded:true,
+      assert.deepEqual({ ...state, changes:changesBefore, scroll:state.top }, { sameScroll:true,sameTeams:true,sameRow:true,folded:true,
         scroll:state.top,top:state.top,focused:true,blank:false,cached:true,changes:changesBefore,listReads:1,projectReads:1,failures:[] });
-      assert.equal(state.scroll,state.top); assert.equal(state.changes,changesBefore,'selection does not rebuild directory contents');
+      assert.equal(state.top,210); assert.equal(state.scroll,state.top); assert.equal(state.changes,changesBefore,'selection does not rebuild directory contents');
 
       const switches = await evaluate(`(async () => {
         const results = [];
@@ -65,8 +71,8 @@ test('Session switching keeps actual sidebar DOM, scroll, disclosure and focus w
           results.push({milliseconds:performance.now()-start,
             readable:document.body.textContent.includes('Readable '+id),
             crossed:document.body.textContent.includes('Readable '+other),
-            same:retainedNavigation.scroll===document.querySelector('.shScroll') && retainedNavigation.row===document.querySelector('[data-session-id="session-20"]'),
-            scroll:retainedNavigation.scroll.scrollTop, folded:!retainedNavigation.project.open });
+            same:retainedNavigation.scroll===document.querySelector('.workPrimaryNav') && retainedNavigation.row===document.querySelector('.shFavorites a[href$="/session-20"]'),
+            scroll:retainedNavigation.scroll.scrollTop, folded:retainedNavigation.teams.getAttribute("aria-expanded")==="false" });
         }
         return {results,changes:retainedNavigation.changes,blank:retainedNavigation.blank,
           reads:sessionNavigationFixture.requests.filter(path=>path==='/api/workspaces/workspace/sessions'||path.endsWith('/session-projects')).length};
@@ -85,29 +91,30 @@ test('Session switching keeps actual sidebar DOM, scroll, disclosure and focus w
       await evaluate('sessionNavigationFixture.preferences()');
       await waitFor(() => evaluate("Boolean(document.querySelector('.workspaceSettingsSections'))"), 'settings navigation');
       await evaluate('sessionNavigationFixture.back()');
-      await waitFor(() => evaluate("Boolean(document.querySelector('.shScroll'))"), 'restored conversation navigation');
+      await waitFor(() => evaluate("Boolean(document.querySelector('.workPrimaryNav'))"), 'restored conversation navigation');
       await frame();
-      assert.equal(await evaluate("document.querySelector('.shProjectDisclosure').open"), false);
-      assert.equal(await evaluate("document.querySelector('.shScroll').scrollTop"), state.top);
+      assert.equal(await evaluate("document.querySelector('.shTeams .shNavGroupToggle').getAttribute('aria-expanded')==='true'"), false);
+      assert.equal(await evaluate("document.querySelector('.workPrimaryNav').scrollTop"), state.top);
       await evaluate('sessionNavigationFixture.back()');
-      await waitFor(() => evaluate("document.querySelector('[aria-current=page][data-session-id]')?.dataset.sessionId === 'session-4'"), 'selected Session after Back');
+      await waitFor(() => evaluate("document.querySelector('.shFavorites [aria-current=page]')?.getAttribute('href').endsWith('/session-4')"), 'selected Session after Back');
       await evaluate("document.querySelector('.workspaceSidebarToggle').click()");
       await waitFor(() => evaluate("document.querySelector('.workspaceSidebarToggle').getAttribute('aria-expanded')==='false'"), 'desktop sidebar hidden');
       await evaluate('window.navigationBeforeReload=true');
       await send('Page.reload', { ignoreCache: true });
       await waitFor(() => evaluate('!window.navigationBeforeReload && window.sessionNavigationFixture?.ready()').catch(() => false), 'fresh workspace after reload');
-      await waitFor(() => evaluate("Boolean(document.querySelector('[data-session-id=\"session-20\"]'))"), 'reloaded directory');
+      await waitFor(() => evaluate("Boolean(document.querySelector('.shFavorites a[href$=\"/session-20\"]'))"), 'reloaded directory');
+      await waitFor(favoritesFit, 'favorites render after reload');
       assert.equal(await evaluate("document.querySelector('.workspaceSidebarToggle').getAttribute('aria-expanded')"), 'false');
-      assert.equal(await evaluate("document.querySelector('.shProjectDisclosure').open"), false);
+      assert.equal(await evaluate("document.querySelector('.shTeams .shNavGroupToggle').getAttribute('aria-expanded')==='true'"), false);
       await evaluate("document.querySelector('.workspaceSidebarToggle').click()");
-      await waitFor(() => evaluate("document.querySelector('.shScroll').scrollTop > 0"), 'restored sidebar scroll after opening');
+      await waitFor(() => evaluate("document.querySelector('.workPrimaryNav').scrollTop > 0"), 'restored sidebar scroll after opening');
       await frame();
-      assert.equal(await evaluate("document.querySelector('.shScroll').scrollTop"), state.top);
-      await evaluate("document.querySelector('.shProjectSummary').focus()");
+      assert.equal(await evaluate("document.querySelector('.workPrimaryNav').scrollTop"), state.top);
+      await evaluate("document.querySelector('.shTeams .shNavGroupToggle').focus()");
       await press('Enter');
-      await waitFor(() => evaluate("document.querySelector('.shProjectDisclosure').open"), 'native keyboard opens project');
+      await waitFor(() => evaluate("document.querySelector('.shTeams .shNavGroupToggle').getAttribute('aria-expanded')==='true'"), 'native keyboard opens teams');
       await press(' ', 'Space');
-      await waitFor(() => evaluate("!document.querySelector('.shProjectDisclosure').open"), 'native keyboard closes project');
+      await waitFor(() => evaluate("document.querySelector('.shTeams .shNavGroupToggle').getAttribute('aria-expanded')==='false'"), 'native keyboard closes teams');
 
       await evaluate('sessionNavigationFixture.trash()');
       await waitFor(()=>evaluate("Boolean(document.querySelector('[aria-label=\"Permanently delete Deleted material\"]'))"),'Recently Deleted material');
@@ -133,6 +140,101 @@ test('Session switching keeps actual sidebar DOM, scroll, disclosure and focus w
     const actual = await realpath(profile);
     assert.equal(dirname(actual), await realpath(tmpdir())); assert.ok(basename(actual).startsWith('centaeris-navigation-'));
     await rm(actual, { recursive:true, force:true });
+  }
+});
+
+test('Session information docks beside chat, floats over messages during preview and restores its disclosure', async () => {
+  const profile = await mkdtemp(join(tmpdir(), 'centaeris-navigation-'));
+  const server = await createServer({ root: fileURLToPath(new URL('../..', import.meta.url)), server: { port: 0, host: '127.0.0.1' } });
+  try {
+    await server.listen();
+    await runBrowser(`${server.resolvedUrls.local[0]}tests/browser/session-navigation-continuity.html`, { width: 1650, height: 825, reduced: true }, profile, async ({ evaluate, frame, send }) => {
+      await waitFor(() => evaluate('window.sessionNavigationFixture?.ready()'), 'workspace route');
+      await evaluate("sessionNavigationFixture.hydrate('session-4')");
+      await waitFor(() => evaluate("document.body.textContent.includes('Readable session-4')"), 'conversation');
+      await evaluate(() => {
+        const fetch = window.fetch;
+        window.fetch = async (input, options) => {
+          const url = new URL(input.url ?? input, location.href);
+          const sessionId = 'session-4';
+          if (url.pathname.endsWith('/context-usage')) return Response.json({ schema: 'session.context_usage.v1', sessionId,
+            contextUsage: { usedTokens: 233000, maxContextTokens: 272000, updatedAt: 1800000000000, isCompacting: false, breakdown: {
+              messageTokens: 165000, systemToolTokens: 11000, systemPromptTokens: 10000, skillsTokens: 4000,
+              mcpToolTokens: 10000, mcpTools: [{ name: 'lookup', providerId: 'docs', tokens: 10000 }],
+              autoCompactBufferTokens: 33000, freeSpaceTokens: 39000,
+            } } });
+          if (url.pathname.endsWith('/outputs')) {
+            const first = !url.searchParams.has('cursor');
+            const files = first ? ['demo.txt', 'very-long-file-name-'.repeat(4) + 'figure.png', 'review.py', 'overview.md', 'table.csv'] : ['extra.zip'];
+            return Response.json({ sessionId, nextCursor: first ? 'next' : null,
+              outputs: files.map(filename => {
+                const id = filename.split('.')[0];
+                return { artifactRef: 'artifact:' + id, filename, downloadUrl: '/api/artifacts/' + id + '/download',
+                  publishedAt: '2026-11-07T17:23:00+00:00' };
+              }) });
+          }
+          if (url.pathname === '/api/artifacts/demo/download') return new Response('File contents', { headers: { 'Content-Type': 'text/plain', 'Content-Length': '13' } });
+          return fetch(input, options);
+        };
+        document.querySelector('button[aria-label="Session information"]').click();
+      });
+      await waitFor(() => evaluate("document.body.textContent.includes('74% used') && document.querySelector('button[title=\"demo.txt\"]') !== null"), 'usage excluding reserved space and first output');
+      const measure = () => evaluate(() => {
+        const panel = document.querySelector('aside[aria-label="Session information"]');
+        const rect = panel.getBoundingClientRect();
+        const bounds = panel.parentElement.getBoundingClientRect();
+        const composer = document.querySelector('textarea').closest('form').getBoundingClientRect();
+        const trigger = document.querySelector('button[aria-label="Session information"]').getBoundingClientRect();
+        return { width: rect.width, right: bounds.right - rect.right, bottom: bounds.bottom - rect.bottom,
+          gap: composer.top - rect.bottom, chatCenter: (bounds.left + rect.left) / 2,
+          center: (composer.left + composer.right) / 2, expanded: panel.querySelector('details').open,
+          overflows: panel.scrollWidth > panel.clientWidth, triggerOffset: bounds.right - trigger.right };
+      });
+      const docked = await measure();
+      assert.ok(docked.width >= 300 && docked.width <= 320 && docked.right === 0 && docked.bottom === 0, JSON.stringify(docked));
+      assert.ok(Math.abs(docked.center - docked.chatCenter) < 2 && !docked.overflows);
+      assert.ok(await evaluate(() => {
+        const panel = document.querySelector('aside[aria-label="Session information"]');
+        const label = panel.querySelector('button[title$=".png"] span');
+        const times = Array.from(panel.querySelectorAll('time'));
+        return label.scrollWidth > label.clientWidth && times.length === 5
+          && times.every(time => time.innerText && time.getBoundingClientRect().right === times[0].getBoundingClientRect().right);
+      }), 'long names truncate before aligned publication times');
+      await evaluate(() => {
+        const panel = document.querySelector('aside[aria-label="Session information"]');
+        Array.from(panel.querySelectorAll('button')).find(button => button.innerText === 'Show more').click();
+      });
+      await waitFor(() => evaluate('Boolean(document.querySelector(\'button[title="extra.zip"]\'))'), 'next outputs page');
+      await evaluate(() => {
+        const panel = document.querySelector('aside[aria-label="Session information"]');
+        panel.querySelector('summary').click();
+        panel.querySelector('button[title="demo.txt"]').click();
+      });
+      await waitFor(() => evaluate("document.body.textContent.includes('File contents')"), 'preview');
+      await waitFor(() => evaluate(() => document.querySelector('button[aria-label="Hide right sidebar"]').getBoundingClientRect().right > innerWidth - 32), 'preview toggle remains at the far right');
+      await frame();
+      const floating = await measure();
+      assert.ok(floating.expanded && floating.right === 8 && floating.gap >= 7 && !floating.overflows, JSON.stringify(floating));
+      assert.ok(floating.triggerOffset >= 0 && floating.triggerOffset < 22, JSON.stringify(floating));
+      await evaluate(() => document.querySelector('button[aria-label="Close demo.txt"]').click());
+      await waitFor(async () => (await measure()).center === docked.center, 'preview close transition');
+      assert.deepEqual(await measure(), { ...docked, expanded: true });
+      await waitFor(() => evaluate(() => document.activeElement.title === "demo.txt" && Boolean(document.querySelector('button[title="extra.zip"]'))),
+        'preview focus returns to the file without resetting pagination');
+      await send("Emulation.setDeviceMetricsOverride", { width: 390, height: 740, deviceScaleFactor: 1, mobile: true });
+      await frame();
+      const narrow = await measure();
+      assert.ok(narrow.right === 8 && narrow.gap >= 7 && !narrow.overflows, JSON.stringify(narrow));
+      await evaluate(() => document.querySelector('button[aria-label="Session information"]').click());
+      await frame();
+      assert.equal(await evaluate(() => document.querySelector('aside[aria-label="Session information"]') === null), true);
+    });
+  } finally {
+    await server.close();
+    const actual = await realpath(profile);
+    assert.equal(dirname(actual), await realpath(tmpdir()));
+    assert.ok(basename(actual).startsWith('centaeris-navigation-'));
+    await rm(actual, { recursive: true, force: true });
   }
 });
 
@@ -173,24 +275,24 @@ test('mobile drawer restores its scroll and disclosure across navigation', async
   const server = await createServer({ root:fileURLToPath(new URL('../..',import.meta.url)),server:{port:0,strictPort:false,host:'127.0.0.1'} });
   try {
     await server.listen();
-    await runBrowser(`${server.resolvedUrls.local[0]}tests/browser/session-navigation-continuity.html?theme=dark`,
+    await runBrowser(`${server.resolvedUrls.local[0]}tests/browser/session-navigation-continuity.html?theme=dark&favorites=1`,
       {width:390,height:844,theme:'dark',reduced:true},profile,async({evaluate,press,send})=>{
         await waitFor(()=>evaluate('window.sessionNavigationFixture?.ready()'),'mobile workspace route');
         assert.equal(await evaluate("document.querySelector('.workspaceDrawer').open"), false);
         await evaluate("document.querySelector('button[aria-label=\"Show sidebar\"]').click()");
         await waitFor(()=>evaluate("document.querySelector('.workspaceDrawer').open"),'navigation drawer opens');
-        await waitFor(()=>evaluate("Boolean(document.querySelector('.shProjectSummary'))"),'mobile project rows');
-        await evaluate("document.querySelector('.shProjectSummary').focus()");
+        await waitFor(()=>evaluate("Boolean(document.querySelector('.shTeams .shNavGroupToggle'))"),'mobile team rows');
+        await evaluate("document.querySelector('.shTeams .shNavGroupToggle').focus()");
         await press('Enter');
-        await waitFor(()=>evaluate("!document.querySelector('.shProjectDisclosure').open"),'mobile project folds');
-        const top = await evaluate("(() => { const scroll=document.querySelector('.shScroll'); scroll.scrollTop=200; scroll.dispatchEvent(new Event('scroll')); return scroll.scrollTop; })()");
+        await waitFor(()=>evaluate("document.querySelector('.shTeams .shNavGroupToggle').getAttribute('aria-expanded')==='false'"),'mobile team folds');
+        const top = await evaluate("(() => { const scroll=document.querySelector('.workPrimaryNav'); scroll.scrollTop=200; scroll.dispatchEvent(new Event('scroll')); return scroll.scrollTop; })()");
         assert.ok(top > 0);
         await evaluate('sessionNavigationFixture.library()');
         await waitFor(()=>evaluate("!document.querySelector('.workspaceDrawer').open"),'navigation closes transient drawer');
         await evaluate("document.querySelector('button[aria-label=\"Show sidebar\"]').click()");
-        await waitFor(()=>evaluate("document.querySelector('.workspaceDrawer').open && document.querySelector('.shScroll').scrollTop > 0"),'drawer position restores');
-        assert.equal(await evaluate("document.querySelector('.shScroll').scrollTop"), top);
-        assert.equal(await evaluate("document.querySelector('.shProjectDisclosure').open"), false);
+        await waitFor(()=>evaluate("document.querySelector('.workspaceDrawer').open && document.querySelector('.workPrimaryNav').scrollTop > 0"),'drawer position restores');
+        assert.equal(await evaluate("document.querySelector('.workPrimaryNav').scrollTop"), top);
+        assert.equal(await evaluate("document.querySelector('.shTeams .shNavGroupToggle').getAttribute('aria-expanded')==='true'"), false);
         await press('Escape');
         await evaluate('window.navigationBeforeReload=true');
         await send('Page.reload',{ignoreCache:true});
@@ -286,13 +388,18 @@ test('docked chat tabs preserve drafts, open one window and reserve space on set
           && tab.getBoundingClientRect().width < innerWidth / 2;
       })()`), 'a long title stays bounded while its full text remains available');
       assert(await evaluate("(() => { const widths=Array.from(document.querySelectorAll('[role=tab]')).map(el=>el.getBoundingClientRect().width); return widths.length===2 && Math.abs(widths[0]-widths[1])<1; })()"), 'short and long chat titles use equal tab widths');
-      await evaluate("sessionNavigationFixture.pin('session-4', true)");
+      await evaluate("sessionNavigationFixture.pin('session-4', true, 'session-5')");
       await evaluate('sessionNavigationFixture.task()');
-      await waitFor(() => evaluate("Array.from(document.querySelectorAll('button')).some(button => button.textContent.trim() === 'Continue')"), 'sample task');
-      await evaluate("Array.from(document.querySelectorAll('button')).find(button => button.textContent.trim() === 'Continue').click()");
-      await waitFor(() => evaluate("Boolean(document.querySelector('.workFloatingConversation')) && !document.querySelector('.isChatFloating')"), 'sample takes the window');
+      await waitFor(() => evaluate("Boolean(document.querySelector('.workPrototype a[href$=\"/session-6\"]'))"), 'existing task conversation');
+      await click('.workPrototype a[href$="/session-6"]');
+      await waitFor(() => evaluate("sessionNavigationFixture.connected('session-6')"), 'task opens its linked conversation');
+      await evaluate("sessionNavigationFixture.hydrate('session-6')");
+      await waitFor(() => evaluate("document.body.textContent.includes('Readable session-6')"), 'task conversation loaded');
+      assert.equal(await evaluate("document.querySelectorAll('.workspaceChatColumn').length"), 1);
+      await evaluate('sessionNavigationFixture.task()');
+      await waitFor(() => evaluate("Boolean(document.querySelector('.workPrototype'))"), 'back to task');
       await click('.conversationTabItem:first-child [role=tab]'); await frame();
-      assert.equal(await evaluate("document.querySelectorAll('.workFloatingConversation').length"), 0);
+      assert.equal(await evaluate("document.querySelectorAll('.workspaceChatColumn').length"), 1);
       await waitFor(() => evaluate("document.querySelector('#messageDraft').value === 'Draft for chat four'"), 'first draft restored');
       assert.equal(await evaluate("document.querySelectorAll('.isChatFloating .workspaceChatColumn').length"), 1);
       await click('.conversationTabItem:last-child [role=tab]'); await frame();
@@ -326,11 +433,12 @@ test('docked chat tabs preserve drafts, open one window and reserve space on set
           closeX: closeRect.x + closeRect.width / 2, closeY: closeRect.y + closeRect.height / 2,
           closeOpacity: getComputedStyle(close).opacity, mask: getComputedStyle(title).maskImage,
           textOverflow: getComputedStyle(title).textOverflow, fullTitle: title.clientWidth >= title.scrollWidth,
-          shadow: getComputedStyle(item).boxShadow, background: getComputedStyle(item).backgroundColor };
+          shadow: getComputedStyle(item).boxShadow, background: getComputedStyle(item).backgroundColor,
+          innerBackground: getComputedStyle(item.querySelector('[role=tab]')).backgroundColor };
       })()`);
       const resting = await tabStyle();
       assert(Number(resting.closeOpacity) > 0 && Number(resting.closeOpacity) < 1); assert(resting.fullTitle);
-      assert.equal(resting.shadow, 'none'); assert.equal(resting.background, 'rgba(0, 0, 0, 0)');
+      assert.equal(resting.shadow, 'none'); assert.equal(resting.innerBackground, 'rgba(0, 0, 0, 0)');
       await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: resting.x, y: resting.y }); await frame();
       const hovering = await tabStyle();
       assert.equal(hovering.closeOpacity, resting.closeOpacity); assert.notEqual(hovering.mask, 'none');

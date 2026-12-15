@@ -1,4 +1,5 @@
 import { useSyncExternalStore } from "react";
+import { recommendedEffort } from "./modelEffort.js";
 
 const COMPOSER_ENTER_NEW_LINE_KEY_PREFIX = "centaeris:composer-enter-new-line:v1:";
 const MODEL_SELECTION_KEY_PREFIX = "centaeris:model-selection:v1:";
@@ -46,9 +47,9 @@ export function readModelThinkingMode(userId, workspaceId, model) {
     const saved = window.localStorage.getItem(modelEffortKey(userId, workspaceId, model));
     if (modes.includes(saved)) return saved;
   } catch {
-    // Fall back to the model's initial configuration.
+    // Use the same recommendation as the Effort menu.
   }
-  return modes[0] ?? "";
+  return recommendedEffort(modes) ?? (modes.includes("none") ? "none" : "");
 }
 
 export function writeModelThinkingMode(userId, workspaceId, model, mode) {

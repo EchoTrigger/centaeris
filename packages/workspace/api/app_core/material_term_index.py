@@ -1,6 +1,5 @@
 """Versioned word frequencies derived from immutable material search segments."""
 from collections import Counter
-from hashlib import file_digest
 from itertools import batched
 from unicodedata import unidata_version
 
@@ -9,15 +8,13 @@ from django.db import transaction
 from django.db.models import Exists, OuterRef
 
 from .material_contract import KnowledgeError, sha256_bytes
-from .material_query_terms import iter_terms
+from .material_query_terms import DICTIONARY_DIGEST, iter_terms
 from .models import DerivedRepresentation, KnowledgeSegment, KnowledgeSegmentTerms
 
 
 def _index_version():
     # Increment the rules version whenever the document token stream changes.
-    with jieba.dt.get_dict_file() as dictionary:
-        digest = file_digest(dictionary, "sha256").hexdigest()
-    return sha256_bytes(f"casefold-search-v1:{unidata_version}:{jieba.__version__}:{digest}".encode())
+    return sha256_bytes(f"casefold-search-v2:{unidata_version}:{jieba.__version__}:{DICTIONARY_DIGEST}".encode())
 
 
 INDEX_VERSION = _index_version()

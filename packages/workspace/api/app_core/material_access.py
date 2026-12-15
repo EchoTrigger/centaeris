@@ -67,14 +67,14 @@ def _discovered_input(run, digest, ref, *, include_content):
                   else resolve_library_input(run, ref, include_content=include_content))
         if result is None and SessionAssetLink.objects.filter(session_id=run.session_id, pk=ref).exists():
             resolved, source = input_storage_batch(run, digest)(ref)
-            return resolved, source if include_content else None, _input_owner(run, ref, resolved)
+            return resolved, source if include_content else None, _input_owner(run, ref, resolved), True
     except DeferredInputResolutionError as error:
         raise KnowledgeError(error.errorCode, 403) from error
     except DeferredInputBindingError as error:
         raise KnowledgeError("knowledge_input_binding_invalid") from error
     if result is None:
         raise KnowledgeError("knowledge_input_not_authorized", 403)
-    return result
+    return *result, False
 
 
 def binding_requests_for_refs(access, refs):
@@ -85,7 +85,8 @@ def binding_requests_for_refs(access, refs):
         if ref in declared:
             identity = declared[ref]["inputIdentity"]
         else:
-            resolved, _, _ = _discovered_input(access.agent_run, access.authorization_digest, ref, include_content=False)
+            resolved, _, _, _ = _discovered_input(
+                access.agent_run, access.authorization_digest, ref, include_content=False)
             identity = input_identity(resolved)
         requests.append({"inputRef": ref, "representationId": representation_id(identity, access.spec_digest)})
     return requests
@@ -114,12 +115,13 @@ def bind_inputs(agent_run, digest: str, requests: list, spec_digest: str, *,
         declared = declared_by_ref.get(request["inputRef"])
         if declared is None:
             from .library_materials import input_identity
-            resolved, source, owner = _discovered_input(agent_run, digest, request["inputRef"], include_content=True)
+            resolved, source, owner, is_attachment = _discovered_input(
+                agent_run, digest, request["inputRef"], include_content=True)
             identity = input_identity(resolved)
             expected = representation_id(identity, spec_digest)
             if request["representationId"] != expected:
                 raise KnowledgeError("knowledge_representation_binding_mismatch")
-            bound.append(BoundInput(resolved, source, owner, identity, expected))
+            bound.append(BoundInput(resolved, source, owner, identity, expected, is_attachment=is_attachment))
             continue
         identity = declared["inputIdentity"]
         expected = representation_id(identity, spec_digest)
@@ -134,7 +136,7 @@ def bind_inputs(agent_run, digest: str, requests: list, spec_digest: str, *,
         except DeferredInputBindingError as error:
             raise KnowledgeError("knowledge_input_binding_invalid") from error
         owner = _input_owner(agent_run, request["inputRef"], resolved)
-        bound.append(BoundInput(resolved, storage_key, owner, identity, expected))
+        bound.append(BoundInput(resolved, storage_key, owner, identity, expected, is_attachment=True))
     return bound
 
 

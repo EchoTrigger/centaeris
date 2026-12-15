@@ -170,15 +170,15 @@ export function RecentlyDeleted({ workspace }) {
     <div className="shTrashTools">
       <label className="shTrashSearch"><Search aria-hidden="true" /><input aria-label={t("trashPopover.searchTrash")} placeholder={t("trashPopover.searchInTrash")} maxLength={200} value={searchDraft} onChange={event => setSearchDraft(event.target.value)} /></label>
       <div className="shTrashFilters">
-        <label data-active={Boolean(location)}><span>{t("trashPopover.originalLocation")}</span><select aria-label={t("trashPopover.originalLocation")} value={location} onChange={event => setLocation(event.target.value)}>
+        <div data-active={Boolean(location)}><span>{t("trashPopover.originalLocation")}</span><select aria-label={t("trashPopover.originalLocation")} value={location} onChange={event => setLocation(event.target.value)}>
           <option value="">{t("libraryRoute.all")}</option>
           {trash.filterOptions.locations.filter(item => item.scope === "privateLibrary").map(item =>
             <option key={item.id || item.kind} value={item.kind + "|" + (item.id || "")}>{item.label}</option>)}
-        </select><ChevronDown aria-hidden="true" /></label>
-        <label data-active={Boolean(deletedByUserId)}><span>{t("trashPopover.deletedBy")}</span><select aria-label={t("trashPopover.deletedBy")} value={deletedByUserId} onChange={event => setDeletedByUserId(event.target.value)}>
+        </select><ChevronDown aria-hidden="true" /></div>
+        <div data-active={Boolean(deletedByUserId)}><span>{t("trashPopover.deletedBy")}</span><select aria-label={t("trashPopover.deletedBy")} value={deletedByUserId} onChange={event => setDeletedByUserId(event.target.value)}>
           <option value="">{t("libraryRoute.all")}</option>
           {trash.filterOptions.deletedBy.map(item => <option key={item.userId} value={item.userId}>{item.email}</option>)}
-        </select><ChevronDown aria-hidden="true" /></label>
+        </select><ChevronDown aria-hidden="true" /></div>
         {empty && (search || location || deletedByUserId) ? <small role="status">{t("common.resultCount", { count: 0 })}</small> : null}
       </div>
     </div>

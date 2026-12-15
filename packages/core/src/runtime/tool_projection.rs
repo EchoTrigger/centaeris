@@ -169,6 +169,7 @@ mod tests {
                 "wait_agent",
                 "interrupt_agent",
                 "list_agents",
+                "update_plan",
                 "weather_lookup"
             ]
         );
@@ -245,7 +246,7 @@ mod tests {
     }
 
     #[test]
-    fn root_projection_keeps_the_sixty_four_tool_limit_with_nine_core_tools() {
+    fn root_projection_keeps_the_sixty_four_tool_limit_with_ten_core_tools() {
         let dynamic_contracts = |count: usize| {
             (0..count)
                 .map(|index| DynamicToolContract {
@@ -262,16 +263,16 @@ mod tests {
         };
         let session = SessionStateSnapshot::new("chat-tool-limit".to_string(), 0);
         let registry =
-            DynamicToolRegistry::from_contracts(dynamic_contracts(55)).expect("55 dynamic tools");
+            DynamicToolRegistry::from_contracts(dynamic_contracts(54)).expect("54 dynamic tools");
         let (definitions, _) = build_generate_tool_projection(&session, &registry, None, None)
-            .expect("nine Core plus 55 dynamic tools");
+            .expect("ten Core plus 54 dynamic tools");
         assert_eq!(definitions.len(), 64);
 
         let registry =
-            DynamicToolRegistry::from_contracts(dynamic_contracts(56)).expect("56 dynamic tools");
+            DynamicToolRegistry::from_contracts(dynamic_contracts(55)).expect("55 dynamic tools");
         assert_eq!(
             build_generate_tool_projection(&session, &registry, None, None)
-                .expect_err("nine Core plus 56 dynamic tools must exceed the limit"),
+                .expect_err("ten Core plus 55 dynamic tools must exceed the limit"),
             "model tool projection exceeds contract limit: 65"
         );
     }

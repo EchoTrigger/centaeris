@@ -245,7 +245,7 @@ test("new Session acceptance exposes Stop before its follow-up read and preserve
   });
   await startSend(f,()=>Boolean(releaseRead));
   const draftSubscription=f.getOptions();
-  assert.equal(composer(f).sessionId,"");
+  assert.equal(transcript(f).sessionId,null,"the draft is still displayed before the session read resolves");
   assert.equal(composer(f).activeAgentRunId,"run-new");
   await composer(f).onCancelActiveAgentRun();
   assert.equal(f.calls.filter(([path])=>path==="/api/sessions/session/agent-runs/run-new/cancel").length,1);

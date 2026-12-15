@@ -11,9 +11,8 @@ import { configureApi } from "../../src/api";
 
 vi.mock("../../src/i18n", () => {
   const labels: Record<string, string> = {
-    "appRoute.aiModel": "AI model", "appRoute.reasoningEffort": "Reasoning effort",
-    "appRoute.selectReasoningEffort": "Choose effort", "appRoute.selectAiModel": "Choose model",
-    "appRoute.low": "Low", "appRoute.high": "High", "agentRunRow.cancel": "Cancel",
+    "appRoute.aiModel": "AI model", "appRoute.selectAiModel": "Choose model",
+    "agentRunRow.cancel": "Cancel",
     "confirmDialog.confirm": "Confirm",
   };
   const t = (key: string) => labels[key] ?? key;
@@ -23,8 +22,8 @@ vi.mock("../../src/i18n", () => {
 afterEach(cleanup);
 
 const models = [
-  { id: "a", displayName: "Model A", thinkingModes: ["low", "high"] },
-  { id: "b", displayName: "Model B", thinkingModes: ["low", "high"] },
+  { id: "a", displayName: "Model A", modelName: "model-a", thinkingModes: ["low", "high"] },
+  { id: "b", displayName: "Model B", modelName: "model-b", thinkingMode: "low", thinkingModes: ["low", "high"] },
 ];
 const groups = [{ provider: "provider", label: "Provider", models }];
 
@@ -133,7 +132,8 @@ test("model and effort keep separate choices and preserve the draft", async () =
   expect(chooseModel).not.toHaveBeenCalled();
   expect(chooseEffort).not.toHaveBeenCalled();
   await user.click(screen.getByRole("button", { name: "AI model" }));
-  await user.click(await screen.findByText("Model B"));
+  await screen.findByRole("menuitemradio", { name: "Model A", description: "Provider · model-a", checked: true });
+  await user.click(screen.getByRole("menuitemradio", { name: "Model B", description: "Provider · model-b" }));
   await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
   expect(chooseModel).toHaveBeenCalledExactlyOnceWith("b");
   expect(chooseEffort).not.toHaveBeenCalled();
@@ -141,10 +141,12 @@ test("model and effort keep separate choices and preserve the draft", async () =
   expect(trigger.textContent).toContain("Model B");
   expect(trigger.textContent).toContain("High");
   await user.click(trigger);
-  const effortTrigger = await screen.findByRole("menuitem", { name: /Reasoning effort/ });
+  const effortTrigger = await screen.findByRole("menuitem", { name: /Effort/ });
   effortTrigger.focus();
   await user.keyboard("{ArrowRight}");
-  const effortMenu = await screen.findByRole("menu", { name: "Reasoning effort" });
+  const effortMenu = await screen.findByRole("menu", { name: "Effort" });
+  within(effortMenu).getByRole("menuitemradio", { name: "Low", checked: false, description: "" });
+  within(effortMenu).getByRole("menuitemradio", { name: "High", checked: true, description: "Recommended" });
   await user.keyboard("{ArrowLeft}");
   await waitFor(() => expect(document.activeElement).toBe(effortTrigger));
   await user.keyboard("{ArrowRight}");
@@ -154,6 +156,28 @@ test("model and effort keep separate choices and preserve the draft", async () =
   expect(chooseEffort).toHaveBeenCalledExactlyOnceWith("low");
   expect(chooseModel).toHaveBeenCalledOnce();
   expect((screen.getByRole("textbox", { name: "Draft" }) as HTMLInputElement).value).toBe("Keep this draft");
+});
+
+test.each([undefined, "max"])("Effort recommends High independently of a manual selection and unavailable default (%s)", async thinkingMode => {
+  const user = userEvent.setup();
+  const model = { ...models[0], thinkingMode };
+  render(<ModelPicker groups={[{ ...groups[0], models: [model] }]} model={model} value="a"
+    thinkingMode="low" onChange={vi.fn()} onThinkingModeChange={vi.fn()} />);
+  await user.click(screen.getByRole("button", { name: "AI model" }));
+  (await screen.findByRole("menuitem", { name: /Effort/ })).focus();
+  await user.keyboard("{ArrowRight}");
+  const menu = within(await screen.findByRole("menu", { name: "Effort" }));
+  menu.getByRole("menuitemradio", { name: "Low", checked: true, description: "" });
+  menu.getByRole("menuitemradio", { name: "High", checked: false, description: "Recommended" });
+});
+
+test("a model without supported modes has no Effort menu", async () => {
+  const user = userEvent.setup();
+  const model = { ...models[0], thinkingModes: [] };
+  render(<ModelPicker groups={[{ ...groups[0], models: [model] }]} model={model} value="a" onChange={vi.fn()} />);
+  await user.click(screen.getByRole("button", { name: "AI model" }));
+  await screen.findByRole("menuitemradio", { name: "Model A" });
+  expect(screen.queryByRole("menuitem", { name: /Effort/ })).toBeNull();
 });
 
 test("choosing the current model still reports the explicit choice and closes its menu", async () => {

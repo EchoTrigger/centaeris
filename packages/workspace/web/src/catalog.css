@@ -189,7 +189,7 @@
 .spaceSourceActions { display:flex; align-items:center; flex-wrap:wrap; gap:8px; }
 .catalogPage .spaceSourceMore { padding-inline:8px; }
 .spaceSourceForm { display:flex; flex-wrap:wrap; align-items:flex-end; gap:8px; }
-.spaceSourceForm label { display:grid; gap:5px; min-width:0; max-width:100%; font-size:12px; }
+.spaceSourceForm .selectField { display:grid; gap:5px; min-width:0; max-width:100%; font-size:12px; }
 .spaceSourceForm select { min-width:0; max-width:100%; min-height:32px; padding:4px 8px; border:1px solid var(--outline-variant); border-radius:6px; background:var(--surface-color); font:inherit; color:inherit; }
 .spaceSources select:focus-visible { outline:1px solid var(--outline); outline-offset:2px; }
 .spaceSourceSection { padding:16px 0; }

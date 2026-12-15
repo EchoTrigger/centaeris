@@ -400,18 +400,21 @@ embedded device, so an existing stale image cannot satisfy the check.
 
 | Setting | Default | Meaning |
 |---|---|---|
-| `MATERIAL_BM25_ENABLED` | `0` | Use BM25 for relevance search. Set `0` for literal search. Compose passes this setting to the API, initialization, and material workers. |
-| `MATERIAL_RERANK_CONFIG` | empty | JSON object keyed by Workspace ID. Compose passes it only to the API. Each entry enables passage scoring for that Workspace and requires BM25. |
+| `MATERIAL_BM25_ENABLED` | `1` | Use BM25 for relevance search. Set `0` for literal search. Compose passes this setting to the API, initialization, and material workers. |
+| `MATERIAL_RERANK_CONFIG` | empty | Legacy JSON bindings keyed by Workspace ID. Only `api-init` receives them for migration `0079`. |
 
-An empty or unset value means `{}`. Workspaces without an entry keep BM25
-order. Each entry selects a `providerId` and `model` pair from the Runtime
-catalog's `decisionModels`. The catalog supplies the System One endpoint.
-The Run's chat model can use another provider.
+Workspaces use BM25 by default. Administrators can enable **Retrieval enhancement**
+in **Settings** → **Models**. The Runtime catalog supplies the System One endpoint
+for the selected decision model. The chat model can use another provider.
 
-Each entry requires exactly one credential source.
+For an upgrade from environment-based reranking, keep the existing JSON through
+migration `0079`. Each entry selects a `providerId` and `model` from the catalog's
+`decisionModels` and requires exactly one credential source.
 
-- `credentialProviderId` is the database ID of an active provider in the same Workspace. Its template must match the selected provider. GOAT and OpenCode Go support this option. The API reuses the provider's encrypted credential.
-- `apiKey` supplies a dedicated key for the selected provider. TypeSafe requires this option. Protect the environment file and keep rendered Compose output private.
+- `credentialProviderId` references a provider in the same Workspace. The API reuses the credential only for an active provider with the matching template and API base.
+- `apiKey` supplies a dedicated key. The migration encrypts the key before storing it. Protect the environment file and rendered Compose output.
+
+Clear the variable after migration. Subsequent changes to the variable have no effect.
 
 The following `.env` example uses placeholder IDs and a placeholder key.
 
@@ -422,6 +425,8 @@ MATERIAL_RERANK_CONFIG='{"workspace-a":{"providerId":"command-code-goat.default"
 See the [available model IDs](../../reference/ProviderCatalog.md#decision-models)
 and [scoring and disclosure limits](../architecture/PlatformMaterials.md#personal-library-and-shared-source-search)
 before enabling reranking.
+
+For an existing database, follow the [material index upgrade procedure](../operations/Deployment.md#material-search-index).
 
 ## Docker Engine transport
 

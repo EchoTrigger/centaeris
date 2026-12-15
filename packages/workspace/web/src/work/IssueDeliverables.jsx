@@ -68,12 +68,12 @@ export function DeliverableSubmit({ workspaceId, userId, issue, executionId, run
       <input type="checkbox" checked={artifactIds.includes(artifact.id)} disabled={pending} onChange={event => setArtifactIds(ids => event.target.checked ? [...ids, artifact.id] : ids.filter(id => id !== artifact.id))} />
       <span>{artifact.displayName}</span>
     </label>)}</fieldset> : null}
-    <label>{t("deliverables.recipient")}<select value={selectedRecipient} disabled={pending || loading} onChange={event => { setRecipientId(event.target.value); setReplacesId(""); }}>
+    <div className="selectField">{t("deliverables.recipient")}<select aria-label={t("deliverables.recipient")} value={selectedRecipient} disabled={pending || loading} onChange={event => { setRecipientId(event.target.value); setReplacesId(""); }}>
       <option value="">{t("appRoute.selectAnOption")}</option>{allowedRecipients.map(person => <option key={person.id} value={person.id}>{person.name}</option>)}
-    </select></label>
-    {revisions.length ? <label>{t("deliverables.replaces")}<select value={replacesId} disabled={pending || loading} onChange={event => setReplacesId(event.target.value)}>
+    </select></div>
+    {revisions.length ? <div className="selectField">{t("deliverables.replaces")}<select aria-label={t("deliverables.replaces")} value={replacesId} disabled={pending || loading} onChange={event => setReplacesId(event.target.value)}>
       <option value="">{t("deliverables.newSubmission")}</option>{revisions.map(item => <option key={item.id} value={item.id}>{t("deliverables.revision", { revision: item.revision })}</option>)}
-    </select></label> : null}
+    </select></div> : null}
     {error ? <div role="alert" className="issueExecutionError"><span>{failureMessage(error, t)}</span><Button type="button" variant="ghost" disabled={pending} onClick={onChanged}>{t("issues.reload")}</Button></div> : null}
     <footer><Button type="button" variant="ghost" disabled={pending} onClick={onCancel}>{t("issues.cancel")}</Button><Button type="submit" variant="solid" className="issueSubmitDeliverable" disabled={pending || loading || !selectedRecipient || (!summary.trim() && !artifactIds.length)}>{t("deliverables.submit")}</Button></footer>
   </form>;

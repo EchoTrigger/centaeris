@@ -96,14 +96,24 @@ def agent_run_lifecycle_job_id(agent_run_id: str) -> str:
     return f"agent_run.lifecycle:{agent_run_id}"
 
 
-def has_execution_lease(run, digest):
+def has_execution_lease(run, digest, *, reject_cancelled=False):
     job_id = agent_run_lifecycle_job_id(run.pk)
+    sql = (
+        "SELECT 1 FROM runtime.runtime_jobs WHERE job_id=%s "
+        "AND job_kind='agent_run.lifecycle' AND lease_purpose='execute' AND status='running' "
+        "AND session_id=%s AND idempotency_key=%s "
+        "AND lease_expires_at_ms>(EXTRACT(EPOCH FROM clock_timestamp())*1000)::bigint"
+    )
+    params = [job_id, run.session_id, f"{job_id}:{digest}"]
+    if reject_cancelled:
+        # Stop is durable before the running worker relinquishes its lease.
+        sql += (
+            " AND NOT EXISTS (SELECT 1 FROM runtime.runtime_events WHERE event_id=%s "
+            "AND event_type='runtime.agent_run.cancel_requested.v1')"
+        )
+        params.append(f"agent_run_cancel_requested:{run.pk}")
     with connection.cursor() as cursor:
-        cursor.execute("SELECT 1 FROM runtime.runtime_jobs WHERE job_id=%s "
-            "AND job_kind='agent_run.lifecycle' AND lease_purpose='execute' AND status='running' "
-            "AND session_id=%s AND idempotency_key=%s "
-            "AND lease_expires_at_ms>(EXTRACT(EPOCH FROM clock_timestamp())*1000)::bigint",
-            [job_id, run.session_id, f"{job_id}:{digest}"])
+        cursor.execute(sql, params)
         return cursor.fetchone() is not None
 
 

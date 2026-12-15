@@ -32,6 +32,8 @@ def ranked_window(representations, query, *, limit, after=None, expected=None):
     # expression enter this template. The query and all terms are parameters.
     segments = connection.ops.quote_name(KnowledgeSegment._meta.db_table)
     index = connection.ops.quote_name(KnowledgeSegmentTerms._meta.db_table)
+    # Carry the timestamp through both scores. Joining weights back to the
+    # corpus can compare every hit to every segment on a newly populated index.
     sql = f"""
         WITH scope(rid, updated) AS MATERIALIZED ({scope}),
         corpus AS MATERIALIZED (
@@ -45,24 +47,24 @@ def ranked_window(representations, query, *, limit, after=None, expected=None):
                        ',' ORDER BY sid COLLATE "C"), ''), 'UTF8')) AS fingerprint
             FROM corpus
         ), matched AS MATERIALIZED (
-            SELECT c.sid, c.dl, q.pos, (t.frequencies ->> q.word)::int AS tf
+            SELECT c.sid, c.updated, c.dl, q.pos, (t.frequencies ->> q.word)::int AS tf
             FROM unnest(%s::text[]) WITH ORDINALITY AS q(word, pos)
             JOIN {index} t ON t.frequencies ? q.word
             JOIN corpus c ON c.tid = t.id
         ), counts AS (
             SELECT *, count(*) OVER (PARTITION BY pos) AS df FROM matched
         ), weights AS (
-            SELECT sid, sum(ln(1.0::float8 + (n - df + 0.5::float8) / (df + 0.5::float8))
+            SELECT sid, updated, sum(ln(1.0::float8 + (n - df + 0.5::float8) / (df + 0.5::float8))
                    * ((tf * 2.2::float8) / (tf + 1.2::float8 * (0.25 + 0.75::float8 * dl / avgdl)))
                    ORDER BY pos) AS weight
-            FROM counts CROSS JOIN stats GROUP BY sid
+            FROM counts CROSS JOIN stats GROUP BY sid, updated
             UNION ALL
-            SELECT c.sid, 2.0::float8
+            SELECT c.sid, c.updated, 2.0::float8
             FROM {segments} s JOIN corpus c ON c.sid = s."segmentId"
             WHERE casefold(s."boundedText" COLLATE "pg_unicode_fast") COLLATE "C" LIKE %s
         ), ranked AS (
             SELECT sid, updated, round(sum(weight) * %s)::bigint AS score
-            FROM weights JOIN corpus USING (sid) GROUP BY sid, updated
+            FROM weights GROUP BY sid, updated
         ), hits AS (
             SELECT * FROM ranked {page} ORDER BY score DESC, updated DESC, sid LIMIT %s
         )

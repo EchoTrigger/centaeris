@@ -151,6 +151,30 @@ class PersonalLibraryMaterialTests(PersonalLibraryMaterialFixture, TestCase):
             self.assertEqual(handle.read(), "exact original\r\n正文".encode())
         self.assertEqual(reserved_original_bytes(next_run), 0)  # already budgeted as an explicit attachment
 
+    def test_attachment_alias_matches_one_session_and_exact_library_generation(self):
+        self.client.force_login(self.user)
+        original, _ = self.prepare(self.new_run())
+        path = f"/api/sessions/{self.session.pk}/assets"
+        response = self.client.post(path, json.dumps({"assetKind": "userLibraryObject", "assetId": self.note.pk}),
+                                    content_type="application/json")
+        self.assertEqual(response.status_code, 201, response.content)
+        linked = response.json()["asset"]
+        self.assertEqual(linked["materialInputRef"], original["inputRef"])
+        run = self.new_run(message_refs=[linked["id"]])
+        self.assertEqual(run.authorization.payload["messageAssetRefs"], [original["inputRef"]])
+        other = self.attach(self.new_note(self.note.displayName, "another body"))
+        assets = {item["id"]: item for item in self.client.get(path).json()["assets"]}
+        self.assertEqual(assets[linked["id"]], linked)
+        self.assertIsNone(assets[other.pk]["materialInputRef"])
+        self.session = create_session(workspace=self.workspace, owner=self.user)
+        self.attach(self.note)
+        assets = self.client.get(f"/api/sessions/{self.session.pk}/assets").json()["assets"]
+        self.assertIsNone(assets[0]["materialInputRef"])
+        save_note(self.user, self.note.pk, save_id=uuid4().hex, base_generation=1,
+                  display_name="Report", markdown="new revision")
+        refreshed = self.client.get(path).json()["assets"]
+        self.assertTrue(all(asset["materialInputRef"] is None for asset in refreshed))
+
     def test_attachment_first_then_library_fetch_reuses_declared_identity(self):
         link = self.attach(self.note)
         run = self.new_run(message_refs=[link.pk])
@@ -167,6 +191,11 @@ class PersonalLibraryMaterialTests(PersonalLibraryMaterialFixture, TestCase):
         self.assertEqual(library_descriptor(later, self.note)["inputRef"], original["inputRef"])
         resolved, _source = resolved_input_storage(later, original["inputRef"], later.authorization.digest)
         self.assertEqual(resolved, original)
+        current = self.attach(self.note)
+        self.client.force_login(self.user)
+        assets = self.client.get(f"/api/sessions/{self.session.pk}/assets").json()["assets"]
+        self.assertEqual(assets[0]["id"], current.pk)
+        self.assertEqual(assets[0]["materialInputRef"], original["inputRef"])
 
     def test_prepare_is_not_delivery_and_retries_preserve_reservation_after_call_history_deletion(self):
         run = self.new_run()

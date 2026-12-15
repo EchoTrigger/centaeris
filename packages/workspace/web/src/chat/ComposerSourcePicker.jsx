@@ -87,22 +87,16 @@ export function ComposerAdd({ isHome, catalog, ids, disabled, uploading, fileInp
                 onBack={showActions} searchRef={focusSourceSearch} />
             ) : (
               <>
-                <button type="button" disabled={uploading} aria-label={uploadLabel} aria-describedby={`${countId}-upload`} onClick={() => {
+                <button type="button" disabled={uploading} onClick={() => {
                   setPanel(null);
                   fileInputRef.current?.click();
                 }}>
                   <Paperclip aria-hidden="true" />
-                  <span className="workspaceComposerAddCopy">
-                    <span>{uploadLabel}</span>
-                    <small id={`${countId}-upload`}>{t("composerSources.uploadDescription")}</small>
-                  </span>
+                  <span>{uploadLabel}</span>
                 </button>
-                <button type="button" ref={restoreSourceAction} aria-label={sourcesLabel} aria-describedby={`${countId}-sources`} onClick={showSources}>
+                <button type="button" ref={restoreSourceAction} onClick={showSources}>
                   <LibraryBig aria-hidden="true" />
-                  <span className="workspaceComposerAddCopy">
-                    <span>{sourcesLabel}</span>
-                    <small id={`${countId}-sources`}>{t("composerSources.sourceDescription")}</small>
-                  </span>
+                  <span>{sourcesLabel}</span>
                 </button>
               </>
             )}

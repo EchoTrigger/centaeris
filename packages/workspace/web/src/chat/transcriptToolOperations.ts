@@ -83,7 +83,7 @@ export class TranscriptToolOperationRegistry {
       if (typeof callId !== "string" || !callId) return;
       const existing = this.records.get(callId);
       const operations = Array.isArray(payload.operations)
-        ? payload.operations.map((operation) => validateOperation(operation, callId))
+        ? payload.operations.map((operation) => validateOperation(operation, callId, detail))
         : [];
       const failed = typeof payload.resultState === "string"
         && FAILED_RESULT_STATES.has(payload.resultState);

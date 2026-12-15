@@ -142,6 +142,84 @@ fn tool_result(sequence: u64) -> SequencedSessionRecord {
 }
 
 #[test]
+fn task_plan_requires_a_successful_receipt_and_survives_projection_restart() {
+    use centaeris_core::runtime::project_tool_operations_json;
+    use centaeris_core::tool::layer::ToolExecutionResult;
+    use centaeris_core::tool::task_plan::TOOL_NAME;
+
+    let plan = json!({
+        "explanation": "Scope changed",
+        "plan": [{"step": "Inspect", "status": "completed"},
+                 {"step": "Check", "status": "in_progress"}]
+    });
+    let mut report = ToolExecutionResult {
+        tool_call_id: "call-1".into(),
+        tool_name: TOOL_NAME.into(),
+        status: "ok".into(),
+        content: "Plan updated".into(),
+        details: json!({"taskPlan": plan}),
+        facts: vec![],
+        error: None,
+        started_at_ms: 0,
+        completed_at_ms: 1,
+        latency_ms: 1,
+        parallel_group: None,
+        transition_reason: None,
+    };
+    let operations = |report: &ToolExecutionResult| {
+        serde_json::from_str::<Value>(
+            &project_tool_operations_json(std::slice::from_ref(report)).unwrap(),
+        )
+        .unwrap()
+    };
+    let mut call = tool_call(2);
+    call.event.payload["toolName"] = json!(TOOL_NAME);
+    call.event.payload["providerId"] = json!(centaeris_core::tool::BUILTIN_TOOL_PROVIDER_ID);
+    call.event.payload["normalizedInput"] = plan.clone();
+    call.event.payload["displayTarget"] = json!("Plan");
+    let mut result = tool_result(3);
+    result.event.payload["toolName"] = json!(TOOL_NAME);
+    result.event.payload["modelContent"] = json!(report.content);
+    result.event.payload["outputByteLength"] = json!(report.content.len());
+    result.event.payload["summary"] = json!("Plan updated");
+    result.event.payload["operations"] = operations(&report);
+    let mut projector = TranscriptProjectorV1::new("session-1".into(), "gen".into()).unwrap();
+    let TranscriptProjectionUpdateV1::Patch(pending) =
+        projector.apply(&call, "run-1", "c2").unwrap()
+    else {
+        panic!("expected call");
+    };
+    assert!(pending.upserts[0]
+        .presentation
+        .as_ref()
+        .unwrap()
+        .operation
+        .is_none());
+    let recovery = projector.checkpoint_recovery("frontier", "index").unwrap();
+    let mut restored = TranscriptProjectorV1::from_checkpoint_recovery(recovery).unwrap();
+    let live = projector.apply(&result, "run-1", "c3").unwrap();
+    assert_eq!(live, restored.apply(&result, "run-1", "c3").unwrap());
+    let TranscriptProjectionUpdateV1::Patch(patch) = live else {
+        panic!("expected result");
+    };
+    let mut block = patch.upserts[0].clone();
+    let presentation = block.presentation.as_ref().unwrap();
+    assert_eq!(presentation.agent_run_id.as_deref(), Some("run-1"));
+    assert_eq!(presentation.operation.as_ref().unwrap()["taskPlan"], plan);
+    assert_eq!(block.order_key.source_sequence, "2");
+    block.validate().unwrap();
+    if let TranscriptBlockBodyV1::Tool { status, .. } = &mut block.body {
+        *status = TranscriptBlockStatusV1::Failed;
+    }
+    assert!(block.validate().is_err());
+    report.tool_name = "external".into();
+    assert!(operations(&report)[0].get("taskPlan").is_none());
+    report.tool_name = TOOL_NAME.into();
+    report.status = "error".into();
+    assert!(operations(&report)[0].get("taskPlan").is_none());
+}
+
+#[test]
 fn committed_tool_result_emits_a_revision_patch_at_the_original_order_key() {
     let mut projector =
         TranscriptProjectorV1::new("session-1".to_string(), "generation-1".to_string())

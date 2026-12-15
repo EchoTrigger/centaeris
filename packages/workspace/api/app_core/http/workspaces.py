@@ -5,6 +5,7 @@ from app_core.transcript_output import read_output_range
 from typing import Annotated, Literal
 
 from django.conf import settings
+from django.core import signing
 from django.db import transaction
 from django.http import HttpResponse, JsonResponse
 from django.db.models import Max
@@ -14,7 +15,7 @@ from ninja.responses import codes_4xx
 from pydantic import Field, ValidationError, field_validator, model_validator
 
 from app_core.assets import captured_input_fields, DeferredInputResolutionError
-from app_core.supplement_inputs import capture_supplement_inputs
+from app_core.supplement_inputs import capture_supplement_inputs, validate_attachment_only_images
 from app_core.app_delegations import require_delegated_session, require_request_delegation
 from app_core.hosted_operations import (
     OPERATION_ID_PATTERN,
@@ -26,7 +27,6 @@ from app_core.hosted_operations import (
     serialize_operation,
 )
 from app_core.models import (
-    Artifact,
     Session,
     SessionProject,
     ModelConfig,
@@ -47,6 +47,7 @@ from app_core.plugin_catalog import (
 )
 from app_core.agent_run_authorization_factory import create_agent_run_authorization
 from app_core.session_model_settings import selected_session_model, SessionModelSettingsError
+from app_core.session_outputs import published_artifact_fields, published_artifacts, session_output_page
 from app_core.shared_source_scope import can_select_shared_sources
 from app_core.session_deletion import purge_session_runtime, record_session_purge_intent
 from app_core.agent_run_stream import encode_stream_cursor
@@ -87,7 +88,9 @@ from .response_schema import (
     SessionProjectEnvelope,
     SessionProjectsEnvelope,
     SessionContextUsageEnvelope,
+    SessionOutputsEnvelope,
     TranscriptContentRangeResponse,
+    TranscriptTaskPlan,
     TranscriptTurnMetadataResponse,
     HostedOperationResponse,
     AgentRunCancellationResponse,
@@ -107,6 +110,7 @@ from .response_schema import (
     WorkspaceSkillsEnvelope,
 )
 from .library import (
+    MAX_UPLOAD_BATCH_FILES,
     _create_uploaded_library_objects,
     _delete_stored_upload_batch,
     _require_uploads,
@@ -1149,6 +1153,26 @@ def session_transcript_content(request, session_id: str):
     )
 
 
+@router.get(
+    "/sessions/{session_id}/outputs",
+    auth=usage_auth("sessions:read"),
+    response={200: SessionOutputsEnvelope} | COMMON_ERROR_RESPONSES,
+)
+def session_outputs(request, session_id: str, cursor: str | None = None):
+    session = _authorized_transcript_session(request.user, session_id)
+    if session is None:
+        return _transcript_json_response({"error": "session_not_found"}, status=404)
+    if not valid_query_fields(request.GET, {"cursor"}) or (
+        cursor is not None and (not cursor or len(cursor) > 4096)
+    ):
+        return _transcript_json_response({"error": "session_outputs_query_invalid"}, status=400)
+    try:
+        page = session_output_page(session, cursor)
+    except signing.BadSignature:
+        return _transcript_json_response({"error": "session_outputs_cursor_invalid"}, status=400)
+    return _transcript_json_response(page)
+
+
 @router.get("/sessions/{session_id}/transcript/turn-metadata", auth=usage_auth("sessions:read"),
     response={200: TranscriptTurnMetadataResponse, **COMMON_ERROR_RESPONSES})
 def session_transcript_turn_metadata(request, session_id: str):
@@ -1168,16 +1192,63 @@ def session_transcript_turn_metadata(request, session_id: str):
         payload__type__in={"agent_run_completed", "agent_run_failed", "agent_run_interrupted"},
     ).values_list("agent_run_id", "createdAtMs"))
     artifacts = {}
-    for artifact in Artifact.objects.filter(session=session, agent_run_id__in=run_ids,
-            status="published", deletedAt__isnull=True).order_by("publishedAt", "id"):
-        artifacts.setdefault(artifact.agent_run_id, []).append({
-            "artifactRef": f"artifact:{artifact.id}", "filename": artifact.safeFilename,
-            "downloadUrl": f"/api/artifacts/{artifact.id}/download",
-        })
+    for artifact in published_artifacts(session).filter(agent_run_id__in=run_ids).order_by("publishedAt", "id"):
+        artifacts.setdefault(artifact.agent_run_id, []).append(published_artifact_fields(artifact))
     times = [{"anchorSequence": str(sequence), "startedAtMs": starts[run_id],
         "completedAtMs": terminals.get(run_id), "artifacts": artifacts.get(run_id, [])}
         for sequence, run_id in sorted(anchors.items()) if run_id in starts]
-    return _transcript_json_response({"turns": times})
+    response = {"turns": times}
+    try:
+        plan = _last_transcript_task_plan(session)
+    except (KeyError, TypeError, ValueError):
+        return _transcript_json_response({"error": "transcript_task_plan_invalid"}, status=409)
+    if plan is not None:
+        response["lastTaskPlan"] = plan
+    return _transcript_json_response(response)
+
+
+def _last_transcript_task_plan(session: Session) -> dict | None:
+    # A paged transcript can start after the last update. Read just the latest
+    # successful receipt for this session, independently of the requested anchors.
+    events = SessionEvent.objects.filter(session=session, session_level=False)
+    receipt = events.filter(
+        payload__type="tool_result", payload__payload__toolName="update_plan",
+        payload__payload__resultState="successWithOutput",
+        payload__payload__operations__0__taskPlan__isnull=False,
+    ).order_by("-sequence").only("agent_run_id", "sequence", "payload").first()
+    if receipt is None:
+        return None
+
+    payload = receipt.payload["payload"]
+    operation = payload["operations"][0]
+    if (operation["callId"] != payload["callId"] or operation["toolName"] != payload["toolName"]
+            or operation["resultState"] != payload["resultState"]):
+        raise ValueError("transcript_task_plan_identity_mismatch")
+    plan = TranscriptTaskPlan.model_validate(operation["taskPlan"])
+    run = events.filter(agent_run_id=receipt.agent_run_id)
+    # Match the block order key (call sequence), not the later result sequence.
+    source = run.filter(
+        sequence__lt=receipt.sequence, payload__type="tool_call",
+        payload__payload__toolName="update_plan", payload__payload__callId=payload["callId"],
+        payload__payload__providerId="centaeris.builtin",
+    ).order_by("-sequence").values_list("sequence", flat=True).first()
+    if source is None:
+        return None
+    latest = events.filter(payload__type__in=["user_message", "turn_supplement"]).order_by(
+        "-sequence").values_list("sequence", "agent_run_id").first()
+    if latest is None:
+        return None
+    if all(item.status == "completed" for item in plan.plan):
+        if latest[1] != receipt.agent_run_id:
+            return None
+        later = run.filter(sequence__gt=receipt.sequence)
+        if (later.filter(payload__type="agent_run_completed").exists()
+                and later.filter(payload__type="assistant_message", payload__payload__status="done").exists()):
+            return None
+    return {
+        "agentRunId": receipt.agent_run_id, "sourceSequence": str(source),
+        "latestUserSequence": str(latest[0]), "taskPlan": plan.model_dump(exclude_none=True),
+    }
 
 
 @router.get(
@@ -1336,6 +1407,11 @@ def _accept_session_message(request, workspace, session, payload, prompt, attach
         personal_library=True,
         shared_source_ids=shared_source_ids,
     )
+    if not prompt:
+        try:
+            validate_attachment_only_images(agent_run)
+        except (DeferredInputResolutionError, ValueError, OSError) as error:
+            raise AgentSessionCreationError(400, "invalid_attachment_refs") from error
     from app_core.material_files import check_original_budget
     from app_core.material_contract import KnowledgeError
     try:
@@ -1418,6 +1494,7 @@ def create_session_message(
     attachment_refs = payload.attachment_refs
     if (
         not isinstance(attachment_refs, list)
+        or (not prompt and len(attachment_refs) > MAX_UPLOAD_BATCH_FILES)
         or any(
             not isinstance(item, str) or not item.strip() for item in attachment_refs
         )

@@ -21,7 +21,7 @@ const readPrefix = 'Read src/title.ts · lines 7–9\n';
 const readOutput = readPrefix + snippet;
 const chatRoute = `/w/workspace/sessions/${chatSession}`;
 const chatAssets = [
-  { id: 'notes-link', displayName: 'notes.txt', contentType: 'text/plain', assetKind: 'userLibraryObject', asset: { id: 'notes', contentType: 'text/plain' } },
+  { id: 'notes-link', materialInputRef: 'old-notes-link', displayName: 'notes.txt', contentType: 'text/plain', assetKind: 'userLibraryObject', asset: { id: 'notes', contentType: 'text/plain' } },
 ];
 const chatRequests: { path: string; body: Record<string, unknown> }[] = [];
 const chatStartedAt = Date.now() - 14_000;
@@ -37,7 +37,7 @@ const workspace = {
 };
 const rows = Array.from({ length: 48 }, (_, index) => ({ id: `session-${index}`, workspaceId: workspace.id,
   projectId: index < 4 ? 'project' : null, currentEnvironmentId: null, executionMode: null, title: index === 5 ? `Conversation 5 ${"long title ".repeat(20)}`.trim() : `Conversation ${index}`,
-  origin: 'user', status: 'active', deletedAt: null, isPinned: false, isUnread: false, hasActiveAgentRun: false,
+  origin: 'user', status: 'active', deletedAt: null, isPinned: fixtureParams.has('favorites'), isUnread: false, hasActiveAgentRun: false,
   updatedAt: '2026-11-07T00:00:00Z', latestAttentionSequence: '0', readThroughSequence: '0', attentionRevision: '0', isManuallyUnread: false }));
 const requests: string[] = [], failures: string[] = [], mutations: string[] = [];
 const streams = new Map<string, ReadableStreamDefaultController<Uint8Array>>();
@@ -76,9 +76,9 @@ window.fetch = async (input, options) => {
   if (chat && url.pathname === '/api/csrf') return Response.json({ csrfToken: 'fixture' });
   if (chat && url.pathname.endsWith('/uploads') && options?.body instanceof FormData) {
     const files = options.body.getAll('files') as File[];
-    const libraryObjects = files.map((file, index) => ({ id: 'new-' + index, displayName: file.name, contentType: file.type }));
+    const libraryObjects = files.map((file, index) => ({ id: 'new-' + index, displayName: file.name, contentType: file.type, sizeBytes: file.size }));
     const assets = libraryObjects.map(asset => ({
-      id: asset.id + '-link', assetKind: 'userLibraryObject', displayName: asset.displayName, contentType: asset.contentType, asset,
+      id: asset.id + '-link', materialInputRef: null, assetKind: 'userLibraryObject', displayName: asset.displayName, contentType: asset.contentType, asset,
     }));
     chatAssets.push(...assets);
     return Response.json({ libraryObjects, assets });
@@ -93,13 +93,25 @@ window.fetch = async (input, options) => {
       ? Response.json({ supplementId: body.supplementId, sessionId: chatSession, agentRunId: 'run', disposition: 'accepted', queuedCount: 1 }, { status: 202 })
       : Response.json({ operationId: body.operationId, command: 'submitMessage', status: 'accepted', sessionId: chatSession, agentRunId: 'next-run', turnId: 'next-turn' }, { status: 202 });
   }
+  if (url.pathname.endsWith('/issues/CW-12')) return Response.json({ issue: {
+    id: 'CW-12', workspaceId: workspace.id, title: 'Review notes', description: 'Review the existing conversation.',
+    status: 'inProgress', assigneeId: user.id, creatorId: user.id, version: 1, archivedAt: null,
+    createdAt: '2026-11-12T01:00:00Z', updatedAt: '2026-11-12T01:00:00Z',
+  } });
+  if (url.pathname.endsWith('/issues/assignees')) return Response.json({ assignees: [{ id: user.id, name: 'Alex' }] });
+  if (url.pathname.endsWith('/issues/CW-12/events')) return Response.json({ events: [], total: 0 });
+  if (url.pathname.endsWith('/issues/CW-12/materials')) return Response.json({ materials: [], version: 1 });
+  if (url.pathname.endsWith('/issues/CW-12/deliverables')) return Response.json({ deliverables: [] });
+  if (url.pathname.endsWith('/issues/CW-12/executions')) return Response.json({ executions: [
+    { id: 'execution', sessionId: 'session-6', title: 'Review notes', status: 'completed', createdAt: '2026-11-12T01:00:00Z' },
+  ], total: 1 });
   if (url.pathname === '/api/models') return Response.json({ models: chat ? [{
     id: 'preview-model', providerId: 'preview', modelName: 'preview', displayName: 'Preview model', thinkingModes: ['low', 'high'],
   }] : [] });
   if (url.pathname.endsWith('/session-projects')) return Response.json({ projects: [{ id: 'project', name: 'Persistent group' }] });
   if (url.pathname === '/api/workspaces/workspace/sessions') return Response.json({ sessions: rows });
   if (url.pathname.endsWith('/assets')) return Response.json({ assets: chat ? chatAssets : [] });
-  if (chat && url.pathname.endsWith('/issue-origin')) return Response.json({ origin: null });
+  if (url.pathname.endsWith('/issue-origin')) return Response.json({ origin: null });
   if (chat && url.pathname.endsWith('/citations')) return Response.json({ sessionId: chatSession, bindings: [] });
   if (chat && url.pathname.endsWith('/subagents')) return Response.json({ schema: 'workspace.session.subagents.v1', sessionId: chatSession, agents: [] });
   if (chat && visual && url.pathname.endsWith('/transcript/content') && url.searchParams.get('refId') === 'tool-output:title-read') {
@@ -151,7 +163,7 @@ function hydrate(id: string) {
     projectionGeneration: 'generation', ...reference, startOffset: '0', endOffset: reference.byteLength, content, hasMore: false } });
   send(id, 'checkpoint', { projectionGeneration: 'generation', sourceHighWater: '1', agentRun: null }, `checkpoint:${id}`);
 }
-function chatStep(step: 'thinking' | 'reading' | 'writing' | 'done') {
+function chatStep(step: 'thinking' | 'reading' | 'writing' | 'answering' | 'done') {
   const id = chatSession;
   const observedAtMs = chatStartedAt;
   const block = (blockId: string, sequence: number, body: TranscriptBlock['body'], sourceType = 'user_message') => ({
@@ -159,7 +171,8 @@ function chatStep(step: 'thinking' | 'reading' | 'writing' | 'done') {
     presentation: { agentRunId: 'run', observedAtMs, sourceType, displayTarget: null, durationMs: null, operation: null },
   });
   const text = (inlineContent: string) => ({ inlineContent, sourceRef: null });
-  const blocks = [block('chat-user', 1, { kind: 'userText', content: text('Read these notes and give me the decision.') }),
+  const blocks: TranscriptBlock[] = [block('chat-user', 1, { kind: 'userText', content: text('Read these notes and give me the decision.'),
+      ...(fixtureParams.has('alias') ? { attachmentRefs: ['old-notes-link'] } : {}) }),
     block('reasoning:private', 2, { kind: 'reasoning', requestId: 'private', content: text('Private reasoning must not render.'), status: 'completed' }, 'reasoning_block')];
   const operation = (name: string, kind: 'call' | 'result', path: string, result: object = {}) => {
     const callId = `${name}-call`;
@@ -167,7 +180,19 @@ function chatStep(step: 'thinking' | 'reading' | 'writing' | 'done') {
       resultState: kind === 'call' ? null : 'successWithOutput', operations: kind === 'call' ? [] : [{ callId, toolName: name, status: 'completed', resultState: 'successWithOutput', path, ...result }],
       previewTruncated: false, sourceEventId: `${name}-${kind}` } });
   };
-  const readSequence = visual ? 6 : 3;
+  const showPlan = fixtureParams.has('plan');
+  const toolsDone = step === 'answering' || step === 'done';
+  if (showPlan) {
+    const planBlock = block('plan', 3, { kind: 'tool', toolName: 'update_plan', callId: 'plan', status: 'completed',
+      summary: 'update_plan', summaryRef: null, outputRef: null }, 'tool_result');
+    const operation = { taskPlan: { plan: [
+      { step: 'Read source notes', status: 'completed' },
+      { step: 'Compare the supporting details', status: toolsDone ? 'completed' : 'in_progress' },
+      { step: 'Write the decision', status: toolsDone ? 'completed' : 'pending' },
+    ] } };
+    blocks.push({ ...planBlock, presentation: { ...planBlock.presentation, operation } });
+  }
+  const readSequence = visual ? 6 : showPlan ? 4 : 3;
   if (visual && step !== 'thinking') {
     const titleRef = { refId: 'tool-output:title-read', revision: '2', byteLength: String(encoder.encode(readOutput).length) };
     const operations = [
@@ -194,7 +219,7 @@ function chatStep(step: 'thinking' | 'reading' | 'writing' | 'done') {
       summary: 'Read notes', summaryRef: null, outputRef: null }, 'tool_call'));
     operation('read', 'call', 'workspace/notes.txt');
   }
-  if (step === 'writing' || step === 'done') {
+  if (step === 'writing' || toolsDone) {
     operation('read', 'result', 'workspace/notes.txt', { totalLines: 12 });
     blocks.push(block('chat-interim', readSequence + 1, { kind: 'notice', noticeType: 'model_process_summary', content: text('The notes agree on the first decision. I am checking the remaining detail.'), status: 'completed' }, 'phase_event'),
       block('chat-edit', readSequence + 2, { kind: 'tool', toolName: 'edit', callId: 'edit-call', status: step === 'writing' ? 'running' : 'completed',
@@ -206,9 +231,11 @@ function chatStep(step: 'thinking' | 'reading' | 'writing' | 'done') {
     kind: 'notice', noticeType: 'turn_supplement', content: text(String(accepted.body.message)), status: 'completed',
     ...(Array.isArray(accepted.body.attachmentRefs) && accepted.body.attachmentRefs.length ? { attachmentRefs: accepted.body.attachmentRefs } : {}),
   }, 'turn_supplement'));
+  if (toolsDone) {
+    operation('edit', 'result', 'workspace/decision.md', { added: 1, removed: 1, diffPreview: '- Draft\n+ Decision' });
+  }
   if (step === 'done') {
     history.replaceState({}, '', chatRoute);
-    operation('edit', 'result', 'workspace/decision.md', { added: 1, removed: 1, diffPreview: '- Draft\n+ Decision' });
     blocks.push(block('chat-answer', readSequence + 4, { kind: 'assistantText', content: text('The decision is recorded. The original notes are unchanged.'), status: 'completed' }, 'assistant_message'));
   }
   const sourceHighWater = blocks.at(-1)!.orderKey.sourceSequence;
@@ -217,12 +244,14 @@ function chatStep(step: 'thinking' | 'reading' | 'writing' | 'done') {
   send(id, 'checkpoint', { projectionGeneration: 'generation', sourceHighWater, agentRun: { agentRunId: 'run',
     status: step === 'done' ? 'completed' : 'running', startedAt: new Date(observedAtMs).toISOString(), completedAt: step === 'done' ? new Date().toISOString() : null } }, `chat:${step}`);
   if (step !== 'done') send(id, 'activity', { agentRunId: 'run', sourceHighWater, activity: step === 'thinking' ? 'thinking' : 'working' });
+  if (step === 'answering') send(id, 'live', { agentRunId: 'run', live: { messageId: 'chat-answer', turnId: 'turn',
+    afterSequence: Number(sourceHighWater), revision: 1, text: 'The decision is recorded.', reasoning: null } });
 }
 Object.assign(window, { sessionNavigationFixture: { requests, failures, mutations, chatRequests, chatStep, pathname: () => router.state.location.pathname, ready: () => streams.has('session-4'),
   connected: (id: string) => streams.has(id), hydrate, navigate: (id: string) => router.navigate(`/w/workspace/sessions/${id}`),
   trash: () => router.navigate('/w/workspace/settings/archive?view=deleted'),
   library: () => router.navigate('/w/workspace/library'),
-  pin: (id: string, pinned: boolean) => { rows.find(row => row.id === id)!.isPinned = pinned; send('session-4', 'navigation', { snapshotId: `pin-${Date.now()}`, offset: 0, hasMore: false, sessions: rows }); },
+  pin: (id: string, pinned: boolean, streamId = chatSession) => { rows.find(row => row.id === id)!.isPinned = pinned; send(streamId, 'navigation', { snapshotId: `pin-${Date.now()}`, offset: 0, hasMore: false, sessions: rows }); },
   task: () => router.navigate('/w/workspace/work/tasks/CW-12'),
   reports: () => router.navigate('/w/workspace/reports'),
   preferences: () => router.navigate('/w/workspace/settings/preferences'),

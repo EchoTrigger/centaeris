@@ -1,7 +1,6 @@
-type Geometry = { height: number; contentEnd: number; anchorTop: number; scrollTop: number };
+type Geometry = { height: number; contentEnd: number; scrollTop: number };
 type Port = {
   measure(): Geometry | null;
-  setPadding(value: number): void;
   scrollTo(value: number): void;
   requestFrame(callback: (time: number) => void): number;
   cancelFrame(id: number): void;
@@ -9,83 +8,62 @@ type Port = {
   onFollowingChange(value: boolean): void;
 };
 
-// Geometry comes from actual visible content,
-// including measured virtual rows, never from the height of hidden process text.
+// Follow visible content only. A temporary spacer protecting a reading
+// position during disclosure changes is never part of the conversation.
+function bottom(g: Geometry) {
+  return Math.max(0, g.contentEnd - g.height);
+}
+
 export function createMessageScroll(port: Port) {
   let following = true;
-  let anchored = false;
-  let padding = 0;
   let frame: number | null = null;
-  let target = 0;
-  let lastScrollTop = 0;
-  const scrollTo = (top: number) => { lastScrollTop = top; port.scrollTo(top); };
-  const setFollowing = (value: boolean) => {
-    following = value;
-    port.onFollowingChange(value);
-  };
-  const setPadding = (value: number) => {
-    if (value === padding) return;
-    padding = value;
-    port.setPadding(value);
-  };
   const cancel = () => {
     if (frame !== null) port.cancelFrame(frame);
     frame = null;
   };
+  const setFollowing = (value: boolean) => {
+    cancel();
+    following = value;
+    port.onFollowingChange(value);
+  };
   const update = () => {
+    if (!following || frame !== null) return;
     const g = port.measure();
-    if (!g) return;
-    if (!following) {
-      // Reclaim only space below the current viewport. Removing it all at once
-      // would clamp scrollTop and make the user's reading position jump.
-      setPadding(Math.min(padding, Math.max(0, g.scrollTop + g.height - g.contentEnd)));
-      return;
-    }
-    const naturalEnd = Math.max(0, g.contentEnd - g.height);
-    target = anchored ? Math.max(naturalEnd, g.anchorTop - g.height / 4, 0) : naturalEnd;
-    setPadding(anchored ? Math.max(0, target + g.height - g.contentEnd) : 0);
-    if (anchored && padding === 0) anchored = false;
-    if (frame === null) scrollTo(target);
+    if (g) port.scrollTo(bottom(g));
   };
   return {
     update,
-    anchor() {
-      cancel();
-      const g = port.measure();
-      if (!g) return;
-      anchored = true;
+    followSend() {
       setFollowing(true);
-      if (port.reducedMotion()) { update(); return; }
-      const start = g.scrollTop;
-      lastScrollTop = start;
+      const initial = port.measure();
+      if (!initial) return;
+      const start = initial.scrollTop;
+      if (port.reducedMotion() || bottom(initial) <= start + 2) {
+        port.scrollTo(bottom(initial));
+        return;
+      }
       let began: number | null = null;
       const tick = (time: number) => {
+        frame = null;
+        const g = port.measure();
+        if (!g) return;
         began ??= time;
-        update();
         const progress = Math.min(1, (time - began) / 320);
-        scrollTo(start + (target - start) * (1 - (1 - progress) ** 3));
-        frame = progress < 1 ? port.requestFrame(tick) : null;
+        const end = bottom(g);
+        port.scrollTo(Math.min(end, start + (end - start) * (1 - (1 - progress) ** 3)));
+        if (progress < 1 && end > start) frame = port.requestFrame(tick);
       };
       frame = port.requestFrame(tick);
-      update();
     },
-    pause() { cancel(); anchored = false; setFollowing(false); update(); },
+    pause() { setFollowing(false); },
     userScroll() {
       const g = port.measure();
       if (!g) return;
-      if (frame !== null || anchored) {
-        if (Math.abs(g.scrollTop - lastScrollTop) <= 2) return;
-        cancel(); anchored = false; setFollowing(false); update();
-        return;
-      }
-      // A temporary tail must never count as the real end when resuming follow.
-      const atEnd = Math.abs(g.contentEnd - g.height - g.scrollTop) <= 2;
-      if (atEnd && padding === 0) setFollowing(true);
-      else if (g.scrollTop < g.contentEnd - g.height - 2) setFollowing(false);
+      setFollowing(Math.abs(bottom(g) - g.scrollTop) <= 2);
       update();
     },
-    jump() { cancel(); anchored = false; setFollowing(true); update(); },
-    reset() { cancel(); anchored = false; setPadding(0); setFollowing(true); },
+    jump() { setFollowing(true); update(); },
+    reset() { setFollowing(true); },
     dispose: cancel,
   };
 }

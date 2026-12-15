@@ -36,6 +36,51 @@ def document():
 
 
 class AttachmentOnlyMessages(OperationFixture, TestCase):
+    def test_attachment_only_message_rejects_more_than_fifty_session_links(self):
+        sid = self.create().json()["sessionId"]
+        refs = []
+        for batch in (range(50), range(50, 51)):
+            files = [SimpleUploadedFile(f"{i}.txt", str(i).encode()) for i in batch]
+            uploads = self.client.post(f"/api/sessions/{sid}/uploads", {"files": files})
+            self.assertEqual(uploads.status_code, 201, uploads.content)
+            refs.extend(link["id"] for link in uploads.json()["assets"])
+        url = f"{self.create_url}/{sid}/messages"
+        result = self.post(url, text="", attachmentRefs=sorted(refs))
+        self.assertEqual(result.status_code, 400, result.content)
+        self.assertEqual(result.json(), {"error": "invalid_attachment_refs"})
+        self.assertFalse(AgentRun.objects.exists())
+        accepted = self.post(url, text="", attachmentRefs=sorted(refs[:50]))
+        self.assertEqual(accepted.status_code, 202, accepted.content)
+
+    def test_attachment_only_upload_rejects_unsupported_and_malformed_images(self):
+        for name, data, mime in (("bad.gif", b"GIF89a", "image/gif"),
+                                 ("bad.svg", b"<svg/>", "image/svg+xml"),
+                                 ("bad.png", b"not an image", "image/png")):
+            with self.subTest(name=name):
+                response = self.client.post(self.submit_url, {
+                    "operationId": "invalid-image", "modelConfigRef": self.model.pk,
+                    "files": SimpleUploadedFile(name, data, content_type=mime),
+                })
+                self.assertEqual(response.status_code, 400, response.content)
+                self.assertEqual(response.json(), {"error": "invalid_attachment_refs"})
+                self.assertFalse(AgentRun.objects.exists())
+                self.assertFalse(SessionAssetLink.objects.exists())
+
+    def test_existing_image_only_message_checks_size_before_acceptance(self):
+        sid = self.create().json()["sessionId"]
+        link = self.client.post(f"/api/sessions/{sid}/uploads", {"files": image()}).json()["assets"][0]
+        with patch("app_core.model_adapter.images.MODEL_INPUT_IMAGE_MAX_BYTES", 1):
+            response = self.post(f"{self.create_url}/{sid}/messages", text="", attachmentRefs=[link["id"]])
+        self.assertEqual(response.status_code, 400, response.content)
+        self.assertEqual(response.json(), {"error": "invalid_attachment_refs"})
+        self.assertFalse(AgentRun.objects.exists())
+
+    def test_session_asset_alias_is_declared_in_the_browser_contract(self):
+        schema = api.get_openapi_schema()["components"]["schemas"]["SessionAssetResponse"]
+        self.assertIn("materialInputRef", schema["required"])
+        self.assertEqual({item["type"] for item in schema["properties"]["materialInputRef"]["anyOf"]},
+                         {"string", "null"})
+
     def test_new_session_image_only_replays_the_receipt(self):
         def send():
             return self.client.post(self.submit_url, {
@@ -160,8 +205,13 @@ class SupplementAttachmentTests(TestCase):
         )
         result, _ = self.f.tool("read_material", {"input_ref": self.refs[1]}, save=True)
         self.assertEqual(result["items"][0]["content"], "the lighthouse")
+        search, _ = self.f.tool("search_materials", {"input_refs": [self.refs[1]], "query": "lighthouse"})
+        self.assertEqual(search["effectiveScope"], {"selection": "explicit", "sources": ["attached"]})
+        excluded = self.f.attach(self.f.note).pk
         with self.assertRaises(KnowledgeError):
-            self.f.tool("read_material", {"input_ref": self.f.attach(self.f.note).pk})
+            self.f.tool("search_materials", {"input_refs": [excluded], "query": "lighthouse"})
+        with self.assertRaises(KnowledgeError):
+            self.f.tool("read_material", {"input_ref": excluded})
 
     def test_changed_body_and_revoked_ownership_reject_reads(self):
         _, memo = self.admit()

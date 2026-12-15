@@ -1,21 +1,13 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { readFileSync } from "node:fs";
-import { createInstance } from "i18next";
 import { formatWorkDuration } from "../../src/chat/workDuration.ts";
 import { groupTranscriptTurns, shouldLoadEarlier, shouldReleaseLoadedHistory } from "../../src/chat/transcriptTurns.ts";
 
-test("work duration is localized and never pads or prints zero units", async () => {
-  const i18n = createInstance();
-  const resources = Object.fromEntries(["en", "zh-CN"].map((language) => [language, {
-    translation: JSON.parse(readFileSync(new URL(`../../src/locales/${language}.json`, import.meta.url), "utf8")),
-  }]));
-  await i18n.init({ resources, lng: "zh-CN", keySeparator: false });
-  assert.equal(formatWorkDuration(0, i18n.t.bind(i18n)), "");
-  assert.equal(formatWorkDuration(80_000, i18n.t.bind(i18n)), "1分 20秒");
-  assert.equal(formatWorkDuration(3_601_000, i18n.t.bind(i18n)), "1时 1秒");
-  await i18n.changeLanguage("en");
-  assert.equal(formatWorkDuration(80_000, i18n.t.bind(i18n)), "1m 20s");
+test("elapsed time uses compact English units, skipping zero units and partial seconds", () => {
+  for (const [ms, expected] of [[-12, ""], [0, ""], [999, ""], [3_999, "3s"], [65_000, "1m 5s"],
+    [600_000, "10m"], [3_601_000, "1h 1s"], [5_025_000, "1h 23m 45s"]]) {
+    assert.equal(formatWorkDuration(ms), expected);
+  }
 });
 
 test("only a new user message starts a work period; supplements stay in its process", () => {

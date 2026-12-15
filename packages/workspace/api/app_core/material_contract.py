@@ -27,6 +27,7 @@ class BoundInput:
     owner: object
     input_identity: dict
     representation_id: str
+    is_attachment: bool = False
 
 
 def sha256_bytes(value: bytes) -> str:

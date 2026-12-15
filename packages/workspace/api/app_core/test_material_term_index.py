@@ -37,6 +37,31 @@ class MaterialTermIndexTests(TestCase):
         call_command("backfill_material_terms", representation_ids=[self.rep], stdout=output, stderr=StringIO())
         return output.getvalue()
 
+    @override_settings(MATERIAL_BM25_ENABLED=False)
+    def test_initialization_skips_disabled_index_then_rebuilds_legacy_and_missing_terms(self):
+        self.publish()
+        legacy = published_segment(ProcessingSpecification, DerivedRepresentation, KnowledgeSegment)
+        DerivedRepresentation.objects.filter(pk=self.rep).update(searchChunkedAt=None)
+        call_command("initialize_material_search", stdout=StringIO())
+        self.assertFalse(KnowledgeSegmentTerms.objects.exists())
+        self.assertIsNone(DerivedRepresentation.objects.get(pk=self.rep).searchChunkedAt)
+
+        with override_settings(MATERIAL_BM25_ENABLED=True):
+            call_command("initialize_material_search", stdout=StringIO())
+            self.assertIsNotNone(DerivedRepresentation.objects.get(pk=self.rep).searchChunkedAt)
+            self.assertEqual(KnowledgeSegmentTerms.objects.get(segment=legacy).frequencies["abc"], 2)
+            rows = set(KnowledgeSegmentTerms.objects.filter(version=INDEX_VERSION).values_list("pk", flat=True))
+            self.assertEqual(len(rows), 2)
+            call_command("initialize_material_search", stdout=StringIO())
+            self.assertSetEqual(set(KnowledgeSegmentTerms.objects.values_list("pk", flat=True)), rows)
+
+    @override_settings(MATERIAL_BM25_ENABLED=True)
+    def test_initialization_stops_on_changed_material(self):
+        self.publish()
+        KnowledgeSegment.objects.update(boundedText="changed")
+        with self.assertRaisesRegex(CommandError, "material_segment_digest_mismatch"):
+            call_command("initialize_material_search", stdout=StringIO(), stderr=StringIO())
+
     @override_settings(MATERIAL_BM25_ENABLED=True)
     def test_commit_replay_and_cascade(self):
         self.publish()

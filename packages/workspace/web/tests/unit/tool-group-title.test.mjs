@@ -101,12 +101,11 @@ test("completed activity counts distinct files only from matching successful fil
     fact("material", "read_material", { path: "material.md", totalLines: 10 }),
     fact("mismatch", "read", { callId: "other-call", path: "unrelated.md", totalLines: 10 }),
   ];
-  const t = (key, options) => {
-    const locale = locales.en;
-    return options?.count === undefined ? locale[key]
-      : locale[`${key}_${options.count === 1 ? "one" : "other"}`].replace("{{count}}", String(options.count));
-  };
-  assert.equal(formatCompletedActivity(entries, t), "Read 2 files, edited 1 file, 4 tool calls, 1 tool call failed");
+  assert.equal(formatCompletedActivity(entries), "Read 2 files, edited 1 file, read materials, 3 tool calls, 1 tool call failed");
+  assert.equal(formatCompletedActivity([
+    fact("find", "glob"), fact("query", "grep"), fact("again", "grep"), fact("search", "search_materials"),
+    fact("web", "web_search"), fact("stop", "read", {}, "interrupted"),
+  ]), "Searched for files, searched code, searched materials, searched the web, 1 tool call interrupted");
 });
 
 test("the header icon follows the first category in display order", () => {

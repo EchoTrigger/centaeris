@@ -11,7 +11,7 @@ import type { TranscriptBlock } from "../../src/chat/transcriptContract";
 import { createTranscriptViewStore } from "../../src/chat/transcriptViewStore";
 
 vi.mock("../../src/chat/MarkdownContent", () => ({ MarkdownContent: ({ text }: { text: string }) => <p>{text}</p> }));
-vi.mock("../../src/chat/useTranscriptTurnMetadata", () => ({ useTranscriptTurnMetadata: () => new Map() }));
+vi.mock("../../src/chat/useTranscriptTurnMetadata", () => ({ useTranscriptTurnMetadata: () => ({ times: new Map() }) }));
 
 beforeEach(async () => {
   configureApi({ apiBaseUrl: "https://example.test" });

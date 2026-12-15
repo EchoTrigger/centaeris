@@ -1,3 +1,4 @@
+import { sha256Hex as digest } from "../upload.ts";
 import { ApiError, apiJson } from "../api.ts";
 import type { ActiveTranscriptAgentRun, createWorkspaceTranscriptTransport } from "./transcriptTransport.ts";
 import type { TranscriptViewStore } from "./transcriptViewStore.ts";
@@ -20,10 +21,6 @@ function canonical(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(canonical);
   if (value && typeof value === "object") return Object.fromEntries(Object.entries(value).filter(([, item]) => item !== undefined).sort(([left], [right]) => left.localeCompare(right)).map(([key, item]) => [key, canonical(item)]));
   return value;
-}
-
-async function digest(bytes: ArrayBuffer): Promise<string> {
-  return Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", bytes)), (byte) => byte.toString(16).padStart(2, "0")).join("");
 }
 
 function receipt(value: unknown, command: Command, operationId: string): Receipt {

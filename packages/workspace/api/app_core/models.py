@@ -650,6 +650,35 @@ class WorkspaceModelDefaults(models.Model):
     titleThinkingMode = models.CharField(max_length=64, default="low", blank=True)
 
 
+class WorkspaceMaterialRanking(models.Model):
+    workspace = models.OneToOneField("Workspace", on_delete=models.CASCADE)
+    enabled = models.BooleanField(default=False)
+    providerId = models.CharField(max_length=128, blank=True, default="")
+    model = models.CharField(max_length=256, blank=True, default="")
+    credentialProvider = models.ForeignKey("ModelProvider", null=True, blank=True, on_delete=models.PROTECT)
+    encryptedSecret = models.TextField(blank=True, default="")
+    revision = models.PositiveBigIntegerField(default=1)
+    updatedAt = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        constraints = [
+            models.CheckConstraint(
+                name="material_ranking_revision_positive",
+                condition=models.Q(revision__gt=0),
+            ),
+            models.CheckConstraint(
+                name="material_ranking_credential_source",
+                condition=(
+                    models.Q(enabled=False, providerId="", model="", credentialProvider__isnull=True, encryptedSecret="")
+                    | (~models.Q(providerId="") & ~models.Q(model="") & (
+                        models.Q(credentialProvider__isnull=False, encryptedSecret="")
+                        | (models.Q(credentialProvider__isnull=True) & ~models.Q(encryptedSecret=""))
+                    ))
+                ),
+            ),
+        ]
+
+
 class SessionTitleJob(models.Model):
     session = models.OneToOneField("Session", on_delete=models.CASCADE)
     firstRun = models.ForeignKey("AgentRun", on_delete=models.CASCADE)

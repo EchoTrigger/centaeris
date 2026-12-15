@@ -97,7 +97,7 @@ x-api-environment: &api-environment
   PLUGIN_CATALOG_ROOT: *plugin-root
   REDIS_URL: *redis-url
   MATERIAL_BROKER_URL: *material-broker-url
-  MATERIAL_BM25_ENABLED: ${MATERIAL_BM25_ENABLED-0}
+  MATERIAL_BM25_ENABLED: ${MATERIAL_BM25_ENABLED-1}
 
 services:
   postgres:
@@ -348,6 +348,7 @@ services:
       <<: [*api-environment, *artifact-storage-environment]
       BOOTSTRAP_SUPERADMIN_EMAIL: ${BOOTSTRAP_SUPERADMIN_EMAIL}
       BOOTSTRAP_SUPERADMIN_PASSWORD: ${BOOTSTRAP_SUPERADMIN_PASSWORD}
+      MATERIAL_RERANK_CONFIG: ${MATERIAL_RERANK_CONFIG:-}
       POSTGRES_APPLICATION_NAME: centaeris-api-init
     depends_on:
       rustfs:
@@ -375,7 +376,6 @@ services:
     environment:
       <<: [*api-environment, *artifact-storage-environment, *workspace-directory-environment]
       API_POSTGRES_POOL_MAX_SIZE: ${API_POSTGRES_POOL_MAX_SIZE:-10}
-      MATERIAL_RERANK_CONFIG: ${MATERIAL_RERANK_CONFIG:-}
       CENTAERIS_SOURCE_REVISION: ${CENTAERIS_SOURCE_REVISION:?Use scripts/workspace/build.py to set the checkout SHA}
       MALLOC_ARENA_MAX: "${API_MALLOC_ARENA_MAX-8}"
     logging:

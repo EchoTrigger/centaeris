@@ -753,6 +753,7 @@ impl ToolLayer {
         layer.register(Arc::new(BashToolHandler::new()));
         layer.register(Arc::new(WriteToolHandler));
         layer.register(Arc::new(EditToolHandler));
+        layer.register(Arc::new(super::task_plan::UpdatePlanHandler));
         layer
     }
 

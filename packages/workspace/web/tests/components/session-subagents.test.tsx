@@ -130,7 +130,7 @@ test("opening an Agent tag shows a read-only conversation tab with every tool ro
   expect(within(tabpanel).queryByRole("combobox")).toBeNull();
   expect(fetcher.mock.calls[0][0]).toBe("https://example.test/api/sessions/session/subagents/subagent.run%3Adetail");
   expect(within(tabpanel).getByText("Task detail")).toBeTruthy();
-  await userEvent.click(within(tabpanel).getByRole("button", { name: /^workProgress.worked/ }));
+  await userEvent.click(within(tabpanel).getByRole("button", { name: /^Worked/ }));
   expect(within(tabpanel).getByText("Checking the file")).toBeTruthy();
   expect(within(tabpanel).getByText("Verifying")).toBeTruthy();
   await userEvent.click(within(tabpanel).getByText("sessionSubagent.taskContext"));
@@ -185,7 +185,7 @@ test("malformed model arguments remain inspectable without hiding other tools or
   ] }))));
   render(<SessionSubagentPreview sessionId="session" agent={agent} revision="0" />);
   await waitFor(() => expect(screen.getByText("The remaining answer is readable")).toBeTruthy());
-  const process = screen.getByRole("button", { name: /^workProgress.worked/ });
+  const process = screen.getByRole("button", { name: /^Worked/ });
   await userEvent.click(process);
   expect(screen.getByText("transcriptTool.status.failed")).toBeTruthy();
   expect(screen.getByText("transcriptTool.status.unconfirmed")).toBeTruthy();

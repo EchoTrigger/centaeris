@@ -9,12 +9,12 @@ const RESET_POLICIES = ["never", "onReopen", "after10Minutes", "after15Minutes",
 
 function ResetPolicyField({ value, onChange, disabled, label }) {
   const { t } = useTranslation();
-  return <label className="field">
+  return <div className="field">
     {t("developer.resetPolicy")}
-    <select aria-label={label} value={value} onChange={event => onChange(event.target.value)} disabled={disabled}>
+    <select aria-label={label ?? t("developer.resetPolicy")} value={value} onChange={event => onChange(event.target.value)} disabled={disabled}>
       {RESET_POLICIES.map(policy => <option key={policy} value={policy}>{t("developer.resetPolicy." + policy)}</option>)}
     </select>
-  </label>;
+  </div>;
 }
 
 function focusNewInput(element) {
@@ -103,12 +103,12 @@ function CredentialScopes({ workspacePath, pluginNames, setPlugins, sourceObject
       {sources.failed ? <CatalogError message="developer.sourcesLoadFailed" onRetry={sources.retry} />
         : !readySources ? <p role="status">{t("agentChat.loading")}</p>
         : readySources.length ? <>
-          <label className="field">{t("developer.source")}
-            <select value={sourceId} onChange={event => setSource(event.target.value)}>
+          <div className="field">{t("developer.source")}
+            <select aria-label={t("developer.source")} value={sourceId} onChange={event => setSource(event.target.value)}>
               <option value="">{t("developer.chooseSource")}</option>
               {readySources.map(source => <option key={source.id} value={source.id}>{source.name}</option>)}
             </select>
-          </label>
+          </div>
           {sourceId ? <SourceFiles key={sourceId} workspacePath={workspacePath} sourceId={sourceId}
             selected={sourceObjectRefs} onToggle={id => setSourceObjects(values => toggleSelection(values, id))} /> : null}
           <p>{t("developer.filesSelected", { count: sourceObjectRefs.length })}{" "}
@@ -139,15 +139,15 @@ function CredentialForm({ workspaceId, workspacePath, busy, onCreate, onClose })
       <label className="field">{t("developer.credentialName")}
         <input ref={focusNewInput} required maxLength={120} value={name} onChange={event => setName(event.target.value)} />
       </label>
-      <label className="field">{t("developer.model")}
-        <select required value={validModel ? modelConfigRef : ""} disabled={!models.items?.length}
+      <div className="field">{t("developer.model")}
+        <select aria-label={t("developer.model")} required value={validModel ? modelConfigRef : ""} disabled={!models.items?.length}
           onChange={event => setModel(event.target.value)}>
           <option value="">{t("developer.chooseModel")}</option>
           {models.items?.map(model => <option key={model.id} value={model.id}>
             {model.providerDisplayName ? model.providerDisplayName + " / " : ""}{model.displayName}
           </option>)}
         </select>
-      </label>
+      </div>
       {models.failed ? <CatalogError message="developer.modelsLoadFailed" onRetry={models.retry} />
         : !models.items ? <p role="status">{t("agentChat.loading")}</p>
         : models.items.length === 0 ? <p>{t("developer.noModels")}</p> : null}

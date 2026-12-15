@@ -248,6 +248,28 @@ impl TranscriptBlockV1 {
             {
                 return Err("invalid transcript presentation facts".into());
             }
+            if let Some(operation) = &presentation.operation {
+                if let Some(plan) = operation.get("taskPlan") {
+                    let TranscriptBlockBodyV1::Tool {
+                        call_id,
+                        tool_name,
+                        status: TranscriptBlockStatusV1::Completed,
+                        ..
+                    } = &self.body
+                    else {
+                        return Err("task plan requires a completed tool".into());
+                    };
+                    if tool_name != crate::tool::task_plan::TOOL_NAME
+                        || presentation.source_type != "tool_result"
+                        || operation["callId"].as_str() != Some(call_id.as_str())
+                        || operation["toolName"].as_str() != Some(tool_name.as_str())
+                        || operation["resultState"] != "successWithOutput"
+                    {
+                        return Err("transcript task plan receipt mismatch".into());
+                    }
+                    crate::tool::task_plan::TaskPlan::parse(&plan.to_string())?;
+                }
+            }
             if serde_json::to_vec(presentation)
                 .map_err(|e| e.to_string())?
                 .len()

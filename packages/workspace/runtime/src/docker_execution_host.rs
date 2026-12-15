@@ -1358,7 +1358,7 @@ impl DockerExecutionHostRunner {
                 ProtectionTrigger::TerminalCommit,
                 &lease.job_id,
             )? {
-                SnapshotCaptureResult::Snapshot(artifact) => artifact,
+                SnapshotCaptureResult::Snapshot(artifact) => *artifact,
                 SnapshotCaptureResult::Unchanged(_) => {
                     self.require_workspace_capacity(
                         frozen.expanded_size_bytes,
@@ -1728,7 +1728,7 @@ impl DockerExecutionHostRunner {
                 artifact,
                 lease,
                 checkpoint_id,
-            } => (artifact, lease, checkpoint_id),
+            } => (*artifact, lease, checkpoint_id),
             PreparedRecoveryContent::Unchanged {
                 snapshot,
                 checkpoint_id,
@@ -3899,7 +3899,7 @@ enum PreparedRecoveryContent {
         output_consumers: Vec<String>,
     },
     Upload {
-        artifact: ImmutableWorkspaceSnapshot,
+        artifact: Box<ImmutableWorkspaceSnapshot>,
         lease: SessionWorkspaceLease,
         checkpoint_id: String,
     },
@@ -5629,7 +5629,7 @@ mod tests {
                         frame.len() as u64,
                     )?;
                     Ok(PreparedRecoveryContent::Upload {
-                        artifact,
+                        artifact: Box::new(artifact),
                         lease: SessionWorkspaceLease {
                             job_id: "job".into(),
                             lease_owner: "owner".into(),
@@ -5671,11 +5671,11 @@ mod tests {
                     |_| Ok(0),
                     |_| {
                         Ok(PreparedRecoveryContent::Upload {
-                            artifact: portable_snapshot::capture_ordered(
+                            artifact: Box::new(portable_snapshot::capture_ordered(
                                 &mut Cursor::new(&frame),
                                 4096,
                                 WorkspaceProtection::new(),
-                            )?,
+                            )?),
                             lease: SessionWorkspaceLease {
                                 job_id: "job".into(),
                                 lease_owner: "owner".into(),

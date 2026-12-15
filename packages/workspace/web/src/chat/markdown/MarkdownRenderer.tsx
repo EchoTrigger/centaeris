@@ -1,6 +1,6 @@
 import { VisualMarkdown } from "@centaeris/visuals";
 import { renderTranscriptVisual } from "@centaeris/ui/visualizations";
-import { createElement, Fragment, memo, useId, type ReactNode } from "react";
+import { createElement, Fragment, memo, useId, useState, type ReactNode } from "react";
 import type { Nodes } from "mdast";
 import { useTranslation } from "../../i18n";
 import { HighlightedTranscriptText } from "../TranscriptSearchHighlight";
@@ -15,6 +15,19 @@ type Context = { document: MarkdownDocument; streaming: boolean; allowVisuals: b
 const text = (value: string) => <HighlightedTranscriptText text={value} />;
 const key = (node: Nodes, index: number) => `${node.type}:${node.position?.start.offset ?? index}`;
 
+// A live update may extend a text node or reparse it as new Markdown. Keep
+// keys stable for recent appends, coalescing older text into one plain run.
+const StreamingText = memo(function StreamingText({ value }: { value: string }) {
+  const [last, setLast] = useState({ value, starts: [0] });
+  let starts = last.starts;
+  if (last.value !== value) {
+    starts = value.startsWith(last.value) ? [...starts.slice(-15), last.value.length] : [];
+    setLast({ value, starts });
+  }
+  return <>{value.slice(0, starts[0])}{starts.map((start, index) =>
+    <span className="markdownAppend" key={start}>{value.slice(start, starts[index + 1])}</span>)}</>;
+});
+
 function children(nodes: readonly Nodes[], context: Context, topLevel = false): ReactNode {
   return nodes.map((node, index) => <Fragment key={key(node, index)}>{renderNode(node, context, topLevel)}</Fragment>);
 }
@@ -28,7 +41,7 @@ function renderNode(node: Nodes, context: Context, topLevel: boolean): ReactNode
   const { document, streaming } = context;
   switch (node.type) {
     case "root": return children(node.children, context, true);
-    case "text": return text(node.value);
+    case "text": return streaming ? <StreamingText value={node.value} /> : text(node.value);
     case "paragraph": return <p>{children(node.children, context)}</p>;
     case "heading": return createElement(`h${node.depth}`, {}, children(node.children, context));
     case "emphasis": return <em>{children(node.children, context)}</em>;

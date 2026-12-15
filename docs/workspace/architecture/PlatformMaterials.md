@@ -122,35 +122,32 @@ image's representation identity or rewrite the original material.
 
 Implicit search uses current authorized owners, generations, content hashes
 and processing specifications. Each delivered hit is rebound to current
-permissions. By default, PostgreSQL 18 uses pg_bigm and GIN to find literal
-terms and the full case-folded query. Results use occurrence counts, with a
-bonus of two for a full-query match.
+permissions.
 
-**Optional BM25 relevance ranking**
+**BM25 relevance ranking**
 
-With `MATERIAL_BM25_ENABLED=1`, relevance search uses the shared Jieba token
-stream. The index preserves repeated terms in each segment. The query applies
-the existing short-query, identifier and number rules and counts each query
-term once. Document frequency and mean length use **all searchable segments
+Relevance search defaults to BM25. The index and the query use the same
+Jieba token stream. The index preserves repeated terms in each segment.
+The query applies the existing short-query, identifier, and number rules.
+It counts each query term once. Document frequency and mean length use **all searchable segments
 in the authorized scope**, including segments outside the returned page.
-BM25 uses k1 = 1.2 and b = 0.75 and retains the full-query bonus. The tool
-returns the resulting score in billionths. Scores only order hits within a
-search. The recent sort continues to use the literal search path.
+BM25 uses k1 = 1.2 and b = 0.75. A full-query match adds two points.
+The tool returns the resulting score in billionths. Scores only order hits
+within a search.
+
+The recent sort always uses literal search. Setting `MATERIAL_BM25_ENABLED=0`
+also selects literal search for relevance. PostgreSQL 18 uses pg_bigm and
+GIN to find literal terms and the full case-folded query. Literal ranking
+counts occurrences and adds two points for a full-query match.
 
 A signed cursor binds the scoring version and the visible segment set.
 Refresh a search after the ranking mode, index generation or scope changes.
 A missing term index or a mismatched segment digest produces
 `material_search_index_unavailable`. No partial ranking is returned.
 
-Before enabling BM25, apply the schema migration and finish any legacy
-`reindex_material_search` work. Run `backfill_material_terms` with the same
-dictionary and runtime as the API. Both commands accept `--limit` and repeated
-`--representation-id` options. For a complete rollout, pause publication
-during the final unrestricted backfill, check for zero failed and remaining
-representations, switch all readers and writers together, then resume
-publication. New segments and their frequencies are published in one
-transaction. Disabling the setting restores literal relevance ranking.
-Backfill again before re-enabling after new material or a dictionary change.
+When BM25 is enabled, the material worker publishes new segments and their
+term frequencies in one transaction. See [material index initialization](../operations/Deployment.md#material-search-index)
+for existing data and dictionary changes.
 
 **Optional passage reranking**
 
@@ -164,6 +161,12 @@ The API sends the query and up to 50 authorized excerpts. Each excerpt
 contains up to 900 UTF-8 bytes of indexed text. The request uses temporary
 ordinal references. It omits owner, file, Run and citation metadata. Review the
 provider's data handling terms before enabling it for a Workspace.
+
+Each material provider can run two `search_materials` calls at once, with
+or without reranking. It opens a second MCP connection only when searches
+overlap. Waiting for a connection counts toward the 30-second tool timeout.
+Each search gets its own credential, call ID and evidence receipt when it
+returns citable hits. Other material tools run serially.
 
 Only a bound `search_materials` relevance call can request scores. The API
 checks the signed Run, tool call, execution lease, provider and candidate set

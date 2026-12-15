@@ -5645,7 +5645,7 @@ class RuntimeJobProjectionTests(TestCase):
             )
 
 
-class WorkspaceAssetAcceptanceTests(TestCase):
+class WorkspaceAssetFixture:
     def setUp(self):
         self.admin = User.objects.create_user(
             username="admin@example.com",
@@ -5734,6 +5734,8 @@ class WorkspaceAssetAcceptanceTests(TestCase):
             **captured_input_fields(self.allowedObject),
         )
 
+
+class WorkspaceAssetAcceptanceTests(WorkspaceAssetFixture, TestCase):
     def test_knowledge_processor_device_identity_is_exact(self):
         specification = {
             "schema": "knowledge.processing_specification.v1",
@@ -8166,6 +8168,11 @@ class WorkspaceAssetAcceptanceTests(TestCase):
         with self.assertRaises(CredentialRejected):
             verify_credential(token)
 
+
+class WorkspaceMaterialTransportTests(WorkspaceAssetFixture, TransactionTestCase):
+    serialized_rollback = True
+
+    # The MCP search worker uses a separate connection and must see committed fixtures.
     def test_platform_commit_read_and_search_use_one_derived_representation(self):
         link = self.prepare_allowed_source_input(b"policy source")
         agent_run = AgentRun.objects.create(

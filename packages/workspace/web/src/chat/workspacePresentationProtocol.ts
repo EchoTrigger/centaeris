@@ -10,6 +10,15 @@ export type PresentationOperation = Readonly<{
   resultState: string | null; operations: readonly Record<string, unknown>[]; previewTruncated: boolean; sourceEventId: string;
 }>;
 type Common = PresentationIdentity & Readonly<{ schema: 'workspace.presentation.v1' }>;
+
+export function isPresentationOperation(detail: unknown): detail is PresentationOperation {
+  return isRecord(detail) && hasExactFields(detail, ['kind', 'callId', 'toolName', 'normalizedInput', 'resultState', 'operations', 'previewTruncated', 'sourceEventId'])
+    && (detail.kind === 'call' || detail.kind === 'result') && typeof detail.callId === 'string' && Boolean(detail.callId)
+    && typeof detail.toolName === 'string' && Boolean(detail.toolName) && typeof detail.sourceEventId === 'string' && Boolean(detail.sourceEventId)
+    && (detail.normalizedInput === null || isRecord(detail.normalizedInput))
+    && (detail.resultState === null || typeof detail.resultState === 'string')
+    && Array.isArray(detail.operations) && detail.operations.every(isRecord) && typeof detail.previewTruncated === 'boolean';
+}
 export type PresentationViewRevision = Common & Readonly<{ kind: 'viewRevision'; contextRevision: string; historyRevision: string; workRevision: string; subagentsRevision: string }>;
 export type PresentationCheckpoint = Common & Readonly<{ kind: 'checkpoint'; projectionGeneration: string | null; sourceHighWater: string; agentRun: PresentationAgentRun | null }>;
 export type PresentationActivity = Common & Readonly<{ kind: 'activity'; agentRunId: string; sourceHighWater: string; activity: 'thinking' | 'working' | 'waitingInput' | 'retrying' | 'preserving' | null }>;
@@ -135,12 +144,7 @@ export function validatePresentationFrame(value: unknown, identity: Presentation
     }
     case 'operation': {
       const detail = value.detail;
-      if (!isRecord(detail) || !hasExactFields(detail, ['kind', 'callId', 'toolName', 'normalizedInput', 'resultState', 'operations', 'previewTruncated', 'sourceEventId'])
-        || !['call', 'result'].includes(String(detail.kind)) || typeof detail.callId !== 'string' || !detail.callId
-        || typeof detail.toolName !== 'string' || !detail.toolName || typeof detail.sourceEventId !== 'string' || !detail.sourceEventId
-        || (detail.normalizedInput !== null && !isRecord(detail.normalizedInput))
-        || (detail.resultState !== null && typeof detail.resultState !== 'string')
-        || !Array.isArray(detail.operations) || !detail.operations.every(isRecord) || typeof detail.previewTruncated !== 'boolean'
+      if (!isPresentationOperation(detail)
         || new TextEncoder().encode(JSON.stringify(detail)).byteLength > 512 * 1024) invalid('invalid presentation operation');
       break;
     }
