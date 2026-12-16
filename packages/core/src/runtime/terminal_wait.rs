@@ -26,9 +26,46 @@ pub fn abandon_terminal_runtime_job_wait(
     if wait.agent_run_id != agent_run_id || wait.turn_id != checkpoint.turn_id {
         return Err("terminal wait owner identity mismatch".into());
     }
+    abandonment(checkpoint, agent_run_id, wait.continuation_id, at_ms)
+}
+
+/// The host supplies the durable terminal owner's identity, never the incoming run's.
+/// An unpublished question has no Session tool call to answer or replay.
+pub fn abandon_terminal_question_wait(
+    checkpoint: CheckpointRecord,
+    session_id: &str,
+    terminating_run: Option<&str>,
+    terminal_owner: impl FnOnce(&str) -> Result<(String, i64), String>,
+) -> Result<Option<ConsumeWaitCheckpointRequest>, String> {
+    let wait: super::question::QuestionCheckpoint = serde_json::from_str(&checkpoint.payload_json)
+        .map_err(|error| format!("decode terminal question wait failed: {error}"))?;
+    if terminating_run.is_some_and(|run| run != wait.agent_run_id) {
+        return Ok(None);
+    }
+    wait.validate()?;
+    let (authorization_digest, at_ms) = terminal_owner(&wait.agent_run_id)?;
+    if checkpoint.kind != CheckpointKindV1::Wait
+        || checkpoint.status != "paused_question"
+        || checkpoint.done_reason.as_deref() != Some("question")
+        || checkpoint.session_id != session_id
+        || checkpoint.checkpoint_id != format!("checkpoint:{}", wait.continuation_id)
+        || wait.turn_id != checkpoint.turn_id
+        || wait.authorization_digest != authorization_digest
+    {
+        return Err("terminal question owner identity mismatch".into());
+    }
+    abandonment(checkpoint, &wait.agent_run_id, wait.continuation_id, at_ms).map(Some)
+}
+
+fn abandonment(
+    checkpoint: CheckpointRecord,
+    agent_run_id: &str,
+    continuation_id: String,
+    at_ms: i64,
+) -> Result<ConsumeWaitCheckpointRequest, String> {
     let changed = RuntimeWaitChangedV1 {
         schema: RUNTIME_WAIT_CHANGED_SCHEMA_V1.into(),
-        continuation_id: wait.continuation_id.clone(),
+        continuation_id,
         agent_run_id: agent_run_id.into(),
         status: RuntimeWaitStatusV1::Abandoned,
         transition_reason: "agent_run_terminal".into(),
@@ -36,8 +73,8 @@ pub fn abandon_terminal_runtime_job_wait(
     };
     changed.validate()?;
     let event = RuntimeEvent {
-        event_id: format!("runtime_wait:{}:abandoned", wait.continuation_id),
-        session_id: session_id.into(),
+        event_id: format!("runtime_wait:{}:abandoned", changed.continuation_id),
+        session_id: checkpoint.session_id.clone(),
         task_id: Some(checkpoint.turn_id.clone()),
         event_type: RUNTIME_WAIT_CHANGED_SCHEMA_V1.into(),
         at_ms,

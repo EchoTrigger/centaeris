@@ -1581,6 +1581,11 @@ impl DockerExecutionHostRunner {
         previous: &RecoveryWorkspaceSnapshotV1,
         input_upper_bound_bytes: u64,
     ) -> Result<Option<RecoveryWorkspaceSnapshotV1>, String> {
+        // Retained tasks can still write. The live workspace remains authoritative
+        // while the durable question waits, just as at model request boundaries.
+        if self.keeps_instance() {
+            return Ok(None);
+        }
         let Some(prepared) = self.prepare_recovery_workspace(
             lease,
             checkpoint_id,
@@ -4569,6 +4574,17 @@ mod tests {
                 .unwrap(),
             SessionWorkspaceResolution::RetainedLive
         );
+        let previous = RecoveryWorkspaceSnapshotV1 {
+            object_ref: None,
+            snapshot_sha256: String::new(),
+            snapshot_size_bytes: 0,
+            expanded_size_bytes: 0,
+            file_count: 0,
+        };
+        assert!(runner
+            .stage_recovery_workspace(&lease, "wait", &previous, 0)
+            .unwrap()
+            .is_none());
         assert_eq!(
             runner
                 .capture_sealed_recovery_workspace_with_observer::<()>(
