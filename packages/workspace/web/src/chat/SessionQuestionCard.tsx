@@ -5,8 +5,9 @@ import { useTranslation } from "../i18n";
 export type SessionQuestion = Readonly<{ question: string; options: readonly string[] }>;
 export type SessionQuestionAnswer = Readonly<{ action: "answer"; answer: string } | { action: "skip" }>;
 
-export function SessionQuestionCard({ question, onAnswer }: Readonly<{
+export function SessionQuestionCard({ question, stopping = false, onAnswer }: Readonly<{
   question: SessionQuestion;
+  stopping?: boolean;
   onAnswer(answer: SessionQuestionAnswer): Promise<void>;
 }>) {
   const { t } = useTranslation();
@@ -18,8 +19,9 @@ export function SessionQuestionCard({ question, onAnswer }: Readonly<{
   const submitting = useRef(false);
   const answerFor = (index: number | null) => [index === null ? "" : `${index + 1}. ${question.options[index]}`, text.trim()].filter(Boolean).join("\n\n");
   const answer = answerFor(selected);
+  const disabled = sending || stopping;
   async function submit(value: SessionQuestionAnswer) {
-    if (submitting.current) return;
+    if (submitting.current || stopping) return;
     submitting.current = true;
     setSending(true);
     setError("");
@@ -39,7 +41,7 @@ export function SessionQuestionCard({ question, onAnswer }: Readonly<{
     <p className="sessionQuestionHeading">{question.question}</p>
     <div className="sessionQuestionOptions" aria-label={t("sessionQuestion.choose")}>
       {question.options.map((option, index) => <button type="button" className="sessionQuestionOption" key={index}
-        disabled={sending} aria-pressed={selected === index} onClick={() => {
+        disabled={disabled} aria-pressed={selected === index} onClick={() => {
           if (submitting.current) return;
           setSelected(index);
           void submit({ action: "answer", answer: answerFor(index) });
@@ -48,11 +50,11 @@ export function SessionQuestionCard({ question, onAnswer }: Readonly<{
       </button>)}
     </div>
     <div className="sessionQuestionFooter">
-      <label className="sessionQuestionFree"><Pencil aria-hidden="true" /><textarea rows={1} value={text} disabled={sending}
+      <label className="sessionQuestionFree"><Pencil aria-hidden="true" /><textarea rows={1} value={text} disabled={disabled}
         aria-label={t("sessionQuestion.answer")} placeholder={t("sessionQuestion.placeholder")} onChange={event => setText(event.target.value)} /></label>
       <div className="sessionQuestionActions">
-        <button type="button" disabled={sending} onClick={() => void submit({ action: "skip" })}>{t("sessionQuestion.skip")}</button>
-        <button type="button" className="sessionQuestionSend" disabled={sending || !answer} onClick={() => void submit({ action: "answer", answer })}>{t(sending ? "sessionQuestion.sending" : "sessionQuestion.send")}</button>
+        <button type="button" disabled={disabled} onClick={() => void submit({ action: "skip" })}>{t("sessionQuestion.skip")}</button>
+        <button type="button" className="sessionQuestionSend" disabled={disabled || !answer} onClick={() => void submit({ action: "answer", answer })}>{t(sending ? "sessionQuestion.sending" : "sessionQuestion.send")}</button>
       </div>
     </div>
     {error ? <p className="sessionQuestionError" role="alert">{error}</p> : null}

@@ -384,8 +384,14 @@ The question is either null, clearing the pending card, or exactly
 string and `options` is a string array. This frame follows the same-snapshot
 authority checkpoint and activity, has no cursor, and restores the current
 pending question after refresh. Runtime tool-call data and authorization digests
-are not exposed. Accepting a response or consuming the current wait sends null; a terminal checkpoint
-also clears the card.
+are not exposed in this frame. Accepting a response, consuming the wait or
+stopping its Run clears the card. Reconnecting restores only a live wait.
+
+If the Run ends with an unanswered question, the Session keeps the original
+tool call with its choices and a matching interrupted result (`action: "aborted"`).
+This preserves context for a later user message without reopening the prompt.
+Only the model can ask a new question. Clients cannot submit `aborted` as a
+response or answer an old question on a new Run.
 
 `POST /api/sessions/{sessionId}/agent-runs/{agentRunId}/questions/{questionId}/responses`
 accepts exactly `operationId`, `continuationId`, `action: "answer" | "skip"`, and
@@ -897,14 +903,18 @@ Both the ordinary result and `api.model.stream.v1` terminal `result` use these
 exact camelCase names; unknown result fields and non-string, non-null reasoning
 values fail. The stream emits answer `delta`, full-attempt `reasoning` snapshots
 (`schema`, `type`, `text`), and terminal `result` or `error`. Ordinary error frames
-have exactly `schema`, `type`, `reasonType`, and nullable `httpStatus`. The
+require `schema`, `type`, `reasonType`, and nullable `httpStatus`. The
 `incomplete_output_token_limit` error additionally requires `truncatedToolCalls`,
 an array of rejected call metadata (`callId`, `toolName`, `argsBytes`,
 `argsSha256`); missing identities are null and unfinished arguments are never
 included. Other failure reasons reject this field. Non-stream model failures
 return HTTP 502 with `error: model_run_failed`, `reasonType`, nullable
-`httpStatus`, and the same output-limit metadata when applicable. These envelopes
-carry sanitized failure facts, never provider response text or credentials. Runtime
+`httpStatus`, and the same output-limit metadata when applicable. Both error
+formats can include `retryAfter`, `usage` and `providerMessage`. The last field
+carries filtered display text from the provider's structured error message,
+up to 1,024 characters. The raw body, SDK exception and credentials stay out
+of the envelope. An in-band stream error has a null `httpStatus` unless an
+actual provider HTTP error status is available. Runtime
 maps these hosted failure facts to Core's model error kinds. Configuration and
 authentication failures stop immediately; transient provider failures retain
 the existing retry behavior. An explicit `length` or `max_tokens` finish becomes

@@ -63,13 +63,19 @@ type TranscriptFixtureProps = {
   store: TranscriptViewStore; pendingUserMessage: PendingTranscriptMessage | null; pendingSupplements?: readonly PendingSupplement[];
   running: boolean; activity?: string; submissionRejected?: boolean; queuedMessages?: readonly QueuedMessage[];
   queueCanSendNow: boolean; queueCanContinue: boolean; queueBusy: boolean; queueRunId: string;
+  onRetryModel?(blockId: string): void;
   onSendQueuedNow(item: QueuedMessage): void; onContinueQueued(item: QueuedMessage): void; onRemoveQueued(id: string): void;
 };
 vi.mock("../../src/chat/TranscriptBlockList", () => ({
-  TranscriptBlockList: ({ store, pendingUserMessage, pendingSupplements = [], running, activity, submissionRejected,
+  TranscriptBlockList: ({ store, pendingUserMessage, pendingSupplements = [], running, activity, submissionRejected, onRetryModel,
     queuedMessages = [], queueCanSendNow, queueCanContinue, queueBusy, queueRunId, onSendQueuedNow, onContinueQueued, onRemoveQueued }: TranscriptFixtureProps) =>
     <section aria-label="Synthetic transcript" data-running={String(running)} data-activity={activity}>
-      {store.getListSnapshot().blockIds.map(id => { const block = store.getBlockSnapshot(id); return block?.body.kind === "userText" ? <p key={id}>{block.body.content.inlineContent}</p> : block?.body.noticeType === "turn_supplement" ? <TranscriptBlockRow store={store} blockId={id} key={id} /> : null; })}
+      {store.getListSnapshot().blockIds.map((id, index, ids) => {
+        const block = store.getBlockSnapshot(id);
+        if (block?.body.kind === "userText") return <p key={id}>{block.body.content.inlineContent}</p>;
+        return block?.body.noticeType === "turn_supplement" || block?.body.noticeType === "run_boundary"
+          ? <TranscriptBlockRow store={store} blockId={id} key={id} onRetryModel={index === ids.length - 1 ? onRetryModel : undefined} /> : null;
+      })}
       {pendingUserMessage ? <p data-submission-status={pendingUserMessage.status ?? "pending"} data-completed-at={pendingUserMessage.completedAtMs}>
         {pendingUserMessage.text}
       </p> : null}
@@ -168,6 +174,36 @@ beforeEach(() => {
   });
 });
 afterEach(() => { cleanup(); fixture.subscriptions.length = 0; vi.clearAllMocks(); vi.unstubAllGlobals(); sessionStorage.clear(); localStorage.clear(); });
+
+test("retry after interruption sends only 继续 once and leaves the composer intact", async () => {
+  const user = userEvent.setup();
+  const initial = fixture.request.getMockImplementation()!;
+  const object = { id: "library-object", displayName: "draft.txt", contentType: "text/plain", sizeBytes: 0 };
+  const asset = { id: "session-link", asset: object, assetKind: "userLibraryObject", displayName: object.displayName, contentType: object.contentType };
+  fixture.request.mockImplementation(async (path, options) => {
+    if (path.endsWith("/uploads")) return { libraryObjects: [object], assets: [asset] };
+    if (path.endsWith("/assets")) return { assets: [asset] };
+    if (path.endsWith("/messages")) return receiptFor(options);
+    return initial(path, options);
+  });
+  await mountConversation(row, { ...page, sourceHighWater: "1", resumeCursors: [{ streamId: "workspace-transcript.v1", cursor: "1" }],
+    blocks: [{ blockId: "interrupted", blockRevision: "1", orderKey: { sourceSequence: "1", ordinal: 0 },
+      body: { kind: "notice", noticeType: "run_boundary", status: "completed", content: { inlineContent: "The model response was interrupted. Retry the request.", sourceRef: null } },
+      presentation: { sourceType: "agent_run_interrupted", reasonType: "provider_interrupted", agentRunId: "previous-run", observedAtMs: 1000, displayTarget: null, durationMs: null, operation: null },
+    }] });
+  const draft = screen.getByRole<HTMLTextAreaElement>("textbox", { name: "appRoute.message" });
+  await user.type(draft, "unsent");
+  await user.upload(screen.getByLabelText("appRoute.selectOneOrMoreMaterials"), new File([""], "draft.txt", { type: "text/plain" }));
+  await screen.findByText("draft.txt");
+  await user.dblClick(await screen.findByRole("button", { name: "agentChat.retry" }));
+  await waitFor(() => expect(callsFor("/messages")).toHaveLength(1));
+  const [path, options] = callsFor("/messages")[0];
+  expect(path).toBe("/api/workspaces/workspace/sessions/session/messages");
+  expect(JSON.parse(String(options?.body))).toMatchObject({ text: "继续", attachmentRefs: [], modelConfigRef: "model" });
+  expect(draft.value).toBe("unsent");
+  expect(screen.getByText("draft.txt")).toBeTruthy();
+  expect(screen.queryByRole("button", { name: "agentChat.retry" })).toBeNull();
+});
 
 test("a new Run gets the selected sources and remembers them after acceptance", async () => {
   const user = userEvent.setup();
@@ -1119,6 +1155,38 @@ test("sending immediately after opening a Session targets that Session while nav
   expect(callsFor("/messages")[0][0]).toBe("/api/workspaces/workspace/sessions/session/messages");
 });
 
+
+test("Stop blocks responses while cancelling and a late question cannot reopen the card", async () => {
+  const user = userEvent.setup();
+  const cancellation = deferred<unknown>();
+  const initial = fixture.request.getMockImplementation()!;
+  fixture.request.mockImplementation((path, options) => path.endsWith("/cancel") ? cancellation.promise : initial(path, options));
+  fixture.activeRun = { agentRunId: "original-run", status: "running", streamCursor: "0" };
+  await mountConversation();
+  await sendCheckpoint("running");
+  const subscription = fixture.subscriptions.findLast(item => item.sessionId === "session" && !item.signal.aborted)!;
+  const ask = () => act(async () => {
+    await subscription.controller.acceptWithBackpressure({ cursor: null, item: {
+      schema: "workspace.presentation.v1", workspaceId: "workspace", sessionId: "session", kind: "question",
+      agentRunId: "original-run", sourceHighWater: "0", question: {
+        questionId: "question", continuationId: "continuation", turnId: "later-turn", question: "Choose delivery", options: ["Summary", "Full"],
+      },
+    } });
+  });
+  await ask();
+  expect(screen.getByRole("button", { name: /1 Summary/ })).toHaveProperty("disabled", false);
+  await user.click(screen.getByRole("button", { name: "appRoute.stop" }));
+  expect(screen.getByRole("button", { name: /1 Summary/ })).toHaveProperty("disabled", true);
+  expect(screen.getByRole("button", { name: "sessionQuestion.skip" })).toHaveProperty("disabled", true);
+  await act(async () => cancellation.resolve({ agentRunId: "original-run", status: "running", disposition: "requested" }));
+  await ask();
+  expect(screen.queryByRole("region", { name: "Choose delivery" })).toBeNull();
+  fixture.activeRun = null;
+  await sendCheckpoint("cancelled");
+  await ask();
+  expect(screen.queryByRole("region", { name: "Choose delivery" })).toBeNull();
+  expect(callsFor("/responses")).toHaveLength(0);
+});
 
 test("restored questions from a later turn accept the original Run receipt and never leak across Session selection", async () => {
   const user = userEvent.setup();

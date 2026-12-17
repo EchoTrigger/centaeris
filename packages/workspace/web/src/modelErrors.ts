@@ -53,8 +53,40 @@ export function localizedModelError(reason: string, t: Translate): string | null
   return key ? t(key) : /^(?:model|provider|prepared_prompt)_[a-z0-9_]+$/.test(reason) ? t("modelErrors.failed") : null;
 }
 
+function isProviderFailure(reasonType?: string | null): reasonType is string {
+  return !!reasonType && !!modelErrorKey(reasonType)
+    && (reasonType.startsWith("provider_") || reasonType === "context_length_exceeded");
+}
+
+function modelHttpStatus(reasonType?: string | null, message?: string | null): string | null {
+  if (!message || !isProviderFailure(reasonType)) return null;
+  const status = /^HTTP ([45]\d{2}) · /.exec(message);
+  if (status) return status[1];
+  // HostedModelFailure::public_message carries the status in text. Never render the diagnostic itself.
+  const failure = /^(?:model request failed, status|exceeded retry limit after [1-9]\d{0,9} attempts, last status): ([45]\d{2}) [A-Za-z][A-Za-z '-]{0,63} · ([a-z_]{1,128})$/.exec(message);
+  if (failure) return failure[2] === reasonType ? failure[1] : null;
+  return /^exceeded retry limit, last status: ([45]\d{2}) [A-Za-z][A-Za-z '-]{0,63}$/.exec(message)?.[1] ?? null;
+}
+
+const transientModelFailures = new Set([
+  "provider_interrupted", "provider_response_interrupted", "provider_stream_interrupted",
+  "provider_timeout", "timeout", "provider_unreachable", "network",
+  "provider_rate_limited", "provider_busy_or_rate_limited", "provider_unavailable",
+]);
+
+export function isRetryableModelFailure(reasonType?: string | null, message?: string | null): boolean {
+  return !!reasonType && (transientModelFailures.has(reasonType)
+    || (reasonType === "provider_request_rejected" && modelHttpStatus(reasonType, message) === "408"));
+}
+
 export function modelFailureDetail(message: string | null, t: Translate, reasonType?: string | null): string {
-  return t(modelErrorKey(reasonType) ?? modelErrorKey(message) ?? "modelErrors.failed");
+  if (message && isProviderFailure(reasonType)) {
+    if (/^HTTP [45]\d{2} · \S/.test(message)) return message;
+    if (message.startsWith("Provider · ")) return message.slice("Provider · ".length);
+  }
+  const detail = t(modelErrorKey(reasonType) ?? modelErrorKey(message) ?? "modelErrors.failed");
+  const status = modelHttpStatus(reasonType, message);
+  return status ? `${detail} · HTTP ${status}` : detail;
 }
 
 export function modelErrorText(error: unknown, t: Translate): string {

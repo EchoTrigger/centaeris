@@ -38,9 +38,10 @@ fn postgres_question_response_receipt_replays_after_consumption_and_preserves_yi
             },
         )
         .unwrap();
+        let checkpoint_id = format!("checkpoint:{}", wait.continuation_id);
         store
             .save_checkpoint(CheckpointRecord {
-                checkpoint_id: "question-checkpoint".into(),
+                checkpoint_id: checkpoint_id.clone(),
                 kind: centaeris_core::runtime::contracts::CheckpointKindV1::Wait,
                 session_id: "question-session".into(),
                 turn_id: wait.turn_id.clone(),
@@ -121,8 +122,8 @@ fn postgres_question_response_receipt_replays_after_consumption_and_preserves_yi
             assert_eq!(store.get_runtime_job(job_id).unwrap().unwrap().run_at_ms, 3);
         }
         db.execute(
-            "DELETE FROM runtime.checkpoints WHERE checkpoint_id='question-checkpoint'",
-            &[],
+            "DELETE FROM runtime.checkpoints WHERE checkpoint_id=$1",
+            &[&checkpoint_id],
         )
         .unwrap();
         db.execute(

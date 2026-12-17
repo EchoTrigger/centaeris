@@ -111,7 +111,8 @@ fn advance_terminal(
             log.commit_pre_admission_cancellation(run, &control.authorization_digest, &fence)?;
         } else {
             let now = now_ms()?;
-            let mut records = vec![];
+            let mut records =
+                terminal_question_records(&log, &mut sequence, &control.authorization_digest, now)?;
             if let Some(end) =
                 end_active_execution(&mut sequence, run, "cancelled", "cancelled", false, now)?
             {

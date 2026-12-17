@@ -3382,11 +3382,13 @@ fn question_required_sets_pending_question_without_number_parsing() {
     let workspace = unique_test_dir("workspace-question-required");
     let data_root = unique_test_dir("data-question-required");
     let mut app = test_app("", workspace.clone(), data_root.clone());
+    app.session.active_agent_run_id = Some("run-1".into());
 
     apply_stream_payload(
         &mut app.session,
         &json!({
             "type": "session_event",
+            "agentRunId": "run-1",
             "event": {
                 "id": "evt-question",
                 "type": "QuestionRequired",
@@ -3434,7 +3436,7 @@ fn question_answer_request_uses_answer_text_verbatim() {
 }
 
 #[test]
-fn agent_run_terminal_preserves_pending_question() {
+fn agent_run_terminal_retires_pending_question() {
     let workspace = unique_test_dir("workspace-question-terminal");
     let data_root = unique_test_dir("data-question-terminal");
     let mut app = test_app("", workspace.clone(), data_root.clone());
@@ -3469,8 +3471,20 @@ fn agent_run_terminal_preserves_pending_question() {
 
     assert!(app.session.active_agent_run_id.is_none());
     assert!(app.session.active_agent_run_ids.is_empty());
-    assert!(app.session.pending_question.is_some());
-    assert_eq!(app.session.process_state, RuntimeDisplayState::WaitingUser);
+    assert!(app.session.pending_question.is_none());
+    assert_eq!(app.session.process_state, RuntimeDisplayState::Idle);
+    apply_stream_payload(
+        &mut app.session,
+        &json!({
+            "type": "runtime_event", "agentRunId": "agent-run-question",
+            "event": {
+                "id": "late-question", "type": "QuestionRequired", "processState": "waiting_user",
+                "payload": {"questionRequest": {"id": "q-1","question":"Again?","options":["A","B"]}}
+            }
+        }),
+    );
+    assert!(app.session.pending_question.is_none());
+    assert_eq!(app.session.process_state, RuntimeDisplayState::Idle);
     let _ = std::fs::remove_dir_all(workspace);
     let _ = std::fs::remove_dir_all(data_root);
 }

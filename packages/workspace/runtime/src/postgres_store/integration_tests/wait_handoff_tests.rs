@@ -1,5 +1,7 @@
 use super::*;
 use crate::wait_recovery::WaitHandoff;
+mod question_history_tests;
+mod question_owner_tests;
 use centaeris_core::execution::{ExecutionWorkspaceGeneration, ExecutionWorkspaceGenerationV1};
 use centaeris_core::runtime::contracts::{
     CheckpointKindV1, ProviderTokenUsageV1, RecoveryWorkspaceSnapshotV1, RuntimeAgentRunIdentityV1,
@@ -375,50 +377,20 @@ fn postgres_legacy_wait_handoff_upgrade_restores_full_history_and_sole_source_or
 #[ignore = "requires destructive dedicated Postgres test database"]
 fn postgres_question_wait_handoff_preserves_bound_snapshot_and_rejects_schema_relabeling() {
     let _guard = TEST_LOCK.lock().unwrap();
-    let fixture = fixture();
-    let mut recovery: RuntimeRecoveryCheckpointV1 =
+    let mut fixture = question_fixture();
+    let recovery: RuntimeRecoveryCheckpointV1 =
         serde_json::from_str(&fixture.checkpoint.payload_json).unwrap();
     let snapshot: SessionStateSnapshot =
         serde_json::from_str(&fixture.handoff.snapshot_json).unwrap();
-    let result = centaeris_core::model::GenerateResult {
-        content: "Question".into(),
-        tool_calls: vec![centaeris_core::model::ToolCallEnvelope {
-            id: "question-handoff-call".into(),
-            name: "request_user_input".into(),
-            args_json: serde_json::json!({"question":"Which?","options":["One","Two"]}).to_string(),
-        }],
-        reasoning_content: None,
-        continuation_reasoning_content: None,
-        input_tokens: None,
-        total_tokens: None,
-        prompt_cache_hit_tokens: None,
-        prompt_cache_miss_tokens: None,
-    };
-    let question = centaeris_core::runtime::question::QuestionCheckpoint::new(
-        &RuntimeAgentRunIdentityV1 {
-            agent_run_id: recovery.agent_run_id.clone(),
-            execution_id: recovery.execution_id.clone(),
-            authorization_digest: recovery.authorization_digest.clone(),
-        },
-        TURN,
-        &result,
-    )
-    .unwrap();
-    let mut wait = fixture.handoff.wait_checkpoint.clone();
-    wait.status = "paused_question".into();
-    wait.done_reason = Some("question".into());
-    wait.payload_json = serde_json::to_string(&question).unwrap();
-    wait.checkpoint_id = format!("checkpoint:{}", question.continuation_id);
-    let handoff = WaitHandoff::new(&recovery, wait.clone(), &snapshot).unwrap();
-    recovery.checkpoint_id = handoff.checkpoint_id().unwrap();
+    let handoff = &fixture.handoff;
     handoff.validate(&recovery).unwrap();
     handoff
-        .validate_replay(&fixture.store, &wait, &snapshot)
+        .validate_replay(&fixture.store, &handoff.wait_checkpoint, &snapshot)
         .unwrap();
     let mut wrong = handoff.clone();
     wrong.schema = "workspace.runtime_job_wait_handoff.v1".into();
     assert!(wrong.validate(&recovery).is_err());
-    let mut wrong = handoff;
+    let mut wrong = handoff.clone();
     wrong.wait_checkpoint.payload_json = serde_json::to_string(
         &RuntimeAwaitJobCheckpointV1::new(
             &RuntimeAgentRunIdentityV1 {
@@ -439,13 +411,227 @@ fn postgres_question_wait_handoff_preserves_bound_snapshot_and_rejects_schema_re
     )
     .unwrap();
     assert!(wrong.validate(&recovery).is_err());
+
+    append(&mut fixture).expect("commit question without a source job");
+    let reopened = PostgresRuntimeStore::new(&test_url()).unwrap();
+    assert_eq!(
+        reopened.load_wait_handoff(&recovery.checkpoint_id).unwrap(),
+        Some(fixture.handoff.clone())
+    );
+    append(&mut fixture).expect("replay question handoff");
+    assert_eq!(
+        count(&fixture, "SELECT COUNT(*) FROM app_core_sessionevent"),
+        9
+    );
+    assert_eq!(
+        count(&fixture, "SELECT COUNT(*) FROM runtime.runtime_job_waiters"),
+        0
+    );
+}
+
+fn fail_question_run(f: &mut Fixture) -> Result<(), String> {
+    let now = crate::now_ms()?;
+    let records = [
+        f.state.end_execution(
+            TURN,
+            "execution_wait_handoff",
+            "failed",
+            "runtime_internal_error",
+            false,
+            None,
+            vec![],
+            now,
+        )?,
+        f.state
+            .fail(TURN, "runtime_internal_error", "Request failed", now)?,
+    ];
+    f.store
+        .session_log(
+            "workspace_wait_handoff".into(),
+            SESSION.into(),
+            "wait once".into(),
+        )
+        .append_session_records_with_runtime_job_lease_blocking(RUN, &records, &f.fence)?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires exclusively owned disposable PostgreSQL"]
+fn postgres_question_failure_consumes_wait_atomically_and_replays() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut f = question_fixture();
+    let mut db = Client::connect(&test_url(), NoTls).unwrap();
+    super::question_wait_notifications::install_presentation_spy(&mut db);
+    db.batch_execute("UPDATE runtime.presentation_wait_control SET reject=true")
+        .unwrap();
+    let before = f.state.clone();
+    assert!(fail_question_run(&mut f).is_err());
+    assert_eq!(count(&f, "SELECT count(*) FROM app_core_sessionevent"), 8);
+    assert_eq!(
+        count(
+            &f,
+            "SELECT count(*) FROM runtime.checkpoints WHERE kind='wait'"
+        ),
+        1
+    );
+    db.batch_execute("UPDATE runtime.presentation_wait_control SET reject=false")
+        .unwrap();
+    f.state = before;
+    fail_question_run(&mut f).unwrap();
+    assert!(f.store.load_latest_checkpoint(SESSION).unwrap().is_none());
+    f.store
+        .repair_terminal_runtime_job_waits(SESSION, RUN)
+        .unwrap();
+    assert_eq!(count(&f,"SELECT count(*) FROM runtime.runtime_events WHERE event_type='runtime_wait_changed.v1' AND payload_json::jsonb->>'status'='abandoned'"),1);
+    assert_eq!(
+        count(&f, "SELECT count(*) FROM runtime.presentation_wait_calls"),
+        1
+    );
+    assert_eq!(count(&f, "SELECT count(*) FROM app_core_sessionevent"), 10);
+    let mut later: RuntimeRecoveryCheckpointV1 =
+        serde_json::from_str(&f.checkpoint.payload_json).unwrap();
+    later.agent_run_id = "agent_run_later".into();
+    let live = question_checkpoint(&later);
+    f.store.save_checkpoint(live.clone()).unwrap();
+    f.store
+        .repair_terminal_runtime_job_waits(SESSION, RUN)
+        .unwrap();
+    assert_eq!(f.store.load_latest_checkpoint(SESSION).unwrap(), Some(live));
+}
+
+fn admit_after_question(f: &Fixture, head: u64) -> Result<(), String> {
+    const NEXT: &str = "agent_run_next";
+    let now = crate::now_ms()?;
+    let mut state = AgentRunSessionState::new(SESSION, NEXT)?;
+    let events = state.start("turn_new", "new message", vec![], now)?;
+    let plan = centaeris_core::runtime::contracts::NewUserTurnClosurePlanV1 {
+        session_id: SESSION.into(),
+        expected_session_sequence: head,
+        trigger_agent_run_id: NEXT.into(),
+        trigger_turn_id: "turn_new".into(),
+        evidence_preconditions: vec![],
+        closures: vec![],
+    };
+    let fence = RuntimeJobLeaseFence {
+        job_id: format!("agent_run.lifecycle:{NEXT}"),
+        job_kind: "agent_run.lifecycle".into(),
+        lease_owner: "next-owner".into(),
+    };
+    let mut next_job = job(&fence.job_id, "next-admission");
+    next_job.job_kind = fence.job_kind.clone();
+    next_job.session_id = Some(SESSION.into());
+    f.store
+        .schedule_runtime_job(ScheduleRuntimeJobRequest { job: next_job })
+        .unwrap();
+    f.store.with_client(|db| db.execute("UPDATE runtime.runtime_jobs SET status='running',lease_owner=$1,lease_expires_at_ms=$2 WHERE job_id=$3",&[&fence.lease_owner,&(now+60000),&fence.job_id]).map_err(|e|e.to_string())).unwrap();
+    f.store
+        .session_log(
+            "workspace_wait_handoff".into(),
+            SESSION.into(),
+            "new message".into(),
+        )
+        .append_new_user_turn_admission_blocking(NEXT, &events, &[], &plan, &fence)?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires exclusively owned disposable PostgreSQL"]
+fn postgres_question_admission_only_recovers_verified_terminal_owner() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    for scenario in ["live", "wrong_digest", "failed"] {
+        let mut f = question_fixture();
+        let mut db = Client::connect(&test_url(), NoTls).unwrap();
+        if scenario != "live" {
+            // Restore the precise old state: a committed failed run with an outstanding wait.
+            db.execute("DELETE FROM runtime.checkpoints WHERE kind='wait'", &[])
+                .unwrap();
+            fail_question_run(&mut f).unwrap();
+            f.store
+                .save_checkpoint(f.handoff.wait_checkpoint.clone())
+                .unwrap();
+        }
+        if scenario == "wrong_digest" {
+            db.execute("UPDATE app_core_sessionevent SET payload=jsonb_set(payload,'{payload,authorizationDigest}',to_jsonb($1::text)) WHERE payload->>'type'='agent_run_execution_started'", &[&format!("sha256:{}","b".repeat(64))]).unwrap();
+        }
+        let head = if scenario == "live" { 8 } else { 10 };
+        let outcome = admit_after_question(&f, head);
+        if scenario == "failed" {
+            outcome.unwrap();
+            assert!(PostgresRuntimeStore::new(&test_url())
+                .unwrap()
+                .load_latest_checkpoint(SESSION)
+                .unwrap()
+                .is_none());
+            assert_eq!(count(&f,"SELECT count(*) FROM app_core_sessionevent WHERE payload->>'type'='user_message'"),2);
+            assert_eq!(count(&f,"SELECT count(*) FROM app_core_sessionevent WHERE payload->'payload'->>'toolName'='request_user_input'"),0);
+        } else {
+            assert!(outcome.is_err(), "{scenario}");
+            assert_eq!(
+                count(&f, "SELECT count(*) FROM app_core_sessionevent"),
+                head as i64
+            );
+            assert_eq!(
+                f.store.load_latest_checkpoint(SESSION).unwrap(),
+                Some(f.handoff.wait_checkpoint.clone())
+            );
+        }
+    }
+}
+
+fn question_checkpoint(recovery: &RuntimeRecoveryCheckpointV1) -> CheckpointRecord {
+    let result = centaeris_core::model::GenerateResult {
+        content: "Question".into(),
+        tool_calls: vec![centaeris_core::model::ToolCallEnvelope {
+            id: "question-handoff-call".into(),
+            name: "request_user_input".into(),
+            args_json: serde_json::json!({"question":"Which?\u{0000}","options":["One","Two"]})
+                .to_string(),
+        }],
+        reasoning_content: None,
+        continuation_reasoning_content: None,
+        input_tokens: None,
+        total_tokens: None,
+        prompt_cache_hit_tokens: None,
+        prompt_cache_miss_tokens: None,
+    };
+    let question = centaeris_core::runtime::question::QuestionCheckpoint::new(
+        &RuntimeAgentRunIdentityV1 {
+            agent_run_id: recovery.agent_run_id.clone(),
+            execution_id: recovery.execution_id.clone(),
+            authorization_digest: recovery.authorization_digest.clone(),
+        },
+        TURN,
+        &result,
+    )
+    .unwrap();
+    CheckpointRecord {
+        checkpoint_id: format!("checkpoint:{}", question.continuation_id),
+        kind: CheckpointKindV1::Wait,
+        session_id: SESSION.into(),
+        turn_id: TURN.into(),
+        status: "paused_question".into(),
+        done_reason: Some("question".into()),
+        updated_at_ms: recovery.created_at_ms,
+        payload_json: serde_json::to_string(&question).unwrap(),
+    }
+}
+
+enum WaitScenario {
+    Job,
+    Compaction,
+    Question,
+}
+
+fn question_fixture() -> Fixture {
+    fixture_for(WaitScenario::Question)
 }
 
 fn fixture() -> Fixture {
-    fixture_with_model_request(false)
+    fixture_for(WaitScenario::Job)
 }
 
-fn fixture_with_model_request(compaction: bool) -> Fixture {
+fn fixture_for(scenario: WaitScenario) -> Fixture {
+    let compaction = matches!(scenario, WaitScenario::Compaction);
     let url = test_url();
     reset_store(&url);
     let store = PostgresRuntimeStore::new(&url).unwrap();
@@ -607,37 +793,41 @@ fn fixture_with_model_request(compaction: bool) -> Fixture {
     state.set_committed_session_sequence(receipt.records.last().unwrap().sequence);
     assert_eq!(state.committed_session_sequence(), 8);
     assert!(!state.tool_ledger_is_checkpointed());
-    let mut source = job("source_wait_handoff", "source_wait_handoff");
-    source.job_kind = "provider.poll".into();
-    source.session_id = Some(SESSION.into());
-    store
-        .schedule_runtime_job(ScheduleRuntimeJobRequest { job: source })
+    let wait = if matches!(scenario, WaitScenario::Question) {
+        question_checkpoint(&payload)
+    } else {
+        let mut source = job("source_wait_handoff", "source_wait_handoff");
+        source.job_kind = "provider.poll".into();
+        source.session_id = Some(SESSION.into());
+        store
+            .schedule_runtime_job(ScheduleRuntimeJobRequest { job: source })
+            .unwrap();
+        let wait_payload = RuntimeAwaitJobCheckpointV1::new(
+            &RuntimeAgentRunIdentityV1 {
+                agent_run_id: RUN.into(),
+                execution_id: payload.execution_id.clone(),
+                authorization_digest: digest.clone(),
+            },
+            TURN,
+            vec![RuntimeJobWaitV1 {
+                tool_call_id: call.id,
+                source_tool_name: call.name,
+                tool_definition_digest: digest,
+                job_id: "source_wait_handoff".into(),
+                job_kind: "provider.poll".into(),
+            }],
+        )
         .unwrap();
-    let wait_payload = RuntimeAwaitJobCheckpointV1::new(
-        &RuntimeAgentRunIdentityV1 {
-            agent_run_id: RUN.into(),
-            execution_id: payload.execution_id.clone(),
-            authorization_digest: digest.clone(),
-        },
-        TURN,
-        vec![RuntimeJobWaitV1 {
-            tool_call_id: call.id,
-            source_tool_name: call.name,
-            tool_definition_digest: digest,
-            job_id: "source_wait_handoff".into(),
-            job_kind: "provider.poll".into(),
-        }],
-    )
-    .unwrap();
-    let wait = CheckpointRecord {
-        checkpoint_id: format!("checkpoint:{}", wait_payload.continuation_id),
-        kind: CheckpointKindV1::Wait,
-        session_id: SESSION.into(),
-        turn_id: TURN.into(),
-        status: "waiting".into(),
-        done_reason: Some("runtime_job".into()),
-        updated_at_ms: now,
-        payload_json: serde_json::to_string(&wait_payload).unwrap(),
+        CheckpointRecord {
+            checkpoint_id: format!("checkpoint:{}", wait_payload.continuation_id),
+            kind: CheckpointKindV1::Wait,
+            session_id: SESSION.into(),
+            turn_id: TURN.into(),
+            status: "waiting".into(),
+            done_reason: Some("runtime_job".into()),
+            updated_at_ms: now,
+            payload_json: serde_json::to_string(&wait_payload).unwrap(),
+        }
     };
     store.save_checkpoint(wait.clone()).unwrap();
     let mut snapshot = SessionStateSnapshot::new(SESSION.into(), now);
@@ -1190,7 +1380,7 @@ fn postgres_wait_handoff_model_anchor_is_reobserved_before_publication() {
     // A legal non-main request passes the same real append/CAS/schema path.
     // It still cannot authorize publication of a wait anchored to a main prompt.
     drop(f);
-    let mut non_main = fixture_with_model_request(true);
+    let mut non_main = fixture_for(WaitScenario::Compaction);
     assert_eq!(
         non_main
             .store
@@ -1352,6 +1542,9 @@ fn legacy_retained_rows(f: &Fixture) -> std::collections::BTreeMap<String, Strin
     }
     if let Some(inputs) = rows.remove("runtime.runtime_turn_supplement_inputs") {
         assert_eq!(inputs, "[]", "migration must not invent attachment grants");
+    }
+    if let Some(owners) = rows.remove("runtime.question_waiters") {
+        assert_eq!(owners, "[]", "job waits must not acquire question owners");
     }
     for table in [
         "runtime.session_source_mutations",

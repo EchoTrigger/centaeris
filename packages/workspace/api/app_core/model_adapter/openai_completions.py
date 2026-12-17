@@ -16,6 +16,7 @@ from .common import (
     model_database_operation,
     parse_tool_calls,
     provider_error,
+    provider_event_error,
     provider_client_options,
     request_thinking_mode,
     resolve_model_route,
@@ -136,14 +137,12 @@ def call_open_ai_completions(model: ModelConfig, request_body: dict, *, before_d
         request, gemini = _completion_request(model, request_body)
         if before_dispatch is not None:
             before_dispatch()
-        return parse_open_ai_completions_response(
-            model_payload(
-                client.chat.completions.create(**request)
-            ),
-            gemini=gemini,
-        )
+        payload = model_payload(client.chat.completions.create(**request))
+        if isinstance(payload.get("error"), dict):
+            raise provider_event_error(payload["error"], client, usage=observed_usage(validated_usage, payload.get("usage")))
+        return parse_open_ai_completions_response(payload, gemini=gemini)
     except Exception as error:
-        mapped = provider_error(error)
+        mapped = provider_error(error, client=client)
         if mapped is not None:
             raise mapped from error
         raise
@@ -180,8 +179,8 @@ async def stream_open_ai_completions(
             if finish_reason is not None:
                 continue
             failure = chunk.get("error")
-            if isinstance(failure, dict) and failure.get("code") == "context_length_exceeded":
-                raise ModelProviderError("context_length_exceeded")
+            if isinstance(failure, dict):
+                raise provider_event_error(failure, client, usage=observed_usage(validated_usage, usage))
             choices = chunk.get("choices")
             if choices is None:
                 continue
@@ -234,7 +233,7 @@ async def stream_open_ai_completions(
     except asyncio.CancelledError:
         raise
     except Exception as error:
-        mapped = provider_error(error)
+        mapped = provider_error(error, client=client)
         failure = mapped or error
         if not isinstance(failure, ModelProviderError):
             raise

@@ -305,6 +305,7 @@ impl RuntimeServerClientHub {
             hub: Arc::clone(self),
             client_id: 0,
             internal_admission: true,
+            interactive_questions: false,
         }
     }
 
@@ -701,6 +702,7 @@ pub(crate) struct EventWriter {
     hub: Arc<RuntimeServerClientHub>,
     client_id: u64,
     internal_admission: bool,
+    pub(crate) interactive_questions: bool,
 }
 
 impl EventWriter {
@@ -792,6 +794,7 @@ impl EventWriter {
             hub,
             client_id,
             internal_admission: false,
+            interactive_questions: false,
         }
     }
 
@@ -803,6 +806,7 @@ impl EventWriter {
             hub: Arc::clone(&self.hub),
             client_id: 0,
             internal_admission: false,
+            interactive_questions: self.interactive_questions,
         })
     }
 

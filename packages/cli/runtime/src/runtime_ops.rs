@@ -5,7 +5,6 @@ use centaeris_core::model::provider_polling::{
 use centaeris_core::model::DEFAULT_MODEL_CONTEXT_TOKENS;
 use centaeris_core::runtime::contracts::{
     current_timestamp_ms, CheckpointRecord, ProviderTokenUsageV1, RuntimeAwaitJobCheckpointV1,
-    RuntimeAwaitQuestionCheckpointV1,
 };
 use centaeris_core::runtime::subagent::SUBAGENT_RUN_JOB_KIND;
 use centaeris_core::session::reliability::{
@@ -349,8 +348,21 @@ fn build_agent_state_summary(
     include_runtime_state: bool,
 ) -> Result<AgentStateSummaryResponse, String> {
     let store = agent_runtime::agent_runtime_store_actor()?;
-    let latest_checkpoint = RuntimeStore::load_latest_checkpoint(&store, session_id)
+    let mut latest_checkpoint = RuntimeStore::load_latest_checkpoint(&store, session_id)
         .map_err(|error| error.to_string())?;
+    if latest_checkpoint
+        .as_ref()
+        .is_some_and(|cp| cp.done_reason.as_deref() == Some("question"))
+    {
+        let mut runs = crate::session_catalog::runs(Some(session_id), None, true)?.into_iter();
+        latest_checkpoint = match runs.next() {
+            Some(run) if runs.next().is_none() => {
+                RuntimeStore::load_question_checkpoint(&store, session_id, &run.agent_run_id)
+                    .map_err(|error| error.to_string())?
+            }
+            _ => None,
+        };
+    }
     let parsed_checkpoint = latest_checkpoint
         .as_ref()
         .map(parse_wait_checkpoint)
@@ -361,7 +373,7 @@ fn build_agent_state_summary(
             .map(|(checkpoint, (state, question_id))| {
                 let pending_question_summary =
                     question_id.map(|question_id| PendingQuestionSummaryResponse {
-                        question_request: serde_json::json!({ "id": question_id }),
+                        question_request: serde_json::json!({ "id": question_id, "question":state["question"]["question"], "options":state["question"]["options"] }),
                         question_id,
                         created_at: checkpoint.updated_at_ms,
                         turn_id: checkpoint.turn_id.clone(),
@@ -493,16 +505,13 @@ fn parse_wait_checkpoint(
 ) -> Result<(serde_json::Value, Option<String>), String> {
     let (value, turn_id, question_id) = match checkpoint.done_reason.as_deref() {
         Some("question") if checkpoint.status == "paused_question" => {
-            let wait = serde_json::from_str::<RuntimeAwaitQuestionCheckpointV1>(
-                checkpoint.payload_json.as_str(),
-            )
-            .map_err(|error| format!("parse question wait checkpoint failed: {error}"))?;
-            wait.validate()?;
+            let wait =
+                centaeris_core::runtime::question::QuestionCheckpoint::from_checkpoint(checkpoint)?;
             (
                 serde_json::to_value(&wait)
                     .map_err(|error| format!("encode question wait checkpoint failed: {error}"))?,
                 wait.turn_id,
-                Some(wait.question_id),
+                Some(wait.continuation_id),
             )
         }
         Some("runtime_job") if checkpoint.status == "waiting" => {

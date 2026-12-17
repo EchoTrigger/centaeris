@@ -1,6 +1,7 @@
 """Exercise failure facts through provider iteration and the hosted SSE boundary."""
 
 import json
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
 import anthropic
@@ -9,6 +10,7 @@ import openai
 from django.test import SimpleTestCase
 from openai import APIStatusError
 
+from .http import internal_model
 from .http.internal_model import _model_stream_response
 from .model_adapter import encode_model_stream_event
 from .model_adapter import anthropic_messages, openai_completions, openai_responses
@@ -16,6 +18,54 @@ from .model_adapter.common import ModelProviderError, provider_error
 
 
 class ModelTransportErrorTests(SimpleTestCase):
+    async def test_only_provider_wording_survives_sdk_and_transport(self):
+        response = httpx.Response(429, request=httpx.Request("POST", "https://synthetic.invalid"))
+        message = "Monthly allocation exhausted.\n请明天再试。"
+        for module in (openai_completions, openai_responses, anthropic_messages):
+            sdk = anthropic if module is anthropic_messages else openai
+            for body in ({"message": message}, {"error": {"message": message, "debug": "private"}}):
+                error = sdk.APIStatusError("private", response=response, body=body)
+                frames = await self.frames_after_partial_output(module, error)
+                self.assertEqual(frames[-1]["providerMessage"], message)
+                self.assertEqual(frames[-1]["httpStatus"], 429)
+                self.assertNotIn("private", json.dumps(frames))
+        failure = provider_error(error, client=Mock(api_key="test-key"))
+        request = SimpleNamespace(read=lambda limit: b'{"agentRunId":"run"}', headers={})
+        with (
+            patch.object(internal_model, "_validate_model_run", new=AsyncMock(return_value="model")),
+            patch.object(internal_model, "run_model", side_effect=failure),
+        ):
+            result = await internal_model.model_runs(request)
+        self.assertEqual(result.status_code, 502)
+        self.assertEqual(json.loads(result.content), {
+            "error": "model_run_failed", "reasonType": "provider_rate_limited",
+            "providerMessage": message, "httpStatus": 429,
+        })
+        self.assertEqual(str(failure), "provider_rate_limited")
+
+    def test_display_text_is_bounded_and_never_uses_http_body_or_credentials(self):
+        response = httpx.Response(401, request=httpx.Request("POST", "https://synthetic.invalid"))
+        def message(body):
+            error = APIStatusError("private exception", response=response, body=body)
+            return provider_error(error, client=Mock(api_key="opaque-key")).providerMessage
+        for body in (None, "private", {"error": "private"}, {"message": 42}, {"message": "Authorization: Bearer test"},
+                     {"message": "password=private"}, {"message": "prompt: private"}):
+            self.assertIsNone(message(body))
+        self.assertEqual(message({"message": "Invalid opaque-key, sk-1234567890."}), "Invalid [redacted], [redacted].")
+        self.assertEqual(message({"message": "a" * 1025}), "a" * 1023 + "…")
+
+    async def test_in_band_errors_do_not_claim_the_stream_http_status(self):
+        request = httpx.Request("POST", "https://synthetic.invalid")
+        for module, error in (
+            (openai_completions, openai.APIError("private", request, body={"code": "rate_limit_exceeded", "message": "Busy."})),
+            (anthropic_messages, anthropic.APIStatusError("private", response=httpx.Response(200, request=request),
+                                                         body={"error": {"type": "rate_limit_error", "message": "Busy."}})),
+        ):
+            frames = await self.frames_after_partial_output(module, error)
+            self.assertEqual(frames[-1], {"schema": "api.model.stream.v1", "type": "error",
+                                          "reasonType": "provider_rate_limited", "httpStatus": None,
+                                          "providerMessage": "Busy."})
+
     async def test_retry_after_reaches_runtime_without_private_provider_details(self):
         async def rejected():
             raise ModelProviderError("provider_rate_limited", 429, "5")

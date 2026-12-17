@@ -241,6 +241,137 @@ async fn model_question_resumes_original_run_and_closes_one_provider_tool_result
 }
 
 #[tokio::test]
+async fn stopping_a_question_preserves_the_options_without_a_user_answer() {
+    for accepted in [None, Some("answer"), Some("skip")] {
+        stop_question_after_receipt(accepted).await;
+    }
+}
+
+async fn stop_question_after_receipt(accepted: Option<&str>) {
+    let store = AgentRuntimeTestStore::new();
+    let engine = AgentRuntime::new_for_test(store.clone(), config());
+    let paused = engine
+        .process_turn_with_stream_sink_async(
+            ProcessTurnRequest {
+                session_id: "question-session".into(),
+                turn_id: "question-turn".into(),
+                input: TurnInput::UserMessage("Please ask".into()),
+                agent_run_identity: Some(identity()),
+                generate_result: question_generate_result(),
+                agent_run_resource_usage: AgentRunResourceUsageV1::default(),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let checkpoint = paused.checkpoint.unwrap();
+    assert!(store
+        .load_question_checkpoint("question-session", "unrelated")
+        .unwrap()
+        .is_none());
+    let [call, result] = question::terminal_question_records(
+        &checkpoint,
+        "question-session",
+        &identity().agent_run_id,
+        &identity().authorization_digest,
+        now_ms(),
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        call.payload["normalizedInput"]["options"],
+        json!(["First", "Second"])
+    );
+    assert_eq!(call.payload["callId"], result.payload["callId"]);
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(result.payload["modelContent"].as_str().unwrap())
+            .unwrap()["action"],
+        "aborted"
+    );
+    assert!(question::terminal_question_records(
+        &checkpoint,
+        "question-session",
+        "other-run",
+        &identity().authorization_digest,
+        now_ms(),
+        None,
+    )
+    .is_err());
+    let client = QuestionResumeModelClient(AtomicUsize::new(0));
+    let mut receipts = Vec::new();
+    if let Some(action) = accepted {
+        let wait = question::QuestionCheckpoint::from_checkpoint(&checkpoint).unwrap();
+        let response = question::QuestionResponse {
+            schema: question::RESPONSE_SCHEMA.into(),
+            agent_run_id: wait.agent_run_id,
+            authorization_digest: wait.authorization_digest,
+            continuation_id: wait.continuation_id,
+            question_id: wait.question_id,
+            operation_id: "reply-before-stop".into(),
+            action: action.into(),
+            answer: (action == "answer").then(|| "Second".into()),
+        };
+        store
+            .append_event(RuntimeEvent {
+                event_id: response.event_id(),
+                session_id: checkpoint.session_id.clone(),
+                task_id: Some(checkpoint.turn_id.clone()),
+                event_type: question::RESPONSE_SCHEMA.into(),
+                at_ms: now_ms(),
+                visibility: EventVisibility::Internal,
+                payload_json: serde_json::to_string(&response).unwrap(),
+            })
+            .unwrap();
+    }
+    let stopped = engine
+        .process_turn_loop_online_with_model_client_stream_cancellable_and_tool_safe_point_async(
+            AgentRunRequest {
+                session_id: "question-session".into(),
+                agent_run_identity: Some(identity()),
+                initial_turn_id: "question-turn".into(),
+                initial_input: AgentRunInitialInput::UserMessage("Please ask".into()),
+                runtime_scope: PromptCompactionScopeV1::main(),
+                resume_from_turn_id: None,
+                auto_continue_after_resume_wait: None,
+            },
+            &client,
+            &StaticModelSessionConfigStore {
+                config: Some(ModelSessionConfig::default()),
+            },
+            &mut |_| {},
+            &|| Ok(Some("agent_run_cancel_requested".into())),
+            &mut |point| {
+                if let ToolSafePoint::DurableReceipt { result, .. } = point {
+                    receipts.push(result);
+                }
+                Ok(())
+            },
+        )
+        .await
+        .unwrap();
+    assert!(matches!(stopped.stop, AgentRunStop::Cancelled(_)));
+    assert_eq!(client.0.load(Ordering::SeqCst), 0);
+    assert_eq!(receipts.len(), 1);
+    assert_eq!(receipts[0].details["action"], accepted.unwrap_or("aborted"));
+    assert_eq!(
+        receipts[0].details["answer"].as_str(),
+        (accepted == Some("answer")).then_some("Second")
+    );
+    if accepted.is_none() {
+        assert!(receipts[0].details.get("answer").is_none());
+    }
+    assert!(store
+        .load_question_checkpoint("question-session", &identity().agent_run_id)
+        .unwrap()
+        .is_none());
+    let snapshot = stopped.last_turn.unwrap().session_snapshot;
+    assert!(snapshot.model_semantics.values().any(|entry| matches!(
+        entry, crate::session::state::ModelMessageSemanticsV1::Assistant { tool_calls, .. }
+        if tool_calls.iter().any(|call| call.id == "question-call" && call.args_json.contains("Second"))
+    )));
+}
+
+#[tokio::test]
 async fn question_wait_rejects_invalid_input_and_does_not_publish_after_write_failure() {
     for (case, mut generate, enabled) in [
         ("denied", question_generate_result(), false),

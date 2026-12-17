@@ -226,7 +226,7 @@ impl RuntimeStoreTransactionPort for PostgresRuntimeStore {
     }
 }
 
-fn notify_question_wait_change(
+pub(super) fn notify_question_wait_change(
     tx: &mut postgres::Transaction<'_>,
     checkpoint: &CheckpointRecord,
 ) -> Result<(), String> {

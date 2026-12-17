@@ -139,6 +139,7 @@ pub(crate) fn shared_material_context_denied(provider_attempts: u32) -> ModelCli
     let failure = HostedModelFailure {
         schema: "hosted.model.failure.v1".into(),
         reason_type: SHARED_MATERIAL_CONTEXT_AUTHORITY_DENIED.into(),
+        provider_message: None,
         http_status: None,
         provider_attempts,
         retry_exhausted: false,
@@ -176,7 +177,12 @@ impl ApiModelClient {
             authorization_digest: config.authorization_digest,
             thinking_mode: config.thinking_mode,
             model_max_output_tokens: config.model_max_output_tokens,
-            client: reqwest::Client::new(),
+            // Avoid racing the API's idle close after a tool step. Retrying a
+            // lost POST can incur a second provider charge.
+            client: reqwest::Client::builder()
+                .pool_max_idle_per_host(0)
+                .build()
+                .expect("build internal model HTTP client"),
             stream_idle_timeout: std::time::Duration::from_millis(
                 centaeris_core::model::DEFAULT_MODEL_SSE_IDLE_TIMEOUT_MS,
             ),
@@ -394,6 +400,7 @@ impl ApiModelClient {
                             schema: "api.model.stream.v1".to_string(),
                             event_type: "error".to_string(),
                             reason_type: failure.reason_type,
+                            provider_message: failure.provider_message,
                             http_status: failure.http_status,
                             retry_after: failure.retry_after,
                             usage: failure.usage,
@@ -896,7 +903,9 @@ fn model_proxy_outcome_unknown(
     kind: ModelClientErrorKind,
     message: impl Into<String>,
 ) -> ModelClientError {
-    let mut error = ModelClientError::new(kind, message, false);
+    // Dispatch may have reached the provider. Charge the retry to this model
+    // step's existing budget and keep the diagnostic for the final attempt.
+    let mut error = ModelClientError::new(kind, message, true);
     error.provider_code = Some("model_proxy_outcome_unknown".into());
     error
 }
@@ -920,6 +929,7 @@ fn model_proxy_transport_error(label: &str, error: reqwest::Error) -> ModelClien
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct ModelStreamFailure {
+    provider_message: Option<String>,
     #[serde(default)]
     retry_after: Option<String>,
     schema: String,
@@ -938,6 +948,7 @@ struct ModelStreamFailure {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct ModelHttpFailure {
+    provider_message: Option<String>,
     #[serde(default)]
     retry_after: Option<String>,
     error: String,
@@ -990,6 +1001,8 @@ fn canonical_failure_reason(reason: &str) -> bool {
 pub(super) struct HostedModelFailure {
     schema: String,
     pub reason_type: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) provider_message: Option<String>,
     #[serde(deserialize_with = "required_optional_http_status")]
     http_status: Option<u16>,
     provider_attempts: u32,
@@ -1011,6 +1024,12 @@ impl HostedModelFailure {
     }
 
     pub fn public_message(&self) -> String {
+        if let Some(message) = &self.provider_message {
+            return match self.http_status {
+                Some(status) => format!("HTTP {status} · {message}"),
+                None => format!("Provider · {message}"),
+            };
+        }
         if self.reason_type == "incomplete_output_token_limit" {
             return "The model reached its output limit.".into();
         }
@@ -1046,7 +1065,10 @@ pub(super) fn hosted_model_failure(error: &str) -> Option<HostedModelFailure> {
             .split_once("): hosted_model_error: ")
             .map(|(_, json)| json)
     })?;
-    let failure: HostedModelFailure = serde_json::from_str(json).ok()?;
+    let mut failure: HostedModelFailure = serde_json::from_str(json).ok()?;
+    failure.provider_message = failure
+        .provider_message
+        .filter(|text| safe_provider_message(text));
     (failure.schema == "hosted.model.failure.v1"
         && canonical_failure_reason(&failure.reason_type)
         && (failure.provider_attempts > 0
@@ -1059,10 +1081,55 @@ pub(super) fn hosted_model_failure(error: &str) -> Option<HostedModelFailure> {
     .then_some(failure)
 }
 
-pub(super) fn set_native_failure(error: &mut ModelClientError, reason: &str, status: Option<u16>) {
+// Only structured, bounded display text may enter retained session history.
+fn safe_provider_message(message: &str) -> bool {
+    if message.trim().is_empty()
+        || message.chars().count() > 1024
+        || message.chars().any(|c| {
+            (c.is_control() && c != '\n' && c != '\t')
+                || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        })
+    {
+        return false;
+    }
+    let lower = message.to_ascii_lowercase();
+    let compact: String = lower
+        .chars()
+        .filter(|c| !c.is_whitespace() && !matches!(c, '"' | '\'' | '_' | '-'))
+        .collect();
+    !["bearer ", "-----begin ", "ghp_", "github_pat_"]
+        .iter()
+        .any(|marker| lower.contains(marker))
+        && ![
+            "authorization",
+            "cookie",
+            "password",
+            "apikey",
+            "accesstoken",
+            "secret",
+            "prompt",
+            "messages",
+        ]
+        .iter()
+        .any(|key| compact.contains(&format!("{key}:")) || compact.contains(&format!("{key}=")))
+        && !lower.split_whitespace().any(|word| {
+            let value = word.trim_start_matches(|c: char| !c.is_alphanumeric());
+            (word.contains("://") && word.contains(['?', '@']))
+                || (value.starts_with("sk-") && value.len() >= 9)
+                || (value.starts_with("eyj") && value.matches('.').count() >= 2)
+        })
+}
+
+pub(super) fn set_native_failure(
+    error: &mut ModelClientError,
+    reason: &str,
+    status: Option<u16>,
+    provider_message: Option<String>,
+) {
     error.message = HostedModelFailure {
         schema: "hosted.model.failure.v1".into(),
         reason_type: reason.to_owned(),
+        provider_message: provider_message.filter(|text| safe_provider_message(text)),
         http_status: status,
         provider_attempts: 1,
         retry_exhausted: false,
@@ -1073,7 +1140,11 @@ pub(super) fn set_native_failure(error: &mut ModelClientError, reason: &str, sta
 
 fn finish_hosted_failure(error: &mut ModelClientError, reached_limit: bool) {
     let failure = hosted_model_failure(&error.message).or_else(|| {
-        if error.provider_code.is_some() {
+        // An interrupted stream already has a dedicated Run interruption.
+        // A header timeout needs a public timeout even when dispatch is unknown.
+        let unknown_timeout = error.kind == ModelClientErrorKind::Timeout
+            && error.provider_code.as_deref() == Some("model_proxy_outcome_unknown");
+        if error.provider_code.is_some() && !unknown_timeout {
             return None;
         }
         let reason = match error.kind {
@@ -1085,6 +1156,7 @@ fn finish_hosted_failure(error: &mut ModelClientError, reached_limit: bool) {
         Some(HostedModelFailure {
             schema: "hosted.model.failure.v1".to_string(),
             reason_type: reason.to_string(),
+            provider_message: None,
             http_status: None,
             provider_attempts: error.provider_attempts,
             retry_exhausted: false,
@@ -1093,7 +1165,9 @@ fn finish_hosted_failure(error: &mut ModelClientError, reached_limit: bool) {
     if let Some(mut failure) = failure {
         failure.provider_attempts = error.provider_attempts;
         failure.retry_exhausted = reached_limit && error.retryable;
-        error.provider_code = Some(failure.reason_type.clone());
+        error
+            .provider_code
+            .get_or_insert_with(|| failure.reason_type.clone());
         error.message = failure.encoded();
     }
 }
@@ -1190,6 +1264,9 @@ fn hosted_model_error(failure: ModelStreamFailure) -> Result<ModelClientError, M
         HostedModelFailure {
             schema: "hosted.model.failure.v1".to_string(),
             reason_type: reason_type.clone(),
+            provider_message: failure
+                .provider_message
+                .filter(|text| safe_provider_message(text)),
             http_status: failure.http_status,
             provider_attempts: 1,
             retry_exhausted: false,
@@ -1921,21 +1998,27 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
-            let (mut socket, _) = listener.accept().await.unwrap();
-            let mut bytes = [0; 4096];
-            while socket.read(&mut bytes).await.unwrap() != 0 {}
-            let _ = socket.shutdown().await;
+            for _ in 0..2 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut bytes = [0; 4096];
+                while socket.read(&mut bytes).await.unwrap() != 0 {}
+                let _ = socket.shutdown().await;
+            }
         });
         let client = model_client(format!("http://{address}"), None, 1024);
         let mut request = model_request();
         request.session_config.timeout_ms = 250;
-        request.session_config.max_retries = 3;
+        request.session_config.max_retries = 1;
+        request.session_config.retry_backoff_ms = 0;
         let error = client
             .generate_stream(&request, &mut |_| {})
             .await
             .unwrap_err();
         assert_eq!(error.kind, ModelClientErrorKind::Timeout);
-        assert_eq!(error.provider_attempts, 1);
+        assert_eq!(error.provider_attempts, 2);
+        let failure = hosted_model_failure(&error.message).unwrap();
+        assert_eq!(failure.reason_type, "provider_timeout");
+        assert!(failure.retry_exhausted);
         assert!(!error.retryable);
         assert_eq!(
             error.provider_code.as_deref(),
@@ -2286,6 +2369,51 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn final_provider_message_crosses_json_and_sse_without_changing_retry_policy() {
+        for streaming in [false, true] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                for message in ["Temporary limit", "额度用尽。\nReset tomorrow."] {
+                    let (mut stream, _) = listener.accept().await.unwrap();
+                    read_http_request(&mut stream).await;
+                    let mut failure = serde_json::json!({
+                        "reasonType":"provider_rate_limited", "httpStatus":429, "providerMessage":message
+                    });
+                    let (status, body) = if streaming {
+                        failure["schema"] = "api.model.stream.v1".into();
+                        failure["type"] = "error".into();
+                        ("200 OK", format!("data: {failure}\n\n"))
+                    } else {
+                        failure["error"] = "model_run_failed".into();
+                        ("502 Bad Gateway", failure.to_string())
+                    };
+                    stream.write_all(format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
+                }
+            });
+            let client = model_client(format!("http://{address}"), None, 1024);
+            let mut request = model_request();
+            request.session_config.max_retries = 1;
+            request.session_config.retry_backoff_ms = 0;
+            let error = if streaming {
+                client.generate_stream(&request, &mut |_| {}).await
+            } else {
+                client.generate(&request).await
+            }
+            .unwrap_err();
+            assert_eq!(error.provider_attempts, 2);
+            let wrapped: String =
+                centaeris_core::runtime::GenerateDriverError::from_model_client(error).into();
+            let failure = hosted_model_failure(&wrapped).unwrap();
+            assert_eq!(
+                failure.public_message(),
+                "HTTP 429 · 额度用尽。\nReset tomorrow."
+            );
+            server.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
     async fn api_model_rate_limit_records_actual_attempts_and_exhaustion() {
         for (reason, status, expected_attempts) in [
             ("provider_rate_limited", 429, 2),
@@ -2421,72 +2549,183 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn api_model_response_loss_never_replays_a_dispatched_request() {
-        use tokio::io::AsyncWriteExt;
-        for streaming in [false, true] {
+    async fn post_tool_retries_resend_only_the_same_model_step() {
+        use centaeris_core::model::prepared_prompt::ModelToolCallV1;
+        let mut request = model_request();
+        request.loop_index = 1;
+        request.session_config.retry_backoff_ms = 0;
+        request.prepared_prompt.messages.extend([
+            ModelMessageV1 {
+                message_id: "assistant-1".into(),
+                role: ModelMessageRoleV1::Assistant,
+                content: String::new(),
+                tool_calls: vec![ModelToolCallV1 {
+                    id: "call-1".into(),
+                    name: "search_materials".into(),
+                    args_json: r#"{"query":"sample"}"#.into(),
+                }],
+                tool_call_id: None,
+                reasoning_content: None,
+            },
+            ModelMessageV1 {
+                message_id: "result-1".into(),
+                role: ModelMessageRoleV1::Tool,
+                content: "previous result".into(),
+                tool_calls: vec![],
+                tool_call_id: Some("call-1".into()),
+                reasoning_content: None,
+            },
+        ]);
+        for (reason, status) in [
+            ("lost_response", None),
+            ("provider_rate_limited", Some(429)),
+            ("provider_stream_interrupted", None),
+            ("provider_timeout", None),
+            ("provider_unavailable", Some(503)),
+        ] {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let address = listener.local_addr().unwrap();
-            let (stop, mut stopped) = tokio::sync::oneshot::channel();
-            let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-            let server_calls = calls.clone();
+            let client = model_client(
+                format!("http://{}", listener.local_addr().unwrap()),
+                None,
+                1024,
+            );
+            let expected = serde_json::to_value(&request.prepared_prompt).unwrap();
             let server = tokio::spawn(async move {
-                loop {
-                    let (mut connection, _) = tokio::select! {
-                        incoming = listener.accept() => incoming.unwrap(),
-                        _ = &mut stopped => break,
-                    };
-                    read_http_request(&mut connection).await;
-                    let attempt = server_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    if attempt == 0 {
-                        // The API accepted the request; the response is lost after dispatch.
-                        if streaming {
-                            connection.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n").await.unwrap();
-                            let partial = b"data: {\"schema\":\"api.model.stream.v1\",\"type\":\"delta\",\"delta\":\"partial\"}\n\n";
-                            connection
-                                .write_all(format!("{:X}\r\n", partial.len()).as_bytes())
-                                .await
-                                .unwrap();
-                            connection.write_all(partial).await.unwrap();
-                            connection.write_all(b"\r\n").await.unwrap();
-                        }
-                        connection.shutdown().await.unwrap();
-                    } else {
-                        let body = if streaming {
-                            "data: {\"schema\":\"api.model.stream.v1\",\"type\":\"result\",\"text\":\"\",\"toolCalls\":[],\"usage\":null}\n\n"
-                        } else {
-                            "{\"text\":\"\",\"toolCalls\":[],\"usage\":null}"
-                        };
-                        let _ = connection.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await;
+                let error = serde_json::json!({"schema":"api.model.stream.v1","type":"error","reasonType":reason,"httpStatus":status});
+                for body in [
+                    if reason == "lost_response" { String::new() } else { format!("data: {error}\n\n") },
+                    "data: {\"schema\":\"api.model.stream.v1\",\"type\":\"delta\",\"delta\":\"ok\"}\n\ndata: {\"schema\":\"api.model.stream.v1\",\"type\":\"result\",\"text\":\"ok\",\"toolCalls\":[],\"usage\":null}\n\n".to_string(),
+                ] {
+                    let (mut stream, _) = listener.accept().await.unwrap();
+                    let received = read_http_request(&mut stream).await;
+                    assert_eq!(received["preparedPrompt"], expected);
+                    if body.is_empty() {
+                        continue;
                     }
+                    stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
                 }
             });
-            let client = model_client(format!("http://{address}"), None, 1024);
-            let mut request = model_request();
-            request.session_config.max_retries = 3;
-            request.session_config.retry_backoff_ms = 0;
-            let mut events = Vec::new();
-            let result = if streaming {
-                client
-                    .generate_stream(&request, &mut |event| events.push(event))
-                    .await
-            } else {
-                client.generate(&request).await
-            };
-            let error = result.expect_err(
-                "response loss must remain unknown instead of issuing another model request",
-            );
-            assert!(!error.retryable);
-            assert_eq!(
-                error.provider_code.as_deref(),
-                Some("model_proxy_outcome_unknown")
-            );
-            assert_eq!(error.provider_attempts, 1);
-            assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
-            assert!(!events
-                .iter()
-                .any(|event| matches!(event, ModelClientStreamEvent::ReplaceContent { .. })));
-            stop.send(()).unwrap();
+            let result = client.generate_stream(&request, &mut |_| {}).await.unwrap();
+            assert_eq!(result.generate_result.content, "ok");
+            assert_eq!(result.provider_attempts, 2);
             server.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn next_model_step_avoids_a_connection_closing_at_the_keep_alive_boundary() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = model_client(
+            format!("http://{}", listener.local_addr().unwrap()),
+            None,
+            1024,
+        );
+        let server = tokio::spawn(async move {
+            let (mut connection, _) = listener.accept().await.unwrap();
+            let body = "data: {\"schema\":\"api.model.stream.v1\",\"type\":\"delta\",\"delta\":\"ok\"}\n\ndata: {\"schema\":\"api.model.stream.v1\",\"type\":\"result\",\"text\":\"ok\",\"toolCalls\":[],\"usage\":null}\n\n";
+            let reply = format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+            assert!(!read_http_request(&mut connection).await.is_null());
+            connection.write_all(reply.as_bytes()).await.unwrap();
+            // Model the server retiring the idle socket just as the next POST starts.
+            let mut byte = [0; 1];
+            tokio::select! {
+                incoming = listener.accept() => connection = incoming.unwrap().0,
+                read = connection.read(&mut byte) => {
+                    if read.unwrap() != 0 {
+                        return;
+                    }
+                    connection = listener.accept().await.unwrap().0;
+                }
+            }
+            assert!(!read_http_request(&mut connection).await.is_null());
+            connection.write_all(reply.as_bytes()).await.unwrap();
+        });
+        let mut request = model_request();
+        for step in 0..2 {
+            request.loop_index = step;
+            let response = client.generate_stream(&request, &mut |_| {}).await.unwrap();
+            assert_eq!(response.generate_result.content, "ok");
+            assert_eq!(response.provider_attempts, 1);
+        }
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn api_model_response_loss_uses_the_shared_retry_budget() {
+        use tokio::io::AsyncWriteExt;
+        for streaming in [false, true] {
+            for recover in [true, false] {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let address = listener.local_addr().unwrap();
+                let (stop, mut stopped) = tokio::sync::oneshot::channel();
+                let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                let server_calls = calls.clone();
+                let server = tokio::spawn(async move {
+                    loop {
+                        let (mut connection, _) = tokio::select! {
+                            incoming = listener.accept() => incoming.unwrap(),
+                            _ = &mut stopped => break,
+                        };
+                        read_http_request(&mut connection).await;
+                        let attempt =
+                            server_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        if streaming && attempt == 1 {
+                            let body = "data: {\"schema\":\"api.model.stream.v1\",\"type\":\"error\",\"reasonType\":\"provider_rate_limited\",\"httpStatus\":429}\n\n";
+                            connection.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{body}",body.len()).as_bytes()).await.unwrap();
+                        } else if attempt < 5 || !recover {
+                            // The API accepted the request; the response is lost after dispatch.
+                            if streaming {
+                                connection.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n").await.unwrap();
+                                let partial = b"data: {\"schema\":\"api.model.stream.v1\",\"type\":\"delta\",\"delta\":\"partial\"}\n\n";
+                                connection
+                                    .write_all(format!("{:X}\r\n", partial.len()).as_bytes())
+                                    .await
+                                    .unwrap();
+                                connection.write_all(partial).await.unwrap();
+                                connection.write_all(b"\r\n").await.unwrap();
+                            }
+                            connection.shutdown().await.unwrap();
+                        } else {
+                            let body = if streaming {
+                                "data: {\"schema\":\"api.model.stream.v1\",\"type\":\"delta\",\"delta\":\"ok\"}\n\ndata: {\"schema\":\"api.model.stream.v1\",\"type\":\"result\",\"text\":\"ok\",\"toolCalls\":[],\"usage\":null}\n\n"
+                            } else {
+                                "{\"text\":\"ok\",\"toolCalls\":[],\"usage\":null}"
+                            };
+                            let _ = connection.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await;
+                        }
+                    }
+                });
+                let client = model_client(format!("http://{address}"), None, 1024);
+                let mut request = model_request();
+                request.session_config.retry_backoff_ms = 0;
+                let mut events = Vec::new();
+                let result = if streaming {
+                    client
+                        .generate_stream(&request, &mut |event| events.push(event))
+                        .await
+                } else {
+                    client.generate(&request).await
+                };
+                if recover {
+                    let response = result.unwrap();
+                    assert_eq!(response.generate_result.content, "ok");
+                    assert_eq!(response.provider_attempts, 6);
+                } else {
+                    let error = result.unwrap_err();
+                    assert!(!error.retryable);
+                    assert_eq!(
+                        error.provider_code.as_deref(),
+                        Some("model_proxy_outcome_unknown")
+                    );
+                    assert_eq!(error.provider_attempts, 6);
+                }
+                assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 6);
+                assert_eq!(events
+                .iter()
+                .filter(|event| matches!(event, ModelClientStreamEvent::ReplaceContent { content } if content.is_empty())).count(), if streaming {4} else {0});
+                stop.send(()).unwrap();
+                server.await.unwrap();
+            }
         }
     }
 

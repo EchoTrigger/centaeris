@@ -487,11 +487,13 @@ impl<
         &self,
         session_id: &str,
         turn_id: &str,
+        identity: Option<&RuntimeAgentRunIdentityV1>,
         tool_safe_point: Option<&ToolSafePointDispatcher<'_>>,
     ) -> Result<TurnStepResult, String> {
         self.resume_question_wait_abandoned_async(
             session_id,
             turn_id,
+            identity,
             "question_cancelled_by_answer_now",
             tool_safe_point,
         )
@@ -502,6 +504,7 @@ impl<
         &self,
         session_id: &str,
         turn_id: &str,
+        identity: Option<&RuntimeAgentRunIdentityV1>,
         transition_reason: &str,
         tool_safe_point: Option<&ToolSafePointDispatcher<'_>>,
     ) -> Result<TurnStepResult, String> {
@@ -516,7 +519,7 @@ impl<
         let session = self.session_manager.load_or_create_session(session_id)?;
         self.finish_question_wait(
             checkpoint,
-            None,
+            identity,
             session,
             Some(transition_reason),
             tool_safe_point,
@@ -545,6 +548,7 @@ impl<
                 self.resume_question_wait_abandoned_async(
                     session_id,
                     turn_id,
+                    agent_run_identity,
                     "agent_run_cancelled",
                     tool_safe_point,
                 )
@@ -1858,28 +1862,21 @@ impl<
         let pending_runtime_wait_turn_id =
             pending_runtime_tool_batch(&resume_session)?.map(|pending| pending.turn_id);
 
-        let pending_question_turn_id = if self.config.question_input
-            == question::QuestionInputCapability::PersistentResponses
-        {
+        let pending_question_turn_id = if let Some(identity) =
+            agent_run_identity.as_ref().filter(|_| {
+                self.config.question_input == question::QuestionInputCapability::PersistentResponses
+            }) {
             self.runtime_store
-                .load_latest_checkpoint(&session_id)
+                .load_question_checkpoint(&session_id, &identity.agent_run_id)
                 .map_err(|error| error.to_string())?
-                .filter(|checkpoint| checkpoint.done_reason.as_deref() == Some("question"))
                 .map(|checkpoint| {
-                    let wait: question::QuestionCheckpoint =
-                        serde_json::from_str(&checkpoint.payload_json)
-                            .map_err(|error| format!("invalid question v2 checkpoint: {error}"))?;
-                    wait.validate()?;
-                    let identity = agent_run_identity
-                        .as_ref()
-                        .ok_or("question_wait_requires_run_identity")?;
-                    if wait.agent_run_id != identity.agent_run_id
-                        || wait.authorization_digest != identity.authorization_digest
-                        || wait.turn_id != checkpoint.turn_id
-                    {
-                        return Err("question wait resume identity mismatch".to_string());
-                    }
-                    Ok(checkpoint.turn_id)
+                    question::QuestionCheckpoint::for_owner(
+                        &checkpoint,
+                        &session_id,
+                        &identity.agent_run_id,
+                        &identity.authorization_digest,
+                    )?;
+                    Ok::<_, String>(checkpoint.turn_id)
                 })
                 .transpose()?
         } else {
@@ -2047,6 +2044,7 @@ impl<
                     self.resume_question_wait_for_answer_now_async(
                         session_id.as_str(),
                         resume_turn_id,
+                        agent_run_identity.as_ref(),
                         tool_safe_point,
                     )
                     .await?
@@ -2817,6 +2815,7 @@ impl<
                                 self.resume_question_wait_for_answer_now_async(
                                     session_id.as_str(),
                                     wait_checkpoint.turn_id.as_str(),
+                                    agent_run_identity.as_ref(),
                                     tool_safe_point,
                                 )
                                 .await?

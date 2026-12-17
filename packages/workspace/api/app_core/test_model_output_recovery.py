@@ -109,9 +109,11 @@ class ModelOutputRecoveryTests(SimpleTestCase):
 
     async def test_structured_context_overflow_survives_the_provider_stream_and_proxy(self):
         frames, holder = await self.stream([{
-            "error": {"code": "context_length_exceeded", "message": "provider private body"},
+            "error": {"code": "context_length_exceeded", "message": "Input exceeds the context window.",
+                      "debug": "provider private body"},
         }])
         self.assertEqual(frames[-1]["reasonType"], "context_length_exceeded")
+        self.assertEqual(frames[-1]["providerMessage"], "Input exceeds the context window.")
         self.assertNotIn("provider private body", json.dumps(frames))
         self.assertNotIn("result", holder)
 
@@ -300,10 +302,11 @@ class ResponsesOutputRecoveryTests(SimpleTestCase):
             ({}, "provider_response_invalid"),
         ]:
             frames, holder = await self.stream([{"type": "response.failed", "response": {
-                "status": "failed", "error": {"code": code},
+                "status": "failed", "error": {"code": code, "message": "Service busy."},
                 "usage": {"input_tokens": 10, "output_tokens": 3, "total_tokens": 13},
             }}])
             self.assertEqual(frames[-1]["reasonType"], reason)
+            self.assertEqual(frames[-1]["providerMessage"], "Service busy.")
             self.assertIsNone(frames[-1]["httpStatus"])
             self.assertEqual(frames[-1]["usage"]["outputTokens"], 3)
             self.assertNotIn("result", holder)

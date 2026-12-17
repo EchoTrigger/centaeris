@@ -179,6 +179,13 @@ fn validate_wait_handoff_source(
     if open != 0 {
         return Err("wait handoff requires closed tool ledger".into());
     }
+    // WaitHandoff::validate already bound the typed payload to the run. Only
+    // background jobs have source jobs and receipts to recheck at commit.
+    match wait.done_reason.as_deref() {
+        Some("question") => return Ok(()),
+        Some("runtime_job") => {}
+        _ => return Err("unsupported wait handoff kind".into()),
+    }
     let payload: centaeris_core::runtime::contracts::RuntimeAwaitJobCheckpointV1 =
         serde_json::from_str(&wait.payload_json).map_err(|e| e.to_string())?;
     for source in payload.waits {
@@ -299,7 +306,7 @@ impl PostgresRuntimeStore {
             let terminal = tx.query_opt(
                 "SELECT \"createdAtMs\" FROM app_core_sessionevent WHERE session_id=$1 AND agent_run_id=$2 AND payload->>'type' IN ('agent_run_completed','agent_run_failed','agent_run_interrupted') ORDER BY sequence DESC LIMIT 1",
                 &[&session_id, &agent_run_id]).map_err(|e| e.to_string())?.ok_or("terminal wait cleanup requires durable terminal")?;
-            consume_terminal_runtime_job_waits(&mut tx, session_id, agent_run_id, terminal.get(0))?;
+            consume_terminal_waits(&mut tx, session_id, agent_run_id, terminal.get(0))?;
             tx.commit().map_err(|e| e.to_string())
         })
     }
@@ -462,6 +469,23 @@ impl RuntimeStore for PostgresRuntimeStore {
     ) -> Result<Option<CheckpointRecord>, RuntimeStoreError> {
         self.with_client(|client| optional_row(client.query_opt("SELECT checkpoint_id,kind,session_id,turn_id,status,done_reason,updated_at_ms,payload_json FROM checkpoints WHERE session_id=$1 AND kind<>'recovery' ORDER BY updated_at_ms DESC,checkpoint_id DESC LIMIT 1", &[&session_id]), row_to_checkpoint, "load latest Postgres checkpoint"))
             .map_err(RuntimeStoreError::backend)
+    }
+
+    fn load_question_checkpoint(
+        &self,
+        session_id: &str,
+        agent_run_id: &str,
+    ) -> Result<Option<CheckpointRecord>, RuntimeStoreError> {
+        self.with_client(|client| {
+            super::question::load_wait(
+                client,
+                session_id,
+                agent_run_id,
+                super::question::WaitRead::Resume,
+            )
+            .map(|pending| pending.map(|(record, _)| record))
+        })
+        .map_err(RuntimeStoreError::backend)
     }
 
     fn load_checkpoint_by_turn(
@@ -827,6 +851,9 @@ pub(super) fn save_checkpoint<C: postgres::GenericClient>(
         return Ok(());
     }
     client.execute("INSERT INTO checkpoints(checkpoint_id,kind,session_id,turn_id,status,done_reason,updated_at_ms,payload_json) VALUES($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT(checkpoint_id) DO UPDATE SET kind=excluded.kind,session_id=excluded.session_id,turn_id=excluded.turn_id,status=excluded.status,done_reason=excluded.done_reason,updated_at_ms=excluded.updated_at_ms,payload_json=excluded.payload_json", &[&item.checkpoint_id,&item.kind.as_str(),&item.session_id,&item.turn_id,&item.status,&item.done_reason,&item.updated_at_ms,&item.payload_json]).map_err(|error| format!("save Postgres checkpoint failed: {error}"))?;
+    if item.done_reason.as_deref() == Some("question") {
+        super::question::index_wait(client, item)?;
+    }
     client
         .execute(
             "DELETE FROM runtime_job_waiters WHERE checkpoint_id=$1",
@@ -919,7 +946,7 @@ pub(super) fn to_i64(value: usize) -> Result<i64, String> {
     i64::try_from(value).map_err(|_| "pagination value exceeds i64".to_string())
 }
 
-fn row_to_checkpoint(row: &Row) -> Result<CheckpointRecord, String> {
+pub(super) fn row_to_checkpoint(row: &Row) -> Result<CheckpointRecord, String> {
     Ok(CheckpointRecord {
         checkpoint_id: row.get(0),
         kind: CheckpointKindV1::parse(row.get::<_, String>(1).as_str())?,
@@ -1071,6 +1098,31 @@ struct AdmissionEntry {
 }
 
 impl PostgresSessionLog {
+    pub(crate) fn pending_question(
+        &self,
+        agent_run_id: &str,
+    ) -> Result<
+        Option<(
+            CheckpointRecord,
+            Option<centaeris_core::runtime::question::QuestionResponse>,
+        )>,
+        String,
+    > {
+        self.connections.with_client(|client| {
+            super::question::load_wait(
+                client,
+                &self.session_id,
+                agent_run_id,
+                super::question::WaitRead::Close,
+            )?
+            .map(|(record, wait)| {
+                let response = super::question::accepted_response(client, &self.session_id, &wait)?;
+                Ok((record, response))
+            })
+            .transpose()
+        })
+    }
+
     pub(crate) fn bind_verified_session_source(
         &self,
         witness: SessionSourceWitness,
@@ -1630,10 +1682,12 @@ impl PostgresSessionLog {
                     return Err(RUNTIME_JOB_LEASE_FENCE_REJECTED.into());
                 }
             }
-            let finalize_authority = |tx: &mut Transaction<'_>| -> Result<(), String> {
+            let finalize_authority = |tx: &mut Transaction<'_>,
+                                      replay: bool|
+             -> Result<(), String> {
                 if let Some(fence) = fence {
                     lock_current_append_lease(tx, &self.session_id, fence)?;
-                    super::lifecycle_control::require_control_records(tx, fence, events)?;
+                    super::lifecycle_control::require_control_records(tx, fence, events, replay)?;
                 }
                 if let Some(checkpoint) = checkpoint {
                     if checkpoint.kind != CheckpointKindV1::Recovery
@@ -1683,7 +1737,7 @@ impl PostgresSessionLog {
                 Ok(())
             };
             if let Some(receipt) = self.load_idempotent_batch(&mut tx, agent_run_id, events)? {
-                finalize_authority(&mut tx)?;
+                finalize_authority(&mut tx, true)?;
                 consume_waits_for_terminal_batch(&mut tx, &self.session_id, agent_run_id, events)?;
                 tx.commit().map_err(|error| {
                     crate::session_delivery::postgres_error(
@@ -1692,6 +1746,12 @@ impl PostgresSessionLog {
                     )
                 })?;
                 return Ok(receipt);
+            }
+            if events
+                .iter()
+                .any(|item| item.event.event_type == SessionRecordType::AgentRunStarted)
+            {
+                consume_terminal_question(&mut tx, &self.session_id, None)?;
             }
             let mut records_to_append = events.to_vec();
             let mut retired_source_messages = Vec::new();
@@ -1813,7 +1873,7 @@ impl PostgresSessionLog {
                 observation_source,
                 observation_state,
             )?;
-            finalize_authority(&mut tx)?;
+            finalize_authority(&mut tx, false)?;
             if let Some(handoff) = handoff {
                 validate_wait_handoff_source(&mut tx, agent_run_id, handoff)?;
             }
@@ -2689,6 +2749,7 @@ impl PostgresSessionLog {
                     return Err("new user turn admission batch AgentRun mismatch".to_string());
                 }
             }
+            consume_terminal_question(&mut tx, &self.session_id, None)?;
             let prepared = self.prepare_admission_append(&entries, head)?;
             self.insert_session_append(&mut tx, &prepared)?;
             consume_waits_for_terminal_batch(
@@ -2722,12 +2783,12 @@ fn consume_waits_for_terminal_batch(
                 | SessionRecordType::AgentRunInterrupted
         )
     }) {
-        consume_terminal_runtime_job_waits(tx, session_id, run_id, terminal.event.created_at_ms)?;
+        consume_terminal_waits(tx, session_id, run_id, terminal.event.created_at_ms)?;
     }
     Ok(())
 }
 
-fn consume_terminal_runtime_job_waits(
+fn consume_terminal_waits(
     tx: &mut Transaction<'_>,
     session_id: &str,
     run_id: &str,
@@ -2743,19 +2804,100 @@ fn consume_terminal_runtime_job_waits(
         let request = centaeris_core::runtime::terminal_wait::abandon_terminal_runtime_job_wait(
             checkpoint, session_id, run_id, at_ms,
         )?;
-        for event in &request.events {
-            append_runtime_event_idempotent(tx, event)?;
+        consume_terminal_checkpoint(tx, &request)?;
+    }
+    consume_terminal_question(tx, session_id, Some(run_id))
+}
+
+// Under the Session lock, admission can repair an older terminal owner's wait.
+// Terminal replay must never consume a later run's question.
+fn consume_terminal_question(
+    tx: &mut Transaction<'_>,
+    session_id: &str,
+    terminating_run: Option<&str>,
+) -> Result<(), String> {
+    let rows = tx.query(
+        "SELECT c.checkpoint_id,c.kind,c.session_id,c.turn_id,c.status,c.done_reason,c.updated_at_ms,c.payload_json,
+                w.agent_run_id,w.authorization_digest,w.payload_digest IS DISTINCT FROM sha256(convert_to(c.payload_json,'UTF8'))
+         FROM runtime.checkpoints c LEFT JOIN runtime.question_waiters w USING(checkpoint_id,session_id)
+         WHERE c.session_id=$1 AND c.kind='wait' AND c.done_reason='question'
+           AND ($2::text IS NULL OR w.agent_run_id=$2) ORDER BY c.checkpoint_id FOR UPDATE OF c",
+        &[&session_id, &terminating_run],
+    ).map_err(|e| format!("load terminal questions failed: {e}"))?;
+    for row in rows {
+        let owner = row
+            .get::<_, Option<&str>>(8)
+            .ok_or("question owner missing")?;
+        let (digest, at_ms) = terminal_question_owner(tx, session_id, owner)?;
+        if row.get::<_, Option<&str>>(9) != Some(&digest) {
+            return Err("terminal question authorization mismatch".into());
         }
-        let deleted = tx
-            .execute(
-                "DELETE FROM runtime.checkpoints WHERE checkpoint_id=$1 AND kind='wait'",
-                &[&request.checkpoint.checkpoint_id],
-            )
-            .map_err(|e| format!("consume terminal wait failed: {e}"))?;
-        if deleted != 1 {
-            return Err("terminal wait checkpoint delete mismatch".into());
-        }
-        // Source relationships are removed by the checkpoint foreign key.
+        let checkpoint = row_to_checkpoint(&row)?;
+        let request = if row.get::<_, bool>(10) {
+            append_runtime_event_idempotent(tx, &RuntimeEvent {
+                event_id: format!("question_payload_invalid:{}", checkpoint.checkpoint_id),
+                session_id: session_id.into(),
+                task_id: Some(checkpoint.turn_id.clone()),
+                event_type: "runtime.question.invalid_payload.v1".into(),
+                at_ms,
+                visibility: EventVisibility::Internal,
+                payload_json: serde_json::json!({"agentRunId":owner,"checkpointId":checkpoint.checkpoint_id}).to_string(),
+            })?;
+            centaeris_core::runtime::terminal_wait::abandon_verified_question(
+                checkpoint, session_id, owner, at_ms,
+            )?
+        } else {
+            centaeris_core::runtime::terminal_wait::abandon_terminal_question_wait(
+                checkpoint,
+                session_id,
+                Some(owner),
+                |_| Ok((digest, at_ms)),
+            )?
+            .ok_or("terminal question owner changed")?
+        };
+        consume_terminal_checkpoint(tx, &request)?;
+        super::transactions::notify_question_wait_change(tx, &request.checkpoint)?;
+    }
+    Ok(())
+}
+
+fn terminal_question_owner(
+    tx: &mut Transaction<'_>,
+    session_id: &str,
+    owner: &str,
+) -> Result<(String, i64), String> {
+    let terminal = tx.query_opt(
+        r#"SELECT t."createdAtMs",s.payload #>> '{payload,authorizationDigest}'
+           FROM app_core_sessionevent t JOIN app_core_sessionevent s
+             ON s.agent_run_id=t.agent_run_id AND s.session_id=t.session_id
+           WHERE t.session_id=$1 AND t.agent_run_id=$2
+             AND t.payload->>'type' IN ('agent_run_completed','agent_run_failed','agent_run_interrupted')
+             AND s.payload->>'type'='agent_run_execution_started'
+           GROUP BY t."eventId",t."createdAtMs",s.payload #>> '{payload,authorizationDigest}'"#,
+        &[&session_id,&owner],
+    ).map_err(|e| format!("verify terminal question owner failed: {e}"))?
+        .ok_or("question owner has no verified terminal")?;
+    let digest = terminal
+        .get::<_, Option<String>>(1)
+        .ok_or("question owner authorization missing")?;
+    Ok((digest, terminal.get(0)))
+}
+
+fn consume_terminal_checkpoint(
+    tx: &mut Transaction<'_>,
+    request: &centaeris_core::session::store::ConsumeWaitCheckpointRequest,
+) -> Result<(), String> {
+    for event in &request.events {
+        append_runtime_event_idempotent(tx, event)?;
+    }
+    let deleted = tx
+        .execute(
+            "DELETE FROM runtime.checkpoints WHERE checkpoint_id=$1 AND kind='wait'",
+            &[&request.checkpoint.checkpoint_id],
+        )
+        .map_err(|e| format!("consume terminal wait failed: {e}"))?;
+    if deleted != 1 {
+        return Err("terminal wait checkpoint delete mismatch".into());
     }
     Ok(())
 }

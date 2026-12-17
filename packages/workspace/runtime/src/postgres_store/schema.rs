@@ -5,7 +5,17 @@ use centaeris_core::runtime::subagent::{
 };
 use postgres::{Client, GenericClient};
 
-pub(super) const STORE_SCHEMA_VERSION: i64 = 28;
+pub(super) const STORE_SCHEMA_VERSION: i64 = 29;
+const QUESTION_WAITERS_DDL: &str = r#"
+CREATE TABLE runtime.question_waiters (
+    checkpoint_id text PRIMARY KEY REFERENCES runtime.checkpoints(checkpoint_id) ON DELETE CASCADE,
+    session_id text NOT NULL,
+    agent_run_id text NOT NULL,
+    authorization_digest text NOT NULL,
+    payload_digest bytea,
+    UNIQUE(session_id,agent_run_id)
+);
+"#;
 const SUPPLEMENT_INPUTS_DDL: &str = r#"
 CREATE TABLE runtime.runtime_turn_supplement_inputs (
     agent_run_id text NOT NULL REFERENCES runtime.runtime_turn_supplement_queues(agent_run_id) ON DELETE CASCADE,
@@ -125,6 +135,7 @@ pub(super) const RUNTIME_TABLES: &[&str] = &[
     "subagent_job_bindings",
     "runtime_job_outbox",
     "runtime_job_waiters",
+    "question_waiters",
     "runtime_turn_supplement_queues",
     "runtime_turn_supplement_inputs",
     "schema_migrations",
@@ -230,6 +241,10 @@ const TABLE_SHAPES: &[(&str, &str)] = &[
     (
         "execution_job_tenants",
         "job_id:text:NO,workspace_id:text:NO",
+    ),
+    (
+        "question_waiters",
+        "checkpoint_id:text:NO,session_id:text:NO,agent_run_id:text:NO,authorization_digest:text:NO,payload_digest:bytea:YES",
     ),
     (
         "runtime_job_waiters",
@@ -444,6 +459,7 @@ pub(super) fn ensure_schema(client: &mut Client) -> Result<(), String> {
         upgrade_subagent_job_bindings(client)?;
         upgrade_model_observation_records(client)?;
         upgrade_dispatch_schema(client, 28, SUPPLEMENT_INPUTS_DDL)?;
+        upgrade_dispatch_schema(client, 29, QUESTION_WAITERS_DDL)?;
     } else {
         create_schema(client)?;
     }
@@ -995,6 +1011,9 @@ fn upgrade_dispatch_schema(client: &mut Client, version: i64, ddl: &str) -> Resu
     }
     validate_schema(&mut tx, CURRENT_OBSERVATION_KINDS)?;
     tx.batch_execute(ddl).map_err(|e| e.to_string())?;
+    if version == 29 {
+        super::question::migrate_waiters(&mut tx)?;
+    }
     tx.execute(
         "INSERT INTO runtime.schema_migrations(version,applied_at_ms) VALUES($1,$2)",
         &[&version, &now_ms()?],
@@ -1268,6 +1287,8 @@ fn create_schema(client: &mut Client) -> Result<(), String> {
         .map_err(|error| format!("create Postgres subagent Job bindings failed: {error}"))?;
     tx.batch_execute(SUPPLEMENT_INPUTS_DDL)
         .map_err(|error| format!("create Postgres supplement inputs failed: {error}"))?;
+    tx.batch_execute(QUESTION_WAITERS_DDL)
+        .map_err(|error| format!("create Postgres question waiters failed: {error}"))?;
     for version in 1..=STORE_SCHEMA_VERSION {
         tx.execute(
             "INSERT INTO runtime.schema_migrations(version, applied_at_ms) VALUES($1, $2)",
@@ -1334,8 +1355,17 @@ pub(super) fn restore_model_input_image_fixture(client: &mut Client) {
 }
 
 #[cfg(test)]
+pub(super) fn restore_unindexed_question_fixture(client: &mut Client) {
+    super::integration_tests::require_owned_migration_fixture(client);
+    if schema_versions(client).unwrap().contains(&29) {
+        client.batch_execute("DROP TABLE runtime.question_waiters; DELETE FROM runtime.schema_migrations WHERE version=29;").unwrap();
+    }
+}
+
+#[cfg(test)]
 pub(super) fn restore_text_supplement_fixture(client: &mut Client) {
     super::integration_tests::require_owned_migration_fixture(client);
+    restore_unindexed_question_fixture(client);
     if !schema_versions(client).unwrap().contains(&28) {
         return;
     }
@@ -1440,6 +1470,7 @@ fn validate_schema_with_resource_budgets(
     let subagent_job_bindings = versions.contains(&26);
     let legacy_observations = !versions.contains(&27);
     let supplement_inputs = versions.contains(&28);
+    let question_waiters = versions.contains(&29);
     let tables = object_names(client, "BASE TABLE")?;
     let expected_tables = RUNTIME_TABLES
         .iter()
@@ -1452,6 +1483,7 @@ fn validate_schema_with_resource_budgets(
                 ))
                 && (sandbox_deployment || *table != "sandbox_deployment")
                 && (supplement_inputs || *table != "runtime_turn_supplement_inputs")
+                && (question_waiters || *table != "question_waiters")
                 && (subagent_job_bindings || *table != "subagent_job_bindings")
                 && (source_checkpoints
                     || !matches!(
@@ -1501,6 +1533,7 @@ fn validate_schema_with_resource_budgets(
                 ))
             || (*table == "subagent_job_bindings" && !subagent_job_bindings)
             || (*table == "runtime_turn_supplement_inputs" && !supplement_inputs)
+            || (*table == "question_waiters" && !question_waiters)
             || (*table == "session_model_input_images" && !model_input_images)
             || (*table == "sandbox_deployment" && !sandbox_deployment)
             || (*table == "runsc_environment_power" && !runsc_rotation)
@@ -1761,6 +1794,18 @@ fn validate_schema_with_resource_budgets(
     ).map_err(|error| format!("query waiter index constraints failed: {error}"))?;
     if waiter_constraints.get::<_, i64>(0) != 1 || waiter_constraints.get::<_, i64>(1) != 1 {
         return Err("Postgres waiter index constraint mismatch".to_string());
+    }
+    if question_waiters {
+        let valid: bool = client.query_one(
+            "SELECT COUNT(*) FILTER (WHERE contype='f' AND confrelid='runtime.checkpoints'::regclass AND confdeltype='c' AND conkey=ARRAY[1]::smallint[] AND confkey=ARRAY[1]::smallint[]) = 1
+               AND COUNT(*) FILTER (WHERE contype='p' AND conkey=ARRAY[1]::smallint[]) = 1
+               AND COUNT(*) FILTER (WHERE contype='u' AND conkey=ARRAY[2,3]::smallint[]) = 1
+             FROM pg_constraint WHERE conrelid='runtime.question_waiters'::regclass",
+            &[],
+        ).map_err(|e| format!("query question waiter constraints failed: {e}"))?.get(0);
+        if !valid {
+            return Err("Postgres question waiter constraint mismatch".into());
+        }
     }
     let tenant_constraints = client.query_one(
         "SELECT COUNT(*) FILTER (WHERE contype='f' AND confrelid='runtime.runtime_jobs'::regclass AND confdeltype='c' AND conkey=ARRAY[1]::smallint[] AND confkey=ARRAY[1]::smallint[]), COUNT(*) FILTER (WHERE contype='p' AND conkey=ARRAY[1]::smallint[]) FROM pg_constraint WHERE conrelid='runtime.execution_job_tenants'::regclass", &[],
@@ -2304,7 +2349,7 @@ mod tests {
 
     #[test]
     fn transcript_read_model_and_wait_handoff_have_explicit_store_schema() {
-        assert_eq!(STORE_SCHEMA_VERSION, 28);
+        assert_eq!(STORE_SCHEMA_VERSION, 29);
         for table in [
             "transcript_projection_heads",
             "transcript_projection_current_generations",

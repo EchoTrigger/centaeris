@@ -53,49 +53,60 @@ def pending_agent_run_supplements(run):
 def presentation_question(run):
     if run is None or run.status != "running":
         return None, False
-    # Checkpoint consumption deletes this authority. Historical paused facts
-    # alone cannot establish that the Run is still waiting for input.
+    # Scope by owner before decoding. Even valid Core text may contain escaped
+    # nulls, which PostgreSQL cannot represent in jsonb.
     with connection.cursor() as cursor:
         cursor.execute(
-            "SELECT turn_id,payload_json FROM runtime.checkpoints "
-            "WHERE session_id=%s AND kind='wait' AND status='paused_question' "
-            "AND done_reason='question' AND payload_json::jsonb->>'agentRunId'=%s "
-            "AND payload_json::jsonb->>'authorizationDigest'=%s",
+            "SELECT c.turn_id,c.payload_json FROM runtime.question_waiters w "
+            "JOIN runtime.checkpoints c USING(checkpoint_id,session_id) "
+            "WHERE w.session_id=%s AND w.agent_run_id=%s AND w.authorization_digest=%s "
+            "AND c.kind='wait' AND c.status='paused_question' AND c.done_reason='question' "
+            "AND w.payload_digest=sha256(convert_to(c.payload_json,'UTF8')) "
+            "AND NOT EXISTS (SELECT 1 FROM runtime.runtime_events e "
+            "WHERE e.event_id='agent_run_cancel_requested:'||w.agent_run_id "
+            "AND e.session_id=w.session_id AND e.task_id=w.agent_run_id "
+            "AND e.event_type='runtime.agent_run.cancel_requested.v1')",
             [run.session_id, run.id, run.authorization.digest],
         )
-        for turn_id, raw in cursor.fetchall():
-            payload = json.loads(raw)
-            if set(payload) != QUESTION_FIELDS or payload["schema"] != "runtime.await_question.v2":
-                raise RuntimeError("presentation_question_checkpoint_invalid")
-            question, tool = payload["question"], payload["toolCall"]
-            if (not isinstance(question, dict) or set(question) != {"question", "options"}
-                    or not isinstance(question["question"], str) or not question["question"].strip()
-                    or not isinstance(question["options"], list)
-                    or any(not isinstance(option, str) or not option.strip() for option in question["options"])
-                    or not isinstance(tool, dict) or set(tool) != {"id", "name", "argsJson"}
-                    or tool["name"] != "request_user_input"
-                    or any(not isinstance(tool[key], str) or not tool[key].strip() for key in ("id", "argsJson"))):
-                raise RuntimeError("presentation_question_checkpoint_invalid")
-            if payload["turnId"] == turn_id and all(
-                isinstance(payload[field], str) and payload[field].strip()
-                for field in QUESTION_FIELDS - {"question", "toolCall"}
-            ):
-                # The response receipt is authoritative before Core resumes the
-                # original Job and consumes its checkpoint. Restore that fact in
-                # every tab rather than reviving an already answered question.
-                cursor.execute(
-                    "SELECT EXISTS(SELECT 1 FROM runtime.runtime_events WHERE event_id=%s "
-                    "AND session_id=%s AND task_id=%s AND event_type='runtime.question.response.v1' "
-                    "AND payload_json::jsonb->>'schema'='runtime.question.response.v1' "
-                    "AND payload_json::jsonb->>'agentRunId'=%s AND payload_json::jsonb->>'authorizationDigest'=%s "
-                    "AND payload_json::jsonb->>'continuationId'=%s AND payload_json::jsonb->>'questionId'=%s)",
-                    ["runtime_question_response:" + payload["continuationId"], run.session_id, turn_id,
-                        run.id, run.authorization.digest, payload["continuationId"], payload["questionId"]],
-                )
-                if cursor.fetchone()[0]:
-                    return None, True
-                return {key: payload[key] for key in ("questionId", "continuationId", "turnId")} | question, False
-    return None, False
+        row = cursor.fetchone()
+        if row is None:
+            return None, False
+        turn_id, raw = row
+        payload = json.loads(raw)
+        if set(payload) != QUESTION_FIELDS or payload["schema"] != "runtime.await_question.v2":
+            raise RuntimeError("presentation_question_checkpoint_invalid")
+        if payload["agentRunId"] != run.id or payload["authorizationDigest"] != run.authorization.digest:
+            return None, False
+        question, tool = payload["question"], payload["toolCall"]
+        if (not isinstance(question, dict) or set(question) != {"question", "options"}
+                or not isinstance(question["question"], str) or not question["question"].strip()
+                or not isinstance(question["options"], list)
+                or any(not isinstance(option, str) or not option.strip() for option in question["options"])
+                or not isinstance(tool, dict) or set(tool) != {"id", "name", "argsJson"}
+                or tool["name"] != "request_user_input"
+                or any(not isinstance(tool[key], str) or not tool[key].strip() for key in ("id", "argsJson"))):
+            raise RuntimeError("presentation_question_checkpoint_invalid")
+        if payload["turnId"] != turn_id or any(
+            not isinstance(payload[field], str) or not payload[field].strip()
+            for field in QUESTION_FIELDS - {"question", "toolCall"}
+        ):
+            return None, False
+        # The response receipt is authoritative before Core resumes the
+        # original Job and consumes its checkpoint. Restore that fact in
+        # every tab rather than reviving an already answered question.
+        cursor.execute(
+            "SELECT payload_json FROM runtime.runtime_events WHERE event_id=%s "
+            "AND session_id=%s AND task_id=%s AND event_type='runtime.question.response.v1'",
+            ["runtime_question_response:" + payload["continuationId"], run.session_id, turn_id],
+        )
+        receipt = cursor.fetchone()
+        if receipt:
+            response = json.loads(receipt[0])
+            if (isinstance(response, dict) and response.get("schema") == "runtime.question.response.v1"
+                    and all(response.get(field) == payload[field] for field in
+                        ("agentRunId", "authorizationDigest", "continuationId", "questionId"))):
+                return None, True
+        return {key: payload[key] for key in ("questionId", "continuationId", "turnId")} | question, False
 
 
 def presentation_activity(run, source_high_water, *, question, response_accepted):

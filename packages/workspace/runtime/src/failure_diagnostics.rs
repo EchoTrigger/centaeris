@@ -20,9 +20,9 @@ fn record(agent_run_id: &str, stage: &'static str, error: &str) -> serde_json::V
         "errorDigest": format!("sha256:{:x}", Sha256::digest(error.as_bytes())),
         "errorBytes": error.len(),
     });
-    if let Some(failure) = model_failure {
-        // The validated envelope contains only schema/category, status and retry
-        // counters. Never copy the surrounding provider error into diagnostics.
+    if let Some(mut failure) = model_failure {
+        // Display text belongs to the session, never to operational logs.
+        failure.provider_message = None;
         value["modelFailure"] = serde_json::json!(failure);
     }
     value
@@ -370,6 +370,16 @@ mod tests {
             let value = record("run", "core_turn", &error);
             assert_eq!(value["reason"], reason);
             assert_eq!(value["modelFailure"], failure);
+
+            let mut with_display = failure.clone();
+            with_display["providerMessage"] = "session-only reason".into();
+            let diagnostic = record(
+                "run",
+                "core_turn",
+                &format!("hosted_model_error: {with_display}"),
+            );
+            assert_eq!(diagnostic["modelFailure"], failure);
+            assert!(!diagnostic.to_string().contains("session-only reason"));
 
             let mut invalid = failure;
             invalid["rawProviderOutput"] = "SECRET_TOKEN private model text".into();

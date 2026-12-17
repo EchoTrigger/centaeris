@@ -16,6 +16,7 @@ from .common import (
     model_payload,
     model_database_operation,
     provider_error,
+    provider_event_error,
     provider_client_options,
     request_thinking_mode,
     resolve_model_route,
@@ -125,9 +126,12 @@ def call_open_ai_responses(model: ModelConfig, request_body: dict, *, before_dis
         request = build_open_ai_responses_request(model, request_body)
         if before_dispatch is not None:
             before_dispatch()
-        return parse_open_ai_responses_response(model_payload(client.responses.create(**request)))
+        payload = model_payload(client.responses.create(**request))
+        if isinstance(payload.get("error"), dict):
+            raise provider_event_error(payload["error"], client, usage=observed_usage(response_usage, payload.get("usage")))
+        return parse_open_ai_responses_response(payload)
     except Exception as error:
-        mapped = provider_error(error)
+        mapped = provider_error(error, client=client)
         if mapped is not None:
             raise mapped from error
         raise
@@ -209,20 +213,12 @@ async def stream_open_ai_responses(
                 failed = event.get("response", event)
                 if not isinstance(failed, dict):
                     raise ModelProviderError("provider_response_invalid")
-                details = failed.get("error", failed)
-                code = details.get("code") if isinstance(details, dict) else None
-                reason = "provider_response_invalid"
-                if isinstance(code, str):
-                    reason = {
-                        "context_length_exceeded": "context_length_exceeded",
-                        "server_error": "provider_server_error",
-                        "rate_limit_exceeded": "provider_rate_limited",
-                    }.get(code, reason)
-                raise ModelProviderError(reason, usage=observed_usage(response_usage, failed.get("usage")))
+                raise provider_event_error(failed.get("error", failed), client,
+                                           usage=observed_usage(response_usage, failed.get("usage")))
     except asyncio.CancelledError:
         raise
     except Exception as error:
-        mapped = provider_error(error)
+        mapped = provider_error(error, client=client)
         if mapped is not None:
             raise mapped from error
         raise

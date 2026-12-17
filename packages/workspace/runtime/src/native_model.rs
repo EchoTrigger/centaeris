@@ -396,7 +396,37 @@ struct FencedTransport<'a> {
     attempt: &'a Attempt<'a>,
 }
 
+fn native_provider_message(body: &str, bearer: &str) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(body).ok()?;
+    let details = match value.get("type").and_then(|kind| kind.as_str()) {
+        Some("response.failed") => value.pointer("/response/error")?,
+        Some("error") => value.get("error").unwrap_or(&value),
+        _ => value.get("error")?,
+    };
+    let message = details.get("message")?.as_str()?.trim();
+    let key = bearer.strip_prefix("Bearer ")?;
+    if key.is_empty() || message.is_empty() {
+        return None;
+    }
+    let mut text = message.replace(key, "[redacted]");
+    if let Some((limit, _)) = text.char_indices().nth(1023) {
+        if text[limit..].chars().nth(1).is_some() {
+            text.truncate(limit);
+            text.push('…');
+        }
+    }
+    Some(text)
+}
+
 impl FencedTransport<'_> {
+    fn capture_error(&self, body: &str) {
+        if body.contains("\"error\"") || body.contains("\"response.failed\"") {
+            if let Some(message) = native_provider_message(body, &self.run.bearer) {
+                let _ = self.attempt.provider_message.set(message);
+            }
+        }
+    }
+
     async fn authorize(
         &self,
         request: &JsonHttpRequest,
@@ -433,6 +463,7 @@ impl FencedTransport<'_> {
     ) -> Result<JsonHttpResponse, TransportError> {
         match result {
             Ok(response) => {
+                self.capture_error(&response.body_json);
                 if let Ok(mut http) = self.attempt.http.lock() {
                     *http = Some((
                         response.status_code,
@@ -445,7 +476,7 @@ impl FencedTransport<'_> {
                 TransportError::Network(_)
                 | TransportError::Timeout(_)
                 | TransportError::StreamInterrupted(_),
-            ) => Err(TransportError::InvalidResponse(
+            ) => Err(TransportError::StreamInterrupted(
                 "model_provider_outcome_unknown".into(),
             )),
             Err(error) => Err(error),
@@ -468,7 +499,11 @@ impl JsonHttpTransport for FencedTransport<'_> {
     ) -> JsonHttpFuture<'a> {
         Box::pin(async move {
             let request = self.authorize(request).await?;
-            self.observed(self.run.transport.execute_sse(&request, on_data).await)
+            let mut observe = |frame: String| {
+                self.capture_error(&frame);
+                on_data(frame)
+            };
+            self.observed(self.run.transport.execute_sse(&request, &mut observe).await)
         })
     }
 }
@@ -479,6 +514,7 @@ struct Attempt<'a> {
     shared_material: Option<SharedMaterialCheck<'a>>,
     shared_material_denied: AtomicBool,
     http: Mutex<Option<(u16, Option<RetryAfter>)>>,
+    provider_message: OnceLock<String>,
     output_tokens: Arc<OnceLock<i64>>,
 }
 
@@ -490,6 +526,7 @@ impl<'a> Attempt<'a> {
             shared_material,
             shared_material_denied: AtomicBool::new(false),
             http: Mutex::new(None),
+            provider_message: OnceLock::new(),
             output_tokens: Arc::new(OnceLock::new()),
         }
     }
@@ -516,17 +553,17 @@ impl<'a> Attempt<'a> {
             match result {
                 Ok((response, log)) => (Ok(response), log),
                 Err(mut error) => {
-                    let reason = failure_reason(&error);
-                    if reason == "model_provider_outcome_unknown" {
-                        error.retryable = false;
-                    }
                     let status = self.http.lock().ok().and_then(|http| *http).and_then(
                         |(status, advice)| {
                             error.retry_after = advice.or(error.retry_after);
                             (400..=599).contains(&status).then_some(status)
                         },
                     );
-                    set_native_failure(&mut error, reason, status);
+                    let reason = classify_attempt_failure(
+                        &mut error,
+                        status,
+                        self.provider_message.get().cloned(),
+                    );
                     let log = AttemptOutcome::error(reason).with_usage(error.usage.as_deref());
                     (Err(error), log)
                 }
@@ -621,6 +658,21 @@ impl AttemptOutcome {
             cache_miss: optional(result.prompt_cache_miss_tokens)?,
         })
     }
+}
+
+fn classify_attempt_failure(
+    error: &mut ModelClientError,
+    status: Option<u16>,
+    message: Option<String>,
+) -> &'static str {
+    let reason = failure_reason(error);
+    let public_reason = if reason == "model_provider_outcome_unknown" {
+        "provider_stream_interrupted"
+    } else {
+        reason
+    };
+    set_native_failure(error, public_reason, status, message);
+    reason
 }
 
 fn failure_reason(error: &ModelClientError) -> &'static str {

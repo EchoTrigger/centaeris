@@ -168,7 +168,7 @@ class IssueExecutionTests(TestCase):
         self.assertEqual((self.issue.assignee_id, self.issue.status), (None, "todo"))
 
     def test_waiting_state_uses_current_checkpoint_and_answer_receipt(self):
-        from .test_presentation_stream import create_question_authority_tables
+        from .test_presentation_stream import create_question_authority_tables, insert_question_waiter
         accepted = self.accept()
         run = AgentRun.objects.get(pk=accepted["agentRunId"])
         AgentRun.objects.filter(pk=run.pk).update(status="running")
@@ -182,6 +182,7 @@ class IssueExecutionTests(TestCase):
             cursor.execute("INSERT INTO runtime.checkpoints(checkpoint_id,kind,session_id,turn_id,status,done_reason,updated_at_ms,payload_json) "
                 "VALUES('issue-question','wait',%s,%s,'paused_question','question',1,%s)",
                 [run.session_id, run.turn_id, json.dumps(checkpoint)])
+            insert_question_waiter(cursor, "issue-question", run)
         self.assertTrue(self.client.get(self.url).json()["executions"][0]["waitingForInput"])
         answer_url = f"/api/sessions/{run.session_id}/agent-runs/{run.pk}/questions/question/responses"
         body = {"operationId": "answer", "continuationId": "continuation", "action": "answer", "answer": "Current"}

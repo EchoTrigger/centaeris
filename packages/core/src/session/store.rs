@@ -178,6 +178,36 @@ pub trait RuntimeStore {
         &self,
         session_id: &str,
     ) -> Result<Option<CheckpointRecord>, RuntimeStoreError>;
+    /// Hosts with an owner index should use it instead of scanning the session.
+    fn load_question_checkpoint(
+        &self,
+        session_id: &str,
+        agent_run_id: &str,
+    ) -> Result<Option<CheckpointRecord>, RuntimeStoreError> {
+        let mut offset = 0;
+        let mut found = None;
+        loop {
+            let page = self.list_checkpoints(session_id, 64, offset)?;
+            let count = page.len();
+            for checkpoint in page {
+                if checkpoint.kind != crate::runtime::contracts::CheckpointKindV1::Wait
+                    || checkpoint.done_reason.as_deref() != Some("question")
+                {
+                    continue;
+                }
+                let wait: crate::runtime::question::QuestionCheckpoint =
+                    serde_json::from_str(&checkpoint.payload_json)
+                        .map_err(|_| RuntimeStoreError::backend("invalid question checkpoint"))?;
+                if wait.agent_run_id == agent_run_id && found.replace(checkpoint).is_some() {
+                    return Err(RuntimeStoreError::backend("ambiguous question owner"));
+                }
+            }
+            if count < 64 {
+                return Ok(found);
+            }
+            offset += count;
+        }
+    }
     fn load_checkpoint_by_turn(
         &self,
         session_id: &str,

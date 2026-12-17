@@ -1027,13 +1027,23 @@ export function AppPageContent({ initialSession = null, dockContainer = null, do
     }
   }
 
-  async function sendMessage(event, replaceUnconfirmedInput = false, queued = null) {
+  async function sendMessage(event, { queued = null, retryBlockId = null } = {}) {
     event?.preventDefault();
-    const submittedDraft = draft;
-    const text = queued?.text ?? submittedDraft.trim();
     if (!workspace || !requestScopeRef.current.active) return;
-    const attachmentRefs = queued?.attachmentRefs ?? [...pendingAttachmentIds].sort();
-    const uploadFiles = queued ? [] : pendingUploadFiles;
+    const fromComposer = !queued && !retryBlockId;
+    let operationId = queued?.id;
+    if (retryBlockId) {
+      const tail = transcriptStore.getListSnapshot();
+      const runId = transcriptStore.getBlockSnapshot(retryBlockId)?.presentation?.agentRunId;
+      if (!runId || !sessionId || activeSessionIdRef.current !== sessionId || tail.sessionId !== sessionId
+        || tail.blockIds.at(-1) !== retryBlockId || searchEventId || currentRunIdentityRef.current !== null
+        || hasActiveAgentRun || controlPending || queueStore.getSnapshot().length || operations.pending()) return;
+      operationId = `retry-${runId}`;
+    }
+    const submittedDraft = draft;
+    const text = retryBlockId ? "继续" : queued?.text ?? submittedDraft.trim();
+    const attachmentRefs = fromComposer ? [...pendingAttachmentIds].sort() : queued?.attachmentRefs ?? [];
+    const uploadFiles = fromComposer ? pendingUploadFiles : [];
     if (!text && !attachmentRefs.length && !uploadFiles.length) {
       document.getElementById?.("messageDraft")?.focus();
       return;
@@ -1053,7 +1063,7 @@ export function AppPageContent({ initialSession = null, dockContainer = null, do
       return locationOwnsRequest && requestScope.active && requestScopeRef.current === requestScope
         && (!ownedSubmission || messageRequestRef.current === ownedSubmission);
     };
-    if (!queued && sessionId && (hasActiveAgentRun || queuedMessages.length) && !operations.pending()) {
+    if (fromComposer && sessionId && (hasActiveAgentRun || queuedMessages.length) && !operations.pending()) {
       if (!modelId || uploadingAttachment) return;
       queueStore.update(items => [...items, { id: `queued-${crypto.randomUUID()}`, text, attachmentRefs,
         sourceIds: [...selectedSourceIds], modelId, thinkingMode, waitForRunId: activeAgentRunId,
@@ -1087,7 +1097,7 @@ export function AppPageContent({ initialSession = null, dockContainer = null, do
     submissionOriginRef.current = requestToken;
     pendingBindingRef.current = { request: requestToken, sessionId: null, agentRunId: null };
     setSending(true);
-    const targetSessionId = queued ? sessionId : workspaceDraft || startFresh ? "new" : requestedSessionId || sessionId || "new";
+    const targetSessionId = !fromComposer ? sessionId : workspaceDraft || startFresh ? "new" : requestedSessionId || sessionId || "new";
     const submissionThinkingMode = queued?.thinkingMode ?? thinkingMode;
     setComposerError("");
     if (targetSessionId === "new") composerStartRectRef.current = composerRef.current?.getBoundingClientRect() || null;
@@ -1098,7 +1108,7 @@ export function AppPageContent({ initialSession = null, dockContainer = null, do
       attachmentRefs, localAttachments: uploadFiles };
     setPendingUserMessage(pendingMessage);
     if (queued) updateQueuedMessage(queued.id, item => ({ ...item, state: "submitting" }));
-    else setDraft("");
+    else if (fromComposer) setDraft("");
     let accepted = false;
     try {
       const messageData = await submissionControl.submit(hooks => operations.submit(`/api/workspaces/${workspace.id}/sessions/${targetSessionId}/messages`, {
@@ -1107,7 +1117,7 @@ export function AppPageContent({ initialSession = null, dockContainer = null, do
           modelConfigRef: queued?.modelId ?? modelId, ...(submissionThinkingMode ? { thinkingMode: submissionThinkingMode } : {}),
           ...(uploadFiles.length ? {} : { attachmentRefs }),
           ...(submissionSourceIds.length ? { sourceIds: submissionSourceIds } : {}),
-      }, uploadFiles, [], queued ? false : replaceUnconfirmedInput, queued ? { ...hooks, operationId: queued.id } : hooks));
+      }, uploadFiles, [], fromComposer, operationId ? { ...hooks, operationId } : hooks));
       accepted = true;
       if (targetSessionId !== "new" && messageData.sessionId !== targetSessionId) throw new Error("AgentRun acceptance identity is invalid");
       if (queued) acceptQueuedMessage(queued.id, messageData.agentRunId);
@@ -1134,7 +1144,7 @@ export function AppPageContent({ initialSession = null, dockContainer = null, do
       const resolvedSessionId = messageData.sessionId;
       setPendingUserMessage(value => value?.agentRunId === messageData.agentRunId
         ? { ...value, sessionId: resolvedSessionId } : value);
-      if (!queued) {
+      if (fromComposer) {
         setPendingAttachmentIds([]);
         setPendingUploadFiles([]);
       }
@@ -1167,13 +1177,13 @@ export function AppPageContent({ initialSession = null, dockContainer = null, do
       if (errorValue?.message === "operation_result_stale") return;
       if (errorValue?.message === "operation_dispatch_stopped") {
         setPendingUserMessage(value => value === pendingMessage ? null : value);
-        if (!queued) setDraft(value => value || submittedDraft);
+        if (fromComposer) setDraft(value => value || submittedDraft);
         setWorkTime(null);
         return;
       }
       const rejected = !accepted && isDefiniteSubmissionRejection(errorValue) && !operations.pending();
       if (!accepted) {
-        if (!queued) setDraft(value => value || submittedDraft);
+        if (fromComposer) setDraft(value => value || submittedDraft);
         setPendingUserMessage(value => value === pendingMessage ? null : value);
         setWorkTime(null);
         if (rejected) setSubmissionRejected(true);
@@ -1224,7 +1234,7 @@ export function AppPageContent({ initialSession = null, dockContainer = null, do
 
   const dispatchQueuedMessage = useEffectEvent((id) => {
     const item = queueStore.getSnapshot()[0];
-    if (item?.id === id && item.state === "queued") void sendMessage(null, false, item);
+    if (item?.id === id && item.state === "queued") void sendMessage(null, { queued: item });
   });
   const queueHead = queuedMessages[0];
   const queuePredecessor = queueHead?.waitForRunId && terminalFactsRef.current.get(JSON.stringify([sessionId, queueHead.waitForRunId]));
@@ -1623,7 +1633,7 @@ export function AppPageContent({ initialSession = null, dockContainer = null, do
     const scope = requestScopeRef.current;
     const isCurrent = () => scope.active && requestScopeRef.current === scope
       && activeSessionIdRef.current === question.sessionId && currentRunIdentityRef.current === question.agentRunId
-      && !terminalRunIdsRef.current.has(question.agentRunId);
+      && !terminalRunIdsRef.current.has(question.agentRunId) && !currentControl.getSnapshot().stopRequested;
     const receipt = await questionOperations.submit(
       `/api/sessions/${encodeURIComponent(question.sessionId)}/agent-runs/${encodeURIComponent(question.agentRunId)}/questions/${encodeURIComponent(question.questionId)}/responses`,
       { continuationId: question.continuationId, ...answer }, [], [], false, { shouldDispatch: isCurrent },
@@ -1761,7 +1771,10 @@ export function AppPageContent({ initialSession = null, dockContainer = null, do
             queueRunId={activeAgentRunId}
             queueCanContinue={!hasActiveAgentRun && !controlPending && (queueHead?.state !== "queued" || queuePredecessor?.status !== "completed")}
             onSendQueuedNow={item => void sendQueuedNow(item)}
-            onContinueQueued={item => void sendMessage(null, false, item)}
+            onContinueQueued={item => void sendMessage(null, { queued: item })}
+            onRetryModel={sessionId && modelId && !searchEventId && !loadingHistory && !sending && !uploadingAttachment
+              && !runControlUnknown && !hasActiveAgentRun && !controlPending && !queuedMessages.length && !operations.pending()
+              ? retryBlockId => void sendMessage(null, { retryBlockId }) : undefined}
             onRemoveQueued={id => queueStore.update(items => items.filter(item => item.id !== id))}
             submissionRejected={!searchEventId && rejectedSubmissionScopes.has(requestScopeKey)}
             onReleaseLoadedHistory={searchEventId ? undefined : releaseLoadedTranscriptHistory}
@@ -1776,15 +1789,16 @@ export function AppPageContent({ initialSession = null, dockContainer = null, do
           {sessionActions.actionError?.sessionId === sessionId && deleteConfirmationSessionId !== sessionId
             ? <div className="workspaceConversationFeedback workspaceToolOutputStatus isError" role="alert">{sessionActions.actionError.message}</div> : null}
           <ConversationReadFeedback {...readFeedbackProps} placement="content" />
-          {pendingQuestion?.sessionId === sessionId && pendingQuestion.agentRunId === activeAgentRunId ? <SessionQuestionCard
+          {pendingQuestion?.sessionId === sessionId && pendingQuestion.agentRunId === activeAgentRunId
+            && controlSnapshot.phase !== "stopRequested" && controlSnapshot.phase !== "terminal" ? <SessionQuestionCard
             key={pendingQuestion.continuationId}
-            question={pendingQuestion} onAnswer={answer => answerQuestion(pendingQuestion, answer)}
+            question={pendingQuestion} stopping={controlSnapshot.stopRequested} onAnswer={answer => answerQuestion(pendingQuestion, answer)}
           /> : null}
           <WorkspaceComposer
             formRef={composerRef}
             fileInputRef={fileInputRef}
             isHome={isHome}
-            onSubmit={(event) => void sendMessage(event, true)}
+            onSubmit={event => void sendMessage(event)}
             pendingAttachments={pendingAttachments}
             pendingUploadFiles={pendingUploadFiles}
             selectedSourceIds={selectedSourceIds}

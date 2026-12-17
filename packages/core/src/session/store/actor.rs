@@ -891,6 +891,18 @@ impl RuntimeStore for RuntimeStoreActor {
         })
     }
 
+    fn load_question_checkpoint(
+        &self,
+        session_id: &str,
+        agent_run_id: &str,
+    ) -> Result<Option<CheckpointRecord>, RuntimeStoreError> {
+        self.send_blocking(|reply| RuntimeStoreActorCommand::LoadQuestionCheckpoint {
+            session_id: session_id.to_owned(),
+            agent_run_id: agent_run_id.to_owned(),
+            reply,
+        })
+    }
+
     fn load_checkpoint_by_turn(
         &self,
         session_id: &str,
@@ -1853,6 +1865,11 @@ enum RuntimeStoreActorCommand {
         session_id: String,
         reply: RuntimeStoreActorReply<Option<CheckpointRecord>, RuntimeStoreError>,
     },
+    LoadQuestionCheckpoint {
+        session_id: String,
+        agent_run_id: String,
+        reply: RuntimeStoreActorReply<Option<CheckpointRecord>, RuntimeStoreError>,
+    },
     LoadCheckpointByTurn {
         session_id: String,
         turn_id: String,
@@ -2114,6 +2131,7 @@ impl RuntimeStoreActorCommand {
             Self::ConsumeWaitCheckpoint { .. } => "consume_wait_checkpoint",
             Self::SaveCheckpoint { .. } => "save_checkpoint",
             Self::LoadLatestCheckpoint { .. } => "load_latest_checkpoint",
+            Self::LoadQuestionCheckpoint { .. } => "load_question_checkpoint",
             Self::LoadCheckpointByTurn { .. } => "load_checkpoint_by_turn",
             Self::ListCheckpoints { .. } => "list_checkpoints",
             Self::ListWaitingRuntimeJobCheckpoints { .. } => "list_waiting_runtime_job_checkpoints",
@@ -2246,6 +2264,18 @@ async fn run_runtime_store_actor<S>(
                     reply.send(
                         run_store_operation(store.clone(), admission, move |store| {
                             store.save_checkpoint(checkpoint)
+                        })
+                        .await,
+                    );
+                }
+                RuntimeStoreActorCommand::LoadQuestionCheckpoint {
+                    session_id,
+                    agent_run_id,
+                    reply,
+                } => {
+                    reply.send(
+                        run_store_operation(store.clone(), admission, move |store| {
+                            store.load_question_checkpoint(&session_id, &agent_run_id)
                         })
                         .await,
                     );

@@ -22,7 +22,7 @@ import {
 } from "lucide-react";
 import { useTranslation } from "../i18n";
 import { apiUrl } from "../api";
-import { modelFailureDetail } from "../modelErrors";
+import { isRetryableModelFailure, modelFailureDetail } from "../modelErrors";
 import { MarkdownContent } from "./MarkdownContent";
 import { CodeBlock } from "./markdown/CodeBlock";
 import { ToolCodePreview, toolLanguage } from "./ToolCodePreview";
@@ -38,10 +38,18 @@ import type { TranscriptToolOperationRegistry } from "./transcriptToolOperations
 import type { TranscriptLiveOverlay, TranscriptViewStore } from "./transcriptViewStore";
 import { SessionSubagentTags } from "./SessionSubagentPresentation";
 import { matchedSubagentWait, type SessionSubagent } from "./sessionSubagents";
-export function TranscriptFailureNotice({ blockId, message }: Readonly<{ blockId?: string; message: string }>) {
+export function TranscriptFailureNotice({ blockId, message, onRetry }: Readonly<{ blockId?: string; message: string; onRetry?(): void }>) {
+  const { t } = useTranslation();
+  const reference = /\r?\n(?:request|trace)[ _-]?id:[ \t]*\S+$/i.exec(message);
   return <div className="workspaceTranscriptBlock workspaceRunError" data-block-id={blockId} role="status">
-    <span className="workspaceRunErrorIcon" aria-hidden="true"><CircleAlert /></span>
-    <div className="workspaceRunErrorText">{message}</div>
+    <div className="workspaceRunErrorBody">
+      <span className="workspaceRunErrorIcon" aria-hidden="true"><CircleAlert /></span>
+      <div className="workspaceRunErrorText">
+        {reference ? message.slice(0, reference.index) : message}
+        {reference && <span className="workspaceRunErrorReference">{reference[0]}</span>}
+      </div>
+    </div>
+    {onRetry ? <button type="button" className="secondary workspaceRunRetry" onClick={onRetry}>{t("agentChat.retry")}</button> : null}
   </div>;
 }
 
@@ -517,22 +525,25 @@ export function TranscriptToolGroupCard({ store, blockIds, toolOperations, citat
 export const TranscriptBlockRow = memo(function TranscriptBlockRow({
   store,
   blockId,
+  onRetryModel,
   searchQuery,
   answerAttachments,
   userAttachments,
 }: Readonly<{
   store: TranscriptViewStore;
   blockId: string;
+  onRetryModel?(blockId: string): void;
   searchQuery?: string;
   answerAttachments?: ReactNode;
   userAttachments?: ReactNode;
 }>) {
-  return <TranscriptSearchQuery value={searchQuery ?? ""}><TranscriptBlockBody store={store} blockId={blockId}
+  return <TranscriptSearchQuery value={searchQuery ?? ""}><TranscriptBlockBody store={store} blockId={blockId} onRetryModel={onRetryModel}
     searchHit={searchQuery !== undefined} answerAttachments={answerAttachments} userAttachments={userAttachments} /></TranscriptSearchQuery>;
 });
 
-function TranscriptBlockBody({ store, blockId, searchHit, answerAttachments, userAttachments }: {
+function TranscriptBlockBody({ store, blockId, searchHit, answerAttachments, userAttachments, onRetryModel }: {
   store: TranscriptViewStore; blockId: string; searchHit: boolean; answerAttachments?: ReactNode; userAttachments?: ReactNode;
+  onRetryModel?(blockId: string): void;
 }) {
   const { t } = useTranslation();
   const block = useTranscriptBlock(store, blockId);
@@ -545,7 +556,10 @@ function TranscriptBlockBody({ store, blockId, searchHit, answerAttachments, use
   const failedRun = block.presentation?.sourceType === "agent_run_failed"
     || block.presentation?.sourceType === "agent_run_interrupted";
   if (kind === "notice" && body.noticeType === "run_boundary" && failedRun) {
-    return <TranscriptFailureNotice blockId={block.blockId} message={modelFailureDetail(text, t, block.presentation?.reasonType)} />;
+    const reason = block.presentation?.reasonType;
+    return <TranscriptFailureNotice blockId={block.blockId} message={modelFailureDetail(text, t, reason)}
+      onRetry={onRetryModel && block.presentation?.agentRunId && isRetryableModelFailure(reason, text)
+        ? () => onRetryModel(blockId) : undefined} />;
   }
   if (kind === "userText" || (kind === "notice" && body.noticeType === "turn_supplement")) {
     return (
