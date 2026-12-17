@@ -18,8 +18,9 @@ HTTPS with a certificate trusted by Runtime. Redirects are disabled.
 The direct route reuses Core's Responses adapter and the bounded Rust HTTP
 transport. It writes sanitized per-attempt ModelRunLog outcomes, including token
 usage and cancellation, without calling the Django model execution endpoint.
-An ambiguous transport failure after dispatch closes the attempt without
-resending it.
+If the connection drops before a result, the log records
+`model_provider_outcome_unknown`. The outer Runtime loop owns retries for both
+routes. The native adapter has no additional retry budget.
 
 Core owns model and task semantics through `ModelClient`. Hosted Runtime calls
 Django `/internal/model-runs`; Django owns provider credentials, request
@@ -52,11 +53,34 @@ Provider status and `Retry-After` remain on `ModelProviderError`. Django does no
 sleep or automatically resend after an upstream rejection. Runtime retains its
 existing proxy retry loop: the proxy error body forwards optional
 `retryAfter` in JSON and SSE failures. Runtime honors that advice for this logical
-request. A dispatched proxy call whose response is lost returns the nonretryable
-`model_proxy_outcome_unknown` diagnostic instead of automatically issuing another
-POST. Connection setup failures can retry; explicit API terminal failure frames
-retain their established retry classifications. No exactly-once supplier execution
-is promised across independent infrastructure recovery. The local Rust transport has no model concurrency admission. Local and hosted
+request. Runtime uses a fresh HTTP connection for each model POST so a tool
+step cannot race the API's idle connection timeout on reuse.
+
+Connection failures, lost responses (`model_proxy_outcome_unknown`) and
+retryable provider errors share one budget per model step. The default is five
+retries after the initial request, at most six attempts in total. Runtime
+rechecks dispatch authority and resends the prepared prompt with completed tool
+results. It clears partial streaming output before retrying and does not replay
+the tools. If the provider already processed a lost request, it may charge again.
+An explicit terminal failure frame keeps its own retry classification.
+Closing the browser ends the subscription. The backend Run continues.
+
+For JSON and SSE failures, the API can include an optional `providerMessage`
+from the provider's structured error. It masks the configured key, filters
+credential patterns and limits the text to 1,024 characters including an
+ellipsis when truncated. Runtime applies a display check before saving the
+last failure in the session. Model request logs keep the reason code and
+attempt metadata without the display text. The optional native route extracts
+structured errors directly and applies the same Runtime check.
+
+Web renders this text literally in its original language. A provider HTTP
+error code precedes the text when available. A successful stream can carry an
+error event without an HTTP error code. Neither the internal gateway's 502
+nor the stream's 200 supplies a provider status. Missing or filtered text
+uses the localized reason. Retry decisions depend on the classified failure
+and status, never on words in the message.
+
+The local Rust transport has no model concurrency admission. Local and hosted
 endpoints remain independently configured; a common gateway is not required.
 
 Retained transcript failures keep their original diagnostic codes. Retired
@@ -84,13 +108,15 @@ retries disabled. Runtime bounds SSE API response-header waiting using the model
 request timeout and SSE reads use the existing stream-idle budget. The API/SDK
 continues to own the upstream call timeout. Runtime does not impose a shorter
 independent total deadline on synchronous JSON proxy calls. Cancellation retains stream ownership
-and close behavior. The optional retry advice requires updating API and Runtime
-together: strict older Runtime decoders reject unknown error fields.
+and close behavior. Update Runtime before enabling API responses with
+`retryAfter` or `providerMessage`. Strict older decoders reject unknown fields.
 
 Runtime observations distinguish `modelResponseHeaders`, `modelFirstEvent`,
 `modelFirstText` and `modelHttp`. Proxy attempt counts describe calls to API,
 not a proven count of supplier dispatches after ambiguous network failures.
 
-Header or body response loss before a result is nonretryable outcome-unknown.
-After a result arrives, an idle/read-error tail ends reading and runs the same
-existing text, payload and tool validation; it does not erase a known result.
+After a result arrives, an idle timeout or read error ends reading. Runtime
+validates the received text, payload and tool calls without resending the request.
+When the latest Run ends with a transient model failure, Web offers a retry
+button. It submits a new message (`继续`) in the same session and leaves the
+composer draft and pending attachments untouched.

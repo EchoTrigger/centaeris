@@ -444,6 +444,8 @@ async def _model_stream_response(source):
             "httpStatus": error.httpStatus if isinstance(error, ModelProviderError) else None,
             **_model_failure_usage(error),
         }
+        if isinstance(error, ModelProviderError) and error.providerMessage:
+            failure["providerMessage"] = error.providerMessage
         if isinstance(error, ModelProviderError) and error.retryAfter is not None:
             failure["retryAfter"] = error.retryAfter
         if isinstance(error, ModelProviderError) and reason == "incomplete_output_token_limit":
@@ -505,6 +507,8 @@ async def model_runs(request):
             "httpStatus": error.httpStatus if isinstance(error, ModelProviderError) else None,
             **_model_failure_usage(error),
         }
+        if isinstance(error, ModelProviderError) and error.providerMessage:
+            failure["providerMessage"] = error.providerMessage
         if isinstance(error, ModelProviderError) and error.retryAfter is not None:
             failure["retryAfter"] = error.retryAfter
         if isinstance(error, ModelProviderError) and error.reasonType == "incomplete_output_token_limit":

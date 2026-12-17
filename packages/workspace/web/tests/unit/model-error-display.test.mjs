@@ -6,7 +6,7 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { createJsxSubjectLoader } from "./jsxSubject.mjs";
 import { ApiError, environment, nodes, renderer, subjectLoader } from "./componentHarness.mjs";
-import { MODEL_ERROR_KEYS, localizedModelError, modelErrorText, modelFailureDetail } from "../../src/modelErrors.ts";
+import { MODEL_ERROR_KEYS, isRetryableModelFailure, localizedModelError, modelErrorText, modelFailureDetail } from "../../src/modelErrors.ts";
 import { createTranscriptViewStore } from "../../src/chat/transcriptViewStore.ts";
 
 test("local clients share the Web error wording", () => {
@@ -47,16 +47,59 @@ test("historical quota failures use the safe fallback", () => {
   assert.doesNotMatch(html, /model_quota_domain_required/);
 });
 
-test("failed and interrupted runs render a plain error strip using the structured reason", () => {
+test("failed and interrupted runs show the localized reason and only the public HTTP status", () => {
   for (const source of ["agent_run_failed", "agent_run_interrupted"]) {
-    const html = render("notice", source, "exceeded retry limit, last status: 429 Too Many Requests", "provider_rate_limited");
+    const html = render("notice", source, "exceeded retry limit after 6 attempts, last status: 429 Too Many Requests · provider_rate_limited", "provider_rate_limited");
     assert.match(html, /workspaceRunError/);
     assert.match(html, /role="status"/);
     assert.match(html, /aria-hidden="true"/);
-    assert.match(html, /modelErrors.rateLimited/);
-    assert.doesNotMatch(html, /provider_rate_limited|429|exceeded retry/);
+    assert.match(html, /modelErrors.rateLimited · HTTP 429/);
+    assert.doesNotMatch(html, /provider_rate_limited|Too Many Requests|attempts|exceeded retry/);
     assert.doesNotMatch(html, /workspaceStageSummary|workspaceTerminalAnswer|<details|<button/);
   }
+});
+
+test("status comes from a classified model failure, never from the reason alone or arbitrary diagnostics", () => {
+  const display = (message, reason = "provider_rate_limited") => modelFailureDetail(message, key => key, reason);
+  assert.equal(display("exceeded retry limit, last status: 429 Too Many Requests"), "modelErrors.rateLimited · HTTP 429");
+  assert.equal(display("model request failed, status: 503 Service Unavailable · provider_unavailable", "provider_unavailable"),
+    "modelErrors.serviceUnavailable · HTTP 503");
+  assert.equal(display("model request failed, status: 401 Unauthorized · provider_authentication_failed", "provider_authentication_failed"),
+    "modelErrors.authenticationFailed · HTTP 401");
+  for (const message of [null, "provider_rate_limited", "private error HTTP 429", "exceeded retry limit after 6 attempts · provider_rate_limited",
+    "model request failed, status: 200 OK · provider_rate_limited", "model request failed, status: 600 HTTP Error · provider_rate_limited",
+    "model request failed, status: 429 Too Many Requests · provider_authentication_failed",
+    "model request failed, status: 429 Too Many Requests · provider_rate_limited\nsecret"]) {
+    assert.equal(display(message), "modelErrors.rateLimited");
+  }
+  assert.equal(display("model request failed, status: 502 Bad Gateway · provider_other", "provider_other"), "modelErrors.failed");
+  assert.equal(display("model request failed, status: 502 Bad Gateway · workspace_snapshot_failed", "workspace_snapshot_failed"),
+    "modelErrors.workspaceSnapshotFailed");
+});
+
+test("provider wording stays plain text and never controls retry eligibility", () => {
+  const original = "HTTP 429 · Your monthly quota is exhausted.\n请检查账户余额。";
+  assert.equal(modelFailureDetail(original, key => key, "provider_rate_limited"), original);
+  assert.equal(modelFailureDetail("Provider · quota épuisé", key => key, "provider_rate_limited"), "quota épuisé");
+  assert.equal(modelFailureDetail(original, key => key, "workspace_snapshot_failed"), "modelErrors.workspaceSnapshotFailed");
+  assert.ok(isRetryableModelFailure("provider_request_rejected", "HTTP 408 · Request timed out."));
+  assert.equal(isRetryableModelFailure("provider_authentication_failed", "HTTP 401 · Try HTTP 429"), false);
+  const html = render("notice", "agent_run_failed", "HTTP 429 · <b>quota</b>", "provider_rate_limited");
+  assert.match(html, /HTTP 429 · &lt;b&gt;quota&lt;\/b&gt;/);
+  assert.doesNotMatch(html, /<b>|modelErrors.rateLimited/);
+});
+
+test("manual retry is restricted to transient model failures", () => {
+  for (const reason of ["provider_interrupted", "provider_response_interrupted", "provider_stream_interrupted", "provider_timeout",
+    "timeout", "network", "provider_unreachable", "provider_rate_limited", "provider_busy_or_rate_limited", "provider_unavailable"]) {
+    assert.ok(isRetryableModelFailure(reason), reason);
+  }
+  assert.ok(isRetryableModelFailure("provider_request_rejected", "model request failed, status: 408 Request Timeout · provider_request_rejected"));
+  for (const reason of [null, undefined, "stopped", "cancelled", "shutdown", "provider_request_rejected", "provider_unknown",
+    "provider_authentication_failed", "execution_output_unavailable", "execution_start_unknown", "workspace_snapshot_failed", "context_length_exceeded"]) {
+    assert.equal(isRetryableModelFailure(reason), false, String(reason));
+  }
+  assert.equal(isRetryableModelFailure("provider_request_rejected", "private error HTTP 408"), false);
 });
 
 test("unclassified failures and referenced diagnostics use the safe fallback", () => {

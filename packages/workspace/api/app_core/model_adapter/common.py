@@ -10,10 +10,12 @@ from .images import project_images
 from asgiref.sync import sync_to_async
 from django.db import connection
 from anthropic import (
+    APIError as AnthropicAPIError,
     APIConnectionError as AnthropicAPIConnectionError,
     APITimeoutError as AnthropicAPITimeoutError,
 )
 from openai import (
+    APIError,
     APIConnectionError,
     APIStatusError,
     APITimeoutError,
@@ -78,6 +80,7 @@ class ModelProviderError(RuntimeError):
         self.reasonType = reason_type
         self.httpStatus = http_status
         self.retryAfter = retry_after
+        self.providerMessage: str | None = None
         # Only output-limit failures carry rejected identities and argument digests.
         # Raw unfinished arguments must never cross the hosted failure boundary.
         self.truncatedToolCalls = truncated_tool_calls
@@ -129,7 +132,54 @@ def model_payload(value) -> dict:
     return payload
 
 
-def provider_error(error: Exception) -> ModelProviderError | None:
+def _provider_message(details, client) -> str | None:
+    # The SDK may unwrap error.message into body.message. Never use str(error),
+    # response text, or the exception's generic message as a substitute.
+    if not isinstance(details, dict):
+        return None
+    message = details.get("message")
+    if not isinstance(message, str) or not message.strip():
+        return None
+    key = getattr(client, "api_key", None)
+    if isinstance(key, str) and key:
+        message = message.replace(key, "[redacted]")
+    if re.search(r"""(?:authorization|cookie|password|api[_ -]?key|access[_ -]?token|secret|prompt|messages)["']?\s*[:=]|"""
+                 r"bearer\s+\S+|-----BEGIN |[\ud800-\udfff]", message, re.I):
+        return None
+    message = re.sub(r"(?i)\b(?:sk-|gh[pousr]_|github_pat_|eyJ)[\w*-][\w.*-]{4,}[\w*-]", "[redacted]", message)
+    message = re.sub(r"(?i)https?://\S*[?@]\S*", "[redacted]", message)
+    message = re.sub(r"[\x00-\x08\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]", "", message).strip()
+    return (message[:1023] + "…" if len(message) > 1024 else message) or None
+
+
+def provider_event_error(details, client, *, usage=None) -> ModelProviderError:
+    code = details.get("code") or details.get("type") if isinstance(details, dict) else None
+    reason = {
+        "context_length_exceeded": "context_length_exceeded",
+        "server_error": "provider_server_error",
+        "rate_limit_exceeded": "provider_rate_limited",
+        "rate_limit_error": "provider_rate_limited",
+    }.get(code, "provider_response_invalid") if isinstance(code, str) else "provider_response_invalid"
+    failure = ModelProviderError(reason, usage=usage)
+    failure.providerMessage = _provider_message(details, client)
+    return failure
+
+
+def provider_error(error: Exception, *, client=None) -> ModelProviderError | None:
+    body = getattr(error, "body", None)
+    # An SDK can raise an in-band error after successful SSE headers.
+    # A 200 on the stream is not an HTTP status for that failure.
+    if client is not None and isinstance(error, (APIError, AnthropicAPIError)) and isinstance(body, dict):
+        status = getattr(error, "status_code", None)
+        if status is None or 200 <= status < 300:
+            return provider_event_error(body.get("error", body), client)
+    mapped = _classify_provider_error(error)
+    if mapped is not None and client is not None and isinstance(body, dict):
+        mapped.providerMessage = _provider_message(body.get("error", body), client)
+    return mapped
+
+
+def _classify_provider_error(error: Exception) -> ModelProviderError | None:
     if isinstance(error, ModelProviderError):
         return None
     if isinstance(error, httpx.TimeoutException):

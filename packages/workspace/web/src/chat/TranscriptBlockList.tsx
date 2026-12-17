@@ -59,6 +59,7 @@ type Props = Readonly<{
   onSendQueuedNow?(item: QueuedMessage): void;
   onContinueQueued?(item: QueuedMessage): void;
   onRemoveQueued?(id: string): void;
+  onRetryModel?(blockId: string): void;
   submissionRejected?: boolean;
   historyMemoryPressure?: boolean;
   onReleaseLoadedHistory?(): void;
@@ -153,6 +154,7 @@ export const TranscriptBlockList = memo(function TranscriptBlockList({
   onSendQueuedNow,
   onContinueQueued,
   onRemoveQueued,
+  onRetryModel,
   submissionRejected = false,
   historyMemoryPressure: reportedMemoryPressure = false,
   onReleaseLoadedHistory,
@@ -724,6 +726,7 @@ export const TranscriptBlockList = memo(function TranscriptBlockList({
                 </AnimatePresence>
                 : entry.kind === "block"
                 ? <TranscriptBlockRow store={store} blockId={entry.blockId} searchQuery={entry.blockId === targetBlockId ? targetQuery : undefined} key={entry.blockId}
+                  onRetryModel={isLast && !running && !searchTarget && entry.blockId === blockIds.at(-1) ? onRetryModel : undefined}
                   userAttachments={entry.attachmentRefs?.length ? renderUserAttachments?.(null, entry) : null} />
                 : activeTailBelowQueue && active && entry.blockIds.length === 0 ? null
                 : <TranscriptToolGroupCard store={store} blockIds={entry.blockIds} toolOperations={toolOperations} citations={citations.bindings}

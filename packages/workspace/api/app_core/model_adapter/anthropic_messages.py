@@ -14,6 +14,7 @@ from .common import (
     model_payload,
     model_database_operation,
     provider_error,
+    provider_event_error,
     provider_client_options,
     request_thinking_mode,
     resolve_model_route,
@@ -141,9 +142,12 @@ def call_anthropic_messages(model: ModelConfig, request_body: dict, *, before_di
         request = build_anthropic_messages_request(model, request_body)
         if before_dispatch is not None:
             before_dispatch()
-        return parse_anthropic_message(model_payload(client.messages.create(**request)))
+        payload = model_payload(client.messages.create(**request))
+        if isinstance(payload.get("error"), dict):
+            raise provider_event_error(payload["error"], client)
+        return parse_anthropic_message(payload)
     except Exception as error:
-        mapped = provider_error(error)
+        mapped = provider_error(error, client=client)
         if mapped is not None:
             raise mapped from error
         raise
@@ -174,6 +178,8 @@ async def stream_anthropic_messages(
         async for raw_event in stream:
             event = model_payload(raw_event)
             event_type = event.get("type")
+            if event_type == "error":
+                raise provider_event_error(event.get("error"), client)
             if event_type == "message_start":
                 message = event.get("message")
                 if isinstance(message, dict) and isinstance(message.get("usage"), dict):
@@ -237,7 +243,7 @@ async def stream_anthropic_messages(
     except asyncio.CancelledError:
         raise
     except Exception as error:
-        mapped = provider_error(error)
+        mapped = provider_error(error, client=client)
         failure = mapped or error
         if isinstance(failure, ModelProviderError) and failure.usage is None:
             failure.usage = _observed_anthropic_usage(usage)

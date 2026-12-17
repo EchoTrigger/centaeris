@@ -471,10 +471,17 @@ button.attachmentCardContent { border: 0; background: var(--surface-variant); bo
 .workspaceAnswer { position: relative; display: grid; min-width: 0; gap: 12px; }
 .workspaceProcessSection { display: grid; min-width: 0; gap: 7px; }
 .workspaceStageSummary, .workspaceStageSummary .markdownContent { color: var(--process-text); font-size: var(--font-size-stage); }
-.workspaceRunError { display: flex; align-items: flex-start; gap: 16px; padding: 20px 24px; border:0; border-radius: 26px; background:var(--surface-variant); color: var(--text); font-size: var(--font-size-stage); line-height: 1.5; }
+.workspaceRunError { container-type: inline-size; display: flex; flex-wrap: wrap; align-items: flex-start; gap: 12px 16px; padding: 20px 24px; border:0; border-radius: 26px; background:var(--surface-variant); color: var(--text); font-size: var(--font-size-stage); line-height: 1.5; }
+.workspaceRunErrorBody { display: flex; flex: 1 1 0; min-width: 0; gap: inherit; }
 .workspaceRunErrorIcon { display: flex; align-items: center; justify-content: center; flex: 0 0 20px; height: 1.5em; }
 .workspaceRunErrorIcon svg { display: block; width: 20px; height: 20px; }
-.workspaceRunErrorText { min-width: 0; overflow-wrap: anywhere; white-space: pre-wrap; }
+.workspaceRunErrorText { min-width: 0; overflow-wrap: anywhere; white-space: pre-wrap; text-wrap: balance; }
+.workspaceRunErrorReference { display: block; margin-top: 8px; color: var(--muted); font-size: 12px; white-space: normal; text-wrap: balance; word-break: break-all; }
+.workspaceRunRetry { flex: none; margin: -5px 0 -5px auto; font-size: var(--font-size-stage); line-height: 20px; padding: 6px 12px; }
+@container (max-width: 480px) { .workspaceRunErrorBody { flex-basis: auto; } }
+.workspaceRunRetry:hover { background: var(--surface-hover); }
+:root[data-theme="light"] .workspaceRunRetry { background: transparent; color: var(--muted); font-weight: 400; }
+:root[data-theme="light"] .workspaceRunRetry:is(:hover, :focus-visible) { background: color-mix(in srgb, var(--text) 5%, transparent); color: var(--text); }
 @media (max-width: 480px) { .workspaceRunError { padding: 18px; gap: 12px; border-radius: 22px;  background:var(--surface-variant); } }
 .workspaceAnswerText { font-size: 14px; line-height: 1.68; white-space: pre-wrap; }
 .workspaceAnswerText.isStreaming { overflow-wrap: anywhere; }

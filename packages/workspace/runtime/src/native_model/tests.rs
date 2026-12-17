@@ -17,6 +17,55 @@ use centaeris_core::model::prepared_prompt::{
 use centaeris_core::model::ModelSessionConfigStore;
 use centaeris_core::tool::ModelToolChoice;
 
+#[test]
+fn native_message_only_uses_structured_error_and_masks_the_grant() {
+    for body in [
+        r#"{"error":{"message":"Quota for synthetic-key exceeded"}}"#,
+        r#"{"type":"response.failed","response":{"error":{"message":"Quota for synthetic-key exceeded"}}}"#,
+    ] {
+        let message = native_provider_message(body, "Bearer synthetic-key").unwrap();
+        assert_eq!(message, "Quota for [redacted] exceeded");
+    }
+    assert!(native_provider_message(r#"{"message":"not an error"}"#, "Bearer secret").is_none());
+}
+
+#[test]
+fn response_loss_uses_the_outer_retry_loop_but_authority_denial_does_not() {
+    for message in [
+        "model_provider_outcome_unknown",
+        "SSE stream ended before a terminal response event",
+    ] {
+        let mut error = ModelClientError::new(
+            ModelClientErrorKind::ProviderResponseInterrupted,
+            message,
+            true,
+        );
+        assert_eq!(
+            classify_attempt_failure(&mut error, None, None),
+            "model_provider_outcome_unknown"
+        );
+        assert!(error.retryable);
+        assert_eq!(
+            error.provider_code.as_deref(),
+            Some("provider_stream_interrupted")
+        );
+    }
+    for mut error in [
+        ModelClientError::new(
+            ModelClientErrorKind::InvalidRequest,
+            "native_model_authority_denied",
+            false,
+        ),
+        ModelClientError::invalid_response("malformed response"),
+    ] {
+        assert_ne!(
+            classify_attempt_failure(&mut error, None, None),
+            "model_provider_outcome_unknown"
+        );
+        assert!(!error.retryable);
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Seed {

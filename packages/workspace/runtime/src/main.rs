@@ -5617,13 +5617,11 @@ fn public_agent_failure_reason<'a>(internal_error: &'a str, transition_reason: &
         }
         _ => {}
     }
-    if let Some(reason) = centaeris_core::runtime::terminal_provider_reason(internal_error) {
-        return reason;
-    }
     if api_model_client::hosted_model_failure(internal_error).is_some() {
         internal_error
     } else {
-        transition_reason
+        centaeris_core::runtime::terminal_provider_reason(internal_error)
+            .unwrap_or(transition_reason)
     }
 }
 
@@ -9441,6 +9439,46 @@ mod tests {
         assert!(!provider_response_was_interrupted(&format!(
             "model_client_error(kind=provider_response_interrupted,retryable=false): {detail}"
         )));
+    }
+
+    #[test]
+    fn session_failure_keeps_only_safe_provider_display_text_and_actual_status() {
+        for (status, message, expected) in [
+            (
+                Some(429),
+                "Quota exceeded.\nTry later.",
+                "HTTP 429 · Quota exceeded.\nTry later.",
+            ),
+            (None, "额度已用尽", "Provider · 额度已用尽"),
+            (
+                None,
+                "Authorization: Bearer private",
+                "provider_rate_limited",
+            ),
+            (None, "api_key=private", "provider_rate_limited"),
+        ] {
+            let start = agent_run_start();
+            let mut state = agent_run_session_state(&start);
+            started_session_records(&start, &mut state, 1).unwrap();
+            let detail = serde_json::json!({
+                "schema":"hosted.model.failure.v1", "reasonType":"provider_rate_limited",
+                "httpStatus":status, "providerMessage":message, "providerAttempts":1, "retryExhausted":false,
+            });
+            let error = format!(
+                "model_client_error(kind=provider_rate_limited): hosted_model_error: {detail}"
+            );
+            let events = failed_session_records(
+                &start,
+                public_agent_failure_reason(&error, "core_run_failed"),
+                &AssistantTextProjection::default(),
+                &mut state,
+                2,
+            )
+            .unwrap();
+            let payload = &events.last().unwrap().event.payload;
+            assert_eq!(payload["reasonType"], "provider_rate_limited");
+            assert_eq!(payload["message"], expected);
+        }
     }
 
     #[test]

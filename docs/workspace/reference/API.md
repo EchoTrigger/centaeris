@@ -903,14 +903,18 @@ Both the ordinary result and `api.model.stream.v1` terminal `result` use these
 exact camelCase names; unknown result fields and non-string, non-null reasoning
 values fail. The stream emits answer `delta`, full-attempt `reasoning` snapshots
 (`schema`, `type`, `text`), and terminal `result` or `error`. Ordinary error frames
-have exactly `schema`, `type`, `reasonType`, and nullable `httpStatus`. The
+require `schema`, `type`, `reasonType`, and nullable `httpStatus`. The
 `incomplete_output_token_limit` error additionally requires `truncatedToolCalls`,
 an array of rejected call metadata (`callId`, `toolName`, `argsBytes`,
 `argsSha256`); missing identities are null and unfinished arguments are never
 included. Other failure reasons reject this field. Non-stream model failures
 return HTTP 502 with `error: model_run_failed`, `reasonType`, nullable
-`httpStatus`, and the same output-limit metadata when applicable. These envelopes
-carry sanitized failure facts, never provider response text or credentials. Runtime
+`httpStatus`, and the same output-limit metadata when applicable. Both error
+formats can include `retryAfter`, `usage` and `providerMessage`. The last field
+carries filtered display text from the provider's structured error message,
+up to 1,024 characters. The raw body, SDK exception and credentials stay out
+of the envelope. An in-band stream error has a null `httpStatus` unless an
+actual provider HTTP error status is available. Runtime
 maps these hosted failure facts to Core's model error kinds. Configuration and
 authentication failures stop immediately; transient provider failures retain
 the existing retry behavior. An explicit `length` or `max_tokens` finish becomes
