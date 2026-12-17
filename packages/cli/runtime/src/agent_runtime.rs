@@ -6200,7 +6200,7 @@ mod tests {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let profile = crate::subagent_scheduler::queue_tests::Profile::new();
-        let cwd = profile.root.join("workspace");
+        let cwd = profile.root.join("workspace").join(".");
         let session = sessions::create(sessions::SessionCreateRequest {
             title: None,
             cwd: cwd.to_string_lossy().to_string(),
@@ -6208,7 +6208,8 @@ mod tests {
         let run_id = "run-wait";
         let turn_id = "turn-wait";
         message_log::append_agent_run_started(&session.id, turn_id, run_id, "Ask me", 1)?;
-        let identity = native_agent_run_identity(run_id, &session.id, &cwd)?;
+        let session_cwd = session.cwd.as_deref().ok_or("missing test session cwd")?;
+        let identity = native_agent_run_identity(run_id, &session.id, Path::new(session_cwd))?;
         let generation = serde_json::from_value(serde_json::json!({
             "content":"",
             "tool_calls":[{
