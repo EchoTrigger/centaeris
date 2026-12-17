@@ -471,6 +471,23 @@ impl RuntimeStore for PostgresRuntimeStore {
             .map_err(RuntimeStoreError::backend)
     }
 
+    fn load_question_checkpoint(
+        &self,
+        session_id: &str,
+        agent_run_id: &str,
+    ) -> Result<Option<CheckpointRecord>, RuntimeStoreError> {
+        self.with_client(|client| {
+            super::question::load_wait(
+                client,
+                session_id,
+                agent_run_id,
+                super::question::WaitRead::Resume,
+            )
+            .map(|pending| pending.map(|(record, _)| record))
+        })
+        .map_err(RuntimeStoreError::backend)
+    }
+
     fn load_checkpoint_by_turn(
         &self,
         session_id: &str,
@@ -834,6 +851,9 @@ pub(super) fn save_checkpoint<C: postgres::GenericClient>(
         return Ok(());
     }
     client.execute("INSERT INTO checkpoints(checkpoint_id,kind,session_id,turn_id,status,done_reason,updated_at_ms,payload_json) VALUES($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT(checkpoint_id) DO UPDATE SET kind=excluded.kind,session_id=excluded.session_id,turn_id=excluded.turn_id,status=excluded.status,done_reason=excluded.done_reason,updated_at_ms=excluded.updated_at_ms,payload_json=excluded.payload_json", &[&item.checkpoint_id,&item.kind.as_str(),&item.session_id,&item.turn_id,&item.status,&item.done_reason,&item.updated_at_ms,&item.payload_json]).map_err(|error| format!("save Postgres checkpoint failed: {error}"))?;
+    if item.done_reason.as_deref() == Some("question") {
+        super::question::index_wait(client, item)?;
+    }
     client
         .execute(
             "DELETE FROM runtime_job_waiters WHERE checkpoint_id=$1",
@@ -926,7 +946,7 @@ pub(super) fn to_i64(value: usize) -> Result<i64, String> {
     i64::try_from(value).map_err(|_| "pagination value exceeds i64".to_string())
 }
 
-fn row_to_checkpoint(row: &Row) -> Result<CheckpointRecord, String> {
+pub(super) fn row_to_checkpoint(row: &Row) -> Result<CheckpointRecord, String> {
     Ok(CheckpointRecord {
         checkpoint_id: row.get(0),
         kind: CheckpointKindV1::parse(row.get::<_, String>(1).as_str())?,
@@ -1078,6 +1098,31 @@ struct AdmissionEntry {
 }
 
 impl PostgresSessionLog {
+    pub(crate) fn pending_question(
+        &self,
+        agent_run_id: &str,
+    ) -> Result<
+        Option<(
+            CheckpointRecord,
+            Option<centaeris_core::runtime::question::QuestionResponse>,
+        )>,
+        String,
+    > {
+        self.connections.with_client(|client| {
+            super::question::load_wait(
+                client,
+                &self.session_id,
+                agent_run_id,
+                super::question::WaitRead::Close,
+            )?
+            .map(|(record, wait)| {
+                let response = super::question::accepted_response(client, &self.session_id, &wait)?;
+                Ok((record, response))
+            })
+            .transpose()
+        })
+    }
+
     pub(crate) fn bind_verified_session_source(
         &self,
         witness: SessionSourceWitness,
@@ -1637,10 +1682,12 @@ impl PostgresSessionLog {
                     return Err(RUNTIME_JOB_LEASE_FENCE_REJECTED.into());
                 }
             }
-            let finalize_authority = |tx: &mut Transaction<'_>| -> Result<(), String> {
+            let finalize_authority = |tx: &mut Transaction<'_>,
+                                      replay: bool|
+             -> Result<(), String> {
                 if let Some(fence) = fence {
                     lock_current_append_lease(tx, &self.session_id, fence)?;
-                    super::lifecycle_control::require_control_records(tx, fence, events)?;
+                    super::lifecycle_control::require_control_records(tx, fence, events, replay)?;
                 }
                 if let Some(checkpoint) = checkpoint {
                     if checkpoint.kind != CheckpointKindV1::Recovery
@@ -1690,7 +1737,7 @@ impl PostgresSessionLog {
                 Ok(())
             };
             if let Some(receipt) = self.load_idempotent_batch(&mut tx, agent_run_id, events)? {
-                finalize_authority(&mut tx)?;
+                finalize_authority(&mut tx, true)?;
                 consume_waits_for_terminal_batch(&mut tx, &self.session_id, agent_run_id, events)?;
                 tx.commit().map_err(|error| {
                     crate::session_delivery::postgres_error(
@@ -1826,7 +1873,7 @@ impl PostgresSessionLog {
                 observation_source,
                 observation_state,
             )?;
-            finalize_authority(&mut tx)?;
+            finalize_authority(&mut tx, false)?;
             if let Some(handoff) = handoff {
                 validate_wait_handoff_source(&mut tx, agent_run_id, handoff)?;
             }
@@ -2769,25 +2816,49 @@ fn consume_terminal_question(
     session_id: &str,
     terminating_run: Option<&str>,
 ) -> Result<(), String> {
-    let Some(row) = tx.query_opt(
-        "SELECT checkpoint_id,kind,session_id,turn_id,status,done_reason,updated_at_ms,payload_json
-         FROM runtime.checkpoints
-         WHERE session_id=$1 AND kind='wait' AND done_reason='question' FOR UPDATE",
-        &[&session_id],
-    ).map_err(|e| format!("load pending question failed: {e}"))? else {
-        return Ok(());
-    };
-    let Some(request) = centaeris_core::runtime::terminal_wait::abandon_terminal_question_wait(
-        row_to_checkpoint(&row)?,
-        session_id,
-        terminating_run,
-        |owner| terminal_question_owner(tx, session_id, owner),
-    )?
-    else {
-        return Ok(());
-    };
-    consume_terminal_checkpoint(tx, &request)?;
-    super::transactions::notify_question_wait_change(tx, &request.checkpoint)
+    let rows = tx.query(
+        "SELECT c.checkpoint_id,c.kind,c.session_id,c.turn_id,c.status,c.done_reason,c.updated_at_ms,c.payload_json,
+                w.agent_run_id,w.authorization_digest,w.payload_digest IS DISTINCT FROM sha256(convert_to(c.payload_json,'UTF8'))
+         FROM runtime.checkpoints c LEFT JOIN runtime.question_waiters w USING(checkpoint_id,session_id)
+         WHERE c.session_id=$1 AND c.kind='wait' AND c.done_reason='question'
+           AND ($2::text IS NULL OR w.agent_run_id=$2) ORDER BY c.checkpoint_id FOR UPDATE OF c",
+        &[&session_id, &terminating_run],
+    ).map_err(|e| format!("load terminal questions failed: {e}"))?;
+    for row in rows {
+        let owner = row
+            .get::<_, Option<&str>>(8)
+            .ok_or("question owner missing")?;
+        let (digest, at_ms) = terminal_question_owner(tx, session_id, owner)?;
+        if row.get::<_, Option<&str>>(9) != Some(&digest) {
+            return Err("terminal question authorization mismatch".into());
+        }
+        let checkpoint = row_to_checkpoint(&row)?;
+        let request = if row.get::<_, bool>(10) {
+            append_runtime_event_idempotent(tx, &RuntimeEvent {
+                event_id: format!("question_payload_invalid:{}", checkpoint.checkpoint_id),
+                session_id: session_id.into(),
+                task_id: Some(checkpoint.turn_id.clone()),
+                event_type: "runtime.question.invalid_payload.v1".into(),
+                at_ms,
+                visibility: EventVisibility::Internal,
+                payload_json: serde_json::json!({"agentRunId":owner,"checkpointId":checkpoint.checkpoint_id}).to_string(),
+            })?;
+            centaeris_core::runtime::terminal_wait::abandon_verified_question(
+                checkpoint, session_id, owner, at_ms,
+            )?
+        } else {
+            centaeris_core::runtime::terminal_wait::abandon_terminal_question_wait(
+                checkpoint,
+                session_id,
+                Some(owner),
+                |_| Ok((digest, at_ms)),
+            )?
+            .ok_or("terminal question owner changed")?
+        };
+        consume_terminal_checkpoint(tx, &request)?;
+        super::transactions::notify_question_wait_change(tx, &request.checkpoint)?;
+    }
+    Ok(())
 }
 
 fn terminal_question_owner(

@@ -299,26 +299,57 @@ pub(super) fn require_control_records(
     tx: &mut impl GenericClient,
     fence: &centaeris_core::session::RuntimeJobLeaseFence,
     events: &[centaeris_core::session::SequencedSessionRecord],
+    replay: bool,
 ) -> Result<(), String> {
     let row = tx
         .query_opt(
-            "SELECT lease_purpose FROM runtime_jobs WHERE job_id=$1 AND lease_owner=$2",
+            "SELECT lease_purpose,session_id,idempotency_key FROM runtime_jobs WHERE job_id=$1 AND lease_owner=$2",
             &[&fence.job_id, &fence.lease_owner],
         )
         .map_err(|e| e.to_string())?
         .ok_or("append lease missing")?;
     if row.get::<_, String>(0) == "control" {
         use centaeris_core::session::SessionRecordType;
-        if events.is_empty()
-            || events.iter().any(|item| {
-                !matches!(
+        let terminal_start = events
+            .iter()
+            .position(|item| {
+                matches!(
                     item.event.event_type,
                     SessionRecordType::AgentRunExecutionEnded
                         | SessionRecordType::AgentRunInterrupted
                 )
             })
-        {
+            .ok_or("control lease cannot append execution records")?;
+        let (closure, terminal) = events.split_at(terminal_start);
+        if terminal.iter().any(|item| {
+            !matches!(
+                item.event.event_type,
+                SessionRecordType::AgentRunExecutionEnded | SessionRecordType::AgentRunInterrupted
+            )
+        }) {
             return Err("control lease cannot append execution records".into());
+        }
+        if !closure.is_empty() {
+            if !matches!(terminal.last(), Some(item) if item.event.event_type == SessionRecordType::AgentRunInterrupted)
+            {
+                return Err("control lease requires terminal interruption for a question".into());
+            }
+            // Exact replays have already matched every durable event, including
+            // the terminal. Their original pending checkpoint has been consumed.
+            if !replay {
+                let session = row
+                    .get::<_, Option<&str>>(1)
+                    .ok_or("control session missing")?;
+                let run = fence
+                    .job_id
+                    .strip_prefix("agent_run.lifecycle:")
+                    .ok_or("control job mismatch")?;
+                let digest = row
+                    .get::<_, &str>(2)
+                    .strip_prefix(&format!("{}:", fence.job_id))
+                    .ok_or("control job authorization mismatch")?;
+                super::question::validate_control_closure(tx, session, run, digest, closure)?;
+            }
         }
         let pending = tx
             .query_one(

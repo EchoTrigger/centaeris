@@ -38,6 +38,20 @@ pub struct ActiveAgentRun {
     pub turn_id: String,
     pub control: TurnControl,
     cancellation_reason: Arc<Mutex<Option<CancellationCause>>>,
+    pending_question: Arc<Mutex<Option<PendingQuestion>>>,
+}
+
+#[derive(Debug)]
+struct PendingQuestion {
+    continuation_id: String,
+    reply: tokio::sync::oneshot::Sender<QuestionReply>,
+}
+
+#[derive(Debug)]
+pub(crate) struct QuestionReply {
+    pub answer: String,
+    pub auto_continue_after_resume_wait: Option<bool>,
+    pub receipt: tokio::sync::oneshot::Sender<Result<(), String>>,
 }
 
 #[derive(Clone, Debug)]
@@ -47,6 +61,54 @@ struct CancellationCause {
 }
 
 impl ActiveAgentRun {
+    pub(crate) fn register_question(
+        &self,
+        continuation_id: &str,
+    ) -> Result<tokio::sync::oneshot::Receiver<QuestionReply>, String> {
+        let mut pending = self
+            .pending_question
+            .lock()
+            .map_err(|_| "question lock poisoned")?;
+        if pending.as_ref().is_some_and(|q| !q.reply.is_closed()) {
+            return Err("another question is already pending".into());
+        }
+        let (reply, receiver) = tokio::sync::oneshot::channel();
+        *pending = Some(PendingQuestion {
+            continuation_id: continuation_id.into(),
+            reply,
+        });
+        Ok(receiver)
+    }
+
+    pub(crate) async fn answer_question(
+        &self,
+        continuation_id: &str,
+        answer: String,
+        auto_continue_after_resume_wait: Option<bool>,
+    ) -> Result<(), String> {
+        let (receipt, accepted) = tokio::sync::oneshot::channel();
+        {
+            let mut pending = self
+                .pending_question
+                .lock()
+                .map_err(|_| "question lock poisoned")?;
+            if self.cancellation_reason()?.is_some() {
+                return Err("question cancelled".into());
+            }
+            pending
+                .take_if(|q| q.continuation_id == continuation_id)
+                .ok_or("question is not pending")?
+                .reply
+                .send(QuestionReply {
+                    answer,
+                    auto_continue_after_resume_wait,
+                    receipt,
+                })
+                .map_err(|_| "question closed")?;
+        }
+        accepted.await.map_err(|_| "question closed")?
+    }
+
     pub fn close_with_cancellation<TResult>(
         &self,
         reason: &str,
@@ -164,6 +226,7 @@ impl AgentRunRegistry {
                 turn_id,
                 control,
                 cancellation_reason: Arc::new(Mutex::new(None)),
+                pending_question: Arc::new(Mutex::new(None)),
             },
         );
         Ok(lease)
@@ -450,6 +513,40 @@ fn required_identifier(value: &str, field: &str) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn question_replies_are_bound_to_a_single_live_continuation() {
+        let registry = AgentRunRegistry::default();
+        registry
+            .start("session", "run", "turn", TurnControl::new())
+            .unwrap();
+        let run = registry.active("run").unwrap().unwrap();
+        let next = run.register_question("current").unwrap();
+        assert!(run
+            .answer_question("old", "answer".into(), None)
+            .await
+            .is_err());
+        let (sent, ()) = tokio::join!(
+            run.answer_question("current", "two".into(), Some(false)),
+            async {
+                let accepted = next.await.unwrap();
+                assert_eq!(accepted.answer, "two");
+                assert_eq!(accepted.auto_continue_after_resume_wait, Some(false));
+                accepted.receipt.send(Ok(())).unwrap();
+            }
+        );
+        sent.unwrap();
+        assert!(run
+            .answer_question("current", "duplicate".into(), None)
+            .await
+            .is_err());
+        let _waiting = run.register_question("next").unwrap();
+        run.close_with_cancellation("user_stop", || Ok(())).unwrap();
+        assert!(run
+            .answer_question("next", "late".into(), None)
+            .await
+            .is_err());
+    }
 
     #[test]
     fn shutdown_is_typed_and_the_first_stop_cause_wins() {

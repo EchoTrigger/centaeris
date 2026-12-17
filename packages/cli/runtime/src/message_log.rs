@@ -1766,6 +1766,24 @@ fn projected_stream_items_for_event_ids(
     Ok(items)
 }
 
+pub(crate) fn append_interrupted_question(
+    session_id: &str,
+    records: [SessionLogRecord; 2],
+) -> Result<(), String> {
+    let _guard = lock_session_logs_for_write()?;
+    let path = existing_session_log_file_path(session_id)?;
+    // A durable receipt may already exist if the process stopped between
+    // appending the result and committing SQLite's wait consumption.
+    let existing = read_session_records_unlocked(session_id)?;
+    if existing
+        .iter()
+        .any(|record| record.event_id == records[1].event_id)
+    {
+        return Ok(());
+    }
+    append_incremental(&path, Vec::from(records))
+}
+
 fn append_records(session_id: &str, records: Vec<SessionLogRecord>) -> Result<(), String> {
     let session_id = required_string(session_id, "sessionId")?;
     let _guard = lock_session_logs_for_write()?;

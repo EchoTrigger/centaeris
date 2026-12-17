@@ -1469,6 +1469,45 @@ mod tests {
     }
 
     #[test]
+    fn sqlite_question_wait_is_scoped_to_session_and_run_before_decoding() {
+        let db_path = temp_db_path("question_wait_owner");
+        let store = SqliteRuntimeStore::new(&db_path).unwrap();
+        let save = |turn: &str, payload: &str| {
+            let checkpoint = CheckpointRecord {
+                checkpoint_id: format!("checkpoint:{turn}"),
+                kind: centaeris_core::runtime::contracts::CheckpointKindV1::Wait,
+                session_id: "session".into(),
+                turn_id: turn.into(),
+                status: "paused_question".into(),
+                done_reason: Some("question".into()),
+                updated_at_ms: 500,
+                payload_json: payload.into(),
+            };
+            store.save_checkpoint(checkpoint.clone()).unwrap();
+            checkpoint
+        };
+        save("unreadable", "{");
+        save("expired", r#"{"agentRunId":"old","schema":"broken"}"#);
+        assert_eq!(
+            store.load_question_checkpoint("session", "next").unwrap(),
+            None
+        );
+        let wait = save("current", r#"{"agentRunId":"next"}"#);
+        assert_eq!(
+            store.load_question_checkpoint("other", "next").unwrap(),
+            None
+        );
+        assert_eq!(
+            store.load_question_checkpoint("session", "next").unwrap(),
+            Some(wait)
+        );
+        save("duplicate", r#"{"agentRunId":"next"}"#);
+        assert!(store.load_question_checkpoint("session", "next").is_err());
+        drop(store);
+        let _ = std::fs::remove_file(db_path);
+    }
+
+    #[test]
     fn sqlite_wait_checkpoint_is_idempotent_and_consumed_atomically() {
         let db_path = temp_db_path("wait_checkpoint_transaction");
         let store = SqliteRuntimeStore::new(&db_path).expect("create sqlite runtime store");

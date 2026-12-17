@@ -211,8 +211,19 @@ impl RuntimeClient {
 
     /// Starts the runtime and its event stream inside the calling CLI process.
     pub fn start_embedded(viewer_id: &str) -> Result<Self, String> {
+        Self::start_embedded_client(viewer_id, false)
+    }
+
+    /// Interactive clients can respond to a question while the current Run is waiting.
+    pub fn start_interactive(viewer_id: &str) -> Result<Self, String> {
+        Self::start_embedded_client(viewer_id, true)
+    }
+
+    fn start_embedded_client(viewer_id: &str, interactive_questions: bool) -> Result<Self, String> {
         let (event_tx, event_rx) = mpsc::channel();
-        let runtime = Runtime::Embedded(embedded::EmbeddedRuntime::start(viewer_id, event_tx)?);
+        let mut embedded = embedded::EmbeddedRuntime::start(viewer_id, event_tx)?;
+        embedded.writer.interactive_questions = interactive_questions;
+        let runtime = Runtime::Embedded(embedded);
         Ok(Self {
             runtime,
             event_rx,

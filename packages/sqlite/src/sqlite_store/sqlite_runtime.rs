@@ -83,6 +83,43 @@ impl RuntimeStore for SqliteRuntimeStore {
         .map_err(RuntimeStoreError::backend)
     }
 
+    fn load_question_checkpoint(
+        &self,
+        session_id: &str,
+        agent_run_id: &str,
+    ) -> Result<Option<CheckpointRecord>, RuntimeStoreError> {
+        self.with_conn(|conn| {
+            // Filter by owner before Core decodes the wait. A corrupt historical
+            // payload must not block a new Run in the same Session.
+            let mut stmt = conn
+                .prepare(
+                    "SELECT checkpoint_id, kind, session_id, turn_id, status, done_reason,
+                            updated_at_ms, payload_json
+                     FROM checkpoints
+                     WHERE session_id = ?1 AND kind = ?2 AND done_reason = 'question'
+                       AND CASE WHEN json_valid(payload_json)
+                                THEN json_extract(payload_json, '$.agentRunId') END = ?3
+                     LIMIT 2",
+                )
+                .map_err(|err| format!("prepare load_question_checkpoint failed: {err}"))?;
+            let mut rows = stmt
+                .query_map(
+                    params![session_id, CheckpointKindV1::Wait.as_str(), agent_run_id],
+                    row_to_checkpoint,
+                )
+                .map_err(|err| format!("query load_question_checkpoint failed: {err}"))?;
+            let found = rows
+                .next()
+                .transpose()
+                .map_err(|err| format!("decode question checkpoint failed: {err}"))?;
+            if rows.next().is_some() {
+                return Err("ambiguous question owner".to_string());
+            }
+            Ok(found)
+        })
+        .map_err(RuntimeStoreError::backend)
+    }
+
     fn load_checkpoint_by_turn(
         &self,
         session_id: &str,

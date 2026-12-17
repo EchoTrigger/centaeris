@@ -39,15 +39,38 @@ fn postgres_question_wait_presentation_changes_are_atomic_and_idempotent() {
     let store = PostgresRuntimeStore::new(&url).expect("open Postgres store");
     let mut db = Client::connect(&url, NoTls).expect("connect presentation audit");
     install_presentation_spy(&mut db);
+    let wait = centaeris_core::runtime::question::QuestionCheckpoint::new(
+        &RuntimeAgentRunIdentityV1 {
+            agent_run_id: "run_pg".into(),
+            execution_id: "execution_pg".into(),
+            authorization_digest: format!("sha256:{}", "a".repeat(64)),
+        },
+        "turn_wait_pg",
+        &centaeris_core::model::GenerateResult {
+            content: String::new(),
+            tool_calls: vec![centaeris_core::model::ToolCallEnvelope {
+                id: "call_pg".into(),
+                name: "request_user_input".into(),
+                args_json: serde_json::json!({"question":"Which?","options":["A","B"]}).to_string(),
+            }],
+            continuation_reasoning_content: None,
+            reasoning_content: None,
+            input_tokens: None,
+            total_tokens: None,
+            prompt_cache_hit_tokens: None,
+            prompt_cache_miss_tokens: None,
+        },
+    )
+    .unwrap();
     let checkpoint = CheckpointRecord {
-        checkpoint_id: "checkpoint:wait-pg".into(),
+        checkpoint_id: format!("checkpoint:{}", wait.continuation_id),
         kind: centaeris_core::runtime::contracts::CheckpointKindV1::Wait,
         session_id: "session_pg".into(),
         turn_id: "turn_wait_pg".into(),
-        status: "waiting".into(),
+        status: "paused_question".into(),
         done_reason: Some("question".into()),
         updated_at_ms: 5,
-        payload_json: "{\"schema\":\"runtime.await_question.v1\"}".into(),
+        payload_json: serde_json::to_string(&wait).unwrap(),
     };
     let save = SaveWaitCheckpointRequest {
         checkpoint: checkpoint.clone(),
@@ -131,6 +154,7 @@ fn postgres_question_wait_presentation_changes_are_atomic_and_idempotent() {
 
     // Ordinary runtime-job waits do not require the question presentation contract.
     let mut other_wait = save;
+    other_wait.checkpoint.status = "waiting".into();
     other_wait.checkpoint.done_reason = Some("runtime_job".into());
     let digest = format!("sha256:{}", "a".repeat(64));
     let job_wait = RuntimeAwaitJobCheckpointV1::new(

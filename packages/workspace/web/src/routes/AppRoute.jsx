@@ -1623,7 +1623,7 @@ export function AppPageContent({ initialSession = null, dockContainer = null, do
     const scope = requestScopeRef.current;
     const isCurrent = () => scope.active && requestScopeRef.current === scope
       && activeSessionIdRef.current === question.sessionId && currentRunIdentityRef.current === question.agentRunId
-      && !terminalRunIdsRef.current.has(question.agentRunId);
+      && !terminalRunIdsRef.current.has(question.agentRunId) && !currentControl.getSnapshot().stopRequested;
     const receipt = await questionOperations.submit(
       `/api/sessions/${encodeURIComponent(question.sessionId)}/agent-runs/${encodeURIComponent(question.agentRunId)}/questions/${encodeURIComponent(question.questionId)}/responses`,
       { continuationId: question.continuationId, ...answer }, [], [], false, { shouldDispatch: isCurrent },
@@ -1776,9 +1776,10 @@ export function AppPageContent({ initialSession = null, dockContainer = null, do
           {sessionActions.actionError?.sessionId === sessionId && deleteConfirmationSessionId !== sessionId
             ? <div className="workspaceConversationFeedback workspaceToolOutputStatus isError" role="alert">{sessionActions.actionError.message}</div> : null}
           <ConversationReadFeedback {...readFeedbackProps} placement="content" />
-          {pendingQuestion?.sessionId === sessionId && pendingQuestion.agentRunId === activeAgentRunId ? <SessionQuestionCard
+          {pendingQuestion?.sessionId === sessionId && pendingQuestion.agentRunId === activeAgentRunId
+            && controlSnapshot.phase !== "stopRequested" && controlSnapshot.phase !== "terminal" ? <SessionQuestionCard
             key={pendingQuestion.continuationId}
-            question={pendingQuestion} onAnswer={answer => answerQuestion(pendingQuestion, answer)}
+            question={pendingQuestion} stopping={controlSnapshot.stopRequested} onAnswer={answer => answerQuestion(pendingQuestion, answer)}
           /> : null}
           <WorkspaceComposer
             formRef={composerRef}

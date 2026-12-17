@@ -60,6 +60,15 @@ authoritative resolution before upgrading; it does not invent question content.
 New question waits retain the original Run identity, question, provider call,
 accepted response and completed closure needed to resume after a restart.
 
+Upgrade Runtime to store schema 29 before starting the matching API. Stop
+older writers during the upgrade. Runtime indexes pending questions by Session
+and Run. It reconstructs ownership from the waiting event and the execution's
+authorization digest. A missing or contradictory ownership record stops the
+migration. A damaged question body with independently verified ownership
+cannot be answered or resumed. Runtime retires it when the owner terminates
+or during the next admission after a verified terminal event. It records a
+diagnostic without copying the damaged text into the transcript.
+
 ## Session output storage
 
 The hosted `SessionEvent.payload` JSONB column is a query index, not a reason to

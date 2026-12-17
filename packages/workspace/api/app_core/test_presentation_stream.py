@@ -60,9 +60,19 @@ def create_question_authority_tables():
         cursor.execute("CREATE TABLE IF NOT EXISTS runtime.checkpoints("
             "checkpoint_id text PRIMARY KEY,kind text NOT NULL,session_id text NOT NULL,"
             "turn_id text NOT NULL,status text NOT NULL,done_reason text,updated_at_ms bigint NOT NULL,payload_json text NOT NULL)")
+        cursor.execute("CREATE TABLE IF NOT EXISTS runtime.question_waiters("
+            "checkpoint_id text PRIMARY KEY REFERENCES runtime.checkpoints(checkpoint_id) ON DELETE CASCADE,"
+            "session_id text NOT NULL,agent_run_id text NOT NULL,authorization_digest text NOT NULL,"
+            "payload_digest bytea,UNIQUE(session_id,agent_run_id))")
         cursor.execute("CREATE TABLE IF NOT EXISTS runtime.runtime_events("
             "event_id text PRIMARY KEY,session_id text NOT NULL,task_id text,event_type text NOT NULL,"
             "at_ms bigint NOT NULL,visibility text NOT NULL,payload_json text NOT NULL)")
+
+
+def insert_question_waiter(cursor, checkpoint_id, run):
+    cursor.execute("INSERT INTO runtime.question_waiters(checkpoint_id,session_id,agent_run_id,authorization_digest,payload_digest) "
+        "SELECT checkpoint_id,session_id,%s,%s,sha256(convert_to(payload_json,'UTF8')) FROM runtime.checkpoints WHERE checkpoint_id=%s",
+        [run.pk, run.authorization.digest, checkpoint_id])
 
 
 class PresentationStreamTests(SimpleTestCase):
@@ -1253,10 +1263,27 @@ class PresentationHttpTests(OperationFixture, TransactionTestCase):
                 cursor.execute("INSERT INTO runtime.checkpoints(checkpoint_id,kind,session_id,turn_id,status,done_reason,updated_at_ms,payload_json) "
                     "VALUES('activity-wait','wait',%s,%s,'paused_question','question',1,%s)",
                     [row_session, row_turn, json.dumps(value)])
+                insert_question_waiter(cursor, "activity-wait", run)
         for changes in ({"agentRunId": "another-run"}, {"row_session": "another-session"},
                 {"authorizationDigest": "sha256:" + "0" * 64}, {"row_turn": "wrong-turn"}):
             store(**changes)
             self.assertEqual(async_to_sync(loader.state)()["activity"], "thinking")
+        # Neither an older Run's broken checkpoint nor escaped nulls in a current
+        # question/response may prevent the Session from opening.
+        with connection.cursor() as cursor:
+            cursor.execute("INSERT INTO runtime.checkpoints(checkpoint_id,kind,session_id,turn_id,status,done_reason,updated_at_ms,payload_json) "
+                "VALUES('obsolete-wait','wait',%s,'obsolete-turn','paused_question','question',1,'{')", [self.session_id])
+            cursor.execute("INSERT INTO runtime.question_waiters(checkpoint_id,session_id,agent_run_id,authorization_digest,payload_digest) "
+                "VALUES('obsolete-wait',%s,'obsolete-run',%s,sha256(convert_to('{','UTF8')))", [self.session_id, run.authorization.digest])
+        question = {"question": "Choose\x00 now?", "options": ["Release", "Main"]}
+        store(question=question, toolCall={**payload["toolCall"], "argsJson": json.dumps(question)})
+        self.assertEqual(async_to_sync(loader.state)()["question"]["question"], question["question"])
+        with connection.cursor() as cursor:
+            cursor.execute("UPDATE runtime.checkpoints SET payload_json='{' WHERE checkpoint_id='activity-wait'")
+        self.assertIsNone(async_to_sync(loader.state)()["question"])
+        with connection.cursor() as cursor:
+            cursor.execute("UPDATE runtime.question_waiters SET payload_digest=NULL WHERE checkpoint_id='activity-wait'")
+        self.assertIsNone(async_to_sync(loader.state)()["question"])
         store()
         state = async_to_sync(loader.state)()
         self.assertEqual((state["sourceHighWater"], state["activity"]), ("1", "waitingInput"))
@@ -1279,7 +1306,7 @@ class PresentationHttpTests(OperationFixture, TransactionTestCase):
                 {"questionId": "another-question"}, {"row_turn": "another-turn"}):
             accept_response(**changes)
             self.assertEqual(async_to_sync(loader.state)()["activity"], "waitingInput")
-        accept_response()
+        accept_response(answer="1\x00")
         accepted = async_to_sync(loader.state)()
         self.assertEqual((accepted["sourceHighWater"], accepted["activity"], accepted["question"]), ("1", "working", None))
         # A second reader/refresh sees the receipt before Core has consumed the
@@ -1305,7 +1332,15 @@ class PresentationHttpTests(OperationFixture, TransactionTestCase):
             cursor.execute("INSERT INTO runtime.checkpoints(checkpoint_id,kind,session_id,turn_id,status,done_reason,updated_at_ms,payload_json) "
                 "VALUES('terminal-activity-wait','wait',%s,'later-turn','paused_question','question',1,%s)",
                 [self.session_id, json.dumps(payload)])
+            insert_question_waiter(cursor, "terminal-activity-wait", run)
         self.assertEqual(async_to_sync(loader.state)()["activity"], "waitingInput")
+        with connection.cursor() as cursor:
+            cursor.execute("INSERT INTO runtime.runtime_events(event_id,session_id,task_id,event_type,at_ms,visibility,payload_json) "
+                "VALUES(%s,%s,%s,'runtime.agent_run.cancel_requested.v1',3,'internal','{}')",
+                ["agent_run_cancel_requested:" + run.pk, self.session_id, run.pk])
+        stopping = async_to_sync(loader.state)()
+        self.assertIsNone(stopping["question"])
+        self.assertNotEqual(stopping["activity"], "waitingInput")
         AgentRun.objects.filter(pk=run.pk).update(status="completed")
         self.assertEqual(async_to_sync(loader.state)()["activity"], "preserving")
         AgentRunEnvironmentRelease.objects.create(agent_run=run, environment=run.environment,

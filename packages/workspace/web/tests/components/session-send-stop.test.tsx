@@ -1120,6 +1120,38 @@ test("sending immediately after opening a Session targets that Session while nav
 });
 
 
+test("Stop blocks responses while cancelling and a late question cannot reopen the card", async () => {
+  const user = userEvent.setup();
+  const cancellation = deferred<unknown>();
+  const initial = fixture.request.getMockImplementation()!;
+  fixture.request.mockImplementation((path, options) => path.endsWith("/cancel") ? cancellation.promise : initial(path, options));
+  fixture.activeRun = { agentRunId: "original-run", status: "running", streamCursor: "0" };
+  await mountConversation();
+  await sendCheckpoint("running");
+  const subscription = fixture.subscriptions.findLast(item => item.sessionId === "session" && !item.signal.aborted)!;
+  const ask = () => act(async () => {
+    await subscription.controller.acceptWithBackpressure({ cursor: null, item: {
+      schema: "workspace.presentation.v1", workspaceId: "workspace", sessionId: "session", kind: "question",
+      agentRunId: "original-run", sourceHighWater: "0", question: {
+        questionId: "question", continuationId: "continuation", turnId: "later-turn", question: "Choose delivery", options: ["Summary", "Full"],
+      },
+    } });
+  });
+  await ask();
+  expect(screen.getByRole("button", { name: /1 Summary/ })).toHaveProperty("disabled", false);
+  await user.click(screen.getByRole("button", { name: "appRoute.stop" }));
+  expect(screen.getByRole("button", { name: /1 Summary/ })).toHaveProperty("disabled", true);
+  expect(screen.getByRole("button", { name: "sessionQuestion.skip" })).toHaveProperty("disabled", true);
+  await act(async () => cancellation.resolve({ agentRunId: "original-run", status: "running", disposition: "requested" }));
+  await ask();
+  expect(screen.queryByRole("region", { name: "Choose delivery" })).toBeNull();
+  fixture.activeRun = null;
+  await sendCheckpoint("cancelled");
+  await ask();
+  expect(screen.queryByRole("region", { name: "Choose delivery" })).toBeNull();
+  expect(callsFor("/responses")).toHaveLength(0);
+});
+
 test("restored questions from a later turn accept the original Run receipt and never leak across Session selection", async () => {
   const user = userEvent.setup();
   const originalRequest = fixture.request.getMockImplementation()!;

@@ -1,5 +1,7 @@
 use super::*;
 use crate::wait_recovery::WaitHandoff;
+mod question_history_tests;
+mod question_owner_tests;
 use centaeris_core::execution::{ExecutionWorkspaceGeneration, ExecutionWorkspaceGenerationV1};
 use centaeris_core::runtime::contracts::{
     CheckpointKindV1, ProviderTokenUsageV1, RecoveryWorkspaceSnapshotV1, RuntimeAgentRunIdentityV1,
@@ -1540,6 +1542,9 @@ fn legacy_retained_rows(f: &Fixture) -> std::collections::BTreeMap<String, Strin
     }
     if let Some(inputs) = rows.remove("runtime.runtime_turn_supplement_inputs") {
         assert_eq!(inputs, "[]", "migration must not invent attachment grants");
+    }
+    if let Some(owners) = rows.remove("runtime.question_waiters") {
+        assert_eq!(owners, "[]", "job waits must not acquire question owners");
     }
     for table in [
         "runtime.session_source_mutations",

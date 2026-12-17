@@ -540,6 +540,7 @@ fn cancel_agent_run_after_tool_closure(
 }
 
 fn close_incomplete_tool_calls(agent_run: &message_log::ProjectedAgentRun) -> Result<(), String> {
+    close_interrupted_question(agent_run)?;
     let incomplete = message_log::project_incomplete_tool_calls(
         agent_run.session_id.as_str(),
         agent_run.agent_run_id.as_str(),
@@ -566,6 +567,48 @@ fn close_incomplete_tool_calls(agent_run: &message_log::ProjectedAgentRun) -> Re
         )?;
     }
     Ok(())
+}
+
+// A crashed client cannot resume its input channel. Commit the original question and
+// its terminal receipt before consuming the wait so restart can replay either step.
+fn close_interrupted_question(agent_run: &message_log::ProjectedAgentRun) -> Result<(), String> {
+    use centaeris_core::runtime::question::{
+        load_question_response, terminal_question_consumption, terminal_question_records,
+        QuestionCheckpoint,
+    };
+    use centaeris_core::session::store::{RuntimeStore, RuntimeStoreTransactionPort};
+    // Startup can reconcile interrupted Runs before the Tokio actor is available.
+    let path = agent_runtime_store_db_path();
+    if !path.try_exists().map_err(|e| e.to_string())? {
+        return Ok(());
+    }
+    let store = SqliteRuntimeStore::new(&path)?;
+    let session_id = &agent_run.session_id;
+    let run_id = &agent_run.agent_run_id;
+    let Some(checkpoint) = RuntimeStore::load_question_checkpoint(&store, session_id, run_id)
+        .map_err(|error| error.to_string())?
+    else {
+        return Ok(());
+    };
+    let cwd = agent_run
+        .cwd
+        .as_deref()
+        .ok_or("missing question owner cwd")?;
+    let digest = native_agent_run_identity(run_id, session_id, std::path::Path::new(cwd))?
+        .authorization_digest;
+    let wait = QuestionCheckpoint::for_owner(&checkpoint, session_id, run_id, &digest)?;
+    let response = load_question_response(&store, session_id, &wait)?;
+    let at_ms = response
+        .as_ref()
+        .map(|(_, at)| *at)
+        .unwrap_or_else(current_timestamp_ms);
+    let reply = response.as_ref().map(|(value, _)| value);
+    let records =
+        terminal_question_records(&checkpoint, session_id, run_id, &digest, at_ms, reply)?;
+    let consume =
+        terminal_question_consumption(&checkpoint, session_id, run_id, &digest, at_ms, reply)?;
+    message_log::append_interrupted_question(session_id, records)?;
+    RuntimeStoreTransactionPort::consume_wait_checkpoint(&store, consume)
 }
 
 pub(crate) fn stop_agent_run_after_tool_closure(
@@ -1291,47 +1334,25 @@ pub(crate) async fn question_answer_async(
 ) -> Result<AgentInputResponse, String> {
     let session_id = normalize_session_id(request.session_id.as_deref());
     let question_id = required_string(request.question_id.as_str(), "questionId")?;
-    let answer_message = build_question_answer_message(
-        question_id.as_str(),
-        request.answers.as_deref().unwrap_or(&[]),
+    let active = event_writer
+        .active_agent_run_for_session(&session_id)?
+        .ok_or("question is no longer active")?;
+    let _writer = event_writer.require_session_writer(&session_id)?;
+    let answer = question_answer_text(
+        request.answers.as_deref().unwrap_or_default(),
         request.answer_text.as_deref(),
     )?;
-    let actor = agent_runtime_store_actor()?;
-    let resume_from_turn_id = latest_paused_question_turn_id(&actor, session_id.as_str()).await?;
-    if let Some(active) = event_writer.active_agent_run_for_session(session_id.as_str())? {
-        let agent_run_id = active.lease.agent_run_id.clone();
-        enqueue_supplement(
-            &event_writer,
-            AgentSupplementRequest {
-                session_id: session_id.clone(),
-                agent_run_id: agent_run_id.clone(),
-                message: answer_message,
-            },
-        )?;
-        return Ok(AgentInputResponse {
-            session_id,
-            agent_run_id,
-            turn_id: active.turn_id,
-            stream_items: Vec::new(),
-        });
-    }
-    let agent_run = start_agent_run_blocking(StartAgentRunRequest {
-        scheduled_model: None,
-        event_writer,
-        session_id: session_id.clone(),
-        message: answer_message,
-        rewrite_last_user_input: None,
-        auto_continue_after_resume_wait: request.auto_continue_after_resume_wait,
-        resume_from_turn_id: Some(resume_from_turn_id),
-        attachments: Vec::new(),
-        requested_agent_run_id: None,
-        requested_turn_id: None,
-    })
-    .await?;
+    active
+        .answer_question(
+            &question_id,
+            answer,
+            request.auto_continue_after_resume_wait,
+        )
+        .await?;
     Ok(AgentInputResponse {
         session_id,
-        agent_run_id: agent_run.agent_run_id,
-        turn_id: agent_run.turn_id,
+        agent_run_id: active.lease.agent_run_id,
+        turn_id: active.turn_id,
         stream_items: Vec::new(),
     })
 }
@@ -1358,17 +1379,6 @@ struct RewriteLastUserInput {
 struct StartedAgentRun {
     agent_run_id: String,
     turn_id: String,
-}
-
-async fn start_agent_run_blocking(
-    request: StartAgentRunRequest,
-) -> Result<StartedAgentRun, String> {
-    tokio::task::spawn_blocking(move || {
-        let _guard = lock_prompt_admission()?;
-        start_agent_run(request)
-    })
-    .await
-    .map_err(|error| format!("agent stream agent run blocking owner join failed: {error}"))?
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2222,33 +2232,6 @@ enum RuntimeJobWaitWake {
     Cancelled,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum QuestionWaitWake {
-    Resume { turn_id: String, message: String },
-    AnswerNow,
-    Cancelled,
-}
-
-fn wait_checkpoint_turn_id(
-    response: &centaeris_core::runtime::AgentRunResult,
-    done_reason: &str,
-) -> Result<String, String> {
-    response
-        .last_turn
-        .as_ref()
-        .and_then(|step| step.checkpoint.as_ref())
-        .into_iter()
-        .find(|checkpoint| checkpoint.done_reason.as_deref() == Some(done_reason))
-        .map(|checkpoint| checkpoint.turn_id.clone())
-        .ok_or_else(|| {
-            format!(
-                "{} response missing {} checkpoint",
-                response.stop.reason(),
-                done_reason
-            )
-        })
-}
-
 fn runtime_job_wait_checkpoint(
     response: &centaeris_core::runtime::AgentRunResult,
 ) -> Result<(String, RuntimeAwaitJobCheckpointV1), String> {
@@ -2343,27 +2326,95 @@ async fn wait_for_runtime_jobs_or_control(
 
 async fn wait_for_question_input_or_control(
     event_writer: &EventWriter,
-    agent_run_id: &str,
+    store: &RuntimeStoreActor,
+    identity: &RuntimeAgentRunIdentityV1,
+    step: &centaeris_core::runtime::TurnStepResult,
     turn_control: &TurnControl,
-) -> Result<QuestionWaitWake, String> {
-    loop {
-        if event_writer
-            .agent_run_cancellation_reason(agent_run_id)?
-            .is_some()
-        {
-            return Ok(QuestionWaitWake::Cancelled);
+) -> Result<(AgentRunResumeIntent, Option<bool>), String> {
+    use centaeris_core::runtime::question::QuestionCheckpoint;
+    let checkpoint = step
+        .checkpoint
+        .as_ref()
+        .ok_or("missing question checkpoint")?;
+    let active = event_writer
+        .active_agent_run(&identity.agent_run_id)?
+        .ok_or("question run is no longer active")?;
+    let wait = QuestionCheckpoint::for_owner(
+        checkpoint,
+        &active.lease.session_id,
+        &identity.agent_run_id,
+        &identity.authorization_digest,
+    )?;
+    let mut event = step
+        .runtime_events
+        .iter()
+        .find(|event| event.event_type == "QuestionRequired")
+        .cloned()
+        .ok_or("missing question event")?;
+    // A model may reuse its call ID. Bind the visible prompt to this specific continuation.
+    let receiver = active.register_question(&wait.continuation_id)?;
+    event.payload = serde_json::json!({
+        "questionRequest": {
+            "id": wait.continuation_id,
+            "question": wait.question.question,
+            "options": wait.question.options,
         }
-        if turn_control.is_answer_now_requested()? {
-            return Ok(QuestionWaitWake::AnswerNow);
+    });
+    emit_background_turn_update_blocking(
+        event_writer,
+        &wait.agent_run_id,
+        &checkpoint.session_id,
+        TurnUpdate::RuntimeEvent { event },
+    )?;
+    // Resume from the durable response or cancellation, without injecting a user message.
+    let resume = AgentRunResumeIntent::QuestionAnswered(String::new());
+    let reply = tokio::select! {
+        biased;
+        control = turn_control.wait_for_answer_now_or_close() => {
+            return Ok((if control? { AgentRunResumeIntent::AnswerNow } else { resume }, None));
         }
-        let turn_id = new_turn_id();
-        if let Some(message) = turn_control.take_resume_message(turn_id.as_str())? {
-            return Ok(QuestionWaitWake::Resume { turn_id, message });
-        }
-        if !turn_control.wait_for_pending_or_close().await? {
-            return Ok(QuestionWaitWake::Cancelled);
-        }
-    }
+        reply = receiver => reply.map_err(|_| "question closed")?,
+    };
+    let saved = store
+        .append_event(question_answer_event(
+            &checkpoint.session_id,
+            &wait,
+            reply.answer,
+        )?)
+        .await
+        .map_err(|error| error.to_string());
+    let _ = reply.receipt.send(saved.clone());
+    saved?;
+    Ok((resume, reply.auto_continue_after_resume_wait))
+}
+
+fn question_answer_event(
+    session_id: &str,
+    wait: &centaeris_core::runtime::question::QuestionCheckpoint,
+    answer: String,
+) -> Result<centaeris_core::runtime::contracts::RuntimeEvent, String> {
+    use centaeris_core::runtime::contracts::{EventVisibility, RuntimeEvent};
+    use centaeris_core::runtime::question::{QuestionResponse, RESPONSE_SCHEMA};
+    let response = QuestionResponse {
+        schema: RESPONSE_SCHEMA.into(),
+        agent_run_id: wait.agent_run_id.clone(),
+        authorization_digest: wait.authorization_digest.clone(),
+        continuation_id: wait.continuation_id.clone(),
+        question_id: wait.question_id.clone(),
+        operation_id: new_turn_id(),
+        action: "answer".into(),
+        answer: Some(answer),
+    };
+    response.validate_binding(wait)?;
+    Ok(RuntimeEvent {
+        event_id: response.event_id(),
+        session_id: session_id.to_string(),
+        task_id: Some(wait.turn_id.clone()),
+        event_type: RESPONSE_SCHEMA.into(),
+        at_ms: current_timestamp_ms(),
+        visibility: EventVisibility::Internal,
+        payload_json: serde_json::to_string(&response).map_err(|e| e.to_string())?,
+    })
 }
 
 async fn run_session_agent_run(
@@ -2401,6 +2452,10 @@ async fn run_session_agent_run(
         auto_continue_after_resume_wait
     };
     let mut engine_config = agent_runtime_config(&runtime_config, auto_continue_after_resume_wait)?;
+    if event_writer.interactive_questions {
+        engine_config.question_input =
+            centaeris_core::runtime::question::QuestionInputCapability::PersistentResponses;
+    }
     let native_plugin_activation = if profile.is_single() {
         None
     } else {
@@ -2444,8 +2499,11 @@ async fn run_session_agent_run(
     let loop_future = async {
         loop {
             let mut stream_persistence_error = None::<String>;
-            let cancellation_probe =
-                || event_writer.agent_run_cancellation_reason(agent_run_id.as_str());
+            let cancellation_probe = || {
+                event_writer
+                    .agent_run_cancellation_reason(agent_run_id.as_str())
+                    .map(|reason| reason.map(|_| "agent_run_cancel_requested".to_string()))
+            };
             let response = {
                 let mut tool_safe_point = |safe_point: ToolSafePoint| {
                     persist_agent_tool_safe_point(
@@ -2457,6 +2515,11 @@ async fn run_session_agent_run(
                 };
                 let mut stream_sink = |event: TurnUpdate| {
                     if stream_persistence_error.is_some() {
+                        return;
+                    }
+                    // Publish from the verified checkpoint after the answer channel is ready.
+                    if matches!(&event, TurnUpdate::RuntimeEvent { event } if event.event_type == "QuestionRequired")
+                    {
                         return;
                     }
                     if matches!(event, TurnUpdate::RuntimeError { .. }) {
@@ -2672,31 +2735,22 @@ async fn run_session_agent_run(
                     }
                 }
                 AgentRunStop::QuestionWait => {
-                    let wait_turn_id = wait_checkpoint_turn_id(&response, "question")?;
-                    let (initial_turn_id, resume_intent) = match wait_for_question_input_or_control(
+                    let step = response.last_turn.as_ref().ok_or("missing question turn")?;
+                    let (resume_intent, auto_continue) = wait_for_question_input_or_control(
                         &event_writer,
-                        agent_run_id.as_str(),
+                        &store,
+                        &agent_run_identity,
+                        step,
                         &turn_control,
                     )
-                    .await?
-                    {
-                        QuestionWaitWake::Resume { turn_id, message } => {
-                            (turn_id, AgentRunResumeIntent::QuestionAnswered(message))
-                        }
-                        QuestionWaitWake::AnswerNow => {
-                            (new_turn_id(), AgentRunResumeIntent::AnswerNow)
-                        }
-                        QuestionWaitWake::Cancelled => {
-                            return Ok(AgentRunStop::Cancelled("agent_run_cancelled".to_string()));
-                        }
-                    };
+                    .await?;
                     request = resume_execute_agent_run_request(
                         session_id.as_str(),
                         &agent_run_identity,
-                        wait_turn_id.as_str(),
-                        initial_turn_id,
+                        &step.turn_id,
+                        new_turn_id(),
                         resume_intent,
-                        auto_continue_after_resume_wait,
+                        auto_continue.or(auto_continue_after_resume_wait),
                     );
                 }
             }
@@ -3212,52 +3266,19 @@ fn session_prompt_loop_failure_retryable(message: &str) -> bool {
         .unwrap_or(false)
 }
 
-async fn latest_paused_question_turn_id(
-    store: &RuntimeStoreActor,
-    session_id: &str,
-) -> Result<String, String> {
-    store
-        .list_checkpoints(session_id, 1, 0)
-        .await
-        .map_err(|error| error.to_string())?
-        .into_iter()
-        .next()
-        .filter(|checkpoint| {
-            checkpoint.status == "paused_question"
-                || checkpoint.done_reason.as_deref() == Some("question")
-        })
-        .map(|checkpoint| checkpoint.turn_id)
-        .ok_or_else(|| format!("paused question checkpoint not found for sessionId={session_id}"))
-}
-
-fn build_question_answer_message(
-    question_id: &str,
-    answers: &[String],
-    answer_text: Option<&str>,
-) -> Result<String, String> {
-    let normalized_answers = answers
+fn question_answer_text(answers: &[String], answer_text: Option<&str>) -> Result<String, String> {
+    let answer = answers
         .iter()
-        .map(|answer| answer.trim())
-        .filter(|answer| !answer.is_empty())
-        .collect::<Vec<_>>();
-    let normalized_text = answer_text.map(str::trim).filter(|value| !value.is_empty());
-    if normalized_answers.is_empty() && normalized_text.is_none() {
-        return Err(String::from("question answer cannot be empty"));
+        .map(String::as_str)
+        .chain(answer_text)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n");
+    if answer.is_empty() || answer.len() > 65_536 {
+        return Err("invalid question answer length".into());
     }
-    let mut message = format!("Answer for pending question {question_id}:");
-    if !normalized_answers.is_empty() {
-        message.push_str("\nSelected options:\n");
-        for answer in normalized_answers {
-            message.push_str("- ");
-            message.push_str(answer);
-            message.push('\n');
-        }
-    }
-    if let Some(text) = normalized_text {
-        message.push_str("\nFree-form answer:\n");
-        message.push_str(text);
-    }
-    Ok(message)
+    Ok(answer)
 }
 
 fn runtime_error_stream_payload(
@@ -6161,6 +6182,106 @@ mod tests {
         assert_eq!(answer_now["accepted"], false);
         assert_eq!(answer_now["disposition"], "alreadyConverging");
         assert_eq!(answer_now["interventionId"], "intervention-1");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn interrupted_question_is_closed_once_and_options_survive_recovery() -> Result<(), String>
+    {
+        recover_test_question(None)?;
+        recover_test_question(Some("B"))
+    }
+
+    fn recover_test_question(answer: Option<&str>) -> Result<(), String> {
+        use centaeris_core::runtime::contracts::{CheckpointKindV1, CheckpointRecord};
+        use centaeris_core::runtime::question::QuestionCheckpoint;
+        use centaeris_core::session::store::RuntimeStore;
+        use centaeris_core::session::SessionRecordType;
+        let _guard = message_log::test_env_mutex()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let profile = crate::subagent_scheduler::queue_tests::Profile::new();
+        let cwd = profile.root.join("workspace");
+        let session = sessions::create(sessions::SessionCreateRequest {
+            title: None,
+            cwd: cwd.to_string_lossy().to_string(),
+        })?;
+        let run_id = "run-wait";
+        let turn_id = "turn-wait";
+        message_log::append_agent_run_started(&session.id, turn_id, run_id, "Ask me", 1)?;
+        let identity = native_agent_run_identity(run_id, &session.id, &cwd)?;
+        let generation = serde_json::from_value(serde_json::json!({
+            "content":"",
+            "tool_calls":[{
+                "id":"question-1",
+                "name":"request_user_input",
+                "args_json":r#"{"question":"Pick","options":["A","B"]}"#
+            }]
+        }))
+        .map_err(|e| e.to_string())?;
+        let wait = QuestionCheckpoint::new(&identity, turn_id, &generation)?;
+        let checkpoint = CheckpointRecord {
+            checkpoint_id: format!("checkpoint:{}", wait.continuation_id),
+            kind: CheckpointKindV1::Wait,
+            session_id: session.id.clone(),
+            turn_id: turn_id.into(),
+            status: "paused_question".into(),
+            done_reason: Some("question".into()),
+            updated_at_ms: 2,
+            payload_json: serde_json::to_string(&wait).unwrap(),
+        };
+        let store = agent_runtime_store_actor()?;
+        RuntimeStore::save_checkpoint(&store, checkpoint).map_err(|e| e.to_string())?;
+        let summary = || {
+            crate::runtime_ops::agent_state_get(crate::runtime_ops::AgentStateGetRequest {
+                session_id: session.id.clone(),
+                include_runtime_state: Some(true),
+            })
+        };
+        assert_eq!(
+            summary()?.pending_questions[0].question_id,
+            wait.continuation_id
+        );
+        if let Some(answer) = answer {
+            RuntimeStore::append_event(
+                &store,
+                question_answer_event(&session.id, &wait, answer.into())?,
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        recover_unsealed_live_text_journals()?;
+        recover_unsealed_live_text_journals()?;
+        assert_eq!(summary()?.pending_question_count, 0);
+        assert!(
+            RuntimeStore::load_question_checkpoint(&store, &session.id, run_id)
+                .unwrap()
+                .is_none()
+        );
+        let path = crate::user_data_layout::find_session_log_file_path(&session.id)?.unwrap();
+        let records = message_log::read_session_document(&path)?.records;
+        let mut pair = records.iter().filter(|r| {
+            matches!(
+                r.event_type,
+                SessionRecordType::ToolCall | SessionRecordType::ToolResult
+            )
+        });
+        let call = pair.next().unwrap();
+        let result = pair.next().unwrap();
+        assert_eq!(
+            call.payload["normalizedInput"]["options"],
+            serde_json::json!(["A", "B"])
+        );
+        assert_eq!(call.payload["callId"], result.payload["callId"]);
+        let content: serde_json::Value =
+            serde_json::from_str(result.payload["modelContent"].as_str().unwrap()).unwrap();
+        if let Some(answer) = answer {
+            assert_eq!(content["action"], "answer");
+            assert_eq!(content["answer"], answer);
+        } else {
+            assert_eq!(content["action"], "aborted");
+        }
+        assert!(pair.next().is_none());
+        restore_runtime_snapshot_from_session(&session.id)?;
+        Ok(())
     }
 
     #[test]

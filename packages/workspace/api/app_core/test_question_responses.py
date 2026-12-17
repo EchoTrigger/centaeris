@@ -27,7 +27,7 @@ class QuestionResponseTests(OperationFixture, TransactionTestCase):
     def test_answer_receipt_replays_after_consumption_without_creating_a_run(self):
         from .http.presentation import PresentationLoader
         from .presentation_stream import PresentationScope
-        from .test_presentation_stream import create_question_authority_tables
+        from .test_presentation_stream import create_question_authority_tables, insert_question_waiter
         self.run.refresh_from_db()
         question_turn = "followup-question-turn"
         self.assertNotEqual(question_turn, self.run.turn_id)
@@ -41,6 +41,7 @@ class QuestionResponseTests(OperationFixture, TransactionTestCase):
             cursor.execute("INSERT INTO runtime.checkpoints(checkpoint_id,kind,session_id,turn_id,status,done_reason,updated_at_ms,payload_json) "
                 "VALUES('answer-question-test','wait',%s,%s,'paused_question','question',1,%s)",
                 [self.run.session_id, question_turn, json.dumps(checkpoint)])
+            insert_question_waiter(cursor, "answer-question-test", self.run)
         def clean():
             with connection.cursor() as cursor:
                 cursor.execute("DELETE FROM runtime.checkpoints WHERE checkpoint_id='answer-question-test'")
@@ -72,7 +73,7 @@ class QuestionResponseTests(OperationFixture, TransactionTestCase):
             self.assertEqual(result.status_code, 202, result.content)
             self.assertEqual(runtime.call_args.kwargs["action"], "skip")
             self.assertIsNone(runtime.call_args.kwargs["answer"])
-            for invalid in ({**body, "answer": None}, {**body, "action": "answer"},
+            for invalid in ({**body, "answer": None}, {**body, "action": "answer"}, {**body, "action": "aborted"},
                     {**body, "unknown": True}, {**body, "operationId": ""}):
                 with self.subTest(invalid=invalid):
                     self.assertEqual(self.client.post(self.url, json.dumps(invalid), content_type="application/json").status_code, 400)

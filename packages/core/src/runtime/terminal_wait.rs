@@ -57,6 +57,29 @@ pub fn abandon_terminal_question_wait(
     abandonment(checkpoint, &wait.agent_run_id, wait.continuation_id, at_ms).map(Some)
 }
 
+/// Only for a terminal owner independently established by the host's durable
+/// wait index and session history, when the question body cannot be recovered.
+pub fn abandon_verified_question(
+    checkpoint: CheckpointRecord,
+    session_id: &str,
+    agent_run_id: &str,
+    at_ms: i64,
+) -> Result<ConsumeWaitCheckpointRequest, String> {
+    if checkpoint.kind != CheckpointKindV1::Wait
+        || checkpoint.status != "paused_question"
+        || checkpoint.done_reason.as_deref() != Some("question")
+        || checkpoint.session_id != session_id
+    {
+        return Err("terminal question checkpoint mismatch".into());
+    }
+    let continuation_id = checkpoint
+        .checkpoint_id
+        .strip_prefix("checkpoint:")
+        .ok_or("invalid question checkpoint id")?
+        .to_owned();
+    abandonment(checkpoint, agent_run_id, continuation_id, at_ms)
+}
+
 fn abandonment(
     checkpoint: CheckpointRecord,
     agent_run_id: &str,

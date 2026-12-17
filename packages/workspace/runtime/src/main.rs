@@ -1659,13 +1659,19 @@ fn terminalize_agent_run_failure(
         .with_agent_run_start(agent_run_start)?;
     let mut committed_sequence = load_existing_session_sequence(job_store, agent_run_start)?;
     let assistant_text = AssistantTextProjection::default();
-    let events = failed_session_records(
+    let mut events = terminal_question_records(
+        &session_log,
+        &mut committed_sequence,
+        &agent_run_start.authorization_digest,
+        now_ms()?,
+    )?;
+    events.extend(failed_session_records(
         agent_run_start,
         transition_reason,
         &assistant_text,
         &mut committed_sequence,
         now_ms()?,
-    )?;
+    )?);
     if events.is_empty() {
         session_log.commit_pre_admission_failure(
             &agent_run_start.agent_run_id,
@@ -2793,7 +2799,12 @@ fn execute_agent_run(
                     return Ok(outcome);
                 }
             }
-            let mut events = Vec::new();
+            let mut events = terminal_question_records(
+                &session_log,
+                &mut completed_sequence,
+                &agent_run_start.authorization_digest,
+                now_ms()?,
+            )?;
             if let Some(event) = end_active_execution(
                 &mut completed_sequence,
                 agent_run_start.agent_run_id.as_str(),
@@ -4297,8 +4308,17 @@ fn execute_agent_run(
                 .ok_or("completed AgentRun has no final Session snapshot")?
                 .session_snapshot;
             let mut completed_sequence = sequence_guard(&session_record_sequence)?.clone();
-            let terminal_events =
-                completed_terminal_records(&agent_run_start, &mut completed_sequence, now_ms()?)?;
+            let mut terminal_events = terminal_question_records(
+                &session_log,
+                &mut completed_sequence,
+                &agent_run_start.authorization_digest,
+                now_ms()?,
+            )?;
+            terminal_events.extend(completed_terminal_records(
+                &agent_run_start,
+                &mut completed_sequence,
+                now_ms()?,
+            )?);
             let receipt = session_log.append_terminal_with_source_snapshot(
                 &agent_run_start.agent_run_id,
                 &terminal_events,
@@ -4651,13 +4671,19 @@ fn commit_failed_agent_run(
         );
     }
     let mut committed_sequence = session_record_sequence.clone();
-    let events = failed_session_records(
+    let mut events = terminal_question_records(
+        session_log,
+        &mut committed_sequence,
+        &agent_run_start.authorization_digest,
+        now_ms()?,
+    )?;
+    events.extend(failed_session_records(
         agent_run_start,
         public_agent_failure_reason(internal_error, transition_reason),
         assistant_text,
         &mut committed_sequence,
         now_ms()?,
-    )?;
+    )?);
     if !events.is_empty() {
         let receipt = append_agent_run_session_records(
             runtime,
@@ -4718,7 +4744,13 @@ fn commit_interrupted_agent_run(
     transition_reason: &str,
 ) -> Result<AgentRunStepOutcome, String> {
     let mut committed_sequence = session_record_sequence.clone();
-    let events = interrupted_session_records(
+    let mut events = terminal_question_records(
+        session_log,
+        &mut committed_sequence,
+        &agent_run_start.authorization_digest,
+        now_ms()?,
+    )?;
+    events.extend(interrupted_session_records(
         agent_run_start,
         assistant_text,
         &mut committed_sequence,
@@ -4729,7 +4761,7 @@ fn commit_interrupted_agent_run(
             message,
             retryable,
         },
-    )?;
+    )?);
     if !events.is_empty() {
         let receipt = append_agent_run_session_records(
             runtime,
@@ -4754,6 +4786,42 @@ fn commit_interrupted_agent_run(
         terminal_state: Some("cancelled"),
         transition_reason: transition_reason.to_string(),
     })
+}
+
+/// Cancellation can arrive on a control lease without resuming the Core loop.
+/// Preserve the question in the same append that ends its owner.
+fn terminal_question_records(
+    log: &PostgresSessionLog,
+    sequence: &mut AgentRunSessionState,
+    authorization_digest: &str,
+    now: i64,
+) -> Result<Vec<SequencedSessionRecord>, String> {
+    if sequence.is_empty() {
+        return Ok(Vec::new());
+    }
+    let Some((checkpoint, response)) = log.pending_question(sequence.agent_run_id())? else {
+        return Ok(Vec::new());
+    };
+    let [call, result] = centaeris_core::runtime::question::terminal_question_records(
+        &checkpoint,
+        sequence.session_id(),
+        sequence.agent_run_id(),
+        authorization_digest,
+        now,
+        response.as_ref(),
+    )?;
+    let id = call.payload["callId"]
+        .as_str()
+        .ok_or("question call id missing")?;
+    if sequence.has_tool_result(id) {
+        return Ok(Vec::new());
+    }
+    let mut records = Vec::new();
+    if !sequence.has_tool_call(id) {
+        records.push(sequence.record(call)?);
+    }
+    records.push(sequence.record(result)?);
+    Ok(records)
 }
 
 struct Interruption<'a> {

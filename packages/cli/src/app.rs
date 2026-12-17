@@ -410,7 +410,7 @@ pub(crate) fn run(workspace: Option<PathBuf>) -> Result<(), Box<dyn Error>> {
     let config = resolve_config(workspace)
         .map_err(|message| io::Error::new(io::ErrorKind::InvalidInput, message))?;
     let mut app = App::new(config);
-    app.runtime = Some(RuntimeClient::start_embedded(&tui_viewer_id())?);
+    app.runtime = Some(RuntimeClient::start_interactive(&tui_viewer_id())?);
     app.ui_preferences = settings::Preferences::load(
         centaeris_cli_runtime::profile_root()
             .join("config")
@@ -3325,15 +3325,11 @@ fn submit_question_answer(app: &mut App, answer_text: String) -> Result<(), Stri
         .ok_or_else(|| {
             "_centaeris/session/answer_question response missing agentRunId".to_string()
         })?;
-    app.session.pending_question = None;
     if app.session.active_agent_run_id.as_deref() != Some(agent_run_id.as_str()) {
-        app.session.status_easter_egg = StatusEasterEgg::Available;
+        return Err("Question answer belongs to another AgentRun".to_string());
     }
-    app.session.active_agent_run_id = Some(agent_run_id.clone());
-    app.session.active_agent_run_ids.clear();
-    app.session.active_agent_run_ids.insert(agent_run_id);
-    app.session.seen_subagent_ids.clear();
-    app.session.live_subagent_ids.clear();
+    app.session.pending_question = None;
+    app.session.question_scroll = 0;
     clear_composer(app);
     app.session.message = None;
     app.session.process_state = RuntimeDisplayState::PendingPhase;
@@ -3527,10 +3523,13 @@ fn apply_stream_payload_for_agent_run(
     match payload.get("type").and_then(Value::as_str) {
         Some(kind @ ("runtime_event" | "session_event")) => {
             if let Some(event) = payload.get("event") {
-                // Bash's committed session events already carry the call and its result.
+                // Committed session events already carry these calls and their results.
                 // Runtime summaries arrive later and can reopen the settled row under a new ID.
                 if kind == "runtime_event"
-                    && event.get("toolName").and_then(Value::as_str) == Some("bash")
+                    && matches!(
+                        event.get("toolName").and_then(Value::as_str),
+                        Some("bash" | centaeris_core::runtime::question::TOOL_NAME)
+                    )
                     && matches!(
                         event.get("type").and_then(Value::as_str),
                         Some("ToolCall" | "ToolResult")
@@ -3646,11 +3645,19 @@ fn apply_session_event_inner(state: &mut SessionState, event: &Value, agent_run_
         return;
     }
     let payload = event.get("payload").unwrap_or(&Value::Null);
-    runs::record_activity(state, event, agent_run_id);
     let is_primary_status = state
         .active_agent_run_id
         .as_deref()
         .is_none_or(|primary| agent_run_id.is_none_or(|run_id| run_id == primary));
+    if event_type == "QuestionRequired"
+        && agent_run_id.is_none_or(|id| {
+            state.active_agent_run_id.as_deref() != Some(id)
+                || state.completed_agent_run_ids.contains(id)
+        })
+    {
+        return;
+    }
+    runs::record_activity(state, event, agent_run_id);
     if let Some(process_state) = event
         .get("processState")
         .and_then(Value::as_str)
@@ -4050,6 +4057,10 @@ fn push_tool_protocol_error(
 }
 
 fn mark_agent_run_terminal(state: &mut SessionState, agent_run_id: &str) {
+    if state.active_agent_run_id.as_deref() == Some(agent_run_id) {
+        state.pending_question = None;
+        state.question_scroll = 0;
+    }
     state
         .completed_agent_run_ids
         .insert(agent_run_id.to_string());
@@ -4077,11 +4088,9 @@ fn finish_active_agent_run(state: &mut SessionState) {
     state.pending_subagent_lines.clear();
     state.tool_protocol_error = false;
     state.status_easter_egg = StatusEasterEgg::Available;
-    state.process_state = if state.pending_question.is_some() {
-        RuntimeDisplayState::WaitingUser
-    } else {
-        RuntimeDisplayState::Idle
-    };
+    state.pending_question = None;
+    state.question_scroll = 0;
+    state.process_state = RuntimeDisplayState::Idle;
 }
 
 fn fnv1a32(value: &str) -> u32 {

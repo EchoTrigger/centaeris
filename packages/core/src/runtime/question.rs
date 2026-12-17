@@ -66,6 +66,37 @@ pub struct QuestionCheckpoint {
 }
 
 impl QuestionCheckpoint {
+    pub fn for_owner(
+        checkpoint: &CheckpointRecord,
+        session_id: &str,
+        agent_run_id: &str,
+        authorization_digest: &str,
+    ) -> Result<Self, String> {
+        let wait = Self::from_checkpoint(checkpoint)?;
+        if checkpoint.session_id != session_id
+            || wait.agent_run_id != agent_run_id
+            || wait.authorization_digest != authorization_digest
+        {
+            return Err("question wait resume identity mismatch".into());
+        }
+        Ok(wait)
+    }
+
+    pub fn from_checkpoint(checkpoint: &CheckpointRecord) -> Result<Self, String> {
+        let wait: Self = serde_json::from_str(&checkpoint.payload_json)
+            .map_err(|_| "invalid question v2 checkpoint")?;
+        wait.validate()?;
+        if checkpoint.kind != contracts::CheckpointKindV1::Wait
+            || checkpoint.status != "paused_question"
+            || checkpoint.done_reason.as_deref() != Some("question")
+            || checkpoint.checkpoint_id != format!("checkpoint:{}", wait.continuation_id)
+            || wait.turn_id != checkpoint.turn_id
+        {
+            return Err("question wait resume identity mismatch".into());
+        }
+        Ok(wait)
+    }
+
     pub fn new(
         identity: &RuntimeAgentRunIdentityV1,
         turn_id: &str,
@@ -252,6 +283,157 @@ pub fn tool_definition() -> ModelToolDefinition {
 
 use super::*;
 
+pub fn load_question_response(
+    store: &impl RuntimeStore,
+    session_id: &str,
+    wait: &QuestionCheckpoint,
+) -> Result<Option<(QuestionResponse, i64)>, String> {
+    let id = response_event_id(&wait.continuation_id);
+    let mut offset = 0;
+    loop {
+        let events = store
+            .list_events(session_id, 256, offset)
+            .map_err(|error| error.to_string())?;
+        let count = events.len();
+        if let Some(event) = events.into_iter().find(|event| event.event_id == id) {
+            let value: QuestionResponse = serde_json::from_str(&event.payload_json)
+                .map_err(|_| "invalid question response")?;
+            value.validate_binding(wait)?;
+            return Ok(Some((value, event.at_ms)));
+        }
+        if count < 256 {
+            return Ok(None);
+        }
+        offset += count;
+    }
+}
+
+fn question_result(
+    wait: &QuestionCheckpoint,
+    response: Option<&QuestionResponse>,
+    abandoned: Option<&str>,
+    started_at_ms: i64,
+    at_ms: i64,
+) -> ToolExecutionResult {
+    // A receipt committed before Stop remains an answer, even if the Run
+    // never reaches the next model request.
+    let abandoned = abandoned.filter(|_| response.is_none());
+    let details = if let Some(response) = response {
+        serde_json::json!({"questionId":wait.question_id,"action":response.action,"answer":response.answer})
+    } else {
+        serde_json::json!({"questionId":wait.question_id,"action":"aborted","reason":abandoned})
+    };
+    ToolExecutionResult {
+        tool_call_id: wait.tool_call.id.clone(),
+        tool_name: TOOL_NAME.into(),
+        status: if abandoned.is_some() {
+            "cancelled"
+        } else {
+            "ok"
+        }
+        .into(),
+        content: details.to_string(),
+        details,
+        facts: Vec::new(),
+        error: None,
+        started_at_ms,
+        completed_at_ms: at_ms,
+        latency_ms: at_ms.saturating_sub(started_at_ms),
+        parallel_group: None,
+        transition_reason: Some(abandoned.unwrap_or("question_answered").into()),
+    }
+}
+
+fn closure_event(
+    checkpoint: &CheckpointRecord,
+    wait: &QuestionCheckpoint,
+    result: ToolExecutionResult,
+) -> Result<RuntimeEvent, String> {
+    Ok(RuntimeEvent {
+        event_id: format!("runtime_question_closed:{}", wait.continuation_id),
+        session_id: checkpoint.session_id.clone(),
+        task_id: Some(checkpoint.turn_id.clone()),
+        event_type: "runtime.question.closed.v1".into(),
+        at_ms: result.completed_at_ms,
+        visibility: EventVisibility::Internal,
+        payload_json: serde_json::to_string(&QuestionClosure {
+            schema: "runtime.question.closed.v1".into(),
+            checkpoint: checkpoint.clone(),
+            result,
+        })
+        .map_err(|error| error.to_string())?,
+    })
+}
+
+/// Consume a persisted question during host recovery, retaining its paired result.
+pub fn terminal_question_consumption(
+    checkpoint: &CheckpointRecord,
+    session_id: &str,
+    run_id: &str,
+    authorization_digest: &str,
+    at_ms: i64,
+    response: Option<&QuestionResponse>,
+) -> Result<crate::session::store::ConsumeWaitCheckpointRequest, String> {
+    let wait = QuestionCheckpoint::for_owner(checkpoint, session_id, run_id, authorization_digest)?;
+    if let Some(response) = response {
+        response.validate_binding(&wait)?;
+    }
+    let mut request = super::terminal_wait::abandon_verified_question(
+        checkpoint.clone(),
+        session_id,
+        run_id,
+        at_ms,
+    )?;
+    let result = question_result(
+        &wait,
+        response,
+        Some("agent_run_terminal"),
+        checkpoint.updated_at_ms,
+        at_ms,
+    );
+    request
+        .events
+        .push(closure_event(checkpoint, &wait, result)?);
+    Ok(request)
+}
+
+/// Close a published wait when the host terminates without returning to the model loop.
+/// Only a bound, durable response can stand in for the interruption.
+pub fn terminal_question_records(
+    checkpoint: &CheckpointRecord,
+    session_id: &str,
+    run_id: &str,
+    authorization_digest: &str,
+    at_ms: i64,
+    response: Option<&QuestionResponse>,
+) -> Result<[crate::session::SessionLogRecord; 2], String> {
+    let wait = QuestionCheckpoint::for_owner(checkpoint, session_id, run_id, authorization_digest)?;
+    if let Some(response) = response {
+        response.validate_binding(&wait)?;
+    }
+    let call = wait.tool_call();
+    let result = question_result(
+        &wait,
+        response,
+        Some("agent_run_terminal"),
+        checkpoint.updated_at_ms,
+        at_ms,
+    );
+    Ok([
+        canonical_tool_call_record(
+            session_id,
+            &wait.turn_id,
+            run_id,
+            &call,
+            crate::tool::BUILTIN_TOOL_PROVIDER_ID,
+            &tool_contract().contract_digest()?,
+            TOOL_NAME,
+            checkpoint.updated_at_ms,
+        )?,
+        canonical_tool_result_record(session_id, &wait.turn_id, run_id, &call, &result, at_ms)?,
+    ])
+}
+
 impl<
         S: RuntimeStore
             + ExternalContextStorePort
@@ -352,44 +534,15 @@ impl<
         abandoned: Option<&str>,
         tool_safe_point: Option<&ToolSafePointDispatcher<'_>>,
     ) -> Result<TurnStepResult, String> {
-        let wait: QuestionCheckpoint = serde_json::from_str(&checkpoint.payload_json)
-            .map_err(|error| format!("decode question v2 checkpoint failed: {error}"))?;
-        wait.validate()?;
-        if wait.turn_id != checkpoint.turn_id {
-            return Err("question_checkpoint_turn_mismatch".into());
-        }
-        if abandoned.is_none() {
-            let identity = identity.ok_or("question_wait_resume_requires_agent_run_identity")?;
-            identity.validate()?;
-            if identity.agent_run_id != wait.agent_run_id
-                || identity.authorization_digest != wait.authorization_digest
-            {
-                return Err("question wait resume identity mismatch".into());
-            }
-        }
-        let mut offset = 0;
-        let mut response = None;
-        while abandoned.is_none() {
-            let events = self
-                .runtime_store
-                .list_events(&checkpoint.session_id, 256, offset)
-                .map_err(|error| error.to_string())?;
-            let count = events.len();
-            if let Some(event) = events
-                .into_iter()
-                .find(|event| event.event_id == response_event_id(&wait.continuation_id))
-            {
-                let value: QuestionResponse = serde_json::from_str(&event.payload_json)
-                    .map_err(|error| format!("decode question response failed: {error}"))?;
-                value.validate_binding(&wait)?;
-                response = Some((value, event.at_ms));
-                break;
-            }
-            if count < 256 {
-                break;
-            }
-            offset += count;
-        }
+        let identity = identity.ok_or("question_wait_resume_requires_agent_run_identity")?;
+        identity.validate()?;
+        let wait = QuestionCheckpoint::for_owner(
+            &checkpoint,
+            &session.session_id,
+            &identity.agent_run_id,
+            &identity.authorization_digest,
+        )?;
+        let response = load_question_response(&self.runtime_store, &checkpoint.session_id, &wait)?;
         if response.is_none() && abandoned.is_none() {
             return Ok(TurnStepResult {
                 current_assistant_reply: None,
@@ -406,26 +559,14 @@ impl<
             });
         }
         let at_ms = response.as_ref().map(|(_, at)| *at).unwrap_or_else(now_ms);
-        let details = if let Some((response, _)) = response {
-            serde_json::json!({"questionId":wait.question_id,"action":response.action,"answer":response.answer})
-        } else {
-            serde_json::json!({"questionId":wait.question_id,"action":"skip","reason":abandoned})
-        };
         let reason = abandoned.unwrap_or("question_answered");
-        let result = ToolExecutionResult {
-            tool_call_id: wait.tool_call.id.clone(),
-            tool_name: TOOL_NAME.into(),
-            status: "ok".into(),
-            content: details.to_string(),
-            details,
-            facts: Vec::new(),
-            error: None,
-            started_at_ms: checkpoint.updated_at_ms,
-            completed_at_ms: at_ms,
-            latency_ms: at_ms.saturating_sub(checkpoint.updated_at_ms),
-            parallel_group: None,
-            transition_reason: Some(reason.into()),
-        };
+        let result = question_result(
+            &wait,
+            response.as_ref().map(|(value, _)| value),
+            abandoned,
+            checkpoint.updated_at_ms,
+            at_ms,
+        );
         let generate = original_generate(&session, &wait)?;
         self.repair_tool_batch_transcript(&mut session, &generate, std::slice::from_ref(&result))?;
         // Persist the paired provider result before removing its recovery checkpoint.
@@ -481,23 +622,7 @@ impl<
         self.runtime_store.consume_wait_checkpoint(
             crate::session::store::ConsumeWaitCheckpointRequest {
                 checkpoint: checkpoint.clone(),
-                events: vec![
-                    event,
-                    RuntimeEvent {
-                        event_id: format!("runtime_question_closed:{}", wait.continuation_id),
-                        session_id: checkpoint.session_id.clone(),
-                        task_id: Some(checkpoint.turn_id.clone()),
-                        event_type: "runtime.question.closed.v1".into(),
-                        at_ms,
-                        visibility: EventVisibility::Internal,
-                        payload_json: serde_json::to_string(&QuestionClosure {
-                            schema: "runtime.question.closed.v1".into(),
-                            checkpoint: checkpoint.clone(),
-                            result: result.clone(),
-                        })
-                        .map_err(|error| error.to_string())?,
-                    },
-                ],
+                events: vec![event, closure_event(&checkpoint, &wait, result.clone())?],
             },
         )?;
         let mut runtime_events = build_runtime_event_tool_result_events(
