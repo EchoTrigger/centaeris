@@ -317,8 +317,11 @@ def resolve_model_route(model: ModelConfig) -> tuple[str, str]:
     return model.resolvedApi, model.resolvedApiBase
 
 
-def provider_client_options(model: ModelConfig, request_body: dict | None = None) -> dict:
-    if getattr(getattr(model, "provider", None), "template_id", None) != "opencode_zen_go":
+def provider_client_options(
+    model: ModelConfig, request_body: dict | None = None, *, title_session_id: str | None = None,
+) -> dict:
+    template = getattr(getattr(model, "provider", None), "template_id", None)
+    if template not in {"opencode_zen_go", "command_code_goat"}:
         return {}
     run_id = (request_body or {}).get("agentRunId")
     if run_id:
@@ -326,8 +329,15 @@ def provider_client_options(model: ModelConfig, request_body: dict | None = None
             session_id = AgentRun.objects.get(id=run_id, modelConfig_id=model.id).session_id
         except AgentRun.DoesNotExist as error:
             raise ModelProviderError("model_session_unavailable") from error
+    elif template == "command_code_goat" and title_session_id is not None:
+        session_id = title_session_id
     else:
         session_id = f"model-test:{model.id}"
+    if template == "command_code_goat":
+        if not (isinstance(session_id, str) and session_id.strip() and len(session_id) <= 256
+                and session_id.isascii() and session_id.isprintable()):
+            raise ModelProviderError("model_session_unavailable")
+        return {"default_headers": {"CommandCode-Session-Id": session_id}}
     return {"default_headers": {
         "User-Agent": "CentaerisWorkspace",
         "x-opencode-session": session_id,

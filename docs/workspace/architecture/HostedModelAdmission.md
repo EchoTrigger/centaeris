@@ -3,8 +3,9 @@
 An optional native Responses route is selected by
 `RUNTIME_NATIVE_RESPONSES_PROVIDER_ID`, the ID of an enabled Workspace-owned
 provider. The pilot covers interactive Runs using that provider's
-OpenAI Responses route with standard request headers. Other routes use the
-existing gateway.
+OpenAI Responses route with standard request headers. OpenCode Go and Command
+Code GOAT use the Django gateway even when selected for native Responses.
+The gateway applies the provider's conversation header to each request.
 
 At each lifecycle execution lease, Runtime requests a model grant from Django.
 The request proves Runtime signing-key possession and binds the Run, lease and

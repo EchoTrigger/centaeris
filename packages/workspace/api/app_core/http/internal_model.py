@@ -356,7 +356,8 @@ def _resolve_native_model_grant(values, proof):
         return JsonResponse(denied, status=409)
     selected = (
         provider is not None and provider.id == provider_id and run.session.purpose == "interactive"
-        and model.resolvedApi == "openai-responses" and provider.template_id != "opencode_zen_go"
+        and model.resolvedApi == "openai-responses"
+        and provider.template_id not in ("opencode_zen_go", "command_code_goat")
     )
     if not selected:
         if _active_model_execution_lease(run, digest, lease_owner):

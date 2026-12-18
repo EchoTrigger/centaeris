@@ -27,9 +27,11 @@ from .common import (
 
 
 @model_database_operation
-def _client_arguments(model, request_body):
+def _client_arguments(model, request_body, *, title_session_id=None):
     _, api_base = resolve_model_route(model)
-    return resolve_model_secret(model), api_base, provider_client_options(model, request_body)
+    return resolve_model_secret(model), api_base, provider_client_options(
+        model, request_body, title_session_id=title_session_id,
+    )
 
 
 def anthropic_messages_client(model: ModelConfig, request_body: dict | None = None) -> Anthropic:
@@ -44,8 +46,12 @@ def anthropic_messages_client(model: ModelConfig, request_body: dict | None = No
     )
 
 
-async def async_anthropic_messages_client(model: ModelConfig, request_body: dict | None = None) -> AsyncAnthropic:
-    api_key, api_base, options = await sync_to_async(_client_arguments, thread_sensitive=True)(model, request_body)
+async def async_anthropic_messages_client(
+    model: ModelConfig, request_body: dict | None = None, *, title_session_id: str | None = None,
+) -> AsyncAnthropic:
+    api_key, api_base, options = await sync_to_async(_client_arguments, thread_sensitive=True)(
+        model, request_body, title_session_id=title_session_id,
+    )
     return AsyncAnthropic(
         api_key=api_key,
         base_url=api_base,

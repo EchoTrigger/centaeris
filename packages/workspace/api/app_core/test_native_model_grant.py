@@ -181,6 +181,14 @@ class NativeModelGrantAuthorityTests(TransactionTestCase):
             self.assertEqual(response.status_code, 409)
             seal.assert_not_called()
 
+    def test_session_header_providers_use_the_sdk_even_when_selected_for_native_responses(self):
+        for template in ("command_code_goat", "opencode_zen_go"):
+            with self.subTest(template=template):
+                self.provider.template_id = template
+                self.provider.save(update_fields=["template_id"])
+                self.assertEqual(self.grant().status_code, 204)
+                self.assertEqual(self.grant(leaseOwner="worker:fixture:wrong-owner").status_code, 409)
+
     def test_only_valid_unselected_route_can_return_fallback(self):
         self.assertEqual(self.grant(providerId="different_provider").status_code, 204)
         self.assertEqual(self.grant(leaseOwner="worker:fixture:wrong-owner").status_code, 409)

@@ -932,11 +932,13 @@ The payload is exactly `blockId`, `requestId`, `text`, and `status`, with identi
 and lifecycle validation owned by Core. No duration field is added.
 Schema identifiers remain v1.
 
-OpenCode Go requests carry the Workspace product User-Agent and stable
-`x-opencode-session` routing header. Runtime requests resolve this identity from
-the authorized AgentRun's retained Session and model binding; callers cannot
-override it. Model-setting probes use a stable identity scoped to the ModelConfig.
-Other provider templates retain their SDK headers.
+OpenCode Go requests carry the Workspace product User-Agent and
+`x-opencode-session`. Command Code GOAT requests carry `CommandCode-Session-Id`.
+The API resolves the conversation ID from the authorized AgentRun's Session
+and model binding. Runs and retries in the same conversation reuse that ID.
+Callers cannot override it. GOAT title generation uses the title job's Session.
+Model-setting probes use `model-test:<ModelConfig ID>`. Other provider templates
+retain their SDK headers.
 
 Redis live snapshots and SSE live items carry optional `reasoning` alongside the
 answer under one monotonic revision. Its exact fields are `blockId`, `requestId`,

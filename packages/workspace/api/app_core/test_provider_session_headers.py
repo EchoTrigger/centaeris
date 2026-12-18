@@ -4,6 +4,7 @@ from unittest.mock import AsyncMock, Mock, patch
 from django.test import SimpleTestCase
 
 from .model_adapter import anthropic_messages, common, openai_completions, openai_responses
+from .session_titles import generate_title
 
 CLIENTS = (
     (openai_completions, "open_ai_completions", "OpenAI", "AsyncOpenAI"),
@@ -13,8 +14,59 @@ CLIENTS = (
 
 
 class ProviderSessionHeaderTests(SimpleTestCase):
+    def setUp(self):
+        self.enterContext(patch.dict("os.environ", {"NO_PROXY": "*"}))
+
     def model(self, template="opencode_zen_go"):
         return SimpleNamespace(id="model", provider=SimpleNamespace(template_id=template))
+
+    async def test_goat_routes_runs_retries_titles_and_probes_on_each_protocol(self):
+        model = self.model("command_code_goat")
+        model.maxOutputTokens = 256
+        sessions = {"a": "session-1", "b": "session-1", "c": "session-2"}
+
+        def get_run(*, id, modelConfig_id):
+            self.assertEqual(modelConfig_id, model.id)
+            return SimpleNamespace(session_id=sessions[id])
+
+        for module, name, sdk, async_sdk in CLIENTS:
+            model.resolvedApi = name.replace("open_ai", "openai").replace("_", "-")
+            with (
+                self.subTest(protocol=name),
+                patch.object(module, "resolve_model_route", return_value=(name, "https://provider.invalid/v1")),
+                patch.object(module, "resolve_model_secret", return_value="test-secret"),
+                patch.object(common.AgentRun.objects, "get", side_effect=get_run) as lookup,
+                patch.object(module, sdk) as probe,
+                patch.object(module, async_sdk) as create,
+            ):
+                for run in ("a", "a", "b", "c"):
+                    await getattr(module, f"async_{name}_client")(model, {
+                        "agentRunId": run, "sessionId": "forged", "titleSessionId": "forged",
+                    })
+                    self.assertEqual(create.call_args.kwargs["default_headers"],
+                                     {"CommandCode-Session-Id": sessions[run]})
+                getattr(module, f"{name}_client")(model)
+                self.assertEqual(probe.call_args.kwargs["default_headers"], {"CommandCode-Session-Id": "model-test:model"})
+                create.side_effect = TimeoutError
+                with self.assertRaises(TimeoutError):
+                    await generate_title(model, "test", "", 3, "session-title")
+                self.assertEqual(create.call_args.kwargs["default_headers"], {"CommandCode-Session-Id": "session-title"})
+                self.assertEqual(lookup.call_count, 4)
+
+    def test_goat_invalid_session_fails_before_dispatch(self):
+        model = self.model("command_code_goat")
+        body = {"agentRunId": "run"}
+        with patch.object(common.AgentRun.objects, "get") as lookup:
+            for value in ("", " ", "a\nb", "中文", "x" * 257, None):
+                lookup.return_value = SimpleNamespace(session_id=value)
+                with self.subTest(value=value), self.assertRaisesMessage(common.ModelProviderError, "model_session_unavailable"):
+                    common.provider_client_options(model, body)
+            lookup.return_value = SimpleNamespace(session_id="x" * 256)
+            self.assertEqual(common.provider_client_options(model, body)["default_headers"]["CommandCode-Session-Id"],
+                             "x" * 256)
+            lookup.side_effect = common.AgentRun.DoesNotExist
+            with self.assertRaisesMessage(common.ModelProviderError, "model_session_unavailable"):
+                common.provider_client_options(model, body)
 
     def test_go_model_test_uses_a_stable_identity_and_product_user_agent(self):
         for module, name, sdk, _ in CLIENTS:

@@ -215,6 +215,45 @@ async fn session_headers_preserve_raw_values_and_explicit_case_variants() {
 }
 
 #[tokio::test]
+async fn command_code_uses_only_the_bound_conversation_id() {
+    for invalid in ["", "  ", "a\tb", "a\nb", "会话", "a\x7f", &"x".repeat(257)] {
+        assert!(ReqwestJsonHttpTransport::for_session(
+            invalid,
+            "command-code-goat.default",
+            || { panic!("invalid ID must fail before opening the client") }
+        )
+        .is_err());
+    }
+    let (url, mut captures, shutdown, server) = keepalive_server().await;
+    let session = "x".repeat(256);
+    let transport = ReqwestJsonHttpTransport::for_session(
+        &session,
+        "command-code-goat.default",
+        build_model_http_client,
+    )
+    .unwrap();
+    for _ in 0..2 {
+        send(
+            &transport,
+            &url,
+            false,
+            HashMap::from([
+                ("CommandCode-Session-Id".into(), "other".into()),
+                ("commandcode-session-id".into(), "stale".into()),
+            ]),
+        )
+        .await;
+        let (_, headers) = captures.recv().await.unwrap();
+        assert_eq!(
+            values(&headers, "commandcode-session-id"),
+            vec![session.as_str()]
+        );
+    }
+    shutdown.send(()).unwrap();
+    server.await.unwrap();
+}
+
+#[tokio::test]
 async fn different_session_transports_reuse_keepalive_connection_without_header_leaks() {
     let hub = RuntimeServerClientHub::default();
     let (url, mut captures, shutdown, server) = keepalive_server().await;
@@ -222,6 +261,9 @@ async fn different_session_transports_reuse_keepalive_connection_without_header_
     for (session, provider, streaming, key) in [
         ("session-a", "opencode-go.default", false, "fake-a"),
         ("session-b", "opencode-go.default", true, "fake-b"),
+        ("goat-a", "command-code-goat.default", false, "fake-goat"),
+        ("goat-a", "command-code-goat.default", true, "fake-goat"),
+        ("goat-b", "command-code-goat.default", true, "fake-goat"),
         ("unused", "openai.default", false, "fake-c"),
     ] {
         let transport =
@@ -244,6 +286,14 @@ async fn different_session_transports_reuse_keepalive_connection_without_header_
             connection = Some(id);
         }
         assert_eq!(values(&headers, "x-api-key"), vec![key]);
+        assert_eq!(
+            values(&headers, "commandcode-session-id"),
+            if provider == "command-code-goat.default" {
+                vec![session]
+            } else {
+                vec![]
+            }
+        );
         assert_eq!(
             values(&headers, "x-opencode-session"),
             if provider == "opencode-go.default" {
