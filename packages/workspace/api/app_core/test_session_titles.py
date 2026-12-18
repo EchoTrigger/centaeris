@@ -24,7 +24,7 @@ class TitleDeadlineTests(SimpleTestCase):
             client = AsyncMock()
             client.responses.create.return_value = SimpleNamespace(status="completed", output_text=title)
             with patch("app_core.model_adapter.openai_responses.async_open_ai_responses_client", return_value=client):
-                result = asyncio.run(generate_title(model, "請分析這份資料", "low", 1))
+                result = asyncio.run(generate_title(model, "請分析這份資料", "low", 1, "session-title"))
             self.assertEqual(result, title)
             payload = client.responses.create.call_args.kwargs
             self.assertNotIn("tools", payload)
@@ -35,12 +35,12 @@ class TitleDeadlineTests(SimpleTestCase):
         from types import SimpleNamespace
         model = SimpleNamespace(resolvedApi="openai-responses", maxOutputTokens=100)
 
-        async def slow(*args):
+        async def slow(*args, **kwargs):
             await asyncio.sleep(1)
 
         with patch("app_core.model_adapter.openai_responses.async_open_ai_responses_client", side_effect=slow):
             with self.assertRaises(TimeoutError):
-                asyncio.run(generate_title(model, "原文", "", 0.01))
+                asyncio.run(generate_title(model, "原文", "", 0.01, "session-title"))
 
 
 @override_settings(SESSION_TITLE_TIMEOUT_SECONDS=3)
@@ -81,6 +81,7 @@ class SessionTitleTests(TestCase):
         self.assertEqual(self.session.title, "繁體中文資料分析")
         self.assertEqual(self.session.updatedAt, before)
         self.assertEqual(generate.call_args.args[1:3], (self.run.prompt, "low"))
+        self.assertEqual(generate.call_args.args[4], self.session.pk)
         record = json.loads(logs.records[0].getMessage())
         self.assertEqual((record["event"], record["jobId"], record["status"], record["reason"]),
                          ("sessionTitleOutcome", job.pk, "complete", "published"))

@@ -45,6 +45,7 @@ JOIN public.app_core_modelprovider AS provider
   ON provider.id = model.provider_id AND provider.id = requested.provider_id
  AND provider.workspace_id = workspace.id AND provider.enabled AND provider."archivedAt" IS NULL
  AND provider.template_id IS DISTINCT FROM 'opencode_zen_go'
+ AND provider.template_id IS DISTINCT FROM 'command_code_goat'
 JOIN public.app_core_providercredential AS credential ON credential.provider_id = provider.id
 JOIN runtime.runtime_jobs AS job
   ON job.job_id = 'agent_run.lifecycle:' || run.id

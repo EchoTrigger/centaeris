@@ -151,7 +151,7 @@ def process_session_title(job_id):
         if not _eligible(job) or model is None or not title_mode_supported(model, job.thinkingMode) or remaining <= 0:
             finish("skipped", "deadline_expired" if remaining <= 0 else "generation_not_eligible")
             return
-        title = asyncio.run(generate_title(model, job.firstRun.prompt, job.thinkingMode, remaining))
+        title = asyncio.run(generate_title(model, job.firstRun.prompt, job.thinkingMode, remaining, job.session_id))
         if not isinstance(title, str) or not title.strip() or len(title.strip()) > 200 or "\n" in title.strip():
             finish("failed", "title_invalid")
             return
@@ -177,7 +177,7 @@ def _finish(job_id, status):
     SessionTitleJob.objects.filter(pk=job_id).update(status=status)
 
 
-async def generate_title(model, prompt, thinking_mode, timeout):
+async def generate_title(model, prompt, thinking_mode, timeout, session_id):
     """One cancellable SDK request, zero retries, sharing catalog adapter contracts."""
     from .model_adapter import openai_completions, openai_responses, anthropic_messages
     body = {"thinkingMode": thinking_mode or None, "preparedPrompt": {
@@ -190,7 +190,7 @@ async def generate_title(model, prompt, thinking_mode, timeout):
     api = model.resolvedApi
     async with asyncio.timeout(timeout):
         if api == "openai-completions":
-            client = await openai_completions.async_open_ai_completions_client(model, body)
+            client = await openai_completions.async_open_ai_completions_client(model, body, title_session_id=session_id)
             payload = openai_completions.build_open_ai_completions_request(model, body)
             async with client:
                 result = await client.chat.completions.create(**payload, timeout=timeout)
@@ -198,7 +198,7 @@ async def generate_title(model, prompt, thinking_mode, timeout):
                     raise ValueError("title_incomplete")
                 return result.choices[0].message.content
         if api == "openai-responses":
-            client = await openai_responses.async_open_ai_responses_client(model, body)
+            client = await openai_responses.async_open_ai_responses_client(model, body, title_session_id=session_id)
             payload = openai_responses.build_open_ai_responses_request(model, body)
             async with client:
                 result = await client.responses.create(**payload, timeout=timeout)
@@ -206,7 +206,7 @@ async def generate_title(model, prompt, thinking_mode, timeout):
                     raise ValueError("title_incomplete")
                 return result.output_text
         if api == "anthropic-messages":
-            client = await anthropic_messages.async_anthropic_messages_client(model, body)
+            client = await anthropic_messages.async_anthropic_messages_client(model, body, title_session_id=session_id)
             payload = anthropic_messages.build_anthropic_messages_request(model, body)
             async with client:
                 result = await client.messages.create(**payload, timeout=timeout)

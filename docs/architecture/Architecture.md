@@ -162,9 +162,12 @@ attached local viewer. It does not change browser page requests, Runtime
 wire contracts, or persistent records. Request-level loopback tests cover the
 model JSON/SSE defaults and overrides, plus both MCP connection paths.
 
-OpenCode Go model requests additionally carry `x-opencode-session` from the
-Runtime conversation ID, stable across runs and compaction. Child runs use their
-child conversation ID; unrelated providers do not receive this routing header.
+The Runtime sends the conversation ID in `x-opencode-session` for OpenCode Go
+and `CommandCode-Session-Id` for Command Code GOAT. The ID stays stable across
+runs, retries and compaction. Child runs use their own conversation ID.
+Command Code requires a nonblank ID of up to 256 printable ASCII characters.
+The transport applies the ID per request, even when conversations share a
+connection. Jev decision requests use a separate transport without this header.
 The Go catalog resolves omitted effort to explicit `high`, with `low`, `high`,
 and `max` selectable and sent as `reasoning_effort`.
 

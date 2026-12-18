@@ -18,6 +18,11 @@ pub struct ReqwestJsonHttpTransport {
     inner: ReqwestHttpClient,
 }
 
+enum SessionHeader {
+    OpenCode(String),
+    CommandCode(String),
+}
+
 impl ReqwestJsonHttpTransport {
     /// Binds the transport to the selected provider and conversation.
     ///
@@ -28,15 +33,25 @@ impl ReqwestJsonHttpTransport {
         provider_id: &str,
         client: impl FnOnce() -> Result<reqwest::Client, String>,
     ) -> Result<Self, String> {
-        let session_header = if provider_id == "opencode-go.default" {
-            if session_id.trim().is_empty() {
-                return Err("OpenCode requests require a conversation session ID".into());
+        let session_header = match provider_id {
+            "opencode-go.default" => {
+                if session_id.trim().is_empty() {
+                    return Err("OpenCode requests require a conversation session ID".into());
+                }
+                reqwest::header::HeaderValue::from_str(session_id)
+                    .map_err(|_| "invalid conversation session ID for OpenCode".to_string())?;
+                Some(SessionHeader::OpenCode(session_id.to_owned()))
             }
-            reqwest::header::HeaderValue::from_str(session_id)
-                .map_err(|_| "invalid conversation session ID for OpenCode".to_string())?;
-            Some(session_id.to_owned())
-        } else {
-            None
+            "command-code-goat.default" => {
+                if session_id.trim().is_empty()
+                    || session_id.len() > 256
+                    || !session_id.bytes().all(|byte| (b' '..=b'~').contains(&byte))
+                {
+                    return Err("invalid conversation session ID for Command Code".into());
+                }
+                Some(SessionHeader::CommandCode(session_id.to_owned()))
+            }
+            _ => None,
         };
         // Preserve provider/session validation before lazy Client construction.
         let client = client()?;
@@ -76,24 +91,32 @@ pub fn build_model_http_client() -> Result<reqwest::Client, String> {
 
 struct ReqwestHttpClient {
     client: reqwest::Client,
-    session_header: Option<String>,
+    session_header: Option<SessionHeader>,
 }
 
 impl ReqwestHttpClient {
     fn request(&self, request: &JsonHttpRequest) -> JsonHttpRequest {
         let mut request = request.clone();
-        if let Some(session) = &self.session_header {
-            // Client defaults previously filled only absent fields. Preserve all
-            // explicitly supplied case variants, including multiple values.
-            if !request
-                .headers
-                .keys()
-                .any(|name| name.eq_ignore_ascii_case("x-opencode-session"))
+        match &self.session_header {
+            Some(SessionHeader::CommandCode(session)) => {
+                const HEADER: &str = "CommandCode-Session-Id";
+                request
+                    .headers
+                    .retain(|name, _| !name.eq_ignore_ascii_case(HEADER));
+                request.headers.insert(HEADER.into(), session.clone());
+            }
+            // OpenCode allows explicit overrides, including multiple case variants.
+            Some(SessionHeader::OpenCode(session))
+                if !request
+                    .headers
+                    .keys()
+                    .any(|name| name.eq_ignore_ascii_case("x-opencode-session")) =>
             {
                 request
                     .headers
                     .insert("x-opencode-session".into(), session.clone());
             }
+            _ => {}
         }
         request
     }
