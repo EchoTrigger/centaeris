@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { apiJson } from "../api";
+import { MAX_UPLOAD_SELECTION_FILES, uploadInBatches } from "../uploadBatches";
 
 export function useSourceMutation() {
   const active = useRef(null);
@@ -27,7 +28,6 @@ export function useSourceMutation() {
   return { pending: state.status === "pending", error: state.error, mutate, clearError: () => setState({ status: "idle" }) };
 }
 
-const MAX_DOCUMENT_FILES = 50;
 const documentTypes = new Map([
   [".doc", "application/msword"],
   [".docx", "application/vnd.openxmlformats-officedocument.wordprocessingml.document"],
@@ -39,19 +39,36 @@ const documentExtension = (path) => /(?:^|\/)[^/]+(\.[^./]+)$/.exec(path?.toLowe
 export const sourceDocumentAccept = [...documentTypes.keys()].join(",");
 
 export function documentBatchError(entries) {
-  if (entries.length > MAX_DOCUMENT_FILES) return "space.importLimit";
+  if (entries.length > MAX_UPLOAD_SELECTION_FILES) return "space.importLimit";
   if (entries.some(({ path }) => !documentTypes.has(documentExtension(path)))) return "space.importWrongType";
   if (new Set(entries.map(({ path }) => path)).size !== entries.length) return "space.importDuplicate";
   return null;
 }
 
-export function importDocumentBatch(endpoint, entries, signal) {
+function documentFormData(entries) {
   const body = new FormData();
   for (const { file, path } of entries) {
     body.append("files", file);
     body.append("displayPaths", path);
   }
-  return apiJson(`${endpoint}/objects/import`, { method: "POST", signal, body });
+  return body;
+}
+
+export async function importDocuments(endpoint, entries, signal, onProgress, accepted = 0) {
+  const { remaining, completed, error } = await uploadInBatches({
+    entries, signal, formData: documentFormData,
+    onProgress: count => onProgress(accepted + count),
+    async send(body, batch) {
+      const { objects } = await apiJson(`${endpoint}/objects/import`, { method: "POST", signal, body });
+      if (!Array.isArray(objects) || objects.length !== batch.length
+        || objects.some((item, index) => !item?.objectId || item.displayPath !== batch[index].path)
+        || new Set(objects.map(item => item.objectId)).size !== batch.length) {
+        throw new Error("source_import_response_invalid");
+      }
+    },
+  });
+  const count = accepted + completed;
+  return remaining.length ? { status: "failed", entries: remaining, error, count } : { status: "accepted", count };
 }
 
 export function sourceUnavailable(error) {

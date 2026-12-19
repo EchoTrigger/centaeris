@@ -239,8 +239,7 @@ class PersonalLibrarySearchTests(PersonalLibraryMaterialFixture, TestCase):
         for hit in relevance["hits"]:
             original = older_text if hit["ownerRef"] == older.pk else newer_text
             expected = hit["content"]
-            self.assertTrue(original.startswith(expected))
-            self.assertLessEqual(len(expected.encode()), 8 * 1024)
+            self.assertEqual(expected, original)
             self.assertEqual(hit["readMaterial"], {"input_ref": hit["inputRef"], "representation_id": hit["representationId"],
                                                    "start_line": hit["locator"]["startLine"]})
             self.assertEqual(hit["evidenceSha256"], sha256_bytes(expected.encode()))

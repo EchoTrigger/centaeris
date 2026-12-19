@@ -452,6 +452,7 @@ def _lexical_window(searchable, search, after):
     order = ("-_source_updated_at", "-_score", "segmentId") if recent else ("-_score", "-_source_updated_at", "segmentId")
     return list(matches.order_by(*order).only(
         "segmentId", "representation", "ordinal", "boundedText", "canonicalSpanText", "locator", "textSha256",
+        "contextSpans",
     )[:search.limit + 1])
 
 
@@ -483,8 +484,7 @@ def _ranked_page(access, sources, window, search, selection, authorization, as_o
                 [{"inputRef": ref, "representationId": representation.pk}], access.spec_digest)[0]
             bindings[representation.pk] = bound
         require_representation_input(representation, bound)
-        snippet = {"max_bytes": material_rerank.SNIPPET_BYTES} if rerank else {}
-        hit = material_evidence.search_evidence(segment, bound, representation, segment._score, **snippet)
+        hit = material_evidence.search_evidence(segment, bound, representation, segment._score)
         locator = hit["locator"]
         hit["readMaterial"] = {"input_ref": hit["inputRef"], "representation_id": hit["representationId"],
                                "start_line": locator["startLine"]}

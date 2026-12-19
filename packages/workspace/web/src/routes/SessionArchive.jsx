@@ -9,7 +9,7 @@ import { RecentlyDeleted } from "./RecentlyDeleted";
 export function SessionArchive({ workspace, returnTo }) {
   const [params] = useSearchParams();
   return params.get("view") === "deleted"
-    ? <ArchiveLayout returnTo={returnTo} showDeleted><RecentlyDeleted workspace={workspace} /></ArchiveLayout>
+    ? <RecentlyDeleted workspace={workspace} returnTo={returnTo} Layout={ArchiveLayout} />
     : <ArchivedSessions workspace={workspace} returnTo={returnTo} />;
 }
 

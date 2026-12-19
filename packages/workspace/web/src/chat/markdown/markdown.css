@@ -9,6 +9,21 @@
 .markdownContent hr { margin: 20px 0; border: 0; border-top: 1px solid var(--outline-variant); }
 .markdownRawHtml, .markdownMathSource, .markdownSourcePending { white-space: pre-wrap; }
 .markdownFootnotes { font-size: .9em; color: var(--on-surface-variant); }
+.markdownContent .markdownCitation {
+  min-width: 1.5em;
+  margin-inline: .1em;
+  padding: .08em .32em;
+  border: 0;
+  border-radius: .4em;
+  background: var(--surface-hover);
+  color: var(--on-surface-variant);
+  font: inherit;
+  line-height: 1.25;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+}
+.markdownContent .markdownCitation:hover { background: var(--outline-variant); color: var(--on-surface); }
+.markdownContent .markdownCitation:focus-visible { outline: 2px solid var(--outline); outline-offset: 2px; }
 .markdownMathBlock { display: block; margin: 14px 0; overflow-x: auto; }
 .markdownMathInline .katex { font-size: 1.05em; }
 .markdownCodeBlock { min-width: 0; max-width: 100%; margin: 12px 0 16px; border: 1px solid var(--border); border-radius: 10px; overflow: hidden; background: var(--surface-color); }

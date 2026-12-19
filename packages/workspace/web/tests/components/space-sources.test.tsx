@@ -1,9 +1,9 @@
 // @vitest-environment jsdom
-import { act, cleanup, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { createMemoryRouter, RouterProvider } from "react-router";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
-import { ApiError, apiJson } from "../../src/api";
+import { ApiError, apiJson, configureApi } from "../../src/api";
 import { i18n } from "../../src/i18n";
 import LibraryPage from "../../src/routes/LibraryRoute";
 
@@ -17,6 +17,7 @@ const wordPath = "Policy.docx";
 const wordObject = { id: "doc", objectType: "file", displayName: wordPath, displayPath: wordPath, sourceVersion: "1", status: "ready", contentType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document", sha256: "sha256:policy" };
 const wordEntry = { objectId: "doc", displayPath: wordPath, sourceVersion: "1", state: "indexed" };
 const request = vi.mocked(apiJson);
+const limits = { fileMaxBytes: 67108864, bodyMaxBytes: 134217728 };
 
 function openCatalog(query = "", role = "owner") {
   const workspace = { id: "one", role };
@@ -39,6 +40,146 @@ test("shared libraries show the library name and access level", async () => {
   expect(list.getAllByRole("columnheader").map(header => header.textContent)).toEqual(["Name", "Access"]);
   expect(list.getAllByRole("cell").map(cell => cell.textContent)).toEqual(["Policies", i18n.t("space.access.control")]);
 });
+
+const secondFile = { ...wordObject, id: "doc-2", displayName: "Appendix.docx", displayPath: "Folder/Appendix.docx" };
+const folder = { ...wordObject, id: "folder", objectType: "directory", displayName: "Folder", displayPath: "Folder" };
+type TrashItem = Pick<typeof wordObject, "id" | "sourceVersion">;
+
+function openFiles(state: { accessLevel: string; objects: typeof wordObject[] }, trash?: (items: TrashItem[]) => unknown) {
+  request.mockImplementation(async (path, options) => {
+    if (path === endpoint) return { sources: [{ ...source, accessLevel: state.accessLevel }] };
+    if (path === `${sourceUrl}/objects`) return { objects: state.objects };
+    if (path === `${sourceUrl}/objects/index`) return {
+      objects: state.objects.map(item => ({ ...wordEntry, objectId: item.id, sourceVersion: item.sourceVersion })),
+      nextCursor: null, processingSpecDigest: "spec",
+    };
+    if (path === `${sourceUrl}/grants`) return { grants: [] };
+    if (path === "/api/workspaces/one/groups") return { groups: [] };
+    if (path === `${sourceUrl}/objects/trash` && options?.method === "POST" && trash) return trash(JSON.parse(String(options.body)).objects);
+    throw new Error(`Unexpected request ${path}`);
+  });
+  openCatalog("&source=policies", "member");
+}
+
+test("readers select by keyboard and download only files without enabling deletion or changing preview links", async () => {
+  const user = userEvent.setup();
+  configureApi({ apiBaseUrl: window.location.origin });
+  const downloads: string[][] = [];
+  const click = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(function (this: HTMLAnchorElement) {
+    downloads.push([this.pathname, this.download]);
+  });
+  try {
+    openFiles({ accessLevel: "read", objects: [folder, wordObject, secondFile] });
+    const first = await screen.findByRole("checkbox", { name: "Select Policy.docx" });
+    expect(screen.queryByRole("group", { name: "Selected file actions" })).toBeNull();
+    expect(screen.getAllByRole("checkbox")).toHaveLength(3);
+    first.focus();
+    await user.keyboard(" ");
+    expect(screen.getByText("1 item selected")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Move to trash" })).toBeNull();
+    await user.tab();
+    expect(document.activeElement).toBe(screen.getByRole("link", { name: wordPath }));
+    await user.click(screen.getByRole("checkbox", { name: "Select Folder/Appendix.docx" }));
+    await user.click(screen.getByRole("button", { name: "Download" }));
+    expect(downloads).toEqual([["/api/source-objects/doc/download", wordPath], ["/api/source-objects/doc-2/download", secondFile.displayName]]);
+    await user.click(screen.getByRole("checkbox", { name: "Deselect all" }));
+    expect(screen.queryByRole("button", { name: "Download" })).toBeNull();
+  } finally {
+    click.mockRestore();
+  }
+});
+
+test("a refresh removes replaced versions from the selection and withdraws write-only actions", async () => {
+  const user = userEvent.setup();
+  const state = { accessLevel: "write", objects: [wordObject, secondFile] };
+  openFiles(state);
+  await user.click(await screen.findByRole("checkbox", { name: "Select all listed items" }));
+  expect(screen.getByRole("button", { name: "Move to trash" })).toBeTruthy();
+  state.accessLevel = "read";
+  state.objects = [{ ...wordObject, sourceVersion: "2" }, secondFile];
+  await user.click(screen.getByRole("button", { name: "Refresh status" }));
+  await screen.findByText("1 item selected");
+  expect(screen.getByRole("checkbox", { name: "Select Policy.docx", checked: false })).toBeTruthy();
+  expect(screen.getByRole("checkbox", { name: "Select Folder/Appendix.docx", checked: true })).toBeTruthy();
+  expect(screen.queryByRole("button", { name: "Move to trash" })).toBeNull();
+  expect(screen.getByRole("button", { name: "Download" })).toBeTruthy();
+});
+
+test("partial deletion keeps failed versions selected and retries just those files after a request failure", async () => {
+  const user = userEvent.setup();
+  const state = { accessLevel: "write", objects: [folder, wordObject, secondFile] };
+  const attempts: TrashItem[][] = [];
+  let release!: () => void;
+  const pending = new Promise<void>(resolve => { release = resolve; });
+  openFiles(state, async items => {
+    attempts.push(items);
+    if (attempts.length === 1) {
+      await pending;
+      state.objects = [folder, secondFile];
+      return { deletedIds: ["doc"], failedIds: ["doc-2"] };
+    }
+    if (attempts.length === 2) throw new ApiError("unavailable", 503);
+    state.objects = [folder];
+    return { deletedIds: ["doc-2"], failedIds: [] };
+  });
+  await user.click(await screen.findByRole("checkbox", { name: "Select all listed items" }));
+  const move = () => screen.getByRole<HTMLButtonElement>("button", { name: "Move to trash" });
+  await user.click(move());
+  expect(move().disabled).toBe(true);
+  expect(screen.getByRole<HTMLInputElement>("checkbox", { name: "Select Policy.docx" }).disabled).toBe(true);
+  await user.click(move());
+  expect(attempts).toEqual([[{ id: "doc", sourceVersion: "1" }, { id: "doc-2", sourceVersion: "1" }]]);
+  await act(async () => release());
+  expect(screen.getByRole("alert").textContent).toContain("1 failed");
+  expect(screen.queryByRole("link", { name: wordPath })).toBeNull();
+  expect(screen.getByRole("checkbox", { name: "Select Folder/Appendix.docx", checked: true })).toBeTruthy();
+  await user.click(move());
+  await screen.findByText("Unable to move this item to trash.");
+  await user.click(move());
+  await waitFor(() => expect(screen.queryByRole("checkbox")).toBeNull());
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(attempts.slice(1)).toEqual([[{ id: "doc-2", sourceVersion: "1" }], [{ id: "doc-2", sourceVersion: "1" }]]);
+});
+
+test("a controller can retry a single file when the receipt does not acknowledge its versioned request", async () => {
+  const user = userEvent.setup();
+  const state = { accessLevel: "control", objects: [wordObject] };
+  const attempts: TrashItem[][] = [];
+  openFiles(state, items => {
+    attempts.push(items);
+    if (attempts.length === 1) return { deletedIds: ["unknown"], failedIds: [] };
+    state.objects = [];
+    return { deletedIds: ["doc"], failedIds: [] };
+  });
+  await user.click(await screen.findByRole("checkbox", { name: "Select Policy.docx" }));
+  await user.click(screen.getByRole("button", { name: "Move to trash" }));
+  await screen.findByText("Unable to move this item to trash.");
+  expect(screen.getByRole("checkbox", { name: "Select Policy.docx", checked: true })).toBeTruthy();
+  await user.click(screen.getByRole("button", { name: "Move to trash" }));
+  await screen.findByText("No files in this library yet.");
+  expect(attempts).toEqual([[{ id: "doc", sourceVersion: "1" }], [{ id: "doc", sourceVersion: "1" }]]);
+});
+
+test.each([1_000, 1_001])("a controller can trash %i selected files in batches of up to 1,000", async count => {
+  const objects = Array.from({ length: count }, (_, i) => ({
+    ...wordObject, id: String(i), displayName: `Policy-${i}.docx`, displayPath: `Policy-${i}.docx`, sourceVersion: String(i + 1),
+  }));
+  const state = { accessLevel: "control", objects };
+  const attempts: TrashItem[][] = [];
+  await act(async () => {
+    openFiles(state, items => {
+      attempts.push(items);
+      state.objects = state.objects.slice(items.length);
+      return { deletedIds: items.map(item => item.id), failedIds: [] };
+    });
+  });
+  fireEvent.click(screen.getByLabelText("Select all listed items"));
+  expect(screen.getByText(i18n.t("library.selected", { count }))).toBeTruthy();
+  fireEvent.click(screen.getByText("Move to trash"));
+  await screen.findByText("No files in this library yet.");
+  expect(attempts.map(items => items.length)).toEqual(count === 1_000 ? [1_000] : [1_000, 1]);
+  expect(attempts.flat()).toEqual(objects.map(({ id, sourceVersion }) => ({ id, sourceVersion })));
+}, 20_000);
 
 test("an owner creates an uploaded source and opens it without granting access automatically", async () => {
   const user = userEvent.setup();
@@ -94,6 +235,7 @@ test.each([false, true])("creates and uploads mixed document formats to one libr
   let created = false;
   let accepted = false;
   request.mockImplementation(async (path, options) => {
+    if (path === "/api/upload-limits") return limits;
     if (path === endpoint && options?.method === "POST") {
       expect(JSON.parse(String(options.body))).toEqual({ name: "Policies", sourceType: "uploadedFile" });
       creates += 1;
@@ -152,6 +294,79 @@ test.each([false, true])("creates and uploads mixed document formats to one libr
   );
 });
 
+test.each([false, true])("retains only outstanding shared files after a partial upload (new library: %s)", async create => {
+  const user = userEvent.setup();
+  const files = Array.from({ length: 51 }, (_, i) => new File([String(i)], `policy-${i}.txt`));
+  const attempts: string[][] = [];
+  let fail!: (reason: Error) => void;
+  const pending = new Promise<never>((_, reject) => { fail = reject; });
+  let creates = 0;
+  let accessLevel = "write";
+  request.mockImplementation(async (path, options) => {
+    if (path === "/api/upload-limits") return limits;
+    if (path === endpoint && options?.method === "POST") {
+      creates += 1;
+      return { source };
+    }
+    if (path === endpoint) return { sources: [{ ...source, accessLevel }] };
+    if (path === `${sourceUrl}/objects`) return { objects: [] };
+    if (path === `${sourceUrl}/objects/index`) return { objects: [], nextCursor: null, processingSpecDigest: "spec" };
+    if (path === `${sourceUrl}/objects/import`) {
+      const paths = (options?.body as FormData).getAll("displayPaths") as string[];
+      attempts.push(paths);
+      if (attempts.length === 2) return pending;
+      return { objects: paths.map(displayPath => ({ ...wordEntry, displayPath, objectId: displayPath })) };
+    }
+    throw new Error(`Unexpected request ${path}`);
+  });
+  openCatalog(create ? "" : "&source=policies");
+  await user.click(await screen.findByRole("button", { name: create ? "New library" : "Add files" }));
+  if (create) await user.type(screen.getByRole("textbox", { name: "Library name" }), "Policies");
+  const picker = screen.getByLabelText(create ? "Files (optional)" : "Choose files");
+  const submit = () => screen.getByRole("button", { name: create ? "Create and upload" : "Upload files" });
+  await user.upload(picker, files);
+  submit().focus();
+  await user.keyboard("{Enter}");
+  await screen.findByText("50 / 51");
+  expect((picker as HTMLInputElement).disabled).toBe(true);
+  await act(async () => { fail(new ApiError("material_processor_unavailable", 503)); });
+  const retry = await screen.findByRole("button", { name: "Retry upload" });
+  expect(within(screen.getByRole("list", { name: "Files to upload" })).getAllByRole("listitem")
+    .map(item => item.textContent)).toEqual(["policy-50.txt"]);
+  expect(screen.getByText("50 / 51")).toBeTruthy();
+  await user.click(retry);
+  await screen.findByText("Upload accepted for 51 files. See their index status below.");
+  expect(creates).toBe(create ? 1 : 0);
+  expect(attempts).toEqual([files.slice(0, 50).map(file => file.name), ["policy-50.txt"], ["policy-50.txt"]]);
+  accessLevel = "read";
+  await user.click(screen.getByRole("button", { name: "Refresh status" }));
+  await waitFor(() => expect(screen.queryByLabelText("Choose files")).toBeNull());
+  accessLevel = "write";
+  await user.click(screen.getByRole("button", { name: "Refresh status" }));
+  await screen.findByLabelText("Choose files");
+  expect(screen.queryByRole("list", { name: "Files to upload" })).toBeNull();
+  expect(screen.queryByRole("button", { name: "Retry upload" })).toBeNull();
+});
+
+test("shared file selection allows 1,000 files but blocks 1,001 before creating the library", async () => {
+  request.mockResolvedValue({ sources: [] });
+  const user = userEvent.setup();
+  openCatalog();
+  await user.click(await screen.findByRole("button", { name: "New library" }));
+  await user.type(screen.getByRole("textbox", { name: "Library name" }), "Policies");
+  const picker = screen.getByLabelText("Files (optional)");
+  const files = Array.from({ length: 1001 }, (_, i) => new File([String(i)], `${i}.txt`));
+  await user.upload(picker, files);
+  expect(screen.getByRole("alert").textContent).toBe(i18n.t("space.importLimit"));
+  const button = screen.getByRole("button", { name: "Create and upload" }) as HTMLButtonElement;
+  expect(button.disabled).toBe(true);
+  await user.upload(picker, files.slice(0, 1000));
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(button.disabled).toBe(false);
+  expect(screen.getByText("999.txt")).toBeTruthy();
+  expect(request.mock.calls.some(([, options]) => options?.method === "POST")).toBe(false);
+});
+
 test("an inaccessible source keeps its contents and management controls hidden", async () => {
   request.mockImplementation(async path => {
     if (path === endpoint) return { sources: [] };
@@ -171,10 +386,11 @@ test("grants one group access, retains a rejected Word selection, and reads the 
   const importUrl = `${sourceUrl}/objects/import`;
   const indexUrl = `${sourceUrl}/objects/index`;
   const appendix = { ...wordObject, id: "appendix", displayName: "Appendix.doc", displayPath: "Appendix.doc", contentType: "application/msword" };
-  const appendixEntry = { objectId: appendix.id, sourceVersion: "1", state: "indexed" };
+  const appendixEntry = { objectId: appendix.id, displayPath: appendix.displayPath, sourceVersion: "1", state: "indexed" };
   let imports = 0;
   let currentVersionIndexed = false;
   request.mockImplementation(async (path, options) => {
+    if (path === "/api/upload-limits") return limits;
     if (path === endpoint) return { sources: [{ ...source, status: "ready" }] };
     if (path === `${sourceUrl}/objects`) return { objects: imports < 2 ? [wordObject] : [{ ...wordObject, sourceVersion: "2" }, appendix] };
     if (path === "/api/workspaces/one/groups") return { groups: [{ id: "reader-group", name: "Policy readers" }, { id: "other-group", name: "Other" }] };

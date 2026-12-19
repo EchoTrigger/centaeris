@@ -49,7 +49,7 @@ test("platform snapshots hydrate without legacy events and stale or foreign resp
   assert.deepEqual(run.citations, [citation]);
   const store = createChatViewStore();
   store.replaceAll([run]);
-  const snapshot = { schema: "workspace.citations.v1", agentRunId, sessionId, throughSequence: 3, citations: [] };
+  const snapshot = { schema: "workspace.citations.v2", answer: null, agentRunId, sessionId, throughSequence: 3, citations: [] };
   store.applyCitationSnapshot(snapshot);
   store.applyCitationSnapshot({ ...snapshot, sessionId: "foreign", throughSequence: 5 });
   assert.deepEqual(store.getAgentRunSnapshot(agentRunId).citations, [citation]);

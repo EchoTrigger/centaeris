@@ -565,7 +565,7 @@ export function hydrateAgentRun(
   if (!hasExactFields(agentRun, fields) || typeof agentRun.status !== "string" || !AGENT_RUN_STATUSES.has(agentRun.status) || !Array.isArray(agentRun.events)) throw new Error("agent run history fields are invalid");
   requireString(agentRun.id, "agent run id");
   requireString(agentRun.streamCursor, "agent run streamCursor");
-  validateCitationSnapshot({ schema: "workspace.citations.v1", sessionId: identity.sessionId || "",
+  validateCitationSnapshot({ schema: "workspace.citations.v2", answer: null, sessionId: identity.sessionId || "",
     agentRunId: agentRun.id, throughSequence: agentRun.citationSequence, citations: agentRun.citations }, identity.sessionId || "", agentRun.id);
   const boundAgentRun = {
     ...agentRun,

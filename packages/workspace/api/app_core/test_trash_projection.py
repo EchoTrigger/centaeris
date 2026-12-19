@@ -11,6 +11,7 @@ from app_core.models import (
     Session,
     Source,
     SourceGrant,
+    SourceObject,
     UserLibraryObject,
     Workspace,
     WorkspaceGroup,
@@ -172,6 +173,55 @@ class TrashProjectionTests(TestCase):
             **fields,
         })
 
+    def _active_source(self, name="Field guide", workspace=None):
+        return Source.objects.create(
+            workspace=workspace or self.workspace, sourceType="fileTree", name=name,
+            status="ready", createdBy=self.owner,
+        )
+
+    def _deleted_file(self, source, path="reports/plan.md", **fields):
+        return SourceObject.objects.create(**{
+            "workspace": source.workspace, "source": source, "objectType": "file",
+            "displayPath": path, "displayName": path.rsplit("/", 1)[-1],
+            "sourceVersion": "version-1", "status": "deleted", "deletedFromStatus": "ready",
+            "deletedAt": timezone.now(), "deletionGeneration": 3,
+            **fields,
+        })
+
+    def test_source_object_trash_checks_write_access_before_paging_and_after_revocation(self):
+        membership = WorkspaceMembership.objects.get(workspace=self.workspace, user=self.member)
+        group = WorkspaceGroup.objects.create(workspace=self.workspace, name="Editors", createdBy=self.owner)
+        group.members.add(membership)
+        files = {}
+        for level in ("write", "control", "read"):
+            source = self._active_source(level)
+            files[level] = self._deleted_file(source)
+            SourceGrant.objects.create(
+                workspace=self.workspace, source=source, workspaceGroup=group,
+                accessLevel=level, createdBy=self.owner,
+            )
+        other = Workspace.objects.create(name="Other", createdBy=self.member)
+        WorkspaceMembership.objects.create(workspace=other, user=self.member, role="owner")
+        self._deleted_file(self._active_source(workspace=other))
+        self.client.force_login(self.member)
+        path = f"/api/workspaces/{self.workspace.id}/trash"
+        with (
+            patch("app_core.http.trash.TRASH_PAGE_SIZE", 1),
+            patch("app_core.http.trash_pagination.TRASH_PAGE_SIZE", 1),
+        ):
+            page = self.client.get(path, {"query": "pLaN"}).json()
+            self.assertEqual([row["id"] for row in page["items"]], [files["control"].id])
+            self.assertTrue(page["hasMore"])
+            params = {"query": "pLaN", "cursor": page["nextCursor"]}
+            self.assertEqual([row["id"] for row in self.client.get(path, params).json()["items"]], [files["write"].id])
+            group.members.remove(membership)
+            self.assertEqual(self.client.get(path, params).json()["items"], [])
+        self.assertEqual(self.client.get(path).json()["items"], [])
+        membership.role = "admin"
+        membership.save(update_fields=["role"])
+        items = self.client.get(path).json()["items"]
+        self.assertEqual({row["id"] for row in items if row["kind"] == "sourceObject"}, {item.id for item in files.values()})
+
     def test_source_trash_uses_current_control_grants_before_paging(self):
         self.source.refresh_from_db()
         membership = WorkspaceMembership.objects.get(workspace=self.workspace, user=self.member)
@@ -243,16 +293,19 @@ class TrashProjectionTests(TestCase):
         now = timezone.now()
         self._deleted_source("Expired source", deletedAt=now - timedelta(days=30))
         self._deleted_source("Purged source", purgedAt=now, deletedAt=now - timedelta(minutes=1))
-        Source.objects.create(
-            workspace=self.workspace, sourceType="fileTree", name="Active source",
-            status="ready", createdBy=self.owner,
-        )
+        source = self._active_source()
+        shared = self._deleted_file(source)
+        self._deleted_file(source, "expired.md", deletedAt=now - timedelta(days=30))
+        self._deleted_file(source, "purged.md", deletedAt=now - timedelta(days=1), purgedAt=now)
+        self._deleted_file(source, "legacy.md", deletedFromStatus="")
+        self._deleted_file(self.source, "in-deleted-source.md")
         path = f"/api/workspaces/{self.workspace.id}/trash"
         private_ids = {item.id for item in self.files}
         with patch("app_core.trash_retention.timezone.now", return_value=now):
             response = self.client.get(path)
         self.assertEqual(response.status_code, 200, response.content)
-        self.assertEqual({item["id"] for item in response.json()["items"]}, private_ids | {self.source.id})
+        self.assertEqual({item["id"] for item in response.json()["items"]}, private_ids | {self.source.id, shared.id})
+        self.assertEqual([item["id"] for item in self.client.get(path, {"query": "field"}).json()["items"]], [shared.id])
         for filters in ({"kind": "library"}, {"scope": "privateLibrary"}, {"locationKind": "libraryRoot"}, {"deletedByUserId": str(self.owner.id)}):
             with self.subTest(filters=filters):
                 private = self.client.get(path, filters).json()
@@ -262,6 +315,9 @@ class TrashProjectionTests(TestCase):
         now = timezone.now()
         first = self._deleted_source("Compass A", id="source_a", deletedAt=now)
         second = self._deleted_source("Compass Z", id="source_z", deletedAt=now)
+        source = self._active_source()
+        last_file = self._deleted_file(source, "Compass-z.md", id="file_z", deletedAt=now)
+        first_file = self._deleted_file(source, "Compass-A.md", id="file_A", deletedAt=now)
         oldest = self._deleted_source("Compass Old", id="source_A", deletedAt=now - timedelta(seconds=1))
         personal = self.files[0]
         personal.displayName = "Compass.pdf"
@@ -271,7 +327,10 @@ class TrashProjectionTests(TestCase):
         WorkspaceMembership.objects.create(workspace=other_workspace, user=self.owner, role="owner")
         path = f"/api/workspaces/{self.workspace.id}/trash"
         params = {"query": "cOmPaSS"}
-        expected = (("library", personal), ("source", first), ("source", second), ("source", oldest))
+        expected = (
+            ("library", personal), ("source", first), ("source", second),
+            ("sourceObject", first_file), ("sourceObject", last_file), ("source", oldest),
+        )
         with (
             patch("app_core.http.trash.TRASH_PAGE_SIZE", 1),
             patch("app_core.http.trash_pagination.TRASH_PAGE_SIZE", 1),
@@ -301,6 +360,7 @@ class TrashProjectionTests(TestCase):
                 self.assertEqual(response.json(), {"error": "trash_cursor_invalid"})
 
     def test_mixed_trash_http_and_openapi_contract(self):
+        shared = self._deleted_file(self._active_source())
         path = f"/api/workspaces/{self.workspace.id}/trash"
         schema = api.get_openapi_schema()
         operation = schema["paths"]["/api/workspaces/{workspace_id}/trash"]["get"]
@@ -326,6 +386,15 @@ class TrashProjectionTests(TestCase):
         validator = validate(response, 200)
         payload = response.json()
         self.assertFalse(validator.is_valid({**payload, "total": 1}))
+        file = next(item for item in payload["items"] if item["kind"] == "sourceObject")
+        self.assertEqual(file, {
+            "kind": "sourceObject", "id": shared.id, "title": shared.displayPath,
+            "sourceId": shared.source_id, "sourceName": shared.source.name, "deletionGeneration": 3,
+            "canPurge": True,
+            "deletedAt": shared.deletedAt.isoformat(),
+            "expiresAt": (shared.deletedAt + timedelta(days=30)).isoformat(),
+        })
+        self.assertFalse(validator.is_valid({**payload, "items": [{**file, "deletion_generation": 3}]}))
         source = next(item for item in payload["items"] if item["kind"] == "source")
         self.assertFalse(validator.is_valid({
             **payload, "items": [{**source, "deletedBy": None}],

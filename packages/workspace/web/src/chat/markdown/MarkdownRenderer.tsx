@@ -1,6 +1,7 @@
 import { VisualMarkdown } from "@centaeris/visuals";
 import { renderTranscriptVisual } from "@centaeris/ui/visualizations";
-import { createElement, Fragment, memo, useId, useState, type ReactNode } from "react";
+import { createElement, Fragment, memo, useContext, useId, useState, type ReactNode } from "react";
+import { AnswerCitations, answerMarkdown, answerProse, pendingAnswerText, type AnswerSources } from "../AnswerCitations";
 import type { Nodes } from "mdast";
 import { useTranslation } from "../../i18n";
 import { HighlightedTranscriptText } from "../TranscriptSearchHighlight";
@@ -11,7 +12,7 @@ import { useMarkdownSource } from "./useMarkdownSource";
 import { useMarkdownDocument } from "./useMarkdownDocument";
 import "./markdown.css";
 
-type Context = { document: MarkdownDocument; streaming: boolean; allowVisuals: boolean; id: string };
+type Context = { document: MarkdownDocument; streaming: boolean; allowVisuals: boolean; id: string; answer: AnswerSources | null | undefined };
 const text = (value: string) => <HighlightedTranscriptText text={value} />;
 const key = (node: Nodes, index: number) => `${node.type}:${node.position?.start.offset ?? index}`;
 
@@ -41,7 +42,11 @@ function renderNode(node: Nodes, context: Context, topLevel: boolean): ReactNode
   const { document, streaming } = context;
   switch (node.type) {
     case "root": return children(node.children, context, true);
-    case "text": return streaming ? <StreamingText value={node.value} /> : text(node.value);
+    case "text": {
+      const render = (value: string) => streaming ? <StreamingText value={value} /> : text(value);
+      if (context.answer === undefined || !node.value.includes("[[")) return render(node.value);
+      return answerProse(node.value, context.answer, render);
+    }
     case "paragraph": return <p>{children(node.children, context)}</p>;
     case "heading": return createElement(`h${node.depth}`, {}, children(node.children, context));
     case "emphasis": return <em>{children(node.children, context)}</em>;
@@ -52,11 +57,11 @@ function renderNode(node: Nodes, context: Context, topLevel: boolean): ReactNode
     case "thematicBreak": return <hr />;
     case "blockquote": return <blockquote>{children(node.children, context)}</blockquote>;
     case "html": return <span className="markdownRawHtml">{text(node.value)}</span>;
-    case "link": return link(node.url, node.title, children(node.children, context));
+    case "link": return link(node.url, node.title, children(node.children, context.answer ? { ...context, answer: null } : context));
     case "image": return link(node.url, node.title, text(node.alt || node.url));
     case "linkReference": {
       const definition = document.definitions.get(node.identifier);
-      return definition ? link(definition.url, definition.title, children(node.children, context)) : text(markdownSource(document, node));
+      return definition ? link(definition.url, definition.title, children(node.children, context.answer ? { ...context, answer: null } : context)) : text(markdownSource(document, node));
     }
     case "imageReference": {
       const definition = document.definitions.get(node.identifier);
@@ -90,14 +95,16 @@ function renderNode(node: Nodes, context: Context, topLevel: boolean): ReactNode
 
 export const MarkdownRenderer = memo(function MarkdownRenderer({ source, streaming, allowVisuals }: { source: string; streaming: boolean; allowVisuals: boolean }) {
   const visible = useMarkdownSource(source, streaming);
-  const { document, pending, error } = useMarkdownDocument(visible, streaming);
+  const answer = useContext(AnswerCitations);
+  const sourceText = answer !== undefined ? answerMarkdown(visible, streaming) : visible;
+  const { document, pending, error } = useMarkdownDocument(sourceText, streaming);
   const { t } = useTranslation();
   const id = useId();
   if (!document) return <div className="markdownContent" aria-busy={pending || undefined}>
-    <div className="markdownSourcePending"><HighlightedTranscriptText text={visible} /></div>
+    <div className="markdownSourcePending"><HighlightedTranscriptText text={answer === undefined ? sourceText : pendingAnswerText(sourceText)} /></div>
     {error !== null ? <p role="status">{t("markdown.renderError")}</p> : null}
   </div>;
-  const context = { document, streaming, allowVisuals, id };
+  const context = { document, streaming, allowVisuals, id, answer };
   return <div className="markdownContent" aria-busy={pending || undefined}>
     {children(document.root.children, context, true)}
     {document.footnoteOrder.length ? <ol className="markdownFootnotes">{document.footnoteOrder.map(identifier => {

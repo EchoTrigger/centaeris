@@ -5375,7 +5375,7 @@ fn model_user_message(
                 })?;
             let guidance = match reference.content_type.as_str() {
                 "image/png" | "image/jpeg" | "image/webp" => "Use read(input_ref) to inspect the image.",
-                _ => "Use read_material(input_ref) or search_materials; if pending use get_operation. Cite only citationIds returned by a successful material read.",
+                _ => "Use read_material(input_ref) or search_materials. If pending, use get_operation. Cite supporting passages using the tool's citationRef instructions.",
             };
             Ok(format!(
                 "- {} (inputRef: {}; contentType: {}). {guidance}",
@@ -9648,6 +9648,9 @@ mod tests {
         assert!(projected.contains("Attached session files for this message"));
         assert!(projected.contains("input_1"));
         assert!(projected.contains("Use read_material(input_ref)"));
+        assert!(projected.contains("search_materials"));
+        assert!(projected.contains("citationRef"));
+        assert!(!projected.contains("citationIds"));
         assert!(!projected.contains("search_knowledge"));
         assert!(!projected.contains("/mnt/data"));
         let events = started_session_records(

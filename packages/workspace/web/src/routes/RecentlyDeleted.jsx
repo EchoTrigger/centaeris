@@ -1,11 +1,34 @@
-import { ChevronDown, LoaderCircle, RotateCcw, Search, Trash2 } from "lucide-react";
+import { ChevronDown, LoaderCircle, RotateCcw, Search, Trash2, X } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { ApiError, apiJson } from "../api";
+import { ApiError, apiJson, jsonOptions } from "../api";
 import { ConfirmDialog } from "../components/ConfirmDialog";
 import { useTranslation } from "../i18n";
 
 const emptyFilters = { deletedBy: [], locations: [] };
-const itemKey = item => `${item.kind}/${item.id}`;
+const itemKey = item => item.kind === "sourceObject"
+  ? `sourceObject/${item.sourceId}/${item.id}/${item.deletionGeneration}`
+  : `${item.kind}/${item.id}/${item.deletedAt}`;
+const canPurge = item => item.kind !== "sourceObject" || item.canPurge === true;
+
+function trashReference({ kind, id, sourceId, deletionGeneration, deletedAt }) {
+  return kind === "sourceObject" ? { kind, id, sourceId, deletionGeneration } : { kind, id, deletedAt };
+}
+
+function readFailures(receipt, batch) {
+  if (!Array.isArray(receipt?.succeeded) || !Array.isArray(receipt?.failed)) throw new Error("trash_receipt_invalid");
+  const indexes = [...receipt.succeeded, ...receipt.failed.map(entry => entry.index)];
+  if (indexes.length !== batch.length || new Set(indexes).size !== batch.length ||
+      indexes.some(index => !Number.isSafeInteger(index) || index < 0 || index >= batch.length) ||
+      receipt.failed.some(entry => typeof entry.error !== "string" || !entry.error)) throw new Error("trash_receipt_invalid");
+  return receipt.failed.map(({ index, error }) => [itemKey(batch[index]), error]);
+}
+
+function validTrashItem(item) {
+  if (!item || typeof item.id !== "string" || !item.id) return false;
+  if (item.kind === "source" || item.kind === "library") return typeof item.deletedAt === "string" && Boolean(item.deletedAt);
+  return item.kind === "sourceObject" && typeof item.sourceId === "string" && item.sourceId
+    && typeof item.sourceName === "string" && Number.isSafeInteger(item.deletionGeneration) && item.deletionGeneration > 0;
+}
 
 function useTrashFeed(path) {
   const [items, setItems] = useState([]);
@@ -14,7 +37,7 @@ function useTrashFeed(path) {
   const [filterOptions, setFilterOptions] = useState(emptyFilters);
   const scopeRef = useRef(null);
 
-  const load = useCallback(async (scope, cursor = null) => {
+  const load = useCallback(async (scope, cursor = null, all = false) => {
     if (!scope || (cursor && (scope.request || cursor !== scope.cursor))) return;
     scope.request?.controller.abort();
     const controller = new AbortController();
@@ -24,20 +47,31 @@ function useTrashFeed(path) {
     setStatus("loading");
     try {
       const separator = scope.path.includes("?") ? "&" : "?";
-      const result = await apiJson(`${scope.path}${cursor ? `${separator}cursor=${encodeURIComponent(cursor)}` : ""}`, { signal: controller.signal });
-      if (controller.signal.aborted) return;
-      if (!Array.isArray(result.items) || typeof result.hasMore !== "boolean" || result.hasMore !== Boolean(result.nextCursor)) throw new Error("trash_page_invalid");
-      const page = result.items.filter(item => !request.removed.has(itemKey(item)));
+      const rows = new Map();
+      const seen = new Set();
+      let next = cursor;
+      do {
+        if (seen.has(next)) throw new Error("trash_cursor_repeated");
+        seen.add(next);
+        const result = await apiJson(`${scope.path}${next ? `${separator}cursor=${encodeURIComponent(next)}` : ""}`, { signal: controller.signal });
+        if (controller.signal.aborted) return;
+        if (!Array.isArray(result.items) || !result.items.every(validTrashItem) || typeof result.hasMore !== "boolean" || result.hasMore !== Boolean(result.nextCursor)) throw new Error("trash_page_invalid");
+        for (const item of result.items) rows.set(itemKey(item), item);
+        if (result.filterOptions) setFilterOptions(result.filterOptions);
+        next = result.nextCursor;
+      } while (all && next);
+      const page = [...rows.values()].filter(item => !request.removed.has(itemKey(item)));
       setItems(current => cursor ? [...current, ...page] : page);
-      if (result.filterOptions) setFilterOptions(result.filterOptions);
-      scope.cursor = result.nextCursor;
-      setHasMore(result.hasMore);
+      scope.cursor = next;
+      setHasMore(Boolean(next));
       setStatus("loaded");
+      return page;
     } catch {
       if (!controller.signal.aborted) {
         scope.cursor = null;
         setHasMore(false);
         setStatus("error");
+        if (all) throw new Error("trash_load_failed");
       }
     } finally {
       if (!controller.signal.aborted) scope.request = null;
@@ -62,11 +96,16 @@ function useTrashFeed(path) {
 
   return {
     items, status, hasMore, filterOptions, loadMore,
-    remove: (key) => {
-      scopeRef.current?.request?.removed.add(key);
-      setItems(current => current.filter(item => itemKey(item) !== key));
+    all: () => status === "loaded" && !hasMore ? items : load(scopeRef.current, null, true),
+    remove: (keys) => {
+      for (const key of keys) scopeRef.current?.request?.removed.add(key);
+      setItems(current => current.filter(item => !keys.has(itemKey(item))));
     },
-    reload: () => load(scopeRef.current),
+    reload: () => {
+      setItems([]);
+      setFilterOptions(emptyFilters);
+      return load(scopeRef.current);
+    },
   };
 }
 
@@ -93,21 +132,25 @@ function RemainingDays({ expiresAt, deletedAt }) {
   return <span>{t("trash.days", { count: days })}</span>;
 }
 
-function TrashItemRow({ item, busy, error, onRestore, onPurge }) {
+function TrashItemRow({ item, busy, error, onRestore, onPurge, selecting, checked, onToggle }) {
   const { t } = useTranslation();
-  return <div className="shTrashRow">
-    <div className="shTrashOpenRow"><span><strong>{item.title}</strong><small>
-      {item.kind === "source" ? t("space.sources") : <>{item.location?.label || t("trashPopover.originalLocationUnknown")} · {item.deletedBy?.email || t("trashPopover.deletedByUnknownUser")}</>}
+  const sharedFile = item.kind === "sourceObject";
+  return <div className="shTrashRow" data-selected={checked}>
+    <label className="librarySelect"><input type="checkbox" checked={checked} disabled={busy} onChange={onToggle} />
+      <span className="srOnly">{t("libraryRoute.select")} {item.title}</span></label>
+    <div className="shTrashOpenRow"><span><strong title={sharedFile ? item.title : undefined}>{item.title}</strong><small>
+      {sharedFile ? <bdi style={{ overflowWrap: "anywhere" }}>{item.sourceName}</bdi> : item.kind === "source" ? t("space.sources")
+        : <>{item.location?.label || t("trashPopover.originalLocationUnknown")} · {item.deletedBy?.email || t("trashPopover.deletedByUnknownUser")}</>}
       {" · "}<RemainingDays expiresAt={item.expiresAt} deletedAt={item.deletedAt} />
-    </small>{error ? <small className="error" role="alert">{error}</small> : null}</span></div>
-    <span className="shTrashActions">
+    </small>{error ? <small role="alert">{error}</small> : null}</span></div>
+    {!selecting && <span className="shTrashActions">
       <button type="button" disabled={busy} aria-label={t("trashPopover.restoreValue", { value1: item.title })} title={t("trashPopover.restore")} onClick={() => onRestore(item)}><RotateCcw aria-hidden="true" /></button>
-      <button type="button" disabled={busy} aria-label={t("trashPopover.permanentlyDeleteValue", { value1: item.title })} title={t("trashSessionRoute.deletePermanently")} onClick={() => onPurge(item)}><Trash2 aria-hidden="true" /></button>
-    </span>
+      {canPurge(item) && <button type="button" disabled={busy} aria-label={t("trashPopover.permanentlyDeleteValue", { value1: item.title })} title={t("trashSessionRoute.deletePermanently")} onClick={() => onPurge(item)}><Trash2 aria-hidden="true" /></button>}
+    </span>}
   </div>;
 }
 
-export function RecentlyDeleted({ workspace }) {
+export function RecentlyDeleted({ workspace, returnTo, Layout }) {
   const { t } = useTranslation();
   const [searchDraft, setSearchDraft] = useState("");
   const [search, setSearch] = useState("");
@@ -116,6 +159,12 @@ export function RecentlyDeleted({ workspace }) {
   const [busy, setBusy] = useState(false);
   const [actionError, setActionError] = useState(null);
   const [purgeTarget, setPurgeTarget] = useState(null);
+  const [selection, setSelection] = useState(new Set());
+  const [purgeItems, setPurgeItems] = useState(null);
+  const [batchBusy, setBatchBusy] = useState(false);
+  const [feedback, setFeedback] = useState("");
+  const [conflicts, setConflicts] = useState(new Set());
+  const batchRequest = useRef(null);
   const workspaceApi = `/api/workspaces/${encodeURIComponent(workspace.id)}`;
   const params = new URLSearchParams();
   if (search) params.set("query", search);
@@ -126,6 +175,91 @@ export function RecentlyDeleted({ workspace }) {
   }
   if (deletedByUserId) params.set("deletedByUserId", deletedByUserId);
   const trash = useTrashFeed(`${workspaceApi}/trash${params.size ? `?${params}` : ""}`);
+  const selected = trash.items.filter(item => selection.has(itemKey(item)));
+  const selecting = selected.length > 0;
+  const allSelected = selecting && !trash.hasMore && trash.status === "loaded" && selected.length === trash.items.length;
+  const disabled = busy || batchBusy || searchDraft.trim() !== search;
+
+  useEffect(() => () => batchRequest.current?.abort(), []);
+
+  function select(keys) {
+    setSelection(keys);
+    setFeedback("");
+    setConflicts(new Set());
+    setActionError(null);
+  }
+
+  function toggle(item) {
+    const next = new Set(selection);
+    const key = itemKey(item);
+    if (next.has(key)) next.delete(key);
+    else next.add(key);
+    select(next);
+  }
+
+  async function collectAll(purge) {
+    if (disabled) return;
+    setBatchBusy(true);
+    setFeedback("");
+    try {
+      const items = await trash.all();
+      if (!items) return;
+      if (purge) {
+        const eligible = items.filter(canPurge);
+        if (eligible.length) setPurgeItems(eligible);
+        else setFeedback(t("trash.noPurge"));
+      } else {
+        select(new Set(items.map(itemKey)));
+      }
+    } catch {
+      setFeedback(t("trash.loadAllFailed"));
+    } finally {
+      setBatchBusy(false);
+    }
+  }
+
+  async function applyBatch(items, purge) {
+    if (disabled || !items.length || (purge && !items.every(canPurge))) return;
+    const controller = new AbortController();
+    batchRequest.current = controller;
+    setBatchBusy(true);
+    setFeedback("");
+    setActionError(null);
+    const remaining = new Set(items.map(itemKey));
+    const failed = new Map();
+    // Restoring a file verifies its original bytes before taking the write lock.
+    const size = purge ? 1000 : 20;
+    let reload = false;
+    try {
+      for (let offset = 0; offset < items.length; offset += size) {
+        const batch = items.slice(offset, offset + size);
+        const result = await apiJson(`${workspaceApi}/trash/${purge ? "purge" : "restore"}`, {
+          ...jsonOptions("POST", { items: batch.map(trashReference) }), signal: controller.signal,
+        });
+        if (controller.signal.aborted) return;
+        for (const [key, error] of readFailures(result, batch)) {
+          failed.set(key, error);
+          if (/_not_found$|_not_deleted$|_expired$|_forbidden$|_changed$|_purged$|^source_deleted$/.test(error)) reload = true;
+        }
+        const done = new Set(result.succeeded.map(index => itemKey(batch[index])));
+        trash.remove(done);
+        for (const key of done) remaining.delete(key);
+      }
+    } catch (error) {
+      if (controller.signal.aborted) return;
+      if (error instanceof ApiError && [403, 404, 410].includes(error.status)) reload = true;
+    } finally {
+      if (!controller.signal.aborted) {
+        if (reload) await trash.reload();
+        setPurgeItems(null);
+        setSelection(remaining);
+        setConflicts(new Set([...failed].filter(([, error]) => error === "source_import_path_conflict").map(([key]) => key)));
+        if (remaining.size) setFeedback(t("trash.batchFailed", { count: remaining.size }));
+        setBatchBusy(false);
+        batchRequest.current = null;
+      }
+    }
+  }
 
   useEffect(() => {
     const timer = window.setTimeout(() => setSearch(searchDraft.trim()), 180);
@@ -137,25 +271,34 @@ export function RecentlyDeleted({ workspace }) {
     const id = encodeURIComponent(item.id);
     const key = itemKey(item);
     const isSource = item.kind === "source";
-    const endpoint = isSource ? `${workspaceApi}/sources/${id}` : `/api/library/${id}`;
+    const sharedFile = item.kind === "sourceObject";
+    if (sharedFile && purge) return;
+    const endpoint = sharedFile ? `${workspaceApi}/sources/${encodeURIComponent(item.sourceId)}/objects/${id}`
+      : isSource ? `${workspaceApi}/sources/${id}` : `/api/library/${id}`;
     setBusy(true);
     setActionError(null);
     try {
-      const result = await apiJson(`${endpoint}/${purge ? "trash" : "restore"}`, { method: purge ? "DELETE" : "POST" });
+      const options = sharedFile ? jsonOptions("POST", { deletionGeneration: item.deletionGeneration }) : { method: purge ? "DELETE" : "POST" };
+      const result = await apiJson(`${endpoint}/${purge ? "trash" : "restore"}`, options);
+      if (sharedFile && result?.ok !== true) throw new Error("source_object_restore_receipt_invalid");
       if (isSource && (purge ? result?.ok !== true : result?.source?.id !== item.id || result.source.workspaceId !== workspace.id)) {
         throw new Error("shared_library_trash_receipt_invalid");
       }
-      trash.remove(key);
+      trash.remove(new Set([key]));
       if (purge) setPurgeTarget(null);
     } catch (requestError) {
       const unavailable = requestError instanceof ApiError && (
         [404, 410].includes(requestError.status) || requestError.message.endsWith("_not_deleted") ||
-        (isSource && requestError.message === "source_not_restorable")
+        (isSource && requestError.message === "source_not_restorable") ||
+        (sharedFile && requestError.message === "source_object_changed") ||
+        (sharedFile && requestError.status === 403 && requestError.message !== "csrf_failed")
       );
       if (unavailable) {
-        trash.remove(key);
+        trash.remove(new Set([key]));
         if (purge) setPurgeTarget(null);
         await trash.reload();
+      } else if (sharedFile && requestError instanceof ApiError && requestError.status === 409 && requestError.message === "source_import_path_conflict") {
+        setActionError({ key, message: t("trashPopover.restorePathConflict") });
       } else {
         setActionError({ key, message: t(purge ? "trashSessionRoute.unableToDeletePermanently" : "trashSessionRoute.unableToRestore") });
       }
@@ -166,16 +309,22 @@ export function RecentlyDeleted({ workspace }) {
 
   const empty = trash.status === "loaded" && !trash.items.length && !trash.hasMore;
   const sourcePurge = purgeTarget?.kind === "source";
-  return <section className="shTrashPage" aria-label={t("settingsRoute.recentlyDeleted")}>
+  const deleteAll = !selecting && (trash.items.some(canPurge) || trash.hasMore) &&
+    <button type="button" className="shTrashDeleteAll" disabled={disabled} onClick={() => void collectAll(true)}>
+      <Trash2 aria-hidden="true" />{t("archive.deleteAll")}
+    </button>;
+  return <Layout returnTo={returnTo} showDeleted action={deleteAll}>
+    <section className="shTrashPage" aria-label={t("settingsRoute.recentlyDeleted")}>
     <div className="shTrashTools">
-      <label className="shTrashSearch"><Search aria-hidden="true" /><input aria-label={t("trashPopover.searchTrash")} placeholder={t("trashPopover.searchInTrash")} maxLength={200} value={searchDraft} onChange={event => setSearchDraft(event.target.value)} /></label>
+      <label className="shTrashSearch"><Search aria-hidden="true" /><input aria-label={t("trashPopover.searchTrash")} placeholder={t("trashPopover.searchInTrash")} maxLength={200} value={searchDraft} disabled={batchBusy}
+        onChange={event => { select(new Set()); setSearchDraft(event.target.value); }} /></label>
       <div className="shTrashFilters">
-        <div data-active={Boolean(location)}><span>{t("trashPopover.originalLocation")}</span><select aria-label={t("trashPopover.originalLocation")} value={location} onChange={event => setLocation(event.target.value)}>
+        <div data-active={Boolean(location)}><span>{t("trashPopover.originalLocation")}</span><select aria-label={t("trashPopover.originalLocation")} value={location} disabled={batchBusy} onChange={event => { select(new Set()); setLocation(event.target.value); }}>
           <option value="">{t("libraryRoute.all")}</option>
           {trash.filterOptions.locations.filter(item => item.scope === "privateLibrary").map(item =>
             <option key={item.id || item.kind} value={item.kind + "|" + (item.id || "")}>{item.label}</option>)}
         </select><ChevronDown aria-hidden="true" /></div>
-        <div data-active={Boolean(deletedByUserId)}><span>{t("trashPopover.deletedBy")}</span><select aria-label={t("trashPopover.deletedBy")} value={deletedByUserId} onChange={event => setDeletedByUserId(event.target.value)}>
+        <div data-active={Boolean(deletedByUserId)}><span>{t("trashPopover.deletedBy")}</span><select aria-label={t("trashPopover.deletedBy")} value={deletedByUserId} disabled={batchBusy} onChange={event => { select(new Set()); setDeletedByUserId(event.target.value); }}>
           <option value="">{t("libraryRoute.all")}</option>
           {trash.filterOptions.deletedBy.map(item => <option key={item.userId} value={item.userId}>{item.email}</option>)}
         </select><ChevronDown aria-hidden="true" /></div>
@@ -183,18 +332,45 @@ export function RecentlyDeleted({ workspace }) {
       </div>
     </div>
     <div className="shTrashPopoverBody">
-      {trash.status === "loading" && !trash.hasMore ? <div className="shTrashLoading" role="status"><LoaderCircle className="statusIcon" aria-hidden="true" />{t("trashPopover.loading2")}</div> : null}
+      {feedback && <div className="shTrashFeedback" role="alert">{feedback}</div>}
+      {trash.status === "loading" && !trash.items.length ? <div className="shTrashLoading" role="status"><LoaderCircle className="statusIcon" aria-hidden="true" />{t("trashPopover.loading2")}</div> : null}
       {trash.items.length > 0 || trash.hasMore ? <section className="shTrashSection"><div className="shTrashSectionBody">
-        {trash.items.map(item => <TrashItemRow key={itemKey(item)} item={item} busy={busy}
-          error={!purgeTarget && actionError?.key === itemKey(item) ? actionError.message : ""} onRestore={mutate}
-          onPurge={target => { setActionError(null); setPurgeTarget(target); }} />)}
+        <div className="shTrashSelection librarySelectionBar">
+          <label className="librarySelect"><input type="checkbox" checked={allSelected} disabled={disabled}
+            ref={node => { if (node) node.indeterminate = selecting && !allSelected; }}
+            aria-label={allSelected ? t("libraryRoute.deselectAll") : t("trash.selectAll")}
+            onChange={() => allSelected ? select(new Set()) : void collectAll(false)} /></label>
+          <span aria-live="polite">{selecting ? t("library.selected", { count: selected.length }) : t("libraryRoute.name")}</span>
+          {batchBusy && <LoaderCircle className="statusIcon" aria-label={t("trashPopover.loading")} />}
+          {selecting && <>
+            <button type="button" disabled={disabled} onClick={() => void applyBatch(selected, false)}>
+              <RotateCcw aria-hidden="true" /><span>{t("trashPopover.restore")}</span>
+            </button>
+            {selected.every(canPurge) && <button type="button" disabled={disabled} onClick={() => setPurgeItems(selected)}>
+              <Trash2 aria-hidden="true" /><span>{t("trashSessionRoute.deletePermanently")}</span>
+            </button>}
+            <button type="button" disabled={disabled} aria-label={t("libraryRoute.deselectAll")} onClick={() => select(new Set())}>
+              <X aria-hidden="true" />
+            </button>
+          </>}
+        </div>
+        {trash.items.map(item => <TrashItemRow key={itemKey(item)} item={item} busy={disabled}
+          selecting={selecting} checked={selection.has(itemKey(item))} onToggle={() => toggle(item)}
+          error={conflicts.has(itemKey(item)) ? t("trashPopover.restorePathConflict") : !purgeTarget && actionError?.key === itemKey(item) ? actionError.message : ""} onRestore={mutate}
+          onPurge={target => { setActionError(null); if (target.kind === "sourceObject") setPurgeItems([target]); else setPurgeTarget(target); }} />)}
         <LazySentinel hasMore={trash.hasMore} status={trash.status} loadMore={trash.loadMore} />
       </div></section> : null}
     </div>
     <footer>{t("trashPopover.itemsStayInTrashFor30DaysBeforeBeing")}</footer>
-    <ConfirmDialog open={Boolean(purgeTarget)} popupClassName="settingsArchiveConfirm" busy={busy}
+    <ConfirmDialog open={Boolean(purgeTarget)} popupClassName="settingsArchiveConfirm shTrashConfirm" busy={busy}
       title={sourcePurge ? t("space.trashPurgeTitle", { name: purgeTarget.title }) : t("trashPopover.deleteThisMaterial")}
       message={sourcePurge ? t("space.trashPurgeMessage") : undefined} error={actionError?.message}
       onCancel={() => setPurgeTarget(null)} onConfirm={() => void mutate(purgeTarget, true)} />
-  </section>;
+    <ConfirmDialog open={Boolean(purgeItems)} popupClassName="settingsArchiveConfirm shTrashConfirm" busy={batchBusy}
+      title={t("trash.confirmPurge", { count: purgeItems?.length || 0 })}
+      message={purgeItems?.some(item => item.kind === "source") ? t("trash.purgeLibraries") : undefined}
+      confirmLabel={t("trashSessionRoute.deletePermanently")}
+      onCancel={() => setPurgeItems(null)} onConfirm={() => void applyBatch(purgeItems, true)} />
+    </section>
+  </Layout>;
 }

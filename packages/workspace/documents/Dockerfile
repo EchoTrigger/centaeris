@@ -29,7 +29,7 @@ COPY LICENSE LICENSING.md COPYRIGHT /usr/share/licenses/centaeris-workspace/
 COPY pyproject.toml uv.lock .python-version ./
 COPY packages/workspace/api/pyproject.toml packages/workspace/api/pyproject.toml
 COPY packages/workspace/executor/pyproject.toml packages/workspace/executor/pyproject.toml
-COPY packages/workspace/documents/pyproject.toml packages/workspace/documents/document_processor.py packages/workspace/documents/processor_build_extra.py packages/workspace/documents/
+COPY packages/workspace/documents/pyproject.toml packages/workspace/documents/document_processor.py packages/workspace/documents/docx_content.py packages/workspace/documents/processor_build_extra.py packages/workspace/documents/
 RUN --mount=type=cache,target=/root/.cache/uv \
         PROCESSOR_EXTRA="$(python packages/workspace/documents/processor_build_extra.py "$PROCESSOR_DEVICE")" \
     && UV_CONCURRENT_DOWNLOADS=2 uv sync --frozen --no-dev --package centaeris-document-processor --extra "$PROCESSOR_EXTRA" \

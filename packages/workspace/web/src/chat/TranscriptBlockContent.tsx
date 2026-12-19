@@ -4,6 +4,8 @@ import type { CitationSummary } from "./citationSnapshot";
 import type { ShowCitation } from "./citationDetail";
 import { groupCitationFiles } from "./citationFiles";
 import type { CitationBindings } from "./transcriptCitations";
+import { TranscriptAnswerSources } from "./TranscriptAnswerSources";
+import { AnswerCitations, type AnswerSources } from "./AnswerCitations";
 import {
   memo,
   useCallback,
@@ -527,22 +529,22 @@ export const TranscriptBlockRow = memo(function TranscriptBlockRow({
   blockId,
   onRetryModel,
   searchQuery,
-  answerAttachments,
+  answerSources,
   userAttachments,
 }: Readonly<{
   store: TranscriptViewStore;
   blockId: string;
   onRetryModel?(blockId: string): void;
   searchQuery?: string;
-  answerAttachments?: ReactNode;
+  answerSources?: AnswerSources;
   userAttachments?: ReactNode;
 }>) {
   return <TranscriptSearchQuery value={searchQuery ?? ""}><TranscriptBlockBody store={store} blockId={blockId} onRetryModel={onRetryModel}
-    searchHit={searchQuery !== undefined} answerAttachments={answerAttachments} userAttachments={userAttachments} /></TranscriptSearchQuery>;
+    searchHit={searchQuery !== undefined} answerSources={answerSources} userAttachments={userAttachments} /></TranscriptSearchQuery>;
 });
 
-function TranscriptBlockBody({ store, blockId, searchHit, answerAttachments, userAttachments, onRetryModel }: {
-  store: TranscriptViewStore; blockId: string; searchHit: boolean; answerAttachments?: ReactNode; userAttachments?: ReactNode;
+function TranscriptBlockBody({ store, blockId, searchHit, answerSources, userAttachments, onRetryModel }: {
+  store: TranscriptViewStore; blockId: string; searchHit: boolean; answerSources?: AnswerSources; userAttachments?: ReactNode;
   onRetryModel?(blockId: string): void;
 }) {
   const { t } = useTranslation();
@@ -577,10 +579,11 @@ function TranscriptBlockBody({ store, blockId, searchHit, answerAttachments, use
     return (
       <div className="workspaceTranscriptBlock workspaceTranscriptAssistant" data-block-id={block.blockId} data-search-hit={searchHit || undefined} tabIndex={searchHit ? -1 : undefined}>
         <div className="workspaceTerminalAnswer">
-          {text === null
+          <AnswerCitations value={answerSources ?? null}>{text === null
             ? (reference ? <ReferencedContent store={store} reference={reference} mode="markdown" allowVisuals /> : null)
-            : <MarkdownContent text={text} allowVisuals isStreaming={body.status === "queued" || body.status === "running"} />}
-          {answerAttachments}
+            : <MarkdownContent text={text} allowVisuals isStreaming={body.status === "queued" || body.status === "running"} />}</AnswerCitations>
+          {answerSources?.sources.length ? <TranscriptAnswerSources citations={answerSources.sources.map(row => row.citation)}
+            onShowCitation={answerSources.onShowCitation} /> : null}
         </div>
         {body.status !== "queued" && body.status !== "running" ? <TranscriptMessageMeta key={`${viewEpoch}:${block.blockRevision}`} answer text={text} reference={reference}
           sessionId={identity.sessionId} projectionGeneration={identity.projectionGeneration} observedAtMs={block.presentation?.observedAtMs} /> : null}
@@ -590,9 +593,9 @@ function TranscriptBlockBody({ store, blockId, searchHit, answerAttachments, use
   if (kind === "reasoning") return null;
   return (
     <div className="workspaceTranscriptBlock workspaceStageSummary" data-block-id={block.blockId} data-search-hit={searchHit || undefined} tabIndex={searchHit ? -1 : undefined}>
-      {text === null
+      <AnswerCitations value={null}>{text === null
         ? (reference ? <ReferencedContent store={store} reference={reference} mode="markdown" allowVisuals /> : null)
-        : <MarkdownContent text={text} allowVisuals />}
+        : <MarkdownContent text={text} allowVisuals />}</AnswerCitations>
       {kind === "notice" && body.noticeType !== "run_boundary" ? <TranscriptMessageMeta key={`${viewEpoch}:${block.blockRevision}`} text={text} reference={reference}
         sessionId={identity.sessionId} projectionGeneration={identity.projectionGeneration} observedAtMs={block.presentation?.observedAtMs} /> : null}
     </div>
@@ -602,6 +605,6 @@ function TranscriptBlockBody({ store, blockId, searchHit, answerAttachments, use
 export const TranscriptLiveTail = memo(function TranscriptLiveTail({ live }: Readonly<{ live: TranscriptLiveOverlay }>) {
   if (!live.text) return null;
   return <div className="workspaceTranscriptLive workspaceTranscriptAssistant workspaceTerminalAnswer" data-block-id={`live:${live.messageId}`}>
-    <MarkdownContent text={live.text} allowVisuals isStreaming />
+    <AnswerCitations value={null}><MarkdownContent text={live.text} allowVisuals isStreaming /></AnswerCitations>
   </div>;
 });

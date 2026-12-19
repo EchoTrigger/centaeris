@@ -46,8 +46,12 @@ class MaterialSearchSegmentTests(TestCase):
             self.assertEqual(segment["ordinal"], ordinal)
             text_hash = "sha256:" + hashlib.sha256(logical.encode()).hexdigest()
             self.assertEqual(segment["textSha256"], text_hash)
-            identity = json.dumps([REPRESENTATION_ID, ordinal, text_hash], separators=(",", ":")).encode()
-            self.assertEqual(segment["segmentId"], "segment:sha256:" + hashlib.sha256(identity).hexdigest())
+            fields = [REPRESENTATION_ID, ordinal, text_hash]
+            if segment["contextSpans"]:
+                fields.append(segment["contextSpans"])
+            identity = json.dumps(fields, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode()
+            prefix = "segment:ctx:" if segment["contextSpans"] else "segment:"
+            self.assertEqual(segment["segmentId"], prefix + "sha256:" + hashlib.sha256(identity).hexdigest())
         return segments
 
     def test_cross_page_segment_indexes_body_and_returns_exact_canonical_span(self):
@@ -118,3 +122,95 @@ class MaterialSearchSegmentTests(TestCase):
         [segment] = self.segments(manifest, canonical)
         self.assertEqual(segment["boundedText"], "甲。\n乙。")
         self.assertEqual(segment["canonicalSpanText"], "甲。乙。")
+
+    def test_markdown_heading_path_resets_overlap_and_tracks_original_locations(self):
+        sentence = "正文" * 69 + "。"
+        manifest, canonical = source_pages("# 学校\n## 住宿\n" + sentence * 4, "## 交通\n" + sentence * 4)
+        segments = self.segments(manifest, canonical)
+        travel = [row for row in segments if "## 交通" in row["boundedText"]]
+        self.assertEqual(len(travel), 1)
+        self.assertTrue(travel[0]["boundedText"].startswith("## 交通"))
+        for segment in segments:
+            for context in segment["contextSpans"]:
+                start, end = context["startByte"], context["endByte"]
+                self.assertLessEqual(end, segment["locator"]["startByte"])
+                self.assertEqual(context["text"], canonical[start:end].decode())
+                self.assertEqual(context["startLine"], canonical.count(b"\n", 0, start) + 1)
+                self.assertEqual(context["endLine"], canonical.count(b"\n", 0, end) + 1)
+        self.assertEqual([c["text"] for c in segments[-1]["contextSpans"]], ["# 学校", "## 交通"])
+        self.assertEqual([c["pageStart"] for c in segments[-1]["contextSpans"]], [1, 2])
+
+    def test_policy_article_does_not_overlap_the_previous_rule(self):
+        text = "第一章 总则\n第一节 范围\n第一条 甲方享有权利。\n第二条 乙方承担义务。"
+        segments = self.segments(*source_pages(text))
+        self.assertEqual(segments[-1]["boundedText"], "第二条 乙方承担义务。")
+        self.assertEqual([c["text"] for c in segments[-1]["contextSpans"]], ["第一章 总则", "第一节 范围"])
+
+    def test_table_preserves_rows_including_punctuation_and_reuses_exact_header(self):
+        header = "| 城市 | 费用标准 |"
+        rows = [f"| {n} | 费用。{'𠮷' * 139} |" for n in range(4)]
+        table = "\n".join([header, "| :--- | ---: |", *rows])
+        segments = self.segments(*source_pages("# 差旅费\n" + table + "\n表后正文。"))
+        hits = [row for row in segments if "费用。" in row["boundedText"]]
+        self.assertEqual(len(hits), 4)
+        self.assertIn(header, hits[0]["boundedText"])
+        for hit, row in zip(hits, rows):
+            self.assertIn(row, hit["boundedText"])
+            self.assertNotIn("表后正文", hit["boundedText"])
+        for hit in hits[1:]:
+            self.assertEqual([c["text"] for c in hit["contextSpans"]], ["# 差旅费", header])
+            self.assertEqual(hit["contextSpans"][-1]["kind"], "tableHeader")
+            self.assertNotIn(header, hit["boundedText"])
+        self.assertEqual([c["text"] for c in segments[-1]["contextSpans"]], ["# 差旅费"])
+
+    def test_markdown_fence_excludes_synthetic_headings_and_tables(self):
+        text = "# 外层\n```md\n# 示例\n|名字|\n|---|\n|测试|\n```\n正文。"
+        [segment] = self.segments(*source_pages(text))
+        self.assertEqual(segment["boundedText"], text)
+        self.assertEqual(segment["contextSpans"], [])
+
+    def test_oversize_context_never_displaces_body(self):
+        segments = self.segments(*source_pages("# " + "章" * 12_000 + "\n## 子项\n正文。"))
+        self.assertTrue(segments[-1]["boundedText"].endswith("正文。"))
+        for segment in segments:
+            size = sum(len(c["text"].encode()) for c in segment["contextSpans"])
+            self.assertLessEqual(size + len(segment["boundedText"].encode()), BYTE_LIMIT)
+
+    def test_json_escaping_cannot_block_a_whole_search_page(self):
+        for char in ('\\', '"', '\t', '\x01'):
+            text = "ledger " + (char * 10 + "𠮷") * 2200 + " end"
+            parts = self.segments(*source_pages(text))
+            self.assertEqual("".join(p["boundedText"] for p in parts), text)
+            for part in parts:
+                self.assertLessEqual(len(json.dumps(part["boundedText"], ensure_ascii=False).encode()) - 2,
+                                     BYTE_LIMIT)
+
+    def test_pipe_table_keeps_a_row_intact_when_only_header_overflows_the_hard_cap(self):
+        row = "|" + "x" * (BYTE_LIMIT - 2) + "|"
+        table = "| Rate |\n| --- |\n" + row
+        [header, data] = self.segments(*source_pages(table))
+        self.assertIn("Rate", header["boundedText"])
+        self.assertEqual(data["boundedText"], row)
+        self.assertEqual(data["contextSpans"], [])
+
+    def test_chapter_and_escaped_table_header_on_previous_page(self):
+        title, header = "第一章总则", r"| 费用\|标准 | 金额 |"
+        row = "| 住宿 | " + "乙" * 310 + " |"
+        manifest, canonical = source_pages(title + "\n" + header + "\n| --- | --- |\n" + row, row)
+        segments = self.segments(manifest, canonical)
+        last = segments[-1]
+        self.assertEqual(last["locator"]["pageStart"], 2)
+        self.assertEqual(last["boundedText"], row)
+        self.assertEqual([c["text"] for c in last["contextSpans"]], [title, header])
+        for context in last["contextSpans"]:
+            self.assertEqual(context["pageStart"], 1)
+            self.assertEqual(canonical[context["startByte"]:context["endByte"]].decode(), context["text"])
+
+    def test_nested_titles_do_not_compete_with_their_body_or_table(self):
+        prose = "# 学校\n\n## 住宿\n正文。"
+        table = "第一章 总则\n第一节 费用\n| 类型 | 金额 |\n| --- | --- |\n| 住宿 | 200 |"
+        for text in [prose, table]:
+            with self.subTest(text=text):
+                [segment] = self.segments(*source_pages(text))
+                self.assertEqual(segment["boundedText"], text)
+                self.assertEqual(segment["contextSpans"], [])

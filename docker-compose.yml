@@ -434,7 +434,7 @@ services:
 
   material-worker:
     image: centaeris-workspace-agent-api
-    entrypoint: ["celery", "-A", "api.material_queue:app", "worker", "--concurrency=1", "--loglevel=WARNING"]
+    entrypoint: ["celery", "-A", "api.material_queue:app", "worker", "--concurrency=${MATERIAL_WORKER_CONCURRENCY:-4}", "--loglevel=WARNING"]
     restart: unless-stopped
     networks: *artifact-networks
     environment:

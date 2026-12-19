@@ -1,17 +1,19 @@
 export type CitationSummary = { citationId: string; inputRef: string; displayName: string; sourceToolCallId: string; sourceUrl: string };
+export type AnswerReference = { ref: string; citationId: string; number: number };
 export type CitationSnapshot = {
-  schema: "workspace.citations.v1"; sessionId: string; agentRunId: string;
+  schema: "workspace.citations.v2"; sessionId: string; agentRunId: string;
   throughSequence: number; citations: CitationSummary[];
+  answer: { sourceSequence: string | null; references: AnswerReference[] } | null;
 };
 
 function exact(value: unknown, keys: string[]): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value)
-    && Object.keys(value).sort().join(",") === [...keys].sort().join(",");
+    && Object.keys(value).length === keys.length && keys.every(key => Object.hasOwn(value, key));
 }
 
-export function validateCitationSnapshot(value: unknown, sessionId: string, agentRunId: string): CitationSnapshot {
-  if (!exact(value, ["schema", "sessionId", "agentRunId", "throughSequence", "citations"])
-    || value.schema !== "workspace.citations.v1" || value.sessionId !== sessionId || value.agentRunId !== agentRunId
+export function validateCitationSnapshot(value: unknown, sessionId: string, agentRunId: string, scope: "run" | "tool" = "run"): CitationSnapshot {
+  if (!exact(value, ["schema", "sessionId", "agentRunId", "throughSequence", "citations", "answer"])
+    || value.schema !== "workspace.citations.v2" || value.sessionId !== sessionId || value.agentRunId !== agentRunId
     || !Number.isSafeInteger(value.throughSequence) || (value.throughSequence as number) < 0 || !Array.isArray(value.citations)) {
     throw new Error("citation snapshot invalid");
   }
@@ -24,6 +26,26 @@ export function validateCitationSnapshot(value: unknown, sessionId: string, agen
       throw new Error("citation summary invalid");
     }
     ids.add(citation.citationId);
+  }
+  const { answer } = value;
+  if (answer !== null) {
+    if (!exact(answer, ["sourceSequence", "references"]) || !Array.isArray(answer.references)
+      || (answer.sourceSequence === null ? answer.references.length !== 0
+        : typeof answer.sourceSequence !== "string" || !/^[1-9][0-9]*$/.test(answer.sourceSequence))) {
+      throw new Error("citation answer invalid");
+    }
+    const refs = new Set<string>();
+    let previous = 0;
+    for (const reference of answer.references) {
+      if (!exact(reference, ["ref", "citationId", "number"])
+        || typeof reference.ref !== "string" || !/^S[1-9][0-9]*$/.test(reference.ref) || refs.has(reference.ref)
+        || typeof reference.number !== "number" || !Number.isSafeInteger(reference.number) || reference.number <= previous
+        || (scope === "run" && reference.number !== previous + 1) || !ids.delete(reference.citationId)) {
+        throw new Error("citation answer reference invalid");
+      }
+      previous = reference.number;
+      refs.add(reference.ref);
+    }
   }
   return value as CitationSnapshot;
 }

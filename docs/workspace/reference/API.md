@@ -283,13 +283,46 @@ order of IDs does not affect operation replay. A different selection under the
 same operation ID conflicts. An unreadable, foreign or unready Source returns
 `404 source_not_found`. App-delegated submission cannot select shared Sources.
 
-### Import and index shared library files
+### Library upload limits
+
+`GET /api/upload-limits` requires a signed-in session. It returns
+`{fileMaxBytes, bodyMaxBytes}` for the current deployment. The body limit
+includes all multipart headers, fields, and files. The endpoint rejects query
+parameters with HTTP 400. Anonymous requests return HTTP 401.
+
+The Web app accepts up to 1,000 files per selection in personal and shared
+libraries. It sends sequential requests of up to 50 files each and checks the
+receipt for each batch. A retry keeps confirmed batches out of the queue.
+If the connection drops, the server may already have committed the last batch.
+Chat attachments retain the 50-file selection limit.
+
+### Manage shared library files
 
 | Action | Method and path | Source access |
 | --- | --- | --- |
 | Import files | `POST /api/workspaces/{workspaceId}/sources/{sourceId}/objects/import` | Write |
 | Read index status | `GET /api/workspaces/{workspaceId}/sources/{sourceId}/objects/index` | Read |
 | Start or retry indexing | `POST /api/workspaces/{workspaceId}/sources/{sourceId}/objects/{objectId}/index/retry` | Write |
+| Move files to trash | `POST /api/workspaces/{workspaceId}/sources/{sourceId}/objects/trash` | Write |
+| Restore one file | `POST /api/workspaces/{workspaceId}/sources/{sourceId}/objects/{objectId}/restore` | Write |
+
+To move files to trash, send `{"objects":[{"id":"…","sourceVersion":"…"}]}`
+with 1 to 1,000 distinct file IDs from one library. HTTP 200 returns
+`{deletedIds, failedIds}`. Missing, deleted, out-of-scope and changed files
+appear in `failedIds`. The server moves only the matching versions to trash.
+The files disappear from search and downloads immediately. Previous answers
+remain in the transcript. A new upload can reuse a deleted file’s path under
+a new object ID.
+
+To restore a file within 30 days, send `{"deletionGeneration":1}` using the
+generation from the trash listing. Restore the parent library first if it is
+also in trash. The server checks the original bytes and current permissions.
+An occupied path returns HTTP 409 `source_import_path_conflict` and leaves
+both files intact. An outdated generation returns HTTP 409
+`source_object_changed`. On success the server returns `{"ok":true}` and
+reuses the current index or queues eligible files for processing using the
+registered document processor. To permanently delete a file before it expires,
+use the [batch purge endpoint](#batch-restore-and-permanent-deletion).
 
 Import accepts `multipart/form-data` with one to 50 repeated `files` parts
 and an equal number of repeated `displayPaths` parts in the same order.
@@ -312,7 +345,7 @@ reuses the object, version, and current-specification task. Changes to bytes or
 to processor routing metadata keep the object ID and advance the content
 generation and Source version.
 The current version is the version exposed through Source reads. The earlier
-original remains in storage until Source trash cleanup. A failed batch
+original remains in storage until file or library cleanup. A failed batch
 leaves existing Source objects and tasks intact. The existing deleted-resource
 maintenance command reclaims abandoned upload keys after its configured age
 cutoff.
@@ -611,8 +644,11 @@ purged Sessions, so restorable trash retains its files.
 
 `GET /api/workspaces/{workspaceId}/trash` lists the caller’s deleted private
 library files, images and saved artifacts (`kind: library`) alongside deleted
-shared libraries the caller can currently manage (`kind: source`). It excludes
-expired and permanently deleted items. Name search spans both kinds. The existing
+shared libraries the caller can currently manage (`kind: source`) and files
+in live shared libraries the caller can write to (`kind: sourceObject`).
+Shared file rows carry the original path in `title`, plus `sourceId`,
+`sourceName`, `deletionGeneration`, and `canPurge`. Search matches the path or library name.
+The list excludes expired and permanently deleted items. The existing
 `kind=library`, private scope, original-location and deleted-by filters limit the
 list to private items. Shared-library rows omit deleted-by details.
 
@@ -620,6 +656,40 @@ A page contains at most 50 entries, ordered by deletion time descending, then
 kind and ID ascending. The cursor is bound to the workspace and filters.
 Session deletion marks the Session permanently deleted and makes its workspace
 file tree eligible for the existing collector.
+
+## Batch restore and permanent deletion
+
+`POST /api/workspaces/{workspaceId}/trash/restore` restores selected items.
+`POST /api/workspaces/{workspaceId}/trash/purge` permanently deletes them.
+Both require a signed-in workspace member and a valid CSRF token.
+
+Send a JSON object with an `items` array of 1 to 1,000 entries. Copy only
+the fields below from the trash listing. Each `kind` and `id` pair must be
+unique within the request.
+
+| Kind | Required fields | Restore | Permanently delete |
+| --- | --- | --- | --- |
+| `library` | `kind`, `id`, `deletedAt` | Owner | Owner |
+| `source` | `kind`, `id`, `deletedAt` | Control | Control |
+| `sourceObject` | `kind`, `id`, `sourceId`, `deletionGeneration` | Write | Control |
+
+For a selection across pages, follow `nextCursor` and split the selected
+items into batches. Query parameters, duplicate entries, and invalid request
+bodies return HTTP 400 before any item changes. Missing authentication returns
+HTTP 401, a failed CSRF check returns HTTP 403, and missing workspace
+membership returns HTTP 404.
+
+The server checks permissions and the deletion timestamp or generation for
+each item. The listing's `canPurge` reflects access at read time only. If
+someone restores and deletes an item again, the earlier selection fails.
+
+Each item commits independently. HTTP 200 reports zero-based positions in
+the request, even when some actions fail. In this example, another file
+occupies the second item's original path. Both files remain intact.
+
+```json
+{"succeeded":[0,2],"failed":[{"index":1,"error":"source_import_path_conflict"}]}
+```
 
 ## Transcript page and committed patch reads
 
@@ -711,11 +781,22 @@ summaries have exactly `citationId`, `inputRef`, `displayName`,
 Preview authorization is checked on every access.
 
 `GET /api/sessions/{sessionId}/agent-runs/{agentRunId}/citations` returns a no-store
-snapshot with exactly `schema: "workspace.citations.v1"`, `sessionId`, `agentRunId`,
-`throughSequence`, and `citations`. It requires the run owner and current workspace
+snapshot with exactly `schema: "workspace.citations.v2"`, `sessionId`, `agentRunId`,
+`throughSequence`, `citations`, and `answer`. It requires the run owner and current workspace
 membership; unknown query parameters fail. The snapshot rebuilds verified
 projections from committed events through a captured sequence, under the run
 projection lock, so it works before terminal lifecycle reconciliation.
+
+`citations` lists all verified tool sources the caller can still access.
+`answer` is `null` for runs created before migration 0080. Those runs keep their
+original source cards. For new runs, `answer` contains two fields.
+
+- `sourceSequence` is the decimal string for the final assistant message's
+  Session sequence, or `null` until the message commits.
+- `references` lists the selected sources in order of first use. Each entry
+  contains the passage's `ref`, the verified `citationId`, and a one-based
+  `number`. Repeated references keep their number. An empty array means
+  the answer has no verified references.
 
 Citation snapshots remain an independently authorized resource API and do not
 advance the Session stream cursor. Transcript blocks do not embed citations.
@@ -723,8 +804,9 @@ advance the Session stream cursor. Transcript blocks do not embed citations.
 canonical Session source sequences (repeated `sequence` parameters). It returns
 `{sessionId, bindings: [{sourceSequence, sourceToolCallId, snapshot}]}` with no-store
 caching. Only tool-call events in the authorized Session are resolved. Each
-binding uses that event's AgentRun snapshot and filters it by the recorded call ID;
-non-tool/missing sequences are omitted and duplicate requests are collapsed.
+binding filters both `citations` and `answer.references` by the recorded call ID.
+Numbers retain their positions in the full answer. The endpoint omits missing
+and non-tool sequences and collapses duplicate requests.
 Unknown parameters fail. A tool result retains the tool call's original order key.
 
 The browser requests only loaded tool blocks, refreshes after committed transcript
@@ -734,9 +816,9 @@ body of a shared TXT or Markdown file, the detail locator gives the one-based
 `startLine` and `endLine` in the original file, and preview returns that file.
 The stored evidence locator still refers to the indexed representation.
 Unavailable citations fail locally; refresh failures have an explicit retry.
-These are tool sources, not sentence-level evidence for the final answer. The
-current protocol has no answer-span binding; filenames, URLs and prose are never
-scanned to manufacture one. API and web must be released together.
+The browser displays numbered links only for markers in the matching answer.
+It groups selected passages by file version below the answer. A marker identifies
+the passage the model selected. Workspace does not verify the claim itself.
 
 Internal REST calls require `X-Internal-Token`; there is no anonymous fallback.
 The first-party MCP transport `/internal/mcp` is an exception: it accepts only a
@@ -1234,8 +1316,9 @@ owner or administrator session. Writes and connection tests also require CSRF.
   `{ok: boolean}`. It scores a fixed sample without saving the configuration
   or sending workspace material.
 
-When enabled, new BM25 searches can send the query and candidate excerpts to
-the selected provider. A failed scoring request leaves the BM25 order intact.
+When enabled, new BM25 searches can send the query and complete candidate
+segments, including heading and table-header context, to the selected
+provider in multiple batches. A failed batch leaves the BM25 order intact.
 
 The title worker runs `celery -A api.title_queue:app worker -Q session_titles`,
 using `MATERIAL_BROKER_URL` and its own queue. `SESSION_TITLE_TIMEOUT_SECONDS`

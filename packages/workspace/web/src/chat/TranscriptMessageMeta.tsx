@@ -3,6 +3,7 @@ import { Check, Copy } from "lucide-react";
 import { useTranslation } from "../i18n";
 import type { TranscriptContentRef } from "./transcriptContract";
 import { loadTranscriptContentRange } from "./transcriptContentRanges";
+import { copyAnswerText } from "./AnswerCitations";
 import "./transcript-message-meta.css";
 
 type CopySource = Readonly<{
@@ -13,7 +14,7 @@ type CopySource = Readonly<{
   answer?: boolean;
 }>;
 
-export function TranscriptCopyAction({ text, reference, sessionId, projectionGeneration, answer = false }: CopySource) {
+export function TranscriptCopyAction({ text, reference, sessionId, projectionGeneration, answer = false, assistant = answer }: CopySource & { assistant?: boolean }) {
   const { t } = useTranslation();
   const [result, setResult] = useState<"idle" | "copying" | "copied" | "failed">("idle");
   const controllerRef = useRef<AbortController | null>(null);
@@ -49,7 +50,7 @@ export function TranscriptCopyAction({ text, reference, sessionId, projectionGen
         content = parts.join("");
       }
       controller.signal.throwIfAborted();
-      await navigator.clipboard.writeText(content);
+      await navigator.clipboard.writeText(assistant ? copyAnswerText(content) : content);
       if (controller.signal.aborted) return;
       setResult("copied");
       resetTimerRef.current = setTimeout(() => { setResult("idle"); resetTimerRef.current = null; }, 1600);
@@ -87,6 +88,6 @@ export function TranscriptMessageMeta({ observedAtMs, user = false, ...copySourc
   const time = timestamp && new Intl.DateTimeFormat(i18n.language, { hour: "2-digit", minute: "2-digit", hour12: false }).format(timestamp);
   return <div className={`${user ? "workspaceUserMessageMeta" : "workspaceAssistantMessageMeta"} transcriptMessageMeta`}>
     {timestamp ? <time dateTime={timestamp.toISOString()} title={new Intl.DateTimeFormat(i18n.language, { dateStyle: "medium", timeStyle: "short" }).format(timestamp)}>{recent ? t("transcriptBlockContent.justNow") : time}</time> : null}
-    {copySource.text || copySource.reference ? <TranscriptCopyAction {...copySource} /> : null}
+    {copySource.text || copySource.reference ? <TranscriptCopyAction {...copySource} assistant={!user} /> : null}
   </div>;
 }

@@ -12,6 +12,8 @@ from contextlib import closing
 from functools import lru_cache
 from pathlib import Path
 
+import docx_content
+
 
 PROCESSOR_VERSION = "1.0.0"
 PROCESSOR_IDS = {
@@ -660,6 +662,40 @@ def write_outputs(display_name: str, pages: Iterator[dict], output: Path, previe
     return page_count
 
 
+def _docx_pages(document, preview):
+    with closing(process_pdf(preview)) as pages:
+        for page, text in document.annotate_pages(pages, MAX_PAGE_TEXT_BYTES):
+            if text != page["text"]:
+                page = page_text(page["page"], page["route"], page["widthMillipoints"],
+                                 page["heightMillipoints"], text, [{"text": text, "bbox": [0, 0, 10_000, 10_000]}])
+            yield page
+
+
+def process_docx(source, root, display_name, output):
+    try:
+        document = docx_content.Document.load(source)
+    except docx_content.INVALID_PACKAGE as error:
+        raise ProcessingError("DOCX content could not be inspected") from error
+    candidate = source
+    for attempt in ("original", "repair"):
+        directory = root / attempt
+        directory.mkdir()
+        if attempt == "repair":
+            candidate = directory / "inline.docx"
+            try:
+                docx_content.inline_copy(source, candidate)
+            except docx_content.INVALID_PACKAGE as error:
+                raise ProcessingError("DOCX repair could not be prepared") from error
+        preview = convert_office(candidate, directory)
+        try:
+            with closing(_docx_pages(document, preview)) as pages:
+                return write_outputs(display_name, pages, output, preview)
+        except docx_content.CoverageLoss:
+            if attempt == "repair" or not document.floating:
+                raise ProcessingError("DOCX conversion failed source text coverage") from None
+            print("DOCX coverage loss, retrying with inline tables", file=sys.stderr, flush=True)
+
+
 def process(request_path: Path) -> None:
     started = time.monotonic()
     try:
@@ -686,12 +722,15 @@ def process(request_path: Path) -> None:
     with tempfile.TemporaryDirectory(prefix="centaeris-process-") as directory:
         preview = None
         workbook = None
+        pages = None
         if suffix in TEXT_SUFFIXES or request["contentType"] in {"text/plain", "text/markdown"}:
             pages = process_text(source)
         elif suffix == ".pdf" or request["contentType"] == "application/pdf":
             pages = process_pdf(source)
         elif suffix in IMAGE_SUFFIXES or str(request["contentType"]).startswith("image/"):
             pages = process_image(source)
+        elif suffix == ".docx":
+            page_count = process_docx(source, Path(directory), display_name, output)
         elif suffix in OFFICE_SUFFIXES:
             if suffix == ".xlsx":
                 workbook = workbook_preview(source)
@@ -699,8 +738,9 @@ def process(request_path: Path) -> None:
             pages = process_pdf(preview)
         else:
             raise ProcessingError(f"unsupported document type: {suffix or 'none'}")
-        with closing(pages):
-            page_count = write_outputs(display_name, pages, output, preview, workbook)
+        if pages is not None:
+            with closing(pages):
+                page_count = write_outputs(display_name, pages, output, preview, workbook)
     print(f"document processing completed: pageCount={page_count}; elapsedMs={round((time.monotonic() - started) * 1000)}", file=sys.stderr, flush=True)
 
 

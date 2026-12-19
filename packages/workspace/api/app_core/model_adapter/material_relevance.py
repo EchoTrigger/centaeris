@@ -17,22 +17,29 @@ logger = logging.getLogger(__name__)
 _TIMEOUT_SECONDS = 8.0
 _MAX_REQUEST_BYTES = 96 * 1024
 _MAX_RESPONSE_BYTES = 32 * 1024
+# Local input planning target, independent of the HTTP body limit.
+_JEV_CONTEXT_TOKENS = 32_000
+
+
+class _BatchTooLarge(ValueError):
+    pass
 
 
 def _encode(value):
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
 
 
-def _request(model, query, passages):
+def _request(model, query, passages, offset=0):
     if (
         not isinstance(model, str) or not model.strip()
         or not isinstance(query, str) or not query.strip()
         or not 1 <= len(passages) <= 50
         or any(not isinstance(text, str) or not text.strip() for text in passages)
-        or len(model) + len(query) + sum(map(len, passages)) > _MAX_REQUEST_BYTES
     ):
         raise ValueError
-    candidates = [{"ref": f"c{i}", "text": text} for i, text in enumerate(passages)]
+    if len(model) + len(query) + sum(map(len, passages)) > _MAX_REQUEST_BYTES:
+        raise _BatchTooLarge
+    candidates = [{"ref": f"c{i}", "text": text} for i, text in enumerate(passages, offset)]
     questions = {
         item["ref"]: {
             "type": "noul",
@@ -51,10 +58,35 @@ def _request(model, query, passages):
         for item in candidates
     }
     state = _encode({"query": query, "candidates": candidates})
-    body = _encode({"model": model, "state": state, "questions": questions}).encode()
-    if len(body) > _MAX_REQUEST_BYTES:
-        raise ValueError
+    encoded = _encode({"model": model, "state": state, "questions": questions})
+    body = encoded.encode()
+    # Estimate the whole request, including JSON escaping and per-candidate
+    # criteria. Allow one token per non-ASCII character and four ASCII per token.
+    ascii_chars = len(encoded.encode("ascii", "ignore"))
+    tokens = len(encoded) - ascii_chars + (ascii_chars + 3) // 4
+    if len(body) > _MAX_REQUEST_BYTES or tokens > _JEV_CONTEXT_TOKENS:
+        raise _BatchTooLarge
     return body, questions.keys()
+
+
+def _batches(model, query, passages):
+    """Pack complete candidates in retrieval order before any external dispatch."""
+    try:
+        return [_request(model, query, passages)]
+    except _BatchTooLarge:
+        pass
+    batches = []
+    start = 0
+    batch = _request(model, query, passages[:1])
+    for end in range(2, len(passages) + 1):
+        try:
+            batch = _request(model, query, passages[start:end], start)
+        except _BatchTooLarge:
+            batches.append(batch)
+            start = end - 1
+            batch = _request(model, query, passages[start:end], start)
+    batches.append(batch)
+    return batches
 
 
 def _unique_object(pairs):
@@ -123,57 +155,69 @@ def score_passages(
     *, endpoint: str, model: str, query: str, passages: list[str], authorize: Callable[[], str | None],
     started_at: float | None = None,
 ) -> list[float] | None:
-    """Call once from a synchronous worker. Authorization failures must reach the caller."""
+    """Score one pool under a shared deadline. Authorization errors must propagate."""
     start = time.monotonic() if started_at is None else started_at
-    usage = None
+    deadline = start + _TIMEOUT_SECONDS
 
-    def finish(code, scores=None):
+    def record(code, usage=None):
         logger.info(
             "material_relevance code=%s input_tokens=%s output_tokens=%s elapsed_ms=%d",
             code, _tokens(usage, "input_tokens", "prompt_tokens"),
             _tokens(usage, "output_tokens", "completion_tokens"),
             (time.monotonic() - start) * 1000,
         )
-        return scores
 
     try:
         validate_model_endpoint(endpoint)
         if any(c in endpoint for c in ("?", "#", "\\")) or not endpoint.isprintable():
             raise ValueError
         url = httpx.URL(endpoint)
-        body, refs = _request(model, query, passages)
+        batches = _batches(model, query, passages)
     except (ValueError, httpx.InvalidURL):
-        return finish("invalid_request")
+        record("invalid_request")
+        return None
 
-    token = model_database_operation(authorize)()
-    if not isinstance(token, str) or not token.strip():
-        return finish("unavailable")
-
+    grant = model_database_operation(authorize)
+    scores = []
+    # Close the worker's loop without waiting for cancelled DNS lookups.
+    loop = asyncio.new_event_loop()
     try:
-        # The worker owns this loop. Closing it does not wait for a cancelled DNS lookup.
-        loop = asyncio.new_event_loop()
-        try:
-            remaining = _TIMEOUT_SECONDS - (time.monotonic() - start)
-            if remaining <= 0:
-                raise TimeoutError
-            status, data = loop.run_until_complete(_post(url, token, body, remaining))
-        finally:
-            loop.run_until_complete(loop.shutdown_asyncgens())
-            loop.close()
-        if status != 200:
-            return finish(f"http_{status}")
-        payload = json.loads(
-            data.decode("utf-8"), object_pairs_hook=_unique_object, parse_constant=_invalid_constant
-        )
-        if isinstance(payload, dict):
-            usage = payload.get("usage")
-        scores = _scores(payload, model, refs)
-        if time.monotonic() - start >= _TIMEOUT_SECONDS:
-            raise TimeoutError
-    except (TimeoutError, httpx.TimeoutException):
-        return finish("timeout")
-    except (httpx.HTTPError, httpx.InvalidURL, OSError):
-        return finish("transport_error")
-    except (ValueError, RecursionError):
-        return finish("invalid_response")
-    return finish("ok", scores)
+        for body, refs in batches:
+            if time.monotonic() >= deadline:
+                record("timeout")
+                return None
+            token = grant()
+            if not isinstance(token, str) or not token.strip():
+                record("unavailable")
+                return None
+            usage = None
+            try:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError
+                status, data = loop.run_until_complete(_post(url, token, body, remaining))
+                if status != 200:
+                    record(f"http_{status}")
+                    return None
+                payload = json.loads(
+                    data.decode("utf-8"), object_pairs_hook=_unique_object, parse_constant=_invalid_constant
+                )
+                if isinstance(payload, dict):
+                    usage = payload.get("usage")
+                scores.extend(_scores(payload, model, refs))
+                if time.monotonic() >= deadline:
+                    raise TimeoutError
+            except (TimeoutError, httpx.TimeoutException):
+                record("timeout", usage)
+                return None
+            except (httpx.HTTPError, httpx.InvalidURL, OSError):
+                record("transport_error")
+                return None
+            except (ValueError, RecursionError):
+                record("invalid_response", usage)
+                return None
+            record("ok", usage)
+    finally:
+        loop.run_until_complete(loop.shutdown_asyncgens())
+        loop.close()
+    return scores
