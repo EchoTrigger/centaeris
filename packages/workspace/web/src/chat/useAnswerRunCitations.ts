@@ -24,7 +24,7 @@ export function useAnswerRunCitations(sessionId: string | null, runId: string | 
   }, [scope, sourceHighWater, attempt]);
   const current = state?.scope === scope ? state : null;
   return {
-    citations: current?.snapshot?.citations,
+    snapshot: current?.snapshot,
     error: current?.snapshot === null,
     retry() {
       setState(null);

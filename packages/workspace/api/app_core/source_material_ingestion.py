@@ -2,6 +2,7 @@
 
 from contextlib import contextmanager
 from dataclasses import dataclass
+import hashlib
 import logging
 from pathlib import PurePosixPath
 import re
@@ -31,6 +32,7 @@ from .models import (
     SourceObjectRevision,
     StorageCleanupRetry,
 )
+from .note_content import content_source
 from .source_word_upload_cleanup import COLLECTOR, reclaim_source_word_key, reserve_source_word_keys
 
 
@@ -192,7 +194,9 @@ def import_source_objects(source, uploads, specification):
 
     existing = {
         item.displayPath: item
-        for item in source.sourceObjects.filter(displayPath__in=[part.path for part, _ in uploads])
+        for item in source.sourceObjects.exclude(status="deleted").filter(
+            displayPath__in=[part.path for part, _ in uploads]
+        )
     }
     indexed = []
     for part, metadata in uploads:
@@ -285,6 +289,34 @@ def lock_source_index_task(item, specification):
     return MaterialProcessingTask.objects.select_for_update().filter(pk=identity, executionBackend="platform").first()
 
 
+def verify_source_original(item):
+    if item.sizeBytes is None or not item.sha256:
+        raise KnowledgeError("material_source_unavailable")
+    digest = hashlib.sha256()
+    remaining = item.sizeBytes
+    try:
+        with content_source(item).open() as stream:
+            while chunk := stream.read(256 * 1024):
+                remaining -= len(chunk)
+                if remaining < 0:
+                    raise KnowledgeError("material_source_integrity_mismatch")
+                digest.update(chunk)
+    except OSError:
+        raise KnowledgeError("material_source_unavailable") from None
+    if remaining or "sha256:" + digest.hexdigest() != item.sha256:
+        raise KnowledgeError("material_source_integrity_mismatch")
+
+
+def restore_source_index(item, specification, task):
+    if (item.contentType != _matching_import_content_type(item.displayPath, item.displayName)
+            or item.sizeBytes > specification.payload["options"]["maxInputBytes"]
+            or (task and task.status in {"pending", "running"})):
+        return
+    identity = representation_id(_input_identity(item), specification.pk)
+    if not _published_representations([identity], specification):
+        _schedule_index(item, specification, task, identity)
+
+
 def retry_source_index(item, specification, task):
     input_identity = _input_identity(item)
     identity = representation_id(input_identity, specification.pk)
@@ -295,9 +327,13 @@ def retry_source_index(item, specification, task):
     content_type = _matching_import_content_type(item.displayPath, item.displayName)
     if content_type is None or item.contentType != content_type:
         raise KnowledgeError("source_index_unsupported_type", 409)
+    return _schedule_index(item, specification, task, identity)
+
+
+def _schedule_index(item, specification, task, identity):
     if task is None:
         task = enqueue_platform_task(
-            identity, input_identity, item.sizeBytes, specification.payload, specification.pk,
+            identity, _input_identity(item), item.sizeBytes, specification.payload, specification.pk,
         )
         published = _published_representations([identity], specification)
         return _index_entry(item, task=task, published=identity in published)

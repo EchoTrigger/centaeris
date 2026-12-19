@@ -6,6 +6,7 @@ import { useActivityDisclosures, useAgentRun } from "./chatStoreHooks";
 import { isAgentRunActive } from "./sessionEvents";
 import { activityTarget, activityToolAtom, buildAgentRunSections, formatPhaseElapsed, referenceCitations, runningActivityPresentation } from "./agentRunPresentation.mjs";
 import { MarkdownContent, StreamingMarkdownContent } from "./MarkdownContent";
+import { AnswerCitations, copyAnswerText } from "./AnswerCitations";
 import { AttachmentCard } from "./AttachmentCard";
 import { FileLinkCard } from "./FileLinkCard";
 import { ReasoningBlock } from "./ReasoningBlock";
@@ -230,7 +231,7 @@ export const AgentRunRow = memo(function AgentRunRow({
 
   async function copyMessage(message) {
     try {
-      await navigator.clipboard.writeText(message.text);
+      await navigator.clipboard.writeText(message.role === "assistant" ? copyAnswerText(message.text) : message.text);
       setCopiedMessageId(message.messageId);
       window.setTimeout(() => setCopiedMessageId((current) => current === message.messageId ? "" : current), 1600);
     } catch {
@@ -255,13 +256,13 @@ export const AgentRunRow = memo(function AgentRunRow({
         {messageVisible ? message.phase === "compaction" ? (
           <div className="workspaceCompactionMarker">{message.text}</div>
         ) : message.phase === "stage" ? (
-          <div className="workspaceStageSummary"><MarkdownContent text={message.text} allowVisuals /></div>
+          <div className="workspaceStageSummary"><AnswerCitations value={null}><MarkdownContent text={message.text} allowVisuals /></AnswerCitations></div>
         ) : sealed ? (
           <div className={message.phase === "final" ? "workspaceTerminalAnswer" : "workspaceStageSummary"} aria-live={message.phase === "final" ? "polite" : undefined}>
-            {answerMarkdown}
+            <AnswerCitations value={null}>{answerMarkdown}</AnswerCitations>
             {message.phase === "final" && message.artifacts?.length ? <div className="workspaceArtifactInline" aria-label={t("agentRunRow.generatedFiles")}>{message.artifacts.map((artifact) => <FileLinkCard key={artifact.artifactRef} id={`artifact:${agentRun.id}:${artifact.artifactRef}`} filename={artifact.filename} href={artifact.downloadUrl} onClick={onShowArtifact ? (event) => { event.preventDefault(); onShowArtifact(agentRun.id, artifact); } : undefined} />)}</div> : null}
           </div>
-        ) : <div className="workspaceAnswerText isStreaming">{answerMarkdown}</div> : null}
+        ) : <div className="workspaceAnswerText isStreaming"><AnswerCitations value={null}>{answerMarkdown}</AnswerCitations></div> : null}
         {messageVisible && sealed && message.phase === "final" ? <div className={`workspaceAssistantMessageMeta ${copiedMessageId === message.messageId ? "isCopied" : ""}`}><time>{formatMessageTime(message.createdAtMs)}</time><button type="button" onClick={() => void copyMessage(message)} aria-label={t("agentRunRow.copyAnswer")} title={t("agentRunRow.copyAnswer")}>{copiedMessageId === message.messageId ? <Check aria-hidden="true" /> : <Copy aria-hidden="true" />}</button></div> : null}
         {items.length ? <div className="workspaceActivityGroups" aria-label={t("agentRunRow.activityLog")}>{items.map((item) => {
           if (item.kind === "reasoning") {

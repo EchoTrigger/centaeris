@@ -13,8 +13,11 @@ from . import material_rerank, runtime_client, test_shared_material_retrieval as
 from .testing import leased_lifecycle_job_fixture
 from .credentials import decrypt_credential_secret, encrypt_credential_secret
 from .material_rerank_config import material_rerank_config
+from .model_adapter import material_relevance as adapter
 from .model_adapter.material_relevance import score_passages
 from .material_contract import KnowledgeError, sha256_bytes
+from .material_search_index import store_search_segments
+from .material_segments import build_search_segments
 from .models import (
     KnowledgeSegment, MaterialEvidenceReceipt, ModelConfig, ModelProvider, ProviderCredential,
     SourceObject, Workspace, WorkspaceMaterialRanking,
@@ -90,6 +93,13 @@ class MaterialRerankTests(TestCase):
     def search(self, **args):
         return self.fixture.tool("search_materials", args or {"query": "ledger"}, save=True)[0]
 
+    def assert_receipted_hits(self, actual, baseline):
+        # The unbound BM25 baseline has no tool call from which to issue references.
+        self.assertEqual(len({hit["citationRef"] for hit in actual}), len(actual))
+        for hit in actual:
+            self.assertRegex(hit["citationRef"], r"^S[1-9][0-9]+$")
+        self.assertEqual([{k: v for k, v in hit.items() if k != "citationRef"} for hit in actual], baseline)
+
     def test_only_first_fifty_authorized_candidates_scored_once_across_pages_and_replay(self):
         segments = [self.index(f"{i}.txt", f"ledger {i:02d}") for i in range(53)]
         other = self.fixture.new_source("Not selected")
@@ -119,20 +129,111 @@ class MaterialRerankTests(TestCase):
         self.assertEqual([hit["segmentId"] for hit in hits], [s.pk for s in expected])
         self.score.assert_called_once()
 
-    def test_excerpt_limit_is_utf8_safe_and_receipt_covers_only_delivered_bytes(self):
-        text = "ledger " + "青" * 400
+    def test_full_candidate_and_receipt_include_evidence_beyond_the_old_byte_limit(self):
+        text = "ledger " + "青" * 400 + "完整证据。"
         self.index("long.txt", text)
         self.index("short.txt", "ledger")
         page = self.search(query="ledger", limit=1)
-        excerpt = text.encode()[:900].decode(errors="ignore")
-        self.assertIn(excerpt, self.score.call_args.kwargs["passages"])
+        self.assertIn(text, self.score.call_args.kwargs["passages"])
         hit, = page["hits"]
-        self.assertEqual(hit["content"], excerpt)
+        self.assertEqual(hit["content"], text)
         evidence, = MaterialEvidenceReceipt.objects.get(pk=page["receiptId"]).evidence
-        self.assertEqual(evidence["evidenceSha256"], sha256_bytes(excerpt.encode()))
-        self.assertEqual(evidence["locator"]["endByte"], len(excerpt.encode()))
+        self.assertEqual(evidence["evidenceSha256"], sha256_bytes(text.encode()))
+        self.assertEqual(evidence["locator"]["endByte"], len(text.encode()))
         read, _ = self.fixture.tool("read_material", hit["readMaterial"])
         self.assertEqual(read["items"][0]["content"], text)
+
+    def test_heading_and_header_are_searchable_but_only_row_bytes_are_cited(self):
+        title, header = "# ledger", "| region | amount |"
+        row = "| north | " + "甲" * 300 + " |"
+        last = "| south | " + "乙" * 300 + " |"
+        text = "\n".join([title, header, "| --- | --- |", row, last])
+        source = self.fixture.file("rates.md", text)
+        rep = self.fixture.index(source, text)
+        rep.segments.all().delete()
+        raw = text.encode()
+        manifest = {"pages": [{"pageText": {"page": 1, "text": text},
+                               "canonicalStartByte": 0, "canonicalEndByte": len(raw), "canonicalStartLine": 1}]}
+        store_search_segments(rep, build_search_segments(rep.pk, manifest, raw))
+        page = self.search()
+        hit = next(hit for hit in page["hits"] if hit["content"] == last)
+        self.assertIn("\n".join([title, header, last]), self.score.call_args.kwargs["passages"])
+        self.assertEqual([c["text"] for c in hit["contextSpans"]], [title, header])
+        for span in hit["contextSpans"]:
+            self.assertEqual(raw[span["startByte"]:span["endByte"]], span["text"].encode())
+        receipt = MaterialEvidenceReceipt.objects.get(pk=page["receiptId"])
+        evidence = next(e for e in receipt.evidence if e["citationRef"] == hit["citationRef"])
+        loc = evidence["locator"]
+        self.assertEqual(raw[loc["startByte"]:loc["endByte"]], last.encode())
+        self.assertEqual(evidence["evidenceSha256"], sha256_bytes(last.encode()))
+        self.score.reset_mock()
+        for changed in ([], [{**hit["contextSpans"][0], "text": "unverified"}]):
+            KnowledgeSegment.objects.filter(pk=hit["segmentId"]).update(contextSpans=changed)
+            with self.assertRaisesRegex(KnowledgeError, "material_segment_digest_mismatch"):
+                self.search()
+            self.score.assert_not_called()
+
+    def test_escaped_hit_pages_resume_without_rescoring_or_losing_bytes(self):
+        texts = ["ledger " + str(i) + "\\" * 16000 for i in range(3)]
+        for i, text in enumerate(texts):
+            self.index(f"{i}.txt", text)
+        page = self.search()
+        delivered = []
+        while True:
+            hit, = page["hits"]
+            self.assertNotIn(hit["content"], delivered)
+            delivered.append(hit["content"])
+            if not page["page"]["nextCursor"]:
+                break
+            page = self.search(cursor=page["page"]["nextCursor"])
+        self.assertCountEqual(delivered, texts)
+        self.score.assert_called_once()
+
+    def split_batches(self):
+        for i in range(3):
+            self.index(f"{i}.txt", f"ledger {i}")
+        self.score.side_effect = score_passages
+        single, _ = adapter._request(MODEL, "ledger", ["ledger 0"])
+        self.enterContext(patch.object(adapter, "_MAX_REQUEST_BYTES", len(single)))
+        baseline, _ = self.fixture.tool("search_materials", {"query": "ledger"})
+        return baseline["hits"]
+
+    @staticmethod
+    def answer(i, score):
+        answers = {f"c{i}": {"type": "noul", "noul": score}}
+        return 200, json.dumps({"model": MODEL, "answers": answers}).encode()
+
+    def test_batches_share_reservation_and_preserve_bm25_ties_globally(self):
+        first, second, third = self.split_batches()
+        replies = [self.answer(0, 0.1), self.answer(1, 0.9), self.answer(2, 0.9)]
+        with patch.object(adapter, "_post", side_effect=replies) as post:
+            self.assert_receipted_hits(self.search()["hits"], [second, third, first])
+        self.assertEqual(post.await_count, 3)
+        self.assertEqual(self.secret.call_count, 3)
+        self.reserve.assert_called_once()
+
+    def test_later_batch_failure_discards_earlier_scores_and_stops_dispatch(self):
+        baseline = self.split_batches()
+        with patch.object(adapter, "_post", side_effect=[self.answer(0, 0.1), (503, None)]) as post:
+            self.assert_receipted_hits(self.search()["hits"], baseline)
+        self.assertEqual(post.await_count, 2)
+        self.reserve.assert_called_once()
+
+    def test_rotation_before_second_dispatch_rejects_entire_call(self):
+        self.split_batches()
+
+        def rotate(encrypted):
+            if self.secret.call_count == 2:
+                ProviderCredential.objects.filter(pk=self.credential.pk).update(version=2)
+            return decrypt_credential_secret(encrypted)
+
+        self.secret.side_effect = rotate
+        with patch.object(adapter, "_post", return_value=self.answer(0, 0.1)) as post:
+            with self.assertRaisesRegex(KnowledgeError, "material_search_refresh_required"):
+                self.search()
+        post.assert_awaited_once()
+        self.reserve.assert_called_once()
+        self.assertFalse(MaterialEvidenceReceipt.objects.exists())
 
     def test_recent_unbound_and_other_provider_never_dispatch(self):
         self.index("one.txt", "ledger")
@@ -141,7 +242,7 @@ class MaterialRerankTests(TestCase):
         unbound, _ = self.fixture.tool("search_materials", {"query": "ledger"})
         self.binding.workspace = Workspace.objects.create(name="Other", createdBy=self.fixture.user)
         self.binding.save()
-        self.assertEqual(self.search()["hits"], unbound["hits"])
+        self.assert_receipted_hits(self.search()["hits"], unbound["hits"])
         self.score.assert_not_called()
         self.secret.assert_not_called()
 
@@ -229,7 +330,7 @@ class MaterialRerankTests(TestCase):
                        {"enabled": False}, {"workspace_id": None}):
             with self.subTest(change=change):
                 ModelProvider.objects.filter(pk=self.provider.pk).update(**change)
-                self.assertEqual(self.search()["hits"], baseline["hits"])
+                self.assert_receipted_hits(self.search()["hits"], baseline["hits"])
                 self.provider.save()
         self.secret.assert_not_called()
         self.score.assert_not_called()
@@ -266,7 +367,7 @@ class MaterialRerankTests(TestCase):
         baseline, _ = self.fixture.tool("search_materials", {"query": "ledger"})
         self.score.side_effect = score_passages
         with patch("app_core.model_adapter.material_relevance._post", side_effect=TimeoutError()) as post:
-            self.assertEqual(self.search()["hits"], baseline["hits"])
+            self.assert_receipted_hits(self.search()["hits"], baseline["hits"])
             post.assert_awaited_once()
             self.assertEqual(post.call_args.args[1], "test")
 
@@ -282,7 +383,7 @@ class MaterialRerankTests(TestCase):
         self.score.side_effect = unavailable
         first = self.search(query="ledger", limit=1)
         second = self.search(cursor=first["page"]["nextCursor"])
-        self.assertEqual(first["hits"] + second["hits"], baseline["hits"])
+        self.assert_receipted_hits(first["hits"] + second["hits"], baseline["hits"])
         self.score.assert_called_once()
 
     def test_revoked_grant_during_reservation_prevents_dedicated_dispatch(self):

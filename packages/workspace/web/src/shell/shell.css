@@ -580,6 +580,23 @@
 .shWorkspaceAgentEmpty > svg { width: 32px; height: 32px; }
 .shWorkspaceAgentEmpty > div { display: flex; gap: 8px; }
 .shTrashPage { min-width: 0; color: var(--on-surface); font-size: 14px; }
+.shTrashDeleteAll { display: inline-flex; min-height: 32px; align-items: center; gap: 6px; padding: 0 10px; border: 0; border-radius: 7px; background: var(--surface-container); color: var(--on-surface); font-size: 13px; }
+.shTrashDeleteAll svg { width: 15px; height: 15px; }
+.shTrashDeleteAll:disabled { opacity: .45; }
+.shTrashFeedback, .themeConfirmDialog.shTrashConfirm p.dialogError { color: var(--process-text); font-size: 13px; }
+.themeConfirmDialog.shTrashConfirm button.isDanger { background: var(--surface-container); color: var(--on-surface); }
+.shTrashDeleteAll:hover:not(:disabled), .shTrashSelection button:hover:not(:disabled), .themeConfirmDialog.shTrashConfirm button.isDanger:hover:not(:disabled) { background: var(--surface-hover); }
+.shTrashPage .librarySelect { opacity: 1; flex: none; cursor: pointer; }
+.shTrashPage .librarySelect input { cursor: inherit; }
+.shTrashPage .librarySelect input:focus-visible { outline: 2px solid var(--outline); outline-offset: 2px; }
+.shTrashSelection.librarySelectionBar { position: sticky; top: 0; z-index: 1; min-height: 44px; gap: 5px; background: var(--surface-color); border-bottom: 1px solid var(--outline-variant); }
+.shTrashSelection.librarySelectionBar > span { padding-left: 7px; color: var(--process-text); }
+.shTrashSelection.librarySelectionBar button { min-height: 32px; padding-inline: 9px; }
+.shTrashRow[data-selected="true"] { background: var(--surface-hover); }
+.shTrashOpenRow small { overflow-wrap: anywhere; }
+@media (max-width: 600px) {
+  .shTrashSelection.librarySelectionBar button > span { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+}
 .shTrashTools { display: grid; flex: none; gap: 12px; padding-bottom: 12px;  }
 .shTrashSearch { display: flex; align-items: center; gap: 7px; min-width: 0; padding: 0 9px; border: 1px solid transparent; border-radius: 7px; background: var(--surface-variant); }
 .shTrashSearch > svg { width: 14px; height: 14px; flex: none; color: var(--process-text); }

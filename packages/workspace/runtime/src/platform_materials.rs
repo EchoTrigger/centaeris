@@ -405,6 +405,7 @@ mod tests {
     fn python_http_interoperability() {
         use centaeris_core::model::ToolCallEnvelope;
         use centaeris_core::runtime::{canonical_tool_call_record, canonical_tool_result_record};
+        use centaeris_core::tool::build_model_tool_definitions_for_names_with_dynamic;
         use centaeris_core::tool::layer::ToolInvocationRequest;
         use std::sync::Arc;
 
@@ -425,6 +426,24 @@ mod tests {
             ))
             .expect("first-party discovery");
         let registry = DynamicToolRegistry::from_contracts(provider.contracts.clone()).unwrap();
+        let names = ["read_material".into(), "search_materials".into()];
+        let definitions =
+            build_model_tool_definitions_for_names_with_dynamic(names.len(), &names, &registry);
+        assert_eq!(definitions.len(), names.len());
+        for definition in definitions {
+            let advertised = provider
+                .client
+                .tools()
+                .iter()
+                .find(|tool| tool.name.as_ref() == definition.name)
+                .expect("material tool advertised by the API");
+            assert_eq!(
+                advertised.description.as_deref(),
+                Some(definition.description.as_str())
+            );
+            assert!(definition.description.contains("citationRef"));
+            assert!(definition.description.contains("[[cite:S201,S305]]"));
+        }
         let mut layer = crate::tests::hosted_context()
             .tool_layer
             .with_dynamic_tool_registry(Arc::new(registry));
@@ -503,6 +522,17 @@ mod tests {
                         <= centaeris_core::tool::layer::MODEL_TOOL_RESULT_MAX_BYTES
                 );
                 let page: Value = serde_json::from_str(&result.content).unwrap();
+                let passages = if call.name == "search_materials" {
+                    &page["hits"]
+                } else {
+                    &page["items"]
+                };
+                let reference = passages[0]["citationRef"]
+                    .as_str()
+                    .expect("model-visible passage citationRef");
+                assert!(reference
+                    .strip_prefix('S')
+                    .is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit())));
                 if call.name == "search_materials" {
                     assert_eq!(page["status"], "hits");
                     let hit = &page["hits"][0];

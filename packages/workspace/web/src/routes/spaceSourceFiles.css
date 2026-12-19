@@ -1,0 +1,14 @@
+.catalogDetailView.spaceSourceDetail { width:min(924px,100%); padding-inline:32px; }
+.spaceSourceFiles .spaceSourceFile > span:first-child { position:relative; }
+.spaceSourceFiles .librarySelect { position:absolute; inset-inline-start:-32px; top:0; }
+.spaceSourceFiles .librarySelectAll { top:50%; translate:0 -50%; }
+.spaceSourceFiles .spaceSourceSectionHeading { min-height:36px; }
+.spaceSourceFiles .librarySelectionBar { min-height:36px; flex:1; }
+@media(hover:none), (pointer:coarse) {
+  .spaceSourceFiles .librarySelect { opacity:1; }
+}
+@media(max-width:760px) {
+  .catalogDetailView.spaceSourceDetail { padding-inline:20px 0; }
+  .spaceSourceFiles .librarySelectionBar button { justify-content:center; padding:0; min-width:36px; }
+  .spaceSourceFiles .librarySelectionBar button span { position:absolute; width:1px; height:1px; overflow:hidden; clip-path:inset(50%); }
+}

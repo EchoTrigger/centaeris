@@ -43,13 +43,24 @@ def authorize_call(access, call_id, name, arguments):
 def persist_receipt(access, call, name, result):
     if name not in CITABLE_TOOLS:
         return result
-    evidence = [{field: item[field] for field in EVIDENCE_FIELDS}
-                for item in result.get("items", result.get("hits", []))
-                if item.get("citationAllowed") is True and item.get("content") and item.get("locator")]
+    key = "items" if "items" in result else "hits"
+    items = list(result.get(key, []))
+    evidence = []
+    for index, item in enumerate(items):
+        if item.get("citationAllowed") is not True or not item.get("content") or not item.get("locator"):
+            continue
+        row = {field: item[field] for field in EVIDENCE_FIELDS}
+        if access.agent_run.explicit_answer_citations:
+            # Session sequence is stable even if two parallel tools finish out of order.
+            # A search returns at most 20 passages, a read one.
+            ref = f"S{call.sequence}{index + 1:02d}"
+            items[index] = {**item, "citationRef": ref}
+            row["citationRef"] = ref
+        evidence.append(row)
     if not evidence:
         return result
     identity = _identity("material.receipt:", call.pk)
-    output = {**result, "receiptId": identity,
+    output = {**result, key: items, "receiptId": identity,
               "citationIds": [_identity("citation:", f"{identity}:{index}") for index in range(len(evidence))]}
     text = json.dumps(output, ensure_ascii=False)
     with transaction.atomic():

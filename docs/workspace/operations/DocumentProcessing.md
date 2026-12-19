@@ -9,8 +9,13 @@ API when registering material MCP tools; it has no processor implementation.
 An unavailable processor prevents work from being claimed. Material tool
 registration fails closed until a platform specification is available.
 
-The deployment runs one `material-scheduler` and a Celery `material-worker`
-with concurrency one. Their dedicated `material-broker` uses a persistent Redis
+The deployment runs one `material-scheduler` and one Celery `material-worker`.
+The worker processes up to four documents at a time by default. Set
+`MATERIAL_WORKER_CONCURRENCY` to a positive integer and recreate the worker
+to change this limit. Each active document has its own resource limits.
+Reduce concurrency if OCR or other services leave little free memory.
+
+The dedicated `material-broker` uses a persistent Redis
 volume and disables eviction. PostgreSQL holds the authoritative processing
 status and result. A broker restart can delay delivery, and the scheduler
 recovers eligible PostgreSQL tasks even when delivery never occurred.
@@ -32,6 +37,17 @@ The processor provides native inspection or conversion for supported Office,
 PDF, text, and image inputs. OCR is used when a native representation is
 insufficient and the selected specification requires it. The representation is
 bound to the source version and processing specification.
+
+DOCX processing compares visible source text with the converted pages before
+publication. A run of 36 missing 12-character anchors indicates sustained
+loss. If the file contains floating tables, the processor retries conversion
+once with inline tables in a temporary copy. The original stays unchanged.
+Persistent loss fails the task. This check cannot guarantee that every short
+clause, formula or image survived conversion.
+
+The processor marks headings and regular table rows only when it can match
+them to native PDF text. Unmatched content keeps its rendered text. Search
+segments retain the canonical source locations for headings and table headers.
 
 ## Streaming
 

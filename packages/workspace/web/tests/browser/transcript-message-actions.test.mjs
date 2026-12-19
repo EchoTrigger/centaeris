@@ -138,6 +138,27 @@ for (const scenario of [{ width: 1280, language: "en", locale: "en-US" }, { widt
       assert.equal(scrolled, true, "the final line scrolls into view without widening the transcript");
       await press("Enter");
       await waitFor(() => evaluate("!document.querySelector('[aria-label=Diff]')"), "closing the file change");
+      await evaluate("messageActionsFixture.citedAnswer()");
+      await waitFor(() => evaluate("!!messageActionsFixture.row('cited').querySelector('button[aria-label=\"Guide.docx\"]:enabled')"), "verified answer card");
+      assert.deepEqual(await evaluate(() => {
+        const row = messageActionsFixture.row("cited");
+        const numbers = [...row.querySelectorAll("sup button")];
+        const cards = row.querySelectorAll('button[aria-label="Guide.docx"]');
+        return { numbers: numbers.map(button => button.textContent), cards: cards.length, raw: row.textContent.includes("[[cite:"),
+          fits: document.documentElement.scrollWidth <= innerWidth && numbers.every(button => {
+            const box = button.getBoundingClientRect();
+            return box.width > 0 && box.left >= 0 && box.right <= innerWidth && box.bottom <= cards[0].getBoundingClientRect().top;
+          }) };
+      }), { numbers: ["1", "2", "1"], cards: 1, raw: false, fits: true });
+      await evaluate("document.body.focus()");
+      await press("Tab");
+      await press("Tab");
+      assert.equal(await evaluate("document.activeElement.textContent === '2' && getComputedStyle(document.activeElement).outlineStyle !== 'none'"), true);
+      await press("Enter");
+      await press("Tab");
+      await press("Tab");
+      await press("Enter");
+      assert.deepEqual(await evaluate("messageActionsFixture.opened"), ["second", "first"], "inline numbers and the grouped card open their own locations");
     });
   } finally {
     await server.close();

@@ -119,9 +119,11 @@ class MaterialReadContractTests(SimpleTestCase):
             with self.assertRaisesRegex(materials.KnowledgeError, "knowledge_storage_integrity_mismatch"):
                 materials._read_representation(self.bound, representation, 0, 1)
 
-    def test_search_snippet_is_utf8_bounded_and_keeps_source_identity(self):
+    def test_search_hit_retains_full_multibyte_content_and_source_identity(self):
         segment = SimpleNamespace(
             boundedText="😀" * 3_000,
+            textSha256=material_contract.sha256_bytes(("😀" * 3_000).encode()),
+            contextSpans=[],
             canonicalSpanText=None,
             segmentId="segment_1",
             representation_id=self.bound.representation_id,
@@ -132,13 +134,13 @@ class MaterialReadContractTests(SimpleTestCase):
             "pages": [{"canonicalStartByte": 10, "canonicalEndByte": 12_010, "pageText": {"page": 2}}],
         })
         result = material_evidence.search_evidence(segment, self.bound, representation, 3)
-        self.assertLessEqual(len(result["content"].encode()), material_contract.MAX_SEARCH_SNIPPET_BYTES)
+        self.assertEqual(result["content"], segment.boundedText)
         self.assertEqual(result["locator"]["endByte"], 10 + len(result["content"].encode()))
         self.assertEqual(result["evidenceSha256"], material_contract.sha256_bytes(result["content"].encode()))
         self.assertEqual(result["ownerRef"], "source_1")
         self.assertEqual(segment.locator["endByte"], 12_010)
         self.bound.resolved["citationAllowed"] = False
-        full = material_evidence.search_evidence(segment, self.bound, representation, 3, full_window=True)
+        full = material_evidence.search_evidence(segment, self.bound, representation, 3)
         self.assertFalse(full["citationAllowed"])
         self.assertEqual(full["content"], segment.boundedText)
         self.assertEqual(full["locator"], segment.locator)

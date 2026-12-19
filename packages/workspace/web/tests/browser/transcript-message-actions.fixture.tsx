@@ -32,8 +32,14 @@ Object.defineProperty(navigator, "clipboard", { configurable: true, value: {
   },
 } });
 const requests: { url: URL; signal: AbortSignal; resolve(value: Response): void }[] = [];
+const source = (id: string) => ({ citationId: id, sourceUrl: `/api/citations/${id}`, inputRef: "library:guide",
+  sourceToolCallId: "read-guide", displayName: "Guide.docx" });
+const opened: string[] = [];
 window.fetch = ((input: RequestInfo | URL, options?: RequestInit) => {
   const url = new URL(String(input), location.href);
+  if (url.pathname === "/api/citations/first") return Promise.resolve(Response.json({ citation: {
+    ...source("first"), originLabel: "Library", previewUrl: "/api/citations/first/preview", locator: { pageStart: 1, pageEnd: 1 },
+  } }));
   if (!url.pathname.endsWith("/transcript/content") && !url.pathname.endsWith("/presentation/operation")) {
     throw new Error(`Unexpected request: ${url.pathname}`);
   }
@@ -53,7 +59,7 @@ const inline = (text: string) => ({ inlineContent: text, sourceRef: null });
 const initial = [
   block("user", 1, { kind: "userText", content: inline("你好") }),
   block("answer", 2, { kind: "assistantText", content: inline("**回答**\n完整原文"), status: "completed" }),
-  block("stage", 3, { kind: "notice", noticeType: "review", content: inline("阶段总结 **原文**"), status: "running" }),
+  block("stage", 3, { kind: "notice", noticeType: "review", content: inline("阶段总结 **原文**[[cite:S201]]"), status: "running" }),
   block("reasoning", 4, { kind: "reasoning", requestId: "private-request", content: inline("内部思考不可复制"), status: "completed" }),
   block("running", 5, { kind: "assistantText", content: inline("流式未完成"), status: "running" }),
   block("no-time", 6, { kind: "assistantText", content: inline("无时间历史消息"), status: "completed" }, null),
@@ -84,6 +90,18 @@ const write = { toolName: "write", callId: "write", resultState: "successWithOut
 const result = { kind: "result" as const, toolName: write.toolName, callId: write.callId, resultState: write.resultState,
   sourceEventId: "write-event", previewTruncated: false, normalizedInput: null };
 Object.assign(window, { messageActionsFixture: {
+  opened,
+  citedAnswer() {
+    store.openTail(page([block("cited", 1, { kind: "assistantText", status: "completed",
+      content: inline("The first chapter covers setup[[cite:S201]]. More details follow[[cite:S403,S201]].") })]));
+    flushSync(() => root.render(<TranscriptBlockRow store={store} blockId="cited" answerSources={{
+      onShowCitation(citation) { opened.push(citation.citationId); },
+      sources: [
+        { citation: source("first"), reference: { ref: "S201", number: 1, citationId: "first" } },
+        { citation: source("second"), reference: { ref: "S403", number: 2, citationId: "second" } },
+      ],
+    }} />));
+  },
   change() {
     const operations = new TranscriptToolOperationRegistry();
     store.openTail(page([block("write", 1, {

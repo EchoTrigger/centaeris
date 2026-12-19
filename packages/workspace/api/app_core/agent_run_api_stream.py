@@ -9,6 +9,7 @@ from datetime import timedelta
 from django.utils import timezone
 
 from .agent_run_stream import _committed_item, _load_postgres_page, _load_terminal_sequence, POSTGRES_BATCH_SIZE
+from .answer_citations import plain_answer
 from .artifact_storage import ArtifactLocator
 from .http.storage_stream import open_storage_stream
 from .http.stream_response import stream_database_call
@@ -149,7 +150,7 @@ async def _produce(operation, agent_run):
                 text = event["payload"]["modelMarkdown"]
                 if not isinstance(text, str):
                     raise RuntimeError("agent_run_api_assistant_text_invalid")
-                final_text = text
+                final_text = plain_answer(text)
         operation = await _run_state(operation.pk)
         if operation.runStatus in TERMINAL_STATUSES and len(records) < POSTGRES_BATCH_SIZE:
             if terminal_seen or await _load_terminal_sequence(agent_run.id) == 0:

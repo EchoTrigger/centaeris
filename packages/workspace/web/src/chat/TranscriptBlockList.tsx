@@ -2,7 +2,6 @@ import { AnimatePresence } from "@centaeris/ui/motion-react";
 import { useTranscriptCitations } from "./useTranscriptCitations";
 import { useAnswerRunCitations } from "./useAnswerRunCitations";
 import { citationsForAnswer } from "./transcriptCitations";
-import { TranscriptAnswerSources } from "./TranscriptAnswerSources";
 import { useTranscriptMemoryPressure } from "./useTranscriptMemoryPressure";
 import type { ShowCitation } from "./citationDetail";
 import { createMessageScroll } from "./messageScroll";
@@ -693,9 +692,9 @@ export const TranscriptBlockList = memo(function TranscriptBlockList({
             const turnCompletedAt = time?.completedAtMs ?? (isLast ? completedAtMs : undefined);
             const runEnded = typeof turnCompletedAt === "number";
             const answerId = turn.answerIds.at(-1);
-            const answerCitations = showAnswerCitation && answerId
-              ? (turn === leadingPartial ? partialAnswerCitations.citations : undefined)
-                ?? citationsForAnswer(store.getBlockSnapshot(answerId), turn.processIds, store.getBlockSnapshot, citations.bindings)
+            const sources = showAnswerCitation && answerId
+              ? citationsForAnswer(store.getBlockSnapshot(answerId), turn.processIds, store.getBlockSnapshot,
+                citations.bindings, turn === leadingPartial ? partialAnswerCitations.snapshot : undefined)
               : [];
             const active = Boolean(isLast && (isPending ? !pendingTerminal : running) && !answerId);
             const writing = Boolean(turnLive?.text);
@@ -737,8 +736,8 @@ export const TranscriptBlockList = memo(function TranscriptBlockList({
               {writing && active && !activeTailBelowQueue
                 ? <TranscriptActivity activity={activity} startedAtMs={turnStart} /> : null}
               {turn.answerIds.map((blockId) => <TranscriptBlockRow store={store} blockId={blockId} searchQuery={blockId === targetBlockId ? targetQuery : undefined} key={blockId}
-                answerAttachments={blockId === answerId && showAnswerCitation && answerCitations.length
-                  ? <TranscriptAnswerSources citations={answerCitations} onShowCitation={showAnswerCitation} /> : undefined} />)}
+                answerSources={blockId === answerId && showAnswerCitation && sources.length
+                  ? { onShowCitation: showAnswerCitation, sources } : undefined} />)}
               {time?.artifacts.length ? <div className="workspaceArtifactInline" aria-label={t("agentRunRow.generatedFiles")}>
                 {time.artifacts.map((artifact) => <FileLinkCard key={artifact.artifactRef} id={`artifact:${artifact.artifactRef}`} filename={artifact.filename} href={artifact.downloadUrl} onClick={onShowArtifact ? (event) => {
                     event.preventDefault();

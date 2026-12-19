@@ -8,11 +8,11 @@ unchanged during the MCP migration.
 
 from datetime import UTC, datetime
 
+from .material_context import require_context
 from .material_contract import (
     BoundInput,
     KnowledgeError,
     MAX_READ_BYTES,
-    MAX_SEARCH_SNIPPET_BYTES,
     sha256_bytes,
 )
 
@@ -87,19 +87,17 @@ def read_evidence(content: str, bound: BoundInput, representation, offset: int, 
     }
 
 
-def search_evidence(segment, bound: BoundInput, representation, score: int, *, full_window=False,
-                    max_bytes=MAX_SEARCH_SNIPPET_BYTES) -> dict:
-    canonical_text = segment.canonicalSpanText if segment.canonicalSpanText is not None else segment.boundedText
-    content = canonical_text if full_window else _bounded_utf8_prefix(canonical_text, max_bytes)
+def search_evidence(segment, bound: BoundInput, representation, score: int) -> dict:
+    require_context(segment)
+    content = segment.canonicalSpanText if segment.canonicalSpanText is not None else segment.boundedText
     locator = dict(segment.locator)
     locator["endByte"] = locator["startByte"] + len(content.encode("utf-8"))
     locator["endLine"] = locator["startLine"] + content.count("\n") - int(content.endswith("\n"))
-    if len(content) < len(canonical_text):
-        locator["pageStart"], locator["pageEnd"] = _locator_pages(representation.manifest, locator)
     if not content:
         raise KnowledgeError("material_search_evidence_unavailable")
     return {
         "segmentId": segment.segmentId,
+        **({"contextSpans": segment.contextSpans} if segment.contextSpans else {}),
         "inputRef": bound.resolved["inputRef"],
         "displayName": bound.resolved["displayName"],
         "ownerRef": bound.resolved["objectRef"],
@@ -137,16 +135,6 @@ def _line_locator(content: str, start_line: int, end_line: int) -> dict:
         "kind": "textSpan", "pageStart": None, "pageEnd": None, "startByte": start_byte,
         "endByte": max(start_byte + 1, end_byte), "startLine": start_line, "endLine": end_line,
     }
-
-
-def _bounded_utf8_prefix(value: str, maximum_bytes: int) -> str:
-    encoded = value.encode("utf-8")
-    if len(encoded) <= maximum_bytes:
-        return value
-    end = maximum_bytes
-    while end and encoded[end : end + 1] and encoded[end] & 0b1100_0000 == 0b1000_0000:
-        end -= 1
-    return encoded[:end].decode("utf-8")
 
 
 def pages_for_span(page_ranges, start_byte, end_byte):

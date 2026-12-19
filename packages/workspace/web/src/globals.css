@@ -1647,7 +1647,7 @@ button.activityOperationSummary:hover { color: var(--on-surface); }
   .libraryPreviewBody.libraryNotePreview { padding: 48px 28px 90px; }
   .libraryUploadDialog { max-height: calc(100vh - 24px); overflow-y: auto; padding: 18px; }
   .libraryUploadDropzone { min-height: 140px; padding: 18px; }
-  .libraryUploadActions { position: sticky; bottom: -18px; background: var(--surface); padding: 12px 0 2px; }
+  .libraryUploadActions { position: sticky; bottom: -18px; background: var(--surface-raised); padding: 12px 0 2px; }
   .librarySelectionToolbar { flex-wrap: wrap; }
   .libraryListHeader, .libraryRow { grid-template-columns: 30px minmax(0, 1fr) auto; gap: 10px; }
   .libraryListHeader > :first-child { grid-column: 1 / 3; }

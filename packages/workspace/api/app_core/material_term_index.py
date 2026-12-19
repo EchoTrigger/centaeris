@@ -7,8 +7,9 @@ import jieba
 from django.db import transaction
 from django.db.models import Exists, OuterRef
 
-from .material_contract import KnowledgeError, sha256_bytes
+from .material_contract import sha256_bytes
 from .material_query_terms import DICTIONARY_DIGEST, iter_terms
+from .material_context import indexed_text
 from .models import DerivedRepresentation, KnowledgeSegment, KnowledgeSegmentTerms
 
 
@@ -21,9 +22,7 @@ INDEX_VERSION = _index_version()
 
 
 def _term_row(segment):
-    if sha256_bytes(segment.boundedText.encode("utf-8")) != segment.textSha256:
-        raise KnowledgeError("material_segment_digest_mismatch")
-    frequencies = Counter(iter_terms(segment.boundedText.casefold()))
+    frequencies = Counter(iter_terms(indexed_text(segment).casefold()))
     return KnowledgeSegmentTerms(
         segment_id=segment.pk, version=INDEX_VERSION, textSha256=segment.textSha256,
         length=frequencies.total(), frequencies=dict(frequencies),
@@ -59,6 +58,6 @@ def backfill_representation(identity):
     if representation is None:
         return 0
     missing = _missing_segments().filter(representation_id=identity).select_for_update().only(
-        "segmentId", "boundedText", "textSha256",
+        "segmentId", "representation", "ordinal", "boundedText", "textSha256", "contextSpans",
     ).order_by("pk")
     return build_term_index(missing.iterator(chunk_size=250))

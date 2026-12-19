@@ -4,7 +4,7 @@ import { apiJson, jsonOptions } from "../api";
 import { ConfirmDialog } from "../components/ConfirmDialog";
 import { WorkspaceDialog } from "../components/WorkspaceDialog";
 import { useTranslation } from "../i18n";
-import { documentBatchError, importDocumentBatch, sourceDocumentAccept, useSourceMutation } from "./spaceSourceRequests";
+import { documentBatchError, importDocuments, sourceDocumentAccept, useSourceMutation } from "./spaceSourceRequests";
 
 const ACCESS_LEVELS = ["read", "write", "control"];
 const IMPORT_ERRORS = new Map([
@@ -148,7 +148,7 @@ export function SourceGroupAccess({ endpoint, workspaceEndpoint, onChange }) {
   </section>;
 }
 
-export function SourceDocumentPicker({ entries, onSelect, disabled, selectedError, existingPaths, optional = false }) {
+export function SourceDocumentPicker({ entries, onSelect, disabled, selectedError, existingPaths, optional = false, completed, total = entries.length }) {
   const { t } = useTranslation();
   const trigger = useRef(null);
   const picker = useRef(null);
@@ -169,6 +169,7 @@ export function SourceDocumentPicker({ entries, onSelect, disabled, selectedErro
       </button>
       {entries.length > 0 && <button className="workspacePageSecondaryButton" type="button" disabled={disabled}
         onClick={() => { onSelect([]); trigger.current?.focus(); }}>{t("space.importClear")}</button>}
+      {entries.length > 0 && completed != null && <span role="status">{completed} / {total}</span>}
     </div>
     <input hidden ref={picker} type="file" multiple accept={sourceDocumentAccept} disabled={disabled} aria-label={label} onChange={selectFiles} />
     <p className="catalogDescription" id={helpId}>{t("space.importHelp")}</p>
@@ -183,30 +184,36 @@ export function SourceDocumentPicker({ entries, onSelect, disabled, selectedErro
   </div>;
 }
 
-export function SourceDocumentImport({ endpoint, source, objects, initialUpload, onChange }) {
+export function SourceDocumentImport({ endpoint, source, objects, initialUpload, onUploadOpened, onChange }) {
   const { t } = useTranslation();
   const [batch, setBatch] = useState(() => initialUpload || { status: "draft", entries: [] });
+  const [completed, setCompleted] = useState(initialUpload?.count ?? 0);
+  // Consume the creation handoff once. A remount after an access change
+  // must never restore a stale retry list.
+  useEffect(() => { if (initialUpload) onUploadOpened(); }, [initialUpload, onUploadOpened]);
   const { pending, error, mutate, clearError } = useSourceMutation();
   const headingId = useId();
   const entries = batch.entries || [];
   const selectedError = documentBatchError(entries);
   const existingPaths = new Set(objects.map(item => item.displayPath));
-  const failedAfterCreate = batch.status === "failed";
-  const uploadError = error || (failedAfterCreate ? batch.error : null);
+  const accepted = batch.count ?? 0;
+  const failedAfterCreate = batch.afterCreate && batch.status === "failed";
+  const uploadError = pending ? null : error || batch.error;
   const requestError = uploadError?.status === 413 ? "space.importTooLarge" : IMPORT_ERRORS.get(uploadError?.message) || "space.importFailed";
 
   function selectFiles(files) {
     clearError();
+    setCompleted(0);
     setBatch({ status: "draft", entries: files });
   }
 
   async function importFiles(event) {
     event.preventDefault();
     if (selectedError || !entries.length) return;
-    const result = await mutate(signal => importDocumentBatch(endpoint, entries, signal));
+    const result = await mutate(signal => importDocuments(endpoint, entries, signal, setCompleted, accepted));
     if (result) {
-      setBatch({ status: "accepted", count: result.objects.length });
-      onChange();
+      setBatch(result);
+      if (result.count > accepted) onChange();
     }
   }
 
@@ -218,7 +225,8 @@ export function SourceDocumentImport({ endpoint, source, objects, initialUpload,
         {failedAfterCreate && <div>{t("space.importAfterCreateFailed")}</div>}
         {(!failedAfterCreate || requestError !== "space.importFailed") && <div>{t(requestError)}</div>}
       </div>}
-      <SourceDocumentPicker entries={entries} onSelect={selectFiles} disabled={pending} selectedError={selectedError} existingPaths={existingPaths} />
+      <SourceDocumentPicker entries={entries} onSelect={selectFiles} disabled={pending} selectedError={selectedError}
+        existingPaths={existingPaths} completed={pending ? completed : accepted || null} total={accepted + entries.length} />
       <button className="workspacePagePrimaryButton" type="submit" disabled={pending || !entries.length || Boolean(selectedError)}>{t(pending ? "space.importWorking" : uploadError ? "space.importRetry" : "space.importSubmit")}</button>
       {batch.status === "accepted" && <p className="spaceSourceFeedback" role="status">{t("space.importAccepted", { count: batch.count })}</p>}
     </form>

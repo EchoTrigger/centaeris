@@ -395,6 +395,9 @@ class SharedMaterialRetrievalTests(PersonalLibraryMaterialFixture, TestCase):
         url = f"{detail_url}/preview"
         run_url = f"/api/sessions/{self.session.pk}/agent-runs/{self.run.pk}/citations"
         transcript_url = f"/api/sessions/{self.session.pk}/transcript/citations?sequence=1"
+        final = self.event(self.run, "assistant_message", {"modelMarkdown": "引用[[cite:S101]]", "status": "done"})
+        expected = {"sourceSequence": str(final.sequence),
+                    "references": [{"ref": "S101", "citationId": citation_id, "number": 1}]}
         self.client.force_login(self.user)
         detail = self.client.get(detail_url)
         self.assertEqual(detail.status_code, 200)
@@ -409,6 +412,8 @@ class SharedMaterialRetrievalTests(PersonalLibraryMaterialFixture, TestCase):
         self.source.save(update_fields=["name"])
         self.assertEqual(self.client.get(detail_url).json()["citation"]["originLabel"], "Renamed Source")
         self.assertEqual(self.client.get(run_url).json()["citations"][0]["citationId"], citation_id)
+        self.assertEqual(self.client.get(run_url).json()["answer"], expected)
+        self.assertEqual(self.client.get(transcript_url).json()["bindings"][0]["snapshot"]["answer"], expected)
         self.assertEqual(self.client.get(transcript_url).json()["bindings"][0]["snapshot"]["citations"][0]["citationId"], citation_id)
         response = self.client.get(url)
         self.assertEqual(response.status_code, 200)
@@ -418,6 +423,26 @@ class SharedMaterialRetrievalTests(PersonalLibraryMaterialFixture, TestCase):
 
         self.assertEqual(async_to_sync(read_preview)(), original.encode())
         self.assertEqual(response["Content-Type"], "text/plain; charset=utf-8")
+        self.grant.accessLevel = "write"
+        self.grant.save()
+        base = f"/api/workspaces/{self.workspace.pk}/sources/{self.source.pk}/objects"
+        entry = {"id": owner.pk, "sourceVersion": owner.sourceVersion}
+        trash = self.client.post(f"{base}/trash", {"objects": [entry]}, content_type="application/json")
+        self.assertEqual(trash.json()["deletedIds"], [owner.pk])
+        for route in (detail_url, url, citation["downloadUrl"]):
+            self.assertEqual(self.client.get(route).status_code, 404)
+        self.assertEqual(self.client.get(run_url).json()["citations"], [])
+        self.assertTrue(SessionEvent.objects.filter(pk=final.pk).exists())
+        self.assertEqual(self.tool("list_materials", {"scope": "shared"})[0]["items"], [])
+        self.assertEqual(self.tool("search_materials", {"query": "引用", "scope": "shared"})[0]["hits"], [])
+        with self.assertRaises(KnowledgeError):
+            self.tool("read_material", result["hits"][0]["readMaterial"])
+        restore = self.client.post(f"{base}/{owner.pk}/restore", {"deletionGeneration": 1},
+                                   content_type="application/json")
+        self.assertEqual(restore.status_code, 200, restore.content)
+        self.assertEqual(self.client.get(detail_url).status_code, 200)
+        self.assertEqual(self.client.get(run_url).json()["answer"], expected)
+        self.assertEqual(len(self.tool("search_materials", {"query": "引用", "scope": "shared"})[0]["hits"]), 1)
         SourceObject.objects.filter(pk=owner.pk).update(sizeBytes=owner.sizeBytes + 1)
         self.assertEqual(self.client.get(url).status_code, 409)
         self.assertEqual(self.client.get(detail_url).status_code, 404)
@@ -428,6 +453,7 @@ class SharedMaterialRetrievalTests(PersonalLibraryMaterialFixture, TestCase):
         self.assertEqual(self.client.get(url).status_code, 404)
         self.assertEqual(self.client.get(detail_url).status_code, 404)
         self.assertEqual(self.client.get(transcript_url).json()["bindings"][0]["snapshot"]["citations"], [])
+        self.assertEqual(self.client.get(transcript_url).json()["bindings"][0]["snapshot"]["answer"]["references"], [])
         self.assertEqual(len(rebuild_agent_run_citation_projection(self.run)), 1)
 
     def test_citation_rechecks_shared_access_when_search_returns_the_attachment_alias(self):

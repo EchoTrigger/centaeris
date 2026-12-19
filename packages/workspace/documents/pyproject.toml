@@ -25,7 +25,7 @@ conflicts = [
 ]
 
 [tool.setuptools]
-py-modules = ["document_processor"]
+py-modules = ["document_processor", "docx_content"]
 
 [build-system]
 requires = ["setuptools==80.9.0"]

@@ -3485,7 +3485,7 @@ class ApiVerticalSliceTests(TransactionTestCase):
                 "displayTarget": "material",
             })])
         def snapshot(run):
-            return {"schema": "workspace.citations.v1", "sessionId": run.session_id,
+            return {"schema": "workspace.citations.v2", "sessionId": run.session_id, "answer": None,
                 "agentRunId": run.id, "throughSequence": 3, "citations": [
                     {"citationId": f"citation:{run.id}", "inputRef": "input", "displayName": "Material",
                      "sourceToolCallId": "same-call", "sourceUrl": f"/api/citations/citation:{run.id}"},
@@ -8388,6 +8388,12 @@ class WorkspaceMaterialTransportTests(WorkspaceAssetFixture, TransactionTestCase
         self.assertEqual(streaming_response_bytes(receipt_preview), canonical)
         self.assertEqual(len(rebuild_agent_run_citation_projection(agent_run)), 1)
         tool_sequence = SessionEvent.objects.get(agent_run=agent_run, payload__type="tool_call").sequence
+        ref = receipt_output["hits"][0]["citationRef"]
+        append_session_records(agent_run, [session_record(agent_run, 3, "assistant_message", {
+            "messageId": f"message:{agent_run.turn_id}:assistant", "status": "done",
+            "modelMarkdown": f"Policy[[cite:{ref}]]", "artifactRefs": [],
+        })])
+        final_sequence = SessionEvent.objects.get(agent_run=agent_run, payload__type="assistant_message").sequence
         binding_url = f"/api/sessions/{self.session.id}/transcript/citations"
         for _ in range(2):  # Reload/reconnect uses the same receipt, never a fabricated ID.
             binding = self.client.get(binding_url, {"sequence": str(tool_sequence)})
@@ -8395,6 +8401,8 @@ class WorkspaceMaterialTransportTests(WorkspaceAssetFixture, TransactionTestCase
             bound = binding.json()["bindings"][0]
             self.assertEqual(bound["sourceToolCallId"], "material-call")
             self.assertEqual(bound["snapshot"]["agentRunId"], agent_run.id)
+            self.assertEqual(bound["snapshot"]["answer"], {"sourceSequence": str(final_sequence),
+                "references": [{"ref": ref, "citationId": receipt_output["citationIds"][0], "number": 1}]})
             self.assertEqual([item["citationId"] for item in bound["snapshot"]["citations"]], receipt_output["citationIds"])
             detail = self.client.get(bound["snapshot"]["citations"][0]["sourceUrl"])
             self.assertEqual(detail.status_code, 200)

@@ -125,6 +125,21 @@ Implicit search uses current authorized owners, generations, content hashes
 and processing specifications. Each delivered hit is rebound to current
 permissions.
 
+**Search segments**
+
+Prose targets 512 UTF-16 units per window. The splitter budgets 430 for new
+text, 80 for overlap and two for separators. It keeps whole sentences, so an
+individual sentence or the last overlapping sentence can exceed the target.
+Markdown headings and Chinese policy divisions start new sections. Pipe tables
+use complete rows. Oversized sentences and rows split at UTF-8 boundaries to
+fit 32 KiB, accounting for JSON escaping and canonical page separators.
+
+BM25 terms and decision-model input include the preceding section headings
+and table header when space permits. The hit returns those source ranges as
+`contextSpans`. Each range carries its own text, kind, byte, line and page
+coordinates. The hit's `content`, locator and evidence digest cover just the
+canonical body. Use `read_material` to cite a preceding range separately.
+
 **BM25 relevance ranking**
 
 Relevance search defaults to BM25. The index and the query use the same
@@ -158,8 +173,10 @@ Run's chat model. The API uses the System One endpoint in the Runtime
 catalog and the credential configured for that Workspace. Without a
 configured route, relevance searches keep BM25 order.
 
-The API sends the query and up to 50 authorized excerpts. Each excerpt
-contains up to 900 UTF-8 bytes of indexed text. The request uses temporary
+The API sends the query and up to 50 complete authorized segments. It packs
+them in BM25 order into requests of at most 96 KiB of serialized JSON and an
+estimated 32,000 input tokens each. The estimate counts one token per non-ASCII
+character and one per four ASCII characters. The request uses temporary
 ordinal references. It omits owner, file, Run and citation metadata. Review the
 provider's data handling terms before enabling it for a Workspace.
 
@@ -176,17 +193,20 @@ before dispatch and again before delivery. Redis reserves the call for
 saved response. A reservation failure or an authorization change stops the
 request. Empty and single-hit pools need no provider call.
 
-The API asks for one score per candidate in a single request with an
-eight-second budget. Higher scores come first. Ties keep BM25 order.
-An unavailable credential, provider failure, timeout or invalid response
-keeps the original BM25 order. The public `score` remains the BM25 value.
+Each candidate receives one score. All batches share one eight-second deadline
+and one reservation. The API rechecks authorization before every batch.
+Higher scores come first. Ties keep BM25 order. If a candidate cannot fit,
+a credential is unavailable, or any request fails, times out or returns an
+invalid response, the API discards all scores and keeps the original BM25
+order. The public `score` remains the BM25 value.
 Use the hit order to read the final ranking.
 
-Each reranked page delivers up to eight hits and up to 900 UTF-8 bytes of canonical
-text per hit. Smaller requested limits still apply. Use `read_material` for
+Each reranked page delivers up to eight complete hits. The 48 KiB tool page
+budget and smaller requested limits can reduce this count. A hit that does
+not fit on the current page starts the next page. Use `read_material` for
 more context. The signed cursor preserves the initial ordering and resumes
 BM25 after the first 50 hits. Continuing a search does not request more
-scores. Each new query from the Agent can incur another request. There is
+scores. Each new query from the Agent can incur additional requests. There is
 no automatic query expansion.
 
 Unprocessed materials are admitted through the existing shared processing tasks
@@ -324,12 +344,21 @@ derives stable citation IDs across restart. Historical citation rows retain
 their complete original evidence while storage readers reconstruct generic
 Core records. Purging the owning Session also deletes its receipts.
 
-Workspace exposes `workspace.citations.v1` snapshots through the run citation
-endpoint. A snapshot includes the run/session identity, `throughSequence` and
-citation summaries. The transcript protocol does not embed that snapshot;
-browser presentation requires a stable transcript-block binding. It must not
-infer trusted citations from answer text. Snapshot and preview access recheck
-current authorization; revoked access does not reveal the resource.
+For new runs, `search_materials` and `read_material` attach a `citationRef`
+to each eligible passage. The reference combines the committed Session call
+sequence with the two-digit position in the tool result. Parallel calls and
+receipt replay preserve the same mapping.
+
+The model marks supporting passages in final prose with `[[cite:S101]]` or
+`[[cite:S101,S202]]`. The API binds each reference to a visible receipt from
+the same run whose tool result committed before the answer. It ignores unknown
+references and code examples. Filenames and URLs never select evidence.
+The `workspace.citations.v2` snapshot separates tool sources from the model's
+selection. Snapshot and preview access recheck current authorization.
+
+Drain active runs before upgrading the material tool catalog. Apply migration
+0080 and release Workspace API, Runtime, and Web together. Existing runs retain
+their source cards without changes to their recorded messages or receipts.
 
 ## Code and verification
 
