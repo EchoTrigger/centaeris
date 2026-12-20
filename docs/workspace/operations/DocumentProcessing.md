@@ -72,3 +72,20 @@ quality on every real document.
 Model reuse is currently process-local. Cross-document warm reuse and the
 historical startup reduction have not been remeasured and must not be claimed
 without a current controlled run.
+
+## Shared library indexes after a processor change
+
+Keep the material scheduler and worker on the same release. Every 30 seconds
+the worker scans up to 100 source objects and queues up to 20 eligible files.
+It rebuilds from the original file when the same content generation and SHA-256
+have an older index but lack one for the active processor. Files with no previous
+index and failed tasks require manual action. Select the files and choose
+**Reindex**. Each request covers up to 1,000 files.
+
+Use `gc_deleted_resources --dry-run` to count eligible replacements. For a live
+shared file, GC waits at least 30 days after the newer index was chunked.
+It verifies the replacement files and search data, and retains old indexes
+pinned by citations, evidence receipts or read snapshots. Queued and running
+workspace runs also defer collection. GC stages retired files transactionally.
+The worker retries storage cleanup after an interruption. Trash retention
+continues to govern deleted files.

@@ -2,6 +2,7 @@
 
 import hashlib
 import io
+import logging
 import json
 import os
 from pathlib import Path
@@ -27,6 +28,7 @@ from .platform_material_commit import ProcessingOutput, commit_processing_output
 from .material_staging import recover_staging
 
 
+logger = logging.getLogger(__name__)
 LEASE_SECONDS = 300
 PROCESS_SECONDS = 1200
 
@@ -148,13 +150,26 @@ class MaterialWorker:
         finally:
             container.remove(force=True, v=True)
 
+    def recover_staged_files(self):
+        eligible = MaterialProcessingTask.objects.filter(
+            executionBackend="platform", materialstagedobject__isnull=False,
+        ).exclude(status="running", leaseExpiresAt__gt=Now())
+        identities = list(eligible.filter(pk__gt=getattr(self, "_staging_after", "")).order_by("pk")
+                          .values_list("pk", flat=True).distinct()[:10])
+        # A damaged storage key must not block unrelated cleanup or lease recovery.
+        for identity in identities:
+            try:
+                with transaction.atomic():
+                    task = eligible.select_for_update(of=("self",), skip_locked=True).filter(pk=identity).first()
+                    if task:
+                        recover_staging(task, discard=True)
+            except (KnowledgeError, OSError) as error:
+                logger.warning("Staged file cleanup failed for %s: %s", identity, getattr(error, "code", type(error).__name__))
+        self._staging_after = identities[-1] if len(identities) == 10 else ""
+
     def cleanup_expired(self):
         self.cleanup_specifications()
-        with transaction.atomic():
-            for task in MaterialProcessingTask.objects.select_for_update(skip_locked=True).filter(
-                executionBackend="platform", materialstagedobject__isnull=False).exclude(
-                status="running", leaseExpiresAt__gt=Now()).order_by("pk")[:10]:
-                recover_staging(task, discard=True)
+        self.recover_staged_files()
         for container in self.client.containers.list(all=True, filters={"label": "workspace.material.namespace=" + self.namespace}):
             labels = container.labels
             identity, epoch = labels.get("workspace.material.task"), labels.get("workspace.material.epoch")

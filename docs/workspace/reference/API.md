@@ -302,6 +302,7 @@ Chat attachments retain the 50-file selection limit.
 | --- | --- | --- |
 | Import files | `POST /api/workspaces/{workspaceId}/sources/{sourceId}/objects/import` | Write |
 | Read index status | `GET /api/workspaces/{workspaceId}/sources/{sourceId}/objects/index` | Read |
+| Index selected files | `POST /api/workspaces/{workspaceId}/sources/{sourceId}/objects/index/retry` | Write |
 | Start or retry indexing | `POST /api/workspaces/{workspaceId}/sources/{sourceId}/objects/{objectId}/index/retry` | Write |
 | Move files to trash | `POST /api/workspaces/{workspaceId}/sources/{sourceId}/objects/trash` | Write |
 | Restore one file | `POST /api/workspaces/{workspaceId}/sources/{sourceId}/objects/{objectId}/restore` | Write |
@@ -368,6 +369,17 @@ A pending, running, or indexed file returns HTTP 409 `source_index_not_failed`.
 An unsupported path extension returns HTTP 404 `source_object_not_found`. If the
 stored filename or content type does not match the path extension, retry returns
 HTTP 409 `source_index_unsupported_type`. Reimport the file to correct its metadata.
+
+For batch indexing, send `{processingSpecDigest, objects}`. Use the digest
+from the index response and 1 to 1,000 unique `{id, sourceVersion}` entries.
+HTTP 202 returns `{acceptedIds, failedIds}`. Each requested ID appears once,
+in request order within its list. Poll the index for completion.
+
+Only current `unindexed` or `failed` files can enter the queue. Stale,
+unavailable, unsupported, active and already indexed files appear in
+`failedIds`. A changed processor or concurrent admission conflict returns
+HTTP 409 `source_index_changed` for the whole batch. Refresh the index
+before retrying. An unavailable processor returns HTTP 503.
 
 ### Workspace presentation
 

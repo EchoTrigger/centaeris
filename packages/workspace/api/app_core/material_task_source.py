@@ -36,23 +36,31 @@ def admit_task(access, request):
     )
 
 
-def enqueue_platform_task(identity, input_identity, size_bytes, specification, spec_digest):
-    """Persist work for an input authorized by the caller at its admission boundary."""
+def platform_task(identity, input_identity, size_bytes, specification, spec_digest):
     payload = {
         "schema": "workspace.material.processing.v1",
         "inputIdentity": input_identity,
         "specDigest": spec_digest,
         "sizeBytes": size_bytes,
     }
+    return MaterialProcessingTask(
+        representationId=identity, executionBackend="platform",
+        processingSpecification=specification, payload=payload,
+    )
+
+
+def enqueue_platform_task(identity, input_identity, size_bytes, specification, spec_digest):
+    """Persist work for an input authorized by the caller at its admission boundary."""
+    candidate = platform_task(identity, input_identity, size_bytes, specification, spec_digest)
     with transaction.atomic():
         task, created = MaterialProcessingTask.objects.get_or_create(
             representationId=identity,
-            defaults={"executionBackend": "platform", "processingSpecification": specification,
-                      "payload": payload},
+            defaults={"executionBackend": candidate.executionBackend, "processingSpecification": specification,
+                      "payload": candidate.payload},
         )
         if task.executionBackend != "platform":
             raise KnowledgeError("material_task_backend_conflict", 409)
-        if task.payload != payload or task.processingSpecification != specification:
+        if task.payload != candidate.payload or task.processingSpecification != specification:
             raise KnowledgeError("material_task_identity_mismatch", 409)
         resolve_task_source(task)
         if created:

@@ -466,9 +466,9 @@ test.each(["read", "write"])("an ordinary member with %s access sees index error
     if (path === endpoint) return { sources: [{ ...source, accessLevel, status: "ready" }] };
     if (path === `${sourceUrl}/objects`) return { objects: [wordObject] };
     if (path === `${sourceUrl}/objects/index`) return { objects: [{ ...wordEntry, state: retried ? "pending" : "failed", errorCode: retried ? null : "material_office_conversion_failed" }], nextCursor: null, processingSpecDigest: "spec" };
-    if (path === `${sourceUrl}/objects/doc/index/retry` && options?.method === "POST") {
+    if (path === `${sourceUrl}/objects/index/retry` && options?.method === "POST") {
       retried = true;
-      return { object: { ...wordEntry, state: "pending" }, processingSpecDigest: "spec" };
+      return { acceptedIds: ["doc"], failedIds: [] };
     }
     throw new Error(`Unexpected request ${path}`);
   });
@@ -478,19 +478,65 @@ test.each(["read", "write"])("an ordinary member with %s access sees index error
   expect(screen.queryByRole("region", { name: "Group access" })).toBeNull();
   expect(request.mock.calls.some(([path]) => path.endsWith("/grants") || path.endsWith("/groups"))).toBe(false);
   expect(screen.queryByRole("button", { name: "Library actions" })).toBeNull();
+  expect(screen.queryByRole("button", { name: "Reindex" })).toBeNull();
+  await user.click(screen.getByRole("checkbox", { name: "Select Policy.docx" }));
   if (accessLevel === "read") {
     expect(screen.queryByRole("button", { name: "Add files" })).toBeNull();
-    expect(screen.queryByRole("button", { name: /Retry indexing/ })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Reindex" })).toBeNull();
     revoked = true;
     await user.click(screen.getByRole("button", { name: "Refresh status" }));
     await screen.findByText(/this library is unavailable/i);
     expect(screen.queryByRole("link", { name: wordPath })).toBeNull();
   } else {
     expect(screen.getByRole("button", { name: "Add files" })).toBeTruthy();
-    await user.click(screen.getByRole("button", { name: `Retry indexing: ${wordPath}` }));
+    await user.click(screen.getByRole("button", { name: "Reindex" }));
     await screen.findByText("Queued");
-    expect(screen.queryByRole("button", { name: /Retry indexing/ })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Reindex" })).toBeNull();
   }
+});
+
+test("Reindex only submits eligible selected versions, checks the receipt and retains failed files", async () => {
+  const user = userEvent.setup();
+  const states = ["unindexed", "failed", "indexed", "running", "pending", "unindexed", "unindexed"];
+  const files = states.map((_, i) => ({ ...wordObject, id: String(i), displayPath: i + ".docx", sha256: i === 5 ? "" : wordObject.sha256 }));
+  const attempts: unknown[] = [];
+  const gate = Promise.withResolvers<void>();
+  request.mockImplementation(async (path, options) => {
+    if (path === endpoint) return { sources: [{ ...source, accessLevel: "write", status: "ready" }] };
+    if (path === sourceUrl + "/objects") return { objects: files };
+    if (path === sourceUrl + "/objects/index") return { processingSpecDigest: "current", nextCursor: null,
+      objects: files.map((item, i) => ({ ...wordEntry, objectId: item.id, state: states[i], sourceVersion: i === 6 ? "stale" : "1" })) };
+    if (path !== sourceUrl + "/objects/index/retry" || options?.method !== "POST") throw new Error(path);
+    attempts.push(JSON.parse(String(options.body)));
+    if (attempts.length === 1) {
+      await gate.promise;
+      states[0] = "pending";
+      return { acceptedIds: ["0"], failedIds: ["1"] };
+    }
+    if (attempts.length === 2) return { acceptedIds: ["unexpected"], failedIds: [] };
+    states[1] = "pending";
+    return { acceptedIds: ["1"], failedIds: [] };
+  });
+  openCatalog("&source=policies", "member");
+  const selectAll = await screen.findByRole("checkbox", { name: "Select all listed items" });
+  expect(screen.queryByRole("button", { name: /index/i })).toBeNull();
+  await user.click(screen.getByRole("checkbox", { name: "Select 2.docx" }));
+  expect(screen.queryByRole("button", { name: "Reindex" })).toBeNull();
+  await user.click(selectAll);
+  const button = screen.getByRole<HTMLButtonElement>("button", { name: "Reindex" });
+  button.focus();
+  await user.keyboard("{Enter}");
+  expect(button.disabled).toBe(true);
+  expect(attempts).toEqual([{ processingSpecDigest: "current", objects: [{ id: "0", sourceVersion: "1" }, { id: "1", sourceVersion: "1" }] }]);
+  await act(async () => gate.resolve());
+  expect(screen.getByRole("alert").textContent).toContain("Failed: 1");
+  expect(screen.getByText("1 item selected")).toBeTruthy();
+  await user.click(await screen.findByRole("button", { name: "Reindex" }));
+  await screen.findByText("Could not start indexing. Try again.");
+  expect(screen.getByRole("checkbox", { name: "Select 1.docx", checked: true })).toBeTruthy();
+  await user.click(await screen.findByRole("button", { name: "Reindex" }));
+  await waitFor(() => expect(screen.queryByRole("group", { name: "Selected file actions" })).toBeNull());
+  expect(attempts.slice(1)).toEqual(Array(2).fill({ processingSpecDigest: "current", objects: [{ id: "1", sourceVersion: "1" }] }));
 });
 
 test("renames a library and moves it to Recently deleted only after confirmation and acknowledgement", async () => {

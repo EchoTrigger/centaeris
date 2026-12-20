@@ -28,9 +28,11 @@ from app_core.source_material_ingestion import (
     MAX_SOURCE_IMPORT_FILES,
     document_specification,
     import_source_objects,
+    lock_source_index_batch,
     lock_source_index_task,
     restore_source_index,
     retry_source_index,
+    retry_source_index_batch,
     source_import_parts,
     source_index_objects,
     source_index_page,
@@ -110,15 +112,30 @@ class SourceFileSelection(StrictSchema):
     source_version: str = Field(min_length=1, max_length=160)
 
 
-class TrashSourceFilesRequest(StrictSchema):
+class SourceFileBatch(StrictSchema):
     objects: list[SourceFileSelection] = Field(min_length=1, max_length=1000)
 
     @field_validator("objects")
     @classmethod
     def unique_objects(cls, objects):
+        if any("\0" in item.id or "\0" in item.source_version for item in objects):
+            raise ValueError("invalid_source_object")
         if len({item.id for item in objects}) != len(objects):
             raise ValueError("duplicate_source_object")
         return objects
+
+
+class TrashSourceFilesRequest(SourceFileBatch):
+    pass
+
+
+class RetrySourceFilesRequest(SourceFileBatch):
+    processing_spec_digest: str = Field(pattern=r"^sha256:[0-9a-f]{64}$")
+
+
+class RetrySourceFilesResponse(StrictSchema):
+    accepted_ids: list[str]
+    failed_ids: list[str]
 
 
 class TrashSourceFilesResponse(StrictSchema):
@@ -629,6 +646,35 @@ def list_source_object_index(request, workspace_id: str, source_id: str, cursor:
         **source_index_page(objects, specification, cursor),
         "processingSpecDigest": specification.pk if specification is not None else None,
     }
+
+
+@router.post(
+    "/workspaces/{workspace_id}/sources/{source_id}/objects/index/retry",
+    auth=session_auth,
+    response={202: RetrySourceFilesResponse} | COMMON_ERROR_RESPONSES,
+)
+def retry_source_files(request, workspace_id: str, source_id: str, payload: RetrySourceFilesRequest):
+    selected = _source_for_access(request.user, workspace_id, source_id, "write")
+    if selected is None:
+        return Status(404, {"error": "source_not_found"})
+    _, source = selected
+    if source.status == "deleted":
+        return Status(410, {"error": "source_deleted"})
+    versions = {entry.id: entry.source_version for entry in payload.objects}
+    try:
+        with transaction.atomic():
+            tasks = lock_source_index_batch(source, versions, payload.processing_spec_digest)
+            locked = _locked_source_for_access(request.user, workspace_id, source_id, "write")
+            if locked is None:
+                return Status(404, {"error": "source_not_found"})
+            _, source = locked
+            if source.status == "deleted":
+                return Status(410, {"error": "source_deleted"})
+            accepted = retry_source_index_batch(source, versions, payload.processing_spec_digest, tasks)
+    except KnowledgeError as error:
+        return Status(error.status, {"error": error.code})
+    return Status(202, {"acceptedIds": [pk for pk in versions if pk in accepted],
+                        "failedIds": [pk for pk in versions if pk not in accepted]})
 
 
 @router.post(

@@ -11,6 +11,7 @@ from app_core.deleted_resource_gc import (
 )
 from app_core.presentation_changes import drain_pending_changes
 from app_core.models import PresentationChangeOutbox
+from app_core.superseded_index_gc import collect_superseded_indexes
 from app_core.trash_retention import trash_cutoff
 from app_core.workspace_snapshot_gc import collect_workspace_snapshot_gc
 from app_core.note_history import collect_note_history_gc
@@ -42,6 +43,7 @@ class Command(BaseCommand):
             ("Note history GC", lambda: self.note_history(dry_run)),
             ("Retired Session storage GC", lambda: self.retired(dry_run)),
             ("Deleted resource GC", lambda: self.deleted(cutoff, dry_run)),
+            ("Superseded indexes", lambda: self.indexes(dry_run)),
             ("Abandoned Word imports", lambda: self.word_uploads(cutoff, dry_run)),
             ("Workspace snapshot GC", lambda: self.snapshots(cutoff, dry_run)),
             ("Presentation invalidation relay", lambda: self.presentation(dry_run)),
@@ -59,6 +61,12 @@ class Command(BaseCommand):
                     failures.append(f"{label} failed for {count} resources")
         if failures:
             raise CommandError("; ".join(failures))
+
+    def indexes(self, dry_run):
+        count, failures = collect_superseded_indexes(dry_run)
+        action = "Would retire" if dry_run else "Retired"
+        self.stdout.write(f"{action} {count} superseded shared indexes, {failures} failed")
+        return failures
 
     def agent_run_api(self, dry_run):
         report = collect_agent_run_api_cleanup(dry_run)

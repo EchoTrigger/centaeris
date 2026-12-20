@@ -1,7 +1,7 @@
 import { useEffect, useId, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { Link } from "react-router";
-import { Download, Minus, Trash2, Upload } from "lucide-react";
+import { Download, ListRestart, Minus, RefreshCw, Trash2, Upload } from "lucide-react";
 import { apiJson, apiUrl, jsonOptions } from "../api";
 import { useTranslation } from "../i18n";
 import { SpaceBreadcrumb } from "./SpaceBreadcrumb";
@@ -13,7 +13,7 @@ import "./spaceSourceFiles.css";
 
 const POLL_INTERVAL_MS = 2_000;
 const POLL_WINDOW_MS = 120_000;
-const TRASH_BATCH_SIZE = 1_000;
+const FILE_BATCH_SIZE = 1_000;
 
 function versionedIndexRow(index, item) {
   const row = index?.byObject.get(item.id);
@@ -83,26 +83,18 @@ function useSourceDetail(workspaceEndpoint, endpoint, sourceId) {
   return { view, refreshing: view.version !== version, refresh, applyRename };
 }
 
-function SourceFileRow({ item, index, canWrite, refreshing, indexReadFailed, endpoint, sourceUrl, onChange, checked, onToggle, deleting }) {
+function SourceFileRow({ item, index, refreshing, indexReadFailed, sourceUrl, checked, onToggle, disabled }) {
   const { t } = useTranslation();
-  const { pending, error, mutate } = useSourceMutation();
   const documentReady = isSourceDocument(item) && item.status === "ready";
   const row = !refreshing && !indexReadFailed && documentReady ? versionedIndexRow(index, item) : undefined;
   const path = item.displayPath || item.displayName;
   const documentState = row?.state || (indexReadFailed && !refreshing ? "unavailable" : "checking");
   const status = documentReady ? documentState : item.status;
-  const canRetry = canWrite && index?.processingSpecDigest && (row?.state === "failed" || row?.state === "unindexed") && canIndexSourceDocument(item);
-  const retryLabel = t(row?.state === "unindexed" ? "space.sourceIndexStart" : "space.sourceIndexRetry");
-
-  async function retry() {
-    const result = await mutate(signal => apiJson(`${endpoint}/objects/${encodeURIComponent(item.id)}/index/retry`, { method: "POST", signal }));
-    if (result) onChange();
-  }
 
   return <div className="catalogTableRow spaceSourceFile" role="row">
     <span role="cell">{item.objectType === "file" ? <>
       <label className="librarySelect">
-        <input type="checkbox" checked={checked} disabled={deleting} onChange={() => onToggle(item)} />
+        <input type="checkbox" checked={checked} disabled={disabled} onChange={() => onToggle(item)} />
         <span className="srOnly">{t("libraryRoute.select")} {path}</span>
       </label>
       <Link to={`${sourceUrl}&object=${encodeURIComponent(item.id)}`}>{path}</Link>
@@ -112,8 +104,6 @@ function SourceFileRow({ item, index, canWrite, refreshing, indexReadFailed, end
         {t(documentReady ? `space.index.${status}` : `space.status.${status}`, { defaultValue: item.status })}
       </span>
       {row?.state === "failed" && row.errorCode && <small>{t(`space.indexError.${row.errorCode}`, { defaultValue: t("space.indexError.generic") })}</small>}
-      {canRetry && <button className="workspacePageSecondaryButton" type="button" disabled={pending || deleting} aria-label={`${retryLabel}: ${path}`} onClick={retry}>{retryLabel}</button>}
-      {error && <small className="spaceSourceError" role="alert">{t(error.status === 409 ? "space.sourceIndexRetryChanged" : "space.sourceIndexRetryFailed")}</small>}
     </span>
   </div>;
 }
@@ -134,9 +124,14 @@ function SourceFiles({ objects, index, canWrite, refreshing, indexReadFailed, en
   const { pending, mutate, error, clearError } = useSourceMutation();
   const [selection, setSelection] = useState(() => new Map());
   const [partial, setPartial] = useState(null);
+  const [action, setAction] = useState(null);
   const files = objects.filter(item => item.objectType === "file");
   const isSelected = item => selection.has(item.id) && selection.get(item.id) === item.sourceVersion;
   const selected = files.filter(isSelected);
+  const indexable = canWrite && index?.processingSpecDigest && !refreshing && !indexReadFailed ? selected.filter(item => {
+    const state = versionedIndexRow(index, item)?.state;
+    return (state === "failed" || state === "unindexed") && item.status === "ready" && isSourceDocument(item) && canIndexSourceDocument(item);
+  }) : [];
   const all = files.length > 0 && selected.length === files.length;
   const busy = pending || refreshing;
 
@@ -153,23 +148,31 @@ function SourceFiles({ objects, index, canWrite, refreshing, indexReadFailed, en
     select(next);
   }
 
-  async function remove() {
-    if (!canWrite || busy || !selected.length) return;
+  async function applyToSelection(operation) {
+    const reindex = operation === "reindex";
+    const targets = reindex ? indexable : selected;
+    if (!canWrite || busy || !targets.length) return;
+    setAction(operation);
     setPartial(null);
     const result = await mutate(async signal => {
-      const remaining = new Map(selected.map(item => [item.id, item.sourceVersion]));
-      for (let start = 0; start < selected.length; start += TRASH_BATCH_SIZE) {
-        const batch = selected.slice(start, start + TRASH_BATCH_SIZE).map(({ id, sourceVersion }) => ({ id, sourceVersion }));
-        const { deletedIds, failedIds } = await apiJson(`${endpoint}/objects/trash`, { ...jsonOptions("POST", { objects: batch }), signal });
-        if (!Array.isArray(deletedIds) || !Array.isArray(failedIds)) throw new Error("source_trash_receipt_invalid");
-        const acknowledged = new Set([...deletedIds, ...failedIds]);
-        if (deletedIds.length + failedIds.length !== batch.length || batch.some(item => !acknowledged.has(item.id))) {
-          throw new Error("source_trash_receipt_invalid");
+      const remaining = new Map(targets.map(item => [item.id, item.sourceVersion]));
+      for (let start = 0; start < targets.length; start += FILE_BATCH_SIZE) {
+        const batch = targets.slice(start, start + FILE_BATCH_SIZE).map(({ id, sourceVersion }) => ({ id, sourceVersion }));
+        const path = reindex ? "index/retry" : "trash";
+        const body = reindex ? { objects: batch, processingSpecDigest: index.processingSpecDigest } : { objects: batch };
+        const receipt = await apiJson(`${endpoint}/objects/${path}`, { ...jsonOptions("POST", body), signal });
+        const succeeded = reindex ? receipt.acceptedIds : receipt.deletedIds;
+        const failed = receipt.failedIds;
+        if (!Array.isArray(succeeded) || !Array.isArray(failed)) throw new Error("source_batch_receipt_invalid");
+        const acknowledged = new Set([...succeeded, ...failed]);
+        if (succeeded.length + failed.length !== batch.length || batch.some(item => !acknowledged.has(item.id))) {
+          throw new Error("source_batch_receipt_invalid");
         }
-        for (const id of deletedIds) remaining.delete(id);
-        if (!signal.aborted) setSelection(new Map(remaining));
+        for (const id of succeeded) remaining.delete(id);
+        if (signal.aborted) return;
+        setSelection(new Map(remaining));
       }
-      return { value1: selected.length - remaining.size, value2: remaining.size };
+      return { value1: targets.length - remaining.size, value2: remaining.size };
     });
     if (result?.value2) setPartial(result);
     refresh();
@@ -181,12 +184,15 @@ function SourceFiles({ objects, index, canWrite, refreshing, indexReadFailed, en
       {selected.length > 0 && <div className="librarySelectionBar" role="group" aria-label={t("libraryRoute.selectedFileActions")}>
         <span aria-live="polite">{t("library.selected", { count: selected.length })}</span>
         <button type="button" disabled={busy} onClick={() => downloadFiles(selected)}><Download aria-hidden="true" /><span>{t("workspaceContextPanel.download")}</span></button>
-        {canWrite && <button type="button" className="danger" disabled={busy} onClick={remove}><Trash2 aria-hidden="true" /><span>{t("agentRoute.moveToTrash")}</span></button>}
+        {indexable.length > 0 && <button type="button" disabled={busy} title={t("space.sourceReindex")} onClick={() => void applyToSelection("reindex")}><ListRestart aria-hidden="true" /><span>{t("space.sourceReindex")}</span></button>}
+        {canWrite && <button type="button" className="danger" disabled={busy} onClick={() => void applyToSelection("trash")}><Trash2 aria-hidden="true" /><span>{t("agentRoute.moveToTrash")}</span></button>}
       </div>}
-      <button className="workspacePageSecondaryButton" type="button" disabled={busy} onClick={refresh}>{t("space.sourceRefresh")}</button>
+      <button className="workspacePageSecondaryButton spaceSourceRefresh" type="button" title={t("space.sourceRefresh")} disabled={busy} onClick={refresh}><RefreshCw aria-hidden="true" /><span>{t("space.sourceRefresh")}</span></button>
     </header>
-    {error && <p className="spaceSourceFeedback" role="alert">{t("libraryObjectRoute.unableToMoveThisItemToTrash")}</p>}
-    {partial && <p className="spaceSourceFeedback" role="alert">{t("libraryRoute.valueItemsMovedToTrashValueFailedPleaseTry", partial)}</p>}
+    {error && <p className="spaceSourceFeedback" role="alert">{t(action === "reindex"
+      ? (error.status === 409 ? "space.sourceIndexRetryChanged" : "space.sourceIndexRetryFailed")
+      : "libraryObjectRoute.unableToMoveThisItemToTrash")}</p>}
+    {partial && <p className="spaceSourceFeedback" role="alert">{t(action === "reindex" ? "space.sourceReindexPartial" : "libraryRoute.valueItemsMovedToTrashValueFailedPleaseTry", partial)}</p>}
     {canWrite && index?.processingSpecDigest === null && objects.some(isSourceDocument) && <p className="catalogDescription">{t("space.importProcessorUnavailable")}</p>}
     {objects.length === 0 ? <p className="catalogDescription">{t("space.sourceNoFiles")}</p> :
       <div className={`catalogTable libraryList${selected.length ? " hasSelection" : ""}`} role="table" aria-label={t("space.sourceFiles")} aria-busy={busy}>
@@ -201,9 +207,9 @@ function SourceFiles({ objects, index, canWrite, refreshing, indexReadFailed, en
           </span>
           <span role="columnheader">{t("work.status")}</span>
         </div>
-        {objects.map(item => <SourceFileRow key={`${item.id}/${item.sourceVersion}`} item={item} index={index} canWrite={canWrite} refreshing={refreshing}
-          indexReadFailed={indexReadFailed} endpoint={endpoint} sourceUrl={sourceUrl} onChange={refresh} checked={isSelected(item)}
-          onToggle={toggle} deleting={pending} />)}
+        {objects.map(item => <SourceFileRow key={`${item.id}/${item.sourceVersion}`} item={item} index={index} refreshing={refreshing}
+          indexReadFailed={indexReadFailed} sourceUrl={sourceUrl} checked={isSelected(item)}
+          onToggle={toggle} disabled={pending} />)}
       </div>}
   </section>;
 }
