@@ -183,7 +183,8 @@ test("workspace settings replace the work navigation and return to the same draf
   vi.stubGlobal("fetch", async (url: string) => {
     if (url.endsWith("/archived-sessions")) return Response.json({ sessions: [{ id: "archived", title: "Archived conversation" }] });
     if (new URL(url, window.location.origin).pathname === "/api/workspaces/research/trash") return Response.json({
-      items: [{ id: "deleted", kind: "library", title: "Deleted file" }], hasMore: false, nextCursor: null,
+      items: [{ id: "deleted", kind: "library", title: "Deleted file", deletedAt: new Date().toISOString() }],
+      hasMore: false, nextCursor: null,
       filterOptions: { locations: [], deletedBy: [] },
     });
     if (url.endsWith("/session-projects")) return Response.json({ projects: [] });
