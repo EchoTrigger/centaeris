@@ -247,12 +247,14 @@ test("shared controls retain Web composer proportions, floating menus, draft and
         await waitFor(() => evaluate("Boolean(document.querySelector('[role=dialog]'))"), "confirmation");
         await frame();
         const dialog = await evaluate(`(() => {
-          const bounds = document.querySelector('[role=dialog]').getBoundingClientRect();
+          const panel = document.querySelector('[role=dialog]');
+          const bounds = panel.getBoundingClientRect();
           return { visible: bounds.width > 0 && bounds.height > 0,
             centered: Math.abs(bounds.left + bounds.width / 2 - innerWidth / 2) <= 1,
-            contained: bounds.left >= 0 && bounds.right <= innerWidth };
+            contained: bounds.left >= 0 && bounds.right <= innerWidth && panel.scrollWidth <= panel.clientWidth,
+            named: panel.querySelector("h2").textContent.includes("a".repeat(64) + "@example.test") };
         })()`);
-        assert.deepEqual(dialog, { visible: true, centered: true, contained: true });
+        assert.deepEqual(dialog, { visible: true, centered: true, contained: true, named: true });
         await press("Escape");
         await waitFor(() => evaluate("!document.querySelector('[role=dialog]')"), "confirmation dismissal");
         if (!scenario.floating) {

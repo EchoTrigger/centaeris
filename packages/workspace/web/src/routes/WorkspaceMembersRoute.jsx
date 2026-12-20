@@ -354,9 +354,9 @@ export default function WorkspaceMembersRoute({ embedded = false } = {}) {
       </form>
     </WorkspaceDialog> : null}
 
-    <ConfirmDialog open={Boolean(removeTarget)} title={t("workspaceMembersRoute.removeMember")} message={removeTarget ? t("workspaceMembersRoute.removeValueTheirMembershipAndCustomGroupMembershipsWill", { value1: removeTarget.email }) : ""} error={dialogError} busy={removeBusy} onCancel={() => setRemoveTarget(null)} onConfirm={() => void removeMember()} />
-    <ConfirmDialog open={Boolean(reissueTarget)} title={t("workspaceMembersRoute.reissueInvitation")} message={reissueTarget ? t("workspaceMembersRoute.issueANewLinkForValueTheOldLink", { value1: reissueTarget.email }) : ""} error={dialogError} busy={inviteBusy} onCancel={() => setReissueTarget(null)} onConfirm={() => void issueInvitation(reissueTarget.email, reissueTarget.role)} />
-    <ConfirmDialog open={Boolean(revokeTarget)} title={t("workspaceMembersRoute.revokeInvitation")} message={revokeTarget ? t("workspaceMembersRoute.revokeTheInvitationForValueTheExistingLinkWill", { value1: revokeTarget.email }) : ""} error={dialogError} busy={revokeBusy} onCancel={() => setRevokeTarget(null)} onConfirm={() => void revokeInvitation()} />
+    <ConfirmDialog open={Boolean(removeTarget)} title={t("workspaceMembersRoute.removeMemberTitle", { email: removeTarget?.email })} message={t("workspaceMembersRoute.removeMemberHint")} error={dialogError} busy={removeBusy} onCancel={() => setRemoveTarget(null)} onConfirm={() => void removeMember()} />
+    <ConfirmDialog open={Boolean(reissueTarget)} title={t("workspaceMembersRoute.reissueInvitation", { email: reissueTarget?.email })} message={t("workspaceMembersRoute.reissueHint")} error={dialogError} busy={inviteBusy} onCancel={() => setReissueTarget(null)} onConfirm={() => void issueInvitation(reissueTarget.email, reissueTarget.role)} />
+    <ConfirmDialog open={Boolean(revokeTarget)} title={t("workspaceMembersRoute.revokeInvitation", { email: revokeTarget?.email })} message={t("workspaceMembersRoute.revokeHint")} error={dialogError} busy={revokeBusy} onCancel={() => setRevokeTarget(null)} onConfirm={() => void revokeInvitation()} />
   </>;
   return embedded ? content : <ShellPage>{content}</ShellPage>;
 }

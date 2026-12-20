@@ -76,7 +76,7 @@ test("readers select by keyboard and download only files without enabling deleti
     first.focus();
     await user.keyboard(" ");
     expect(screen.getByText("1 item selected")).toBeTruthy();
-    expect(screen.queryByRole("button", { name: "Move to trash" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Move to Recently deleted" })).toBeNull();
     await user.tab();
     expect(document.activeElement).toBe(screen.getByRole("link", { name: wordPath }));
     await user.click(screen.getByRole("checkbox", { name: "Select Folder/Appendix.docx" }));
@@ -94,14 +94,14 @@ test("a refresh removes replaced versions from the selection and withdraws write
   const state = { accessLevel: "write", objects: [wordObject, secondFile] };
   openFiles(state);
   await user.click(await screen.findByRole("checkbox", { name: "Select all listed items" }));
-  expect(screen.getByRole("button", { name: "Move to trash" })).toBeTruthy();
+  expect(screen.getByRole("button", { name: "Move to Recently deleted" })).toBeTruthy();
   state.accessLevel = "read";
   state.objects = [{ ...wordObject, sourceVersion: "2" }, secondFile];
   await user.click(screen.getByRole("button", { name: "Refresh status" }));
   await screen.findByText("1 item selected");
   expect(screen.getByRole("checkbox", { name: "Select Policy.docx", checked: false })).toBeTruthy();
   expect(screen.getByRole("checkbox", { name: "Select Folder/Appendix.docx", checked: true })).toBeTruthy();
-  expect(screen.queryByRole("button", { name: "Move to trash" })).toBeNull();
+  expect(screen.queryByRole("button", { name: "Move to Recently deleted" })).toBeNull();
   expect(screen.getByRole("button", { name: "Download" })).toBeTruthy();
 });
 
@@ -123,7 +123,7 @@ test("partial deletion keeps failed versions selected and retries just those fil
     return { deletedIds: ["doc-2"], failedIds: [] };
   });
   await user.click(await screen.findByRole("checkbox", { name: "Select all listed items" }));
-  const move = () => screen.getByRole<HTMLButtonElement>("button", { name: "Move to trash" });
+  const move = () => screen.getByRole<HTMLButtonElement>("button", { name: "Move to Recently deleted" });
   await user.click(move());
   expect(move().disabled).toBe(true);
   expect(screen.getByRole<HTMLInputElement>("checkbox", { name: "Select Policy.docx" }).disabled).toBe(true);
@@ -134,7 +134,7 @@ test("partial deletion keeps failed versions selected and retries just those fil
   expect(screen.queryByRole("link", { name: wordPath })).toBeNull();
   expect(screen.getByRole("checkbox", { name: "Select Folder/Appendix.docx", checked: true })).toBeTruthy();
   await user.click(move());
-  await screen.findByText("Unable to move this item to trash.");
+  await screen.findByText("Unable to move this item to Recently deleted.");
   await user.click(move());
   await waitFor(() => expect(screen.queryByRole("checkbox")).toBeNull());
   expect(screen.queryByRole("alert")).toBeNull();
@@ -152,10 +152,10 @@ test("a controller can retry a single file when the receipt does not acknowledge
     return { deletedIds: ["doc"], failedIds: [] };
   });
   await user.click(await screen.findByRole("checkbox", { name: "Select Policy.docx" }));
-  await user.click(screen.getByRole("button", { name: "Move to trash" }));
-  await screen.findByText("Unable to move this item to trash.");
+  await user.click(screen.getByRole("button", { name: "Move to Recently deleted" }));
+  await screen.findByText("Unable to move this item to Recently deleted.");
   expect(screen.getByRole("checkbox", { name: "Select Policy.docx", checked: true })).toBeTruthy();
-  await user.click(screen.getByRole("button", { name: "Move to trash" }));
+  await user.click(screen.getByRole("button", { name: "Move to Recently deleted" }));
   await screen.findByText("No files in this library yet.");
   expect(attempts).toEqual([[{ id: "doc", sourceVersion: "1" }], [{ id: "doc", sourceVersion: "1" }]]);
 });
@@ -176,7 +176,7 @@ test.each([1_000, 1_001])("a controller can trash %i selected files in batches o
   fireEvent.click(screen.getByLabelText("Select all listed items"));
   expect(screen.getByText(i18n.t("library.selected", { count }))).toBeTruthy();
   await act(async () => {
-    fireEvent.click(screen.getByText("Move to trash"));
+    fireEvent.click(screen.getByText("Move to Recently deleted"));
   });
   expect(screen.getByText("No files in this library yet.")).toBeTruthy();
   expect(attempts.map(items => items.length)).toEqual(count === 1_000 ? [1_000] : [1_000, 1]);
@@ -538,7 +538,8 @@ test("renames a library and moves it to Recently deleted only after confirmation
   expect(deleteAttempts).toBe(0);
   await waitFor(() => expect(document.activeElement).toBe(actions));
   const confirmation = await choose("Move to Recently deleted");
-  expect(within(confirmation).getByText(/answer text is kept/i)).toBeTruthy();
+  expect(within(confirmation).getByRole("heading", { name: "Move Policies 2027 to Recently deleted?" })).toBeTruthy();
+  expect(within(confirmation).getByText(/Past answers stay.*links to originals.*30 days/)).toBeTruthy();
   const confirm = within(confirmation).getByRole("button", { name: "Confirm" });
   await user.click(confirm);
   await within(confirmation).findByRole("alert");

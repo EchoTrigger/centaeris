@@ -50,7 +50,7 @@ function Fixture() {
         modelGroups={[{ provider: "synthetic", label: "Synthetic provider", models }]} modelId={modelId}
         onModelIdChange={value => { choices.push(value); setModelId(value); }} onCancelActiveAgentRun={() => setRunning(false)} />
     </div></section></main>
-    <ConfirmDialog open={confirm} title="Confirm action" message="Synthetic confirmation" onCancel={() => setConfirm(false)} onConfirm={() => setConfirm(false)} />
+    <ConfirmDialog open={confirm} title={i18n.t("workspaceMembersRoute.removeMemberTitle", { email: "a".repeat(64) + "@example.test" })} message={i18n.t("workspaceMembersRoute.removeMemberHint")} onCancel={() => setConfirm(false)} onConfirm={() => setConfirm(false)} />
   </FrontendProvider>;
 }
 createRoot(document.getElementById("fixture")!).render(<Fixture />);

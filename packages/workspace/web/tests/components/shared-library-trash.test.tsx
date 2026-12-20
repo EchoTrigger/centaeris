@@ -97,7 +97,7 @@ test("one searchable list shows both kinds with the original row actions and fil
   await waitFor(() => expect(list.queryByText(guide.title)).toBeNull());
   await user.selectOptions(list.getByRole("combobox", { name: "Original location" }), "All");
   await list.findByText(guide.title);
-  await user.type(list.getByRole("textbox", { name: "Search trash" }), " Field ");
+  await user.type(list.getByRole("textbox", { name: "Search Recently deleted" }), " Field ");
   await waitFor(() => expect(queries).toContain("?query=Field"));
   expect(await list.findByText(guide.title)).toBeTruthy();
   expect(list.queryByText(file.title)).toBeNull();
@@ -149,7 +149,7 @@ test("restoring a shared library keeps failed rows and fences out a stale search
   await screen.findByRole("alert");
   expect(screen.getByText(guide.title)).toBeTruthy();
   await user.click(recover);
-  await user.type(screen.getByRole("textbox", { name: "Search trash" }), "Field");
+  await user.type(screen.getByRole("textbox", { name: "Search Recently deleted" }), "Field");
   await waitFor(() => expect(searchStarted).toBe(true));
   await act(async () => restore.resolve(Response.json({ source: { id: guide.id, workspaceId: "research", name: guide.title, status: "ready" } })));
   await act(async () => search.resolve(page([guide, file])));
@@ -234,6 +234,7 @@ test("permanent deletion uses original row controls, confirms, and retains unrel
   archive();
   await user.click(await screen.findByRole("button", { name: "Permanently delete Field guide" }));
   const dialog = within(await screen.findByRole("dialog", { name: "Permanently delete Field guide?" }));
+  expect(dialog.getByText("All files in this library will also be deleted.")).toBeTruthy();
   expect(attempts).toBe(0);
   const confirm = dialog.getByRole("button", { name: "Confirm" });
   await user.click(confirm);
@@ -265,7 +266,7 @@ test("Delete all freezes matching purgeable items across pages and retries just 
   });
   archive();
   await screen.findByText(file.title);
-  await user.type(screen.getByRole("textbox", { name: "Search trash" }), "field");
+  await user.type(screen.getByRole("textbox", { name: "Search Recently deleted" }), "field");
   const all = screen.getByRole("button", { name: "Delete all" });
   expect(all.hasAttribute("disabled")).toBe(true);
   await screen.findByText(guide.title);
@@ -273,7 +274,7 @@ test("Delete all freezes matching purgeable items across pages and retries just 
   await user.click(await screen.findByRole("button", { name: "Delete all" }));
   const dialog = await screen.findByRole("dialog", { name: "Permanently delete 2 items?" });
   expect(requests).toHaveLength(0);
-  expect(within(dialog).getByText(/all files/)).toBeTruthy();
+  expect(within(dialog).getByText(/all files/i)).toBeTruthy();
   await user.click(within(dialog).getByRole("button", { name: "Confirm" }));
   await screen.findByText("1 item selected");
   const ref = { kind: "sourceObject", id: shared.id, sourceId: shared.sourceId, deletionGeneration: 3 };

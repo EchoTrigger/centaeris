@@ -78,7 +78,7 @@ svg { width: 16px; height: 16px; stroke-width: 1.9; }
 
 .themeConfirmBackdrop { position: fixed; z-index: 200; inset: 0; display: grid; place-items: center; padding: 18px; background: var(--scrim); }
 .themeConfirmDialog { width: min(390px, 100%); padding: 18px; border: 1px solid var(--outline); border-radius: 10px; background:var(--surface-raised); box-shadow:var(--workspace-floating-shadow); }
-.themeConfirmDialog h2 { margin: 0; color: var(--text); font-size: 16px; font-weight: 500; line-height: 24px; }
+.themeConfirmDialog h2 { margin: 0; overflow-wrap: anywhere; color: var(--text); font-size: 16px; font-weight: 500; line-height: 24px; }
 .themeConfirmDialog p { margin: 8px 0 20px; color: var(--muted); font-size: 13px; line-height: 20px; }
 .themeConfirmDialog p.dialogError { color: var(--error); overflow-wrap: anywhere; }
 .themeConfirmDialog footer { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; }
