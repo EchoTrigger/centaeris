@@ -325,8 +325,8 @@ export function DeveloperCredentials({ workspaceId }) {
             aria-label={t("developer.deleteNamed", { name: item.name })} onClick={() => setPendingDelete(item)}>{t("developer.delete")}</button>
         </div>
       </li>)}</ul>}
-    <ConfirmDialog popupClassName="developerCredentialConfirm" open={Boolean(pendingDelete)} title={t("developer.deleteNamed", { name: pendingDelete?.name })}
-      message={t("developer.deleteHint")} confirmLabel={t("developer.delete")} busy={busy}
+    <ConfirmDialog popupClassName="developerCredentialConfirm" open={Boolean(pendingDelete)} title={t("developer.deleteTitle", { name: pendingDelete?.name })}
+      message={t("developer.deleteHint")} busy={busy}
       onCancel={() => setPendingDelete(null)} onConfirm={() => void remove()} />
   </section>;
 }

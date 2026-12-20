@@ -1,10 +1,11 @@
-from app_core.issue_access import visible_issues
 """Caller-private results from an Issue's linked interactive Session."""
 from datetime import UTC, datetime
 from uuid import UUID
 
 from ninja import Router, Status
 
+from app_core.answer_citations import plain_answer
+from app_core.issue_access import visible_issues
 from app_core.models import AgentRun, Artifact, Issue, IssueExecution, SessionEvent
 from app_core.workspace_access import workspace_membership_for
 from .issues import _pagination
@@ -78,9 +79,9 @@ def read_issue_execution(request, workspace_id: str, issue_id: str, execution_id
         wire = event.payload
         body = wire["payload"]
         if wire["type"] == "assistant_message":
-            summaries[event.agent_run_id] = body["modelMarkdown"]
+            summaries[event.agent_run_id] = plain_answer(body["modelMarkdown"])
         elif body.get("stage") == "model_process_summary":
-            text = body["message"]
+            text = plain_answer(body["message"])
             activity.setdefault(event.agent_run_id, []).append({
                 "id": event.eventId, "type": "model_process_summary", "text": text[:TEXT_LIMIT],
                 "textTruncated": len(text) > TEXT_LIMIT,

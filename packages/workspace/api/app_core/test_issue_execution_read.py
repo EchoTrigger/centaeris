@@ -37,8 +37,8 @@ class IssueExecutionReadTests(SessionRecordFixture, TestCase):
             {"stage": "model_process_summary", "message": "superseded progress"})
         SessionEvent.objects.filter(pk__in=[stale.pk, old_stage.pk]).update(projects_to_agent_run_stream=False)
         self.commit(self.run, "phase_event", {"stage": "reasoning", "message": "private reasoning"})
-        phase = self.commit(self.run, "phase_event", {"stage": "model_process_summary", "message": "visible progress"})
-        self.commit(self.run, "assistant_message", {"modelMarkdown": "x" * 4001})
+        phase = self.commit(self.run, "phase_event", {"stage": "model_process_summary", "message": "visible progress[[cite:S101]]"})
+        self.commit(self.run, "assistant_message", {"modelMarkdown": "x" * 3999 + "[[cite:S101]]xx"})
         response = self.client.get(self.url)
         self.assertEqual(response.status_code, 200, response.content)
         row = response.json()["runs"][0]

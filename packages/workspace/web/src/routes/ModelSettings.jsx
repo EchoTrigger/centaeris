@@ -519,11 +519,11 @@ export default function ModelSettings({ workspace, onModelsChanged }) {
     </section>
     <ConfirmDialog
       open={Boolean(confirmAction)}
-      title={confirmAction === "provider" ? (selectedProvider?.templateId ? t("modelSettings.disconnectProvider") : t("modelSettings.removeProvider")) : t("modelSettings.removeModel")}
-      message={error || (confirmAction === "provider"
-        ? t("modelSettings.valueAndItsModelsWillNoLongerBeAvailable", { value1: selectedProviderForm?.displayName || selectedProvider?.displayName || t("modelSettings.provider") })
-        : t("modelSettings.removeValue", { value1: selectedModelForm?.modelName || t("appRoute.models") }))}
-      confirmLabel={selectedProvider?.templateId ? t("modelSettings.disconnect") : t("globalPluginSettings.remove")}
+      title={confirmAction === "provider"
+        ? t(selectedProvider?.templateId ? "modelSettings.disconnectProvider" : "modelSettings.removeProvider", { name: selectedProviderForm?.displayName || selectedProvider?.displayName })
+        : t("modelSettings.removeModel", { name: selectedModelForm?.displayName.trim() || selectedModelForm?.modelName.trim() || t("interface.newModel") })}
+      message={confirmAction === "provider" ? t("modelSettings.providerRemovalHint") : undefined}
+      error={error}
       cancelLabel={t("agentRunRow.cancel")}
       busy={busyAction === "remove-provider" || busyAction === "remove-model"}
       onCancel={() => setConfirmAction("")}

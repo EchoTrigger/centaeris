@@ -8,12 +8,13 @@ import { SpaceBreadcrumb } from "./SpaceBreadcrumb";
 import { SpaceMaterialView } from "./SpaceMaterialView";
 import { SourceDocumentPicker } from "./SpaceSourceActions";
 import { SpaceSourceDetail } from "./SpaceSourceDetail";
-import { documentBatchError, importDocumentBatch, useSourceMutation } from "./spaceSourceRequests";
+import { documentBatchError, importDocuments, useSourceMutation } from "./spaceSourceRequests";
 
 function CreateSourceForm({ endpoint, onCreated, onCancel }) {
   const { t } = useTranslation();
   const [name, setName] = useState("");
   const [entries, setEntries] = useState([]);
+  const [completed, setCompleted] = useState(0);
   const { pending, error, mutate, clearError } = useSourceMutation();
   const selectedError = documentBatchError(entries);
   const withFiles = entries.length > 0;
@@ -29,10 +30,10 @@ function CreateSourceForm({ endpoint, onCreated, onCancel }) {
       });
       if (!withFiles || signal.aborted) return { source };
       try {
-        const receipt = await importDocumentBatch(`${endpoint}/${encodeURIComponent(source.id)}`, entries, signal);
-        return { source, upload: { status: "accepted", count: receipt.objects.length } };
+        const upload = await importDocuments(`${endpoint}/${encodeURIComponent(source.id)}`, entries, signal, setCompleted);
+        return { source, upload: { ...upload, afterCreate: true } };
       } catch (uploadError) {
-        return { source, upload: { status: "failed", entries, error: uploadError } };
+        return { source, upload: { status: "failed", entries, afterCreate: true, error: uploadError } };
       }
     });
     if (result) onCreated(result);
@@ -41,7 +42,8 @@ function CreateSourceForm({ endpoint, onCreated, onCancel }) {
   return <WorkspaceDialog title={t("space.sourceNew")} busy={pending} onClose={onCancel} className="spaceSourceDialog">
     <form className="spaceSourceCreateForm" aria-busy={pending} onSubmit={createSource}>
       <label><span>{t("space.sourceName")}</span><input autoFocus required maxLength={255} value={name} disabled={pending} onChange={event => { setName(event.target.value); clearError(); }} /></label>
-      <SourceDocumentPicker entries={entries} onSelect={setEntries} disabled={pending} selectedError={selectedError} optional />
+      <SourceDocumentPicker entries={entries} onSelect={setEntries} disabled={pending} selectedError={selectedError}
+        completed={pending ? completed : null} optional />
       {error && <p className="spaceSourceError" role="alert">{t("space.sourceCreateFailed")}</p>}
       <footer>
         <button type="button" disabled={pending} onClick={onCancel}>{t("agentRunRow.cancel")}</button>
@@ -156,6 +158,7 @@ export function SpaceSources({ workspace, catalogUrl, canCreate, showCreateForm,
         renderBreadcrumb={(material, representationUnavailable) => <SourceFileBreadcrumb target={breadcrumbTarget} catalogUrl={catalogUrl} endpoint={endpoint}
           requestedSourceId={sourceId} objectId={objectId} material={material} representationUnavailable={representationUnavailable} />} /> :
       <SpaceSourceDetail key={sourceId} workspaceEndpoint={workspaceEndpoint} sourceId={sourceId} catalogUrl={catalogUrl} breadcrumbTarget={breadcrumbTarget}
-        actionsTarget={actionsTarget} onDeleted={returnFromDeleted} initialUpload={createdUpload?.sourceId === sourceId ? createdUpload.batch : undefined} />}
+        actionsTarget={actionsTarget} onDeleted={returnFromDeleted} onUploadOpened={() => setCreatedUpload(null)}
+        initialUpload={createdUpload?.sourceId === sourceId ? createdUpload.batch : undefined} />}
   </div>;
 }

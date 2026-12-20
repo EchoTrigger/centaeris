@@ -1436,6 +1436,7 @@ class AgentRunEnvironmentRelease(models.Model):
 
 
 class AgentRun(models.Model):
+    explicit_answer_citations = models.BooleanField(default=True, editable=False)
     id = models.CharField(primary_key=True, max_length=64, default=new_agent_run_id)
     turn_id = models.CharField(max_length=64, default=new_turn_id, unique=True)
     membership_ref = models.CharField(max_length=64, editable=False)
@@ -1494,11 +1495,11 @@ class AgentRun(models.Model):
         if not self._state.adding:
             stored_snapshot = type(self).objects.values_list(
                 "acting_app_id", "app_delegation_id", "agent_instructions", "session_id", "environment_id",
-                "modelConfig_id", "thinkingMode",
+                "modelConfig_id", "thinkingMode", "explicit_answer_citations",
             ).get(pk=self.pk)
             if stored_snapshot[:3] != (self.acting_app_id, self.app_delegation_id, self.agent_instructions):
                 raise ValueError("AgentRun configuration snapshot is immutable")
-            if stored_snapshot[5:] != (self.modelConfig_id, self.thinkingMode):
+            if stored_snapshot[5:] != (self.modelConfig_id, self.thinkingMode, self.explicit_answer_citations):
                 raise ValueError("AgentRun configuration snapshot is immutable")
         if self.thinkingMode:
             validate_thinking_mode(self.thinkingMode)
@@ -1769,6 +1770,7 @@ class SessionEvent(models.Model):
 
 class SessionCitationProjection(models.Model):
     citationId = models.CharField(primary_key=True, max_length=160)
+    citationRef = models.CharField(max_length=24, blank=True, default="")
     workspace = models.ForeignKey(Workspace, on_delete=models.CASCADE)
     session = models.ForeignKey(
         Session,
@@ -1939,6 +1941,8 @@ class SourceObject(models.Model):
     status = models.CharField(max_length=32, default="processing")
     failureReason = models.TextField(blank=True, default="")
     deletedAt = models.DateTimeField(null=True, blank=True)
+    deletedFromStatus = models.CharField(max_length=32, blank=True, default="")
+    purgedAt = models.DateTimeField(null=True, blank=True)
     deletionGeneration = models.PositiveIntegerField(default=0)
     createdAt = models.DateTimeField(auto_now_add=True)
     updatedAt = models.DateTimeField(auto_now=True)
@@ -1946,7 +1950,9 @@ class SourceObject(models.Model):
     class Meta:
         constraints = [
             models.UniqueConstraint(
-                fields=["source", "displayPath"], name="unique_source_object_path"
+                fields=["source", "displayPath"],
+                condition=~models.Q(status="deleted"),
+                name="unique_source_object_path",
             )
         ]
 
@@ -2414,6 +2420,7 @@ class KnowledgeSegment(models.Model):
     ordinal = models.PositiveIntegerField()
     boundedText = models.TextField()
     canonicalSpanText = models.TextField(null=True)
+    contextSpans = models.JSONField(default=list, blank=True)
     textSha256 = models.CharField(max_length=71)
     locator = models.JSONField()
     createdAt = models.DateTimeField(auto_now_add=True)

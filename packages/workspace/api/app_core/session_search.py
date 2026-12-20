@@ -1,6 +1,6 @@
 """Literal search over authorized, committed user-visible Session text."""
 from django.core import signing
-from django.db.models import F, Func, Q, TextField, Value
+from django.db.models import Case, F, Func, Q, TextField, Value, When
 from django.db.models.functions import Greatest, Length, Lower, StrIndex, Substr
 from django.utils.dateparse import parse_datetime
 
@@ -32,6 +32,13 @@ def search_sessions(sessions, *, user_id, workspace_id, query, cursor=None):
     events = SessionEvent.objects.filter(session__in=sessions, payload__type__in=EVENT_TYPES).annotate(
         _body=Func(F("payload"), function="workspace_session_search_text", output_field=TextField()),
     ).annotate(_folded=Lower("_body")).filter(_folded__contains=folded)
+    # Keep the index above, but exclude matches inside control markup and
+    # remove the whole marker before either edge of the snippet can cut it.
+    events = events.annotate(
+        _visible=Case(When(payload__type="user_message", then=F("_body")),
+            default=Func(F("_body"), Value(r"\[\[cite:[^\[\]\r\n]*\]\]"), Value(""), Value("g"),
+                         function="regexp_replace", output_field=TextField())),
+    ).annotate(_visible_folded=Lower("_visible")).filter(_visible_folded__contains=folded)
     matches = sessions.annotate(_title=Lower("title")).filter(
         Q(_title__contains=folded) | Q(pk__in=events.values("session_id")),
     )
@@ -41,9 +48,9 @@ def search_sessions(sessions, *, user_id, workspace_id, query, cursor=None):
     has_more = len(rows) > PAGE_SIZE
     rows = rows[:PAGE_SIZE]
     found = events.filter(session_id__in=[row["id"] for row in rows]).annotate(
-        _start=Greatest(StrIndex("_folded", Value(folded)) - Value(70), Value(1)),
-        _length=Length("_body"),
-    ).annotate(_snippet=Substr("_body", F("_start"), snippet_length)).order_by("session_id", "-sequence").distinct("session_id").values(
+        _start=Greatest(StrIndex("_visible_folded", Value(folded)) - Value(70), Value(1)),
+        _length=Length("_visible"),
+    ).annotate(_snippet=Substr("_visible", F("_start"), snippet_length)).order_by("session_id", "-sequence").distinct("session_id").values(
         "session_id", "eventId", "sequence", "payload__type", "payload__payload__messageId", "_snippet", "_start", "_length",
     )
     by_session = {event["session_id"]: event for event in found}

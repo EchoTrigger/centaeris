@@ -8,8 +8,7 @@ from django.db import connection, models, transaction
 from django.utils import timezone
 
 from .artifact_storage import ArtifactLocator, reconcile_artifact_write
-from .assets import delete_stored_object_for_gc
-from .assets import tombstone_stored_object
+from .assets import delete_stored_object_for_gc, tombstone_stored_object, tombstone_stored_resources
 from .transcript_output import purge_session_outputs
 from .storage_gc_retry import clean_storage_key, cleanup_attempt_limit, next_cleanup_time
 from .resource_commit import require_durable_commit
@@ -56,14 +55,13 @@ def expire_trash(cutoff, dry_run: bool) -> TrashExpirationReport:
     library_ids = list(UserLibraryObject.objects.filter(
         status="deleted", purgedAt__isnull=True, deletedAt__lte=cutoff,
     ).values_list("id", flat=True))
-    sources = list(Source.objects.filter(status="deleted").filter(
-        models.Q(purgedAt__isnull=True, deletedAt__lte=cutoff)
-        | models.Q(
-            purgedAt__isnull=False,
-            sourceObjects__status__in=("processing", "ready", "failed"),
-        )
-    ).distinct())
-    source_ids = [source.id for source in sources if source.purgedAt is None]
+    source_ids = set(Source.objects.filter(
+        status="deleted", purgedAt__isnull=True, deletedAt__lte=cutoff,
+    ).values_list("id", flat=True))
+    file_sources = _unpurged_source_objects().filter(
+        models.Q(source__purgedAt__isnull=False)
+        | models.Q(status="deleted", deletedAt__lte=cutoff)
+    ).values_list("source_id", flat=True).distinct()
     report = TrashExpirationReport(
         sessions=len(session_ids),
         sources=len(source_ids),
@@ -84,23 +82,36 @@ def expire_trash(cutoff, dry_run: bool) -> TrashExpirationReport:
             session = Session.objects.select_for_update().get(id=session_id)
             purge_session_outputs(session, now)
     UserLibraryObject.objects.filter(id__in=library_ids, purgedAt__isnull=True).update(purgedAt=now)
-    for source in sources:
+    for source_id in sorted(source_ids.union(file_sources)):
         with transaction.atomic():
-            locked = Source.objects.select_for_update().get(id=source.id)
-            if locked.status != "deleted":
-                continue
+            locked = Source.objects.select_for_update().get(id=source_id)
             forced = locked.purgedAt is not None
-            for item in locked.sourceObjects.select_for_update().exclude(status="deleted"):
-                tombstone_stored_object(item, locked.deletedAt)
+            whole_source = locked.status == "deleted" and (forced or locked.deletedAt <= cutoff)
+            # A restore or a new deletion can win the source lock after the scan.
+            items = _unpurged_source_objects().filter(source=locked)
+            if not whole_source:
+                items = items.filter(status="deleted", deletedAt__lte=cutoff)
+            for item in items.select_for_update().order_by("id"):
+                if item.status != "deleted":
+                    tombstone_stored_object(item, locked.deletedAt)
+                else:
+                    item.purgedAt = now
+                    item.save(update_fields=["purgedAt", "updatedAt"])
+                    tombstone_stored_resources(item)
             if forced:
                 DerivedResource.objects.filter(
                     ownerKind="sourceObject",
                     ownerId__in=locked.sourceObjects.values_list("id", flat=True),
                 ).exclude(state="cleaned").update(tombstonedAt=cutoff)
-            elif locked.deletedAt <= cutoff:
+            elif whole_source:
                 locked.purgedAt = now
                 locked.save(update_fields=["purgedAt", "updatedAt"])
     return report
+
+
+def _unpurged_source_objects():
+    # Legacy deletions have no previous status and already own their GC records.
+    return SourceObject.objects.filter(purgedAt__isnull=True).exclude(status="deleted", deletedFromStatus="")
 
 
 def collect_orphaned_library_gc(cutoff, dry_run: bool) -> OrphanedLibraryGcReport:
@@ -275,6 +286,8 @@ def _verify_deleted_owner(resource: DerivedResource):
         fields.extend(["storageKey", "storageVersionId", "storageWriteStarted", "sizeBytes", "sha256"])
     if resource.ownerKind == "userLibraryObject":
         fields.extend(["purgedAt", "noteHead", "storageKey", "objectKind"])
+    if resource.ownerKind == "sourceObject":
+        fields.extend(["purgedAt", "deletedFromStatus"])
     owner = model.objects.filter(id=resource.ownerId).only(*fields).first()
     if owner is None:
         raise ValueError("derived resource owner is missing")
@@ -283,8 +296,9 @@ def _verify_deleted_owner(resource: DerivedResource):
         and owner.deletionGeneration == resource.deletionGeneration
         and owner.deletedAt is not None
         and (
-            resource.ownerKind != "userLibraryObject"
+            resource.ownerKind == "artifact"
             or owner.purgedAt is not None
+            or (resource.ownerKind == "sourceObject" and not owner.deletedFromStatus)
         )
     )
     stale = (

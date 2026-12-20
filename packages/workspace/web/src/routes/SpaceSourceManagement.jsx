@@ -71,7 +71,7 @@ export function SpaceSourceManagement({ source, endpoint, onRenamed, onDeleted }
       </form>
     </WorkspaceDialog>}
     <ConfirmDialog open={action === "delete"} title={t("space.sourceDeleteTitle", { name: source.name })}
-      message={t("space.sourceDeleteMessage")} confirmLabel={t("space.sourceMoveToTrash")}
+      message={t("space.sourceDeleteMessage")}
       error={error ? t("space.sourceDeleteFailed") : ""} busy={pending}
       onCancel={close} onConfirm={() => void remove()} />
   </>;

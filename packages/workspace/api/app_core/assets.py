@@ -95,7 +95,7 @@ def normalize_display_path(value: str) -> str:
 
 
 def source_object_is_granted(user, source_object: SourceObject) -> bool:
-    if source_object.source.status != "ready":
+    if source_object.status == "deleted" or source_object.source.status != "ready":
         return False
     membership = workspace_membership_for(user, source_object.workspace_id)
     return source_access_is_at_least(
@@ -367,9 +367,17 @@ def tombstone_stored_object(owner, deleted_at=None, deleted_by=None) -> None:
     if hasattr(owner, "deletedFromStatus"):
         owner.deletedFromStatus = deleted_from_status
         update_fields.append("deletedFromStatus")
+    if isinstance(owner, SourceObject):
+        # A direct source tombstone is final. Moving a file to trash defers this step.
+        owner.purgedAt = timezone.now()
+        update_fields.append("purgedAt")
     if any(field.name == "updatedAt" for field in owner._meta.fields):
         update_fields.append("updatedAt")
     owner.save(update_fields=update_fields)
+    tombstone_stored_resources(owner)
+
+
+def tombstone_stored_resources(owner) -> None:
     owner_kind, owner_id = stored_object_identity(owner)
     DerivedResource.objects.filter(
         ownerKind=owner_kind,

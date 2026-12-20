@@ -6,14 +6,14 @@ const tools = [{ sourceSequence: "3", callId: "call" }, { sourceSequence: "7", c
 const citation = (run) => ({ citationId: `citation:${run}`, inputRef: "input", displayName: "Material", sourceToolCallId: "call", sourceUrl: `/api/citations/citation:${run}` });
 const response = (sessionId = "session") => ({ sessionId, bindings: tools.map((tool, index) => ({
   sourceSequence: tool.sourceSequence, sourceToolCallId: tool.callId,
-  snapshot: { schema: "workspace.citations.v1", sessionId, agentRunId: `run${index}`, throughSequence: 4, citations: [citation(`run${index}`)] },
+  snapshot: { schema: "workspace.citations.v2", answer: null, sessionId, agentRunId: `run${index}`, throughSequence: 4, citations: [citation(`run${index}`)] },
 })) });
 
 test("history and reconnect bind equal call IDs to the exact tool sequence and run", async () => {
   const reader = createTranscriptCitationReader("session", async () => response());
   await reader.refresh(tools);
-  assert.deepEqual(reader.getSnapshot().bindings.get("3"), { agentRunId: "run0", citations: [citation("run0")] });
-  assert.deepEqual(reader.getSnapshot().bindings.get("7"), { agentRunId: "run1", citations: [citation("run1")] });
+  assert.deepEqual(reader.getSnapshot().bindings.get("3"), { agentRunId: "run0", answer: null, citations: [citation("run0")] });
+  assert.deepEqual(reader.getSnapshot().bindings.get("7"), { agentRunId: "run1", answer: null, citations: [citation("run1")] });
   await reader.refresh(tools);
   assert.equal(reader.getSnapshot().bindings.get("3").citations.length, 1);
   reader.dispose();
@@ -23,15 +23,15 @@ test("an answer adds each exact citation once and retains different citations fr
   const shared = citation("shared");
   const otherLocator = citation("other-locator");
   const records = new Map([
-    ["3", { agentRunId: "run0", citations: [shared, otherLocator] }],
-    ["4", { agentRunId: "run0", citations: [shared] }],
-    ["6", { agentRunId: "run0", citations: [citation("wrong-call")] }],
-    ["7", { agentRunId: "run1", citations: [citation("wrong-run")] }],
+    ["3", { agentRunId: "run0", answer: null, citations: [shared, otherLocator] }],
+    ["4", { agentRunId: "run0", answer: null, citations: [shared] }],
+    ["6", { agentRunId: "run0", answer: null, citations: [citation("wrong-call")] }],
+    ["7", { agentRunId: "run1", answer: null, citations: [citation("wrong-run")] }],
   ]);
   const read = sourceSequence => ({ orderKey: { sourceSequence }, body: { kind: "tool", callId: sourceSequence === "6" ? "other-call" : "call" } });
   const answer = { presentation: { agentRunId: "run0" } };
   const process = ["3", "4", "6", "7"];
-  assert.deepEqual(citationsForAnswer(answer, process, read, records), [shared, otherLocator]);
+  assert.deepEqual(citationsForAnswer(answer, process, read, records), [{ citation: shared }, { citation: otherLocator }]);
   assert.deepEqual(citationsForAnswer({}, process, read, records), []);
 });
 
@@ -50,6 +50,37 @@ test("session switch disposes late requests and a later refresh wins", async () 
   pending[2](response());
   await late;
   assert.equal(reader.getSnapshot().bindings.size, 0);
+});
+
+test("only the bound answer gets the selected sources, ordered across calls, including on partial history", async () => {
+  const value = response();
+  const answer = { presentation: { agentRunId: "run" }, orderKey: { sourceSequence: "9" } };
+  const read = sourceSequence => ({ orderKey: { sourceSequence }, body: { kind: "tool", callId: "call" } });
+  const select = (index, number) => {
+    const snapshot = value.bindings[index].snapshot;
+    snapshot.agentRunId = "run";
+    const [citation] = snapshot.citations;
+    const reference = { ref: "S" + (index + 1), citationId: citation.citationId, number };
+    snapshot.answer = { sourceSequence: "9", references: [reference] };
+    return { citation, reference };
+  };
+  const last = select(0, 2);
+  const first = select(1, 1);
+  value.bindings[1].snapshot.citations.push(citation("unused"));
+  const reader = createTranscriptCitationReader("session", async () => value);
+  await reader.refresh(tools);
+  const { bindings, error } = reader.getSnapshot();
+  assert.equal(error, false);
+  assert.equal(bindings.get("7").citations.length, 2);
+  assert.deepEqual(citationsForAnswer(answer, ["3", "7"], read, bindings), [first, last]);
+  const other = { ...answer, orderKey: { sourceSequence: "10" } };
+  assert.deepEqual(citationsForAnswer(other, ["3", "7"], read, bindings), []);
+  const partial = value.bindings[1].snapshot;
+  assert.deepEqual(citationsForAnswer(answer, [], read, bindings, partial), [first]);
+  assert.deepEqual(citationsForAnswer(other, [], read, bindings, partial), []);
+  partial.answer.references = [];
+  assert.deepEqual(citationsForAnswer(answer, [], read, bindings, partial), []);
+  reader.dispose();
 });
 
 test("wrong session, wrong call, unrequested sequence and duplicate citations fail locally", async () => {

@@ -61,6 +61,16 @@ class SessionSearchTests(SessionRecordFixture, TestCase):
         self.assertIn("Q" * 256, long_hit["snippet"])
         self.assertLessEqual(len(long_hit["snippet"]), 398)
 
+    def test_search_snippets_hide_answer_references_before_truncating_but_not_user_input(self):
+        run = self.message_run(self.session)
+        marker = "[[cite:S101,S202]]"
+        self.commit(run, "user_message", {"text": "literal " + marker})
+        self.commit(run, "assistant_message", {"modelMarkdown": "a" * 80 + marker + "b" * 60 + "needle" + marker})
+        result = self.search("needle").json()["matches"][0]["match"]
+        self.assertEqual(result["snippet"], "…" + "a" * 10 + "b" * 60 + "needle")
+        self.assertEqual(self.search("literal").json()["matches"][0]["match"]["snippet"], "literal " + marker)
+        self.assertEqual(self.search("S202").json()["matches"][0]["match"]["kind"], "user")
+
     def test_results_group_messages_by_session_and_use_the_latest_matching_message(self):
         run = self.message_run(self.session)
         self.commit(run, "user_message", {"text": "用户的权限问题"})

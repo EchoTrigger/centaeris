@@ -64,6 +64,27 @@ class UploadContentBoundaryTests(TestCase):
         self.owner = get_user_model().objects.create_user(username="upload-content-boundary")
         self.client.force_login(self.owner)
 
+    def test_upload_limits_follow_current_deployment_and_require_login(self):
+        from api.ninja_api import api
+
+        url = "/api/upload-limits"
+        self.assertEqual(self.client.get(url).json(), {"fileMaxBytes": 3, "bodyMaxBytes": 4096})
+        self.assertEqual(self.client.get(url, {"unexpected": "1"}).status_code, 400)
+        self.client.logout()
+        self.assertEqual(self.client.get(url).status_code, 401)
+        schema = api.get_openapi_schema()
+        responses = schema["paths"][url]["get"]["responses"]
+        self.assertTrue({200, 400, 401}.issubset(map(int, responses)))
+        fields = schema["components"]["schemas"]["UploadLimitsResponse"]["required"]
+        self.assertEqual(set(fields), {"fileMaxBytes", "bodyMaxBytes"})
+
+    def test_library_still_rejects_more_than_fifty_files_per_request(self):
+        files = [SimpleUploadedFile(f"{i}.txt", b"x") for i in range(51)]
+        response = self.client.post("/api/library", {"files": files})
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(response.json(), {"error": "upload_batch_too_large"})
+        self.assertFalse(UserLibraryObject.objects.exists())
+
     def test_actual_file_bytes_and_late_multipart_failure_publish_nothing(self):
         upload = SimpleUploadedFile("false-size.txt", b"four")
         upload.size = 1

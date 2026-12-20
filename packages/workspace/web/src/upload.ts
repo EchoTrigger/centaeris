@@ -18,11 +18,17 @@ export async function sessionUploadMatches(files: File[], { libraryObjects, asse
       return !link?.id || !item?.id || link.assetKind !== "userLibraryObject"
         || link.asset?.id !== item.id || link.asset.sha256 !== item.sha256 || link.asset.sizeBytes !== item.sizeBytes;
     })
-    || new Set(assets.map(link => link.id)).size !== assets.length
+    || new Set(assets.map(link => link.id)).size !== assets.length) return false;
+  return libraryUploadMatches(files, libraryObjects, assets);
+}
+
+export async function libraryUploadMatches(files: readonly File[], libraryObjects: LibraryUpload[], assets?: UploadResponse["assets"]) {
+  if (!Array.isArray(libraryObjects) || !libraryObjects.length || libraryObjects.length > files.length
+    || libraryObjects.some(item => !item?.id || !item.displayName)
     || new Set(libraryObjects.map(item => item.id)).size !== libraryObjects.length) return false;
 
-  if (files.length === assets.length && files.every((file, index) =>
-    file.name === assets[index].displayName && file.name === libraryObjects[index].displayName
+  if (files.length === libraryObjects.length && files.every((file, index) =>
+    (!assets || file.name === assets[index].displayName) && file.name === libraryObjects[index].displayName
     && file.size === libraryObjects[index].sizeBytes)) return true;
 
   // The library numbers name collisions and keeps only the first occurrence of each digest.

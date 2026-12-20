@@ -2,6 +2,7 @@ import unicodedata
 from typing import Literal
 
 from django.db import transaction
+from django.db.models import F
 from django.utils import timezone
 from ninja import Router, Status
 from pydantic import Field, field_validator
@@ -11,9 +12,11 @@ from app_core.assets import (
     granted_source_objects,
     normalize_display_path,
     store_upload,
+    tombstone_stored_resources,
 )
 from app_core.material_contract import KnowledgeError
 from app_core.models import (
+    DerivedResource,
     Source,
     SourceGrant,
     SourceObject,
@@ -25,14 +28,18 @@ from app_core.source_material_ingestion import (
     MAX_SOURCE_IMPORT_FILES,
     document_specification,
     import_source_objects,
+    lock_source_index_batch,
     lock_source_index_task,
+    restore_source_index,
     retry_source_index,
+    retry_source_index_batch,
     source_import_parts,
     source_index_objects,
     source_index_page,
     staged_source_uploads,
+    verify_source_original,
 )
-from app_core.trash_retention import trash_is_restorable
+from app_core.trash_retention import trash_cutoff, trash_is_restorable
 from app_core.workspace_access import (
     WORKSPACE_ADMIN_ROLES,
     locked_workspace_membership_for,
@@ -98,6 +105,46 @@ class CreateSourceGrantRequest(StrictSchema):
 
 class UpdateSourceGrantRequest(StrictSchema):
     access_level: Literal["read", "write", "control"]
+
+
+class SourceFileSelection(StrictSchema):
+    id: str = Field(min_length=1, max_length=64)
+    source_version: str = Field(min_length=1, max_length=160)
+
+
+class SourceFileBatch(StrictSchema):
+    objects: list[SourceFileSelection] = Field(min_length=1, max_length=1000)
+
+    @field_validator("objects")
+    @classmethod
+    def unique_objects(cls, objects):
+        if any("\0" in item.id or "\0" in item.source_version for item in objects):
+            raise ValueError("invalid_source_object")
+        if len({item.id for item in objects}) != len(objects):
+            raise ValueError("duplicate_source_object")
+        return objects
+
+
+class TrashSourceFilesRequest(SourceFileBatch):
+    pass
+
+
+class RetrySourceFilesRequest(SourceFileBatch):
+    processing_spec_digest: str = Field(pattern=r"^sha256:[0-9a-f]{64}$")
+
+
+class RetrySourceFilesResponse(StrictSchema):
+    accepted_ids: list[str]
+    failed_ids: list[str]
+
+
+class TrashSourceFilesResponse(StrictSchema):
+    deleted_ids: list[str]
+    failed_ids: list[str]
+
+
+class RestoreSourceFileRequest(StrictSchema):
+    deletion_generation: int = Field(ge=1)
 
 
 def _serialize_source_grant(grant: SourceGrant) -> dict:
@@ -195,6 +242,10 @@ def update_source(
     response={200: SourceEnvelope} | COMMON_ERROR_RESPONSES,
 )
 def restore_source(request, workspace_id: str, source_id: str):
+    return _restore_source(request, workspace_id, source_id)
+
+
+def _restore_source(request, workspace_id: str, source_id: str, *, expected_deleted_at=None):
     with transaction.atomic():
         locked = _locked_source_for_access(
             request.user,
@@ -206,6 +257,8 @@ def restore_source(request, workspace_id: str, source_id: str):
             return Status(404, {"error": "source_not_found"})
         _membership, source = locked
         if source.status == "deleted":
+            if expected_deleted_at is not None and source.deletedAt != expected_deleted_at:
+                return Status(409, {"error": "source_changed"})
             if not trash_is_restorable(source.deletedAt, source.purgedAt):
                 return Status(410, {"error": "source_expired"})
             source.status = source.deletedFromStatus
@@ -268,6 +321,10 @@ def delete_source(request, workspace_id: str, source_id: str):
     response={200: OkResponse} | COMMON_ERROR_RESPONSES,
 )
 def permanently_delete_source(request, workspace_id: str, source_id: str):
+    return _permanently_delete_source(request, workspace_id, source_id)
+
+
+def _permanently_delete_source(request, workspace_id: str, source_id: str, *, expected_deleted_at=None):
     with transaction.atomic():
         locked = _locked_source_for_access(
             request.user,
@@ -282,6 +339,11 @@ def permanently_delete_source(request, workspace_id: str, source_id: str):
             return Status(409, {"error": "source_not_deleted"})
         if source.purgedAt is not None:
             return Status(410, {"error": "source_purged"})
+        if expected_deleted_at is not None:
+            if source.deletedAt != expected_deleted_at:
+                return Status(409, {"error": "source_changed"})
+            if not trash_is_restorable(source.deletedAt, source.purgedAt):
+                return Status(410, {"error": "source_expired"})
         source.purgedAt = timezone.now()
         source.save(update_fields=["purgedAt", "updatedAt"])
     return {"ok": True}
@@ -360,6 +422,9 @@ def upload_source_object(request, workspace_id: str, source_id: str):
             if unavailable is not None:
                 delete_stored_object(metadata["storageKey"])
                 return unavailable
+            if source.sourceObjects.exclude(status="deleted").filter(displayPath=display_path).exists():
+                delete_stored_object(metadata["storageKey"])
+                return Status(409, {"error": "source_import_path_conflict"})
             item = SourceObject.objects.create(
                 workspace_id=source.workspace_id,
                 source=source,
@@ -380,6 +445,114 @@ def upload_source_object(request, workspace_id: str, source_id: str):
         delete_stored_object(metadata["storageKey"])
         raise
     return Status(201, {"object": serialize_source_object(item)})
+
+
+@router.post(
+    "/workspaces/{workspace_id}/sources/{source_id}/objects/trash",
+    auth=session_auth,
+    response={200: TrashSourceFilesResponse} | COMMON_ERROR_RESPONSES,
+)
+def trash_source_files(request, workspace_id: str, source_id: str, payload: TrashSourceFilesRequest):
+    with transaction.atomic():
+        locked = _locked_source_for_access(request.user, workspace_id, source_id, "write")
+        if locked is None:
+            return Status(404, {"error": "source_not_found"})
+        _, source = locked
+        if source.status == "deleted":
+            return Status(410, {"error": "source_deleted"})
+        selected = {entry.id: entry.source_version for entry in payload.objects}
+        versions = dict(source.sourceObjects.select_for_update().filter(
+            pk__in=selected, workspace_id=workspace_id, objectType="file", deletedAt__isnull=True,
+        ).exclude(status="deleted").order_by("pk").values_list("pk", "sourceVersion"))
+        deleted, failed = [], []
+        for pk, version in selected.items():
+            if versions.get(pk) == version:
+                deleted.append(pk)
+            else:
+                failed.append(pk)
+        now = timezone.now()
+        source.sourceObjects.filter(pk__in=deleted).update(
+            status="deleted", deletedFromStatus=F("status"), deletedAt=now,
+            deletionGeneration=F("deletionGeneration") + 1, updatedAt=now,
+        )
+        return {"deletedIds": deleted, "failedIds": failed}
+
+
+def _restorable_file(source, object_id, generation, *, lock=False):
+    query = source.sourceObjects.filter(
+        pk=object_id, workspace_id=source.workspace_id, objectType="file", status="deleted",
+    ).exclude(deletedFromStatus="")
+    item = (query.select_for_update() if lock else query).first()
+    if item is None:
+        raise KnowledgeError("source_object_not_found", 404)
+    if not trash_is_restorable(item.deletedAt, item.purgedAt):
+        raise KnowledgeError("source_object_expired", 410)
+    if item.deletionGeneration != generation:
+        raise KnowledgeError("source_object_changed", 409)
+    return item
+
+
+def purge_source_file(request, workspace_id: str, source_id: str, object_id: str, deletion_generation: int):
+    with transaction.atomic():
+        locked = _locked_source_for_access(request.user, workspace_id, source_id, "control")
+        if locked is None:
+            return Status(404, {"error": "source_not_found"})
+        _, source = locked
+        if source.status == "deleted" or source.purgedAt is not None:
+            return Status(410, {"error": "source_deleted"})
+        try:
+            item = _restorable_file(source, object_id, deletion_generation, lock=True)
+        except KnowledgeError as error:
+            return Status(error.status, {"error": error.code})
+        item.purgedAt = timezone.now()
+        item.save(update_fields=["purgedAt", "updatedAt"])
+        # Expiration skips purged files. Queue their resources in this same transaction.
+        tombstone_stored_resources(item)
+        DerivedResource.objects.filter(
+            ownerKind="sourceObject", ownerId=item.pk, deletionGeneration=item.deletionGeneration,
+        ).exclude(state="cleaned").update(tombstonedAt=trash_cutoff(item.purgedAt))
+    return {"ok": True}
+
+
+@router.post(
+    "/workspaces/{workspace_id}/sources/{source_id}/objects/{object_id}/restore",
+    auth=session_auth,
+    response={200: OkResponse} | COMMON_ERROR_RESPONSES,
+)
+def restore_source_file(request, workspace_id: str, source_id: str, object_id: str, payload: RestoreSourceFileRequest):
+    selected = _source_for_access(request.user, workspace_id, source_id, "write")
+    if selected is None:
+        return Status(404, {"error": "source_not_found"})
+    _, source = selected
+    if source.status == "deleted":
+        return Status(410, {"error": "source_deleted"})
+    try:
+        item = _restorable_file(source, object_id, payload.deletion_generation)
+        verify_source_original(item)
+        specification = document_specification()
+        with transaction.atomic():
+            # Keep the same task -> source -> file lock order as index publication.
+            task = lock_source_index_task(item, specification) if specification else None
+            locked = _locked_source_for_access(request.user, workspace_id, source_id, "write")
+            if locked is None:
+                raise KnowledgeError("source_not_found", 404)
+            _, source = locked
+            if source.status == "deleted":
+                raise KnowledgeError("source_deleted", 410)
+            current = _restorable_file(source, object_id, payload.deletion_generation, lock=True)
+            if (current.contentGeneration != item.contentGeneration or current.storageKey != item.storageKey
+                    or current.sha256 != item.sha256 or current.sizeBytes != item.sizeBytes
+                    or document_specification() != specification):
+                raise KnowledgeError("source_object_changed", 409)
+            if source.sourceObjects.exclude(status="deleted").filter(displayPath=current.displayPath).exists():
+                raise KnowledgeError("source_import_path_conflict", 409)
+            current.status, current.deletedFromStatus, current.deletedAt = current.deletedFromStatus, "", None
+            current.save(update_fields=["status", "deletedFromStatus", "deletedAt", "updatedAt"])
+            if current.status == "ready" and source.status == "ready" and specification:
+                restore_source_index(current, specification, task)
+    except KnowledgeError as error:
+        return Status(error.status, {"error": error.code})
+    return {"ok": True}
 
 
 @router.post(
@@ -473,6 +646,35 @@ def list_source_object_index(request, workspace_id: str, source_id: str, cursor:
         **source_index_page(objects, specification, cursor),
         "processingSpecDigest": specification.pk if specification is not None else None,
     }
+
+
+@router.post(
+    "/workspaces/{workspace_id}/sources/{source_id}/objects/index/retry",
+    auth=session_auth,
+    response={202: RetrySourceFilesResponse} | COMMON_ERROR_RESPONSES,
+)
+def retry_source_files(request, workspace_id: str, source_id: str, payload: RetrySourceFilesRequest):
+    selected = _source_for_access(request.user, workspace_id, source_id, "write")
+    if selected is None:
+        return Status(404, {"error": "source_not_found"})
+    _, source = selected
+    if source.status == "deleted":
+        return Status(410, {"error": "source_deleted"})
+    versions = {entry.id: entry.source_version for entry in payload.objects}
+    try:
+        with transaction.atomic():
+            tasks = lock_source_index_batch(source, versions, payload.processing_spec_digest)
+            locked = _locked_source_for_access(request.user, workspace_id, source_id, "write")
+            if locked is None:
+                return Status(404, {"error": "source_not_found"})
+            _, source = locked
+            if source.status == "deleted":
+                return Status(410, {"error": "source_deleted"})
+            accepted = retry_source_index_batch(source, versions, payload.processing_spec_digest, tasks)
+    except KnowledgeError as error:
+        return Status(error.status, {"error": error.code})
+    return Status(202, {"acceptedIds": [pk for pk in versions if pk in accepted],
+                        "failedIds": [pk for pk in versions if pk not in accepted]})
 
 
 @router.post(

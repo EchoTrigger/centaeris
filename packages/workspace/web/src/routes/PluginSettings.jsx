@@ -404,12 +404,11 @@ export default function PluginSettings({ workspace, isSuperuser, filter = "", ca
           {details}
         </CatalogDetailView> : null}
       </div> : details}
-      <ConfirmDialog open={Boolean(removePlugin)} title={t("workspaceResources.removePackage")} message={t("workspaceResources.removePackageHint")} confirmLabel={t("globalPluginSettings.remove")} onCancel={() => setRemovePlugin(null)} onConfirm={() => void uninstall()} busy={Boolean(busyPlugin)} />
+      <ConfirmDialog open={Boolean(removePlugin)} title={t("workspaceResources.removePackage", { name: removePlugin?.displayName || removePlugin?.name })} message={t("workspaceResources.removePackageHint")} onCancel={() => setRemovePlugin(null)} onConfirm={() => void uninstall()} busy={Boolean(busyPlugin)} />
       <ConfirmDialog
         open={Boolean(deleteCredential)}
-        title={t("pluginSettings.deleteBearerCredential")}
-        message={deleteCredential ? t("pluginSettings.afterDeletingValueNewRunsCannotConnectToThe", { value1: deleteCredential.displayName }) : ""}
-        confirmLabel={t("appRoute.delete")}
+        title={t("pluginSettings.deleteBearerCredential", { name: deleteCredential?.displayName })}
+        message={t("pluginSettings.deleteCredentialHint")}
         busy={Boolean(deleteCredential && busyCredential === credentialKey(deleteCredential.pluginName, deleteCredential.credentialRef))}
         onCancel={() => setDeleteCredential(null)}
         onConfirm={() => void confirmDeleteCredential()}

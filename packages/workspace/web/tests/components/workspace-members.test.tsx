@@ -16,7 +16,7 @@ vi.mock("react-router", async original => ({
 }));
 vi.mock("../../src/shell/ShellPage", () => ({ ShellPage: ({ children }: { children: React.ReactNode }) => children }));
 vi.mock("../../src/i18n", () => {
-  const t = (key: string, options?: { value1?: string }) => options?.value1 ? `${key} ${options.value1}` : key;
+  const t = (key: string, options?: { value1?: string; email?: string }) => options?.email ? key + " " + options.email : options?.value1 ? `${key} ${options.value1}` : key;
   return { i18n: { resolvedLanguage: "en" }, t, useTranslation: () => ({ t }) };
 });
 
@@ -62,16 +62,16 @@ test("administrators only get actions for ordinary members and member invitation
   expect(screen.queryByRole("button", { name: "workspaceMembersRoute.memberActionsForValue actor@example.test" })).toBeNull();
   await user.click(screen.getByRole("button", { name: "workspaceMembersRoute.memberActionsForValue reader@example.test" }));
   await user.click(screen.getByRole("button", { name: "workspaceMembersRoute.removeMember" }));
-  const remove = screen.getByRole("dialog", { name: "workspaceMembersRoute.removeMember" });
+  const remove = screen.getByRole("dialog", { name: "workspaceMembersRoute.removeMemberTitle reader@example.test" });
   expect(remove.textContent).toContain("reader@example.test");
-  await user.click(within(remove).getByRole("button", { name: "globalPluginSettings.remove" }));
+  await user.click(within(remove).getByRole("button", { name: "confirmDialog.confirm" }));
   await waitFor(() => expect(screen.queryByText("reader@example.test")).toBeNull());
   expect(fixture.request).toHaveBeenCalledWith("/api/workspaces/workspace/members/reader", { method: "DELETE" });
 
   expect(screen.getAllByRole("button", { name: "workspaceMembersRoute.reissue" })).toHaveLength(1);
   expect(screen.getAllByRole("button", { name: "workspaceMembersRoute.revoke" })).toHaveLength(1);
   await user.click(screen.getByRole("button", { name: "workspaceMembersRoute.reissue" }));
-  expect(screen.getByRole("dialog", { name: "workspaceMembersRoute.reissueInvitation" }).textContent).toContain("member-invite@example.test");
+  expect(screen.getByRole("dialog", { name: "workspaceMembersRoute.reissueInvitation member-invite@example.test" }).textContent).toContain("member-invite@example.test");
 });
 
 test("administrator invitations only offer and submit the member role", async () => {
@@ -102,8 +102,8 @@ test("owners can promote members, remove administrators and invite either lower 
   const menu = within(actions.closest("details")!);
   expect(menu.getByRole("button", { name: "workspaceMembersRoute.transferOwnership" })).toBeTruthy();
   await user.click(menu.getByRole("button", { name: "workspaceMembersRoute.removeMember" }));
-  const remove = within(screen.getByRole("dialog", { name: "workspaceMembersRoute.removeMember" }));
-  await user.click(remove.getByRole("button", { name: "globalPluginSettings.remove" }));
+  const remove = within(screen.getByRole("dialog", { name: "workspaceMembersRoute.removeMemberTitle peer@example.test" }));
+  await user.click(remove.getByRole("button", { name: "confirmDialog.confirm" }));
   await waitFor(() => expect(screen.queryByText("peer@example.test")).toBeNull());
   expect(screen.getAllByRole("button", { name: "workspaceMembersRoute.reissue" })).toHaveLength(2);
   expect(screen.getAllByRole("button", { name: "workspaceMembersRoute.revoke" })).toHaveLength(2);
@@ -145,14 +145,14 @@ test.each(["remove", "reissue", "revoke"])("%s failures stay in their confirmati
   } else {
     await user.click(screen.getByRole("button", { name: `workspaceMembersRoute.${action}` }));
   }
-  const title = `workspaceMembersRoute.${action === "remove" ? "removeMember" : `${action}Invitation`}`;
+  const title = action === "remove" ? "workspaceMembersRoute.removeMemberTitle reader@example.test"
+    : "workspaceMembersRoute." + action + "Invitation member-invite@example.test";
   const dialog = within(screen.getByRole("dialog", { name: title }));
-  const confirmName = action === "remove" ? "globalPluginSettings.remove" : `workspaceMembersRoute.${action}`;
   fixture.request.mockRejectedValueOnce(new Error("offline"));
-  await user.click(dialog.getByRole("button", { name: confirmName }));
+  await user.click(dialog.getByRole("button", { name: "confirmDialog.confirm" }));
   expect((await dialog.findByRole("alert")).textContent).toBe("offline");
   expect(screen.getAllByRole("alert")).toHaveLength(1);
-  await user.click(dialog.getByRole("button", { name: confirmName }));
+  await user.click(dialog.getByRole("button", { name: "confirmDialog.confirm" }));
   await waitFor(() => expect(screen.queryByRole("dialog", { name: title })).toBeNull());
   expect(screen.queryByRole("alert")).toBeNull();
 });

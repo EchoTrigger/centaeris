@@ -178,10 +178,16 @@ class MaterialTermIndexMigrationTests(TransactionTestCase):
                 "ProcessingSpecification", "DerivedRepresentation", "KnowledgeSegment",
             )))
             MigrationExecutor(database).migrate(target)
-            upgraded = KnowledgeSegment.objects.using(database.alias).get(pk=segment.pk)
+            migrated = MigrationExecutor(database).loader.project_state(target).apps
+            upgraded = migrated.get_model("app_core", "KnowledgeSegment").objects.using(database.alias).get(pk=segment.pk)
             self.assertEqual((upgraded.boundedText, upgraded.textSha256, upgraded.locator),
                              (segment.boundedText, segment.textSha256, segment.locator))
             self.assertFalse(KnowledgeSegmentTerms.objects.using(database.alias).exists())
+            MigrationExecutor(database).migrate([("app_core", "0082_segment_source_context")])
+            current = KnowledgeSegment.objects.using(database.alias).get(pk=segment.pk)
+            self.assertEqual(current.contextSpans, [])
+            self.assertEqual((current.boundedText, current.textSha256, current.locator),
+                             (segment.boundedText, segment.textSha256, segment.locator))
 
     def test_concurrent_backfill_creates_one_complete_row(self):
         segment = published_segment(ProcessingSpecification, DerivedRepresentation, KnowledgeSegment)

@@ -248,7 +248,7 @@ export default function WorkspaceGroupsRoute({ embedded = false } = {}) {
       </div> : null}
     </div>
     {notice ? <div className={`shWorkspaceToast ${notice.kind === "error" ? "isError" : ""}`} role={notice.kind === "error" ? "alert" : "status"}>{notice.text}</div> : null}
-    <ConfirmDialog open={Boolean(deleteTarget)} title={t("workspaceGroupsRoute.deleteGroup")} message={deleteTarget ? t("workspaceGroupsRoute.deleteValueCurrentMembershipsAndAllSourceGrantsWill", { value1: deleteTarget.name }) : ""} confirmLabel={t("appRoute.delete")} busy={deleteBusy} onCancel={() => setDeleteTarget(null)} onConfirm={() => void deleteGroup()} />
+    <ConfirmDialog open={Boolean(deleteTarget)} title={t("workspaceGroupsRoute.deleteGroup", { name: deleteTarget?.name })} message={t("workspaceGroupsRoute.deleteHint")} busy={deleteBusy} onCancel={() => setDeleteTarget(null)} onConfirm={() => void deleteGroup()} />
   </>;
   return embedded ? content : <ShellPage>{content}</ShellPage>;
 }

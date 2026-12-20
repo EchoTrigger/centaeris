@@ -396,6 +396,10 @@ certification.
 The Docker release gate compares actual built/runtime image IDs and the image's
 embedded device, so an existing stale image cannot satisfy the check.
 
+`MATERIAL_WORKER_CONCURRENCY` sets the number of concurrent document tasks
+per worker. It defaults to `4`. Recreate `material-worker` after a change.
+See [Document processing](../operations/DocumentProcessing.md) for per-task limits.
+
 ## Material search
 
 | Setting | Default | Meaning |
@@ -406,6 +410,8 @@ embedded device, so an existing stale image cannot satisfy the check.
 Workspaces use BM25 by default. Administrators can enable **Retrieval enhancement**
 in **Settings** → **Models**. The Runtime catalog supplies the System One endpoint
 for the selected decision model. The chat model can use another provider.
+One search can send multiple requests for up to 50 complete segments in
+total. Each batch includes the query and shares the same eight-second limit.
 
 For an upgrade from environment-based reranking, keep the existing JSON through
 migration `0079`. Each entry selects a `providerId` and `model` from the catalog's

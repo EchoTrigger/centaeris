@@ -40,7 +40,8 @@ for (const delivery of ['content', 'execution_file']) test(`material ${delivery}
   const later = { ...citation, citationId: 'citation:later', sourceUrl: '/api/citations/citation:later' };
   const onShowCitation = vi.fn();
   render(<TranscriptToolGroupCard store={store} blockIds={['material']} toolOperations={toolOperations}
-    citations={new Map(delivery === 'content' ? [['3', { agentRunId: 'run', citations: [citation, later] }]] : [])} onShowCitation={onShowCitation} />);
+    citations={new Map(delivery === 'content' ? [['3', { agentRunId: 'run', answer: { sourceSequence: null, references: [] },
+      citations: [citation, later] }]] : [])} onShowCitation={onShowCitation} />);
   const heading = delivery === 'execution_file' ? /Original available for execution/ : /Read material/;
   expect(screen.queryByRole('button', { name: 'Report' })).toBeNull();
   await user.click(screen.getByRole('button', { expanded: false }));

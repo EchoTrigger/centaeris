@@ -50,6 +50,7 @@ from .response_schema import (
     SessionAssetEnvelope,
     SessionAssetsEnvelope,
     SessionUploadEnvelope,
+    UploadLimitsResponse,
 )
 from .schema import ErrorResponse, StrictSchema
 from .security import session_auth, usage_auth
@@ -62,6 +63,7 @@ from .serialization import (
 
 router = Router(tags=["library-assets"], by_alias=True)
 MAX_UPLOAD_BATCH_FILES = 50
+LIBRARY_FILE_KINDS = ("file", "image", "savedArtifact")
 
 
 class CreateLibraryFolderRequest(StrictSchema):
@@ -118,6 +120,13 @@ class DetachSessionAssetRequest(StrictSchema):
 
 class LibraryNameConflict(ValueError):
     pass
+
+
+@router.get("/upload-limits", auth=session_auth, response={200: UploadLimitsResponse} | COMMON_ERROR_RESPONSES)
+def upload_limits(request):
+    if request.GET:
+        return Status(400, {"error": "upload_limits_query_invalid"})
+    return {"fileMaxBytes": settings.UPLOAD_FILE_MAX_BYTES, "bodyMaxBytes": settings.UPLOAD_BODY_MAX_BYTES}
 
 
 @router.get(
@@ -357,16 +366,18 @@ def delete_library_object(request, library_object_id: str):
     response={200: LibraryObjectEnvelope} | COMMON_ERROR_RESPONSES,
 )
 def restore_library_object(request, library_object_id: str):
+    return _restore_library_object(request, library_object_id)
+
+
+def _restore_library_object(request, library_object_id: str, *, expected_deleted_at=None):
     try:
         with transaction.atomic():
             _lock_library_owner(request.user)
-            item = _library_object(
-                request.user,
-                library_object_id,
-                locked=True,
-            )
+            item = _locked_trash_item(request.user, library_object_id, expected_deleted_at)
             if item.status != "deleted":
                 raise UserLibraryObject.DoesNotExist
+            if expected_deleted_at is not None and item.deletedAt != expected_deleted_at:
+                return Status(409, {"error": "library_object_changed"})
             if not trash_is_restorable(item.deletedAt, item.purgedAt):
                 return Status(410, {"error": "library_object_expired"})
             parent = item.parentFolder
@@ -421,18 +432,30 @@ def restore_library_object(request, library_object_id: str):
     response={200: DeletedResponse} | COMMON_ERROR_RESPONSES,
 )
 def permanently_delete_library_object(request, library_object_id: str):
+    return _permanently_delete_library_object(request, library_object_id)
+
+
+def _locked_trash_item(user, library_object_id, expected_deleted_at):
+    item = _library_object(user, library_object_id, locked=True)
+    if expected_deleted_at is not None and item.objectKind not in LIBRARY_FILE_KINDS:
+        raise UserLibraryObject.DoesNotExist
+    return item
+
+
+def _permanently_delete_library_object(request, library_object_id: str, *, expected_deleted_at=None):
     try:
         with transaction.atomic():
             _lock_library_owner(request.user)
-            item = _library_object(
-                request.user,
-                library_object_id,
-                locked=True,
-            )
+            item = _locked_trash_item(request.user, library_object_id, expected_deleted_at)
             if item.status != "deleted":
                 return Status(409, {"error": "library_object_not_deleted"})
             if item.purgedAt is not None:
                 return Status(410, {"error": "library_object_purged"})
+            if expected_deleted_at is not None:
+                if item.deletedAt != expected_deleted_at:
+                    return Status(409, {"error": "library_object_changed"})
+                if not trash_is_restorable(item.deletedAt, item.purgedAt):
+                    return Status(410, {"error": "library_object_expired"})
             now = timezone.now()
             item.purgedAt = now
             item.save(update_fields=["purgedAt", "updatedAt"])

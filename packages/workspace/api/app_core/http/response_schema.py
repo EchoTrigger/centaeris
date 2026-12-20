@@ -520,6 +520,11 @@ class LibraryObjectsEnvelope(StrictSchema):
     objects: list[LibraryObjectResponse]
 
 
+class UploadLimitsResponse(StrictSchema):
+    file_max_bytes: int = Field(gt=0)
+    body_max_bytes: int = Field(gt=0)
+
+
 class TrashActorResponse(StrictSchema):
     user_id: str
     email: str
@@ -556,8 +561,20 @@ class SourceTrashItemResponse(StrictSchema):
     expires_at: str
 
 
+class SourceObjectTrashItemResponse(StrictSchema):
+    id: str
+    kind: Literal["sourceObject"]
+    title: str
+    source_id: str
+    source_name: str
+    deletion_generation: int = Field(ge=1)
+    can_purge: bool
+    deleted_at: str
+    expires_at: str
+
+
 class TrashEnvelope(StrictSchema):
-    items: list[TrashItemResponse | SourceTrashItemResponse]
+    items: list[TrashItemResponse | SourceTrashItemResponse | SourceObjectTrashItemResponse]
     filter_options: TrashFilterOptionsResponse
     next_cursor: str | None
     has_more: bool
@@ -787,12 +804,24 @@ class CitationSummaryResponse(StrictSchema):
     source_url: str
 
 
+class AnswerCitationReference(StrictSchema):
+    ref: str = Field(pattern=r"^S[1-9][0-9]*$")
+    citation_id: str
+    number: int = Field(ge=1)
+
+
+class AnswerCitations(StrictSchema):
+    source_sequence: str | None
+    references: list[AnswerCitationReference]
+
+
 class CitationSnapshotResponse(StrictSchema):
-    schema_id: Literal["workspace.citations.v1"] = Field(alias="schema")
+    schema_id: Literal["workspace.citations.v2"] = Field(alias="schema")
     agent_run_id: str
     session_id: str
     through_sequence: int = Field(ge=0)
     citations: list[CitationSummaryResponse]
+    answer: AnswerCitations | None
 
 
 class TranscriptCitationBinding(StrictSchema):

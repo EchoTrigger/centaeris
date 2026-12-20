@@ -198,12 +198,20 @@ def rebuild_agent_run_citation_projection(
 @transaction.atomic
 def citation_snapshot(agent_run: AgentRun) -> dict:
     """Platform presentation snapshot; never creates Core Session events."""
-    agent_run = AgentRun.objects.select_for_update(of=("self",), no_key=True).get(pk=agent_run.pk)
-    through = _run_records(agent_run).order_by("-sequence").values_list("sequence", flat=True).first() or 0
+    from .answer_citations import answer_binding
     from .shared_materials import visible_citations
 
+    agent_run = AgentRun.objects.select_for_update(of=("self",), no_key=True).get(pk=agent_run.pk)
+    through = _run_records(agent_run).order_by("-sequence").values_list("sequence", flat=True).first() or 0
     citations = visible_citations(agent_run, rebuild_agent_run_citation_projection(agent_run, through))
-    return {"schema": "workspace.citations.v1", "agentRunId": agent_run.id,
+    answer = None
+    if agent_run.explicit_answer_citations:
+        final = _run_records(agent_run).filter(
+            sequence__lte=through, projects_to_agent_run_stream=True,
+            payload__type="assistant_message",
+        ).order_by("-sequence").first()
+        answer = answer_binding(final, citations)
+    return {"schema": "workspace.citations.v2", "agentRunId": agent_run.id, "answer": answer,
         "sessionId": agent_run.session_id, "throughSequence": through,
         "citations": [{"citationId": c.citationId, "inputRef": c.inputRef, "displayName": c.displayName,
             "sourceToolCallId": c.sourceToolCallId, "sourceUrl": f"/api/citations/{c.citationId}"}

@@ -2,6 +2,7 @@
 
 from contextlib import contextmanager
 from dataclasses import dataclass
+import hashlib
 import logging
 from pathlib import PurePosixPath
 import re
@@ -9,8 +10,9 @@ import unicodedata
 import uuid
 
 from django.core.files.uploadedfile import UploadedFile
-from django.db import transaction
+from django.db import IntegrityError, transaction
 from django.db.models import Q
+from django.utils import timezone
 
 from .assets import (
     delete_stored_object_for_gc,
@@ -22,7 +24,7 @@ from .assets import (
 from .material_contract import KnowledgeError
 from .material_dispatch import dispatch_after_commit
 from .material_identity import representation_id
-from .material_task_source import enqueue_platform_task
+from .material_task_source import enqueue_platform_task, platform_task
 from .models import (
     DerivedRepresentation,
     MaterialProcessor,
@@ -31,6 +33,7 @@ from .models import (
     SourceObjectRevision,
     StorageCleanupRetry,
 )
+from .note_content import content_source
 from .source_word_upload_cleanup import COLLECTOR, reclaim_source_word_key, reserve_source_word_keys
 
 
@@ -192,7 +195,9 @@ def import_source_objects(source, uploads, specification):
 
     existing = {
         item.displayPath: item
-        for item in source.sourceObjects.filter(displayPath__in=[part.path for part, _ in uploads])
+        for item in source.sourceObjects.exclude(status="deleted").filter(
+            displayPath__in=[part.path for part, _ in uploads]
+        )
     }
     indexed = []
     for part, metadata in uploads:
@@ -280,9 +285,107 @@ def source_index_page(query, specification, cursor):
     }
 
 
+def _selected_files(source, versions):
+    return source_index_objects(source).filter(
+        workspace_id=source.workspace_id, pk__in=versions, purgedAt__isnull=True,
+        sha256__regex=r"^sha256:[0-9a-f]{64}$",
+    ).order_by("pk")
+
+
+def lock_source_index_batch(source, versions, digest):
+    # As in publication, take task locks before source and file locks.
+    identities = [representation_id(_input_identity(item), digest) for item in _selected_files(source, versions)
+                  if item.sourceVersion == versions[item.pk]]
+    return {task.pk: task for task in MaterialProcessingTask.objects.select_for_update().filter(
+        pk__in=identities,
+    ).order_by("pk")}
+
+
+def retry_source_index_batch(source, versions, digest, tasks):
+    """Caller locks existing tasks, then rechecks write access under the source lock."""
+    specification = document_specification()
+    if specification is None:
+        raise KnowledgeError("material_processor_unavailable", 503)
+    if source.status != "ready" or specification.pk != digest:
+        raise KnowledgeError("source_index_changed", 409)
+    files = _selected_files(source, versions).select_for_update()
+    candidates = {
+        representation_id(_input_identity(item), digest): item for item in files
+        if item.sourceVersion == versions[item.pk]
+        and item.sizeBytes is not None and 0 < item.sizeBytes <= specification.payload["options"]["maxInputBytes"]
+        and item.contentType == _matching_import_content_type(item.displayPath, item.displayName)
+    }
+    published = _published_representations(candidates, specification)
+    # A concurrent retry may have inserted a new task while we waited for the source lock.
+    occupied = set(MaterialProcessingTask.objects.filter(pk__in=candidates.keys() - tasks.keys())
+                   .values_list("pk", flat=True))
+    new, retries = [], []
+    for identity, item in candidates.items():
+        if identity in published or identity in occupied:
+            continue
+        task = tasks.get(identity)
+        if task and (task.executionBackend != "platform" or task.status not in {"failed", "completed"}):
+            continue
+        try:
+            content_source(item)
+        except FileNotFoundError:
+            continue
+        candidate = platform_task(identity, _input_identity(item), item.sizeBytes, specification.payload, digest)
+        if task is None:
+            new.append(candidate)
+        elif task.processingSpecification == specification.payload and task.payload == candidate.payload:
+            retries.append(candidate)
+    # Fence a processor switch after the file checks, before persisting any work.
+    if not MaterialProcessor.objects.select_for_update().filter(name="document", specification_id=digest).exists():
+        raise KnowledgeError("source_index_changed", 409)
+    if new:
+        try:
+            with transaction.atomic():
+                MaterialProcessingTask.objects.bulk_create(new)
+        except IntegrityError:
+            if not MaterialProcessingTask.objects.filter(pk__in=[task.pk for task in new]).exists():
+                raise
+            raise KnowledgeError("source_index_changed", 409) from None
+    if retries:
+        MaterialProcessingTask.objects.filter(pk__in=[task.pk for task in retries]).update(
+            status="pending", attemptCount=0, errorCode="", leaseOwner="", leaseExpiresAt=None, updatedAt=timezone.now(),
+        )
+    for task in new + retries:
+        dispatch_after_commit(task)
+    return {candidates[task.pk].pk for task in new + retries}
+
+
 def lock_source_index_task(item, specification):
     identity = representation_id(_input_identity(item), specification.pk)
     return MaterialProcessingTask.objects.select_for_update().filter(pk=identity, executionBackend="platform").first()
+
+
+def verify_source_original(item):
+    if item.sizeBytes is None or not item.sha256:
+        raise KnowledgeError("material_source_unavailable")
+    digest = hashlib.sha256()
+    remaining = item.sizeBytes
+    try:
+        with content_source(item).open() as stream:
+            while chunk := stream.read(256 * 1024):
+                remaining -= len(chunk)
+                if remaining < 0:
+                    raise KnowledgeError("material_source_integrity_mismatch")
+                digest.update(chunk)
+    except OSError:
+        raise KnowledgeError("material_source_unavailable") from None
+    if remaining or "sha256:" + digest.hexdigest() != item.sha256:
+        raise KnowledgeError("material_source_integrity_mismatch")
+
+
+def restore_source_index(item, specification, task):
+    if (item.contentType != _matching_import_content_type(item.displayPath, item.displayName)
+            or item.sizeBytes > specification.payload["options"]["maxInputBytes"]
+            or (task and task.status in {"pending", "running"})):
+        return
+    identity = representation_id(_input_identity(item), specification.pk)
+    if not _published_representations([identity], specification):
+        _schedule_index(item, specification, task, identity)
 
 
 def retry_source_index(item, specification, task):
@@ -295,9 +398,13 @@ def retry_source_index(item, specification, task):
     content_type = _matching_import_content_type(item.displayPath, item.displayName)
     if content_type is None or item.contentType != content_type:
         raise KnowledgeError("source_index_unsupported_type", 409)
+    return _schedule_index(item, specification, task, identity)
+
+
+def _schedule_index(item, specification, task, identity):
     if task is None:
         task = enqueue_platform_task(
-            identity, input_identity, item.sizeBytes, specification.payload, specification.pk,
+            identity, _input_identity(item), item.sizeBytes, specification.payload, specification.pk,
         )
         published = _published_representations([identity], specification)
         return _index_entry(item, task=task, published=identity in published)

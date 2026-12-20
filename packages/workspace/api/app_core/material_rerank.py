@@ -9,8 +9,8 @@ import redis
 
 from .credentials import CredentialDecryptionError, decrypt_credential_secret
 from .decision_models import decision_routes, linked_credentials
+from .material_context import indexed_text
 from .material_contract import KnowledgeError, sha256_bytes
-from .material_evidence import _bounded_utf8_prefix
 from .material_identity import canonical_json, representation_id, require_representation_input
 from .model_adapter.common import release_model_connection
 from .model_adapter.material_relevance import score_passages
@@ -20,7 +20,6 @@ from .runtime_client import has_execution_lease, request_model_catalog
 
 POOL = 50
 PAGE = 8
-SNIPPET_BYTES = 900
 
 
 def enabled(run):
@@ -70,7 +69,8 @@ def _fingerprint(pool):
     for item in pool:
         if sha256_bytes(item.boundedText.encode()) != item.textSha256:
             raise KnowledgeError("material_search_refresh_required")
-        rows.append([item.pk, item.representation_id, item.textSha256, item.canonicalSpanText, item.locator, item._score,
+        rows.append([item.pk, item.representation_id, item.textSha256, item.contextSpans,
+                     item.canonicalSpanText, item.locator, item._score,
                      item._source_updated_at.isoformat()])
     return sha256_bytes(canonical_json(rows))
 
@@ -140,9 +140,17 @@ def _score(pool, query, refresh, digest, workspace_id):
             return None
         credentials = available.filter(**identity)
 
+    reserved_call = None
+
     def authorize():
-        reserve_dispatch(check())
-        check()
+        nonlocal reserved_call
+        call_pk = check()
+        if reserved_call is None:
+            reserve_dispatch(call_pk)
+            reserved_call = call_pk
+            check()
+        elif call_pk != reserved_call:
+            raise KnowledgeError("material_search_refresh_required")
         try:
             source = credentials if credentials is not None else selected
             secret = decrypt_credential_secret(source.values_list("encryptedSecret", flat=True).get())
@@ -155,7 +163,7 @@ def _score(pool, query, refresh, digest, workspace_id):
 
     scores = score_passages(
         endpoint=route.endpoint, model=binding.model, started_at=started_at,
-        query=query, passages=[_bounded_utf8_prefix(row.boundedText, SNIPPET_BYTES) for row in pool],
+        query=query, passages=[indexed_text(row) for row in pool],
         authorize=authorize,
     )
     check()

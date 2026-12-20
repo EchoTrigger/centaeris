@@ -21,6 +21,11 @@ def _variants(*variants):
 _INPUT_REF = {"type": "string", "minLength": 1, "maxLength": 1024}
 _REPRESENTATION_ID = {"type": "string", "pattern": "^representation:sha256:[0-9a-f]{64}$"}
 _CURSOR = {"type": "string", "minLength": 1, "maxLength": 32768}
+_CITATION_GUIDANCE = (
+    "Place [[cite:S201]] or [[cite:S201,S305]] immediately after each supported claim in prose. "
+    "Use only citationRef values from supporting passages returned this run. Never invent refs, "
+    "expose internal IDs or put citations in code."
+)
 
 
 TOOLS = (
@@ -40,7 +45,8 @@ TOOLS = (
         "Read canonical text from one authorized input_ref. Optionally pin representation_id and choose "
         "start_line (1-based) and max_lines. Continue with the returned page.nextCursor as cursor. "
         "If preparation is pending, check the operation and retry. To install the original into the execution "
-        "environment, use only input_ref and delivery=execution_file."
+        "environment, use only input_ref and delivery=execution_file. "
+        f"Citable items include citationRef. {_CITATION_GUIDANCE}"
     ), inputSchema=_variants(
         _schema({"input_ref": _INPUT_REF, "representation_id": _REPRESENTATION_ID,
                  "start_line": {"type": "integer", "minimum": 1},
@@ -52,7 +58,9 @@ TOOLS = (
         "Search authorized canonical text. Omit scope for all authorized materials, choose library, attached, or "
         "shared, or select exact input_refs. Check coverage before interpreting an empty page. Continue ranked hits "
         "with only cursor from page.nextCursor. Continue material preparation with only processing_cursor from "
-        "preparation.nextCursor. Read more context using a hit's readMaterial arguments."
+        "preparation.nextCursor. Optional contextSpans locate preceding headings and table headers. "
+        "Cite the hit's content using its citationRef. Use a hit's readMaterial arguments "
+        f"only if you need more context. {_CITATION_GUIDANCE}"
     ), inputSchema=_variants(
         {**_schema({
             "query": {"type": "string", "minLength": 1, "maxLength": 2048},

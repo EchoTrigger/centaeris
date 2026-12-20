@@ -1,7 +1,7 @@
 import { i18n } from "../i18n";
 import { t } from "../i18n";
 import { useTranslation } from "../i18n";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link, Outlet, useNavigate, useParams, useRouteLoaderData, useSearchParams } from "react-router";
 import {
   BookOpen, ChevronDown, Download, FileText, Folder, FolderInput,
@@ -19,7 +19,8 @@ import { SpaceSources } from "./SpaceSources";
 import { libraryFolderUrl, loadLibraryFolderPath } from "./spaceLibraryPaths";
 import { WorkBreadcrumb } from "../work/WorkBreadcrumb";
 import "../catalog.css";
-import { MAX_UPLOAD_BATCH_FILES } from "../upload";
+import { libraryUploadMatches } from "../upload";
+import { MAX_UPLOAD_SELECTION_FILES, uploadInBatches } from "../uploadBatches";
 
 function isImage(item) {
   return item.objectKind === "image" || item.contentType.startsWith("image/");
@@ -50,6 +51,24 @@ function statusLabel(item) {
 }
 
 const LIBRARY_VIEWS = new Set(["materials", "knowledge"]);
+
+function uploadFileKey(file) {
+  return [file.name, file.size, file.lastModified, file.type].join("\u0000");
+}
+
+// Batch progress updates shouldn't rerender every row of a large selection.
+const UploadQueue = memo(function UploadQueue({ files, uploading, onRemove }) {
+  const { t } = useTranslation();
+  return <div className="libraryUploadQueue" aria-label={t("libraryRoute.uploadQueue")}>
+    {files.map(file => <div className="libraryUploadQueueItem" key={uploadFileKey(file)}>
+      <span><FileText aria-hidden="true" /></span>
+      <div><strong>{file.name}</strong><small>{formatBytes(file.size)}</small></div>
+      <button type="button" disabled={uploading} onClick={() => onRemove(file)} aria-label={t("attachmentCard.removeValue", { value1: file.name })}>
+        <X aria-hidden="true" />
+      </button>
+    </div>)}
+  </div>;
+});
 
 function LibraryPageContent({ embedded = false } = {}) {
   const { t } = useTranslation();
@@ -89,6 +108,8 @@ function LibraryPageContent({ embedded = false } = {}) {
   const [newMenuOpen, setNewMenuOpen] = useState(false);
   const [templatesOpen, setTemplatesOpen] = useState(false);
   const [uploading, setUploading] = useState(false);
+  const uploadRequest = useRef(null);
+  const [uploadProgress, setUploadProgress] = useState(null);
   const [uploadQueue, setUploadQueue] = useState([]);
   const [uploadDialogError, setUploadDialogError] = useState("");
   const [uploadDragActive, setUploadDragActive] = useState(false);
@@ -113,33 +134,38 @@ function LibraryPageContent({ embedded = false } = {}) {
     return libraryFolderUrl(materialsUrl, nextFolderId);
   }
 
-  async function loadLibrary({ preserveSelection = false } = {}) {
+  async function loadLibrary({ preserveSelection = false, signal } = {}) {
     setLoading(true);
     setError("");
     setLoadError(false);
     try {
       const suffix = folderId ? `?parentFolderId=${encodeURIComponent(folderId)}` : "";
       const [library, path] = await Promise.all([
-        api(`/api/library${suffix}`), loadLibraryFolderPath(folderId),
+        api(`/api/library${suffix}`, { signal }), loadLibraryFolderPath(folderId),
       ]);
+      if (signal?.aborted) return;
       setObjects(library.objects);
       setFolderPath(path);
       if (!preserveSelection) setSelectedIds([]);
     } catch (requestError) {
+      if (signal?.aborted) return;
       if (requestError.status === 404 && folderId) {
         navigate(`${base}/library`, { replace: true });
         return;
       }
       setLoadError(true);
     } finally {
-      setLoading(false);
+      if (!signal?.aborted) setLoading(false);
     }
   }
 
   const previousDirectory = useRef({ folderId: null, objectId: null });
   // biome-ignore lint/correctness/useExhaustiveDependencies: Refresh the directory after closing an editor, while preserving its selection.
   useEffect(() => {
-    if (showingSources) return;
+    if (showingSources) {
+      previousDirectory.current = { folderId: null, objectId: null };
+      return;
+    }
     const previous = previousDirectory.current;
     if (libraryObjectId) {
       previousDirectory.current = { ...previous, objectId: libraryObjectId };
@@ -155,9 +181,24 @@ function LibraryPageContent({ embedded = false } = {}) {
     setSelectedIds([]);
   }, [libraryView]);
 
-  function uploadFileKey(file) {
-    return [file.name, file.size, file.lastModified, file.type].join("\u0000");
-  }
+  // The picker and its in-flight batches belong only to the original destination.
+  const uploadDestination = JSON.stringify([user.id, workspace.id, libraryView, folderId, libraryObjectId]);
+  const lastDestination = useRef(uploadDestination);
+  useEffect(() => {
+    if (lastDestination.current !== uploadDestination) {
+      lastDestination.current = uploadDestination;
+      setUploading(false);
+      setUploadProgress(null);
+      setUploadQueue([]);
+      setUploadDialogError("");
+      setUploadDragActive(false);
+      setDialog(current => current === "upload" ? "" : current);
+    }
+    return () => {
+      uploadRequest.current?.abort();
+      uploadRequest.current = null;
+    };
+  }, [uploadDestination]);
 
   function addUploadFiles(incomingFiles) {
     const files = Array.from(incomingFiles || []);
@@ -174,11 +215,12 @@ function LibraryPageContent({ embedded = false } = {}) {
       setUploadDialogError(t("libraryRoute.valueIsAlreadyInTheUploadQueue", { value1: duplicate.name }));
       return;
     }
-    if (uploadQueue.length + files.length > MAX_UPLOAD_BATCH_FILES) {
-      setUploadDialogError(t("libraryRoute.uploadUpToValueFilesAtATime", { value1: MAX_UPLOAD_BATCH_FILES }));
+    if (uploadQueue.length + files.length > MAX_UPLOAD_SELECTION_FILES) {
+      setUploadDialogError(t("libraryRoute.uploadUpToValueFilesAtATime", { value1: MAX_UPLOAD_SELECTION_FILES }));
       return;
     }
     setUploadDialogError("");
+    setUploadProgress(null);
     setUploadQueue((current) => [...current, ...files]);
   }
 
@@ -189,6 +231,7 @@ function LibraryPageContent({ embedded = false } = {}) {
 
   function openUploadDialog() {
     setNewMenuOpen(false);
+    setUploadProgress(null);
     setUploadQueue([]);
     setUploadDialogError("");
     setUploadDragActive(false);
@@ -211,38 +254,50 @@ function LibraryPageContent({ embedded = false } = {}) {
     }
   }
 
-  function removeUploadFile(file) {
-    if (uploading) return;
-    const targetKey = uploadFileKey(file);
-    setUploadQueue((current) => current.filter((item) => uploadFileKey(item) !== targetKey));
+  const removeUploadFile = useCallback(file => {
+    setUploadProgress(null);
+    setUploadQueue(current => current.filter(item => item !== file));
     setUploadDialogError("");
-  }
+  }, []);
 
   async function uploadQueuedFiles() {
-    const files = [...uploadQueue];
-    if (!files.length || uploading) return;
+    if (!uploadQueue.length || uploadRequest.current) return;
+    const controller = new AbortController();
+    uploadRequest.current = controller;
+    const { signal } = controller;
+    const previous = uploadProgress?.completed ?? 0;
+    const total = previous + uploadQueue.length;
     setUploading(true);
+    setUploadProgress({ completed: previous, total });
     setUploadDialogError("");
     try {
-      const body = new FormData();
-      files.forEach((file) => body.append("files", file));
-      if (folderId) body.append("parentFolderId", folderId);
-      const result = await api("/api/library", { method: "POST", body });
-      if (
-        !Array.isArray(result.objects)
-        || result.objects.length !== files.length
-        || result.objects.some((item, index) => !item?.id || item.displayName !== files[index].name)
-        || new Set(result.objects.map((item) => item.id)).size !== files.length
-      ) {
-        throw new Error("library_upload_response_invalid");
-      }
-      setUploadQueue([]);
-      setDialog("");
-      await loadLibrary();
+      const { remaining, completed } = await uploadInBatches({
+        entries: uploadQueue,
+        signal,
+        formData(files) {
+          const body = new FormData();
+          files.forEach(file => body.append("files", file));
+          if (folderId) body.append("parentFolderId", folderId);
+          return body;
+        },
+        async send(body, files) {
+          const result = await api("/api/library", { method: "POST", body, signal });
+          if (!await libraryUploadMatches(files, result.objects)) throw new Error("library_upload_response_invalid");
+        },
+        onProgress: count => setUploadProgress({ completed: previous + count, total }),
+      });
+      if (signal.aborted) return;
+      setUploadQueue(remaining);
+      if (remaining.length) setUploadDialogError(t("libraryRoute.uploadFailed"));
+      else setDialog("");
+      if (completed) await loadLibrary({ signal });
     } catch {
-      setUploadDialogError(t("libraryRoute.uploadFailed"));
+      if (!signal.aborted) setUploadDialogError(t("libraryRoute.uploadFailed"));
     } finally {
-      setUploading(false);
+      if (!signal.aborted) {
+        uploadRequest.current = null;
+        setUploading(false);
+      }
     }
   }
 
@@ -543,7 +598,9 @@ function LibraryPageContent({ embedded = false } = {}) {
       {!showingSources && dialog && <div className="libraryDialogBackdrop" role="presentation" onMouseDown={closeDialog}>
         <section className={`libraryDialog ${dialog === "move" ? "libraryMoveDialog" : ""} ${dialog === "upload" ? "libraryUploadDialog" : ""}`} ref={dialogRef} role="dialog" aria-modal="true" aria-labelledby="library-dialog-title" tabIndex={-1} onMouseDown={(event) => event.stopPropagation()}>
           {dialog === "upload" && <>
-            <header className="libraryUploadHeader"><div><h2 id="library-dialog-title">{t("libraryRoute.uploadFiles")}</h2><p>{t("library.destination", { destination: folderPath.length ? `“${folderPath.at(-1).displayName}”` : t("libraryRoute.myMaterials") })}</p></div><span>{uploadQueue.length}/{MAX_UPLOAD_BATCH_FILES}</span></header>
+            <header className="libraryUploadHeader"><div><h2 id="library-dialog-title">{t("libraryRoute.uploadFiles")}</h2><p>{t("library.destination", { destination: folderPath.length ? `“${folderPath.at(-1).displayName}”` : t("libraryRoute.myMaterials") })}</p></div>
+              <span role="status">{uploadProgress ? `${uploadProgress.completed} / ${uploadProgress.total}` : `${uploadQueue.length}/${MAX_UPLOAD_SELECTION_FILES}`}</span>
+            </header>
             <div
               className={`libraryUploadDropzone ${uploadDragActive ? "is-dragging" : ""}`}
               role="button"
@@ -560,10 +617,10 @@ function LibraryPageContent({ embedded = false } = {}) {
               <strong>{uploadDragActive ? t("libraryRoute.dropToAddToTheQueue") : t("libraryRoute.dragOneOrMoreFilesHere")}</strong>
               <p>{t("libraryRoute.orClickHereToChooseOneFileAtA")}</p>
             </div>
-            <input ref={fileInputRef} className="srOnly" type="file" aria-label={t("libraryRoute.chooseAFile")} disabled={uploading} onChange={selectUploadFile} />
+            <input ref={fileInputRef} className="srOnly" type="file" multiple aria-label={t("libraryRoute.chooseAFile")} disabled={uploading} onChange={selectUploadFile} />
             {uploadDialogError && <div className="libraryUploadError" role="alert">{uploadDialogError}</div>}
-            {uploadQueue.length ? <div className="libraryUploadQueue" aria-label={t("libraryRoute.uploadQueue")}>{uploadQueue.map((file) => <div className="libraryUploadQueueItem" key={uploadFileKey(file)}><span><FileText aria-hidden="true" /></span><div><strong>{file.name}</strong><small>{formatBytes(file.size)}</small></div><button type="button" disabled={uploading} onClick={() => removeUploadFile(file)} aria-label={t("attachmentCard.removeValue", { value1: file.name })}><X aria-hidden="true" /></button></div>)}</div> : null}
-            <div className="libraryDialogActions libraryUploadActions"><button type="button" disabled={uploading} onClick={closeUploadDialog}>{t("agentRunRow.cancel")}</button><button className="primary" type="button" disabled={uploading || !uploadQueue.length} aria-live="polite" onClick={uploadQueuedFiles}>{uploading ? <><LoaderCircle className="statusIcon" aria-hidden="true" />{t("libraryRoute.uploading")}</> : t("libraryRoute.uploadValueFiles", { value1: uploadQueue.length })}</button></div>
+            {uploadQueue.length ? <UploadQueue files={uploadQueue} uploading={uploading} onRemove={removeUploadFile} /> : null}
+            <div className="libraryDialogActions libraryUploadActions"><button type="button" disabled={uploading} onClick={closeUploadDialog}>{t("agentRunRow.cancel")}</button><button className="primary" type="button" disabled={uploading || !uploadQueue.length} aria-live="polite" onClick={uploadQueuedFiles}>{uploading ? <><LoaderCircle className="statusIcon" aria-hidden="true" />{t("libraryRoute.uploading")}</> : uploadProgress ? t("libraryObjectRoute.retry") : t("libraryRoute.uploadValueFiles", { value1: uploadQueue.length })}</button></div>
           </>}
           {dialog === "folder" && <><h2 id="library-dialog-title">{t("libraryRoute.newFolder")}</h2><input autoFocus value={dialogTitle} onChange={(event) => setDialogTitle(event.target.value)} placeholder={t("libraryRoute.folderName")} />{error ? <p className="error" role="alert">{error}</p> : null}<div className="libraryDialogActions"><button type="button" onClick={closeDialog}>{t("agentRunRow.cancel")}</button><button className="primary" type="button" disabled={working || !dialogTitle.trim()} onClick={createFolder}>{t("libraryRoute.create")}</button></div></>}
           {dialog === "move" && <><header className="libraryMoveHeader"><h2 id="library-dialog-title">{t("libraryRoute.moveTo")}</h2><button type="button" onClick={() => setDialog("")} aria-label={t("libraryRoute.closeMoveDialog")}><X aria-hidden="true" /></button></header><button className="libraryMoveRoot" type="button" onClick={() => loadMoveDirectory("")}>{t("workspaceContextPanel.library")}</button>{error ? <p className="error" role="alert">{error}</p> : null}<div className="libraryMoveObjects">{moveLoading ? <div className="libraryEmptyState" role="status" aria-live="polite"><LoaderCircle className="statusIcon" aria-hidden="true" />{t("libraryRoute.loadingFolders")}</div> : moveObjects.map((item) => { const ItemIcon = isFolder(item) ? Folder : isImage(item) ? ImageIcon : FileText; const disabled = !isFolder(item) || selectedIds.includes(item.id); return isFolder(item) ? <button className="libraryMoveObject folder" type="button" key={item.id} disabled={disabled} onClick={() => loadMoveDirectory(item.id)}><ItemIcon aria-hidden="true" /><span>{item.displayName}</span></button> : <div className="libraryMoveObject file" key={item.id}><ItemIcon aria-hidden="true" /><span>{item.displayName}</span></div>; })}</div><footer className="libraryMoveActions">{creatingMoveFolder ? <form className="libraryMoveCreate" onSubmit={(event) => { event.preventDefault(); createMoveFolder(); }}><input autoFocus value={moveFolderName} onChange={(event) => setMoveFolderName(event.target.value)} placeholder={t("libraryRoute.newFolderName")} /><button className="primary" type="submit" disabled={working || !moveFolderName.trim()}>{t("libraryRoute.create")}</button></form> : <button type="button" disabled={working} onClick={() => { setError(""); setCreatingMoveFolder(true); }}>{t("libraryRoute.newFolder")}</button>}<span /><button type="button" onClick={closeDialog}>{t("agentRunRow.cancel")}</button><button className="primary" type="button" disabled={working || moveLoading} onClick={moveSelected}>{t("libraryRoute.moveHere")}</button></footer></>}

@@ -9,7 +9,7 @@ import { RecentlyDeleted } from "./RecentlyDeleted";
 export function SessionArchive({ workspace, returnTo }) {
   const [params] = useSearchParams();
   return params.get("view") === "deleted"
-    ? <ArchiveLayout returnTo={returnTo} showDeleted><RecentlyDeleted workspace={workspace} /></ArchiveLayout>
+    ? <RecentlyDeleted workspace={workspace} returnTo={returnTo} Layout={ArchiveLayout} />
     : <ArchivedSessions workspace={workspace} returnTo={returnTo} />;
 }
 
@@ -107,7 +107,7 @@ function ArchivedSessions({ workspace, returnTo }) {
       </ul> : null}
     <ConfirmDialog open={Boolean(deleteTarget)} title={t(deleteTarget?.all ? "archive.confirmDeleteAll" : "appRoute.deleteThisConversation")}
       message={t(deleteFailed ? deleteErrorMessage : "archive.deleteConfirmDescription")}
-      confirmLabel={t("appRoute.delete")} popupClassName="settingsArchiveConfirm" busy={Boolean(busy)}
+      popupClassName="settingsArchiveConfirm" busy={Boolean(busy)}
       onCancel={() => setDeleteTarget(null)} onConfirm={() => void deleteSessions()} />
   </ArchiveLayout>;
 }

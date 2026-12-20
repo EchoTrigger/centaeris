@@ -200,6 +200,12 @@ model. The server-side `gc` service reclaims objects after the durable deadline.
 Removing a browser row, Redis key, container, or local cache does not perform
 permanent deletion.
 
+When a user with control access permanently deletes a shared file before
+it expires, the server marks it as nonrecoverable and queues its resources
+for cleanup in the same transaction. The `gc` service removes the stored
+bytes asynchronously. A new upload at the same path has a different object
+ID and survives cleanup. See [batch restore and permanent deletion](../reference/API.md#batch-restore-and-permanent-deletion).
+
 Plugin uninstall and credential deletion follow separate lifecycle and audit
 rules. A running AgentRun keeps its frozen activation and must finish or stop
 before required package bytes are removed.

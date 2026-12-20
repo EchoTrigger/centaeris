@@ -143,6 +143,13 @@ BM25 again, keep readers and writers on the same index version.
 For a staged backfill, both commands accept `--limit` and repeated
 `--representation-id` options. Run the final initialization without filters.
 
+Migration `0082_segment_source_context` gives earlier segments an empty list
+of context ranges. It preserves existing citations. A new processor image
+registers a new specification. Reprocess original files under that specification
+to obtain the new DOCX conversion and section boundaries. Check indexed counts
+against the original file list. A successful term backfill alone does not
+reconvert files.
+
 If your deployment uses [Workspace reranking](../reference/Configuration.md#material-search),
 keep `MATERIAL_RERANK_CONFIG` and `MATERIAL_BM25_ENABLED=1` through migration `0079`.
 The migration imports existing bindings once. Check the selections in

@@ -89,6 +89,51 @@ class PassageScoringTests(TestCase):
         self.connection.close.assert_called_once_with()
         self.client.assert_not_called()
 
+    def test_full_passages_batch_by_encoded_size_or_context_and_keep_global_order(self):
+        for text in ('"' * 10000, "é" * 10000):
+            with self.subTest(unit=text[0]):
+                passages = [text + str(i) for i in range(4)]
+                seen = []
+
+                def respond(request):
+                    self.assertLessEqual(len(request.content), 96 * 1024)
+                    value = json.loads(request.content)
+                    batch = json.loads(value["state"])["candidates"]
+                    seen.extend(row["text"] for row in batch)
+                    return _response({"model": "test-model", "answers": {
+                        row["ref"]: {"type": "noul", "noul": int(row["text"][-1]) / 4}
+                        for row in reversed(batch)
+                    }})
+
+                self.authorize.reset_mock()
+                self.transport.reset_mock()
+                self.transport.side_effect = respond
+                self.assertEqual(self.score(passages=passages), [0, 0.25, 0.5, 0.75])
+                self.assertEqual(seen, passages)
+                self.assertGreater(self.transport.call_count, 1)
+                self.assertEqual(self.authorize.call_count, self.transport.call_count)
+
+    def test_oversized_later_passage_prevents_any_dispatch(self):
+        self.assertIsNone(self.score(passages=["a" * 30000, "漢" * 40000]))
+        self.authorize.assert_not_called()
+        self.transport.assert_not_called()
+
+    def test_batches_share_one_deadline_and_discard_partial_scores(self):
+        clock = Mock()
+        clock.monotonic.return_value = 20
+        budgets = []
+
+        async def reply(url, token, body, remaining):
+            budgets.append(remaining)
+            clock.monotonic.return_value += 5
+            answers = {ref: self.answer for ref in json.loads(body)["questions"]}
+            return 200, json.dumps({"model": "test-model", "answers": answers}).encode()
+
+        with patch.object(adapter, "time", clock), patch.object(adapter, "_post", reply):
+            self.assertIsNone(self.score(passages=["é" * 20000] * 3))
+        self.assertEqual(budgets, [8, 3])
+        self.assertEqual(self.authorize.call_count, 2)
+
     def test_invalid_request_does_not_request_credentials(self):
         for url in (
             "/path", "http://provider.invalid", "https://user@provider.invalid",

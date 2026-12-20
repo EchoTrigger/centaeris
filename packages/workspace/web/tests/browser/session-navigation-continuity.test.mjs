@@ -124,7 +124,7 @@ test('Session switching keeps actual sidebar DOM, scroll, disclosure and focus w
       const dialog = await evaluate(`(() => { const panel=document.querySelector('[role="dialog"]'), style=getComputedStyle(panel); return {
         title:panel.querySelector('h2').textContent, focused:panel.contains(document.activeElement),
         borders:[style.borderTopWidth,style.borderRightWidth,style.borderBottomWidth,style.borderLeftWidth] }; })()`);
-      assert.equal(dialog.title,'Delete this material?'); assert.equal(dialog.focused,true);
+      assert.equal(dialog.title,'Permanently delete this material?'); assert.equal(dialog.focused,true);
       assert.ok(dialog.borders.every(width=>width==='0px'),'Recently Deleted confirmation has no panel outline');
       if (process.env.NAVIGATION_SCREENSHOT_PATH) {
         const shot=await send('Page.captureScreenshot',{format:'png',captureBeyondViewport:false});

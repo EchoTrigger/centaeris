@@ -34,7 +34,7 @@ from .models import (
 from .test_platform_mcp import processing_specification
 
 
-class WordSourceIngestionTests(TestCase):
+class WordSourceFixture:
     def setUp(self):
         directory = TemporaryDirectory(prefix="word-source-unit-")
         self.addCleanup(directory.cleanup)
@@ -105,6 +105,8 @@ class WordSourceIngestionTests(TestCase):
             manifest={"pages": []},
         )
 
+
+class WordSourceIngestionTests(WordSourceFixture, TestCase):
     @patch.dict("os.environ", {"MATERIAL_BROKER_URL": "redis://broker:6379/0"})
     @patch("app_core.material_dispatch._publish")
     def test_batch_persists_exact_platform_inputs_without_a_run_and_replays_once(self, publish):

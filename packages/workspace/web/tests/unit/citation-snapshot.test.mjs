@@ -3,7 +3,7 @@ import test from "node:test";
 import { validateCitationSnapshot, createCitationRefresher } from "../../src/chat/citationSnapshot.ts";
 
 const summary = { citationId: "citation:1", inputRef: "input", displayName: "Material", sourceToolCallId: "call", sourceUrl: "/api/citations/citation:1" };
-const snapshot = (sequence = 2) => ({ schema: "workspace.citations.v1", sessionId: "session", agentRunId: "run", throughSequence: sequence, citations: [summary] });
+const snapshot = (sequence = 2) => ({ schema: "workspace.citations.v2", answer: null, sessionId: "session", agentRunId: "run", throughSequence: sequence, citations: [summary] });
 
 test("snapshot validates identity, exact fields, duplicates and safe source URLs", () => {
   assert.deepEqual(validateCitationSnapshot(snapshot(), "session", "run"), snapshot());
@@ -12,6 +12,28 @@ test("snapshot validates identity, exact fields, duplicates and safe source URLs
     { ...snapshot(), citations: [{ ...summary, sourceUrl: "https://external.invalid" }] }]) {
     assert.throws(() => validateCitationSnapshot(bad, "session", "run"));
   }
+});
+
+test("explicit answers only reference distinct known citations in first-use order", () => {
+  const first = { ref: "S201", citationId: summary.citationId, number: 1 };
+  const answer = { sourceSequence: "2", references: [first] };
+  const validate = (value, scope) => validateCitationSnapshot(value, "session", "run", scope);
+  const { answer: _, ...missing } = snapshot();
+  assert.throws(() => validate(missing));
+  assert.throws(() => validate({ ...snapshot(), schema: "workspace.citations.v1" }));
+  assert.deepEqual(validate({ ...snapshot(), answer }).answer, answer);
+  assert.deepEqual(validate({ ...snapshot(), answer: { sourceSequence: null, references: [] } }).answer.references, []);
+  for (const bad of [{}, { ...answer, unknown: 1 }, { ...answer, sourceSequence: null },
+    { ...answer, sourceSequence: 2 }, { ...answer, sourceSequence: "02" },
+    { ...answer, references: [first, { ...first, number: 2 }] },
+    ...[{ ref: "S0" }, { ref: "S001" }, { ref: "S201,S202" }, { ref: "x" }, { citationId: "citation:2" },
+      { number: 0 }, { number: 1.5 }, { number: "1" }, { unknown: "x" }]
+      .map(change => ({ ...answer, references: [{ ...first, ...change }] }))]) {
+    assert.throws(() => validate({ ...snapshot(), answer: bad }));
+  }
+  const filtered = { ...snapshot(), answer: { ...answer, references: [{ ...first, number: 3 }] } };
+  assert.throws(() => validate(filtered));
+  assert.deepEqual(validate(filtered, "tool"), filtered);
 });
 
 test("refresh merges concurrent requests, follows up after new event, and abort never applies", async () => {

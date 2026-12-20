@@ -75,7 +75,7 @@ class AgentRunApiStreamTests(SimpleTestCase):
         stream._load_postgres_page.return_value = ([
             self.record(1, "assistant_message", {"modelMarkdown": "intermediate", "reasoning": "private reasoning"}),
             self.record(2, "tool_result", {"result": "private tool result"}),
-            self.record(3, "assistant_message", {"modelMarkdown": "文档已生成", "artifactRefs": ["artifact:private"]}),
+            self.record(3, "assistant_message", {"modelMarkdown": "文档已生成[[cite:S101,S205]]", "artifactRefs": ["artifact:private"]}),
             self.record(4, "agent_run_completed", {}),
         ], 4)
         raw = [frame async for frame in stream.stream_agent_run_api(self.operation, self.run, self.check)]

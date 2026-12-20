@@ -5,7 +5,9 @@ from django.contrib.auth.models import User
 from django.test import TestCase
 
 from . import material_receipts as receipts
+from .answer_citations import plain_answer
 from .models import AgentRun, ModelConfig, SessionEvent, Workspace, WorkspaceMembership
+from .session_event import citation_snapshot
 from .testing import create_session
 
 
@@ -47,6 +49,64 @@ class MaterialReceiptTests(TestCase):
     def finish(self, output, state="successWithOutput", call_id="call-1"):
         return self.event("tool_result", {"callId": call_id, "toolName": "read_material", "resultState": state,
             "modelContent": json.dumps(output), "outputComplete": True})
+
+    def answer(self, text):
+        return self.event("assistant_message", {"messageId": "assistant-1", "modelMarkdown": text,
+            "status": "done", "artifactRefs": []})
+
+    def test_parallel_results_bind_only_marked_passages_in_first_use_order(self):
+        search = self.event("tool_call", {"callId": "search", "toolName": "search_materials",
+            "providerId": receipts.PROVIDER_ID, "normalizedInput": {"query": "x"}})
+        self.call()
+        read = self.persist()
+        self.finish(read)
+        raw = {"hits": [self.evidence, {**self.evidence, "citationAllowed": False},
+                        {**self.evidence, "inputRef": "input-2"}]}
+        output = receipts.persist_receipt(self.access, search, "search_materials", raw)
+        self.assertEqual([h.get("citationRef") for h in output["hits"]], ["S101", None, "S103"])
+        self.assertNotIn("citationRef", self.evidence)
+        self.assertEqual(read["items"][0]["citationRef"], "S201")
+        self.event("tool_result", {"callId": "search", "toolName": "search_materials",
+            "resultState": "successWithOutput", "outputComplete": True, "modelContent": json.dumps(output)})
+        self.assertEqual(citation_snapshot(self.run)["answer"], {"sourceSequence": None, "references": []})
+        literal = "`[[cite:S101]]`\n~~~text\n[[cite:S101]]\n~~~\n"
+        literal += "\n    [[cite:S101]]\n\n> ```\n> [[cite:S101]]\n> ```\n"
+        text = literal + "S101 [[cite:S102]]A[[cite:S103,S201]]B[[cite:S103]]C[[cite:S101,?]]"
+        final = self.answer(text)
+        self.assertEqual(plain_answer(text), literal + "S101 ABC")
+        snapshot = citation_snapshot(self.run)
+        self.assertEqual(len(snapshot["citations"]), 3)
+        first = {"ref": "S103", "citationId": output["citationIds"][1], "number": 1}
+        second = {"ref": "S201", "citationId": read["citationIds"][0], "number": 2}
+        self.assertEqual(snapshot["answer"], {"sourceSequence": str(final.sequence), "references": [first, second]})
+        self.client.force_login(self.run.user)
+        url = f"/api/sessions/{self.run.session_id}/transcript/citations?sequence=1&sequence=2"
+        bindings = self.client.get(url).json()["bindings"]
+        self.assertEqual([b["snapshot"]["answer"]["references"] for b in bindings], [[first], [second]])
+
+    def test_no_implicit_answer_sources_or_retroactive_evidence(self):
+        self.call()
+        output = self.persist()
+        self.answer("Source S101 and [[cite:S101,S999]]")
+        self.finish(output)
+        self.assertEqual(citation_snapshot(self.run)["answer"]["references"], [])
+        self.answer("Source S101")
+        self.assertEqual(citation_snapshot(self.run)["answer"]["references"], [])
+        self.answer("Answer[[cite:S101]]")
+        self.event("assistant_message", {"modelMarkdown": "Partial[[cite:S101]]", "status": "error"})
+        self.assertEqual(citation_snapshot(self.run)["answer"], {"sourceSequence": None, "references": []})
+
+    def test_historical_run_keeps_unmarked_receipt_and_tool_sources(self):
+        AgentRun.objects.filter(pk=self.run.pk).update(explicit_answer_citations=False)
+        self.run.refresh_from_db()
+        self.call()
+        output = self.persist()
+        self.assertNotIn("citationRef", output["items"][0])
+        self.finish(output)
+        self.answer("Historical response")
+        snapshot = citation_snapshot(self.run)
+        self.assertIsNone(snapshot["answer"])
+        self.assertEqual(len(snapshot["citations"]), 1)
 
     def closure(self, call_id="call-1"):
         sequence = SessionEvent.objects.count() + 1

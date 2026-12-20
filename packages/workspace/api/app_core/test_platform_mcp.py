@@ -213,6 +213,11 @@ class PlatformMcpTransportTests(SimpleTestCase):
                     for tool in listed:
                         self.assertFalse(tool["inputSchema"]["additionalProperties"])
                         self.assertNotIn("agent_run_id", tool["inputSchema"]["properties"])
+                        if tool["name"] in {"read_material", "search_materials"}:
+                            self.assertIn("citationRef", tool["description"])
+                            self.assertIn("[[cite:S201]]", tool["description"])
+                            self.assertIn("[[cite:S201,S305]]", tool["description"])
+                            self.assertNotIn("citationIds", tool["description"])
                     for name, arguments in (("list_materials", {"agent_run_id": "other"}), ("read_material", {"input_ref": "x", "offset": True}),
                                             ("read_material", {"input_ref": "x", "delivery": "content"}),
                                             ("read_material", {"input_ref": "x", "start_line": 0}),

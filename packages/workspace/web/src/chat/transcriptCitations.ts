@@ -1,8 +1,9 @@
-import { validateCitationSnapshot, type CitationSummary } from "./citationSnapshot.ts";
+import { validateCitationSnapshot, type AnswerReference, type CitationSnapshot, type CitationSummary } from "./citationSnapshot.ts";
 import type { TranscriptBlock } from "./transcriptContract.ts";
 
 export type CitationTool = { sourceSequence: string; callId: string };
-export type CitationBinding = Readonly<{ agentRunId: string; citations: readonly CitationSummary[] }>;
+export type CitationBinding = Readonly<Pick<CitationSnapshot, "agentRunId" | "answer" | "citations">>;
+export type AnswerCitation = { citation: CitationSummary; reference?: AnswerReference };
 export type CitationBindings = ReadonlyMap<string, CitationBinding>;
 type Snapshot = { bindings: CitationBindings; error: boolean };
 
@@ -11,22 +12,40 @@ export function citationsForAnswer(
   processIds: readonly string[],
   read: (id: string) => TranscriptBlock | null,
   bindings: CitationBindings,
-): CitationSummary[] {
+  runSnapshot?: CitationSnapshot | null,
+): AnswerCitation[] {
   const runId = answer?.presentation?.agentRunId;
-  if (!runId) return [];
+  if (!runId || !answer) return [];
   const citations = new Map<string, CitationSummary>();
-  for (const id of processIds) {
-    const tool = read(id);
-    if (tool?.body.kind !== "tool") continue;
-    const binding = bindings.get(tool.orderKey.sourceSequence);
-    if (binding?.agentRunId !== runId) continue;
+  const references: AnswerReference[] = [];
+  let explicit = false;
+  function collect(binding: CitationBinding, callId?: string) {
+    if (binding.agentRunId !== runId) return;
+    if (binding.answer !== null) {
+      explicit = true;
+      if (binding.answer.sourceSequence !== answer?.orderKey.sourceSequence) return;
+      references.push(...binding.answer.references);
+    }
     for (const citation of binding.citations) {
-      if (citation.sourceToolCallId === tool.body.callId && !citations.has(citation.citationId)) {
+      if (callId === undefined || citation.sourceToolCallId === callId) {
         citations.set(citation.citationId, citation);
       }
     }
   }
-  return [...citations.values()];
+  if (runSnapshot) collect(runSnapshot);
+  else for (const id of processIds) {
+    const tool = read(id);
+    if (tool?.body.kind !== "tool" || typeof tool.body.callId !== "string") continue;
+    const binding = bindings.get(tool.orderKey.sourceSequence);
+    if (binding) collect(binding, tool.body.callId);
+  }
+  if (!explicit) return [...citations.values()].map(citation => ({ citation }));
+  return references.sort((a, b) => a.number - b.number).flatMap(reference => {
+    const citation = citations.get(reference.citationId);
+    if (!citation) return [];
+    citations.delete(reference.citationId);
+    return [{ citation, reference }];
+  });
 }
 
 // A reader belongs to exactly one displayed Session. Each response replaces the
@@ -67,9 +86,9 @@ export function createTranscriptCitationReader(
               || expected.get(binding.sourceSequence) !== binding.sourceToolCallId) throw Error("invalid citation tool binding");
             const runId = (binding.snapshot as { agentRunId?: unknown })?.agentRunId;
             if (typeof runId !== "string" || !runId) throw Error("missing citation run");
-            const validated = validateCitationSnapshot(binding.snapshot, sessionId, runId);
+            const validated = validateCitationSnapshot(binding.snapshot, sessionId, runId, "tool");
             if (validated.citations.some(c => c.sourceToolCallId !== binding.sourceToolCallId)) throw Error("citation call mismatch");
-            bindings.set(binding.sourceSequence, { agentRunId: runId, citations: validated.citations });
+            bindings.set(binding.sourceSequence, { agentRunId: runId, citations: validated.citations, answer: validated.answer });
           }
         }
         if (disposed || request !== revision) return;

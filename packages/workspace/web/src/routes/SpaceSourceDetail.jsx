@@ -1,17 +1,19 @@
 import { useEffect, useId, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { Link } from "react-router";
-import { Upload } from "lucide-react";
-import { apiJson } from "../api";
+import { Download, ListRestart, Minus, RefreshCw, Trash2, Upload } from "lucide-react";
+import { apiJson, apiUrl, jsonOptions } from "../api";
 import { useTranslation } from "../i18n";
 import { SpaceBreadcrumb } from "./SpaceBreadcrumb";
 import { CatalogDetailView } from "../components/CatalogDetailView";
 import { canIndexSourceDocument, isSourceDocument, readDocumentIndex, sourceUnavailable, useSourceMutation } from "./spaceSourceRequests";
 import { SourceGroupAccess, SourceDocumentImport } from "./SpaceSourceActions";
 import { SpaceSourceManagement } from "./SpaceSourceManagement";
+import "./spaceSourceFiles.css";
 
 const POLL_INTERVAL_MS = 2_000;
 const POLL_WINDOW_MS = 120_000;
+const FILE_BATCH_SIZE = 1_000;
 
 function versionedIndexRow(index, item) {
   const row = index?.byObject.get(item.id);
@@ -81,36 +83,138 @@ function useSourceDetail(workspaceEndpoint, endpoint, sourceId) {
   return { view, refreshing: view.version !== version, refresh, applyRename };
 }
 
-function SourceFileRow({ item, index, canWrite, refreshing, indexReadFailed, endpoint, sourceUrl, onChange }) {
+function SourceFileRow({ item, index, refreshing, indexReadFailed, sourceUrl, checked, onToggle, disabled }) {
   const { t } = useTranslation();
-  const { pending, error, mutate } = useSourceMutation();
   const documentReady = isSourceDocument(item) && item.status === "ready";
   const row = !refreshing && !indexReadFailed && documentReady ? versionedIndexRow(index, item) : undefined;
   const path = item.displayPath || item.displayName;
   const documentState = row?.state || (indexReadFailed && !refreshing ? "unavailable" : "checking");
   const status = documentReady ? documentState : item.status;
-  const canRetry = canWrite && index?.processingSpecDigest && (row?.state === "failed" || row?.state === "unindexed") && canIndexSourceDocument(item);
-  const retryLabel = t(row?.state === "unindexed" ? "space.sourceIndexStart" : "space.sourceIndexRetry");
-
-  async function retry() {
-    const result = await mutate(signal => apiJson(`${endpoint}/objects/${encodeURIComponent(item.id)}/index/retry`, { method: "POST", signal }));
-    if (result) onChange();
-  }
 
   return <div className="catalogTableRow spaceSourceFile" role="row">
-    <span role="cell">{item.objectType === "file" ? <Link to={`${sourceUrl}&object=${encodeURIComponent(item.id)}`}>{path}</Link> : path}</span>
+    <span role="cell">{item.objectType === "file" ? <>
+      <label className="librarySelect">
+        <input type="checkbox" checked={checked} disabled={disabled} onChange={() => onToggle(item)} />
+        <span className="srOnly">{t("libraryRoute.select")} {path}</span>
+      </label>
+      <Link to={`${sourceUrl}&object=${encodeURIComponent(item.id)}`}>{path}</Link>
+    </> : path}</span>
     <span role="cell" className="spaceSourceFileStatus">
       <span className="spaceSourceState" data-state={status}>
         {t(documentReady ? `space.index.${status}` : `space.status.${status}`, { defaultValue: item.status })}
       </span>
       {row?.state === "failed" && row.errorCode && <small>{t(`space.indexError.${row.errorCode}`, { defaultValue: t("space.indexError.generic") })}</small>}
-      {canRetry && <button className="workspacePageSecondaryButton" type="button" disabled={pending} aria-label={`${retryLabel}: ${path}`} onClick={retry}>{retryLabel}</button>}
-      {error && <small className="spaceSourceError" role="alert">{t(error.status === 409 ? "space.sourceIndexRetryChanged" : "space.sourceIndexRetryFailed")}</small>}
     </span>
   </div>;
 }
 
-export function SpaceSourceDetail({ workspaceEndpoint, sourceId, catalogUrl, breadcrumbTarget, actionsTarget, initialUpload, onDeleted }) {
+function downloadFiles(files) {
+  for (const item of files) {
+    const link = document.createElement("a");
+    link.href = apiUrl(`/api/source-objects/${encodeURIComponent(item.id)}/download`);
+    link.download = item.displayName;
+    document.body.append(link);
+    link.click();
+    link.remove();
+  }
+}
+
+function SourceFiles({ objects, index, canWrite, refreshing, indexReadFailed, endpoint, sourceUrl, refresh }) {
+  const { t } = useTranslation();
+  const { pending, mutate, error, clearError } = useSourceMutation();
+  const [selection, setSelection] = useState(() => new Map());
+  const [partial, setPartial] = useState(null);
+  const [action, setAction] = useState(null);
+  const files = objects.filter(item => item.objectType === "file");
+  const isSelected = item => selection.has(item.id) && selection.get(item.id) === item.sourceVersion;
+  const selected = files.filter(isSelected);
+  const indexable = canWrite && index?.processingSpecDigest && !refreshing && !indexReadFailed ? selected.filter(item => {
+    const state = versionedIndexRow(index, item)?.state;
+    return (state === "failed" || state === "unindexed") && item.status === "ready" && isSourceDocument(item) && canIndexSourceDocument(item);
+  }) : [];
+  const all = files.length > 0 && selected.length === files.length;
+  const busy = pending || refreshing;
+
+  function select(next) {
+    clearError();
+    setPartial(null);
+    setSelection(next);
+  }
+
+  function toggle(item) {
+    const next = new Map(selection);
+    if (isSelected(item)) next.delete(item.id);
+    else next.set(item.id, item.sourceVersion);
+    select(next);
+  }
+
+  async function applyToSelection(operation) {
+    const reindex = operation === "reindex";
+    const targets = reindex ? indexable : selected;
+    if (!canWrite || busy || !targets.length) return;
+    setAction(operation);
+    setPartial(null);
+    const result = await mutate(async signal => {
+      const remaining = new Map(targets.map(item => [item.id, item.sourceVersion]));
+      for (let start = 0; start < targets.length; start += FILE_BATCH_SIZE) {
+        const batch = targets.slice(start, start + FILE_BATCH_SIZE).map(({ id, sourceVersion }) => ({ id, sourceVersion }));
+        const path = reindex ? "index/retry" : "trash";
+        const body = reindex ? { objects: batch, processingSpecDigest: index.processingSpecDigest } : { objects: batch };
+        const receipt = await apiJson(`${endpoint}/objects/${path}`, { ...jsonOptions("POST", body), signal });
+        const succeeded = reindex ? receipt.acceptedIds : receipt.deletedIds;
+        const failed = receipt.failedIds;
+        if (!Array.isArray(succeeded) || !Array.isArray(failed)) throw new Error("source_batch_receipt_invalid");
+        const acknowledged = new Set([...succeeded, ...failed]);
+        if (succeeded.length + failed.length !== batch.length || batch.some(item => !acknowledged.has(item.id))) {
+          throw new Error("source_batch_receipt_invalid");
+        }
+        for (const id of succeeded) remaining.delete(id);
+        if (signal.aborted) return;
+        setSelection(new Map(remaining));
+      }
+      return { value1: targets.length - remaining.size, value2: remaining.size };
+    });
+    if (result?.value2) setPartial(result);
+    refresh();
+  }
+
+  return <section className="spaceSourceSection spaceSourceFiles">
+    <header className="spaceSourceSectionHeading">
+      <h3 className={selected.length ? "srOnly" : undefined}>{t("space.sourceFiles")}</h3>
+      {selected.length > 0 && <div className="librarySelectionBar" role="group" aria-label={t("libraryRoute.selectedFileActions")}>
+        <span aria-live="polite">{t("library.selected", { count: selected.length })}</span>
+        <button type="button" disabled={busy} onClick={() => downloadFiles(selected)}><Download aria-hidden="true" /><span>{t("workspaceContextPanel.download")}</span></button>
+        {indexable.length > 0 && <button type="button" disabled={busy} title={t("space.sourceReindex")} onClick={() => void applyToSelection("reindex")}><ListRestart aria-hidden="true" /><span>{t("space.sourceReindex")}</span></button>}
+        {canWrite && <button type="button" className="danger" disabled={busy} onClick={() => void applyToSelection("trash")}><Trash2 aria-hidden="true" /><span>{t("agentRoute.moveToTrash")}</span></button>}
+      </div>}
+      <button className="workspacePageSecondaryButton spaceSourceRefresh" type="button" title={t("space.sourceRefresh")} disabled={busy} onClick={refresh}><RefreshCw aria-hidden="true" /><span>{t("space.sourceRefresh")}</span></button>
+    </header>
+    {error && <p className="spaceSourceFeedback" role="alert">{t(action === "reindex"
+      ? (error.status === 409 ? "space.sourceIndexRetryChanged" : "space.sourceIndexRetryFailed")
+      : "libraryObjectRoute.unableToMoveThisItemToTrash")}</p>}
+    {partial && <p className="spaceSourceFeedback" role="alert">{t(action === "reindex" ? "space.sourceReindexPartial" : "libraryRoute.valueItemsMovedToTrashValueFailedPleaseTry", partial)}</p>}
+    {canWrite && index?.processingSpecDigest === null && objects.some(isSourceDocument) && <p className="catalogDescription">{t("space.importProcessorUnavailable")}</p>}
+    {objects.length === 0 ? <p className="catalogDescription">{t("space.sourceNoFiles")}</p> :
+      <div className={`catalogTable libraryList${selected.length ? " hasSelection" : ""}`} role="table" aria-label={t("space.sourceFiles")} aria-busy={busy}>
+        <div className="catalogTableRow catalogTableHead spaceSourceFile" role="row">
+          <span role="columnheader">
+            {files.length > 0 && <button className="librarySelect librarySelectAll" type="button" role="checkbox" aria-checked={all ? true : selected.length ? "mixed" : false}
+              aria-label={t(all ? "libraryRoute.deselectAll" : "libraryRoute.selectAllListedItems")} disabled={pending}
+              onClick={() => select(all ? new Map() : new Map(files.map(item => [item.id, item.sourceVersion])))}>
+              {all && <Minus aria-hidden="true" />}
+            </button>}
+            {t("libraryRoute.name")}
+          </span>
+          <span role="columnheader">{t("work.status")}</span>
+        </div>
+        {objects.map(item => <SourceFileRow key={`${item.id}/${item.sourceVersion}`} item={item} index={index} refreshing={refreshing}
+          indexReadFailed={indexReadFailed} sourceUrl={sourceUrl} checked={isSelected(item)}
+          onToggle={toggle} disabled={pending} />)}
+      </div>}
+  </section>;
+}
+
+export function SpaceSourceDetail({ workspaceEndpoint, sourceId, catalogUrl, breadcrumbTarget, actionsTarget, initialUpload, onUploadOpened, onDeleted }) {
   const { t } = useTranslation();
   const uploadSection = useRef(null);
   const uploadId = useId();
@@ -129,7 +233,7 @@ export function SpaceSourceDetail({ workspaceEndpoint, sourceId, catalogUrl, bre
   }
 
   const title = source?.name || t("space.sourceDetails");
-  return <CatalogDetailView title={title} hideTitle>
+  return <CatalogDetailView title={title} hideTitle className="spaceSourceDetail">
     <SpaceBreadcrumb target={breadcrumbTarget} parents={[{ label: t("space.sources"), to: catalogUrl }]} current={title} />
     {actionsTarget && canWrite && createPortal(<>
       <button className="workspacePagePrimaryButton" type="button" aria-expanded={showUpload} aria-controls={uploadId} onClick={openUpload}><Upload aria-hidden="true" />{t("space.importHeading")}</button>
@@ -140,19 +244,9 @@ export function SpaceSourceDetail({ workspaceEndpoint, sourceId, catalogUrl, bre
     {view.status === "error" && <p role="alert" className="spaceSourceError">{t("space.sourceDetailFailed")}</p>}
     {view.status === "error" && !source && <button className="workspacePageSecondaryButton" type="button" disabled={refreshing} onClick={refresh}>{t("space.sourceRefresh")}</button>}
     {source && <>
-      {canWrite && <div id={uploadId} ref={uploadSection} hidden={!showUpload}>{showUpload && <SourceDocumentImport endpoint={endpoint} source={source} objects={objects} initialUpload={initialUpload} onChange={refresh} />}</div>}
-      <section className="spaceSourceSection">
-        <header className="spaceSourceSectionHeading">
-          <h3>{t("space.sourceFiles")}</h3>
-          <button className="workspacePageSecondaryButton" type="button" disabled={refreshing} onClick={refresh}>{t("space.sourceRefresh")}</button>
-        </header>
-        {canWrite && index?.processingSpecDigest === null && objects.some(isSourceDocument) && <p className="catalogDescription">{t("space.importProcessorUnavailable")}</p>}
-        {objects.length === 0 ? <p className="catalogDescription">{t("space.sourceNoFiles")}</p> :
-          <div className="catalogTable" role="table" aria-label={t("space.sourceFiles")}>
-            <div className="catalogTableRow catalogTableHead spaceSourceFile" role="row"><span role="columnheader">{t("libraryRoute.name")}</span><span role="columnheader">{t("work.status")}</span></div>
-            {objects.map(item => <SourceFileRow key={`${item.id}/${item.sourceVersion}`} item={item} index={index} canWrite={canWrite} refreshing={refreshing} indexReadFailed={!index || view.status === "error"} endpoint={endpoint} sourceUrl={sourceUrl} onChange={refresh} />)}
-          </div>}
-      </section>
+      {canWrite && <div id={uploadId} ref={uploadSection} hidden={!showUpload}>{showUpload && <SourceDocumentImport endpoint={endpoint} source={source} objects={objects} initialUpload={initialUpload} onUploadOpened={onUploadOpened} onChange={refresh} />}</div>}
+      <SourceFiles objects={objects} index={index} canWrite={canWrite} refreshing={refreshing} indexReadFailed={!index || view.status === "error"}
+        endpoint={endpoint} sourceUrl={sourceUrl} refresh={refresh} />
       {canManage && <SourceGroupAccess endpoint={endpoint} workspaceEndpoint={workspaceEndpoint} onChange={refresh} />}
     </>}
   </CatalogDetailView>;

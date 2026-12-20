@@ -52,9 +52,13 @@ def transcript_citations(request, response: HttpResponse, session_id: str):
             snapshots[run_id] = citation_snapshot(record.agent_run)
         snapshot = snapshots[run_id]
         call_id = record.payload["payload"]["callId"]
+        sources = [c for c in snapshot["citations"] if c["sourceToolCallId"] == call_id]
+        answer = snapshot["answer"]
+        if answer is not None:
+            ids = {c["citationId"] for c in sources}
+            answer = {**answer, "references": [r for r in answer["references"] if r["citationId"] in ids]}
         bindings.append({"sourceSequence": str(record.sequence), "sourceToolCallId": call_id,
-            "snapshot": {**snapshot, "citations": [citation for citation in snapshot["citations"]
-                if citation["sourceToolCallId"] == call_id]}})
+            "snapshot": {**snapshot, "citations": sources, "answer": answer}})
     return {"sessionId": session.id, "bindings": bindings}
 
 

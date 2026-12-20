@@ -66,6 +66,12 @@ def compose_config(*, overlays=(), **overrides):
 
 
 class DeploymentContractTests(unittest.TestCase):
+    def test_material_worker_concurrency(self):
+        for setting, expected in ((None, 4), ("", 4), ("2", 2)):
+            with self.subTest(setting=setting):
+                services = compose_config(MATERIAL_WORKER_CONCURRENCY=setting)["services"]
+                self.assertIn(f"--concurrency={expected}", services["material-worker"]["entrypoint"])
+
     def test_installed_host_helper_path_reaches_runtime_and_read_only_mount(self):
         default = compose_config()["services"]["runtime"]["environment"]
         self.assertTrue(default["ENVIRONMENT_EXECUTION_HELPER"].startswith("/"))

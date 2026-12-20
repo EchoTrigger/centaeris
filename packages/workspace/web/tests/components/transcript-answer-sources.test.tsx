@@ -7,12 +7,14 @@ import { attachmentCanPreview, attachmentPreviewUrl, attachmentDownloadUrl } fro
 import { readCitationDetail } from "../../src/chat/citationDetail";
 import { changeLanguage } from "../../src/i18n";
 import { TranscriptBlockList } from "../../src/chat/TranscriptBlockList";
+import { TranscriptLiveTail } from "../../src/chat/TranscriptBlockContent";
 import { CitationLocationPicker } from "../../src/chat/CitationLocationPicker";
 import type { CitationLocator } from "../../src/chat/citationDetail";
 import type { TranscriptBlock } from "../../src/chat/transcriptContract";
 import { createTranscriptViewStore } from "../../src/chat/transcriptViewStore";
 
-vi.mock("../../src/chat/MarkdownContent", () => ({ MarkdownContent: ({ text }: { text: string }) => <p>{text}</p> }));
+const readRange = vi.hoisted(() => vi.fn());
+vi.mock(import("../../src/chat/transcriptContentRanges"), async load => ({ ...await load(), loadTranscriptContentRange: readRange }));
 vi.mock("../../src/chat/useTranscriptTurnMetadata", () => ({ useTranscriptTurnMetadata: () => ({ times: new Map() }) }));
 
 beforeEach(async () => {
@@ -29,7 +31,7 @@ const reference = (id: string, call = "shared-call") => ({
 });
 
 const runSnapshot = (sessionId: string, agentRunId: string, citations: ReturnType<typeof reference>[]) => ({
-  schema: "workspace.citations.v1", sessionId, agentRunId, throughSequence: 8, citations,
+  schema: "workspace.citations.v2", answer: null, sessionId, agentRunId, throughSequence: 8, citations,
 });
 
 const detailResponse = (row: ReturnType<typeof reference>, locator: CitationLocator) => Response.json({ citation: {
@@ -72,6 +74,99 @@ function chat(sessionId: string, blocks: TranscriptBlock[], hasOlder = false, av
   return { show, view: <TranscriptBlockList store={store} sessionId={sessionId} loadingHistory={false} loadingOlderHistory={false}
     onLoadOlderHistory={async () => {}} answerPreviewAvailable={available} onShowCitation={show} /> };
 }
+
+test("answer numbers open exact locations and only selected file versions appear below the answer", async () => {
+  const first = reference("Guide");
+  const next = { ...reference("other-page"), inputRef: first.inputRef, displayName: first.displayName };
+  const unused = reference("Unused");
+  const snapshot = { ...runSnapshot("session", "run", [unused, next, first]), answer: { sourceSequence: "3", references: [
+    { ref: "S403", citationId: first.citationId, number: 1 }, { ref: "S201", citationId: next.citationId, number: 2 },
+  ] } };
+  const requests = vi.fn(async (input: string) => {
+    const { pathname } = new URL(input);
+    if (pathname.endsWith("transcript/citations")) return Response.json({ sessionId: "session", bindings: [
+      { sourceSequence: "2", sourceToolCallId: first.sourceToolCallId, snapshot },
+    ] });
+    if (pathname === first.sourceUrl) return detailResponse(first, { pageStart: 4, pageEnd: 4 });
+    throw new Error(`Unexpected request ${pathname}`);
+  });
+  vi.stubGlobal("fetch", requests);
+  const raw = "**Result**[[cite:S403,S201]] again[[cite:S403]] invalid[[cite:S201, S403]][[cite:S099]][[cite:S500]][[cite:**S201**]].";
+  const response = block("3", { ...answer().body, content: { inlineContent: raw, sourceRef: null } });
+  const fixture = chat("session", [user, tool, response]);
+  const interaction = userEvent.setup();
+  const { container } = render(fixture.view);
+  await screen.findByRole("button", { name: "Guide.docx", description: "Operations · Page 4" });
+  expect(screen.queryByRole("button", { name: "Unused.docx" })).toBeNull();
+  expect(container.textContent).not.toContain("[[cite:");
+  expect(screen.getAllByRole("button", { name: /· Guide\.docx/ }).map(button => button.textContent)).toEqual(["1", "2", "1"]);
+  const location = screen.getByRole("button", { name: "2 · Guide.docx" });
+  location.focus();
+  await interaction.keyboard("{Enter}");
+  expect(fixture.show).toHaveBeenCalledWith(next, { elementId: location.id }, undefined, [first, next]);
+  expect(requests).toHaveBeenCalledTimes(2);
+  await interaction.click(screen.getByRole("button", { name: "Copy answer" }));
+  expect(await navigator.clipboard.readText()).toBe("**Result** again invalid.");
+});
+
+test("a referenced partial answer binds to the committed event and keeps code examples literal", async () => {
+  const citation = reference("Maple");
+  const raw = "Text[[cite:S201]] and `[[cite:S201]]`\n\n~~~\n[[cite:S201]]\n~~~";
+  const sourceRef = { refId: "session-event:answer", revision: "1", byteLength: String(raw.length) };
+  readRange.mockImplementation(async (_identity, offset) => {
+    const end = offset === "0" ? 9 : raw.length;
+    return { content: raw.slice(Number(offset), end), hasMore: end < raw.length, startOffset: offset, endOffset: String(end) };
+  });
+  const response = block("3", { ...answer().body, content: { inlineContent: null, sourceRef } });
+  const requests = vi.fn(async (input: string) => new URL(input).pathname === citation.sourceUrl
+    ? detailResponse(citation, { startLine: 1, endLine: 2 })
+    : Response.json({ ...runSnapshot("partial", "run", [citation, reference("unused")]),
+      answer: { sourceSequence: "3", references: [{ ref: "S201", citationId: citation.citationId, number: 1 }] } }));
+  vi.stubGlobal("fetch", requests);
+  const interaction = userEvent.setup();
+  const { container } = render(chat("partial", [response], true).view);
+  await screen.findByRole("button", { name: "1 · Maple.docx" });
+  expect(container.textContent?.match(/\[\[cite:S201\]\]/g)).toHaveLength(2);
+  expect(screen.queryByText("unused.docx")).toBeNull();
+  await interaction.click(screen.getByRole("button", { name: "Copy answer" }));
+  expect(await navigator.clipboard.readText()).toBe(raw.replace("[[cite:S201]]", ""));
+});
+
+test("an unselected tool source never becomes an answer attachment while loading or after refresh", async () => {
+  const row = reference("Unselected");
+  const snapshot = { ...runSnapshot("session", "run", [row]), answer: { sourceSequence: "3", references: [] } };
+  const response = block("3", { ...answer().body, content: { inlineContent: "Result[[cite:S201]].", sourceRef: null } });
+  let finish!: (result: Response) => void;
+  const requests = vi.fn(() => new Promise<Response>(resolve => { finish = resolve; }));
+  vi.stubGlobal("fetch", requests);
+  const { container } = render(chat("session", [user, tool, response]).view);
+  await waitFor(() => expect(requests).toHaveBeenCalledTimes(1));
+  expect(screen.getByText("Result.")).toBeTruthy();
+  await act(async () => finish(Response.json({ sessionId: "session", bindings: [
+    { sourceSequence: "2", sourceToolCallId: row.sourceToolCallId, snapshot },
+  ] })));
+  expect(requests).toHaveBeenCalledTimes(1);
+  expect(screen.queryByRole("region", { name: "Attachments" })).toBeNull();
+  expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
+  expect(container.textContent).not.toContain("[[cite:");
+  expect(screen.queryByRole("button", { name: /· Unselected\.docx/ })).toBeNull();
+});
+
+test("streamed marker prefixes stay hidden, while user text and user copy stay literal", async () => {
+  const raw = "[[cite:S201,S403]]";
+  const interaction = userEvent.setup();
+  for (let i = 1; i <= raw.length; i++) {
+    const live = { messageId: "answer", turnId: "turn", afterSourceHighWater: "0", revision: i,
+      text: "Result" + raw.slice(0, i), reasoning: null };
+    const view = render(<TranscriptLiveTail live={live} />);
+    expect(view.container.textContent).toBe("Result");
+    view.unmount();
+  }
+  render(chat("session", [block("1", { ...user.body, content: { inlineContent: raw, sourceRef: null } })]).view);
+  expect(screen.getByText(raw)).toBeTruthy();
+  await interaction.click(screen.getByRole("button", { name: "Copy" }));
+  expect(await navigator.clipboard.readText()).toBe(raw);
+});
 
 test("answer attachments are listed without disclosure and retain verified positions through a retry", async () => {
   const first = reference("Cedar");
