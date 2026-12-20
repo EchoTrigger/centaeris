@@ -175,8 +175,10 @@ test.each([1_000, 1_001])("a controller can trash %i selected files in batches o
   });
   fireEvent.click(screen.getByLabelText("Select all listed items"));
   expect(screen.getByText(i18n.t("library.selected", { count }))).toBeTruthy();
-  fireEvent.click(screen.getByText("Move to trash"));
-  await screen.findByText("No files in this library yet.");
+  await act(async () => {
+    fireEvent.click(screen.getByText("Move to trash"));
+  });
+  expect(screen.getByText("No files in this library yet.")).toBeTruthy();
   expect(attempts.map(items => items.length)).toEqual(count === 1_000 ? [1_000] : [1_000, 1]);
   expect(attempts.flat()).toEqual(objects.map(({ id, sourceVersion }) => ({ id, sourceVersion })));
 }, 20_000);
