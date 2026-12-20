@@ -781,7 +781,8 @@ class PreparationTimingCaptureTests(unittest.TestCase):
                 state = Path('/proc') / descendant_pid.read_text() / 'stat'
                 try:
                     stat_text = state.read_text()
-                except FileNotFoundError:
+                except (FileNotFoundError, ProcessLookupError):
+                    # The process can disappear before open or between open and read.
                     stat_text = None
                 self.assertTrue(stat_text is None or stat_text.split(') ', 1)[1].startswith('Z '),
                     'collector plugin retaining the pipe must also stop')
