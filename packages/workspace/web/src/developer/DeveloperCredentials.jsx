@@ -326,7 +326,7 @@ export function DeveloperCredentials({ workspaceId }) {
         </div>
       </li>)}</ul>}
     <ConfirmDialog popupClassName="developerCredentialConfirm" open={Boolean(pendingDelete)} title={t("developer.deleteNamed", { name: pendingDelete?.name })}
-      message={t("developer.deleteHint")} confirmLabel={t("developer.delete")} busy={busy}
+      message={t("developer.deleteHint")} busy={busy}
       onCancel={() => setPendingDelete(null)} onConfirm={() => void remove()} />
   </section>;
 }

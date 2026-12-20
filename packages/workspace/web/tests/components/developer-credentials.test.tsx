@@ -116,7 +116,7 @@ test("owners can create scoped credentials, copy the secret after returning to s
   await user.click(await screen.findByRole("button", { name: "Delete Document worker" }));
   expect(screen.queryByDisplayValue(secret)).toBeNull();
   expect(writes).toHaveLength(2);
-  await user.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Delete" }));
+  await user.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Confirm" }));
   await waitFor(() => expect(screen.queryByText("Document worker")).toBeNull());
   expect(writes).toEqual([
     { path: credentialPath, method: "POST", csrf: "session-csrf", body: {

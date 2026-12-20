@@ -539,7 +539,7 @@ test("renames a library and moves it to Recently deleted only after confirmation
   await waitFor(() => expect(document.activeElement).toBe(actions));
   const confirmation = await choose("Move to Recently deleted");
   expect(within(confirmation).getByText(/answer text is kept/i)).toBeTruthy();
-  const confirm = within(confirmation).getByRole("button", { name: "Move to Recently deleted" });
+  const confirm = within(confirmation).getByRole("button", { name: "Confirm" });
   await user.click(confirm);
   await within(confirmation).findByRole("alert");
   await user.click(confirm);
@@ -582,7 +582,7 @@ test("a controller changes and revokes a workspace group grant", async () => {
   await user.click(within(row).getByRole("button", { name: "Revoke access for Editors" }));
   const confirmation = screen.getByRole("dialog", { name: "Revoke access for Editors" });
   expect(within(confirmation).getByText(/another group/)).toBeTruthy();
-  await user.click(within(confirmation).getByRole("button", { name: "Revoke access" }));
+  await user.click(within(confirmation).getByRole("button", { name: "Confirm" }));
   await waitFor(() => expect(screen.queryByRole("region", { name: "Group access" })).toBeNull());
   expect(screen.queryByRole("button", { name: "Library actions" })).toBeNull();
   expect(screen.getByRole("button", { name: "Add files" })).toBeTruthy();

@@ -107,7 +107,7 @@ function ArchivedSessions({ workspace, returnTo }) {
       </ul> : null}
     <ConfirmDialog open={Boolean(deleteTarget)} title={t(deleteTarget?.all ? "archive.confirmDeleteAll" : "appRoute.deleteThisConversation")}
       message={t(deleteFailed ? deleteErrorMessage : "archive.deleteConfirmDescription")}
-      confirmLabel={t("appRoute.delete")} popupClassName="settingsArchiveConfirm" busy={Boolean(busy)}
+      popupClassName="settingsArchiveConfirm" busy={Boolean(busy)}
       onCancel={() => setDeleteTarget(null)} onConfirm={() => void deleteSessions()} />
   </ArchiveLayout>;
 }

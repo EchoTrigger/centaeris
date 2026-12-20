@@ -354,9 +354,9 @@ export default function WorkspaceMembersRoute({ embedded = false } = {}) {
       </form>
     </WorkspaceDialog> : null}
 
-    <ConfirmDialog open={Boolean(removeTarget)} title={t("workspaceMembersRoute.removeMember")} message={removeTarget ? t("workspaceMembersRoute.removeValueTheirMembershipAndCustomGroupMembershipsWill", { value1: removeTarget.email }) : ""} error={dialogError} confirmLabel={t("globalPluginSettings.remove")} busy={removeBusy} onCancel={() => setRemoveTarget(null)} onConfirm={() => void removeMember()} />
-    <ConfirmDialog open={Boolean(reissueTarget)} title={t("workspaceMembersRoute.reissueInvitation")} message={reissueTarget ? t("workspaceMembersRoute.issueANewLinkForValueTheOldLink", { value1: reissueTarget.email }) : ""} error={dialogError} confirmLabel={t("workspaceMembersRoute.reissue")} busy={inviteBusy} onCancel={() => setReissueTarget(null)} onConfirm={() => void issueInvitation(reissueTarget.email, reissueTarget.role)} />
-    <ConfirmDialog open={Boolean(revokeTarget)} title={t("workspaceMembersRoute.revokeInvitation")} message={revokeTarget ? t("workspaceMembersRoute.revokeTheInvitationForValueTheExistingLinkWill", { value1: revokeTarget.email }) : ""} error={dialogError} confirmLabel={t("workspaceMembersRoute.revoke")} busy={revokeBusy} onCancel={() => setRevokeTarget(null)} onConfirm={() => void revokeInvitation()} />
+    <ConfirmDialog open={Boolean(removeTarget)} title={t("workspaceMembersRoute.removeMember")} message={removeTarget ? t("workspaceMembersRoute.removeValueTheirMembershipAndCustomGroupMembershipsWill", { value1: removeTarget.email }) : ""} error={dialogError} busy={removeBusy} onCancel={() => setRemoveTarget(null)} onConfirm={() => void removeMember()} />
+    <ConfirmDialog open={Boolean(reissueTarget)} title={t("workspaceMembersRoute.reissueInvitation")} message={reissueTarget ? t("workspaceMembersRoute.issueANewLinkForValueTheOldLink", { value1: reissueTarget.email }) : ""} error={dialogError} busy={inviteBusy} onCancel={() => setReissueTarget(null)} onConfirm={() => void issueInvitation(reissueTarget.email, reissueTarget.role)} />
+    <ConfirmDialog open={Boolean(revokeTarget)} title={t("workspaceMembersRoute.revokeInvitation")} message={revokeTarget ? t("workspaceMembersRoute.revokeTheInvitationForValueTheExistingLinkWill", { value1: revokeTarget.email }) : ""} error={dialogError} busy={revokeBusy} onCancel={() => setRevokeTarget(null)} onConfirm={() => void revokeInvitation()} />
   </>;
   return embedded ? content : <ShellPage>{content}</ShellPage>;
 }

@@ -142,7 +142,7 @@ export function SourceGroupAccess({ endpoint, workspaceEndpoint, onChange }) {
         </form>
       </WorkspaceDialog>}
       {action?.kind === "revoke" && <ConfirmDialog open title={t("space.grantRevokeGroup", { name: groupName(action.grant) })}
-        message={t("space.grantRevokeMessage")} confirmLabel={t("space.grantRevoke")} busy={pending}
+        message={t("space.grantRevokeMessage")} busy={pending}
         error={error ? t("space.grantRevokeFailed") : ""} onCancel={closeAction} onConfirm={() => void changeGrant("revoke")} />}
     </>}
   </section>;

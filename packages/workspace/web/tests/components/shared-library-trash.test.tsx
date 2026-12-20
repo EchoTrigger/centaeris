@@ -56,6 +56,24 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
+test.each([
+  ["en", "Permanently delete 1 item?", "Confirm", "Confirming…"],
+  ["zh-CN", "永久删除 1 项？", "确认", "确认中…"],
+])("shared file purge keeps the risk in the title and disables confirmation while pending (%s)", async (language, title, confirm, pending) => {
+  await i18n.changeLanguage(language);
+  const user = userEvent.setup();
+  const response = Promise.withResolvers<Response>();
+  fakeApi((url, method) => method === "GET" ? page([{ ...shared, canPurge: true }]) : response.promise);
+  archive();
+  await user.click(await screen.findByRole("button", { name: language === "en" ? "Permanently delete docs/draft.pdf" : "永久删除docs/draft.pdf" }));
+  const dialog = within(await screen.findByRole("dialog", { name: title }));
+  await user.click(dialog.getByRole("button", { name: confirm }));
+  expect((await dialog.findByRole("button", { name: pending }) as HTMLButtonElement).disabled).toBe(true);
+  await act(async () => { response.resolve(Response.json({ succeeded: [0], failed: [] })); });
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  expect(screen.queryByText(shared.title)).toBeNull();
+});
+
 test("one searchable list shows both kinds with the original row actions and filters", async () => {
   const user = userEvent.setup();
   const queries: string[] = [];
@@ -256,7 +274,7 @@ test("Delete all freezes matching purgeable items across pages and retries just 
   const dialog = await screen.findByRole("dialog", { name: "Permanently delete 2 items?" });
   expect(requests).toHaveLength(0);
   expect(within(dialog).getByText(/all files/)).toBeTruthy();
-  await user.click(within(dialog).getByRole("button", { name: "Delete permanently" }));
+  await user.click(within(dialog).getByRole("button", { name: "Confirm" }));
   await screen.findByText("1 item selected");
   const ref = { kind: "sourceObject", id: shared.id, sourceId: shared.sourceId, deletionGeneration: 3 };
   expect(requests).toEqual([[{ kind: guide.kind, id: guide.id, deletedAt }, ref]]);
@@ -264,7 +282,7 @@ test("Delete all freezes matching purgeable items across pages and retries just 
   expect(screen.getByText(writable.title)).toBeTruthy();
   await user.click(screen.getByRole("button", { name: "Delete permanently" }));
   const retry = await screen.findByRole("dialog", { name: "Permanently delete 1 item?" });
-  await user.click(within(retry).getByRole("button", { name: "Delete permanently" }));
+  await user.click(within(retry).getByRole("button", { name: "Confirm" }));
   await waitFor(() => expect(screen.queryByText(managed.title)).toBeNull());
   expect(requests).toEqual([[{ kind: guide.kind, id: guide.id, deletedAt }, ref], [ref]]);
   expect(screen.queryByRole("button", { name: "Delete all" })).toBeNull();
@@ -356,7 +374,7 @@ test("permanent deletion of a single managed file rejects a malformed receipt an
   await user.click(await screen.findByRole("button", { name: "Permanently delete docs/draft.pdf" }));
   for (let i = 0; i < 2; i++) {
     const dialog = await screen.findByRole("dialog");
-    await user.click(within(dialog).getByRole("button", { name: "Delete permanently" }));
+    await user.click(within(dialog).getByRole("button", { name: "Confirm" }));
     if (i === 0) {
       await screen.findByText("1 item selected");
       await user.click(screen.getByRole("button", { name: "Delete permanently" }));

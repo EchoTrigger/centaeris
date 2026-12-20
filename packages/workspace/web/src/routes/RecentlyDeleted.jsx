@@ -369,7 +369,6 @@ export function RecentlyDeleted({ workspace, returnTo, Layout }) {
     <ConfirmDialog open={Boolean(purgeItems)} popupClassName="settingsArchiveConfirm shTrashConfirm" busy={batchBusy}
       title={t("trash.confirmPurge", { count: purgeItems?.length || 0 })}
       message={purgeItems?.some(item => item.kind === "source") ? t("trash.purgeLibraries") : undefined}
-      confirmLabel={t("trashSessionRoute.deletePermanently")}
       onCancel={() => setPurgeItems(null)} onConfirm={() => void applyBatch(purgeItems, true)} />
     </section>
   </Layout>;

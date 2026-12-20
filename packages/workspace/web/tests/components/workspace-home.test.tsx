@@ -125,7 +125,7 @@ test("archive deletion confirms its scope and retries only conversations that fa
   expect(screen.getByText("Design notes")).toBeTruthy();
 
   await user.click(within(row).getByRole("button", { name: "archive.deleteTitle" }));
-  await user.click(within(await screen.findByRole("dialog", { name: "appRoute.deleteThisConversation" })).getByRole("button", { name: "appRoute.delete" }));
+  await user.click(within(await screen.findByRole("dialog", { name: "appRoute.deleteThisConversation" })).getByRole("button", { name: "confirmDialog.confirm" }));
   expect(screen.queryByText("Design notes")).toBeNull();
   expect(screen.getByText("Draft brief")).toBeTruthy();
   expect(removed).toEqual(["/api/sessions/a"]);
@@ -133,11 +133,11 @@ test("archive deletion confirms its scope and retries only conversations that fa
   await user.click(screen.getByRole("button", { name: "archive.deleteAll" }));
   const bulk = await screen.findByRole("dialog", { name: "archive.confirmDeleteAll" });
   expect(removed).toEqual(["/api/sessions/a"]);
-  await user.click(within(bulk).getByRole("button", { name: "appRoute.delete" }));
+  await user.click(within(bulk).getByRole("button", { name: "confirmDialog.confirm" }));
   await within(bulk).findByText("archive.bulkDeleteFailed");
   expect(screen.queryByText("Draft brief")).toBeNull();
   expect(screen.getByText("Planning call")).toBeTruthy();
-  await user.click(within(bulk).getByRole("button", { name: "appRoute.delete" }));
+  await user.click(within(bulk).getByRole("button", { name: "confirmDialog.confirm" }));
   await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
   expect(screen.queryByRole("list")).toBeNull();
   expect(screen.getByRole("heading", { name: "archive.title" })).toBeTruthy();

@@ -32,7 +32,7 @@ export function ConfirmDialog({
           {error ? <p className="dialogError" role="alert">{error}</p> : null}
           <footer>
             <button type="button" ref={cancel} disabled={busy} onClick={onCancel}>{cancelLabel}</button>
-            <button type="button" className="isDanger" disabled={busy} onClick={onConfirm}>{busy ? t("confirmDialog.value", { value1: confirmLabel }) : confirmLabel}</button>
+            <button type="button" className="isDanger" disabled={busy} onClick={onConfirm}>{busy ? t("confirmDialog.confirming") : confirmLabel}</button>
           </footer>
         </Dialog.Popup>
       </Dialog.Backdrop>

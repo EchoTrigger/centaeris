@@ -523,7 +523,6 @@ export default function ModelSettings({ workspace, onModelsChanged }) {
       message={error || (confirmAction === "provider"
         ? t("modelSettings.valueAndItsModelsWillNoLongerBeAvailable", { value1: selectedProviderForm?.displayName || selectedProvider?.displayName || t("modelSettings.provider") })
         : t("modelSettings.removeValue", { value1: selectedModelForm?.modelName || t("appRoute.models") }))}
-      confirmLabel={selectedProvider?.templateId ? t("modelSettings.disconnect") : t("globalPluginSettings.remove")}
       cancelLabel={t("agentRunRow.cancel")}
       busy={busyAction === "remove-provider" || busyAction === "remove-model"}
       onCancel={() => setConfirmAction("")}
