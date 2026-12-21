@@ -22,6 +22,27 @@ pub(crate) struct HostedSubagentCandidate {
 }
 
 impl PostgresRuntimeStore {
+    pub(crate) fn has_unfinished_hosted_children(
+        &self,
+        session_id: &str,
+        parent_agent_run_id: &str,
+    ) -> Result<bool, String> {
+        self.with_client(|client| {
+            client
+                .query_one(
+                    "SELECT EXISTS (
+                    SELECT 1 FROM runtime.subagent_job_bindings b
+                    JOIN runtime.runtime_jobs j USING (job_id)
+                    WHERE b.parent_agent_run_id=$1 AND j.session_id=$2
+                      AND j.job_kind=$3 AND j.status IN ('queued','leased','running')
+                )",
+                    &[&parent_agent_run_id, &session_id, &SUBAGENT_RUN_JOB_KIND],
+                )
+                .map(|row| row.get(0))
+                .map_err(|error| error.to_string())
+        })
+    }
+
     pub(crate) fn list_due_hosted_subagent_jobs(
         &self,
         parents: &[HostedSubagentParent],
@@ -105,7 +126,22 @@ impl PostgresRuntimeStore {
                                SELECT 1 FROM subagent_job_bindings sibling
                                JOIN runtime_jobs occupied ON occupied.job_id = sibling.job_id
                                WHERE sibling.child_session_id = binding.child_session_id
-                                 AND occupied.status IN ('leased', 'running')
+                                 AND occupied.session_id = job.session_id
+                                 AND (
+                                     occupied.status IN ('leased', 'running')
+                                     OR (
+                                         occupied.status = 'queued'
+                                         AND sibling.parent_agent_run_id = binding.parent_agent_run_id
+                                         -- A retry moves the due time, not the child's queue position.
+                                         -- For same-ms submissions the attempted head precedes new work.
+                                         AND (occupied.created_at_ms,
+                                              occupied.retry_count = 0 AND occupied.lease_reclaim_count = 0,
+                                              occupied.run_at_ms, occupied.job_id)
+                                           < (job.created_at_ms,
+                                              job.retry_count = 0 AND job.lease_reclaim_count = 0,
+                                              job.run_at_ms, job.job_id)
+                                     )
+                                 )
                            )
                            AND EXISTS (
                                SELECT 1 FROM runtime_jobs parent

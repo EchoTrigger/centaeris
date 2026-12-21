@@ -40,6 +40,12 @@ fn postgres_subagent_ready_selection_applies_authority_and_due_before_limit() {
                              ('wrong-session', 'ready-run', 'unready-session', 'wrong-child', 10, NULL),
                              ('future', 'ready-run', 'ready-session', 'future-child', 3000, NULL),
                              ('in-backoff', 'ready-run', 'ready-session', 'backoff-child', 10, 3000),
+                             ('after-backoff', 'ready-run', 'ready-session', 'backoff-child', 11, NULL),
+                             ('retry-head', 'ready-run', 'ready-session', 'retry-child', 3000, NULL),
+                             ('after-retry', 'ready-run', 'ready-session', 'retry-child', 12, NULL),
+                             ('retired-head', 'retired-run', 'ready-session', 'first-child', 1, NULL),
+                             ('reclaimed', 'ready-run', 'ready-session', 'same-tick', 3000, 3000),
+                             ('after-reclaim', 'ready-run', 'ready-session', 'same-tick', 13, NULL),
                              ('excluded', 'ready-run', 'ready-session', 'active-child', 10, NULL),
                              ('durable-child-owner', 'ready-run', 'ready-session', 'durable-child', 0, NULL),
                              ('durable-child-successor', 'ready-run', 'ready-session', 'durable-child', 10, NULL),
@@ -49,8 +55,10 @@ fn postgres_subagent_ready_selection_applies_authority_and_due_before_limit() {
                          INSERT INTO runtime_jobs
                              (job_id, job_kind, status, run_at_ms, lease_reclaim_not_before_ms,
                               backoff_policy_json, idempotency_key, session_id, created_at_ms,
-                              updated_at_ms)
-                         SELECT id, 'subagent.run', 'queued', due, backoff, $1, id, session_id, 0, 0
+                              updated_at_ms, lease_reclaim_count)
+                         SELECT id, 'subagent.run', 'queued', due, backoff, $1, id, session_id,
+                             CASE WHEN id='after-retry' THEN 1 ELSE 0 END, 1,
+                             CASE WHEN id='reclaimed' THEN 1 ELSE 0 END
                          FROM candidates
                          RETURNING job_id
                      )
@@ -126,7 +134,7 @@ fn postgres_subagent_ready_selection_applies_authority_and_due_before_limit() {
             client
                 .execute(
                     "UPDATE runtime_jobs SET status='succeeded', lease_owner=NULL,
-                         lease_expires_at_ms=NULL WHERE job_id='durable-child-owner'",
+                         lease_expires_at_ms=NULL WHERE job_id IN ('durable-child-owner', 'in-backoff', 'retry-head', 'reclaimed')",
                     &[],
                 )
                 .map_err(|error| error.to_string())?;
@@ -134,7 +142,18 @@ fn postgres_subagent_ready_selection_applies_authority_and_due_before_limit() {
         })
         .unwrap();
     let successor = store
-        .list_due_hosted_subagent_jobs(&parents, &excluded, 2000, None, 1)
+        .list_due_hosted_subagent_jobs(&parents, &excluded, 2000, None, 4)
         .unwrap();
-    assert_eq!(successor[0].job.job_id, "durable-child-successor");
+    assert_eq!(
+        successor
+            .iter()
+            .map(|job| job.job.job_id.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "durable-child-successor",
+            "after-backoff",
+            "after-retry",
+            "after-reclaim"
+        ]
+    );
 }

@@ -416,7 +416,7 @@ async fn run_job(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -496,7 +496,7 @@ mod tests {
         let busy = activate_parent("busy-session", "busy-run");
         let fresh = activate_parent("fresh-session", "fresh-run");
         let seed = |parent: &FixtureParent, child, seq, workspace, exclusive| {
-            seed_dispatch_job(&job_store, parent, child, seq, workspace, exclusive)
+            seed_dispatch_job(&job_store, parent, child, seq, Some(workspace), exclusive)
         };
         seed(&busy, "running-child-a", 1, "workspace-a", false);
         seed(&busy, "blocked-child", 2, "workspace-a", true);
@@ -536,6 +536,73 @@ mod tests {
             assert_eq!(selected.len(), 1);
             assert_eq!(selected[0].candidate.job.job_id, next_busy);
         });
+
+        contexts.lock().expect("fixture registry").clear();
+        let parent = activate_parent("single-session", "single-run");
+        let jobs = seed_borrowed_queue(&job_store, &parent.session_id, &parent.run_id);
+        let select = |active| {
+            runtime.block_on(async {
+                let actor =
+                    RuntimeStoreActor::start(job_store.as_ref().clone()).expect("test actor");
+                let selected = admit_jobs(&actor, &job_store, &contexts, active)
+                    .await
+                    .expect("admit borrowed jobs")
+                    .dispatches;
+                actor.close().await.expect("close test actor");
+                selected
+                    .into_iter()
+                    .map(|item| (item.candidate.job.job_id, item.slot))
+                    .collect::<Vec<_>>()
+            })
+        };
+        let mut first = select(vec![]);
+        assert_eq!(
+            first.iter().map(|(id, _)| id).collect::<Vec<_>>(),
+            jobs[..3].iter().collect::<Vec<_>>()
+        );
+        let (finished, _) = first.remove(1);
+        job_store
+            .with_client(|client| {
+                client
+                    .execute(
+                        "UPDATE runtime_jobs SET status='succeeded' WHERE job_id=$1",
+                        &[&finished],
+                    )
+                    .map_err(|err| err.to_string())?;
+                Ok(())
+            })
+            .expect("complete second child");
+        let refill = select(first.into_iter().map(|(_, slot)| slot).collect());
+        assert_eq!(refill.len(), 1);
+        assert_eq!(
+            refill[0].0, jobs[3],
+            "the fourth child precedes queued followups"
+        );
+    }
+
+    pub(crate) fn seed_borrowed_queue(
+        store: &PostgresRuntimeStore,
+        session: &str,
+        run: &str,
+    ) -> Vec<String> {
+        let parent = FixtureParent {
+            session_id: session.into(),
+            run_id: run.into(),
+            turn_id: format!("turn-{run}"),
+            created_at_ms: now_ms().unwrap() - 100,
+        };
+        (0..8)
+            .map(|index| {
+                seed_dispatch_job(
+                    store,
+                    &parent,
+                    &format!("agent-{}", index % 4),
+                    index + 10,
+                    None,
+                    false,
+                )
+            })
+            .collect()
     }
 
     struct FixtureParent {
@@ -550,7 +617,7 @@ mod tests {
         parent: &FixtureParent,
         child_session_id: &str,
         seq: i64,
-        resource: &str,
+        resource: Option<&str>,
         exclusive: bool,
     ) -> String {
         use centaeris_core::runtime::keys::external_context::{
@@ -581,10 +648,23 @@ mod tests {
             created_at_ms: at_ms,
             max_retries: 0,
         });
-        let tool = centaeris_core::tool::list_tool_contracts()
+        let tools = centaeris_core::tool::list_tool_contracts()
             .into_iter()
-            .find(|contract| contract.name == "read")
-            .expect("read tool contract");
+            .filter(|tool| matches!(tool.name.as_str(), "read" | "write" | "bash" | "edit"))
+            .map(|tool| {
+                serde_json::json!({
+                    "name": tool.name,
+                    "providerId": tool.provider_id,
+                    "contractDigest": tool.contract_digest().expect("fixture tool digest"),
+                    "concurrencySafe": tool.concurrency_safe
+                })
+            })
+            .collect::<Vec<_>>();
+        let state = resource.map_or_else(
+            || serde_json::json!({}),
+            |key| serde_json::json!({"subagentResourceKey": key}),
+        );
+        let cwd = std::env::current_dir().expect("fixture workspace");
         let job_id = job.job_id.clone();
         let packet = serde_json::json!({
             "run_context": {
@@ -597,26 +677,21 @@ mod tests {
                 "parentAgentRef": { "agentId": "parent", "agentRunId": parent.run_id },
                 "parentTurnId": parent.turn_id,
                 "depth": 1,
-                "cwd": std::env::current_dir().expect("fixture workspace").display().to_string(),
+                "cwd": cwd,
                 "cancellationScopeId": format!("cancel:{job_id}"),
                 "parentCancellationScopeId": format!("cancel:{}", parent.run_id),
                 "cancelOnParentCancel": true,
                 "createdAtMs": at_ms
             },
             "task_brief": { "objective": "read fixture", "success_criteria": [], "constraints": [] },
-            "hot_view": { "summary": "", "recent_message_ids": [], "state_kv": { "subagentResourceKey": resource } },
+            "hot_view": { "summary": "", "recent_message_ids": [], "state_kv": state },
             "object_refs": [],
-            "allowedTools": ["read"],
-            "delegatedToolContracts": [{
-                "name": "read",
-                "providerId": tool.provider_id.as_deref().expect("read tool provider"),
-                "contractDigest": tool.contract_digest().expect("read tool digest"),
-                "concurrencySafe": tool.concurrency_safe,
-            }],
-            "writablePathPrefixes": if exclusive { vec!["workspace"] } else { vec![] },
+            "allowedTools": ["read", "write", "bash", "edit"],
+            "delegatedToolContracts": tools,
+            "writablePathPrefixes": [cwd],
             "output_contract": { "response_mode": "summary", "expected_sections": [], "require_artifact_refs": false },
-            "parent_checkpoint_id": null,
-            "context_mode": "Borrow"
+            "parent_checkpoint_id": exclusive.then_some("fixture-checkpoint"),
+            "context_mode": if exclusive { "Move" } else { "Borrow" }
         });
         store
             .upsert_external_context_and_schedule_job(UpsertExternalContextAndScheduleJobRequest {
