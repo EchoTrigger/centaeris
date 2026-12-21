@@ -266,3 +266,74 @@ test("child read contracts reject unknown schemas, fields and mismatched parents
   expect(() => parseSessionSubagents(response([agent]), "other-session")).toThrow();
   expect(() => parseSessionSubagent({ schema: "workspace.session.subagent.v1", sessionId: "session", agent, messages: [] }, "session", "other-job")).toThrow();
 });
+
+test("a burst of sibling revisions still lets an open child render progress and finish", async () => {
+  configureApi({ apiBaseUrl: "https://example.test" });
+  const agent = child("shared", "running");
+  const resolvers: ((value: Response) => void)[] = [];
+  const fetcher = vi.fn().mockImplementation(() => new Promise<Response>(resolve => resolvers.push(resolve)));
+  vi.stubGlobal("fetch", fetcher);
+  const detail = (status: SessionSubagent["status"], content: string) => Response.json({
+    schema: "workspace.session.subagent.v1", sessionId: "session", agent: { ...agent, status }, messages: [{
+      messageId: "answer", role: "assistant", content, createdAtMs: 100,
+      reasoningContent: null, toolCalls: [], toolCallId: null, toolName: null, resultState: null,
+    }],
+  });
+  const preview = (revision: string) => <SessionSubagentPreview sessionId="session" agent={agent} revision={revision} />;
+  const view = render(preview("1"));
+  await waitFor(() => expect(fetcher).toHaveBeenCalledTimes(1));
+  view.rerender(preview("2"));
+  view.rerender(preview("3"));
+  await act(async () => resolvers[0](detail("running", "Inspecting changes")));
+  expect(await screen.findByText("Inspecting changes")).toBeTruthy();
+  await waitFor(() => expect(fetcher).toHaveBeenCalledTimes(2));
+  await act(async () => resolvers[1](detail("succeeded", "Inspection complete")));
+  expect(await screen.findByText("Inspection complete")).toBeTruthy();
+  expect(screen.getByText("sessionSubagent.status.succeeded")).toBeTruthy();
+  view.rerender(preview("3"));
+  expect(fetcher).toHaveBeenCalledTimes(2);
+});
+
+test("a lost terminal read recovers the task and open preview after reconnect with no new revision", async () => {
+  configureApi({ apiBaseUrl: "https://example.test" });
+  const agent = child("offline", "running");
+  let offline = false;
+  let status: SessionSubagent["status"] = "running";
+  const fetcher = vi.fn(async (url: string) => {
+    if (offline) throw new TypeError("Disconnected");
+    const current = { ...agent, status };
+    return url.endsWith("/subagents") ? Response.json(response([current])) : Response.json({
+      schema: "workspace.session.subagent.v1", sessionId: "session", agent: current, messages: status === "succeeded" ? [{
+        messageId: "answer", role: "assistant", content: "Recovered answer", createdAtMs: 200,
+        reasoningContent: null, toolCalls: [], toolCallId: null, toolName: null, resultState: null,
+      }] : [],
+    });
+  });
+  vi.stubGlobal("fetch", fetcher);
+  vi.spyOn(console, "error").mockImplementation(() => {});
+  function Conversation({ revision }: { revision: string }) {
+    const { agents } = useSessionSubagents("session", revision, false);
+    return <>
+      <SessionSubagentTags agents={agents} onOpen={() => {}} />
+      <SessionSubagentPreview sessionId="session" agent={agent} revision={revision} />
+    </>;
+  }
+  const view = render(<Conversation revision="1" />);
+  expect(await screen.findByRole("button", { name: /Inspect offline: .*running/ })).toBeTruthy();
+  offline = true;
+  view.rerender(<Conversation revision="2" />);
+  expect(await screen.findByRole("alert")).toBeTruthy();
+  expect(fetcher).toHaveBeenCalledTimes(4);
+  offline = false;
+  status = "succeeded";
+  await act(async () => window.dispatchEvent(new Event("online")));
+  expect(await screen.findByRole("button", { name: /Inspect offline: .*succeeded/ })).toBeTruthy();
+  expect(await screen.findByText("Recovered answer")).toBeTruthy();
+  expect(screen.queryByRole("alert")).toBeNull();
+  view.rerender(<Conversation revision="2" />);
+  expect(screen.getAllByText("Recovered answer")).toHaveLength(1);
+  view.unmount();
+  render(<Conversation revision="2" />);
+  expect(await screen.findByText("Recovered answer")).toBeTruthy();
+  expect(screen.getAllByRole("button", { name: /Inspect offline: .*succeeded/ })).toHaveLength(1);
+});

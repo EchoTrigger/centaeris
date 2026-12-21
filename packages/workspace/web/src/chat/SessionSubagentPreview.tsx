@@ -1,10 +1,11 @@
-import { useEffect, useState } from "react";
-import { apiResponse } from "../api";
+import { useState } from "react";
+import { apiJson } from "../api";
 import { useTranslation } from "../i18n";
 import { MarkdownContent } from "./MarkdownContent";
 import { SessionSubagentStatus } from "./SessionSubagentPresentation";
 import { TranscriptMessageMeta } from "./TranscriptMessageMeta";
 import { TranscriptToolNode, type ToolDisplayStatus } from "./TranscriptBlockContent";
+import { useSubagentRefresh } from "./useSessionSubagents";
 import { WorkProgress } from "./WorkProgress";
 import { parseSessionSubagent, type SessionSubagent, type SessionSubagentMessage } from "./sessionSubagents";
 
@@ -57,27 +58,20 @@ export function SessionSubagentPreview({ sessionId, agent, revision }: {
   const { t } = useTranslation();
   const [snapshot, setSnapshot] = useState<{ sessionId: string; runtimeJobId: string; detail: ReturnType<typeof parseSessionSubagent> } | null>(null);
   const [error, setError] = useState(false);
-  const [attempt, setAttempt] = useState(0);
   const [busy, setBusy] = useState(true);
-  useEffect(() => {
-    // A committed child snapshot can advance without changing the Job status.
-    void revision;
-    void agent.updatedAtMs;
-    void agent.status;
-    void attempt;
-    const controller = new AbortController();
+  const path = `/api/sessions/${encodeURIComponent(sessionId)}/subagents/${encodeURIComponent(agent.runtimeJobId)}`;
+  const reload = useSubagentRefresh(path, `${revision}:${agent.updatedAtMs}:${agent.status}`, async signal => {
     setBusy(true);
     setError(false);
-    void apiResponse(`/api/sessions/${encodeURIComponent(sessionId)}/subagents/${encodeURIComponent(agent.runtimeJobId)}`, { signal: controller.signal })
-      .then(response => response.json())
-      .then(value => {
-        const detail = parseSessionSubagent(value, sessionId, agent.runtimeJobId);
-        if (!controller.signal.aborted) setSnapshot({ sessionId, runtimeJobId: agent.runtimeJobId, detail });
-      })
-      .catch(() => { if (!controller.signal.aborted) setError(true); })
-      .finally(() => { if (!controller.signal.aborted) setBusy(false); });
-    return () => controller.abort();
-  }, [sessionId, agent.runtimeJobId, agent.updatedAtMs, agent.status, revision, attempt]);
+    try {
+      const detail = parseSessionSubagent(await apiJson(path, { signal }), sessionId, agent.runtimeJobId);
+      if (!signal.aborted) setSnapshot({ sessionId, runtimeJobId: agent.runtimeJobId, detail });
+    } catch {
+      if (!signal.aborted) setError(true);
+    } finally {
+      if (!signal.aborted) setBusy(false);
+    }
+  });
   const detail = snapshot?.sessionId === sessionId && snapshot.runtimeJobId === agent.runtimeJobId ? snapshot.detail : null;
   const currentAgent = detail?.agent ?? agent;
   const messages = detail?.messages ?? [];
@@ -104,7 +98,7 @@ export function SessionSubagentPreview({ sessionId, agent, revision }: {
         {processMessages.map(message =>
           <ChildMessage key={message.messageId} message={message} toolResults={toolResults} running={running} />)}
       </WorkProgress>
-      {error ? <p className="workspaceToolOutputStatus isError" role="alert">{t("sessionSubagent.unavailable")} <button type="button" onClick={() => setAttempt(value => value + 1)}>{t("agentRunRow.reload")}</button></p> : null}
+      {error ? <p className="workspaceToolOutputStatus isError" role="alert">{t("sessionSubagent.unavailable")} <button type="button" onClick={reload}>{t("agentRunRow.reload")}</button></p> : null}
     </div>
   </div>;
 }

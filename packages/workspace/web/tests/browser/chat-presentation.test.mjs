@@ -190,3 +190,51 @@ test("historical attachment identities and a new Send now stay with their own me
     await rm(resolved, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });
+
+for (const width of [1280, 390]) {
+  test(`a completed parent still shows its followup result at ${width}px`, async () => {
+    const profile = await mkdtemp(join(tmpdir(), "centaeris-followup-"));
+    const server = await createServer({ root: fileURLToPath(new URL("../..", import.meta.url)), server: { port: 0, host: "127.0.0.1" } });
+    try {
+      await server.listen();
+      await runBrowser(`${server.resolvedUrls.local[0]}tests/browser/session-navigation-continuity.html?chat=1&child=1`,
+        { width, reduced: true }, profile, async ({ evaluate, frame, press }) => {
+          await waitFor(() => evaluate(() => window.sessionNavigationFixture?.ready()), "parent");
+          await evaluate(() => sessionNavigationFixture.chatStep("done"));
+          await waitFor(() => evaluate(() => document.body.innerText.includes("The original notes are unchanged.")), "parent answer");
+          await evaluate(() => [...document.querySelectorAll("button[aria-expanded]")].find(button => /ran an agent/i.test(button.innerText)).focus());
+          await press("Enter");
+          await waitFor(() => evaluate(() => document.querySelector('[aria-label="Agent Check changes: Queued"]') !== null), "queued followup");
+          await evaluate(() => document.querySelector('[aria-label="Agent Check changes: Queued"]').focus());
+          await press("Enter");
+          await waitFor(() => evaluate(() => document.querySelector('[role="tabpanel"] [role="alert"] button') !== null), "failed detail read");
+          await evaluate(() => document.querySelector('[role="tabpanel"] [role="alert"] button').focus());
+          await press("Enter");
+          await waitFor(() => evaluate(() => !document.querySelector('[role="tabpanel"] [role="alert"]') &&
+            document.querySelector('[role="tabpanel"] [aria-busy="false"]')?.innerText.includes("Queued")), "retried preview");
+          await evaluate(() => sessionNavigationFixture.childStep("running"));
+          await waitFor(() => evaluate(() => document.querySelector('[role="tabpanel"]')?.innerText.includes("Running")), "running preview");
+          await evaluate(() => {
+            sessionNavigationFixture.childStep("succeeded");
+            sessionNavigationFixture.childStep("succeeded");
+          });
+          await waitFor(() => evaluate(() => document.querySelector('[role="tabpanel"]')?.innerText.includes("No regressions.")), "terminal answer");
+          await frame();
+          assert.deepEqual(await evaluate(() => {
+            const panel = document.querySelector('[role="tabpanel"]');
+            const bounds = panel.getBoundingClientRect();
+            return { answered: panel.innerText.split("No regressions.").length - 1,
+              fits: bounds.left >= 0 && bounds.right <= innerWidth && panel.scrollWidth <= panel.clientWidth,
+              finished: document.querySelectorAll('[aria-label="Agent Check changes: Completed"]').length,
+              failures: sessionNavigationFixture.failures };
+          }), { answered: 1, fits: true, finished: 1, failures: [] });
+        });
+    } finally {
+      await server.close();
+      const actual = await realpath(profile);
+      assert.equal(dirname(actual).toLowerCase(), (await realpath(tmpdir())).toLowerCase());
+      assert.ok(basename(actual).startsWith("centaeris-followup-"));
+      await rm(actual, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    }
+  });
+}
