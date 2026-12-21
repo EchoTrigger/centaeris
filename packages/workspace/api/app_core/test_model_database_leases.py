@@ -32,10 +32,10 @@ import psycopg
 
 from api.urls import urlpatterns as application_patterns
 from . import tests as fixtures
-from .models import AgentRun, ModelConfig, ModelRunLog, Workspace
+from .models import AgentRun, ModelConfig, ModelRunLog, SessionEvent, Workspace
 from .model_adapter.common import model_database_operation
 from .test_model_gateway import configure_gateway
-from .testing import leased_lifecycle_job_fixture
+from .testing import leased_model_execution_fixture, leased_subagent_job_fixture
 
 
 def database_probe(request):
@@ -89,6 +89,7 @@ class ModelDatabaseLeaseTests(TransactionTestCase):
         self.provider_ready = threading.Event()
         self.provider_release = threading.Event()
         self.provider_requests = []
+        self.provider_sessions = []
         self.provider_failures = []
         self.start_provider()
         workspace = Workspace.objects.create(name="Model lease test", createdBy=self.admin)
@@ -101,7 +102,7 @@ class ModelDatabaseLeaseTests(TransactionTestCase):
             modelConfig=self.model, prompt="lease-test",
         )
         authorization = fixtures.create_agent_run_authorization(run)
-        leased_lifecycle_job_fixture(self, run)
+        leased_model_execution_fixture(self, run)
         self.run_id = run.id
         self.body = {
             "schema": fixtures.MODEL_RUN_SCHEMA, "agentRunId": run.id,
@@ -168,6 +169,11 @@ class ModelDatabaseLeaseTests(TransactionTestCase):
                         return
                     streaming = bool(payload.get("stream"))
                     owner.provider_requests.append(streaming)
+                    owner.provider_sessions.append((
+                        self.headers.get("CommandCode-Session-Id"),
+                        self.headers.get("x-opencode-session"),
+                        "subagentLeaseOwner" in payload or "subagentJobId" in payload,
+                    ))
                     if streaming:
                         self.send_response(200)
                         self.send_header("Content-Type", "text/event-stream")
@@ -302,6 +308,31 @@ class ModelDatabaseLeaseTests(TransactionTestCase):
         self.assertEqual((log.promptTokens, log.completionTokens, log.totalTokens), (1, 1, 2))
         self.assertEqual(status, 200, "provider wait retained the only ordinary database lease")
         self.assertEqual(json.loads(content), expected_probe)
+
+    def test_goat_and_opencode_headers_use_bound_child_conversations_after_parent_completes(self):
+        run = AgentRun.objects.get(pk=self.run_id)
+        first = leased_subagent_job_fixture(run, "subagent.run:first", "child-main")
+        second = leased_subagent_job_fixture(run, "subagent.run:second", "child-other")
+        followup = leased_subagent_job_fixture(run, "subagent.run:followup", "child-main")
+        SessionEvent.objects.create(
+            eventId="completed", workspace=run.workspace, session=run.session, agent_run=run,
+            sequence=1, agent_run_sequence=1, projects_to_agent_run_stream=False,
+            createdAtMs=1, payload={"type": "agent_run_completed"},
+        )
+        AgentRun.objects.filter(pk=self.run_id).update(status="completed")
+        self.provider_release.set()
+        for template in ("command_code_goat", "opencode_zen_go"):
+            self.provider.template_id = template
+            self.provider.save(update_fields=["template_id"])
+            connections.close_all()
+            for binding, streaming in ((first, True), (second, False), (followup, True)):
+                status, content = asyncio.run(self.request("/internal/model-runs", self.body | binding, streaming))
+                self.assertEqual(status, 200, content)
+                self.assertIn(b"lease-test", content)
+        self.assertEqual(self.provider_sessions, [
+            ("child-main", None, False), ("child-other", None, False), ("child-main", None, False),
+            (None, "child-main", False), (None, "child-other", False), (None, "child-main", False),
+        ])
 
     def test_nonstream_provider_pause_returns_ordinary_database_lease(self):
         self.assert_provider_wait_releases_ordinary_pool(streaming=False)

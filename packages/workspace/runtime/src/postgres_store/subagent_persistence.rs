@@ -18,6 +18,63 @@ pub(super) enum SubagentPersistenceScope {
     },
 }
 
+impl SubagentPersistenceScope {
+    pub(super) fn pin_execution(
+        &self,
+        tx: &mut Transaction<'_>,
+        session: &str,
+        parent: &str,
+    ) -> Result<(), String> {
+        let Self::Execution {
+            parent_session_id,
+            execution_session_id,
+            fence,
+        } = self
+        else {
+            return Err("subagent projection cannot execute".into());
+        };
+        if parent_session_id != session || fence.job_kind != SUBAGENT_RUN_JOB_KIND {
+            return Err("subagent execution scope rejected".into());
+        }
+        let row = tx
+            .query_opt(
+                "SELECT b.cancel_on_parent_cancel FROM runtime.runtime_jobs j
+             JOIN runtime.subagent_job_bindings b USING (job_id)
+             WHERE j.job_id=$1 AND j.session_id=$2 AND j.job_kind='subagent.run'
+             AND j.status='running' AND j.lease_owner=$3 AND j.lease_purpose='execute'
+             AND b.child_session_id=$4 AND b.parent_agent_run_id=$5 FOR SHARE OF j,b",
+                &[
+                    &fence.job_id,
+                    &session,
+                    &fence.lease_owner,
+                    execution_session_id,
+                    &parent,
+                ],
+            )
+            .map_err(|e| e.to_string())?
+            .ok_or("subagent execution binding rejected")?;
+        // Check the database clock and cancellation markers after taking the lock.
+        let cancelled = super::reliability::subagent_job_cancellation_requested(tx, &fence.job_id)?;
+        let live = tx
+            .query_one(
+                "SELECT lease_expires_at_ms > (EXTRACT(EPOCH FROM clock_timestamp())*1000)::bigint
+             AND NOT ($2 AND EXISTS (SELECT 1 FROM runtime.runtime_events WHERE event_id=$3))
+             FROM runtime.runtime_jobs WHERE job_id=$1",
+                &[
+                    &fence.job_id,
+                    &row.get::<_, bool>(0),
+                    &format!("agent_run_cancel_requested:{parent}"),
+                ],
+            )
+            .map_err(|e| e.to_string())?
+            .get::<_, Option<bool>>(0);
+        if cancelled || live != Some(true) {
+            return Err("subagent execution lease rejected".into());
+        }
+        Ok(())
+    }
+}
+
 impl PostgresRuntimeStore {
     /// Keep Core's ordinary writes under the same authority as this delivery.
     /// The view shares connection pools; it does not borrow another Job's lease.

@@ -318,6 +318,7 @@ fn inspect_plugin_package_at(
 
 #[derive(Clone)]
 struct HostedRuntimeContext {
+    host: Arc<docker_execution_host::DockerExecutionHostRunner>,
     agent_run_id: String,
     lifecycle_lease: RuntimeJobLeaseFence,
     agent_run_identity: RuntimeAgentRunIdentityV1,
@@ -887,10 +888,22 @@ impl HostedSubagentRunner {
         execution_store: PostgresRuntimeStore,
         child_store: &RuntimeStoreActor,
     ) -> Result<SubagentWorkerRunOutcome, String> {
-        let tool_layer = self
+        let host = Arc::new(self.context.host.for_child(execution_store.clone()));
+        let binding_for_child = ExecutionHostBinding::new(
+            ExecutionHostMode::Remote,
+            host.clone(),
+            self.context
+                .tool_layer
+                .cwd()
+                .ok_or("subagent workspace missing")?
+                .to_path_buf(),
+            host.execution_policy(),
+        )?;
+        let mut tool_layer = self
             .context
             .tool_layer
             .clone()
+            .with_execution_host_binding(Arc::new(binding_for_child))
             .with_execution_owner(job_id.clone())
             .with_session_id(binding.child_session_id.clone())
             .with_execution_cancellation_probe(cancellation_probe)
@@ -900,6 +913,7 @@ impl HostedSubagentRunner {
                 binding.child_session_id.clone(),
                 job_id,
             )?));
+        register_retained_task_provider(&mut tool_layer, host)?;
         let mut config = self.context.agent_runtime_config.clone();
         config.allowed_tools = Some(binding.allowed_tools.clone());
         let runtime = AgentRuntime::new(
@@ -927,11 +941,14 @@ impl HostedSubagentRunner {
                 safe_point,
             )
         }) as ToolSafePointCommitPort;
-        let model_client = self
-            .context
-            .model_client
-            .clone()
-            .for_subagent(&req.job.job_id, &binding.child_session_id);
+        let model_client = self.context.model_client.clone().for_subagent(
+            &req.job.job_id,
+            &binding.child_session_id,
+            req.job
+                .lease_owner
+                .as_deref()
+                .ok_or("hosted subagent lease owner missing")?,
+        );
         let runner = ModelClientSubagentRunner::new(
             &runtime,
             &model_client,
@@ -2581,7 +2598,6 @@ fn execute_agent_run(
     tool_layer.register_dynamic_tool_provider(Arc::new(WorkspaceArtifactToolProvider::new(
         artifact_publication,
     )))?;
-    register_retained_task_provider(&mut tool_layer, docker_execution.clone())?;
     for provider in mcp_bindings.providers {
         tool_layer.register_dynamic_tool_provider(provider)?;
     }
@@ -2598,6 +2614,11 @@ fn execute_agent_run(
             agent_run_start.authorization.session_id.clone(),
             agent_run_start.agent_run_id.clone(),
         )?));
+    // Keep the registry template free of host-bound task RPCs. Each
+    // execution installs the provider on its own copy using its own lease.
+    let tool_template = tool_layer;
+    let mut tool_layer = tool_template.clone();
+    register_retained_task_provider(&mut tool_layer, docker_execution.clone())?;
     let agent_runtime_config = hosted_agent_runtime_config(&agent_run_start);
     let tool_concurrency = tool_concurrency_registry.for_scope(
         format!("session:{}", agent_run_start.authorization.session_id),
@@ -2611,10 +2632,11 @@ fn execute_agent_run(
     tool_layers.register(
         agent_run_start.authorization.session_id.clone(),
         HostedRuntimeContext {
+            host: docker_execution.clone(),
             agent_run_id: agent_run_start.agent_run_id.clone(),
             lifecycle_lease: terminal_lease_fence.clone(),
             agent_run_identity: agent_run_identity.clone(),
-            tool_layer: tool_layer.clone(),
+            tool_layer: tool_template,
             model_client: model_client.clone(),
             agent_runtime_config: agent_runtime_config.clone(),
             tool_concurrency: tool_concurrency.clone(),
@@ -2745,6 +2767,12 @@ fn execute_agent_run(
         docker_execution.confirm_workspace_admission()?;
     }
     let workspace_restore_ms = workspace_restore_started.elapsed().as_millis();
+    let has_unfinished_children = || {
+        job_store.has_unfinished_hosted_children(
+            &agent_run_start.authorization.session_id,
+            &agent_run_start.agent_run_id,
+        )
+    };
     match completed_projection {
         Some(projection) => {
             let mut completed_sequence = sequence_guard(&session_record_sequence)?.clone();
@@ -2763,6 +2791,8 @@ fn execute_agent_run(
                         &workspace_lease,
                         &agent_run_start.authorization.session_workspace,
                         workspace_input_upper_bound_bytes,
+                        has_unfinished_children,
+                        || false,
                     )
                 },
             );
@@ -4256,51 +4286,51 @@ fn execute_agent_run(
                 &receipt,
             )?;
             *sequence_guard(&session_record_sequence)? = prepared_sequence;
-            let final_workspace_generation =
-                observed_workspace_generation(docker_execution.as_ref());
-            if !workspace_generations_match(
-                &recovery_workspace_generation,
-                &final_workspace_generation,
-            ) || !recovery_snapshot_matches_session_workspace(
-                &recovery_workspace_snapshot,
+            match docker_execution.collect_and_commit_session_workspace(
+                &workspace_lease,
                 &agent_run_start.authorization.session_workspace,
+                workspace_input_upper_bound_bytes,
+                has_unfinished_children,
+                || {
+                    workspace_generations_match(
+                        &recovery_workspace_generation,
+                        &observed_workspace_generation(docker_execution.as_ref()),
+                    ) && recovery_snapshot_matches_session_workspace(
+                        &recovery_workspace_snapshot,
+                        &agent_run_start.authorization.session_workspace,
+                    )
+                },
             ) {
-                match docker_execution.collect_and_commit_session_workspace(
-                    &workspace_lease,
-                    &agent_run_start.authorization.session_workspace,
-                    workspace_input_upper_bound_bytes,
-                ) {
-                    Ok(
-                        SessionWorkspaceCommitOutcome::Accepted
-                        | SessionWorkspaceCommitOutcome::Unchanged
-                        | SessionWorkspaceCommitOutcome::ProtectionDeferred,
-                    ) => {}
-                    Ok(SessionWorkspaceCommitOutcome::Pending) => {
-                        return Ok(AgentRunStepOutcome {
-                            retry_at_ms: None,
-                            disposition: "waiting",
-                            terminal_state: None,
-                            transition_reason: "session_workspace_commit_unavailable".to_string(),
-                        });
-                    }
-                    Ok(SessionWorkspaceCommitOutcome::Rejected(error)) | Err(error) => {
-                        let outcome = commit_failed_agent_run(
-                            &runtime,
-                            &session_log,
-                            &agent_run_start,
-                            &mut *sequence_guard(&session_record_sequence)?,
-                            &mut *session_stream_guard(&session_stream)?,
-                            error.as_str(),
-                            "session_workspace_commit_failed",
-                            &*assistant_text_guard(&assistant_text)?,
-                            &terminal_lease_fence,
-                        )?;
-                        agent_runtime.acknowledge_completed_turn_projection(
-                            agent_run_start.authorization.session_id.as_str(),
-                            &agent_run_identity,
-                        )?;
-                        return Ok(outcome);
-                    }
+                Ok(
+                    SessionWorkspaceCommitOutcome::Accepted
+                    | SessionWorkspaceCommitOutcome::Unchanged
+                    | SessionWorkspaceCommitOutcome::ProtectionDeferred,
+                ) => {}
+                Ok(SessionWorkspaceCommitOutcome::Pending) => {
+                    return Ok(AgentRunStepOutcome {
+                        retry_at_ms: None,
+                        disposition: "waiting",
+                        terminal_state: None,
+                        transition_reason: "session_workspace_commit_unavailable".to_string(),
+                    });
+                }
+                Ok(SessionWorkspaceCommitOutcome::Rejected(error)) | Err(error) => {
+                    let outcome = commit_failed_agent_run(
+                        &runtime,
+                        &session_log,
+                        &agent_run_start,
+                        &mut *sequence_guard(&session_record_sequence)?,
+                        &mut *session_stream_guard(&session_stream)?,
+                        error.as_str(),
+                        "session_workspace_commit_failed",
+                        &*assistant_text_guard(&assistant_text)?,
+                        &terminal_lease_fence,
+                    )?;
+                    agent_runtime.acknowledge_completed_turn_projection(
+                        agent_run_start.authorization.session_id.as_str(),
+                        &agent_run_identity,
+                    )?;
+                    return Ok(outcome);
                 }
             }
             let final_snapshot = response
@@ -8045,6 +8075,7 @@ mod tests {
             .expect("test execution host binding"),
         );
         HostedRuntimeContext {
+            host: Arc::new(docker_execution_host::material_delivery_test_host()),
             agent_run_id: "agent_run_1".to_string(),
             lifecycle_lease: RuntimeJobLeaseFence {
                 job_id: "agent_run.lifecycle:agent_run_1".to_string(),

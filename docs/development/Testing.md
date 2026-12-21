@@ -13,6 +13,28 @@ the assembly and validation helper; container builds copy the same license
 texts and scope statement. A public release still requires the complete release
 gate and inspection of its final artifacts.
 
+## Hosted subagent regression
+
+Run the Runtime PostgreSQL gate with the filter
+`postgres_subagent_accepted_queue` on an isolated test database. It checks
+child leases, scheduling order, result projection, terminal outbox entries and
+reuse of a simulated resident allocation. The SQLite concurrency test uses
+a barrier to detect serialization. Neither test calls a provider.
+
+For live acceptance, use four children in a single Session with three slots.
+Keep three children active while the fourth waits. Send each one a follow-up
+before the parent answers. Release one child and observe the fourth start
+while the other two remain active. Check all eight distinct job IDs, their
+terminal results and each child's follow-up order. Confirm that the parent
+has already committed its final answer before the last child finishes.
+
+Use a fresh marker file in the shared working directory. Verify that a child
+can read another child's update, that all jobs use the same sandbox instance
+and container, and that the next turn can read the marker after release.
+Disconnect and reconnect the original chat during execution. Check that the
+results arrive once without another parent model call. Separately verify that
+cancellation, membership revocation and lease replacement stop new dispatch.
+
 ## Test quality
 
 Reuse existing behavioral coverage before adding tests. Add a focused regression

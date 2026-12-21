@@ -609,6 +609,22 @@ fn advance(
     let outcome = agent_run_execution::step(state.clone(), request)?;
     lease.require()?;
     if outcome.disposition == "waiting" {
+        // Live workspace collection on runc must finish before the sealed
+        // answer can commit. Keep the current execution context until then.
+        if outcome.transition_reason == "session_workspace_commit_unavailable"
+            && state.job_store.has_unfinished_hosted_children(
+                job.session_id
+                    .as_deref()
+                    .ok_or("lifecycle Session missing")?,
+                binding.run,
+            )?
+        {
+            drain_accepted_children(&state.job_store, job, || lease.require())?;
+            return Ok(Next::Yield {
+                at: now_ms()?,
+                reason: outcome.transition_reason,
+            });
+        }
         transition(platform, binding.run, "running", &outcome.transition_reason)?;
         return Ok(Next::Yield {
             at: retry_at(&outcome, now_ms()?, config.recheck_ms, deadline),
@@ -616,6 +632,29 @@ fn advance(
         });
     }
     let terminal = outcome.terminal_state.ok_or("terminal state missing")?;
+    // A completed Run is visible immediately. Switching to the cleanup
+    // controller would revoke the live sandbox from its accepted children.
+    let session = job
+        .session_id
+        .as_deref()
+        .ok_or("lifecycle Session missing")?;
+    let draining = terminal == "completed"
+        && read_while_leased(&|| lease.require(), || {
+            state
+                .job_store
+                .has_unfinished_hosted_children(session, binding.run)
+        })?;
+    if config.mode != "perRun" || draining {
+        transition(
+            platform,
+            binding.run,
+            terminal,
+            "runtime_session_terminal_committed",
+        )?;
+    }
+    if draining {
+        drain_accepted_children(&state.job_store, job, || lease.require())?;
+    }
     if config.mode == "perRun" {
         let request = FinalizeRequest {
             schema: "runtime.agent_run.finalize.v1".into(),
@@ -630,12 +669,6 @@ fn advance(
             .map_err(cleanup_pending)?;
         Ok(Next::Complete)
     } else {
-        transition(
-            platform,
-            binding.run,
-            terminal,
-            "runtime_session_terminal_committed",
-        )?;
         finish(
             state,
             platform,
@@ -646,6 +679,65 @@ fn advance(
             Lane::Execute,
         )
     }
+}
+
+// A transient read failure after Core committed the answer must not fail
+// the lifecycle job and surrender the controller to cleanup. The live lease,
+// including shutdown and failed renewals, bounds these read-only retries.
+fn read_while_leased<T>(
+    require_lease: &impl Fn() -> Result<(), Failure>,
+    mut read: impl FnMut() -> Result<T, String>,
+) -> Result<T, Failure> {
+    loop {
+        require_lease()?;
+        if let Ok(value) = read() {
+            return Ok(value);
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+}
+
+pub(crate) fn drain_accepted_children(
+    store: &PostgresRuntimeStore,
+    job: &RuntimeJobRecord,
+    require_lease: impl Fn() -> Result<(), Failure>,
+) -> Result<(), Failure> {
+    let binding = binding(job)?;
+    let session = job
+        .session_id
+        .as_deref()
+        .ok_or("lifecycle Session missing")?;
+    let fence = RuntimeJobLeaseFence {
+        job_id: job.job_id.clone(),
+        job_kind: job.job_kind.clone(),
+        lease_owner: owner(job)?.to_string(),
+    };
+    while read_while_leased(&require_lease, || {
+        store.has_unfinished_hosted_children(session, binding.run)
+    })? {
+        let control = read_while_leased(&require_lease, || {
+            store.agent_run_execution_control_state(
+                binding.run,
+                &job.job_id,
+                &fence.lease_owner,
+                now_ms()?,
+            )
+        })?;
+        if !control.lifecycle_lease_current {
+            return Err(Failure::rejected(409, "agent_run_lifecycle_lease_lost"));
+        }
+        if control.cancellation_requested {
+            break;
+        }
+        // A wake only requests another durable scan. Never re-enter the model.
+        if store
+            .wait_for_owned_runtime_job_wake(&fence, Duration::from_secs(1))
+            .is_err()
+        {
+            std::thread::sleep(Duration::from_millis(250));
+        }
+    }
+    require_lease()
 }
 
 fn terminal_state(state: &str) -> Result<TerminalState, Failure> {
@@ -895,6 +987,14 @@ fn cleanup_state(state: &HttpServerState) -> HttpServerState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn child_drain_retries_unavailable_reads_only_while_leased() {
+        let mut reads = [Err("unavailable".into()), Ok(true)].into_iter();
+        assert!(read_while_leased(&|| Ok(()), || reads.next().unwrap()).unwrap());
+        let lost = || Err(Failure::rejected(409, "agent_run_lifecycle_lease_lost"));
+        assert!(read_while_leased::<()>(&lost, || panic!("stale controller read")).is_err());
+    }
+
     #[test]
     fn deterministic_preservation_errors_are_not_converted_into_transient_waits() {
         let blocked = cleanup_pending(Failure::rejected(422, "workspace_preservation_blocked"));

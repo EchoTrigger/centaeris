@@ -16,6 +16,7 @@ COPY packages/workspace/executor packages/workspace/executor
 COPY packages/workspace/runtime packages/workspace/runtime
 COPY packages/workspace/api/app_core/contracts packages/workspace/api/app_core/contracts
 COPY packages/workspace/api/app_core/native_model_authority.sql packages/workspace/api/app_core/native_model_authority.sql
+COPY packages/workspace/api/app_core/model_execution_authority.sql packages/workspace/api/app_core/model_execution_authority.sql
 COPY packages/workspace/api/app_core/native_projected_input_authority.sql packages/workspace/api/app_core/native_projected_input_authority.sql
 COPY packages/workspace/api/app_core/native_run_execution_authority.sql packages/workspace/api/app_core/native_run_execution_authority.sql
 COPY packages/workspace/api/app_core/native_session_workspace_resolution.sql packages/workspace/api/app_core/native_session_workspace_resolution.sql

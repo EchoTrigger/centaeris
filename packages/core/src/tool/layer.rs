@@ -806,6 +806,13 @@ impl ToolLayer {
         self
     }
 
+    /// Bind a delegated execution to its own host authority before installing
+    /// its cancellation probe and per-call scope.
+    pub fn with_execution_host_binding(mut self, binding: Arc<ExecutionHostBinding>) -> Self {
+        self.runtime_context = self.runtime_context.with_execution_host_binding(binding);
+        self
+    }
+
     pub fn with_execution_owner(mut self, execution_owner: impl Into<String>) -> Self {
         self.runtime_context = self.runtime_context.with_execution_owner(execution_owner);
         self

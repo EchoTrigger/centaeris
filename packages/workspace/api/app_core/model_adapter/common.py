@@ -329,6 +329,19 @@ def provider_client_options(
             session_id = AgentRun.objects.get(id=run_id, modelConfig_id=model.id).session_id
         except AgentRun.DoesNotExist as error:
             raise ModelProviderError("model_session_unavailable") from error
+        if "subagentJobId" in request_body:
+            # The relay verified the job and lease. Derive its conversation
+            # from Runtime's immutable binding, never a caller-supplied ID.
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    "SELECT child_session_id FROM runtime.subagent_job_bindings "
+                    "WHERE job_id=%s AND parent_agent_run_id=%s",
+                    [request_body["subagentJobId"], run_id],
+                )
+                row = cursor.fetchone()
+            if not row or not row[0] or row[0] == session_id:
+                raise ModelProviderError("model_session_unavailable")
+            session_id = row[0]
     elif template == "command_code_goat" and title_session_id is not None:
         session_id = title_session_id
     else:

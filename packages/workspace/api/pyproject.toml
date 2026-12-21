@@ -35,7 +35,13 @@ dependencies = [
 include = ["api*", "app_core*"]
 
 [tool.setuptools.package-data]
-app_core = ["generated/*.json", "contracts/*.json", "workspace_snapshot_gc_witness.sql"]
+app_core = [
+  "generated/*.json",
+  "contracts/*.json",
+  "workspace_snapshot_gc_witness.sql",
+  "native_model_authority.sql",
+  "model_execution_authority.sql",
+]
 
 [tool.pytest.ini_options]
 DJANGO_SETTINGS_MODULE = "api.settings"

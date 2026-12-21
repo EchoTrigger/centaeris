@@ -15,7 +15,6 @@ from jsonschema import Draft202012Validator
 
 from api.ninja_api import api
 
-from .environment_lifecycle import acquire_environment_controller
 from .migration_testing import isolated_migration_database
 from .models import (
     AgentRun,
@@ -36,7 +35,7 @@ from .shared_source_scope import (
     authorized_shared_objects, authorized_shared_sources, render_shared_material_message,
     shared_material_context_digest, shared_source_ids_for_run,
 )
-from .testing import fenced_start_fixture, leased_lifecycle_job_fixture
+from .testing import fenced_start_fixture, leased_model_execution_fixture, leased_subagent_job_fixture
 from .test_hosted_operations import OperationFixture, PROFILE
 
 
@@ -56,8 +55,7 @@ class SharedMaterialDispatchTests(OperationFixture, TransactionTestCase):
         accepted = self.post(sourceIds=[source.id])
         self.assertEqual(accepted.status_code, 202, accepted.content)
         run = AgentRun.objects.get(pk=accepted.json()["agentRunId"])
-        owner = leased_lifecycle_job_fixture(self, run)
-        acquire_environment_controller(run.pk, owner)
+        owner = leased_model_execution_fixture(self, run)
         context = fenced_start_fixture(run)["sharedMaterialContext"]
         digest = shared_material_context_digest(context)
 
@@ -116,8 +114,7 @@ class SharedMaterialDispatchTests(OperationFixture, TransactionTestCase):
         receipt = self.post(sourceIds=[source.pk])
         self.assertEqual(receipt.status_code, 202, receipt.content)
         run = AgentRun.objects.get(pk=receipt.json()["agentRunId"])
-        owner = leased_lifecycle_job_fixture(self, run)
-        acquire_environment_controller(run.pk, owner)
+        owner = leased_model_execution_fixture(self, run)
         context = fenced_start_fixture(run)["sharedMaterialContext"]
         digest = shared_material_context_digest(context)
         prepared = {
@@ -185,8 +182,8 @@ class SharedMaterialDispatchTests(OperationFixture, TransactionTestCase):
         commit_request(main_id, "main", prepared["messages"], 11)
         compact_event = commit_request(compact_id, "compaction", compact_messages, 12)
         self.assertEqual(send(body).status_code, 400)
-        with patch.object(internal_model, "_active_subagent_dispatch", return_value=True):
-            self.assertEqual(send(body | {"subagentJobId": "active-child"}).status_code, 400)
+        child = leased_subagent_job_fixture(run)
+        self.assertEqual(send(body | child).status_code, 400)
         self.assertEqual(send(body | {"requestId": main_id}).status_code, 400)
         self.assertEqual(send(body | {"requestId": compact_id, "sharedMaterialContext": binding}).status_code, 400)
         self.assertEqual(send(body | {"requestId": compact_id}).status_code, 400)

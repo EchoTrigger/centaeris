@@ -152,7 +152,7 @@ pub(crate) struct WorkspaceReuseEvidence {
     pub(crate) current_host_instance: u64,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) struct ExecutionActivityWitness {
     host_instance: u64,
     gate: Arc<ActivityGate>,

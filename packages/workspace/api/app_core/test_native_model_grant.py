@@ -14,10 +14,9 @@ from django.test import SimpleTestCase, TransactionTestCase, override_settings
 
 from .agent_run_authorization_factory import create_agent_run_authorization
 from .credentials import encrypt_credential_secret
-from .environment_lifecycle import acquire_environment_controller
 from .http import internal_model
-from .models import AgentRun, ModelConfig, ModelProvider, ProviderCredential, Workspace
-from .testing import create_session, leased_lifecycle_job_fixture
+from .models import AgentRun, ModelConfig, ModelProvider, ProviderCredential, SessionEvent, Workspace
+from .testing import create_session, leased_model_execution_fixture, leased_subagent_job_fixture
 
 
 PATH = "/internal/model-runs/native-grant"
@@ -107,13 +106,35 @@ class NativeModelGrantAuthorityTests(TransactionTestCase):
             workspace=self.workspace, session=session, user=self.user, modelConfig=self.model, prompt="fixture",
         )
         self.authorization = create_agent_run_authorization(self.run, image_digest="sha256:" + "0" * 64)
-        self.lease_owner = leased_lifecycle_job_fixture(self, self.run)
+        self.lease_owner = leased_model_execution_fixture(self, self.run)
+
+    def test_native_authority_after_parent_completion_requires_a_bound_child(self):
+        request = self.grant_request()
+        values = [request[key] for key in internal_model.NATIVE_MODEL_GRANT_FIELDS]
+        child = leased_subagent_job_fixture(self.run)
+
+        def stamp(job_id=None, owner=None):
+            with connection.cursor() as cursor:
+                cursor.execute(internal_model.NATIVE_MODEL_AUTHORITY_SQL, [*values, job_id, owner])
+                return cursor.fetchone()
+
+        initial = stamp()
+        self.assertIsNotNone(initial)
+        self.assertEqual(stamp(child["subagentJobId"], child["subagentLeaseOwner"]), initial)
+        self.assertIsNone(stamp(child["subagentJobId"], None))
+        SessionEvent.objects.create(
+            eventId="terminal", workspace=self.workspace, session=self.run.session, agent_run=self.run,
+            sequence=1, agent_run_sequence=1, projects_to_agent_run_stream=False,
+            createdAtMs=1, payload={"type": "agent_run_completed"},
+        )
+        self.assertIsNone(stamp())
+        AgentRun.objects.filter(pk=self.run.pk).update(status="completed")
+        self.assertEqual(self.grant().status_code, 409)
+        self.assertEqual(stamp(child["subagentJobId"], child["subagentLeaseOwner"]), initial)
+        self.assertIsNone(stamp(child["subagentJobId"], "stale-lease-owner"))
         with connection.cursor() as cursor:
-            cursor.execute(
-                "CREATE TABLE runtime.runtime_events(event_id text PRIMARY KEY, session_id text, task_id text, "
-                "event_type text NOT NULL, visibility text, at_ms bigint, payload_json text)"
-            )
-        acquire_environment_controller(self.run.id, self.lease_owner)
+            cursor.execute("UPDATE runtime.runtime_jobs SET lease_purpose='control' WHERE job_kind='agent_run.lifecycle'")
+        self.assertIsNone(stamp(child["subagentJobId"], child["subagentLeaseOwner"]))
 
     def grant_request(self, **overrides):
         return signed_request(**({

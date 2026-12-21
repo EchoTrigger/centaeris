@@ -7,6 +7,14 @@ fn verify_controller(
     tx: &mut postgres::Transaction<'_>,
     r: &RetainedInstanceRequest<'_>,
 ) -> Result<(), String> {
+    verify_operation(tx, r, None)
+}
+
+fn verify_operation(
+    tx: &mut postgres::Transaction<'_>,
+    r: &RetainedInstanceRequest<'_>,
+    delegated: Option<&super::super::subagent_persistence::SubagentPersistenceScope>,
+) -> Result<(), String> {
     r.environment_authorization.payload.validate()?;
     if r.execution_id.trim().is_empty()
         || r.host_id.trim().is_empty()
@@ -18,7 +26,7 @@ fn verify_controller(
     {
         return Err("retained controller identity rejected".into());
     }
-    let verified = super::super::controller_authority::verify_controller_authority(
+    let verified = super::super::controller_authority::verify_operation_authority(
         tx,
         &super::super::controller_authority::ControllerAuthorityRequest {
             environment_authorization: r.environment_authorization,
@@ -27,6 +35,7 @@ fn verify_controller(
             lease: r.lease,
             purpose: super::super::controller_authority::ControllerPurpose::Execute,
         },
+        delegated,
     )?;
     if verified
         .lease_host_id
@@ -82,12 +91,13 @@ fn associate(
 }
 fn with_retained_operation_on_client<T: Send>(
     client: &mut Client,
+    delegated: Option<&super::super::subagent_persistence::SubagentPersistenceScope>,
     r: &RetainedInstanceRequest<'_>,
     expected: &RetainedInstanceAllocation,
     operation: impl FnOnce(&RetainedInstanceAllocation) -> Result<T, String> + Send,
 ) -> Result<T, String> {
     let mut tx = client.transaction().map_err(|e| e.to_string())?;
-    verify_controller(&mut tx, r)?;
+    verify_operation(&mut tx, r, delegated)?;
     let b = &r.environment_authorization.payload;
     let row = tx.query_opt(
         "SELECT i.allocation_execution_id,s.container_id,s.workspace_id,s.memory_bytes,s.cpu_milli,s.pids,s.workspace_bytes FROM runtime.execution_instances i JOIN runtime.resident_sandboxes s ON s.execution_id=i.allocation_execution_id AND s.instance_id=i.instance_id WHERE i.execution_id=$1 AND i.agent_run_id=$2 AND i.authorization_digest=$3 AND i.environment_id=$4 AND i.host_id=$5 AND i.image_digest=$6 AND i.profile_digest=$7 AND i.allocation_mode='retained' AND s.state='resident' AND s.container_id IS NOT NULL FOR SHARE OF i,s",
@@ -124,7 +134,15 @@ impl PostgresRuntimeStore {
         expected: &RetainedInstanceAllocation,
         operation: impl FnOnce(&RetainedInstanceAllocation) -> Result<T, String> + Send,
     ) -> Result<T, String> {
-        self.with_client(|client| with_retained_operation_on_client(client, r, expected, operation))
+        self.with_client(|client| {
+            with_retained_operation_on_client(
+                client,
+                self.subagent_persistence_scope.as_ref(),
+                r,
+                expected,
+                operation,
+            )
+        })
     }
     #[cfg(test)]
     pub(crate) fn prepare_retained_instance(
@@ -312,7 +330,7 @@ impl PostgresRuntimeStore {
             super::after_resident_preparation_commit_hook();
             // Physical existence and its resource charge are durable. Re-pin
             // current authority and the exact association for initialization.
-            with_retained_operation_on_client(environment.client, r, &a, initialize)?;
+            with_retained_operation_on_client(environment.client, None, r, &a, initialize)?;
             Ok(a)
         });
             if !matches!(&result,Err(error) if error==RESIDENT_CAPACITY_WAIT || error==crate::resident_capacity::HOST_PREPARATION_WAIT || error==super::super::runsc_rotation::RUNSC_CAPACITY_WAIT)

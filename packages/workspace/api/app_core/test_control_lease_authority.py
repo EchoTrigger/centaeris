@@ -50,6 +50,8 @@ class ControlLeaseAuthorityTests(ExecutionPublicationFixture, TransactionTestCas
         self.assertNotIn('environmentAuthorization', result.json()['agentRunControl'])
 
     def test_control_lease_cannot_call_the_model_endpoint(self):
+        from .testing import leased_model_execution_fixture
+        leased_model_execution_fixture(self, self.run)
         self.control_lease()
         response=self.client.post('/internal/model-runs',data=json.dumps({
             'schema':'api.model.run.v1','agentRunId':self.run.pk,

@@ -1,5 +1,5 @@
 use crate::api_model_client::{
-    set_native_failure, shared_material_context_denied, SharedMaterialCheck,
+    set_native_failure, shared_material_context_denied, SharedMaterialCheck, SubagentDispatch,
     SHARED_MATERIAL_CONTEXT_AUTHORITY_DENIED,
 };
 use crate::contract::AgentRunStart;
@@ -18,11 +18,16 @@ use sha2::{Digest, Sha256};
 use std::ops::ControlFlow;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
-    Arc, Mutex, OnceLock,
+    Arc, LazyLock, Mutex, OnceLock,
 };
 use std::time::Duration;
 
-const AUTHORITY_SQL: &str = include_str!("../../api/app_core/native_model_authority.sql");
+static AUTHORITY_SQL: LazyLock<String> = LazyLock::new(|| {
+    include_str!("../../api/app_core/native_model_authority.sql").replace(
+        "/* model_execution_authority */",
+        include_str!("../../api/app_core/model_execution_authority.sql"),
+    )
+});
 const GRANT_REQUEST_SCHEMA: &str = "runtime.native_model_grant.request.v1";
 const GRANT_SCHEMA: &str = "workspace.native_model_grant.v1";
 const SEALED_GRANT_SCHEMA: &str = "workspace.native_model_grant.sealed.v1";
@@ -278,17 +283,19 @@ struct Authority {
 }
 
 impl Authority {
-    fn verify(&self) -> Result<(), String> {
+    fn verify(&self, child: Option<&SubagentDispatch>) -> Result<(), String> {
         self.store.with_execution_control_client(|client| {
             let row = client
                 .query_opt(
-                    AUTHORITY_SQL,
+                    AUTHORITY_SQL.as_str(),
                     &[
                         &self.agent_run_id,
                         &self.authorization_ref,
                         &self.authorization_digest,
                         &self.lease_owner,
                         &self.provider_id,
+                        &child.map(|child| child.job_id.as_str()),
+                        &child.map(|child| child.lease_owner.as_str()),
                     ],
                 )
                 .map_err(|_| "native_model_authority_unavailable")?;
@@ -338,9 +345,10 @@ impl NativeResponsesClient {
         &self,
         request: &ModelClientRequest,
         shared_material: Option<SharedMaterialCheck<'_>>,
+        child: Option<&SubagentDispatch>,
     ) -> Result<ModelClientResponse, ModelClientError> {
         let attempt = Attempt::new(&self.0.authority, shared_material);
-        let result = self.client(&attempt).generate(request).await;
+        let result = self.client(&attempt, child).generate(request).await;
         attempt.finish(result).await
     }
 
@@ -349,11 +357,12 @@ impl NativeResponsesClient {
         request: &ModelClientRequest,
         sink: &mut (dyn FnMut(ModelClientStreamEvent) + Send),
         shared_material: Option<SharedMaterialCheck<'_>>,
+        child: Option<&SubagentDispatch>,
     ) -> Result<ModelClientResponse, ModelClientError> {
         let attempt = Attempt::new(&self.0.authority, shared_material);
         let mut completion = Vec::new();
         let result = self
-            .client(&attempt)
+            .client(&attempt, child)
             .generate_stream(request, &mut |event| {
                 if matches!(
                     event,
@@ -376,6 +385,7 @@ impl NativeResponsesClient {
     fn client<'a>(
         &'a self,
         attempt: &'a Attempt<'a>,
+        child: Option<&'a SubagentDispatch>,
     ) -> OpenAiResponsesModelClient<FencedTransport<'a>> {
         let output_tokens = attempt.output_tokens.clone();
         OpenAiResponsesModelClient::with_shared_registry(
@@ -383,6 +393,7 @@ impl NativeResponsesClient {
             FencedTransport {
                 run: &self.0,
                 attempt,
+                child,
             },
         )
         .with_output_tokens_observer(move |tokens| {
@@ -394,6 +405,7 @@ impl NativeResponsesClient {
 struct FencedTransport<'a> {
     run: &'a NativeRun,
     attempt: &'a Attempt<'a>,
+    child: Option<&'a SubagentDispatch>,
 }
 
 fn native_provider_message(body: &str, bearer: &str) -> Option<String> {
@@ -435,7 +447,8 @@ impl FencedTransport<'_> {
             return Err(TransportError::Build("native_model_route_mismatch".into()));
         }
         let authority = self.run.authority.clone();
-        tokio::task::spawn_blocking(move || authority.verify())
+        let child = self.child.cloned();
+        tokio::task::spawn_blocking(move || authority.verify(child.as_ref()))
             .await
             .map_err(|_| TransportError::Build("native_model_authority_unavailable".into()))?
             .map_err(TransportError::Build)?;
