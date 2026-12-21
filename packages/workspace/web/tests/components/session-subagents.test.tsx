@@ -133,8 +133,8 @@ test("opening an Agent tag shows a read-only conversation tab with every tool ro
   await userEvent.click(within(tabpanel).getByRole("button", { name: /^Worked/ }));
   expect(within(tabpanel).getByText("Checking the file")).toBeTruthy();
   expect(within(tabpanel).getByText("Verifying")).toBeTruthy();
-  await userEvent.click(within(tabpanel).getByText("sessionSubagent.taskContext"));
-  expect(within(tabpanel).getByText("internal WorkPacket envelope")).toBeTruthy();
+  expect(within(tabpanel).queryByText("internal WorkPacket envelope")).toBeNull();
+  expect(within(tabpanel).getAllByText(agent.prompt)).toHaveLength(1);
   expect(within(tabpanel).queryByText("First reasoning")).toBeNull();
   expect(within(tabpanel).queryByRole("button", { name: "reasoningBlock.thoughts" })).toBeNull();
   for (const tool of within(tabpanel).getAllByRole("button", { name: /demo.txt/ })) await userEvent.click(tool);
@@ -144,6 +144,21 @@ test("opening an Agent tag shows a read-only conversation tab with every tool ro
   await userEvent.click(screen.getByRole("button", { name: "workspaceContextPanel.closeTabValue" }));
   expect(screen.queryByRole("tabpanel")).toBeNull();
   expect(document.activeElement).toBe(trigger);
+});
+
+test("a direct answer keeps the task once without an empty process disclosure", async () => {
+  configureApi({ apiBaseUrl: "https://example.test" });
+  const agent = child("direct");
+  const message = (role: string, content: string) => ({ messageId: role, role, content, createdAtMs: 100,
+    reasoningContent: null, toolCalls: [], toolCallId: null, toolName: null, resultState: null });
+  vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(JSON.stringify({
+    schema: "workspace.session.subagent.v1", sessionId: "session", agent,
+    messages: [message("user", "Internal task instructions"), message("assistant", "Direct answer")],
+  }))));
+  render(<SessionSubagentPreview sessionId="session" agent={agent} revision="1" />);
+  expect(await screen.findByText("Direct answer")).toBeTruthy();
+  expect(screen.getAllByText(agent.prompt)).toHaveLength(1);
+  expect(screen.queryByRole("button", { name: /^Worked/ })).toBeNull();
 });
 
 test("a committed child revision refreshes open tools and text while its Job stays running", async () => {

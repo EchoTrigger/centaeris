@@ -87,23 +87,22 @@ export function SessionSubagentPreview({ sessionId, agent, revision }: {
   for (const message of messages) {
     if (message.role === "tool" && message.toolCallId && calledTools.has(message.toolCallId)) toolResults.set(message.toolCallId, message);
   }
-  const initialUser = messages.findIndex(message => message.role === "user");
+  const initialUser = messages.find(message => message.role === "user");
   const lastMessage = messages[messages.length - 1];
   const answer = currentAgent.status === "succeeded" && lastMessage?.role === "assistant" && lastMessage.toolCalls.length === 0 ? lastMessage : null;
+  const processMessages = messages.filter(message => message !== initialUser && message !== answer
+    && (Boolean(message.content) || message.toolCalls.length > 0));
   return <div className="sessionSubagentConversation" aria-busy={busy}>
     <div className="workspaceTranscriptBlocks">
       <SessionSubagentStatus agent={currentAgent} />
       <UserMessage text={currentAgent.prompt} createdAtMs={currentAgent.createdAtMs} />
       <WorkProgress running={running} finalStarted={answer !== null}
-        hasProcess={initialUser >= 0 || messages.some(message => message !== answer && (Boolean(message.content) || message.toolCalls.length > 0))}
+        hasProcess={processMessages.length > 0}
         startedAtMs={currentAgent.createdAtMs}
         completedAtMs={running ? undefined : currentAgent.updatedAtMs}
         response={answer ? <ChildMessage message={answer} toolResults={toolResults} running={false} answer /> : undefined}>
-        {initialUser >= 0 ? <details className="sessionSubagentTaskContext"><summary>{t("sessionSubagent.taskContext")}</summary>
-          <div className="workspaceUserMessage">{messages[initialUser].content}</div>
-        </details> : null}
-        {messages.map((message, index) => index === initialUser || message === answer ? null
-          : <ChildMessage key={message.messageId} message={message} toolResults={toolResults} running={running} />)}
+        {processMessages.map(message =>
+          <ChildMessage key={message.messageId} message={message} toolResults={toolResults} running={running} />)}
       </WorkProgress>
       {error ? <p className="workspaceToolOutputStatus isError" role="alert">{t("sessionSubagent.unavailable")} <button type="button" onClick={() => setAttempt(value => value + 1)}>{t("agentRunRow.reload")}</button></p> : null}
     </div>

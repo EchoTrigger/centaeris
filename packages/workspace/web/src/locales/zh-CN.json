@@ -1161,7 +1161,6 @@
   "searchOverlay.loadMoreConversations": "更多会话",
   "searchOverlay.targetUnavailable": "暂时无法加载这条命中消息。",
   "sessionSubagent.conversations": "子 Agent 会话",
-  "sessionSubagent.taskContext": "任务上下文",
   "sessionSubagent.unavailable": "暂时无法读取这个子 Agent 会话。",
   "sessionSubagent.status.queued": "等待中",
   "sessionSubagent.status.leased": "等待中",

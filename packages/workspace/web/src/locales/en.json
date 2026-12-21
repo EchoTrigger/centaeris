@@ -1161,7 +1161,6 @@
   "searchOverlay.loadMoreConversations": "More conversations",
   "searchOverlay.targetUnavailable": "This matching message could not be loaded.",
   "sessionSubagent.conversations": "Agent conversations",
-  "sessionSubagent.taskContext": "Task context",
   "sessionSubagent.unavailable": "This Agent conversation could not be read.",
   "sessionSubagent.status.queued": "Queued",
   "sessionSubagent.status.leased": "Queued",
