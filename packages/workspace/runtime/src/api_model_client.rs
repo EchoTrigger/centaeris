@@ -146,6 +146,11 @@ pub(crate) fn shared_material_context_denied(provider_attempts: u32) -> ModelCli
     dispatch_denied(SHARED_MATERIAL_CONTEXT_AUTHORITY_DENIED, provider_attempts)
 }
 
+fn is_lease_denial(body: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(body)
+        .is_ok_and(|value| value == serde_json::json!({"error": "model_execution_lease_required"}))
+}
+
 fn is_dispatch_denial(reason: &str) -> bool {
     matches!(
         reason,
@@ -433,6 +438,9 @@ impl ApiModelClient {
             model_proxy_transport_error("read api model run response failed", error)
         })?;
         if !status.is_success() {
+            if status == reqwest::StatusCode::CONFLICT && is_lease_denial(&body) {
+                return Err(dispatch_denied("model_dispatch_authority_denied", 0));
+            }
             if status == reqwest::StatusCode::BAD_GATEWAY {
                 if let Ok(failure) = serde_json::from_str::<ModelHttpFailure>(&body) {
                     if failure.error == "model_run_failed" {
@@ -586,9 +594,19 @@ impl ApiModelClient {
             })?;
         observation.headers_received();
         if !response.status().is_success() {
+            let status = response.status();
+            if status == reqwest::StatusCode::CONFLICT {
+                if let Ok(Ok(body)) =
+                    tokio::time::timeout(self.stream_idle_timeout, response.text()).await
+                {
+                    if is_lease_denial(&body) {
+                        return Err(dispatch_denied("model_dispatch_authority_denied", 0));
+                    }
+                }
+            }
             return Err(ModelClientError::new(
                 ModelClientErrorKind::Provider,
-                format!("api model stream returned {}", response.status().as_u16()),
+                format!("api model stream returned {}", status.as_u16()),
                 false,
             ));
         }
@@ -2542,7 +2560,7 @@ mod tests {
 
     #[tokio::test]
     async fn denied_child_dispatch_never_counts_a_provider_attempt_or_retries() {
-        for streaming in [false, true] {
+        for (streaming, stale) in [(false, false), (true, false), (true, true), (false, true)] {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let address = listener.local_addr().unwrap();
             let server = tokio::spawn(async move {
@@ -2550,7 +2568,13 @@ mod tests {
                 let request = read_http_request(&mut stream).await;
                 assert_eq!(request["subagentJobId"], "child-job");
                 assert_eq!(request["subagentLeaseOwner"], "child-execution-lease");
-                let (status, content_type, body) = if streaming {
+                let (status, content_type, body) = if stale {
+                    (
+                        "409 Conflict",
+                        "application/json",
+                        r#"{"error":"model_execution_lease_required"}"#,
+                    )
+                } else if streaming {
                     ("200 OK", "text/event-stream", "data: {\"schema\":\"api.model.stream.v1\",\"type\":\"error\",\"reasonType\":\"model_dispatch_authority_denied\",\"httpStatus\":null}\n\n")
                 } else {
                     (

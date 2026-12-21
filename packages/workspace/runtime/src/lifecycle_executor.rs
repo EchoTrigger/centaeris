@@ -608,16 +608,22 @@ fn advance(
     lease.require()?;
     let outcome = agent_run_execution::step(state.clone(), request)?;
     lease.require()?;
+    let session = job
+        .session_id
+        .as_deref()
+        .ok_or("lifecycle Session missing")?;
+    let children_pending = || {
+        read_while_leased(&|| lease.require(), || {
+            state
+                .job_store
+                .has_unfinished_hosted_children(session, binding.run)
+        })
+    };
     if outcome.disposition == "waiting" {
         // Live workspace collection on runc must finish before the sealed
         // answer can commit. Keep the current execution context until then.
         if outcome.transition_reason == "session_workspace_commit_unavailable"
-            && state.job_store.has_unfinished_hosted_children(
-                job.session_id
-                    .as_deref()
-                    .ok_or("lifecycle Session missing")?,
-                binding.run,
-            )?
+            && children_pending()?
         {
             drain_accepted_children(&state.job_store, job, || lease.require())?;
             return Ok(Next::Yield {
@@ -634,26 +640,21 @@ fn advance(
     let terminal = outcome.terminal_state.ok_or("terminal state missing")?;
     // A completed Run is visible immediately. Switching to the cleanup
     // controller would revoke the live sandbox from its accepted children.
-    let session = job
-        .session_id
-        .as_deref()
-        .ok_or("lifecycle Session missing")?;
-    let draining = terminal == "completed"
-        && read_while_leased(&|| lease.require(), || {
-            state
-                .job_store
-                .has_unfinished_hosted_children(session, binding.run)
-        })?;
+    let draining = terminal == "completed" && children_pending()?;
     if config.mode != "perRun" || draining {
-        transition(
+        let projected = transition(
             platform,
             binding.run,
             terminal,
             "runtime_session_terminal_committed",
-        )?;
-    }
-    if draining {
-        drain_accepted_children(&state.job_store, job, || lease.require())?;
+        );
+        if draining {
+            finish_child_drain(projected, || {
+                drain_accepted_children(&state.job_store, job, || lease.require())
+            })?;
+        } else {
+            projected?;
+        }
     }
     if config.mode == "perRun" {
         let request = FinalizeRequest {
@@ -679,6 +680,21 @@ fn advance(
             Lane::Execute,
         )
     }
+}
+
+// A lost HTTP reply may follow a committed transition. Relinquishing the
+// lease would let the next resolve acquire cleanup while children still run.
+fn finish_child_drain(
+    projection: Result<(), Failure>,
+    drain: impl FnOnce() -> Result<(), Failure>,
+) -> Result<(), Failure> {
+    if matches!(
+        projection,
+        Ok(()) | Err(Failure::Rejected { status: 503, .. })
+    ) {
+        drain()?;
+    }
+    projection
 }
 
 // A transient read failure after Core committed the answer must not fail
@@ -987,6 +1003,20 @@ fn cleanup_state(state: &HttpServerState) -> HttpServerState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn lost_completion_response_drains_before_handoff_but_rejection_does_not() {
+        let mut drained = false;
+        let unavailable = Failure::rejected(503, "agent_run_finalize_platform_unavailable");
+        let result = finish_child_drain(Err(unavailable), || {
+            drained = true;
+            Ok(())
+        });
+        assert!(drained);
+        assert!(matches!(result, Err(Failure::Rejected { status: 503, .. })));
+        let lost = Failure::rejected(409, "agent_run_lifecycle_lease_lost");
+        assert!(finish_child_drain(Err(lost), || panic!("lost controller")).is_err());
+    }
+
     #[test]
     fn child_drain_retries_unavailable_reads_only_while_leased() {
         let mut reads = [Err("unavailable".into()), Ok(true)].into_iter();
