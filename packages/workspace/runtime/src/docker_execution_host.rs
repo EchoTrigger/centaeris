@@ -382,6 +382,7 @@ pub struct DockerExecutionHostRunner {
     output_consumption: Arc<Mutex<output_consumption::OutputConsumption>>,
     pre_dispatch_loss: Arc<AtomicBool>,
     initial_context_open: Arc<AtomicBool>,
+    check_prior_commands: Arc<AtomicBool>,
     deferred_extension_dispatch: Arc<AtomicBool>,
     container_name: String,
     agent_run_id: String,
@@ -803,6 +804,7 @@ impl DockerExecutionHostRunner {
             )),
             pre_dispatch_loss: Arc::new(AtomicBool::new(false)),
             initial_context_open: Arc::new(AtomicBool::new(initial_context_open)),
+            check_prior_commands: Arc::new(AtomicBool::new(reconnect_children)),
             deferred_extension_dispatch: Arc::new(AtomicBool::new(false)),
             container_name,
             agent_run_id,
@@ -2711,6 +2713,7 @@ impl ExecutionHostRunner for DockerExecutionHostRunner {
     fn recover_host_command(
         &self,
         operation_id: &str,
+        consumer_id: &str,
         request: ExecutionCommandRequest,
         cancellation_probe: Option<&ExecutionCancellationProbe>,
     ) -> Result<ExecutionHostCommandRecovery, ExecutionError> {
@@ -2719,9 +2722,26 @@ impl ExecutionHostRunner for DockerExecutionHostRunner {
         let fence = self
             .environment_task_fence()
             .map_err(|error| self.unavailable(error))?;
+        let operation_id = self.command_operation_id(operation_id);
+        if self
+            .resident_store
+            .as_deref()
+            .and_then(PostgresRuntimeStore::child_execution_identity)
+            .is_some()
+        {
+            let start = retained_commands::operation(&fence, &operation_id, "start");
+            if self
+                .child_command_not_started(&fence, &start, consumer_id)
+                .map_err(|error| self.unavailable(error))?
+            {
+                return Ok(ExecutionHostCommandRecovery::NotAccepted {
+                    reason: "child command did not reach the durable pre-dispatch ticket".into(),
+                });
+            }
+        }
         retained_commands::recover_command(
             &fence,
-            &self.command_operation_id(operation_id),
+            &operation_id,
             request,
             cancellation_probe,
             &self.command_path,
@@ -2759,6 +2779,15 @@ impl ExecutionHostRunner for DockerExecutionHostRunner {
         let fence = self
             .environment_task_fence()
             .map_err(|error| self.unavailable(error))?;
+        if self.check_prior_commands.load(Ordering::Acquire) {
+            retained_commands::wait_for_prior_commands(
+                &fence,
+                cancellation_probe,
+                |request| self.environment_task_rpc(request),
+                thread::sleep,
+            )?;
+            self.check_prior_commands.store(false, Ordering::Release);
+        }
         let _ = self.flush_consumed_outputs();
         let operation_id = self.command_operation_id(operation_id);
         let start_id = retained_commands::operation(&fence, &operation_id, "start");
@@ -4368,12 +4397,23 @@ enum ProjectedInputState {
 pub(crate) fn record_child_test_output(
     store: PostgresRuntimeStore,
     operation: &str,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let runner = tests::retained_test_runner().for_child(store);
     let fence = runner.environment_task_fence()?;
     let start =
         retained_commands::operation(&fence, &runner.command_operation_id(operation), "start");
-    runner.record_output_consumer(&fence, &start, Some("tool:shared-call"))
+    let consumer = "tool:shared-call";
+    let before = runner.child_command_not_started(&fence, &start, consumer)?;
+    runner.record_output_consumer(&fence, &start, Some(consumer))?;
+    let mut renewed = fence.clone();
+    renewed.controller_epoch += 1;
+    let renewed_start =
+        retained_commands::operation(&renewed, &runner.command_operation_id(operation), "start");
+    assert!(!runner.child_command_not_started(&renewed, &renewed_start, consumer)?);
+    assert!(runner
+        .child_command_not_started(&renewed, &renewed.operation_id("wrong"), consumer)
+        .is_err());
+    Ok(before)
 }
 
 #[cfg(test)]
@@ -7496,6 +7536,7 @@ mod tests {
             )),
             pre_dispatch_loss: Arc::new(AtomicBool::new(false)),
             initial_context_open: Arc::new(AtomicBool::new(false)),
+            check_prior_commands: Arc::new(AtomicBool::new(false)),
             deferred_extension_dispatch: Arc::new(AtomicBool::new(false)),
             container_name: "centaeris-agent-run-test".to_string(),
             agent_run_id: "agent_run_test".to_string(),

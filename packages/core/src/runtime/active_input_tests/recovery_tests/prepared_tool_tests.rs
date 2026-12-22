@@ -817,6 +817,7 @@ impl crate::execution::ExecutionHostRunner for QueryingHost {
     fn recover_host_command(
         &self,
         operation_id: &str,
+        _consumer_id: &str,
         req: crate::execution::ExecutionCommandRequest,
         _: Option<&crate::execution::ExecutionCancellationProbe>,
     ) -> Result<crate::execution::ExecutionHostCommandRecovery, crate::execution::ExecutionError>
@@ -832,6 +833,13 @@ impl crate::execution::ExecutionHostRunner for QueryingHost {
             return Ok(crate::execution::ExecutionHostCommandRecovery::Unknown {
                 reason: "fixture task unobservable".into(),
             });
+        }
+        if self.executions.load(Ordering::SeqCst) == 0 {
+            return Ok(
+                crate::execution::ExecutionHostCommandRecovery::NotAccepted {
+                    reason: "fixture has not accepted any command".into(),
+                },
+            );
         }
         let outputs = self.outputs.lock().unwrap();
         let (output, args) = outputs
@@ -908,4 +916,176 @@ async fn query_loop_prepared_closed_batch_keeps_nonempty_hook_context_and_origin
 #[tokio::test]
 async fn query_loop_prepared_closed_batch_rejects_missing_completed_hook_context() {
     assert_prepared_receipt_recovery(0, "missing-context").await;
+}
+
+#[tokio::test]
+async fn subagent_bash_recovery_queries_a_started_command_without_replaying_it() {
+    assert_subagent_bash_recovery(true).await;
+}
+
+#[tokio::test]
+async fn subagent_bash_recovery_dispatches_an_unaccepted_command_once() {
+    assert_subagent_bash_recovery(false).await;
+}
+
+async fn assert_subagent_bash_recovery(started: bool) {
+    let workspace = temp_dir_path("subagent-bash-recovery");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let host = Arc::new(QueryingHost {
+        executions: Arc::new(AtomicUsize::new(0)),
+        outputs: Mutex::default(),
+        queries: AtomicUsize::new(0),
+        unknown: false,
+        output_gap: false,
+    });
+    let mut req = sample_subagent_worker_run_request();
+    let allowed = vec!["bash".to_string()];
+    let packet = &mut req.work_packet.content_json["workPacket"];
+    packet["allowedTools"] = json!(allowed);
+    packet["delegatedToolContracts"] = json!(test_delegated_tool_contracts(&allowed));
+    let store = AgentRuntimeTestStore::new();
+    store
+        .state()
+        .unwrap()
+        .jobs
+        .insert(req.job.job_id.clone(), req.job.clone());
+    let runtime = || {
+        AgentRuntime::new_for_test_with_tools(
+            store.clone(),
+            recovery_host_layer(&workspace, host.clone()),
+            AgentRuntimeConfig {
+                allowed_tools: Some(allowed.clone()),
+                ..Default::default()
+            },
+        )
+    };
+    let config = AgentRuntimeSubagentRunnerConfig {
+        auto_continue_after_resume_wait: Some(false),
+        agent_run_identity: Some(RuntimeAgentRunIdentityV1 {
+            agent_run_id: req.job.job_id.clone(),
+            execution_id: "child-execution".into(),
+            authorization_digest: format!("sha256:{}", "a".repeat(64)),
+        }),
+    };
+    let settings = StaticModelSessionConfigStore {
+        config: Some(ModelSessionConfig::default()),
+    };
+    let first = TwoToolModel {
+        calls: AtomicUsize::new(0),
+        bash: true,
+        parallel: false,
+    };
+    store.state().unwrap().reject_tool_execution_receipts = started;
+    let outcome = runtime()
+        .run_subagent_worker_with_model_client_async(
+            req.clone(),
+            &first,
+            &settings,
+            &config,
+            None,
+            Some(&mut |point| {
+                if !started && matches!(point, ToolSafePoint::DurableToolCall { .. }) {
+                    return Err("injected interruption before dispatch".into());
+                }
+                Ok(())
+            }),
+        )
+        .await;
+    assert!(
+        matches!(outcome, SubagentWorkerRunOutcome::Failed { .. }),
+        "{outcome:?}"
+    );
+    store.state().unwrap().reject_tool_execution_receipts = false;
+    assert_eq!(host.executions.load(Ordering::SeqCst), usize::from(started));
+    let model = IntakeModelClient {
+        requests: Mutex::new(vec![]),
+        control: None,
+    };
+    let mut foreign = config.clone();
+    foreign.agent_run_identity.as_mut().unwrap().execution_id = "foreign".into();
+    let outcome = runtime()
+        .run_subagent_worker_with_model_client_async(
+            req.clone(),
+            &model,
+            &settings,
+            &foreign,
+            None,
+            Some(&mut |_| Ok(())),
+        )
+        .await;
+    assert!(
+        matches!(outcome, SubagentWorkerRunOutcome::Failed { .. }),
+        "{outcome:?}"
+    );
+    assert!(model.requests.lock().unwrap().is_empty());
+    assert_eq!(host.queries.load(Ordering::SeqCst), 0);
+
+    // Stop after the recovered receipt and snapshot but before the next model request.
+    let engine = runtime();
+    let serial = engine.tool_concurrency.acquire_serial_async().await;
+    let mut barrier = |point| {
+        if matches!(point, ToolSafePoint::ModelRequestStarted(_)) {
+            return Err("injected restart after recovery".into());
+        }
+        Ok(())
+    };
+    let resume = engine.run_subagent_worker_with_model_client_async(
+        req.clone(),
+        &model,
+        &settings,
+        &config,
+        None,
+        Some(&mut barrier),
+    );
+    tokio::pin!(resume);
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(20), &mut resume)
+            .await
+            .is_err()
+    );
+    assert_eq!(host.queries.load(Ordering::SeqCst), 0);
+    drop(serial);
+    let outcome = resume.await;
+    assert!(
+        matches!(outcome, SubagentWorkerRunOutcome::Failed { .. }),
+        "{outcome:?}"
+    );
+    assert_eq!(host.queries.load(Ordering::SeqCst), 1);
+    let outcome = runtime()
+        .run_subagent_worker_with_model_client_async(
+            req.clone(),
+            &model,
+            &settings,
+            &config,
+            None,
+            Some(&mut |_| Ok(())),
+        )
+        .await;
+    assert!(
+        matches!(outcome, SubagentWorkerRunOutcome::Succeeded { .. }),
+        "{outcome:?}"
+    );
+    assert_eq!(model.requests.lock().unwrap().len(), 1);
+    let session = SessionManager::new(store.clone())
+        .load_session("chat-parent:subagent:agent-one")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        session
+            .messages
+            .iter()
+            .filter(|m| m.role == MessageRole::User)
+            .count(),
+        1
+    );
+    assert!(session
+        .messages
+        .iter()
+        .any(|m| m.role == MessageRole::Tool && m.content.contains("result-0")));
+    assert_eq!(host.queries.load(Ordering::SeqCst), 1);
+    assert_eq!(host.executions.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        std::fs::read_to_string(workspace.join("effects")).unwrap(),
+        "effect-0\n"
+    );
 }

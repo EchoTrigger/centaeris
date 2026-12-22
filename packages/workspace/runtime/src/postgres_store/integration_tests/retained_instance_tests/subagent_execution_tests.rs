@@ -502,8 +502,8 @@ fn postgres_subagent_accepted_queue_drains_after_parent_completion() {
             let record = |operation| {
                 crate::docker_execution_host::record_child_test_output(child.clone(), operation)
             };
-            record("same").unwrap();
-            record("same").unwrap();
+            assert!(record("same").unwrap());
+            assert!(!record("same").unwrap());
             assert_eq!(db.query_one(
                 "SELECT count(*) FROM runtime.runtime_events e JOIN runtime.subagent_job_bindings b
                  ON b.job_id=e.task_id AND b.child_session_id=e.session_id

@@ -91,6 +91,30 @@ impl PostgresRuntimeStore {
         }
     }
 
+    /// A hosted child writes its output ticket before the supervisor can
+    /// receive Start. Read the complete ledger, including released tickets,
+    /// under the replacement lease. A missing Host task alone proves nothing.
+    pub(crate) fn child_command_tickets(
+        &self,
+        kind: &str,
+        consumer: &str,
+    ) -> Result<Vec<String>, String> {
+        let (session, job) = self
+            .child_execution_identity()
+            .ok_or("missing child execution")?;
+        self.with_subagent_persistence_transaction(Some(session), |tx| {
+            let rows = tx
+                .query(
+                    "SELECT payload_json FROM runtime.runtime_events
+                 WHERE session_id=$1 AND task_id=$2 AND event_type=$3
+                 AND payload_json::jsonb->>'consumerId'=$4 LIMIT 2",
+                    &[&session, &job, &kind, &consumer],
+                )
+                .map_err(|e| e.to_string())?;
+            Ok(rows.into_iter().map(|row| row.get(0)).collect())
+        })
+    }
+
     /// Keep Core's ordinary writes under the same authority as this delivery.
     /// The view shares connection pools; it does not borrow another Job's lease.
     pub(crate) fn hosted_execution_view(

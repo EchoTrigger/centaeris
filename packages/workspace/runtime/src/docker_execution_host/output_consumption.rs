@@ -518,6 +518,37 @@ impl DockerExecutionHostRunner {
             .unwrap_or((&parent.session_id, &self.agent_run_id));
         Some((store, session, run))
     }
+    pub(super) fn child_command_not_started(
+        &self,
+        fence: &EnvironmentTaskFence,
+        operation: &str,
+        consumer: &str,
+    ) -> Result<bool, String> {
+        let Some((store, _, job)) = self.consumption_binding() else {
+            return Err("execution_output_binding_missing".into());
+        };
+        let tasks = store.child_command_tickets(TICKET, consumer)?;
+        if tasks.is_empty() {
+            return Ok(true);
+        }
+        let [raw] = tasks.as_slice() else {
+            return Err("execution_output_ticket_ambiguous".into());
+        };
+        let ticket: Ticket =
+            serde_json::from_str(raw).map_err(|_| "execution_output_ticket_invalid")?;
+        if ticket.schema != TICKET
+            || ticket.owner != fence.controller_owner
+            || ticket.instance_id != fence.environment_instance_id
+            || ticket.task_id != fence.task_id(operation)?
+            || ticket.confirmation_event_id != confirmation_id(job, &ticket.task_id)
+            || ticket.consumer_id != consumer
+            || fence.operation_id(&ticket.operation_id) != operation
+        {
+            return Err("execution_output_ticket_binding_mismatch".into());
+        }
+        Ok(false)
+    }
+
     pub(super) fn record_output_consumer(
         &self,
         fence: &EnvironmentTaskFence,

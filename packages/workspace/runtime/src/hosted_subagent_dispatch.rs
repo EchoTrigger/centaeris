@@ -151,8 +151,32 @@ async fn admit_jobs(
         return Ok(Admission::default());
     }
 
-    // Lifecycle owns global expired-lease recovery, including child jobs.
+    // After a restart the replacement parent can become current before
+    // the previous worker's children are reclaimed. Do not double-count
+    // local slots or treat a lease timeout as a release.
     let now = now_ms()?;
+    let capacity = MAX_PARALLELISM.saturating_sub(active.len());
+    let occupied = tokio::task::spawn_blocking({
+        let job_store = job_store.clone();
+        let parents = parents.clone();
+        let local: Vec<_> = active
+            .iter()
+            .map(|slot| slot.child_session_id.clone())
+            .collect();
+        move || job_store.list_occupied_hosted_subagent_jobs(&parents, &local, now, capacity)
+    })
+    .await
+    .map_err(|error| error.to_string())??;
+    if occupied.len() == capacity {
+        return Ok(Admission {
+            dispatches: Vec::new(),
+            recheck_after: ACTIVE_RECHECK,
+        });
+    }
+    let awaiting_reclaim = !occupied.is_empty();
+    for candidate in occupied {
+        active.push(candidate_slot(store, &candidate).await?);
+    }
     let mut dispatches = Vec::with_capacity(MAX_PARALLELISM - active.len());
     // Give a Session without a slot first access to the remaining capacity.
     for prefer_unrepresented_sessions in [true, false] {
@@ -213,18 +237,8 @@ async fn admit_jobs(
                 {
                     continue;
                 }
-                let resource =
-                    match subagent_resource_claim_for_job_async(store, &candidate.job).await {
-                        Ok(resource) => Some(resource),
-                        Err(JobStoreError::Rejected(_)) => None,
-                        Err(error) => return Err(error.diagnostic_message()),
-                    };
-                if can_reserve_slot(&active, resource.as_ref()) {
-                    let slot = Slot {
-                        session_id: session_id.to_owned(),
-                        child_session_id: candidate.child_session_id.clone(),
-                        resource,
-                    };
+                let slot = candidate_slot(store, &candidate).await?;
+                if can_reserve_slot(&active, slot.resource.as_ref()) {
                     let requires_isolation = slot.resource.is_none();
                     active.push(slot.clone());
                     dispatches.push(Dispatch { candidate, slot });
@@ -244,7 +258,7 @@ async fn admit_jobs(
             break;
         }
     }
-    let recheck_after = if dispatches.is_empty() {
+    let recheck_after = if dispatches.is_empty() && !awaiting_reclaim {
         let excluded_children: Vec<_> = active
             .into_iter()
             .map(|slot| slot.child_session_id)
@@ -262,6 +276,22 @@ async fn admit_jobs(
     Ok(Admission {
         dispatches,
         recheck_after,
+    })
+}
+
+async fn candidate_slot(
+    store: &RuntimeStoreActor,
+    candidate: &HostedSubagentCandidate,
+) -> Result<Slot, String> {
+    let resource = match subagent_resource_claim_for_job_async(store, &candidate.job).await {
+        Ok(resource) => Some(resource),
+        Err(JobStoreError::Rejected(_)) => None,
+        Err(error) => return Err(error.diagnostic_message()),
+    };
+    Ok(Slot {
+        session_id: parent_session(candidate)?.to_owned(),
+        child_session_id: candidate.child_session_id.clone(),
+        resource,
     })
 }
 
@@ -560,18 +590,50 @@ pub(crate) mod tests {
             first.iter().map(|(id, _)| id).collect::<Vec<_>>(),
             jobs[..3].iter().collect::<Vec<_>>()
         );
+        // A new scheduler has no local slots, but the previous worker's
+        // three child leases still precede the fourth job.
+        let update_jobs = |sql: &str, params: &[&(dyn postgres::types::ToSql + Sync)]| {
+            job_store
+                .with_client(|client| {
+                    client
+                        .execute(sql, params)
+                        .map_err(|error| error.to_string())
+                })
+                .unwrap()
+        };
+        let future = now + 60_000;
+        assert_eq!(
+            update_jobs(
+                "UPDATE runtime_jobs SET status='running', lease_owner='previous-worker',
+                lease_expires_at_ms=$1 WHERE job_id=ANY($2::text[])",
+                &[&future, &&jobs[..3]],
+            ),
+            3
+        );
+        assert!(select(vec![]).is_empty());
         let (finished, _) = first.remove(1);
-        job_store
-            .with_client(|client| {
-                client
-                    .execute(
-                        "UPDATE runtime_jobs SET status='succeeded' WHERE job_id=$1",
-                        &[&finished],
-                    )
-                    .map_err(|err| err.to_string())?;
-                Ok(())
-            })
-            .expect("complete second child");
+        update_jobs(
+            "UPDATE runtime_jobs SET status='leased', lease_expires_at_ms=1 WHERE job_id=$1",
+            &[&finished],
+        );
+        assert!(
+            select(vec![]).is_empty(),
+            "expiry alone must not free a slot"
+        );
+        update_jobs(
+            "UPDATE runtime_jobs SET status='queued', lease_owner=NULL, lease_expires_at_ms=NULL,
+                lease_reclaim_count=1, lease_reclaim_not_before_ms=$2 WHERE job_id=$1",
+            &[&finished, &future],
+        );
+        let recovered = select(vec![]);
+        assert_eq!(recovered.len(), 1);
+        assert_eq!(recovered[0].0, jobs[3]);
+
+        // Local slots already account for both remaining leases.
+        update_jobs(
+            "UPDATE runtime_jobs SET status='succeeded' WHERE job_id=$1",
+            &[&finished],
+        );
         let refill = select(first.into_iter().map(|(_, slot)| slot).collect());
         assert_eq!(refill.len(), 1);
         assert_eq!(

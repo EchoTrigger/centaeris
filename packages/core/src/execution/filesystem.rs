@@ -181,8 +181,15 @@ impl ExecutionHostBinding {
             .ok_or_else(|| ExecutionError::HostUnavailable {
                 reason: "command recovery requires original operation scope".into(),
             })?;
+        let scope =
+            self.operation_scope
+                .as_deref()
+                .ok_or_else(|| ExecutionError::HostUnavailable {
+                    reason: "command recovery requires original consumer".into(),
+                })?;
         self.runner.recover_host_command(
             &operation_id,
+            &format!("tool:{scope}"),
             ExecutionCommandRequest {
                 program,
                 args,

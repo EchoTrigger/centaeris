@@ -1904,17 +1904,52 @@ impl<
             && resume_from_turn_id.is_none()
             && pending_runtime_wait_turn_id.is_none()
             && pending_question_turn_id.is_none()
-            && turn_control.is_some_and(TurnControl::uses_durable_inputs)
         {
             if let Some(identity) = agent_run_identity.as_ref() {
-                recovered_prepared_tools = self
-                    .recover_prepared_tool_phase(
+                if turn_control.is_some_and(TurnControl::uses_durable_inputs) {
+                    recovered_prepared_tools = self
+                        .recover_prepared_tool_phase(
+                            &session_id,
+                            identity,
+                            &initial_input,
+                            tool_safe_point,
+                        )
+                        .await?;
+                } else if let (Some(worker), Some(sink)) = (worker_cancellation, tool_safe_point) {
+                    if identity.agent_run_id != worker.job_id {
+                        return Err("subagent_tool_recovery_job_mismatch".into());
+                    }
+                    let tools = self
+                        .tools_port
+                        .clone()
+                        .with_additional_execution_cancellation_probe(worker.tool_probe());
+                    let recovery = self.recover_tool_phase(
                         &session_id,
                         identity,
                         &initial_input,
-                        tool_safe_point,
-                    )
-                    .await?;
+                        Some(sink),
+                        Some(&tools),
+                    );
+                    tokio::pin!(recovery);
+                    recovered_prepared_tools = tokio::select! {
+                        result = &mut recovery => result?,
+                        reason = wait_for_loop_cancellation(cancellation_probe, Some(worker)) => {
+                            worker.signal_tool_cancellation(reason.as_ref().cloned()
+                                .unwrap_or_else(|_| "subagent_cancellation_observation_failed".into()));
+                            // A running command must confirm shutdown. Keep independent
+                            // host, storage and receipt failures visible to the worker.
+                            if let Err(error) = recovery.await {
+                                if reason.as_ref().ok() != Some(&error) {
+                                    return Err(error);
+                                }
+                            }
+                            return Ok(AgentRunResult::new(responses, AgentRunStop::Cancelled(reason?)));
+                        }
+                    };
+                    if recovered_prepared_tools {
+                        next_turn_id = new_turn_id();
+                    }
+                }
                 if recovered_prepared_tools {
                     resume_session = self.session_manager.load_or_create_session(&session_id)?;
                 }
