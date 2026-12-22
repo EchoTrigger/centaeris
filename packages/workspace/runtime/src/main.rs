@@ -325,6 +325,7 @@ type ChildToolLayer = dyn Fn(
 
 #[derive(Clone)]
 struct HostedRuntimeContext {
+    unavailable_discovery: HashSet<String>,
     child_tool_layer: Arc<ChildToolLayer>,
     host: Arc<docker_execution_host::DockerExecutionHostRunner>,
     agent_run_id: String,
@@ -837,6 +838,29 @@ fn hosted_subagent_cancellation_probe(
     }))
 }
 
+fn restrict_recovered_tools(
+    binding: &mut centaeris_core::runtime::subagent::SubagentWorkPacketRuntimeBindingV1,
+    unavailable_discovery: &HashSet<String>,
+) {
+    if unavailable_discovery.is_empty() {
+        return;
+    }
+    // Work packets inherit the whole parent catalog. Narrow only the in-memory
+    // grant for a provider that cannot be rediscovered. Core still checks
+    // every remaining provider, digest and concurrency policy.
+    binding
+        .delegated_tool_contracts
+        .retain(|contract| !unavailable_discovery.contains(&contract.provider_id));
+    let available: HashSet<_> = binding
+        .delegated_tool_contracts
+        .iter()
+        .map(|contract| contract.name.as_str())
+        .collect();
+    binding
+        .allowed_tools
+        .retain(|name| available.contains(name.as_str()));
+}
+
 impl HostedSubagentRunner {
     async fn run(&self, req: SubagentWorkerRunRequest) -> Result<SubagentWorkerRunOutcome, String> {
         let binding = subagent_work_packet_runtime_binding(&req.work_packet, &req.job)?;
@@ -890,7 +914,7 @@ impl HostedSubagentRunner {
     async fn run_with_store(
         &self,
         req: SubagentWorkerRunRequest,
-        binding: centaeris_core::runtime::subagent::SubagentWorkPacketRuntimeBindingV1,
+        mut binding: centaeris_core::runtime::subagent::SubagentWorkPacketRuntimeBindingV1,
         job_id: String,
         cancellation_probe: Arc<ExecutionCancellationProbe>,
         execution_store: PostgresRuntimeStore,
@@ -928,6 +952,7 @@ impl HostedSubagentRunner {
             )?));
         register_retained_task_provider(&mut tool_layer, host)?;
         let mut config = self.context.agent_runtime_config.clone();
+        restrict_recovered_tools(&mut binding, &self.context.unavailable_discovery);
         config.allowed_tools = Some(binding.allowed_tools.clone());
         let runtime = AgentRuntime::new(
             Arc::new(child_store.clone()),
@@ -2615,6 +2640,7 @@ fn execute_agent_run(
     tool_layers.register(
         agent_run_start.authorization.session_id.clone(),
         HostedRuntimeContext {
+            unavailable_discovery: mcp_bindings.unavailable_discovery,
             host: docker_execution.clone(),
             agent_run_id: agent_run_start.agent_run_id.clone(),
             lifecycle_lease: terminal_lease_fence.clone(),
@@ -8069,6 +8095,31 @@ mod tests {
         std::fs::remove_dir_all(root).expect("remove isolated fixture");
     }
 
+    #[test]
+    fn child_recovery_excludes_only_unavailable_dynamic_connectors() {
+        let tools = hosted_context().tool_layer;
+        let read = tools.tool_contract("read").unwrap();
+        let mut binding: centaeris_core::runtime::subagent::SubagentWorkPacketRuntimeBindingV1 =
+            serde_json::from_value(serde_json::json!({
+                "childSessionId":"child","childTurnId":"child-turn","subagentId":"agent",
+                "parentAgentRunId":"parent","parentTurnId":"turn","cancelOnParentCancel":true,
+                "description":"read a file","allowedTools":["read","mcp_example_search"],
+                "delegatedToolContracts":[
+                    {"name":"read","providerId":read.provider_id,"contractDigest":read.contract_digest().unwrap(),
+                     "concurrencySafe":read.concurrency_safe},
+                    {"name":"mcp_example_search","providerId":"mcp:example:search",
+                     "contractDigest":format!("sha256:{}", "a".repeat(64)), "concurrencySafe":true}
+                ]
+            })).unwrap();
+        restrict_recovered_tools(&mut binding, &HashSet::from(["mcp:example:other".into()]));
+        assert!(binding.validate_tool_contracts(&tools).is_err());
+        restrict_recovered_tools(&mut binding, &HashSet::from(["mcp:example:search".into()]));
+        assert_eq!(binding.allowed_tools, ["read"]);
+        binding.validate_tool_contracts(&tools).unwrap();
+        binding.delegated_tool_contracts[0].concurrency_safe = !read.concurrency_safe;
+        assert!(binding.validate_tool_contracts(&tools).is_err());
+    }
+
     pub(super) fn hosted_context() -> HostedRuntimeContext {
         let workspace_root = std::env::current_dir().expect("test workspace root");
         let execution_host_binding = Arc::new(
@@ -8083,6 +8134,7 @@ mod tests {
             .expect("test execution host binding"),
         );
         HostedRuntimeContext {
+            unavailable_discovery: HashSet::new(),
             child_tool_layer: Arc::new(|_, _| Err("test context has no child tools".into())),
             host: Arc::new(docker_execution_host::material_delivery_test_host()),
             agent_run_id: "agent_run_1".to_string(),

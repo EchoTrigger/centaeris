@@ -89,6 +89,9 @@ replays the parent history through the final completion, verifies the ended
 execution, and reconnects to the same resident sandbox. A missing or changed
 allocation blocks recovery. Runtime sends child model requests through the
 relay with the current child lease. It never restarts the parent turn.
+Third-party MCP servers that require dynamic discovery lose access to the
+parent credential at completion. Recovery excludes their tools from the
+child's active permissions and validates all remaining tool contracts.
 
 After the last child finishes, the resolver can issue cleanup authority.
 A control lease can only authorize cleanup for a completed Run. Cancellation

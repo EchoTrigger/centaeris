@@ -29,6 +29,7 @@ use crate::skill_projection::{
 };
 
 pub(crate) struct McpBindings {
+    pub unavailable_discovery: HashSet<String>,
     pub contracts: Vec<DynamicToolContract>,
     pub providers: Vec<Arc<dyn DynamicToolProvider + Send + Sync>>,
 }
@@ -626,10 +627,7 @@ pub(crate) async fn connect_mcp_servers(
                     resolver,
                     binding_digest: tokio::sync::Mutex::new(None),
                 });
-                // On child recovery the parent can no longer discover tools.
-                // Core asks lazy providers for missing delegated contracts only
-                // when it validates the specific child work packet.
-                let dynamic = discover_for_parent && server.tool_discovery.is_some();
+                let dynamic = server.tool_discovery.is_some();
                 let mut binding = lazy_mcp_server_binding(
                     &plugin_name,
                     &server,
@@ -640,7 +638,7 @@ pub(crate) async fn connect_mcp_servers(
                         docker,
                     }),
                 )?;
-                if dynamic {
+                if dynamic && discover_for_parent {
                     binding.contracts = binding
                         .provider
                         .refresh_catalog()
@@ -655,6 +653,7 @@ pub(crate) async fn connect_mcp_servers(
     let mut providers: Vec<Arc<dyn DynamicToolProvider + Send + Sync>> = Vec::new();
     let mut provider_ids = HashSet::new();
     let mut connection_count = 0;
+    let mut unavailable_discovery = HashSet::new();
     for (binding, dynamic) in bindings {
         if !provider_ids.insert(binding.provider.provider_id().to_string()) {
             return Err(format!(
@@ -662,12 +661,19 @@ pub(crate) async fn connect_mcp_servers(
                 binding.provider.provider_id()
             ));
         }
+        if dynamic && !discover_for_parent {
+            // The parent credential cannot authorize discovery after completion.
+            // Keep this exact provider out of child catalog refreshes as well.
+            unavailable_discovery.insert(binding.provider.provider_id().to_owned());
+            continue;
+        }
         connection_count += usize::from(dynamic);
         contracts.extend(binding.contracts);
         providers.push(binding.provider);
     }
     Ok((
         McpBindings {
+            unavailable_discovery,
             contracts,
             providers,
         },
