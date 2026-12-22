@@ -497,6 +497,19 @@ fn postgres_subagent_accepted_queue_drains_after_parent_completion() {
             assert!(!drain.is_finished());
             let (child, fence) = active.pop_front().unwrap();
             assert_eq!(fence.job_id, ids[index]);
+            // Start writes the durable consumer before dispatch. All eight
+            // jobs deliberately reuse the same tool call and command.
+            let record = |operation| {
+                crate::docker_execution_host::record_child_test_output(child.clone(), operation)
+            };
+            record("same").unwrap();
+            record("same").unwrap();
+            assert_eq!(db.query_one(
+                "SELECT count(*) FROM runtime.runtime_events e JOIN runtime.subagent_job_bindings b
+                 ON b.job_id=e.task_id AND b.child_session_id=e.session_id
+                 WHERE e.event_type='runtime.execution_output.ticket.v1' AND b.job_id=$1",
+                &[&fence.job_id],
+            ).unwrap().get::<_, i64>(0), 1);
             dispatch(&child, &parent, &allocation, &|| Ok(None), |actual| {
                 assert_eq!(actual.instance_id, allocation.instance_id);
                 assert_eq!(actual.container_id, allocation.container_id);
@@ -524,6 +537,7 @@ fn postgres_subagent_accepted_queue_drains_after_parent_completion() {
                 1
             );
             assert!(dispatch(&child, &parent, &allocation, &|| Ok(None), |_| Ok(())).is_err());
+            assert!(record("after-terminal").is_err());
             if index + 3 < ids.len() {
                 active.push_back(claim(index + 3));
             }

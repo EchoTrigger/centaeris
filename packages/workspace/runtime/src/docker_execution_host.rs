@@ -35,6 +35,7 @@ use crate::observations::{
     MeasuredWriter, ProtectionMetric, ProtectionTrigger, WorkspaceProtection,
 };
 use snapshot_capture::{SnapshotCaptureCache, SnapshotCaptureResult};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::env;
 use std::fs;
@@ -366,8 +367,8 @@ fn plugin_command_path(activation: &PluginActivationSnapshotV1) -> Result<String
     Ok(directories.join(":"))
 }
 
-// A child binds its own execution store to the same host. Every mutable
-// resource, including the collection gate and output ledger, stays shared.
+// Children share the workspace and collection gate. Each execution session
+// tracks its own command receipts and output consumption.
 #[derive(Clone)]
 pub struct DockerExecutionHostRunner {
     network: ExecutionNetwork,
@@ -471,12 +472,28 @@ impl DockerExecutionHostRunner {
     pub(crate) fn for_child(&self, store: PostgresRuntimeStore) -> Self {
         Self {
             resident_store: Some(Arc::new(store)),
+            output_consumption: Arc::default(),
             // The native input query is scoped to a live parent. Validate
             // shared inputs with the platform under the original grant instead.
             // Each host dispatch still pins the child's execution lease.
             native_run_authority: None,
             ..self.clone()
         }
+    }
+
+    fn command_operation_id<'a>(&self, id: &'a str) -> Cow<'a, str> {
+        let Some((_, job_id)) = self
+            .resident_store
+            .as_deref()
+            .and_then(PostgresRuntimeStore::child_execution_identity)
+            .filter(|_| !id.is_empty())
+        else {
+            return Cow::Borrowed(id);
+        };
+        // Siblings can issue identical calls under the same controller. Scope
+        // both Start and recovery to the durable job across lease changes.
+        let key = serde_json::to_vec(&(job_id, id)).expect("string command identity");
+        Cow::Owned(format!("child_command_{:x}", Sha256::digest(key)))
     }
 
     pub(crate) fn close_initial_context(&self) {
@@ -2704,7 +2721,7 @@ impl ExecutionHostRunner for DockerExecutionHostRunner {
             .map_err(|error| self.unavailable(error))?;
         retained_commands::recover_command(
             &fence,
-            operation_id,
+            &self.command_operation_id(operation_id),
             request,
             cancellation_probe,
             &self.command_path,
@@ -2743,12 +2760,13 @@ impl ExecutionHostRunner for DockerExecutionHostRunner {
             .environment_task_fence()
             .map_err(|error| self.unavailable(error))?;
         let _ = self.flush_consumed_outputs();
-        let start_id = retained_commands::operation(&fence, operation_id, "start");
+        let operation_id = self.command_operation_id(operation_id);
+        let start_id = retained_commands::operation(&fence, &operation_id, "start");
         self.record_output_consumer(&fence, &start_id, consumer_id)
             .map_err(|reason| self.unavailable(reason))?;
         retained_commands::run_command(
             &fence,
-            operation_id,
+            &operation_id,
             request,
             cancellation_probe,
             &self.command_path,
@@ -4347,6 +4365,18 @@ enum ProjectedInputState {
 }
 
 #[cfg(test)]
+pub(crate) fn record_child_test_output(
+    store: PostgresRuntimeStore,
+    operation: &str,
+) -> Result<(), String> {
+    let runner = tests::retained_test_runner().for_child(store);
+    let fence = runner.environment_task_fence()?;
+    let start =
+        retained_commands::operation(&fence, &runner.command_operation_id(operation), "start");
+    runner.record_output_consumer(&fence, &start, Some("tool:shared-call"))
+}
+
+#[cfg(test)]
 pub(crate) fn material_delivery_test_host() -> DockerExecutionHostRunner {
     tests::test_docker_execution_host_runner()
 }
@@ -4526,6 +4556,60 @@ mod tests {
             runner.teardown_owned().unwrap_err(),
             "retained instance removal requires explicit cleanup authority"
         );
+    }
+
+    #[test]
+    fn child_commands_share_the_controller_but_isolate_outputs_and_recover_by_job() {
+        use centaeris_core::runtime::subagent::SUBAGENT_RUN_JOB_KIND;
+        use centaeris_core::session::RuntimeJobLeaseFence;
+
+        let parent = retained_test_runner();
+        let store = PostgresRuntimeStore::rejecting_http_test_store();
+        let child = |job: &str, lease: &str| {
+            parent.for_child(
+                store
+                    .hosted_execution_view(
+                        "parent",
+                        "child",
+                        RuntimeJobLeaseFence {
+                            job_id: job.into(),
+                            job_kind: SUBAGENT_RUN_JOB_KIND.into(),
+                            lease_owner: lease.into(),
+                        },
+                    )
+                    .unwrap(),
+            )
+        };
+        let first = child("job", "lease-a");
+        let retry = child("job", "lease-b");
+        let sibling = child("job:x", "lease-c");
+        assert!(!Arc::ptr_eq(
+            &first.output_consumption,
+            &parent.output_consumption
+        ));
+        assert!(!Arc::ptr_eq(
+            &first.output_consumption,
+            &sibling.output_consumption
+        ));
+        assert!(Arc::ptr_eq(
+            &first.materialized_inputs,
+            &parent.materialized_inputs
+        ));
+        let fence = parent.environment_task_fence().unwrap();
+        let start = |host: &DockerExecutionHostRunner, id: &str| {
+            let actual = host.environment_task_fence().unwrap();
+            assert_eq!(actual, fence);
+            retained_commands::operation(&actual, &host.command_operation_id(id), "start")
+        };
+        assert_eq!(
+            start(&parent, "op"),
+            retained_commands::operation(&fence, "op", "start")
+        );
+        assert_eq!(start(&first, "op"), start(&retry, "op"));
+        assert_ne!(start(&first, "op"), start(&parent, "op"));
+        assert_ne!(start(&first, "op"), start(&sibling, "op"));
+        assert_ne!(start(&first, "x:op"), start(&sibling, "op"));
+        assert!(first.command_operation_id("").is_empty());
     }
 
     #[test]

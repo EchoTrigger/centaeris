@@ -166,8 +166,9 @@ impl OutputConsumption {
         store: &PostgresRuntimeStore,
         session: &str,
         run: &str,
-        instance: &str,
+        fence: &EnvironmentTaskFence,
     ) -> Result<(), String> {
+        let instance = fence.environment_instance_id.as_str();
         if self.loaded {
             return Ok(());
         }
@@ -185,7 +186,7 @@ impl OutputConsumption {
                     .map_err(|_| "execution_output_ticket_invalid")?;
                 if ticket.schema != TICKET
                     || ticket.instance_id != instance
-                    || ticket.owner != (EnvironmentTaskOwner::AgentRun { run_id: run.into() })
+                    || ticket.owner != fence.controller_owner
                 {
                     return Err("execution_output_ticket_binding_mismatch".into());
                 }
@@ -313,7 +314,7 @@ impl OutputConsumption {
         operation: &str,
         consumer: &str,
     ) -> Result<(), String> {
-        self.load(store, session, run, &fence.environment_instance_id)?;
+        self.load(store, session, run, fence)?;
         let task_id = fence.task_id(operation)?;
         let ticket = Ticket {
             schema: TICKET.into(),
@@ -425,7 +426,7 @@ pub(super) fn recover_before_prepare(
     rpc: impl FnMut(EnvironmentTaskRequest) -> Result<EnvironmentTaskResult, String>,
 ) -> Result<(), String> {
     let mut state = OutputConsumption::default();
-    state.load(store, session, run, &fence.environment_instance_id)?;
+    state.load(store, session, run, fence)?;
     release_confirmed(&mut state, fence, rpc, |ticket, receipt| {
         append_released(store, session, run, ticket, receipt)
     })
@@ -470,7 +471,7 @@ impl DockerExecutionHostRunner {
         if consumers.is_empty() {
             return Ok(());
         }
-        let Some((store, session)) = self.consumption_binding() else {
+        let Some((store, session, run)) = self.consumption_binding() else {
             return Ok(());
         };
         snapshot.validate()?;
@@ -483,9 +484,9 @@ impl DockerExecutionHostRunner {
         };
         append(
             store,
-            &self.agent_run_id,
+            run,
             session,
-            snapshot_binding_id(&self.agent_run_id, &binding),
+            snapshot_binding_id(run, &binding),
             source.event_type(),
             &binding,
         )
@@ -493,10 +494,10 @@ impl DockerExecutionHostRunner {
 
     pub(crate) fn confirm_recovery_checkpoint_outputs(&self, checkpoint: &str) {
         let proof = (|| {
-            let Some((store, session)) = self.consumption_binding() else {
+            let Some((store, session, run)) = self.consumption_binding() else {
                 return Ok(Vec::new());
             };
-            committed_snapshot_outputs(store, session, &self.agent_run_id, checkpoint)
+            committed_snapshot_outputs(store, session, run, checkpoint)
         })();
         if let Ok(bindings) = proof {
             for binding in bindings {
@@ -507,15 +508,15 @@ impl DockerExecutionHostRunner {
         }
     }
 
-    fn consumption_binding(&self) -> Option<(&PostgresRuntimeStore, &str)> {
-        Some((
-            self.resident_store.as_deref()?,
-            self.environment_authorization
-                .as_ref()?
-                .payload
-                .session_id
-                .as_str(),
-        ))
+    fn consumption_binding(&self) -> Option<(&PostgresRuntimeStore, &str, &str)> {
+        let store = self.resident_store.as_deref()?;
+        let parent = &self.environment_authorization.as_ref()?.payload;
+        // Keep physical ownership on the parent fence. The durable ledger
+        // follows the Session and Run that commit the tool receipt.
+        let (session, run) = store
+            .child_execution_identity()
+            .unwrap_or((&parent.session_id, &self.agent_run_id));
+        Some((store, session, run))
     }
     pub(super) fn record_output_consumer(
         &self,
@@ -526,24 +527,17 @@ impl DockerExecutionHostRunner {
         let Some(consumer) = consumer else {
             return Ok(());
         };
-        let Some((store, session)) = self.consumption_binding() else {
+        let Some((store, session, run)) = self.consumption_binding() else {
             return Ok(());
         };
         self.output_consumption
             .lock()
             .map_err(|_| "execution_output_consumer_lock_failed")?
-            .record(
-                store,
-                session,
-                &self.agent_run_id,
-                fence,
-                operation,
-                consumer,
-            )
+            .record(store, session, run, fence, operation, consumer)
     }
     pub(super) fn consume_output_group(&self, consumer: &str, receipt: &str) {
         let result = (|| {
-            let Some((store, session)) = self.consumption_binding() else {
+            let Some((store, session, run)) = self.consumption_binding() else {
                 return Ok(());
             };
             let fence = self.environment_task_fence()?;
@@ -552,13 +546,8 @@ impl DockerExecutionHostRunner {
                     .output_consumption
                     .lock()
                     .map_err(|_| "execution_output_consumer_lock_failed")?;
-                state.load(
-                    store,
-                    session,
-                    &self.agent_run_id,
-                    &fence.environment_instance_id,
-                )?;
-                state.confirm(store, session, &self.agent_run_id, consumer, receipt)?;
+                state.load(store, session, run, &fence)?;
+                state.confirm(store, session, run, consumer, receipt)?;
             }
             self.flush_consumed_outputs()
         })();
@@ -567,7 +556,7 @@ impl DockerExecutionHostRunner {
         }
     }
     pub(super) fn flush_consumed_outputs(&self) -> Result<(), String> {
-        let Some((store, session)) = self.consumption_binding() else {
+        let Some((store, session, run)) = self.consumption_binding() else {
             return Ok(());
         };
         let fence = self.environment_task_fence()?;
@@ -578,12 +567,7 @@ impl DockerExecutionHostRunner {
                 .output_consumption
                 .lock()
                 .map_err(|_| "execution_output_consumer_lock_failed")?;
-            state.load(
-                store,
-                session,
-                &self.agent_run_id,
-                &fence.environment_instance_id,
-            )?;
+            state.load(store, session, run, &fence)?;
             OutputConsumption {
                 loaded: true,
                 tickets: state.tickets.clone(),
@@ -595,7 +579,7 @@ impl DockerExecutionHostRunner {
             &mut pending,
             &fence,
             |request| self.environment_task_rpc(request),
-            |ticket, receipt| append_released(store, session, &self.agent_run_id, ticket, receipt),
+            |ticket, receipt| append_released(store, session, run, ticket, receipt),
         )?;
         let mut state = self
             .output_consumption
@@ -879,9 +863,7 @@ mod tests {
         }
         drop(state); // Receipt committed, but Runtime died before its consumption callback.
         let mut resumed = OutputConsumption::default();
-        resumed
-            .load(&store, &session, &run, &original.environment_instance_id)
-            .unwrap();
+        resumed.load(&store, &session, &run, &original).unwrap();
         assert!(resumed.confirmed.contains_key(&task.task_id));
         let mut foreign = original.clone();
         foreign.controller_owner = EnvironmentTaskOwner::AgentRun {
@@ -922,9 +904,7 @@ mod tests {
         .unwrap();
         assert!(resumed.tickets.is_empty());
         let mut reloaded = OutputConsumption::default();
-        reloaded
-            .load(&store, &session, &run, &original.environment_instance_id)
-            .unwrap();
+        reloaded.load(&store, &session, &run, &original).unwrap();
         assert!(reloaded.tickets.is_empty());
 
         let snapshot = RecoveryWorkspaceSnapshotV1 {
@@ -1075,9 +1055,7 @@ mod tests {
             }
         }
         let mut recovered = OutputConsumption::default();
-        recovered
-            .load(&store, &session, &run, &original.environment_instance_id)
-            .unwrap();
+        recovered.load(&store, &session, &run, &original).unwrap();
         assert_eq!(recovered.confirmed.len(), expected.len());
         for task in expected {
             assert!(recovered.confirmed.contains_key(&task));

@@ -76,6 +76,21 @@ impl SubagentPersistenceScope {
 }
 
 impl PostgresRuntimeStore {
+    /// Child turns can share a Session, but each accepted Job has its own
+    /// durable tool receipts even when the executing lease is replaced.
+    pub(crate) fn child_execution_identity(&self) -> Option<(&str, &str)> {
+        match self.subagent_persistence_scope.as_ref()? {
+            SubagentPersistenceScope::Execution {
+                execution_session_id,
+                fence,
+                ..
+            } if fence.job_kind == SUBAGENT_RUN_JOB_KIND => {
+                Some((execution_session_id, &fence.job_id))
+            }
+            _ => None,
+        }
+    }
+
     /// Keep Core's ordinary writes under the same authority as this delivery.
     /// The view shares connection pools; it does not borrow another Job's lease.
     pub(crate) fn hosted_execution_view(
