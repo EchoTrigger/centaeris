@@ -5,6 +5,7 @@ from unittest.mock import patch
 
 from asgiref.sync import async_to_sync
 from django.conf import settings
+from django.core.files.storage import default_storage
 from django.db import connection
 from django.test import TransactionTestCase
 
@@ -104,6 +105,31 @@ class DelegatedToolsTests(PersonalLibraryMaterialFixture, TransactionTestCase):
         self.assertEqual(response.status_code, 403, response.content)
         self.assertEqual(ArtifactPublication.objects.get().status, "staging")
 
+    def test_revocation_during_library_save_discards_only_the_new_copy(self):
+        from .models import UserLibraryLink, UserLibraryObject
+
+        self.finish_parent()
+        self.commit_call(self.child, "publish_artifact", {"path": "/mnt/data/result.txt"})
+        save = default_storage.save
+        copies = []
+
+        def revoke_after_save(*args, **kwargs):
+            key = save(*args, **kwargs)
+            copies.append(key)
+            self.revoke()
+            return key
+
+        with patch.object(default_storage, "save", side_effect=revoke_after_save):
+            response, _ = self.publish(self.child, "result.txt")
+        self.assertEqual(response.status_code, 403, response.content)
+        publication = ArtifactPublication.objects.get()
+        self.assertEqual((publication.status, publication.artifact.status), ("staging", "staging"))
+        self.assertEqual(len(copies), 1)
+        self.assertFalse(default_storage.exists(copies[0]))
+        self.assertFalse(UserLibraryObject.objects.filter(storageKey=copies[0]).exists())
+        self.assertFalse(UserLibraryLink.objects.filter(sourceRefId=publication.artifact_id).exists())
+        self.assertTrue(UserLibraryObject.objects.filter(pk=self.note.pk).exists())
+
     def test_artifact_requires_bound_tool_and_normal_completion(self):
         self.assertEqual(self.publish(self.child, "result.txt")[0].status_code, 403)
         self.commit_call(self.child, "publish_artifact", {"path": "/mnt/data/result.txt"})
@@ -161,6 +187,30 @@ class DelegatedToolsTests(PersonalLibraryMaterialFixture, TransactionTestCase):
         self.assertEqual(MaterialEvidenceReceipt.objects.get().child_call_id, call.pk)
         self.assertEqual(MaterialResultSnapshot.objects.get().child_call_id, call.pk)
         self.assertEqual(citation_projections(self.record), [])
+
+    def test_material_metadata_and_operations_recheck_lease_before_delivery(self):
+        self.finish_parent()
+        spec = processing_specification()
+        data = dict(self.identity, schema="workspace.mcp.credential.issue.v1", processingSpecification=spec,
+                    specDigest=processing_spec_digest(spec))
+
+        def revoke_and_return(*args, **kwargs):
+            self.revoke()
+            return {"value": "undeliverable-result"}
+
+        for name in ("list_materials", "get_operation", "cancel_operation"):
+            with self.subTest(name=name):
+                child = leased_subagent_job_fixture(self.record, "subagent.run:" + name, name)
+                arguments = {"scope": "library"} if name == "list_materials" else {"operation_id": "task"}
+                self.commit_call(child, name, arguments)
+                token = self.send("mcp/credential", data | child).json()["accessToken"]
+                target = ("app_core.material_discovery.list_materials" if name == "list_materials"
+                          else "app_core.platform_mcp.operation_result")
+                with patch(target, side_effect=revoke_and_return) as dispatch:
+                    response = async_to_sync(call_material_tool)(token, name, arguments, call_id="same")
+                dispatch.assert_called_once()
+                self.assertTrue(response.json()["result"]["isError"])
+                self.assertNotIn(b"undeliverable-result", response.content)
 
     def test_material_credential_requires_current_child_and_matching_runtime_call(self):
         self.commit_call(self.child, "list_materials", {"scope": "library"})

@@ -311,3 +311,72 @@ fn postgres_cold_append_validates_middle_page_ownership_sequences_and_observatio
         assert!(cold.has_append_cache(RUN));
     }
 }
+
+#[test]
+#[ignore = "requires destructive dedicated Postgres test database"]
+fn postgres_subagent_replays_completed_parent_only_for_pending_children() {
+    let _guard = TEST_LOCK.lock().unwrap();
+    let fixture = fixture(0);
+    let start = start();
+    let _fence = lease(&fixture);
+    let replay = || {
+        fixture.store.with_client(|client| {
+            crate::load_existing_session_sequence_on_client(
+                client,
+                &start,
+                crate::SequenceUse::DrainChildren,
+            )
+        })
+    };
+    assert!(replay().is_err());
+    let mut state = crate::load_existing_session_sequence(&fixture.store, &start).unwrap();
+    let jobs =
+        crate::hosted_subagent_dispatch::tests::seed_borrowed_queue(&fixture.store, SESSION, RUN);
+    assert_eq!(jobs.len(), 8);
+    let records = [
+        state
+            .start_execution(
+                &start.turn_id,
+                "child-host",
+                &start.authorization_digest,
+                None,
+                2,
+            )
+            .unwrap(),
+        state
+            .assistant(&start.turn_id, "accepted", vec![], "done", 3)
+            .unwrap()
+            .unwrap(),
+        state
+            .end_execution(
+                &start.turn_id,
+                "child-host",
+                "completed",
+                "finalized",
+                false,
+                None,
+                vec![],
+                3,
+            )
+            .unwrap(),
+        state.complete(&start.turn_id, "finalized", 4).unwrap(),
+    ];
+    fixture
+        .runtime
+        .block_on(fixture.fresh_log().append_session_records(RUN, &records))
+        .unwrap();
+    assert!(crate::load_existing_session_sequence(&fixture.store, &start).is_err());
+    let restored = replay().unwrap();
+    assert!(restored.has_ended_execution("child-host"));
+    assert!(restored.active_execution().is_none());
+    let mut db = Client::connect(&test_url(), NoTls).unwrap();
+    assert_eq!(
+        db.query_one(
+            "SELECT count(*) FROM runtime.runtime_events WHERE event_id=$1",
+            &[&format!("agent_run_control_pending:{RUN}")]
+        )
+        .unwrap()
+        .get::<_, i64>(0),
+        0
+    );
+}

@@ -33,7 +33,7 @@ TARGET_FIELDS = {"environmentAuthorization", "allocationExecutionId", "instanceI
 def _locked_preservation(body):
     from .http.internal import SessionWorkspaceError
     require_durable_commit(connection, SessionWorkspaceError("session_workspace_durability_required"))
-    run, environment = _locked_binding(body["agentRunId"], body["leaseOwner"], acquiring=False,
+    run, environment, _ = _locked_binding(body["agentRunId"], body["leaseOwner"], acquiring=False,
         protect_session_owner=True)
     with connection.cursor() as cursor:
         cursor.execute("SELECT lease_purpose FROM runtime.runtime_jobs WHERE job_id=%s", [body["jobId"]])

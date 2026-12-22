@@ -79,7 +79,7 @@ class ArtifactPublishError(Exception):
         self.status = status
 
 
-def _ingest_artifact_library_copy(artifact: Artifact, user, *, verified_source) -> None:
+def _ingest_artifact_library_copy(artifact: Artifact, agent_run, metadata, *, verified_source) -> None:
     """Copy published artifact bytes into the user library as a durable savedArtifact.
 
     Idempotent on (sourceKind=artifact, sourceRefId=artifact.id): if a provenance
@@ -88,6 +88,7 @@ def _ingest_artifact_library_copy(artifact: Artifact, user, *, verified_source) 
     artifact row lock in the same transaction; any failure raises so the caller
     transaction aborts and the publication stays staging.
     """
+    user = agent_run.user
     existing_link = (
         UserLibraryLink.objects.select_related("libraryObject")
         .filter(
@@ -128,6 +129,8 @@ def _ingest_artifact_library_copy(artifact: Artifact, user, *, verified_source) 
             sourceKind="artifact",
             sourceRefId=artifact.id,
         )
+        # Library storage can outlive the lease checked before dispatch.
+        _require_child_execution(agent_run, metadata)
     except Exception:
         delete_stored_object(storage_key)
         raise
@@ -190,12 +193,12 @@ def _lock_publication(agent_run, metadata, expected):
     return publication, artifact
 
 
-def _finish_publication(publication, artifact, agent_run, *, verified_source):
+def _finish_publication(publication, artifact, agent_run, metadata, *, verified_source):
     if publication.status == "published":
         return publication, artifact
     if artifact.status == "staging":
         if agent_run.session.purpose != "agentRunApi":
-            _ingest_artifact_library_copy(artifact, agent_run.user, verified_source=verified_source)
+            _ingest_artifact_library_copy(artifact, agent_run, metadata, verified_source=verified_source)
         artifact.status = "published"
         artifact.publishedAt = timezone.now()
         artifact.failureReason = ""
@@ -265,7 +268,7 @@ def _store_and_publish_artifact(request, agent_run, metadata, artifact):
             publication, locked = _lock_publication(agent_run, metadata, artifact)
             if locked.storageVersionId != locator.version_id:
                 raise ArtifactPublishError("artifact_publication_state_conflict")
-            return _finish_publication(publication, locked, agent_run, verified_source=source or recovered_copy)
+            return _finish_publication(publication, locked, agent_run, metadata, verified_source=source or recovered_copy)
 
 
 def _write_verified_upload(request, artifact, destination):

@@ -610,6 +610,7 @@ fn prepare_mcp_servers_at(
 pub(crate) async fn connect_mcp_servers(
     prepared: PreparedMcpServers,
     docker: Arc<DockerExecutionHostRunner>,
+    discover_for_parent: bool,
 ) -> Result<(McpBindings, McpStartupMetrics), String> {
     let server_count = prepared.servers.len();
     let discovery_started = Instant::now();
@@ -625,7 +626,10 @@ pub(crate) async fn connect_mcp_servers(
                     resolver,
                     binding_digest: tokio::sync::Mutex::new(None),
                 });
-                let dynamic = server.tool_discovery.is_some();
+                // On child recovery the parent can no longer discover tools.
+                // Core asks lazy providers for missing delegated contracts only
+                // when it validates the specific child work packet.
+                let dynamic = discover_for_parent && server.tool_discovery.is_some();
                 let mut binding = lazy_mcp_server_binding(
                     &plugin_name,
                     &server,

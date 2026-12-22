@@ -64,8 +64,9 @@ def _locked_binding(run_id, lease_owner, *, acquiring, lease_purpose=None, prote
     if (run.session_id != session.pk or run.environment_id != environment.pk
             or environment.session_id != session.pk or run.workspace_id != workspace.pk):
         raise ValueError("environment_controller_binding_invalid")
-    if acquiring and (member is None or workspace.status != "active"
-            or session.current_environment_id != environment.pk or session.deletedAt is not None):
+    current_member = (member is not None and workspace.status == "active"
+                      and session.current_environment_id == environment.pk and session.deletedAt is None)
+    if acquiring and not current_member:
         raise ValueError("environment_controller_membership_invalid")
     if (authorization_digest(grant.payload) != grant.digest or not agent_run_binding_matches(grant.payload, run)
             or grant.payload["thinkingMode"] != (run.thinkingMode or None)):
@@ -81,7 +82,7 @@ def _locked_binding(run_id, lease_owner, *, acquiring, lease_purpose=None, prote
         current = cursor.fetchone()
         if current is None or (lease_purpose is not None and current[0] != lease_purpose):
             raise ValueError("environment_controller_lease_rejected")
-    return run, environment
+    return run, environment, current_member and current[0] == "execute"
 
 
 def _translate_contention(operation):
@@ -97,38 +98,32 @@ def _translate_contention(operation):
         raise
 
 
-def _can_resume_children(run, environment, lease_owner):
+def _can_resume_children(run, environment):
     if (environment.controller_released or environment.controller_run_id != run.pk
             or environment.controller_purpose != "execute" or run.status != "completed"
             or run.preAdmissionCancelledAt is not None):
         return False
     with connection.cursor() as cursor:
-        cursor.execute("SELECT 1 FROM runtime.runtime_jobs WHERE job_kind='subagent.run' "
-                       "AND session_id=%s AND status IN ('queued','leased','running') LIMIT 1", [run.session_id])
-        if cursor.fetchone() is None:
-            return False
         cursor.execute("""
-            SELECT 1 FROM runtime.runtime_jobs lifecycle
-            WHERE lifecycle.job_id=%s AND lifecycle.lease_owner=%s AND lifecycle.lease_purpose='execute'
+            SELECT 1 FROM runtime.subagent_job_bindings b
+            JOIN runtime.runtime_jobs j USING (job_id)
+            WHERE b.parent_agent_run_id=%s AND j.session_id=%s
+              AND j.job_kind='subagent.run' AND j.status IN ('queued','leased','running')
               AND NOT EXISTS (SELECT 1 FROM runtime.runtime_events WHERE event_id=%s)
-              AND EXISTS (SELECT 1 FROM runtime.subagent_job_bindings b
-                          JOIN runtime.runtime_jobs j USING (job_id)
-                          WHERE b.parent_agent_run_id=%s AND j.session_id=lifecycle.session_id
-                          AND j.job_kind='subagent.run' AND j.status IN ('queued','leased','running'))
-        """, [f"agent_run.lifecycle:{run.pk}", lease_owner, f"agent_run_cancel_requested:{run.pk}", run.pk])
+            LIMIT 1
+        """, [run.pk, run.session_id, f"agent_run_cancel_requested:{run.pk}"])
         return cursor.fetchone() is not None
 
 
 def _acquire_controller(run_id, lease_owner, requested, *, resume_children=False):
     def acquire():
         purpose = requested
-        run, environment = _locked_binding(run_id, lease_owner, acquiring=purpose == "execute",
+        run, environment, can_execute = _locked_binding(run_id, lease_owner, acquiring=purpose == "execute",
                                            lease_purpose="execute" if purpose == "execute" else None)
-        draining = resume_children and _can_resume_children(run, environment, lease_owner)
+        draining = resume_children and can_execute and _can_resume_children(run, environment)
         if draining:
             # Retain the original grant and environment. Only the child dispatch
             # path accepts a completed Run under this replacement controller.
-            _locked_binding(run_id, lease_owner, acquiring=True, lease_purpose="execute")
             purpose = "execute"
         if purpose == "execute":
             from .session_event import committed_session_terminal_state
@@ -183,7 +178,7 @@ def acquire_environment_cleanup_controller(run_id, lease_owner):
 def project_run_for_environment_cleanup(run_id, lease_owner, project):
     """Pin current lifecycle authority through the short terminal projection."""
     def apply_projection():
-        run, _ = _locked_binding(run_id, lease_owner, acquiring=False)
+        run, _, _ = _locked_binding(run_id, lease_owner, acquiring=False)
         return project(run)
     return _translate_contention(apply_projection)
 
@@ -205,7 +200,7 @@ def _release_result(receipt):
 def get_environment_release_receipt(run_id, lease_owner):
     """Read only the authenticated job's release history without acquiring control."""
     def read():
-        run, _ = _locked_binding(run_id, lease_owner, acquiring=False)
+        run, _, _ = _locked_binding(run_id, lease_owner, acquiring=False)
         receipt = _stored_release(run)
         return None if receipt is None else _release_result(receipt)
     return _translate_contention(read)
@@ -215,7 +210,7 @@ def release_environment_controller(run_id, controller_epoch, lease_owner):
     if type(controller_epoch) is not int or not 1 <= controller_epoch <= MAX_CONTROLLER_EPOCH:
         raise ValueError("environment_controller_epoch_invalid")
     def release():
-        run, environment = _locked_binding(run_id, lease_owner, acquiring=False)
+        run, environment, _ = _locked_binding(run_id, lease_owner, acquiring=False)
         receipt = _stored_release(run)
         if receipt is not None:
             if receipt.controller_epoch != controller_epoch:
@@ -242,7 +237,7 @@ def release_environment_controller(run_id, controller_epoch, lease_owner):
 def read_control_authorization(run_id, lease_owner):
     """Read the original Run grant under a current control lease, without taking Environment control."""
     def read():
-        run, _ = _locked_binding(run_id, lease_owner, acquiring=False, lease_purpose="control")
+        run, _, _ = _locked_binding(run_id, lease_owner, acquiring=False, lease_purpose="control")
         return {"agentRunId": run.pk, "authorizationDigest": run.authorization.digest,
                 "authorizationSignature": run.authorization.signature,
                 "authorization": run.authorization.payload}

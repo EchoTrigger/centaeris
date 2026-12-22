@@ -60,3 +60,13 @@ class ChildTakeoverTests(OperationFixture, TransactionTestCase):
         with connection.cursor() as cursor:
             cursor.execute("UPDATE runtime.subagent_job_bindings SET parent_agent_run_id='other'")
         self.assertEqual(self.resolve().json()["disposition"], "terminal")
+
+    def test_cleanup_lease_never_acquires_execution_authority(self):
+        with connection.cursor() as cursor:
+            cursor.execute("UPDATE runtime.runtime_jobs SET lease_purpose='control' WHERE job_kind='agent_run.lifecycle'")
+        self.assertEqual(self.resolve().json()["disposition"], "terminal")
+
+    def test_revoked_membership_retains_only_cleanup_authority(self):
+        from .models import WorkspaceMembership
+        WorkspaceMembership.objects.filter(pk=self.record.membership_ref).delete()
+        self.assertEqual(self.resolve().json()["disposition"], "terminal")

@@ -1558,7 +1558,8 @@ fn discard_unstarted_recovery_execution(
         |client| {
             // The caller already holds the job row. Read committed Core facts
             // through that same connection without locking the Session row.
-            let current = load_existing_session_sequence_on_client(client, start)?;
+            let current =
+                load_existing_session_sequence_on_client(client, start, SequenceUse::ResumeParent)?;
             if current.pending_recovery_attempt(&expected.checkpoint_id) != Some(expected)
                 || replacement_execution_id(start, &expected.checkpoint_id, expected.number)
                     != execution_id
@@ -1818,10 +1819,18 @@ fn execute_agent_run(
         job_kind: AGENT_RUN_LIFECYCLE_JOB_KIND.to_string(),
         lease_owner: lifecycle_lease_owner.clone(),
     };
-    let session_record_sequence = Arc::new(Mutex::new(load_existing_session_sequence(
-        job_store.as_ref(),
-        &agent_run_start,
-    )?));
+    let sequence = if drain.is_some() {
+        job_store.with_client(|client| {
+            load_existing_session_sequence_on_client(
+                client,
+                &agent_run_start,
+                SequenceUse::DrainChildren,
+            )
+        })?
+    } else {
+        load_existing_session_sequence(job_store.as_ref(), &agent_run_start)?
+    };
+    let session_record_sequence = Arc::new(Mutex::new(sequence));
     let has_started_fact = !session_record_sequence
         .lock()
         .map_err(|_| "session record sequence lock poisoned".to_string())?
@@ -1906,6 +1915,9 @@ fn execute_agent_run(
         )
     });
     let finish_execution_control = |reason: Option<&str>| match reason {
+        Some("agent_run_cancel_requested") if drain.is_some() => {
+            Err("child recovery cancelled".to_owned())
+        }
         Some("agent_run_cancel_requested") => commit_cancelled_agent_run(
             runtime.as_ref(),
             &session_log,
@@ -1948,7 +1960,9 @@ fn execute_agent_run(
             &terminal_lease_fence,
         );
     }
-    let native_client = match native_model {
+    // The native grant is scoped to a live parent. On reattach every
+    // model request uses the relay with its own current child lease.
+    let native_client = match native_model.filter(|_| drain.is_none()) {
         Some(gateway) => match runtime.block_on(gateway.authorize(
             &api_url,
             &token,
@@ -2020,6 +2034,22 @@ fn execute_agent_run(
             job_store.clone(),
             lifecycle_lease_owner.clone(),
         )?;
+    let startup_failure = |error: &str, reason: &str| {
+        if drain.is_some() {
+            return Err(error.to_owned());
+        }
+        commit_failed_agent_run(
+            runtime.as_ref(),
+            &session_log,
+            &agent_run_start,
+            &mut *sequence_guard(&session_record_sequence)?,
+            &mut *session_stream_guard(&session_stream)?,
+            error,
+            reason,
+            &AssistantTextProjection::default(),
+            &terminal_lease_fence,
+        )
+    };
     let mcp_credential_resolver = match McpCredentialResolver::new(
         api_url.clone(),
         token.clone(),
@@ -2029,17 +2059,7 @@ fn execute_agent_run(
     ) {
         Ok(resolver) => resolver.with_native_run_authority(native_run_authority.clone()),
         Err(error) => {
-            return commit_failed_agent_run(
-                runtime.as_ref(),
-                &session_log,
-                &agent_run_start,
-                &mut *sequence_guard(&session_record_sequence)?,
-                &mut *session_stream_guard(&session_stream)?,
-                error.as_str(),
-                "mcp_start_failed",
-                &AssistantTextProjection::default(),
-                &terminal_lease_fence,
-            );
+            return startup_failure(error.as_str(), "mcp_start_failed");
         }
     };
     let mcp_prepare_task = AbortOnDrop::new(runtime.spawn(prepare_http_mcp_servers(
@@ -2297,6 +2317,7 @@ fn execute_agent_run(
     }
     let docker_execution = match docker_execution {
         Ok(runner) => runner,
+        Err(error) if drain.is_some() => return Err(error),
         Err(error)
             if matches!(
                 error.as_str(),
@@ -2373,30 +2394,10 @@ fn execute_agent_run(
                 return Ok(execution_recovery_waiting(retry_at_ms));
             }
             drop(sequence);
-            return commit_failed_agent_run(
-                runtime.as_ref(),
-                &session_log,
-                &agent_run_start,
-                &mut *sequence_guard(&session_record_sequence)?,
-                &mut *session_stream_guard(&session_stream)?,
-                error.as_str(),
-                "execution_recovery_exhausted",
-                &AssistantTextProjection::default(),
-                &terminal_lease_fence,
-            );
+            return startup_failure(error.as_str(), "execution_recovery_exhausted");
         }
         Err(error) => {
-            return commit_failed_agent_run(
-                runtime.as_ref(),
-                &session_log,
-                &agent_run_start,
-                &mut *sequence_guard(&session_record_sequence)?,
-                &mut *session_stream_guard(&session_stream)?,
-                error.as_str(),
-                "sandbox_prepare_failed",
-                &AssistantTextProjection::default(),
-                &terminal_lease_fence,
-            );
+            return startup_failure(error.as_str(), "sandbox_prepare_failed");
         }
     };
     let sandbox_ensure_ms = sandbox_started.elapsed().as_millis();
@@ -2410,65 +2411,26 @@ fn execute_agent_run(
     ) {
         Ok(runtime) => runtime,
         Err(error) => {
-            return commit_failed_agent_run(
-                runtime.as_ref(),
-                &session_log,
-                &agent_run_start,
-                &mut *sequence_guard(&session_record_sequence)?,
-                &mut *session_stream_guard(&session_stream)?,
-                error.as_str(),
-                "hook_start_failed",
-                &AssistantTextProjection::default(),
-                &terminal_lease_fence,
-            );
+            return startup_failure(error.as_str(), "hook_start_failed");
         }
     };
     let prepared_mcp_servers = match runtime.block_on(mcp_prepare_task.take()) {
         Ok(Ok(prepared)) => prepared,
         Ok(Err(error)) => {
-            return commit_failed_agent_run(
-                runtime.as_ref(),
-                &session_log,
-                &agent_run_start,
-                &mut *sequence_guard(&session_record_sequence)?,
-                &mut *session_stream_guard(&session_stream)?,
-                error.as_str(),
-                "mcp_start_failed",
-                &AssistantTextProjection::default(),
-                &terminal_lease_fence,
-            );
+            return startup_failure(error.as_str(), "mcp_start_failed");
         }
         Err(_) => {
-            return commit_failed_agent_run(
-                runtime.as_ref(),
-                &session_log,
-                &agent_run_start,
-                &mut *sequence_guard(&session_record_sequence)?,
-                &mut *session_stream_guard(&session_stream)?,
-                "MCP startup task failed",
-                "mcp_start_failed",
-                &AssistantTextProjection::default(),
-                &terminal_lease_fence,
-            );
+            return startup_failure("MCP startup task failed", "mcp_start_failed");
         }
     };
     let (mcp_bindings, mcp_startup_metrics) = match runtime.block_on(connect_mcp_servers(
         prepared_mcp_servers,
         docker_execution.clone(),
+        drain.is_none(),
     )) {
         Ok(bindings) => bindings,
         Err(error) => {
-            return commit_failed_agent_run(
-                runtime.as_ref(),
-                &session_log,
-                &agent_run_start,
-                &mut *sequence_guard(&session_record_sequence)?,
-                &mut *session_stream_guard(&session_stream)?,
-                error.as_str(),
-                "mcp_start_failed",
-                &AssistantTextProjection::default(),
-                &terminal_lease_fence,
-            );
+            return startup_failure(error.as_str(), "mcp_start_failed");
         }
     };
     let artifact_publication = Arc::new(WorkspaceArtifactPublicationPort::new(
@@ -2563,17 +2525,7 @@ fn execute_agent_run(
     }) {
         Ok(provider) => provider,
         Err(error) => {
-            return commit_failed_agent_run(
-                runtime.as_ref(),
-                &session_log,
-                &agent_run_start,
-                &mut *sequence_guard(&session_record_sequence)?,
-                &mut *session_stream_guard(&session_stream)?,
-                error.as_str(),
-                "mcp_start_failed",
-                &AssistantTextProjection::default(),
-                &terminal_lease_fence,
-            );
+            return startup_failure(error.as_str(), "mcp_start_failed");
         }
     };
     let mut dynamic_tool_contracts = workspace_tool_contracts();
@@ -2585,17 +2537,7 @@ fn execute_agent_run(
     let dynamic_tool_registry = match DynamicToolRegistry::from_contracts(dynamic_tool_contracts) {
         Ok(registry) => Arc::new(registry),
         Err(error) if !mcp_bindings.providers.is_empty() || platform_materials.is_some() => {
-            return commit_failed_agent_run(
-                runtime.as_ref(),
-                &session_log,
-                &agent_run_start,
-                &mut *sequence_guard(&session_record_sequence)?,
-                &mut *session_stream_guard(&session_stream)?,
-                error.as_str(),
-                "mcp_start_failed",
-                &AssistantTextProjection::default(),
-                &terminal_lease_fence,
-            );
+            return startup_failure(error.as_str(), "mcp_start_failed");
         }
         Err(error) => return Err(error),
     };
@@ -6023,12 +5965,21 @@ fn load_existing_session_sequence(
     store: &PostgresRuntimeStore,
     agent_run_start: &AgentRunStart,
 ) -> Result<AgentRunSessionState, String> {
-    store.with_client(|client| load_existing_session_sequence_on_client(client, agent_run_start))
+    store.with_client(|client| {
+        load_existing_session_sequence_on_client(client, agent_run_start, SequenceUse::ResumeParent)
+    })
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SequenceUse {
+    ResumeParent,
+    DrainChildren,
 }
 
 fn load_existing_session_sequence_on_client(
     client: &mut impl postgres::GenericClient,
     agent_run_start: &AgentRunStart,
+    usage: SequenceUse,
 ) -> Result<AgentRunSessionState, String> {
     let upper = client.query_one(
         "SELECT COALESCE(MAX(agent_run_sequence),0) FROM app_core_sessionevent WHERE agent_run_id=$1 AND session_level=false",
@@ -6056,6 +6007,13 @@ fn load_existing_session_sequence_on_client(
             })
         },
     )?;
+    // Child-only recovery requires the committed completion at the exact
+    // high-water mark. Any other terminal in the prefix remains invalid.
+    if usage == SequenceUse::DrainChildren
+        && types.pop() != Some(SessionRecordType::AgentRunCompleted)
+    {
+        return Err("child recovery requires a final completed record".into());
+    }
     if upper > 0 {
         let input_record_type = SessionRecordType::UserMessage;
         if types.first() != Some(&SessionRecordType::AgentRunStarted)
