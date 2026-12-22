@@ -5,7 +5,7 @@ import { MarkdownContent } from "./MarkdownContent";
 import { SessionSubagentStatus } from "./SessionSubagentPresentation";
 import { TranscriptMessageMeta } from "./TranscriptMessageMeta";
 import { TranscriptToolNode, type ToolDisplayStatus } from "./TranscriptBlockContent";
-import { useSubagentRefresh } from "./useSessionSubagents";
+import { isTransientSubagentFailure, useSubagentRefresh } from "./useSessionSubagents";
 import { WorkProgress } from "./WorkProgress";
 import { parseSessionSubagent, type SessionSubagent, type SessionSubagentMessage } from "./sessionSubagents";
 
@@ -66,8 +66,11 @@ export function SessionSubagentPreview({ sessionId, agent, revision }: {
     try {
       const detail = parseSessionSubagent(await apiJson(path, { signal }), sessionId, agent.runtimeJobId);
       if (!signal.aborted) setSnapshot({ sessionId, runtimeJobId: agent.runtimeJobId, detail });
-    } catch {
-      if (!signal.aborted) setError(true);
+    } catch (failure) {
+      if (signal.aborted) return;
+      if (!isTransientSubagentFailure(failure)) setSnapshot(null);
+      setError(true);
+      throw failure;
     } finally {
       if (!signal.aborted) setBusy(false);
     }

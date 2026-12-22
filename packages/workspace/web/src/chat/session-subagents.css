@@ -11,3 +11,5 @@
 .sessionSubagentConversation { min-width:0; min-height:0; overflow:auto; overscroll-behavior:contain; padding:24px 20px 40px; }
 @media (prefers-reduced-motion:no-preference) { .sessionSubagentSpinner { animation:session-subagent-spin 1s linear infinite; } }
 @keyframes session-subagent-spin { to { transform:rotate(360deg); } }
+
+.sessionSubagentProgress { white-space: normal; font-variant-numeric: tabular-nums; }

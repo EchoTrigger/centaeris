@@ -27,6 +27,27 @@ export function SessionSubagentStatus({ agent }: { agent: SessionSubagent }) {
   </span>;
 }
 
+export function SessionSubagentProgress({ jobs }: { jobs: readonly SessionSubagent[] }) {
+  const { t } = useTranslation();
+  // Session snapshots already enforce unique job IDs. Followups share their child's session.
+  const agents = new Set(jobs.map(job => job.childSessionId)).size;
+  const done = jobs.filter(job => job.status === "succeeded").length;
+  const failed = jobs.filter(job => job.status === "failed" || job.status === "dead_lettered").length;
+  const cancelled = jobs.filter(job => job.status === "cancelled").length;
+  const running = jobs.filter(job => job.status === "running").length;
+  const queued = jobs.length - done - failed - cancelled - running;
+  const parts = [t("sessionSubagent.count", { count: agents })];
+  if (done + failed + cancelled) {
+    parts.push(t("sessionSubagent.completed", { done, count: jobs.length }));
+    if (failed) parts.push(t("sessionSubagent.failed", { count: failed }));
+    if (cancelled) parts.push(t("sessionSubagent.cancelled", { count: cancelled }));
+  } else {
+    if (running) parts.push(t("sessionSubagent.running", { count: running }));
+    if (queued) parts.push(t("sessionSubagent.queued", { count: queued }));
+  }
+  return <span className="sessionSubagentProgress" aria-live="polite" aria-atomic="true">{parts.join(" · ")}</span>;
+}
+
 export const SessionSubagentTags = memo(function SessionSubagentTags({ agents, onOpen }: {
   agents: readonly SessionSubagent[];
   onOpen(agent: SessionSubagent, origin: { elementId: string }): void;

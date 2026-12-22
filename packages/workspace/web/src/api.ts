@@ -17,6 +17,13 @@ export class ApiError extends Error {
     this.payload = payload;
     this.retryAfter = retryAfter;
   }
+
+  retryAfterDeadline(now: number) {
+    if (!this.retryAfter) return 0;
+    if (/^\d+$/.test(this.retryAfter.trim())) return now + Number(this.retryAfter) * 1000;
+    const deadline = Date.parse(this.retryAfter);
+    return Number.isFinite(deadline) ? deadline : 0;
+  }
 }
 
 export function isAuthenticationRequired(error: unknown): error is ApiError {

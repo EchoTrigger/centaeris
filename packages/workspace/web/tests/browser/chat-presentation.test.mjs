@@ -202,7 +202,8 @@ for (const width of [1280, 390]) {
           await waitFor(() => evaluate(() => window.sessionNavigationFixture?.ready()), "parent");
           await evaluate(() => sessionNavigationFixture.chatStep("done"));
           await waitFor(() => evaluate(() => document.body.innerText.includes("The original notes are unchanged.")), "parent answer");
-          await evaluate(() => [...document.querySelectorAll("button[aria-expanded]")].find(button => /ran an agent/i.test(button.innerText)).focus());
+          await waitFor(() => evaluate(() => [...document.querySelectorAll('button[aria-expanded="false"]')].some(button => button.innerText.includes("1 agent · 1 queued"))), "collapsed child status");
+          await evaluate(() => [...document.querySelectorAll("button[aria-expanded]")].find(button => button.innerText.includes("1 agent · 1 queued")).focus());
           await press("Enter");
           await waitFor(() => evaluate(() => document.querySelector('[aria-label="Agent Check changes: Queued"]') !== null), "queued followup");
           await evaluate(() => document.querySelector('[aria-label="Agent Check changes: Queued"]').focus());
@@ -234,6 +235,45 @@ for (const width of [1280, 390]) {
       const actual = await realpath(profile);
       assert.equal(dirname(actual).toLowerCase(), (await realpath(tmpdir())).toLowerCase());
       assert.ok(basename(actual).startsWith("centaeris-followup-"));
+      await rm(actual, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    }
+  });
+}
+
+for (const [width, language] of [[1280, "en"], [390, "zh-CN"]]) {
+  test(`collapsed agent summary follows all eight jobs through same-revision SSE reconnect at ${width}px`, async () => {
+    const profile = await mkdtemp(join(tmpdir(), "centaeris-child-summary-"));
+    const server = await createServer({ root: fileURLToPath(new URL("../..", import.meta.url)), server: { port: 0, host: "127.0.0.1" } });
+    try {
+      await server.listen();
+      const url = `${server.resolvedUrls.local[0]}tests/browser/session-navigation-continuity.html?chat=1&child=1&siblings=1&language=${language}`;
+      await runBrowser(url, { width, reduced: true }, profile, async ({ evaluate, press }) => {
+        await waitFor(() => evaluate(() => window.sessionNavigationFixture?.ready()), "parent");
+        await evaluate(() => {
+          sessionNavigationFixture.chatStep("done");
+          sessionNavigationFixture.childStep("running");
+        });
+        await waitFor(() => evaluate(() => document.body.innerText.includes("5/8")), "collapsed followup progress");
+        const summary = await evaluate(() => [...document.querySelectorAll('button[aria-expanded="false"]')]
+          .find(button => button.innerText.includes("5/8"))?.innerText);
+        assert.ok(summary.includes(language === "en" ? "4 agents · 5/8 tasks completed" : "4 个子 Agent · 5/8 个任务已完成"), summary);
+        await evaluate(() => sessionNavigationFixture.disconnectChildren());
+        await waitFor(() => evaluate(() => document.body.innerText.includes("8/8")), "silent reconnect");
+        assert.deepEqual(await evaluate(() => {
+          const summaries = [...document.querySelectorAll('button[aria-expanded="false"]')].filter(button => button.innerText.includes("8/8"));
+          const button = summaries[0];
+          button.focus();
+          return { count: summaries.length, fits: button.scrollWidth <= button.clientWidth && button.getBoundingClientRect().right <= innerWidth,
+            failures: sessionNavigationFixture.failures };
+        }), { count: 1, fits: true, failures: [] });
+        await press("Enter");
+        await waitFor(() => evaluate(() => document.querySelectorAll('button[aria-label^="Agent Check "]').length === 8), "all distinct jobs");
+      });
+    } finally {
+      await server.close();
+      const actual = await realpath(profile);
+      assert.equal(dirname(actual).toLowerCase(), (await realpath(tmpdir())).toLowerCase());
+      assert.ok(basename(actual).startsWith("centaeris-child-summary-"));
       await rm(actual, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     }
   });

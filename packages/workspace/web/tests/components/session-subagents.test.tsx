@@ -5,7 +5,7 @@ import { afterEach, expect, test, vi } from "vitest";
 import { useState } from "react";
 import { configureApi } from "../../src/api";
 import { TranscriptToolGroupCard } from "../../src/chat/TranscriptBlockContent";
-import { SessionSubagentTags } from "../../src/chat/SessionSubagentPresentation";
+import { SessionSubagentProgress, SessionSubagentTags } from "../../src/chat/SessionSubagentPresentation";
 import { SessionSubagentPreview } from "../../src/chat/SessionSubagentPreview";
 import { WorkspaceContextPanel } from "../../src/components/WorkspaceContextPanel";
 import { parseSessionSubagent, parseSessionSubagents, type SessionSubagent } from "../../src/chat/sessionSubagents";
@@ -13,11 +13,15 @@ import { useSessionSubagents } from "../../src/chat/useSessionSubagents";
 import { createTranscriptViewStore } from "../../src/chat/transcriptViewStore";
 import { TranscriptToolOperationRegistry } from "../../src/chat/transcriptToolOperations";
 
-vi.mock("../../src/i18n", () => ({ useTranslation: () => ({ t: (key: string) => key, i18n: { language: "en" } }) }));
+vi.mock("../../src/i18n", () => ({ useTranslation: () => ({
+  t: (key: string, options?: { count: number; done?: number }) => options?.count === undefined ? key
+    : `${key} ${options.done !== undefined ? `${options.done}/` : ""}${options.count}`,
+  i18n: { language: "en" },
+}) }));
 vi.mock("../../src/chat/MarkdownContent", () => ({ MarkdownContent: ({ text }: { text: string }) => <div>{text}</div> }));
 vi.mock("../../src/chat/AnimatedDisclosure", () => ({ AnimatedDisclosure: ({ expanded, children }: { expanded: boolean; children: React.ReactNode }) => expanded ? children : null }));
 
-afterEach(() => { cleanup(); vi.restoreAllMocks(); vi.unstubAllGlobals(); });
+afterEach(() => { vi.useRealTimers(); cleanup(); vi.restoreAllMocks(); vi.unstubAllGlobals(); });
 
 const child = (id: string, status: SessionSubagent["status"] = "succeeded"): SessionSubagent => ({
   runtimeJobId: `subagent.run:${id}`, callId: `call:${id}`, childSessionId: `child:${id}`,
@@ -310,7 +314,6 @@ test("a lost terminal read recovers the task and open preview after reconnect wi
     });
   });
   vi.stubGlobal("fetch", fetcher);
-  vi.spyOn(console, "error").mockImplementation(() => {});
   function Conversation({ revision }: { revision: string }) {
     const { agents } = useSessionSubagents("session", revision, false);
     return <>
@@ -336,4 +339,80 @@ test("a lost terminal read recovers the task and open preview after reconnect wi
   render(<Conversation revision="2" />);
   expect(await screen.findByText("Recovered answer")).toBeTruthy();
   expect(screen.getAllByRole("button", { name: /Inspect offline: .*succeeded/ })).toHaveLength(1);
+});
+
+test("collapsed progress distinguishes a retried session, failed jobs and cancellations", () => {
+  const a = child("A", "running");
+  const b = child("B", "leased");
+  const c = child("C", "queued");
+  const summary = render(<SessionSubagentProgress jobs={[a, b, c]} />);
+  expect(summary.container.textContent).toBe("sessionSubagent.count 3 · sessionSubagent.running 1 · sessionSubagent.queued 2");
+  summary.rerender(<SessionSubagentProgress jobs={[
+    child("A"), child("B", "failed"), child("C", "dead_lettered"),
+    { ...child("followup", "cancelled"), childSessionId: a.childSessionId },
+  ]} />);
+  expect(summary.container.textContent).toBe("sessionSubagent.count 3 · sessionSubagent.completed 1/4 · sessionSubagent.failed 2 · sessionSubagent.cancelled 1");
+});
+
+test("a failed terminal revision retries while visible without a reconnect, then stops", async () => {
+  vi.useFakeTimers();
+  configureApi({ apiBaseUrl: "https://example.test" });
+  const fetcher = vi.fn().mockResolvedValueOnce(Response.json(response([child("A", "running")])))
+    .mockResolvedValueOnce(new Response(null, { status: 503 }))
+    .mockResolvedValueOnce(Response.json(response([child("A")])))
+    .mockImplementation(async () => new Response(null, { status: 503 }));
+  vi.stubGlobal("fetch", fetcher);
+  const view = renderHook((rev: string) => useSessionSubagents("session", rev, false), { initialProps: "1" });
+  await act(async () => vi.advanceTimersByTimeAsync(1));
+  expect(view.result.current.agents[0].status).toBe("running");
+  view.rerender("2");
+  await act(async () => vi.advanceTimersByTimeAsync(60000));
+  expect(view.result.current.agents[0].status).toBe("succeeded");
+  expect(fetcher).toHaveBeenCalledTimes(3);
+  view.rerender("3");
+  await act(async () => vi.advanceTimersByTimeAsync(60000));
+  expect(fetcher).toHaveBeenCalledTimes(6);
+  view.rerender("4");
+  await act(async () => vi.advanceTimersByTimeAsync(1));
+  view.unmount();
+  await act(async () => vi.advanceTimersByTimeAsync(60000));
+  expect(fetcher).toHaveBeenCalledTimes(7);
+});
+
+test("access rejection is not retried and stale child results are not displayed", async () => {
+  vi.useFakeTimers();
+  configureApi({ apiBaseUrl: "https://example.test" });
+  const fetcher = vi.fn().mockResolvedValueOnce(Response.json(response([child("A")])))
+    .mockResolvedValueOnce(new Response(null, { status: 403 }));
+  vi.stubGlobal("fetch", fetcher);
+  const view = renderHook((rev: string) => useSessionSubagents("session", rev, false), { initialProps: "1" });
+  await act(async () => vi.advanceTimersByTimeAsync(1));
+  expect(view.result.current.agents).toHaveLength(1);
+  view.rerender("2");
+  await act(async () => vi.advanceTimersByTimeAsync(60000));
+  expect(view.result.current.agents).toHaveLength(0);
+  expect(fetcher).toHaveBeenCalledTimes(2);
+});
+
+test("a child preview honors Retry-After, pauses when hidden, and recovers on visibility", async () => {
+  vi.useFakeTimers();
+  configureApi({ apiBaseUrl: "https://example.test" });
+  const agent = child("A", "running");
+  const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");
+  const fetcher = vi.fn()
+    .mockResolvedValueOnce(new Response(null, { status: 503, headers: { "Retry-After": "3" } }))
+    .mockResolvedValueOnce(Response.json({ schema: "workspace.session.subagent.v1", sessionId: "session", agent: child("A"), messages: [] }));
+  vi.stubGlobal("fetch", fetcher);
+  render(<SessionSubagentPreview sessionId="session" agent={agent} revision="1" />);
+  await act(async () => vi.advanceTimersByTimeAsync(2500));
+  expect(screen.getByRole("alert")).toBeTruthy();
+  expect(fetcher).toHaveBeenCalledTimes(1);
+  visibility.mockReturnValue("hidden");
+  await act(async () => vi.advanceTimersByTimeAsync(1000));
+  expect(fetcher).toHaveBeenCalledTimes(1);
+  visibility.mockReturnValue("visible");
+  await act(async () => document.dispatchEvent(new Event("visibilitychange")));
+  expect(fetcher).toHaveBeenCalledTimes(2);
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(screen.getByText("sessionSubagent.status.succeeded")).toBeTruthy();
 });
