@@ -65,6 +65,7 @@ from app_core.environment_lifecycle import (
 )
 from app_core.session_event import (
     committed_session_terminal_state,
+    lock_projection_session,
     project_committed_agent_run,
 )
 from app_core.workspace_access import agent_run_membership_is_current
@@ -1710,6 +1711,7 @@ def reconcile_agent_run_cleanup(request):
 
 def _fail_agent_run_lifecycle(agent_run_id: str) -> AgentRun:
     with transaction.atomic():
+        lock_projection_session(agent_run_id)
         agent_run = AgentRun.objects.select_for_update().get(id=agent_run_id)
         if agent_run.status in {"completed", "cancelled"} or (
             agent_run.status == "failed"
@@ -1763,6 +1765,8 @@ def transition_agent_run(request):
         ):
             raise ValueError("transition_invalid")
         with transaction.atomic():
+            if state != "running":
+                lock_projection_session(agent_run_id)
             agent_run = AgentRun.objects.select_for_update().get(id=agent_run_id)
             if state == "running" and agent_run.status == "queued":
                 try:
