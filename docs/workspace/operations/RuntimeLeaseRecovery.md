@@ -68,6 +68,35 @@ projection remain reconciliation responsibilities. Session presentation merges
 the authority facts into one query while retaining the recheck before every
 delivered frame. It does not cache membership or extend revocation latency.
 
+## Children of completed Runs
+
+A committed completion ends the parent conversation turn. Its lifecycle
+worker holds the environment controller until the accepted child jobs leave
+the queue and finish. A child uses its own job lease and conversation in the
+existing sandbox. A wake triggers another check of the queue. It cannot start
+another parent model request. Failed and interrupted Runs still enter cleanup.
+
+Retained environments stay live during this interval. With per-Run runsc,
+cleanup saves the stopped workspace after the last job. With per-Run runc,
+the worker keeps the prepared answer pending until it can collect the live
+workspace. A lost controller lease stops dispatch under the old owner.
+The next turn can acquire the controller after release.
+
+If the worker stops during this interval, the replacement worker checks the
+committed completion and pending jobs under the current execution lease.
+The resolver returns `draining` only for the original environment. Runtime
+replays the parent history through the final completion, verifies the ended
+execution, and reconnects to the same resident sandbox. A missing or changed
+allocation blocks recovery. Runtime sends child model requests through the
+relay with the current child lease. It never restarts the parent turn.
+Third-party MCP servers that require dynamic discovery lose access to the
+parent credential at completion. Recovery excludes their tools from the
+child's active permissions and validates all remaining tool contracts.
+
+After the last child finishes, the resolver can issue cleanup authority.
+A control lease can only authorize cleanup for a completed Run. Cancellation
+or loss of Workspace membership also prevents child execution.
+
 ## Continuous hosted Worker renewal
 
 The hosted heartbeat endpoint uses the existing reserved control pool. It takes

@@ -14,6 +14,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
 
+use crate::api_model_client::SubagentDispatch;
 use crate::docker_execution_host::DockerExecutionHostRunner;
 
 // Matches the API's protected-input admission and validate-inputs batch limit.
@@ -101,7 +102,9 @@ impl VerifiedMaterialInputFrame {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct MaterialExecutionDelivery {
+    child: Option<SubagentDispatch>,
     api_url: String,
     token: String,
     run_id: String,
@@ -153,6 +156,7 @@ impl MaterialExecutionDelivery {
         inputs: Arc<ResolvedInputState>,
     ) -> Result<Self, String> {
         Ok(Self {
+            child: None,
             api_url,
             token,
             run_id,
@@ -167,7 +171,22 @@ impl MaterialExecutionDelivery {
         })
     }
 
-    async fn post<T: DeserializeOwned>(&self, path: &str, body: Value) -> Result<T, String> {
+    pub(crate) fn for_child(
+        &self,
+        host: Arc<DockerExecutionHostRunner>,
+        child: &SubagentDispatch,
+    ) -> Self {
+        Self {
+            host,
+            child: Some(child.clone()),
+            ..self.clone()
+        }
+    }
+
+    async fn post<T: DeserializeOwned>(&self, path: &str, mut body: Value) -> Result<T, String> {
+        if let Some(child) = &self.child {
+            child.bind_request(&mut body);
+        }
         let mut response = self
             .http
             .post(format!(
@@ -229,7 +248,7 @@ impl MaterialExecutionDelivery {
             }
         }
         for input in context.inputs {
-            self.deliver(&input).await?;
+            self.deliver(&input, None).await?;
             // Context describes retained bindings; resolve still checks current
             // authority and storage before registering one in this Run.
             let inputs = self.inputs.clone();
@@ -246,7 +265,7 @@ impl MaterialExecutionDelivery {
         Ok(context.personal_library)
     }
 
-    pub(crate) async fn fetch(&self, input_ref: &str, call_id: &str) -> Result<Value, String> {
+    async fn prepare(&self, input_ref: &str, call_id: &str) -> Result<ResolvedInput, String> {
         let prepared: Binding = self
             .post(
                 "materials/prepare",
@@ -255,11 +274,17 @@ impl MaterialExecutionDelivery {
             "authorizationDigest":self.digest,"inputRef":input_ref,"callId":call_id}),
             )
             .await?;
-        if prepared.schema != "workspace.material.prepare.result.v1" {
+        if prepared.schema != "workspace.material.prepare.result.v1"
+            || prepared.resolved_input.input_ref != input_ref
+        {
             return Err("material preparation invalid".into());
         }
-        let input = prepared.resolved_input;
-        let path = self.deliver(&input).await?;
+        Ok(prepared.resolved_input)
+    }
+
+    pub(crate) async fn fetch(&self, input_ref: &str, call_id: &str) -> Result<Value, String> {
+        let input = self.prepare(input_ref, call_id).await?;
+        let path = self.deliver(&input, Some(call_id)).await?;
         let confirmed: Binding = self
             .post(
                 "materials/confirm",
@@ -292,7 +317,11 @@ impl MaterialExecutionDelivery {
             .map_err(|_| "material output confirmation interrupted".into())
     }
 
-    async fn deliver(&self, input: &ResolvedInput) -> Result<String, String> {
+    async fn deliver(
+        &self,
+        input: &ResolvedInput,
+        call_id: Option<&str>,
+    ) -> Result<String, String> {
         input.validate()?;
         if input.size_bytes > MAX_EXECUTION_INPUT_BYTES {
             return Err("material exceeds execution input limit".into());
@@ -306,7 +335,7 @@ impl MaterialExecutionDelivery {
         let path = if let Some(path) = existing {
             path
         } else {
-            let frame = self.read_frame(input).await?;
+            let frame = self.read_frame(input, call_id).await?;
             let host = self.host.clone();
             tokio::task::spawn_blocking(move || host.materialize_execution_input(frame))
                 .await
@@ -319,11 +348,29 @@ impl MaterialExecutionDelivery {
     async fn read_frame(
         &self,
         input: &ResolvedInput,
+        call_id: Option<&str>,
     ) -> Result<VerifiedMaterialInputFrame, String> {
-        let mut response = self.http.post(format!("{}/internal/agent-runs/read-input", self.api_url.trim_end_matches('/')))
-            .header("X-Internal-Token", &self.token).json(&json!({"schema":"runtime.deferred_input.read.v1",
+        let mut body = json!({"schema":"runtime.deferred_input.read.v1",
                 "agentRunId":self.run_id,"authorizationDigest":self.digest,"inputRef":input.input_ref,
-                "sourceVersion":input.source_version,"sha256":input.sha256})).send().await
+                "sourceVersion":input.source_version,"sha256":input.sha256});
+        let delegated_call = if let Some(child) = &self.child {
+            let id = call_id.ok_or("missing delegated material call")?;
+            child.bind_request(&mut body);
+            body["callId"] = id.into();
+            Some(id)
+        } else {
+            None
+        };
+        let mut response = self
+            .http
+            .post(format!(
+                "{}/internal/agent-runs/read-input",
+                self.api_url.trim_end_matches('/')
+            ))
+            .header("X-Internal-Token", &self.token)
+            .json(&body)
+            .send()
+            .await
             .map_err(|_| "material original unavailable")?;
         if !response.status().is_success()
             || response
@@ -339,7 +386,15 @@ impl MaterialExecutionDelivery {
         {
             return Err("material original binding rejected".into());
         }
-        VerifiedMaterialInputFrame::read(input, &mut response).await
+        let frame = VerifiedMaterialInputFrame::read(input, &mut response).await?;
+        // Access to the original may have changed while the body streamed.
+        // Recheck the same reservation before passing its verified spool to the host.
+        if let Some(id) = delegated_call {
+            if self.prepare(&input.input_ref, id).await? != *input {
+                return Err("material original binding changed".into());
+            }
+        }
+        Ok(frame)
     }
 }
 
@@ -477,6 +532,78 @@ mod tests {
     }
 
     #[test]
+    fn delegated_original_binds_preparation_and_verified_download_to_the_same_call() {
+        use axum::{body::Bytes, http::StatusCode, routing::post, Router};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        fn body(bytes: Bytes) -> Value {
+            let body: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(body["agentRunId"], "run-one");
+            assert_eq!(body["subagentJobId"], "job-one");
+            assert_eq!(body["subagentLeaseOwner"], "lease-one");
+            assert_eq!(body["callId"], "call-one");
+            assert_eq!(body["inputRef"], input().input_ref);
+            body
+        }
+        let revoked = Arc::new(AtomicBool::new(false));
+        let access = revoked.clone();
+        let app = Router::new()
+            .route(
+                "/internal/agent-runs/materials/prepare",
+                post(move |bytes: Bytes| {
+                    let access = access.clone();
+                    async move {
+                        assert_eq!(body(bytes)["schema"], "workspace.material.prepare.v1");
+                        if access.load(Ordering::SeqCst) {
+                            return Err(StatusCode::FORBIDDEN);
+                        }
+                        Ok(json!({"schema":"workspace.material.prepare.result.v1","resolvedInput":input()}).to_string())
+                    }
+                }),
+            )
+            .route(
+                "/internal/agent-runs/read-input",
+                post(|bytes: Bytes| async move {
+                    assert_eq!(body(bytes)["sha256"], input().sha256);
+                    (
+                        [
+                            ("X-Content-Sha256", input().sha256),
+                            ("X-Source-Version", input().source_version),
+                        ],
+                        "zip",
+                    )
+                }),
+            );
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let listener = runtime
+            .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+            .unwrap();
+        let parent = delivery(format!("http://{}", listener.local_addr().unwrap()));
+        let child = parent.for_child(
+            Arc::new(crate::docker_execution_host::material_delivery_test_host()),
+            &SubagentDispatch::new("job-one", "session-one", "lease-one"),
+        );
+        runtime.block_on(async {
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let prepared = child.prepare(&input().input_ref, "call-one").await.unwrap();
+            child.read_frame(&prepared, Some("call-one")).await.unwrap();
+            // The download still returns verified bytes, but the latest grant is gone.
+            revoked.store(true, Ordering::SeqCst);
+            assert_eq!(
+                child
+                    .read_frame(&prepared, Some("call-one"))
+                    .await
+                    .unwrap_err(),
+                "material delivery authorization rejected"
+            );
+            assert_eq!(
+                child.read_frame(&input(), None).await.unwrap_err(),
+                "missing delegated material call"
+            );
+            server.abort();
+        });
+    }
+
+    #[test]
     fn original_download_produces_a_verified_frame_or_rejects_changed_content() {
         for (version, bytes, expected) in [
             ("1", b"zip".as_slice(), None),
@@ -535,7 +662,7 @@ mod tests {
             });
             let runtime = tokio::runtime::Runtime::new().unwrap();
             let reader = delivery(url);
-            let result = runtime.block_on(reader.read_frame(&input()));
+            let result = runtime.block_on(reader.read_frame(&input(), None));
             if let Some(error) = expected {
                 assert_eq!(result.unwrap_err(), error);
             } else {
@@ -563,7 +690,9 @@ mod tests {
         let mut original = input();
         original.size_bytes = MAX_EXECUTION_INPUT_BYTES + 1;
         assert_eq!(
-            runtime.block_on(reader.deliver(&original)).unwrap_err(),
+            runtime
+                .block_on(reader.deliver(&original, None))
+                .unwrap_err(),
             "material exceeds execution input limit"
         );
     }

@@ -29,6 +29,7 @@ use crate::skill_projection::{
 };
 
 pub(crate) struct McpBindings {
+    pub unavailable_discovery: HashSet<String>,
     pub contracts: Vec<DynamicToolContract>,
     pub providers: Vec<Arc<dyn DynamicToolProvider + Send + Sync>>,
 }
@@ -610,6 +611,7 @@ fn prepare_mcp_servers_at(
 pub(crate) async fn connect_mcp_servers(
     prepared: PreparedMcpServers,
     docker: Arc<DockerExecutionHostRunner>,
+    discover_for_parent: bool,
 ) -> Result<(McpBindings, McpStartupMetrics), String> {
     let server_count = prepared.servers.len();
     let discovery_started = Instant::now();
@@ -636,7 +638,7 @@ pub(crate) async fn connect_mcp_servers(
                         docker,
                     }),
                 )?;
-                if dynamic {
+                if dynamic && discover_for_parent {
                     binding.contracts = binding
                         .provider
                         .refresh_catalog()
@@ -651,6 +653,7 @@ pub(crate) async fn connect_mcp_servers(
     let mut providers: Vec<Arc<dyn DynamicToolProvider + Send + Sync>> = Vec::new();
     let mut provider_ids = HashSet::new();
     let mut connection_count = 0;
+    let mut unavailable_discovery = HashSet::new();
     for (binding, dynamic) in bindings {
         if !provider_ids.insert(binding.provider.provider_id().to_string()) {
             return Err(format!(
@@ -658,12 +661,19 @@ pub(crate) async fn connect_mcp_servers(
                 binding.provider.provider_id()
             ));
         }
+        if dynamic && !discover_for_parent {
+            // The parent credential cannot authorize discovery after completion.
+            // Keep this exact provider out of child catalog refreshes as well.
+            unavailable_discovery.insert(binding.provider.provider_id().to_owned());
+            continue;
+        }
         connection_count += usize::from(dynamic);
         contracts.extend(binding.contracts);
         providers.push(binding.provider);
     }
     Ok((
         McpBindings {
+            unavailable_discovery,
             contracts,
             providers,
         },

@@ -34,6 +34,56 @@ pub(super) fn operation(fence: &EnvironmentTaskFence, id: &str, action: &str) ->
     fence.operation_id(&format!("command_{:x}", hash.finalize()))
 }
 
+// A serial permit in the new Runtime cannot see a foreground command
+// already running under the previous controller. Drain that gap once before
+// the first new Start. Recovery queries themselves must remain available.
+pub(super) fn wait_for_prior_commands(
+    fence: &EnvironmentTaskFence,
+    probe: Option<&ExecutionCancellationProbe>,
+    mut rpc: impl FnMut(EnvironmentTaskRequest) -> Result<EnvironmentTaskResult, String>,
+    mut delay: impl FnMut(Duration),
+) -> Result<(), ExecutionError> {
+    let EnvironmentTaskOwner::AgentRun { run_id } = &fence.controller_owner else {
+        return Err(unknown("expected agent controller"));
+    };
+    loop {
+        if let Some(probe) = probe {
+            if probe().map_err(unknown)?.is_some() {
+                return Err(unknown("cancelled while waiting for previous command"));
+            }
+        }
+        let EnvironmentTaskResult::Listed { tasks } = rpc(EnvironmentTaskRequest::List {
+            fence: fence.clone(),
+        })
+        .map_err(unknown)?
+        else {
+            return Err(unknown("command inventory unavailable"));
+        };
+        let mut pending = false;
+        for task in tasks {
+            if !matches!(&task.scope, EnvironmentTaskScope::Run {run_id: owner} if owner==run_id)
+                || !task
+                    .operation_id
+                    .split_once(':')
+                    .is_some_and(|(_, id)| id.starts_with("command_"))
+            {
+                continue;
+            }
+            match task.state {
+                EnvironmentTaskState::Exited if task.cleanup_complete => (),
+                EnvironmentTaskState::Unknown => {
+                    return Err(unknown("previous command state unknown"))
+                }
+                _ => pending = true,
+            }
+        }
+        if !pending {
+            return Ok(());
+        }
+        delay(Duration::from_millis(250));
+    }
+}
+
 #[derive(Default)]
 struct Capture {
     bytes: Vec<u8>,
@@ -679,6 +729,54 @@ mod tests {
     use std::collections::{HashMap, VecDeque};
 
     mod busy_tests;
+
+    #[test]
+    fn takeover_waits_for_foreground_cleanup_without_restarting_commands() {
+        let mut renewed = fence();
+        renewed.controller_epoch += 1;
+        let mut pending_cleanup = snapshot(true);
+        pending_cleanup.cleanup_complete = false;
+        let mut background = snapshot(false);
+        background.scope = EnvironmentTaskScope::Environment;
+        let mut responses = VecDeque::from([snapshot(false), pending_cleanup, snapshot(true)]);
+        let mut waits = 0;
+        wait_for_prior_commands(
+            &renewed,
+            None,
+            |request| {
+                assert_eq!(
+                    request,
+                    EnvironmentTaskRequest::List {
+                        fence: renewed.clone()
+                    }
+                );
+                Ok(EnvironmentTaskResult::Listed {
+                    tasks: vec![background.clone(), responses.pop_front().unwrap()],
+                })
+            },
+            |_| waits += 1,
+        )
+        .unwrap();
+        assert_eq!(waits, 2);
+        let mut unknown_task = snapshot(false);
+        unknown_task.state = EnvironmentTaskState::Unknown;
+        assert!(wait_for_prior_commands(
+            &renewed,
+            None,
+            |_| Ok(EnvironmentTaskResult::Listed {
+                tasks: vec![unknown_task.clone()]
+            }),
+            |_| panic!("unknown state cannot authorize a start")
+        )
+        .is_err());
+        assert!(wait_for_prior_commands(
+            &renewed,
+            Some(&|| Ok(Some("cancelled".into()))),
+            |_| panic!("cancelled"),
+            |_| panic!("cancelled")
+        )
+        .is_err());
+    }
 
     #[test]
     fn host_command_observation_includes_output_and_cleanup_tail() {

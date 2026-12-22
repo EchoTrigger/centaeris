@@ -231,6 +231,7 @@ pub trait ExecutionHostRunner: Send + Sync {
     fn recover_host_command(
         &self,
         _operation_id: &str,
+        _consumer_id: &str,
         _req: ExecutionCommandRequest,
         _cancellation_probe: Option<&ExecutionCancellationProbe>,
     ) -> Result<ExecutionHostCommandRecovery, ExecutionError> {

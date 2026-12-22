@@ -84,9 +84,30 @@ fn step_failure<T>(
     })
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct ChildDrain {
+    pub personal_library: bool,
+}
+
 pub(crate) fn step(
+    state: HttpServerState,
+    agent_run_step: AgentRunStepRequest,
+) -> Result<AgentRunStepOutcome, Failure> {
+    with_store(state, agent_run_step, None)
+}
+
+pub(crate) fn resume_children(
+    state: HttpServerState,
+    request: AgentRunStepRequest,
+    drain: ChildDrain,
+) -> Result<(), Failure> {
+    with_store(state, request, Some(drain)).map(|_| ())
+}
+
+fn with_store(
     mut state: HttpServerState,
     agent_run_step: AgentRunStepRequest,
+    drain: Option<ChildDrain>,
 ) -> Result<AgentRunStepOutcome, Failure> {
     let session_id = &agent_run_step.agent_run_start.authorization.session_id;
     let execution_store = state.job_store.hosted_execution_view(
@@ -106,7 +127,7 @@ pub(crate) fn step(
     );
     let runtime = state.runtime.clone();
     state.store = store.clone();
-    let outcome = step_with_store(state, agent_run_step);
+    let outcome = step_with_store(state, agent_run_step, drain);
     runtime
         .block_on(store.close())
         .map_err(|error| error.to_string())?;
@@ -116,6 +137,7 @@ pub(crate) fn step(
 fn step_with_store(
     state: HttpServerState,
     agent_run_step: AgentRunStepRequest,
+    drain: Option<ChildDrain>,
 ) -> Result<AgentRunStepOutcome, Failure> {
     if state
         .job_store
@@ -145,8 +167,20 @@ fn step_with_store(
             state,
             agent_run_step.job_id,
             agent_run_step.lease_owner,
+            drain,
         )
     });
+    if drain.is_some() {
+        // The parent's answer is immutable. A failed reattach must never
+        // terminalize the parent again or start a model turn.
+        return match execution {
+            Ok(Ok(outcome)) if outcome.terminal_state == Some("completed") => Ok(outcome),
+            _ => Err(Failure::rejected(
+                503,
+                "subagent_context_recovery_unavailable",
+            )),
+        };
+    }
     if let Ok(Err(error)) = &execution {
         if let Some(failure) = control_failure(&agent_run_id, error) {
             return Err(failure);

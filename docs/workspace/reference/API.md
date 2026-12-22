@@ -1028,9 +1028,16 @@ Schema identifiers remain v1.
 
 OpenCode Go requests carry the Workspace product User-Agent and
 `x-opencode-session`. Command Code GOAT requests carry `CommandCode-Session-Id`.
-The API resolves the conversation ID from the authorized AgentRun's Session
-and model binding. Runs and retries in the same conversation reuse that ID.
-Callers cannot override it. GOAT title generation uses the title job's Session.
+For parent requests, the API uses the authorized AgentRun's Session and model binding.
+For child requests, Runtime supplies `subagentJobId` and `subagentLeaseOwner` together.
+The API verifies the lease and reads the child conversation ID from the job binding.
+Retries and follow-up jobs for the same child reuse that ID. Callers cannot override it.
+After normal parent completion, only a child with a current execution lease can continue.
+Child material and artifact requests carry the same pair of fields.
+The API verifies the committed child tool call and its delegated contract.
+The parent Run ID, child job ID, and tool call ID identify one publication.
+Replacing a lease leaves that identity unchanged.
+GOAT title generation uses the title job's Session.
 Model-setting probes use `model-test:<ModelConfig ID>`. Other provider templates
 retain their SDK headers.
 

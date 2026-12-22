@@ -328,3 +328,303 @@ fn postgres_subagent_owned_wait_rejects_replaced_or_expired_parent_before_consum
         );
     }
 }
+
+#[test]
+#[ignore = "requires destructive dedicated Postgres test database"]
+fn postgres_completed_parent_allows_only_current_child_on_original_sandbox() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    let (_, store, mut db) = setup();
+    let parent = run(&store, &mut db, "parent", 1);
+    let physical = Arc::new(Mutex::new(Vec::new()));
+    let allocation = prepare(&store, &parent, "subagent-shared-execution", &physical).unwrap();
+    let child = running_child(&store, "subagent.run:accepted");
+    let fence = RuntimeJobLeaseFence {
+        job_id: child.job_id.clone(),
+        job_kind: child.job_kind.clone(),
+        lease_owner: child.lease_owner.unwrap(),
+    };
+    let delegated = store
+        .hosted_execution_view("sess_1", "child", fence.clone())
+        .unwrap();
+    db.batch_execute(r#"
+        INSERT INTO runtime.subagent_job_bindings VALUES ('subagent.run:accepted','parent','child',true);
+        INSERT INTO public.app_core_sessionevent VALUES('ws_1','sess_1','parent',false,'{"type":"agent_run_completed"}');
+    "#).unwrap();
+    let invoke = |view: &PostgresRuntimeStore| {
+        dispatch(view, &parent, &allocation, &|| Ok(None), |actual| {
+            assert_eq!(actual.container_id, allocation.container_id);
+            assert_eq!(actual.instance_id, allocation.instance_id);
+            Ok(())
+        })
+    };
+    // Core terminal can precede the application status projection.
+    assert!(invoke(&store).is_err());
+    invoke(&delegated).unwrap();
+    db.batch_execute("UPDATE public.app_core_agentrun SET status='completed'")
+        .unwrap();
+    invoke(&delegated).unwrap();
+    assert!(invoke(&store).is_err());
+    for (session, target) in [("other", "child"), ("sess_1", "sibling")] {
+        let foreign = store
+            .hosted_execution_view(session, target, fence.clone())
+            .unwrap();
+        assert!(invoke(&foreign).is_err());
+    }
+    for (change, restore) in [
+        ("UPDATE runtime.subagent_job_bindings SET parent_agent_run_id='other'", "UPDATE runtime.subagent_job_bindings SET parent_agent_run_id='parent'"),
+        ("UPDATE runtime.runtime_jobs SET lease_owner='new' WHERE job_kind='subagent.run'", "UPDATE runtime.runtime_jobs SET lease_owner='owner-subagent.run:accepted' WHERE job_kind='subagent.run'"),
+        ("UPDATE runtime.runtime_jobs SET lease_expires_at_ms=1 WHERE job_kind='subagent.run'", "UPDATE runtime.runtime_jobs SET lease_expires_at_ms=4000000000000 WHERE job_kind='subagent.run'"),
+        ("UPDATE runtime.runtime_jobs SET status='cancelled' WHERE job_kind='subagent.run'", "UPDATE runtime.runtime_jobs SET status='running' WHERE job_kind='subagent.run'"),
+        ("UPDATE public.app_core_workspacemembership SET role='revoked'", "UPDATE public.app_core_workspacemembership SET role='member'"),
+        (r#"UPDATE public.app_core_sessionevent SET payload='{"type":"agent_run_interrupted"}'"#,r#"UPDATE public.app_core_sessionevent SET payload='{"type":"agent_run_completed"}'"#),
+        ("DELETE FROM public.app_core_sessionevent",r#"INSERT INTO public.app_core_sessionevent VALUES('ws_1','sess_1','parent',false,'{"type":"agent_run_completed"}')"#),
+    ] {
+        db.batch_execute(change).unwrap();
+        assert!(invoke(&delegated).is_err(), "{change}");
+        db.batch_execute(restore).unwrap();
+        invoke(&delegated).unwrap();
+    }
+    assert_eq!(physical.lock().unwrap().len(), 1);
+}
+
+#[test]
+#[ignore = "requires destructive dedicated Postgres test database"]
+fn postgres_subagent_accepted_queue_drains_after_parent_completion() {
+    use crate::postgres_store::hosted_subagent_dispatch::HostedSubagentParent;
+    use centaeris_core::runtime::keys::external_context::subagent_result_ref;
+    use centaeris_core::runtime::persist_subagent_result_projection_from_scheduler_events;
+    use centaeris_core::runtime::subagent::{
+        claim_subagent_run_job_async, complete_subagent_run_job_async, ClaimSubagentRunJobsRequest,
+        CompleteSubagentRunJobRequest,
+    };
+    use centaeris_core::session::reliability::StartRuntimeJobRequest;
+    use centaeris_core::session::store::RuntimeStoreActor;
+
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    let (_, store, mut db) = setup();
+    db.batch_execute(
+        r#"ALTER TABLE public.app_core_session
+        ADD COLUMN status text DEFAULT 'active', ADD COLUMN "purgedAt" timestamptz"#,
+    )
+    .unwrap();
+    let parent = run(&store, &mut db, "parent", 1);
+    let physical = Arc::new(Mutex::new(Vec::new()));
+    let allocation = prepare(&store, &parent, "subagent-shared-execution", &physical).unwrap();
+    let parent_job = store
+        .get_runtime_job(&parent.fence.job_id)
+        .unwrap()
+        .unwrap();
+    let owners = [HostedSubagentParent {
+        agent_run_id: "parent".into(),
+        session_id: "sess_1".into(),
+        lifecycle_job_id: parent.fence.job_id.clone(),
+        lease_owner: parent.fence.lease_owner.clone(),
+    }];
+    let ids =
+        crate::hosted_subagent_dispatch::tests::seed_borrowed_queue(&store, "sess_1", "parent");
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let actor = rt.block_on(async { RuntimeStoreActor::start(store.clone()).unwrap() });
+    let projection = store.subagent_terminal_projection_view("sess_1").unwrap();
+    let claim = |index: usize| {
+        let now = crate::now_ms().unwrap();
+        let due = store
+            .list_due_hosted_subagent_jobs(&owners, &[], now, None, 1)
+            .unwrap();
+        assert_eq!(due[0].job.job_id, ids[index]);
+        let job = rt
+            .block_on(claim_subagent_run_job_async(
+                &actor,
+                &ids[index],
+                ClaimSubagentRunJobsRequest {
+                    now_ms: now,
+                    worker_id: "worker".into(),
+                    session_id: Some("sess_1".into()),
+                    limit: 1,
+                    lease_ms: 60_000,
+                },
+            ))
+            .unwrap()
+            .unwrap()
+            .job;
+        let fence = RuntimeJobLeaseFence {
+            job_id: job.job_id,
+            job_kind: job.job_kind,
+            lease_owner: job.lease_owner.unwrap(),
+        };
+        store
+            .start_runtime_job(StartRuntimeJobRequest {
+                job_id: fence.job_id.clone(),
+                lease_owner: fence.lease_owner.clone(),
+                started_at_ms: now,
+            })
+            .unwrap();
+        let child = store
+            .hosted_execution_view("sess_1", &due[0].child_session_id, fence.clone())
+            .unwrap();
+        (child, fence)
+    };
+    let mut active = std::collections::VecDeque::from([claim(0), claim(1), claim(2)]);
+    db.batch_execute(
+        r#"INSERT INTO public.app_core_sessionevent VALUES
+        ('ws_1','sess_1','parent',false,'{"type":"agent_run_completed"}');
+        UPDATE public.app_core_agentrun SET status='completed' WHERE id='parent'"#,
+    )
+    .unwrap();
+    assert!(!store
+        .has_unfinished_hosted_children("sess_1", "other")
+        .unwrap());
+    assert!(!store
+        .has_unfinished_hosted_children("other", "parent")
+        .unwrap());
+    std::thread::scope(|scope| {
+        let (entered, observed) = mpsc::sync_channel(1);
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        let controller_store = &store;
+        let drain = scope.spawn(move || {
+            crate::lifecycle_executor::drain_accepted_children(
+                controller_store,
+                &parent_job,
+                || {
+                    assert!(std::time::Instant::now() < deadline);
+                    let _ = entered.try_send(());
+                    Ok(())
+                },
+            )
+            .unwrap();
+        });
+        observed.recv_timeout(Duration::from_secs(5)).unwrap();
+        for index in 0..8 {
+            assert!(!drain.is_finished());
+            let (child, fence) = active.pop_front().unwrap();
+            assert_eq!(fence.job_id, ids[index]);
+            // Start writes the durable consumer before dispatch. All eight
+            // jobs deliberately reuse the same tool call and command.
+            let record = |operation| {
+                crate::docker_execution_host::record_child_test_output(child.clone(), operation)
+            };
+            assert!(record("same").unwrap());
+            assert!(!record("same").unwrap());
+            assert_eq!(db.query_one(
+                "SELECT count(*) FROM runtime.runtime_events e JOIN runtime.subagent_job_bindings b
+                 ON b.job_id=e.task_id AND b.child_session_id=e.session_id
+                 WHERE e.event_type='runtime.execution_output.ticket.v1' AND b.job_id=$1",
+                &[&fence.job_id],
+            ).unwrap().get::<_, i64>(0), 1);
+            dispatch(&child, &parent, &allocation, &|| Ok(None), |actual| {
+                assert_eq!(actual.instance_id, allocation.instance_id);
+                assert_eq!(actual.container_id, allocation.container_id);
+                Ok(())
+            })
+            .unwrap();
+            let event = rt
+                .block_on(complete_subagent_run_job_async(
+                    &actor,
+                    CompleteSubagentRunJobRequest {
+                        output_refs: vec![subagent_result_ref(&fence.job_id)],
+                        job_id: fence.job_id,
+                        lease_owner: fence.lease_owner,
+                        completed_at_ms: crate::now_ms().unwrap(),
+                    },
+                ))
+                .unwrap();
+            assert_eq!(
+                persist_subagent_result_projection_from_scheduler_events(
+                    &projection,
+                    "sess_1",
+                    &[event],
+                )
+                .unwrap(),
+                1
+            );
+            assert!(dispatch(&child, &parent, &allocation, &|| Ok(None), |_| Ok(())).is_err());
+            assert!(record("after-terminal").is_err());
+            if index + 3 < ids.len() {
+                active.push_back(claim(index + 3));
+            }
+        }
+        drain.join().unwrap();
+    });
+    rt.block_on(actor.close()).unwrap();
+    for id in ids {
+        let job = store.get_runtime_job(&id).unwrap().unwrap();
+        assert_eq!(job.status, RuntimeJobStatus::Succeeded);
+        assert_eq!(job.output_refs, [subagent_result_ref(&id)]);
+    }
+    assert_eq!(
+        db.query_one(
+            "SELECT count(*) FROM runtime.runtime_job_outbox
+        WHERE event_type='runtime_job.terminal' AND generation=0",
+            &[]
+        )
+        .unwrap()
+        .get::<_, i64>(0),
+        8
+    );
+    db.batch_execute("UPDATE public.app_core_sessionenvironment SET controller_released=true")
+        .unwrap();
+    let next = run(&store, &mut db, "next", 2);
+    let reused = prepare(&store, &next, "next-execution", &physical).unwrap();
+    assert!(reused.reused);
+    assert_eq!(reused.instance_id, allocation.instance_id);
+    assert_eq!(physical.lock().unwrap().len(), 1);
+}
+
+#[test]
+#[ignore = "requires destructive dedicated Postgres test database"]
+fn postgres_subagent_takeover_restores_only_original_incarnation_without_parent_dispatch() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    let (_, store, mut db) = setup();
+    let mut parent = run(&store, &mut db, "parent", 1);
+    let physical = Arc::new(Mutex::new(Vec::new()));
+    let original = prepare(&store, &parent, "subagent-shared-execution", &physical).unwrap();
+    let profile = parent.original.environment_profile.digest().unwrap();
+    let child = running_child(&store, "subagent.run:accepted");
+    db.batch_execute(r#"
+        INSERT INTO runtime.subagent_job_bindings VALUES ('subagent.run:accepted','parent','child',true);
+        INSERT INTO public.app_core_sessionevent VALUES('ws_1','sess_1','parent',false,'{"type":"agent_run_completed"}');
+        UPDATE public.app_core_agentrun SET status='completed';
+        UPDATE runtime.runtime_jobs SET lease_owner='new-controller' WHERE job_kind='agent_run.lifecycle';
+        UPDATE public.app_core_sessionenvironment SET controller_epoch=2, controller_lease_owner='new-controller';
+    "#).unwrap();
+    let execution = store
+        .child_execution_id(
+            "parent",
+            &parent.grant.payload.agent_run_authorization_digest,
+        )
+        .unwrap();
+    assert_eq!(execution, "subagent-shared-execution");
+    let reconnect = |run: &Run| {
+        store.reconnect_child_allocation(&run.request(&execution, &profile), |a| {
+            assert_eq!(a.container_id, original.container_id);
+            assert_eq!(a.instance_id, original.instance_id);
+            Ok(())
+        })
+    };
+    assert!(reconnect(&parent).is_err());
+    parent.fence.lease_owner = "new-controller".into();
+    let mut payload = parent.grant.payload.clone();
+    let controller = payload.controller.as_mut().unwrap();
+    controller.controller_epoch = 2;
+    controller.controller_lease_digest = controller_lease_digest("new-controller");
+    parent.grant = sign(payload);
+    let recovered = reconnect(&parent).unwrap();
+    assert!(dispatch(&store, &parent, &recovered, &|| Ok(None), |_| Ok(())).is_err());
+    let delegated = store
+        .hosted_execution_view(
+            "sess_1",
+            "child",
+            RuntimeJobLeaseFence {
+                job_id: child.job_id,
+                job_kind: child.job_kind,
+                lease_owner: child.lease_owner.unwrap(),
+            },
+        )
+        .unwrap();
+    dispatch(&delegated, &parent, &recovered, &|| Ok(None), |_| Ok(())).unwrap();
+    db.batch_execute(
+        "UPDATE runtime.runtime_jobs SET status='succeeded' WHERE job_kind='subagent.run'",
+    )
+    .unwrap();
+    assert!(reconnect(&parent).is_err());
+    assert_eq!(physical.lock().unwrap().len(), 1);
+}

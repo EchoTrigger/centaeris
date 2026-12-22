@@ -572,7 +572,7 @@ impl RuntimeJobStorePort for PostgresRuntimeStore {
     }
 }
 
-fn subagent_job_cancellation_requested(
+pub(super) fn subagent_job_cancellation_requested(
     client: &mut impl GenericClient,
     job_id: &str,
 ) -> Result<bool, String> {

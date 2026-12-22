@@ -511,6 +511,11 @@ enum Resolution {
         schema: String,
         agent_run_start: Box<AgentRunStart>,
     },
+    Draining {
+        schema: String,
+        agent_run_start: Box<AgentRunStart>,
+        personal_library: bool,
+    },
     Terminal {
         schema: String,
         terminal_state: TerminalState,
@@ -532,6 +537,7 @@ fn resolve(
     let resolved: Resolution = platform.post("/internal/agent-run-lifecycle/resolve", json!({"schema":"runtime.agent_run_lifecycle.resolve.v1","jobId":job.job_id,"leaseOwner":owner(job)?,"agentRunId":binding.run,"authorizationDigest":binding.digest,"executionMode":config.mode})).map_err(|error|error.failure())?;
     let schema = match &resolved {
         Resolution::Ready { schema, .. }
+        | Resolution::Draining { schema, .. }
         | Resolution::Terminal { schema, .. }
         | Resolution::Released { schema, .. } => schema,
     };
@@ -574,11 +580,19 @@ fn advance(
     lease: &lease::Lease,
 ) -> Result<Next, Failure> {
     let resolved = resolve(platform, config, job)?;
-    let Resolution::Ready {
-        agent_run_start, ..
-    } = resolved
-    else {
-        return finish(state, platform, config, job, resolved, lease, Lane::Execute);
+    let (agent_run_start, drain) = match resolved {
+        Resolution::Ready {
+            agent_run_start, ..
+        } => (agent_run_start, None),
+        Resolution::Draining {
+            agent_run_start,
+            personal_library,
+            ..
+        } => (
+            agent_run_start,
+            Some(agent_run_execution::ChildDrain { personal_library }),
+        ),
+        terminal => return finish(state, platform, config, job, terminal, lease, Lane::Execute),
     };
     let binding = binding(job)?;
     if agent_run_start.agent_run_id != binding.run
@@ -599,6 +613,20 @@ fn advance(
     let key = env::var("AGENT_RUN_AUTHORIZATION_SIGNING_KEY")
         .map_err(|_| "execution signing key unavailable")?;
     let request = request.validate(key.as_bytes())?;
+    if let Some(drain) = drain {
+        lease.require()?;
+        agent_run_execution::resume_children(state.clone(), request, drain)?;
+        drain_accepted_children(&state.job_store, job, || lease.require())?;
+        return finish(
+            state,
+            platform,
+            config,
+            job,
+            resolve(platform, config, job)?,
+            lease,
+            Lane::Execute,
+        );
+    }
     transition(
         platform,
         binding.run,
@@ -608,7 +636,29 @@ fn advance(
     lease.require()?;
     let outcome = agent_run_execution::step(state.clone(), request)?;
     lease.require()?;
+    let session = job
+        .session_id
+        .as_deref()
+        .ok_or("lifecycle Session missing")?;
+    let children_pending = || {
+        read_while_leased(&|| lease.require(), || {
+            state
+                .job_store
+                .has_unfinished_hosted_children(session, binding.run)
+        })
+    };
     if outcome.disposition == "waiting" {
+        // Live workspace collection on runc must finish before the sealed
+        // answer can commit. Keep the current execution context until then.
+        if outcome.transition_reason == "session_workspace_commit_unavailable"
+            && children_pending()?
+        {
+            drain_accepted_children(&state.job_store, job, || lease.require())?;
+            return Ok(Next::Yield {
+                at: now_ms()?,
+                reason: outcome.transition_reason,
+            });
+        }
         transition(platform, binding.run, "running", &outcome.transition_reason)?;
         return Ok(Next::Yield {
             at: retry_at(&outcome, now_ms()?, config.recheck_ms, deadline),
@@ -616,6 +666,24 @@ fn advance(
         });
     }
     let terminal = outcome.terminal_state.ok_or("terminal state missing")?;
+    // A completed Run is visible immediately. Switching to the cleanup
+    // controller would revoke the live sandbox from its accepted children.
+    let draining = terminal == "completed" && children_pending()?;
+    if config.mode != "perRun" || draining {
+        let projected = transition(
+            platform,
+            binding.run,
+            terminal,
+            "runtime_session_terminal_committed",
+        );
+        if draining {
+            finish_child_drain(projected, || {
+                drain_accepted_children(&state.job_store, job, || lease.require())
+            })?;
+        } else {
+            projected?;
+        }
+    }
     if config.mode == "perRun" {
         let request = FinalizeRequest {
             schema: "runtime.agent_run.finalize.v1".into(),
@@ -630,12 +698,6 @@ fn advance(
             .map_err(cleanup_pending)?;
         Ok(Next::Complete)
     } else {
-        transition(
-            platform,
-            binding.run,
-            terminal,
-            "runtime_session_terminal_committed",
-        )?;
         finish(
             state,
             platform,
@@ -646,6 +708,80 @@ fn advance(
             Lane::Execute,
         )
     }
+}
+
+// A lost HTTP reply may follow a committed transition. Relinquishing the
+// lease would let the next resolve acquire cleanup while children still run.
+fn finish_child_drain(
+    projection: Result<(), Failure>,
+    drain: impl FnOnce() -> Result<(), Failure>,
+) -> Result<(), Failure> {
+    if matches!(
+        projection,
+        Ok(()) | Err(Failure::Rejected { status: 503, .. })
+    ) {
+        drain()?;
+    }
+    projection
+}
+
+// A transient read failure after Core committed the answer must not fail
+// the lifecycle job and surrender the controller to cleanup. The live lease,
+// including shutdown and failed renewals, bounds these read-only retries.
+fn read_while_leased<T>(
+    require_lease: &impl Fn() -> Result<(), Failure>,
+    mut read: impl FnMut() -> Result<T, String>,
+) -> Result<T, Failure> {
+    loop {
+        require_lease()?;
+        if let Ok(value) = read() {
+            return Ok(value);
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+}
+
+pub(crate) fn drain_accepted_children(
+    store: &PostgresRuntimeStore,
+    job: &RuntimeJobRecord,
+    require_lease: impl Fn() -> Result<(), Failure>,
+) -> Result<(), Failure> {
+    let binding = binding(job)?;
+    let session = job
+        .session_id
+        .as_deref()
+        .ok_or("lifecycle Session missing")?;
+    let fence = RuntimeJobLeaseFence {
+        job_id: job.job_id.clone(),
+        job_kind: job.job_kind.clone(),
+        lease_owner: owner(job)?.to_string(),
+    };
+    while read_while_leased(&require_lease, || {
+        store.has_unfinished_hosted_children(session, binding.run)
+    })? {
+        let control = read_while_leased(&require_lease, || {
+            store.agent_run_execution_control_state(
+                binding.run,
+                &job.job_id,
+                &fence.lease_owner,
+                now_ms()?,
+            )
+        })?;
+        if !control.lifecycle_lease_current {
+            return Err(Failure::rejected(409, "agent_run_lifecycle_lease_lost"));
+        }
+        if control.cancellation_requested {
+            break;
+        }
+        // A wake only requests another durable scan. Never re-enter the model.
+        if store
+            .wait_for_owned_runtime_job_wake(&fence, Duration::from_secs(1))
+            .is_err()
+        {
+            std::thread::sleep(Duration::from_millis(250));
+        }
+    }
+    require_lease()
 }
 
 fn terminal_state(state: &str) -> Result<TerminalState, Failure> {
@@ -770,7 +906,7 @@ fn finish(
                     .map_err(|error| cleanup_pending(error.failure()))?;
             }
         }
-        Resolution::Ready { .. } => {
+        Resolution::Ready { .. } | Resolution::Draining { .. } => {
             return Err(Failure::rejected(409, "control_execution_forbidden"));
         }
     }
@@ -895,6 +1031,28 @@ fn cleanup_state(state: &HttpServerState) -> HttpServerState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn lost_completion_response_drains_before_handoff_but_rejection_does_not() {
+        let mut drained = false;
+        let unavailable = Failure::rejected(503, "agent_run_finalize_platform_unavailable");
+        let result = finish_child_drain(Err(unavailable), || {
+            drained = true;
+            Ok(())
+        });
+        assert!(drained);
+        assert!(matches!(result, Err(Failure::Rejected { status: 503, .. })));
+        let lost = Failure::rejected(409, "agent_run_lifecycle_lease_lost");
+        assert!(finish_child_drain(Err(lost), || panic!("lost controller")).is_err());
+    }
+
+    #[test]
+    fn child_drain_retries_unavailable_reads_only_while_leased() {
+        let mut reads = [Err("unavailable".into()), Ok(true)].into_iter();
+        assert!(read_while_leased(&|| Ok(()), || reads.next().unwrap()).unwrap());
+        let lost = || Err(Failure::rejected(409, "agent_run_lifecycle_lease_lost"));
+        assert!(read_while_leased::<()>(&lost, || panic!("stale controller read")).is_err());
+    }
+
     #[test]
     fn deterministic_preservation_errors_are_not_converted_into_transient_waits() {
         let blocked = cleanup_pending(Failure::rejected(422, "workspace_preservation_blocked"));

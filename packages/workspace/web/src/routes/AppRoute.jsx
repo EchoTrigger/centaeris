@@ -709,6 +709,13 @@ export function AppPageContent({ initialSession = null, dockContainer = null, do
     const isCurrent = () => active && requestScopeRef.current.active && !abortController.signal.aborted && presentationScopeRef.current === scope;
     const selectedSessionId = sessionId || null;
     let presentedRunId = null;
+    let connection = 0;
+    let childRevision = "0";
+    function refreshSubagents() {
+      if (isCurrent() && selectedSessionId) {
+        setSubagentsVersion({ sessionId: selectedSessionId, revision: `${connection}:${childRevision}` });
+      }
+    }
     const current = transcriptStore.getListSnapshot();
     if (current.sessionId !== selectedSessionId) {
       clearConversationProjection();
@@ -772,7 +779,8 @@ export function AppPageContent({ initialSession = null, dockContainer = null, do
       onViewRevision: revision => {
         if (!isCurrent()) return;
         setContextVersion({ sessionId: selectedSessionId, revision: revision.contextRevision });
-        setSubagentsVersion({ sessionId: selectedSessionId, revision: revision.subagentsRevision });
+        childRevision = revision.subagentsRevision;
+        refreshSubagents();
       },
       onOperation: detail => { if (isCurrent()) toolOperations.applyPresentationDetail(detail); },
       onCheckpoint: checkpoint => {
@@ -845,6 +853,7 @@ export function AppPageContent({ initialSession = null, dockContainer = null, do
     void streamWorkspacePresentation({
       workspaceId: workspace.id, sessionId: selectedSessionId,
       controller, signal: abortController.signal,
+      onReconnect: () => { connection++; refreshSubagents(); },
     }).catch(errorValue => { if (isCurrent()) handlePresentationFailure(errorValue, selectedSessionId); });
     return () => { active = false; abortController.abort(); controller.dispose(); };
   }, [presentationAllowed, presentationScopeKey, sessionId, workspace.id, operations, transcriptStore, toolOperations, clearConversationProjection, updateActiveTranscriptRun, restorePresentationSnapshot, handlePresentationFailure, recordRunTerminal, sessionViewCache, setSessions, acceptQueuedMessage, reconcileQueuedSupplements]);

@@ -25,6 +25,19 @@ const chatAssets = [
 ];
 const chatRequests: { path: string; body: Record<string, unknown> }[] = [];
 const chatStartedAt = Date.now() - 14_000;
+let failChildRead = fixtureParams.has('child');
+const child = { runtimeJobId: 'followup', callId: 'child-call', childSessionId: 'child-session', parentAgentRunId: 'run',
+  parentTurnId: 'turn', description: 'Check changes', prompt: 'Review again', status: 'queued', createdAtMs: chatStartedAt, updatedAtMs: chatStartedAt };
+let dropChildStream = () => {};
+const childJobs = fixtureParams.has('siblings') ? Array.from({ length: 8 }, (_, index) => ({
+  ...child, runtimeJobId: `job-${index}`, callId: `call-${index}`, childSessionId: `child-${index % 4}`,
+  description: `Check ${index}`, status: index < 5 ? 'succeeded' : 'running',
+})) : [child];
+function childStep(status: 'running' | 'succeeded') {
+  child.status = status;
+  child.updatedAtMs = Date.now();
+  send(chatSession, 'viewRevision', { contextRevision: '0', historyRevision: '0', workRevision: '0', subagentsRevision: status === 'running' ? '1' : '2' });
+}
 const user = { id: chat ? `chat-fixture-${crypto.randomUUID()}` : 'user', email: 'synthetic@example.invalid' };
 if (chat) {
   rememberSentAttachmentRefs(user.id, 'workspace', chatSession, 'run', chatAssets.map(asset => asset.id));
@@ -58,7 +71,18 @@ window.fetch = async (input, options) => {
       streams.set(id, controller);
       if (chat && id === chatSession) {
         heartbeat = window.setInterval(() => controller.enqueue(encoder.encode(': fixture heartbeat\n\n')), 5000);
-        chatStep('thinking');
+        if (fixtureParams.has('siblings')) {
+          dropChildStream = () => {
+            closed = true;
+            clearInterval(heartbeat);
+            streams.delete(id);
+            controller.close();
+          };
+          if (options?.headers && new Headers(options.headers).has('Last-Event-ID')) {
+            for (const job of childJobs) job.status = 'succeeded';
+            childStep('running'); // the same revision is replayed after the silent disconnect
+          } else chatStep('thinking');
+        } else chatStep('thinking');
       }
       options?.signal?.addEventListener('abort', () => {
         if (closed) return;
@@ -113,7 +137,13 @@ window.fetch = async (input, options) => {
   if (url.pathname.endsWith('/assets')) return Response.json({ assets: chat ? chatAssets : [] });
   if (url.pathname.endsWith('/issue-origin')) return Response.json({ origin: null });
   if (chat && url.pathname.endsWith('/citations')) return Response.json({ sessionId: chatSession, bindings: [] });
-  if (chat && url.pathname.endsWith('/subagents')) return Response.json({ schema: 'workspace.session.subagents.v1', sessionId: chatSession, agents: [] });
+  if (chat && url.pathname.endsWith('/subagents')) return Response.json({ schema: 'workspace.session.subagents.v1', sessionId: chatSession, agents: fixtureParams.has('child') ? childJobs : [] });
+  if (chat && fixtureParams.has('child') && url.pathname.endsWith('/subagents/followup')) {
+    if (failChildRead) { failChildRead = false; return Response.json({ error: 'unavailable' }, { status: 503 }); }
+    return Response.json({ schema: 'workspace.session.subagent.v1', sessionId: chatSession, agent: child,
+      messages: child.status === 'succeeded' ? [{ messageId: 'final', role: 'assistant', content: 'No regressions.',
+        createdAtMs: child.updatedAtMs, reasoningContent: null, toolCalls: [], toolCallId: null, toolName: null, resultState: null }] : [] });
+  }
   if (chat && visual && url.pathname.endsWith('/transcript/content') && url.searchParams.get('refId') === 'tool-output:title-read') {
     const byteLength = String(encoder.encode(readOutput).length);
     return Response.json({ schema: 'transcript.content.range.v1', sessionId: chatSession,
@@ -234,9 +264,15 @@ function chatStep(step: 'thinking' | 'reading' | 'writing' | 'answering' | 'done
   if (toolsDone) {
     operation('edit', 'result', 'workspace/decision.md', { added: 1, removed: 1, diffPreview: '- Draft\n+ Decision' });
   }
+  if (fixtureParams.has('child') && step === 'done') {
+    childJobs.forEach((job, index) => {
+      blocks.push(block(`chat-child-${index}`, readSequence + 3 + index, { kind: 'tool', toolName: childJobs.length > 1 && index < 4 ? 'agent' : 'followup_task',
+        callId: job.callId, status: 'completed', summary: job.description, summaryRef: null, outputRef: null }, 'tool_result'));
+    });
+  }
   if (step === 'done') {
     history.replaceState({}, '', chatRoute);
-    blocks.push(block('chat-answer', readSequence + 4, { kind: 'assistantText', content: text('The decision is recorded. The original notes are unchanged.'), status: 'completed' }, 'assistant_message'));
+    blocks.push(block('chat-answer', readSequence + 3 + childJobs.length, { kind: 'assistantText', content: text('The decision is recorded. The original notes are unchanged.'), status: 'completed' }, 'assistant_message'));
   }
   const sourceHighWater = blocks.at(-1)!.orderKey.sourceSequence;
   send(id, 'snapshot', { page: { schema: 'transcript.page.v1', sessionId: id, projectionVersion: 'transcript.projection.v1', projectionGeneration: 'generation',
@@ -247,7 +283,8 @@ function chatStep(step: 'thinking' | 'reading' | 'writing' | 'answering' | 'done
   if (step === 'answering') send(id, 'live', { agentRunId: 'run', live: { messageId: 'chat-answer', turnId: 'turn',
     afterSequence: Number(sourceHighWater), revision: 1, text: 'The decision is recorded.', reasoning: null } });
 }
-Object.assign(window, { sessionNavigationFixture: { requests, failures, mutations, chatRequests, chatStep, pathname: () => router.state.location.pathname, ready: () => streams.has('session-4'),
+Object.assign(window, { sessionNavigationFixture: { requests, failures, mutations, chatRequests, chatStep, childStep, pathname: () => router.state.location.pathname, ready: () => streams.has('session-4'),
+  disconnectChildren: () => dropChildStream(),
   connected: (id: string) => streams.has(id), hydrate, navigate: (id: string) => router.navigate(`/w/workspace/sessions/${id}`),
   trash: () => router.navigate('/w/workspace/settings/archive?view=deleted'),
   library: () => router.navigate('/w/workspace/library'),

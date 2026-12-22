@@ -43,6 +43,33 @@ class ArtifactStorageMigrationTests(TransactionTestCase):
             sizeBytes=3, sha256="sha256:" + "a" * 64, status="staging",
         )
 
+    def test_delegated_tool_upgrade_keeps_parent_identities_and_receipts(self):
+        old = [("app_core", "0082_segment_source_context")]
+        target = [("app_core", "0083_delegated_tool_origins")]
+        with isolated_migration_database(old) as database:
+            alias = database.alias
+            before = MigrationExecutor(database).loader.project_state(old).apps
+            run = self.owner(before, alias)
+            publication = self.publication(before, alias, run)
+            event = before.get_model("app_core", "SessionEvent").objects.using(alias).create(
+                eventId="parent-call", workspace_id=run.workspace_id, session_id=run.session_id,
+                agent_run_id=run.pk, sequence=1, agent_run_sequence=1, createdAtMs=1,
+                projects_to_agent_run_stream=True, payload={"type": "tool_call"})
+            before.get_model("app_core", "MaterialResultSnapshot").objects.using(alias).create(
+                pk="result", call_id=event.pk, payload={"items": []}, sha256=publication.sha256)
+            before.get_model("app_core", "MaterialEvidenceReceipt").objects.using(alias).create(
+                pk="receipt", call_id=event.pk, authorizationDigest=publication.authorizationDigest,
+                responseText="{}", modelProjection={}, evidence=[])
+            MigrationExecutor(database).migrate(target)
+            after = MigrationExecutor(database).loader.project_state(target).apps
+            upgraded = after.get_model("app_core", "ArtifactPublication").objects.using(alias).get(pk=publication.pk)
+            self.assertEqual((upgraded.subagentJobId, upgraded.toolCallId), ("", publication.toolCallId))
+            for name in ("MaterialEvidenceReceipt", "MaterialResultSnapshot"):
+                row = after.get_model("app_core", name).objects.using(alias).get()
+                self.assertEqual((row.call_id, row.child_call_id), (event.pk, None))
+                with self.assertRaises(IntegrityError), transaction.atomic(using=alias):
+                    after.get_model("app_core", name).objects.using(alias).update(call_id=None)
+
     def test_legacy_artifact_or_publication_blocks_upgrade_without_mutating_records(self):
         with isolated_migration_database(self.previous) as database:
             alias = database.alias

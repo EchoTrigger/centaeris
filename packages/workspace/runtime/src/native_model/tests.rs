@@ -212,6 +212,7 @@ async fn hosted_responses_fixture() {
             &material_request,
             &mut |_| {},
             material_client.shared_material_authority(),
+            None,
         )
         .await
         .expect_err(
@@ -234,6 +235,18 @@ async fn hosted_responses_fixture() {
         );
         assert!(!error.retryable);
     };
+
+    let mut unbound = request.clone();
+    unbound.session_id = "child-session".into();
+    let missing_child =
+        client
+            .clone()
+            .for_subagent(crate::api_model_client::SubagentDispatch::new(
+                "subagent.run:missing",
+                &unbound.session_id,
+                "fixture-child-lease",
+            ));
+    assert_no_dispatch(missing_child, unbound).await;
 
     http.post(format!("{api_url}/__native_fixture/rotate"))
         .send()

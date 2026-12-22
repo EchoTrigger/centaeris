@@ -28,11 +28,13 @@ class SessionProjectionConcurrencyTests(TransactionTestCase):
             with self.subTest(projection=project.__name__):
                 locked, release = Event(), Event()
 
-                def paused_events(_run):
+                run_records = session_event._run_records
+
+                def paused_records(_run):
                     locked.set()
                     if not release.wait(10):
                         raise TimeoutError("Projection test release timed out")
-                    return []
+                    return run_records(_run)
 
                 def reader():
                     try:
@@ -40,7 +42,7 @@ class SessionProjectionConcurrencyTests(TransactionTestCase):
                     finally:
                         connections.close_all()
 
-                with patch.object(session_event, "_committed_events", paused_events):
+                with patch.object(session_event, "_run_records", paused_records):
                     with ThreadPoolExecutor(max_workers=1) as workers:
                         pending = workers.submit(reader)
                         try:

@@ -18,7 +18,103 @@ pub(super) enum SubagentPersistenceScope {
     },
 }
 
+impl SubagentPersistenceScope {
+    pub(super) fn pin_execution(
+        &self,
+        tx: &mut Transaction<'_>,
+        session: &str,
+        parent: &str,
+    ) -> Result<(), String> {
+        let Self::Execution {
+            parent_session_id,
+            execution_session_id,
+            fence,
+        } = self
+        else {
+            return Err("subagent projection cannot execute".into());
+        };
+        if parent_session_id != session || fence.job_kind != SUBAGENT_RUN_JOB_KIND {
+            return Err("subagent execution scope rejected".into());
+        }
+        let row = tx
+            .query_opt(
+                "SELECT b.cancel_on_parent_cancel FROM runtime.runtime_jobs j
+             JOIN runtime.subagent_job_bindings b USING (job_id)
+             WHERE j.job_id=$1 AND j.session_id=$2 AND j.job_kind='subagent.run'
+             AND j.status='running' AND j.lease_owner=$3 AND j.lease_purpose='execute'
+             AND b.child_session_id=$4 AND b.parent_agent_run_id=$5 FOR SHARE OF j,b",
+                &[
+                    &fence.job_id,
+                    &session,
+                    &fence.lease_owner,
+                    execution_session_id,
+                    &parent,
+                ],
+            )
+            .map_err(|e| e.to_string())?
+            .ok_or("subagent execution binding rejected")?;
+        // Check the database clock and cancellation markers after taking the lock.
+        let cancelled = super::reliability::subagent_job_cancellation_requested(tx, &fence.job_id)?;
+        let live = tx
+            .query_one(
+                "SELECT lease_expires_at_ms > (EXTRACT(EPOCH FROM clock_timestamp())*1000)::bigint
+             AND NOT ($2 AND EXISTS (SELECT 1 FROM runtime.runtime_events WHERE event_id=$3))
+             FROM runtime.runtime_jobs WHERE job_id=$1",
+                &[
+                    &fence.job_id,
+                    &row.get::<_, bool>(0),
+                    &format!("agent_run_cancel_requested:{parent}"),
+                ],
+            )
+            .map_err(|e| e.to_string())?
+            .get::<_, Option<bool>>(0);
+        if cancelled || live != Some(true) {
+            return Err("subagent execution lease rejected".into());
+        }
+        Ok(())
+    }
+}
+
 impl PostgresRuntimeStore {
+    /// Child turns can share a Session, but each accepted Job has its own
+    /// durable tool receipts even when the executing lease is replaced.
+    pub(crate) fn child_execution_identity(&self) -> Option<(&str, &str)> {
+        match self.subagent_persistence_scope.as_ref()? {
+            SubagentPersistenceScope::Execution {
+                execution_session_id,
+                fence,
+                ..
+            } if fence.job_kind == SUBAGENT_RUN_JOB_KIND => {
+                Some((execution_session_id, &fence.job_id))
+            }
+            _ => None,
+        }
+    }
+
+    /// A hosted child writes its output ticket before the supervisor can
+    /// receive Start. Read the complete ledger, including released tickets,
+    /// under the replacement lease. A missing Host task alone proves nothing.
+    pub(crate) fn child_command_tickets(
+        &self,
+        kind: &str,
+        consumer: &str,
+    ) -> Result<Vec<String>, String> {
+        let (session, job) = self
+            .child_execution_identity()
+            .ok_or("missing child execution")?;
+        self.with_subagent_persistence_transaction(Some(session), |tx| {
+            let rows = tx
+                .query(
+                    "SELECT payload_json FROM runtime.runtime_events
+                 WHERE session_id=$1 AND task_id=$2 AND event_type=$3
+                 AND payload_json::jsonb->>'consumerId'=$4 LIMIT 2",
+                    &[&session, &job, &kind, &consumer],
+                )
+                .map_err(|e| e.to_string())?;
+            Ok(rows.into_iter().map(|row| row.get(0)).collect())
+        })
+    }
+
     /// Keep Core's ordinary writes under the same authority as this delivery.
     /// The view shares connection pools; it does not borrow another Job's lease.
     pub(crate) fn hosted_execution_view(

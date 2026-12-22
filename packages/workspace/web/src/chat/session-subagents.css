@@ -9,7 +9,7 @@
 .sessionSubagentStatus:is(.is-failed,.is-dead_lettered) { color:var(--error); }
 .sessionSubagentStatus.is-cancelled { color:#d9ad71; }
 .sessionSubagentConversation { min-width:0; min-height:0; overflow:auto; overscroll-behavior:contain; padding:24px 20px 40px; }
-.sessionSubagentTaskContext { min-width:0; color:var(--process-text); }
-.sessionSubagentTaskContext summary { cursor:pointer; margin-bottom:8px; }
 @media (prefers-reduced-motion:no-preference) { .sessionSubagentSpinner { animation:session-subagent-spin 1s linear infinite; } }
 @keyframes session-subagent-spin { to { transform:rotate(360deg); } }
+
+.sessionSubagentProgress { white-space: normal; font-variant-numeric: tabular-nums; }

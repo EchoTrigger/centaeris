@@ -190,3 +190,91 @@ test("historical attachment identities and a new Send now stay with their own me
     await rm(resolved, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });
+
+for (const width of [1280, 390]) {
+  test(`a completed parent still shows its followup result at ${width}px`, async () => {
+    const profile = await mkdtemp(join(tmpdir(), "centaeris-followup-"));
+    const server = await createServer({ root: fileURLToPath(new URL("../..", import.meta.url)), server: { port: 0, host: "127.0.0.1" } });
+    try {
+      await server.listen();
+      await runBrowser(`${server.resolvedUrls.local[0]}tests/browser/session-navigation-continuity.html?chat=1&child=1`,
+        { width, reduced: true }, profile, async ({ evaluate, frame, press }) => {
+          await waitFor(() => evaluate(() => window.sessionNavigationFixture?.ready()), "parent");
+          await evaluate(() => sessionNavigationFixture.chatStep("done"));
+          await waitFor(() => evaluate(() => document.body.innerText.includes("The original notes are unchanged.")), "parent answer");
+          await waitFor(() => evaluate(() => [...document.querySelectorAll('button[aria-expanded="false"]')].some(button => button.innerText.includes("1 agent · 1 queued"))), "collapsed child status");
+          await evaluate(() => [...document.querySelectorAll("button[aria-expanded]")].find(button => button.innerText.includes("1 agent · 1 queued")).focus());
+          await press("Enter");
+          await waitFor(() => evaluate(() => document.querySelector('[aria-label="Agent Check changes: Queued"]') !== null), "queued followup");
+          await evaluate(() => document.querySelector('[aria-label="Agent Check changes: Queued"]').focus());
+          await press("Enter");
+          await waitFor(() => evaluate(() => document.querySelector('[role="tabpanel"] [role="alert"] button') !== null), "failed detail read");
+          await evaluate(() => document.querySelector('[role="tabpanel"] [role="alert"] button').focus());
+          await press("Enter");
+          await waitFor(() => evaluate(() => !document.querySelector('[role="tabpanel"] [role="alert"]') &&
+            document.querySelector('[role="tabpanel"] [aria-busy="false"]')?.innerText.includes("Queued")), "retried preview");
+          await evaluate(() => sessionNavigationFixture.childStep("running"));
+          await waitFor(() => evaluate(() => document.querySelector('[role="tabpanel"]')?.innerText.includes("Running")), "running preview");
+          await evaluate(() => {
+            sessionNavigationFixture.childStep("succeeded");
+            sessionNavigationFixture.childStep("succeeded");
+          });
+          await waitFor(() => evaluate(() => document.querySelector('[role="tabpanel"]')?.innerText.includes("No regressions.")), "terminal answer");
+          await frame();
+          assert.deepEqual(await evaluate(() => {
+            const panel = document.querySelector('[role="tabpanel"]');
+            const bounds = panel.getBoundingClientRect();
+            return { answered: panel.innerText.split("No regressions.").length - 1,
+              fits: bounds.left >= 0 && bounds.right <= innerWidth && panel.scrollWidth <= panel.clientWidth,
+              finished: document.querySelectorAll('[aria-label="Agent Check changes: Completed"]').length,
+              failures: sessionNavigationFixture.failures };
+          }), { answered: 1, fits: true, finished: 1, failures: [] });
+        });
+    } finally {
+      await server.close();
+      const actual = await realpath(profile);
+      assert.equal(dirname(actual).toLowerCase(), (await realpath(tmpdir())).toLowerCase());
+      assert.ok(basename(actual).startsWith("centaeris-followup-"));
+      await rm(actual, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    }
+  });
+}
+
+for (const [width, language] of [[1280, "en"], [390, "zh-CN"]]) {
+  test(`collapsed agent summary follows all eight jobs through same-revision SSE reconnect at ${width}px`, async () => {
+    const profile = await mkdtemp(join(tmpdir(), "centaeris-child-summary-"));
+    const server = await createServer({ root: fileURLToPath(new URL("../..", import.meta.url)), server: { port: 0, host: "127.0.0.1" } });
+    try {
+      await server.listen();
+      const url = `${server.resolvedUrls.local[0]}tests/browser/session-navigation-continuity.html?chat=1&child=1&siblings=1&language=${language}`;
+      await runBrowser(url, { width, reduced: true }, profile, async ({ evaluate, press }) => {
+        await waitFor(() => evaluate(() => window.sessionNavigationFixture?.ready()), "parent");
+        await evaluate(() => {
+          sessionNavigationFixture.chatStep("done");
+          sessionNavigationFixture.childStep("running");
+        });
+        await waitFor(() => evaluate(() => document.body.innerText.includes("5/8")), "collapsed followup progress");
+        const summary = await evaluate(() => [...document.querySelectorAll('button[aria-expanded="false"]')]
+          .find(button => button.innerText.includes("5/8"))?.innerText);
+        assert.ok(summary.includes(language === "en" ? "4 agents · 5/8 tasks completed" : "4 个子 Agent · 5/8 个任务已完成"), summary);
+        await evaluate(() => sessionNavigationFixture.disconnectChildren());
+        await waitFor(() => evaluate(() => document.body.innerText.includes("8/8")), "silent reconnect");
+        assert.deepEqual(await evaluate(() => {
+          const summaries = [...document.querySelectorAll('button[aria-expanded="false"]')].filter(button => button.innerText.includes("8/8"));
+          const button = summaries[0];
+          button.focus();
+          return { count: summaries.length, fits: button.scrollWidth <= button.clientWidth && button.getBoundingClientRect().right <= innerWidth,
+            failures: sessionNavigationFixture.failures };
+        }), { count: 1, fits: true, failures: [] });
+        await press("Enter");
+        await waitFor(() => evaluate(() => document.querySelectorAll('button[aria-label^="Agent Check "]').length === 8), "all distinct jobs");
+      });
+    } finally {
+      await server.close();
+      const actual = await realpath(profile);
+      assert.equal(dirname(actual).toLowerCase(), (await realpath(tmpdir())).toLowerCase());
+      assert.ok(basename(actual).startsWith("centaeris-child-summary-"));
+      await rm(actual, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    }
+  });
+}

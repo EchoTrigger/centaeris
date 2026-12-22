@@ -17,7 +17,18 @@ struct Probe {
     release: Notify,
 }
 
-async fn credential(State(probe): State<Arc<Probe>>) -> impl IntoResponse {
+async fn credential(State(probe): State<Arc<Probe>>, body: Bytes) -> impl IntoResponse {
+    let request: Value = serde_json::from_slice(&body).unwrap();
+    let access_token = match (
+        request.get("subagentJobId"),
+        request.get("subagentLeaseOwner"),
+    ) {
+        (Some(job), Some(lease)) => {
+            format!("{}-{}", job.as_str().unwrap(), lease.as_str().unwrap())
+        }
+        (None, None) => "scoped".to_string(),
+        _ => panic!("partial child identity"),
+    };
     probe.credentials.fetch_add(1, SeqCst);
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -25,7 +36,7 @@ async fn credential(State(probe): State<Arc<Probe>>) -> impl IntoResponse {
         .as_secs();
     (
         [(CATALOG_HEADER, format!("sha256:{}", "a".repeat(64)))],
-        json!({"schema":"workspace.mcp.credential.result.v1", "accessToken":"scoped",
+        json!({"schema":"workspace.mcp.credential.result.v1", "accessToken":access_token,
                "expiresAt":now + 120})
         .to_string(),
     )
@@ -62,6 +73,11 @@ async fn rpc(State(probe): State<Arc<Probe>>, headers: HeaderMap, body: Bytes) -
         }
         "tools/call" => {
             let id = headers["x-workspace-tool-call-id"].to_str().unwrap();
+            let token = match id {
+                "delegated" => "Bearer job-a-lease-a",
+                _ => "Bearer scoped",
+            };
+            assert_eq!(headers["authorization"], token);
             let active = probe.active.fetch_add(1, SeqCst) + 1;
             probe.peak.fetch_max(active, SeqCst);
             if id == "held" {
@@ -119,6 +135,26 @@ fn request(provider: &PlatformMaterialsProvider, id: &str) -> DynamicToolProvide
         args_json: json!({"query":format!("find-{id}")}).to_string(),
         cancellation_probe: None,
     }
+}
+
+#[test]
+fn child_and_parent_use_distinct_credentials_on_the_same_connection() {
+    let host = Arc::new(crate::docker_execution_host::material_delivery_test_host());
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let (provider, probe, server) = fixture().await;
+        let child = provider.for_child(
+            host.clone(),
+            &crate::api_model_client::SubagentDispatch::new("job-a", "branch-a", "lease-a"),
+        );
+        child.execute(request(&child, "delegated")).await.unwrap();
+        provider
+            .execute(request(&provider, "parent"))
+            .await
+            .unwrap();
+        assert_eq!(probe.initialized.load(SeqCst), 1);
+        assert_eq!(probe.credentials.load(SeqCst), 3);
+        server.abort();
+    });
 }
 
 #[tokio::test]

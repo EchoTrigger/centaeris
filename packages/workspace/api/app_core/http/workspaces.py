@@ -2151,17 +2151,28 @@ def _decode_transcript_range(encoded: bytes, offset: int) -> tuple[str, int]:
 
 
 def _session_for_update(user, session_id: str, *, lock: bool):
-    query = Session.objects
+    query = Session.objects.filter(
+        id=session_id,
+        owner=user,
+        purpose="interactive",
+        status="active",
+        archivedAt__isnull=True,
+    )
     if lock:
-        query = query.select_for_update()
+        # Runtime pins Workspace and membership before Session. Locking both
+        # sides of a Session/Workspace join can invert that order during /read.
+        workspace_id = query.values_list("workspace_id", flat=True).first()
+        if workspace_id is None:
+            return None
+        membership = shared_submission_membership_for(user, workspace_id)
+        if membership is None:
+            return None
+        session = query.select_for_update(of=("self",)).filter(workspace_id=workspace_id).first()
+        if session is not None:
+            session.workspace = membership.workspace
+        return session
     try:
-        session = query.select_related("workspace").get(
-            id=session_id,
-            owner=user,
-            purpose="interactive",
-            status="active",
-            archivedAt__isnull=True,
-        )
+        session = query.select_related("workspace").get()
     except Session.DoesNotExist:
         return None
     return session if workspace_membership_for(user, session.workspace_id) else None

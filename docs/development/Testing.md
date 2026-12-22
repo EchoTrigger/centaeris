@@ -13,6 +13,41 @@ the assembly and validation helper; container builds copy the same license
 texts and scope statement. A public release still requires the complete release
 gate and inspection of its final artifacts.
 
+## Hosted subagent regression
+
+Run the Runtime PostgreSQL gate with the filter
+`postgres_subagent_` on an isolated test database. It checks
+child leases, scheduling order, result projection, terminal outbox entries and
+reuse of a simulated resident allocation. The SQLite concurrency test uses
+a barrier to detect serialization. Neither test calls a provider.
+
+Run the Django suites `app_core.test_child_takeover` and
+`app_core.test_delegated_tools`. Verify that two children can use the same
+tool call ID. Replace the lease during a write and check that the old worker
+cannot publish the result. A retry under the current lease must reuse the
+original publication. Check the material receipt against the child's call.
+
+For live acceptance, use four children in a single Session with three slots.
+Keep three children active while the fourth waits. Send each one a follow-up
+before the parent answers. Release one child and observe the fourth start
+while the other two remain active. Check all eight distinct job IDs, their
+terminal results and each child's follow-up order. Confirm that the parent
+has already committed its final answer before the last child finishes.
+
+Use a fresh marker file in the shared working directory. Verify that a child
+can read another child's update, that all jobs use the same sandbox instance
+and container, and that the next turn can read the marker after release.
+Disconnect and reconnect the original chat during execution. Check that the
+results arrive once without another parent model call. Separately verify that
+cancellation, membership revocation and lease replacement stop new dispatch.
+
+Repeat with a worker restart after the parent answer and before the last
+child finishes. Observe the replacement lease, unchanged sandbox identity,
+and one terminal event per job. Fail the last status request once. Verify
+that the collapsed summary recovers after reconnect and counts each job once.
+Keep fixture results separate from live runs. Do not edit job states or
+parent events to satisfy the live checks.
+
 ## Test quality
 
 Reuse existing behavioral coverage before adding tests. Add a focused regression

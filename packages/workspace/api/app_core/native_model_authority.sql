@@ -1,6 +1,7 @@
 WITH requested AS (
     SELECT $1::text AS run_id, $2::text AS authorization_ref, $3::text AS authorization_digest,
-           $4::text AS lease_owner, $5::text AS provider_id
+           $4::text AS lease_owner, $5::text AS provider_id,
+           $6::text AS child_job_id, $7::text AS child_lease_owner
 )
 SELECT jsonb_build_object(
     'agentRunId', run.id,
@@ -47,15 +48,10 @@ JOIN public.app_core_modelprovider AS provider
  AND provider.template_id IS DISTINCT FROM 'opencode_zen_go'
  AND provider.template_id IS DISTINCT FROM 'command_code_goat'
 JOIN public.app_core_providercredential AS credential ON credential.provider_id = provider.id
-JOIN runtime.runtime_jobs AS job
-  ON job.job_id = 'agent_run.lifecycle:' || run.id
- AND job.job_kind = 'agent_run.lifecycle' AND job.lease_purpose = 'execute' AND job.status = 'running'
- AND job.lease_owner = requested.lease_owner AND job.session_id = session.id
- AND job.idempotency_key = job.job_id || ':' || grant_row.digest
- AND job.payload_ref = 'record:agent_run:' || run.id
- AND job.lease_expires_at_ms > (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::bigint
-WHERE run.status IN ('queued', 'running') AND run."preAdmissionCancelledAt" IS NULL
-  AND model."resolvedApi" = 'openai-responses'
+JOIN LATERAL (
+    /* model_execution_authority */
+) job ON job.lease_owner = requested.lease_owner
+WHERE model."resolvedApi" = 'openai-responses'
   AND grant_row.payload->>'schema' = 'workspace.agent_run_authorization.v2'
   AND grant_row.payload->>'id' = grant_row.id
   AND grant_row.payload->>'agentRunId' = run.id
@@ -68,16 +64,3 @@ WHERE run.status IN ('queued', 'running') AND run."preAdmissionCancelledAt" IS N
   AND grant_row.payload->'environmentProfile' = environment.environment_profile
   AND grant_row.payload->>'environmentProfileDigest' = environment.environment_profile_digest
   AND grant_row.payload->'environmentProfile'->>'network' = environment.network
-  AND NOT EXISTS (
-      SELECT 1 FROM runtime.runtime_events AS control_fact
-      WHERE (control_fact.event_id, control_fact.event_type) IN (
-          ('agent_run_cancel_requested:' || run.id, 'runtime.agent_run.cancel_requested.v1'),
-          ('agent_run_pre_admission_failure:' || run.id, 'runtime.agent_run.pre_admission_failure.v1')
-      )
-  )
-  AND NOT EXISTS (
-      SELECT 1 FROM public.app_core_sessionevent AS terminal
-      WHERE terminal.workspace_id = workspace.id AND terminal.session_id = session.id
-        AND terminal.agent_run_id = run.id AND NOT terminal.session_level
-        AND terminal.payload->>'type' IN ('agent_run_completed', 'agent_run_failed', 'agent_run_interrupted')
-  )

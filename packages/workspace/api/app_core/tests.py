@@ -110,7 +110,7 @@ from .agent_run_authorization_factory import (
     create_agent_run_authorization as create_agent_run_authorization_with_image,
 )
 from .runtime_client import TranscriptRuntimeError
-from .testing import fenced_start_fixture, leased_lifecycle_job_fixture
+from .testing import fenced_start_fixture, leased_lifecycle_job_fixture, leased_model_execution_fixture
 from .session_event import (
     project_committed_agent_run,
     rebuild_agent_run_citation_projection,
@@ -2408,8 +2408,7 @@ class ApiVerticalSliceTests(TransactionTestCase):
             prompt="hello",
         )
         authorization = create_agent_run_authorization(agent_run)
-        from app_core.testing import leased_lifecycle_job_fixture
-        leased_lifecycle_job_fixture(self, agent_run)
+        leased_model_execution_fixture(self, agent_run)
 
         unauthorized = self.client.post(
             "/internal/model-runs",
@@ -2482,8 +2481,7 @@ class ApiVerticalSliceTests(TransactionTestCase):
             prompt="hello",
         )
         authorization = create_agent_run_authorization(agent_run)
-        from app_core.testing import leased_lifecycle_job_fixture
-        leased_lifecycle_job_fixture(self, agent_run)
+        leased_model_execution_fixture(self, agent_run)
         body = {
             "schema": MODEL_RUN_SCHEMA,
             "agentRunId": agent_run.id,
@@ -2531,8 +2529,7 @@ class ApiVerticalSliceTests(TransactionTestCase):
             prompt="hello",
         )
         authorization = create_agent_run_authorization(agent_run)
-        from app_core.testing import leased_lifecycle_job_fixture
-        leased_lifecycle_job_fixture(self, agent_run)
+        leased_model_execution_fixture(self, agent_run)
 
         response = self.client.post(
             "/internal/model-runs",
@@ -2573,8 +2570,7 @@ class ApiVerticalSliceTests(TransactionTestCase):
             prompt="hello",
         )
         authorization = create_agent_run_authorization(agent_run)
-        from app_core.testing import leased_lifecycle_job_fixture
-        leased_lifecycle_job_fixture(self, agent_run)
+        leased_model_execution_fixture(self, agent_run)
 
         response = self.client.post(
             "/internal/model-runs",
@@ -2633,8 +2629,7 @@ class ApiVerticalSliceTests(TransactionTestCase):
             prompt="hello",
         )
         authorization = create_agent_run_authorization(agent_run)
-        from app_core.testing import leased_lifecycle_job_fixture
-        leased_lifecycle_job_fixture(self, agent_run)
+        leased_model_execution_fixture(self, agent_run)
         response = self.client.post(
             "/internal/model-runs",
             data=json.dumps(
@@ -2678,8 +2673,7 @@ class ApiVerticalSliceTests(TransactionTestCase):
             prompt="strict",
         )
         authorization = create_agent_run_authorization(agent_run)
-        from app_core.testing import leased_lifecycle_job_fixture
-        leased_lifecycle_job_fixture(self, agent_run)
+        leased_model_execution_fixture(self, agent_run)
 
         def submit(preparedPrompt: dict, **extraFields):
             return self.client.post(
@@ -5157,8 +5151,7 @@ class ModelAdminAcceptanceTests(ModelAdminFixture, TestCase):
             prompt="hello",
         )
         authorization = create_agent_run_authorization(agent_run)
-        from app_core.testing import leased_lifecycle_job_fixture
-        leased_lifecycle_job_fixture(self, agent_run)
+        leased_model_execution_fixture(self, agent_run)
         model.enabled = False
         model.save()
         response = self.client.post(

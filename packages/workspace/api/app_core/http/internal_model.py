@@ -15,6 +15,9 @@ from django.db import connection
 from ninja import Router
 
 from app_core.api_memory import bind_agent_run
+from app_core.delegated_execution import (
+    EXECUTION_AUTHORITY, current_execution_lease, parse_child, valid_execution_lease_owner,
+)
 from app_core.credentials import CredentialDecryptionError, decrypt_credential_secret
 from app_core.model_adapter import (
     ModelProviderError,
@@ -43,7 +46,7 @@ from app_core.runtime_contract import (
     require_opaque_ref,
     validate_agent_run_authorization_payload,
 )
-from app_core.runtime_client import _validate_agent_run_binding, agent_run_lifecycle_job_id, has_execution_lease
+from app_core.runtime_client import _validate_agent_run_binding, agent_run_lifecycle_job_id
 from app_core.shared_source_scope import (
     render_shared_material_message, shared_material_context,
     shared_material_context_digest, shared_source_ids_for_run,
@@ -60,28 +63,13 @@ SHARED_MATERIAL_CONTEXT_AUTHORITY_DENIED = "shared_material_context_authority_de
 NATIVE_MODEL_GRANT_FIELDS = (
     "agentRunId", "authorizationRef", "authorizationDigest", "leaseOwner", "providerId",
 )
+_SQL_ROOT = Path(__file__).resolve().parents[1]
 NATIVE_MODEL_AUTHORITY_SQL = re.sub(
-    r"\$[1-5]", "%s",
-    Path(__file__).resolve().parents[1].joinpath("native_model_authority.sql").read_text(encoding="utf-8"),
+    r"\$[1-7]", "%s",
+    (_SQL_ROOT / "native_model_authority.sql").read_text(encoding="utf-8").replace(
+        "/* model_execution_authority */", EXECUTION_AUTHORITY,
+    ),
 )
-
-
-def _valid_execution_lease_owner(owner):
-    return (isinstance(owner, str) and 16 <= len(owner.encode("utf-8")) <= 160
-            and not any(ord(char) < 32 or 127 <= ord(char) < 160 for char in owner))
-
-
-def _active_model_execution_lease(run, digest, lease_owner):
-    job_id = agent_run_lifecycle_job_id(run.pk)
-    with connection.cursor() as cursor:
-        cursor.execute(
-            "SELECT 1 FROM runtime.runtime_jobs WHERE job_id=%s AND job_kind='agent_run.lifecycle' "
-            "AND lease_purpose='execute' AND status='running' AND lease_owner=%s "
-            "AND session_id=%s AND idempotency_key=%s AND payload_ref=%s "
-            "AND lease_expires_at_ms>(EXTRACT(EPOCH FROM clock_timestamp())*1000)::bigint",
-            [job_id, lease_owner, run.session_id, f"{job_id}:{digest}", f"record:agent_run:{run.pk}"],
-        )
-        return cursor.fetchone() is not None
 
 
 @router.post(
@@ -104,7 +92,7 @@ def validate_shared_material_context(request):
         require_opaque_ref("authorizationRef", body["authorizationRef"])
         require_sha256("authorizationDigest", body["authorizationDigest"])
         require_sha256("contextDigest", body["contextDigest"])
-        if not _valid_execution_lease_owner(body["leaseOwner"]):
+        if not valid_execution_lease_owner(body["leaseOwner"]):
             raise ValueError("shared_material_context_lease_owner_invalid")
     except ValueError:
         return JsonResponse({"error": "shared_material_context_request_invalid"}, status=400)
@@ -154,19 +142,7 @@ def _shared_material_context_is_authorized(
         }
         if expected not in messages:
             return False
-    return _active_model_execution_lease(run, authorization.digest, lease_owner)
-
-
-def _shared_material_dispatch(model_run, binding):
-    @model_database_operation
-    def authorize():
-        if not _shared_material_context_is_authorized(
-            model_run["agentRunId"], model_run["authorizationRef"], model_run["authorizationDigest"],
-            binding["leaseOwner"], binding["contextDigest"],
-            messages=model_run["preparedPrompt"]["messages"],
-        ):
-            raise ModelProviderError(SHARED_MATERIAL_CONTEXT_AUTHORITY_DENIED)
-    return authorize
+    return current_execution_lease(run, authorization.digest) == lease_owner
 
 
 def _stable_session_event_id(kind, components):
@@ -189,21 +165,31 @@ def _observation_record_digest(sequence, wire, observations):
     return "sha256:" + hashlib.sha256(b"centaeris.model_observation_record.v1\0" + encoded).hexdigest()
 
 
-def _active_subagent_dispatch(run, job_id):
-    if not isinstance(job_id, str) or not 1 <= len(job_id) <= 160:
-        return False
-    with connection.cursor() as cursor:
-        cursor.execute(
-            "SELECT 1 FROM runtime.runtime_jobs job "
-            "JOIN runtime.external_context_objects packet ON packet.object_id=job.payload_ref "
-            "WHERE job.job_id=%s AND job.session_id=%s AND job.job_kind='subagent.run' "
-            "AND job.status='running' AND job.lease_purpose='execute' "
-            "AND job.lease_expires_at_ms>(EXTRACT(EPOCH FROM clock_timestamp())*1000)::bigint "
-            "AND COALESCE(packet.content::jsonb->'workPacket',packet.content::jsonb)"
-            "#>>'{run_context,parentAgentRef,agentRunId}'=%s",
-            [job_id, run.session_id, run.pk],
-        )
-        return cursor.fetchone() is not None
+def _model_dispatch(body, binding, lease_owner):
+    @model_database_operation
+    def authorize():
+        if binding:
+            if not _shared_material_context_is_authorized(
+                body["agentRunId"], body["authorizationRef"], body["authorizationDigest"],
+                binding["leaseOwner"], binding["contextDigest"],
+                messages=body["preparedPrompt"]["messages"],
+            ):
+                raise ModelProviderError(SHARED_MATERIAL_CONTEXT_AUTHORITY_DENIED)
+            return
+        authorization = AgentRunAuthorization.objects.select_related(
+            "agent_run__session", "agent_run__environment",
+        ).filter(id=body["authorizationRef"], agent_run_id=body["agentRunId"],
+                 digest=body["authorizationDigest"]).first()
+        if authorization is None:
+            raise ModelProviderError("model_dispatch_authority_denied")
+        run = authorization.agent_run
+        try:
+            _validate_agent_run_binding(run)
+        except (RuntimeError, ValueError) as error:
+            raise ModelProviderError("model_dispatch_authority_denied") from error
+        if not current_execution_lease(run, authorization.digest, body.get("subagentJobId"), lease_owner):
+            raise ModelProviderError("model_dispatch_authority_denied")
+    return authorize
 
 
 def _valid_shared_material_binding(run, body, messages):
@@ -213,8 +199,7 @@ def _valid_shared_material_binding(run, body, messages):
     expected = [message for message in messages if isinstance(message, dict)
                 and message.get("messageId") == material_id]
     if "subagentJobId" in body:
-        return (not expected and "requestId" not in body and "sharedMaterialContext" not in body
-                and (not selected_sources or _active_subagent_dispatch(run, body["subagentJobId"])))
+        return not expected and "requestId" not in body and "sharedMaterialContext" not in body
     if "requestId" not in body:
         return not selected_sources and not expected and "sharedMaterialContext" not in body
     if not isinstance(request_id, str) or not 1 <= len(request_id) <= 160:
@@ -274,7 +259,7 @@ def _valid_shared_material_binding(run, body, messages):
         return False
     try:
         require_sha256("contextDigest", binding["contextDigest"])
-        return _valid_execution_lease_owner(binding["leaseOwner"])
+        return valid_execution_lease_owner(binding["leaseOwner"])
     except ValueError:
         return False
 
@@ -292,7 +277,7 @@ def _native_model_grant_request(raw_body):
         if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}", value):
             raise ValueError("native_model_grant_identity_invalid")
     require_sha256("authorizationDigest", body["authorizationDigest"])
-    if not _valid_execution_lease_owner(body["leaseOwner"]):
+    if not valid_execution_lease_owner(body["leaseOwner"]):
         raise ValueError("native_model_grant_lease_owner_invalid")
     proof = body["proof"]
     if not isinstance(proof, str) or not re.fullmatch(r"hmac-sha256:[0-9a-f]{64}", proof):
@@ -360,11 +345,11 @@ def _resolve_native_model_grant(values, proof):
         and provider.template_id not in ("opencode_zen_go", "command_code_goat")
     )
     if not selected:
-        if _active_model_execution_lease(run, digest, lease_owner):
+        if current_execution_lease(run, digest) == lease_owner:
             return HttpResponse(status=204)
         return JsonResponse(denied, status=409)
     with connection.cursor() as cursor:
-        cursor.execute(NATIVE_MODEL_AUTHORITY_SQL, values)
+        cursor.execute(NATIVE_MODEL_AUTHORITY_SQL, (*values, None, None))
         row = cursor.fetchone()
     if row is None:
         return JsonResponse(denied, status=409)
@@ -481,7 +466,8 @@ async def model_runs(request):
     agent_run_id = str(body["agentRunId"])
     bind_agent_run(agent_run_id)
     binding = body.pop("sharedMaterialContext", None)
-    dispatch = {"before_dispatch": _shared_material_dispatch(body, binding)} if binding else {}
+    lease_owner = body.pop("subagentLeaseOwner", None)
+    dispatch = {"before_dispatch": _model_dispatch(body, binding, lease_owner)}
     if request.headers.get("Accept") == "text/event-stream":
         response = OwnedAsyncStreamingHttpResponse(
             _model_stream_response(stream_model_async(agent_run_id, model_config_ref, body, **dispatch)),
@@ -545,6 +531,7 @@ def _validate_model_run(body):
         "sharedMaterialContext",
         "requestId",
         "subagentJobId",
+        "subagentLeaseOwner",
     }
     unexpected_model_run_fields = sorted(set(body) - allowed_model_run_fields)
     if unexpected_model_run_fields:
@@ -555,6 +542,10 @@ def _validate_model_run(body):
             },
             status=400,
         )
+    try:
+        child = parse_child(body)
+    except ValueError:
+        return JsonResponse({"error": "subagent_dispatch_fields_invalid"}, status=400)
     authorization_ref = str(body.get("authorizationRef", "")).strip()
     expected_authorization_digest = str(body.get("authorizationDigest", "")).strip()
     if not authorization_ref:
@@ -601,7 +592,7 @@ def _validate_model_run(body):
     from app_core.workspace_resources import models_for_workspace
     if not models_for_workspace(run.workspace_id).filter(pk=run.modelConfig_id).exists():
         return JsonResponse({"error":"model_workspace_rejected"},status=409)
-    if not has_execution_lease(run, authorization.digest):
+    if not current_execution_lease(run, authorization.digest, child.job_id if child else None, child.lease_owner if child else None):
         return JsonResponse({"error": "model_execution_lease_required"}, status=409)
     max_output_tokens = body.get("maxOutputTokens")
     if (

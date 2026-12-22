@@ -2211,17 +2211,23 @@ fn subagent_resource_claim_from_packet(
         .or_else(|| packet.parent_checkpoint_id.clone())
         .or_else(|| job.session_id.clone())
         .unwrap_or_else(|| job.job_id.clone());
-    let has_unsafe_tool = packet
-        .delegated_tool_contracts
-        .iter()
-        .any(|contract| !contract.concurrency_safe);
-    let access_mode = if matches!(packet.context_mode, ContextTransferMode::Move)
-        || !packet.writable_path_prefixes.is_empty()
-        || has_unsafe_tool
-    {
-        SubagentResourceAccessMode::Exclusive
-    } else {
-        SubagentResourceAccessMode::Shared
+    // Borrowed workers share the parent Session's tool coordinator. A grant
+    // to run a serial tool only consumes its permit during the invocation.
+    let access_mode = match packet.context_mode {
+        ContextTransferMode::Borrow => SubagentResourceAccessMode::Shared,
+        ContextTransferMode::Move => SubagentResourceAccessMode::Exclusive,
+        ContextTransferMode::Snapshot => {
+            if packet.writable_path_prefixes.is_empty()
+                && packet
+                    .delegated_tool_contracts
+                    .iter()
+                    .all(|tool| tool.concurrency_safe)
+            {
+                SubagentResourceAccessMode::Shared
+            } else {
+                SubagentResourceAccessMode::Exclusive
+            }
+        }
     };
     SubagentResourceClaim {
         resource_key,

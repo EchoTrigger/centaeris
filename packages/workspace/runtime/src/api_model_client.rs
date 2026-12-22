@@ -88,7 +88,32 @@ pub struct ApiModelClient {
     native: Option<NativeResponsesClient>,
     shared_material_context: Option<SharedMaterialDispatch>,
     root_session_id: Option<String>,
-    subagent: Option<(String, String)>,
+    subagent: Option<SubagentDispatch>,
+}
+
+#[derive(Clone, Serialize)]
+pub(crate) struct SubagentDispatch {
+    #[serde(rename = "subagentJobId")]
+    pub(crate) job_id: String,
+    #[serde(skip)]
+    session_id: String,
+    #[serde(rename = "subagentLeaseOwner")]
+    pub(crate) lease_owner: String,
+}
+
+impl SubagentDispatch {
+    pub(crate) fn new(job_id: &str, session_id: &str, lease_owner: &str) -> Self {
+        Self {
+            job_id: job_id.to_owned(),
+            session_id: session_id.to_owned(),
+            lease_owner: lease_owner.to_owned(),
+        }
+    }
+
+    pub(crate) fn bind_request(&self, body: &mut serde_json::Value) {
+        body["subagentJobId"] = self.job_id.as_str().into();
+        body["subagentLeaseOwner"] = self.lease_owner.as_str().into();
+    }
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -136,9 +161,27 @@ impl SharedMaterialCheck<'_> {
 }
 
 pub(crate) fn shared_material_context_denied(provider_attempts: u32) -> ModelClientError {
+    dispatch_denied(SHARED_MATERIAL_CONTEXT_AUTHORITY_DENIED, provider_attempts)
+}
+
+fn is_lease_denial(body: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(body)
+        .is_ok_and(|value| value == serde_json::json!({"error": "model_execution_lease_required"}))
+}
+
+fn is_dispatch_denial(reason: &str) -> bool {
+    matches!(
+        reason,
+        SHARED_MATERIAL_CONTEXT_AUTHORITY_DENIED
+            | "model_dispatch_authority_denied"
+            | "native_model_authority_denied"
+    )
+}
+
+fn dispatch_denied(reason: &str, provider_attempts: u32) -> ModelClientError {
     let failure = HostedModelFailure {
         schema: "hosted.model.failure.v1".into(),
-        reason_type: SHARED_MATERIAL_CONTEXT_AUTHORITY_DENIED.into(),
+        reason_type: reason.into(),
         provider_message: None,
         http_status: None,
         provider_attempts,
@@ -214,9 +257,9 @@ impl ApiModelClient {
         self
     }
 
-    pub(crate) fn for_subagent(mut self, job_id: &str, session_id: &str) -> Self {
+    pub(crate) fn for_subagent(mut self, child: SubagentDispatch) -> Self {
         self.shared_material_context = None;
-        self.subagent = Some((job_id.to_owned(), session_id.to_owned()));
+        self.subagent = Some(child);
         self
     }
 
@@ -225,6 +268,13 @@ impl ApiModelClient {
         request: &ModelClientRequest,
         witness: Option<&ModelDispatchWitness>,
     ) -> Result<Option<SharedMaterialCheck<'_>>, ModelClientError> {
+        if self
+            .subagent
+            .as_ref()
+            .is_some_and(|child| child.session_id != request.session_id)
+        {
+            return Err(dispatch_denied("model_dispatch_authority_denied", 0));
+        }
         let Some(session_id) = &self.root_session_id else {
             return Ok(None);
         };
@@ -234,8 +284,8 @@ impl ApiModelClient {
             .messages
             .iter()
             .find(|message| message.message_id == selected_id);
-        if let Some((_, child_session_id)) = &self.subagent {
-            if child_session_id == &request.session_id && actual.is_none() {
+        if self.subagent.is_some() {
+            if actual.is_none() {
                 return Ok(None);
             }
             return Err(shared_material_context_denied(0));
@@ -340,7 +390,11 @@ impl ApiModelClient {
             prepared_prompt: &request.prepared_prompt,
             shared_material_context: dispatch.map(|binding| binding.dispatch),
             request_id: self.root_request_id(witness),
-            subagent_job_id: self.subagent.as_ref().map(|(job, _)| job.as_str()),
+            subagent_job_id: self.subagent.as_ref().map(|child| child.job_id.as_str()),
+            subagent_lease_owner: self
+                .subagent
+                .as_ref()
+                .map(|child| child.lease_owner.as_str()),
         })
     }
 
@@ -393,6 +447,9 @@ impl ApiModelClient {
             model_proxy_transport_error("read api model run response failed", error)
         })?;
         if !status.is_success() {
+            if status == reqwest::StatusCode::CONFLICT && is_lease_denial(&body) {
+                return Err(dispatch_denied("model_dispatch_authority_denied", 0));
+            }
             if status == reqwest::StatusCode::BAD_GATEWAY {
                 if let Ok(failure) = serde_json::from_str::<ModelHttpFailure>(&body) {
                     if failure.error == "model_run_failed" {
@@ -447,7 +504,11 @@ impl ApiModelClient {
         for retry in 0..=max_retries {
             self.require_current_receipt(witness, retry)?;
             let result = match &self.native {
-                Some(client) => client.generate(request, dispatch).await,
+                Some(client) => {
+                    client
+                        .generate(request, dispatch, self.subagent.as_ref())
+                        .await
+                }
                 None => {
                     self.call_api(request, retry.saturating_add(1), dispatch, witness)
                         .await
@@ -459,10 +520,12 @@ impl ApiModelClient {
                     return Ok(response);
                 }
                 Err(mut error) => {
-                    if error.provider_code.as_deref()
-                        == Some(SHARED_MATERIAL_CONTEXT_AUTHORITY_DENIED)
+                    if let Some(reason) = error
+                        .provider_code
+                        .as_deref()
+                        .filter(|reason| is_dispatch_denial(reason))
                     {
-                        return Err(shared_material_context_denied(retry));
+                        return Err(dispatch_denied(reason, retry));
                     }
                     error.provider_attempts = retry.saturating_add(1);
                     if !error.retryable || retry == max_retries {
@@ -540,9 +603,19 @@ impl ApiModelClient {
             })?;
         observation.headers_received();
         if !response.status().is_success() {
+            let status = response.status();
+            if status == reqwest::StatusCode::CONFLICT {
+                if let Ok(Ok(body)) =
+                    tokio::time::timeout(self.stream_idle_timeout, response.text()).await
+                {
+                    if is_lease_denial(&body) {
+                        return Err(dispatch_denied("model_dispatch_authority_denied", 0));
+                    }
+                }
+            }
             return Err(ModelClientError::new(
                 ModelClientErrorKind::Provider,
-                format!("api model stream returned {}", response.status().as_u16()),
+                format!("api model stream returned {}", status.as_u16()),
                 false,
             ));
         }
@@ -734,7 +807,12 @@ impl ApiModelClient {
                 match &self.native {
                     Some(client) => {
                         client
-                            .generate_stream(request, &mut attempt_sink, dispatch)
+                            .generate_stream(
+                                request,
+                                &mut attempt_sink,
+                                dispatch,
+                                self.subagent.as_ref(),
+                            )
                             .await
                     }
                     None => {
@@ -755,10 +833,12 @@ impl ApiModelClient {
                     return Ok(response);
                 }
                 Err(mut error) => {
-                    if error.provider_code.as_deref()
-                        == Some(SHARED_MATERIAL_CONTEXT_AUTHORITY_DENIED)
+                    if let Some(reason) = error
+                        .provider_code
+                        .as_deref()
+                        .filter(|reason| is_dispatch_denial(reason))
                     {
-                        return Err(shared_material_context_denied(retry));
+                        return Err(dispatch_denied(reason, retry));
                     }
                     error.provider_attempts = retry.saturating_add(1);
                     if !error.retryable || retry == max_retries {
@@ -1072,7 +1152,7 @@ pub(super) fn hosted_model_failure(error: &str) -> Option<HostedModelFailure> {
     (failure.schema == "hosted.model.failure.v1"
         && canonical_failure_reason(&failure.reason_type)
         && (failure.provider_attempts > 0
-            || (failure.reason_type == SHARED_MATERIAL_CONTEXT_AUTHORITY_DENIED
+            || (is_dispatch_denial(&failure.reason_type)
                 && failure.http_status.is_none()
                 && !failure.retry_exhausted))
         && failure
@@ -1215,8 +1295,8 @@ fn hosted_model_error(failure: ModelStreamFailure) -> Result<ModelClientError, M
             false,
         ));
     }
-    if failure.reason_type == SHARED_MATERIAL_CONTEXT_AUTHORITY_DENIED {
-        return Ok(shared_material_context_denied(0));
+    if is_dispatch_denial(&failure.reason_type) {
+        return Ok(dispatch_denied(&failure.reason_type, 0));
     }
     let (kind, retryable) = match failure.reason_type.as_str() {
         "context_length_exceeded" => (ModelClientErrorKind::ContextOverflow, false),
@@ -1350,7 +1430,7 @@ fn model_response(payload: ModelRunResponse) -> Result<ModelClientResponse, Mode
     })
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct ModelRunRequest<'a> {
     schema: &'static str,
@@ -1368,6 +1448,8 @@ struct ModelRunRequest<'a> {
     request_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     subagent_job_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    subagent_lease_owner: Option<&'a str>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -2082,6 +2164,30 @@ mod tests {
     }
 
     #[test]
+    fn model_run_wire_body_binds_only_the_child_job_and_current_lease() {
+        let client = model_client("http://localhost".to_string(), None, 1_024)
+            .with_shared_material_context(None, "parent-session", "parent-lease")
+            .for_subagent(SubagentDispatch::new(
+                "child-job",
+                "chat-1",
+                "child-execution-lease",
+            ));
+        let mut request = model_request();
+        assert!(client
+            .shared_material_dispatch(&request, None)
+            .unwrap()
+            .is_none());
+        let wire =
+            serde_json::to_value(client.model_run_request(&request, None, None).unwrap()).unwrap();
+        assert_eq!(wire["subagentJobId"], "child-job");
+        assert_eq!(wire["subagentLeaseOwner"], "child-execution-lease");
+        assert!(wire.get("requestId").is_none());
+        assert!(wire.get("sharedMaterialContext").is_none());
+        request.session_id = "other-child".to_string();
+        assert!(client.shared_material_dispatch(&request, None).is_err());
+    }
+
+    #[test]
     fn model_run_wire_body_accepts_output_limit_below_model_capability() {
         let client = model_client(
             "http://localhost".to_string(),
@@ -2099,9 +2205,9 @@ mod tests {
     #[test]
     fn model_run_wire_body_rejects_output_limit_above_model_capability() {
         let client = model_client("http://localhost".to_string(), None, 512);
-        let error = client
-            .model_run_request(&model_request(), None, None)
-            .expect_err("output limit above model capability must fail");
+        let Err(error) = client.model_run_request(&model_request(), None, None) else {
+            panic!("output limit above model capability must fail");
+        };
         assert_eq!(error.kind, ModelClientErrorKind::InvalidRequest);
         assert!(error.message.contains("output limit exceeded"));
     }
@@ -2461,6 +2567,58 @@ mod tests {
                     .count(),
                 (expected_attempts - 1) as usize
             );
+            server.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn denied_child_dispatch_never_counts_a_provider_attempt_or_retries() {
+        for (streaming, stale) in [(false, false), (true, false), (true, true), (false, true)] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let request = read_http_request(&mut stream).await;
+                assert_eq!(request["subagentJobId"], "child-job");
+                assert_eq!(request["subagentLeaseOwner"], "child-execution-lease");
+                let (status, content_type, body) = if stale {
+                    (
+                        "409 Conflict",
+                        "application/json",
+                        r#"{"error":"model_execution_lease_required"}"#,
+                    )
+                } else if streaming {
+                    ("200 OK", "text/event-stream", "data: {\"schema\":\"api.model.stream.v1\",\"type\":\"error\",\"reasonType\":\"model_dispatch_authority_denied\",\"httpStatus\":null}\n\n")
+                } else {
+                    (
+                        "502 Bad Gateway",
+                        "application/json",
+                        r#"{"error":"model_run_failed","reasonType":"model_dispatch_authority_denied","httpStatus":null}"#,
+                    )
+                };
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len(),
+                );
+                stream.write_all(response.as_bytes()).await.unwrap();
+            });
+            let mut request = model_request();
+            request.session_config.max_retries = 1;
+            let client = model_client(format!("http://{address}"), None, 1_024).for_subagent(
+                SubagentDispatch::new("child-job", &request.session_id, "child-execution-lease"),
+            );
+            let result = if streaming {
+                client.generate_stream(&request, &mut |_| {}).await
+            } else {
+                client.generate(&request).await
+            };
+            let error = result.unwrap_err();
+            assert_eq!(error.kind, ModelClientErrorKind::AuthFailed);
+            assert_eq!(error.provider_attempts, 0);
+            assert!(!error.retryable);
+            let failure = hosted_model_failure(&error.message).unwrap();
+            assert_eq!(failure.provider_attempts, 0);
+            assert_eq!(failure.reason_type, "model_dispatch_authority_denied");
             server.await.unwrap();
         }
     }

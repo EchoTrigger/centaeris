@@ -107,6 +107,46 @@ class PublicSubmissionLockTests(OperationFixture, TransactionTestCase):
         self.assertEqual(AgentRun.objects.filter(session=target).count(), 1)
         self.assertEqual(self.schedule.call_count, 2)
 
+    def test_completion_read_ack_is_compatible_with_runtime_authorization_pins(self):
+        from .tests import append_completed, append_started
+
+        target = create_session(workspace=self.workspace, owner=self.user)
+        run = AgentRun.objects.create(workspace=self.workspace, user=self.user, session=target,
+            modelConfig=self.model, prompt='parent')
+        append_started(run)
+        append_completed(run)
+        client = self.client_for_user()
+        locks = [('SELECT id FROM app_core_workspace WHERE id=%s FOR SHARE', [self.workspace.pk]),
+            ('SELECT id FROM app_core_workspacemembership WHERE workspace_id=%s AND user_id=%s FOR SHARE',
+             [self.workspace.pk, self.user.pk])]
+        response = self.run_while_locked(locks, lambda: client.post(f'/api/sessions/{target.pk}/read',
+            data=json.dumps({'throughSequence': '4'}), content_type='application/json'))
+        self.assertEqual(response.status_code, 200, response.content)
+        self.assertEqual(response.json()['session']['readThroughSequence'], '4')
+
+    def test_session_patch_waits_for_membership_before_locking_session(self):
+        target = create_session(workspace=self.workspace, owner=self.user)
+        client = self.client_for_user()
+        identity = {'started': Event()}
+
+        def rename():
+            return client.patch(f'/api/sessions/{target.pk}', data=json.dumps({'title': 'revoked'}),
+                                content_type='application/json')
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            with transaction.atomic(), connection.cursor() as cursor:
+                cursor.execute('SELECT pg_backend_pid()')
+                holder_pid = cursor.fetchone()[0]
+                WorkspaceMembership.objects.filter(workspace=self.workspace, user=self.user).delete()
+                pending = pool.submit(self.independently, lambda: self.observed(rename, identity))
+                self.wait_for_blocker(pending, identity, holder_pid)
+                # The pending write cannot yet own Session while waiting for authorization.
+                cursor.execute('SELECT id FROM app_core_session WHERE id=%s FOR SHARE NOWAIT', [target.pk])
+            response = pending.result(timeout=10)
+        self.assertEqual(response.status_code, 404, response.content)
+        self.assertEqual(response.json(), {'error': 'session_not_found'})
+        self.assertEqual(Session.objects.get(pk=target.pk).title, target.title)
+
     def test_same_operation_with_different_inputs_has_one_receipt_and_exact_conflict(self):
         first_client, second_client = self.client_for_user(), self.client_for_user()
         locked, release = Event(), Event()

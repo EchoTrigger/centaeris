@@ -1336,9 +1336,29 @@ async fn run_due_subagent_jobs_worker_pool_async_serializes_exclusive_resource_c
 
 #[tokio::test]
 async fn run_due_subagent_jobs_worker_pool_async_keeps_shared_resource_claims_parallel() {
-    let db_path = temp_db_path("run_due_subagent_jobs_worker_pool_async_shared_resource_claim");
+    assert_shared_workers_enter_together("read_only", 2, vec!["read".to_string()], vec![]).await;
+}
+
+#[tokio::test]
+async fn borrowed_workspace_admits_three_workers_with_shell_and_edit_grants() {
+    assert_shared_workers_enter_together(
+        "writable",
+        3,
+        ["read", "bash", "edit", "write"].map(String::from).into(),
+        vec![std::env::temp_dir().to_string_lossy().into_owned()],
+    )
+    .await;
+}
+
+async fn assert_shared_workers_enter_together(
+    case: &str,
+    slots: usize,
+    tools: Vec<String>,
+    writable_paths: Vec<String>,
+) {
+    let db_path = temp_db_path(&format!("shared_resource_claim_{case}"));
     let store = SqliteRuntimeStore::new(&db_path).expect("create sqlite runtime store");
-    for index in 0..2 {
+    for index in 0..slots {
         let work_packet_ref = runtime_external_context_keys::subagent_work_packet_ref(
             format!("shared_resource_claim_{index}").as_str(),
         );
@@ -1347,8 +1367,8 @@ async fn run_due_subagent_jobs_worker_pool_async_keeps_shared_resource_claims_pa
             work_packet_ref.as_str(),
             "workspace:Centaeris",
             "Borrow",
-            vec!["read".to_string()],
-            vec![],
+            tools.clone(),
+            writable_paths.clone(),
         );
         enqueue_subagent_run_job(
             &store,
@@ -1371,7 +1391,7 @@ async fn run_due_subagent_jobs_worker_pool_async_keeps_shared_resource_claims_pa
 
     let active = Arc::new(AtomicUsize::new(0));
     let max_active = Arc::new(AtomicUsize::new(0));
-    let start_barrier = Arc::new(tokio::sync::Barrier::new(2));
+    let start_barrier = Arc::new(tokio::sync::Barrier::new(slots));
     let actor = RuntimeStoreActor::start(store.clone()).expect("start runtime store actor");
     let result = tokio::time::timeout(
         Duration::from_secs(10),
@@ -1388,21 +1408,23 @@ async fn run_due_subagent_jobs_worker_pool_async_keeps_shared_resource_claims_pa
                 now_ms: 1_001,
                 worker_id: "worker-shared-resource-claim".to_string(),
                 session_id: Some("chat-shared-resource-claim".to_string()),
-                limit: 2,
+                limit: slots,
                 lease_ms: 5_000,
                 started_at_ms: 1_002,
                 finished_at_ms: 1_100,
             },
-            SubagentWorkerPoolPolicy { max_parallelism: 2 },
+            SubagentWorkerPoolPolicy {
+                max_parallelism: slots,
+            },
         ),
     )
     .await
     .expect("shared resource claims must enter the runner concurrently")
     .expect("run due subagent jobs with worker pool");
 
-    assert_eq!(result.claimed, 2);
-    assert_eq!(result.succeeded, 2);
-    assert!(max_active.load(Ordering::SeqCst) >= 2);
+    assert_eq!(result.claimed, slots);
+    assert_eq!(result.succeeded, slots);
+    assert_eq!(max_active.load(Ordering::SeqCst), slots);
 
     drop(store);
     let _ = std::fs::remove_file(db_path);

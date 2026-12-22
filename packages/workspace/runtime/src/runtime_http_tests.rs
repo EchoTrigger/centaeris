@@ -57,10 +57,11 @@ fn service_tool_budgets_survive_request_state_drop_and_isolate_server_instances(
 #[test]
 fn retained_hosted_context_preserves_tool_budget_across_execution_steps() {
     let runtime = tokio::runtime::Runtime::new().unwrap();
+    // The fixture constructs a blocking Docker client on the host thread.
+    let mut context = crate::tests::hosted_context();
     runtime.block_on(async {
         let registry = centaeris_core::runtime::ToolConcurrencyRegistry::default();
         let first_executor = registry.for_scope("session:parent", 1).unwrap();
-        let mut context = crate::tests::hosted_context();
         context.tool_concurrency = first_executor.clone();
         let mut contexts = HashMap::from([("parent", context)]);
         drop(first_executor);

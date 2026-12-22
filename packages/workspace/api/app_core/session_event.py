@@ -101,11 +101,28 @@ def committed_session_terminal_state(agent_run: AgentRun) -> str | None:
     return TERMINAL_STATES.get(terminal)
 
 
+def lock_projection_session(run_id: str) -> None:
+    # Terminal projection updates Session attention. Match the execution
+    # controller's Session -> AgentRun order, including callers that lock the
+    # Run before deciding whether to project a committed terminal.
+    AgentRun.objects.select_related("session").only("session__id").select_for_update(
+        of=("session",), no_key=True,
+    ).get(pk=run_id)
+
+
 def project_committed_agent_run(
     agent_run: AgentRun, expected_status: str | None = None
 ) -> AgentRun:
     """Materialize database and UI projections from Core-validated Session facts."""
+    # A live run must remain appendable while we inspect its event stream.
+    # This read only decides whether to enter the writer path. Revalidate the
+    # facts there with Session locked before AgentRun.
+    current = AgentRun.objects.select_related("workspace", "session").get(pk=agent_run.pk)
+    if committed_session_terminal_state(current) is None:
+        return current
+
     with transaction.atomic():
+        lock_projection_session(agent_run.pk)
         locked_agent_run = (
             AgentRun.objects.select_for_update(of=("self",), no_key=True)
             .select_related("workspace", "session")

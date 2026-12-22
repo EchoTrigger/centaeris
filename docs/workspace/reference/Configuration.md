@@ -203,8 +203,11 @@ Hosted Runtime explicitly selects tool parallelism 64; Core's generic default
 remains 16. A parent and its hosted child runtimes share their tool coordinator.
 This capacity bounds eligible parallel tools; tools requiring serial execution,
 including the default bash/write/edit policies, still share one serial permit.
-The current hosted subagent batch budget is three across a Runtime process,
-not three per Session; that separate scheduling boundary remains to be revised.
+Each Runtime process can execute three child jobs at once. Borrowed children
+can use those slots in the same workspace even when they have permission to
+edit files or run commands. The serial permit covers each conflicting tool
+call. Each child processes its own follow-ups in order, including when the
+previous job is backing off. A free slot goes first to a Session without a slot.
 
 Queue expiry is checked under the same AgentRun row lock as the first running
 transition, and by the bounded lifecycle reconciler. Logical waits and recovery

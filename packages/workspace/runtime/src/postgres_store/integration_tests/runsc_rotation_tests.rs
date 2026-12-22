@@ -161,6 +161,15 @@ fn postgres_runsc_pause_rechecks_controller_and_demand_before_dispatch() {
         &[&run.original.agent_run_id],
     )
     .unwrap();
+    // A completed parent can still own the controller while its children finish.
+    store.runsc_idle_candidates("host", None, 1).unwrap();
+    db.batch_execute("UPDATE runtime.runsc_environment_power SET idle_since_ms=0")
+        .unwrap();
+    assert!(store
+        .runsc_idle_candidates("host", None, 1)
+        .unwrap()
+        .candidates
+        .is_empty());
     db.batch_execute("UPDATE public.app_core_sessionenvironment SET controller_released=true")
         .unwrap();
     store.runsc_idle_candidates("host", None, 1).unwrap();

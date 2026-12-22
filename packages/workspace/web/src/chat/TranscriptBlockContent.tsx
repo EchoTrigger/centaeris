@@ -38,7 +38,7 @@ import { formatCompletedActivity, isSuccessfulOperation, TOOL_ACTIONS } from "./
 import type { TranscriptContentRef } from "./transcriptContract";
 import type { TranscriptToolOperationRegistry } from "./transcriptToolOperations";
 import type { TranscriptLiveOverlay, TranscriptViewStore } from "./transcriptViewStore";
-import { SessionSubagentTags } from "./SessionSubagentPresentation";
+import { SessionSubagentProgress, SessionSubagentTags } from "./SessionSubagentPresentation";
 import { matchedSubagentWait, type SessionSubagent } from "./sessionSubagents";
 export function TranscriptFailureNotice({ blockId, message, onRetry }: Readonly<{ blockId?: string; message: string; onRetry?(): void }>) {
   const { t } = useTranslation();
@@ -387,7 +387,7 @@ function useToolOperationsSnapshot(registry: TranscriptToolOperationRegistry | u
   return useSyncExternalStore(subscribe, snapshot, snapshot);
 }
 
-export function TranscriptToolGroupCard({ store, blockIds, toolOperations, citations, onShowCitation, runEnded = false, subagents = [], onOpenSubagent,
+export function TranscriptToolGroupCard({ store, blockIds, toolOperations, citations, onShowCitation, runEnded = false, subagents = [], progressJobs, onOpenSubagent,
   active = false, activity = "working", startedAtMs, reveal = false }: Readonly<{
   store: TranscriptViewStore;
   blockIds: readonly string[];
@@ -396,6 +396,7 @@ export function TranscriptToolGroupCard({ store, blockIds, toolOperations, citat
   toolOperations?: TranscriptToolOperationRegistry;
   runEnded?: boolean;
   subagents?: readonly SessionSubagent[];
+  progressJobs?: readonly SessionSubagent[];
   active?: boolean;
   activity?: TranscriptActivityState;
   startedAtMs?: number;
@@ -460,7 +461,7 @@ export function TranscriptToolGroupCard({ store, blockIds, toolOperations, citat
   const summaryLabel = verb && target && (active || (operation && single?.operations.length === 1))
     ? <>{verb} <strong>{target}</strong> {operation ? toolMetadata(toolName, operation) : null}</>
     : active ? (runningTool ? verb ?? `Running ${toolName}` : undefined)
-    : formatCompletedActivity(entries.map(entry => ({ callId: entry.callId, status: opText(entry.body.status),
+    : formatCompletedActivity((progressJobs ? visibleEntries : entries).map(entry => ({ callId: entry.callId, status: opText(entry.body.status),
       toolName: opText(entry.body.toolName), resultState: entry.resultState, operations: entry.operations })));
   const changes = active ? [] : entries.flatMap(entry => {
     const name = opText(entry.body.toolName);
@@ -468,7 +469,12 @@ export function TranscriptToolGroupCard({ store, blockIds, toolOperations, citat
       || ["failed", "denied", "aborted"].includes(entry.resultState)) return [];
     return entry.operations.filter(op => isSuccessfulOperation(op, entry.callId, name));
   });
-  const label = changes.length ? <>{summaryLabel} <ChangeCounts operations={changes} /></> : summaryLabel;
+  const label = progressJobs || changes.length ? <>
+    {progressJobs ? <SessionSubagentProgress jobs={progressJobs} /> : null}
+    {progressJobs && visibleEntries.length && summaryLabel ? " · " : null}
+    {!progressJobs || visibleEntries.length ? summaryLabel : null}
+    {changes.length ? <ChangeCounts operations={changes} /> : null}
+  </> : summaryLabel;
   return (
     <div className={`workspaceActivityGroupRecord${active ? " isActive" : ""}`}>
       <TranscriptActivity activity={activity} label={label} active={active} startedAtMs={startedAtMs} expanded={expanded}

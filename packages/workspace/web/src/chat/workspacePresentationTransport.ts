@@ -9,6 +9,7 @@ type PresentationController = Readonly<{
 type Options = PresentationIdentity & Readonly<{
   controller: PresentationController;
   signal: AbortSignal;
+  onReconnect?(): void;
   request?: typeof apiResponse;
   wait?: typeof abortableDelay;
   headersTimeoutMs?: number;
@@ -100,14 +101,8 @@ const MAX_CLIENT_BACKOFF_MS = 8_000;
 const MAX_TIMER_DELAY_MS = 2_147_483_647;
 
 function browserOnline() { return typeof navigator === 'undefined' || navigator.onLine !== false; }
-function retryAfterDeadline(value: string | null, now: number) {
-  if (!value) return 0;
-  if (/^\d+$/.test(value.trim())) return now + Number(value) * 1000;
-  const deadline = Date.parse(value);
-  return Number.isFinite(deadline) ? deadline : 0;
-}
 
-export async function streamWorkspacePresentation({ workspaceId, sessionId, controller, signal,
+export async function streamWorkspacePresentation({ workspaceId, sessionId, controller, signal, onReconnect,
   request = apiResponse, wait = abortableDelay, headersTimeoutMs = 15_000, silenceTimeoutMs = 30_000,
   subscribeWake = browserWake, now = Date.now, random = Math.random, isOnline = browserOnline }: Options) {
   if (![headersTimeoutMs, silenceTimeoutMs].every(value => Number.isFinite(value) && value > 0)) throw new Error('presentation deadlines must be positive');
@@ -116,6 +111,7 @@ export async function streamWorkspacePresentation({ workspaceId, sessionId, cont
   if (sessionId !== null) query.set('sessionId', sessionId);
   const path = `/api/workspaces/${encodeURIComponent(workspaceId)}/presentation/events${query.size ? `?${query}` : ""}`;
   let retryDelay = INITIAL_BACKOFF_MS, lastActivity = 0;
+  let receivedData = false;
   let activeAttempt: AbortController | null = null;
   let backoff: AbortController | null = null;
   let resumeOffline: (() => void) | null = null;
@@ -156,7 +152,13 @@ export async function streamWorkspacePresentation({ workspaceId, sessionId, cont
         const response = await bounded(pending, headersTimeoutMs, attemptSignal, () => attempt.abort());
         if (!response.ok) throw new ApiError('presentation stream request failed', response.status, null, response.headers.get('Retry-After'));
         const connectedAt = now();
+        let firstChunk = true;
         await readPresentationStream(response, identity, controller, attemptSignal, silenceTimeoutMs, () => attempt.abort(), () => {
+          if (firstChunk) {
+            if (receivedData) onReconnect?.();
+            receivedData = true;
+            firstChunk = false;
+          }
           lastActivity = now();
           if (lastActivity - connectedAt >= STABLE_CONNECTION_MS) retryDelay = INITIAL_BACKOFF_MS;
         });
@@ -165,7 +167,7 @@ export async function streamWorkspacePresentation({ workspaceId, sessionId, cont
         if (signal.aborted) throw abortError();
         if (error instanceof ApiError && [400, 401, 403, 404].includes(error.status)) throw error;
         if (error instanceof PresentationProtocolError) throw error;
-        if (error instanceof ApiError) serverNotBefore = retryAfterDeadline(error.retryAfter, now());
+        if (error instanceof ApiError) serverNotBefore = error.retryAfterDeadline(now());
       } finally { attempt.abort(); activeAttempt = null; }
       const jitter = 0.5 + Math.max(0, Math.min(1, random()));
       const clientDelay = Math.min(Math.round(retryDelay * jitter), MAX_CLIENT_BACKOFF_MS);

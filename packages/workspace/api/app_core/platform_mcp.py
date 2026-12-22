@@ -52,7 +52,14 @@ def _database_call(function, *args):
 def execute_tool(context, name, arguments):
     access = authorize_context(context)
     call_id = request_call_id.get()
-    call = authorize_call(access, call_id, name, arguments) if call_id is not None else None
+    call = authorize_call(access, call_id, name, arguments) if call_id is not None or getattr(access, "child", None) else None
+    result = _dispatch_tool(context, access, call_id, call, name, arguments)
+    if getattr(access, "child", None):
+        authorize_context(context)
+    return persist_receipt(access, call, name, result) if call is not None else result
+
+
+def _dispatch_tool(context, access, call_id, call, name, arguments):
     if name in {"get_operation", "cancel_operation"}:
         return operation_result(access, arguments["operation_id"], cancel=name == "cancel_operation")
     if name == "list_materials":
@@ -79,7 +86,7 @@ def execute_tool(context, name, arguments):
             result = _read_material(access, call, arguments)
         else:
             raise ValueError("unknown_tool")
-    return persist_receipt(access, call, name, result) if call is not None else result
+    return result
 
 
 def _read_material(access, call, arguments):

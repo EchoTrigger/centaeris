@@ -35,6 +35,7 @@ use crate::observations::{
     MeasuredWriter, ProtectionMetric, ProtectionTrigger, WorkspaceProtection,
 };
 use snapshot_capture::{SnapshotCaptureCache, SnapshotCaptureResult};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::env;
 use std::fs;
@@ -366,19 +367,23 @@ fn plugin_command_path(activation: &PluginActivationSnapshotV1) -> Result<String
     Ok(directories.join(":"))
 }
 
+// Children share the workspace and collection gate. Each execution session
+// tracks its own command receipts and output consumption.
+#[derive(Clone)]
 pub struct DockerExecutionHostRunner {
     network: ExecutionNetwork,
     environment_profile: Option<EnvironmentProfile>,
     benchmark_helper: Option<String>,
-    pub(crate) transcript_capture: Mutex<crate::transcript_capture::CaptureBuffer>,
+    pub(crate) transcript_capture: Arc<Mutex<crate::transcript_capture::CaptureBuffer>>,
     pub(crate) transcript_publisher: Arc<crate::transcript_capture::CapturePublisher>,
     recovery_activity: ExecutionActivityWitness,
-    recovery_snapshot: Mutex<Option<WorkspaceReuseEvidence>>,
-    snapshot_capture_cache: Mutex<Option<SnapshotCaptureCache>>,
-    output_consumption: Mutex<output_consumption::OutputConsumption>,
-    pre_dispatch_loss: AtomicBool,
-    initial_context_open: AtomicBool,
-    deferred_extension_dispatch: AtomicBool,
+    recovery_snapshot: Arc<Mutex<Option<WorkspaceReuseEvidence>>>,
+    snapshot_capture_cache: Arc<Mutex<Option<SnapshotCaptureCache>>>,
+    output_consumption: Arc<Mutex<output_consumption::OutputConsumption>>,
+    pre_dispatch_loss: Arc<AtomicBool>,
+    initial_context_open: Arc<AtomicBool>,
+    check_prior_commands: Arc<AtomicBool>,
+    deferred_extension_dispatch: Arc<AtomicBool>,
     container_name: String,
     agent_run_id: String,
     execution_id: String,
@@ -396,7 +401,7 @@ pub struct DockerExecutionHostRunner {
     api_url: String,
     api_token: String,
     api_client: reqwest::blocking::Client,
-    materialized_inputs: Mutex<BTreeMap<String, SandboxMaterializedInput>>,
+    materialized_inputs: Arc<Mutex<BTreeMap<String, SandboxMaterializedInput>>>,
     native_run_authority: Option<Arc<NativeRunExecutionAuthority>>,
     resident_store: Option<Arc<PostgresRuntimeStore>>,
     resident_lease: Option<centaeris_core::session::RuntimeJobLeaseFence>,
@@ -437,6 +442,7 @@ pub struct DockerExecutionHostRequest<'a> {
     pub image_digest: String,
     pub resources: SandboxResources,
     pub has_execution_fact: bool,
+    pub reconnect_children: bool,
     pub api_url: String,
     pub api_token: String,
     pub plugin_activation: &'a PluginActivationSnapshotV1,
@@ -464,6 +470,33 @@ struct ContainerExpectation<'a> {
 }
 
 impl DockerExecutionHostRunner {
+    pub(crate) fn for_child(&self, store: PostgresRuntimeStore) -> Self {
+        Self {
+            resident_store: Some(Arc::new(store)),
+            output_consumption: Arc::default(),
+            // The native input query is scoped to a live parent. Validate
+            // shared inputs with the platform under the original grant instead.
+            // Each host dispatch still pins the child's execution lease.
+            native_run_authority: None,
+            ..self.clone()
+        }
+    }
+
+    fn command_operation_id<'a>(&self, id: &'a str) -> Cow<'a, str> {
+        let Some((_, job_id)) = self
+            .resident_store
+            .as_deref()
+            .and_then(PostgresRuntimeStore::child_execution_identity)
+            .filter(|_| !id.is_empty())
+        else {
+            return Cow::Borrowed(id);
+        };
+        // Siblings can issue identical calls under the same controller. Scope
+        // both Start and recovery to the durable job across lease changes.
+        let key = serde_json::to_vec(&(job_id, id)).expect("string command identity");
+        Cow::Owned(format!("child_command_{:x}", Sha256::digest(key)))
+    }
+
     pub(crate) fn close_initial_context(&self) {
         self.initial_context_open.store(false, Ordering::SeqCst);
     }
@@ -595,6 +628,7 @@ impl DockerExecutionHostRunner {
             image_digest,
             resources,
             has_execution_fact,
+            reconnect_children,
             api_url,
             api_token,
             plugin_activation,
@@ -616,8 +650,8 @@ impl DockerExecutionHostRunner {
             return Err("environment_profile_and_controller_required".into());
         }
         // A new per-Run execution has no old processes to quiesce before reading its inputs.
-        let read_input_inventory_during_prepare =
-            environment_binding.execution_mode == "perRun" && !has_execution_fact;
+        let read_input_inventory_during_prepare = reconnect_children
+            || (environment_binding.execution_mode == "perRun" && !has_execution_fact);
         let mut prepared_input_inventory = None;
         let benchmark_helper = environment_profile
             .as_ref()
@@ -677,41 +711,7 @@ impl DockerExecutionHostRunner {
                 resources: declared_usage(resources),
                 lease: &lease,
             };
-            let allocation = resident_store.prepare_retained_instance_then_initialize(
-                &request,
-                resident_limits,
-                crate::resident_capacity::FilteredResidentInventory(
-                    |preparing: &[crate::resident_capacity::PreparingResidentSandbox]| {
-                        shared_inventory::collect_excluding(&resident_host_id, preparing)
-                    },
-                ),
-                |client, _| before_create(client),
-                |allocation| {
-                    prepare_memory_scope(&memory_mount)?;
-                    let name = self::container_name(&allocation.allocation_execution_id);
-                    let physical = retained::origin_expectation(&expected, allocation, &name);
-                    if allocation.reused && crate::runsc_rotation::Config::from_env()?.is_some() {
-                        runsc_power::set_power(
-                            allocation,
-                            environment_profile
-                                .as_ref()
-                                .ok_or("environment_profile_required")?,
-                            runsc_power::RunscPowerAction::Resume,
-                        )?;
-                    }
-                    ensure_container(&physical, allocation.reused || has_execution_fact)?;
-                    let facts =
-                        inspect_container(&name)?.ok_or("retained container disappeared")?;
-                    if allocation
-                        .container_id
-                        .as_ref()
-                        .is_some_and(|id| id != &facts.id)
-                    {
-                        return Err("retained container incarnation mismatch".into());
-                    }
-                    Ok(facts.id)
-                },
-                |allocation| {
+            let initialize = |allocation: &crate::postgres_store::execution_instances::RetainedInstanceAllocation| {
                     let name = self::container_name(&allocation.allocation_execution_id);
                     let physical = retained::origin_expectation(&expected, allocation, &name);
                     let id = allocation
@@ -736,8 +736,48 @@ impl DockerExecutionHostRunner {
                         },
                     )?;
                     Ok(())
-                },
-            )?;
+            };
+            let allocation = if reconnect_children {
+                resident_store.reconnect_child_allocation(&request, initialize)?
+            } else {
+                resident_store.prepare_retained_instance_then_initialize(
+                    &request,
+                    resident_limits,
+                    crate::resident_capacity::FilteredResidentInventory(
+                        |preparing: &[crate::resident_capacity::PreparingResidentSandbox]| {
+                            shared_inventory::collect_excluding(&resident_host_id, preparing)
+                        },
+                    ),
+                    |client, _| before_create(client),
+                    |allocation| {
+                        prepare_memory_scope(&memory_mount)?;
+                        let name = self::container_name(&allocation.allocation_execution_id);
+                        let physical = retained::origin_expectation(&expected, allocation, &name);
+                        if allocation.reused && crate::runsc_rotation::Config::from_env()?.is_some()
+                        {
+                            runsc_power::set_power(
+                                allocation,
+                                environment_profile
+                                    .as_ref()
+                                    .ok_or("environment_profile_required")?,
+                                runsc_power::RunscPowerAction::Resume,
+                            )?;
+                        }
+                        ensure_container(&physical, allocation.reused || has_execution_fact)?;
+                        let facts =
+                            inspect_container(&name)?.ok_or("retained container disappeared")?;
+                        if allocation
+                            .container_id
+                            .as_ref()
+                            .is_some_and(|id| id != &facts.id)
+                        {
+                            return Err("retained container incarnation mismatch".into());
+                        }
+                        Ok(facts.id)
+                    },
+                    initialize,
+                )?
+            };
             instance_id = allocation.instance_id.clone();
             container_name = self::container_name(&allocation.allocation_execution_id);
             Some(allocation)
@@ -751,18 +791,21 @@ impl DockerExecutionHostRunner {
             network,
             environment_profile,
             benchmark_helper,
-            transcript_capture: Mutex::new(Default::default()),
+            transcript_capture: Arc::new(Mutex::new(Default::default())),
             transcript_publisher: Arc::new(Default::default()),
             recovery_activity: ExecutionActivityWitness::for_execution(
                 NEXT_EXECUTION_HOST_INSTANCE.fetch_add(1, Ordering::Relaxed),
                 &container_name,
             )?,
-            recovery_snapshot: Mutex::new(None),
-            snapshot_capture_cache: Mutex::new(None),
-            output_consumption: Mutex::new(output_consumption::OutputConsumption::default()),
-            pre_dispatch_loss: AtomicBool::new(false),
-            initial_context_open: AtomicBool::new(initial_context_open),
-            deferred_extension_dispatch: AtomicBool::new(false),
+            recovery_snapshot: Arc::new(Mutex::new(None)),
+            snapshot_capture_cache: Arc::new(Mutex::new(None)),
+            output_consumption: Arc::new(Mutex::new(
+                output_consumption::OutputConsumption::default(),
+            )),
+            pre_dispatch_loss: Arc::new(AtomicBool::new(false)),
+            initial_context_open: Arc::new(AtomicBool::new(initial_context_open)),
+            check_prior_commands: Arc::new(AtomicBool::new(reconnect_children)),
+            deferred_extension_dispatch: Arc::new(AtomicBool::new(false)),
             container_name,
             agent_run_id,
             execution_id,
@@ -783,7 +826,7 @@ impl DockerExecutionHostRunner {
                 .connect_timeout(Duration::from_secs(3))
                 .build()
                 .map_err(|error| format!("build Docker sandbox API client failed: {error}"))?,
-            materialized_inputs: Mutex::new(BTreeMap::new()),
+            materialized_inputs: Arc::new(Mutex::new(BTreeMap::new())),
             native_run_authority,
             resident_store: Some(resident_store),
             resident_lease: Some(centaeris_core::session::RuntimeJobLeaseFence {
@@ -1346,12 +1389,14 @@ impl DockerExecutionHostRunner {
         lease: &SessionWorkspaceLease,
         frozen: &SessionWorkspace,
         input_upper_bound_bytes: u64,
+        has_unfinished_children: impl FnOnce() -> Result<bool, String>,
+        workspace_unchanged: impl FnOnce() -> bool,
     ) -> Result<SessionWorkspaceCommitOutcome, String> {
         #[cfg(test)]
         if self.container_name.starts_with("native-consume-test:") {
             return Ok(SessionWorkspaceCommitOutcome::Unchanged);
         }
-        self.with_terminal_collection(|capture| {
+        let collect = |capture: &SnapshotActivityGuard| {
             let artifact = match self.capture_snapshot(
                 capture,
                 &WorkspaceSnapshotDescriptor::from(frozen),
@@ -1482,15 +1527,31 @@ impl DockerExecutionHostRunner {
                 ))),
                 Err(_) => Ok(self.reconcile_session_workspace_commit(lease, frozen)?),
             }
-        })
+        };
+        self.with_terminal_collection(has_unfinished_children, workspace_unchanged, collect)
     }
 
     fn with_terminal_collection(
         &self,
+        has_unfinished_children: impl FnOnce() -> Result<bool, String>,
+        workspace_unchanged: impl FnOnce() -> bool,
         collect: impl FnOnce(&SnapshotActivityGuard) -> Result<SessionWorkspaceCommitOutcome, String>,
     ) -> Result<SessionWorkspaceCommitOutcome, String> {
         if self.keeps_instance() {
             return Ok(SessionWorkspaceCommitOutcome::ProtectionDeferred);
+        }
+        // Only runsc can publish a stopped per-Run workspace after the children
+        // drain. On runc, keep the sealed reply pending until live collection is safe.
+        match has_unfinished_children() {
+            Ok(true) if self.oci_runtime == OciRuntime::Runsc => {
+                return Ok(SessionWorkspaceCommitOutcome::ProtectionDeferred);
+            }
+            Ok(true) | Err(_) => return Ok(SessionWorkspaceCommitOutcome::Pending),
+            Ok(false) => {}
+        }
+        // Check generation after the last child finishes, including late writes.
+        if workspace_unchanged() {
+            return Ok(SessionWorkspaceCommitOutcome::Unchanged);
         }
         let Some(capture) = self.recovery_activity.try_final_snapshot_activity()? else {
             return Ok(SessionWorkspaceCommitOutcome::Pending);
@@ -2652,6 +2713,7 @@ impl ExecutionHostRunner for DockerExecutionHostRunner {
     fn recover_host_command(
         &self,
         operation_id: &str,
+        consumer_id: &str,
         request: ExecutionCommandRequest,
         cancellation_probe: Option<&ExecutionCancellationProbe>,
     ) -> Result<ExecutionHostCommandRecovery, ExecutionError> {
@@ -2660,9 +2722,26 @@ impl ExecutionHostRunner for DockerExecutionHostRunner {
         let fence = self
             .environment_task_fence()
             .map_err(|error| self.unavailable(error))?;
+        let operation_id = self.command_operation_id(operation_id);
+        if self
+            .resident_store
+            .as_deref()
+            .and_then(PostgresRuntimeStore::child_execution_identity)
+            .is_some()
+        {
+            let start = retained_commands::operation(&fence, &operation_id, "start");
+            if self
+                .child_command_not_started(&fence, &start, consumer_id)
+                .map_err(|error| self.unavailable(error))?
+            {
+                return Ok(ExecutionHostCommandRecovery::NotAccepted {
+                    reason: "child command did not reach the durable pre-dispatch ticket".into(),
+                });
+            }
+        }
         retained_commands::recover_command(
             &fence,
-            operation_id,
+            &operation_id,
             request,
             cancellation_probe,
             &self.command_path,
@@ -2700,13 +2779,23 @@ impl ExecutionHostRunner for DockerExecutionHostRunner {
         let fence = self
             .environment_task_fence()
             .map_err(|error| self.unavailable(error))?;
+        if self.check_prior_commands.load(Ordering::Acquire) {
+            retained_commands::wait_for_prior_commands(
+                &fence,
+                cancellation_probe,
+                |request| self.environment_task_rpc(request),
+                thread::sleep,
+            )?;
+            self.check_prior_commands.store(false, Ordering::Release);
+        }
         let _ = self.flush_consumed_outputs();
-        let start_id = retained_commands::operation(&fence, operation_id, "start");
+        let operation_id = self.command_operation_id(operation_id);
+        let start_id = retained_commands::operation(&fence, &operation_id, "start");
         self.record_output_consumer(&fence, &start_id, consumer_id)
             .map_err(|reason| self.unavailable(reason))?;
         retained_commands::run_command(
             &fence,
-            operation_id,
+            &operation_id,
             request,
             cancellation_probe,
             &self.command_path,
@@ -4305,6 +4394,29 @@ enum ProjectedInputState {
 }
 
 #[cfg(test)]
+pub(crate) fn record_child_test_output(
+    store: PostgresRuntimeStore,
+    operation: &str,
+) -> Result<bool, String> {
+    let runner = tests::retained_test_runner().for_child(store);
+    let fence = runner.environment_task_fence()?;
+    let start =
+        retained_commands::operation(&fence, &runner.command_operation_id(operation), "start");
+    let consumer = "tool:shared-call";
+    let before = runner.child_command_not_started(&fence, &start, consumer)?;
+    runner.record_output_consumer(&fence, &start, Some(consumer))?;
+    let mut renewed = fence.clone();
+    renewed.controller_epoch += 1;
+    let renewed_start =
+        retained_commands::operation(&renewed, &runner.command_operation_id(operation), "start");
+    assert!(!runner.child_command_not_started(&renewed, &renewed_start, consumer)?);
+    assert!(runner
+        .child_command_not_started(&renewed, &renewed.operation_id("wrong"), consumer)
+        .is_err());
+    Ok(before)
+}
+
+#[cfg(test)]
 pub(crate) fn material_delivery_test_host() -> DockerExecutionHostRunner {
     tests::test_docker_execution_host_runner()
 }
@@ -4487,6 +4599,60 @@ mod tests {
     }
 
     #[test]
+    fn child_commands_share_the_controller_but_isolate_outputs_and_recover_by_job() {
+        use centaeris_core::runtime::subagent::SUBAGENT_RUN_JOB_KIND;
+        use centaeris_core::session::RuntimeJobLeaseFence;
+
+        let parent = retained_test_runner();
+        let store = PostgresRuntimeStore::rejecting_http_test_store();
+        let child = |job: &str, lease: &str| {
+            parent.for_child(
+                store
+                    .hosted_execution_view(
+                        "parent",
+                        "child",
+                        RuntimeJobLeaseFence {
+                            job_id: job.into(),
+                            job_kind: SUBAGENT_RUN_JOB_KIND.into(),
+                            lease_owner: lease.into(),
+                        },
+                    )
+                    .unwrap(),
+            )
+        };
+        let first = child("job", "lease-a");
+        let retry = child("job", "lease-b");
+        let sibling = child("job:x", "lease-c");
+        assert!(!Arc::ptr_eq(
+            &first.output_consumption,
+            &parent.output_consumption
+        ));
+        assert!(!Arc::ptr_eq(
+            &first.output_consumption,
+            &sibling.output_consumption
+        ));
+        assert!(Arc::ptr_eq(
+            &first.materialized_inputs,
+            &parent.materialized_inputs
+        ));
+        let fence = parent.environment_task_fence().unwrap();
+        let start = |host: &DockerExecutionHostRunner, id: &str| {
+            let actual = host.environment_task_fence().unwrap();
+            assert_eq!(actual, fence);
+            retained_commands::operation(&actual, &host.command_operation_id(id), "start")
+        };
+        assert_eq!(
+            start(&parent, "op"),
+            retained_commands::operation(&fence, "op", "start")
+        );
+        assert_eq!(start(&first, "op"), start(&retry, "op"));
+        assert_ne!(start(&first, "op"), start(&parent, "op"));
+        assert_ne!(start(&first, "op"), start(&sibling, "op"));
+        assert_ne!(start(&first, "x:op"), start(&sibling, "op"));
+        assert!(first.command_operation_id("").is_empty());
+    }
+
+    #[test]
     fn retained_commands_reject_unsupported_policy_before_controller_or_rpc_access() {
         // This runner has no authorization/store and cannot perform any RPC.
         // Policy denial must precede even attempting to obtain that authority.
@@ -4548,10 +4714,56 @@ mod tests {
         let runner = retained_test_runner();
         assert_eq!(
             runner
-                .with_terminal_collection(|_| panic!("retained final collection must not run"))
+                .with_terminal_collection(
+                    || panic!("retained instances need no child lookup"),
+                    || panic!("retained instances need no generation check"),
+                    |_| panic!("retained final collection must not run"),
+                )
                 .unwrap(),
             SessionWorkspaceCommitOutcome::ProtectionDeferred
         );
+    }
+
+    #[test]
+    fn per_run_terminal_collection_preserves_unfinished_child_writes() {
+        let mut runner = test_docker_execution_host_runner();
+        for (runtime, expected) in [
+            (
+                OciRuntime::Runsc,
+                SessionWorkspaceCommitOutcome::ProtectionDeferred,
+            ),
+            (OciRuntime::Runc, SessionWorkspaceCommitOutcome::Pending),
+        ] {
+            runner.oci_runtime = runtime;
+            for (children, outcome) in [
+                (Ok(true), expected),
+                (
+                    Err("unavailable".into()),
+                    SessionWorkspaceCommitOutcome::Pending,
+                ),
+            ] {
+                assert_eq!(
+                    runner
+                        .with_terminal_collection(
+                            || children,
+                            || panic!("a live child can still change the workspace"),
+                            |_| panic!("must not interrupt a child for collection"),
+                        )
+                        .unwrap(),
+                    outcome
+                );
+            }
+            assert_eq!(
+                runner
+                    .with_terminal_collection(
+                        || Ok(false),
+                        || true,
+                        |_| panic!("unchanged workspace after drain"),
+                    )
+                    .unwrap(),
+                SessionWorkspaceCommitOutcome::Unchanged
+            );
+        }
     }
 
     #[test]
@@ -4765,6 +4977,7 @@ mod tests {
                         image_digest: image.clone(),
                         resources,
                         has_execution_fact: false,
+                        reconnect_children: false,
                         api_url: api_url.clone(),
                         api_token: "centaeris-recovery-test-token".into(),
                         plugin_activation: &activation,
@@ -7112,8 +7325,11 @@ mod tests {
         let collector = {
             let runner = runner.clone();
             thread::spawn(move || {
-                let result = runner
-                    .with_terminal_collection(|_| Ok(SessionWorkspaceCommitOutcome::Unchanged));
+                let result = runner.with_terminal_collection(
+                    || Ok(false),
+                    || false,
+                    |_| Ok(SessionWorkspaceCommitOutcome::Unchanged),
+                );
                 finished.send(result.clone()).unwrap();
                 result
             })
@@ -7308,17 +7524,20 @@ mod tests {
     pub(super) fn test_docker_execution_host_runner() -> DockerExecutionHostRunner {
         DockerExecutionHostRunner {
             network: ExecutionNetwork::Disabled,
-            transcript_capture: Mutex::new(Default::default()),
+            transcript_capture: Arc::new(Mutex::new(Default::default())),
             transcript_publisher: Arc::new(Default::default()),
             recovery_activity: ExecutionActivityWitness::new(
                 NEXT_EXECUTION_HOST_INSTANCE.fetch_add(1, Ordering::Relaxed),
             ),
-            recovery_snapshot: Mutex::new(None),
-            snapshot_capture_cache: Mutex::new(None),
-            output_consumption: Mutex::new(output_consumption::OutputConsumption::default()),
-            pre_dispatch_loss: AtomicBool::new(false),
-            initial_context_open: AtomicBool::new(false),
-            deferred_extension_dispatch: AtomicBool::new(false),
+            recovery_snapshot: Arc::new(Mutex::new(None)),
+            snapshot_capture_cache: Arc::new(Mutex::new(None)),
+            output_consumption: Arc::new(Mutex::new(
+                output_consumption::OutputConsumption::default(),
+            )),
+            pre_dispatch_loss: Arc::new(AtomicBool::new(false)),
+            initial_context_open: Arc::new(AtomicBool::new(false)),
+            check_prior_commands: Arc::new(AtomicBool::new(false)),
+            deferred_extension_dispatch: Arc::new(AtomicBool::new(false)),
             container_name: "centaeris-agent-run-test".to_string(),
             agent_run_id: "agent_run_test".to_string(),
             execution_id: "execution_test".to_string(),
@@ -7348,7 +7567,7 @@ mod tests {
             api_url: "http://api:8000".to_string(),
             api_token: "token".to_string(),
             api_client: reqwest::blocking::Client::new(),
-            materialized_inputs: Mutex::new(BTreeMap::new()),
+            materialized_inputs: Arc::new(Mutex::new(BTreeMap::new())),
             native_run_authority: None,
             resident_store: None,
             resident_lease: None,

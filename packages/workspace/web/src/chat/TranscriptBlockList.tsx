@@ -177,7 +177,16 @@ export const TranscriptBlockList = memo(function TranscriptBlockList({
     const body = store.getBlockSnapshot(blockId)?.body;
     return body?.kind === "tool" && ["agent", "task_output", "spawn_agent", "followup_task", "wait_agent"].includes(String(body.toolName));
   });
-  const { agents: subagents } = useSessionSubagents(hasAgentTools ? sessionId : null, `${sourceHighWater}:${subagentsRevision}`, running);
+  const { agents: subagents, unavailable: subagentsUnavailable, refresh: refreshSubagents } = useSessionSubagents(hasAgentTools ? sessionId : null, `${sourceHighWater}:${subagentsRevision}`, running);
+  const jobsByRun = useMemo(() => {
+    const byRun = new Map<string, SessionSubagent[]>();
+    for (const job of subagents) {
+      const jobs = byRun.get(job.parentAgentRunId);
+      if (jobs) jobs.push(job);
+      else byRun.set(job.parentAgentRunId, [job]);
+    }
+    return byRun;
+  }, [subagents]);
   const targetBlockId = searchTarget?.blockId ?? "";
   const targetQuery = searchTarget?.query ?? "";
   const locatedTarget = useRef({ store, key: "", block: false, word: false });
@@ -699,6 +708,11 @@ export const TranscriptBlockList = memo(function TranscriptBlockList({
             const active = Boolean(isLast && (isPending ? !pendingTerminal : running) && !answerId);
             const writing = Boolean(turnLive?.text);
             const entries = groupTranscriptBlocks(store, turn.processIds, active && !writing);
+            // Show one total across the turn even when the parent interleaves updates and followups.
+            const turnJobs = runId && onOpenSubagent ? jobsByRun.get(runId) : undefined;
+            const agentCalls = turnJobs && new Set(turnJobs.map(job => job.callId));
+            const progressGroup = agentCalls && entries.filter(entry => entry.kind === "tool" &&
+              entry.blockIds.some(id => agentCalls.has(String(store.getBlockSnapshot(id)?.body.callId)))).at(-1);
             // Keep the same keyed plan and tool group while the answer grows between them.
             if (writing) entries.push({ kind: "live" });
             const exitingPlan = isLast && answerId && !plan && globalThis.matchMedia?.("(prefers-reduced-motion: reduce)").matches === false;
@@ -729,6 +743,7 @@ export const TranscriptBlockList = memo(function TranscriptBlockList({
                   userAttachments={entry.attachmentRefs?.length ? renderUserAttachments?.(null, entry) : null} />
                 : activeTailBelowQueue && active && entry.blockIds.length === 0 ? null
                 : <TranscriptToolGroupCard store={store} blockIds={entry.blockIds} toolOperations={toolOperations} citations={citations.bindings}
+                  progressJobs={entry === progressGroup ? turnJobs : undefined}
                   onShowCitation={onShowCitation} runEnded={runEnded} subagents={subagents} onOpenSubagent={onOpenSubagent}
                   active={active && entryIndex === entries.length - 1} activity={activity} reveal={entry.blockIds.includes(targetBlockId)}
                   startedAtMs={(entry.anchor ? store.getBlockSnapshot(entry.anchor)?.presentation?.observedAtMs : undefined) ?? turnStart}
@@ -748,6 +763,7 @@ export const TranscriptBlockList = memo(function TranscriptBlockList({
           })}
           {activeTailBelowQueue ? <TranscriptActivity activity={activity}
             startedAtMs={(tailEntry?.kind === "tool" && tailEntry.anchor ? store.getBlockSnapshot(tailEntry.anchor)?.presentation?.observedAtMs : undefined) ?? startedAtMs} /> : null}
+          {subagentsUnavailable ? <TranscriptFailureNotice message={t("sessionSubagent.statusUnavailable")} onRetry={refreshSubagents} /> : null}
           {submissionRejected ? <TranscriptFailureNotice message={t("appRoute.messageNotSent")} /> : null}
         </div>
         <div ref={spacerRef} aria-hidden="true" style={{ height: 0, flexShrink: 0, transitionProperty: "none" }} />

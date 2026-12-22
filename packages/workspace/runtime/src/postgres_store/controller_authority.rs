@@ -41,6 +41,18 @@ pub(crate) fn verify_controller_authority(
     tx: &mut postgres::Transaction<'_>,
     r: &ControllerAuthorityRequest<'_>,
 ) -> Result<VerifiedOriginalGrant, String> {
+    verify_operation_authority(tx, r, None, false)
+}
+
+// A child may use an existing resident incarnation, never allocate one or
+// reopen the parent's own execution. The controller and child leases are
+// both pinned through dispatch.
+pub(super) fn verify_operation_authority(
+    tx: &mut postgres::Transaction<'_>,
+    r: &ControllerAuthorityRequest<'_>,
+    delegated: Option<&super::subagent_persistence::SubagentPersistenceScope>,
+    reconnect_children: bool,
+) -> Result<VerifiedOriginalGrant, String> {
     let b = &r.environment_authorization.payload;
     b.validate()?;
     let c = b
@@ -111,19 +123,25 @@ pub(crate) fn verify_controller_authority(
             return Err("retained environment retiring; controller operation rejected".into());
         }
     }
+    let status = run.get::<_, String>(5);
     if run.get::<_, String>(0) != b.session_id
         || run.get::<_, Option<String>>(1).as_deref() != Some(&b.environment_id)
         || run.get::<_, String>(2) != tenant
         || run.get::<_, String>(3) != user
         || run.get::<_, String>(4) != member
-        || (r.purpose == ControllerPurpose::Execute
-            && !matches!(run.get::<_, String>(5).as_str(), "queued" | "running"))
     {
         return Err("retained Run binding rejected".into());
     }
     // Session remains locked against Core record writers. Status is a delayed
     // presentation projection and cannot reopen already committed termination.
-    let terminal=tx.query_one("SELECT EXISTS(SELECT 1 FROM public.app_core_sessionevent WHERE workspace_id=$1 AND session_id=$2 AND agent_run_id=$3 AND session_level=false AND payload->>'type' IN('agent_run_completed','agent_run_failed','agent_run_interrupted'))", &[&tenant,&b.session_id,&b.agent_run_id]).map_err(|e|e.to_string())?.get::<_,bool>(0);
+    let terminal = tx.query_one(
+        "SELECT COUNT(*), COUNT(*) FILTER (WHERE payload->>'type'='agent_run_completed')
+         FROM public.app_core_sessionevent WHERE workspace_id=$1 AND session_id=$2 AND agent_run_id=$3
+         AND session_level=false AND payload->>'type' IN('agent_run_completed','agent_run_failed','agent_run_interrupted')",
+        &[&tenant,&b.session_id,&b.agent_run_id],
+    ).map_err(|e| e.to_string())?;
+    let terminal_count = terminal.get::<_, i64>(0);
+    let completed = terminal_count == 1 && terminal.get::<_, i64>(1) == 1;
     let pre_admission_failure = super::pre_admission_failure::has_pre_admission_failure(
         tx,
         &tenant,
@@ -131,11 +149,24 @@ pub(crate) fn verify_controller_authority(
         &b.agent_run_id,
         &b.agent_run_authorization_digest,
     )?;
-    let terminal = !run.get::<_, bool>(8) || terminal || pre_admission_failure;
-    if r.purpose == ControllerPurpose::Execute && terminal {
-        return Err("retained Core terminal execution rejected".into());
-    }
-    if r.purpose == ControllerPurpose::Cleanup && !terminal {
+    let rejected = !run.get::<_, bool>(8) || pre_admission_failure;
+    if r.purpose == ControllerPurpose::Execute {
+        let active = terminal_count == 0 && matches!(status.as_str(), "queued" | "running");
+        let draining = completed
+            && (delegated.is_some() || reconnect_children)
+            && matches!(status.as_str(), "queued" | "running" | "completed");
+        if reconnect_children && (!draining || !super::hosted_subagent_dispatch::pending_children(
+            tx, &b.session_id, &b.agent_run_id,
+        )? || tx.query_opt(
+            "SELECT 1 FROM runtime.runtime_events WHERE event_id='agent_run_cancel_requested:'||$1",
+            &[&b.agent_run_id],
+        ).map_err(|e| e.to_string())?.is_some()) {
+            return Err("child recovery requires pending jobs on a completed run".into());
+        }
+        if rejected || !(active || draining) {
+            return Err("retained Core terminal execution rejected".into());
+        }
+    } else if delegated.is_some() || (!rejected && terminal_count == 0) {
         return Err("retained cleanup requires Core terminal".into());
     }
     let grant=tx.query_opt("SELECT digest,payload::text,signature FROM public.app_core_agentrunauthorization WHERE agent_run_id=$1 FOR SHARE", &[&b.agent_run_id]).map_err(|e|e.to_string())?.ok_or("retained original grant missing")?;
@@ -169,6 +200,9 @@ pub(crate) fn verify_controller_authority(
         return Err("environment_profile_binding_rejected".into());
     }
     pin_lifecycle_job(tx, &r.lease.job_id)?;
+    if let Some(child) = delegated {
+        child.pin_execution(tx, &b.session_id, &b.agent_run_id)?;
+    }
     // This is a separate statement after lock acquisition. A predicate evaluated
     // before a pure lock wait cannot prove that an unchanged lease is unexpired.
     let job=tx.query_opt("SELECT j.lease_host_id FROM runtime.runtime_jobs j JOIN runtime.execution_job_tenants t ON t.job_id=j.job_id WHERE j.job_id=$1 AND j.job_kind='agent_run.lifecycle' AND j.status IN('leased','running') AND j.lease_owner=$2 AND j.lease_expires_at_ms>(EXTRACT(EPOCH FROM clock_timestamp())*1000)::bigint AND j.session_id=$3 AND j.idempotency_key=$4 AND j.payload_ref=$5 AND t.workspace_id=$6 AND ($7::text='cleanup' OR j.lease_purpose='execute')", &[&r.lease.job_id,&r.lease.lease_owner,&b.session_id,&format!("{}:{digest}",r.lease.job_id),&format!("record:agent_run:{}",b.agent_run_id),&tenant,&r.purpose.as_str()]).map_err(|e|format!("retained job fence busy or rejected: {e}"))?.ok_or("retained job fence rejected")?;

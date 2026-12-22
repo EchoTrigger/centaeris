@@ -1904,7 +1904,20 @@ impl PostgresSessionLog {
                         | SessionRecordType::AgentRunInterrupted
                 )
             }) {
-                super::lifecycle_control::mark_terminal_pending(&mut tx, agent_run_id)?;
+                // A crash while children are draining must reclaim an execution
+                // lease, not a cleanup-only lease. Cancellation still has priority.
+                let completed = events
+                    .iter()
+                    .any(|item| item.event.event_type == SessionRecordType::AgentRunCompleted);
+                if !completed
+                    || !super::hosted_subagent_dispatch::pending_children(
+                        &mut tx,
+                        &self.session_id,
+                        agent_run_id,
+                    )?
+                {
+                    super::lifecycle_control::mark_terminal_pending(&mut tx, agent_run_id)?;
+                }
             }
             let next_source = if rewrite.is_some() {
                 None

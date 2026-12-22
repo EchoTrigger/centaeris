@@ -316,8 +316,18 @@ fn inspect_plugin_package_at(
     Ok(package)
 }
 
+type ChildToolLayer = dyn Fn(
+        Arc<docker_execution_host::DockerExecutionHostRunner>,
+        &api_model_client::SubagentDispatch,
+    ) -> Result<ToolLayer, String>
+    + Send
+    + Sync;
+
 #[derive(Clone)]
 struct HostedRuntimeContext {
+    unavailable_discovery: HashSet<String>,
+    child_tool_layer: Arc<ChildToolLayer>,
+    host: Arc<docker_execution_host::DockerExecutionHostRunner>,
     agent_run_id: String,
     lifecycle_lease: RuntimeJobLeaseFence,
     agent_run_identity: RuntimeAgentRunIdentityV1,
@@ -828,6 +838,29 @@ fn hosted_subagent_cancellation_probe(
     }))
 }
 
+fn restrict_recovered_tools(
+    binding: &mut centaeris_core::runtime::subagent::SubagentWorkPacketRuntimeBindingV1,
+    unavailable_discovery: &HashSet<String>,
+) {
+    if unavailable_discovery.is_empty() {
+        return;
+    }
+    // Work packets inherit the whole parent catalog. Narrow only the in-memory
+    // grant for a provider that cannot be rediscovered. Core still checks
+    // every remaining provider, digest and concurrency policy.
+    binding
+        .delegated_tool_contracts
+        .retain(|contract| !unavailable_discovery.contains(&contract.provider_id));
+    let available: HashSet<_> = binding
+        .delegated_tool_contracts
+        .iter()
+        .map(|contract| contract.name.as_str())
+        .collect();
+    binding
+        .allowed_tools
+        .retain(|name| available.contains(name.as_str()));
+}
+
 impl HostedSubagentRunner {
     async fn run(&self, req: SubagentWorkerRunRequest) -> Result<SubagentWorkerRunOutcome, String> {
         let binding = subagent_work_packet_runtime_binding(&req.work_packet, &req.job)?;
@@ -881,16 +914,33 @@ impl HostedSubagentRunner {
     async fn run_with_store(
         &self,
         req: SubagentWorkerRunRequest,
-        binding: centaeris_core::runtime::subagent::SubagentWorkPacketRuntimeBindingV1,
+        mut binding: centaeris_core::runtime::subagent::SubagentWorkPacketRuntimeBindingV1,
         job_id: String,
         cancellation_probe: Arc<ExecutionCancellationProbe>,
         execution_store: PostgresRuntimeStore,
         child_store: &RuntimeStoreActor,
     ) -> Result<SubagentWorkerRunOutcome, String> {
-        let tool_layer = self
-            .context
-            .tool_layer
-            .clone()
+        let host = Arc::new(self.context.host.for_child(execution_store.clone()));
+        let binding_for_child = ExecutionHostBinding::new(
+            ExecutionHostMode::Remote,
+            host.clone(),
+            self.context
+                .tool_layer
+                .cwd()
+                .ok_or("subagent workspace missing")?
+                .to_path_buf(),
+            host.execution_policy(),
+        )?;
+        let child = api_model_client::SubagentDispatch::new(
+            &job_id,
+            &binding.child_session_id,
+            req.job
+                .lease_owner
+                .as_deref()
+                .ok_or("hosted subagent lease owner missing")?,
+        );
+        let mut tool_layer = (self.context.child_tool_layer)(host.clone(), &child)?
+            .with_execution_host_binding(Arc::new(binding_for_child))
             .with_execution_owner(job_id.clone())
             .with_session_id(binding.child_session_id.clone())
             .with_execution_cancellation_probe(cancellation_probe)
@@ -900,7 +950,9 @@ impl HostedSubagentRunner {
                 binding.child_session_id.clone(),
                 job_id,
             )?));
+        register_retained_task_provider(&mut tool_layer, host)?;
         let mut config = self.context.agent_runtime_config.clone();
+        restrict_recovered_tools(&mut binding, &self.context.unavailable_discovery);
         config.allowed_tools = Some(binding.allowed_tools.clone());
         let runtime = AgentRuntime::new(
             Arc::new(child_store.clone()),
@@ -927,11 +979,7 @@ impl HostedSubagentRunner {
                 safe_point,
             )
         }) as ToolSafePointCommitPort;
-        let model_client = self
-            .context
-            .model_client
-            .clone()
-            .for_subagent(&req.job.job_id, &binding.child_session_id);
+        let model_client = self.context.model_client.clone().for_subagent(child);
         let runner = ModelClientSubagentRunner::new(
             &runtime,
             &model_client,
@@ -1535,7 +1583,8 @@ fn discard_unstarted_recovery_execution(
         |client| {
             // The caller already holds the job row. Read committed Core facts
             // through that same connection without locking the Session row.
-            let current = load_existing_session_sequence_on_client(client, start)?;
+            let current =
+                load_existing_session_sequence_on_client(client, start, SequenceUse::ResumeParent)?;
             if current.pending_recovery_attempt(&expected.checkpoint_id) != Some(expected)
                 || replacement_execution_id(start, &expected.checkpoint_id, expected.number)
                     != execution_id
@@ -1725,6 +1774,7 @@ fn execute_agent_run(
     state: HttpServerState,
     lifecycle_job_id: String,
     lifecycle_lease_owner: String,
+    drain: Option<agent_run_execution::ChildDrain>,
 ) -> Result<AgentRunStepOutcome, String> {
     let HttpServerState {
         runtime,
@@ -1765,9 +1815,12 @@ fn execute_agent_run(
         env::var("API_INTERNAL_URL").map_err(|_| "API_INTERNAL_URL is required".to_string())?;
     let token =
         env::var("INTERNAL_API_TOKEN").map_err(|_| "INTERNAL_API_TOKEN is required".to_string())?;
-    if let Some(terminal_state) =
-        load_existing_terminal_state(job_store.as_ref(), &agent_run_start)?
-    {
+    let terminal = load_existing_terminal_state(job_store.as_ref(), &agent_run_start)?;
+    if drain.is_some() {
+        if terminal != Some("completed") {
+            return Err("child recovery requires a completed parent".into());
+        }
+    } else if let Some(terminal_state) = terminal {
         acknowledge_terminal_completed_projection(store.as_ref(), &agent_run_start)?;
         return Ok(AgentRunStepOutcome {
             retry_at_ms: None,
@@ -1791,10 +1844,18 @@ fn execute_agent_run(
         job_kind: AGENT_RUN_LIFECYCLE_JOB_KIND.to_string(),
         lease_owner: lifecycle_lease_owner.clone(),
     };
-    let session_record_sequence = Arc::new(Mutex::new(load_existing_session_sequence(
-        job_store.as_ref(),
-        &agent_run_start,
-    )?));
+    let sequence = if drain.is_some() {
+        job_store.with_client(|client| {
+            load_existing_session_sequence_on_client(
+                client,
+                &agent_run_start,
+                SequenceUse::DrainChildren,
+            )
+        })?
+    } else {
+        load_existing_session_sequence(job_store.as_ref(), &agent_run_start)?
+    };
+    let session_record_sequence = Arc::new(Mutex::new(sequence));
     let has_started_fact = !session_record_sequence
         .lock()
         .map_err(|_| "session record sequence lock poisoned".to_string())?
@@ -1804,25 +1865,38 @@ fn execute_agent_run(
         .map_err(|_| "session record sequence lock poisoned".to_string())?
         .active_execution()
         .cloned();
-    let recovery_checkpoint = match select_agent_run_recovery_checkpoint(
-        job_store.as_ref(),
-        &agent_run_start,
-        &*sequence_guard(&session_record_sequence)?,
-    ) {
-        Ok(checkpoint) => checkpoint,
-        Err(error) if active_execution.is_none() => {
-            eprintln!("recovery checkpoint verification retained old execution: {error}");
-            return Ok(recovery_preparation_waiting(
-                "session_workspace_resolve_unavailable",
-            ));
+    let recovery_checkpoint = if drain.is_some() {
+        None
+    } else {
+        match select_agent_run_recovery_checkpoint(
+            job_store.as_ref(),
+            &agent_run_start,
+            &*sequence_guard(&session_record_sequence)?,
+        ) {
+            Ok(checkpoint) => checkpoint,
+            Err(error) if active_execution.is_none() => {
+                eprintln!("recovery checkpoint verification retained old execution: {error}");
+                return Ok(recovery_preparation_waiting(
+                    "session_workspace_resolve_unavailable",
+                ));
+            }
+            Err(error) => return Err(error),
         }
-        Err(error) => return Err(error),
     };
     let has_execution_fact = active_execution.is_some();
     let mut execution_id = active_execution
         .as_ref()
         .map(|execution| execution.execution_id.clone())
         .unwrap_or_else(|| initial_execution_id(&agent_run_start));
+    if drain.is_some() {
+        execution_id = job_store.child_execution_id(
+            &agent_run_start.agent_run_id,
+            &agent_run_start.authorization_digest,
+        )?;
+        if !sequence_guard(&session_record_sequence)?.has_ended_execution(&execution_id) {
+            return Err("child recovery requires the completed execution".into());
+        }
+    }
     let cancellation_job_store = job_store.clone();
     let cancellation_agent_run_id = agent_run_start.agent_run_id.clone();
     let cancellation_session_id = agent_run_start.authorization.session_id.clone();
@@ -1866,6 +1940,9 @@ fn execute_agent_run(
         )
     });
     let finish_execution_control = |reason: Option<&str>| match reason {
+        Some("agent_run_cancel_requested") if drain.is_some() => {
+            Err("child recovery cancelled".to_owned())
+        }
         Some("agent_run_cancel_requested") => commit_cancelled_agent_run(
             runtime.as_ref(),
             &session_log,
@@ -1908,7 +1985,9 @@ fn execute_agent_run(
             &terminal_lease_fence,
         );
     }
-    let native_client = match native_model {
+    // The native grant is scoped to a live parent. On reattach every
+    // model request uses the relay with its own current child lease.
+    let native_client = match native_model.filter(|_| drain.is_none()) {
         Some(gateway) => match runtime.block_on(gateway.authorize(
             &api_url,
             &token,
@@ -1980,6 +2059,22 @@ fn execute_agent_run(
             job_store.clone(),
             lifecycle_lease_owner.clone(),
         )?;
+    let startup_failure = |error: &str, reason: &str| {
+        if drain.is_some() {
+            return Err(error.to_owned());
+        }
+        commit_failed_agent_run(
+            runtime.as_ref(),
+            &session_log,
+            &agent_run_start,
+            &mut *sequence_guard(&session_record_sequence)?,
+            &mut *session_stream_guard(&session_stream)?,
+            error,
+            reason,
+            &AssistantTextProjection::default(),
+            &terminal_lease_fence,
+        )
+    };
     let mcp_credential_resolver = match McpCredentialResolver::new(
         api_url.clone(),
         token.clone(),
@@ -1989,17 +2084,7 @@ fn execute_agent_run(
     ) {
         Ok(resolver) => resolver.with_native_run_authority(native_run_authority.clone()),
         Err(error) => {
-            return commit_failed_agent_run(
-                runtime.as_ref(),
-                &session_log,
-                &agent_run_start,
-                &mut *sequence_guard(&session_record_sequence)?,
-                &mut *session_stream_guard(&session_stream)?,
-                error.as_str(),
-                "mcp_start_failed",
-                &AssistantTextProjection::default(),
-                &terminal_lease_fence,
-            );
+            return startup_failure(error.as_str(), "mcp_start_failed");
         }
     };
     let mcp_prepare_task = AbortOnDrop::new(runtime.spawn(prepare_http_mcp_servers(
@@ -2233,6 +2318,7 @@ fn execute_agent_run(
                         .resources
                         .sandbox_resources(),
                     has_execution_fact,
+                    reconnect_children: drain.is_some(),
                     api_url: api_url.clone(),
                     api_token: token.clone(),
                     plugin_activation: &agent_run_start.authorization.plugin_activation,
@@ -2256,6 +2342,7 @@ fn execute_agent_run(
     }
     let docker_execution = match docker_execution {
         Ok(runner) => runner,
+        Err(error) if drain.is_some() => return Err(error),
         Err(error)
             if matches!(
                 error.as_str(),
@@ -2332,30 +2419,10 @@ fn execute_agent_run(
                 return Ok(execution_recovery_waiting(retry_at_ms));
             }
             drop(sequence);
-            return commit_failed_agent_run(
-                runtime.as_ref(),
-                &session_log,
-                &agent_run_start,
-                &mut *sequence_guard(&session_record_sequence)?,
-                &mut *session_stream_guard(&session_stream)?,
-                error.as_str(),
-                "execution_recovery_exhausted",
-                &AssistantTextProjection::default(),
-                &terminal_lease_fence,
-            );
+            return startup_failure(error.as_str(), "execution_recovery_exhausted");
         }
         Err(error) => {
-            return commit_failed_agent_run(
-                runtime.as_ref(),
-                &session_log,
-                &agent_run_start,
-                &mut *sequence_guard(&session_record_sequence)?,
-                &mut *session_stream_guard(&session_stream)?,
-                error.as_str(),
-                "sandbox_prepare_failed",
-                &AssistantTextProjection::default(),
-                &terminal_lease_fence,
-            );
+            return startup_failure(error.as_str(), "sandbox_prepare_failed");
         }
     };
     let sandbox_ensure_ms = sandbox_started.elapsed().as_millis();
@@ -2369,65 +2436,26 @@ fn execute_agent_run(
     ) {
         Ok(runtime) => runtime,
         Err(error) => {
-            return commit_failed_agent_run(
-                runtime.as_ref(),
-                &session_log,
-                &agent_run_start,
-                &mut *sequence_guard(&session_record_sequence)?,
-                &mut *session_stream_guard(&session_stream)?,
-                error.as_str(),
-                "hook_start_failed",
-                &AssistantTextProjection::default(),
-                &terminal_lease_fence,
-            );
+            return startup_failure(error.as_str(), "hook_start_failed");
         }
     };
     let prepared_mcp_servers = match runtime.block_on(mcp_prepare_task.take()) {
         Ok(Ok(prepared)) => prepared,
         Ok(Err(error)) => {
-            return commit_failed_agent_run(
-                runtime.as_ref(),
-                &session_log,
-                &agent_run_start,
-                &mut *sequence_guard(&session_record_sequence)?,
-                &mut *session_stream_guard(&session_stream)?,
-                error.as_str(),
-                "mcp_start_failed",
-                &AssistantTextProjection::default(),
-                &terminal_lease_fence,
-            );
+            return startup_failure(error.as_str(), "mcp_start_failed");
         }
         Err(_) => {
-            return commit_failed_agent_run(
-                runtime.as_ref(),
-                &session_log,
-                &agent_run_start,
-                &mut *sequence_guard(&session_record_sequence)?,
-                &mut *session_stream_guard(&session_stream)?,
-                "MCP startup task failed",
-                "mcp_start_failed",
-                &AssistantTextProjection::default(),
-                &terminal_lease_fence,
-            );
+            return startup_failure("MCP startup task failed", "mcp_start_failed");
         }
     };
     let (mcp_bindings, mcp_startup_metrics) = match runtime.block_on(connect_mcp_servers(
         prepared_mcp_servers,
         docker_execution.clone(),
+        drain.is_none(),
     )) {
         Ok(bindings) => bindings,
         Err(error) => {
-            return commit_failed_agent_run(
-                runtime.as_ref(),
-                &session_log,
-                &agent_run_start,
-                &mut *sequence_guard(&session_record_sequence)?,
-                &mut *session_stream_guard(&session_stream)?,
-                error.as_str(),
-                "mcp_start_failed",
-                &AssistantTextProjection::default(),
-                &terminal_lease_fence,
-            );
+            return startup_failure(error.as_str(), "mcp_start_failed");
         }
     };
     let artifact_publication = Arc::new(WorkspaceArtifactPublicationPort::new(
@@ -2489,7 +2517,10 @@ fn execute_agent_run(
             docker_execution.clone(),
             resolved_inputs.clone(),
         )?);
-        let personal_library = execution_delivery.restore().await?;
+        let personal_library = match drain {
+            Some(recovery) => recovery.personal_library,
+            None => execution_delivery.restore().await?,
+        };
         let late_uploads_only =
             agent_run_start.authorization.asset_refs.is_empty() && !personal_library;
         if late_uploads_only && agent_run_start.authorization.execution_policy.is_some() {
@@ -2519,17 +2550,7 @@ fn execute_agent_run(
     }) {
         Ok(provider) => provider,
         Err(error) => {
-            return commit_failed_agent_run(
-                runtime.as_ref(),
-                &session_log,
-                &agent_run_start,
-                &mut *sequence_guard(&session_record_sequence)?,
-                &mut *session_stream_guard(&session_stream)?,
-                error.as_str(),
-                "mcp_start_failed",
-                &AssistantTextProjection::default(),
-                &terminal_lease_fence,
-            );
+            return startup_failure(error.as_str(), "mcp_start_failed");
         }
     };
     let mut dynamic_tool_contracts = workspace_tool_contracts();
@@ -2541,17 +2562,7 @@ fn execute_agent_run(
     let dynamic_tool_registry = match DynamicToolRegistry::from_contracts(dynamic_tool_contracts) {
         Ok(registry) => Arc::new(registry),
         Err(error) if !mcp_bindings.providers.is_empty() || platform_materials.is_some() => {
-            return commit_failed_agent_run(
-                runtime.as_ref(),
-                &session_log,
-                &agent_run_start,
-                &mut *sequence_guard(&session_record_sequence)?,
-                &mut *session_stream_guard(&session_stream)?,
-                error.as_str(),
-                "mcp_start_failed",
-                &AssistantTextProjection::default(),
-                &terminal_lease_fence,
-            );
+            return startup_failure(error.as_str(), "mcp_start_failed");
         }
         Err(error) => return Err(error),
     };
@@ -2578,16 +2589,29 @@ fn execute_agent_run(
     .with_resource_claim_store(job_store.clone())
     .with_resolved_input_manifest(resolved_inputs.clone())
     .with_host_file_reads(material_reader);
-    tool_layer.register_dynamic_tool_provider(Arc::new(WorkspaceArtifactToolProvider::new(
-        artifact_publication,
-    )))?;
-    register_retained_task_provider(&mut tool_layer, docker_execution.clone())?;
     for provider in mcp_bindings.providers {
         tool_layer.register_dynamic_tool_provider(provider)?;
     }
-    if let Some(provider) = platform_materials {
-        tool_layer.register_dynamic_tool_provider(provider)?;
+    // Keep parent-bound providers on the polling layer. Every child starts
+    // with the same contracts but installs its own execution authority.
+    let shared_layer = tool_layer.clone();
+    tool_layer.register_dynamic_tool_provider(Arc::new(WorkspaceArtifactToolProvider::new(
+        artifact_publication.clone(),
+    )))?;
+    if let Some(provider) = &platform_materials {
+        tool_layer.register_dynamic_tool_provider(provider.clone())?;
     }
+    let child_tool_layer: Arc<ChildToolLayer> = Arc::new(move |host, child| {
+        let mut layer = shared_layer.clone();
+        let publication = Arc::new(artifact_publication.for_child(host.clone(), child));
+        layer.register_dynamic_tool_provider(Arc::new(WorkspaceArtifactToolProvider::new(
+            publication,
+        )))?;
+        if let Some(provider) = &platform_materials {
+            layer.register_dynamic_tool_provider(Arc::new(provider.for_child(host, child)))?;
+        }
+        Ok(layer)
+    });
     let tool_layer =
         tool_layer.with_file_mutation_commit_port(Arc::new(WorkspaceFileMutationCommitPort::new(
             Arc::new(job_store.hosted_execution_view(
@@ -2598,6 +2622,11 @@ fn execute_agent_run(
             agent_run_start.authorization.session_id.clone(),
             agent_run_start.agent_run_id.clone(),
         )?));
+    // Keep the registry template free of host-bound task RPCs. Each
+    // execution installs the provider on its own copy using its own lease.
+    let tool_template = tool_layer;
+    let mut tool_layer = tool_template.clone();
+    register_retained_task_provider(&mut tool_layer, docker_execution.clone())?;
     let agent_runtime_config = hosted_agent_runtime_config(&agent_run_start);
     let tool_concurrency = tool_concurrency_registry.for_scope(
         format!("session:{}", agent_run_start.authorization.session_id),
@@ -2611,16 +2640,27 @@ fn execute_agent_run(
     tool_layers.register(
         agent_run_start.authorization.session_id.clone(),
         HostedRuntimeContext {
+            unavailable_discovery: mcp_bindings.unavailable_discovery,
+            host: docker_execution.clone(),
             agent_run_id: agent_run_start.agent_run_id.clone(),
             lifecycle_lease: terminal_lease_fence.clone(),
             agent_run_identity: agent_run_identity.clone(),
-            tool_layer: tool_layer.clone(),
+            tool_layer: tool_template,
+            child_tool_layer,
             model_client: model_client.clone(),
             agent_runtime_config: agent_runtime_config.clone(),
             tool_concurrency: tool_concurrency.clone(),
             cancellation_probe: cancellation_probe.clone(),
         },
     )?;
+    if drain.is_some() {
+        return Ok(AgentRunStepOutcome {
+            retry_at_ms: None,
+            disposition: "terminal",
+            terminal_state: Some("completed"),
+            transition_reason: "runtime_session_terminal_committed".into(),
+        });
+    }
     let agent_runtime = AgentRuntime::new(
         std::sync::Arc::new((*store).clone()),
         (*store).clone(),
@@ -2745,6 +2785,12 @@ fn execute_agent_run(
         docker_execution.confirm_workspace_admission()?;
     }
     let workspace_restore_ms = workspace_restore_started.elapsed().as_millis();
+    let has_unfinished_children = || {
+        job_store.has_unfinished_hosted_children(
+            &agent_run_start.authorization.session_id,
+            &agent_run_start.agent_run_id,
+        )
+    };
     match completed_projection {
         Some(projection) => {
             let mut completed_sequence = sequence_guard(&session_record_sequence)?.clone();
@@ -2763,6 +2809,8 @@ fn execute_agent_run(
                         &workspace_lease,
                         &agent_run_start.authorization.session_workspace,
                         workspace_input_upper_bound_bytes,
+                        has_unfinished_children,
+                        || false,
                     )
                 },
             );
@@ -4256,51 +4304,51 @@ fn execute_agent_run(
                 &receipt,
             )?;
             *sequence_guard(&session_record_sequence)? = prepared_sequence;
-            let final_workspace_generation =
-                observed_workspace_generation(docker_execution.as_ref());
-            if !workspace_generations_match(
-                &recovery_workspace_generation,
-                &final_workspace_generation,
-            ) || !recovery_snapshot_matches_session_workspace(
-                &recovery_workspace_snapshot,
+            match docker_execution.collect_and_commit_session_workspace(
+                &workspace_lease,
                 &agent_run_start.authorization.session_workspace,
+                workspace_input_upper_bound_bytes,
+                has_unfinished_children,
+                || {
+                    workspace_generations_match(
+                        &recovery_workspace_generation,
+                        &observed_workspace_generation(docker_execution.as_ref()),
+                    ) && recovery_snapshot_matches_session_workspace(
+                        &recovery_workspace_snapshot,
+                        &agent_run_start.authorization.session_workspace,
+                    )
+                },
             ) {
-                match docker_execution.collect_and_commit_session_workspace(
-                    &workspace_lease,
-                    &agent_run_start.authorization.session_workspace,
-                    workspace_input_upper_bound_bytes,
-                ) {
-                    Ok(
-                        SessionWorkspaceCommitOutcome::Accepted
-                        | SessionWorkspaceCommitOutcome::Unchanged
-                        | SessionWorkspaceCommitOutcome::ProtectionDeferred,
-                    ) => {}
-                    Ok(SessionWorkspaceCommitOutcome::Pending) => {
-                        return Ok(AgentRunStepOutcome {
-                            retry_at_ms: None,
-                            disposition: "waiting",
-                            terminal_state: None,
-                            transition_reason: "session_workspace_commit_unavailable".to_string(),
-                        });
-                    }
-                    Ok(SessionWorkspaceCommitOutcome::Rejected(error)) | Err(error) => {
-                        let outcome = commit_failed_agent_run(
-                            &runtime,
-                            &session_log,
-                            &agent_run_start,
-                            &mut *sequence_guard(&session_record_sequence)?,
-                            &mut *session_stream_guard(&session_stream)?,
-                            error.as_str(),
-                            "session_workspace_commit_failed",
-                            &*assistant_text_guard(&assistant_text)?,
-                            &terminal_lease_fence,
-                        )?;
-                        agent_runtime.acknowledge_completed_turn_projection(
-                            agent_run_start.authorization.session_id.as_str(),
-                            &agent_run_identity,
-                        )?;
-                        return Ok(outcome);
-                    }
+                Ok(
+                    SessionWorkspaceCommitOutcome::Accepted
+                    | SessionWorkspaceCommitOutcome::Unchanged
+                    | SessionWorkspaceCommitOutcome::ProtectionDeferred,
+                ) => {}
+                Ok(SessionWorkspaceCommitOutcome::Pending) => {
+                    return Ok(AgentRunStepOutcome {
+                        retry_at_ms: None,
+                        disposition: "waiting",
+                        terminal_state: None,
+                        transition_reason: "session_workspace_commit_unavailable".to_string(),
+                    });
+                }
+                Ok(SessionWorkspaceCommitOutcome::Rejected(error)) | Err(error) => {
+                    let outcome = commit_failed_agent_run(
+                        &runtime,
+                        &session_log,
+                        &agent_run_start,
+                        &mut *sequence_guard(&session_record_sequence)?,
+                        &mut *session_stream_guard(&session_stream)?,
+                        error.as_str(),
+                        "session_workspace_commit_failed",
+                        &*assistant_text_guard(&assistant_text)?,
+                        &terminal_lease_fence,
+                    )?;
+                    agent_runtime.acknowledge_completed_turn_projection(
+                        agent_run_start.authorization.session_id.as_str(),
+                        &agent_run_identity,
+                    )?;
+                    return Ok(outcome);
                 }
             }
             let final_snapshot = response
@@ -5943,12 +5991,21 @@ fn load_existing_session_sequence(
     store: &PostgresRuntimeStore,
     agent_run_start: &AgentRunStart,
 ) -> Result<AgentRunSessionState, String> {
-    store.with_client(|client| load_existing_session_sequence_on_client(client, agent_run_start))
+    store.with_client(|client| {
+        load_existing_session_sequence_on_client(client, agent_run_start, SequenceUse::ResumeParent)
+    })
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SequenceUse {
+    ResumeParent,
+    DrainChildren,
 }
 
 fn load_existing_session_sequence_on_client(
     client: &mut impl postgres::GenericClient,
     agent_run_start: &AgentRunStart,
+    usage: SequenceUse,
 ) -> Result<AgentRunSessionState, String> {
     let upper = client.query_one(
         "SELECT COALESCE(MAX(agent_run_sequence),0) FROM app_core_sessionevent WHERE agent_run_id=$1 AND session_level=false",
@@ -5976,6 +6033,13 @@ fn load_existing_session_sequence_on_client(
             })
         },
     )?;
+    // Child-only recovery requires the committed completion at the exact
+    // high-water mark. Any other terminal in the prefix remains invalid.
+    if usage == SequenceUse::DrainChildren
+        && types.pop() != Some(SessionRecordType::AgentRunCompleted)
+    {
+        return Err("child recovery requires a final completed record".into());
+    }
     if upper > 0 {
         let input_record_type = SessionRecordType::UserMessage;
         if types.first() != Some(&SessionRecordType::AgentRunStarted)
@@ -8031,6 +8095,31 @@ mod tests {
         std::fs::remove_dir_all(root).expect("remove isolated fixture");
     }
 
+    #[test]
+    fn child_recovery_excludes_only_unavailable_dynamic_connectors() {
+        let tools = hosted_context().tool_layer;
+        let read = tools.tool_contract("read").unwrap();
+        let mut binding: centaeris_core::runtime::subagent::SubagentWorkPacketRuntimeBindingV1 =
+            serde_json::from_value(serde_json::json!({
+                "childSessionId":"child","childTurnId":"child-turn","subagentId":"agent",
+                "parentAgentRunId":"parent","parentTurnId":"turn","cancelOnParentCancel":true,
+                "description":"read a file","allowedTools":["read","mcp_example_search"],
+                "delegatedToolContracts":[
+                    {"name":"read","providerId":read.provider_id,"contractDigest":read.contract_digest().unwrap(),
+                     "concurrencySafe":read.concurrency_safe},
+                    {"name":"mcp_example_search","providerId":"mcp:example:search",
+                     "contractDigest":format!("sha256:{}", "a".repeat(64)), "concurrencySafe":true}
+                ]
+            })).unwrap();
+        restrict_recovered_tools(&mut binding, &HashSet::from(["mcp:example:other".into()]));
+        assert!(binding.validate_tool_contracts(&tools).is_err());
+        restrict_recovered_tools(&mut binding, &HashSet::from(["mcp:example:search".into()]));
+        assert_eq!(binding.allowed_tools, ["read"]);
+        binding.validate_tool_contracts(&tools).unwrap();
+        binding.delegated_tool_contracts[0].concurrency_safe = !read.concurrency_safe;
+        assert!(binding.validate_tool_contracts(&tools).is_err());
+    }
+
     pub(super) fn hosted_context() -> HostedRuntimeContext {
         let workspace_root = std::env::current_dir().expect("test workspace root");
         let execution_host_binding = Arc::new(
@@ -8045,6 +8134,9 @@ mod tests {
             .expect("test execution host binding"),
         );
         HostedRuntimeContext {
+            unavailable_discovery: HashSet::new(),
+            child_tool_layer: Arc::new(|_, _| Err("test context has no child tools".into())),
+            host: Arc::new(docker_execution_host::material_delivery_test_host()),
             agent_run_id: "agent_run_1".to_string(),
             lifecycle_lease: RuntimeJobLeaseFence {
                 job_id: "agent_run.lifecycle:agent_run_1".to_string(),

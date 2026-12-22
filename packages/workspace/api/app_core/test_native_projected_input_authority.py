@@ -14,7 +14,7 @@ from .deferred_input import resolve_deferred_input
 from .environment_lifecycle import acquire_environment_controller
 from .library_notes import save_note
 from .material_files import confirm_original
-from .models import UserLibraryObject, WorkspaceMembership
+from .models import SessionEvent, UserLibraryObject, WorkspaceMembership
 from .note_content import NoteRevision
 from .test_personal_library_materials import PersonalLibraryMaterialFixture
 from .testing import leased_lifecycle_job_fixture
@@ -116,6 +116,46 @@ class NativeProjectedInputAuthorityTests(PersonalLibraryMaterialFixture, Transac
         self.user.is_active = False
         self.user.save(update_fields=["is_active"])
         self.assert_state(descriptor, "access_revoked")
+
+    def test_completed_parent_input_validation_preserves_note_version_and_access_checks(self):
+        run = self.new_run()
+        self.activate(run)
+        descriptor, call_id = self.prepared(run)
+        self.confirm(run, descriptor, call_id)
+        self.assert_state(descriptor, "active")
+
+        sequence = SessionEvent.objects.filter(session=run.session).count() + 1
+        SessionEvent.objects.create(
+            eventId="completed-" + run.pk, workspace=run.workspace, session=run.session,
+            agent_run=run, sequence=sequence, agent_run_sequence=sequence,
+            projects_to_agent_run_stream=True, createdAtMs=sequence,
+            payload={"type": "agent_run_completed", "turnId": run.turn_id},
+        )
+        # A committed terminal fact already invalidates the native parent proof.
+        self.assertEqual(self.native([descriptor]), [])
+        run.status = "completed"
+        run.save(update_fields=["status"])
+
+        def assert_input_state(state):
+            response = self.legacy([descriptor])
+            self.assertEqual(response.status_code, 200, response.content)
+            self.assertEqual(response.json(), {
+                "schema": VALIDATE_SCHEMA,
+                "inputs": [{"inputRef": descriptor["inputRef"], "state": state}],
+            })
+            self.assertEqual(self.native([descriptor]), [])
+
+        assert_input_state("active")
+        save_note(self.user, self.note.pk, save_id=uuid4().hex, base_generation=1,
+                  display_name="Report", markdown="updated after completion")
+        assert_input_state("stale_generation")
+        self.user.is_active = False
+        self.user.save(update_fields=["is_active"])
+        assert_input_state("access_revoked")
+        WorkspaceMembership.objects.filter(pk=run.membership_ref).delete()
+        denied = self.legacy([descriptor])
+        self.assertEqual(denied.status_code, 400)
+        self.assertEqual(denied.json(), {"error": "projected_input_validation_invalid"})
 
     def test_confirmed_note_can_restore_in_new_run_and_mix_with_legacy(self):
         origin = self.new_run()
