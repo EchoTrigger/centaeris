@@ -162,6 +162,7 @@ def main(argv=()):
         'cold_append_fault_tests::postgres_cold_append_rejects_corrupt_middle_observation_and_retries_without_partial_cache',
         'cold_append_fault_tests::postgres_cold_append_transaction_failure_discards_rebuilt_cache_before_retry',
         'cold_append_fault_tests::postgres_cold_append_validates_middle_page_ownership_sequences_and_observation_binding',
+        'cold_append_fault_tests::postgres_subagent_replays_completed_parent_only_for_pending_children',
         'postgres_runtime_store_discards_failed_and_panicked_leases_without_replay',
         'postgres_runtime_store_replaces_closed_idle_connection_before_operation',
         'postgres_control_and_listener_connections_do_not_consume_the_ordinary_pool',
