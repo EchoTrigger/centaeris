@@ -2216,6 +2216,7 @@ class ArtifactPublication(models.Model):
     )
     authorizationDigest = models.CharField(max_length=71)
     toolCallId = models.CharField(max_length=160)
+    subagentJobId = models.CharField(max_length=160, default="")
     filename = models.CharField(max_length=255)
     sizeBytes = models.BigIntegerField()
     sha256 = models.CharField(max_length=71)
@@ -2240,8 +2241,8 @@ class ArtifactPublication(models.Model):
                 ),
             ),
             models.UniqueConstraint(
-                fields=["agent_run", "toolCallId"],
-                name="unique_artifact_publication_agent_run_tool_call",
+                fields=["agent_run", "subagentJobId", "toolCallId"],
+                name="unique_artifact_publication_execution_call",
             )
         ]
 
@@ -2588,10 +2589,19 @@ class SessionMaterialInput(models.Model):
         ]
 
 
+class SubagentMaterialCall(models.Model):
+    """Stable reference to the Runtime safe point, independent of its current lease."""
+    id = models.CharField(primary_key=True, max_length=96)
+    agent_run = models.ForeignKey(AgentRun, on_delete=models.CASCADE)
+    job_id = models.CharField(max_length=160)
+    call_id = models.CharField(max_length=160)
+
+
 class RunMaterialAdmission(models.Model):
     agent_run = models.ForeignKey(AgentRun, on_delete=models.CASCADE)
     material_input = models.ForeignKey(SessionMaterialInput, on_delete=models.CASCADE, related_name="admissions")
     origin_call = models.ForeignKey(SessionEvent, on_delete=models.SET_NULL, null=True)
+    child_call = models.OneToOneField(SubagentMaterialCall, on_delete=models.SET_NULL, null=True)
     confirmed = models.BooleanField(default=False)
     settled_absent = models.BooleanField(default=False)
 
@@ -2643,10 +2653,19 @@ class MaterialOperation(models.Model):
 class MaterialResultSnapshot(models.Model):
     """Immutable full tool result, retained with the source call and session."""
     id = models.CharField(primary_key=True, max_length=96)
-    call = models.OneToOneField(SessionEvent, on_delete=models.CASCADE, related_name="materialResult")
+    call = models.OneToOneField(SessionEvent, on_delete=models.CASCADE, related_name="materialResult", null=True)
+    child_call = models.OneToOneField(SubagentMaterialCall, on_delete=models.CASCADE, null=True)
+
     payload = models.JSONField()
     sha256 = models.CharField(max_length=71)
     createdAt = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        constraints = [models.CheckConstraint(
+            condition=models.Q(call__isnull=False, child_call__isnull=True)
+            | models.Q(call__isnull=True, child_call__isnull=False),
+            name="materialresult_single_origin",
+        )]
 
     def save(self, *args, **kwargs):
         if not self._state.adding:
@@ -2656,12 +2675,21 @@ class MaterialResultSnapshot(models.Model):
 
 class MaterialEvidenceReceipt(models.Model):
     id = models.CharField(primary_key=True, max_length=96)
-    call = models.OneToOneField(SessionEvent, on_delete=models.CASCADE, related_name="materialReceipt")
+    call = models.OneToOneField(SessionEvent, on_delete=models.CASCADE, related_name="materialReceipt", null=True)
+    child_call = models.OneToOneField(SubagentMaterialCall, on_delete=models.CASCADE, null=True)
+
     authorizationDigest = models.CharField(max_length=71)
     responseText = models.TextField()
     modelProjection = models.JSONField()
     evidence = models.JSONField()
     createdAt = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        constraints = [models.CheckConstraint(
+            condition=models.Q(call__isnull=False, child_call__isnull=True)
+            | models.Q(call__isnull=True, child_call__isnull=False),
+            name="materialreceipt_single_origin",
+        )]
 
     def save(self, *args, **kwargs):
         if not self._state.adding:

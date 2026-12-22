@@ -316,8 +316,16 @@ fn inspect_plugin_package_at(
     Ok(package)
 }
 
+type ChildToolLayer = dyn Fn(
+        Arc<docker_execution_host::DockerExecutionHostRunner>,
+        &api_model_client::SubagentDispatch,
+    ) -> Result<ToolLayer, String>
+    + Send
+    + Sync;
+
 #[derive(Clone)]
 struct HostedRuntimeContext {
+    child_tool_layer: Arc<ChildToolLayer>,
     host: Arc<docker_execution_host::DockerExecutionHostRunner>,
     agent_run_id: String,
     lifecycle_lease: RuntimeJobLeaseFence,
@@ -899,10 +907,15 @@ impl HostedSubagentRunner {
                 .to_path_buf(),
             host.execution_policy(),
         )?;
-        let mut tool_layer = self
-            .context
-            .tool_layer
-            .clone()
+        let child = api_model_client::SubagentDispatch::new(
+            &job_id,
+            &binding.child_session_id,
+            req.job
+                .lease_owner
+                .as_deref()
+                .ok_or("hosted subagent lease owner missing")?,
+        );
+        let mut tool_layer = (self.context.child_tool_layer)(host.clone(), &child)?
             .with_execution_host_binding(Arc::new(binding_for_child))
             .with_execution_owner(job_id.clone())
             .with_session_id(binding.child_session_id.clone())
@@ -941,14 +954,7 @@ impl HostedSubagentRunner {
                 safe_point,
             )
         }) as ToolSafePointCommitPort;
-        let model_client = self.context.model_client.clone().for_subagent(
-            &req.job.job_id,
-            &binding.child_session_id,
-            req.job
-                .lease_owner
-                .as_deref()
-                .ok_or("hosted subagent lease owner missing")?,
-        );
+        let model_client = self.context.model_client.clone().for_subagent(child);
         let runner = ModelClientSubagentRunner::new(
             &runtime,
             &model_client,
@@ -1742,6 +1748,7 @@ fn execute_agent_run(
     state: HttpServerState,
     lifecycle_job_id: String,
     lifecycle_lease_owner: String,
+    drain: Option<agent_run_execution::ChildDrain>,
 ) -> Result<AgentRunStepOutcome, String> {
     let HttpServerState {
         runtime,
@@ -1782,9 +1789,12 @@ fn execute_agent_run(
         env::var("API_INTERNAL_URL").map_err(|_| "API_INTERNAL_URL is required".to_string())?;
     let token =
         env::var("INTERNAL_API_TOKEN").map_err(|_| "INTERNAL_API_TOKEN is required".to_string())?;
-    if let Some(terminal_state) =
-        load_existing_terminal_state(job_store.as_ref(), &agent_run_start)?
-    {
+    let terminal = load_existing_terminal_state(job_store.as_ref(), &agent_run_start)?;
+    if drain.is_some() {
+        if terminal != Some("completed") {
+            return Err("child recovery requires a completed parent".into());
+        }
+    } else if let Some(terminal_state) = terminal {
         acknowledge_terminal_completed_projection(store.as_ref(), &agent_run_start)?;
         return Ok(AgentRunStepOutcome {
             retry_at_ms: None,
@@ -1821,25 +1831,38 @@ fn execute_agent_run(
         .map_err(|_| "session record sequence lock poisoned".to_string())?
         .active_execution()
         .cloned();
-    let recovery_checkpoint = match select_agent_run_recovery_checkpoint(
-        job_store.as_ref(),
-        &agent_run_start,
-        &*sequence_guard(&session_record_sequence)?,
-    ) {
-        Ok(checkpoint) => checkpoint,
-        Err(error) if active_execution.is_none() => {
-            eprintln!("recovery checkpoint verification retained old execution: {error}");
-            return Ok(recovery_preparation_waiting(
-                "session_workspace_resolve_unavailable",
-            ));
+    let recovery_checkpoint = if drain.is_some() {
+        None
+    } else {
+        match select_agent_run_recovery_checkpoint(
+            job_store.as_ref(),
+            &agent_run_start,
+            &*sequence_guard(&session_record_sequence)?,
+        ) {
+            Ok(checkpoint) => checkpoint,
+            Err(error) if active_execution.is_none() => {
+                eprintln!("recovery checkpoint verification retained old execution: {error}");
+                return Ok(recovery_preparation_waiting(
+                    "session_workspace_resolve_unavailable",
+                ));
+            }
+            Err(error) => return Err(error),
         }
-        Err(error) => return Err(error),
     };
     let has_execution_fact = active_execution.is_some();
     let mut execution_id = active_execution
         .as_ref()
         .map(|execution| execution.execution_id.clone())
         .unwrap_or_else(|| initial_execution_id(&agent_run_start));
+    if drain.is_some() {
+        execution_id = job_store.child_execution_id(
+            &agent_run_start.agent_run_id,
+            &agent_run_start.authorization_digest,
+        )?;
+        if !sequence_guard(&session_record_sequence)?.has_ended_execution(&execution_id) {
+            return Err("child recovery requires the completed execution".into());
+        }
+    }
     let cancellation_job_store = job_store.clone();
     let cancellation_agent_run_id = agent_run_start.agent_run_id.clone();
     let cancellation_session_id = agent_run_start.authorization.session_id.clone();
@@ -2250,6 +2273,7 @@ fn execute_agent_run(
                         .resources
                         .sandbox_resources(),
                     has_execution_fact,
+                    reconnect_children: drain.is_some(),
                     api_url: api_url.clone(),
                     api_token: token.clone(),
                     plugin_activation: &agent_run_start.authorization.plugin_activation,
@@ -2506,7 +2530,10 @@ fn execute_agent_run(
             docker_execution.clone(),
             resolved_inputs.clone(),
         )?);
-        let personal_library = execution_delivery.restore().await?;
+        let personal_library = match drain {
+            Some(recovery) => recovery.personal_library,
+            None => execution_delivery.restore().await?,
+        };
         let late_uploads_only =
             agent_run_start.authorization.asset_refs.is_empty() && !personal_library;
         if late_uploads_only && agent_run_start.authorization.execution_policy.is_some() {
@@ -2595,15 +2622,29 @@ fn execute_agent_run(
     .with_resource_claim_store(job_store.clone())
     .with_resolved_input_manifest(resolved_inputs.clone())
     .with_host_file_reads(material_reader);
-    tool_layer.register_dynamic_tool_provider(Arc::new(WorkspaceArtifactToolProvider::new(
-        artifact_publication,
-    )))?;
     for provider in mcp_bindings.providers {
         tool_layer.register_dynamic_tool_provider(provider)?;
     }
-    if let Some(provider) = platform_materials {
-        tool_layer.register_dynamic_tool_provider(provider)?;
+    // Keep parent-bound providers on the polling layer. Every child starts
+    // with the same contracts but installs its own execution authority.
+    let shared_layer = tool_layer.clone();
+    tool_layer.register_dynamic_tool_provider(Arc::new(WorkspaceArtifactToolProvider::new(
+        artifact_publication.clone(),
+    )))?;
+    if let Some(provider) = &platform_materials {
+        tool_layer.register_dynamic_tool_provider(provider.clone())?;
     }
+    let child_tool_layer: Arc<ChildToolLayer> = Arc::new(move |host, child| {
+        let mut layer = shared_layer.clone();
+        let publication = Arc::new(artifact_publication.for_child(host.clone(), child));
+        layer.register_dynamic_tool_provider(Arc::new(WorkspaceArtifactToolProvider::new(
+            publication,
+        )))?;
+        if let Some(provider) = &platform_materials {
+            layer.register_dynamic_tool_provider(Arc::new(provider.for_child(host, child)))?;
+        }
+        Ok(layer)
+    });
     let tool_layer =
         tool_layer.with_file_mutation_commit_port(Arc::new(WorkspaceFileMutationCommitPort::new(
             Arc::new(job_store.hosted_execution_view(
@@ -2637,12 +2678,21 @@ fn execute_agent_run(
             lifecycle_lease: terminal_lease_fence.clone(),
             agent_run_identity: agent_run_identity.clone(),
             tool_layer: tool_template,
+            child_tool_layer,
             model_client: model_client.clone(),
             agent_runtime_config: agent_runtime_config.clone(),
             tool_concurrency: tool_concurrency.clone(),
             cancellation_probe: cancellation_probe.clone(),
         },
     )?;
+    if drain.is_some() {
+        return Ok(AgentRunStepOutcome {
+            retry_at_ms: None,
+            disposition: "terminal",
+            terminal_state: Some("completed"),
+            transition_reason: "runtime_session_terminal_committed".into(),
+        });
+    }
     let agent_runtime = AgentRuntime::new(
         std::sync::Arc::new((*store).clone()),
         (*store).clone(),
@@ -8075,6 +8125,7 @@ mod tests {
             .expect("test execution host binding"),
         );
         HostedRuntimeContext {
+            child_tool_layer: Arc::new(|_, _| Err("test context has no child tools".into())),
             host: Arc::new(docker_execution_host::material_delivery_test_host()),
             agent_run_id: "agent_run_1".to_string(),
             lifecycle_lease: RuntimeJobLeaseFence {

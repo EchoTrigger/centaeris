@@ -21,26 +21,32 @@ pub(crate) struct HostedSubagentCandidate {
     pub(crate) due_at_ms: i64,
 }
 
+pub(super) fn pending_children(
+    client: &mut impl postgres::GenericClient,
+    session_id: &str,
+    parent_agent_run_id: &str,
+) -> Result<bool, String> {
+    client
+        .query_one(
+            "SELECT EXISTS (
+                    SELECT 1 FROM runtime.subagent_job_bindings b
+                    JOIN runtime.runtime_jobs j USING (job_id)
+                    WHERE b.parent_agent_run_id=$1 AND j.session_id=$2
+                      AND j.job_kind=$3 AND j.status IN ('queued','leased','running')
+                )",
+            &[&parent_agent_run_id, &session_id, &SUBAGENT_RUN_JOB_KIND],
+        )
+        .map(|row| row.get(0))
+        .map_err(|error| error.to_string())
+}
+
 impl PostgresRuntimeStore {
     pub(crate) fn has_unfinished_hosted_children(
         &self,
         session_id: &str,
         parent_agent_run_id: &str,
     ) -> Result<bool, String> {
-        self.with_client(|client| {
-            client
-                .query_one(
-                    "SELECT EXISTS (
-                    SELECT 1 FROM runtime.subagent_job_bindings b
-                    JOIN runtime.runtime_jobs j USING (job_id)
-                    WHERE b.parent_agent_run_id=$1 AND j.session_id=$2
-                      AND j.job_kind=$3 AND j.status IN ('queued','leased','running')
-                )",
-                    &[&parent_agent_run_id, &session_id, &SUBAGENT_RUN_JOB_KIND],
-                )
-                .map(|row| row.get(0))
-                .map_err(|error| error.to_string())
-        })
+        self.with_client(|client| pending_children(client, session_id, parent_agent_run_id))
     }
 
     pub(crate) fn list_due_hosted_subagent_jobs(

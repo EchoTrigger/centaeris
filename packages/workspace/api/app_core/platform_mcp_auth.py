@@ -10,6 +10,7 @@ from django.conf import settings
 from django.core import signing
 from django.core.exceptions import ObjectDoesNotExist
 
+from .delegated_execution import CHILD_FIELDS, parse_child
 from .material_access import MaterialAccessContext, authorize_material_access
 from .material_contract import KnowledgeError
 from .material_tool_catalog import MATERIAL_TOOL_CATALOG_DIGEST
@@ -56,6 +57,8 @@ def issue_credential(context: MaterialAccessContext) -> dict:
         "processingSpecification": context.processing_specification,
         "specDigest": context.spec_digest, "issuedAt": now, "expiresAt": now + TTL_SECONDS,
     }
+    if context.child:
+        claims.update(subagentJobId=context.child.job_id, subagentLeaseOwner=context.child.lease_owner)
     token = signing.dumps(claims, key=signing_key(), salt=SALT)
     if len(token) > MAX_TOKEN_BYTES:
         raise CredentialRejected()
@@ -67,12 +70,12 @@ def verify_credential(token: str) -> MaterialAccessContext:
         if not isinstance(token, str) or not 0 < len(token) <= MAX_TOKEN_BYTES:
             raise CredentialRejected()
         claims = signing.loads(token, key=signing_key(), salt=SALT, fallback_keys=[])
-        if not isinstance(claims, dict) or set(claims) != FIELDS or claims["schema"] != "workspace.mcp.credential.v1":
+        if not isinstance(claims, dict) or set(claims) - CHILD_FIELDS != FIELDS or claims["schema"] != "workspace.mcp.credential.v1":
             raise CredentialRejected()
         issued, expires = claims["issuedAt"], claims["expiresAt"]
         if type(issued) is not int or type(expires) is not int or expires - issued != TTL_SECONDS or not issued <= time.time() < expires:
             raise CredentialRejected()
-        context = MaterialAccessContext(claims["agentRunId"], claims["authorizationDigest"], claims["processingSpecification"], claims["specDigest"])
+        context = MaterialAccessContext(claims["agentRunId"], claims["authorizationDigest"], claims["processingSpecification"], claims["specDigest"], parse_child(claims))
         authorize_context(context)
         return context
     except (signing.BadSignature, ValueError, TypeError, KeyError) as error:

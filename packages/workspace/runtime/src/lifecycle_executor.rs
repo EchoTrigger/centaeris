@@ -511,6 +511,11 @@ enum Resolution {
         schema: String,
         agent_run_start: Box<AgentRunStart>,
     },
+    Draining {
+        schema: String,
+        agent_run_start: Box<AgentRunStart>,
+        personal_library: bool,
+    },
     Terminal {
         schema: String,
         terminal_state: TerminalState,
@@ -532,6 +537,7 @@ fn resolve(
     let resolved: Resolution = platform.post("/internal/agent-run-lifecycle/resolve", json!({"schema":"runtime.agent_run_lifecycle.resolve.v1","jobId":job.job_id,"leaseOwner":owner(job)?,"agentRunId":binding.run,"authorizationDigest":binding.digest,"executionMode":config.mode})).map_err(|error|error.failure())?;
     let schema = match &resolved {
         Resolution::Ready { schema, .. }
+        | Resolution::Draining { schema, .. }
         | Resolution::Terminal { schema, .. }
         | Resolution::Released { schema, .. } => schema,
     };
@@ -574,11 +580,19 @@ fn advance(
     lease: &lease::Lease,
 ) -> Result<Next, Failure> {
     let resolved = resolve(platform, config, job)?;
-    let Resolution::Ready {
-        agent_run_start, ..
-    } = resolved
-    else {
-        return finish(state, platform, config, job, resolved, lease, Lane::Execute);
+    let (agent_run_start, drain) = match resolved {
+        Resolution::Ready {
+            agent_run_start, ..
+        } => (agent_run_start, None),
+        Resolution::Draining {
+            agent_run_start,
+            personal_library,
+            ..
+        } => (
+            agent_run_start,
+            Some(agent_run_execution::ChildDrain { personal_library }),
+        ),
+        terminal => return finish(state, platform, config, job, terminal, lease, Lane::Execute),
     };
     let binding = binding(job)?;
     if agent_run_start.agent_run_id != binding.run
@@ -599,6 +613,20 @@ fn advance(
     let key = env::var("AGENT_RUN_AUTHORIZATION_SIGNING_KEY")
         .map_err(|_| "execution signing key unavailable")?;
     let request = request.validate(key.as_bytes())?;
+    if let Some(drain) = drain {
+        lease.require()?;
+        agent_run_execution::resume_children(state.clone(), request, drain)?;
+        drain_accepted_children(&state.job_store, job, || lease.require())?;
+        return finish(
+            state,
+            platform,
+            config,
+            job,
+            resolve(platform, config, job)?,
+            lease,
+            Lane::Execute,
+        );
+    }
     transition(
         platform,
         binding.run,
@@ -878,7 +906,7 @@ fn finish(
                     .map_err(|error| cleanup_pending(error.failure()))?;
             }
         }
-        Resolution::Ready { .. } => {
+        Resolution::Ready { .. } | Resolution::Draining { .. } => {
             return Err(Failure::rejected(409, "control_execution_forbidden"));
         }
     }

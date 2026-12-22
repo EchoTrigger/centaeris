@@ -10,6 +10,7 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 use unicode_normalization::is_nfc;
 
+use crate::api_model_client::SubagentDispatch;
 use crate::docker_execution_host::DockerExecutionHostRunner;
 
 const API_STATUS_SCHEMA: &str = "artifact.publication.status.v1";
@@ -71,7 +72,9 @@ pub(crate) struct WorkspaceArtifactPublicationPort {
     api: ArtifactPublicationApi,
 }
 
+#[derive(Clone)]
 struct ArtifactPublicationApi {
+    child: Option<SubagentDispatch>,
     api_url: String,
     api_token: String,
     agent_run_id: String,
@@ -111,6 +114,7 @@ impl WorkspaceArtifactPublicationPort {
         Ok(Self {
             sandbox,
             api: ArtifactPublicationApi {
+                child: None,
                 api_url,
                 api_token,
                 agent_run_id,
@@ -124,14 +128,25 @@ impl WorkspaceArtifactPublicationPort {
         })
     }
 
+    pub(crate) fn for_child(
+        &self,
+        sandbox: Arc<DockerExecutionHostRunner>,
+        child: &SubagentDispatch,
+    ) -> Self {
+        Self {
+            sandbox,
+            api: ArtifactPublicationApi {
+                child: Some(child.clone()),
+                ..self.api.clone()
+            },
+        }
+    }
+
     pub(crate) fn publish_artifact(
         &self,
         request: ArtifactPublicationRequest,
     ) -> ArtifactPublicationOutcome {
-        let publication_id = stable_artifact_publication_id(
-            self.api.agent_run_id.as_str(),
-            request.tool_call_id.as_str(),
-        );
+        let publication_id = self.api.publication_id(&request.tool_call_id);
         let prior = match self
             .api
             .status(&publication_id, &request.tool_call_id, None)
@@ -172,6 +187,7 @@ impl WorkspaceArtifactPublicationPort {
         };
         let metadata = ApiPublicationMetadata {
             schema: API_METADATA_SCHEMA,
+            child: self.api.child.as_ref(),
             publication_id: &publication_id,
             agent_run_id: &self.api.agent_run_id,
             authorization_digest: &self.api.authorization_digest,
@@ -185,6 +201,17 @@ impl WorkspaceArtifactPublicationPort {
 }
 
 impl ArtifactPublicationApi {
+    fn publication_id(&self, call_id: &str) -> String {
+        // Retries under a new lease must recover the original receipt.
+        let Some(child) = self.child.as_ref() else {
+            return stable_artifact_publication_id(&self.agent_run_id, call_id);
+        };
+        let encoded =
+            serde_json::to_vec(&[self.agent_run_id.as_str(), child.job_id.as_str(), call_id])
+                .expect("serialize delegated artifact publication identity");
+        format!("pub_{:x}", Sha256::digest(encoded))
+    }
+
     fn status(
         &self,
         publication_id: &str,
@@ -193,6 +220,7 @@ impl ArtifactPublicationApi {
     ) -> Result<PublicationStatus, ApiError> {
         let query = ApiPublicationStatusQuery {
             schema: API_STATUS_SCHEMA,
+            child: self.child.as_ref(),
             publication_id,
             agent_run_id: &self.agent_run_id,
             authorization_digest: &self.authorization_digest,
@@ -379,6 +407,8 @@ fn stable_artifact_publication_id(agent_run_id: &str, tool_call_id: &str) -> Str
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct ApiPublicationStatusQuery<'a> {
+    #[serde(flatten)]
+    child: Option<&'a SubagentDispatch>,
     schema: &'static str,
     publication_id: &'a str,
     agent_run_id: &'a str,
@@ -389,6 +419,8 @@ struct ApiPublicationStatusQuery<'a> {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct ApiPublicationMetadata<'a> {
+    #[serde(flatten)]
+    child: Option<&'a SubagentDispatch>,
     schema: &'static str,
     publication_id: &'a str,
     agent_run_id: &'a str,
@@ -593,15 +625,23 @@ mod tests {
     }
 
     fn scripted_api(replies: Vec<Reply>) -> (ArtifactPublicationApi, JoinHandle<()>) {
+        scripted_api_for(None, replies)
+    }
+
+    fn scripted_api_for(
+        child: Option<SubagentDispatch>,
+        replies: Vec<Reply>,
+    ) -> (ArtifactPublicationApi, JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let api = ArtifactPublicationApi {
+            child: child.clone(),
             api_url: format!("http://{}", listener.local_addr().unwrap()),
             api_token: "fixture".into(),
             agent_run_id: "run-fixture".into(),
             authorization_digest: format!("sha256:{}", "a".repeat(64)),
             client: Client::builder().no_proxy().build().unwrap(),
         };
-        let publication_id = stable_artifact_publication_id(&api.agent_run_id, TOOL_CALL_ID);
+        let publication_id = api.publication_id(TOOL_CALL_ID);
         let observed = thread::spawn(move || {
             for Reply { path, response } in replies {
                 let (connection, _) = listener.accept().unwrap();
@@ -639,6 +679,15 @@ mod tests {
                 };
                 assert_eq!(metadata["publicationId"], publication_id);
                 assert_eq!(metadata["toolCallId"], TOOL_CALL_ID);
+                assert_eq!(metadata["agentRunId"], "run-fixture");
+                if let Some(child) = &child {
+                    assert_eq!(metadata["subagentJobId"], child.job_id);
+                    assert_eq!(metadata["subagentLeaseOwner"], child.lease_owner);
+                    assert!(metadata.get("sessionId").is_none());
+                } else {
+                    assert!(metadata.get("subagentJobId").is_none());
+                    assert!(metadata.get("subagentLeaseOwner").is_none());
+                }
                 if let Some((status, value)) = response {
                     let payload = value.to_string();
                     write!(
@@ -660,11 +709,12 @@ mod tests {
     fn upload_fixture_with_attempt_count(
         api: &ArtifactPublicationApi,
     ) -> (ArtifactPublicationOutcome, usize) {
-        let publication_id = stable_artifact_publication_id(&api.agent_run_id, TOOL_CALL_ID);
+        let publication_id = api.publication_id(TOOL_CALL_ID);
         let attempts = Cell::new(0);
         let outcome = api.upload(
             &ApiPublicationMetadata {
                 schema: API_METADATA_SCHEMA,
+                child: api.child.as_ref(),
                 publication_id: &publication_id,
                 agent_run_id: &api.agent_run_id,
                 authorization_digest: &api.authorization_digest,
@@ -692,6 +742,38 @@ mod tests {
             "sizeBytes": BYTES.len(),
             "sha256": SHA256,
         })
+    }
+
+    #[test]
+    fn child_upload_and_lost_ack_recovery_use_the_current_lease_and_a_stable_job_key() {
+        let expected = format!(
+            "pub_{:x}",
+            Sha256::digest(br#"["run-fixture","job-a","publish-call"]"#)
+        );
+        for lease in ["lease-1", "lease-2"] {
+            let (mut api, observed) = scripted_api_for(
+                Some(SubagentDispatch::new("job-a", "branch-a", lease)),
+                vec![
+                    Reply {
+                        path: "publish",
+                        response: None,
+                    },
+                    Reply {
+                        path: "status",
+                        response: Some((200, fixture_receipt(&expected))),
+                    },
+                ],
+            );
+            assert_eq!(api.publication_id(TOOL_CALL_ID), expected);
+            let (outcome, attempts) = upload_fixture_with_attempt_count(&api);
+            assert!(matches!(outcome, ArtifactPublicationOutcome::Published(_)));
+            assert_eq!(attempts, 1);
+            observed.join().unwrap();
+            api.child = Some(SubagentDispatch::new("job-b", "branch-b", lease));
+            assert_ne!(api.publication_id(TOOL_CALL_ID), expected);
+            api.child = None;
+            assert_ne!(api.publication_id(TOOL_CALL_ID), expected);
+        }
     }
 
     #[test]

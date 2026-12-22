@@ -28,6 +28,7 @@ from .artifact_storage import (
     verify_artifact_bytes,
 )
 from .assets import delete_stored_object, safe_filename
+from .delegated_execution import CHILD_FIELDS, parse_child
 from .models import (
     Artifact,
     ArtifactPublication,
@@ -180,8 +181,9 @@ def _lock_publication(agent_run, metadata, expected):
     if artifact.status == "staging" and publication.status == "published":
         raise ArtifactPublishError("artifact_publication_state_conflict")
     _require_agent_run_api_authority(run)
+    _require_child_execution(run, metadata)
     if artifact.status == "staging":
-        if run.status not in {"queued", "running"}:
+        if "subagentJobId" not in metadata and run.status not in {"queued", "running"}:
             raise ArtifactPublishError("artifact_run_terminal")
         if session.deletedAt is not None or session.purgedAt is not None:
             raise ArtifactPublishError("artifact_publish_state_conflict")
@@ -352,7 +354,7 @@ def _read_exact(request, size: int) -> bytes:
 
 
 def _validate_publication_metadata(body: dict) -> dict:
-    if not isinstance(body, dict) or set(body) != ARTIFACT_PUBLICATION_FIELDS:
+    if not isinstance(body, dict) or set(body) - CHILD_FIELDS != ARTIFACT_PUBLICATION_FIELDS:
         raise ArtifactPublishError("artifact_publication_fields_mismatch", 400)
     if body.get("schema") != ARTIFACT_PUBLICATION_SCHEMA:
         raise ArtifactPublishError("artifact_publication_schema_mismatch", 400)
@@ -382,7 +384,7 @@ def _validate_publication_metadata(body: dict) -> dict:
 
 
 def _validate_status_request(body: dict) -> dict:
-    if not isinstance(body, dict) or set(body) != ARTIFACT_PUBLICATION_STATUS_FIELDS:
+    if not isinstance(body, dict) or set(body) - CHILD_FIELDS != ARTIFACT_PUBLICATION_STATUS_FIELDS:
         raise ArtifactPublishError("artifact_publication_status_fields_mismatch", 400)
     if body.get("schema") != ARTIFACT_PUBLICATION_STATUS_SCHEMA:
         raise ArtifactPublishError("artifact_publication_status_schema_mismatch", 400)
@@ -407,9 +409,16 @@ def _validate_identity_fields(body: dict) -> None:
             or any(not (char.isascii() and (char.isalnum() or char in "_-:.")) for char in value)
         ):
             raise ArtifactPublishError(f"artifact_{name}_invalid", 400)
+    try:
+        child = parse_child(body)
+    except ValueError as error:
+        raise ArtifactPublishError("artifact_child_execution_invalid", 400) from error
+    identity = [body["agentRunId"], body["toolCallId"]]
+    if child:
+        identity.insert(1, child.job_id)
     expected_publication_id = "pub_" + hashlib.sha256(
         json.dumps(
-            [body["agentRunId"], body["toolCallId"]],
+            identity, ensure_ascii=False,
             separators=(",", ":"),
         ).encode("utf-8")
     ).hexdigest()
@@ -421,6 +430,22 @@ def _require_hash(value, prefix: str, code: str) -> None:
     digest = value.removeprefix(prefix) if isinstance(value, str) and value.startswith(prefix) else ""
     if len(digest) != 64 or any(char not in "0123456789abcdef" for char in digest):
         raise ArtifactPublishError(code, 400)
+
+
+def _require_child_execution(run, body):
+    child = parse_child(body)
+    if child is None:
+        return
+    if not child.current(run, body["authorizationDigest"]):
+        raise ArtifactPublishError("artifact_child_execution_denied", 403)
+    try:
+        arguments = child.committed_arguments(run, body["toolCallId"], "centaeris.artifact", "publish_artifact")
+    except ValueError as error:
+        raise ArtifactPublishError("artifact_child_execution_denied", 403) from error
+    path = arguments.get("path")
+    if (not isinstance(path, str) or not path.startswith("/mnt/data/")
+            or "filename" in body and path.rsplit("/", 1)[-1] != body["filename"]):
+        raise ArtifactPublishError("artifact_child_execution_denied", 403)
 
 
 def _bound_agent_run(body: dict) -> AgentRun:
@@ -437,6 +462,7 @@ def _bound_agent_run(body: dict) -> AgentRun:
     if body["authorizationDigest"] != frozen.digest:
         raise ArtifactPublishError("artifact_scope_mismatch", 403)
     _require_agent_run_api_authority(frozen.agent_run)
+    _require_child_execution(frozen.agent_run, body)
     return frozen.agent_run
 
 
@@ -464,13 +490,14 @@ def _prepare_publication(
             .filter(publicationId=metadata["publicationId"])
             .first()
         )
+        _require_child_execution(locked_agent_run, metadata)
         if publication is not None:
             _require_idempotent_publication(publication, locked_agent_run, metadata)
             if publication.artifact is None:
                 raise ArtifactPublishError("artifact_publication_state_conflict")
             return publication, publication.artifact
 
-        if locked_agent_run.session.purpose == "agentRunApi" and locked_agent_run.status not in {"queued", "running"}:
+        if "subagentJobId" not in metadata and locked_agent_run.status not in {"queued", "running"}:
             raise ArtifactPublishError("artifact_run_terminal")
 
         filename_key = unicodedata.normalize("NFC", metadata["filename"]).casefold()
@@ -518,6 +545,7 @@ def _prepare_publication(
             agent_run=locked_agent_run,
             authorizationDigest=metadata["authorizationDigest"],
             toolCallId=metadata["toolCallId"],
+            subagentJobId=metadata.get("subagentJobId", ""),
             filename=metadata["filename"],
             sizeBytes=metadata["sizeBytes"],
             sha256=metadata["sha256"],
@@ -548,6 +576,7 @@ def _require_idempotent_publication(
         "agent_run_id": agent_run.id,
         "authorizationDigest": metadata["authorizationDigest"],
         "toolCallId": metadata["toolCallId"],
+        "subagentJobId": metadata.get("subagentJobId", ""),
     }
     if "filename" in metadata:
         expected.update(

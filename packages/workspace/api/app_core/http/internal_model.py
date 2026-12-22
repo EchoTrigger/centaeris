@@ -15,6 +15,9 @@ from django.db import connection
 from ninja import Router
 
 from app_core.api_memory import bind_agent_run
+from app_core.delegated_execution import (
+    EXECUTION_AUTHORITY, current_execution_lease, parse_child, valid_execution_lease_owner,
+)
 from app_core.credentials import CredentialDecryptionError, decrypt_credential_secret
 from app_core.model_adapter import (
     ModelProviderError,
@@ -61,35 +64,12 @@ NATIVE_MODEL_GRANT_FIELDS = (
     "agentRunId", "authorizationRef", "authorizationDigest", "leaseOwner", "providerId",
 )
 _SQL_ROOT = Path(__file__).resolve().parents[1]
-_MODEL_EXECUTION_AUTHORITY = (_SQL_ROOT / "model_execution_authority.sql").read_text(encoding="utf-8")
 NATIVE_MODEL_AUTHORITY_SQL = re.sub(
     r"\$[1-7]", "%s",
     (_SQL_ROOT / "native_model_authority.sql").read_text(encoding="utf-8").replace(
-        "/* model_execution_authority */", _MODEL_EXECUTION_AUTHORITY,
+        "/* model_execution_authority */", EXECUTION_AUTHORITY,
     ),
 )
-_MODEL_EXECUTION_SQL = f"""
-    WITH requested AS (
-        SELECT %s::text AS authorization_digest, %s::text AS child_job_id, %s::text AS child_lease_owner
-    )
-    SELECT job.lease_owner FROM requested
-    JOIN public.app_core_agentrun run ON run.id = %s
-    JOIN public.app_core_session session ON session.id = run.session_id
-      AND session.current_environment_id = run.environment_id AND session."deletedAt" IS NULL
-    JOIN LATERAL ({_MODEL_EXECUTION_AUTHORITY}) job ON TRUE
-"""
-
-
-def _valid_execution_lease_owner(owner):
-    return (isinstance(owner, str) and 16 <= len(owner.encode("utf-8")) <= 160
-            and not any(ord(char) < 32 or 127 <= ord(char) < 160 for char in owner))
-
-
-def _current_model_lease(run, digest, job_id=None, child_lease_owner=None):
-    with connection.cursor() as cursor:
-        cursor.execute(_MODEL_EXECUTION_SQL, [digest, job_id, child_lease_owner, run.pk])
-        row = cursor.fetchone()
-    return row[0] if row else None
 
 
 @router.post(
@@ -112,7 +92,7 @@ def validate_shared_material_context(request):
         require_opaque_ref("authorizationRef", body["authorizationRef"])
         require_sha256("authorizationDigest", body["authorizationDigest"])
         require_sha256("contextDigest", body["contextDigest"])
-        if not _valid_execution_lease_owner(body["leaseOwner"]):
+        if not valid_execution_lease_owner(body["leaseOwner"]):
             raise ValueError("shared_material_context_lease_owner_invalid")
     except ValueError:
         return JsonResponse({"error": "shared_material_context_request_invalid"}, status=400)
@@ -162,7 +142,7 @@ def _shared_material_context_is_authorized(
         }
         if expected not in messages:
             return False
-    return _current_model_lease(run, authorization.digest) == lease_owner
+    return current_execution_lease(run, authorization.digest) == lease_owner
 
 
 def _stable_session_event_id(kind, components):
@@ -207,7 +187,7 @@ def _model_dispatch(body, binding, lease_owner):
             _validate_agent_run_binding(run)
         except (RuntimeError, ValueError) as error:
             raise ModelProviderError("model_dispatch_authority_denied") from error
-        if not _current_model_lease(run, authorization.digest, body.get("subagentJobId"), lease_owner):
+        if not current_execution_lease(run, authorization.digest, body.get("subagentJobId"), lease_owner):
             raise ModelProviderError("model_dispatch_authority_denied")
     return authorize
 
@@ -279,7 +259,7 @@ def _valid_shared_material_binding(run, body, messages):
         return False
     try:
         require_sha256("contextDigest", binding["contextDigest"])
-        return _valid_execution_lease_owner(binding["leaseOwner"])
+        return valid_execution_lease_owner(binding["leaseOwner"])
     except ValueError:
         return False
 
@@ -297,7 +277,7 @@ def _native_model_grant_request(raw_body):
         if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}", value):
             raise ValueError("native_model_grant_identity_invalid")
     require_sha256("authorizationDigest", body["authorizationDigest"])
-    if not _valid_execution_lease_owner(body["leaseOwner"]):
+    if not valid_execution_lease_owner(body["leaseOwner"]):
         raise ValueError("native_model_grant_lease_owner_invalid")
     proof = body["proof"]
     if not isinstance(proof, str) or not re.fullmatch(r"hmac-sha256:[0-9a-f]{64}", proof):
@@ -365,7 +345,7 @@ def _resolve_native_model_grant(values, proof):
         and provider.template_id not in ("opencode_zen_go", "command_code_goat")
     )
     if not selected:
-        if _current_model_lease(run, digest) == lease_owner:
+        if current_execution_lease(run, digest) == lease_owner:
             return HttpResponse(status=204)
         return JsonResponse(denied, status=409)
     with connection.cursor() as cursor:
@@ -562,16 +542,10 @@ def _validate_model_run(body):
             },
             status=400,
         )
-    job_id = body.get("subagentJobId")
-    lease_owner = body.get("subagentLeaseOwner")
-    if "subagentJobId" in body or "subagentLeaseOwner" in body:
-        try:
-            require_opaque_ref("subagentJobId", job_id)
-            if (len(job_id.encode("utf-8")) > 160 or not job_id.isprintable()
-                    or not _valid_execution_lease_owner(lease_owner)):
-                raise ValueError("invalid_subagent_dispatch")
-        except ValueError:
-            return JsonResponse({"error": "subagent_dispatch_fields_invalid"}, status=400)
+    try:
+        child = parse_child(body)
+    except ValueError:
+        return JsonResponse({"error": "subagent_dispatch_fields_invalid"}, status=400)
     authorization_ref = str(body.get("authorizationRef", "")).strip()
     expected_authorization_digest = str(body.get("authorizationDigest", "")).strip()
     if not authorization_ref:
@@ -618,7 +592,7 @@ def _validate_model_run(body):
     from app_core.workspace_resources import models_for_workspace
     if not models_for_workspace(run.workspace_id).filter(pk=run.modelConfig_id).exists():
         return JsonResponse({"error":"model_workspace_rejected"},status=409)
-    if not _current_model_lease(run, authorization.digest, job_id, lease_owner):
+    if not current_execution_lease(run, authorization.digest, child.job_id if child else None, child.lease_owner if child else None):
         return JsonResponse({"error": "model_execution_lease_required"}, status=409)
     max_output_tokens = body.get("maxOutputTokens")
     if (

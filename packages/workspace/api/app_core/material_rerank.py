@@ -5,6 +5,7 @@ from http.client import HTTPException
 import time
 
 from django.conf import settings
+from django.db.models import Q
 import redis
 
 from .credentials import CredentialDecryptionError, decrypt_credential_secret
@@ -60,7 +61,7 @@ def reserve_dispatch(call_pk):
             claimed = client.set(key, "1", nx=True, ex=60)
     except redis.RedisError:
         raise KnowledgeError("material_search_dispatch_unavailable", 503) from None
-    if not claimed or MaterialResultSnapshot.objects.filter(call_id=call_pk).exists():
+    if not claimed or MaterialResultSnapshot.objects.filter(Q(call_id=call_pk) | Q(child_call_id=call_pk)).exists():
         raise KnowledgeError("material_search_dispatch_conflict")
 
 
@@ -119,8 +120,9 @@ def _score(pool, query, refresh, digest, workspace_id):
     def check():
         access, current, call_pk = refresh()
         run = access.agent_run
-        if (run.workspace_id != workspace_id or run.status != "running"
-                or not has_execution_lease(run, access.authorization_digest, reject_cancelled=True)
+        # Child refresh() checks the child lease and original tool call even after a completed parent.
+        if (run.workspace_id != workspace_id or (not getattr(access, "child", None) and (
+                run.status != "running" or not has_execution_lease(run, access.authorization_digest, reject_cancelled=True)))
                 or _fingerprint(current[:POOL]) != digest
                 or not selected.exists()
                 or (credentials is not None and not credentials.exists())):

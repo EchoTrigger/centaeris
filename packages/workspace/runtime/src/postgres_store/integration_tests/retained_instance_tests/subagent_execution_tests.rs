@@ -554,3 +554,63 @@ fn postgres_subagent_accepted_queue_drains_after_parent_completion() {
     assert_eq!(reused.instance_id, allocation.instance_id);
     assert_eq!(physical.lock().unwrap().len(), 1);
 }
+
+#[test]
+#[ignore = "requires destructive dedicated Postgres test database"]
+fn postgres_subagent_takeover_restores_only_original_incarnation_without_parent_dispatch() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    let (_, store, mut db) = setup();
+    let mut parent = run(&store, &mut db, "parent", 1);
+    let physical = Arc::new(Mutex::new(Vec::new()));
+    let original = prepare(&store, &parent, "subagent-shared-execution", &physical).unwrap();
+    let profile = parent.original.environment_profile.digest().unwrap();
+    let child = running_child(&store, "subagent.run:accepted");
+    db.batch_execute(r#"
+        INSERT INTO runtime.subagent_job_bindings VALUES ('subagent.run:accepted','parent','child',true);
+        INSERT INTO public.app_core_sessionevent VALUES('ws_1','sess_1','parent',false,'{"type":"agent_run_completed"}');
+        UPDATE public.app_core_agentrun SET status='completed';
+        UPDATE runtime.runtime_jobs SET lease_owner='new-controller' WHERE job_kind='agent_run.lifecycle';
+        UPDATE public.app_core_sessionenvironment SET controller_epoch=2, controller_lease_owner='new-controller';
+    "#).unwrap();
+    let execution = store
+        .child_execution_id(
+            "parent",
+            &parent.grant.payload.agent_run_authorization_digest,
+        )
+        .unwrap();
+    assert_eq!(execution, "subagent-shared-execution");
+    let reconnect = |run: &Run| {
+        store.reconnect_child_allocation(&run.request(&execution, &profile), |a| {
+            assert_eq!(a.container_id, original.container_id);
+            assert_eq!(a.instance_id, original.instance_id);
+            Ok(())
+        })
+    };
+    assert!(reconnect(&parent).is_err());
+    parent.fence.lease_owner = "new-controller".into();
+    let mut payload = parent.grant.payload.clone();
+    let controller = payload.controller.as_mut().unwrap();
+    controller.controller_epoch = 2;
+    controller.controller_lease_digest = controller_lease_digest("new-controller");
+    parent.grant = sign(payload);
+    let recovered = reconnect(&parent).unwrap();
+    assert!(dispatch(&store, &parent, &recovered, &|| Ok(None), |_| Ok(())).is_err());
+    let delegated = store
+        .hosted_execution_view(
+            "sess_1",
+            "child",
+            RuntimeJobLeaseFence {
+                job_id: child.job_id,
+                job_kind: child.job_kind,
+                lease_owner: child.lease_owner.unwrap(),
+            },
+        )
+        .unwrap();
+    dispatch(&delegated, &parent, &recovered, &|| Ok(None), |_| Ok(())).unwrap();
+    db.batch_execute(
+        "UPDATE runtime.runtime_jobs SET status='succeeded' WHERE job_kind='subagent.run'",
+    )
+    .unwrap();
+    assert!(reconnect(&parent).is_err());
+    assert_eq!(physical.lock().unwrap().len(), 1);
+}

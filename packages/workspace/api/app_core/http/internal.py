@@ -59,7 +59,7 @@ from app_core.runtime_client import (
 from app_core.runtime_job_client import get_runtime_job
 from app_core.environment_lifecycle import (
     EnvironmentControllerBusy, EnvironmentControllerTerminal,
-    acquire_environment_controller, acquire_environment_cleanup_controller,
+    acquire_environment_controller, acquire_environment_cleanup_controller, resolve_completed_controller,
     get_environment_release_receipt, release_environment_controller, read_control_authorization,
     project_run_for_environment_cleanup,
 )
@@ -1022,6 +1022,7 @@ def artifact_status(request):
 
 @_internal_post("/mcp/credential")
 def issue_platform_mcp_credential(request):
+    from app_core.delegated_execution import CHILD_FIELDS, parse_child
     from app_core.material_access import MaterialAccessContext
     from app_core.material_tool_catalog import MATERIAL_TOOL_CATALOG_DIGEST, MATERIAL_TOOL_CATALOG_HEADER
     from app_core.platform_mcp_auth import CredentialRejected, issue_credential
@@ -1034,9 +1035,9 @@ def issue_platform_mcp_credential(request):
         if len(raw) > 16 * 1024:
             raise ValueError
         body = json.loads(raw)
-        if not isinstance(body, dict) or set(body) != {"schema", "agentRunId", "authorizationDigest", "processingSpecification", "specDigest"} or body["schema"] != "workspace.mcp.credential.issue.v1":
+        if not isinstance(body, dict) or set(body) - CHILD_FIELDS != {"schema", "agentRunId", "authorizationDigest", "processingSpecification", "specDigest"} or body["schema"] != "workspace.mcp.credential.issue.v1":
             raise ValueError
-        result = issue_credential(MaterialAccessContext(body["agentRunId"], body["authorizationDigest"], body["processingSpecification"], body["specDigest"]))
+        result = issue_credential(MaterialAccessContext(body["agentRunId"], body["authorizationDigest"], body["processingSpecification"], body["specDigest"], parse_child(body)))
         response_headers[MATERIAL_TOOL_CATALOG_HEADER] = MATERIAL_TOOL_CATALOG_DIGEST
         return JsonResponse(result, headers=response_headers)
     except CredentialRejected:
@@ -1155,10 +1156,14 @@ async def read_deferred_input(request):
 
 @sync_to_async(thread_sensitive=True)
 def _prepare_deferred_input_read(request):
+    from app_core.delegated_execution import CHILD_FIELDS, parse_child
+    from app_core.material_contract import KnowledgeError
+    from app_core.material_files import authorized_child_input
     try:
         body = decode_json_object(request)
+        child = parse_child(body)
         if (
-            set(body)
+            set(body) - (CHILD_FIELDS | {"callId"} if child else set())
             != {
                 "schema",
                 "agentRunId",
@@ -1176,6 +1181,8 @@ def _prepare_deferred_input_read(request):
                 .select_related("authorization", "environment")
                 .get(id=str(body["agentRunId"]))
             )
+            if child:
+                authorized_child_input(agent_run, body["authorizationDigest"], child, body.get("callId"), body["inputRef"])
             resolved_input, storage_key = resolved_input_storage(
                 agent_run,
                 str(body["inputRef"]),
@@ -1194,6 +1201,8 @@ def _prepare_deferred_input_read(request):
         return JsonResponse({"error": "asset_unavailable"}, status=409)
     except DeferredInputResolutionError as error:
         return JsonResponse({"error": error.errorCode}, status=409)
+    except KnowledgeError as error:
+        return JsonResponse({"error": error.code}, status=error.status)
     except (DeferredInputBindingError, ValueError, TypeError):
         return JsonResponse({"error": "deferred_input_read_invalid"}, status=400)
     return resolved_input, storage_key, supplemental
@@ -1393,13 +1402,21 @@ def _project_run_terminal_locked(run, digest, expected_terminal=None):
     return run, terminal
 
 
-def _terminal_lifecycle_response(run, terminal, lease_owner, execution_mode, receipt):
+def _terminal_lifecycle_response(run, terminal, lease_owner, execution_mode, receipt, *, resolving=False):
     if terminal is None:
         raise ValueError("agent_run_semantic_terminal_missing")
     common = {"schema": "runtime.agent_run_lifecycle.resolved.v1", "terminalState": terminal}
     if receipt is not None:
         return JsonResponse(common | {"disposition": "released", "releaseReceiptId": receipt["releaseReceiptId"]})
-    authority = acquire_environment_cleanup_controller(run.pk, lease_owner)
+    if resolving and terminal == "completed":
+        authority = resolve_completed_controller(run.pk, lease_owner)
+        if authority["controllerPurpose"] == "execute":
+            from ..library_materials import personal_library_allowed
+            return JsonResponse({"schema": common["schema"], "disposition": "draining",
+                "personalLibrary": personal_library_allowed(run),
+                "agentRunStart": build_agent_run_start(run, controller_authority=authority, execution_mode=execution_mode)})
+    else:
+        authority = acquire_environment_cleanup_controller(run.pk, lease_owner)
     return JsonResponse(common | {"disposition": "terminal",
         "agentRunCleanup": build_agent_run_cleanup(run, authority, execution_mode=execution_mode)})
 
@@ -1426,7 +1443,7 @@ def _resolve_agent_run(body, *, expected_terminal=None):
             run, terminal = _retained_run_projection(body["agentRunId"], body["authorizationDigest"])
             receipt = get_environment_release_receipt(run.pk, body["leaseOwner"])
             if receipt is not None or terminal is not None:
-                return _terminal_lifecycle_response(run, terminal, body["leaseOwner"], body["executionMode"], receipt)
+                return _terminal_lifecycle_response(run, terminal, body["leaseOwner"], body["executionMode"], receipt, resolving=True)
             try:
                 authority = acquire_environment_controller(run.pk, body["leaseOwner"])
             except EnvironmentControllerTerminal:

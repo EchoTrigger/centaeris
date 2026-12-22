@@ -4,9 +4,10 @@ from typing import Literal
 from django.db import transaction
 from django.http import JsonResponse
 from ninja import Router
-from pydantic import Field
+from pydantic import Field, model_validator
 
 from app_core.assets import DeferredInputResolutionError
+from app_core.delegated_execution import parse_child
 from app_core.deferred_input import DeferredInputBindingError
 from app_core.material_contract import KnowledgeError
 from app_core.material_files import material_context, prepare_original, confirm_original, _current_record, lock_material_run
@@ -26,7 +27,20 @@ class MaterialContextRequest(StrictSchema):
     authorization_digest: str
 
 
-class MaterialPrepareRequest(StrictSchema):
+class DeliveryRequest(StrictSchema):
+    subagent_job_id: str | None = None
+    subagent_lease_owner: str | None = None
+
+    @model_validator(mode="after")
+    def validate_child(self):
+        self.execution()
+        return self
+
+    def execution(self):
+        return parse_child(self.model_dump(by_alias=True, exclude_unset=True))
+
+
+class MaterialPrepareRequest(DeliveryRequest):
     schema_id: Literal["workspace.material.prepare.v1"] = Field(alias="schema")
     agent_run_id: str
     authorization_digest: str
@@ -34,7 +48,7 @@ class MaterialPrepareRequest(StrictSchema):
     call_id: str
 
 
-class MaterialConfirmRequest(StrictSchema):
+class MaterialConfirmRequest(DeliveryRequest):
     schema_id: Literal["workspace.material.confirm.v1"] = Field(alias="schema")
     agent_run_id: str
     authorization_digest: str
@@ -79,13 +93,13 @@ def read_material_context(request, payload: MaterialContextRequest):
 
 @router.post("/agent-runs/materials/prepare", auth=internal_token_auth, response=None, include_in_schema=False)
 def prepare_material_file(request, payload: MaterialPrepareRequest):
-    return _response(prepare_original, payload.agent_run_id, payload.authorization_digest, payload.input_ref, payload.call_id)
+    return _response(prepare_original, payload.agent_run_id, payload.authorization_digest, payload.input_ref, payload.call_id, payload.execution())
 
 
 @router.post("/agent-runs/materials/confirm", auth=internal_token_auth, response=None, include_in_schema=False)
 def confirm_material_file(request, payload: MaterialConfirmRequest):
     return _response(confirm_original, payload.agent_run_id, payload.authorization_digest, payload.input_ref,
-                     payload.source_version, payload.sha256, payload.call_id)
+                     payload.source_version, payload.sha256, payload.call_id, payload.execution())
 
 
 def _reconcile(payload):

@@ -9,6 +9,7 @@ Input resolution retains current permission, signature and source identity check
 from dataclasses import dataclass
 
 from .assets import DeferredInputResolutionError
+from .delegated_execution import ChildExecution
 from .deferred_input import DeferredInputBindingError, input_storage_batch
 from .material_contract import BoundInput, KnowledgeError
 from .material_identity import processing_spec_digest, representation_id
@@ -24,6 +25,7 @@ class MaterialAccessContext:
     authorization_digest: str
     processing_specification: dict
     spec_digest: str
+    child: ChildExecution | None = None
 
 
 @dataclass(frozen=True)
@@ -32,6 +34,7 @@ class MaterialAccess:
     processing_specification: dict
     spec_digest: str
     authorization_digest: str
+    child: ChildExecution | None = None
 
 
 def authorize_material_access(context: MaterialAccessContext) -> MaterialAccess:
@@ -51,7 +54,9 @@ def authorize_material_access(context: MaterialAccessContext) -> MaterialAccess:
     spec_digest = processing_spec_digest(specification)
     if context.spec_digest != spec_digest:
         raise KnowledgeError("knowledge_specification_digest_mismatch")
-    return MaterialAccess(agent_run, specification, spec_digest, authorization.digest)
+    if context.child and not context.child.current(agent_run, authorization.digest):
+        raise KnowledgeError("knowledge_authorization_mismatch", 403)
+    return MaterialAccess(agent_run, specification, spec_digest, authorization.digest, context.child)
 
 
 def declared_inputs_for_run(agent_run):

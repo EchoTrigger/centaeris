@@ -9,6 +9,7 @@ from .material_contract import KnowledgeError, sha256_bytes
 from .material_evidence import pages_for_span
 from .material_identity import canonical_json
 from .material_reads import bind_read_window, read_bound_window
+from .material_receipts import call_origin
 from .models import MaterialResultSnapshot
 from .shared_materials import current_shared_source_ids
 
@@ -38,7 +39,7 @@ def _save_response(access, call, result, *, read_window=None, scope=None):
     if scope is not None:
         payload["searchScope"] = scope
     digest = sha256_bytes(canonical_json(payload))
-    stored, _ = MaterialResultSnapshot.objects.get_or_create(call=call, defaults={
+    stored, _ = MaterialResultSnapshot.objects.get_or_create(**call_origin(call), defaults={
         "id": _result_ref(call), "payload": payload, "sha256": digest,
     })
     if stored.sha256 != digest or stored.payload != payload:
@@ -76,7 +77,7 @@ def _verify_read_item(access, item):
 def replay_response(access, call):
     if call is None:
         return None
-    stored = MaterialResultSnapshot.objects.filter(call=call).first()
+    stored = MaterialResultSnapshot.objects.filter(**call_origin(call)).first()
     if stored is None:
         return None
     payload = _verified_response(access, stored)
@@ -178,7 +179,9 @@ def continue_read(access, call, cursor):
             raise ValueError
     except (signing.BadSignature, ValueError, TypeError):
         raise KnowledgeError("material_read_cursor_invalid", 400) from None
-    stored = MaterialResultSnapshot.objects.filter(pk=result_ref, call__agent_run=access.agent_run).first()
+    owner = ({"child_call__agent_run": access.agent_run, "child_call__job_id": access.child.job_id}
+             if getattr(access, "child", None) else {"call__agent_run": access.agent_run})
+    stored = MaterialResultSnapshot.objects.filter(pk=result_ref, **owner).first()
     if stored is None:
         raise KnowledgeError("material_result_not_authorized", 403)
     window = _verified_response(access, stored).get("readWindow")

@@ -7,13 +7,14 @@ fn verify_controller(
     tx: &mut postgres::Transaction<'_>,
     r: &RetainedInstanceRequest<'_>,
 ) -> Result<(), String> {
-    verify_operation(tx, r, None)
+    verify_operation(tx, r, None, false)
 }
 
 fn verify_operation(
     tx: &mut postgres::Transaction<'_>,
     r: &RetainedInstanceRequest<'_>,
     delegated: Option<&super::super::subagent_persistence::SubagentPersistenceScope>,
+    reconnect_children: bool,
 ) -> Result<(), String> {
     r.environment_authorization.payload.validate()?;
     if r.execution_id.trim().is_empty()
@@ -36,6 +37,7 @@ fn verify_operation(
             purpose: super::super::controller_authority::ControllerPurpose::Execute,
         },
         delegated,
+        reconnect_children,
     )?;
     if verified
         .lease_host_id
@@ -93,11 +95,11 @@ fn with_retained_operation_on_client<T: Send>(
     client: &mut Client,
     delegated: Option<&super::super::subagent_persistence::SubagentPersistenceScope>,
     r: &RetainedInstanceRequest<'_>,
-    expected: &RetainedInstanceAllocation,
+    expected: Option<&RetainedInstanceAllocation>,
     operation: impl FnOnce(&RetainedInstanceAllocation) -> Result<T, String> + Send,
 ) -> Result<T, String> {
     let mut tx = client.transaction().map_err(|e| e.to_string())?;
-    verify_operation(&mut tx, r, delegated)?;
+    verify_operation(&mut tx, r, delegated, expected.is_none())?;
     let b = &r.environment_authorization.payload;
     let row = tx.query_opt(
         "SELECT i.allocation_execution_id,s.container_id,s.workspace_id,s.memory_bytes,s.cpu_milli,s.pids,s.workspace_bytes FROM runtime.execution_instances i JOIN runtime.resident_sandboxes s ON s.execution_id=i.allocation_execution_id AND s.instance_id=i.instance_id WHERE i.execution_id=$1 AND i.agent_run_id=$2 AND i.authorization_digest=$3 AND i.environment_id=$4 AND i.host_id=$5 AND i.image_digest=$6 AND i.profile_digest=$7 AND i.allocation_mode='retained' AND s.state='resident' AND s.container_id IS NOT NULL FOR SHARE OF i,s",
@@ -109,13 +111,14 @@ fn with_retained_operation_on_client<T: Send>(
     let mut actual = allocation(&mut tx, &row.get::<_, String>(0))?;
     actual.container_id = row.get(1);
     actual.reused = true;
-    if actual.allocation_execution_id != expected.allocation_execution_id
-        || actual.allocation_agent_run_id != expected.allocation_agent_run_id
-        || actual.instance_id != expected.instance_id
-        || actual.authorization_digest != expected.authorization_digest
-        || actual.binding_digest != expected.binding_digest
-        || actual.container_id != expected.container_id
-    {
+    if expected.is_some_and(|expected| {
+        actual.allocation_execution_id != expected.allocation_execution_id
+            || actual.allocation_agent_run_id != expected.allocation_agent_run_id
+            || actual.instance_id != expected.instance_id
+            || actual.authorization_digest != expected.authorization_digest
+            || actual.binding_digest != expected.binding_digest
+            || actual.container_id != expected.container_id
+    }) {
         return Err("retained operation incarnation rejected".into());
     }
     // Controller/job and association/resident SHARE locks remain held
@@ -126,6 +129,37 @@ fn with_retained_operation_on_client<T: Send>(
 }
 
 impl PostgresRuntimeStore {
+    /// Rebind a replacement controller to the same live allocation. No create,
+    /// restore, command dispatch or parent turn is admitted on this path.
+    pub(crate) fn reconnect_child_allocation(
+        &self,
+        r: &RetainedInstanceRequest<'_>,
+        install_fence: impl FnOnce(&RetainedInstanceAllocation) -> Result<(), String> + Send,
+    ) -> Result<RetainedInstanceAllocation, String> {
+        self.with_client(|client| {
+            with_retained_operation_on_client(client, None, r, None, |allocation| {
+                install_fence(allocation)?;
+                Ok(allocation.clone())
+            })
+        })
+    }
+
+    pub(crate) fn child_execution_id(&self, run: &str, digest: &str) -> Result<String, String> {
+        self.with_client(|client| {
+            client
+                .query_one(
+                    "SELECT i.execution_id FROM runtime.execution_instances i
+             JOIN runtime.resident_sandboxes s ON s.execution_id=i.allocation_execution_id
+                  AND s.instance_id=i.instance_id
+             WHERE i.agent_run_id=$1 AND i.authorization_digest=$2 AND s.state='resident'
+               AND i.allocation_mode='retained' AND s.container_id IS NOT NULL",
+                    &[&run, &digest],
+                )
+                .map(|row| row.get(0))
+                .map_err(|_| "child recovery requires the original resident execution".to_string())
+        })
+    }
+
     /// Pin current execute authority and the existing physical incarnation for
     /// one bounded task operation. This cannot allocate or restore a sandbox.
     pub(crate) fn with_retained_instance_operation<T: Send>(
@@ -139,7 +173,7 @@ impl PostgresRuntimeStore {
                 client,
                 self.subagent_persistence_scope.as_ref(),
                 r,
-                expected,
+                Some(expected),
                 operation,
             )
         })
@@ -330,7 +364,7 @@ impl PostgresRuntimeStore {
             super::after_resident_preparation_commit_hook();
             // Physical existence and its resource charge are durable. Re-pin
             // current authority and the exact association for initialization.
-            with_retained_operation_on_client(environment.client, None, r, &a, initialize)?;
+            with_retained_operation_on_client(environment.client, None, r, Some(&a), initialize)?;
             Ok(a)
         });
             if !matches!(&result,Err(error) if error==RESIDENT_CAPACITY_WAIT || error==crate::resident_capacity::HOST_PREPARATION_WAIT || error==super::super::runsc_rotation::RUNSC_CAPACITY_WAIT)

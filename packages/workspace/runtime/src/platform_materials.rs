@@ -19,16 +19,17 @@ pub(crate) const PROVIDER_ID: &str = "workspace.materials";
 const TIMEOUT: Duration = Duration::from_secs(30);
 const CATALOG_HEADER: &str = "x-workspace-material-catalog";
 
+#[derive(Clone)]
 pub(crate) struct PlatformMaterialsProvider {
     api_url: String,
     internal_token: String,
     credential_request: Value,
     http: reqwest::Client,
     pub(crate) contracts: Vec<DynamicToolContract>,
-    client: HttpMcpClient,
-    primary_slot: Mutex<()>,
-    secondary_slot: Mutex<()>,
-    secondary_client: OnceCell<HttpMcpClient>,
+    client: Arc<HttpMcpClient>,
+    primary_slot: Arc<Mutex<()>>,
+    secondary_slot: Arc<Mutex<()>>,
+    secondary_client: Arc<OnceCell<HttpMcpClient>>,
     catalog_digest: String,
     execution_delivery: Option<Arc<crate::material_execution::MaterialExecutionDelivery>>,
 }
@@ -42,6 +43,22 @@ struct Credential {
 }
 
 impl PlatformMaterialsProvider {
+    pub(crate) fn for_child(
+        &self,
+        host: Arc<crate::docker_execution_host::DockerExecutionHostRunner>,
+        child: &crate::api_model_client::SubagentDispatch,
+    ) -> Self {
+        // MCP call_scoped binds credentials per request. Keep the same catalog
+        // and connection slots, but never use the parent's lease for delivery.
+        let mut provider = self.clone();
+        child.bind_request(&mut provider.credential_request);
+        provider.execution_delivery = self
+            .execution_delivery
+            .as_ref()
+            .map(|delivery| Arc::new(delivery.for_child(host, child)));
+        provider
+    }
+
     pub(crate) fn with_execution_delivery(
         mut self,
         delivery: Arc<crate::material_execution::MaterialExecutionDelivery>,
@@ -171,10 +188,10 @@ impl PlatformMaterialsProvider {
             credential_request,
             http,
             contracts,
-            client,
-            primary_slot: Mutex::new(()),
-            secondary_slot: Mutex::new(()),
-            secondary_client: OnceCell::new(),
+            client: Arc::new(client),
+            primary_slot: Arc::default(),
+            secondary_slot: Arc::default(),
+            secondary_client: Arc::default(),
             catalog_digest,
             execution_delivery: None,
         })
@@ -310,7 +327,7 @@ impl PlatformMaterialsProvider {
                 })
                 .await?
         } else {
-            &self.client
+            self.client.as_ref()
         };
         ensure_active(request)?;
         let result = client

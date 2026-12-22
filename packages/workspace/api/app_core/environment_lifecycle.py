@@ -97,17 +97,50 @@ def _translate_contention(operation):
         raise
 
 
-def _acquire_controller(run_id, lease_owner, purpose):
+def _can_resume_children(run, environment, lease_owner):
+    if (environment.controller_released or environment.controller_run_id != run.pk
+            or environment.controller_purpose != "execute" or run.status != "completed"
+            or run.preAdmissionCancelledAt is not None):
+        return False
+    with connection.cursor() as cursor:
+        cursor.execute("SELECT 1 FROM runtime.runtime_jobs WHERE job_kind='subagent.run' "
+                       "AND session_id=%s AND status IN ('queued','leased','running') LIMIT 1", [run.session_id])
+        if cursor.fetchone() is None:
+            return False
+        cursor.execute("""
+            SELECT 1 FROM runtime.runtime_jobs lifecycle
+            WHERE lifecycle.job_id=%s AND lifecycle.lease_owner=%s AND lifecycle.lease_purpose='execute'
+              AND NOT EXISTS (SELECT 1 FROM runtime.runtime_events WHERE event_id=%s)
+              AND EXISTS (SELECT 1 FROM runtime.subagent_job_bindings b
+                          JOIN runtime.runtime_jobs j USING (job_id)
+                          WHERE b.parent_agent_run_id=%s AND j.session_id=lifecycle.session_id
+                          AND j.job_kind='subagent.run' AND j.status IN ('queued','leased','running'))
+        """, [f"agent_run.lifecycle:{run.pk}", lease_owner, f"agent_run_cancel_requested:{run.pk}", run.pk])
+        return cursor.fetchone() is not None
+
+
+def _acquire_controller(run_id, lease_owner, requested, *, resume_children=False):
     def acquire():
-        run, environment = _locked_binding(run_id, lease_owner, acquiring=purpose == "execute", lease_purpose="execute" if purpose == "execute" else None)
+        purpose = requested
+        run, environment = _locked_binding(run_id, lease_owner, acquiring=purpose == "execute",
+                                           lease_purpose="execute" if purpose == "execute" else None)
+        draining = resume_children and _can_resume_children(run, environment, lease_owner)
+        if draining:
+            # Retain the original grant and environment. Only the child dispatch
+            # path accepts a completed Run under this replacement controller.
+            _locked_binding(run_id, lease_owner, acquiring=True, lease_purpose="execute")
+            purpose = "execute"
         if purpose == "execute":
             from .session_event import committed_session_terminal_state
-            if committed_session_terminal_state(run) is not None:
+            terminal = committed_session_terminal_state(run)
+            if draining and terminal != "completed":
+                raise ValueError("environment_controller_child_terminal_invalid")
+            if not draining and terminal is not None:
                 raise EnvironmentControllerTerminal("environment_controller_core_terminal")
         if _stored_release(run) is not None:
             raise ValueError("environment_controller_already_released")
         allowed = {"queued", "running"} if purpose == "execute" else {"completed", "failed", "cancelled"}
-        if run.status not in allowed:
+        if not draining and run.status not in allowed:
             raise ValueError("environment_controller_run_terminal")
         if purpose == "cleanup" and environment.controller_run_id == run.pk and environment.controller_released:
             raise ValueError("environment_release_history_missing")
@@ -135,6 +168,11 @@ def _acquire_controller(run_id, lease_owner, purpose):
 
 def acquire_environment_controller(run_id, lease_owner):
     return _acquire_controller(run_id, lease_owner, "execute")
+
+
+def resolve_completed_controller(run_id, lease_owner):
+    """Keep the original environment for pending work before authorizing cleanup."""
+    return _acquire_controller(run_id, lease_owner, "cleanup", resume_children=True)
 
 
 def acquire_environment_cleanup_controller(run_id, lease_owner):

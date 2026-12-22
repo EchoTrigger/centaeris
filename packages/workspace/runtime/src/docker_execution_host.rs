@@ -440,6 +440,7 @@ pub struct DockerExecutionHostRequest<'a> {
     pub image_digest: String,
     pub resources: SandboxResources,
     pub has_execution_fact: bool,
+    pub reconnect_children: bool,
     pub api_url: String,
     pub api_token: String,
     pub plugin_activation: &'a PluginActivationSnapshotV1,
@@ -609,6 +610,7 @@ impl DockerExecutionHostRunner {
             image_digest,
             resources,
             has_execution_fact,
+            reconnect_children,
             api_url,
             api_token,
             plugin_activation,
@@ -630,8 +632,8 @@ impl DockerExecutionHostRunner {
             return Err("environment_profile_and_controller_required".into());
         }
         // A new per-Run execution has no old processes to quiesce before reading its inputs.
-        let read_input_inventory_during_prepare =
-            environment_binding.execution_mode == "perRun" && !has_execution_fact;
+        let read_input_inventory_during_prepare = reconnect_children
+            || (environment_binding.execution_mode == "perRun" && !has_execution_fact);
         let mut prepared_input_inventory = None;
         let benchmark_helper = environment_profile
             .as_ref()
@@ -691,41 +693,7 @@ impl DockerExecutionHostRunner {
                 resources: declared_usage(resources),
                 lease: &lease,
             };
-            let allocation = resident_store.prepare_retained_instance_then_initialize(
-                &request,
-                resident_limits,
-                crate::resident_capacity::FilteredResidentInventory(
-                    |preparing: &[crate::resident_capacity::PreparingResidentSandbox]| {
-                        shared_inventory::collect_excluding(&resident_host_id, preparing)
-                    },
-                ),
-                |client, _| before_create(client),
-                |allocation| {
-                    prepare_memory_scope(&memory_mount)?;
-                    let name = self::container_name(&allocation.allocation_execution_id);
-                    let physical = retained::origin_expectation(&expected, allocation, &name);
-                    if allocation.reused && crate::runsc_rotation::Config::from_env()?.is_some() {
-                        runsc_power::set_power(
-                            allocation,
-                            environment_profile
-                                .as_ref()
-                                .ok_or("environment_profile_required")?,
-                            runsc_power::RunscPowerAction::Resume,
-                        )?;
-                    }
-                    ensure_container(&physical, allocation.reused || has_execution_fact)?;
-                    let facts =
-                        inspect_container(&name)?.ok_or("retained container disappeared")?;
-                    if allocation
-                        .container_id
-                        .as_ref()
-                        .is_some_and(|id| id != &facts.id)
-                    {
-                        return Err("retained container incarnation mismatch".into());
-                    }
-                    Ok(facts.id)
-                },
-                |allocation| {
+            let initialize = |allocation: &crate::postgres_store::execution_instances::RetainedInstanceAllocation| {
                     let name = self::container_name(&allocation.allocation_execution_id);
                     let physical = retained::origin_expectation(&expected, allocation, &name);
                     let id = allocation
@@ -750,8 +718,48 @@ impl DockerExecutionHostRunner {
                         },
                     )?;
                     Ok(())
-                },
-            )?;
+            };
+            let allocation = if reconnect_children {
+                resident_store.reconnect_child_allocation(&request, initialize)?
+            } else {
+                resident_store.prepare_retained_instance_then_initialize(
+                    &request,
+                    resident_limits,
+                    crate::resident_capacity::FilteredResidentInventory(
+                        |preparing: &[crate::resident_capacity::PreparingResidentSandbox]| {
+                            shared_inventory::collect_excluding(&resident_host_id, preparing)
+                        },
+                    ),
+                    |client, _| before_create(client),
+                    |allocation| {
+                        prepare_memory_scope(&memory_mount)?;
+                        let name = self::container_name(&allocation.allocation_execution_id);
+                        let physical = retained::origin_expectation(&expected, allocation, &name);
+                        if allocation.reused && crate::runsc_rotation::Config::from_env()?.is_some()
+                        {
+                            runsc_power::set_power(
+                                allocation,
+                                environment_profile
+                                    .as_ref()
+                                    .ok_or("environment_profile_required")?,
+                                runsc_power::RunscPowerAction::Resume,
+                            )?;
+                        }
+                        ensure_container(&physical, allocation.reused || has_execution_fact)?;
+                        let facts =
+                            inspect_container(&name)?.ok_or("retained container disappeared")?;
+                        if allocation
+                            .container_id
+                            .as_ref()
+                            .is_some_and(|id| id != &facts.id)
+                        {
+                            return Err("retained container incarnation mismatch".into());
+                        }
+                        Ok(facts.id)
+                    },
+                    initialize,
+                )?
+            };
             instance_id = allocation.instance_id.clone();
             container_name = self::container_name(&allocation.allocation_execution_id);
             Some(allocation)
@@ -4845,6 +4853,7 @@ mod tests {
                         image_digest: image.clone(),
                         resources,
                         has_execution_fact: false,
+                        reconnect_children: false,
                         api_url: api_url.clone(),
                         api_token: "centaeris-recovery-test-token".into(),
                         plugin_activation: &activation,

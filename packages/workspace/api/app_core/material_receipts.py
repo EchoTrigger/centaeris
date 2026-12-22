@@ -9,7 +9,7 @@ import json
 
 from django.db import transaction
 
-from .models import MaterialEvidenceReceipt, SessionCitationProjection, SessionEvent
+from .models import MaterialEvidenceReceipt, SessionCitationProjection, SessionEvent, SubagentMaterialCall
 
 
 PROVIDER_ID = "workspace.materials"
@@ -24,9 +24,25 @@ def _identity(prefix, value):
     return prefix + hashlib.sha256(value.encode("utf-8")).hexdigest()
 
 
+def call_origin(call, *, parent_field="call"):
+    if isinstance(call, SubagentMaterialCall):
+        return {"child_call": call}
+    return {parent_field: call}
+
+
 def authorize_call(access, call_id, name, arguments):
     if not isinstance(call_id, str) or not 0 < len(call_id) <= 160:
         raise ValueError("material_call_binding_invalid")
+    child = getattr(access, "child", None)
+    if child:
+        run = access.agent_run
+        actual = child.committed_arguments(run, call_id, PROVIDER_ID, name)
+        if actual != arguments:
+            raise ValueError("material_call_binding_invalid")
+        identity = _identity("subagent.material:", json.dumps([run.pk, child.job_id, call_id]))
+        origin, _ = SubagentMaterialCall.objects.get_or_create(
+            pk=identity, agent_run=run, job_id=child.job_id, call_id=call_id)
+        return origin
     calls = list(SessionEvent.objects.filter(agent_run=access.agent_run,
         payload__type="tool_call", payload__payload__callId=call_id)[:2])
     if len(calls) != 1:
@@ -50,7 +66,8 @@ def persist_receipt(access, call, name, result):
         if item.get("citationAllowed") is not True or not item.get("content") or not item.get("locator"):
             continue
         row = {field: item[field] for field in EVIDENCE_FIELDS}
-        if access.agent_run.explicit_answer_citations:
+        # Parent citation numbers are assigned only to parent transcript events.
+        if access.agent_run.explicit_answer_citations and not isinstance(call, SubagentMaterialCall):
             # Session sequence is stable even if two parallel tools finish out of order.
             # A search returns at most 20 passages, a read one.
             ref = f"S{call.sequence}{index + 1:02d}"
@@ -64,7 +81,7 @@ def persist_receipt(access, call, name, result):
               "citationIds": [_identity("citation:", f"{identity}:{index}") for index in range(len(evidence))]}
     text = json.dumps(output, ensure_ascii=False)
     with transaction.atomic():
-        receipt, _ = MaterialEvidenceReceipt.objects.get_or_create(call=call, defaults={
+        receipt, _ = MaterialEvidenceReceipt.objects.get_or_create(**call_origin(call), defaults={
             "id": identity, "authorizationDigest": access.authorization_digest,
             "responseText": text, "modelProjection": output, "evidence": evidence})
         if (receipt.authorizationDigest != access.authorization_digest

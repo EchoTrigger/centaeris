@@ -91,11 +91,29 @@ pub struct ApiModelClient {
     subagent: Option<SubagentDispatch>,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Serialize)]
 pub(crate) struct SubagentDispatch {
+    #[serde(rename = "subagentJobId")]
     pub(crate) job_id: String,
+    #[serde(skip)]
     session_id: String,
+    #[serde(rename = "subagentLeaseOwner")]
     pub(crate) lease_owner: String,
+}
+
+impl SubagentDispatch {
+    pub(crate) fn new(job_id: &str, session_id: &str, lease_owner: &str) -> Self {
+        Self {
+            job_id: job_id.to_owned(),
+            session_id: session_id.to_owned(),
+            lease_owner: lease_owner.to_owned(),
+        }
+    }
+
+    pub(crate) fn bind_request(&self, body: &mut serde_json::Value) {
+        body["subagentJobId"] = self.job_id.as_str().into();
+        body["subagentLeaseOwner"] = self.lease_owner.as_str().into();
+    }
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -239,18 +257,9 @@ impl ApiModelClient {
         self
     }
 
-    pub(crate) fn for_subagent(
-        mut self,
-        job_id: &str,
-        session_id: &str,
-        lease_owner: &str,
-    ) -> Self {
+    pub(crate) fn for_subagent(mut self, child: SubagentDispatch) -> Self {
         self.shared_material_context = None;
-        self.subagent = Some(SubagentDispatch {
-            job_id: job_id.to_owned(),
-            session_id: session_id.to_owned(),
-            lease_owner: lease_owner.to_owned(),
-        });
+        self.subagent = Some(child);
         self
     }
 
@@ -2158,7 +2167,11 @@ mod tests {
     fn model_run_wire_body_binds_only_the_child_job_and_current_lease() {
         let client = model_client("http://localhost".to_string(), None, 1_024)
             .with_shared_material_context(None, "parent-session", "parent-lease")
-            .for_subagent("child-job", "chat-1", "child-execution-lease");
+            .for_subagent(SubagentDispatch::new(
+                "child-job",
+                "chat-1",
+                "child-execution-lease",
+            ));
         let mut request = model_request();
         assert!(client
             .shared_material_dispatch(&request, None)
@@ -2592,9 +2605,7 @@ mod tests {
             let mut request = model_request();
             request.session_config.max_retries = 1;
             let client = model_client(format!("http://{address}"), None, 1_024).for_subagent(
-                "child-job",
-                &request.session_id,
-                "child-execution-lease",
+                SubagentDispatch::new("child-job", &request.session_id, "child-execution-lease"),
             );
             let result = if streaming {
                 client.generate_stream(&request, &mut |_| {}).await

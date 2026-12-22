@@ -41,7 +41,7 @@ pub(crate) fn verify_controller_authority(
     tx: &mut postgres::Transaction<'_>,
     r: &ControllerAuthorityRequest<'_>,
 ) -> Result<VerifiedOriginalGrant, String> {
-    verify_operation_authority(tx, r, None)
+    verify_operation_authority(tx, r, None, false)
 }
 
 // A child may use an existing resident incarnation, never allocate one or
@@ -51,6 +51,7 @@ pub(super) fn verify_operation_authority(
     tx: &mut postgres::Transaction<'_>,
     r: &ControllerAuthorityRequest<'_>,
     delegated: Option<&super::subagent_persistence::SubagentPersistenceScope>,
+    reconnect_children: bool,
 ) -> Result<VerifiedOriginalGrant, String> {
     let b = &r.environment_authorization.payload;
     b.validate()?;
@@ -152,8 +153,16 @@ pub(super) fn verify_operation_authority(
     if r.purpose == ControllerPurpose::Execute {
         let active = terminal_count == 0 && matches!(status.as_str(), "queued" | "running");
         let draining = completed
-            && delegated.is_some()
+            && (delegated.is_some() || reconnect_children)
             && matches!(status.as_str(), "queued" | "running" | "completed");
+        if reconnect_children && (!draining || !super::hosted_subagent_dispatch::pending_children(
+            tx, &b.session_id, &b.agent_run_id,
+        )? || tx.query_opt(
+            "SELECT 1 FROM runtime.runtime_events WHERE event_id='agent_run_cancel_requested:'||$1",
+            &[&b.agent_run_id],
+        ).map_err(|e| e.to_string())?.is_some()) {
+            return Err("child recovery requires pending jobs on a completed run".into());
+        }
         if rejected || !(active || draining) {
             return Err("retained Core terminal execution rejected".into());
         }
