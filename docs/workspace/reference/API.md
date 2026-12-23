@@ -617,7 +617,10 @@ for identity, authorization and migration boundaries.
 ## Model input images
 
 Internal model requests consume Core's `prepared_prompt.v1`.
-The authenticated `/internal/model-runs` JSON body is limited to
+Hosted Agent requests use a sealed model grant. Runtime sends the prompt and
+images to the authorized provider. The authenticated `/internal/model-runs`
+endpoint rejects provider-backed execution with HTTP 409
+`native_model_required`. Its fixture request body is limited to
 128 MiB (134,217,728 bytes), including base64 and history text; oversized bodies
 return HTTP 413 with `model_run_request_too_large` before JSON parsing or provider
 execution. This does not change Django's limits for other API endpoints.

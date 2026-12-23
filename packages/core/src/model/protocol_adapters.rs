@@ -73,6 +73,11 @@ fn provider_input_parts(
     let mut parts = Vec::new();
     let mut cursor = 0;
     for (position, image) in images {
+        if position < cursor {
+            return Err(invalid_openai_compatible_request(
+                "overlapping image placeholders".to_string(),
+            ));
+        }
         if position > cursor {
             parts.push(ProviderInputPart::Text(
                 message.content[cursor..position].to_string(),

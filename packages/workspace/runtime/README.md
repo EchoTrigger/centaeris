@@ -2,7 +2,7 @@
 
 Runtime Server composes the public `core::runtime::AgentRuntime` for hosted
 Workspace use. It adapts PostgreSQL persistence, Redis live delivery, Docker
-execution, API model calls, authorized files, Agent Memory, and Plugin resources
+execution, authorized model calls, authorized files, Agent Memory, and Plugin resources
 without redefining Core semantics.
 
 See [Workspace architecture](../../../docs/architecture/Architecture.md),

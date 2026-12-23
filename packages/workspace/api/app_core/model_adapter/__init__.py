@@ -44,7 +44,10 @@ logger = logging.getLogger(__name__)
 
 
 @model_database_operation
-def _load_model_config(model_config_ref):
+def _load_model_config(model_config_ref, *, diagnostic_only):
+    # The diagnostic endpoint must never load a provider if the route changed after admission.
+    if diagnostic_only:
+        return ModelConfig.objects.get(id=model_config_ref, provider__isnull=True)
     return ModelConfig.objects.get(id=model_config_ref)
 
 
@@ -77,8 +80,9 @@ def call_model(model: ModelConfig, request_body: dict, cancel_event=None, *, bef
     raise ModelProviderError("provider_api_unsupported")
 
 
-def run_model(agent_run_id: str, model_config_ref: str, request_body: dict, cancel_event=None, *, before_dispatch=None) -> dict:
-    model = _load_model_config(model_config_ref)
+def run_model(agent_run_id: str, model_config_ref: str, request_body: dict, cancel_event=None, *,
+              before_dispatch=None, diagnostic_only=False) -> dict:
+    model = _load_model_config(model_config_ref, diagnostic_only=diagnostic_only)
     try:
         dispatch = {'before_dispatch': before_dispatch} if before_dispatch is not None else {}
         result = call_model(model, request_body, cancel_event, **dispatch)
@@ -117,8 +121,11 @@ def run_model(agent_run_id: str, model_config_ref: str, request_body: dict, canc
         raise
 
 
-async def stream_model_async(agent_run_id: str, model_config_ref: str, request_body: dict, *, before_dispatch=None):
-    model = await sync_to_async(_load_model_config, thread_sensitive=True)(model_config_ref)
+async def stream_model_async(agent_run_id: str, model_config_ref: str, request_body: dict, *,
+                             before_dispatch=None, diagnostic_only=False):
+    model = await sync_to_async(_load_model_config, thread_sensitive=True)(
+        model_config_ref, diagnostic_only=diagnostic_only,
+    )
     terminal_delivered = False
     provider_stream = None
     try:

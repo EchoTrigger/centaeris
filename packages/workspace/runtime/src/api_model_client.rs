@@ -1,4 +1,4 @@
-use crate::native_model::NativeResponsesClient;
+use crate::native_model::NativeModelClient;
 use crate::shared_material_context::{
     model_message_id as shared_material_message_id, SharedMaterialContext,
 };
@@ -85,7 +85,7 @@ pub struct ApiModelClient {
     client: reqwest::Client,
     stream_idle_timeout: std::time::Duration,
     timings: crate::observations::RunTimings,
-    native: Option<NativeResponsesClient>,
+    native: Option<NativeModelClient>,
     shared_material_context: Option<SharedMaterialDispatch>,
     root_session_id: Option<String>,
     subagent: Option<SubagentDispatch>,
@@ -96,7 +96,7 @@ pub(crate) struct SubagentDispatch {
     #[serde(rename = "subagentJobId")]
     pub(crate) job_id: String,
     #[serde(skip)]
-    session_id: String,
+    pub(crate) session_id: String,
     #[serde(rename = "subagentLeaseOwner")]
     pub(crate) lease_owner: String,
 }
@@ -178,7 +178,7 @@ fn is_dispatch_denial(reason: &str) -> bool {
     )
 }
 
-fn dispatch_denied(reason: &str, provider_attempts: u32) -> ModelClientError {
+pub(crate) fn dispatch_denied(reason: &str, provider_attempts: u32) -> ModelClientError {
     let failure = HostedModelFailure {
         schema: "hosted.model.failure.v1".into(),
         reason_type: reason.into(),
@@ -237,7 +237,7 @@ impl ApiModelClient {
         }
     }
 
-    pub(crate) fn with_native(mut self, native: Option<NativeResponsesClient>) -> Self {
+    pub(crate) fn with_native(mut self, native: Option<NativeModelClient>) -> Self {
         self.native = native;
         self
     }

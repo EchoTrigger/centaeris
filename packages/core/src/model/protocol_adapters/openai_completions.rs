@@ -1,16 +1,35 @@
 use super::*;
+use std::sync::Arc;
+
+type OutputTokensObserver = dyn Fn(i64) + Send + Sync;
 
 pub struct OpenAiCompatibleModelClient<T: JsonHttpTransport> {
-    registry: ModelProviderRegistry,
+    registry: Arc<ModelProviderRegistry>,
     pub(super) transport: T,
+    output_tokens_observer: Option<Arc<OutputTokensObserver>>,
 }
 
 impl<T: JsonHttpTransport> OpenAiCompatibleModelClient<T> {
     pub fn new(registry: ModelProviderRegistry, transport: T) -> Self {
+        Self::with_shared_registry(Arc::new(registry), transport)
+    }
+
+    /// Reuses a provider registry with an attempt-scoped transport.
+    pub fn with_shared_registry(registry: Arc<ModelProviderRegistry>, transport: T) -> Self {
         Self {
             registry,
             transport,
+            output_tokens_observer: None,
         }
+    }
+
+    /// Observes the provider-reported output count for an accepted response.
+    pub fn with_output_tokens_observer(
+        mut self,
+        observer: impl Fn(i64) + Send + Sync + 'static,
+    ) -> Self {
+        self.output_tokens_observer = Some(Arc::new(observer));
+        self
     }
 
     pub(super) fn build_http_request(
@@ -58,11 +77,17 @@ impl<T: JsonHttpTransport> OpenAiCompatibleModelClient<T> {
                 })?,
         );
         headers.insert("content-type".to_string(), "application/json".to_string());
-        let (thinking, reasoning_effort) = build_openai_compatible_thinking(
-            &resolved.provider.info.provider_kind,
-            resolved.session_config.model.as_str(),
-            resolved.session_config.thinking_mode.as_deref(),
-        )?;
+        let (thinking, reasoning_effort) = match self
+            .registry
+            .authorized_thinking_mode(&resolved.session_config)
+        {
+            Some(effort) => (None, Some(effort.to_owned())),
+            None => build_openai_compatible_thinking(
+                &resolved.provider.info.provider_kind,
+                resolved.session_config.model.as_str(),
+                resolved.session_config.thinking_mode.as_deref(),
+            )?,
+        };
         let (tools, tool_choice) = build_openai_compatible_tool_projection(
             &resolved.provider.info.provider_kind,
             resolved.session_config.model.as_str(),
@@ -175,6 +200,12 @@ impl<T: JsonHttpTransport> OpenAiCompatibleModelClient<T> {
             finish_reason.as_deref(),
         )
         .map_err(attach_usage)?;
+        if let (Some(observer), Some(tokens)) = (
+            &self.output_tokens_observer,
+            usage.and_then(|usage| usage.completion_tokens),
+        ) {
+            observer(tokens);
+        }
         Ok(ModelClientResponse {
             request_timings: None,
             generate_result: GenerateResult {

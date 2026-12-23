@@ -6,10 +6,11 @@ use crate::contract::AgentRunStart;
 use crate::postgres_store::PostgresRuntimeStore;
 use base64::Engine as _;
 use centaeris_core::model::{
-    AuthSpec, JsonHttpFuture, JsonHttpRequest, JsonHttpResponse, JsonHttpTransport, ModelClient,
-    ModelClientError, ModelClientErrorKind, ModelClientRequest, ModelClientResponse,
-    ModelClientStreamEvent, ModelProviderRegistry, ModelSessionConfig, OpenAiResponsesModelClient,
-    RetryAfter, TransportError,
+    AnthropicMessagesModelClient, AuthSpec, JsonHttpFuture, JsonHttpRequest, JsonHttpResponse,
+    JsonHttpTransport, ModelClient, ModelClientError, ModelClientErrorKind, ModelClientRequest,
+    ModelClientResponse, ModelClientStreamEvent, ModelProviderKind, ModelProviderRegistry,
+    ModelSessionConfig, OpenAiCompatibleModelClient, OpenAiResponsesModelClient, RetryAfter,
+    TransportError, CUSTOM_OPENAI_COMPATIBLE_PROVIDER_ID,
 };
 use centaeris_model_http::{build_model_http_client, ReqwestJsonHttpTransport};
 use hmac::{Hmac, Mac};
@@ -37,7 +38,6 @@ const GRANT_MAX_BYTES: usize = 16 * 1024;
 
 #[derive(Clone)]
 pub(crate) struct NativeModelGateway {
-    provider_id: String,
     http: reqwest::Client,
 }
 
@@ -50,6 +50,8 @@ struct GrantRequest<'a> {
     authorization_digest: &'a str,
     lease_owner: &'a str,
     provider_id: &'a str,
+    #[serde(flatten, skip_serializing_if = "Option::is_none")]
+    child: Option<&'a SubagentDispatch>,
     proof: String,
 }
 
@@ -69,6 +71,12 @@ impl GrantRequest<'_> {
             .join("\0")
             .as_bytes(),
         );
+        if let Some(child) = self.child {
+            mac.update(b"\0");
+            mac.update(child.job_id.as_bytes());
+            mac.update(b"\0");
+            mac.update(child.lease_owner.as_bytes());
+        }
         self.proof = format!("hmac-sha256:{:x}", mac.finalize().into_bytes());
         Ok(())
     }
@@ -110,9 +118,74 @@ impl SealedGrant {
     }
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+enum Protocol {
+    OpenaiResponses,
+    OpenaiCompletions,
+    AnthropicMessages,
+}
+
+impl Protocol {
+    fn path(self) -> &'static str {
+        match self {
+            Self::OpenaiResponses => "responses",
+            Self::OpenaiCompletions => "chat/completions",
+            Self::AnthropicMessages => "messages",
+        }
+    }
+
+    fn client<'a, T: JsonHttpTransport + 'a>(
+        self,
+        registry: Arc<ModelProviderRegistry>,
+        transport: T,
+        output_tokens: Arc<OnceLock<i64>>,
+    ) -> Box<dyn ModelClient + 'a> {
+        let observe = move |tokens| {
+            let _ = output_tokens.set(tokens);
+        };
+        match self {
+            Self::OpenaiResponses => Box::new(
+                OpenAiResponsesModelClient::with_shared_registry(registry, transport)
+                    .with_output_tokens_observer(observe),
+            ),
+            Self::OpenaiCompletions => Box::new(
+                OpenAiCompatibleModelClient::with_shared_registry(registry, transport)
+                    .with_output_tokens_observer(observe),
+            ),
+            Self::AnthropicMessages => Box::new(
+                AnthropicMessagesModelClient::with_shared_registry(registry, transport)
+                    .with_output_tokens_observer(observe),
+            ),
+        }
+    }
+
+    fn adapter(self) -> &'static str {
+        match self {
+            Self::OpenaiResponses => "openai.default",
+            Self::OpenaiCompletions => CUSTOM_OPENAI_COMPATIBLE_PROVIDER_ID,
+            Self::AnthropicMessages => "anthropic.default",
+        }
+    }
+}
+
+// Provider IDs are workspace-scoped. Only a signed catalog identity may
+// opt a request into a provider-specific conversation header.
+fn conversation_provider(template: Option<&str>) -> &'static str {
+    match template {
+        Some("command_code_goat") => "command-code-goat.default",
+        Some("opencode_zen_go") => "opencode-go.default",
+        _ => "",
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Grant {
+    api: Protocol,
+    session_id: String,
+    #[serde(deserialize_with = "Option::deserialize")]
+    provider_template: Option<String>,
     schema: String,
     authority_digest: String,
     api_base: String,
@@ -123,25 +196,70 @@ struct Grant {
     bearer_token: String,
 }
 
-impl NativeModelGateway {
-    pub(crate) fn from_env() -> Result<Option<Self>, String> {
-        let provider_id = match std::env::var("RUNTIME_NATIVE_RESPONSES_PROVIDER_ID") {
-            Ok(value) if value.is_empty() => return Ok(None),
-            Ok(value) => value,
-            Err(std::env::VarError::NotPresent) => return Ok(None),
-            Err(_) => return Err("native Responses provider identity is invalid".into()),
-        };
-        if provider_id.len() > 64
-            || !provider_id
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
-        {
-            return Err("native Responses provider identity is invalid".into());
+impl Grant {
+    fn model_session(
+        &self,
+        provider_id: &str,
+    ) -> Result<(ModelProviderRegistry, ModelSessionConfig), String> {
+        let mut registry = ModelProviderRegistry::new();
+        let mut provider = registry
+            .get(self.api.adapter())
+            .ok_or("native model protocol adapter missing")?
+            .clone();
+        let template = self.provider_template.as_deref();
+        if self.api == Protocol::OpenaiCompletions {
+            provider.provider_kind = match template {
+                Some("command_code_goat") => ModelProviderKind::CommandCode,
+                Some("google") => ModelProviderKind::Gemini,
+                _ => ModelProviderKind::Custom,
+            };
+        } else if self.api == Protocol::AnthropicMessages && template != Some("anthropic") {
+            provider.provider_kind = ModelProviderKind::Custom;
         }
-        Ok(Some(Self {
-            provider_id,
+        // The Core adapter uses these catalog keys to retain signed MiniMax
+        // thinking blocks. Authorization always uses the workspace provider ID.
+        provider.provider_key = match (self.api, template) {
+            (Protocol::AnthropicMessages, Some("minimax")) => "minimax.default".to_owned(),
+            (Protocol::AnthropicMessages, Some("minimax_cn")) => "minimax-cn.default".to_owned(),
+            _ => provider_id.to_owned(),
+        };
+        provider.base_url = None;
+        provider.auth = AuthSpec::None;
+        provider.env_http_headers.clear();
+        provider.default_max_retries = Some(0);
+        let base = self.api_base.trim_end_matches('/');
+        // Hosted Anthropic endpoints may be configured at a provider prefix
+        // (MiniMax) or at the versioned API (Anthropic).
+        let api_base = if self.api == Protocol::AnthropicMessages
+            && !base
+                .split_once("://")
+                .is_some_and(|(_, host_path)| host_path.ends_with("/v1"))
+        {
+            format!("{base}/v1")
+        } else {
+            base.to_owned()
+        };
+        let config = ModelSessionConfig {
+            provider_id: provider.provider_key.clone(),
+            provider_kind: provider.provider_kind.clone(),
+            api_base: Some(api_base),
+            model: self.model.clone(),
+            thinking_mode: self.thinking_mode.clone(),
+            max_output_tokens: Some(self.max_output_tokens),
+            timeout_ms: self.provider_timeout_ms,
+            max_retries: 0,
+            ..ModelSessionConfig::default()
+        };
+        registry.insert_user_defined(provider);
+        Ok((registry.with_authorized_thinking_mode(&config), config))
+    }
+}
+
+impl NativeModelGateway {
+    pub(crate) fn new() -> Result<Self, String> {
+        Ok(Self {
             http: build_model_http_client()?,
-        }))
+        })
     }
 
     pub(crate) async fn authorize(
@@ -151,14 +269,35 @@ impl NativeModelGateway {
         start: &AgentRunStart,
         lease_owner: &str,
         store: Arc<PostgresRuntimeStore>,
-    ) -> Result<Option<NativeResponsesClient>, String> {
+        child: Option<&SubagentDispatch>,
+    ) -> Result<Option<NativeModelClient>, String> {
+        let model = start.authorization.model_config_ref.clone();
+        let lookup = store.clone();
+        let provider_id = tokio::task::spawn_blocking(move || {
+            lookup.with_execution_control_client(|client| {
+                client
+                    .query_one(
+                        "SELECT provider_id FROM public.app_core_modelconfig WHERE id = $1",
+                        &[&model],
+                    )
+                    .and_then(|row| row.try_get::<_, Option<String>>(0))
+                    .map_err(|_| "native_model_grant_unavailable".to_owned())
+            })
+        })
+        .await
+        .map_err(|_| "native_model_grant_unavailable")??;
+        // Only the providerless fixture model is served by the API.
+        let Some(provider_id) = provider_id else {
+            return Ok(None);
+        };
         let mut request = GrantRequest {
             schema: GRANT_REQUEST_SCHEMA,
             agent_run_id: &start.agent_run_id,
             authorization_ref: &start.authorization.id,
             authorization_digest: &start.authorization_digest,
             lease_owner,
-            provider_id: &self.provider_id,
+            provider_id: &provider_id,
+            child,
             proof: String::new(),
         };
         let key = std::env::var("AGENT_RUN_AUTHORIZATION_SIGNING_KEY")
@@ -177,7 +316,6 @@ impl NativeModelGateway {
             .await
             .map_err(|_| "native_model_grant_unavailable")?;
         match response.status() {
-            reqwest::StatusCode::NO_CONTENT => return Ok(None),
             reqwest::StatusCode::OK => {}
             status if status.is_server_error() => {
                 return Err("native_model_grant_unavailable".into())
@@ -202,6 +340,7 @@ impl NativeModelGateway {
             .map_err(|_| "native model grant endpoint invalid")?;
         let digest = grant.authority_digest.strip_prefix("sha256:").unwrap_or("");
         if grant.schema != GRANT_SCHEMA
+            || grant.session_id != start.authorization.session_id
             || grant.model.trim().is_empty()
             || grant.max_output_tokens != start.model_max_output_tokens
             || grant.thinking_mode != start.authorization.thinking_mode
@@ -223,46 +362,28 @@ impl NativeModelGateway {
         let bearer = format!("Bearer {}", grant.bearer_token);
         reqwest::header::HeaderValue::from_str(&bearer)
             .map_err(|_| "native model grant bearer invalid")?;
-        let mut registry = ModelProviderRegistry::new();
-        let mut provider = registry
-            .get("openai.default")
-            .ok_or("Responses provider adapter missing")?
-            .clone();
-        provider.provider_key = self.provider_id.clone();
-        provider.base_url = None;
-        provider.auth = AuthSpec::None;
-        provider.env_http_headers.clear();
-        provider.default_max_retries = Some(0);
-        let config = ModelSessionConfig {
-            provider_id: provider.provider_key.clone(),
-            provider_kind: provider.provider_kind.clone(),
-            api_base: Some(grant.api_base.clone()),
-            model: grant.model,
-            thinking_mode: grant.thinking_mode,
-            max_output_tokens: Some(grant.max_output_tokens),
-            timeout_ms: grant.provider_timeout_ms,
-            max_retries: 0,
-            ..ModelSessionConfig::default()
-        };
-        registry.insert_user_defined(provider);
-        let transport = ReqwestJsonHttpTransport::for_session(
-            &start.authorization.session_id,
-            &self.provider_id,
-            || Ok(self.http.clone()),
-        )?;
-        Ok(Some(NativeResponsesClient(Arc::new(NativeRun {
+        let (registry, config) = grant.model_session(&provider_id)?;
+        let base = config
+            .api_base
+            .as_deref()
+            .ok_or("native model endpoint missing")?;
+        let url = format!("{base}/{}", grant.api.path());
+        Ok(Some(NativeModelClient(Arc::new(NativeRun {
             registry: Arc::new(registry),
             config,
-            transport,
+            http: self.http.clone(),
+            api: grant.api,
+            conversation_provider: conversation_provider(grant.provider_template.as_deref()),
+            session_id: grant.session_id,
             bearer,
-            url: format!("{}/responses", grant.api_base.trim_end_matches('/')),
+            url,
             authority: Authority {
                 store,
                 agent_run_id: start.agent_run_id.clone(),
                 authorization_ref: start.authorization.id.clone(),
                 authorization_digest: start.authorization_digest.clone(),
                 lease_owner: lease_owner.to_owned(),
-                provider_id: self.provider_id.clone(),
+                provider_id,
                 digest: grant.authority_digest,
                 model_config_ref: start.authorization.model_config_ref.clone(),
             },
@@ -299,7 +420,12 @@ impl Authority {
                     ],
                 )
                 .map_err(|_| "native_model_authority_unavailable")?;
-            let stamp: String = row.ok_or("native_model_authority_denied")?.get(0);
+            let row = row.ok_or("native_model_authority_denied")?;
+            let session: Option<String> = row.get(1);
+            if child.map(|dispatch| dispatch.session_id.as_str()) != session.as_deref() {
+                return Err("native_model_authority_denied".into());
+            }
+            let stamp: String = row.get(0);
             if format!("sha256:{:x}", Sha256::digest(stamp.as_bytes())) != self.digest {
                 return Err("native_model_authority_denied".into());
             }
@@ -325,20 +451,51 @@ impl Authority {
 }
 
 #[derive(Clone)]
-pub(crate) struct NativeResponsesClient(Arc<NativeRun>);
+pub(crate) struct NativeModelClient(Arc<NativeRun>);
 
 struct NativeRun {
     registry: Arc<ModelProviderRegistry>,
     config: ModelSessionConfig,
-    transport: ReqwestJsonHttpTransport,
+    http: reqwest::Client,
+    api: Protocol,
+    conversation_provider: &'static str,
+    session_id: String,
     bearer: String,
     url: String,
     authority: Authority,
 }
 
-impl NativeResponsesClient {
+impl NativeModelClient {
     pub(crate) fn config(&self) -> &ModelSessionConfig {
         &self.0.config
+    }
+
+    fn validate_request(
+        &self,
+        request: &ModelClientRequest,
+        child: Option<&SubagentDispatch>,
+    ) -> Result<(), ModelClientError> {
+        let session = child.map_or(self.0.session_id.as_str(), |child| {
+            child.session_id.as_str()
+        });
+        let requested = &request.session_config;
+        let granted = &self.0.config;
+        // Compaction can lower the token budget and adjust its timeout.
+        if request.session_id != session
+            || requested.provider_id != granted.provider_id
+            || requested.provider_kind != granted.provider_kind
+            || requested.api_base != granted.api_base
+            || requested.model != granted.model
+            || requested.thinking_mode != granted.thinking_mode
+            || requested.max_retries != 0
+            || Some(request.prepared_prompt.max_output_tokens) > granted.max_output_tokens
+        {
+            return Err(crate::api_model_client::dispatch_denied(
+                "native_model_authority_denied",
+                0,
+            ));
+        }
+        Ok(())
     }
 
     pub(crate) async fn generate(
@@ -347,6 +504,7 @@ impl NativeResponsesClient {
         shared_material: Option<SharedMaterialCheck<'_>>,
         child: Option<&SubagentDispatch>,
     ) -> Result<ModelClientResponse, ModelClientError> {
+        self.validate_request(request, child)?;
         let attempt = Attempt::new(&self.0.authority, shared_material);
         let result = self.client(&attempt, child).generate(request).await;
         attempt.finish(result).await
@@ -359,6 +517,7 @@ impl NativeResponsesClient {
         shared_material: Option<SharedMaterialCheck<'_>>,
         child: Option<&SubagentDispatch>,
     ) -> Result<ModelClientResponse, ModelClientError> {
+        self.validate_request(request, child)?;
         let attempt = Attempt::new(&self.0.authority, shared_material);
         let mut completion = Vec::new();
         let result = self
@@ -386,19 +545,16 @@ impl NativeResponsesClient {
         &'a self,
         attempt: &'a Attempt<'a>,
         child: Option<&'a SubagentDispatch>,
-    ) -> OpenAiResponsesModelClient<FencedTransport<'a>> {
-        let output_tokens = attempt.output_tokens.clone();
-        OpenAiResponsesModelClient::with_shared_registry(
+    ) -> Box<dyn ModelClient + 'a> {
+        self.0.api.client(
             self.0.registry.clone(),
             FencedTransport {
                 run: &self.0,
                 attempt,
                 child,
             },
+            attempt.output_tokens.clone(),
         )
-        .with_output_tokens_observer(move |tokens| {
-            let _ = output_tokens.set(tokens);
-        })
     }
 }
 
@@ -442,20 +598,35 @@ impl FencedTransport<'_> {
     async fn authorize(
         &self,
         request: &JsonHttpRequest,
-    ) -> Result<JsonHttpRequest, TransportError> {
+    ) -> Result<(ReqwestJsonHttpTransport, JsonHttpRequest), TransportError> {
         if request.url != self.run.url || request.method != "POST" {
             return Err(TransportError::Build("native_model_route_mismatch".into()));
         }
-        let authority = self.run.authority.clone();
-        let child = self.child.cloned();
-        tokio::task::spawn_blocking(move || authority.verify(child.as_ref()))
-            .await
-            .map_err(|_| TransportError::Build("native_model_authority_unavailable".into()))?
-            .map_err(TransportError::Build)?;
         let mut request = request.clone();
-        request
-            .headers
-            .insert("authorization".into(), self.run.bearer.clone());
+        let session_id = self.child.map_or(self.run.session_id.as_str(), |child| {
+            child.session_id.as_str()
+        });
+        let transport = ReqwestJsonHttpTransport::for_session(
+            session_id,
+            self.run.conversation_provider,
+            || Ok(self.run.http.clone()),
+        )
+        .map_err(TransportError::Build)?;
+        if self.run.conversation_provider == "opencode-go.default" {
+            request
+                .headers
+                .insert("user-agent".into(), "CentaerisWorkspace".into());
+        }
+        if self.run.api == Protocol::AnthropicMessages {
+            request.headers.insert(
+                "x-api-key".into(),
+                self.run.bearer["Bearer ".len()..].to_owned(),
+            );
+        } else {
+            request
+                .headers
+                .insert("authorization".into(), self.run.bearer.clone());
+        }
         if let Some(check) = self.attempt.shared_material {
             if !check.authorize().await {
                 self.attempt
@@ -466,8 +637,14 @@ impl FencedTransport<'_> {
                 ));
             }
         }
+        let authority = self.run.authority.clone();
+        let child = self.child.cloned();
+        tokio::task::spawn_blocking(move || authority.verify(child.as_ref()))
+            .await
+            .map_err(|_| TransportError::Build("native_model_authority_unavailable".into()))?
+            .map_err(TransportError::Build)?;
         self.attempt.dispatched.store(true, Ordering::Relaxed);
-        Ok(request)
+        Ok((transport, request))
     }
 
     fn observed(
@@ -500,8 +677,8 @@ impl FencedTransport<'_> {
 impl JsonHttpTransport for FencedTransport<'_> {
     fn execute_json<'a>(&'a self, request: &'a JsonHttpRequest) -> JsonHttpFuture<'a> {
         Box::pin(async move {
-            let request = self.authorize(request).await?;
-            self.observed(self.run.transport.execute_json(&request).await)
+            let (transport, request) = self.authorize(request).await?;
+            self.observed(transport.execute_json(&request).await)
         })
     }
 
@@ -511,12 +688,12 @@ impl JsonHttpTransport for FencedTransport<'_> {
         on_data: &'a mut (dyn FnMut(String) -> ControlFlow<()> + Send),
     ) -> JsonHttpFuture<'a> {
         Box::pin(async move {
-            let request = self.authorize(request).await?;
+            let (transport, request) = self.authorize(request).await?;
             let mut observe = |frame: String| {
                 self.capture_error(&frame);
                 on_data(frame)
             };
-            self.observed(self.run.transport.execute_sse(&request, &mut observe).await)
+            self.observed(transport.execute_sse(&request, &mut observe).await)
         })
     }
 }

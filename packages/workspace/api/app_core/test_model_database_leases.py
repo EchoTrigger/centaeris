@@ -1,4 +1,4 @@
-"""Full ASGI model requests must return ordinary leases while providers wait.
+"""Provider adapter calls must return ordinary leases while providers wait.
 
 These tests require PostgreSQL and use real ORM and connection pooling.
 The only provider is a local HTTPS server with a temporary, generated certificate.
@@ -17,6 +17,7 @@ import tempfile
 import threading
 from unittest.mock import patch
 
+from asgiref.sync import sync_to_async
 from asgiref.testing import ApplicationCommunicator
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
@@ -33,6 +34,9 @@ import psycopg
 from api.urls import urlpatterns as application_patterns
 from . import tests as fixtures
 from .models import AgentRun, ModelConfig, ModelRunLog, SessionEvent, Workspace
+from .http.internal_model import _model_dispatch, _model_stream_response
+from .http.stream_response import OwnedAsyncStreamingHttpResponse
+from .model_adapter import run_model, stream_model_async
 from .model_adapter.common import model_database_operation
 from .test_model_gateway import configure_gateway
 from .testing import leased_model_execution_fixture, leased_subagent_job_fixture
@@ -50,7 +54,29 @@ def database_probe(request):
     return JsonResponse({"value": value, "pid": os.getpid()})
 
 
-urlpatterns = [path("lease-test/database-probe", database_probe), *application_patterns]
+def adapter_csrf_headers():
+    token = secrets.token_hex(16).encode("ascii")
+    return [(b"cookie", settings.CSRF_COOKIE_NAME.encode() + b"=" + token), (b"x-csrftoken", token)]
+
+
+async def provider_adapter_probe(request):
+    """Exercise the SDK in this test URLconf with a real ASGI disconnect boundary."""
+    if not secrets.compare_digest(request.headers.get("X-Internal-Token", ""), settings.INTERNAL_API_TOKEN):
+        return JsonResponse({"error": "unauthorized"}, status=401)
+    body = json.loads(request.body)
+    dispatch = _model_dispatch(body, None, body.pop("subagentLeaseOwner", None))
+    args = (body["agentRunId"], body["modelConfigRef"], body)
+    if request.headers.get("Accept") == "text/event-stream":
+        source = stream_model_async(*args, before_dispatch=dispatch)
+        return OwnedAsyncStreamingHttpResponse(_model_stream_response(source), content_type="text/event-stream")
+    return JsonResponse(await sync_to_async(run_model)(*args, before_dispatch=dispatch))
+
+
+urlpatterns = [
+    path("lease-test/database-probe", database_probe),
+    path("lease-test/provider", provider_adapter_probe),
+    *application_patterns,
+]
 
 
 def provider_certificate(directory):
@@ -242,6 +268,8 @@ class ModelDatabaseLeaseTests(TransactionTestCase):
             (b"content-length", str(len(raw)).encode()),
             (b"x-internal-token", settings.INTERNAL_API_TOKEN.encode()),
         ]
+        if path == "/lease-test/provider":
+            headers.extend(adapter_csrf_headers())
         if streaming:
             headers.append((b"accept", b"text/event-stream"))
         communicator = ApplicationCommunicator(application, {
@@ -270,7 +298,7 @@ class ModelDatabaseLeaseTests(TransactionTestCase):
             status, content = await self.request("/lease-test/database-probe")
             self.assertEqual(status, 200, "baseline probe fixture failed")
             self.assertEqual(json.loads(content), expected_probe)
-            task = asyncio.create_task(self.request("/internal/model-runs", self.body, streaming))
+            task = asyncio.create_task(self.request("/lease-test/provider", self.body, streaming))
             try:
                 reached = await asyncio.to_thread(self.provider_ready.wait, 5)
                 early_status = task.result()[0] if task.done() else None
@@ -309,6 +337,32 @@ class ModelDatabaseLeaseTests(TransactionTestCase):
         self.assertEqual(status, 200, "provider wait retained the only ordinary database lease")
         self.assertEqual(json.loads(content), expected_probe)
 
+    def test_agent_endpoint_refuses_provider_requests_for_parent_and_child(self):
+        run = AgentRun.objects.get(pk=self.run_id)
+        child = leased_subagent_job_fixture(run)
+        connections.close_all()
+        self.provider_release.set()
+        for body in (self.body, self.body | child):
+            for streaming in (False, True):
+                status, content = asyncio.run(self.request("/internal/model-runs", body, streaming))
+                self.assertEqual(status, 409, content)
+                self.assertEqual(json.loads(content), {"error": "native_model_required"})
+        self.assertEqual(self.provider_requests, [])
+
+    def test_diagnostic_model_reload_cannot_acquire_a_provider(self):
+        self.provider_release.set()
+        args = (self.run_id, self.model.id, self.body)
+        with self.assertRaises(ModelConfig.DoesNotExist):
+            run_model(*args, diagnostic_only=True)
+
+        async def first_frame():
+            async for _ in stream_model_async(*args, diagnostic_only=True):
+                self.fail("a diagnostic call returned provider data")
+
+        with self.assertRaises(ModelConfig.DoesNotExist):
+            asyncio.run(first_frame())
+        self.assertEqual(self.provider_requests, [])
+
     def test_goat_and_opencode_headers_use_bound_child_conversations_after_parent_completes(self):
         run = AgentRun.objects.get(pk=self.run_id)
         first = leased_subagent_job_fixture(run, "subagent.run:first", "child-main")
@@ -326,7 +380,7 @@ class ModelDatabaseLeaseTests(TransactionTestCase):
             self.provider.save(update_fields=["template_id"])
             connections.close_all()
             for binding, streaming in ((first, True), (second, False), (followup, True)):
-                status, content = asyncio.run(self.request("/internal/model-runs", self.body | binding, streaming))
+                status, content = asyncio.run(self.request("/lease-test/provider", self.body | binding, streaming))
                 self.assertEqual(status, 200, content)
                 self.assertIn(b"lease-test", content)
         self.assertEqual(self.provider_sessions, [
@@ -347,13 +401,14 @@ class ModelDatabaseLeaseTests(TransactionTestCase):
             raw = json.dumps(self.body).encode()
             communicator = ApplicationCommunicator(application, {
                 "type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1",
-                "method": "POST", "scheme": "http", "path": "/internal/model-runs",
-                "raw_path": b"/internal/model-runs", "query_string": b"", "root_path": "",
+                "method": "POST", "scheme": "http", "path": "/lease-test/provider",
+                "raw_path": b"/lease-test/provider", "query_string": b"", "root_path": "",
                 "headers": [
                     (b"host", b"127.0.0.1"), (b"content-type", b"application/json"),
                     (b"content-length", str(len(raw)).encode()),
                     (b"x-internal-token", settings.INTERNAL_API_TOKEN.encode()),
                     (b"accept", b"text/event-stream"),
+                    *adapter_csrf_headers(),
                 ],
                 "client": ("127.0.0.1", 10000), "server": ("127.0.0.1", 80),
             })

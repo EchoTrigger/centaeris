@@ -13,6 +13,8 @@ SELECT jsonb_build_object(
     'environmentId', environment.id,
     'modelConfigRef', model.id,
     'providerId', provider.id,
+    'providerTemplate', provider.template_id,
+    'api', model."resolvedApi",
     'apiBase', model."resolvedApiBase",
     'model', model."modelName",
     'contextTokens', model."contextTokens",
@@ -21,7 +23,10 @@ SELECT jsonb_build_object(
     'thinkingModes', model."thinkingModes",
     'credentialId', credential.id,
     'credentialVersion', credential.version
-)::text
+)::text, (
+    SELECT binding.child_session_id FROM runtime.subagent_job_bindings binding
+    WHERE binding.job_id = requested.child_job_id AND binding.parent_agent_run_id = run.id
+) AS child_session_id
 FROM requested
 JOIN public.app_core_agentrun AS run ON run.id = requested.run_id
 JOIN public.app_core_agentrunauthorization AS grant_row
@@ -35,7 +40,7 @@ JOIN public.app_core_workspacemembership AS member
  AND member.user_id = run.user_id AND member.role IN ('owner', 'admin', 'member')
 JOIN public.app_core_session AS session
   ON session.id = run.session_id AND session.workspace_id = workspace.id
- AND session.owner_id = run.user_id AND session.purpose = 'interactive'
+ AND session.owner_id = run.user_id
  AND session."deletedAt" IS NULL AND session.current_environment_id = run.environment_id
 JOIN public.app_core_sessionenvironment AS environment
   ON environment.id = run.environment_id AND environment.session_id = session.id
@@ -45,14 +50,29 @@ JOIN public.app_core_modelconfig AS model ON model.id = run."modelConfig_id"
 JOIN public.app_core_modelprovider AS provider
   ON provider.id = model.provider_id AND provider.id = requested.provider_id
  AND provider.workspace_id = workspace.id AND provider.enabled AND provider."archivedAt" IS NULL
- AND provider.template_id IS DISTINCT FROM 'opencode_zen_go'
- AND provider.template_id IS DISTINCT FROM 'command_code_goat'
 JOIN public.app_core_providercredential AS credential ON credential.provider_id = provider.id
 JOIN LATERAL (
     /* model_execution_authority */
 ) job ON job.lease_owner = requested.lease_owner
-WHERE model."resolvedApi" = 'openai-responses'
-  AND grant_row.payload->>'schema' = 'workspace.agent_run_authorization.v2'
+WHERE model."resolvedApi" IN ('openai-responses', 'openai-completions', 'anthropic-messages')
+  AND (
+      (session.purpose = 'interactive' AND grant_row.payload->>'schema' = 'workspace.agent_run_authorization.v2')
+      OR (
+          session.purpose = 'agentRunApi' AND grant_row.payload->>'schema' = 'workspace.agent_run_authorization.v3'
+          AND grant_row.payload#>>'{executionPolicy,purpose}' = 'agentRunApi'
+          AND (grant_row.payload#>>'{executionPolicy,deadlineAtMs}')::bigint
+              > (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::bigint
+          AND member.role IN ('owner', 'admin') AND model.enabled AND model."isCurrent"
+          AND EXISTS (
+              SELECT 1 FROM public.app_core_agentrunapioperation operation
+              JOIN public.app_core_agentrunapicredential sponsor ON sponsor.id = operation.credential_id
+              JOIN public.auth_user actor ON actor.id = sponsor.user_id AND actor.is_active
+              WHERE operation."agentRunId" = run.id AND operation."sessionId" = session.id
+                AND sponsor.workspace_id = workspace.id AND sponsor.user_id = run.user_id
+                AND sponsor.membership_ref = member.id AND sponsor."modelConfig_id" = model.id
+          )
+      )
+  )
   AND grant_row.payload->>'id' = grant_row.id
   AND grant_row.payload->>'agentRunId' = run.id
   AND grant_row.payload->>'sessionId' = session.id

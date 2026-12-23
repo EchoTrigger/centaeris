@@ -1,4 +1,5 @@
 from base64 import urlsafe_b64decode
+from datetime import timedelta
 import hashlib
 import hmac
 import json
@@ -11,11 +12,15 @@ from django.contrib.auth import get_user_model
 from django.db import connection
 from django.http import HttpResponse
 from django.test import SimpleTestCase, TransactionTestCase, override_settings
+from django.utils import timezone
 
 from .agent_run_authorization_factory import create_agent_run_authorization
 from .credentials import encrypt_credential_secret
 from .http import internal_model
-from .models import AgentRun, ModelConfig, ModelProvider, ProviderCredential, SessionEvent, Workspace
+from .models import (
+    AgentRun, AgentRunApiCredential, AgentRunApiOperation, ModelConfig, ModelProvider,
+    ProviderCredential, SessionEvent, Workspace, WorkspaceMembership,
+)
 from .testing import create_session, leased_model_execution_fixture, leased_subagent_job_fixture
 
 
@@ -35,6 +40,8 @@ def signed_request(**overrides):
         f"workspace:native-model-grant:v1\0{body['agentRunId']}\0{body['authorizationRef']}\0"
         f"{body['authorizationDigest']}\0{body['leaseOwner']}\0{body['providerId']}"
     ).encode("utf-8")
+    if "subagentJobId" in body:
+        message += f"\0{body['subagentJobId']}\0{body['subagentLeaseOwner']}".encode("utf-8")
     body["proof"] = "hmac-sha256:" + hmac.new(
         settings.AGENT_RUN_AUTHORIZATION_SIGNING_KEY.encode(), message, hashlib.sha256,
     ).hexdigest()
@@ -59,12 +66,17 @@ class NativeModelGrantRequestTests(SimpleTestCase):
     def test_requires_internal_token_and_bound_runtime_proof_before_authority_lookup(self):
         body = signed_request()
         with patch.object(internal_model, "_resolve_native_model_grant", new_callable=AsyncMock) as resolve:
-            resolve.return_value = HttpResponse(status=204)
+            resolve.return_value = HttpResponse(status=200)
             self.assertEqual(self.client.post(PATH, body, content_type="application/json").status_code, 401)
             for change, status in (
                 ({"providerId": "different_provider"}, 403),
                 ({"leaseOwner": "x" * 161}, 400),
                 ({"unexpected": True}, 400),
+                ({"subagentJobId": "job"}, 400),
+                ({"subagentLeaseOwner": "owner:child:fixture"}, 400),
+                ({"subagentJobId": None, "subagentLeaseOwner": None}, 400),
+                ({"subagentJobId": "job", "subagentLeaseOwner": "owner:child:fixture"}, 403),
+                ({"subagentJobId": "job", "subagentLeaseOwner": "bad"}, 400),
             ):
                 with self.subTest(change=change):
                     response = self.client.post(
@@ -76,14 +88,14 @@ class NativeModelGrantRequestTests(SimpleTestCase):
             response = self.client.post(
                 PATH, body, content_type="application/json", HTTP_X_INTERNAL_TOKEN=settings.INTERNAL_API_TOKEN,
             )
-            self.assertEqual(response.status_code, 204)
+            self.assertEqual(response.status_code, 200)
             self.assertEqual(response.headers["Cache-Control"], "no-store")
             resolve.assert_awaited_once()
 
 
-@override_settings(MODEL_PROVIDER_TIMEOUT_SECONDS=17)
-class NativeModelGrantAuthorityTests(TransactionTestCase):
+class NativeGrantFixture(TransactionTestCase):
     serialized_rollback = True
+    purpose = "interactive"
 
     def setUp(self):
         self.user = get_user_model().objects.create_user(username="native-model-fixture")
@@ -101,40 +113,17 @@ class NativeModelGrantAuthorityTests(TransactionTestCase):
         self.model = ModelConfig.objects.create(
             provider=self.provider, modelName="fixture-model", maxOutputTokens=1024,
         )
-        session = create_session(workspace=self.workspace, owner=self.user)
+        session = create_session(workspace=self.workspace, owner=self.user, purpose=self.purpose)
         self.run = AgentRun.objects.create(
             workspace=self.workspace, session=session, user=self.user, modelConfig=self.model, prompt="fixture",
         )
-        self.authorization = create_agent_run_authorization(self.run, image_digest="sha256:" + "0" * 64)
+        self.authorization = create_agent_run_authorization(
+            self.run, image_digest="sha256:" + "0" * 64, execution_policy=self.execution_policy(),
+        )
         self.lease_owner = leased_model_execution_fixture(self, self.run)
 
-    def test_native_authority_after_parent_completion_requires_a_bound_child(self):
-        request = self.grant_request()
-        values = [request[key] for key in internal_model.NATIVE_MODEL_GRANT_FIELDS]
-        child = leased_subagent_job_fixture(self.run)
-
-        def stamp(job_id=None, owner=None):
-            with connection.cursor() as cursor:
-                cursor.execute(internal_model.NATIVE_MODEL_AUTHORITY_SQL, [*values, job_id, owner])
-                return cursor.fetchone()
-
-        initial = stamp()
-        self.assertIsNotNone(initial)
-        self.assertEqual(stamp(child["subagentJobId"], child["subagentLeaseOwner"]), initial)
-        self.assertIsNone(stamp(child["subagentJobId"], None))
-        SessionEvent.objects.create(
-            eventId="terminal", workspace=self.workspace, session=self.run.session, agent_run=self.run,
-            sequence=1, agent_run_sequence=1, projects_to_agent_run_stream=False,
-            createdAtMs=1, payload={"type": "agent_run_completed"},
-        )
-        self.assertIsNone(stamp())
-        AgentRun.objects.filter(pk=self.run.pk).update(status="completed")
-        self.assertEqual(self.grant().status_code, 409)
-        self.assertEqual(stamp(child["subagentJobId"], child["subagentLeaseOwner"]), initial)
-        self.assertIsNone(stamp(child["subagentJobId"], "stale-lease-owner"))
-        with connection.cursor() as cursor:
-            cursor.execute("UPDATE runtime.runtime_jobs SET lease_purpose='control' WHERE job_kind='agent_run.lifecycle'")
-        self.assertIsNone(stamp(child["subagentJobId"], child["subagentLeaseOwner"]))
+    def execution_policy(self):
+        return None
 
     def grant_request(self, **overrides):
         return signed_request(**({
@@ -150,6 +139,45 @@ class NativeModelGrantAuthorityTests(TransactionTestCase):
             PATH, self.grant_request(**overrides), content_type="application/json",
             HTTP_X_INTERNAL_TOKEN=settings.INTERNAL_API_TOKEN,
         )
+
+
+@override_settings(MODEL_PROVIDER_TIMEOUT_SECONDS=17)
+class NativeModelGrantAuthorityTests(NativeGrantFixture):
+    def test_native_authority_after_parent_completion_requires_a_bound_child(self):
+        request = self.grant_request()
+        values = [request[key] for key in internal_model.NATIVE_MODEL_GRANT_FIELDS]
+        child = leased_subagent_job_fixture(self.run)
+
+        def stamp(job_id=None, owner=None):
+            with connection.cursor() as cursor:
+                cursor.execute(internal_model.NATIVE_MODEL_AUTHORITY_SQL, [*values, job_id, owner])
+                return cursor.fetchone()
+
+        initial = stamp()
+        self.assertIsNotNone(initial)
+        self.assertIsNone(initial[1])
+        child_stamp = stamp(child["subagentJobId"], child["subagentLeaseOwner"])
+        self.assertEqual(child_stamp, (initial[0], "child"))
+        self.assertIsNone(stamp(child["subagentJobId"], None))
+        SessionEvent.objects.create(
+            eventId="terminal", workspace=self.workspace, session=self.run.session, agent_run=self.run,
+            sequence=1, agent_run_sequence=1, projects_to_agent_run_stream=False,
+            createdAtMs=1, payload={"type": "agent_run_completed"},
+        )
+        self.assertIsNone(stamp())
+        AgentRun.objects.filter(pk=self.run.pk).update(status="completed")
+        self.assertEqual(self.grant().status_code, 409)
+        self.assertEqual(stamp(child["subagentJobId"], child["subagentLeaseOwner"]), child_stamp)
+        response = self.grant(**child)
+        self.assertEqual(response.status_code, 200)
+        grant = open_grant(response.json(), self.grant_request(**child)["proof"])
+        self.assertEqual(grant["sessionId"], self.run.session_id)
+        self.assertEqual(self.grant(**(child | {"subagentLeaseOwner": "stale-lease-owner"})).status_code, 409)
+        self.assertEqual(self.grant(**(child | {"subagentJobId": "subagent.run:other"})).status_code, 409)
+        self.assertIsNone(stamp(child["subagentJobId"], "stale-lease-owner"))
+        with connection.cursor() as cursor:
+            cursor.execute("UPDATE runtime.runtime_jobs SET lease_purpose='control' WHERE job_kind='agent_run.lifecycle'")
+        self.assertIsNone(stamp(child["subagentJobId"], child["subagentLeaseOwner"]))
 
     def test_rotation_changes_bound_bearer_and_authority_witness(self):
         response = self.grant()
@@ -169,6 +197,9 @@ class NativeModelGrantAuthorityTests(TransactionTestCase):
         self.assertEqual(first, {
             "schema": "workspace.native_model_grant.v1",
             "authorityDigest": first["authorityDigest"],
+            "sessionId": self.run.session_id,
+            "api": "openai-responses",
+            "providerTemplate": None,
             "apiBase": self.provider.apiBase,
             "model": self.model.modelName,
             "maxOutputTokens": 1024,
@@ -202,19 +233,62 @@ class NativeModelGrantAuthorityTests(TransactionTestCase):
             self.assertEqual(response.status_code, 409)
             seal.assert_not_called()
 
-    def test_session_header_providers_use_the_sdk_even_when_selected_for_native_responses(self):
-        for template in ("command_code_goat", "opencode_zen_go"):
-            with self.subTest(template=template):
-                self.provider.template_id = template
-                self.provider.save(update_fields=["template_id"])
-                self.assertEqual(self.grant().status_code, 204)
-                self.assertEqual(self.grant(leaseOwner="worker:fixture:wrong-owner").status_code, 409)
+    def test_protocol_and_session_header_provider_are_bound_to_the_grant(self):
+        witnesses = set()
+        for api in ("openai-responses", "openai-completions", "anthropic-messages"):
+            ModelConfig.objects.filter(pk=self.model.pk).update(resolvedApi=api)
+            for template in ("command_code_goat", "opencode_zen_go", None):
+                with self.subTest(api=api, template=template):
+                    self.provider.template_id = template
+                    self.provider.save(update_fields=["template_id"])
+                    response = self.grant()
+                    self.assertEqual(response.status_code, 200)
+                    grant = open_grant(response.json(), self.grant_request()["proof"])
+                    self.assertEqual(grant["api"], api)
+                    self.assertEqual(grant["providerTemplate"], template)
+                    self.assertEqual(grant["sessionId"], self.run.session_id)
+                    self.assertNotIn(grant["authorityDigest"], witnesses)
+                    witnesses.add(grant["authorityDigest"])
+                    self.assertEqual(self.grant(leaseOwner="worker:fixture:wrong-owner").status_code, 409)
 
-    def test_only_valid_unselected_route_can_return_fallback(self):
-        self.assertEqual(self.grant(providerId="different_provider").status_code, 204)
+    def test_unsupported_protocol_never_issues_a_grant(self):
+        ModelConfig.objects.filter(pk=self.model.pk).update(resolvedApi="unknown")
+        self.assertEqual(self.grant().status_code, 409)
+
+    def test_wrong_provider_and_stale_leases_deny_instead_of_relaying(self):
+        self.assertEqual(self.grant(providerId="different_provider").status_code, 409)
         self.assertEqual(self.grant(leaseOwner="worker:fixture:wrong-owner").status_code, 409)
         with connection.cursor() as cursor:
             cursor.execute("UPDATE runtime.runtime_jobs SET lease_expires_at_ms=0")
         response = self.grant()
         self.assertEqual(response.status_code, 409)
         self.assertEqual(response.json(), {"error": "native_model_authority_denied"})
+
+
+class NativeApiGrantTests(NativeGrantFixture):
+    purpose = "agentRunApi"
+
+    def execution_policy(self):
+        WorkspaceMembership.objects.filter(pk=self.run.membership_ref).update(role="owner")
+        self.sponsor = AgentRunApiCredential.objects.create(
+            workspace=self.workspace, user=self.user, membership_ref=self.run.membership_ref,
+            name="Native API fixture", modelConfig=self.model, secretDigest="1" * 64,
+        )
+        deadline = timezone.now() + timedelta(minutes=10)
+        AgentRunApiOperation.objects.create(
+            credential=self.sponsor, operationId="fixture", requestDigest="2" * 64,
+            agentRunId=self.run.pk, sessionId=self.run.session_id, deadlineAt=deadline,
+            expiresAt=deadline + timedelta(hours=1),
+        )
+        return {"purpose": self.purpose, "deadlineAtMs": int(deadline.timestamp() * 1000)}
+
+    def test_api_grant_stops_at_credential_revocation(self):
+        response = self.grant()
+        self.assertEqual(response.status_code, 200)
+        request = self.grant_request()
+        values = [request[field] for field in internal_model.NATIVE_MODEL_GRANT_FIELDS]
+        self.sponsor.delete()
+        self.assertEqual(self.grant().status_code, 409)
+        with connection.cursor() as cursor:
+            cursor.execute(internal_model.NATIVE_MODEL_AUTHORITY_SQL, [*values, None, None])
+            self.assertIsNone(cursor.fetchone())

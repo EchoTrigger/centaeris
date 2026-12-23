@@ -323,6 +323,15 @@ type ChildToolLayer = dyn Fn(
     + Send
     + Sync;
 
+// A reattached run has no live parent request. Wait for an actual child
+// job lease before requesting credentials for its first model call.
+struct ReattachedModels {
+    gateway: native_model::NativeModelGateway,
+    start: AgentRunStart,
+    api_url: String,
+    token: String,
+}
+
 #[derive(Clone)]
 struct HostedRuntimeContext {
     unavailable_discovery: HashSet<String>,
@@ -333,6 +342,7 @@ struct HostedRuntimeContext {
     agent_run_identity: RuntimeAgentRunIdentityV1,
     tool_layer: ToolLayer,
     model_client: ApiModelClient,
+    reattached_models: Option<Arc<ReattachedModels>>,
     agent_runtime_config: AgentRuntimeConfig,
     tool_concurrency: ToolConcurrencyCoordinator,
     cancellation_probe: Arc<ExecutionCancellationProbe>,
@@ -460,7 +470,7 @@ fn fresh_execution_control_reason(
 }
 
 fn main() -> Result<(), String> {
-    let native_model = native_model::NativeModelGateway::from_env()?;
+    let native_model = Some(native_model::NativeModelGateway::new()?);
     DockerExecutionHostRunner::validate_host()?;
     let execution_profile = Arc::new(RuntimeExecutionProfile {
         schema: RUNTIME_EXECUTION_PROFILE_SCHEMA,
@@ -979,7 +989,22 @@ impl HostedSubagentRunner {
                 safe_point,
             )
         }) as ToolSafePointCommitPort;
-        let model_client = self.context.model_client.clone().for_subagent(child);
+        let mut model_client = self.context.model_client.clone();
+        if let Some(models) = &self.context.reattached_models {
+            let native = models
+                .gateway
+                .authorize(
+                    &models.api_url,
+                    &models.token,
+                    &models.start,
+                    &self.context.lifecycle_lease.lease_owner,
+                    self.job_store.clone(),
+                    Some(&child),
+                )
+                .await?;
+            model_client = model_client.with_native(native);
+        }
+        let model_client = model_client.for_subagent(child);
         let runner = ModelClientSubagentRunner::new(
             &runtime,
             &model_client,
@@ -1985,15 +2010,14 @@ fn execute_agent_run(
             &terminal_lease_fence,
         );
     }
-    // The native grant is scoped to a live parent. On reattach every
-    // model request uses the relay with its own current child lease.
-    let native_client = match native_model.filter(|_| drain.is_none()) {
+    let native_client = match native_model.as_ref().filter(|_| drain.is_none()) {
         Some(gateway) => match runtime.block_on(gateway.authorize(
             &api_url,
             &token,
             &agent_run_start,
             &lifecycle_lease_owner,
             job_store.clone(),
+            None,
         )) {
             Ok(client) => client,
             Err(error) => {
@@ -2648,6 +2672,14 @@ fn execute_agent_run(
             tool_layer: tool_template,
             child_tool_layer,
             model_client: model_client.clone(),
+            reattached_models: native_model.filter(|_| drain.is_some()).map(|gateway| {
+                Arc::new(ReattachedModels {
+                    gateway,
+                    start: agent_run_start.clone(),
+                    api_url: api_url.clone(),
+                    token: token.clone(),
+                })
+            }),
             agent_runtime_config: agent_runtime_config.clone(),
             tool_concurrency: tool_concurrency.clone(),
             cancellation_probe: cancellation_probe.clone(),
@@ -8153,6 +8185,7 @@ mod tests {
                 execution_host_binding,
             )
             .expect("test tool layer"),
+            reattached_models: None,
             model_client: ApiModelClient::new(ApiModelClientConfig {
                 api_internal_url: "http://api.invalid".to_string(),
                 internal_api_token: "test-token".to_string(),
