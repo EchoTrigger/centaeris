@@ -208,6 +208,17 @@ def continue_read(access, call, cursor):
         raise KnowledgeError("material_read_cursor_invalid", 400)
     item = window["item"]
     bound, representation = _verify_read_item(access, item)
+    if "continueThroughLine" in window:
+        # Refill from the delivered byte boundary, including in the middle of a long line.
+        raw = item["content"].encode("utf-8")
+        if offset > len(raw) or (offset < len(raw) and raw[offset] & 0xC0 == 0x80):
+            raise KnowledgeError("material_read_cursor_invalid", 400)
+        line_offset = item["startLine"] - 1 + raw.count(b"\n", 0, offset)
+        next_window = read_bound_window(
+            access, bound, representation, line_offset, item["maxLines"],
+            start_byte=item["locator"]["startByte"] + offset, through_line=window["continueThroughLine"],
+        )
+        return save_read_response(access, call, next_window)
     if offset == len(item["content"].encode("utf-8")) and item["nextOffset"] is not None:
         next_window = read_bound_window(access, bound, representation, item["nextOffset"], item["maxLines"])
         return save_read_response(access, call, next_window)

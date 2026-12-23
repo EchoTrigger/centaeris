@@ -18,7 +18,7 @@ from .assets import tombstone_stored_object
 from .library_materials import library_descriptor
 from .library_notes import save_note
 from .material_access import MaterialAccessContext
-from .material_contract import KnowledgeError, sha256_bytes
+from .material_contract import KnowledgeError, MAX_READ_BYTES, sha256_bytes
 from .models import (
     AgentRun, DerivedRepresentation, MaterialEvidenceReceipt, MaterialOperation,
     MaterialProcessingTask, MaterialResultSnapshot, SessionAssetLink, SessionEvent,
@@ -137,7 +137,10 @@ class PersonalLibraryContentTests(PersonalLibraryMaterialFixture, TestCase):
         self.assertEqual(call.payload["payload"]["normalizedInput"], {"input_ref": page["items"][0]["inputRef"]})
         self.client.force_login(self.user)
         self.assertEqual(self.snapshot(run)["citations"], [])
-        self.assertEqual(MaterialResultSnapshot.objects.get(call=call).payload["readWindow"]["item"]["content"], content)
+        saved = MaterialResultSnapshot.objects.get(call=call).payload["readWindow"]["item"]["content"]
+        self.assertLessEqual(len(saved.encode()), MAX_READ_BYTES)
+        self.assertTrue(content.startswith(saved))
+        self.assertTrue(saved.startswith(page["items"][0]["content"]))
         receipt_count = MaterialEvidenceReceipt.objects.count()
         self.assertEqual(self.execute(run, call), page)
         self.assertEqual(MaterialEvidenceReceipt.objects.count(), receipt_count)
@@ -171,6 +174,60 @@ class PersonalLibraryContentTests(PersonalLibraryMaterialFixture, TestCase):
             return b"".join([chunk async for chunk in preview.streaming_content])
 
         self.assertEqual(async_to_sync(read_preview)().decode("utf-8"), content)
+
+    def test_legacy_cursor_finishes_saved_window_without_rereading(self):
+        from unittest.mock import patch
+        from .material_identity import canonical_json
+
+        content = "界😀" * 10000
+        note = self.new_note("Legacy", content)
+        run, first, call, _ = self.ready(note, content)
+        stored = MaterialResultSnapshot.objects.get(call=call)
+        # Before bounded reads, a snapshot contained the entire requested line.
+        window = stored.payload["readWindow"]
+        del window["continueThroughLine"]
+        raw = content.encode()
+        window["item"].update(content=content, outputBytes=len(raw), truncated=False,
+                              truncatedBy=None, nextOffset=None, evidenceSha256=sha256_bytes(raw))
+        window["item"]["locator"]["endByte"] = len(raw)
+        MaterialResultSnapshot.objects.filter(pk=stored.pk).update(
+            payload=stored.payload, sha256=sha256_bytes(canonical_json(stored.payload)),
+        )
+        with patch("app_core.material_windows.read_verified_blocks", side_effect=AssertionError("reread")):
+            self.assertEqual(self.execute(run, call), first)
+            cursor = first["page"]["nextCursor"]
+            last, _ = self.invoke(run, "read_material", {"cursor": cursor})
+        self.assertEqual(first["items"][0]["content"] + last["items"][0]["content"], content)
+        self.assertIsNone(last["page"]["nextCursor"])
+
+    def test_byte_cursor_preserves_requested_line_boundary_and_projects_only_metadata(self):
+        from .material_reads import bind_read_window
+
+        first = "ab\n" + "甲😀" * 11000 + "\n"
+        content = first + "must be on next line window"
+        run, ready, _, _ = self.ready(self.new_note("Lines", content), content)
+        item = ready["items"][0]
+        _, rep = bind_read_window(self.access(run), {
+            "inputRef": item["inputRef"], "representationId": item["representationId"],
+        })
+        self.assertIn("manifest", rep.get_deferred_fields())
+        self.assertEqual(rep.read_pages, [[0, len(content.encode()), 1, "nativeText"]])
+        page, _ = self.invoke(run, "read_material", {"input_ref": item["inputRef"], "max_lines": 2})
+        chunks = []
+        while True:
+            part = page["items"][0]
+            chunks.append(part["content"])
+            self.assertLessEqual(part["endLine"], 2)
+            cursor = page["page"]["nextCursor"]
+            self.assertIsNotNone(cursor)
+            if part["truncatedBy"] == "lines":
+                break
+            page, _ = self.invoke(run, "read_material", {"cursor": cursor})
+        self.assertGreater(len(chunks), 1)
+        self.assertEqual("".join(chunks), first)
+        last, _ = self.invoke(run, "read_material", {"cursor": cursor})
+        self.assertEqual(last["items"][0]["content"], "must be on next line window")
+        self.assertIsNone(last["page"]["nextCursor"])
 
     def test_pending_read_replay_rechecks_the_original_version(self):
         note = self.new_note("Pending version", "original")

@@ -400,8 +400,20 @@ publication for that document and the command exits with an error.
 For a passage preview the API reads one or two complete blocks from its
 existing storage mount. It verifies the blocks, selected bytes and line
 numbers before computing UTF-16 offsets. Missing or inconsistent evidence
-fails the preview. This read does not scan unrelated blocks or change
-`read_material`. Runtime needs no access to the underlying storage volume.
+fails the preview. Runtime needs no access to the underlying storage volume.
+
+For a model read, the API locates the requested line using the block's
+preceding newline count. It verifies the target block, the next block if
+needed, and the final block for the total line count. The database returns
+page boundaries and extraction routes without transferring page text or OCR
+spans. The API checks note identity without loading the original body only
+when PostgreSQL enforces the validated revision constraint.
+
+Each new read window holds at most 50 KiB of canonical text. The signed
+cursor still pages a response within the 48 KiB wire budget. For a window
+cut inside a line, the next read resumes at the delivered UTF-8 boundary
+under the original line limit. Continuation rechecks authorization and the
+representation identity. Previously stored windows remain readable.
 
 Drain active runs before upgrading the material tool catalog. Apply migration
 0080 and release Workspace API, Runtime, and Web together. Existing runs retain

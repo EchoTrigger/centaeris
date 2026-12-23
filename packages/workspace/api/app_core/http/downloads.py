@@ -227,14 +227,17 @@ def _valid_attachment_query(request, attachment_id):
     )
 
 
-def _library_version(item, generation, sha256):
+def _library_version(item, generation, sha256, *, metadata_only=False):
     """Select only an identity captured by an already authorized link or citation."""
     if generation == item.contentGeneration:
         return item if item.sha256 == sha256 else None
     if (item.objectKind not in {"file", "savedArtifact"} or not item.noteHead_id
             or generation >= item.contentGeneration):
         return None
-    revision = item.noteRevisions.filter(generation=generation, sha256=sha256).first()
+    revisions = item.noteRevisions.filter(generation=generation, sha256=sha256)
+    if metadata_only:
+        revisions = revisions.defer("markdown")
+    revision = revisions.first()
     if revision is None:
         return None
     # This object is local to the read. content_source verifies the captured bytes.
@@ -294,7 +297,7 @@ def _select_library_object(user_id: int, library_object_id: str, *, preview: boo
     )
 
 
-def resolve_citation_source(user_id: int, citation_id: str, *, download: bool):
+def resolve_citation_source(user_id: int, citation_id: str, *, download: bool, passage: bool = False):
     user = _user_for_id(user_id)
     try:
         citation = SessionCitationProjection.objects.select_related("workspace", "session").get(
@@ -351,7 +354,10 @@ def resolve_citation_source(user_id: int, citation_id: str, *, download: bool):
             )
     elif citation.ownerKind == "userLibraryObject":
         try:
-            item = UserLibraryObject.objects.select_related("noteHead").get(
+            objects = UserLibraryObject.objects
+            if not passage:
+                objects = objects.select_related("noteHead")
+            item = objects.get(
                 id=citation.ownerRef,
                 owner_id=user_id,
                 status="ready",
@@ -362,7 +368,7 @@ def resolve_citation_source(user_id: int, citation_id: str, *, download: bool):
                 {"error": "citation_source_not_available"},
                 status=404,
             )
-        item = _library_version(item, citation.ownerGeneration, citation.ownerSha256)
+        item = _library_version(item, citation.ownerGeneration, citation.ownerSha256, metadata_only=passage)
         if not item:
             return JsonResponse({"error": "citation_source_stale"}, status=409)
     elif citation.ownerKind == "artifact":
@@ -396,7 +402,10 @@ def resolve_citation_source(user_id: int, citation_id: str, *, download: bool):
         if item.contentGeneration != citation.ownerGeneration:
             return JsonResponse({"error": "citation_source_stale"}, status=409)
         try:
-            representation = DerivedRepresentation.objects.get(
+            representations = DerivedRepresentation.objects
+            if passage:
+                representations = representations.defer("manifest")
+            representation = representations.get(
                 representationId=citation.representationId,
                 ownerKind=citation.ownerKind,
                 ownerId=citation.ownerRef,

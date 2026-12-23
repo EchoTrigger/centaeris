@@ -140,7 +140,7 @@ def citation_passage(request, response: HttpResponse, citation_id: str):
     response["Cache-Control"] = "no-store"
     if request.GET:
         return Status(400, {"error": "citation_passage_query_invalid"})
-    source = resolve_citation_source(request.user.id, citation_id, download=False)
+    source = resolve_citation_source(request.user.id, citation_id, download=False, passage=True)
     if isinstance(source, JsonResponse):
         source["Cache-Control"] = "no-store"
         return source

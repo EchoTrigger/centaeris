@@ -15,6 +15,7 @@ from .assets import captured_input_fields, store_bytes, tombstone_stored_object
 from .material_access import MaterialAccessContext
 from .material_contract import KnowledgeError, sha256_bytes
 from .material_identity import representation_id
+from .material_block_index import index_verified_text
 from .material_search_index import mark_search_chunks_published, store_search_segments
 from .models import (AgentRun, DerivedRepresentation, KnowledgeSegment, MaterialProcessingTask,
                      ProcessingSpecification, SessionAssetLink, SessionEvent, Source, SourceGrant,
@@ -83,7 +84,6 @@ class SharedMaterialRetrievalTests(PersonalLibraryMaterialFixture, TestCase):
             ownerId=owner.pk, ownerContentGeneration=owner.contentGeneration, ownerSha256=owner.sha256,
             processingSpecification=self.spec, pageCount=1, canonicalTextKey=canonical["storageKey"],
             canonicalTextSizeBytes=canonical["sizeBytes"], canonicalTextSha256=canonical["sha256"], manifest={"pages": []})
-        from .material_block_index import index_verified_text
         index_verified_text(representation, text.encode())
         store_search_segments(representation, [dict(
             segmentId="segment:" + sha256_bytes(key.encode())[7:],
@@ -145,6 +145,8 @@ class SharedMaterialRetrievalTests(PersonalLibraryMaterialFixture, TestCase):
         representation.pageCount = 2
         representation.manifest = {"schema": "knowledge.derived_manifest.v1", "pageCount": 2, "pages": pages}
         representation.save()
+        representation.canonicalBlocks.all().delete()
+        index_verified_text(representation, canonical)
         identity_fields = ["ownerKind", "ownerId", "ownerContentGeneration", "ownerSha256",
                            "processingSpecification_id", "canonicalTextKey", "canonicalTextSha256", "manifest"]
         before_identity = tuple(getattr(representation, field) for field in identity_fields)
@@ -500,7 +502,6 @@ class SharedMaterialRetrievalTests(PersonalLibraryMaterialFixture, TestCase):
             "canonicalStartByte": len(prefix), "canonicalEndByte": len(prefix) + len(text.encode()),
         }]}
         representation.save()
-        from .material_block_index import index_verified_text
         representation.canonicalBlocks.all().delete()
         index_verified_text(representation, prefix + text.encode() + b"\n\n")
         segment = representation.segments.get()

@@ -5,7 +5,9 @@ from unittest.mock import patch
 from uuid import uuid4
 
 from django.core.files.storage import default_storage
+from django.db import connection
 from django.test import Client, TestCase, override_settings
+from django.test.utils import CaptureQueriesContext
 from jsonschema import Draft202012Validator
 
 from api.ninja_api import api
@@ -15,6 +17,7 @@ from .library_notes import save_note
 from .material_block_index import BLOCK_BYTES, index_verified_text
 from .material_contract import sha256_bytes
 from .material_identity import representation_id
+from .material_reads import bind_read_window
 from .models import DerivedRepresentation, ProcessingSpecification, SessionCitationProjection, WorkspaceMembership
 from .test_personal_library_materials import PersonalLibraryMaterialFixture
 
@@ -133,6 +136,25 @@ class CitationPassageTests(PersonalLibraryMaterialFixture, TestCase):
         rep.canonicalBlocks.filter(ordinal=0).delete()
         with patch.object(default_storage, "open", side_effect=AssertionError("unexpected body read")):
             self.assertEqual(self.client.get(self.url).status_code, 404)
+
+    def test_material_read_checks_note_identity_without_fetching_verified_original(self):
+        _, citation, rep = self.project()
+        binding = {"inputRef": citation.inputRef, "representationId": rep.pk}
+        with CaptureQueriesContext(connection) as queries:
+            bound, current = bind_read_window(self.access(self.run), binding)
+        self.assertEqual(current.pk, rep.pk)
+        self.assertEqual(bound.input_identity["sha256"], citation.ownerSha256)
+        self.assertIsNone(bound.content_source)
+        self.assertFalse(any('."markdown"' in q["sql"] for q in queries))
+
+    def test_passage_does_not_fetch_the_note_body_or_document_manifest(self):
+        self.project(before="x" * (BLOCK_BYTES * 3) + "\n")
+        with CaptureQueriesContext(connection) as queries:
+            response = self.client.get(self.url)
+        self.assertEqual(response.status_code, 200)
+        selected = [q["sql"].partition(" FROM ")[0] for q in queries]
+        for column in ('."markdown"', '."manifest"'):
+            self.assertFalse(any(column in statement for statement in selected), column)
 
     def test_missing_or_inconsistent_evidence_cannot_show_text(self):
         _, citation, representation = self.project()
