@@ -80,7 +80,7 @@ function CitationLinks({ refs, answer }: { refs: string; answer: AnswerSources }
       {visible.map((label, i) => <span key={label}>{!sameFile || i > 0 ? " · " : ""}{label}</span>)}
     </button>;
   });
-  return links.some(Boolean) ? <span className="markdownCitationLinks">{links}</span> : null;
+  return <>{links}</>;
 }
 
 export function answerProse(value: string, answer: AnswerSources | null, render: (plain: string) => ReactNode) {

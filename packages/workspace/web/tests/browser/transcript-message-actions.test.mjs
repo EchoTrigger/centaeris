@@ -152,6 +152,19 @@ for (const scenario of [{ width: 1280, language: "en", locale: "en-US" }, { widt
       }), { links: scenario.language === "en"
         ? ["Guide · Page 1 · Line 3", "Guide · Page 1 · Line 4", "Line 3"]
         : ["Guide · 第 1 页 · 第 3 行", "Guide · 第 1 页 · 第 4 行", "第 3 行"], cards: 1, raw: false, fits: true });
+      const layout = await evaluate(() => {
+        const row = messageActionsFixture.row("cited");
+        const link = row.querySelector('button[aria-label^="Guide.docx · "]');
+        const range = document.createRange();
+        range.setStartBefore(row.querySelector("p").firstChild);
+        range.setEndBefore(link);
+        const text = Array.from(range.getClientRects()).filter(rect => rect.width > 0).at(-1);
+        const box = link.getBoundingClientRect();
+        return { inline: box.top < text.bottom && box.bottom > text.top, gap: box.left - text.right,
+          fits: text.right + 6 + box.width <= row.querySelector("p").getBoundingClientRect().right };
+      });
+      assert.equal(layout.inline, layout.fits, "citations follow the text when they fit and wrap when space runs out");
+      if (layout.inline) assert.ok(Math.abs(layout.gap - 6) < 1, "sentence and citation have a small gap");
       await evaluate("document.body.focus()");
       await press("Tab");
       await press("Tab");

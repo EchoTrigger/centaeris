@@ -9,15 +9,12 @@
 .markdownContent hr { margin: 20px 0; border: 0; border-top: 1px solid var(--outline-variant); }
 .markdownRawHtml, .markdownMathSource, .markdownSourcePending { white-space: pre-wrap; }
 .markdownFootnotes { font-size: .9em; color: var(--on-surface-variant); }
-.markdownContent .markdownCitationLinks {
-  display: flex;
-  flex-wrap: wrap;
-  column-gap: 16px;
-  margin: 2px 0 4px;
-}
 .markdownContent .markdownCitation {
+  display: inline-block;
+  vertical-align: baseline;
+  margin-inline-start: 6px;
   min-width: 0;
-  max-width: 100%;
+  max-width: calc(100% - 6px);
   min-height: 24px;
   padding: 0;
   border: 0;
