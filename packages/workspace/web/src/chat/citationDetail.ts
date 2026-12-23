@@ -16,7 +16,9 @@ export type CitationDetail = Readonly<{
   previewUrl: string;
 }>;
 
-export type ShowCitation = (citation: CitationSummary, origin: { elementId: string; inline?: boolean }, detail?: CitationDetail,
+export type InlineRange = { passage: CitationSummary["passage"]; citations: CitationSummary[] };
+
+export type ShowCitation = (citation: CitationSummary, origin: { elementId: string; inline?: boolean; range?: InlineRange }, detail?: CitationDetail,
   locations?: readonly CitationSummary[]) => void;
 
 export type CitationNavigation = Readonly<{
@@ -30,7 +32,7 @@ function isRange(start: unknown, end: unknown, minimum = 1) {
     && Number.isSafeInteger(start) && Number.isSafeInteger(end) && start >= minimum && end >= start;
 }
 
-export type PassageLine = { number: number; text: string; highlightStart: number | null; highlightEnd: number | null };
+type PassageLine = { number: number; text: string; highlightStart: number | null; highlightEnd: number | null };
 
 function validOffset(text: string, index: unknown): index is number {
   return typeof index === "number" && Number.isSafeInteger(index) && index >= 0 && index <= text.length
@@ -62,6 +64,31 @@ export async function readCitationPassage(citation: CitationSummary, signal: Abo
   }
   if (first !== passage.startLine || last !== passage.endLine) throw new Error("citation passage mismatch");
   return body.lines as PassageLine[];
+}
+
+export type PreviewLine = { number: number; text: string; highlights: [number, number][] };
+
+export async function readInlinePassage(citation: CitationSummary, signal: AbortSignal, range?: InlineRange) {
+  const citations = range?.citations ?? [citation];
+  const rows = new Map<number, PreviewLine>();
+  // Each request still verifies its own citation. Limit concurrent reads for dense answers.
+  for (let i = 0; i < citations.length; i += 4) {
+    signal.throwIfAborted();
+    const windows = await Promise.all(citations.slice(i, i + 4).map(item => readCitationPassage(item, signal)));
+    for (const lines of windows) {
+      for (const { number, text, highlightStart, highlightEnd } of lines) {
+        const row = rows.get(number) ?? { number, text, highlights: [] };
+        rows.set(number, row);
+        // Context can be clipped at a window boundary. Only use offsets on their own text.
+        if (highlightStart === null || highlightEnd === null) continue;
+        if (row.highlights.length && row.text !== text) throw new Error("inconsistent citation line");
+        row.text = text;
+        row.highlights.push([highlightStart, highlightEnd]);
+      }
+    }
+  }
+  const lines = [...rows.values()].sort((a, b) => a.number - b.number);
+  return { kind: "passage", lines, passage: range?.passage ?? citation.passage };
 }
 
 function validLocator(locator: CitationLocator) {

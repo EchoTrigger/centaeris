@@ -4,7 +4,7 @@ import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { configureApi } from "../../src/api";
 import { attachmentCanPreview, attachmentPreviewUrl, attachmentDownloadUrl } from "../../src/chat/attachments.mjs";
-import { readCitationDetail, readCitationPassage } from "../../src/chat/citationDetail";
+import { readCitationDetail, readCitationPassage, readInlinePassage, type PreviewLine } from "../../src/chat/citationDetail";
 import { CitationPassagePreview } from "../../src/components/CitationPassagePreview";
 import { changeLanguage } from "../../src/i18n";
 import { TranscriptBlockList } from "../../src/chat/TranscriptBlockList";
@@ -104,22 +104,70 @@ test("answer links open exact locations and only selected file versions appear b
   expect(screen.queryByRole("button", { name: "Unused.docx" })).toBeNull();
   expect(container.textContent).not.toContain("[[cite:");
   expect(screen.getAllByRole("button", { name: /Guide\.docx · Page/ }).map(button => button.textContent)).toEqual([
-    "Guide · Page 4 · Lines 12–14", "Lines 14–15", "Guide · Page 4 · Lines 12–14",
+    "Guide · Page 4 · Lines 12–15", "Guide · Page 4 · Lines 12–14",
   ]);
-  const location = screen.getByRole("button", { name: "Guide.docx · Page 4 · Lines 14–15" });
+  const location = screen.getByRole("button", { name: "Guide.docx · Page 4 · Lines 12–15" });
   location.focus();
   await interaction.keyboard("{Enter}");
-  expect(fixture.show).toHaveBeenCalledWith(next, { elementId: location.id, inline: true });
+  expect(fixture.show).toHaveBeenCalledWith(first, { elementId: location.id, inline: true,
+    range: { citations: [first, next], passage: { ...first.passage, endLine: 15 } } });
   expect(requests).toHaveBeenCalledTimes(2);
   await interaction.click(screen.getByRole("button", { name: "Copy answer" }));
   expect(await navigator.clipboard.readText()).toBe("**Result** again invalid.");
 });
 
+test("adjacent markers share a filename and merge only contiguous ranges within each page and version", async () => {
+  const ranges = [[5, 104, 104], [6, 115, 118], [6, 118, 120], [6, 121, 124], [6, 125, 128], [6, 129, 136],
+    [7, 143, 147], [7, 148, 149], [7, 151, 153], [7, 154, 156], [7, 157, 159]];
+  const citations = ranges.map(([page, startLine, endLine], i) => ({
+    ...reference(String(i), "shared-call", { pageStart: page, pageEnd: page, startLine, endLine }),
+    displayName: "Guide.docx", inputRef: i === 10 ? "other-version" : "guide",
+  }));
+  const references = citations.map(({ citationId }, i) => ({ ref: "S" + (i + 1), number: i + 1, citationId }));
+  const snapshot = { ...runSnapshot("session", "run", citations), answer: { sourceSequence: "3", references } };
+  vi.stubGlobal("fetch", vi.fn(async (input: string) => {
+    const { pathname } = new URL(input);
+    if (pathname.endsWith("transcript/citations")) return Response.json({ sessionId: "session", bindings: [
+      { sourceSequence: "2", sourceToolCallId: "shared-call", snapshot },
+    ] });
+    const source = citations.find(item => item.sourceUrl + "/passage" === pathname);
+    if (source?.passage) {
+      const { startLine, endLine } = source.passage;
+      const lines = Array.from({ length: endLine - startLine + 3 }, (_, i) => {
+        const number = startLine + i - 1;
+        const selected = number >= startLine && number <= endLine;
+        return { number, text: String(number), highlightStart: selected ? 0 : null, highlightEnd: selected ? 3 : null };
+      });
+      return Response.json({ citationId: source.citationId, lines });
+    }
+    const row = citations.find(item => item.sourceUrl === pathname);
+    if (!row) throw new Error(pathname);
+    return detailResponse(row, { startLine: row.passage!.startLine, endLine: row.passage!.endLine });
+  }));
+  const raw = "Plan[[cite:S1]]\n[[cite:S2]]  \n[[cite:S3,S4,S5]][[cite:S6]] [[cite:S7,S8,S9,S10,S10,S11]]\n\n- Next[[cite:S10]]";
+  const response = block("3", { ...answer().body, content: { inlineContent: raw, sourceRef: null } });
+  const fixture = chat("session", [user, tool, response]);
+  render(fixture.view);
+  const links = await screen.findAllByRole("button", { name: /Guide\.docx · Page/ });
+  expect(links.map(link => link.textContent)).toEqual([
+    "Guide · Page 5 · Line 104", "Page 6 · Lines 115–136", "Page 7 · Lines 143–149", "Lines 151–156",
+    "Guide · Page 7 · Lines 157–159", "Guide · Page 7 · Lines 154–156",
+  ]);
+  await userEvent.click(links[1]);
+  const [citation, origin] = fixture.show.mock.calls[0];
+  const preview = await readInlinePassage(citation, new AbortController().signal, origin.range);
+  expect(preview.lines.map(line => line.number)).toEqual(Array.from({ length: 24 }, (_, i) => i + 114));
+  render(<CitationPassagePreview title="Guide" {...preview} />);
+  const article = screen.getByRole("article", { name: "Page 6 · Lines 115–136" });
+  expect(Array.from(article.querySelectorAll("mark"), mark => mark.textContent).join("")).toBe(
+    Array.from({ length: 22 }, (_, i) => String(115 + i)).join(""));
+});
+
 test("passages reflow wrapped text without visible line numbers while highlighting only the selected clause", async () => {
-  const lines = [
-    { number: 190, text: "园区受理相关", highlightStart: 0, highlightEnd: 6 },
-    { number: 191, text: "申请。办理时间为工作日。", highlightStart: 0, highlightEnd: 3 },
-    { number: 192, text: "请携带证件。", highlightStart: null, highlightEnd: null },
+  const lines: PreviewLine[] = [
+    { number: 190, text: "园区受理相关", highlights: [[0, 6]] },
+    { number: 191, text: "申请。办理时间为工作日。", highlights: [[0, 3]] },
+    { number: 192, text: "请携带证件。", highlights: [] },
   ];
   const passage = { pageStart: 8, pageEnd: 8, startLine: 190, endLine: 191 };
   const view = render(<CitationPassagePreview title="办理指南" passage={passage} lines={lines} />);
@@ -129,10 +177,33 @@ test("passages reflow wrapped text without visible line numbers while highlighti
   expect(paragraphs.map(row => row.textContent)).toEqual([lines[0].text + lines[1].text, lines[2].text]);
   expect(highlights()).toBe("园区受理相关申请。");
   view.rerender(<CitationPassagePreview title="办理指南" passage={{ ...passage, startLine: 191 }} lines={[
-    { ...lines[0], highlightStart: null, highlightEnd: null },
-    { ...lines[1], highlightStart: 3, highlightEnd: lines[1].text.length }, lines[2],
+    { ...lines[0], highlights: [] },
+    { ...lines[1], highlights: [[3, lines[1].text.length]] }, lines[2],
   ]} />);
   expect(highlights()).toBe("办理时间为工作日。");
+});
+
+test("merged previews render overlapping context once and keep uncited characters unmarked", async () => {
+  const passage = { startLine: 118, endLine: 118, pageStart: 6, pageEnd: 6 };
+  const offsets = [[4, 7], [0, 2], [1, 3], [0, 2]];
+  const citations = offsets.map((_, i) => ({
+    ...reference(String(i), "read", passage), inputRef: "guide",
+  }));
+  const fetch = vi.fn(async (input: string) => {
+    const i = citations.findIndex(item => new URL(input).pathname === item.sourceUrl + "/passage");
+    const [highlightStart, highlightEnd] = offsets[i];
+    return Response.json({ citationId: citations[i].citationId, lines: [
+      { number: 117, text: "before", highlightStart: null, highlightEnd: null },
+      { number: 118, text: "abc def", highlightStart, highlightEnd },
+    ] });
+  });
+  vi.stubGlobal("fetch", fetch);
+  const preview = await readInlinePassage(citations[0], new AbortController().signal, { passage, citations });
+  render(<CitationPassagePreview title="Guide" {...preview} />);
+  const article = screen.getByRole("article", { name: "Page 6 · Line 118" });
+  expect(article.textContent).toBe("beforeabc def");
+  expect(Array.from(article.querySelectorAll("mark"), mark => mark.textContent).join("")).toBe("abcdef");
+  expect(fetch).toHaveBeenCalledTimes(4);
 });
 
 test("passage reads require the bound identity, ordered lines and UTF-16 boundaries", async () => {

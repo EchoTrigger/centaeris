@@ -1,7 +1,7 @@
 import { VisualMarkdown } from "@centaeris/visuals";
 import { renderTranscriptVisual } from "@centaeris/ui/visualizations";
 import { createElement, Fragment, memo, useContext, useId, useState, type ReactNode } from "react";
-import { AnswerCitations, answerMarkdown, answerProse, pendingAnswerText, type AnswerSources } from "../AnswerCitations";
+import { AnswerCitations, answerMarkdown, answerProse, joinCitationBreaks, pendingAnswerText, type AnswerSources } from "../AnswerCitations";
 import type { Nodes } from "mdast";
 import { useTranslation } from "../../i18n";
 import { HighlightedTranscriptText } from "../TranscriptSearchHighlight";
@@ -30,6 +30,7 @@ const StreamingText = memo(function StreamingText({ value }: { value: string }) 
 });
 
 function children(nodes: readonly Nodes[], context: Context, topLevel = false): ReactNode {
+  if (context.answer && nodes.some(node => node.type === "break")) nodes = joinCitationBreaks(nodes);
   return nodes.map((node, index) => <Fragment key={key(node, index)}>{renderNode(node, context, topLevel)}</Fragment>);
 }
 

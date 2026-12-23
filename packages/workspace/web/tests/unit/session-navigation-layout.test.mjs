@@ -209,7 +209,8 @@ test("a later inline selection wins even if the old passage arrives late and rev
   const subject = renderer(AppPageContent, { initialSession: session, workspaceDraft: false, location: env.location, modelsVersion: 0 }, env);
   try {
     await subject.settle();
-    const open = id => component(subject.tree, "TranscriptBlockList").props.onShowCitation(citation(id), { elementId: id, inline: true });
+    const open = (id, range) => component(subject.tree, "TranscriptBlockList").props.onShowCitation(
+      citation(id), { elementId: id, inline: true, range });
     const panel = () => component(subject.tree, "WorkspaceContextPanel").props.panel;
     const slow = open("one");
     await subject.settle();
@@ -221,12 +222,20 @@ test("a later inline selection wins even if the old passage arrives late and rev
     await slow;
     await subject.settle();
     assert.equal(panel().origin.elementId, "two");
-    assert.deepEqual(panel().preview, { kind: "passage", lines, passage: citation("two").passage });
+    assert.deepEqual(panel().preview, { kind: "passage", lines: [{ number: 8, text: "one. two.", highlights: [[5, 9]] }],
+      passage: citation("two").passage });
     await open("revoked");
     await subject.settle();
     assert.equal(panel().status, "error");
     assert.equal(panel().preview, undefined);
     assert.deepEqual(requests.map(r => r.path), ["/api/citations/one/passage", "/api/citations/two/passage", "/api/citations/revoked/passage"]);
+    await open("one", { passage: citation("one").passage, citations: [citation("one"), citation("two")] });
+    await subject.settle();
+    assert.deepEqual(panel().preview.lines, [{ number: 8, text: "one. two.", highlights: [[0, 4], [5, 9]] }]);
+    await open("two", { passage: citation("two").passage, citations: [citation("two"), citation("revoked")] });
+    await subject.settle();
+    assert.equal(panel().status, "error");
+    assert.equal(panel().preview, undefined);
   } finally { subject.unmount(); }
 });
 

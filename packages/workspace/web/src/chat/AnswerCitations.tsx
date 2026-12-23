@@ -1,7 +1,7 @@
 import { createContext, Fragment, useId, type ReactNode } from "react";
 import type { Nodes } from "mdast";
 import { useTranslation } from "../i18n";
-import type { ShowCitation } from "./citationDetail";
+import type { InlineRange, ShowCitation } from "./citationDetail";
 import { locatorLabels } from "./citationFiles";
 import type { CitationSummary } from "./citationSnapshot";
 import type { AnswerCitation } from "./transcriptCitations";
@@ -58,24 +58,65 @@ function citationTitle(displayName: string) {
   return chars.length <= 34 ? stem : `${chars.slice(0, 17).join("")}…${chars.slice(-13).join("")}`;
 }
 
-function CitationLinks({ refs, answer }: { refs: string; answer: AnswerSources }) {
+// A hard Markdown break between markers belongs to the citation run.
+// Keep paragraph, list item, code and ordinary prose boundaries intact.
+export function joinCitationBreaks(nodes: readonly Nodes[]) {
+  const result: Nodes[] = [];
+  for (let i = 0; i < nodes.length; i++) {
+    const previous = result.at(-1);
+    const next = nodes[i + 1];
+    if (nodes[i].type === "break" && previous?.type === "text" && next?.type === "text"
+      && /\[\[cite:[^\[\]\r\n]*\]\]$/.test(previous.value) && next.value.startsWith("[[cite:")) {
+      result[result.length - 1] = { ...previous, value: previous.value + next.value };
+      i++;
+    } else result.push(nodes[i]);
+  }
+  return result;
+}
+
+function citationRanges(refs: string[], sources: readonly AnswerCitation[]) {
+  const byRef = new Map(sources.map(row => [row.reference?.ref, row.citation]));
+  const runs: CitationSummary[][] = [];
+  for (const ref of new Set(refs)) {
+    const citation = byRef.get(ref);
+    if (!citation) continue;
+    const run = runs.at(-1);
+    if (citation.passage && run?.[0].passage && run[0].inputRef === citation.inputRef) run.push(citation);
+    else runs.push([citation]);
+  }
+  return runs.flatMap(run => {
+    const ranges: InlineRange[] = [];
+    run.sort((a, b) => (a.passage?.startLine ?? 0) - (b.passage?.startLine ?? 0));
+    for (const citation of run) {
+      const last = ranges.at(-1);
+      const next = citation.passage;
+      if (next && last?.passage && next.pageStart === last.passage.pageStart && next.pageEnd === last.passage.pageEnd
+        && next.startLine <= last.passage.endLine + 1) {
+        last.passage.endLine = Math.max(last.passage.endLine, next.endLine);
+        last.citations.push(citation);
+      } else ranges.push({ passage: next && { ...next }, citations: [citation] });
+    }
+    return ranges;
+  });
+}
+
+function CitationLinks({ refs, answer }: { refs: string[]; answer: AnswerSources }) {
   const id = useId();
   const { t } = useTranslation();
-  let previous: CitationSummary | undefined;
-  const links = [...new Set(refs.split(","))].map(ref => {
-    const row = answer.sources.find(row => row.reference?.ref === ref);
-    if (!row?.reference) return null;
-    const { reference, citation } = row;
-    const elementId = `${id}-${reference.number}`;
-    const labels = citation.passage ? locatorLabels(citation.passage, t) : [];
-    const sameFile = citation.passage && previous?.inputRef === citation.inputRef;
-    const samePage = sameFile && previous?.passage?.pageStart === citation.passage?.pageStart
-      && previous?.passage?.pageEnd === citation.passage?.pageEnd;
+  const ranges = citationRanges(refs, answer.sources);
+  const links = ranges.map((range, index) => {
+    const { passage, citations } = range;
+    const [citation] = citations;
+    const previous = ranges[index - 1];
+    const elementId = id + "-" + citation.citationId;
+    const labels = passage ? locatorLabels(passage, t) : [];
+    const sameFile = passage && previous?.passage && previous.citations[0].inputRef === citation.inputRef;
+    const samePage = sameFile && previous.passage?.pageStart === passage.pageStart
+      && previous.passage?.pageEnd === passage.pageEnd;
     const visible = samePage ? labels.slice(-1) : labels;
-    previous = citation;
-    return <button key={ref} type="button" className="markdownCitation" id={elementId}
+    return <button key={citation.citationId} type="button" className="markdownCitation" id={elementId}
       aria-label={[citation.displayName, ...labels].join(" · ")} title={citation.displayName}
-      onClick={() => answer.onShowCitation(citation, { elementId, inline: true })}>
+      onClick={() => answer.onShowCitation(citation, { elementId, inline: true, range: citations.length > 1 ? range : undefined })}>
       {!sameFile && <bdi>{citationTitle(citation.displayName)}</bdi>}
       {visible.map((label, i) => <span key={label}>{!sameFile || i > 0 ? " · " : ""}{label}</span>)}
     </button>;
@@ -86,13 +127,20 @@ function CitationLinks({ refs, answer }: { refs: string; answer: AnswerSources }
 export function answerProse(value: string, answer: AnswerSources | null, render: (plain: string) => ReactNode) {
   const parts = [];
   let start = 0;
-  for (const match of value.matchAll(marker)) {
-    const refs = match[1];
-    const end = match.index + match[0].length;
+  const matches = [...value.matchAll(marker)];
+  for (let i = 0; i < matches.length; i++) {
+    const match = matches[i];
+    const refs = validRefs.test(match[1]) ? match[1].split(",") : [];
+    let end = match.index + match[0].length;
+    while (i + 1 < matches.length && !value.slice(end, matches[i + 1].index).trim()) {
+      const next = matches[++i];
+      if (validRefs.test(next[1])) refs.push(...next[1].split(","));
+      end = next.index + next[0].length;
+    }
     const punctuation = value.slice(end).match(/^[。！？.!?，,；;：:]+/)?.[0] ?? "";
     parts.push(<Fragment key={match.index}>
       {render(value.slice(start, match.index) + punctuation)}
-      {answer && validRefs.test(refs) ? <CitationLinks refs={refs} answer={answer} /> : null}
+      {answer && <CitationLinks refs={refs} answer={answer} />}
     </Fragment>);
     start = end + punctuation.length;
   }
