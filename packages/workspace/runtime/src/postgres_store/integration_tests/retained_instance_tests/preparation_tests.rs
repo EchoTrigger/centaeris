@@ -491,7 +491,10 @@ fn postgres_initialization_failure_preserves_confirmed_resident_and_dispatch_res
                     },
                     |_, _| Ok(()),
                     |allocation| confirm(&current, allocation, &physical).map_err(Into::into),
-                    |_| Err(initialization_error.into()),
+                    |allocation| {
+                        assert!(!allocation.reused);
+                        Err(initialization_error.into())
+                    },
                 )
                 .unwrap_err();
             assert_eq!(error, initialization_error);
@@ -517,7 +520,10 @@ fn postgres_initialization_failure_preserves_confirmed_resident_and_dispatch_res
                         assert_eq!(allocation.container_id.as_ref(), Some(&container));
                         Ok(container.clone())
                     },
-                    |_| Ok(()),
+                    |allocation| {
+                        assert!(allocation.reused);
+                        Ok(())
+                    },
                 )
                 .unwrap();
             assert_eq!(retried.container_id.as_ref(), Some(&container));

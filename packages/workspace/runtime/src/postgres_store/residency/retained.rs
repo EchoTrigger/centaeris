@@ -110,7 +110,9 @@ fn with_retained_operation_on_client<T: Send>(
     }
     let mut actual = allocation(&mut tx, &row.get::<_, String>(0))?;
     actual.container_id = row.get(1);
-    actual.reused = true;
+    // Rechecking a new reservation does not turn it into a reused sandbox.
+    // Reconnecting children has no new reservation and always reuses one.
+    actual.reused = expected.is_none_or(|reservation| reservation.reused);
     if expected.is_some_and(|expected| {
         actual.allocation_execution_id != expected.allocation_execution_id
             || actual.allocation_agent_run_id != expected.allocation_agent_run_id
