@@ -1444,13 +1444,16 @@ fn postgres_completion_delivery_upgrade_preserves_records_and_accepts_core_obser
          ALTER TABLE runtime.model_observation_contents DROP CONSTRAINT model_observation_contents_kind_check;
          ALTER TABLE runtime.model_observation_contents ADD CONSTRAINT model_observation_contents_kind_check CHECK(kind IN('system_prompt','message','input_image','tool_catalog','compaction_prompt','input_uptake'));"
     ).map_err(|error| error.to_string())).unwrap();
-    let before = legacy_retained_rows(&f);
+    let mut expected = legacy_retained_rows(&f);
+    assert!(expected
+        .insert("runtime.prewarm_slots".into(), "[]".into())
+        .is_none());
     let upgraded = PostgresRuntimeStore::new(&test_url()).unwrap();
     assert_eq!(
         observation_versions(&f),
         (1..=super::super::schema::STORE_SCHEMA_VERSION).collect::<Vec<_>>()
     );
-    assert_eq!(legacy_retained_rows(&f), before);
+    assert_eq!(legacy_retained_rows(&f), expected);
     assert_eq!(hydrated_events(&f), public_events);
     upgraded
         .with_client(|db| {
