@@ -115,7 +115,7 @@ test("answer links open exact locations and only selected file versions appear b
   expect(await navigator.clipboard.readText()).toBe("**Result** again invalid.");
 });
 
-test("same-line citations highlight only the selected clause, even after a soft wrap", async () => {
+test("passages retain individual source line numbers while highlighting only the selected clause", async () => {
   const lines = [
     { number: 190, text: "园区受理相关", highlightStart: 0, highlightEnd: 6 },
     { number: 191, text: "申请。办理时间为工作日。", highlightStart: 0, highlightEnd: 3 },
@@ -125,6 +125,8 @@ test("same-line citations highlight only the selected clause, even after a soft 
   const view = render(<CitationPassagePreview title="办理指南" passage={passage} lines={lines} />);
   const highlights = () => Array.from(view.container.querySelectorAll("mark"), mark => mark.textContent).join("");
   expect(screen.getByRole("article", { name: "Page 8 · Lines 190–191" }).textContent).toBe(lines.map(row => row.text).join(""));
+  expect(screen.getAllByRole("paragraph").map(row => [row.dataset.line, row.textContent]))
+    .toEqual(lines.map(line => [String(line.number), line.text]));
   expect(highlights()).toBe("园区受理相关申请。");
   view.rerender(<CitationPassagePreview title="办理指南" passage={{ ...passage, startLine: 191 }} lines={[
     { ...lines[0], highlightStart: null, highlightEnd: null },

@@ -1050,7 +1050,7 @@ button.activityOperationSummary:hover { color: var(--on-surface); }
 .workspaceContextPanelHeader:has(+ .filePreviewLayout .citationPassage) .filePreviewTab { max-width: 100%; }
 .citationPassage {
   min-height: 100%;
-  padding: 22px clamp(16px, 2vw, 32px) 48px 70px;
+  padding: 22px clamp(16px, 2vw, 32px) 48px 60px;
   background: var(--surface-color);
   color: var(--on-surface);
   font-size: 15px;
@@ -1058,14 +1058,14 @@ button.activityOperationSummary:hover { color: var(--on-surface); }
   overflow-wrap: anywhere;
   white-space: pre-wrap;
 }
-.citationPassage :is(p,h3) { position: relative; margin: 0 0 12px; }
+.citationPassage :is(p,h3) { position: relative; margin: 0; }
 .citationPassage h3 { margin-block: 20px 14px; font-size: 16px; font-weight: 600; }
 .citationPassage [data-line]::before {
   content: attr(data-line);
   position: absolute;
   right: calc(100% + 12px);
   white-space: nowrap;
-  max-width: 55px;
+  max-width: 46px;
   overflow: hidden;
   text-overflow: ellipsis;
   color: var(--process-text);
