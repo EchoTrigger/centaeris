@@ -6,6 +6,7 @@ from django.test import Client, TestCase, override_settings
 
 from api.ninja_api import api
 from .credentials import decrypt_credential_secret, encrypt_credential_secret
+from .material_contract import KnowledgeError
 from .models import ModelProvider, ProviderCredential, Workspace, WorkspaceMaterialRanking, WorkspaceMembership
 from .test_material_rerank import BASE, CATALOG, GOAT, MODEL
 
@@ -92,6 +93,13 @@ class MaterialRankingApiTests(TestCase):
         self.assertEqual(self.probe(self.key).json(), {"ok": False})
         self.assertFalse(WorkspaceMaterialRanking.objects.exists())
 
+    def test_runtime_rejected_grant_prevents_success_and_disclosure(self):
+        self.score.side_effect = KnowledgeError("material_search_refresh_required")
+        response = self.probe(self.link)
+        self.assertEqual(response.status_code, 409)
+        self.assertEqual(response.json(), {"error": "material_search_refresh_required"})
+        self.assertFalse(WorkspaceMaterialRanking.objects.exists())
+
     def test_revoked_at_dispatch(self):
         def score(**kwargs):
             self.membership.delete()
@@ -141,4 +149,4 @@ class MaterialRankingApiTests(TestCase):
         for path, method in (("decision-models", "get"), ("material-ranking", "put"),
                              ("material-ranking", "get"), ("material-ranking/test", "post")):
             operation = paths["/api/workspaces/{workspace_id}/" + path][method]
-            self.assertTrue({"200", "400", "403", "404", "503"} <= set(map(str, operation["responses"])))
+            self.assertTrue({"200", "400", "403", "404", "409", "503"} <= set(map(str, operation["responses"])))

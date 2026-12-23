@@ -200,35 +200,64 @@ class MaterialRerankTests(TestCase):
 
     @staticmethod
     def answer(i, score):
-        answers = {f"c{i}": {"type": "noul", "noul": score}}
-        return 200, json.dumps({"model": MODEL, "answers": answers}).encode()
+        return 200, json.dumps({
+            "schema": "runtime.material_rerank.result.v1", "model": MODEL, "scores": {f"c{i}": score},
+            "inputTokens": None, "outputTokens": None,
+        }).encode()
+
+    @staticmethod
+    def responses(replies):
+        remaining = iter(replies)
+
+        async def reply(client, suffix, sealed, timeout):
+            if suffix == "/prepare":
+                return 200, json.dumps({"schema": "runtime.material_rerank.ready.v1",
+                                        "challenge": "A" * 32, "requestNonce": sealed["nonce"]}).encode()
+            return next(remaining)
+        return reply
 
     def test_batches_share_reservation_and_preserve_bm25_ties_globally(self):
         first, second, third = self.split_batches()
         replies = [self.answer(0, 0.1), self.answer(1, 0.9), self.answer(2, 0.9)]
-        with patch.object(adapter, "_post", side_effect=replies) as post:
+        with patch.object(adapter, "_post", side_effect=self.responses(replies)) as post:
             self.assert_receipted_hits(self.search()["hits"], [second, third, first])
-        self.assertEqual(post.await_count, 3)
-        self.assertEqual(self.secret.call_count, 3)
+        self.assertEqual(post.await_count, 6)
+        self.assertEqual(self.secret.call_count, 6)
         self.reserve.assert_called_once()
 
     def test_later_batch_failure_discards_earlier_scores_and_stops_dispatch(self):
         baseline = self.split_batches()
-        with patch.object(adapter, "_post", side_effect=[self.answer(0, 0.1), (503, None)]) as post:
+        replies = [self.answer(0, 0.1), (503, None)]
+        with patch.object(adapter, "_post", side_effect=self.responses(replies)) as post:
             self.assert_receipted_hits(self.search()["hits"], baseline)
-        self.assertEqual(post.await_count, 2)
+        self.assertEqual(post.await_count, 4)
         self.reserve.assert_called_once()
 
     def test_rotation_before_second_dispatch_rejects_entire_call(self):
         self.split_batches()
 
         def rotate(encrypted):
-            if self.secret.call_count == 2:
+            if self.secret.call_count == 4:
                 ProviderCredential.objects.filter(pk=self.credential.pk).update(version=2)
             return decrypt_credential_secret(encrypted)
 
         self.secret.side_effect = rotate
-        with patch.object(adapter, "_post", return_value=self.answer(0, 0.1)) as post:
+        with patch.object(adapter, "_post", side_effect=self.responses([self.answer(0, 0.1)])) as post:
+            with self.assertRaisesRegex(KnowledgeError, "material_search_refresh_required"):
+                self.search()
+        self.assertEqual([call.args[1] for call in post.await_args_list], ["/prepare", "", "/prepare"])
+        self.reserve.assert_called_once()
+        self.assertFalse(MaterialEvidenceReceipt.objects.exists())
+
+    def test_lease_revoked_after_preparation_blocks_confirmation(self):
+        self.split_batches()
+
+        async def revoke(client, suffix, sealed, timeout):
+            self.assertEqual(suffix, "/prepare")
+            self.lease.return_value = False
+            return await self.responses([])(client, suffix, sealed, timeout)
+
+        with patch.object(adapter, "_post", side_effect=revoke) as post:
             with self.assertRaisesRegex(KnowledgeError, "material_search_refresh_required"):
                 self.search()
         post.assert_awaited_once()
@@ -258,13 +287,18 @@ class MaterialRerankTests(TestCase):
                 self.binding.revision += 1
                 self.binding.save()
                 self.score.side_effect = score_passages
-                with patch("app_core.model_adapter.material_relevance._post", return_value=(503, None)) as post:
+                with patch.object(adapter, "_seal", wraps=adapter._seal) as seal, patch.object(
+                    adapter, "_post", side_effect=self.responses([(503, None)])
+                ):
                     self.assertEqual(len(self.search()["hits"]), 2)
-                    url, token, body, _ = post.call_args.args
-                    self.assertEqual(str(url), route["endpoint"])
-                    self.assertEqual(token, "isolated")
-                    self.assertEqual(json.loads(body)["model"], route["model"])
-                self.secret.assert_called_once_with(self.binding.encryptedSecret)
+                    batch, confirmation = [call.args[0] for call in seal.call_args_list]
+                    self.assertEqual(batch["endpoint"], route["endpoint"])
+                    self.assertNotIn("bearerToken", batch)
+                    self.assertEqual(confirmation["bearerToken"], "isolated")
+                    self.assertEqual(json.loads(batch["body"])["model"], route["model"])
+                self.assertEqual(self.secret.call_count, 2)
+                for call in self.secret.call_args_list:
+                    self.assertEqual(call.args, (self.binding.encryptedSecret,))
                 self.secret.reset_mock()
 
     def test_disable_retains_credentials_and_changes_next_search(self):
@@ -369,7 +403,7 @@ class MaterialRerankTests(TestCase):
         with patch("app_core.model_adapter.material_relevance._post", side_effect=TimeoutError()) as post:
             self.assert_receipted_hits(self.search()["hits"], baseline["hits"])
             post.assert_awaited_once()
-            self.assertEqual(post.call_args.args[1], "test")
+            self.assertEqual(post.call_args.args[1], "/prepare")
 
     def test_unavailable_scores_keep_bm25_order_across_pages(self):
         self.index("one.txt", "ledger")
@@ -515,6 +549,21 @@ class MaterialRerankTests(TestCase):
         with self.assertRaisesRegex(KnowledgeError, "material_search_refresh_required"):
             self.search(cursor=page["page"]["nextCursor"])
         self.score.assert_called_once()
+
+    def test_changed_term_index_invalidates_pool_before_dispatch(self):
+        from .models import KnowledgeSegmentTerms
+
+        segment = self.index("one.txt", "ledger")
+        self.index("two.txt", "ledger ledger")
+
+        def rewrite(_call):
+            KnowledgeSegmentTerms.objects.filter(segment_id=segment.pk).update(frequencies={"ledger": 42})
+
+        self.reserve.side_effect = rewrite
+        with self.assertRaisesRegex(KnowledgeError, "material_search_refresh_required"):
+            self.search()
+        self.secret.assert_not_called()
+        self.assertFalse(MaterialEvidenceReceipt.objects.exists())
 
     def test_changed_bytes_during_scoring_prevent_fallback_delivery(self):
         segment = self.index("one.txt", "ledger")

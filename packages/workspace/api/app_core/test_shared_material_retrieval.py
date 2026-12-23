@@ -18,7 +18,7 @@ from .material_identity import representation_id
 from .material_search_index import mark_search_chunks_published, store_search_segments
 from .models import (AgentRun, DerivedRepresentation, KnowledgeSegment, MaterialProcessingTask,
                      ProcessingSpecification, SessionAssetLink, SessionEvent, Source, SourceGrant,
-                     SourceObject, WorkspaceGroup, WorkspaceMembership)
+                     SourceObject, UserLibraryObject, WorkspaceGroup, WorkspaceMembership)
 from .session_event import rebuild_agent_run_citation_projection
 from .test_personal_library_materials import PersonalLibraryMaterialFixture
 
@@ -74,11 +74,12 @@ class SharedMaterialRetrievalTests(PersonalLibraryMaterialFixture, TestCase):
         self.index(owner, text)
 
     def index(self, owner, text="共享材料", *, legacy=False):
-        identity = {"ownerKind": "sourceObject", "ownerId": owner.pk,
+        kind = "userLibraryObject" if isinstance(owner, UserLibraryObject) else "sourceObject"
+        identity = {"ownerKind": kind, "ownerId": owner.pk,
                     "generation": owner.contentGeneration, "sha256": owner.sha256}
         key = representation_id(identity, self.spec.pk)
         canonical = store_bytes(text.encode(), "test-canonical", "canonical.md", "text/markdown")
-        representation = DerivedRepresentation.objects.create(representationId=key, ownerKind="sourceObject",
+        representation = DerivedRepresentation.objects.create(representationId=key, ownerKind=kind,
             ownerId=owner.pk, ownerContentGeneration=owner.contentGeneration, ownerSha256=owner.sha256,
             processingSpecification=self.spec, pageCount=1, canonicalTextKey=canonical["storageKey"],
             canonicalTextSizeBytes=canonical["sizeBytes"], canonicalTextSha256=canonical["sha256"], manifest={"pages": []})

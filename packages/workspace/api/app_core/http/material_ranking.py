@@ -11,6 +11,7 @@ from app_core.credentials import (
     CredentialDecryptionError, decrypt_credential_secret, encrypt_credential_secret, validate_bearer_token,
 )
 from app_core.decision_models import decision_routes, linked_credentials
+from app_core.material_contract import KnowledgeError
 from app_core.model_adapter.material_relevance import score_passages
 from app_core.models import WorkspaceMaterialRanking
 from app_core.runtime_client import request_model_catalog
@@ -207,5 +208,7 @@ def test_material_ranking(request, workspace_id: str, payload: RankingInput):
             query="Which fruit is yellow?", passages=["A ripe banana is yellow.", "Grass is green."],
         )
         return {"ok": scores is not None and len(scores) == 2}
+    except KnowledgeError as error:
+        return RankingError(error.status, error.code).response
     except RankingError as error:
         return error.response

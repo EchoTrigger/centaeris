@@ -10,6 +10,7 @@ mod catalogs;
 pub(crate) mod environment_maintenance;
 mod environment_provision;
 mod environment_retirement;
+mod material_rerank;
 mod session_subagents;
 mod sessions;
 
@@ -87,6 +88,14 @@ pub(super) fn router(state: HttpServerState) -> Router {
         .route(
             "/internal/sessions/subagent",
             on_blocking(MethodFilter::POST, session_subagents::detail),
+        )
+        .route(
+            "/internal/material-rerank/prepare",
+            any(fallback).on(MethodFilter::POST, material_rerank::prepare),
+        )
+        .route(
+            "/internal/material-rerank",
+            any(fallback).on(MethodFilter::POST, material_rerank::dispatch),
         )
         .route(
             "/internal/model-catalog",
@@ -284,11 +293,13 @@ where
 
 fn authorize_internal_request(
     request: &Request<Bytes>,
-    job_scope: bool,
+    require_nonempty: bool,
 ) -> Result<Option<Response<Body>>, String> {
     let token = match env::var("INTERNAL_API_TOKEN") {
-        Ok(token) if !job_scope || !token.is_empty() => token,
-        _ if job_scope => return json_error_response(500, "internal_token_unavailable").map(Some),
+        Ok(token) if !require_nonempty || !token.is_empty() => token,
+        _ if require_nonempty => {
+            return json_error_response(500, "internal_token_unavailable").map(Some)
+        }
         _ => return Err("INTERNAL_API_TOKEN is required".to_string()),
     };
     if request

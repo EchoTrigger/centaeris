@@ -1,14 +1,20 @@
-"""Bounded Workspace transport for Core's native typed passage questions."""
+"""Build complete Jev batches and authorize their dispatch through Runtime."""
 
 import asyncio
+from base64 import urlsafe_b64encode
 from collections.abc import Callable
+from contextlib import aclosing
+import hmac
 import json
 import logging
+import secrets
 import time
-import uuid
 
 import httpx
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from django.conf import settings
 
+from ..material_contract import KnowledgeError
 from ..models import validate_model_endpoint
 from .common import model_database_operation
 
@@ -103,52 +109,48 @@ def _invalid_constant(value):
 def _scores(payload, model, refs):
     if (
         not isinstance(payload, dict)
-        or payload.keys() - {"model", "answers", "id", "usage"}
-        or payload.get("model") != model
-        or (payload.get("id") is not None and not isinstance(payload["id"], str))
-        or not isinstance(payload.get("answers"), dict)
-        or payload["answers"].keys() != refs
+        or payload.keys() != {"schema", "model", "scores", "inputTokens", "outputTokens"}
+        or payload["schema"] != "runtime.material_rerank.result.v1"
+        or payload["model"] != model
+        or not isinstance(payload["scores"], dict)
+        or payload["scores"].keys() != refs
+        or any(type(score) not in (int, float) or not 0 <= score <= 1 for score in payload["scores"].values())
+        or any(n is not None and (type(n) is not int or not 0 <= n < 2**63)
+               for n in (payload["inputTokens"], payload["outputTokens"]))
     ):
         raise ValueError
-    scores = []
-    for ref in refs:
-        answer = payload["answers"][ref]
-        if (
-            not isinstance(answer, dict) or answer.keys() != {"type", "noul"}
-            or answer["type"] != "noul"
-            or type(answer["noul"]) not in (int, float)
-            or not 0 <= answer["noul"] <= 1
-        ):
-            raise ValueError
-        scores.append(float(answer["noul"]))
-    return scores
+    return [float(payload["scores"][ref]) for ref in refs]
 
 
-async def _post(url, token, body, remaining):
-    headers = {
-        "Authorization": f"Bearer {token}",
-        "X-Request-Id": str(uuid.uuid4()),
-        "Content-Type": "application/json",
-        "Accept-Encoding": "identity",
+def _seal(payload):
+    schema = "workspace.material_rerank.sealed.v1"
+    key = hmac.digest(settings.AGENT_RUN_AUTHORIZATION_SIGNING_KEY.encode(), schema.encode(), "sha256")
+    nonce = secrets.token_bytes(12)
+    ciphertext = AESGCM(key).encrypt(nonce, _encode(payload).encode(), schema.encode())
+    return {
+        "schema": schema, "nonce": urlsafe_b64encode(nonce).decode(),
+        "ciphertext": urlsafe_b64encode(ciphertext).decode(),
     }
+
+
+async def _post(client, suffix, sealed, remaining):
+    headers = {"X-Internal-Token": settings.INTERNAL_API_TOKEN, "Accept-Encoding": "identity"}
+    target = settings.RUNTIME_URL.rstrip("/") + "/internal/material-rerank" + suffix
     async with asyncio.timeout(remaining):
-        async with httpx.AsyncClient(trust_env=False, follow_redirects=False, timeout=None) as client:
-            async with client.stream("POST", url, headers=headers, content=body) as response:
-                if response.status_code != 200:
-                    return response.status_code, None
-                if response.headers.get("content-encoding", "identity").lower() != "identity":
-                    raise ValueError
-                data = bytearray()
-                async for chunk in response.aiter_raw():
+        async with client.stream("POST", target, headers=headers, json=sealed) as response:
+            if response.status_code in (401, 403, 409):
+                raise KnowledgeError("material_search_refresh_required")
+            if response.status_code != 200:
+                return response.status_code, None
+            if response.headers.get("content-encoding", "identity").lower() != "identity":
+                raise ValueError
+            data = bytearray()
+            async with aclosing(response.aiter_raw()) as chunks:
+                async for chunk in chunks:
                     if len(data) + len(chunk) > _MAX_RESPONSE_BYTES:
                         raise ValueError
                     data.extend(chunk)
-                return response.status_code, data
-
-
-def _tokens(usage, key, alternate):
-    value = usage.get(key, usage.get(alternate)) if isinstance(usage, dict) else None
-    return value if type(value) is int and 0 <= value < 2**63 else None
+            return response.status_code, data
 
 
 def score_passages(
@@ -162,8 +164,7 @@ def score_passages(
     def record(code, usage=None):
         logger.info(
             "material_relevance code=%s input_tokens=%s output_tokens=%s elapsed_ms=%d",
-            code, _tokens(usage, "input_tokens", "prompt_tokens"),
-            _tokens(usage, "output_tokens", "completion_tokens"),
+            code, (usage or {}).get("inputTokens"), (usage or {}).get("outputTokens"),
             (time.monotonic() - start) * 1000,
         )
 
@@ -181,6 +182,36 @@ def score_passages(
     scores = []
     # Close the worker's loop without waiting for cancelled DNS lookups.
     loop = asyncio.new_event_loop()
+    client = None
+
+    def exchange(suffix, sealed):
+        nonlocal client
+        try:
+            # Reuse the prepared connection. The short-lived dispatch permit
+            # must not spend its lifetime initializing another transport.
+            if client is None:
+                client = httpx.AsyncClient(trust_env=False, follow_redirects=False, timeout=None)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError
+            status, data = loop.run_until_complete(_post(client, suffix, sealed, remaining))
+            if time.monotonic() >= deadline:
+                raise TimeoutError
+            if status != 200:
+                record(f"http_{status}")
+                return None
+            value = json.loads(data.decode("utf-8"), object_pairs_hook=_unique_object, parse_constant=_invalid_constant)
+            if not isinstance(value, dict):
+                raise ValueError
+            return value
+        except (TimeoutError, httpx.TimeoutException):
+            record("timeout")
+        except (httpx.HTTPError, httpx.InvalidURL, OSError):
+            record("transport_error")
+        except (ValueError, RecursionError):
+            record("invalid_response")
+        return None
+
     try:
         for body, refs in batches:
             if time.monotonic() >= deadline:
@@ -190,34 +221,42 @@ def score_passages(
             if not isinstance(token, str) or not token.strip():
                 record("unavailable")
                 return None
-            usage = None
+            now = time.time_ns() // 1_000_000
+            deadline_ms = now + int((deadline - time.monotonic()) * 1000)
+            batch = _seal({
+                "endpoint": str(url), "body": body.decode(), "issuedAtMs": now, "deadlineMs": deadline_ms,
+            })
+            ready = exchange("/prepare", batch)
+            if ready is None:
+                return None
+            if (ready.keys() != {"schema", "requestNonce", "challenge"}
+                    or ready["schema"] != "runtime.material_rerank.ready.v1"
+                    or ready["requestNonce"] != batch["nonce"]
+                    or not isinstance(ready["challenge"], str) or len(ready["challenge"]) != 32):
+                raise KnowledgeError("material_search_refresh_required")
+
+            # Re-enter the original synchronous access context only after Runtime
+            # has prepared the exact batch. Never send credentials in the first hop.
+            if grant() != token:
+                raise KnowledgeError("material_search_refresh_required")
+            result = exchange("", _seal({
+                "challenge": ready["challenge"], "requestNonce": batch["nonce"],
+                "bearerToken": token, "issuedAtMs": time.time_ns() // 1_000_000,
+                "deadlineMs": deadline_ms,
+            }))
+            if result is None:
+                return None
             try:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise TimeoutError
-                status, data = loop.run_until_complete(_post(url, token, body, remaining))
-                if status != 200:
-                    record(f"http_{status}")
-                    return None
-                payload = json.loads(
-                    data.decode("utf-8"), object_pairs_hook=_unique_object, parse_constant=_invalid_constant
-                )
-                if isinstance(payload, dict):
-                    usage = payload.get("usage")
-                scores.extend(_scores(payload, model, refs))
-                if time.monotonic() >= deadline:
-                    raise TimeoutError
-            except (TimeoutError, httpx.TimeoutException):
-                record("timeout", usage)
+                scores.extend(_scores(result, model, refs))
+            except ValueError:
+                record("invalid_response")
                 return None
-            except (httpx.HTTPError, httpx.InvalidURL, OSError):
-                record("transport_error")
-                return None
-            except (ValueError, RecursionError):
-                record("invalid_response", usage)
-                return None
-            record("ok", usage)
+            record("ok", result)
     finally:
-        loop.run_until_complete(loop.shutdown_asyncgens())
-        loop.close()
+        try:
+            if client is not None:
+                loop.run_until_complete(client.aclose())
+            loop.run_until_complete(loop.shutdown_asyncgens())
+        finally:
+            loop.close()
     return scores

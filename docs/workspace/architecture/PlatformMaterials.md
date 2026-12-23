@@ -193,8 +193,28 @@ before dispatch and again before delivery. Redis reserves the call for
 saved response. A reservation failure or an authorization change stops the
 request. Empty and single-hit pools need no provider call.
 
+The API ranks the first candidate pool once. During the same search, each
+authorization check rebuilds the readable scope, compares its fingerprint
+and checks PostgreSQL row versions for changes to segments or term indexes.
+It reloads candidate text and verifies its digest before using the ranking.
+Row versions expire with the request. Signed cursors retain the logical
+revision and never store PostgreSQL tuple identifiers.
+
 Each candidate receives one score. All batches share one eight-second deadline
-and one reservation. The API rechecks authorization before every batch.
+and one reservation. For each batch, the API checks authorization and sends
+Runtime the sealed body, catalog endpoint and absolute deadline without the
+credential. Runtime validates the batch and issues a single-use challenge.
+The same API caller rechecks access, lease, candidates and credential before
+confirming the challenge with a sealed permit. The permit binds the batch
+nonce and deadline and expires after 200 ms or at the search deadline,
+whichever comes first. An authorization change stops the search.
+
+The same Runtime process handles both requests. It retains up to 64 prepared
+batches and drops unconfirmed bodies at their deadlines even if no further
+request arrives. Confirmation consumes the challenge. Runtime sends one Jev
+request without redirects or retries, validates the response with Core and
+returns scores, model identity and token counts.
+
 Higher scores come first. Ties keep BM25 order. If a candidate cannot fit,
 a credential is unavailable, or any request fails, times out or returns an
 invalid response, the API discards all scores and keeps the original BM25
