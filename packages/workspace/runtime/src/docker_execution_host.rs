@@ -9,6 +9,7 @@ mod maintenance;
 mod network;
 mod output_consumption;
 pub(crate) mod portable_snapshot;
+pub(crate) mod prewarm;
 mod projected_input_authority;
 mod retained;
 mod retained_commands;
@@ -449,6 +450,7 @@ pub struct DockerExecutionHostRequest<'a> {
     pub resources: SandboxResources,
     pub has_execution_fact: bool,
     pub reconnect_children: bool,
+    pub without_restore_inputs: bool,
     pub api_url: String,
     pub api_token: String,
     pub plugin_activation: &'a PluginActivationSnapshotV1,
@@ -635,6 +637,7 @@ impl DockerExecutionHostRunner {
             resources,
             has_execution_fact,
             reconnect_children,
+            without_restore_inputs,
             api_url,
             api_token,
             plugin_activation,
@@ -656,8 +659,12 @@ impl DockerExecutionHostRunner {
             return Err("environment_profile_and_controller_required".into());
         }
         // A new per-Run execution has no old processes to quiesce before reading its inputs.
-        let read_input_inventory_during_prepare = reconnect_children
-            || (environment_binding.execution_mode == "perRun" && !has_execution_fact);
+        let preparation = retained::WorkspacePreparation::for_run(
+            &environment_binding.execution_mode,
+            has_execution_fact,
+            reconnect_children,
+            without_restore_inputs,
+        );
         let mut prepared_input_inventory = None;
         let benchmark_helper = environment_profile
             .as_ref()
@@ -730,7 +737,7 @@ impl DockerExecutionHostRunner {
                         &physical,
                         id,
                         &fence,
-                        read_input_inventory_during_prepare,
+                        preparation.for_allocation(allocation.reused, !plugin_mounts.is_empty()),
                         || {
                             output_consumption::recover_before_prepare(
                                 resident_store.as_ref(),
@@ -743,10 +750,18 @@ impl DockerExecutionHostRunner {
                     )?;
                     Ok(())
             };
+            let standby = if !reconnect_children
+                && !has_execution_fact
+                && environment_binding.execution_mode == "perRun"
+            {
+                prewarm::template(&expected, &resident_host_id, resident_limits)?
+            } else {
+                None
+            };
             let allocation = if reconnect_children {
                 resident_store.reconnect_child_allocation(&request, initialize)?
             } else {
-                resident_store.prepare_retained_instance_then_initialize(
+                resident_store.prepare_with_standby(
                     &request,
                     resident_limits,
                     crate::resident_capacity::FilteredResidentInventory(
@@ -754,8 +769,9 @@ impl DockerExecutionHostRunner {
                             shared_inventory::collect_excluding(&resident_host_id, preparing)
                         },
                     ),
+                    standby.as_ref().map(|t| t.digest.as_str()),
                     |client, _| before_create(client),
-                    |allocation| {
+                    |allocation, ticket| {
                         prepare_memory_scope(&memory_mount)?;
                         let name = self::container_name(&allocation.allocation_execution_id);
                         let physical = retained::origin_expectation(&expected, allocation, &name);
@@ -769,7 +785,21 @@ impl DockerExecutionHostRunner {
                                 runsc_power::RunscPowerAction::Resume,
                             )?;
                         }
-                        ensure_container(&physical, allocation.reused || has_execution_fact)?;
+                        if let Some(ticket) = ticket {
+                            let template = standby.as_ref().ok_or("missing prewarm template")?;
+                            let request = container_create_body(&physical)?;
+                            crate::observations::timed("standbyClaim", || {
+                                crate::docker_engine::prewarm::claim(
+                                    &ticket.slot,
+                                    &ticket.id,
+                                    &template.body,
+                                    &request,
+                                    &name,
+                                )
+                            })?;
+                        } else {
+                            ensure_container(&physical, allocation.reused || has_execution_fact)?;
+                        }
                         let facts =
                             inspect_container(&name)?.ok_or("retained container disappeared")?;
                         if allocation
@@ -784,11 +814,14 @@ impl DockerExecutionHostRunner {
                     initialize,
                 )?
             };
+            if let Some(t) = standby {
+                prewarm::schedule(resident_store.clone(), t);
+            }
             instance_id = allocation.instance_id.clone();
             container_name = self::container_name(&allocation.allocation_execution_id);
             Some(allocation)
         };
-        let initial_context_open = read_input_inventory_during_prepare
+        let initial_context_open = preparation.reads_inventory()
             && plugin_mounts.is_empty()
             && retained_allocation
                 .as_ref()
@@ -1112,6 +1145,8 @@ impl DockerExecutionHostRunner {
 
     pub(crate) fn reconcile_residency(resident_store: &PostgresRuntimeStore) -> Result<(), String> {
         let (host_id, _) = resident_host_context()?;
+        prewarm::enabled()?;
+        resident_store.reset_standby(&host_id)?;
         resident_store.reconcile_resident_sandboxes(
             &host_id,
             crate::resident_capacity::FilteredResidentInventory(
@@ -5006,6 +5041,7 @@ mod tests {
                         resources,
                         has_execution_fact: false,
                         reconnect_children: false,
+                        without_restore_inputs: false,
                         api_url: api_url.clone(),
                         api_token: "centaeris-recovery-test-token".into(),
                         plugin_activation: &activation,

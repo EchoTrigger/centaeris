@@ -1507,7 +1507,7 @@ pub(crate) struct NativeManager {
     helper_root: PathBuf,
     helper_binary: Option<Arc<HelperBinary>>,
     workspace_root: String,
-    helper_admission: Mutex<()>,
+    helper_admission: Mutex<watcher::Admission>,
     reaper: Mutex<Option<thread::JoinHandle<()>>>,
     watcher: Mutex<Option<watcher::WorkspaceWatcher>>,
 }
@@ -1530,7 +1530,7 @@ impl NativeManager {
             output,
             helper_binary: None,
             workspace_root: "/".into(),
-            helper_admission: Mutex::new(()),
+            helper_admission: Mutex::default(),
             watcher: Mutex::new(None),
             reaper: Mutex::new(None),
         })
@@ -1561,7 +1561,7 @@ impl NativeManager {
             helper_root,
             helper_binary,
             workspace_root,
-            helper_admission: Mutex::new(()),
+            helper_admission: Mutex::default(),
             watcher: Mutex::new(None),
             reaper: Mutex::new(Some(reaper)),
         })
@@ -1573,11 +1573,7 @@ impl NativeManager {
         // Trusted helpers already hold this same fence before entering Manager.
         // Query, input receipts and termination retain their independent control path.
         let _admission = if matches!(&request, EnvironmentTaskRequest::Start { .. }) {
-            Some(
-                self.helper_admission
-                    .lock()
-                    .map_err(|_| "task_service_failed")?,
-            )
+            Some(self.admit_dispatch()?)
         } else {
             None
         };
@@ -1652,33 +1648,56 @@ impl NativeManager {
         let _guard = self.manager.lock().map_err(|_| "task_service_failed")?;
         store::inspection(&self.control, &self.output)
     }
-    /// A successful workspace preparation establishes the roots the watcher needs.
-    pub(crate) fn ensure_workspace_watcher(&self) -> Result<(), String> {
-        let _admission = self
+    fn admit_dispatch(&self) -> Result<std::sync::MutexGuard<'_, watcher::Admission>, String> {
+        let admission = self
             .helper_admission
             .lock()
             .map_err(|_| "task_service_failed")?;
-        let launcher = self
-            .manager
+        admission.check()?;
+        Ok(admission)
+    }
+
+    pub(crate) fn reply_to_preparation(
+        &self,
+        fence: &EnvironmentTaskFence,
+        early_reply: bool,
+        reply: impl FnOnce() -> Result<(), String>,
+    ) -> Result<(), String> {
+        let admission = self
+            .helper_admission
             .lock()
-            .map_err(|_| "task_service_failed")?
-            .launcher
-            .clone()
-            .ok_or("host_target_unknown")?;
+            .map_err(|_| "task_service_failed")?;
+        let launcher = {
+            let manager = self.manager.lock().map_err(|_| "task_service_failed")?;
+            manager.journal.check(fence)?;
+            manager.journal.check_execution(fence)?;
+            manager.launcher.clone().ok_or("host_target_unknown")?
+        };
         if launcher.process["user"]["uid"] == 0 {
-            return Ok(());
+            drop(admission);
+            return reply();
         }
-        let mut watcher = self.watcher.lock().map_err(|_| "task_service_failed")?;
-        if watcher
-            .as_mut()
-            .and_then(watcher::WorkspaceWatcher::live_epoch)
-            .is_some()
-        {
-            return Ok(());
-        }
-        *watcher = None;
-        *watcher = Some(watcher::WorkspaceWatcher::start(&launcher)?);
-        Ok(())
+        watcher::finish_preparation(admission, early_reply, reply, || {
+            let mut watcher = self.watcher.lock().map_err(|_| "task_service_failed")?;
+            if watcher
+                .as_mut()
+                .and_then(watcher::WorkspaceWatcher::live_epoch)
+                .is_some()
+            {
+                return Ok(());
+            }
+            *watcher = None;
+            let started = watcher::WorkspaceWatcher::start(&launcher)?;
+            // EndRun and takeover stay live during startup. Never publish a
+            // sidecar on behalf of a closed run or a superseded controller.
+            {
+                let manager = self.manager.lock().map_err(|_| "task_service_failed")?;
+                manager.journal.check(fence)?;
+                manager.journal.check_execution(fence)?;
+                *watcher = Some(started);
+            }
+            Ok(())
+        })
     }
 
     /// Called only after the host independently proves this exact Docker ID absent.

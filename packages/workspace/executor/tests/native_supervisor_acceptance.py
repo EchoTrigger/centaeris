@@ -138,14 +138,14 @@ def main():
             wait_for(task_id, lambda item: item["state"] == "exited" and item["outputComplete"] and item["cleanupComplete"])
             if operation == "write-large":
                 altered_header = dict(header, inputDigest="sha256:" + "0" * 64)
-                rejected = rpc(dict(operation="helperOutput", helper=altered_header, taskId=task_id), allow_error=True)
+                rejected = rpc(dict(operation="helperOutput", helper=altered_header, taskId=task_id, deferWatcher=False), allow_error=True)
                 assert rejected["error"] == "host_helper_output_identity_mismatch"
                 if "helper_output_is_bound_to_the_original_typed_input" not in checks:
                     checks.append("helper_output_is_bound_to_the_original_typed_input")
             with socket.socket(socket.AF_UNIX) as stream:
                 stream.settimeout(80)
                 stream.connect(str(control_socket))
-                stream.sendall(json.dumps(dict(schema="environment.host.v1", request=dict(operation="helperOutput", helper=header, taskId=task_id)), separators=(",", ":")).encode() + b"\n")
+                stream.sendall(json.dumps(dict(schema="environment.host.v1", request=dict(operation="helperOutput", helper=header, taskId=task_id, deferWatcher=False)), separators=(",", ":")).encode() + b"\n")
                 reader = stream.makefile("rb")
                 response = json.loads(reader.readline(1024 * 1024 + 1))
                 assert response["status"] == "success", response

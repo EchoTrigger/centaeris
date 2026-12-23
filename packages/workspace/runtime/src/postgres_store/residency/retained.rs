@@ -215,6 +215,7 @@ impl PostgresRuntimeStore {
             |_| Ok(()),
         )
     }
+    #[cfg(test)]
     pub(crate) fn prepare_retained_instance_then_initialize(
         &self,
         r: &RetainedInstanceRequest<'_>,
@@ -223,6 +224,33 @@ impl PostgresRuntimeStore {
         before_create: impl FnOnce(&mut Client, &RetainedInstanceAllocation) -> Result<(), String>
             + Send,
         prepare: impl FnOnce(&RetainedInstanceAllocation) -> Result<String, InstancePreparationFailure>
+            + Send,
+        initialize: impl FnOnce(&RetainedInstanceAllocation) -> Result<(), String> + Send,
+    ) -> Result<RetainedInstanceAllocation, String> {
+        self.prepare_with_standby(
+            r,
+            limits,
+            inventory,
+            None,
+            before_create,
+            |a, _| prepare(a),
+            initialize,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn prepare_with_standby(
+        &self,
+        r: &RetainedInstanceRequest<'_>,
+        limits: ResidentCapacity,
+        inventory: impl ResidentInventorySource<crate::resident_capacity::ResidentInventory>,
+        template: Option<&str>,
+        before_create: impl FnOnce(&mut Client, &RetainedInstanceAllocation) -> Result<(), String>
+            + Send,
+        prepare: impl FnOnce(
+                &RetainedInstanceAllocation,
+                Option<&prewarm::Ticket>,
+            ) -> Result<String, InstancePreparationFailure>
             + Send,
         initialize: impl FnOnce(&RetainedInstanceAllocation) -> Result<(), String> + Send,
     ) -> Result<RetainedInstanceAllocation, String> {
@@ -235,8 +263,10 @@ impl PostgresRuntimeStore {
                 super::super::capacity_wait::register(&mut tx, r.lease)?;
                 tx.commit().map_err(|e| e.to_string())
             })?;
+            let mut transferred = None;
             let result = self.with_client(|client| {
             let mut environment = crate::observations::timed("environmentAcquire", || lock_environment_for_run(client, r.host_id, &r.environment_authorization.payload.environment_id, r.lease))?;
+            let mut ticket=None;
             let mut a = {
             let lock = crate::observations::timed("globalAcquire", || lock_host_for_run(environment.client, r.host_id, r.lease, &mut environment.acquired_global))?;
             let snapshot = ResidentInventorySnapshot::freeze(lock.0, r.host_id, Some(&r.environment_authorization.payload.environment_id))?;
@@ -269,6 +299,7 @@ impl PostgresRuntimeStore {
                 // Cold recovery requires a separately authorized restore path;
                 // a new Run/execution cannot impersonate same-instance continuity.
                 if tx.query_opt("SELECT 1 FROM runtime.execution_instances i WHERE execution_id=$1 OR (environment_id=$2 AND allocation_mode='retained' AND NOT EXISTS(SELECT 1 FROM runtime.environment_creation_attempts a WHERE a.allocation_execution_id=i.allocation_execution_id AND a.state='notDispatched') AND NOT($3 AND EXISTS(SELECT 1 FROM runtime.agent_run_cleanup_receipts c WHERE c.instance_id=i.instance_id AND c.environment_id=i.environment_id AND c.cleanup_complete AND c.physical_removed)))", &[&r.execution_id,&b.environment_id,&(b.execution_mode=="perRun")]).map_err(|e|e.to_string())?.is_some() { return Err("execution_environment_lost:retained_allocation_missing".into()); }
+                ticket=prewarm::take(&mut tx,r,template)?;
                 let admitted = if let Some(sample) = shared.as_ref() {
                     let (global_used, tenant_used, host_used, pending_memory) = used_shared(&mut tx, r.host_id, r.workspace_id, sample, &snapshot)?;
                     crate::shared_resident_admission::admits(&crate::shared_resident_admission::Admission {
@@ -282,7 +313,15 @@ impl PostgresRuntimeStore {
                     let (global, tenant, host) = used(&mut tx, r.host_id, r.workspace_id)?;
                     admit_resident_resources(global, tenant, r.resources, limits.global, limits.tenant)? && host.checked_add(r.resources)?.fits(limits.host)
                 };
-                if !admitted { return Err(RESIDENT_CAPACITY_WAIT.into()); }
+                if !admitted {
+                    // Even a matching keeper must yield under host pressure.
+                    // Roll back the proposed transfer before returning its debit.
+                    tx.rollback().map_err(|e|e.to_string())?;
+                    let mut shed=lock.0.transaction().map_err(|e|e.to_string())?;
+                    prewarm::yield_idle(&mut shed,r.host_id)?;
+                    shed.commit().map_err(|e|e.to_string())?;
+                    return Err(RESIDENT_CAPACITY_WAIT.into());
+                }
                 let a=RetainedInstanceAllocation{allocation_execution_id:r.execution_id.into(),allocation_agent_run_id:Some(b.agent_run_id.clone()),allocation_owner:centaeris_core::execution::EnvironmentTaskOwner::AgentRun{run_id:b.agent_run_id.clone()},instance_id:instance_id(r.execution_id),environment_id:b.environment_id.clone(),host_id:r.host_id.into(),image_digest:r.image_digest.into(),authorization_digest:b.agent_run_authorization_digest.clone(),binding_digest:b.digest()?,profile_digest:r.profile_digest.into(),container_id:None,reused:false};
                 if let Some(config) = rotation { super::super::runsc_rotation::reserve_running(&mut tx, &super::super::runsc_rotation::RunscBinding::from(&a), config.max_running)?; } associate(&mut tx,r,&a)?; insert(&mut tx,r.host_id,r.execution_id,Some(&b.agent_run_id),r.workspace_id,None,"reserved",r.resources)?; super::super::creation_attempts::reserve(&mut tx,&a)?; a
             };
@@ -297,6 +336,7 @@ impl PostgresRuntimeStore {
             // Commit allocation + reservation before Docker. Errors and lost
             // physical acknowledgements leave the durable holding intact.
             tx.commit().map_err(|e|e.to_string())?;
+            transferred=ticket.as_ref().map(|t|t.slot.clone());
             reservation.finished(true);
             drop(reservation);
             // The durable declaration covers the whole physical attempt while
@@ -329,7 +369,7 @@ impl PostgresRuntimeStore {
                 verify_controller(&mut tx,r)?;
             }
             let mut confirmation = crate::observations::Span::new("physicalConfirm");
-            let prepared = prepare(&a);
+            let prepared = prepare(&a,ticket.as_ref());
             confirmation.finished(prepared.is_ok());
             drop(confirmation);
             let container = match prepared {
@@ -350,6 +390,10 @@ impl PostgresRuntimeStore {
                 Err(error) => return Err(error.into_error()),
             };
             if container.trim().is_empty() || a.container_id.as_ref().is_some_and(|id|id!=&container) { return Err("retained physical instance reassignment rejected".into()); }
+            if let Some(t)=ticket.as_ref(){
+                if container!=t.id {return Err("prewarm incarnation changed".into())}
+                prewarm::finish(&mut tx,r.host_id,r.execution_id)?;
+            }
             let newly_confirmed=confirm_reserved_resident(&mut tx,r.host_id,&a.allocation_execution_id,&container)?;
             if !newly_confirmed {
                 let unchanged=tx.execute("UPDATE runtime.resident_sandboxes SET updated_at_ms=(EXTRACT(EPOCH FROM clock_timestamp())*1000)::bigint WHERE host_id=$1 AND execution_id=$2 AND state='resident' AND container_id=$3", &[&r.host_id,&a.allocation_execution_id,&container]).map_err(|e|e.to_string())?;
@@ -367,6 +411,11 @@ impl PostgresRuntimeStore {
             with_retained_operation_on_client(environment.client, None, r, Some(&a), initialize)?;
             Ok(a)
         });
+            if let (Err(_), Some(slot)) = (&result, transferred) {
+                self.with_client(|client| {
+                    prewarm::abandon(client, r.host_id, r.execution_id, &slot)
+                })?;
+            }
             if !matches!(&result,Err(error) if error==RESIDENT_CAPACITY_WAIT || error==crate::resident_capacity::HOST_PREPARATION_WAIT || error==super::super::runsc_rotation::RUNSC_CAPACITY_WAIT)
             {
                 self.with_client(|client| super::super::capacity_wait::clear(client, r.lease))?;

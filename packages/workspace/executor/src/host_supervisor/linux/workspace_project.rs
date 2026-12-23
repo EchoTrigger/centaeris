@@ -23,7 +23,7 @@ pub(super) fn validate_volume(
     let root = daemon["DockerRootDir"]
         .as_str()
         .ok_or("workspace_directory_docker_root_missing")?;
-    let mount = engine.volume(volume, budget)?;
+    let mount = engine.volume(volume, Some(budget))?;
     if mount["Name"] != volume || mount["Driver"] != "local" {
         return Err("workspace_directory_volume_not_local".into());
     }

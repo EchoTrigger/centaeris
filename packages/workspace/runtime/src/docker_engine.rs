@@ -1,5 +1,6 @@
 //! Local Docker transport. Runtime semantics stay in the execution host.
 mod exec;
+pub(crate) mod prewarm;
 pub(crate) use exec::{ExecChild, ExecReader, ExecStatus, ExecWriter};
 use std::future::Future;
 use std::sync::OnceLock;
@@ -273,6 +274,14 @@ pub(crate) fn image_id(image: &str) -> Result<String, String> {
 }
 
 pub(crate) fn inspect(id: &str) -> Result<Option<Value>, String> {
+    let Some(mut facts) = raw_inspect(id)? else {
+        return Ok(None);
+    };
+    prewarm::resolve(&mut facts)?;
+    Ok(Some(facts))
+}
+
+fn raw_inspect(id: &str) -> Result<Option<Value>, String> {
     let engine = shared()?;
     engine.run(QUERY_TIMEOUT, async {
         decode_inspect(
@@ -302,13 +311,10 @@ pub(crate) fn list_owned(agent_run_id: &str) -> Result<Vec<String>, String> {
     list_managed(Some(agent_run_id))
 }
 
-pub(crate) fn list_managed(agent_run_id: Option<&str>) -> Result<Vec<String>, String> {
+fn list_all_managed() -> Result<Vec<ContainerSummary>, String> {
     let engine = shared()?;
     engine.run(QUERY_TIMEOUT, async {
-        let mut labels = vec!["centaeris.managed=true".to_string()];
-        if let Some(agent_run_id) = agent_run_id {
-            labels.push(format!("centaeris.agent_run_id={agent_run_id}"));
-        }
+        let labels = vec!["centaeris.managed=true".to_string()];
         let options = ListContainersOptions {
             all: true,
             filters: Some(std::collections::HashMap::from([(
@@ -322,8 +328,51 @@ pub(crate) fn list_managed(agent_run_id: Option<&str>) -> Result<Vec<String>, St
             .list_containers(Some(options))
             .await
             .map_err(|e| e.to_string())?;
-        deployment_container_ids(containers, SANDBOX_DEPLOYMENT_ID.get().map(String::as_str))
+        Ok(containers)
     })
+}
+
+pub(crate) fn list_managed(agent_run_id: Option<&str>) -> Result<Vec<String>, String> {
+    let containers = list_all_managed()?;
+    let mut selected = Vec::new();
+    for container in containers {
+        let labels = container.labels.as_ref().ok_or("managed labels missing")?;
+        if !deployment_matches(
+            SANDBOX_DEPLOYMENT_ID.get().map(String::as_str),
+            labels.get(SANDBOX_DEPLOYMENT_LABEL).map(String::as_str),
+        )? {
+            continue;
+        }
+        if labels.contains_key("centaeris.prewarm") {
+            if labels["centaeris.prewarm"] != "1" {
+                return Err("unknown prewarm marker".into());
+            }
+            // Idle keepers have no owner. Their separate durable reservation is
+            // charged even while Docker is still starting the container.
+            if container
+                .names
+                .as_ref()
+                .is_some_and(|names| names.iter().any(|name| prewarm::is_idle_name(name)))
+            {
+                continue;
+            }
+            if let Some(run) = agent_run_id {
+                let Some(facts) = inspect(container.id.as_deref().ok_or("missing prewarm id")?)?
+                else {
+                    continue;
+                };
+                if facts["Config"]["Labels"]["centaeris.agent_run_id"] != run {
+                    continue;
+                }
+            }
+        } else if agent_run_id.is_some_and(|run| {
+            labels.get("centaeris.agent_run_id").map(String::as_str) != Some(run)
+        }) {
+            continue;
+        }
+        selected.push(container);
+    }
+    deployment_container_ids(selected, SANDBOX_DEPLOYMENT_ID.get().map(String::as_str))
 }
 
 fn deployment_container_ids(
@@ -628,7 +677,7 @@ pub(crate) fn finish_removed_workspace(id: &str) -> Result<(), String> {
     }
     #[cfg(target_os = "linux")]
     crate::docker_execution_host::directory_workspace::finish_retirement(id)?;
-    Ok(())
+    prewarm::release_claim(id)
 }
 
 fn remove_inner(id: &str, volumes: bool, force: bool) -> Result<(), String> {

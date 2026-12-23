@@ -310,6 +310,39 @@ fn each_registration_reads_fresh_docker_identity_and_redacts_errors() {
 }
 
 #[test]
+fn prewarm_attestation_rechecks_the_claim_and_the_registered_identity() {
+    let mut fixture = Fixture::new();
+    let target = fixture.target();
+    let (facts, mut volume) = crate::prewarm::tests::claimed();
+    // A valid claim reaches the next gate (missing PID in this fixture).
+    for (environment, expected) in [
+        ("env", "host_target_unknown"),
+        ("other", "host_target_identity_rejected"),
+    ] {
+        let client = fixture.connect(HostSupervisorRequest::Register {
+            target: target.clone(),
+        });
+        volume["Labels"]["centaeris.environment_id"] = serde_json::json!(environment);
+        for (path, response) in [
+            (format!("containers/{}/json", target.container_id), &facts),
+            (
+                format!("volumes/centaeris-claim-{}", target.container_id),
+                &volume,
+            ),
+        ] {
+            let mut request = engine_request(&fixture.engine, &path);
+            write!(
+                request,
+                "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{response}"
+            )
+            .unwrap();
+        }
+        assert_eq!(fixture.reply(client)["error"], expected);
+    }
+    assert!(fixture.host.managers.lock().unwrap().is_empty());
+}
+
+#[test]
 fn peer_disconnect_aborts_pending_docker_response() {
     let fixture = Fixture::new();
     let (peer, server) = UnixStream::pair().unwrap();
@@ -332,7 +365,7 @@ fn docker_volume_query_checks_size_even_without_content_length() {
     let host = fixture.host.clone();
     let worker = thread::spawn(move || {
         let budget = probe::ProbeBudget::new(Instant::now() + Duration::from_secs(3), None);
-        host.engine.volume("workspace", &budget)
+        host.engine.volume("workspace", Some(&budget))
     });
     let mut response = engine_request(&fixture.engine, "volumes/workspace");
     response

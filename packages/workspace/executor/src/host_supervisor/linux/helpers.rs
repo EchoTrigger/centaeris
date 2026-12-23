@@ -143,12 +143,27 @@ pub(super) fn dispatch_helper(
         .map_err(|_| "host_helper_response_unavailable".into())
 }
 
+/// Inspect only a small empty receipt. send_completed rewinds both streams.
+pub(super) fn confirmed_empty_workspace(stdout: &mut impl Read) -> bool {
+    use crate::protocol::{PreparedWorkspace, SANDBOX_INPUT_INVENTORY_SCHEMA};
+    let mut bytes = Vec::new();
+    if stdout.take(1025).read_to_end(&mut bytes).is_err() || bytes.len() > 1024 {
+        return false;
+    }
+    serde_json::from_slice::<PreparedWorkspace>(&bytes).is_ok_and(|prepared| {
+        prepared.empty_workspace
+            && prepared.inventory.schema == SANDBOX_INPUT_INVENTORY_SCHEMA
+            && prepared.inventory.inputs.is_empty()
+    })
+}
+
 pub(super) fn send_completed(
-    writer: &mut impl Write,
+    writer: &mut super::TrackedWriter<'_>,
     task: EnvironmentTaskSnapshot,
     stdout: &mut File,
     stderr: &mut File,
     kind: TrustedHelperKind,
+    early_reply: bool,
 ) -> Result<(), String> {
     if !task.output_complete {
         return Err("host_helper_output_pending".into());
@@ -191,7 +206,16 @@ pub(super) fn send_completed(
     }
     writer
         .flush()
-        .map_err(|_| "host_helper_response_unavailable".into())
+        .map_err(|_| "host_helper_response_unavailable")?;
+    if early_reply {
+        // Runtime checks EOF after the exact frame. The reader and peer
+        // descriptors still share the socket until watcher startup finishes.
+        writer
+            .stream
+            .shutdown(std::net::Shutdown::Write)
+            .map_err(|_| "host_socket_failed")?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -217,6 +241,123 @@ mod tests {
             input_digest: format!("sha256:{:x}", Sha256::digest(bytes)),
             input_length: bytes.len() as u64,
         }
+    }
+
+    #[test]
+    fn only_preparation_with_inventory_can_request_an_early_receipt() {
+        use crate::host_supervisor::{HostSupervisorEnvelope, HostSupervisorRequest};
+        let envelope = |kind| {
+            let mut helper = request(b"");
+            helper.kind = kind;
+            HostSupervisorEnvelope {
+                schema: HOST_SUPERVISOR_SCHEMA.into(),
+                request: HostSupervisorRequest::HelperOutput {
+                    helper,
+                    task_id: "task".into(),
+                    defer_watcher: true,
+                },
+            }
+        };
+        assert!(envelope(TrustedHelperKind::MaterializeInput)
+            .validate()
+            .is_err());
+        assert!(envelope(TrustedHelperKind::PrepareWorkspace)
+            .validate()
+            .is_err());
+        let mut unscoped = envelope(TrustedHelperKind::PrepareWorkspaceWithInputInventory);
+        if let HostSupervisorRequest::HelperOutput { helper, .. } = &mut unscoped.request {
+            helper.scope = EnvironmentTaskScope::Environment;
+        }
+        assert!(unscoped.validate().is_err());
+        let valid = envelope(TrustedHelperKind::PrepareWorkspaceWithInputInventory);
+        valid.validate().unwrap();
+        let mut wire = serde_json::to_value(valid).unwrap();
+        let fields = wire["request"].as_object_mut().unwrap();
+        assert_eq!(fields.remove("deferWatcher"), Some(serde_json::json!(true)));
+        assert!(serde_json::from_value::<HostSupervisorEnvelope>(wire).is_err());
+    }
+
+    #[test]
+    fn only_an_empty_workspace_and_empty_valid_inventory_can_overlap_startup() {
+        let receipt = serde_json::json!({
+            "inventory": crate::protocol::SandboxInputInventory::default(),
+            "emptyWorkspace": true,
+        });
+        let eligible = |value: serde_json::Value| {
+            confirmed_empty_workspace(&mut serde_json::to_vec(&value).unwrap().as_slice())
+        };
+        assert!(eligible(receipt.clone()));
+        for (key, value) in [
+            ("/emptyWorkspace", serde_json::json!(false)),
+            ("/inventory/schema", serde_json::json!("old")),
+            (
+                "/inventory/inputs",
+                serde_json::json!([{
+                    "inputRef":"input","virtualPath":"test","sizeBytes":1,
+                    "sha256":"digest","sourceVersion":"version"
+                }]),
+            ),
+        ] {
+            let mut changed = receipt.clone();
+            *changed.pointer_mut(key).unwrap() = value;
+            assert!(!eligible(changed));
+        }
+        let mut oversized = serde_json::to_vec(&receipt).unwrap();
+        oversized.resize(1025, b' ');
+        assert!(!confirmed_empty_workspace(&mut oversized.as_slice()));
+        assert!(!confirmed_empty_workspace(&mut &b"{"[..]));
+    }
+
+    #[test]
+    fn early_receipt_delivers_the_whole_frame_and_eof_while_peer_handles_are_open() {
+        use std::os::unix::net::UnixStream;
+        let body = serde_json::to_vec(&crate::protocol::PreparedWorkspace {
+            inventory: Default::default(),
+            empty_workspace: true,
+        })
+        .unwrap();
+        let stdout = request(&body);
+        let stderr = request(b"");
+        let root = std::env::temp_dir();
+        let mut stdout = receive_input(&root, &stdout, &mut body.as_slice()).unwrap();
+        let mut stderr = receive_input(&root, &stderr, &mut std::io::empty()).unwrap();
+        assert!(confirmed_empty_workspace(&mut stdout.file));
+        let (mut server, mut client) = UnixStream::pair().unwrap();
+        let _peer = server.try_clone().unwrap();
+        client
+            .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+            .unwrap();
+        let task = EnvironmentTaskSnapshot {
+            task_id: "task".into(),
+            operation_id: "1:prepare".into(),
+            scope: EnvironmentTaskScope::Run {
+                run_id: "run".into(),
+            },
+            state: EnvironmentTaskState::Exited,
+            exit_code: Some(0),
+            timed_out: None,
+            cleanup_complete: true,
+            output_complete: true,
+        };
+        send_completed(
+            &mut super::super::TrackedWriter {
+                stream: &mut server,
+                written: 0,
+            },
+            task,
+            &mut stdout.file,
+            &mut stderr.file,
+            TrustedHelperKind::PrepareWorkspaceWithInputInventory,
+            true,
+        )
+        .unwrap();
+        let mut frame = Vec::new();
+        client.read_to_end(&mut frame).unwrap();
+        let end = frame.iter().position(|b| *b == b'\n').unwrap();
+        let header = serde_json::from_slice::<serde_json::Value>(&frame[..end]).unwrap();
+        assert_eq!(header["result"]["stdoutLength"], body.len());
+        assert_eq!(header["result"]["stderrLength"], 0);
+        assert_eq!(frame[end + 1..], body);
     }
 
     #[test]

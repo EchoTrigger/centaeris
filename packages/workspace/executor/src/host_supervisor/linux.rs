@@ -286,7 +286,18 @@ fn attest_power(
     target.validate()?;
     let config = &host.config;
     let value = &host.engine.inspect(&target.container_id, budget)?;
-    let labels = &value["Config"]["Labels"];
+    let physical = &value["Config"]["Labels"];
+    let claimed;
+    let labels = match physical.get("centaeris.prewarm") {
+        None => physical,
+        Some(marker) if marker == "1" => {
+            let name = crate::prewarm::claim_name(&target.container_id)?;
+            let volume = host.engine.volume(&name, budget)?;
+            claimed = crate::prewarm::verified_labels(value, &volume)?;
+            &claimed
+        }
+        _ => return Err("host_target_identity_rejected".into()),
+    };
     if value["Id"] != target.container_id
         || value["Image"] != target.image_digest
         || value["State"]["Running"] != true
@@ -884,35 +895,57 @@ fn exchange(host: &Arc<Host>, mut stream: UnixStream, accepted_at: Instant) -> R
             response_started = writer.written > 0;
             result?;
             Ok(None)
-        } else if let HostSupervisorRequest::HelperOutput { helper, task_id } = envelope.request {
+        } else if let HostSupervisorRequest::HelperOutput {
+            helper,
+            task_id,
+            defer_watcher,
+        } = envelope.request
+        {
             let manager = host.existing(&helper.fence.environment_instance_id)?;
             let mut output = manager.helper_output(&helper, &task_id)?;
-            if matches!(
+            let prepared = matches!(
                 helper.kind,
                 TrustedHelperKind::PrepareWorkspace
                     | TrustedHelperKind::PrepareWorkspaceWithInputInventory
-            ) && output.task.exit_code == Some(0)
-            {
-                if let Err(reason) = manager.ensure_workspace_watcher() {
-                    eprintln!("workspace generation watcher startup failed: {reason}");
+            ) && output.task.exit_code == Some(0);
+            // The controller knows the allocation and restore plan. Only the
+            // attested preparation helper knows what is actually on disk.
+            let early_reply = prepared
+                && defer_watcher
+                && output.stderr.metadata().is_ok_and(|m| m.len() == 0)
+                && helpers::confirmed_empty_workspace(&mut output.stdout);
+            let reply = || {
+                if !early_reply {
+                    stream
+                        .set_write_timeout(Some(Duration::from_secs(30)))
+                        .map_err(|_| "host_socket_failed")?;
                 }
-            }
-            stream
-                .set_write_timeout(Some(Duration::from_secs(30)))
-                .map_err(|_| "host_socket_failed")?;
-            let mut writer = TrackedWriter {
-                stream: &mut stream,
-                written: 0,
+                let mut writer = TrackedWriter {
+                    stream: &mut stream,
+                    written: 0,
+                };
+                let result = helpers::send_completed(
+                    &mut writer,
+                    output.task,
+                    &mut output.stdout,
+                    &mut output.stderr,
+                    helper.kind,
+                    early_reply,
+                );
+                response_started = writer.written > 0;
+                result
             };
-            let result = helpers::send_completed(
-                &mut writer,
-                output.task,
-                &mut output.stdout,
-                &mut output.stderr,
-                helper.kind,
-            );
-            response_started = writer.written > 0;
-            result?;
+            if prepared {
+                let started = std::time::Instant::now();
+                let result = manager.reply_to_preparation(&helper.fence, early_reply, reply);
+                if defer_watcher {
+                    eprintln!("workspace_watcher instance={} early_reply={early_reply} elapsed_ms={} ok={}",
+                        helper.fence.environment_instance_id,started.elapsed().as_millis(),result.is_ok());
+                }
+                result?;
+            } else {
+                reply()?;
+            }
             Ok(None)
         } else {
             host.handle(envelope, &budget).map(Some)

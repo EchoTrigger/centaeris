@@ -389,10 +389,7 @@ impl NativeManager {
         let (request, input, input_guard) = verified_input.into_parts();
         // Serialize each instance's capacity check and reservation through the
         // persistent start boundary. Tasks and completion polling stay independent.
-        let _admission = self
-            .helper_admission
-            .lock()
-            .map_err(|_| "task_service_failed")?;
+        let _admission = self.admit_dispatch()?;
         let binary = self
             .helper_binary
             .as_ref()

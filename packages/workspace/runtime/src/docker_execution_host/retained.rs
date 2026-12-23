@@ -100,11 +100,50 @@ fn verified_target(
         image_digest: expected.image_digest.into(),
     })
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum WorkspacePreparation {
+    Standard,
+    WithInventory,
+    FreshPerRun,
+}
+
+impl WorkspacePreparation {
+    pub(super) fn for_run(
+        mode: &str,
+        has_execution_fact: bool,
+        reconnect_children: bool,
+        without_restore_inputs: bool,
+    ) -> Self {
+        if reconnect_children {
+            Self::WithInventory
+        } else if mode != "perRun" || has_execution_fact {
+            Self::Standard
+        } else if without_restore_inputs {
+            Self::FreshPerRun
+        } else {
+            Self::WithInventory
+        }
+    }
+
+    pub(super) fn for_allocation(self, reused: bool, has_plugin_mounts: bool) -> Self {
+        if self == Self::FreshPerRun && (reused || has_plugin_mounts) {
+            Self::WithInventory
+        } else {
+            self
+        }
+    }
+
+    pub(super) fn reads_inventory(self) -> bool {
+        self != Self::Standard
+    }
+}
+
 pub(super) fn takeover(
     expected: &ContainerExpectation<'_>,
     id: &str,
     fence: &EnvironmentTaskFence,
-    read_input_inventory: bool,
+    preparation: WorkspacePreparation,
     before_workspace: impl FnOnce() -> Result<(), String>,
 ) -> Result<Option<hosted_execution::protocol::PreparedWorkspace>, String> {
     let target = crate::observations::timed("controllerTakeover", || {
@@ -125,7 +164,7 @@ pub(super) fn takeover(
             }
         }
     };
-    let kind = if read_input_inventory {
+    let kind = if preparation.reads_inventory() {
         TrustedHelperKind::PrepareWorkspaceWithInputInventory
     } else {
         TrustedHelperKind::PrepareWorkspace
@@ -148,9 +187,10 @@ pub(super) fn takeover(
                 &mut std::io::empty(),
                 &mut output,
                 &mut Vec::new(),
+                preparation == WorkspacePreparation::FreshPerRun,
             ) {
                 Ok(task) if task.exit_code == Some(0) => {
-                    return if read_input_inventory {
+                    return if preparation.reads_inventory() {
                         let prepared: hosted_execution::protocol::PreparedWorkspace =
                             serde_json::from_slice(&output)
                                 .map_err(|_| "invalid workspace preparation response")?;
@@ -374,6 +414,7 @@ impl DockerExecutionHostRunner {
                         target,
                         request.clone(),
                         task_id,
+                        false,
                     )
                 })
             },
@@ -611,5 +652,23 @@ impl Write for BoundedDiagnosticWriter {
     }
     fn flush(&mut self) -> std::io::Result<()> {
         Ok(())
+    }
+}
+
+#[test]
+fn watcher_overlap_requires_fresh_per_run_without_restore_or_other_writers() {
+    use WorkspacePreparation::*;
+    for (mode, execution, reconnect, no_restore, expected) in [
+        ("perRun", false, false, true, FreshPerRun),
+        ("perRun", false, false, false, WithInventory),
+        ("perRun", true, false, true, Standard),
+        ("perRun", false, true, true, WithInventory),
+        ("perRun", true, true, true, WithInventory),
+        ("perSession", false, false, true, Standard),
+    ] {
+        let plan = WorkspacePreparation::for_run(mode, execution, reconnect, no_restore);
+        assert_eq!(plan.for_allocation(false, false), expected);
+        assert_ne!(plan.for_allocation(true, false), FreshPerRun);
+        assert_ne!(plan.for_allocation(false, true), FreshPerRun);
     }
 }

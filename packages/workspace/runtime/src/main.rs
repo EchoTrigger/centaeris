@@ -2343,6 +2343,11 @@ fn execute_agent_run(
                         .sandbox_resources(),
                     has_execution_fact,
                     reconnect_children: drain.is_some(),
+                    without_restore_inputs: !has_started_fact
+                        && recovery_checkpoint.is_none()
+                        && agent_run_start.authorization.session_workspace.generation == 0
+                        && agent_run_start.authorization.asset_refs.is_empty()
+                        && agent_run_start.authorization.message_asset_refs.is_empty(),
                     api_url: api_url.clone(),
                     api_token: token.clone(),
                     plugin_activation: &agent_run_start.authorization.plugin_activation,

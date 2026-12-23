@@ -493,6 +493,7 @@ pub(crate) fn prepare_helper_output(
     target: &HostLaunchTarget,
     helper: HostHelperRequest,
     task_id: &str,
+    defer_watcher: bool,
 ) -> Result<HelperOutput, String> {
     target.validate()?;
     helper.validate()?;
@@ -505,6 +506,7 @@ pub(crate) fn prepare_helper_output(
         HostSupervisorRequest::HelperOutput {
             helper: helper.clone(),
             task_id: task_id.into(),
+            defer_watcher,
         },
     )?;
     stream
@@ -545,7 +547,14 @@ pub(crate) fn helper(
     stdout: &mut impl Write,
     stderr: &mut impl Write,
 ) -> Result<EnvironmentTaskSnapshot, String> {
-    registered_helper(&register(target, &request)?, request, input, stdout, stderr)
+    registered_helper(
+        &register(target, &request)?,
+        request,
+        input,
+        stdout,
+        stderr,
+        false,
+    )
 }
 
 pub(crate) fn registered_helper(
@@ -554,6 +563,7 @@ pub(crate) fn registered_helper(
     input: &mut impl Read,
     stdout: &mut impl Write,
     stderr: &mut impl Write,
+    defer_watcher: bool,
 ) -> Result<EnvironmentTaskSnapshot, String> {
     let mut task = start_registered(target, &request, input)?;
     let start = std::time::Instant::now();
@@ -570,7 +580,7 @@ pub(crate) fn registered_helper(
         std::thread::sleep(std::time::Duration::from_millis(10));
         task = target.poll(&target.target, &request, &task)?;
     }
-    let output = prepare_helper_output(&target.target, request, &task.task_id)?;
+    let output = prepare_helper_output(&target.target, request, &task.task_id, defer_watcher)?;
     let task = output.task.clone();
     output.copy_to(stdout, stderr)?;
     Ok(task)

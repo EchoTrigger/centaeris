@@ -278,6 +278,7 @@ yielding an execution lease does not free its resident sandbox capacity.
 | `RESIDENT_TENANT_PIDS` | 2048 | Workspace process budget |
 | `RESIDENT_TENANT_WORKSPACE_BYTES` | 34359738368 | Workspace byte budget (32 GiB) |
 | `RESIDENT_STARTUP_MEMORY_BYTES` | 268435456 | Host memory allowance for a new preparation (256 MiB), capped by its cgroup ceiling |
+| `RUNTIME_PREWARM_SLOTS` | 1 | Single-use sandbox per host. Set to 0 to disable. Accepts only 0 or 1. |
 | `RESIDENT_HOST_COUNT` | Unset | Optional sandbox count quota per Docker host, capped by any global count quota. A start awaiting a resident entry occupies a position for the duration of its execution lease |
 | `RESIDENT_HOST_MEMORY_HEADROOM_BYTES` | Greater of 20% of Docker host RAM or 512 MiB | Memory reserved for host services |
 | `RESIDENT_HOST_CPU_HEADROOM_MILLI` | 100 per Docker host CPU core | CPU reserved for host services |
@@ -498,6 +499,18 @@ through the deployment environment. Defaults, quarantine handling and migration
 recovery are documented in [Garbage collection](../operations/GarbageCollection.md).
 
 ## Production review
+
+After the first eligible per-run start, Runtime can prepare one empty keeper
+using the same general image, helper and resource limits. A matching request
+claims it once. The standby counts toward host and global quotas. A request
+that needs a different configuration can reclaim its capacity. Directory
+workspaces, plugin mounts, credentialed proxies and an explicit runsc running
+limit use cold starts. Runtime discards idle keepers on restart.
+
+The host supervisor and Runtime must use the same protocol revision. Upgrade
+them together. Both verify the physical container and its allocation through
+the Docker API. The allocation occupies a local metadata volume that stays
+outside the sandbox until Runtime deletes it after container removal.
 
 Runtime's `DOCKER_CREATE_CONCURRENCY` limits simultaneous Docker container-create
 calls (integer 1..16, default 4); invalid values fail startup. This does not change

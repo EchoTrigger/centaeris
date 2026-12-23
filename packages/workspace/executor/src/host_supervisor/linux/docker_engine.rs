@@ -40,8 +40,12 @@ impl Engine {
         self.get("info", Some(budget))
     }
 
-    pub(super) fn volume(&self, name: &str, budget: &ProbeBudget<'_>) -> Result<Value, String> {
-        self.get(&format!("volumes/{name}"), Some(budget))
+    pub(super) fn volume(
+        &self,
+        name: &str,
+        budget: Option<&ProbeBudget<'_>>,
+    ) -> Result<Value, String> {
+        self.get(&format!("volumes/{name}"), budget)
     }
 
     fn get(&self, path: &str, budget: Option<&ProbeBudget<'_>>) -> Result<Value, String> {

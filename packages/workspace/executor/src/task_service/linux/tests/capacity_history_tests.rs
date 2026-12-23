@@ -90,7 +90,7 @@ fn view(fixture: &Fixture) -> NativeManager {
         helper_root: fixture.root.join("output"),
         helper_binary: None,
         workspace_root: "/mnt/data".into(),
-        helper_admission: Mutex::new(()),
+        helper_admission: Mutex::default(),
         reaper: Mutex::new(None),
         watcher: Mutex::new(None),
     }

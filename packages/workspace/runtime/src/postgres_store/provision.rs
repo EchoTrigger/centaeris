@@ -123,6 +123,7 @@ impl PostgresRuntimeStore {
                 a.container_id=row.get(7);a.reused=a.container_id.is_some();
             }else{
                 if tx.query_opt("SELECT operation_id FROM runtime.environment_retirements WHERE environment_id=$1",&[&b.environment_id]).map_err(|_|"provision_store_unavailable")?.is_some(){return Err("provision_environment_retired".into());}
+                super::residency::prewarm::yield_idle(&mut tx,host)?;
                 let(global,tenant,used)=super::residency::used(&mut tx,host,&b.workspace_id)?;
                 if !admit_resident_resources(global,tenant,usage,limits.global,limits.tenant)?||!used.checked_add(usage)?.fits(limits.host){return Err(RESIDENT_CAPACITY_WAIT.into());}
                 let owner_json=serde_json::to_string(&owner).map_err(|_|"allocation_owner_invalid")?;

@@ -5,6 +5,7 @@ use postgres::{Client, GenericClient};
 use std::collections::{HashMap, HashSet};
 
 use super::PostgresRuntimeStore;
+pub(crate) mod prewarm;
 mod retained;
 pub(crate) mod retirement;
 use crate::resident_capacity::{
@@ -510,6 +511,7 @@ pub(super) fn used(
             tenant_used = tenant_used.checked_add(resources)?;
         }
     }
+    prewarm::charge(client, host_id, &mut global, &mut host_used)?;
     Ok((global, tenant_used, host_used))
 }
 
@@ -569,6 +571,10 @@ fn used_shared(
         }
     }
     sample.ensure_fresh(host_id)?;
+    let extra = prewarm::charge(client, host_id, &mut global, &mut host_used)?;
+    let unobserved_host_memory = unobserved_host_memory
+        .checked_add(extra)
+        .ok_or("prewarm memory overflow")?;
     Ok((global, tenant_used, host_used, unobserved_host_memory))
 }
 
