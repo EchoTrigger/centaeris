@@ -34,8 +34,8 @@ class WorkloadFactsTests(unittest.TestCase):
 class AutomaticInstructionsFactsTests(unittest.TestCase):
     def lines(self):
         import json
-        return [json.dumps({'kind':'automaticInstructionsObserved','commandIndex':i,
-            'instructionSha256':'actual-file-digest'}) for i in range(1000)]
+        return [json.dumps({'kind':'automaticInstructionsAbsent','commandIndex':i,
+            'fixtureSha256':'actual-file-digest'}) for i in range(1000)]
 
     def test_all_actual_request_indices_and_file_digest_required(self):
         self.assertEqual(workload.instructions_facts(self.lines(),'actual-file-digest')['distinctCommandIndices'],1000)
@@ -57,20 +57,20 @@ def ordered_observation(sequence,base,count,changes,purpose="main"):
 
 
 class AgentsObservationFactsTests(unittest.TestCase):
-    def fixture(self, instruction='known file'):
+    def fixture(self, injected=False):
         import json
-        content={'kind':'message','message':{'messageId':'msg:session:turn:agents_context',
-            'role':'user','content':'# AGENTS.md instructions for /mnt/data\n\n<INSTRUCTIONS>\n'+instruction+'\n\n</INSTRUCTIONS>'}}
+        content={'kind':'message','message':{'messageId':'msg:session:turn:agents_context' if injected else 'user:1',
+            'role':'user','content':'injected' if injected else 'known user input'}}
         events=[SimpleNamespace(sequence=sequence,payload={'type':'model_request_started','payload':{
             'purpose':'main','observations':ordered_observation(sequence,1,1,[[0,content]] if sequence==1 else [])}})
             for sequence in range(1,1002)]
         return events,[(e.sequence,json.dumps(e.payload)) for e in events]
 
-    def test_authoritative_records_and_exact_agents_content_are_required(self):
+    def test_every_authoritative_request_must_exclude_automatic_instructions(self):
         records,rows=self.fixture()
         facts=workload.agents_observation_facts(records,rows,'known file\n')
-        self.assertEqual(facts['mainRequestsWithAgentsInstructions'],1001)
-        for invalid in (rows[1:], [(1,rows[0][1].replace('known file','different'))]+rows[1:],
-                        self.fixture('different')[1]):
+        self.assertEqual(facts['mainRequestsWithoutAgentsInstructions'],1001)
+        for invalid in (rows[1:], [(1,rows[0][1].replace('known user input','different'))]+rows[1:],
+                        self.fixture(injected=True)[1]):
             with self.assertRaises(RuntimeError):
                 workload.agents_observation_facts(records,invalid,'known file\n')

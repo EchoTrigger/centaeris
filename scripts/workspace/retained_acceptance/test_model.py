@@ -63,12 +63,13 @@ class HistoryFixtureTests(unittest.TestCase):
                     {'role':'tool','content':result}]})
 
 class AutomaticInstructionTests(unittest.TestCase):
-    def test_actual_model_request_must_include_known_file_bytes(self):
+    def test_actual_model_request_rejects_automatic_instructions(self):
         call=('bash',{'command':model.long_command(500)})
-        request={'messages':[{'role':'system','content':model.LONG_INSTRUCTIONS+'\n'}]}
+        request={'messages':[{'role':'user','content':'ACCEPTANCE_LONG_RUN'}]}
         self.assertEqual(model.instructions_observation(request,call)['commandIndex'],500)
-        with self.assertRaisesRegex(ValueError,'lacks the actual AGENTS'):
-            model.instructions_observation({'messages':[{'role':'user','content':'ACCEPTANCE_LONG_RUN'}]},call)
+        request['messages'].insert(0,{'role':'user','content':'# AGENTS.md instructions for /mnt/data\n'+model.LONG_INSTRUCTIONS})
+        with self.assertRaisesRegex(ValueError,'includes automatic AGENTS'):
+            model.instructions_observation(request,call)
 
 if __name__ == '__main__':
     unittest.main()

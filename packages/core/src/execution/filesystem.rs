@@ -92,6 +92,10 @@ impl ExecutionHostBinding {
         &self.policy
     }
 
+    pub(crate) fn auto_load_agents_instructions(&self) -> bool {
+        self.runner.auto_load_agents_instructions()
+    }
+
     pub(crate) fn context_observation_revision(&self) -> Option<u64> {
         self.runner.context_observation_revision()
     }

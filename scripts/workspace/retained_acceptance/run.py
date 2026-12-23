@@ -353,9 +353,9 @@ def main():
         facts=state.get('workloadObservation')
         if (not isinstance(facts,dict) or {key:facts.get(key) for key in ('attemptedCommands','completedCommands','distinctCallIds')}
                 !={'attemptedCommands':1000,'completedCommands':1000,'distinctCallIds':1000}
-                or facts.get('agentsInstructions',{}).get('mainRequestsWithAgentsInstructions',0)<1000
+                or facts.get('agentsInstructions',{}).get('mainRequestsWithoutAgentsInstructions',0)<1000
                 or facts['agentsInstructions'].get('agentsFileSha256')!=state['agentsFileSha256']):
-            raise RuntimeError('long Run lacks1000 actual distinct successful command results')
+            raise RuntimeError('long Run lacks 1000 actual distinct successful command results')
         logs=dc('logs','--no-color','--no-log-prefix','model')
         if logs.returncode:raise RuntimeError('actual model-request metadata unavailable')
         automatic_instructions=instructions_facts(logs.stdout.splitlines(),state['agentsFileSha256'])

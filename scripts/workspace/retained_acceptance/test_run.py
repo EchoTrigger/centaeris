@@ -61,12 +61,12 @@ class LongDriverSequenceTests(unittest.TestCase):
                         'environmentId':'environment','instanceId':'instance','hostId':'host','containerId':'instance-cid',
                         'agentsFileSha256':digest,'fence':{'controllerEpoch':5},
                         'workloadObservation':{'attemptedCommands':1000,'completedCommands':1000,'distinctCallIds':1000,
-                            'agentsInstructions':{'mainRequestsWithAgentsInstructions':1001,'agentsFileSha256':digest}}}))
+                            'agentsInstructions':{'mainRequestsWithoutAgentsInstructions':1001,'agentsFileSha256':digest}}}))
                 if argv[-3:]==['ps','-q','runtime']:output='runtime-cid'
                 if argv[:2]==['docker','inspect']:
                     inspections+=1;output=json.dumps({'Running':True,'Pid':10+min(inspections,2),'StartedAt':str(min(inspections,2))})
                 if 'logs' in argv:
-                    output='\n'.join(json.dumps({'kind':'automaticInstructionsObserved','commandIndex':i,'instructionSha256':digest}) for i in range(1000))
+                    output='\n'.join(json.dumps({'kind':'automaticInstructionsAbsent','commandIndex':i,'fixtureSha256':digest}) for i in range(1000))
                 if 'head' in argv:output='\n'.join('%04d'%i for i in range(1000))+'\n'
                 return SimpleNamespace(returncode=0,stdout=output,stderr='')
             with patch.object(sys,'argv',['run','--fixture',folder,'--long-run','--acknowledge-tmpfs-loss']), \

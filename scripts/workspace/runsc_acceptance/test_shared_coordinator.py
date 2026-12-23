@@ -569,6 +569,14 @@ class DurableTimingTests(unittest.TestCase):
         summary=module.validate_job_evidence(report,[{'agentRunId':'run-a','sessionId':'session-a'}])
         self.assertEqual(summary['yieldReasonCounts'],{'execution_host_admission_wait':1})
         self.assertEqual(summary['failedRetryCount'],0)
+
+    def test_workspace_baseline_contention_preserves_retry_budget(self):
+        reason = 'session_workspace_resolve_contended'
+        report = self.report(yields=[self.yield_fact(transitionReason=reason)])
+        summary = module.validate_job_evidence(report, [{'agentRunId': 'run-a', 'sessionId': 'session-a'}])
+        self.assertEqual(summary['yieldReasonCounts'], {reason: 1})
+        self.assertEqual(summary['failedRetryCount'], 0)
+
     def test_unknown_yield_reason_is_redacted_and_rejects_acceptance(self):
         report = self.report(yields=[self.yield_fact(transitionReason='private-token-in-unknown-reason')])
         self.assertEqual(report['jobYields'][0]['transitionReason'], 'unrecognized')

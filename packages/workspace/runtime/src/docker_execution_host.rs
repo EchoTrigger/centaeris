@@ -140,6 +140,7 @@ pub(crate) enum SessionWorkspaceResolution {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum SessionWorkspaceApiError {
+    Contended,
     Rejected(String),
     Unavailable(String),
 }
@@ -382,8 +383,6 @@ pub struct DockerExecutionHostRunner {
     snapshot_capture_cache: Arc<Mutex<Option<SnapshotCaptureCache>>>,
     output_consumption: Arc<Mutex<output_consumption::OutputConsumption>>,
     pre_dispatch_loss: Arc<AtomicBool>,
-    initial_context_open: Arc<AtomicBool>,
-    initially_empty: bool,
     check_prior_commands: Arc<AtomicBool>,
     deferred_extension_dispatch: Arc<AtomicBool>,
     container_name: String,
@@ -503,10 +502,6 @@ impl DockerExecutionHostRunner {
         // both Start and recovery to the durable job across lease changes.
         let key = serde_json::to_vec(&(job_id, id)).expect("string command identity");
         Cow::Owned(format!("child_command_{:x}", Sha256::digest(key)))
-    }
-
-    pub(crate) fn close_initial_context(&self) {
-        self.initial_context_open.store(false, Ordering::SeqCst);
     }
 
     pub(crate) fn keeps_instance(&self) -> bool {
@@ -821,11 +816,6 @@ impl DockerExecutionHostRunner {
             container_name = self::container_name(&allocation.allocation_execution_id);
             Some(allocation)
         };
-        let initial_context_open = preparation.reads_inventory()
-            && plugin_mounts.is_empty()
-            && retained_allocation
-                .as_ref()
-                .is_some_and(|allocation| !allocation.reused);
         let runner = Self {
             network,
             environment_profile,
@@ -842,13 +832,6 @@ impl DockerExecutionHostRunner {
                 output_consumption::OutputConsumption::default(),
             )),
             pre_dispatch_loss: Arc::new(AtomicBool::new(false)),
-            initial_context_open: Arc::new(AtomicBool::new(initial_context_open)),
-            initially_empty: initial_context_open
-                && !reconnect_children
-                && !has_execution_fact
-                && prepared_input_inventory
-                    .as_ref()
-                    .is_some_and(|p| p.empty_workspace),
             check_prior_commands: Arc::new(AtomicBool::new(reconnect_children)),
             deferred_extension_dispatch: Arc::new(AtomicBool::new(false)),
             container_name,
@@ -1344,7 +1327,7 @@ impl DockerExecutionHostRunner {
         frozen: &SessionWorkspace,
         input_upper_bound_bytes: u64,
     ) -> Result<SessionWorkspaceResolution, SessionWorkspaceApiError> {
-        if self.is_hot_reuse()
+        if self.can_reuse_workspace(false)
             && !self
                 .needs_workspace_baseline()
                 .map_err(SessionWorkspaceApiError::Unavailable)?
@@ -2061,7 +2044,7 @@ impl DockerExecutionHostRunner {
                     "session workspace commit was not accepted".to_string(),
                 ))
             }
-            Err(SessionWorkspaceApiError::Unavailable(_)) => {
+            Err(SessionWorkspaceApiError::Unavailable(_) | SessionWorkspaceApiError::Contended) => {
                 Ok(SessionWorkspaceCommitOutcome::Pending)
             }
             Err(SessionWorkspaceApiError::Rejected(reason)) => {
@@ -2088,7 +2071,6 @@ impl DockerExecutionHostRunner {
         artifact: &mut ImmutableWorkspaceSnapshot,
         capture: &SnapshotActivityGuard,
     ) -> Result<(), String> {
-        self.close_initial_context();
         let observation = artifact.observation.clone();
         observation.timed(ProtectionMetric::RestoreApplyElapsedMs, || {
             self.begin_snapshot_restore()?;
@@ -2546,14 +2528,8 @@ impl LifecycleHookRunner for DockerExecutionHostRunner {
 }
 
 impl ExecutionHostRunner for DockerExecutionHostRunner {
-    fn context_observation_revision(&self) -> Option<u64> {
-        if !self.initial_context_open.load(Ordering::SeqCst)
-            || self.pre_dispatch_loss.load(Ordering::SeqCst)
-            || !self.materialized_inputs.lock().ok()?.is_empty()
-        {
-            return None;
-        }
-        self.recovery_activity.initial_context_revision()
+    fn auto_load_agents_instructions(&self) -> bool {
+        false
     }
 
     fn status(&self, policy: &ExecutionPolicy) -> Result<ExecutionHostStatus, ExecutionError> {
@@ -2611,13 +2587,6 @@ impl ExecutionHostRunner for DockerExecutionHostRunner {
         request: ExecutionFileSystemRequest,
         consumer_id: Option<&str>,
     ) -> Result<ExecutionFileSystemOutput, ExecutionFileSystemError> {
-        if matches!(
-            request.operation,
-            ExecutionFileSystemOperation::WriteFile { .. }
-                | ExecutionFileSystemOperation::DeleteFile { .. }
-        ) {
-            self.close_initial_context();
-        }
         #[cfg(test)]
         if self.container_name.starts_with("native-consume-test:") {
             return Err(ExecutionFileSystemError::new(
@@ -2699,22 +2668,6 @@ impl ExecutionHostRunner for DockerExecutionHostRunner {
                     operation: request.operation,
                 },
             );
-        }
-        // The preparation helper observed an empty directory. Reuse that observation
-        // only before any dispatch, input, restore or first model request.
-        if self.initially_empty
-            && consumer_id.is_none()
-            && request.model_path == "AGENTS.md"
-            && matches!(
-                request.operation,
-                ExecutionFileSystemOperation::ReadFile { .. }
-            )
-            && self.context_observation_revision().is_some()
-        {
-            return Err(ExecutionFileSystemError::new(
-                ExecutionFileSystemErrorKind::NotFound,
-                "file absent from newly prepared workspace",
-            ));
         }
         let mut request = request;
         if let Some(guest_path) = plugin_read_path {
@@ -2833,7 +2786,6 @@ impl ExecutionHostRunner for DockerExecutionHostRunner {
         request: ExecutionCommandRequest,
         cancellation_probe: Option<&ExecutionCancellationProbe>,
     ) -> Result<ExecutionHostCommandOutput, ExecutionError> {
-        self.close_initial_context();
         self.validate_policy(&request.policy)?;
         self.refresh_materialized_inputs()?;
         let operation_id = operation_id
@@ -4646,7 +4598,7 @@ mod tests {
     fn retained_old_dispatch_and_container_removal_are_rejected_before_io() {
         let runner = retained_test_runner();
         assert!(runner.keeps_instance());
-        assert!(runner.is_hot_reuse());
+        assert!(runner.can_reuse_workspace(false));
         let request = Arc::new(retained_test_runner())
             .mcp_exec_request("banana", "main", &[])
             .unwrap();
@@ -4827,6 +4779,18 @@ mod tests {
                 SessionWorkspaceCommitOutcome::Unchanged
             );
         }
+    }
+
+    #[test]
+    fn workspace_baseline_retry_requires_admission_for_the_allocating_run() {
+        let mut runner = retained_test_runner();
+        assert!(
+            runner.can_reuse_workspace(false),
+            "previous run owns the live workspace"
+        );
+        runner.agent_run_id = "run-origin".into();
+        assert!(!runner.can_reuse_workspace(false));
+        assert!(runner.can_reuse_workspace(true));
     }
 
     #[test]
@@ -7576,39 +7540,8 @@ mod tests {
     }
 
     #[test]
-    fn empty_preparation_answers_only_the_undisturbed_initial_instruction_read() {
-        let mut runner = test_docker_execution_host_runner();
-        runner.initially_empty = true;
-        runner.initial_context_open.store(true, Ordering::SeqCst);
-        let read = || {
-            runner.run_file_system_operation(ExecutionFileSystemRequest {
-                operation_id: None,
-                cwd: PathBuf::from(runner.workspace_root()),
-                policy: runner.execution_policy(),
-                model_path: "AGENTS.md".into(),
-                operation: ExecutionFileSystemOperation::ReadFile { max_bytes: 131072 },
-            })
-        };
-        assert_eq!(
-            read().unwrap_err().kind,
-            ExecutionFileSystemErrorKind::NotFound
-        );
-        assert!(runner.context_observation_revision().is_some());
-        runner.close_initial_context();
-        assert_ne!(
-            read().unwrap_err().kind,
-            ExecutionFileSystemErrorKind::NotFound
-        );
-    }
-
-    #[test]
-    fn initial_context_revision_closes_before_the_first_model_request() {
-        let runner = test_docker_execution_host_runner();
-        assert_eq!(runner.context_observation_revision(), None);
-        runner.initial_context_open.store(true, Ordering::SeqCst);
-        assert!(runner.context_observation_revision().is_some());
-        runner.close_initial_context();
-        assert_eq!(runner.context_observation_revision(), None);
+    fn workspace_skips_automatic_project_instructions() {
+        assert!(!test_docker_execution_host_runner().auto_load_agents_instructions());
     }
 
     pub(super) fn test_docker_execution_host_runner() -> DockerExecutionHostRunner {
@@ -7625,8 +7558,6 @@ mod tests {
                 output_consumption::OutputConsumption::default(),
             )),
             pre_dispatch_loss: Arc::new(AtomicBool::new(false)),
-            initial_context_open: Arc::new(AtomicBool::new(false)),
-            initially_empty: false,
             check_prior_commands: Arc::new(AtomicBool::new(false)),
             deferred_extension_dispatch: Arc::new(AtomicBool::new(false)),
             container_name: "centaeris-agent-run-test".to_string(),

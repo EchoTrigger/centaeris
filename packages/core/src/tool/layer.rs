@@ -1198,6 +1198,13 @@ impl ToolLayer {
             .map(|binding| binding.kind())
     }
 
+    pub(crate) fn auto_load_agents_instructions(&self) -> bool {
+        self.runtime_context
+            .execution_host_binding
+            .as_ref()
+            .is_some_and(|binding| binding.auto_load_agents_instructions())
+    }
+
     pub fn read_agents_instructions(&self) -> Result<Option<(String, String)>, String> {
         const AGENTS_MAX_BYTES: usize = 32_768 * 4;
         const AGENTS_MAX_CHARS: usize = 32_768;

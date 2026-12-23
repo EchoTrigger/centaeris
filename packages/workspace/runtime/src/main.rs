@@ -171,6 +171,7 @@ const AGENT_RUN_WAITING_TRANSITION_REASONS: &[&str] = &[
     "session_record_commit_unavailable",
     "session_workspace_commit_unavailable",
     "session_workspace_resolve_unavailable",
+    "session_workspace_resolve_contended",
 ];
 use workspace_tools::{workspace_tool_contracts, WorkspaceArtifactToolProvider};
 
@@ -2748,7 +2749,8 @@ fn execute_agent_run(
     let completing_recovery = completed_projection.is_some();
     let workspace_restore_started = Instant::now();
     let needs_workspace_baseline = docker_execution.needs_workspace_baseline()?;
-    let workspace_resolution = match if docker_execution.is_hot_reuse() && !needs_workspace_baseline
+    let workspace_resolution = match if docker_execution.can_reuse_workspace(has_started_fact)
+        && !needs_workspace_baseline
     {
         resolve_instance_workspace(true, || unreachable!("hot reuse cannot restore old files"))
     } else if let Some(prepared) = prepared_recovery_restore.as_mut() {
@@ -2789,6 +2791,11 @@ fn execute_agent_run(
         )
     } {
         Ok(resolution) => resolution,
+        Err(SessionWorkspaceApiError::Contended) => {
+            return Ok(recovery_preparation_waiting(
+                "session_workspace_resolve_contended",
+            ));
+        }
         Err(SessionWorkspaceApiError::Unavailable(_)) => {
             eprintln!(
                 "Session workspace resolve unavailable; transitionReason=session_workspace_resolve_unavailable"
@@ -3233,7 +3240,6 @@ fn execute_agent_run(
         let safe_point_started = Instant::now();
         let observed_call = match &safe_point {
             ToolSafePoint::ModelRequestStarted(started) => {
-                docker_execution.close_initial_context();
                 run_timings.request_started(started.turn_id(), started.request_id());
                 None
             }
@@ -7127,6 +7133,10 @@ mod tests {
         use centaeris_core::tool::layer::ToolInvocationRequest;
         struct Capture(Mutex<Vec<(&'static str, ExecutionPolicy)>>);
         impl ExecutionHostRunner for Capture {
+            fn auto_load_agents_instructions(&self) -> bool {
+                false
+            }
+
             fn status(&self, _: &ExecutionPolicy) -> Result<ExecutionHostStatus, ExecutionError> {
                 Ok(ExecutionHostStatus::remote(
                     true,
@@ -7958,6 +7968,10 @@ mod tests {
 
         struct DiscoveryHost;
         impl centaeris_core::execution::ExecutionHostRunner for DiscoveryHost {
+            fn auto_load_agents_instructions(&self) -> bool {
+                false
+            }
+
             fn status(
                 &self,
                 policy: &centaeris_core::execution::ExecutionPolicy,
@@ -7974,14 +7988,7 @@ mod tests {
                 centaeris_core::execution::ExecutionFileSystemOutput,
                 centaeris_core::execution::ExecutionFileSystemError,
             > {
-                assert_eq!(
-                    request.model_path, "AGENTS.md",
-                    "discovery must not read Memory eagerly"
-                );
-                Err(centaeris_core::execution::ExecutionFileSystemError::new(
-                    centaeris_core::execution::ExecutionFileSystemErrorKind::NotFound,
-                    "no fixture AGENTS.md",
-                ))
+                panic!("discovery must not read files: {}", request.model_path)
             }
             fn run_host_command(
                 &self,
@@ -8122,8 +8129,6 @@ mod tests {
                     );
                 }
             }
-            // DiscoveryHost allows only the ordinary AGENTS.md probe; private
-            // Memory and skill bodies are not read during prompt construction.
             tokio::runtime::Runtime::new()
                 .expect("close runtime")
                 .block_on(jobs.close())

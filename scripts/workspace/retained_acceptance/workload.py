@@ -33,15 +33,15 @@ def instructions_facts(lines, expected_digest):
     for line in lines:
         try:row=json.loads(line)
         except (ValueError,TypeError):continue
-        if isinstance(row,dict) and row.get('kind')=='automaticInstructionsObserved':
+        if isinstance(row,dict) and row.get('kind')=='automaticInstructionsAbsent':
             index=row.get('commandIndex')
             if (type(index) is not int or not 0<=index<1000
-                    or row.get('instructionSha256')!=expected_digest):
+                    or row.get('fixtureSha256')!=expected_digest):
                 raise RuntimeError('model request instructions observation has wrong identity')
             observations.append(row)
     if {row['commandIndex'] for row in observations}!=set(range(1000)):
-        raise RuntimeError('automatic AGENTS.md instructions were not observed for all long-work requests')
-    return {'observations':len(observations),'distinctCommandIndices':1000,'instructionSha256':expected_digest}
+        raise RuntimeError('missing evidence for requests without automatic AGENTS.md instructions')
+    return {'observations':len(observations),'distinctCommandIndices':1000,'fixtureSha256':expected_digest}
 
 
 def read_observation_rows(cursor, session_id, last_sequence):
@@ -124,18 +124,16 @@ def agents_observation_facts(records, rows, instructions, decode=lambda value:va
     main={event.sequence for event in records if event.payload.get('type')=='model_request_started'
         and event.payload['payload'].get('purpose')=='main'}
     if len(main)<1000:raise RuntimeError('long Run lacks enough actual main requests')
-    wanted='# AGENTS.md instructions for /mnt/data\n\n<INSTRUCTIONS>\n'+instructions+'\n</INSTRUCTIONS>'
     digests=set()
     seen=set()
     for sequence,key,view in observation_views(rows,decode):
         if sequence not in main:continue
-        if not any(value.get('message',{}).get('messageId','').endswith(':agents_context')
-            and value['message'].get('role')=='user' and value['message'].get('content')==wanted
+        if any(value.get('message',{}).get('messageId','').endswith(':agents_context')
             for value in view if value.get('kind')=='message'):
-            raise RuntimeError('main request lacks exact authoritative AGENTS.md content')
+            raise RuntimeError('main request includes automatic AGENTS.md instructions')
         seen.add(sequence)
         digests.add(key)
     if seen!=main:raise RuntimeError('main request observation is missing')
-    return {'mainRequestsWithAgentsInstructions':len(seen),
+    return {'mainRequestsWithoutAgentsInstructions':len(seen),
         'agentsFileSha256':hashlib.sha256(instructions.encode()).hexdigest(),
         'observationRecordDigests':len(digests)}

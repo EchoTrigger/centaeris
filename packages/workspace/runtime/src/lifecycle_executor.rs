@@ -796,7 +796,9 @@ fn terminal_state(state: &str) -> Result<TerminalState, Failure> {
 fn retry_at(outcome: &AgentRunStepOutcome, now: i64, recheck: i64, deadline: Option<i64>) -> i64 {
     let at = match outcome.transition_reason.as_str() {
         "execution_recovery_checkpoint_committed" => outcome.retry_at_ms.unwrap_or(now).max(now),
-        "execution_host_admission_wait" => now.saturating_add(1000),
+        "execution_host_admission_wait" | "session_workspace_resolve_contended" => {
+            now.saturating_add(1000)
+        }
         "runtime_job_wait" => now.saturating_add(5 * 60 * 1000),
         _ => now.saturating_add(recheck),
     };
@@ -1105,6 +1107,11 @@ mod tests {
         assert_eq!(retry_at(&outcome, 1000, 30000, None), 301000);
         outcome.transition_reason = "execution_host_admission_wait".into();
         assert_eq!(retry_at(&outcome, 1000, 30000, None), 2000);
+        outcome.transition_reason = "session_workspace_resolve_contended".into();
+        assert_eq!(retry_at(&outcome, 1000, 30000, None), 2000);
+        assert_eq!(retry_at(&outcome, 1000, 30000, Some(1100)), 1100);
+        outcome.transition_reason = "session_workspace_resolve_unavailable".into();
+        assert_eq!(retry_at(&outcome, 1000, 30000, None), 31000);
         outcome.transition_reason = "question_wait".into();
         assert_eq!(retry_at(&outcome, 1000, 30000, None), 31000);
     }

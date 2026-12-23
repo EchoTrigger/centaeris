@@ -209,8 +209,14 @@ pub(super) fn takeover(
 }
 
 impl DockerExecutionHostRunner {
-    pub(crate) fn is_hot_reuse(&self) -> bool {
-        self.retained_allocation.as_ref().is_some_and(|a| a.reused)
+    pub(crate) fn can_reuse_workspace(&self, has_started_fact: bool) -> bool {
+        // A retry can find its own resident container before its first
+        // workspace restore has been admitted.
+        self.retained_allocation.as_ref().is_some_and(|a| {
+            a.reused
+                && (has_started_fact
+                    || a.allocation_agent_run_id.as_deref() != Some(self.agent_run_id.as_str()))
+        })
     }
     pub(crate) fn environment_task_fence(&self) -> Result<EnvironmentTaskFence, String> {
         fence(

@@ -25,7 +25,7 @@ _YIELD_REASONS = frozenset({'environment_controller_wait', 'execution_host_prepa
     'execution_resident_capacity_wait', 'runsc_environment_capacity_wait',
     'execution_recovery_checkpoint_committed', 'question_wait', 'runtime_job_wait',
     'session_record_commit_unavailable', 'session_workspace_commit_unavailable',
-    'session_workspace_resolve_unavailable', 'control_retry_pending', 'control_cleanup_pending'})
+    'session_workspace_resolve_unavailable', 'session_workspace_resolve_contended', 'control_retry_pending', 'control_cleanup_pending'})
 
 
 def _preparation_record(line, jobs):
