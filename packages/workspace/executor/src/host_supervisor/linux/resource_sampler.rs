@@ -192,7 +192,7 @@ fn collect(
     })
 }
 pub(super) fn observe(
-    config: &super::HostSupervisorConfig,
+    host: &super::Host,
     expected_host_id: &str,
     targets: &[super::HostLaunchTarget],
     budget: &super::probe::ProbeBudget<'_>,
@@ -204,32 +204,24 @@ pub(super) fn observe(
             targets,
         },
         &ProbeRoots::system(),
-        |target| super::attest_observation(config, target, budget),
+        |target| {
+            super::attest_power(host, target, super::AttestationPower::Live, Some(budget))
+                .map(|(reg, _)| reg)
+        },
         || {
             budget.check()?;
-            let endpoint = format!("unix://{}", config.docker_socket);
-            let value = super::command_json_with_budget(
-                &config.docker_path,
-                &[
-                    "--host",
-                    &endpoint,
-                    "info",
-                    "--format",
-                    r#"{"id":{{json .ID}},"memoryBytes":{{.MemTotal}},"cpuCount":{{.NCPU}}}"#,
-                ],
-                Some(budget),
-            )?;
+            let value = host.engine.info(budget)?;
             Ok(DaemonIdentity {
-                id: value["id"]
+                id: value["ID"]
                     .as_str()
                     .filter(|v| !v.is_empty())
                     .ok_or("host_resource_daemon_unknown")?
                     .into(),
-                memory_bytes: value["memoryBytes"]
+                memory_bytes: value["MemTotal"]
                     .as_u64()
                     .filter(|v| *v > 0)
                     .ok_or("host_resource_daemon_unknown")?,
-                cpu_count: value["cpuCount"]
+                cpu_count: value["NCPU"]
                     .as_u64()
                     .and_then(|v| u32::try_from(v).ok())
                     .filter(|v| *v > 0)

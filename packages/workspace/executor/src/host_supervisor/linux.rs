@@ -1,6 +1,7 @@
 use super::*;
 use crate::task_service::linux::{launcher::OciTarget, HelperBinary, NativeManager};
 pub(crate) mod commands;
+mod docker_engine;
 pub(crate) mod helpers;
 mod idle_pause;
 pub(crate) mod probe;
@@ -188,6 +189,7 @@ fn command_bytes_with_budget(
         if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
             return Err("host_command_failed".into());
         }
+        let exit = child.exit_notification();
         let mut bytes = Vec::new();
         let mut status = None;
         let mut eof = false;
@@ -226,7 +228,30 @@ fn command_bytes_with_budget(
                     };
                 }
             }
-            thread::sleep(Duration::from_millis(5));
+            // Wake immediately on OCI output or exit. Keep the bounded peer
+            // cancellation check even if pidfd_open is unavailable.
+            let mut events = [
+                libc::pollfd {
+                    fd: if eof { -1 } else { fd },
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+                libc::pollfd {
+                    fd: if status.is_some() {
+                        -1
+                    } else {
+                        exit.as_ref().map_or(-1, AsRawFd::as_raw_fd)
+                    },
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+            ];
+            // SAFETY: poll borrows the initialized array and its live descriptors for this call.
+            if unsafe { libc::poll(events.as_mut_ptr(), events.len() as libc::nfds_t, 5) } < 0
+                && std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted
+            {
+                return Err("host_command_failed".into());
+            }
         }
     })();
     if result.is_err() {
@@ -249,36 +274,8 @@ enum AttestationPower {
     Running,
     Live,
 }
-fn attest(
-    config: &HostSupervisorConfig,
-    target: &HostLaunchTarget,
-) -> Result<Registration, String> {
-    attest_with_power(config, target, AttestationPower::Running)
-}
-fn attest_observation(
-    config: &HostSupervisorConfig,
-    target: &HostLaunchTarget,
-    budget: &probe::ProbeBudget<'_>,
-) -> Result<Registration, String> {
-    attest_power_with_budget(config, target, AttestationPower::Live, Some(budget))
-        .map(|(registration, _)| registration)
-}
-fn attest_with_power(
-    config: &HostSupervisorConfig,
-    target: &HostLaunchTarget,
-    power: AttestationPower,
-) -> Result<Registration, String> {
-    attest_power(config, target, power).map(|(registration, _)| registration)
-}
 fn attest_power(
-    config: &HostSupervisorConfig,
-    target: &HostLaunchTarget,
-    power: AttestationPower,
-) -> Result<(Registration, bool), String> {
-    attest_power_with_budget(config, target, power, None)
-}
-fn attest_power_with_budget(
-    config: &HostSupervisorConfig,
+    host: &Host,
     target: &HostLaunchTarget,
     power: AttestationPower,
     budget: Option<&probe::ProbeBudget<'_>>,
@@ -287,24 +284,8 @@ fn attest_power_with_budget(
         budget.check()?;
     }
     target.validate()?;
-    let endpoint = format!("unix://{}", config.docker_socket);
-    let values = command_json_with_budget(
-        &config.docker_path,
-        &[
-            "--host",
-            &endpoint,
-            "inspect",
-            "--type",
-            "container",
-            &target.container_id,
-        ],
-        budget,
-    )?;
-    let value = values
-        .as_array()
-        .filter(|v| v.len() == 1)
-        .and_then(|v| v.first())
-        .ok_or("host_target_unknown")?;
+    let config = &host.config;
+    let value = &host.engine.inspect(&target.container_id, budget)?;
     let labels = &value["Config"]["Labels"];
     if value["Id"] != target.container_id
         || value["Image"] != target.image_digest
@@ -465,6 +446,7 @@ fn attest_power_with_budget(
 }
 
 struct Host {
+    engine: docker_engine::Engine,
     config: HostSupervisorConfig,
     managers: Mutex<BTreeMap<String, (Registration, Arc<NativeManager>)>>,
     _lease: File,
@@ -489,17 +471,7 @@ impl Host {
         if self.retirement.blocks(&target.environment_instance_id)? {
             return Err("host_retirement_pending".into());
         }
-        let actual = if let Some(budget) = budget {
-            attest_power_with_budget(
-                &self.config,
-                target,
-                AttestationPower::Running,
-                Some(budget),
-            )?
-            .0
-        } else {
-            attest(&self.config, target)?
-        };
+        let actual = attest_power(self, target, AttestationPower::Running, budget)?.0;
         let mut managers = if let Some(budget) = budget {
             budget.lock(&self.managers)?
         } else {
@@ -615,8 +587,8 @@ impl Host {
             if self.retirement.blocks(id)? {
                 return Err("host_retirement_pending".into());
             }
-            let actual = attest_power_with_budget(
-                &self.config,
+            let actual = attest_power(
+                self,
                 &expected.target,
                 AttestationPower::Running,
                 Some(budget),
@@ -680,7 +652,7 @@ impl Host {
                 device,
                 inode,
             } => {
-                workspace_project::validate_volume(&self.config, &volume, device, inode, budget)?;
+                workspace_project::validate_volume(&self.engine, &volume, device, inode, budget)?;
                 Ok(HostSupervisorResult::WorkspaceVolumeValidated)
             }
             HostSupervisorRequest::ObserveResources {
@@ -688,7 +660,7 @@ impl Host {
                 targets,
             } => Ok(HostSupervisorResult::ResourceObservation {
                 observation: Box::new(resource_sampler::observe(
-                    &self.config,
+                    self,
                     &expected_host_id,
                     &targets,
                     budget,
@@ -773,6 +745,7 @@ pub fn serve(config_path: &Path) -> Result<(), String> {
         .transpose()?
         .map(Arc::new);
     let host = Arc::new(Host {
+        engine: docker_engine::Engine::new(&config.docker_socket)?,
         retirement: retirement::RetirementStore::new(&config),
         config,
         managers: Mutex::new(BTreeMap::new()),

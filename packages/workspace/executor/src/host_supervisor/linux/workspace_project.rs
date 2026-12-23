@@ -1,6 +1,6 @@
 //! Share the signed Docker XFS project between rootfs and workspace.
 
-use super::{command_json_with_budget, probe::ProbeBudget, protected, HostSupervisorConfig};
+use super::{docker_engine::Engine, probe::ProbeBudget, protected};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
 use std::io;
@@ -10,30 +10,20 @@ use std::path::{Path, PathBuf};
 
 /// Compare the Runtime's open volume with the configured daemon's backing filesystem.
 pub(super) fn validate_volume(
-    config: &HostSupervisorConfig,
+    engine: &Engine,
     volume: &str,
     device: u64,
     inode: u64,
     budget: &ProbeBudget<'_>,
 ) -> Result<(), String> {
-    let endpoint = format!("unix://{}", config.docker_socket);
-    let daemon = command_json_with_budget(
-        &config.docker_path,
-        &["--host", &endpoint, "info", "--format", "{{json .}}"],
-        Some(budget),
-    )?;
+    let daemon = engine.info(budget)?;
     if daemon["Driver"] != "overlay2" {
         return Err("workspace_directory_docker_requires_overlay2".into());
     }
     let root = daemon["DockerRootDir"]
         .as_str()
         .ok_or("workspace_directory_docker_root_missing")?;
-    let volumes = command_json_with_budget(
-        &config.docker_path,
-        &["--host", &endpoint, "volume", "inspect", volume],
-        Some(budget),
-    )?;
-    let mount = &volumes[0];
+    let mount = engine.volume(volume, budget)?;
     if mount["Name"] != volume || mount["Driver"] != "local" {
         return Err("workspace_directory_volume_not_local".into());
     }

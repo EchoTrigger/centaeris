@@ -75,7 +75,7 @@ impl Host {
         }
         self.pause_registered_with(
             target,
-            || observe_power(&self.config, target),
+            || attest_power(self, target, AttestationPower::Live, None),
             || {
                 let endpoint = format!("unix://{}", self.config.docker_socket);
                 let gate = commands::instance_gate(
@@ -92,13 +92,6 @@ impl Host {
             },
         )
     }
-}
-
-fn observe_power(
-    config: &HostSupervisorConfig,
-    target: &HostLaunchTarget,
-) -> Result<(Registration, bool), String> {
-    attest_power(config, target, AttestationPower::Live)
 }
 
 pub(super) fn confirmed_power(
@@ -189,6 +182,7 @@ mod tests {
                 .unwrap(),
             );
             let host = Host {
+                engine: docker_engine::Engine::new(&config.docker_socket).unwrap(),
                 retirement: retirement::RetirementStore::new(&config),
                 config,
                 managers: Mutex::new(

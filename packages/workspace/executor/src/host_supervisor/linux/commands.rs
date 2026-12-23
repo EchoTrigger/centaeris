@@ -136,7 +136,18 @@ impl OwnedChild {
             registered: true,
         })
     }
-    #[cfg(test)]
+    pub(super) fn exit_notification(&self) -> Option<std::os::fd::OwnedFd> {
+        use std::os::fd::{FromRawFd, OwnedFd};
+        // SAFETY: the unreaped child is still in our wait registry. pidfd_open
+        // receives only scalar arguments and returns a new descriptor on success.
+        let pid = self.id() as libc::pid_t;
+        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
+        if fd < 0 {
+            return None;
+        }
+        // SAFETY: this is the sole owner of the fresh descriptor.
+        Some(unsafe { OwnedFd::from_raw_fd(fd as libc::c_int) })
+    }
     pub(crate) fn id(&self) -> u32 {
         self.child
             .as_ref()
