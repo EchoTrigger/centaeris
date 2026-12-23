@@ -277,14 +277,119 @@ fn observe_resources_with(
     }
 }
 
-fn register(target: &HostLaunchTarget) -> Result<(), String> {
-    match send(HostSupervisorRequest::Register {
+// Acknowledged by this host for a single helper or takeover, never cached
+// across operations. Each subsequent RPC still reattests the persisted binding.
+pub(crate) struct RegisteredTarget {
+    target: HostLaunchTarget,
+    fence: centaeris_core::execution::EnvironmentTaskFence,
+}
+
+pub(crate) fn takeover(
+    target: HostLaunchTarget,
+    fence: &centaeris_core::execution::EnvironmentTaskFence,
+) -> Result<RegisteredTarget, String> {
+    if target.environment_instance_id != fence.environment_instance_id {
+        return Err("environment_host_target_rejected".into());
+    }
+    let envelope = EnvironmentTaskEnvelope {
+        schema: centaeris_core::execution::ENVIRONMENT_TASK_SCHEMA.into(),
+        request: EnvironmentTaskRequest::Takeover {
+            environment_instance_id: fence.environment_instance_id.clone(),
+            controller_owner: fence.controller_owner.clone(),
+            controller_epoch: fence.controller_epoch,
+            controller_purpose: fence.controller_purpose.clone(),
+        },
+    };
+    let result = task(target.clone(), envelope)?;
+    if !matches!(result, EnvironmentTaskResult::TakenOver { fence: ref actual } if actual == fence)
+    {
+        return Err("retained takeover acknowledgement mismatch".into());
+    }
+    Ok(RegisteredTarget {
+        target,
+        fence: fence.clone(),
+    })
+}
+
+impl RegisteredTarget {
+    pub(crate) fn require_target(&self, target: &HostLaunchTarget) -> Result<(), String> {
+        if self.target != *target {
+            return Err("environment_host_target_rejected".into());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn poll(
+        &self,
+        target: &HostLaunchTarget,
+        helper: &HostHelperRequest,
+        previous: &EnvironmentTaskSnapshot,
+    ) -> Result<EnvironmentTaskSnapshot, String> {
+        self.poll_with(target, helper, previous, send)
+    }
+
+    fn poll_with(
+        &self,
+        target: &HostLaunchTarget,
+        helper: &HostHelperRequest,
+        previous: &EnvironmentTaskSnapshot,
+        transport: impl FnOnce(HostSupervisorRequest) -> Result<HostSupervisorResult, String>,
+    ) -> Result<EnvironmentTaskSnapshot, String> {
+        self.require_target(target)?;
+        if self.fence != helper.fence || !helper_receipt_matches(helper, previous) {
+            return Err("environment_helper_outcome_unknown".into());
+        }
+        let envelope = EnvironmentTaskEnvelope {
+            schema: centaeris_core::execution::ENVIRONMENT_TASK_SCHEMA.into(),
+            request: EnvironmentTaskRequest::Query {
+                fence: helper.fence.clone(),
+                task_id: previous.task_id.clone(),
+                cursor: 0,
+                max_bytes: centaeris_core::execution::ENVIRONMENT_TASK_READ_BYTES as u32,
+            },
+        };
+        envelope.validate()?;
+        envelope.request.validate_authority()?;
+        let EnvironmentTaskResult::Task { task, .. } = dispatch(envelope, transport)? else {
+            return Err("environment_helper_outcome_unknown".into());
+        };
+        if task.task_id != previous.task_id
+            || task.operation_id != previous.operation_id
+            || !helper_receipt_matches(helper, &task)
+        {
+            return Err("environment_helper_outcome_unknown".into());
+        }
+        Ok(task)
+    }
+}
+
+fn register(
+    target: &HostLaunchTarget,
+    request: &HostHelperRequest,
+) -> Result<RegisteredTarget, String> {
+    target.validate()?;
+    if target.environment_instance_id != request.fence.environment_instance_id {
+        return Err("environment_host_target_rejected".into());
+    }
+    register_with(target, send)?;
+    Ok(RegisteredTarget {
+        target: target.clone(),
+        fence: request.fence.clone(),
+    })
+}
+
+fn register_with(
+    target: &HostLaunchTarget,
+    transport: impl FnOnce(HostSupervisorRequest) -> Result<HostSupervisorResult, String>,
+) -> Result<(), String> {
+    match transport(HostSupervisorRequest::Register {
         target: target.clone(),
     })? {
         HostSupervisorResult::Registered { target: actual } if actual == *target => Ok(()),
         _ => Err("environment_host_registration_rejected".into()),
     }
 }
+
 fn helper_receipt_matches(request: &HostHelperRequest, task: &EnvironmentTaskSnapshot) -> bool {
     request
         .fence
@@ -295,14 +400,22 @@ pub(crate) fn helper_start(
     target: &HostLaunchTarget,
     request: HostHelperRequest,
     input: &mut impl Read,
+) -> Result<(RegisteredTarget, EnvironmentTaskSnapshot), String> {
+    let registered = register(target, &request)?;
+    let task = start_registered(&registered, &request, input)?;
+    Ok((registered, task))
+}
+
+fn start_registered(
+    target: &RegisteredTarget,
+    request: &HostHelperRequest,
+    input: &mut impl Read,
 ) -> Result<EnvironmentTaskSnapshot, String> {
-    target.validate()?;
-    if target.environment_instance_id != request.fence.environment_instance_id {
+    if target.fence != request.fence {
         return Err("environment_host_target_rejected".into());
     }
-    register(target)?;
     let mut reader = BufReader::new(connection()?);
-    write_helper_input(&mut reader, &request, input)?;
+    write_helper_input(&mut reader, request, input)?;
     let HostSupervisorResult::Task { response } = read_response(&mut reader)? else {
         return Err("environment_helper_start_unconfirmed".into());
     };
@@ -316,7 +429,7 @@ pub(crate) fn helper_start(
         EnvironmentTaskResult::Mutated { task } | EnvironmentTaskResult::Task { task, .. } => task,
         _ => return Err("environment_helper_start_unconfirmed".into()),
     };
-    if !helper_receipt_matches(&request, &task) {
+    if !helper_receipt_matches(request, &task) {
         return Err("environment_helper_start_unconfirmed".into());
     }
     Ok(task)
@@ -432,7 +545,17 @@ pub(crate) fn helper(
     stdout: &mut impl Write,
     stderr: &mut impl Write,
 ) -> Result<EnvironmentTaskSnapshot, String> {
-    let mut task = helper_start(target, request.clone(), input)?;
+    registered_helper(&register(target, &request)?, request, input, stdout, stderr)
+}
+
+pub(crate) fn registered_helper(
+    target: &RegisteredTarget,
+    request: HostHelperRequest,
+    input: &mut impl Read,
+    stdout: &mut impl Write,
+    stderr: &mut impl Write,
+) -> Result<EnvironmentTaskSnapshot, String> {
+    let mut task = start_registered(target, &request, input)?;
     let start = std::time::Instant::now();
     while task.state != EnvironmentTaskState::Exited
         || !task.cleanup_complete
@@ -445,27 +568,9 @@ pub(crate) fn helper(
             return Err("environment_helper_outcome_unknown".into());
         }
         std::thread::sleep(std::time::Duration::from_millis(10));
-        let result = crate::environment_supervisor::task(
-            target.clone(),
-            EnvironmentTaskEnvelope {
-                schema: centaeris_core::execution::ENVIRONMENT_TASK_SCHEMA.into(),
-                request: centaeris_core::execution::EnvironmentTaskRequest::Query {
-                    fence: request.fence.clone(),
-                    task_id: task.task_id.clone(),
-                    cursor: 0,
-                    max_bytes: centaeris_core::execution::ENVIRONMENT_TASK_READ_BYTES as u32,
-                },
-            },
-        )?;
-        let EnvironmentTaskResult::Task { task: current, .. } = result else {
-            return Err("environment_helper_outcome_unknown".into());
-        };
-        if current.task_id != task.task_id || !helper_receipt_matches(&request, &current) {
-            return Err("environment_helper_outcome_unknown".into());
-        }
-        task = current;
+        task = target.poll(&target.target, &request, &task)?;
     }
-    let output = prepare_helper_output(target, request, &task.task_id)?;
+    let output = prepare_helper_output(&target.target, request, &task.task_id)?;
     let task = output.task.clone();
     output.copy_to(stdout, stderr)?;
     Ok(task)
@@ -544,40 +649,38 @@ fn task_with(
         _ => None,
     };
     {
-        let mut register = || -> Result<(), String> {
-            match transport(HostSupervisorRequest::Register {
-                target: target.clone(),
-            })? {
-                HostSupervisorResult::Registered { target: actual } if actual == target => Ok(()),
-                _ => Err("environment_host_registration_rejected".into()),
-            }
-        };
+        let mut register = || register_with(&target, &mut transport);
         if let Some(run_id) = takeover_run_id.as_deref() {
             crate::observations::execution_boundary("environmentHostRegister", run_id, register)
         } else {
             register()
         }
     }?;
-    let task = || -> Result<EnvironmentTaskResult, String> {
-        match transport(HostSupervisorRequest::Task { envelope })? {
-            HostSupervisorResult::Task { response } => {
-                response.validate()?;
-                match response {
-                    centaeris_core::execution::EnvironmentTaskResponse::Success {
-                        result, ..
-                    } => Ok(result),
-                    centaeris_core::execution::EnvironmentTaskResponse::Error { error, .. } => {
-                        Err(safe_error(&error))
-                    }
-                }
-            }
-            _ => Err("environment_host_task_unconfirmed".into()),
-        }
-    };
+    let task = || dispatch(envelope, transport);
     if let Some(run_id) = takeover_run_id.as_deref() {
         crate::observations::execution_boundary("environmentHostTakeover", run_id, task)
     } else {
         task()
+    }
+}
+
+fn dispatch(
+    envelope: EnvironmentTaskEnvelope,
+    transport: impl FnOnce(HostSupervisorRequest) -> Result<HostSupervisorResult, String>,
+) -> Result<EnvironmentTaskResult, String> {
+    match transport(HostSupervisorRequest::Task { envelope })? {
+        HostSupervisorResult::Task { response } => {
+            response.validate()?;
+            match response {
+                centaeris_core::execution::EnvironmentTaskResponse::Success { result, .. } => {
+                    Ok(result)
+                }
+                centaeris_core::execution::EnvironmentTaskResponse::Error { error, .. } => {
+                    Err(safe_error(&error))
+                }
+            }
+        }
+        _ => Err("environment_host_task_unconfirmed".into()),
     }
 }
 
@@ -859,16 +962,14 @@ mod tests {
         assert!(exchange(&mut wire, HostSupervisorRequest::Task { envelope: request }).is_err());
         assert!(wire.written.is_empty());
     }
-    #[test]
-    fn helper_receipts_survive_same_owner_controller_renewal() {
-        use centaeris_core::execution::{EnvironmentTaskOwner, EnvironmentTaskScope};
+    fn helper_receipt() -> (HostHelperRequest, EnvironmentTaskSnapshot) {
         use hosted_execution::host_supervisor::TrustedHelperKind;
         let original = if let EnvironmentTaskRequest::List { fence } = envelope().request {
             fence
         } else {
             unreachable!()
         };
-        let mut request = HostHelperRequest {
+        let request = HostHelperRequest {
             operation_id: original.operation_id("prepare-workspace"),
             scope: EnvironmentTaskScope::Run {
                 run_id: "run".into(),
@@ -888,6 +989,86 @@ mod tests {
             cleanup_complete: true,
             output_complete: true,
         };
+        (request, task)
+    }
+
+    #[test]
+    fn registered_helper_poll_queries_only_the_started_task_and_fails_closed() {
+        let (mut request, task) = helper_receipt();
+        // A renewed controller can still observe the original operation.
+        request.fence.controller_epoch += 1;
+        request.operation_id = request.fence.operation_id("prepare-workspace");
+        let launch = target();
+        let registered = RegisteredTarget {
+            target: launch.clone(),
+            fence: request.fence.clone(),
+        };
+        let query = |rpc, observed| {
+            let HostSupervisorRequest::Task { envelope } = rpc else {
+                panic!("expected one task RPC");
+            };
+            let EnvironmentTaskRequest::Query { fence, task_id, .. } = envelope.request else {
+                panic!("expected a query");
+            };
+            assert_eq!(fence, request.fence);
+            assert_eq!(task_id, task.task_id);
+            Ok(HostSupervisorResult::Task {
+                response: EnvironmentTaskResponse::from_result(Ok(EnvironmentTaskResult::Task {
+                    task: observed,
+                    output: vec![],
+                    earliest_cursor: 0,
+                    next_cursor: 0,
+                    gap: false,
+                    has_more: false,
+                })),
+            })
+        };
+        assert_eq!(
+            registered.poll_with(&launch, &request, &task, |rpc| query(rpc, task.clone())),
+            Ok(task.clone())
+        );
+
+        let mut foreign = launch.clone();
+        foreign.container_id = "e".repeat(64);
+        let no_call = |_| panic!("changed target or fence must not be dispatched");
+        assert_eq!(
+            registered.poll_with(&foreign, &request, &task, no_call),
+            Err("environment_host_target_rejected".into())
+        );
+        let mut changed = request.clone();
+        changed.fence.controller_epoch += 1;
+        changed.operation_id = changed.fence.operation_id("prepare-workspace");
+        assert_eq!(
+            registered.poll_with(&launch, &changed, &task, no_call),
+            Err("environment_helper_outcome_unknown".into())
+        );
+        assert_eq!(
+            registered.poll_with(&launch, &request, &task, |_| Err(
+                "host_retirement_pending".into()
+            )),
+            Err("host_retirement_pending".into())
+        );
+        assert_eq!(
+            registered.poll_with(&launch, &request, &task, |rpc| {
+                let mut invalid = task.clone();
+                invalid.task_id = "foreign".into();
+                query(rpc, invalid)
+            }),
+            Err("environment_helper_outcome_unknown".into())
+        );
+        assert_eq!(
+            registered.poll_with(&launch, &request, &task, |rpc| {
+                let mut replaced = task.clone();
+                replaced.operation_id = request.operation_id.clone();
+                query(rpc, replaced)
+            }),
+            Err("environment_helper_outcome_unknown".into())
+        );
+    }
+
+    #[test]
+    fn helper_receipts_survive_same_owner_controller_renewal() {
+        let (mut request, task) = helper_receipt();
         assert!(helper_receipt_matches(&request, &task));
         request.fence.controller_epoch += 1;
         request.operation_id = request.fence.operation_id("prepare-workspace");

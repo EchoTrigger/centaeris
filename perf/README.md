@@ -464,6 +464,9 @@ Interpret the measurements independently:
   observation revision. Compaction invalidates that observation. The Docker host
   supplies it only for a fresh per-Run instance without plugin mounts, materialized
   inputs, restore or dispatch history, and closes it before the first model request.
+  For an empty directory observed during preparation, the first instruction
+  read can return absence without launching a filesystem helper. A nonempty
+  directory, uncertain observation or changed revision requires a live read.
   Retained and recovered instances continue reading. Every preparation starts
   with a new observation, so this does not cache instructions across requests.
 

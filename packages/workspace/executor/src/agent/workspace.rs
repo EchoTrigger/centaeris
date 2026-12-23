@@ -180,6 +180,25 @@ fn prepare_directory(
     Ok(())
 }
 
+// A privileged helper must not infer absence for a directory the workload cannot traverse.
+#[cfg(unix)]
+pub(super) fn observed_empty(workspace: &Workspace) -> bool {
+    use std::os::unix::fs::MetadataExt;
+
+    let Ok(root) = std::fs::symlink_metadata(&workspace.root) else {
+        return false;
+    };
+    root.is_dir()
+        && root.uid() == workspace.uid
+        && root.mode() & 0o500 == 0o500
+        && std::fs::read_dir(&workspace.root).is_ok_and(|mut entries| entries.next().is_none())
+}
+
+#[cfg(not(unix))]
+pub(super) fn observed_empty(_: &Workspace) -> bool {
+    false
+}
+
 pub(super) fn prepare() -> Result<(), String> {
     #[cfg(unix)]
     {
@@ -254,6 +273,15 @@ mod tests {
         let gid = unsafe { libc::getegid() };
         let target = root.join("new/workspace");
         prepare_directory(&target, uid, gid, 0o755, true).unwrap();
+        let prepared = Workspace {
+            root: target.clone(),
+            uid,
+            gid,
+        };
+        assert!(super::observed_empty(&prepared));
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o000)).unwrap();
+        assert!(!super::observed_empty(&prepared));
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o755)).unwrap();
         let metadata = fs::metadata(&target).unwrap();
         assert_eq!(
             (metadata.uid(), metadata.gid(), metadata.mode() & 0o777),
@@ -261,6 +289,7 @@ mod tests {
         );
         fs::set_permissions(&target, fs::Permissions::from_mode(0o750)).unwrap();
         fs::write(target.join("from-image"), b"preserved").unwrap();
+        assert!(!super::observed_empty(&prepared));
         prepare_directory(&target, uid, gid, 0o755, true).unwrap();
         assert_eq!(fs::metadata(&target).unwrap().mode() & 0o777, 0o750);
         assert_eq!(fs::read(target.join("from-image")).unwrap(), b"preserved");

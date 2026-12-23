@@ -87,6 +87,13 @@ pub struct SandboxInputInventory {
     pub inputs: Vec<SandboxMaterializedInput>,
 }
 
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PreparedWorkspace {
+    pub inventory: SandboxInputInventory,
+    pub empty_workspace: bool,
+}
+
 impl Default for SandboxInputInventory {
     fn default() -> Self {
         Self {

@@ -382,6 +382,7 @@ pub struct DockerExecutionHostRunner {
     output_consumption: Arc<Mutex<output_consumption::OutputConsumption>>,
     pre_dispatch_loss: Arc<AtomicBool>,
     initial_context_open: Arc<AtomicBool>,
+    initially_empty: bool,
     check_prior_commands: Arc<AtomicBool>,
     deferred_extension_dispatch: Arc<AtomicBool>,
     container_name: String,
@@ -421,10 +422,15 @@ fn decode_workspace_generation(bytes: &[u8]) -> Result<SandboxWorkspaceGeneratio
 fn decode_input_inventory(bytes: &[u8]) -> Result<SandboxInputInventory, String> {
     let inventory: SandboxInputInventory = serde_json::from_slice(bytes)
         .map_err(|error| format!("decode sandbox input inventory failed: {error}"))?;
+    validate_inventory(&inventory)?;
+    Ok(inventory)
+}
+
+fn validate_inventory(inventory: &SandboxInputInventory) -> Result<(), String> {
     if inventory.schema != SANDBOX_INPUT_INVENTORY_SCHEMA {
         return Err("sandbox input inventory schema mismatch".to_string());
     }
-    Ok(inventory)
+    Ok(())
 }
 
 pub struct DockerExecutionHostRequest<'a> {
@@ -804,6 +810,12 @@ impl DockerExecutionHostRunner {
             )),
             pre_dispatch_loss: Arc::new(AtomicBool::new(false)),
             initial_context_open: Arc::new(AtomicBool::new(initial_context_open)),
+            initially_empty: initial_context_open
+                && !reconnect_children
+                && !has_execution_fact
+                && prepared_input_inventory
+                    .as_ref()
+                    .is_some_and(|p| p.empty_workspace),
             check_prior_commands: Arc::new(AtomicBool::new(reconnect_children)),
             deferred_extension_dispatch: Arc::new(AtomicBool::new(false)),
             container_name,
@@ -842,7 +854,7 @@ impl DockerExecutionHostRunner {
             runner.quiesce_existing_execution()?;
         }
         let inventory = match prepared_input_inventory {
-            Some(inventory) => inventory,
+            Some(prepared) => prepared.inventory,
             None => runner.input_inventory()?,
         };
         *runner
@@ -2652,6 +2664,22 @@ impl ExecutionHostRunner for DockerExecutionHostRunner {
                     operation: request.operation,
                 },
             );
+        }
+        // The preparation helper observed an empty directory. Reuse that observation
+        // only before any dispatch, input, restore or first model request.
+        if self.initially_empty
+            && consumer_id.is_none()
+            && request.model_path == "AGENTS.md"
+            && matches!(
+                request.operation,
+                ExecutionFileSystemOperation::ReadFile { .. }
+            )
+            && self.context_observation_revision().is_some()
+        {
+            return Err(ExecutionFileSystemError::new(
+                ExecutionFileSystemErrorKind::NotFound,
+                "file absent from newly prepared workspace",
+            ));
         }
         let mut request = request;
         if let Some(guest_path) = plugin_read_path {
@@ -7512,6 +7540,32 @@ mod tests {
     }
 
     #[test]
+    fn empty_preparation_answers_only_the_undisturbed_initial_instruction_read() {
+        let mut runner = test_docker_execution_host_runner();
+        runner.initially_empty = true;
+        runner.initial_context_open.store(true, Ordering::SeqCst);
+        let read = || {
+            runner.run_file_system_operation(ExecutionFileSystemRequest {
+                operation_id: None,
+                cwd: PathBuf::from(runner.workspace_root()),
+                policy: runner.execution_policy(),
+                model_path: "AGENTS.md".into(),
+                operation: ExecutionFileSystemOperation::ReadFile { max_bytes: 131072 },
+            })
+        };
+        assert_eq!(
+            read().unwrap_err().kind,
+            ExecutionFileSystemErrorKind::NotFound
+        );
+        assert!(runner.context_observation_revision().is_some());
+        runner.close_initial_context();
+        assert_ne!(
+            read().unwrap_err().kind,
+            ExecutionFileSystemErrorKind::NotFound
+        );
+    }
+
+    #[test]
     fn initial_context_revision_closes_before_the_first_model_request() {
         let runner = test_docker_execution_host_runner();
         assert_eq!(runner.context_observation_revision(), None);
@@ -7536,6 +7590,7 @@ mod tests {
             )),
             pre_dispatch_loss: Arc::new(AtomicBool::new(false)),
             initial_context_open: Arc::new(AtomicBool::new(false)),
+            initially_empty: false,
             check_prior_commands: Arc::new(AtomicBool::new(false)),
             deferred_extension_dispatch: Arc::new(AtomicBool::new(false)),
             container_name: "centaeris-agent-run-test".to_string(),
