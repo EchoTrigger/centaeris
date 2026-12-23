@@ -142,23 +142,38 @@ for (const scenario of [{ width: 1280, language: "en", locale: "en-US" }, { widt
       await waitFor(() => evaluate("!!messageActionsFixture.row('cited').querySelector('button[aria-label=\"Guide.docx\"]:enabled')"), "verified answer card");
       assert.deepEqual(await evaluate(() => {
         const row = messageActionsFixture.row("cited");
-        const numbers = [...row.querySelectorAll("sup button")];
+        const links = [...row.querySelectorAll('button[aria-label^="Guide.docx · "]')];
         const cards = row.querySelectorAll('button[aria-label="Guide.docx"]');
-        return { numbers: numbers.map(button => button.textContent), cards: cards.length, raw: row.textContent.includes("[[cite:"),
-          fits: document.documentElement.scrollWidth <= innerWidth && numbers.every(button => {
+        return { links: links.map(button => button.textContent), cards: cards.length, raw: row.textContent.includes("[[cite:"),
+          fits: document.documentElement.scrollWidth <= innerWidth && links.every(button => {
             const box = button.getBoundingClientRect();
             return box.width > 0 && box.left >= 0 && box.right <= innerWidth && box.bottom <= cards[0].getBoundingClientRect().top;
           }) };
-      }), { numbers: ["1", "2", "1"], cards: 1, raw: false, fits: true });
+      }), { links: scenario.language === "en"
+        ? ["Guide · Page 1 · Line 3", "Guide · Page 1 · Line 4", "Line 3"]
+        : ["Guide · 第 1 页 · 第 3 行", "Guide · 第 1 页 · 第 4 行", "第 3 行"], cards: 1, raw: false, fits: true });
+      const layout = await evaluate(() => {
+        const row = messageActionsFixture.row("cited");
+        const link = row.querySelector('button[aria-label^="Guide.docx · "]');
+        const range = document.createRange();
+        range.setStartBefore(row.querySelector("p").firstChild);
+        range.setEndBefore(link);
+        const text = Array.from(range.getClientRects()).filter(rect => rect.width > 0).at(-1);
+        const box = link.getBoundingClientRect();
+        return { inline: box.top < text.bottom && box.bottom > text.top, gap: box.left - text.right,
+          fits: text.right + 6 + box.width <= row.querySelector("p").getBoundingClientRect().right };
+      });
+      assert.equal(layout.inline, layout.fits, "citations follow the text when they fit and wrap when space runs out");
+      if (layout.inline) assert.ok(Math.abs(layout.gap - 6) < 1, "sentence and citation have a small gap");
       await evaluate("document.body.focus()");
       await press("Tab");
       await press("Tab");
-      assert.equal(await evaluate("document.activeElement.textContent === '2' && getComputedStyle(document.activeElement).outlineStyle !== 'none'"), true);
+      assert.equal(await evaluate("document.activeElement.textContent.includes('4') && getComputedStyle(document.activeElement).outlineStyle !== 'none'"), true);
       await press("Enter");
       await press("Tab");
       await press("Tab");
       await press("Enter");
-      assert.deepEqual(await evaluate("messageActionsFixture.opened"), ["second", "first"], "inline numbers and the grouped card open their own locations");
+      assert.deepEqual(await evaluate("messageActionsFixture.opened"), ["second", "first"], "inline links and the grouped card open their own locations");
     });
   } finally {
     await server.close();

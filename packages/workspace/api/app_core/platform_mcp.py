@@ -23,7 +23,7 @@ from .material_delivery import (
     continue_read, replay_response, save_pending_read_response, save_read_response, save_search_response,
 )
 from .material_operations import create_operations, operation_result
-from .material_receipts import authorize_call, persist_receipt
+from .material_receipts import CITABLE_TOOLS, authorize_call, persist_receipt, replay_receipt
 from .platform_mcp_auth import CredentialRejected, authorize_context, verify_credential
 
 
@@ -53,7 +53,14 @@ def execute_tool(context, name, arguments):
     access = authorize_context(context)
     call_id = request_call_id.get()
     call = authorize_call(access, call_id, name, arguments) if call_id is not None or getattr(access, "child", None) else None
-    result = _dispatch_tool(context, access, call_id, call, name, arguments)
+    if name in CITABLE_TOOLS and (result := replay_response(access, call)) is not None:
+        receipt = replay_receipt(access, call)
+        if receipt is not None:
+            if getattr(access, "child", None):
+                authorize_context(context)
+            return receipt
+    else:
+        result = _dispatch_tool(context, access, call_id, call, name, arguments)
     if getattr(access, "child", None):
         authorize_context(context)
     return persist_receipt(access, call, name, result) if call is not None else result
@@ -69,23 +76,21 @@ def _dispatch_tool(context, access, call_id, call, name, arguments):
     if name == "read_material" and arguments.get("delivery") == "execution_file":
         # Only the Host can confirm installation in the execution environment.
         raise KnowledgeError("material_execution_delivery_requires_host", 409)
-    result = replay_response(access, call)
-    if result is None:
-        if name == "search_materials":
-            from .material_library_search import search_library_materials
+    if name == "search_materials":
+        from .material_library_search import search_library_materials
 
-            def refresh():
-                fresh = authorize_context(context)
-                if authorize_call(fresh, call_id, name, arguments).pk != call.pk:
-                    raise KnowledgeError("material_search_refresh_required")
-                return fresh, call.pk
+        def refresh():
+            fresh = authorize_context(context)
+            if authorize_call(fresh, call_id, name, arguments).pk != call.pk:
+                raise KnowledgeError("material_search_refresh_required")
+            return fresh, call.pk
 
-            search = search_library_materials(access, refresh if call is not None else None, **arguments)
-            result = save_search_response(access, call, search)
-        elif name == "read_material":
-            result = _read_material(access, call, arguments)
-        else:
-            raise ValueError("unknown_tool")
+        search = search_library_materials(access, refresh if call is not None else None, **arguments)
+        result = save_search_response(access, call, search)
+    elif name == "read_material":
+        result = _read_material(access, call, arguments)
+    else:
+        raise ValueError("unknown_tool")
     return result
 
 

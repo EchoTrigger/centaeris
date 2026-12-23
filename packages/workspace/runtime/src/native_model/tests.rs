@@ -66,12 +66,368 @@ fn response_loss_uses_the_outer_retry_loop_but_authority_denial_does_not() {
     }
 }
 
+fn fixture_request(
+    session_id: &str,
+    turn_id: &str,
+    session_config: ModelSessionConfig,
+) -> ModelClientRequest {
+    ModelClientRequest {
+        session_id: session_id.to_owned(),
+        turn_id: turn_id.to_owned(),
+        loop_index: 0,
+        provider_prompt_cache_key: None,
+        provider_prompt_cache_retention: None,
+        system_prompt_manifest_json: None,
+        compression_stats_json: None,
+        context_token_estimate: 8,
+        prepared_prompt: PreparedPromptV1::new(
+            None,
+            vec![ModelMessageV1 {
+                message_id: "fixture-message".into(),
+                role: ModelMessageRoleV1::User,
+                content: "Reply with fixture-ok.".into(),
+                tool_calls: Vec::new(),
+                tool_call_id: None,
+                reasoning_content: None,
+            }],
+            Vec::new(),
+            ModelToolChoice::None,
+            64,
+        )
+        .expect("fixture prompt"),
+        session_config,
+    }
+}
+
+#[test]
+fn child_grant_signs_the_job_and_lease_but_never_accepts_a_session_id() {
+    let child = SubagentDispatch::new("job-a", "session-from-store", "lease-a");
+    let mut request = GrantRequest {
+        schema: GRANT_REQUEST_SCHEMA,
+        agent_run_id: "run",
+        authorization_ref: "auth",
+        authorization_digest: "digest",
+        lease_owner: "owner",
+        provider_id: "provider",
+        child: None,
+        proof: String::new(),
+    };
+    request.sign(b"test").unwrap();
+    let parent = serde_json::to_value(&request).unwrap();
+    assert!(parent.get("subagentJobId").is_none());
+    assert!(parent.get("subagentLeaseOwner").is_none());
+    request.child = Some(&child);
+    request.sign(b"test").unwrap();
+    let body = serde_json::to_value(&request).unwrap();
+    assert_eq!(body["subagentJobId"], "job-a");
+    assert_eq!(body["subagentLeaseOwner"], "lease-a");
+    assert!(!body.to_string().contains("session-from-store"));
+    assert_ne!(parent["proof"], body["proof"]);
+    let replacement = SubagentDispatch::new("job-a", "session-from-store", "lease-b");
+    request.child = Some(&replacement);
+    request.sign(b"test").unwrap();
+    assert_ne!(body["proof"], request.proof);
+}
+
+fn completions_grant() -> serde_json::Value {
+    serde_json::json!({
+        "api": "openai-completions", "sessionId": "root", "providerTemplate": "command_code_goat",
+        "schema": GRANT_SCHEMA, "authorityDigest":"digest","apiBase": "https://provider.invalid/v1",
+        "model": "sample", "maxOutputTokens":64, "thinkingMode":"high",
+        "providerTimeoutMs":3000,"bearerToken":"test",
+    })
+}
+
+#[test]
+fn native_grant_requires_a_recognized_protocol_and_explicit_template() {
+    let mut grant = completions_grant();
+    let parsed = serde_json::from_value::<Grant>(grant.clone()).unwrap();
+    assert_eq!(
+        conversation_provider(parsed.provider_template.as_deref()),
+        "command-code-goat.default"
+    );
+    assert_eq!(parsed.api, Protocol::OpenaiCompletions);
+    assert_eq!(conversation_provider(None), "");
+    grant["providerTemplate"] = serde_json::Value::Null;
+    assert!(serde_json::from_value::<Grant>(grant.clone()).is_ok());
+    grant["api"] = "openai-chat".into();
+    assert!(serde_json::from_value::<Grant>(grant.clone()).is_err());
+    grant["api"] = "openai-responses".into();
+    grant.as_object_mut().unwrap().remove("providerTemplate");
+    assert!(serde_json::from_value::<Grant>(grant).is_err());
+}
+
+const PNG: &str =
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+struct CommandReply;
+
+impl JsonHttpTransport for CommandReply {
+    fn execute_json<'a>(&'a self, request: &'a JsonHttpRequest) -> JsonHttpFuture<'a> {
+        Box::pin(async move {
+            let body: serde_json::Value = serde_json::from_str(request.body_json.as_str()).unwrap();
+            assert_eq!(body["model"], "sample");
+            assert_eq!(body["reasoning_effort"], "high");
+            assert_eq!(body["max_tokens"], 64);
+            assert_eq!(
+                body["messages"][0],
+                serde_json::json!({"role":"system","content":"workspace prompt"})
+            );
+            assert_eq!(
+                body["messages"][1]["content"],
+                serde_json::json!([
+                    {"type":"text","text":"before "},
+                    {"type":"image_url","image_url":{"url":format!("data:image/png;base64,{PNG}")}},
+                    {"type":"text","text":" after"},
+                ])
+            );
+            assert_eq!(body["tools"][0]["function"]["name"], "read_material");
+            assert_eq!(body["tool_choice"], "auto");
+            Ok(JsonHttpResponse {
+                status_code:200, headers:Default::default(),timings:None,
+                body_json:serde_json::json!({
+                    "choices":[{"finish_reason":"tool_calls","message":{"content":null,
+                        "tool_calls":[{"type":"function","id":"call_1","function":{"name":"read_material","arguments":"{}"}}]}}],
+                    "usage":{"prompt_tokens":8,"completion_tokens":2,"total_tokens":10},
+                }).to_string()
+            })
+        })
+    }
+}
+
+#[tokio::test]
+async fn hosted_command_preserves_images_effort_system_prompt_and_tool_call() {
+    use centaeris_core::model::prepared_prompt::ModelInputImageV1;
+    use centaeris_core::tool::ModelToolDefinition;
+    let grant = serde_json::from_value::<Grant>(completions_grant()).unwrap();
+    let (registry, config) = grant.model_session("scoped-provider").unwrap();
+    assert_eq!(config.provider_kind, ModelProviderKind::CommandCode);
+    let client = grant
+        .api
+        .client(Arc::new(registry), CommandReply, Arc::new(OnceLock::new()));
+    let mut request = fixture_request("root", "turn", config);
+    let prompt = &mut request.prepared_prompt;
+    prompt.system_prompt = Some("workspace prompt".into());
+    prompt.messages[0].content = "before [image] after".into();
+    prompt.tool_definitions.push(ModelToolDefinition {
+        name: "read_material".into(),
+        description: "Read a material".into(),
+        input_schema: serde_json::json!({"type":"object"}),
+    });
+    prompt.tool_choice = ModelToolChoice::Auto;
+    let image = ModelInputImageV1 {
+        message_id: "fixture-message".into(),
+        content_type: "image/png".into(),
+        placeholder: "[image]".into(),
+        data_base64: PNG.into(),
+    };
+    prompt.set_input_images(vec![image.clone()]).unwrap();
+    let result = client.generate(&request).await.unwrap();
+    let call = &result.generate_result.tool_calls[0];
+    assert_eq!(
+        (&*call.id, &*call.name, &*call.args_json),
+        ("call_1", "read_material", "{}")
+    );
+    request
+        .prepared_prompt
+        .input_images
+        .push(ModelInputImageV1 {
+            placeholder: "image".into(),
+            ..image
+        });
+    let error = client
+        .generate(&request)
+        .await
+        .expect_err("overlapping image spans must not be sent");
+    assert_eq!(error.kind, ModelClientErrorKind::InvalidRequest);
+}
+
+struct ThinkingReply(Protocol, Option<&'static str>);
+
+impl JsonHttpTransport for ThinkingReply {
+    fn execute_json<'a>(&'a self, request: &'a JsonHttpRequest) -> JsonHttpFuture<'a> {
+        Box::pin(async move {
+            let body: serde_json::Value = serde_json::from_str(request.body_json.as_str()).unwrap();
+            let (field, reply) = match self.0 {
+                Protocol::OpenaiCompletions => (
+                    "reasoning_effort",
+                    r#"{"choices":[{"message":{"content":"ok"},"finish_reason":"stop"}]}"#,
+                ),
+                Protocol::OpenaiResponses => ("reasoning", r#"{"output_text":"ok"}"#),
+                Protocol::AnthropicMessages => (
+                    "output_config",
+                    r#"{"content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn"}"#,
+                ),
+            };
+            let expected = self.1.map(|mode| match self.0 {
+                Protocol::OpenaiCompletions => serde_json::json!(mode),
+                Protocol::OpenaiResponses if mode != "none" => {
+                    serde_json::json!({"effort":mode,"summary":"auto"})
+                }
+                _ => serde_json::json!({"effort":mode}),
+            });
+            assert_eq!(body.get(field), expected.as_ref());
+            Ok(JsonHttpResponse {
+                status_code: 200,
+                headers: Default::default(),
+                timings: None,
+                body_json: reply.into(),
+            })
+        })
+    }
+}
+
+#[tokio::test]
+async fn only_sealed_model_modes_bypass_protocol_effort_defaults() {
+    for api in [
+        "openai-responses",
+        "openai-completions",
+        "anthropic-messages",
+    ] {
+        for effort in [
+            None,
+            Some("vendor-high"),
+            Some("Vendor-HIGH"),
+            Some("none"),
+            Some("default"),
+        ] {
+            let mut grant = completions_grant();
+            grant["providerTemplate"] = serde_json::Value::Null;
+            grant["api"] = api.into();
+            grant["thinkingMode"] = serde_json::json!(effort);
+            let grant: Grant = serde_json::from_value(grant).unwrap();
+            let (registry, config) = grant.model_session("workspace-provider").unwrap();
+            let client = grant.api.client(
+                Arc::new(registry),
+                ThinkingReply(grant.api, effort),
+                Arc::new(OnceLock::new()),
+            );
+            let mut request = fixture_request("root", "turn", config);
+            client
+                .generate(&request)
+                .await
+                .expect("authorized mode accepted");
+            request.session_config.thinking_mode = Some("unlisted-effort".into());
+            let error = client
+                .generate(&request)
+                .await
+                .expect_err("mode outside the bound grant");
+            assert_eq!(error.kind, ModelClientErrorKind::InvalidRequest);
+        }
+    }
+}
+
+#[tokio::test]
+async fn anthropic_grant_normalizes_the_messages_path_once() {
+    for (base, target) in [
+        (
+            "https://api.minimax.io/anthropic",
+            "https://api.minimax.io/anthropic/v1/messages",
+        ),
+        (
+            "https://api.minimaxi.com/anthropic/",
+            "https://api.minimaxi.com/anthropic/v1/messages",
+        ),
+        (
+            "https://api.anthropic.com/v1",
+            "https://api.anthropic.com/v1/messages",
+        ),
+        (
+            "https://provider.invalid/v1beta/v1/",
+            "https://provider.invalid/v1beta/v1/messages",
+        ),
+    ] {
+        let mut grant = completions_grant();
+        grant["providerTemplate"] = "minimax".into();
+        grant["api"] = "anthropic-messages".into();
+        grant["apiBase"] = base.into();
+        let grant: Grant = serde_json::from_value(grant).unwrap();
+        let (registry, config) = grant.model_session("workspace-provider").unwrap();
+        assert_eq!(
+            format!(
+                "{}/{}",
+                config.api_base.as_deref().unwrap(),
+                grant.api.path()
+            ),
+            target
+        );
+        let reply = FixtureReply(
+            target,
+            r#"{"content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}"#,
+        );
+        let client = grant
+            .api
+            .client(Arc::new(registry), reply, Arc::new(OnceLock::new()));
+        client
+            .generate(&fixture_request("root", "turn", config))
+            .await
+            .unwrap();
+    }
+}
+
+struct FixtureReply(&'static str, &'static str);
+
+impl JsonHttpTransport for FixtureReply {
+    fn execute_json<'a>(&'a self, request: &'a JsonHttpRequest) -> JsonHttpFuture<'a> {
+        Box::pin(async move {
+            assert_eq!(request.url, self.0);
+            assert_eq!(request.method, "POST");
+            assert_eq!(request.max_retries, 0);
+            Ok(JsonHttpResponse {
+                status_code: 200,
+                headers: Default::default(),
+                body_json: self.1.into(),
+                timings: None,
+            })
+        })
+    }
+}
+
+#[tokio::test]
+async fn completions_and_messages_report_actual_provider_usage() {
+    for (api, url, reply) in [
+        (
+            Protocol::OpenaiCompletions,
+            "https://provider.invalid/v1/chat/completions",
+            r#"{"choices":[{"message":{"content":"fixture-ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":8,"completion_tokens":2,"total_tokens":12}}"#,
+        ),
+        (
+            Protocol::AnthropicMessages,
+            "https://provider.invalid/v1/messages",
+            r#"{"content":[{"type":"text","text":"fixture-ok"}],"stop_reason":"end_turn","usage":{"input_tokens":8,"output_tokens":2}}"#,
+        ),
+    ] {
+        let mut registry = ModelProviderRegistry::new();
+        let mut provider = registry.get(api.adapter()).unwrap().clone();
+        provider.auth = AuthSpec::None;
+        provider.default_max_retries = Some(0);
+        let config = ModelSessionConfig {
+            provider_id: provider.provider_key.clone(),
+            provider_kind: provider.provider_kind.clone(),
+            api_base: Some("https://provider.invalid/v1".into()),
+            model: "sample".into(),
+            max_output_tokens: Some(64),
+            max_retries: 0,
+            ..Default::default()
+        };
+        registry.insert_user_defined(provider);
+        let output = Arc::new(OnceLock::new());
+        let client = api.client(Arc::new(registry), FixtureReply(url, reply), output.clone());
+        let response = client
+            .generate(&fixture_request("session", "turn", config))
+            .await
+            .unwrap();
+        let log = AttemptOutcome::success(&response, output.get().copied()).expect("usage receipt");
+        assert_eq!(log.input, Some(8));
+        assert_eq!(log.output, Some(2));
+        assert_eq!(response.generate_result.content, "fixture-ok");
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Seed {
     start: AgentRunStart,
     lease_owner: String,
-    provider_id: String,
 }
 
 #[derive(Debug, PartialEq, Deserialize)]
@@ -112,13 +468,17 @@ async fn hosted_responses_fixture() {
         .start
         .validate(key.as_bytes())
         .expect("verify signed fixture start");
-    let gateway = NativeModelGateway {
-        provider_id: seed.provider_id,
-        http: http.clone(),
-    };
+    let gateway = NativeModelGateway { http: http.clone() };
     let authorize = || async {
         gateway
-            .authorize(&api_url, &token, &start, &seed.lease_owner, store.clone())
+            .authorize(
+                &api_url,
+                &token,
+                &start,
+                &seed.lease_owner,
+                store.clone(),
+                None,
+            )
             .await
             .expect("Django issues native grant")
             .expect("fixture provider selected for native route")
@@ -138,35 +498,14 @@ async fn hosted_responses_fixture() {
     };
     let client = make_client(authorize().await);
     let session_id = &start.authorization.session_id;
-    let request = ModelClientRequest {
-        session_id: session_id.clone(),
-        turn_id: start.turn_id.clone(),
-        loop_index: 0,
-        provider_prompt_cache_key: None,
-        provider_prompt_cache_retention: None,
-        system_prompt_manifest_json: None,
-        compression_stats_json: None,
-        context_token_estimate: 8,
-        prepared_prompt: PreparedPromptV1::new(
-            None,
-            vec![ModelMessageV1 {
-                message_id: "fixture-message".into(),
-                role: ModelMessageRoleV1::User,
-                content: "Reply with fixture-ok.".into(),
-                tool_calls: Vec::new(),
-                tool_call_id: None,
-                reasoning_content: None,
-            }],
-            Vec::new(),
-            ModelToolChoice::None,
-            64,
-        )
-        .expect("fixture prompt"),
-        session_config: client
+    let request = fixture_request(
+        session_id,
+        &start.turn_id,
+        client
             .get_session_config(session_id)
             .expect("read native session model configuration")
             .expect("native model configuration"),
-    };
+    );
     let mut events = Vec::new();
     let result = client
         .generate_stream(&request, &mut |event| events.push(event))

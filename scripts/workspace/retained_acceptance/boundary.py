@@ -46,8 +46,8 @@ def command_for(config,index):
 def next_boundary_call(request,marker):
     config=parse_marker(marker)
     messages=request['messages']
-    if not any('Keep all acceptance commands bounded.' in str(message.get('content','')) for message in messages):
-        raise ValueError('boundary model request lacks actual AGENTS.md instructions')
+    if any('# AGENTS.md instructions for ' in str(message.get('content','')) for message in messages):
+        raise ValueError('boundary request includes automatic AGENTS.md instructions')
     last_user=max(i for i,m in enumerate(messages) if m.get('role')=='user')
     replies=[m for m in messages[last_user+1:] if m.get('role')=='tool']
     index=0

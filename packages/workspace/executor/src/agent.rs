@@ -65,7 +65,12 @@ pub fn run_prepare_workspace_once() -> Result<(), String> {
 
 pub fn run_prepare_workspace_with_input_inventory_once() -> Result<(), String> {
     run_prepare_workspace_once()?;
-    write_input_inventory(&load_inventory()?)
+    let prepared = crate::protocol::PreparedWorkspace {
+        inventory: load_inventory()?,
+        empty_workspace: workspace::observed_empty(workspace::context()?),
+    };
+    serde_json::to_writer(std::io::stdout(), &prepared)
+        .map_err(|error| format!("encode workspace preparation failed: {error}"))
 }
 
 #[derive(Debug, serde::Serialize, serde::Deserialize, PartialEq, Eq)]

@@ -1,4 +1,5 @@
 mod capacity_wake_tests;
+mod prewarm_tests;
 use std::sync::{Arc, Mutex};
 
 use centaeris_core::execution::ResidentResourceUsage;

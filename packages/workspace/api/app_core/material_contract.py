@@ -23,7 +23,7 @@ class KnowledgeError(RuntimeError):
 @dataclass(frozen=True)
 class BoundInput:
     resolved: dict
-    content_source: "ContentSource"
+    content_source: "ContentSource | None"
     owner: object
     input_identity: dict
     representation_id: str

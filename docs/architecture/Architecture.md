@@ -119,8 +119,9 @@ Core puts the fixed Harness first, followed by the default Agent Prompt or its
 configured replacement. It appends any Host Instructions. The model receives
 tool descriptions and schemas from the contracts registered for that request.
 
-Core reads `AGENTS.md` through the active execution host and adds it as project
-context. The skill catalog lists skills that the request can load through the
+The CLI and TUI load project instructions from `AGENTS.md` through Core.
+Workspace skips automatic loading. An explicit file read still follows the
+workspace permissions. The skill catalog lists skills that the request can load through the
 built-in `read` tool. Both enter the conversation as user-role context before the
 input that anchors the request. Runtime supplies the working directory and shell
 facts. With Host Instructions configured, Core includes those facts in the

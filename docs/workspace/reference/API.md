@@ -617,7 +617,10 @@ for identity, authorization and migration boundaries.
 ## Model input images
 
 Internal model requests consume Core's `prepared_prompt.v1`.
-The authenticated `/internal/model-runs` JSON body is limited to
+Hosted Agent requests use a sealed model grant. Runtime sends the prompt and
+images to the authorized provider. The authenticated `/internal/model-runs`
+endpoint rejects provider-backed execution with HTTP 409
+`native_model_required`. Its fixture request body is limited to
 128 MiB (134,217,728 bytes), including base64 and history text; oversized bodies
 return HTTP 413 with `model_run_request_too_large` before JSON parsing or provider
 execution. This does not change Django's limits for other API endpoints.
@@ -793,7 +796,7 @@ summaries have exactly `citationId`, `inputRef`, `displayName`,
 Preview authorization is checked on every access.
 
 `GET /api/sessions/{sessionId}/agent-runs/{agentRunId}/citations` returns a no-store
-snapshot with exactly `schema: "workspace.citations.v2"`, `sessionId`, `agentRunId`,
+snapshot with exactly `schema: "workspace.citations.v3"`, `sessionId`, `agentRunId`,
 `throughSequence`, `citations`, and `answer`. It requires the run owner and current workspace
 membership; unknown query parameters fail. The snapshot rebuilds verified
 projections from committed events through a captured sequence, under the run
@@ -828,9 +831,24 @@ body of a shared TXT or Markdown file, the detail locator gives the one-based
 `startLine` and `endLine` in the original file, and preview returns that file.
 The stored evidence locator still refers to the indexed representation.
 Unavailable citations fail locally; refresh failures have an explicit retry.
-The browser displays numbered links only for markers in the matching answer.
-It groups selected passages by file version below the answer. A marker identifies
-the passage the model selected. Workspace does not verify the claim itself.
+Each citation summary includes `passage`. A verified sentence provides
+`startLine`, `endLine`, `pageStart` and `pageEnd`. Line numbers refer to the
+canonical text. Both page numbers are null when page data is unavailable.
+File-level and historical summaries have `passage: null`. The browser links
+each claim to the selected text and groups attachments by file version.
+Workspace verifies the cited text and leaves interpretation to the reader.
+
+`GET /api/citations/{citationId}/passage` requires the preview permission
+`artifacts:read` and checks the current grant and captured revision. It returns
+a no-store response containing `citationId` and consecutive `lines`. Each line
+provides its one-based `number`, `text`, `highlightStart` and `highlightEnd`.
+Offsets count UTF-16 code units in the returned line and exclude the end.
+Both offsets are null for context. Each side includes at most 12 additional
+lines and 8 KiB of context. The server checks the canonical revision and
+verifies every 64 KiB block covering the window, the selected bytes and the
+recorded line range. It does not read the rest of the file. Unknown query parameters return 400.
+Missing or inaccessible evidence returns 404. Stale versions and inconsistent
+passage boundaries return 409. File previews keep their original route.
 
 Internal REST calls require `X-Internal-Token`; there is no anonymous fallback.
 The first-party MCP transport `/internal/mcp` is an exception: it accepts only a

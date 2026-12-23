@@ -1,6 +1,7 @@
 use super::*;
 use crate::task_service::linux::{launcher::OciTarget, HelperBinary, NativeManager};
 pub(crate) mod commands;
+mod docker_engine;
 pub(crate) mod helpers;
 mod idle_pause;
 pub(crate) mod probe;
@@ -188,6 +189,7 @@ fn command_bytes_with_budget(
         if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
             return Err("host_command_failed".into());
         }
+        let exit = child.exit_notification();
         let mut bytes = Vec::new();
         let mut status = None;
         let mut eof = false;
@@ -226,7 +228,30 @@ fn command_bytes_with_budget(
                     };
                 }
             }
-            thread::sleep(Duration::from_millis(5));
+            // Wake immediately on OCI output or exit. Keep the bounded peer
+            // cancellation check even if pidfd_open is unavailable.
+            let mut events = [
+                libc::pollfd {
+                    fd: if eof { -1 } else { fd },
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+                libc::pollfd {
+                    fd: if status.is_some() {
+                        -1
+                    } else {
+                        exit.as_ref().map_or(-1, AsRawFd::as_raw_fd)
+                    },
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+            ];
+            // SAFETY: poll borrows the initialized array and its live descriptors for this call.
+            if unsafe { libc::poll(events.as_mut_ptr(), events.len() as libc::nfds_t, 5) } < 0
+                && std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted
+            {
+                return Err("host_command_failed".into());
+            }
         }
     })();
     if result.is_err() {
@@ -249,36 +274,8 @@ enum AttestationPower {
     Running,
     Live,
 }
-fn attest(
-    config: &HostSupervisorConfig,
-    target: &HostLaunchTarget,
-) -> Result<Registration, String> {
-    attest_with_power(config, target, AttestationPower::Running)
-}
-fn attest_observation(
-    config: &HostSupervisorConfig,
-    target: &HostLaunchTarget,
-    budget: &probe::ProbeBudget<'_>,
-) -> Result<Registration, String> {
-    attest_power_with_budget(config, target, AttestationPower::Live, Some(budget))
-        .map(|(registration, _)| registration)
-}
-fn attest_with_power(
-    config: &HostSupervisorConfig,
-    target: &HostLaunchTarget,
-    power: AttestationPower,
-) -> Result<Registration, String> {
-    attest_power(config, target, power).map(|(registration, _)| registration)
-}
 fn attest_power(
-    config: &HostSupervisorConfig,
-    target: &HostLaunchTarget,
-    power: AttestationPower,
-) -> Result<(Registration, bool), String> {
-    attest_power_with_budget(config, target, power, None)
-}
-fn attest_power_with_budget(
-    config: &HostSupervisorConfig,
+    host: &Host,
     target: &HostLaunchTarget,
     power: AttestationPower,
     budget: Option<&probe::ProbeBudget<'_>>,
@@ -287,25 +284,20 @@ fn attest_power_with_budget(
         budget.check()?;
     }
     target.validate()?;
-    let endpoint = format!("unix://{}", config.docker_socket);
-    let values = command_json_with_budget(
-        &config.docker_path,
-        &[
-            "--host",
-            &endpoint,
-            "inspect",
-            "--type",
-            "container",
-            &target.container_id,
-        ],
-        budget,
-    )?;
-    let value = values
-        .as_array()
-        .filter(|v| v.len() == 1)
-        .and_then(|v| v.first())
-        .ok_or("host_target_unknown")?;
-    let labels = &value["Config"]["Labels"];
+    let config = &host.config;
+    let value = &host.engine.inspect(&target.container_id, budget)?;
+    let physical = &value["Config"]["Labels"];
+    let claimed;
+    let labels = match physical.get("centaeris.prewarm") {
+        None => physical,
+        Some(marker) if marker == "1" => {
+            let name = crate::prewarm::claim_name(&target.container_id)?;
+            let volume = host.engine.volume(&name, budget)?;
+            claimed = crate::prewarm::verified_labels(value, &volume)?;
+            &claimed
+        }
+        _ => return Err("host_target_identity_rejected".into()),
+    };
     if value["Id"] != target.container_id
         || value["Image"] != target.image_digest
         || value["State"]["Running"] != true
@@ -465,6 +457,7 @@ fn attest_power_with_budget(
 }
 
 struct Host {
+    engine: docker_engine::Engine,
     config: HostSupervisorConfig,
     managers: Mutex<BTreeMap<String, (Registration, Arc<NativeManager>)>>,
     _lease: File,
@@ -489,17 +482,7 @@ impl Host {
         if self.retirement.blocks(&target.environment_instance_id)? {
             return Err("host_retirement_pending".into());
         }
-        let actual = if let Some(budget) = budget {
-            attest_power_with_budget(
-                &self.config,
-                target,
-                AttestationPower::Running,
-                Some(budget),
-            )?
-            .0
-        } else {
-            attest(&self.config, target)?
-        };
+        let actual = attest_power(self, target, AttestationPower::Running, budget)?.0;
         let mut managers = if let Some(budget) = budget {
             budget.lock(&self.managers)?
         } else {
@@ -615,8 +598,8 @@ impl Host {
             if self.retirement.blocks(id)? {
                 return Err("host_retirement_pending".into());
             }
-            let actual = attest_power_with_budget(
-                &self.config,
+            let actual = attest_power(
+                self,
                 &expected.target,
                 AttestationPower::Running,
                 Some(budget),
@@ -680,7 +663,7 @@ impl Host {
                 device,
                 inode,
             } => {
-                workspace_project::validate_volume(&self.config, &volume, device, inode, budget)?;
+                workspace_project::validate_volume(&self.engine, &volume, device, inode, budget)?;
                 Ok(HostSupervisorResult::WorkspaceVolumeValidated)
             }
             HostSupervisorRequest::ObserveResources {
@@ -688,7 +671,7 @@ impl Host {
                 targets,
             } => Ok(HostSupervisorResult::ResourceObservation {
                 observation: Box::new(resource_sampler::observe(
-                    &self.config,
+                    self,
                     &expected_host_id,
                     &targets,
                     budget,
@@ -773,6 +756,7 @@ pub fn serve(config_path: &Path) -> Result<(), String> {
         .transpose()?
         .map(Arc::new);
     let host = Arc::new(Host {
+        engine: docker_engine::Engine::new(&config.docker_socket)?,
         retirement: retirement::RetirementStore::new(&config),
         config,
         managers: Mutex::new(BTreeMap::new()),
@@ -911,35 +895,57 @@ fn exchange(host: &Arc<Host>, mut stream: UnixStream, accepted_at: Instant) -> R
             response_started = writer.written > 0;
             result?;
             Ok(None)
-        } else if let HostSupervisorRequest::HelperOutput { helper, task_id } = envelope.request {
+        } else if let HostSupervisorRequest::HelperOutput {
+            helper,
+            task_id,
+            defer_watcher,
+        } = envelope.request
+        {
             let manager = host.existing(&helper.fence.environment_instance_id)?;
             let mut output = manager.helper_output(&helper, &task_id)?;
-            if matches!(
+            let prepared = matches!(
                 helper.kind,
                 TrustedHelperKind::PrepareWorkspace
                     | TrustedHelperKind::PrepareWorkspaceWithInputInventory
-            ) && output.task.exit_code == Some(0)
-            {
-                if let Err(reason) = manager.ensure_workspace_watcher() {
-                    eprintln!("workspace generation watcher startup failed: {reason}");
+            ) && output.task.exit_code == Some(0);
+            // The controller knows the allocation and restore plan. Only the
+            // attested preparation helper knows what is actually on disk.
+            let early_reply = prepared
+                && defer_watcher
+                && output.stderr.metadata().is_ok_and(|m| m.len() == 0)
+                && helpers::confirmed_empty_workspace(&mut output.stdout);
+            let reply = || {
+                if !early_reply {
+                    stream
+                        .set_write_timeout(Some(Duration::from_secs(30)))
+                        .map_err(|_| "host_socket_failed")?;
                 }
-            }
-            stream
-                .set_write_timeout(Some(Duration::from_secs(30)))
-                .map_err(|_| "host_socket_failed")?;
-            let mut writer = TrackedWriter {
-                stream: &mut stream,
-                written: 0,
+                let mut writer = TrackedWriter {
+                    stream: &mut stream,
+                    written: 0,
+                };
+                let result = helpers::send_completed(
+                    &mut writer,
+                    output.task,
+                    &mut output.stdout,
+                    &mut output.stderr,
+                    helper.kind,
+                    early_reply,
+                );
+                response_started = writer.written > 0;
+                result
             };
-            let result = helpers::send_completed(
-                &mut writer,
-                output.task,
-                &mut output.stdout,
-                &mut output.stderr,
-                helper.kind,
-            );
-            response_started = writer.written > 0;
-            result?;
+            if prepared {
+                let started = std::time::Instant::now();
+                let result = manager.reply_to_preparation(&helper.fence, early_reply, reply);
+                if defer_watcher {
+                    eprintln!("workspace_watcher instance={} early_reply={early_reply} elapsed_ms={} ok={}",
+                        helper.fence.environment_instance_id,started.elapsed().as_millis(),result.is_ok());
+                }
+                result?;
+            } else {
+                reply()?;
+            }
             Ok(None)
         } else {
             host.handle(envelope, &budget).map(Some)

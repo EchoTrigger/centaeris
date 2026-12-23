@@ -162,7 +162,8 @@ impl TypedModelRequest {
     pub fn decode_response(&self, body: &str) -> Result<TypedModelResponse, TypedModelError> {
         self.validate()?;
         let response: TypedModelResponse =
-            serde_json::from_str(body).map_err(|e| invalid(e.to_string()))?;
+            serde_json::from_value(crate::strict_json::parse(body).map_err(invalid)?)
+                .map_err(|e| invalid(e.to_string()))?;
         if response.model != self.model || response.answers.len() != self.questions.len() {
             return Err(invalid(
                 "response model or answer set does not match request",
@@ -231,6 +232,8 @@ mod tests {
             request.decode_response(&body.to_string()).unwrap().usage,
             Some(json!({"input_tokens":7}))
         );
+        let duplicate = r#"{"model":"jev","answers":{"relation":{"type":"choice","choice":"withinTask"},"support":{"type":"noul","noul":0.1},"support":{"type":"noul","noul":0.7}}}"#;
+        assert!(request.decode_response(duplicate).is_err());
         for bad in [
             json!({"model":"jev","answers":{"relation":{"type":"choice","choice":"invented"},"support":{"type":"noul","noul":0.8}}}),
             json!({"model":"jev","answers":{"relation":{"type":"choice","choice":"withinTask"},"support":{"type":"noul","noul":1.1}}}),

@@ -6,6 +6,9 @@ use centaeris_core::execution::{
     ENVIRONMENT_TASK_SCHEMA,
 };
 
+use crate::environment_supervisor::RegisteredTarget;
+use hosted_execution::host_supervisor::HostLaunchTarget;
+
 mod busy_retry;
 
 pub(super) fn signing_key() -> Result<String, String> {
@@ -69,57 +72,86 @@ pub(super) fn relay(
     id: &str,
     request: EnvironmentTaskRequest,
 ) -> Result<EnvironmentTaskResult, String> {
+    crate::environment_supervisor::task(
+        verified_target(expected, id)?,
+        EnvironmentTaskEnvelope {
+            schema: ENVIRONMENT_TASK_SCHEMA.into(),
+            request,
+        },
+    )
+}
+
+fn verified_target(
+    expected: &ContainerExpectation<'_>,
+    id: &str,
+) -> Result<HostLaunchTarget, String> {
     let facts = inspect_container(id)?.ok_or("retained container missing")?;
     if facts.id != id || !facts.matches(expected) {
         return Err("retained physical identity rejected".into());
     }
-    let envelope = EnvironmentTaskEnvelope {
-        schema: ENVIRONMENT_TASK_SCHEMA.into(),
-        request,
-    };
-    crate::environment_supervisor::task(
-        hosted_execution::host_supervisor::HostLaunchTarget {
-            environment_instance_id: expected.instance_id.into(),
-            container_id: id.into(),
-            environment_id: expected.environment_id.into(),
-            profile_digest: expected
-                .profile_digest
-                .ok_or("environment profile digest missing")?
-                .into(),
-            image_digest: expected.image_digest.into(),
-        },
-        envelope,
-    )
+    Ok(HostLaunchTarget {
+        environment_instance_id: expected.instance_id.into(),
+        container_id: id.into(),
+        environment_id: expected.environment_id.into(),
+        profile_digest: expected
+            .profile_digest
+            .ok_or("environment profile digest missing")?
+            .into(),
+        image_digest: expected.image_digest.into(),
+    })
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum WorkspacePreparation {
+    Standard,
+    WithInventory,
+    FreshPerRun,
+}
+
+impl WorkspacePreparation {
+    pub(super) fn for_run(
+        mode: &str,
+        has_execution_fact: bool,
+        reconnect_children: bool,
+        without_restore_inputs: bool,
+    ) -> Self {
+        if reconnect_children {
+            Self::WithInventory
+        } else if mode != "perRun" || has_execution_fact {
+            Self::Standard
+        } else if without_restore_inputs {
+            Self::FreshPerRun
+        } else {
+            Self::WithInventory
+        }
+    }
+
+    pub(super) fn for_allocation(self, reused: bool, has_plugin_mounts: bool) -> Self {
+        if self == Self::FreshPerRun && (reused || has_plugin_mounts) {
+            Self::WithInventory
+        } else {
+            self
+        }
+    }
+
+    pub(super) fn reads_inventory(self) -> bool {
+        self != Self::Standard
+    }
+}
+
 pub(super) fn takeover(
     expected: &ContainerExpectation<'_>,
     id: &str,
     fence: &EnvironmentTaskFence,
-    read_input_inventory: bool,
+    preparation: WorkspacePreparation,
     before_workspace: impl FnOnce() -> Result<(), String>,
-) -> Result<Option<SandboxInputInventory>, String> {
-    crate::observations::timed("controllerTakeover", || {
-        let result = relay(
-            expected,
-            id,
-            EnvironmentTaskRequest::Takeover {
-                environment_instance_id: fence.environment_instance_id.clone(),
-                controller_owner: fence.controller_owner.clone(),
-                controller_epoch: fence.controller_epoch,
-                controller_purpose: fence.controller_purpose.clone(),
-            },
-        )?;
-        if !matches!(result, EnvironmentTaskResult::TakenOver { fence: ref actual } if actual == fence)
-        {
-            return Err("retained takeover acknowledgement mismatch".into());
-        }
-        Ok(())
+) -> Result<Option<hosted_execution::protocol::PreparedWorkspace>, String> {
+    let target = crate::observations::timed("controllerTakeover", || {
+        crate::environment_supervisor::takeover(verified_target(expected, id)?, fence)
     })?;
     // Takeover has completed; the caller still holds the original authority pin.
     before_workspace()?;
-    use hosted_execution::host_supervisor::{
-        HostHelperRequest, HostLaunchTarget, TrustedHelperKind,
-    };
+    use hosted_execution::host_supervisor::{HostHelperRequest, TrustedHelperKind};
     let scope = match &fence.controller_owner {
         EnvironmentTaskOwner::AgentRun { run_id } => {
             centaeris_core::execution::EnvironmentTaskScope::Run {
@@ -132,7 +164,7 @@ pub(super) fn takeover(
             }
         }
     };
-    let kind = if read_input_inventory {
+    let kind = if preparation.reads_inventory() {
         TrustedHelperKind::PrepareWorkspaceWithInputInventory
     } else {
         TrustedHelperKind::PrepareWorkspace
@@ -145,30 +177,25 @@ pub(super) fn takeover(
         input_digest: format!("sha256:{:x}", Sha256::digest([])),
         input_length: 0,
     };
-    let target = HostLaunchTarget {
-        environment_instance_id: expected.instance_id.into(),
-        container_id: id.into(),
-        environment_id: expected.environment_id.into(),
-        profile_digest: expected
-            .profile_digest
-            .ok_or("environment_profile_required")?
-            .into(),
-        image_digest: expected.image_digest.into(),
-    };
     crate::observations::timed("workspacePreparation", || {
         let mut error = "environment_workspace_preparation_unknown".to_owned();
         for _ in 0..2 {
             let mut output = Vec::new();
-            match crate::environment_supervisor::helper(
+            match crate::environment_supervisor::registered_helper(
                 &target,
                 request.clone(),
                 &mut std::io::empty(),
                 &mut output,
                 &mut Vec::new(),
+                preparation == WorkspacePreparation::FreshPerRun,
             ) {
                 Ok(task) if task.exit_code == Some(0) => {
-                    return if read_input_inventory {
-                        decode_input_inventory(&output).map(Some)
+                    return if preparation.reads_inventory() {
+                        let prepared: hosted_execution::protocol::PreparedWorkspace =
+                            serde_json::from_slice(&output)
+                                .map_err(|_| "invalid workspace preparation response")?;
+                        validate_inventory(&prepared.inventory)?;
+                        Ok(Some(prepared))
                     } else {
                         Ok(None)
                     };
@@ -182,8 +209,14 @@ pub(super) fn takeover(
 }
 
 impl DockerExecutionHostRunner {
-    pub(crate) fn is_hot_reuse(&self) -> bool {
-        self.retained_allocation.as_ref().is_some_and(|a| a.reused)
+    pub(crate) fn can_reuse_workspace(&self, has_started_fact: bool) -> bool {
+        // A retry can find its own resident container before its first
+        // workspace restore has been admitted.
+        self.retained_allocation.as_ref().is_some_and(|a| {
+            a.reused
+                && (has_started_fact
+                    || a.allocation_agent_run_id.as_deref() != Some(self.agent_run_id.as_str()))
+        })
     }
     pub(crate) fn environment_task_fence(&self) -> Result<EnvironmentTaskFence, String> {
         fence(
@@ -291,7 +324,7 @@ impl DockerExecutionHostRunner {
         &self,
         request: &hosted_execution::host_supervisor::HostHelperRequest,
         input: &mut (impl Read + Seek + Send),
-    ) -> Result<EnvironmentTaskSnapshot, String> {
+    ) -> Result<(RegisteredTarget, EnvironmentTaskSnapshot), String> {
         let mut attempt = || {
             input
                 .rewind()
@@ -334,7 +367,7 @@ impl DockerExecutionHostRunner {
     fn finish_helper_current(
         &self,
         request: &hosted_execution::host_supervisor::HostHelperRequest,
-        mut task: EnvironmentTaskSnapshot,
+        (registered, mut task): (RegisteredTarget, EnvironmentTaskSnapshot),
     ) -> Result<crate::environment_supervisor::HelperOutput, String> {
         let started = Instant::now();
         loop {
@@ -360,12 +393,14 @@ impl DockerExecutionHostRunner {
                 return Err("environment_helper_outcome_unknown".into());
             }
             thread::sleep(Duration::from_millis(10));
-            let response = self.environment_task_rpc(EnvironmentTaskRequest::Query {
-                fence: request.fence.clone(),
-                task_id: task.task_id.clone(),
-                cursor: 0,
-                max_bytes: centaeris_core::execution::ENVIRONMENT_TASK_READ_BYTES as u32,
-            });
+            if request.fence != self.environment_task_fence()? {
+                return Err("retained task fence mismatch".into());
+            }
+            let response = busy_retry::call(
+                &task,
+                |task| self.with_supervisor_target(|target| registered.poll(target, request, task)),
+                thread::sleep,
+            );
             let response = match response {
                 Ok(response) => response,
                 // Only this Query was rejected. Keep observing the same helper
@@ -373,26 +408,19 @@ impl DockerExecutionHostRunner {
                 Err(error) if error == "environment_host_busy" => continue,
                 Err(error) => return Err(error),
             };
-            let EnvironmentTaskResult::Task { task: current, .. } = response else {
-                return Err("environment_helper_outcome_unknown".into());
-            };
-            if current.task_id != task.task_id
-                || current.scope != request.scope
-                || current.operation_id != request.operation_id
-            {
-                return Err("environment_helper_outcome_unknown".into());
-            }
-            task = current;
+            task = response;
         }
         // Authorize the bounded response header, then release DB pins before raw I/O.
         busy_retry::call(
             &task.task_id,
             |task_id| {
                 self.with_supervisor_target(|target| {
+                    registered.require_target(target)?;
                     crate::environment_supervisor::prepare_helper_output(
                         target,
                         request.clone(),
                         task_id,
+                        false,
                     )
                 })
             },
@@ -630,5 +658,23 @@ impl Write for BoundedDiagnosticWriter {
     }
     fn flush(&mut self) -> std::io::Result<()> {
         Ok(())
+    }
+}
+
+#[test]
+fn watcher_overlap_requires_fresh_per_run_without_restore_or_other_writers() {
+    use WorkspacePreparation::*;
+    for (mode, execution, reconnect, no_restore, expected) in [
+        ("perRun", false, false, true, FreshPerRun),
+        ("perRun", false, false, false, WithInventory),
+        ("perRun", true, false, true, Standard),
+        ("perRun", false, true, true, WithInventory),
+        ("perRun", true, true, true, WithInventory),
+        ("perSession", false, false, true, Standard),
+    ] {
+        let plan = WorkspacePreparation::for_run(mode, execution, reconnect, no_restore);
+        assert_eq!(plan.for_allocation(false, false), expected);
+        assert_ne!(plan.for_allocation(true, false), FreshPerRun);
+        assert_ne!(plan.for_allocation(false, true), FreshPerRun);
     }
 }

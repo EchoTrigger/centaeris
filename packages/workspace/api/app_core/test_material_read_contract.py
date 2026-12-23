@@ -38,13 +38,17 @@ class MaterialReadContractTests(SimpleTestCase):
             canonicalTextSha256=material_contract.sha256_bytes(encoded),
             representationId=self.bound.representation_id,
             processingSpecification_id="sha256:" + "c" * 64,
-            manifest={"pages": [{
-                "canonicalStartByte": 0,
-                "canonicalEndByte": len(encoded),
-                "pageText": {"page": 2, "route": "ppOcrV6Small"},
-            }]},
+            canonicalIndex=SimpleNamespace(
+                pages=[[0, len(encoded), 2, "ppOcrV6Small", 1, encoded.count(b"\n") + 1]],
+                canonicalSizeBytes=len(encoded),
+                canonicalSha256=material_contract.sha256_bytes(encoded), blockFirstLines=[0],
+                lineCount=encoded.count(b"\n") + int(not encoded.endswith(b"\n")),
+            ),
         )
-        with patch.object(materials, "read_stored", return_value=encoded):
+        if not content:
+            with patch.object(materials, "read_line_window", return_value=("", 0, 0, False)):
+                return materials._read_representation(self.bound, representation, offset, limit)
+        with patch("app_core.material_windows.read_verified_blocks", return_value=(encoded, 0, 0)):
             return materials._read_representation(self.bound, representation, offset, limit)
 
     def test_utf8_page_evidence_has_exact_byte_identity_and_continuation(self):
@@ -110,7 +114,7 @@ class MaterialReadContractTests(SimpleTestCase):
             self.read("one", offset=2)
 
     def test_storage_integrity_failure_is_not_returned_as_evidence(self):
-        with patch.object(materials, "read_stored", side_effect=materials.KnowledgeError("knowledge_storage_integrity_mismatch")):
+        with patch.object(materials, "read_line_window", side_effect=materials.KnowledgeError("knowledge_storage_integrity_mismatch")):
             representation = SimpleNamespace(
                 canonicalTextKey="private/canonical.md",
                 canonicalTextSizeBytes=1,

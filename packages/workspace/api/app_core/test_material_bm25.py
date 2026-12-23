@@ -29,6 +29,22 @@ class MaterialBM25Tests(TestCase):
     def rankings(self, **kwargs):
         return [(hit["ownerRef"], hit["score"]) for hit in self.search(**kwargs)["hits"]]
 
+    def test_combined_scope_includes_only_authorized_indexed_owners(self):
+        materials = self.materials
+        materials.run = materials.shared_run(materials.source, personal=True)
+        shared_owner = self.add_file("shared.txt", "ledger")
+        note = materials.new_note("My note", "ledger")
+        other = materials.new_note("Another user", "ledger", owner=materials.other)
+        for owner in (note, other):
+            materials.index(owner, "ledger")
+        materials.new_note("Unindexed", "ledger")
+        combined = self.search(query="ledger")
+        self.assertCountEqual([hit["ownerRef"] for hit in combined["hits"]], [note.pk, shared_owner.pk])
+        library = self.search(query="ledger", scope="library")
+        self.assertEqual([hit["ownerRef"] for hit in library["hits"]], [note.pk])
+        materials.grant.delete()
+        self.assertEqual([hit["ownerRef"] for hit in self.search(query="ledger")["hits"]], [note.pk])
+
     def test_rare_term_outside_lexical_window_and_recent_order(self):
         rare = self.add_file("rare.txt", "quartz")
         for number in range(18):

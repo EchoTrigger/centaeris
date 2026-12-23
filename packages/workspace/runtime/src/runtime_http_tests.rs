@@ -366,7 +366,7 @@ fn runtime_http_router_contract() {
                 )
             })
             .collect();
-        assert_eq!(routes.len(), 31);
+        assert_eq!(routes.len(), 33);
         for (method, path) in routes {
             let jobs =
                 path.starts_with("/internal/jobs") || path.starts_with("/internal/job-outbox");
@@ -385,7 +385,9 @@ fn runtime_http_router_contract() {
                 }
                 let (status, record) =
                     router_request(&router, request.body(Body::from("{")).unwrap()).await;
-                let expected = if mode == "missing" || (jobs && mode == "empty") {
+                let expected = if mode == "missing"
+                    || ((jobs || path.starts_with("/internal/material-rerank")) && mode == "empty")
+                {
                     500
                 } else if token
                     != Some(if mode == "empty" {

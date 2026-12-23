@@ -1,12 +1,14 @@
 from io import StringIO
 import json
+import re
 from uuid import uuid4
 from unittest.mock import patch
 
 from asgiref.sync import async_to_sync
 from django.core.management import call_command
-from django.db import transaction
+from django.db import connection, transaction
 from django.test import TestCase, override_settings
+from django.test.utils import CaptureQueriesContext
 
 from . import platform_mcp
 from .agent_run_authorization_factory import create_agent_run_authorization
@@ -14,10 +16,11 @@ from .assets import captured_input_fields, store_bytes, tombstone_stored_object
 from .material_access import MaterialAccessContext
 from .material_contract import KnowledgeError, sha256_bytes
 from .material_identity import representation_id
+from .material_block_index import index_verified_text
 from .material_search_index import mark_search_chunks_published, store_search_segments
 from .models import (AgentRun, DerivedRepresentation, KnowledgeSegment, MaterialProcessingTask,
                      ProcessingSpecification, SessionAssetLink, SessionEvent, Source, SourceGrant,
-                     SourceObject, WorkspaceGroup, WorkspaceMembership)
+                     SourceObject, UserLibraryObject, WorkspaceGroup, WorkspaceMembership)
 from .session_event import rebuild_agent_run_citation_projection
 from .test_personal_library_materials import PersonalLibraryMaterialFixture
 
@@ -72,15 +75,17 @@ class SharedMaterialRetrievalTests(PersonalLibraryMaterialFixture, TestCase):
         owner.save(update_fields=["storageKey", "sha256", "sizeBytes", "sourceVersion", "contentGeneration", "updatedAt"])
         self.index(owner, text)
 
-    def index(self, owner, text="共享材料", *, legacy=False):
-        identity = {"ownerKind": "sourceObject", "ownerId": owner.pk,
+    def index(self, owner, text="共享材料", *, legacy=False, pages=()):
+        kind = "userLibraryObject" if isinstance(owner, UserLibraryObject) else "sourceObject"
+        identity = {"ownerKind": kind, "ownerId": owner.pk,
                     "generation": owner.contentGeneration, "sha256": owner.sha256}
         key = representation_id(identity, self.spec.pk)
         canonical = store_bytes(text.encode(), "test-canonical", "canonical.md", "text/markdown")
-        representation = DerivedRepresentation.objects.create(representationId=key, ownerKind="sourceObject",
+        representation = DerivedRepresentation.objects.create(representationId=key, ownerKind=kind,
             ownerId=owner.pk, ownerContentGeneration=owner.contentGeneration, ownerSha256=owner.sha256,
-            processingSpecification=self.spec, pageCount=1, canonicalTextKey=canonical["storageKey"],
-            canonicalTextSizeBytes=canonical["sizeBytes"], canonicalTextSha256=canonical["sha256"], manifest={"pages": []})
+            processingSpecification=self.spec, pageCount=len(pages), canonicalTextKey=canonical["storageKey"],
+            canonicalTextSizeBytes=canonical["sizeBytes"], canonicalTextSha256=canonical["sha256"], manifest={"pages": list(pages)})
+        index_verified_text(representation, text.encode())
         store_search_segments(representation, [dict(
             segmentId="segment:" + sha256_bytes(key.encode())[7:],
             ordinal=0, boundedText=text, textSha256=canonical["sha256"],
@@ -138,9 +143,12 @@ class SharedMaterialRetrievalTests(PersonalLibraryMaterialFixture, TestCase):
         representation.canonicalTextKey = stored["storageKey"]
         representation.canonicalTextSha256 = stored["sha256"]
         representation.canonicalTextSizeBytes = stored["sizeBytes"]
+        representation.canonicalIndex.delete()
         representation.pageCount = 2
         representation.manifest = {"schema": "knowledge.derived_manifest.v1", "pageCount": 2, "pages": pages}
         representation.save()
+        representation.canonicalBlocks.all().delete()
+        index_verified_text(representation, canonical)
         identity_fields = ["ownerKind", "ownerId", "ownerContentGeneration", "ownerSha256",
                            "processingSpecification_id", "canonicalTextKey", "canonicalTextSha256", "manifest"]
         before_identity = tuple(getattr(representation, field) for field in identity_fields)
@@ -198,7 +206,13 @@ class SharedMaterialRetrievalTests(PersonalLibraryMaterialFixture, TestCase):
         self.assertEqual(where, {"kind": "textSpan", "pageStart": 1, "pageEnd": 2,
                                  "startByte": pages[0]["canonicalStartByte"], "endByte": pages[1]["canonicalEndByte"],
                                  "startLine": pages[0]["canonicalStartLine"], "endLine": pages[1]["canonicalEndLine"]})
-        self.assertEqual(hit["content"].encode(), delivered)
+        def unnumbered(item):
+            refs = re.findall(r"\[(S[1-9][0-9]*)\]", item["numberedContent"])
+            self.assertEqual(len(set(refs)), 2)
+            self.assertNotIn("citationRef", item)
+            return re.sub(r"\[(?:S[1-9][0-9]*|context)\]", "", item["numberedContent"]).encode()
+
+        self.assertEqual(unnumbered(hit), delivered)
         self.assertEqual(hit["evidenceSha256"], sha256_bytes(delivered))
         self.assertEqual((hit["representationId"], hit["specDigest"], hit["ownerGeneration"]),
                          (representation.pk, self.spec.pk, owner.contentGeneration))
@@ -216,6 +230,80 @@ class SharedMaterialRetrievalTests(PersonalLibraryMaterialFixture, TestCase):
         self.grant.delete()
         with self.assertRaises(KnowledgeError):
             self.tool("search_materials", query, call_id=call_id)
+
+
+    def test_shared_line_sentences_are_bound_separately_and_replay_is_stable(self):
+        text = "第六章 转专业\n因特殊原因可\n申请转专业。学术学位与专业学位之间\n不得转换。"
+        owner = self.file("规定.txt", text)
+        self.index(owner, text)
+        ref = self.tool("list_materials", {"query": "规定"})[0]["items"][0]["inputRef"]
+        args = {"input_ref": ref, "start_line": 2, "max_lines": 3}
+        result, call = self.tool("read_material", args, save=True)
+        item, = result["items"]
+        self.assertNotIn("citationRef", item)
+        left, right = re.findall(r"\[(S\d+)\]", item["numberedContent"])
+        self.assertNotEqual(left, right)
+        with patch("app_core.material_receipts.number_passages", side_effect=AssertionError("re-numbered replay")):
+            self.assertEqual(self.tool("read_material", args, call_id=call)[0], result)
+        self.event(self.run, "tool_result", {"toolName": "read_material", "callId": call,
+            "resultState": "successWithOutput", "outputComplete": True, "modelContent": json.dumps(result)})
+        self.client.force_login(self.user)
+        url = f"/api/sessions/{self.session.pk}/agent-runs/{self.run.pk}/citations"
+        self.assertEqual(len(self.client.get(url).json()["citations"]), 1)
+        self.event(self.run, "assistant_message", {"status": "done",
+            "modelMarkdown": f"条件[[cite:{left}]]限制[[cite:{right}]]再次[[cite:{left}]]伪造[[cite:S101]]"})
+        snap = self.client.get(url).json()
+        self.assertEqual(snap, self.client.get(url).json())
+        self.assertEqual(snap["schema"], "workspace.citations.v3")
+        refs = snap["answer"]["references"]
+        self.assertEqual([r["ref"] for r in refs], [left, right])
+        by_id = {c["citationId"]: c for c in snap["citations"]}
+        for r, first, last, expected in [(refs[0], 2, 3, "因特殊原因可申请转专业。"),
+                                         (refs[1], 3, 4, "学术学位与专业学位之间不得转换。")]:
+            source = by_id[r["citationId"]]
+            self.assertEqual(source["passage"], {"startLine": first, "endLine": last,
+                                                  "pageStart": None, "pageEnd": None})
+            lines = self.client.get(source["sourceUrl"] + "/passage").json()["lines"]
+            self.assertEqual("".join(line["text"][line["highlightStart"]:line["highlightEnd"]]
+                                     for line in lines if line["highlightStart"] is not None), expected)
+        self.grant.delete()
+        self.assertEqual(self.client.get(url).json()["citations"], [])
+        self.assertEqual(self.client.get(source["sourceUrl"] + "/passage").status_code, 404)
+
+    def test_dense_sentence_pages_continue_without_attaching_tail_to_previous_ref(self):
+        text = "甲。" * 1001
+        self.index(self.file("dense.txt", text), text)
+        ref = self.tool("list_materials", {"query": "dense"})[0]["items"][0]["inputRef"]
+        args = {"input_ref": ref}
+        seen, chunks = set(), []
+        while True:
+            page, _ = self.tool("read_material", args, save=True)
+            self.assertLessEqual(len(json.dumps(page, ensure_ascii=False).encode()), 50 * 1024)
+            numbered = page["items"][0]["numberedContent"]
+            for match in re.finditer(r"\[(S\d+)\](甲。)", numbered):
+                self.assertNotIn(match[1], seen)
+                seen.add(match[1])
+                chunks.append(match[2])
+            if not page["page"]["nextCursor"]:
+                break
+            args = {"cursor": page["page"]["nextCursor"]}
+        self.assertEqual("".join(chunks), text)
+
+    def test_synthetic_page_header_cannot_be_highlighted(self):
+        text = "## Page 1\n正文。"
+        self.index(self.file("header.txt", text), text, pages=[{
+            "canonicalStartByte": 10, "canonicalEndByte": len(text.encode()),
+            "canonicalStartLine": 2, "canonicalEndLine": 2,
+            "pageText": {"page": 1, "route": "nativeText"},
+        }])
+        ref = self.tool("list_materials", {"query": "header"})[0]["items"][0]["inputRef"]
+        result, call = self.tool("read_material", {"input_ref": ref, "max_lines": 1}, save=True)
+        self.event(self.run, "tool_result", {"toolName": "read_material", "callId": call,
+            "resultState": "successWithOutput", "outputComplete": True, "modelContent": json.dumps(result)})
+        self.event(self.run, "assistant_message", {"status": "done",
+            "modelMarkdown": "标题[[cite:" + result["items"][0]["citationRef"] + "]]"})
+        projected, = rebuild_agent_run_citation_projection(self.run)
+        self.assertNotIn("precision", projected.locator)
 
     def test_shared_list_only_returns_selected_files_and_preserves_attachment_refs(self):
         from .platform_mcp_auth import issue_credential
@@ -368,6 +456,40 @@ class SharedMaterialRetrievalTests(PersonalLibraryMaterialFixture, TestCase):
         read, _ = self.tool("read_material", hit["readMaterial"])
         self.assertEqual(read["items"][0]["content"], "new version")
 
+    def test_shared_passage_rechecks_source_grant_before_serving_canonical_text(self):
+        from .models import SessionCitationProjection
+        from .shared_materials import shared_descriptor
+
+        text = "共享资料。"
+        owner = self.file("Policy.txt", text)
+        representation = self.index(owner, text)
+        citation = SessionCitationProjection.objects.create(
+            citationId="citation:" + uuid4().hex, workspace=self.workspace, session=self.session, agent_run=self.run,
+            sequence=2, inputRef=shared_descriptor(owner)["inputRef"], ownerRef=owner.pk,
+            ownerKind="sourceObject", displayName=owner.displayName, evidenceKind="workspaceSource",
+            ownerSha256=owner.sha256, ownerGeneration=owner.contentGeneration, representationId=representation.pk,
+            specDigest=self.spec.pk, sourceToolCallId="read", evidenceSha256=sha256_bytes(text.encode()),
+            locator={**representation.segments.get().locator, "precision": "sentence"})
+        url = f"/api/citations/{citation.pk}/passage"
+        self.client.force_login(self.user)
+        self.assertEqual(self.client.get(url).json()["lines"][0]["text"], text)
+        self.grant.delete()
+        denied = self.client.get(url)
+        self.assertEqual(denied.status_code, 404)
+        self.assertEqual(denied.json(), {"error": "citation_source_not_available"})
+        self.assertEqual(denied["Cache-Control"], "no-store")
+
+        self.grant_source(self.source)
+        alias = self.attach_source(owner)
+        citation.inputRef = alias.pk
+        citation.agent_run = self.shared_run(self.source)
+        citation.save(update_fields=["inputRef", "agent_run"])
+        self.assertEqual(self.client.get(url).status_code, 200)
+        self.source.status = "processing"
+        self.source.save(update_fields=["status"])
+        for route in ("passage", "preview"):
+            self.assertEqual(self.client.get(f"/api/citations/{citation.pk}/{route}").status_code, 404)
+
     def test_citation_preview_rechecks_the_shared_ref_and_original_run_authority(self):
         text = "共享引用"
         original = chr(0xFEFF) + "\r\n \t\r\n\n" + text + " \r\n"
@@ -375,13 +497,18 @@ class SharedMaterialRetrievalTests(PersonalLibraryMaterialFixture, TestCase):
         representation = self.index(owner, text)
         prefix = b"# Citation.txt\n\n## Page 1\n\n"
         canonical = store_bytes(prefix + text.encode() + b"\n\n", "test-canonical", "canonical.md", "text/markdown")
+        representation.canonicalIndex.delete()
+        representation.pageCount = 1
         representation.canonicalTextKey = canonical["storageKey"]
         representation.canonicalTextSizeBytes = canonical["sizeBytes"]
         representation.canonicalTextSha256 = canonical["sha256"]
         representation.manifest = {"pages": [{
-            "pageText": {"route": "nativeText"}, "canonicalStartLine": 5, "canonicalEndLine": 5,
+            "pageText": {"route": "nativeText", "page": 1}, "canonicalStartLine": 5, "canonicalEndLine": 5,
+            "canonicalStartByte": len(prefix), "canonicalEndByte": len(prefix) + len(text.encode()),
         }]}
         representation.save()
+        representation.canonicalBlocks.all().delete()
+        index_verified_text(representation, prefix + text.encode() + b"\n\n")
         segment = representation.segments.get()
         segment.locator.update(startLine=5, endLine=5, startByte=len(prefix), endByte=len(prefix) + len(text.encode()))
         segment.save(update_fields=["locator"])
@@ -399,8 +526,10 @@ class SharedMaterialRetrievalTests(PersonalLibraryMaterialFixture, TestCase):
         expected = {"sourceSequence": str(final.sequence),
                     "references": [{"ref": "S101", "citationId": citation_id, "number": 1}]}
         self.client.force_login(self.user)
-        detail = self.client.get(detail_url)
+        with CaptureQueriesContext(connection) as queries:
+            detail = self.client.get(detail_url)
         self.assertEqual(detail.status_code, 200)
+        self.assertFalse(any('"manifest"' in query["sql"] for query in queries))
         citation = detail.json()["citation"]
         self.assertEqual(citation["citationId"], citation_id)
         self.assertTrue(citation["inputRef"].startswith("shared:"))
@@ -411,12 +540,20 @@ class SharedMaterialRetrievalTests(PersonalLibraryMaterialFixture, TestCase):
         self.source.name = "Renamed Source"
         self.source.save(update_fields=["name"])
         self.assertEqual(self.client.get(detail_url).json()["citation"]["originLabel"], "Renamed Source")
-        self.assertEqual(self.client.get(run_url).json()["citations"][0]["citationId"], citation_id)
+        bound = self.client.get(run_url).json()["citations"][0]
+        self.assertEqual(bound["citationId"], citation_id)
+        self.assertEqual(bound["passage"], {"startLine": 5, "endLine": 5, "pageStart": 1, "pageEnd": 1})
+        passage = self.client.get(f"{detail_url}/passage")
+        self.assertEqual(passage.status_code, 200, passage.content)
+        self.assertEqual(passage.json()["lines"][4],
+                         {"number": 5, "text": text, "highlightStart": 0, "highlightEnd": len(text)})
         self.assertEqual(self.client.get(run_url).json()["answer"], expected)
         self.assertEqual(self.client.get(transcript_url).json()["bindings"][0]["snapshot"]["answer"], expected)
         self.assertEqual(self.client.get(transcript_url).json()["bindings"][0]["snapshot"]["citations"][0]["citationId"], citation_id)
-        response = self.client.get(url)
+        with CaptureQueriesContext(connection) as queries:
+            response = self.client.get(url)
         self.assertEqual(response.status_code, 200)
+        self.assertFalse(any('"manifest"' in query["sql"] for query in queries))
 
         async def read_preview():
             return b"".join([chunk async for chunk in response.streaming_content])
@@ -429,7 +566,7 @@ class SharedMaterialRetrievalTests(PersonalLibraryMaterialFixture, TestCase):
         entry = {"id": owner.pk, "sourceVersion": owner.sourceVersion}
         trash = self.client.post(f"{base}/trash", {"objects": [entry]}, content_type="application/json")
         self.assertEqual(trash.json()["deletedIds"], [owner.pk])
-        for route in (detail_url, url, citation["downloadUrl"]):
+        for route in (detail_url, url, f"{detail_url}/passage", citation["downloadUrl"]):
             self.assertEqual(self.client.get(route).status_code, 404)
         self.assertEqual(self.client.get(run_url).json()["citations"], [])
         self.assertTrue(SessionEvent.objects.filter(pk=final.pk).exists())

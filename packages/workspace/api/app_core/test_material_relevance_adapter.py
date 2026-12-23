@@ -1,10 +1,15 @@
 import asyncio
+import hmac
+from base64 import urlsafe_b64decode
 import json
 import time
-from unittest import TestCase
 from unittest.mock import Mock, patch
 
 import httpx
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from django.test import SimpleTestCase, override_settings
+
+from .material_contract import KnowledgeError
 
 from .model_adapter import common, material_relevance as adapter
 
@@ -23,7 +28,9 @@ def _response(payload, **kwargs):
     return httpx.Response(200, stream=_Stream([data]), **kwargs)
 
 
-class PassageScoringTests(TestCase):
+@override_settings(RUNTIME_URL="http://runtime.invalid", INTERNAL_API_TOKEN="internal-test",
+                   AGENT_RUN_AUTHORIZATION_SIGNING_KEY="test-grant-key")
+class PassageScoringTests(SimpleTestCase):
     def setUp(self):
         self.authorize = Mock(return_value="private-token")
         self.args = dict(
@@ -34,13 +41,50 @@ class PassageScoringTests(TestCase):
         self.connection.get_autocommit.return_value = True
         self.enterContext(patch.object(common, "connection", self.connection))
         self.transport = Mock()
+        self.prepared = []
         client = httpx.AsyncClient
         self.client = self.enterContext(patch.object(
             httpx, "AsyncClient",
-            side_effect=lambda **kwargs: client(transport=httpx.MockTransport(self.transport), **kwargs),
+            side_effect=lambda **kwargs: client(transport=httpx.MockTransport(self.runtime), **kwargs),
         ))
-        self.answer = {"type": "noul", "noul": 0.5}
-        self.payload = {"model": "test-model", "answers": {"c0": self.answer}}
+        self.payload = {
+            "schema": "runtime.material_rerank.result.v1", "model": "test-model",
+            "scores": {"c0": 0.5}, "inputTokens": 108, "outputTokens": 12,
+        }
+
+    def runtime(self, request):
+        self.assertEqual(request.headers["x-internal-token"], "internal-test")
+        self.assertNotIn("authorization", request.headers)
+        self.assertNotIn(b"private-", request.content)
+        sealed = json.loads(request.content)
+        self.assertEqual(set(sealed), {"schema", "nonce", "ciphertext"})
+        self.assertEqual(sealed["schema"], "workspace.material_rerank.sealed.v1")
+        schema = sealed["schema"].encode()
+        key = hmac.digest(b"test-grant-key", schema, "sha256")
+        decrypted = AESGCM(key).decrypt(
+            urlsafe_b64decode(sealed["nonce"]), urlsafe_b64decode(sealed["ciphertext"]), schema,
+        )
+        grant = json.loads(decrypted)
+        if request.url.path.endswith("/prepare"):
+            self.assertEqual(str(request.url), "http://runtime.invalid/internal/material-rerank/prepare")
+            self.assertEqual(set(grant), {"endpoint", "body", "issuedAtMs", "deadlineMs"})
+            self.assertEqual(grant["endpoint"], self.args["endpoint"])
+            self.assertTrue(0 < grant["deadlineMs"] - grant["issuedAtMs"] <= 8000)
+            self.assertLessEqual(len(grant["body"].encode()), 96 * 1024)
+            self.prepared.append((sealed["nonce"], grant))
+            return _response({"schema": "runtime.material_rerank.ready.v1", "challenge": "A" * 32,
+                              "requestNonce": sealed["nonce"]})
+        self.assertEqual(str(request.url), "http://runtime.invalid/internal/material-rerank")
+        nonce, batch = self.prepared[-1]
+        self.assertEqual(set(grant), {"challenge", "requestNonce", "bearerToken", "issuedAtMs", "deadlineMs"})
+        self.assertEqual(grant["bearerToken"], "private-token")
+        self.assertEqual(grant["requestNonce"], nonce)
+        self.assertEqual(grant["challenge"], "A" * 32)
+        self.assertEqual(grant["deadlineMs"], batch["deadlineMs"])
+        return self.transport(request)
+
+    def batch(self):
+        return json.loads(self.prepared[-1][1]["body"])
 
     def score(self, **changes):
         return adapter.score_passages(**(self.args | changes))
@@ -49,13 +93,10 @@ class PassageScoringTests(TestCase):
         passages = [f"private-text{i} 的资料" for i in range(11)]
 
         def respond(request):
-            self.authorize.assert_called_once_with()
-            self.connection.close.assert_called_once_with()
+            self.assertEqual(self.authorize.call_count, 2)
+            self.assertEqual(self.connection.close.call_count, 2)
             self.assertEqual(request.method, "POST")
-            self.assertEqual(str(request.url), "https://provider.invalid/v1/systemone")
-            self.assertEqual(request.headers["authorization"], "Bearer private-token")
-            self.assertTrue(request.headers["x-request-id"])
-            value = json.loads(request.content)
+            value = self.batch()
             self.assertEqual(set(value), {"model", "state", "questions"})
             self.assertEqual(value["model"], "test-model")
             self.assertEqual(json.loads(value["state"]), {
@@ -67,17 +108,14 @@ class PassageScoringTests(TestCase):
                 self.assertEqual(question["type"], "noul")
                 self.assertEqual(question["instructions"]["candidateRef"], ref)
                 self.assertEqual(set(question["criteria"]), {"true", "false"})
-            return _response({
-                "model": "test-model", "id": "private-id",
-                "answers": {f"c{i}": {"type": "noul", "noul": i/10} for i in reversed(range(11))},
-                "usage": {"input_tokens": 108, "output_tokens": 12, "detail": "private-data"},
-            })
+            return _response(self.payload | {"scores": {f"c{i}": i/10 for i in reversed(range(11))}})
 
         self.transport.side_effect = respond
         with self.assertLogs(adapter.logger, level="INFO") as observed:
             self.assertEqual(self.score(passages=passages), [i/10 for i in range(11)])
         self.assertIn("code=ok input_tokens=108 output_tokens=12 elapsed_ms=", observed.output[0])
         self.assertNotIn("private-", str(observed.output))
+        self.client.assert_called_once()
         self.assertFalse(self.client.call_args.kwargs["follow_redirects"])
         self.assertFalse(self.client.call_args.kwargs["trust_env"])
         self.transport.assert_called_once()
@@ -96,13 +134,10 @@ class PassageScoringTests(TestCase):
                 seen = []
 
                 def respond(request):
-                    self.assertLessEqual(len(request.content), 96 * 1024)
-                    value = json.loads(request.content)
-                    batch = json.loads(value["state"])["candidates"]
+                    batch = json.loads(self.batch()["state"])["candidates"]
                     seen.extend(row["text"] for row in batch)
-                    return _response({"model": "test-model", "answers": {
-                        row["ref"]: {"type": "noul", "noul": int(row["text"][-1]) / 4}
-                        for row in reversed(batch)
+                    return _response(self.payload | {"scores": {
+                        row["ref"]: int(row["text"][-1]) / 4 for row in reversed(batch)
                     }})
 
                 self.authorize.reset_mock()
@@ -111,28 +146,47 @@ class PassageScoringTests(TestCase):
                 self.assertEqual(self.score(passages=passages), [0, 0.25, 0.5, 0.75])
                 self.assertEqual(seen, passages)
                 self.assertGreater(self.transport.call_count, 1)
-                self.assertEqual(self.authorize.call_count, self.transport.call_count)
+                self.assertEqual(self.authorize.call_count, 2 * self.transport.call_count)
 
     def test_oversized_later_passage_prevents_any_dispatch(self):
         self.assertIsNone(self.score(passages=["a" * 30000, "漢" * 40000]))
         self.authorize.assert_not_called()
         self.transport.assert_not_called()
 
+    def test_authority_lost_after_preparation_blocks_final_request(self):
+        for revoked in ("changed-token", None, KnowledgeError("material_search_refresh_required")):
+            self.authorize.side_effect = ["private-token", revoked]
+            with self.assertRaisesRegex(KnowledgeError, "material_search_refresh_required"):
+                self.score()
+            self.transport.assert_not_called()
+        self.assertEqual(len(self.prepared), 3)
+
+    def test_mismatched_challenge_does_not_release_secret(self):
+        reply = {"schema": "runtime.material_rerank.ready.v1", "challenge": "A" * 32,
+                 "requestNonce": "wrong"}
+        with patch.object(adapter, "_post", return_value=(200, json.dumps(reply).encode())) as post:
+            with self.assertRaisesRegex(KnowledgeError, "material_search_refresh_required"):
+                self.score()
+            post.assert_awaited_once()
+        self.authorize.assert_called_once_with()
+
     def test_batches_share_one_deadline_and_discard_partial_scores(self):
-        clock = Mock()
+        clock = Mock(wraps=time)
         clock.monotonic.return_value = 20
         budgets = []
 
-        async def reply(url, token, body, remaining):
+        async def reply(client, suffix, sealed, remaining):
             budgets.append(remaining)
-            clock.monotonic.return_value += 5
-            answers = {ref: self.answer for ref in json.loads(body)["questions"]}
-            return 200, json.dumps({"model": "test-model", "answers": answers}).encode()
+            clock.monotonic.return_value += 2
+            if suffix:
+                return 200, json.dumps({"schema": "runtime.material_rerank.ready.v1",
+                                        "challenge": "A" * 32, "requestNonce": sealed["nonce"]}).encode()
+            return 200, json.dumps(self.payload).encode()
 
         with patch.object(adapter, "time", clock), patch.object(adapter, "_post", reply):
             self.assertIsNone(self.score(passages=["é" * 20000] * 3))
-        self.assertEqual(budgets, [8, 3])
-        self.assertEqual(self.authorize.call_count, 2)
+        self.assertEqual(budgets, [8, 6, 4, 2])
+        self.assertEqual(self.authorize.call_count, 4)
 
     def test_invalid_request_does_not_request_credentials(self):
         for url in (
@@ -149,27 +203,28 @@ class PassageScoringTests(TestCase):
         self.authorize.assert_not_called()
         self.client.assert_not_called()
 
-    def test_invalid_provider_response_discards_all_answers(self):
+    def test_runtime_rejection_is_not_a_ranking_fallback(self):
+        for status in (401, 403, 409):
+            self.transport.return_value = httpx.Response(status)
+            with self.assertRaisesRegex(KnowledgeError, "material_search_refresh_required"):
+                self.score()
+
+    def test_invalid_runtime_response_discards_all_answers(self):
         for payload in (
             b"not json", b"\xff", [], {},
-            b'{"model":"test-model","answers":{"c0":{"type":"noul","noul":0,"noul":1}}}',
+            json.dumps(self.payload).replace('"c0": 0.5', '"c0": 0, "c0": 1').encode(),
             self.payload | {"unknown": 1}, self.payload | {"model": "mismatch"},
-            self.payload | {"answers": {}}, self.payload | {"answers": {"c1": self.answer}},
-            self.payload | {"answers": {"c0": self.answer, "c1": self.answer}},
-            self.payload | {"id": 1},
+            self.payload | {"scores": {}}, self.payload | {"scores": {"c1": 0.5}},
+            self.payload | {"scores": {"c0": 0, "c1": 1}},
+            self.payload | {"schema": "runtime.material_rerank.result.v2"},
+            self.payload | {"inputTokens": "private-data"},
         ):
             with self.subTest(payload=payload):
                 self.transport.return_value = _response(payload)
                 self.assertIsNone(self.score())
-        for answer in (
-            {}, None, {"type": "noul"}, self.answer | {"extra": 1},
-            self.answer | {"type": "choice"},
-            *({"type": "noul", "noul": x} for x in (None, "1", True, -0.01, 1.1, float("nan"), float("inf"))),
-        ):
+        for answer in ({}, None, "1", True, -0.01, 1.1, float("nan"), float("inf")):
             with self.subTest(answer=answer):
-                self.transport.return_value = _response({
-                    "model": "test-model", "answers": {"c0": self.answer, "c1": answer}
-                })
+                self.transport.return_value = _response(self.payload | {"scores": {"c0": 1, "c1": answer}})
                 self.assertIsNone(self.score(passages=["first", "second"]))
 
     def test_redirect_transport_and_provider_errors_are_redacted_without_retry(self):

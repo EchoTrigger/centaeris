@@ -657,6 +657,8 @@ pub fn route(path: &str) -> &'static str {
         "/internal/jobs/control/retry-workspace-preservation" => {
             "/internal/jobs/control/retry-workspace-preservation"
         }
+        "/internal/material-rerank/prepare" => "/internal/material-rerank/prepare",
+        "/internal/material-rerank" => "/internal/material-rerank",
         "/internal/transcript/content" => "/internal/transcript/content",
         "/internal/transcript/content-stream" => "/internal/transcript/content-stream",
         _ => "other",

@@ -105,6 +105,7 @@ def main(argv=()):
                 [executable, 'postgres_wait_handoff'],
                 [executable, 'postgres_current_schema'],
                 [executable, 'postgres_completion_delivery_upgrade'],
+                [executable, 'docker_execution_host::workspace_resolution::tests::postgres_workspace_baseline_observes_revocation_after_row_lock', '--exact'],
                 [executable,
                  'postgres_store::resource_commit::tests::critical_resource_transaction_overrides_asynchronous_session_without_changing_default',
                  '--exact'],

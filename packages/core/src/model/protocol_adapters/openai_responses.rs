@@ -100,9 +100,15 @@ impl<T: JsonHttpTransport> OpenAiResponsesModelClient<T> {
                 request,
                 &resolved.session_config,
             )?,
-            reasoning: build_openai_responses_reasoning(
-                resolved.session_config.thinking_mode.as_deref(),
-            )?,
+            reasoning: match self
+                .registry
+                .authorized_thinking_mode(&resolved.session_config)
+            {
+                Some(effort) => Some(responses_reasoning(effort)),
+                None => build_openai_responses_reasoning(
+                    resolved.session_config.thinking_mode.as_deref(),
+                )?,
+            },
             tools: build_openai_responses_tools(request),
             tool_choice: build_openai_responses_tool_choice(request),
         };
@@ -753,10 +759,14 @@ pub(super) fn build_openai_responses_reasoning(
             false,
         ));
     }
-    Ok(Some(OpenAiResponsesReasoning {
+    Ok(Some(responses_reasoning(effort)))
+}
+
+fn responses_reasoning(effort: &str) -> OpenAiResponsesReasoning {
+    OpenAiResponsesReasoning {
         effort: effort.to_string(),
         summary: (effort != "none").then(|| "auto".to_string()),
-    }))
+    }
 }
 
 pub(super) fn build_openai_responses_tools(

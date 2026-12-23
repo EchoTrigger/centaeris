@@ -101,7 +101,7 @@ their source and binary identities must agree.
 
 This starts A's environment background task, writes an actual AGENTS.md and
 workspace file, restarts Runtime, and requests 1000 distinct ordinary commands
-within the next single Run. Automatic AGENTS.md observation remains enabled.
+within the next single Run. Workspace must leave the file out of model context.
 The gate requires 1000 unique authoritative call/result pairs with the expected
 actual command output; 1000 is a regression sample, not a product limit. Its
 completion and release counts are separate from the default 100-use sequence.
@@ -129,8 +129,9 @@ A later cleanup epoch or completed Run cannot substitute for this mid-Run reclai
 Each command appends a unique marker before returning output; a bounded read
 must contain exactly the ordered 1000 markers, proving no duplicated side effect.
 Model-request observations reconstructed from the ordered Session log must
-bind the exact AGENTS.md content. Metadata from the actual model HTTP requests must independently cover
-all 1000 command indices and match the physical file digest. Neither model
+exclude automatic project instructions. Check that the file on disk matches the
+fixture digest. Independently verify that the model received no automatic
+instruction block for each of the 1000 command indices. Neither model
 metadata nor command intent substitutes for authoritative tool-result evidence.
 Live measurements enforce the 8 MiB control-directory and 72 MiB output-directory
 budgets as well as active/hot and instance memory/PID bounds. A proven identity,

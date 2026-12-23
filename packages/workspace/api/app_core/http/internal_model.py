@@ -16,7 +16,7 @@ from ninja import Router
 
 from app_core.api_memory import bind_agent_run
 from app_core.delegated_execution import (
-    EXECUTION_AUTHORITY, current_execution_lease, parse_child, valid_execution_lease_owner,
+    CHILD_FIELDS, EXECUTION_AUTHORITY, current_execution_lease, parse_child, valid_execution_lease_owner,
 )
 from app_core.credentials import CredentialDecryptionError, decrypt_credential_secret
 from app_core.model_adapter import (
@@ -269,7 +269,7 @@ def _native_model_grant_request(raw_body):
         raise ValueError("native_model_grant_request_too_large")
     body = json.loads(raw_body)
     if (not isinstance(body, dict)
-            or set(body) != {*NATIVE_MODEL_GRANT_FIELDS, "schema", "proof"}
+            or set(body) - CHILD_FIELDS != {*NATIVE_MODEL_GRANT_FIELDS, "schema", "proof"}
             or body["schema"] != "runtime.native_model_grant.request.v1"):
         raise ValueError("native_model_grant_request_invalid")
     for field in ("agentRunId", "authorizationRef", "providerId"):
@@ -282,7 +282,9 @@ def _native_model_grant_request(raw_body):
     proof = body["proof"]
     if not isinstance(proof, str) or not re.fullmatch(r"hmac-sha256:[0-9a-f]{64}", proof):
         raise ValueError("native_model_grant_proof_invalid")
-    return tuple(body[field] for field in NATIVE_MODEL_GRANT_FIELDS), proof
+    child = parse_child(body)
+    scope = (child.job_id, child.lease_owner) if child else (None, None)
+    return tuple(body[field] for field in NATIVE_MODEL_GRANT_FIELDS) + scope, proof
 
 
 @router.post(
@@ -297,7 +299,7 @@ async def native_model_grant(request):
     except ValueError:
         response = JsonResponse({"error": "native_model_grant_invalid"}, status=400)
     else:
-        message = "workspace:native-model-grant:v1\0" + "\0".join(values)
+        message = "workspace:native-model-grant:v1\0" + "\0".join(value for value in values if value is not None)
         expected = "hmac-sha256:" + hmac.digest(
             settings.AGENT_RUN_AUTHORIZATION_SIGNING_KEY.encode("utf-8"), message.encode("utf-8"), "sha256",
         ).hex()
@@ -311,7 +313,7 @@ async def native_model_grant(request):
 
 @model_database_call
 def _resolve_native_model_grant(values, proof):
-    run_id, authorization_ref, digest, lease_owner, provider_id = values
+    run_id, authorization_ref, digest, _, provider_id, _, _ = values
     denied = {"error": "native_model_authority_denied"}
     authorization = AgentRunAuthorization.objects.select_related(
         "agent_run__modelConfig__provider", "agent_run__session", "agent_run__environment",
@@ -335,21 +337,11 @@ def _resolve_native_model_grant(values, proof):
         return JsonResponse(denied, status=409)
     model = run.modelConfig
     provider = model.provider
-    if provider is not None and (
-        provider.workspace_id != run.workspace_id or not provider.enabled or provider.archivedAt is not None
-    ):
-        return JsonResponse(denied, status=409)
-    selected = (
-        provider is not None and provider.id == provider_id and run.session.purpose == "interactive"
-        and model.resolvedApi == "openai-responses"
-        and provider.template_id not in ("opencode_zen_go", "command_code_goat")
-    )
-    if not selected:
-        if current_execution_lease(run, digest) == lease_owner:
-            return HttpResponse(status=204)
+    if (provider is None or provider.id != provider_id or provider.workspace_id != run.workspace_id
+            or not provider.enabled or provider.archivedAt is not None):
         return JsonResponse(denied, status=409)
     with connection.cursor() as cursor:
-        cursor.execute(NATIVE_MODEL_AUTHORITY_SQL, (*values, None, None))
+        cursor.execute(NATIVE_MODEL_AUTHORITY_SQL, values)
         row = cursor.fetchone()
     if row is None:
         return JsonResponse(denied, status=409)
@@ -361,7 +353,8 @@ def _resolve_native_model_grant(values, proof):
         return JsonResponse({"error": error.code}, status=409)
     try:
         credential = credential_for_model(model)
-        if (authority["apiBase"] != model.resolvedApiBase
+        if (authority["api"] != model.resolvedApi or authority["apiBase"] != model.resolvedApiBase
+                or authority["providerTemplate"] != credential.provider.template_id
                 or authority["credentialId"] != credential.id
                 or authority["credentialVersion"] != credential.version):
             return JsonResponse(denied, status=409)
@@ -373,6 +366,9 @@ def _resolve_native_model_grant(values, proof):
     grant = {
         "schema": "workspace.native_model_grant.v1",
         "authorityDigest": "sha256:" + hashlib.sha256(stamp.encode("utf-8")).hexdigest(),
+        "api": authority["api"],
+        "providerTemplate": authority["providerTemplate"],
+        "sessionId": authority["sessionId"],
         "apiBase": authority["apiBase"],
         "model": authority["model"],
         "maxOutputTokens": authority["maxOutputTokens"],
@@ -467,7 +463,7 @@ async def model_runs(request):
     bind_agent_run(agent_run_id)
     binding = body.pop("sharedMaterialContext", None)
     lease_owner = body.pop("subagentLeaseOwner", None)
-    dispatch = {"before_dispatch": _model_dispatch(body, binding, lease_owner)}
+    dispatch = {"before_dispatch": _model_dispatch(body, binding, lease_owner), "diagnostic_only": True}
     if request.headers.get("Accept") == "text/event-stream":
         response = OwnedAsyncStreamingHttpResponse(
             _model_stream_response(stream_model_async(agent_run_id, model_config_ref, body, **dispatch)),
@@ -594,6 +590,8 @@ def _validate_model_run(body):
         return JsonResponse({"error":"model_workspace_rejected"},status=409)
     if not current_execution_lease(run, authorization.digest, child.job_id if child else None, child.lease_owner if child else None):
         return JsonResponse({"error": "model_execution_lease_required"}, status=409)
+    if run.modelConfig.provider_id is not None:
+        return JsonResponse({"error": "native_model_required"}, status=409)
     max_output_tokens = body.get("maxOutputTokens")
     if (
         not isinstance(max_output_tokens, int)

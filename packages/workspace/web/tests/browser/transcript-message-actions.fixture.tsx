@@ -33,6 +33,7 @@ Object.defineProperty(navigator, "clipboard", { configurable: true, value: {
 } });
 const requests: { url: URL; signal: AbortSignal; resolve(value: Response): void }[] = [];
 const source = (id: string) => ({ citationId: id, sourceUrl: `/api/citations/${id}`, inputRef: "library:guide",
+  passage: { startLine: id === "first" ? 3 : 4, endLine: id === "first" ? 3 : 4, pageStart: 1, pageEnd: 1 },
   sourceToolCallId: "read-guide", displayName: "Guide.docx" });
 const opened: string[] = [];
 window.fetch = ((input: RequestInfo | URL, options?: RequestInit) => {

@@ -29,7 +29,7 @@ An `/internal` prefix alone does not identify which service owns an endpoint.
 
 The service uses axum with Hyper HTTP/1. Its Router registers each operation
 explicitly. Supported operations and fallback share admission, bounded body
-reading and synchronous execution on `spawn_blocking`. The original
+reading. Synchronous operations run on `spawn_blocking`. The rerank routes use async HTTP. The original
 method, URI and `HeaderMap` are retained, and bounded body bytes are moved into
 the request without a second body copy. Header text and duplicate checks still
 precede dispatch. Responses use axum's `Response` and `IntoResponse` directly.
@@ -39,7 +39,7 @@ this inventory does not duplicate their field lists.
 
 ## Endpoint inventory
 
-There are 31 method/path entries, including the parameterized job read. All
+There are 33 method/path entries, including the parameterized job read. All
 require `X-Internal-Token` when reaching a supported operation. Admission and
 body/header validation occur before that token check. Successful responses are
 JSON; the status column below describes success, not every failure outcome.
@@ -133,6 +133,8 @@ it does not itself install a plugin or execute its tools.
 
 | Method | Path | Responsibility | Success |
 | --- | --- | --- | --- |
+| POST | `/internal/material-rerank/prepare` | Validate a credential-free batch and issue a single-use challenge | 200 |
+| POST | `/internal/material-rerank` | Score one authorized Jev batch within the remaining search deadline | 200 |
 | GET | `/internal/model-catalog` | Return the Rust-owned model catalog envelope | 200 |
 | GET | `/internal/execution-profile` | Return the configured immutable execution image identity and capability | 200 |
 | POST | `/skills/catalog` | Build the skill catalog for the supplied activation snapshot | 200 |
@@ -140,6 +142,15 @@ it does not itself install a plugin or execute its tools.
 | POST | `/mcp/catalog` | Build the MCP catalog for the supplied activation snapshot | 200 |
 | POST | `/hooks/catalog` | Build the lifecycle-hook catalog for the supplied activation snapshot | 200 |
 | POST | `/internal/plugins/inspect` | Inspect a validated upload staging path and return the parsed plugin package | 200 |
+
+The material rerank routes share the same eight-second search deadline.
+The prepare request carries the sealed batch without credentials. Runtime
+returns a challenge and the batch nonce after checking the decision catalog.
+The API rechecks authorization and sends a sealed permit to the same Runtime
+process. Runtime accepts the permit once within 200 ms and returns scores by
+candidate reference and optional token counts. A denied permit returns 403.
+Provider errors return 502, capacity exhaustion returns 503 and expired
+permits or timeouts return 504.
 
 ### Transcript and host input
 
@@ -212,7 +223,8 @@ a separate transport change.
   configuration returns 500 `internal_token_unavailable`; a mismatched request
   token returns 401 `unauthorized` before route rejection.
 - Outside those prefixes, unknown paths and unsupported methods return 404
-  plain-text `not_found` before token lookup. Supported non-job routes check
+  plain-text `not_found` before token lookup. Both rerank routes also require
+  a nonempty configured token. Other supported non-job routes check
   the token afterward; unavailable token configuration propagates to the
   outer 500 `internal_error` response. The non-job check does not have the job
   protocol's explicit empty-token configuration guard. This difference is

@@ -171,6 +171,7 @@ const AGENT_RUN_WAITING_TRANSITION_REASONS: &[&str] = &[
     "session_record_commit_unavailable",
     "session_workspace_commit_unavailable",
     "session_workspace_resolve_unavailable",
+    "session_workspace_resolve_contended",
 ];
 use workspace_tools::{workspace_tool_contracts, WorkspaceArtifactToolProvider};
 
@@ -323,6 +324,15 @@ type ChildToolLayer = dyn Fn(
     + Send
     + Sync;
 
+// A reattached run has no live parent request. Wait for an actual child
+// job lease before requesting credentials for its first model call.
+struct ReattachedModels {
+    gateway: native_model::NativeModelGateway,
+    start: AgentRunStart,
+    api_url: String,
+    token: String,
+}
+
 #[derive(Clone)]
 struct HostedRuntimeContext {
     unavailable_discovery: HashSet<String>,
@@ -333,6 +343,7 @@ struct HostedRuntimeContext {
     agent_run_identity: RuntimeAgentRunIdentityV1,
     tool_layer: ToolLayer,
     model_client: ApiModelClient,
+    reattached_models: Option<Arc<ReattachedModels>>,
     agent_runtime_config: AgentRuntimeConfig,
     tool_concurrency: ToolConcurrencyCoordinator,
     cancellation_probe: Arc<ExecutionCancellationProbe>,
@@ -460,7 +471,7 @@ fn fresh_execution_control_reason(
 }
 
 fn main() -> Result<(), String> {
-    let native_model = native_model::NativeModelGateway::from_env()?;
+    let native_model = Some(native_model::NativeModelGateway::new()?);
     DockerExecutionHostRunner::validate_host()?;
     let execution_profile = Arc::new(RuntimeExecutionProfile {
         schema: RUNTIME_EXECUTION_PROFILE_SCHEMA,
@@ -979,7 +990,22 @@ impl HostedSubagentRunner {
                 safe_point,
             )
         }) as ToolSafePointCommitPort;
-        let model_client = self.context.model_client.clone().for_subagent(child);
+        let mut model_client = self.context.model_client.clone();
+        if let Some(models) = &self.context.reattached_models {
+            let native = models
+                .gateway
+                .authorize(
+                    &models.api_url,
+                    &models.token,
+                    &models.start,
+                    &self.context.lifecycle_lease.lease_owner,
+                    self.job_store.clone(),
+                    Some(&child),
+                )
+                .await?;
+            model_client = model_client.with_native(native);
+        }
+        let model_client = model_client.for_subagent(child);
         let runner = ModelClientSubagentRunner::new(
             &runtime,
             &model_client,
@@ -1985,15 +2011,14 @@ fn execute_agent_run(
             &terminal_lease_fence,
         );
     }
-    // The native grant is scoped to a live parent. On reattach every
-    // model request uses the relay with its own current child lease.
-    let native_client = match native_model.filter(|_| drain.is_none()) {
+    let native_client = match native_model.as_ref().filter(|_| drain.is_none()) {
         Some(gateway) => match runtime.block_on(gateway.authorize(
             &api_url,
             &token,
             &agent_run_start,
             &lifecycle_lease_owner,
             job_store.clone(),
+            None,
         )) {
             Ok(client) => client,
             Err(error) => {
@@ -2319,6 +2344,11 @@ fn execute_agent_run(
                         .sandbox_resources(),
                     has_execution_fact,
                     reconnect_children: drain.is_some(),
+                    without_restore_inputs: !has_started_fact
+                        && recovery_checkpoint.is_none()
+                        && agent_run_start.authorization.session_workspace.generation == 0
+                        && agent_run_start.authorization.asset_refs.is_empty()
+                        && agent_run_start.authorization.message_asset_refs.is_empty(),
                     api_url: api_url.clone(),
                     api_token: token.clone(),
                     plugin_activation: &agent_run_start.authorization.plugin_activation,
@@ -2648,6 +2678,14 @@ fn execute_agent_run(
             tool_layer: tool_template,
             child_tool_layer,
             model_client: model_client.clone(),
+            reattached_models: native_model.filter(|_| drain.is_some()).map(|gateway| {
+                Arc::new(ReattachedModels {
+                    gateway,
+                    start: agent_run_start.clone(),
+                    api_url: api_url.clone(),
+                    token: token.clone(),
+                })
+            }),
             agent_runtime_config: agent_runtime_config.clone(),
             tool_concurrency: tool_concurrency.clone(),
             cancellation_probe: cancellation_probe.clone(),
@@ -2711,7 +2749,8 @@ fn execute_agent_run(
     let completing_recovery = completed_projection.is_some();
     let workspace_restore_started = Instant::now();
     let needs_workspace_baseline = docker_execution.needs_workspace_baseline()?;
-    let workspace_resolution = match if docker_execution.is_hot_reuse() && !needs_workspace_baseline
+    let workspace_resolution = match if docker_execution.can_reuse_workspace(has_started_fact)
+        && !needs_workspace_baseline
     {
         resolve_instance_workspace(true, || unreachable!("hot reuse cannot restore old files"))
     } else if let Some(prepared) = prepared_recovery_restore.as_mut() {
@@ -2752,6 +2791,11 @@ fn execute_agent_run(
         )
     } {
         Ok(resolution) => resolution,
+        Err(SessionWorkspaceApiError::Contended) => {
+            return Ok(recovery_preparation_waiting(
+                "session_workspace_resolve_contended",
+            ));
+        }
         Err(SessionWorkspaceApiError::Unavailable(_)) => {
             eprintln!(
                 "Session workspace resolve unavailable; transitionReason=session_workspace_resolve_unavailable"
@@ -3196,7 +3240,6 @@ fn execute_agent_run(
         let safe_point_started = Instant::now();
         let observed_call = match &safe_point {
             ToolSafePoint::ModelRequestStarted(started) => {
-                docker_execution.close_initial_context();
                 run_timings.request_started(started.turn_id(), started.request_id());
                 None
             }
@@ -7090,6 +7133,10 @@ mod tests {
         use centaeris_core::tool::layer::ToolInvocationRequest;
         struct Capture(Mutex<Vec<(&'static str, ExecutionPolicy)>>);
         impl ExecutionHostRunner for Capture {
+            fn auto_load_agents_instructions(&self) -> bool {
+                false
+            }
+
             fn status(&self, _: &ExecutionPolicy) -> Result<ExecutionHostStatus, ExecutionError> {
                 Ok(ExecutionHostStatus::remote(
                     true,
@@ -7921,6 +7968,10 @@ mod tests {
 
         struct DiscoveryHost;
         impl centaeris_core::execution::ExecutionHostRunner for DiscoveryHost {
+            fn auto_load_agents_instructions(&self) -> bool {
+                false
+            }
+
             fn status(
                 &self,
                 policy: &centaeris_core::execution::ExecutionPolicy,
@@ -7937,14 +7988,7 @@ mod tests {
                 centaeris_core::execution::ExecutionFileSystemOutput,
                 centaeris_core::execution::ExecutionFileSystemError,
             > {
-                assert_eq!(
-                    request.model_path, "AGENTS.md",
-                    "discovery must not read Memory eagerly"
-                );
-                Err(centaeris_core::execution::ExecutionFileSystemError::new(
-                    centaeris_core::execution::ExecutionFileSystemErrorKind::NotFound,
-                    "no fixture AGENTS.md",
-                ))
+                panic!("discovery must not read files: {}", request.model_path)
             }
             fn run_host_command(
                 &self,
@@ -8085,8 +8129,6 @@ mod tests {
                     );
                 }
             }
-            // DiscoveryHost allows only the ordinary AGENTS.md probe; private
-            // Memory and skill bodies are not read during prompt construction.
             tokio::runtime::Runtime::new()
                 .expect("close runtime")
                 .block_on(jobs.close())
@@ -8153,6 +8195,7 @@ mod tests {
                 execution_host_binding,
             )
             .expect("test tool layer"),
+            reattached_models: None,
             model_client: ApiModelClient::new(ApiModelClientConfig {
                 api_internal_url: "http://api.invalid".to_string(),
                 internal_api_token: "test-token".to_string(),

@@ -5,7 +5,20 @@ use centaeris_core::runtime::subagent::{
 };
 use postgres::{Client, GenericClient};
 
-pub(super) const STORE_SCHEMA_VERSION: i64 = 29;
+pub(super) const STORE_SCHEMA_VERSION: i64 = 30;
+const PREWARM_DDL: &str = r#"
+CREATE TABLE runtime.prewarm_slots (
+    host_id text PRIMARY KEY,
+    slot_id uuid NOT NULL UNIQUE DEFAULT gen_random_uuid(),
+    template_digest text NOT NULL,
+    container_id text UNIQUE CHECK (container_id ~ '^[0-9a-f]{64}$'),
+    execution_id text UNIQUE CHECK (execution_id IS NULL OR container_id IS NOT NULL),
+    memory_bytes bigint NOT NULL CHECK(memory_bytes>0),
+    cpu_milli bigint NOT NULL CHECK(cpu_milli>0),
+    pids bigint NOT NULL CHECK(pids>0),
+    workspace_bytes bigint NOT NULL CHECK(workspace_bytes>0)
+);
+"#;
 const QUESTION_WAITERS_DDL: &str = r#"
 CREATE TABLE runtime.question_waiters (
     checkpoint_id text PRIMARY KEY REFERENCES runtime.checkpoints(checkpoint_id) ON DELETE CASCADE,
@@ -130,6 +143,7 @@ pub(super) const RUNTIME_TABLES: &[&str] = &[
     "resident_capacity_clock",
     "resident_capacity_waiters",
     "resident_sandboxes",
+    "prewarm_slots",
     "runtime_events",
     "runtime_jobs",
     "subagent_job_bindings",
@@ -233,6 +247,10 @@ const TABLE_SHAPES: &[(&str, &str)] = &[
     (
         "execution_instances",
         "execution_id:text:NO,instance_id:text:NO,environment_id:text:NO,session_id:text:NO,agent_run_id:text:NO,host_id:text:NO,authorization_digest:text:NO,binding_digest:text:NO,image_digest:text:NO",
+    ),
+    (
+        "prewarm_slots",
+        "host_id:text:NO,slot_id:uuid:NO,template_digest:text:NO,container_id:text:YES,execution_id:text:YES,memory_bytes:bigint:NO,cpu_milli:bigint:NO,pids:bigint:NO,workspace_bytes:bigint:NO",
     ),
     (
         "resident_sandboxes",
@@ -460,6 +478,7 @@ pub(super) fn ensure_schema(client: &mut Client) -> Result<(), String> {
         upgrade_model_observation_records(client)?;
         upgrade_dispatch_schema(client, 28, SUPPLEMENT_INPUTS_DDL)?;
         upgrade_dispatch_schema(client, 29, QUESTION_WAITERS_DDL)?;
+        upgrade_dispatch_schema(client, 30, PREWARM_DDL)?;
     } else {
         create_schema(client)?;
     }
@@ -1287,6 +1306,7 @@ fn create_schema(client: &mut Client) -> Result<(), String> {
         .map_err(|error| format!("create Postgres subagent Job bindings failed: {error}"))?;
     tx.batch_execute(SUPPLEMENT_INPUTS_DDL)
         .map_err(|error| format!("create Postgres supplement inputs failed: {error}"))?;
+    tx.batch_execute(PREWARM_DDL).map_err(|e| e.to_string())?;
     tx.batch_execute(QUESTION_WAITERS_DDL)
         .map_err(|error| format!("create Postgres question waiters failed: {error}"))?;
     for version in 1..=STORE_SCHEMA_VERSION {
@@ -1357,6 +1377,9 @@ pub(super) fn restore_model_input_image_fixture(client: &mut Client) {
 #[cfg(test)]
 pub(super) fn restore_unindexed_question_fixture(client: &mut Client) {
     super::integration_tests::require_owned_migration_fixture(client);
+    if schema_versions(client).unwrap().contains(&30) {
+        client.batch_execute("DROP TABLE runtime.prewarm_slots; DELETE FROM runtime.schema_migrations WHERE version=30;").unwrap();
+    }
     if schema_versions(client).unwrap().contains(&29) {
         client.batch_execute("DROP TABLE runtime.question_waiters; DELETE FROM runtime.schema_migrations WHERE version=29;").unwrap();
     }
@@ -1483,6 +1506,7 @@ fn validate_schema_with_resource_budgets(
                 ))
                 && (sandbox_deployment || *table != "sandbox_deployment")
                 && (supplement_inputs || *table != "runtime_turn_supplement_inputs")
+                && (versions.contains(&30) || *table != "prewarm_slots")
                 && (question_waiters || *table != "question_waiters")
                 && (subagent_job_bindings || *table != "subagent_job_bindings")
                 && (source_checkpoints
@@ -1533,6 +1557,7 @@ fn validate_schema_with_resource_budgets(
                 ))
             || (*table == "subagent_job_bindings" && !subagent_job_bindings)
             || (*table == "runtime_turn_supplement_inputs" && !supplement_inputs)
+            || (*table == "prewarm_slots" && !versions.contains(&30))
             || (*table == "question_waiters" && !question_waiters)
             || (*table == "session_model_input_images" && !model_input_images)
             || (*table == "sandbox_deployment" && !sandbox_deployment)
@@ -2349,7 +2374,7 @@ mod tests {
 
     #[test]
     fn transcript_read_model_and_wait_handoff_have_explicit_store_schema() {
-        assert_eq!(STORE_SCHEMA_VERSION, 29);
+        assert_eq!(STORE_SCHEMA_VERSION, 30);
         for table in [
             "transcript_projection_heads",
             "transcript_projection_current_generations",

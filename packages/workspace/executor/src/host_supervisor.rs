@@ -95,6 +95,7 @@ pub enum HostSupervisorRequest {
     HelperOutput {
         helper: HostHelperRequest,
         task_id: String,
+        defer_watcher: bool,
     },
 }
 
@@ -266,6 +267,18 @@ impl HostSupervisorEnvelope {
                     return Err("host_target_invalid".into());
                 }
                 Ok(())
+            }
+            HostSupervisorRequest::HelperOutput {
+                helper,
+                defer_watcher: true,
+                ..
+            } if helper.kind != TrustedHelperKind::PrepareWorkspaceWithInputInventory
+                || !matches!(
+                    helper.scope,
+                    centaeris_core::execution::EnvironmentTaskScope::Run { .. }
+                ) =>
+            {
+                Err("host_helper_request_invalid".into())
             }
             HostSupervisorRequest::Helper { helper }
             | HostSupervisorRequest::HelperOutput { helper, .. } => {
@@ -446,13 +459,13 @@ pub(crate) fn overlaps(a: &str, b: &str) -> bool {
         || a.strip_prefix(b).is_some_and(|s| s.starts_with('/'))
         || b.strip_prefix(a).is_some_and(|s| s.starts_with('/'))
 }
-fn hex_id(id: &str) -> bool {
+pub(crate) fn hex_id(id: &str) -> bool {
     id.len() == 64
         && id
             .bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
-fn digest_id(id: &str) -> bool {
+pub(crate) fn digest_id(id: &str) -> bool {
     id.strip_prefix("sha256:").is_some_and(hex_id)
 }
 

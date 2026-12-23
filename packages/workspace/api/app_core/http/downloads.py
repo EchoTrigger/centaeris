@@ -10,7 +10,8 @@ from app_core.artifact_storage import ArtifactLocator
 from app_core.assets import DeferredInputResolutionError
 from app_core.citation_text import NATIVE_TEXT_TYPES, native_text_body_lines
 from app_core.deferred_input import DeferredInputBindingError
-from app_core.shared_materials import is_shared_citation, resolve_shared_input
+from app_core.material_block_index import indexed_representations
+from app_core.shared_materials import is_shared_citation, resolve_shared_input, visible_citations
 from app_core.models import (
     Artifact,
     DerivedRepresentation,
@@ -227,14 +228,17 @@ def _valid_attachment_query(request, attachment_id):
     )
 
 
-def _library_version(item, generation, sha256):
+def _library_version(item, generation, sha256, *, metadata_only=False):
     """Select only an identity captured by an already authorized link or citation."""
     if generation == item.contentGeneration:
         return item if item.sha256 == sha256 else None
     if (item.objectKind not in {"file", "savedArtifact"} or not item.noteHead_id
             or generation >= item.contentGeneration):
         return None
-    revision = item.noteRevisions.filter(generation=generation, sha256=sha256).first()
+    revisions = item.noteRevisions.filter(generation=generation, sha256=sha256)
+    if metadata_only:
+        revisions = revisions.defer("markdown")
+    revision = revisions.first()
     if revision is None:
         return None
     # This object is local to the read. content_source verifies the captured bytes.
@@ -294,8 +298,7 @@ def _select_library_object(user_id: int, library_object_id: str, *, preview: boo
     )
 
 
-@sync_to_async(thread_sensitive=True)
-def _select_citation_content(user_id: int, citation_id: str, *, download: bool):
+def resolve_citation_source(user_id: int, citation_id: str, *, download: bool, passage: bool = False):
     user = _user_for_id(user_id)
     try:
         citation = SessionCitationProjection.objects.select_related("workspace", "session").get(
@@ -344,14 +347,18 @@ def _select_citation_content(user_id: int, citation_id: str, *, download: bool):
             )
         if item.source.status == "deleted":
             return JsonResponse({"error": "source_deleted"}, status=410)
-        if item.status != "ready":
+        # A selected shared source may have been returned under an attachment alias.
+        if item.status != "ready" or not visible_citations(citation.agent_run, [citation]):
             return JsonResponse(
                 {"error": "citation_source_not_available"},
                 status=404,
             )
     elif citation.ownerKind == "userLibraryObject":
         try:
-            item = UserLibraryObject.objects.select_related("noteHead").get(
+            objects = UserLibraryObject.objects
+            if not passage:
+                objects = objects.select_related("noteHead")
+            item = objects.get(
                 id=citation.ownerRef,
                 owner_id=user_id,
                 status="ready",
@@ -362,7 +369,7 @@ def _select_citation_content(user_id: int, citation_id: str, *, download: bool):
                 {"error": "citation_source_not_available"},
                 status=404,
             )
-        item = _library_version(item, citation.ownerGeneration, citation.ownerSha256)
+        item = _library_version(item, citation.ownerGeneration, citation.ownerSha256, metadata_only=passage)
         if not item:
             return JsonResponse({"error": "citation_source_stale"}, status=409)
     elif citation.ownerKind == "artifact":
@@ -391,11 +398,15 @@ def _select_citation_content(user_id: int, citation_id: str, *, download: bool):
 
     if item.sha256 != citation.ownerSha256:
         return JsonResponse({"error": "citation_source_stale"}, status=409)
+    representation = None
     if citation.representationId and not download:
         if item.contentGeneration != citation.ownerGeneration:
             return JsonResponse({"error": "citation_source_stale"}, status=409)
         try:
-            representation = DerivedRepresentation.objects.get(
+            representations = DerivedRepresentation.objects
+            if not passage and is_shared_citation(citation) and item.contentType in NATIVE_TEXT_TYPES:
+                representations = indexed_representations().select_related("canonicalIndex")
+            representation = representations.defer("manifest").get(
                 representationId=citation.representationId,
                 ownerKind=citation.ownerKind,
                 ownerId=citation.ownerRef,
@@ -407,6 +418,16 @@ def _select_citation_content(user_id: int, citation_id: str, *, download: bool):
             return JsonResponse(
                 {"error": "citation_representation_not_available"}, status=404
             )
+    return citation, item, representation
+
+
+@sync_to_async(thread_sensitive=True)
+def _select_citation_content(user_id: int, citation_id: str, *, download: bool):
+    source = resolve_citation_source(user_id, citation_id, download=download)
+    if isinstance(source, JsonResponse):
+        return source
+    citation, item, representation = source
+    if representation is not None:
         if representation.previewPdfKey:
             return (
                 representation.previewPdfKey,
@@ -417,7 +438,7 @@ def _select_citation_content(user_id: int, citation_id: str, *, download: bool):
             )
         content_type = item.contentType.partition(";")[0].strip().lower()
         if (is_shared_citation(citation) and item.contentType in NATIVE_TEXT_TYPES
-                and native_text_body_lines(representation.manifest, citation.locator) is not None):
+                and native_text_body_lines(representation.canonicalIndex.pages, citation.locator) is not None):
             return item.storageKey, content_type, item.displayName, False, item.sizeBytes
         if content_type != "application/pdf" and not content_type.startswith("image/"):
             return (

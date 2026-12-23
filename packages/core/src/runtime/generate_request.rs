@@ -998,7 +998,9 @@ impl<
             .map(|message| stable_text_hash(&message.content));
         runtime_context_messages.extend(legacy_agent_instructions);
         let revision = self.tools_port.context_observation_revision();
-        let agents_instructions = if let Some(prepared) = prepared_agents
+        let agents_instructions = if !self.tools_port.auto_load_agents_instructions() {
+            None
+        } else if let Some(prepared) = prepared_agents
             .as_ref()
             .filter(|prepared| prepared.revision == revision)
         {
@@ -1179,7 +1181,7 @@ impl<
         if projection.observation_revision != revision {
             return Ok(false);
         }
-        if revision.is_some() {
+        if revision.is_some() || !self.tools_port.auto_load_agents_instructions() {
             return Ok(true);
         }
         // Without a Host revision the source must be read again, but an unchanged

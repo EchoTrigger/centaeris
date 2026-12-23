@@ -1,5 +1,4 @@
 //! Portable, declarative visualizations embedded in assistant Markdown.
-mod json;
 
 use pulldown_cmark::{CodeBlockKind, Event, Parser, Tag, TagEnd};
 use serde::{Deserialize, Serialize};
@@ -95,7 +94,7 @@ pub fn parse_visual(source: &str) -> Result<VisualEnvelope, String> {
     if source.len() > MAX_BYTES {
         return Err("Visualization exceeds the byte limit".into());
     }
-    let value = json::parse(source)?;
+    let value = crate::strict_json::parse(source)?;
     let envelope: VisualEnvelope =
         serde_json::from_value(value).map_err(|error| error.to_string())?;
     if envelope.schema != SCHEMA {

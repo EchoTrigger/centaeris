@@ -5,6 +5,7 @@ import { useId, useLayoutEffect, useRef, useState } from "react";
 import { apiUrl } from "../api";
 import { DocumentPreview } from "./DocumentPreview";
 import { TextFilePreview } from "./TextFilePreview";
+import { CitationPassagePreview } from "./CitationPassagePreview";
 import { CitationLocationPicker } from "../chat/CitationLocationPicker";
 import { AgentGridMark } from "../chat/SessionSubagentPresentation";
 import { SessionSubagentPreview } from "../chat/SessionSubagentPreview";
@@ -20,20 +21,10 @@ export function WorkspacePreviewToggle({ panelId, open, onToggle, ref }) {
   );
 }
 
-function PreviewPanel({ panel, subagentsRevision, browserWidthPx, onBrowserWidthChange, onCitationLocationChange, onClose }) {
+function PreviewResizeHandle({ browserWidthPx, onBrowserWidthChange }) {
   const { t } = useTranslation();
-  const isSubagent = panel.mode === "subagentPreview";
-  const tabId = useId();
-  const contentId = useId();
-  const dragRef = useRef(null);
+  const [drag, setDrag] = useState(null);
   const handleRef = useRef(null);
-  const previewBodyRef = useRef(null);
-  useLayoutEffect(() => {
-    if (panel.status !== "ready" || !panel.citationId || panel.preview.kind !== "text") return;
-    const body = previewBodyRef.current;
-    const mark = body?.querySelector(".documentTextPreview > pre > mark");
-    if (mark) body.scrollTop += mark.getBoundingClientRect().top - body.getBoundingClientRect().top - 16;
-  }, [panel]);
   const [geometry, setGeometry] = useState({ width: browserWidthPx ?? 270, min: 270, max: 270 });
   useLayoutEffect(() => {
     const panel = handleRef.current.parentElement;
@@ -55,40 +46,78 @@ function PreviewPanel({ panel, subagentsRevision, browserWidthPx, onBrowserWidth
     return () => observer.disconnect();
   }, []);
   const changeWidth = width => onBrowserWidthChange(Math.min(geometry.max, Math.max(geometry.min, width)));
-  const moveResizeHandle = (clientX) => {
-    const drag = dragRef.current;
-    if (drag) changeWidth(drag.widthPx + drag.clientX - clientX);
+  const moveResizeHandle = event => {
+    if (drag?.pointerId === event.pointerId) changeWidth(drag.widthPx + drag.clientX - event.clientX);
+  };
+  const endResize = event => {
+    if (drag?.pointerId === event.pointerId) setDrag(null);
   };
   return (
-    <>
-      <div
-        ref={handleRef}
-        className="workspaceContextPanelResizeHandle"
-        role="separator"
-        aria-label={t("workspaceContextPanel.resizePreviewPanel")}
-        aria-orientation="vertical"
-        aria-valuemin={geometry.min}
-        aria-valuemax={geometry.max}
-        aria-valuenow={geometry.width}
-        tabIndex={0}
-        onKeyDown={(event) => {
-          if (event.key === "ArrowLeft") changeWidth(geometry.width + 16);
-          else if (event.key === "ArrowRight") changeWidth(geometry.width - 16);
-          else return;
-          event.preventDefault();
-        }}
-        onPointerDown={(event) => {
-          dragRef.current = { clientX: event.clientX, widthPx: geometry.width };
-          event.currentTarget.setPointerCapture(event.pointerId);
-        }}
-        onPointerMove={(event) => moveResizeHandle(event.clientX)}
-        onPointerUp={(event) => {
-          moveResizeHandle(event.clientX);
-          dragRef.current = null;
-          event.currentTarget.releasePointerCapture(event.pointerId);
-        }}
-        onPointerCancel={() => { dragRef.current = null; }}
-      />
+    <div
+      ref={handleRef}
+      className="workspaceContextPanelResizeHandle"
+      data-resizing={drag ? "" : undefined}
+      role="separator"
+      aria-label={t("workspaceContextPanel.resizePreviewPanel")}
+      aria-orientation="vertical"
+      aria-valuemin={geometry.min}
+      aria-valuemax={geometry.max}
+      aria-valuenow={geometry.width}
+      tabIndex={0}
+      onKeyDown={(event) => {
+        if (event.key === "ArrowLeft") changeWidth(geometry.width + 16);
+        else if (event.key === "ArrowRight") changeWidth(geometry.width - 16);
+        else return;
+        event.preventDefault();
+      }}
+      onPointerDown={(event) => {
+        if (event.button !== 0 || drag) return;
+        setDrag({ pointerId: event.pointerId, clientX: event.clientX, widthPx: geometry.width });
+        event.currentTarget.setPointerCapture(event.pointerId);
+      }}
+      onPointerMove={moveResizeHandle}
+      onPointerUp={(event) => {
+        moveResizeHandle(event);
+        endResize(event);
+      }}
+      onPointerCancel={endResize}
+      onLostPointerCapture={endResize}
+    />
+  );
+}
+
+function PreviewPanel({ panel, subagentsRevision, onCitationLocationChange, onClose }) {
+  const { t } = useTranslation();
+  const isSubagent = panel.mode === "subagentPreview";
+  const tabId = useId();
+  const contentId = useId();
+  const previewBodyRef = useRef(null);
+  useLayoutEffect(() => {
+    if (panel.status !== "ready" || !panel.citationId) return;
+    const body = previewBodyRef.current;
+    if (panel.preview.kind === "passage") {
+      const marks = body.querySelectorAll("mark");
+      if (!marks.length) return;
+      // A fast response may arrive before the opening panel has its final
+      // width (or height on mobile). Follow reflow only during that transition.
+      const observer = new ResizeObserver(center);
+      function center() {
+        const top = marks[0].getBoundingClientRect().top;
+        const bottom = marks[marks.length - 1].getBoundingClientRect().bottom;
+        const inset = Math.max(16, (body.clientHeight - (bottom - top)) / 2);
+        body.scrollTop += top - body.getBoundingClientRect().top - inset;
+        if (Number(getComputedStyle(body).getPropertyValue("--workspace-preview-progress")) >= 0.999) observer.disconnect();
+      }
+      observer.observe(body);
+      center();
+      return () => observer.disconnect();
+    }
+    if (panel.preview.kind !== "text") return;
+    const mark = body?.querySelector(".documentTextPreview > pre > mark");
+    if (mark) body.scrollTop += mark.getBoundingClientRect().top - body.getBoundingClientRect().top - 16;
+  }, [panel]);
+  return (
+    <div className="workspaceFilePreviewPanel">
       <header className="workspaceContextPanelHeader">
         <div className="filePreviewTab">
           <div className="filePreviewTabs" role="tablist" aria-label={t(isSubagent ? "sessionSubagent.conversations" : "workspaceContextPanel.filePreview")}>
@@ -122,10 +151,12 @@ function PreviewPanel({ panel, subagentsRevision, browserWidthPx, onBrowserWidth
           currentId={panel.citationId} onChange={onCitationLocationChange} /> : null}
         {isSubagent ? <SessionSubagentPreview key={`${panel.sessionId}:${panel.agent.runtimeJobId}`}
           sessionId={panel.sessionId} agent={panel.agent} revision={subagentsRevision} /> : null}
-        {panel.status === "loading" ? <div className="filePreviewState">{t("workspaceContextPanel.loadingReferenceFile")}</div> : null}
+        {panel.status === "loading" ? <div className="filePreviewState" role="status">{t("workspaceContextPanel.loadingReferenceFile")}</div> : null}
         {panel.status === "error" ? <div className="filePreviewState isError" role="alert">{panel.error}</div> : null}
         {panel.status === "ready" ? (
           <div className="filePreviewBody" ref={previewBodyRef}>
+            {panel.preview.kind === "passage" ? <CitationPassagePreview title={panel.displayName}
+              lines={panel.preview.lines} passage={panel.preview.passage} /> : null}
             {panel.preview.kind === "text" ? <TextFilePreview content={panel.preview.content} contentType={panel.preview.contentType} title={panel.displayName} locator={panel.locator} renderMarkdown={!panel.locator} /> : null}
             {panel.preview.kind === "pdf" ? <iframe src={panel.preview.src} title={panel.displayName} /> : null}
             {panel.preview.kind === "office" ? <DocumentPreview src={panel.preview.src} title={panel.displayName} /> : null}
@@ -136,15 +167,17 @@ function PreviewPanel({ panel, subagentsRevision, browserWidthPx, onBrowserWidth
           </div>
         ) : null}
       </div>
-    </>
+    </div>
   );
 }
 
 export function WorkspaceContextPanel({ id, panel, open, subagentsRevision = "0", browserWidthPx, onBrowserWidthChange, onCitationLocationChange = undefined, onClose }) {
   const { t } = useTranslation();
-  return <aside id={id} className="workspaceContextPanel workspaceFilePreviewPanel" aria-label={t(panel.mode === "subagentPreview" ? "sessionSubagent.conversations" : "workspaceContextPanel.filePreview")}
+  return <aside id={id} className="workspaceContextPanel" aria-label={t(panel.mode === "subagentPreview" ? "sessionSubagent.conversations" : "workspaceContextPanel.filePreview")}
     inert={!open} aria-hidden={!open}>
-    {panel.mode === "filePreview" || panel.mode === "subagentPreview" ? <PreviewPanel panel={panel} subagentsRevision={subagentsRevision} browserWidthPx={browserWidthPx}
-      onBrowserWidthChange={onBrowserWidthChange} onCitationLocationChange={onCitationLocationChange} onClose={onClose} /> : null}
+    {panel.mode === "filePreview" || panel.mode === "subagentPreview" ? <>
+      <PreviewResizeHandle browserWidthPx={browserWidthPx} onBrowserWidthChange={onBrowserWidthChange} />
+      <PreviewPanel panel={panel} subagentsRevision={subagentsRevision} onCitationLocationChange={onCitationLocationChange} onClose={onClose} />
+    </> : null}
   </aside>;
 }

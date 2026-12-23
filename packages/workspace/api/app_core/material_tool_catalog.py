@@ -23,7 +23,10 @@ _REPRESENTATION_ID = {"type": "string", "pattern": "^representation:sha256:[0-9a
 _CURSOR = {"type": "string", "minLength": 1, "maxLength": 32768}
 _CITATION_GUIDANCE = (
     "Place [[cite:S201]] or [[cite:S201,S305]] immediately after each supported claim in prose. "
-    "Use only citationRef values from supporting passages returned this run. Never invent refs, "
+    "In numberedContent each [S...] labels the following sentence. For example [S100100] means "
+    "cite that sentence with [[cite:S100100]]. Never cite [context] text. For plain content use its citationRef. "
+    "Select only the sentences supporting that claim, including any restrictions. "
+    "Use only citationRef values or sentence references returned this run. Never invent refs, "
     "expose internal IDs or put citations in code."
 )
 
@@ -46,7 +49,7 @@ TOOLS = (
         "start_line (1-based) and max_lines. Continue with the returned page.nextCursor as cursor. "
         "If preparation is pending, check the operation and retry. To install the original into the execution "
         "environment, use only input_ref and delivery=execution_file. "
-        f"Citable items include citationRef. {_CITATION_GUIDANCE}"
+        f"{_CITATION_GUIDANCE}"
     ), inputSchema=_variants(
         _schema({"input_ref": _INPUT_REF, "representation_id": _REPRESENTATION_ID,
                  "start_line": {"type": "integer", "minimum": 1},
@@ -59,7 +62,7 @@ TOOLS = (
         "shared, or select exact input_refs. Check coverage before interpreting an empty page. Continue ranked hits "
         "with only cursor from page.nextCursor. Continue material preparation with only processing_cursor from "
         "preparation.nextCursor. Optional contextSpans locate preceding headings and table headers. "
-        "Cite the hit's content using its citationRef. Use a hit's readMaterial arguments "
+        "Use a hit's readMaterial arguments "
         f"only if you need more context. {_CITATION_GUIDANCE}"
     ), inputSchema=_variants(
         {**_schema({

@@ -13,6 +13,50 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// State under the instance's existing Start/helper admission fence.
+#[derive(Default)]
+pub(super) struct Admission {
+    failed: bool,
+}
+
+impl Admission {
+    pub(super) fn check(&self) -> Result<(), String> {
+        if self.failed {
+            return Err("workspace_watcher_startup_failed".into());
+        }
+        Ok(())
+    }
+}
+
+/// Reuse the bounded request worker. Only the early receipt runs inside the
+/// admission fence, so the first dispatch cannot race watcher installation.
+pub(super) fn finish_preparation(
+    mut admission: std::sync::MutexGuard<'_, Admission>,
+    early_reply: bool,
+    reply: impl FnOnce() -> Result<(), String>,
+    start: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    let install = || match start() {
+        Ok(()) => admission.failed = false,
+        Err(reason) => {
+            // Synchronous preparation preserves its conservative Unknown fallback.
+            admission.failed |= early_reply;
+            eprintln!("workspace generation watcher startup failed: {reason}");
+        }
+    };
+    if early_reply {
+        // A failed send still leaves the same instance-owned initialization
+        // obligation. An idempotent retry must not race or launch another watcher.
+        let result = reply();
+        install();
+        result
+    } else {
+        install();
+        drop(admission);
+        reply()
+    }
+}
+
 pub(super) struct WorkspaceWatcher {
     child: commands::OwnedChild,
     epoch: String,

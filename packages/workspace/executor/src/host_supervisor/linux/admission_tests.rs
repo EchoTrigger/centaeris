@@ -8,6 +8,8 @@ struct Fixture {
     host: Arc<Host>,
     workers: Vec<thread::JoinHandle<()>>,
     clients: Vec<UnixStream>,
+    engine: UnixListener,
+    pending: Vec<UnixStream>,
 }
 impl Fixture {
     fn new() -> Self {
@@ -17,9 +19,9 @@ impl Fixture {
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
         fs::create_dir(&root).unwrap();
-        let script = root.join("attest");
-        fs::write(&script, format!("#!/bin/sh\ntouch '{0}/entered-'$$\nwhile [ ! -f '{0}/release' ]; do sleep 0.01; done\nprintf '[]'\n",root.display())).unwrap();
-        fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+        let socket = root.join("engine");
+        let engine = UnixListener::bind(&socket).unwrap();
+        engine.set_nonblocking(true).unwrap();
         let config = HostSupervisorConfig {
             schema: HOST_SUPERVISOR_SCHEMA.into(),
             socket_path: root.join("socket").to_string_lossy().into(),
@@ -28,14 +30,15 @@ impl Fixture {
             oci_runtime: HostOciRuntime::Runsc,
             runtime_path: "/unused/runsc".into(),
             runtime_root: "/unused/runtime".into(),
-            docker_path: script.to_string_lossy().into(),
-            docker_socket: "/unused/docker".into(),
+            docker_path: "/unused/docker".into(),
+            docker_socket: socket.to_string_lossy().into(),
             controller_uid: unsafe { libc::geteuid() },
             helper_path: None,
         };
         fs::create_dir(&config.control_root).unwrap();
         fs::create_dir(&config.output_root).unwrap();
         let host = Arc::new(Host {
+            engine: docker_engine::Engine::new(&config.docker_socket).unwrap(),
             retirement: retirement::RetirementStore::new(&config),
             config,
             managers: Mutex::new(BTreeMap::new()),
@@ -47,6 +50,8 @@ impl Fixture {
             host,
             workers: Vec::new(),
             clients: Vec::new(),
+            engine,
+            pending: Vec::new(),
         }
     }
     fn target(&self) -> HostLaunchTarget {
@@ -86,23 +91,19 @@ impl Fixture {
         }
         let deadline = Instant::now() + Duration::from_secs(3);
         loop {
-            let entered = fs::read_dir(&self.root)
-                .unwrap()
-                .filter(|entry| {
-                    entry
-                        .as_ref()
-                        .unwrap()
-                        .file_name()
-                        .to_string_lossy()
-                        .starts_with("entered-")
-                })
-                .count();
-            if entered == 8 {
-                break;
+            match self.engine.accept() {
+                Ok((stream, _)) => {
+                    self.pending.push(stream);
+                    if self.pending.len() == 8 {
+                        break;
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => (),
+                Err(e) => panic!("Docker socket accept failed: {e}"),
             }
             assert!(
                 Instant::now() < deadline,
-                "eight requests did not enter their real attestation command"
+                "eight requests did not enter their real attestation query"
             );
             thread::sleep(Duration::from_millis(5));
         }
@@ -118,7 +119,7 @@ impl Fixture {
         serde_json::from_slice(&bytes).unwrap()
     }
     fn release(&mut self) {
-        fs::write(self.root.join("release"), b"released").unwrap();
+        self.pending.clear();
         for worker in self.workers.drain(..) {
             worker.join().unwrap();
         }
@@ -248,4 +249,129 @@ fn helper_upload_ready_binds_the_exact_request_while_other_operations_are_blocke
             .count(),
         0
     );
+}
+
+fn engine_request(listener: &UnixListener, path: &str) -> UnixStream {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut stream = loop {
+        match listener.accept() {
+            Ok((stream, _)) => break stream,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < deadline => {
+                thread::sleep(Duration::from_millis(1))
+            }
+            Err(e) => panic!("Docker query not received: {e}"),
+        }
+    };
+    stream
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let mut request = BufReader::new(&mut stream).lines();
+    assert_eq!(
+        request.next().unwrap().unwrap(),
+        format!("GET /v1.45/{path} HTTP/1.1")
+    );
+    while !request.next().unwrap().unwrap().is_empty() {}
+    stream
+}
+
+#[test]
+fn each_registration_reads_fresh_docker_identity_and_redacts_errors() {
+    let mut fixture = Fixture::new();
+    let target = fixture.target();
+    let path = format!("containers/{}/json", target.container_id);
+    for (reply, expected) in [
+        (
+            "200 OK\r\n\r\n{\"Id\":\"other\"}",
+            "host_target_identity_rejected",
+        ),
+        (
+            "404 Not Found\r\n\r\nsensitive error",
+            "host_command_failed",
+        ),
+        (
+            "302 Found\r\nLocation: http://localhost/elsewhere\r\n\r\n",
+            "host_command_failed",
+        ),
+        ("200 OK\r\n\r\nnot JSON", "host_command_response_invalid"),
+        (
+            "200 OK\r\nContent-Length: 1048577\r\n\r\n",
+            "host_command_failed",
+        ),
+    ] {
+        let client = fixture.connect(HostSupervisorRequest::Register {
+            target: target.clone(),
+        });
+        let mut request = engine_request(&fixture.engine, &path);
+        write!(request, "HTTP/1.1 {reply}").unwrap();
+        drop(request);
+        assert_eq!(fixture.reply(client)["error"], expected);
+    }
+    assert!(fixture.host.managers.lock().unwrap().is_empty());
+}
+
+#[test]
+fn prewarm_attestation_rechecks_the_claim_and_the_registered_identity() {
+    let mut fixture = Fixture::new();
+    let target = fixture.target();
+    let (facts, mut volume) = crate::prewarm::tests::claimed();
+    // A valid claim reaches the next gate (missing PID in this fixture).
+    for (environment, expected) in [
+        ("env", "host_target_unknown"),
+        ("other", "host_target_identity_rejected"),
+    ] {
+        let client = fixture.connect(HostSupervisorRequest::Register {
+            target: target.clone(),
+        });
+        volume["Labels"]["centaeris.environment_id"] = serde_json::json!(environment);
+        for (path, response) in [
+            (format!("containers/{}/json", target.container_id), &facts),
+            (
+                format!("volumes/centaeris-claim-{}", target.container_id),
+                &volume,
+            ),
+        ] {
+            let mut request = engine_request(&fixture.engine, &path);
+            write!(
+                request,
+                "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{response}"
+            )
+            .unwrap();
+        }
+        assert_eq!(fixture.reply(client)["error"], expected);
+    }
+    assert!(fixture.host.managers.lock().unwrap().is_empty());
+}
+
+#[test]
+fn peer_disconnect_aborts_pending_docker_response() {
+    let fixture = Fixture::new();
+    let (peer, server) = UnixStream::pair().unwrap();
+    let host = fixture.host.clone();
+    let worker = thread::spawn(move || {
+        let budget = probe::ProbeBudget::new(
+            Instant::now() + Duration::from_secs(3),
+            Some(server.as_fd()),
+        );
+        host.engine.info(&budget)
+    });
+    let _pending = engine_request(&fixture.engine, "info");
+    drop(peer);
+    assert_eq!(worker.join().unwrap().unwrap_err(), "host_probe_cancelled");
+}
+
+#[test]
+fn docker_volume_query_checks_size_even_without_content_length() {
+    let fixture = Fixture::new();
+    let host = fixture.host.clone();
+    let worker = thread::spawn(move || {
+        let budget = probe::ProbeBudget::new(Instant::now() + Duration::from_secs(3), None);
+        host.engine.volume("workspace", Some(&budget))
+    });
+    let mut response = engine_request(&fixture.engine, "volumes/workspace");
+    response
+        .write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{}")
+        .unwrap();
+    response.write_all(&vec![b' '; MAX_RESPONSE]).unwrap();
+    drop(response);
+    assert_eq!(worker.join().unwrap().unwrap_err(), "host_command_failed");
 }

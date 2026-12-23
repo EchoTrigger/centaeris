@@ -52,17 +52,21 @@ def plain_answer(text):
     return "".join([*parts, text[cursor:]])
 
 
+def answer_refs(final):
+    if final is None or final.payload["payload"].get("status") != "done":
+        return
+    for _, _, group in _markers(final.payload["payload"]["modelMarkdown"]):
+        if _REFS.fullmatch(group):
+            yield from group.split(",")
+
+
 def answer_binding(final, citations):
     if final is None or final.payload["payload"].get("status") != "done":
         return {"sourceSequence": None, "references": []}
     available = {c.citationRef: c.citationId for c in citations
                  if c.citationRef and c.sequence < final.sequence}
     selected = {}
-    if available:
-        for _, _, group in _markers(final.payload["payload"]["modelMarkdown"]):
-            if not _REFS.fullmatch(group):
-                continue
-            for ref in group.split(","):
-                if ref in available and ref not in selected:
-                    selected[ref] = {"ref": ref, "citationId": available[ref], "number": len(selected) + 1}
+    for ref in answer_refs(final):
+        if ref in available and ref not in selected:
+            selected[ref] = {"ref": ref, "citationId": available[ref], "number": len(selected) + 1}
     return {"sourceSequence": str(final.sequence), "references": list(selected.values())}

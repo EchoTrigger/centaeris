@@ -4,6 +4,7 @@ import json
 
 from django.core import signing
 
+from .citation_sentences import sentence_spans
 from .material_access import bind_inputs
 from .material_contract import KnowledgeError, sha256_bytes
 from .material_evidence import pages_for_span
@@ -148,13 +149,31 @@ def _read_window_page(window, result_ref, offset):
         return {"disposition": "ready", "items": [visible], "processingSpecification": window["specification"],
                 "page": {"nextCursor": next_cursor}}
 
-    if len(raw) - offset <= PAGE_BUDGET and fits_page(result := candidate(len(remaining))):
-        return result
+    def fits_read(count):
+        result = candidate(count)
+        size = len(json.dumps(result, ensure_ascii=False).encode())
+        if size > PAGE_BUDGET:
+            return False
+        visible = result["items"][0]
+        if not visible["citationAllowed"]:
+            return True
+        # A 10-digit call sequence plus five digits and [S...], and at
+        # most one [context] separator per sentence plus a final one.
+        spans = sentence_spans(visible["content"], visible["locator"], window["pageRanges"])
+        for index, _ in enumerate(spans, 1):
+            if index > 999 or size + index * 27 + 9 > PAGE_BUDGET:
+                return False
+        return True
+
+    if len(raw) - offset <= PAGE_BUDGET and fits_read(len(remaining)):
+        return candidate(len(remaining))
+    if not remaining:
+        raise KnowledgeError("material_result_metadata_exceeds_budget")
     # Bound the search by the wire budget even when a single line is very large.
     low, high = 0, min(len(remaining), PAGE_BUDGET)
     while low < high:
         middle = (low + high + 1) // 2
-        if fits_page(candidate(middle)):
+        if fits_read(middle):
             low = middle
         else:
             high = middle - 1
@@ -189,6 +208,17 @@ def continue_read(access, call, cursor):
         raise KnowledgeError("material_read_cursor_invalid", 400)
     item = window["item"]
     bound, representation = _verify_read_item(access, item)
+    if "continueThroughLine" in window:
+        # Refill from the delivered byte boundary, including in the middle of a long line.
+        raw = item["content"].encode("utf-8")
+        if offset > len(raw) or (offset < len(raw) and raw[offset] & 0xC0 == 0x80):
+            raise KnowledgeError("material_read_cursor_invalid", 400)
+        line_offset = item["startLine"] - 1 + raw.count(b"\n", 0, offset)
+        next_window = read_bound_window(
+            access, bound, representation, line_offset, item["maxLines"],
+            start_byte=item["locator"]["startByte"] + offset, through_line=window["continueThroughLine"],
+        )
+        return save_read_response(access, call, next_window)
     if offset == len(item["content"].encode("utf-8")) and item["nextOffset"] is not None:
         next_window = read_bound_window(access, bound, representation, item["nextOffset"], item["maxLines"])
         return save_read_response(access, call, next_window)

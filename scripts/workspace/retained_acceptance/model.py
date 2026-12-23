@@ -303,10 +303,10 @@ LONG_INSTRUCTIONS='Keep all acceptance commands bounded.'
 def instructions_observation(request, call):
     if not call or call[0]!='bash' or 'acceptance-long-' not in call[1].get('command',''):
         return None
-    if not any(LONG_INSTRUCTIONS in content_text(message) for message in request['messages']):
-        raise ValueError('long Run model request lacks the actual AGENTS.md instructions')
-    return {'kind':'automaticInstructionsObserved','commandIndex':int(call[1]['command'][-4:]),
-        'instructionSha256':hashlib.sha256((LONG_INSTRUCTIONS+'\n').encode()).hexdigest()}
+    if any('# AGENTS.md instructions for ' in content_text(message) for message in request['messages']):
+        raise ValueError('long Run request includes automatic AGENTS.md instructions')
+    return {'kind':'automaticInstructionsAbsent','commandIndex':int(call[1]['command'][-4:]),
+        'fixtureSha256':hashlib.sha256((LONG_INSTRUCTIONS+'\n').encode()).hexdigest()}
 
 
 class Handler(BaseHTTPRequestHandler):

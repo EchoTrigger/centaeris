@@ -193,8 +193,28 @@ before dispatch and again before delivery. Redis reserves the call for
 saved response. A reservation failure or an authorization change stops the
 request. Empty and single-hit pools need no provider call.
 
+The API ranks the first candidate pool once. During the same search, each
+authorization check rebuilds the readable scope, compares its fingerprint
+and checks PostgreSQL row versions for changes to segments or term indexes.
+It reloads candidate text and verifies its digest before using the ranking.
+Row versions expire with the request. Signed cursors retain the logical
+revision and never store PostgreSQL tuple identifiers.
+
 Each candidate receives one score. All batches share one eight-second deadline
-and one reservation. The API rechecks authorization before every batch.
+and one reservation. For each batch, the API checks authorization and sends
+Runtime the sealed body, catalog endpoint and absolute deadline without the
+credential. Runtime validates the batch and issues a single-use challenge.
+The same API caller rechecks access, lease, candidates and credential before
+confirming the challenge with a sealed permit. The permit binds the batch
+nonce and deadline and expires after 200 ms or at the search deadline,
+whichever comes first. An authorization change stops the search.
+
+The same Runtime process handles both requests. It retains up to 64 prepared
+batches and drops unconfirmed bodies at their deadlines even if no further
+request arrives. Confirmation consumes the challenge. Runtime sends one Jev
+request without redirects or retries, validates the response with Core and
+returns scores, model identity and token counts.
+
 Higher scores come first. Ties keep BM25 order. If a candidate cannot fit,
 a credential is unavailable, or any request fails, times out or returns an
 invalid response, the API discards all scores and keeps the original BM25
@@ -344,17 +364,65 @@ derives stable citation IDs across restart. Historical citation rows retain
 their complete original evidence while storage readers reconstruct generic
 Core records. Purging the owning Session also deletes its receipts.
 
-For new runs, `search_materials` and `read_material` attach a `citationRef`
-to each eligible passage. The reference combines the committed Session call
-sequence with the two-digit position in the tool result. Parallel calls and
-receipt replay preserve the same mapping.
+For runs with explicit answer citations, `search_materials` and
+`read_material` assign references within the text returned to the parent.
+A single sentence uses `content` and `citationRef`. A multi-sentence result
+uses `numberedContent` with an inline `[S...]` prefix on each citable sentence.
+The model can cite each sentence independently. A `[context]` prefix identifies
+surrounding text without a sentence reference. If the service cannot identify
+reliable spans or fit the full set of labels, the item keeps its file reference.
+The original byte count and digest cover the unannotated text.
+
+The committed call sequence and two-digit result position identify a tool item.
+Sentence references use the sequence, a three-digit ordinal and the reserved
+suffix `00`. Read pagination reserves space for these markers. The immutable
+receipt records each sentence's canonical UTF-8 byte range, digest, lines and
+pages. Replay checks current access and reuses the stored response. Only
+sentences selected by a committed answer need their own projections.
 
 The model marks supporting passages in final prose with `[[cite:S101]]` or
 `[[cite:S101,S202]]`. The API binds each reference to a visible receipt from
 the same run whose tool result committed before the answer. It ignores unknown
 references and code examples. Filenames and URLs never select evidence.
-The `workspace.citations.v2` snapshot separates tool sources from the model's
+The `workspace.citations.v3` snapshot separates tool sources from the model's
 selection. Snapshot and preview access recheck current authorization.
+
+**Bounded passage previews**
+
+Migration 0084 creates the block index table. For each 64 KiB block, the API
+records the block digest, the preceding newline count, and the canonical
+digest and size. Migration 0085 creates the document index table.
+The index records the total line count and the first line that starts in or
+after each block. For each page, it records the page number, extraction route,
+byte range, and line range.
+
+The API publishes both indexes in one transaction. During an upgrade,
+Workspace init runs `backfill_material_blocks` to verify each document in
+one pass. The command preserves matching blocks and adds missing metadata.
+A mismatch leaves that document unchanged and makes the command fail.
+Retries skip complete indexes. Use `--representation-id` to verify a
+specific document again.
+
+For a passage preview the API reads one or two complete blocks from its
+existing storage mount. It verifies the blocks, selected bytes and line
+numbers before computing UTF-16 offsets. Missing or inconsistent evidence
+fails the preview. Runtime needs no access to the underlying storage volume.
+
+For a model read, the API uses a binary search to locate the requested line.
+It verifies the target block and reads the next block only if the window
+crosses the boundary. The document index supplies the total line count even
+when the window ends before the final block. Model reads, citation receipts,
+and native text previews use the indexed page coordinates. These requests
+no longer scan the manifest or load its page text and OCR spans.
+
+The API checks note identity without loading the original body only when
+PostgreSQL enforces the validated revision constraint.
+
+Each new read window holds at most 50 KiB of canonical text. The signed
+cursor still pages a response within the 48 KiB wire budget. For a window
+cut inside a line, the next read resumes at the delivered UTF-8 boundary
+under the original line limit. Continuation rechecks authorization and the
+representation identity. Previously stored windows remain readable.
 
 Drain active runs before upgrading the material tool catalog. Apply migration
 0080 and release Workspace API, Runtime, and Web together. Existing runs retain

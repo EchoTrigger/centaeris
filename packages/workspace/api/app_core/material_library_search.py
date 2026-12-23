@@ -235,6 +235,29 @@ def _searchable_representations(representations, as_of):
     )
 
 
+def _bm25_scope(access, scope, as_of):
+    # Attachments override their owner timestamp. Keep the same precedence
+    # as coverage when explicit inputs and searchable owners overlap.
+    if scope.attachments or not scope.owners:
+        return _searchable_representations(_representations(access, scope), as_of).order_by().values(
+            "representationId", "_source_updated_at",
+        )
+
+    # Start with the authorized owners so PostgreSQL evaluates source grants
+    # once per scope, instead of per representation. The unique input/spec
+    # constraint gives each owner at most one representation. Unindexed
+    # owners yield NULL and cannot join a segment in the corpus.
+    branches = []
+    for kind, (_, owners) in scope.owners.items():
+        matches = _owner_representations(access, kind).filter(createdAt__lte=as_of).filter(
+            Q(searchChunkedAt__isnull=True) | Q(searchChunkedAt__lte=as_of),
+        )
+        branches.append(owners.filter(updatedAt__lte=as_of).order_by().values(
+            representationId=Subquery(matches.values("pk")), _source_updated_at=F("updatedAt"),
+        ))
+    return branches[0].union(*branches[1:], all=True) if len(branches) > 1 else branches[0]
+
+
 def _coverage(access, scope, representations, as_of, shared_changed):
     max_bytes = access.processing_specification["options"]["maxInputBytes"]
     indexed = representations.count()
@@ -388,7 +411,6 @@ def search_library_materials(access, refresh=None, /, *, query=None, scope=None,
                                    or (use_bm25 and not coverage["searchedMaterials"])):
             raise KnowledgeError("material_search_refresh_required")
         if coverage["searchedMaterials"]:
-            searchable = _searchable_representations(representations, as_of)
             after = position["after"] if position else None
             rerank = use_bm25 and refresh is not None and material_rerank.enabled(access.agent_run)
             if position and rerank != position.get("reranked", False):
@@ -397,21 +419,24 @@ def search_library_materials(access, refresh=None, /, *, query=None, scope=None,
                 search = RankedSearch(search.query, search.ranking, min(search.limit, material_rerank.PAGE))
             ordering = tail = None
             if use_bm25:
-                from .material_bm25 import load_window
+                from .material_bm25 import load_window, recheck_window
 
                 resume = position.get("ordering") if position else None
                 first_pool = rerank and (not position or resume is not None)
-                window, revision = load_window(
-                    searchable, search.query, limit=(material_rerank.POOL if first_pool else search.limit) + 1,
+                window, revision, versions = load_window(
+                    _bm25_scope(access, sources, as_of), search.query,
+                    limit=(material_rerank.POOL if first_pool else search.limit) + 1,
                     after=None if first_pool else after, expected=revision)
                 if first_pool:
+                    pool = window[:material_rerank.POOL]
+
                     def revalidate():
                         current, call_pk = refresh()
                         scope_now = _scope(current, selection)
                         if _selection_digest(current, scope_now) != authorization:
                             raise KnowledgeError("material_search_refresh_required")
-                        live = _searchable_representations(_representations(current, scope_now), as_of)
-                        candidates, _ = load_window(live, search.query, limit=material_rerank.POOL, expected=revision)
+                        live = _bm25_scope(current, scope_now, as_of)
+                        candidates = recheck_window(live, revision, versions, pool)
                         material_rerank.verify_inputs(candidates, scope_now.attachments, current.spec_digest)
                         return current, candidates, call_pk
 
@@ -422,6 +447,7 @@ def search_library_materials(access, refresh=None, /, *, query=None, scope=None,
                         window, search.query, resume, revalidate, access.agent_run.workspace_id,
                     )
             else:
+                searchable = _searchable_representations(representations, as_of)
                 window = _lexical_window(searchable, search, after)
             result = _ranked_page(access, sources, window, search, selection, authorization, as_of, result, revision,
                                   rerank, ordering, tail)

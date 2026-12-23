@@ -728,8 +728,10 @@ mod tests {
         let reader_lease = manager.clone();
         let mut output =
             File::open(fixture.store.output.join(fixture.id()).join("task.output")).unwrap();
+        let config = configuration(&fixture, "/bin/false".into());
         let host = Host {
-            config: configuration(&fixture, "/bin/false".into()),
+            engine: docker_engine::Engine::new(&config.docker_socket).unwrap(),
+            config,
             managers: Mutex::new(
                 [(fixture.id().into(), (fixture.registration.clone(), manager))].into(),
             ),

@@ -17,18 +17,14 @@ from .material_contract import (
 )
 
 
-def read_evidence(content: str, bound: BoundInput, representation, offset: int, limit: int, *, full_window=False) -> dict:
+def read_evidence(content: str, bound: BoundInput, representation, offset: int, limit: int, *,
+                  full_window: bool, start_byte: int, total_lines: int, partial: bool) -> dict:
     lines = _canonical_lines(content, keepends=full_window)
-    if offset > len(lines):
-        raise KnowledgeError("knowledge_read_offset_exceeds_content", 400)
     selected = []
     output_bytes = 0
-    truncated_by = None
+    truncated_by = "bytes" if partial else "lines"
     first_line_exceeds_limit = False
-    for line in lines[offset:]:
-        if len(selected) == limit:
-            truncated_by = "lines"
-            break
+    for line in lines:
         encoded = line.encode("utf-8")
         next_bytes = output_bytes + (1 if selected else 0) + len(encoded)
         if not full_window and next_bytes > MAX_READ_BYTES:
@@ -38,14 +34,24 @@ def read_evidence(content: str, bound: BoundInput, representation, offset: int, 
         selected.append(line)
         output_bytes = next_bytes
     end_offset = offset + len(selected)
-    truncated = end_offset < len(lines)
+    truncated = (partial and full_window) or end_offset < total_lines
     if not truncated:
         truncated_by = None
         first_line_exceeds_limit = False
     selected_text = ("" if full_window else "\n").join(selected)
     output_bytes = len(selected_text.encode("utf-8"))
-    locator = _line_locator(content, offset + 1, end_offset) if selected_text else None
-    page_start, page_end = _locator_pages(representation.manifest, locator) if locator else (None, None)
+    locator = None
+    if selected_text:
+        # Keep a terminal LF in the source span even when the caller omits it.
+        end_byte = start_byte + output_bytes
+        if not full_window and content[len(selected_text):].startswith("\n"):
+            end_byte += 1
+        locator = {
+            "kind": "textSpan", "startByte": start_byte, "endByte": end_byte,
+            "startLine": offset + 1, "endLine": end_offset,
+        }
+    ranges = (page[:3] for page in representation.canonicalIndex.pages)
+    page_start, page_end = pages_for_span(ranges, locator["startByte"], locator["endByte"]) if locator else (None, None)
     if locator is not None:
         locator["pageStart"] = page_start
         locator["pageEnd"] = page_end
@@ -54,8 +60,8 @@ def read_evidence(content: str, bound: BoundInput, representation, offset: int, 
         "path": bound.resolved["virtualPath"],
         "startLine": offset + 1,
         "endLine": end_offset,
-        "totalLines": len(lines),
-        "totalBytes": len(content.encode("utf-8")),
+        "totalLines": total_lines,
+        "totalBytes": representation.canonicalTextSizeBytes,
         "outputBytes": output_bytes,
         "maxLines": limit,
         "maxBytes": MAX_READ_BYTES,
@@ -80,10 +86,7 @@ def read_evidence(content: str, bound: BoundInput, representation, offset: int, 
         "pageStart": page_start,
         "pageEnd": page_end,
         "documentRoute": "knowledgeDerived",
-        "documentUsedOcr": any(
-            page["pageText"]["route"] == "ppOcrV6Small"
-            for page in representation.manifest["pages"]
-        ),
+        "documentUsedOcr": any(page[3] == "ppOcrV6Small" for page in representation.canonicalIndex.pages),
     }
 
 
@@ -125,27 +128,9 @@ def _canonical_lines(content, *, keepends):
     return parts if parts[-1] else parts[:-1]
 
 
-def _line_locator(content: str, start_line: int, end_line: int) -> dict:
-    if end_line < start_line:
-        raise KnowledgeError("knowledge_read_locator_invalid")
-    lines = _canonical_lines(content, keepends=True)
-    start_byte = len("".join(lines[: start_line - 1]).encode("utf-8"))
-    end_byte = len("".join(lines[:end_line]).encode("utf-8"))
-    return {
-        "kind": "textSpan", "pageStart": None, "pageEnd": None, "startByte": start_byte,
-        "endByte": max(start_byte + 1, end_byte), "startLine": start_line, "endLine": end_line,
-    }
-
-
 def pages_for_span(page_ranges, start_byte, end_byte):
     pages = [number for start, end, number in page_ranges if max(start, start_byte) < min(end, end_byte)]
     return (min(pages), max(pages)) if pages else (None, None)
-
-
-def _locator_pages(manifest: dict, locator: dict):
-    ranges = ((page["canonicalStartByte"], page["canonicalEndByte"], page["pageText"]["page"])
-              for page in manifest["pages"])
-    return pages_for_span(ranges, locator["startByte"], locator["endByte"])
 
 
 def owner_updated_at(owner) -> datetime:

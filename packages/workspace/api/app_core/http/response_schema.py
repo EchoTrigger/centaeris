@@ -796,7 +796,27 @@ class CitationEnvelope(StrictSchema):
     citation: CitationResponse
 
 
+class CitationPassageLine(StrictSchema):
+    number: int = Field(gt=0)
+    text: str
+    highlight_start: int | None = Field(ge=0)
+    highlight_end: int | None = Field(gt=0)
+
+
+class CitationPassageResponse(StrictSchema):
+    citation_id: str
+    lines: list[CitationPassageLine] = Field(min_length=1)
+
+
+class CitationPassageRange(StrictSchema):
+    start_line: int = Field(gt=0)
+    end_line: int = Field(gt=0)
+    page_start: int | None = Field(gt=0)
+    page_end: int | None = Field(gt=0)
+
+
 class CitationSummaryResponse(StrictSchema):
+    passage: CitationPassageRange | None
     citation_id: str
     input_ref: str
     display_name: str
@@ -816,7 +836,7 @@ class AnswerCitations(StrictSchema):
 
 
 class CitationSnapshotResponse(StrictSchema):
-    schema_id: Literal["workspace.citations.v2"] = Field(alias="schema")
+    schema_id: Literal["workspace.citations.v3"] = Field(alias="schema")
     agent_run_id: str
     session_id: str
     through_sequence: int = Field(ge=0)

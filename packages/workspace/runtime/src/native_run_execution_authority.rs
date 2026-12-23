@@ -14,6 +14,28 @@ pub(crate) fn with_run_authority(sql: &str) -> String {
     sql.replace("/* native_run_execution_authority */", RUN_AUTHORITY)
 }
 
+#[derive(Debug)]
+pub(crate) enum NativeQueryError {
+    Contended,
+    Unavailable(String),
+}
+
+impl From<postgres::Error> for NativeQueryError {
+    fn from(error: postgres::Error) -> Self {
+        if error.code() == Some(&postgres::error::SqlState::LOCK_NOT_AVAILABLE) {
+            Self::Contended
+        } else {
+            Self::Unavailable("native_run_authority_unavailable".into())
+        }
+    }
+}
+
+impl From<String> for NativeQueryError {
+    fn from(reason: String) -> Self {
+        Self::Unavailable(reason)
+    }
+}
+
 pub(crate) struct NativeRunExecutionAuthority {
     store: Arc<PostgresRuntimeStore>,
     run_id: String,
@@ -58,7 +80,7 @@ impl NativeRunExecutionAuthority {
         &self,
         sql: &str,
         resource_params: &[&(dyn ToSql + Sync)],
-    ) -> Result<Vec<Row>, String> {
+    ) -> Result<Vec<Row>, NativeQueryError> {
         let mut params: Vec<&(dyn ToSql + Sync)> = vec![
             &self.run_id,
             &self.authorization_digest,
@@ -70,10 +92,10 @@ impl NativeRunExecutionAuthority {
         ];
         params.extend_from_slice(resource_params);
         let _deadline = RequestDeadline::limit(Duration::from_secs(10));
-        self.store.with_client(|client| {
+        self.store.with_client_error(|client| {
             client
                 .query(sql, params.as_slice())
-                .map_err(|_| "native_run_authority_unavailable".into())
+                .map_err(NativeQueryError::from)
         })
     }
 

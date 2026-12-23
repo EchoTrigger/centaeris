@@ -2,8 +2,8 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { validateCitationSnapshot, createCitationRefresher } from "../../src/chat/citationSnapshot.ts";
 
-const summary = { citationId: "citation:1", inputRef: "input", displayName: "Material", sourceToolCallId: "call", sourceUrl: "/api/citations/citation:1" };
-const snapshot = (sequence = 2) => ({ schema: "workspace.citations.v2", answer: null, sessionId: "session", agentRunId: "run", throughSequence: sequence, citations: [summary] });
+const summary = { citationId: "citation:1", passage: null, inputRef: "input", displayName: "Material", sourceToolCallId: "call", sourceUrl: "/api/citations/citation:1" };
+const snapshot = (sequence = 2) => ({ schema: "workspace.citations.v3", answer: null, sessionId: "session", agentRunId: "run", throughSequence: sequence, citations: [summary] });
 
 test("snapshot validates identity, exact fields, duplicates and safe source URLs", () => {
   assert.deepEqual(validateCitationSnapshot(snapshot(), "session", "run"), snapshot());
@@ -11,6 +11,17 @@ test("snapshot validates identity, exact fields, duplicates and safe source URLs
     { ...snapshot(), citations: [summary, summary] },
     { ...snapshot(), citations: [{ ...summary, sourceUrl: "https://external.invalid" }] }]) {
     assert.throws(() => validateCitationSnapshot(bad, "session", "run"));
+  }
+});
+
+test("only verified, ordered passage ranges are accepted by the current snapshot version", () => {
+  const passage = { startLine: 3, endLine: 4, pageStart: 1, pageEnd: 2 };
+  const read = value => validateCitationSnapshot({ ...snapshot(), citations: [{ ...summary, passage: value }] }, "session", "run");
+  assert.deepEqual(read(passage).citations[0].passage, passage);
+  assert.throws(() => validateCitationSnapshot({ ...snapshot(), schema: "workspace.citations.v2" }, "session", "run"));
+  for (const invalid of [undefined, {}, { ...passage, endLine: 2 }, { ...passage, startLine: 0 }, { ...passage, extra: 1 },
+    { ...passage, pageEnd: null }, { ...passage, pageStart: 3 }, { ...passage, pageStart: "1" }]) {
+    assert.throws(() => read(invalid));
   }
 });
 

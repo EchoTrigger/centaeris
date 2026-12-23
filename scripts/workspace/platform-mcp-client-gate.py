@@ -100,6 +100,7 @@ def main():
                 identity = authorization.payload["assetRefs"][0]["inputIdentity"]
 
             def store_representation(identity, content, key):
+                from app_core.material_block_index import index_verified_text
                 from app_core.material_search_index import mark_search_chunks_published, store_search_segments
                 from app_core.material_segments import build_search_segments
 
@@ -112,6 +113,7 @@ def main():
                         ownerContentGeneration=identity["generation"], ownerSha256=identity["sha256"],
                         processingSpecification=spec, pageCount=1, canonicalTextKey=key, canonicalTextSizeBytes=len(content),
                         canonicalTextSha256=sha256_bytes(content), manifest=manifest)
+                    index_verified_text(representation, content)
                     store_search_segments(
                         representation, build_search_segments(representation.pk, manifest, content),
                     )

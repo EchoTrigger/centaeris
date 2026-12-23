@@ -44,12 +44,12 @@ const sessionId = "session_1";
 const agentRunId = "agent_run_1";
 
 test("platform snapshots hydrate without legacy events and stale or foreign responses cannot replace them", () => {
-  const citation = { citationId: "citation:1", inputRef: "input", displayName: "Material", sourceToolCallId: "call", sourceUrl: "/api/citations/citation:1" };
+  const citation = { citationId: "citation:1", passage: null, inputRef: "input", displayName: "Material", sourceToolCallId: "call", sourceUrl: "/api/citations/citation:1" };
   const run = validateHistoryPage(page(historyAgentRun([], { citations: [citation], citationSequence: 4 }))).agentRuns[0];
   assert.deepEqual(run.citations, [citation]);
   const store = createChatViewStore();
   store.replaceAll([run]);
-  const snapshot = { schema: "workspace.citations.v2", answer: null, agentRunId, sessionId, throughSequence: 3, citations: [] };
+  const snapshot = { schema: "workspace.citations.v3", answer: null, agentRunId, sessionId, throughSequence: 3, citations: [] };
   store.applyCitationSnapshot(snapshot);
   store.applyCitationSnapshot({ ...snapshot, sessionId: "foreign", throughSequence: 5 });
   assert.deepEqual(store.getAgentRunSnapshot(agentRunId).citations, [citation]);
@@ -694,7 +694,7 @@ test("generic source facts validate strictly while citation presentation stays s
     sourceIdentity: { sourceRef: "file:one", revision: "1", sha256: `sha256:${"a".repeat(64)}` },
     sourceToolName: "read", sourceToolCallId: "read-call", range: { startLine: 1, endLine: 2 } };
   const source = event("source_associated", 1, payload);
-  const citation = { citationId: "citation:1", inputRef: "input", displayName: "Material", sourceToolCallId: "call", sourceUrl: "/api/citations/citation:1" };
+  const citation = { citationId: "citation:1", passage: null, inputRef: "input", displayName: "Material", sourceToolCallId: "call", sourceUrl: "/api/citations/citation:1" };
   const before = validateHistoryPage(page(historyAgentRun([], { citations: [citation], citationSequence: 1 }))).agentRuns[0];
   const after = applyStreamEntry(before, committedEntry(source));
   assert.deepEqual(after.citations, before.citations);

@@ -9,6 +9,7 @@ mod maintenance;
 mod network;
 mod output_consumption;
 pub(crate) mod portable_snapshot;
+pub(crate) mod prewarm;
 mod projected_input_authority;
 mod retained;
 mod retained_commands;
@@ -139,6 +140,7 @@ pub(crate) enum SessionWorkspaceResolution {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum SessionWorkspaceApiError {
+    Contended,
     Rejected(String),
     Unavailable(String),
 }
@@ -381,7 +383,6 @@ pub struct DockerExecutionHostRunner {
     snapshot_capture_cache: Arc<Mutex<Option<SnapshotCaptureCache>>>,
     output_consumption: Arc<Mutex<output_consumption::OutputConsumption>>,
     pre_dispatch_loss: Arc<AtomicBool>,
-    initial_context_open: Arc<AtomicBool>,
     check_prior_commands: Arc<AtomicBool>,
     deferred_extension_dispatch: Arc<AtomicBool>,
     container_name: String,
@@ -421,10 +422,15 @@ fn decode_workspace_generation(bytes: &[u8]) -> Result<SandboxWorkspaceGeneratio
 fn decode_input_inventory(bytes: &[u8]) -> Result<SandboxInputInventory, String> {
     let inventory: SandboxInputInventory = serde_json::from_slice(bytes)
         .map_err(|error| format!("decode sandbox input inventory failed: {error}"))?;
+    validate_inventory(&inventory)?;
+    Ok(inventory)
+}
+
+fn validate_inventory(inventory: &SandboxInputInventory) -> Result<(), String> {
     if inventory.schema != SANDBOX_INPUT_INVENTORY_SCHEMA {
         return Err("sandbox input inventory schema mismatch".to_string());
     }
-    Ok(inventory)
+    Ok(())
 }
 
 pub struct DockerExecutionHostRequest<'a> {
@@ -443,6 +449,7 @@ pub struct DockerExecutionHostRequest<'a> {
     pub resources: SandboxResources,
     pub has_execution_fact: bool,
     pub reconnect_children: bool,
+    pub without_restore_inputs: bool,
     pub api_url: String,
     pub api_token: String,
     pub plugin_activation: &'a PluginActivationSnapshotV1,
@@ -495,10 +502,6 @@ impl DockerExecutionHostRunner {
         // both Start and recovery to the durable job across lease changes.
         let key = serde_json::to_vec(&(job_id, id)).expect("string command identity");
         Cow::Owned(format!("child_command_{:x}", Sha256::digest(key)))
-    }
-
-    pub(crate) fn close_initial_context(&self) {
-        self.initial_context_open.store(false, Ordering::SeqCst);
     }
 
     pub(crate) fn keeps_instance(&self) -> bool {
@@ -629,6 +632,7 @@ impl DockerExecutionHostRunner {
             resources,
             has_execution_fact,
             reconnect_children,
+            without_restore_inputs,
             api_url,
             api_token,
             plugin_activation,
@@ -650,8 +654,12 @@ impl DockerExecutionHostRunner {
             return Err("environment_profile_and_controller_required".into());
         }
         // A new per-Run execution has no old processes to quiesce before reading its inputs.
-        let read_input_inventory_during_prepare = reconnect_children
-            || (environment_binding.execution_mode == "perRun" && !has_execution_fact);
+        let preparation = retained::WorkspacePreparation::for_run(
+            &environment_binding.execution_mode,
+            has_execution_fact,
+            reconnect_children,
+            without_restore_inputs,
+        );
         let mut prepared_input_inventory = None;
         let benchmark_helper = environment_profile
             .as_ref()
@@ -724,7 +732,7 @@ impl DockerExecutionHostRunner {
                         &physical,
                         id,
                         &fence,
-                        read_input_inventory_during_prepare,
+                        preparation.for_allocation(allocation.reused, !plugin_mounts.is_empty()),
                         || {
                             output_consumption::recover_before_prepare(
                                 resident_store.as_ref(),
@@ -737,10 +745,18 @@ impl DockerExecutionHostRunner {
                     )?;
                     Ok(())
             };
+            let standby = if !reconnect_children
+                && !has_execution_fact
+                && environment_binding.execution_mode == "perRun"
+            {
+                prewarm::template(&expected, &resident_host_id, resident_limits)?
+            } else {
+                None
+            };
             let allocation = if reconnect_children {
                 resident_store.reconnect_child_allocation(&request, initialize)?
             } else {
-                resident_store.prepare_retained_instance_then_initialize(
+                resident_store.prepare_with_standby(
                     &request,
                     resident_limits,
                     crate::resident_capacity::FilteredResidentInventory(
@@ -748,8 +764,9 @@ impl DockerExecutionHostRunner {
                             shared_inventory::collect_excluding(&resident_host_id, preparing)
                         },
                     ),
+                    standby.as_ref().map(|t| t.digest.as_str()),
                     |client, _| before_create(client),
-                    |allocation| {
+                    |allocation, ticket| {
                         prepare_memory_scope(&memory_mount)?;
                         let name = self::container_name(&allocation.allocation_execution_id);
                         let physical = retained::origin_expectation(&expected, allocation, &name);
@@ -763,7 +780,21 @@ impl DockerExecutionHostRunner {
                                 runsc_power::RunscPowerAction::Resume,
                             )?;
                         }
-                        ensure_container(&physical, allocation.reused || has_execution_fact)?;
+                        if let Some(ticket) = ticket {
+                            let template = standby.as_ref().ok_or("missing prewarm template")?;
+                            let request = container_create_body(&physical)?;
+                            crate::observations::timed("standbyClaim", || {
+                                crate::docker_engine::prewarm::claim(
+                                    &ticket.slot,
+                                    &ticket.id,
+                                    &template.body,
+                                    &request,
+                                    &name,
+                                )
+                            })?;
+                        } else {
+                            ensure_container(&physical, allocation.reused || has_execution_fact)?;
+                        }
                         let facts =
                             inspect_container(&name)?.ok_or("retained container disappeared")?;
                         if allocation
@@ -778,15 +809,13 @@ impl DockerExecutionHostRunner {
                     initialize,
                 )?
             };
+            if let Some(t) = standby {
+                prewarm::schedule(resident_store.clone(), t);
+            }
             instance_id = allocation.instance_id.clone();
             container_name = self::container_name(&allocation.allocation_execution_id);
             Some(allocation)
         };
-        let initial_context_open = read_input_inventory_during_prepare
-            && plugin_mounts.is_empty()
-            && retained_allocation
-                .as_ref()
-                .is_some_and(|allocation| !allocation.reused);
         let runner = Self {
             network,
             environment_profile,
@@ -803,7 +832,6 @@ impl DockerExecutionHostRunner {
                 output_consumption::OutputConsumption::default(),
             )),
             pre_dispatch_loss: Arc::new(AtomicBool::new(false)),
-            initial_context_open: Arc::new(AtomicBool::new(initial_context_open)),
             check_prior_commands: Arc::new(AtomicBool::new(reconnect_children)),
             deferred_extension_dispatch: Arc::new(AtomicBool::new(false)),
             container_name,
@@ -842,7 +870,7 @@ impl DockerExecutionHostRunner {
             runner.quiesce_existing_execution()?;
         }
         let inventory = match prepared_input_inventory {
-            Some(inventory) => inventory,
+            Some(prepared) => prepared.inventory,
             None => runner.input_inventory()?,
         };
         *runner
@@ -1100,6 +1128,8 @@ impl DockerExecutionHostRunner {
 
     pub(crate) fn reconcile_residency(resident_store: &PostgresRuntimeStore) -> Result<(), String> {
         let (host_id, _) = resident_host_context()?;
+        prewarm::enabled()?;
+        resident_store.reset_standby(&host_id)?;
         resident_store.reconcile_resident_sandboxes(
             &host_id,
             crate::resident_capacity::FilteredResidentInventory(
@@ -1297,7 +1327,7 @@ impl DockerExecutionHostRunner {
         frozen: &SessionWorkspace,
         input_upper_bound_bytes: u64,
     ) -> Result<SessionWorkspaceResolution, SessionWorkspaceApiError> {
-        if self.is_hot_reuse()
+        if self.can_reuse_workspace(false)
             && !self
                 .needs_workspace_baseline()
                 .map_err(SessionWorkspaceApiError::Unavailable)?
@@ -2014,7 +2044,7 @@ impl DockerExecutionHostRunner {
                     "session workspace commit was not accepted".to_string(),
                 ))
             }
-            Err(SessionWorkspaceApiError::Unavailable(_)) => {
+            Err(SessionWorkspaceApiError::Unavailable(_) | SessionWorkspaceApiError::Contended) => {
                 Ok(SessionWorkspaceCommitOutcome::Pending)
             }
             Err(SessionWorkspaceApiError::Rejected(reason)) => {
@@ -2041,7 +2071,6 @@ impl DockerExecutionHostRunner {
         artifact: &mut ImmutableWorkspaceSnapshot,
         capture: &SnapshotActivityGuard,
     ) -> Result<(), String> {
-        self.close_initial_context();
         let observation = artifact.observation.clone();
         observation.timed(ProtectionMetric::RestoreApplyElapsedMs, || {
             self.begin_snapshot_restore()?;
@@ -2499,14 +2528,8 @@ impl LifecycleHookRunner for DockerExecutionHostRunner {
 }
 
 impl ExecutionHostRunner for DockerExecutionHostRunner {
-    fn context_observation_revision(&self) -> Option<u64> {
-        if !self.initial_context_open.load(Ordering::SeqCst)
-            || self.pre_dispatch_loss.load(Ordering::SeqCst)
-            || !self.materialized_inputs.lock().ok()?.is_empty()
-        {
-            return None;
-        }
-        self.recovery_activity.initial_context_revision()
+    fn auto_load_agents_instructions(&self) -> bool {
+        false
     }
 
     fn status(&self, policy: &ExecutionPolicy) -> Result<ExecutionHostStatus, ExecutionError> {
@@ -2564,13 +2587,6 @@ impl ExecutionHostRunner for DockerExecutionHostRunner {
         request: ExecutionFileSystemRequest,
         consumer_id: Option<&str>,
     ) -> Result<ExecutionFileSystemOutput, ExecutionFileSystemError> {
-        if matches!(
-            request.operation,
-            ExecutionFileSystemOperation::WriteFile { .. }
-                | ExecutionFileSystemOperation::DeleteFile { .. }
-        ) {
-            self.close_initial_context();
-        }
         #[cfg(test)]
         if self.container_name.starts_with("native-consume-test:") {
             return Err(ExecutionFileSystemError::new(
@@ -2770,7 +2786,6 @@ impl ExecutionHostRunner for DockerExecutionHostRunner {
         request: ExecutionCommandRequest,
         cancellation_probe: Option<&ExecutionCancellationProbe>,
     ) -> Result<ExecutionHostCommandOutput, ExecutionError> {
-        self.close_initial_context();
         self.validate_policy(&request.policy)?;
         self.refresh_materialized_inputs()?;
         let operation_id = operation_id
@@ -4583,7 +4598,7 @@ mod tests {
     fn retained_old_dispatch_and_container_removal_are_rejected_before_io() {
         let runner = retained_test_runner();
         assert!(runner.keeps_instance());
-        assert!(runner.is_hot_reuse());
+        assert!(runner.can_reuse_workspace(false));
         let request = Arc::new(retained_test_runner())
             .mcp_exec_request("banana", "main", &[])
             .unwrap();
@@ -4764,6 +4779,18 @@ mod tests {
                 SessionWorkspaceCommitOutcome::Unchanged
             );
         }
+    }
+
+    #[test]
+    fn workspace_baseline_retry_requires_admission_for_the_allocating_run() {
+        let mut runner = retained_test_runner();
+        assert!(
+            runner.can_reuse_workspace(false),
+            "previous run owns the live workspace"
+        );
+        runner.agent_run_id = "run-origin".into();
+        assert!(!runner.can_reuse_workspace(false));
+        assert!(runner.can_reuse_workspace(true));
     }
 
     #[test]
@@ -4978,6 +5005,7 @@ mod tests {
                         resources,
                         has_execution_fact: false,
                         reconnect_children: false,
+                        without_restore_inputs: false,
                         api_url: api_url.clone(),
                         api_token: "centaeris-recovery-test-token".into(),
                         plugin_activation: &activation,
@@ -7512,13 +7540,8 @@ mod tests {
     }
 
     #[test]
-    fn initial_context_revision_closes_before_the_first_model_request() {
-        let runner = test_docker_execution_host_runner();
-        assert_eq!(runner.context_observation_revision(), None);
-        runner.initial_context_open.store(true, Ordering::SeqCst);
-        assert!(runner.context_observation_revision().is_some());
-        runner.close_initial_context();
-        assert_eq!(runner.context_observation_revision(), None);
+    fn workspace_skips_automatic_project_instructions() {
+        assert!(!test_docker_execution_host_runner().auto_load_agents_instructions());
     }
 
     pub(super) fn test_docker_execution_host_runner() -> DockerExecutionHostRunner {
@@ -7535,7 +7558,6 @@ mod tests {
                 output_consumption::OutputConsumption::default(),
             )),
             pre_dispatch_loss: Arc::new(AtomicBool::new(false)),
-            initial_context_open: Arc::new(AtomicBool::new(false)),
             check_prior_commands: Arc::new(AtomicBool::new(false)),
             deferred_extension_dispatch: Arc::new(AtomicBool::new(false)),
             container_name: "centaeris-agent-run-test".to_string(),

@@ -30,7 +30,7 @@ import { createWorkspaceTranscriptTransport } from "../chat/transcriptTransport"
 import { useTranscriptSearchTarget } from "../chat/useTranscriptSearchTarget";
 import { WorkspacePresentationController } from "../chat/workspacePresentationController";
 import { TranscriptBlockList } from "../chat/TranscriptBlockList";
-import { readCitationDetail } from "../chat/citationDetail";
+import { readCitationDetail, readCitationPassage } from "../chat/citationDetail";
 import { clearTranscriptContentRangeCache } from "../chat/transcriptContentRanges";
 import { createSessionViewCache } from "../chat/sessionViewCache";
 import { ConversationReadFeedback } from "../chat/ConversationReadFeedback";
@@ -1439,9 +1439,10 @@ export function AppPageContent({ initialSession = null, dockContainer = null, do
 
   function showCitation(citation, origin, loadedDetail, locations) {
     if (!sessionId) return;
-    transcriptRef.current?.preserveReadingPosition(origin.elementId);
+    transcriptRef.current?.preserveReadingPosition(origin.elementId, origin.inline);
     setFilePreviewOpen(true);
-    const navigation = locations?.length > 1 ? { citations: locations, allowDownload: !loadedDetail } : null;
+    const precise = locations?.filter(item => item.passage);
+    const navigation = precise?.length > 1 && citation.passage ? { citations: precise, allowDownload: !loadedDetail } : null;
     return loadCitationPreview(citation, origin, loadedDetail, navigation);
   }
 
@@ -1464,7 +1465,14 @@ export function AppPageContent({ initialSession = null, dockContainer = null, do
     let citationNavigation = navigation;
     setContextPanel({ ...identity, citationNavigation: switching ? navigation : null, status: "loading" });
     try {
-      const allowDownload = navigation?.allowDownload ?? !loadedDetail;
+      if (origin.inline && citation.passage) {
+        const lines = await readCitationPassage(citation, controller.signal);
+        if (isCurrent()) setContextPanel({
+          ...identity, status: "ready", preview: { kind: "passage", lines, passage: citation.passage },
+        });
+        return;
+      }
+      const allowDownload = navigation?.allowDownload ?? (!loadedDetail && !origin.inline);
       const detail = loadedDetail ?? await readCitationDetail(citation, controller.signal, { includeDownload: allowDownload });
       if (navigation && !switching) citationNavigation = { ...navigation, initial: { citation, detail } };
       const previewResponse = await apiResponse(detail.previewUrl, { signal: controller.signal, cache: "no-store" });
@@ -1496,6 +1504,7 @@ export function AppPageContent({ initialSession = null, dockContainer = null, do
         citationNavigation,
         status: "ready",
         ...detail,
+        locator: citation.passage ? detail.locator : undefined,
         downloadUrl: allowDownload ? detail.downloadUrl : undefined,
         preview,
         objectUrl: preview.objectUrl || "",
@@ -1507,7 +1516,7 @@ export function AppPageContent({ initialSession = null, dockContainer = null, do
         ? t("appRoute.inlinePreviewIsUnavailableForThisFileType")
         : reason === "citation_source_stale"
           ? t("appRoute.theReferencedFileVersionHasChangedTheOriginalEvidence")
-          : ["citation_source_not_available", "citation_representation_not_available", "citation_not_found", "source_deleted"].includes(reason)
+          : ["citation_source_not_available", "citation_representation_not_available", "citation_passage_not_available", "citation_not_found", "source_deleted"].includes(reason)
             ? t("appRoute.theReferenceFileIsMissingDeletedOrInaccessible")
             : t("appRoute.unableToLoadTheReferenceFile");
       setContextPanel({
@@ -1611,15 +1620,10 @@ export function AppPageContent({ initialSession = null, dockContainer = null, do
     }
   }, [pendingUserMessage, sessionId, transcriptStore]);
   const updateBrowserPanelWidth = useCallback((widthPx) => {
+    if (!Number.isFinite(widthPx)) return;
     transcriptRef.current?.preserveReadingPosition();
-    const sidebarWidth = isSidebarOpen && window.innerWidth > 760
-      ? Number.parseFloat(getComputedStyle(document.documentElement).getPropertyValue("--workspace-sidebar-width"))
-      : 0;
-    const mainWidth = window.innerWidth - sidebarWidth;
-    const wide = window.innerWidth >= (isSidebarOpen ? 1170 : 900);
-    const maxWidthPx = Math.max(270, Math.floor(wide ? Math.min(window.innerWidth * 0.75, mainWidth - 320) : mainWidth - 32));
-    setBrowserPanelWidthPx(Math.min(maxWidthPx, Math.max(270, Math.round(widthPx))));
-  }, [isSidebarOpen]);
+    setBrowserPanelWidthPx(Math.round(widthPx));
+  }, []);
   function setWorkbenchSidebar(open) {
     transcriptRef.current?.preserveReadingPosition();
     setIsSidebarOpen(open);

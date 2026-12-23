@@ -14,11 +14,10 @@ from PIL import Image
 
 from api.ninja_api import api
 from . import test_shared_material_retrieval as shared
-from .assets import DeferredInputResolutionError, store_bytes
+from .assets import DeferredInputResolutionError
 from .deferred_input import resolve_deferred_input
 from .material_contract import KnowledgeError
-from .material_identity import representation_id
-from .models import AgentRun, DerivedRepresentation, SessionAssetLink, WorkspaceMembership
+from .models import AgentRun, SessionAssetLink, WorkspaceMembership
 from .presentation_activity import pending_agent_run_supplements
 from .runtime_schema_test_helpers import isolate_runtime_schema
 from .test_hosted_operations import OperationFixture
@@ -195,14 +194,15 @@ class SupplementAttachmentTests(TestCase):
         self.assertEqual(pending_agent_run_supplements(self.run), [
             {"supplementId": "extra", "message": "", "attachmentRefs": self.refs},
         ])
-        identity = memo["inputIdentity"]
-        stored = store_bytes(document().read(), "canonical", "memo.md", "text/markdown")
-        DerivedRepresentation.objects.create(
-            representationId=representation_id(identity, self.f.spec.pk), ownerKind=identity["ownerKind"],
-            ownerId=identity["ownerId"], ownerContentGeneration=identity["generation"], ownerSha256=identity["sha256"],
-            processingSpecification=self.f.spec, pageCount=1, canonicalTextKey=stored["storageKey"],
-            canonicalTextSizeBytes=stored["sizeBytes"], canonicalTextSha256=stored["sha256"], manifest={"pages": []},
-        )
+        owner = SessionAssetLink.objects.get(pk=memo["inputRef"]).userLibraryObject
+        with default_storage.open(owner.storageKey, "rb") as stream:
+            content = stream.read()
+        text = content.decode("utf-8")
+        self.f.index(owner, text, pages=[{
+            "pageText": {"page": 1, "route": "nativeText", "text": text},
+            "canonicalStartLine": 1, "canonicalEndLine": 1,
+            "canonicalStartByte": 0, "canonicalEndByte": len(content),
+        }])
         result, _ = self.f.tool("read_material", {"input_ref": self.refs[1]}, save=True)
         self.assertEqual(result["items"][0]["content"], "the lighthouse")
         search, _ = self.f.tool("search_materials", {"input_refs": [self.refs[1]], "query": "lighthouse"})

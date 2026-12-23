@@ -1432,6 +1432,7 @@ async fn excluded_dynamic_directory_keeps_unrelated_model_tools_available() {
 
 struct InstructionReadHost {
     bash_environment: &'static str,
+    auto_load: bool,
     trusted: bool,
     revision: AtomicUsize,
     reads: AtomicUsize,
@@ -1439,6 +1440,10 @@ struct InstructionReadHost {
 }
 
 impl ExecutionHostRunner for InstructionReadHost {
+    fn auto_load_agents_instructions(&self) -> bool {
+        self.auto_load
+    }
+
     fn bash_description(&self) -> &'static str {
         self.bash_environment
     }
@@ -1516,6 +1521,7 @@ fn execution_host_bash_environment_changes_the_model_tool_and_cache_key_only_whe
             let mut prior_cache_key = None;
             for environment in ["bash (fixture A)", "bash (fixture B)"] {
                 let host = Arc::new(InstructionReadHost {
+                    auto_load: true,
                     bash_environment: environment,
                     trusted: true,
                     revision: AtomicUsize::new(1),
@@ -1622,6 +1628,7 @@ async fn agents_observation_is_read_once_per_request_and_reopened_for_the_next_r
         let cwd = temp_dir_path("request_local_agents");
         std::fs::create_dir_all(&cwd).unwrap();
         let host = Arc::new(InstructionReadHost {
+            auto_load: true,
             bash_environment: "bash",
             trusted,
             revision: AtomicUsize::new(7),
@@ -1695,11 +1702,12 @@ async fn agents_observation_is_read_once_per_request_and_reopened_for_the_next_r
 
 #[tokio::test]
 async fn unchanged_intake_reuses_projection_and_changed_input_rebuilds_it() {
-    for trusted in [false, true] {
+    for (trusted, auto_load) in [(false, true), (true, true), (false, false)] {
         let cwd = temp_dir_path("unchanged_intake_projection");
         std::fs::create_dir_all(&cwd).unwrap();
         std::fs::write(cwd.join("AGENTS.md"), "Read the current instructions").unwrap();
         let host = Arc::new(InstructionReadHost {
+            auto_load,
             bash_environment: "bash",
             trusted,
             revision: AtomicUsize::new(1),
@@ -1717,6 +1725,13 @@ async fn unchanged_intake_reuses_projection_and_changed_input_rebuilds_it() {
             },
         )
         .with_request_preparation_observer(Arc::new(move |timing| {
+            if !auto_load {
+                assert!(!matches!(
+                    timing.stage,
+                    crate::runtime::RequestPreparationStage::AgentsInstructionsRead
+                        | crate::runtime::RequestPreparationStage::AgentsInstructionsReuse
+                ));
+            }
             if timing.completed
                 && timing.stage == crate::runtime::RequestPreparationStage::Projection
             {
@@ -1750,9 +1765,19 @@ async fn unchanged_intake_reuses_projection_and_changed_input_rebuilds_it() {
                 projections.load(Ordering::SeqCst),
                 if changed { 2 } else { 1 }
             );
+            let expected_reads = match (auto_load, trusted) {
+                (false, _) => 0,
+                (true, true) => 1,
+                (true, false) => 2,
+            };
+            assert_eq!(host.reads.load(Ordering::SeqCst), expected_reads);
             assert_eq!(
-                host.reads.load(Ordering::SeqCst),
-                if trusted { 1 } else { 2 }
+                request
+                    .prepared_prompt
+                    .messages
+                    .iter()
+                    .any(|message| message.content.contains("Read the current instructions")),
+                auto_load
             );
             assert!(request.prepared_prompt.messages.iter().any(|message| {
                 message.content
@@ -1773,6 +1798,7 @@ async fn agents_observation_is_refreshed_when_intake_changes_revision() {
     std::fs::create_dir_all(&cwd).unwrap();
     std::fs::write(cwd.join("AGENTS.md"), "Before intake").unwrap();
     let host = Arc::new(InstructionReadHost {
+        auto_load: true,
         bash_environment: "bash",
         trusted: true,
         revision: AtomicUsize::new(1),
@@ -1824,6 +1850,7 @@ async fn agents_observation_is_refreshed_after_compaction() {
     std::fs::create_dir_all(&cwd).unwrap();
     std::fs::write(cwd.join("AGENTS.md"), "Compaction instructions").unwrap();
     let host = Arc::new(InstructionReadHost {
+        auto_load: true,
         bash_environment: "bash",
         trusted: true,
         revision: AtomicUsize::new(1),
@@ -1869,6 +1896,7 @@ async fn image_estimation_skips_host_reads_and_history_survives_runtime_recreati
     std::fs::create_dir_all(&root).unwrap();
     let (pixels, reference) = consumption_image_reference(&root);
     let host = Arc::new(InstructionReadHost {
+        auto_load: true,
         bash_environment: "bash",
         trusted: true,
         revision: AtomicUsize::new(1),

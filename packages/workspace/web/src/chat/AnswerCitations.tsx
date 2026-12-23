@@ -1,6 +1,9 @@
 import { createContext, Fragment, useId, type ReactNode } from "react";
 import type { Nodes } from "mdast";
+import { useTranslation } from "../i18n";
 import type { ShowCitation } from "./citationDetail";
+import { locatorLabels } from "./citationFiles";
+import type { CitationSummary } from "./citationSnapshot";
 import type { AnswerCitation } from "./transcriptCitations";
 import { parseMarkdown } from "./markdown/parse";
 
@@ -49,20 +52,35 @@ function stripMarkers(source: string, keepValid: boolean) {
   return result + strip(source.slice(start));
 }
 
-function CitationNumbers({ refs, answer }: { refs: string; answer: AnswerSources }) {
+function citationTitle(displayName: string) {
+  const stem = displayName.replace(/\.[a-z0-9]{1,8}$/i, "") || displayName;
+  const chars = Array.from(stem);
+  return chars.length <= 34 ? stem : `${chars.slice(0, 17).join("")}…${chars.slice(-13).join("")}`;
+}
+
+function CitationLinks({ refs, answer }: { refs: string; answer: AnswerSources }) {
   const id = useId();
-  return <>{[...new Set(refs.split(","))].map(ref => {
+  const { t } = useTranslation();
+  let previous: CitationSummary | undefined;
+  const links = [...new Set(refs.split(","))].map(ref => {
     const row = answer.sources.find(row => row.reference?.ref === ref);
     if (!row?.reference) return null;
     const { reference, citation } = row;
     const elementId = `${id}-${reference.number}`;
-    return <sup key={ref}><button type="button" className="markdownCitation" id={elementId}
-      aria-label={`${reference.number} · ${citation.displayName}`} title={citation.displayName}
-      onClick={() => answer.onShowCitation(citation, { elementId }, undefined,
-        answer.sources.map(row => row.citation).filter(item => item.inputRef === citation.inputRef))}>
-      {reference.number}
-    </button></sup>;
-  })}</>;
+    const labels = citation.passage ? locatorLabels(citation.passage, t) : [];
+    const sameFile = citation.passage && previous?.inputRef === citation.inputRef;
+    const samePage = sameFile && previous?.passage?.pageStart === citation.passage?.pageStart
+      && previous?.passage?.pageEnd === citation.passage?.pageEnd;
+    const visible = samePage ? labels.slice(-1) : labels;
+    previous = citation;
+    return <button key={ref} type="button" className="markdownCitation" id={elementId}
+      aria-label={[citation.displayName, ...labels].join(" · ")} title={citation.displayName}
+      onClick={() => answer.onShowCitation(citation, { elementId, inline: true })}>
+      {!sameFile && <bdi>{citationTitle(citation.displayName)}</bdi>}
+      {visible.map((label, i) => <span key={label}>{!sameFile || i > 0 ? " · " : ""}{label}</span>)}
+    </button>;
+  });
+  return <>{links}</>;
 }
 
 export function answerProse(value: string, answer: AnswerSources | null, render: (plain: string) => ReactNode) {
@@ -70,11 +88,13 @@ export function answerProse(value: string, answer: AnswerSources | null, render:
   let start = 0;
   for (const match of value.matchAll(marker)) {
     const refs = match[1];
+    const end = match.index + match[0].length;
+    const punctuation = value.slice(end).match(/^[。！？.!?，,；;：:]+/)?.[0] ?? "";
     parts.push(<Fragment key={match.index}>
-      {render(value.slice(start, match.index))}
-      {answer && validRefs.test(refs) ? <CitationNumbers refs={refs} answer={answer} /> : null}
+      {render(value.slice(start, match.index) + punctuation)}
+      {answer && validRefs.test(refs) ? <CitationLinks refs={refs} answer={answer} /> : null}
     </Fragment>);
-    start = match.index + match[0].length;
+    start = end + punctuation.length;
   }
   if (!start) return render(value);
   return <>{parts}{render(value.slice(start))}</>;

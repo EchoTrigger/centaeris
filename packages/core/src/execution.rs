@@ -192,6 +192,12 @@ pub trait ExecutionHostRunner: Send + Sync {
         }
     }
 
+    /// Whether Core should include the workspace AGENTS.md in model requests.
+    /// Explicit file reads still use the normal execution policy.
+    fn auto_load_agents_instructions(&self) -> bool {
+        true
+    }
+
     /// A host-local revision for reusing read observations within one request preparation.
     /// Return None whenever a writer may exist or changes cannot invalidate the revision.
     /// This grants no execution authority and is not a recovery snapshot generation.

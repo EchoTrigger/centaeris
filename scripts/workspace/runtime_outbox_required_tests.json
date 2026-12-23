@@ -1,4 +1,5 @@
 [
+  "docker_execution_host::workspace_resolution::tests::postgres_workspace_baseline_observes_revocation_after_row_lock",
   "postgres_store::integration_tests::resource_lifecycle_tests::postgres_queued_cancellation_is_claimable_with_active_runs_in_one_workspace",
   "postgres_store::integration_tests::resource_lifecycle_tests::postgres_queued_cancellation_is_claimable_with_active_runs_across_workspaces",
   "postgres_store::integration_tests::resource_lifecycle_tests::postgres_control_cancellation_completes_without_taking_foreign_environment",

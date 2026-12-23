@@ -11,7 +11,7 @@ fn native_view(f: &Fixture) -> NativeManager {
         helper_root: f.root.join("output"),
         helper_binary: None,
         workspace_root: "/mnt/data".into(),
-        helper_admission: Mutex::new(()),
+        helper_admission: Mutex::default(),
         reaper: Mutex::new(None),
         watcher: Mutex::new(None),
     }
@@ -289,4 +289,116 @@ fn physical_idle_operation_failure_is_not_a_completed_or_persisted_pause() {
         before,
         "the admission fence cannot invent a power or task transition"
     );
+}
+
+#[test]
+fn early_receipt_keeps_dispatch_fenced_through_startup_and_latches_failure() {
+    let root = lock_root();
+    let control = root.join("control");
+    let output = root.join("output");
+    fs::create_dir(&control).unwrap();
+    fs::create_dir(&output).unwrap();
+    let native = NativeManager::retirement_fixture(control, output, "i").unwrap();
+    let EnvironmentTaskResult::TakenOver { fence } = native
+        .handle(EnvironmentTaskRequest::Takeover {
+            environment_instance_id: "i".into(),
+            controller_owner: EnvironmentTaskOwner::AgentRun { run_id: "r".into() },
+            controller_epoch: 1,
+            controller_purpose: EnvironmentTaskControllerPurpose::Execute,
+        })
+        .unwrap()
+    else {
+        panic!("expected takeover");
+    };
+    let replied = std::cell::Cell::new(false);
+    watcher::finish_preparation(
+        native.helper_admission.lock().unwrap(),
+        true,
+        || {
+            replied.set(true);
+            Ok(())
+        },
+        || {
+            assert!(replied.get());
+            assert!(native.helper_admission.try_lock().is_err());
+            assert!(native.manager.try_lock().is_ok());
+            assert_eq!(
+                native.with_idle_environment_operation(|| Ok(())).unwrap(),
+                IdleEnvironmentOperation::NotIdle
+            );
+            let result = native.handle(EnvironmentTaskRequest::EndRun {
+                fence: fence.clone(),
+                run_id: "r".into(),
+                operation_id: fence.operation_id("end"),
+            })?;
+            assert!(matches!(
+                result,
+                EnvironmentTaskResult::RunEnded {
+                    cleanup_complete: true,
+                    ..
+                }
+            ));
+            native
+                .manager
+                .lock()
+                .unwrap()
+                .journal
+                .check_execution(&fence)
+        },
+    )
+    .unwrap();
+    native
+        .handle(EnvironmentTaskRequest::List { fence })
+        .unwrap();
+    assert_eq!(
+        native.admit_dispatch().err().as_deref(),
+        Some("workspace_watcher_startup_failed")
+    );
+    watcher::finish_preparation(
+        native.helper_admission.lock().unwrap(),
+        true,
+        || Ok(()),
+        || Ok(()),
+    )
+    .unwrap();
+    assert!(native.admit_dispatch().is_ok());
+    drop(native);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn synchronous_preparation_releases_admission_before_reply_and_preserves_unknown_fallback() {
+    let admission = Mutex::new(watcher::Admission::default());
+    let attempted = std::cell::Cell::new(false);
+    watcher::finish_preparation(
+        admission.lock().unwrap(),
+        false,
+        || {
+            assert!(attempted.get());
+            admission.try_lock().unwrap().check()
+        },
+        || {
+            attempted.set(true);
+            Err("workspace_watcher_startup_timeout".into())
+        },
+    )
+    .unwrap();
+}
+
+#[test]
+fn lost_early_receipt_never_detaches_initialization_or_masks_transport_failure() {
+    let admission = Mutex::new(watcher::Admission::default());
+    let mut starts = 0;
+    let result = watcher::finish_preparation(
+        admission.lock().unwrap(),
+        true,
+        || Err("host_socket_failed".into()),
+        || {
+            starts += 1;
+            Ok(())
+        },
+    );
+    assert_eq!(result, Err("host_socket_failed".into()));
+    assert_eq!(starts, 1);
+    admission.try_lock().unwrap().check().unwrap();
 }

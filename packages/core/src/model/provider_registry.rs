@@ -257,9 +257,17 @@ pub struct ResolvedModelSessionConfig {
 }
 
 #[derive(Debug, Clone)]
+struct HostThinkingMode {
+    provider_id: String,
+    model: String,
+    mode: String,
+}
+
+#[derive(Debug, Clone)]
 pub struct ModelProviderRegistry {
     built_in: HashMap<String, ModelProviderInfo>,
     user_defined: HashMap<String, ModelProviderInfo>,
+    host_thinking_mode: Option<HostThinkingMode>,
 }
 
 impl ModelProviderRegistry {
@@ -267,7 +275,27 @@ impl ModelProviderRegistry {
         Self {
             built_in: built_in_model_providers(),
             user_defined: HashMap::new(),
+            host_thinking_mode: None,
         }
+    }
+
+    /// A trusted host has already validated this exact model and effort against
+    /// its provider configuration. Standalone clients use protocol defaults.
+    pub fn with_authorized_thinking_mode(mut self, config: &ModelSessionConfig) -> Self {
+        self.host_thinking_mode = config.thinking_mode.as_ref().map(|mode| HostThinkingMode {
+            provider_id: config.provider_id.clone(),
+            model: config.model.clone(),
+            mode: mode.clone(),
+        });
+        self
+    }
+
+    pub(super) fn authorized_thinking_mode(&self, config: &ModelSessionConfig) -> Option<&str> {
+        let bound = self.host_thinking_mode.as_ref()?;
+        (bound.provider_id == config.provider_id
+            && bound.model == config.model
+            && config.thinking_mode.as_deref() == Some(bound.mode.as_str()))
+        .then_some(bound.mode.as_str())
     }
 
     pub fn with_user_defined(mut self, providers: HashMap<String, ModelProviderInfo>) -> Self {

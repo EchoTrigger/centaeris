@@ -2413,6 +2413,35 @@ class DerivedRepresentation(models.Model):
         ]
 
 
+class CanonicalTextIndex(models.Model):
+    representation = models.OneToOneField(
+        DerivedRepresentation, on_delete=models.CASCADE, related_name="canonicalIndex", primary_key=True,
+    )
+    canonicalSha256 = models.CharField(max_length=71)
+    canonicalSizeBytes = models.PositiveBigIntegerField()
+    lineCount = models.PositiveBigIntegerField()
+    blockFirstLines = models.JSONField()
+    pages = models.JSONField()
+
+
+class CanonicalTextBlock(models.Model):
+    representation = models.ForeignKey(
+        DerivedRepresentation, on_delete=models.CASCADE, related_name="canonicalBlocks", db_index=False,
+    )
+    ordinal = models.PositiveIntegerField()
+    precedingLines = models.PositiveBigIntegerField()
+    blockSha256 = models.CharField(max_length=71)
+    canonicalSha256 = models.CharField(max_length=71)
+    canonicalSizeBytes = models.PositiveBigIntegerField()
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=["representation", "ordinal"], name="unique_canonical_text_block",
+            ),
+        ]
+
+
 class KnowledgeSegment(models.Model):
     segmentId = models.CharField(primary_key=True, max_length=96)
     representation = models.ForeignKey(

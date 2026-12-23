@@ -1,16 +1,35 @@
 use super::*;
+use std::sync::Arc;
+
+type OutputTokensObserver = dyn Fn(i64) + Send + Sync;
 
 pub struct AnthropicMessagesModelClient<T: JsonHttpTransport> {
-    registry: ModelProviderRegistry,
+    registry: Arc<ModelProviderRegistry>,
     transport: T,
+    output_tokens_observer: Option<Arc<OutputTokensObserver>>,
 }
 
 impl<T: JsonHttpTransport> AnthropicMessagesModelClient<T> {
     pub fn new(registry: ModelProviderRegistry, transport: T) -> Self {
+        Self::with_shared_registry(Arc::new(registry), transport)
+    }
+
+    /// Reuses a provider registry with an attempt-scoped transport.
+    pub fn with_shared_registry(registry: Arc<ModelProviderRegistry>, transport: T) -> Self {
         Self {
             registry,
             transport,
+            output_tokens_observer: None,
         }
+    }
+
+    /// Observes the provider-reported output count for an accepted response.
+    pub fn with_output_tokens_observer(
+        mut self,
+        observer: impl Fn(i64) + Send + Sync + 'static,
+    ) -> Self {
+        self.output_tokens_observer = Some(Arc::new(observer));
+        self
     }
 
     fn build_http_request(
@@ -58,24 +77,29 @@ impl<T: JsonHttpTransport> AnthropicMessagesModelClient<T> {
         );
         headers.insert("content-type".to_string(), "application/json".to_string());
         let (system, messages) = build_anthropic_messages(request)?;
-        let effort = resolved
-            .session_config
-            .thinking_mode
-            .as_deref()
-            .map(str::trim)
-            .filter(|value| !value.is_empty() && *value != "default");
-        if effort
-            .is_some_and(|effort| !matches!(effort, "low" | "medium" | "high" | "xhigh" | "max"))
+        let effort = if let Some(mode) = self
+            .registry
+            .authorized_thinking_mode(&resolved.session_config)
         {
-            return Err(ModelClientError::new(
-                ModelClientErrorKind::InvalidRequest,
-                format!(
-                    "unsupported Anthropic effort={}; expected low, medium, high, xhigh, or max",
-                    effort.expect("checked invalid effort")
-                ),
-                false,
-            ));
-        }
+            Some(mode)
+        } else {
+            let mode = resolved
+                .session_config
+                .thinking_mode
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty() && *value != "default");
+            if let Some(value) = mode {
+                if !matches!(value, "low" | "medium" | "high" | "xhigh" | "max") {
+                    return Err(ModelClientError::new(
+                        ModelClientErrorKind::InvalidRequest,
+                        format!("unsupported Anthropic effort={value}; expected low, medium, high, xhigh, or max"),
+                        false,
+                    ));
+                }
+            }
+            mode
+        };
         let payload = AnthropicMessagesRequest {
             model: resolved.session_config.model.clone(),
             max_tokens: prepared_prompt_max_output_tokens(request, &resolved.session_config)?
@@ -162,6 +186,14 @@ impl<T: JsonHttpTransport> AnthropicMessagesModelClient<T> {
         validate_anthropic_final_answer(finish, &content, !tool_calls.is_empty())
             .map_err(attach_usage)?;
         let input_tokens = usage.and_then(anthropic_input_tokens);
+        let reasoning_content =
+            extract_anthropic_reasoning(&parsed.content).map_err(attach_usage)?;
+        if let (Some(observer), Some(tokens)) = (
+            &self.output_tokens_observer,
+            usage.and_then(|usage| usage.output_tokens),
+        ) {
+            observer(tokens);
+        }
         Ok(ModelClientResponse {
             request_timings: None,
             generate_result: GenerateResult {
@@ -169,8 +201,7 @@ impl<T: JsonHttpTransport> AnthropicMessagesModelClient<T> {
                 tool_calls,
                 continuation_reasoning_content: preserve_content_blocks
                     .then(|| serde_json::to_string(&parsed.content).expect("valid content blocks")),
-                reasoning_content: extract_anthropic_reasoning(&parsed.content)
-                    .map_err(attach_usage)?,
+                reasoning_content,
                 input_tokens,
                 total_tokens: input_tokens
                     .and_then(|input| input.checked_add(usage?.output_tokens?)),

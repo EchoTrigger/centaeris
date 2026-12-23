@@ -3479,11 +3479,11 @@ class ApiVerticalSliceTests(TransactionTestCase):
                 "displayTarget": "material",
             })])
         def snapshot(run):
-            return {"schema": "workspace.citations.v2", "sessionId": run.session_id, "answer": None,
+            return {"schema": "workspace.citations.v3", "sessionId": run.session_id, "answer": None,
                 "agentRunId": run.id, "throughSequence": 3, "citations": [
-                    {"citationId": f"citation:{run.id}", "inputRef": "input", "displayName": "Material",
+                    {"citationId": f"citation:{run.id}", "passage": None, "inputRef": "input", "displayName": "Material",
                      "sourceToolCallId": "same-call", "sourceUrl": f"/api/citations/citation:{run.id}"},
-                    {"citationId": "citation:unrelated", "inputRef": "other", "displayName": "Other",
+                    {"citationId": "citation:unrelated", "passage": None, "inputRef": "other", "displayName": "Other",
                      "sourceToolCallId": "other-call", "sourceUrl": "/api/citations/citation:unrelated"}]}
         self.client.force_login(owner)
         url = f"/api/sessions/{session.id}/transcript/citations"
@@ -8381,7 +8381,11 @@ class WorkspaceMaterialTransportTests(WorkspaceAssetFixture, TransactionTestCase
         self.assertEqual(streaming_response_bytes(receipt_preview), canonical)
         self.assertEqual(len(rebuild_agent_run_citation_projection(agent_run)), 1)
         tool_sequence = SessionEvent.objects.get(agent_run=agent_run, payload__type="tool_call").sequence
-        ref = receipt_output["hits"][0]["citationRef"]
+        import re
+        numbered = receipt_output["hits"][0]["numberedContent"]
+        ref, other = re.findall(r"\[(S\d+)\]", numbered)
+        self.assertNotEqual(ref, other)
+        self.assertIn(f"[{ref}]{pageText}", numbered)
         append_session_records(agent_run, [session_record(agent_run, 3, "assistant_message", {
             "messageId": f"message:{agent_run.turn_id}:assistant", "status": "done",
             "modelMarkdown": f"Policy[[cite:{ref}]]", "artifactRefs": [],
@@ -8394,10 +8398,15 @@ class WorkspaceMaterialTransportTests(WorkspaceAssetFixture, TransactionTestCase
             bound = binding.json()["bindings"][0]
             self.assertEqual(bound["sourceToolCallId"], "material-call")
             self.assertEqual(bound["snapshot"]["agentRunId"], agent_run.id)
+            sources = bound["snapshot"]["citations"]
+            self.assertEqual(len(sources), 2)
+            base, = [item for item in sources if item["passage"] is None]
+            selected, = [item for item in sources if item["passage"] is not None]
+            self.assertEqual([base["citationId"]], receipt_output["citationIds"])
+            self.assertEqual(selected["passage"], {"startLine": 5, "endLine": 5, "pageStart": 1, "pageEnd": 1})
             self.assertEqual(bound["snapshot"]["answer"], {"sourceSequence": str(final_sequence),
-                "references": [{"ref": ref, "citationId": receipt_output["citationIds"][0], "number": 1}]})
-            self.assertEqual([item["citationId"] for item in bound["snapshot"]["citations"]], receipt_output["citationIds"])
-            detail = self.client.get(bound["snapshot"]["citations"][0]["sourceUrl"])
+                "references": [{"ref": ref, "citationId": selected["citationId"], "number": 1}]})
+            detail = self.client.get(base["sourceUrl"])
             self.assertEqual(detail.status_code, 200)
             self.assertEqual(detail.json()["citation"]["locator"], hit["locator"])
 
