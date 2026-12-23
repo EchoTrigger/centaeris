@@ -38,7 +38,12 @@ class MaterialReadContractTests(SimpleTestCase):
             canonicalTextSha256=material_contract.sha256_bytes(encoded),
             representationId=self.bound.representation_id,
             processingSpecification_id="sha256:" + "c" * 64,
-            read_pages=[[0, len(encoded), 2, "ppOcrV6Small"]],
+            canonicalIndex=SimpleNamespace(
+                pages=[[0, len(encoded), 2, "ppOcrV6Small", 1, encoded.count(b"\n") + 1]],
+                canonicalSizeBytes=len(encoded),
+                canonicalSha256=material_contract.sha256_bytes(encoded), blockFirstLines=[0],
+                lineCount=encoded.count(b"\n") + int(not encoded.endswith(b"\n")),
+            ),
         )
         if not content:
             with patch.object(materials, "read_line_window", return_value=("", 0, 0, False)):

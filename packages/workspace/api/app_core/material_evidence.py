@@ -50,7 +50,7 @@ def read_evidence(content: str, bound: BoundInput, representation, offset: int, 
             "kind": "textSpan", "startByte": start_byte, "endByte": end_byte,
             "startLine": offset + 1, "endLine": end_offset,
         }
-    ranges = (page[:3] for page in representation.read_pages)
+    ranges = (page[:3] for page in representation.canonicalIndex.pages)
     page_start, page_end = pages_for_span(ranges, locator["startByte"], locator["endByte"]) if locator else (None, None)
     if locator is not None:
         locator["pageStart"] = page_start
@@ -86,7 +86,7 @@ def read_evidence(content: str, bound: BoundInput, representation, offset: int, 
         "pageStart": page_start,
         "pageEnd": page_end,
         "documentRoute": "knowledgeDerived",
-        "documentUsedOcr": any(route == "ppOcrV6Small" for _, _, _, route in representation.read_pages),
+        "documentUsedOcr": any(page[3] == "ppOcrV6Small" for page in representation.canonicalIndex.pages),
     }
 
 

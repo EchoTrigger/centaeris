@@ -2413,6 +2413,17 @@ class DerivedRepresentation(models.Model):
         ]
 
 
+class CanonicalTextIndex(models.Model):
+    representation = models.OneToOneField(
+        DerivedRepresentation, on_delete=models.CASCADE, related_name="canonicalIndex", primary_key=True,
+    )
+    canonicalSha256 = models.CharField(max_length=71)
+    canonicalSizeBytes = models.PositiveBigIntegerField()
+    lineCount = models.PositiveBigIntegerField()
+    blockFirstLines = models.JSONField()
+    pages = models.JSONField()
+
+
 class CanonicalTextBlock(models.Model):
     representation = models.ForeignKey(
         DerivedRepresentation, on_delete=models.CASCADE, related_name="canonicalBlocks", db_index=False,

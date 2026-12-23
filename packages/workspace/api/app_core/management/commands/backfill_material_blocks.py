@@ -6,7 +6,7 @@ from app_core.models import DerivedRepresentation
 
 
 class Command(BaseCommand):
-    help = "Verify published canonical text and index missing blocks, one transaction per document."
+    help = "Verify canonical text and index missing blocks, line counts, and page coordinates."
 
     def add_arguments(self, parser):
         parser.add_argument("--representation-id", action="append", dest="representation_ids",

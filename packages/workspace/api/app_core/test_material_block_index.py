@@ -15,7 +15,7 @@ from django.test import TestCase, TransactionTestCase
 from .material_block_index import BLOCK_BYTES, backfill_representation, index_verified_text
 from .material_contract import KnowledgeError, sha256_bytes
 from .migration_testing import isolated_migration_database
-from .models import CanonicalTextBlock, DerivedRepresentation, ProcessingSpecification
+from .models import CanonicalTextBlock, CanonicalTextIndex, DerivedRepresentation, ProcessingSpecification
 
 
 # A split UTF-8 scalar and an LF at an exact block boundary.
@@ -28,7 +28,11 @@ def publish(key="one", content=CONTENT, spec_model=ProcessingSpecification, rep_
         representationId=key, ownerKind="sourceObject", ownerId=key, ownerContentGeneration=1,
         ownerSha256=sha256_bytes(content), processingSpecification_id=spec.pk, pageCount=1,
         canonicalTextKey=f"knowledge/{key}/canonical.md", canonicalTextSizeBytes=len(content),
-        canonicalTextSha256=sha256_bytes(content), manifest={"pages": []},
+        canonicalTextSha256=sha256_bytes(content), manifest={"pages": [{
+            "canonicalStartByte": 0, "canonicalEndByte": len(content),
+            "canonicalStartLine": 1, "canonicalEndLine": 1 + content.count(b"\n"),
+            "pageText": {"page": 1, "route": "nativeText"},
+        }]},
     )
 
 
@@ -52,8 +56,28 @@ class CanonicalTextBlockTests(TestCase):
             (i, prefix, sha256_bytes(CONTENT[i * BLOCK_BYTES:(i + 1) * BLOCK_BYTES]),
              sha256_bytes(CONTENT), len(CONTENT)) for i, prefix in enumerate((0, 1, BLOCK_BYTES))
         ])
+        self.assertEqual(rep.canonicalIndex.blockFirstLines, [0, 2, BLOCK_BYTES])
+        self.assertEqual(rep.canonicalIndex.lineCount, BLOCK_BYTES + 1)
+        self.assertEqual(rep.canonicalIndex.pages, [[0, len(CONTENT), 1, "nativeText", 1, BLOCK_BYTES + 1]])
         rep.delete()
+        self.assertFalse(CanonicalTextIndex.objects.exists())
         self.assertFalse(CanonicalTextBlock.objects.exists())
+
+    def test_index_publication_checks_authoritative_page_bounds_and_retries(self):
+        rep = publish()
+        pages = rep.manifest["pages"]
+        pages[0]["canonicalEndByte"] += 1
+        rep.save(update_fields=["manifest"])
+        with self.assertRaisesRegex(KnowledgeError, "knowledge_manifest_page_invalid"):
+            index_verified_text(rep, CONTENT)
+        self.assertFalse(CanonicalTextIndex.objects.exists())
+        self.assertFalse(CanonicalTextBlock.objects.exists())
+        pages[0]["canonicalEndByte"] -= 1
+        rep.save(update_fields=["manifest"])
+        index_verified_text(rep, CONTENT)
+        CanonicalTextIndex.objects.filter(pk=rep.pk).update(lineCount=1)
+        with self.assertRaisesRegex(KnowledgeError, "knowledge_block_index_mismatch"):
+            index_verified_text(rep, CONTENT)
 
     def test_publication_rolls_back_with_its_owner(self):
         with self.assertRaisesRegex(RuntimeError, "aborted"), transaction.atomic():
@@ -113,7 +137,7 @@ class BlockIndexMigrationTests(TransactionTestCase):
 
     def test_upgrade_requires_verified_backfill_and_leaves_original_intact(self):
         previous = [("app_core", "0083_delegated_tool_origins")]
-        target = [("app_core", "0084_canonical_text_blocks")]
+        target = [("app_core", "0085_canonical_text_index")]
         with TemporaryDirectory() as media, self.settings(MEDIA_ROOT=media), isolated_migration_database(
             previous, route_current_models=True,
         ) as database:
@@ -128,6 +152,40 @@ class BlockIndexMigrationTests(TransactionTestCase):
             self.assertEqual(CanonicalTextBlock.objects.count(), 3)
             with default_storage.open(rep.canonicalTextKey, "rb") as source:
                 self.assertEqual(source.read(), CONTENT)
+        self.assertNotIn(database.alias, connections)
+
+    def test_upgrade_preserves_existing_blocks_and_verifies_original_before_indexing(self):
+        previous = [("app_core", "0084_canonical_text_blocks")]
+        target = [("app_core", "0085_canonical_text_index")]
+        with TemporaryDirectory() as media, self.settings(MEDIA_ROOT=media), isolated_migration_database(
+            previous, route_current_models=True,
+        ) as database:
+            historical = MigrationExecutor(database).loader.project_state(previous).apps
+            rep = publish(spec_model=historical.get_model("app_core", "ProcessingSpecification"),
+                          rep_model=historical.get_model("app_core", "DerivedRepresentation"))
+            block_model = historical.get_model("app_core", "CanonicalTextBlock")
+            ids = []
+            for ordinal, preceding in enumerate((0, 1, BLOCK_BYTES)):
+                chunk = CONTENT[ordinal * BLOCK_BYTES:(ordinal + 1) * BLOCK_BYTES]
+                ids.append(block_model.objects.create(
+                    representation=rep, ordinal=ordinal, precedingLines=preceding,
+                    blockSha256=sha256_bytes(chunk), canonicalSha256=rep.canonicalTextSha256,
+                    canonicalSizeBytes=len(CONTENT),
+                ).pk)
+            MigrationExecutor(database).migrate(target)
+            default_storage.save(rep.canonicalTextKey, ContentFile(b"!" + CONTENT[1:]))
+            with self.assertRaises(CommandError):
+                run_backfill()
+            self.assertFalse(CanonicalTextIndex.objects.exists())
+            default_storage.delete(rep.canonicalTextKey)
+            default_storage.save(rep.canonicalTextKey, ContentFile(CONTENT))
+            self.assertIn("blocks=0 failed=0", run_backfill())
+            index = CanonicalTextIndex.objects.get(pk=rep.pk)
+            self.assertEqual(index.lineCount, BLOCK_BYTES + 1)
+            self.assertEqual(index.pages, [[0, len(CONTENT), 1, "nativeText", 1, BLOCK_BYTES + 1]])
+            self.assertEqual(list(CanonicalTextBlock.objects.order_by("ordinal").values_list("pk", flat=True)), ids)
+            with patch.object(default_storage, "open", side_effect=AssertionError("already indexed")):
+                self.assertIn("blocks=0 failed=0", run_backfill())
         self.assertNotIn(database.alias, connections)
 
     def test_parallel_retries_publish_one_complete_index(self):
@@ -145,3 +203,4 @@ class BlockIndexMigrationTests(TransactionTestCase):
             tasks = [pool.submit(worker) for _ in range(2)]
             self.assertCountEqual([task.result(timeout=15) for task in tasks], [0, 3])
         self.assertEqual(rep.canonicalBlocks.count(), 3)
+        self.assertEqual(CanonicalTextIndex.objects.count(), 1)

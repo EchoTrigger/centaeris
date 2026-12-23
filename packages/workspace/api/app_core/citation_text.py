@@ -9,16 +9,14 @@ from django.core.files.storage import default_storage
 NATIVE_TEXT_TYPES = {"text/plain", "text/markdown"}
 
 
-def native_text_body_lines(manifest, locator):
+def native_text_body_lines(pages, locator):
     # The document processor wraps a native text file in one synthetic page.
     # Exact reads may cite the wrapper itself; those still need the canonical preview.
-    pages = manifest.get("pages", [])
     if len(pages) != 1 or locator.get("kind") != "textSpan":
         return None
-    page = pages[0]
-    if page["pageText"]["route"] != "nativeText":
+    _, _, _, route, first, last = pages[0]
+    if route != "nativeText":
         return None
-    first, last = page["canonicalStartLine"], page["canonicalEndLine"]
     start, end = locator["startLine"], locator["endLine"]
     if first <= start <= end <= last:
         return start - first + 1, end - first + 1

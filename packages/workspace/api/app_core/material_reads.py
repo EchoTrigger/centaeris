@@ -6,9 +6,6 @@ Transport envelopes are constructed by the caller; evidence semantics live here
 and in material_evidence. Processing jobs and citation persistence are separate.
 """
 
-from django.db.models import JSONField
-from django.db.models.expressions import RawSQL
-
 from . import material_access, material_evidence
 from .material_access import MaterialAccess
 from .material_contract import BoundInput, KnowledgeError, MAX_READ_LINES
@@ -46,17 +43,9 @@ def read_materials(access: MaterialAccess, input_bindings: list, *, offset=None,
 
 
 def _representations(inputs: list[BoundInput], spec_digest: str):
-    # The manifest also holds a full copy of every page and its OCR spans.
-    pages = RawSQL("""
-        SELECT COALESCE(jsonb_agg(jsonb_build_array(
-            page->'canonicalStartByte', page->'canonicalEndByte',
-            page->'pageText'->'page', page->'pageText'->'route'
-        ) ORDER BY ordinal), '[]'::jsonb)
-        FROM jsonb_array_elements(manifest->'pages') WITH ORDINALITY AS entries(page, ordinal)
-    """, (), output_field=JSONField())
-    by_id = DerivedRepresentation.objects.filter(processingSpecification_id=spec_digest).defer(
-        "manifest",
-    ).annotate(read_pages=pages).in_bulk([item.representation_id for item in inputs], field_name="representationId")
+    by_id = DerivedRepresentation.objects.filter(
+        processingSpecification_id=spec_digest,
+    ).defer("manifest").select_related("canonicalIndex").in_bulk([item.representation_id for item in inputs])
     representations = []
     missing = []
     for item in inputs:
@@ -85,7 +74,7 @@ def read_bound_window(access, bound, representation, offset, limit, *, start_byt
                                 full_window=True, start_byte=start_byte)
     item["maxLines"] = limit
     window = {"item": item, "specification": access.processing_specification,
-              "pageRanges": [page[:3] for page in representation.read_pages]}
+              "pageRanges": [page[:3] for page in representation.canonicalIndex.pages]}
     if item["truncatedBy"] == "bytes":
         window["continueThroughLine"] = through_line
     return window

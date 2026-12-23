@@ -1,6 +1,7 @@
 """Locate a line using verified LF prefixes without materializing the document."""
 
 import codecs
+from bisect import bisect_right
 
 from .material_block_index import BLOCK_BYTES
 from .material_contract import KnowledgeError, MAX_READ_BYTES
@@ -22,32 +23,25 @@ def read_line_window(representation, offset, limit, *, start_byte=None, keepends
     if size <= 0:
         raise KnowledgeError("knowledge_storage_integrity_mismatch")
     last = (size - 1) // BLOCK_BYTES
-    tail, _, before_tail = read_verified_blocks(representation, size - 1, size)
-    total = before_tail + tail.count(b"\n") + int(not tail.endswith(b"\n"))
+    index = getattr(representation, "canonicalIndex", None)
+    if (index is None or index.canonicalSha256 != representation.canonicalTextSha256
+            or index.canonicalSizeBytes != size or len(index.blockFirstLines) != last + 1
+            or not 1 <= index.lineCount <= size):
+        raise KnowledgeError("knowledge_storage_integrity_mismatch")
+    total = index.lineCount
     if offset > total:
         raise KnowledgeError("knowledge_read_offset_exceeds_content", 400)
     if offset == total:
         return "", size, total, False
 
     def block(index):
-        if index == last:
-            return tail, index * BLOCK_BYTES, before_tail
         pos = index * BLOCK_BYTES
         if not 0 <= pos < size:
             raise KnowledgeError("knowledge_storage_integrity_mismatch")
         return read_verified_blocks(representation, pos, pos + 1)
 
-    if start_byte is not None:
-        ordinal = start_byte // BLOCK_BYTES
-    elif offset and last:
-        # The last block with fewer than offset LFs before it must contain the target LF.
-        ordinal = representation.canonicalBlocks.filter(precedingLines__lt=offset).order_by(
-            "-ordinal",
-        ).values_list("ordinal", flat=True).first()
-        if ordinal is None:
-            raise KnowledgeError("knowledge_storage_integrity_mismatch")
-    else:
-        ordinal = 0
+    ordinal = (start_byte // BLOCK_BYTES if start_byte is not None
+               else bisect_right(index.blockFirstLines, offset) - 1)
     data, base, preceding = block(ordinal)
     pos = start_byte - base if start_byte is not None else _after_lf(data, offset - preceding)
     if not 0 <= pos <= len(data) or preceding + data.count(b"\n", 0, pos) != offset:

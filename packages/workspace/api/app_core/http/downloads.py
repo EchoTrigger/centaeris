@@ -10,6 +10,7 @@ from app_core.artifact_storage import ArtifactLocator
 from app_core.assets import DeferredInputResolutionError
 from app_core.citation_text import NATIVE_TEXT_TYPES, native_text_body_lines
 from app_core.deferred_input import DeferredInputBindingError
+from app_core.material_block_index import indexed_representations
 from app_core.shared_materials import is_shared_citation, resolve_shared_input, visible_citations
 from app_core.models import (
     Artifact,
@@ -403,9 +404,9 @@ def resolve_citation_source(user_id: int, citation_id: str, *, download: bool, p
             return JsonResponse({"error": "citation_source_stale"}, status=409)
         try:
             representations = DerivedRepresentation.objects
-            if passage:
-                representations = representations.defer("manifest")
-            representation = representations.get(
+            if not passage and is_shared_citation(citation) and item.contentType in NATIVE_TEXT_TYPES:
+                representations = indexed_representations().select_related("canonicalIndex")
+            representation = representations.defer("manifest").get(
                 representationId=citation.representationId,
                 ownerKind=citation.ownerKind,
                 ownerId=citation.ownerRef,
@@ -437,7 +438,7 @@ def _select_citation_content(user_id: int, citation_id: str, *, download: bool):
             )
         content_type = item.contentType.partition(";")[0].strip().lower()
         if (is_shared_citation(citation) and item.contentType in NATIVE_TEXT_TYPES
-                and native_text_body_lines(representation.manifest, citation.locator) is not None):
+                and native_text_body_lines(representation.canonicalIndex.pages, citation.locator) is not None):
             return item.storageKey, content_type, item.displayName, False, item.sizeBytes
         if content_type != "application/pdf" and not content_type.startswith("image/"):
             return (

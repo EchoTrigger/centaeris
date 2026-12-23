@@ -211,7 +211,8 @@ class PersonalLibraryContentTests(PersonalLibraryMaterialFixture, TestCase):
             "inputRef": item["inputRef"], "representationId": item["representationId"],
         })
         self.assertIn("manifest", rep.get_deferred_fields())
-        self.assertEqual(rep.read_pages, [[0, len(content.encode()), 1, "nativeText"]])
+        self.assertEqual(rep.canonicalIndex.pages, [[0, len(content.encode()), 1, "nativeText",
+                                                    1, 1 + content.count("\n")]])
         page, _ = self.invoke(run, "read_material", {"input_ref": item["inputRef"], "max_lines": 2})
         chunks = []
         while True:

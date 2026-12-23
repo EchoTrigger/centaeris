@@ -26,7 +26,6 @@ class MaterialWindowTests(TestCase):
 
     def publish(self, raw, key="one"):
         self.rep = publish(key=key, content=raw)
-        self.rep.read_pages = []
         default_storage.save(self.rep.canonicalTextKey, ContentFile(raw))
         index_verified_text(self.rep, raw)
 
@@ -57,9 +56,8 @@ class MaterialWindowTests(TestCase):
                 self.assertEqual(result["content"], (line * 3).decode())
                 self.assertEqual(result["totalLines"], 1024 * mib)
                 self.assertEqual(result["locator"]["startByte"], len(line) * 128)
-                self.assertGreater(sum(reads), 0)
-                self.assertLessEqual(sum(reads), 3 * BLOCK_BYTES)
-                self.assertLessEqual(max(reads), BLOCK_BYTES)
+                self.assertEqual(reads, [BLOCK_BYTES])
+                self.assertEqual(result["locator"]["pageStart"], 1)
 
     def test_split_utf8_and_line_boundary(self):
         prefix = b"x" * (BLOCK_BYTES - 3) + b"\n"
@@ -83,6 +81,17 @@ class MaterialWindowTests(TestCase):
         self.assertEqual(item["truncatedBy"], "bytes")
         self.assertEqual(self.read(2, 1)["content"], "last\n")
         self.assertEqual(self.read(3, 1)["content"], "")
+
+    def test_missing_or_stale_index_cannot_return_a_window(self):
+        self.publish(b"value")
+        self.rep.canonicalIndex.delete()
+        self.rep.refresh_from_db()
+        with self.assertRaisesRegex(KnowledgeError, "knowledge_storage_integrity_mismatch"):
+            self.read(0, 1)
+        self.publish(b"value", "stale")
+        self.rep.canonicalTextSha256 = "sha256:" + "0" * 64
+        with self.assertRaisesRegex(KnowledgeError, "knowledge_storage_integrity_mismatch"):
+            self.read(1, 1)
 
     def test_missing_or_corrupt_blocks_do_not_fall_back_to_full_reads(self):
         self.publish(b"value\n" * BLOCK_BYTES)

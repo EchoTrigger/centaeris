@@ -389,25 +389,34 @@ selection. Snapshot and preview access recheck current authorization.
 
 **Bounded passage previews**
 
-The API publishes a block index with each verified canonical text. Each
-64 KiB block records its digest, the number of preceding newlines and the
-canonical digest and size. Migration 0084 creates the table. Workspace init
-then runs `backfill_material_blocks` to verify existing text in one streaming
-pass per document. A retry skips complete indexes. To verify an individual
-document again, pass `--representation-id` to the command. A mismatch stops
-publication for that document and the command exits with an error.
+Migration 0084 creates the block index table. For each 64 KiB block, the API
+records the block digest, the preceding newline count, and the canonical
+digest and size. Migration 0085 creates the document index table.
+The index records the total line count and the first line that starts in or
+after each block. For each page, it records the page number, extraction route,
+byte range, and line range.
+
+The API publishes both indexes in one transaction. During an upgrade,
+Workspace init runs `backfill_material_blocks` to verify each document in
+one pass. The command preserves matching blocks and adds missing metadata.
+A mismatch leaves that document unchanged and makes the command fail.
+Retries skip complete indexes. Use `--representation-id` to verify a
+specific document again.
 
 For a passage preview the API reads one or two complete blocks from its
 existing storage mount. It verifies the blocks, selected bytes and line
 numbers before computing UTF-16 offsets. Missing or inconsistent evidence
 fails the preview. Runtime needs no access to the underlying storage volume.
 
-For a model read, the API locates the requested line using the block's
-preceding newline count. It verifies the target block, the next block if
-needed, and the final block for the total line count. The database returns
-page boundaries and extraction routes without transferring page text or OCR
-spans. The API checks note identity without loading the original body only
-when PostgreSQL enforces the validated revision constraint.
+For a model read, the API uses a binary search to locate the requested line.
+It verifies the target block and reads the next block only if the window
+crosses the boundary. The document index supplies the total line count even
+when the window ends before the final block. Model reads, citation receipts,
+and native text previews use the indexed page coordinates. These requests
+no longer scan the manifest or load its page text and OCR spans.
+
+The API checks note identity without loading the original body only when
+PostgreSQL enforces the validated revision constraint.
 
 Each new read window holds at most 50 KiB of canonical text. The signed
 cursor still pages a response within the 48 KiB wire budget. For a window

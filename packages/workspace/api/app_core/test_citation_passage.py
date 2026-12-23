@@ -47,7 +47,11 @@ class CitationPassageTests(PersonalLibraryMaterialFixture, TestCase):
             representationId=representation_id(owner, self.spec.pk), ownerKind=owner["ownerKind"], ownerId=note.pk,
             ownerContentGeneration=note.contentGeneration, ownerSha256=note.sha256, processingSpecification=self.spec,
             pageCount=1, canonicalTextKey=canonical["storageKey"], canonicalTextSizeBytes=canonical["sizeBytes"],
-            canonicalTextSha256=canonical["sha256"], manifest={"pages": []})
+            canonicalTextSha256=canonical["sha256"], manifest={"pages": [{
+                "canonicalStartByte": 0, "canonicalEndByte": len(text.encode()),
+                "canonicalStartLine": 1, "canonicalEndLine": 1 + text.count("\n"),
+                "pageText": {"page": 1, "route": "nativeText"},
+            }]})
         index_verified_text(representation, text.encode())
         citation = SessionCitationProjection.objects.create(
             citationId="citation:" + uuid4().hex, workspace=self.workspace, session=self.session, agent_run=self.run,
@@ -145,7 +149,8 @@ class CitationPassageTests(PersonalLibraryMaterialFixture, TestCase):
         self.assertEqual(current.pk, rep.pk)
         self.assertEqual(bound.input_identity["sha256"], citation.ownerSha256)
         self.assertIsNone(bound.content_source)
-        self.assertFalse(any('."markdown"' in q["sql"] for q in queries))
+        for column in ('."markdown"', '"manifest"'):
+            self.assertFalse(any(column in q["sql"] for q in queries), column)
 
     def test_passage_does_not_fetch_the_note_body_or_document_manifest(self):
         self.project(before="x" * (BLOCK_BYTES * 3) + "\n")

@@ -2,24 +2,17 @@
 
 from itertools import chain
 
-from django.db.models import F, Func, JSONField, Value
-
 from .citation_sentences import sentence_spans
+from .material_block_index import indexed_representations
 from .material_contract import sha256_bytes
-from .models import DerivedRepresentation
 
 
 def page_maps(items):
     # Fetch only the boundary vectors, never the page text, OCR boxes or images.
     ids = {item["representationId"] for item in items if item.get("citationAllowed")}
 
-    def column(path):
-        return Func(F("manifest"), Value("$.pages[*]." + path),
-                    function="jsonb_path_query_array", output_field=JSONField())
-
-    rows = DerivedRepresentation.objects.filter(pk__in=ids).values_list(
-        "pk", column("canonicalStartByte"), column("canonicalEndByte"), column("pageText.page"))
-    return {pk: list(zip(starts, ends, pages, strict=True)) for pk, starts, ends, pages in rows}
+    rows = indexed_representations().filter(pk__in=ids).values_list("pk", "canonicalIndex__pages")
+    return {pk: [page[:3] for page in pages] for pk, pages in rows}
 
 
 def number_passages(item, row, pages, sequence, ordinal, budget):

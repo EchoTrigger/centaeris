@@ -3,8 +3,9 @@ from django.http import HttpResponse, JsonResponse
 
 from app_core.citation_passage import read_passage_lines
 from app_core.citation_text import NATIVE_TEXT_TYPES, native_text_body_lines, original_text_line_offset
+from app_core.material_block_index import indexed_representations
 from app_core.material_contract import KnowledgeError
-from app_core.models import AgentRun, DerivedRepresentation, SessionCitationProjection, SessionEvent
+from app_core.models import AgentRun, SessionCitationProjection, SessionEvent
 from app_core.session_event import citation_snapshot
 from app_core.shared_materials import is_shared_citation, visible_citations_with_shared_owners
 from app_core.workspace_access import workspace_membership_for
@@ -100,14 +101,14 @@ def citation_detail(request, response: HttpResponse, citation_id: str):
     locator = {key: value for key, value in citation.locator.items() if key != "precision"}
     if (is_shared_citation(citation) and shared_owner.contentType in NATIVE_TEXT_TYPES
             and citation.representationId and locator.get("kind") == "textSpan"):
-        representation = DerivedRepresentation.objects.filter(
+        pages = indexed_representations().filter(
             representationId=citation.representationId, ownerKind=citation.ownerKind,
             ownerId=citation.ownerRef, ownerContentGeneration=citation.ownerGeneration,
             ownerSha256=citation.ownerSha256, processingSpecification_id=citation.specDigest,
-        ).values_list("manifest", flat=True).first()
-        if representation is None:
+        ).values_list("canonicalIndex__pages", flat=True).first()
+        if pages is None:
             return Status(404, {"error": "citation_representation_not_available"})
-        lines = native_text_body_lines(representation, locator)
+        lines = native_text_body_lines(pages, locator)
         if lines is not None:
             try:
                 line_offset = original_text_line_offset(shared_owner.storageKey)
