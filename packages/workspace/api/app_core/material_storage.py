@@ -19,6 +19,38 @@ def read_stored(storage_key: str, size_bytes: int, expected_hash: str) -> bytes:
     return content
 
 
+def read_verified_blocks(representation, start: int, end: int) -> tuple[bytes, int, int]:
+    """Return verified bytes, their source offset and preceding LF count."""
+    from .material_block_index import BLOCK_BYTES
+
+    size = representation.canonicalTextSizeBytes
+    if not 0 <= start < end <= size:
+        raise ValueError("invalid canonical range")
+    first, last = start // BLOCK_BYTES, (end - 1) // BLOCK_BYTES
+    blocks = list(representation.canonicalBlocks.filter(
+        ordinal__range=(first, last), canonicalSha256=representation.canonicalTextSha256,
+        canonicalSizeBytes=size,
+    ).order_by("ordinal"))
+    if len(blocks) != last - first + 1:
+        raise KnowledgeError("knowledge_storage_integrity_mismatch")
+    offset = first * BLOCK_BYTES
+    chunks = []
+    preceding = blocks[0].precedingLines
+    with default_storage.open(representation.canonicalTextKey, "rb") as source:
+        if source.size != size:
+            raise KnowledgeError("knowledge_storage_integrity_mismatch")
+        source.seek(offset)
+        for ordinal, block in enumerate(blocks, first):
+            length = min(BLOCK_BYTES, size - ordinal * BLOCK_BYTES)
+            chunk = source.read(length)
+            if (block.ordinal != ordinal or block.precedingLines != preceding
+                    or len(chunk) != length or sha256_bytes(chunk) != block.blockSha256):
+                raise KnowledgeError("knowledge_storage_integrity_mismatch")
+            chunks.append(chunk)
+            preceding += chunk.count(b"\n")
+    return b"".join(chunks), offset, blocks[0].precedingLines
+
+
 def store_stream(request, storage_key: str, size_bytes: int, expected_hash: str) -> bool:
     if default_storage.exists(storage_key):
         _validate_stored(storage_key, size_bytes, expected_hash)

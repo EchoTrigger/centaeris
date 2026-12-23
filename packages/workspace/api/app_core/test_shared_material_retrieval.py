@@ -83,6 +83,8 @@ class SharedMaterialRetrievalTests(PersonalLibraryMaterialFixture, TestCase):
             ownerId=owner.pk, ownerContentGeneration=owner.contentGeneration, ownerSha256=owner.sha256,
             processingSpecification=self.spec, pageCount=1, canonicalTextKey=canonical["storageKey"],
             canonicalTextSizeBytes=canonical["sizeBytes"], canonicalTextSha256=canonical["sha256"], manifest={"pages": []})
+        from .material_block_index import index_verified_text
+        index_verified_text(representation, text.encode())
         store_search_segments(representation, [dict(
             segmentId="segment:" + sha256_bytes(key.encode())[7:],
             ordinal=0, boundedText=text, textSha256=canonical["sha256"],
@@ -498,6 +500,9 @@ class SharedMaterialRetrievalTests(PersonalLibraryMaterialFixture, TestCase):
             "canonicalStartByte": len(prefix), "canonicalEndByte": len(prefix) + len(text.encode()),
         }]}
         representation.save()
+        from .material_block_index import index_verified_text
+        representation.canonicalBlocks.all().delete()
+        index_verified_text(representation, prefix + text.encode() + b"\n\n")
         segment = representation.segments.get()
         segment.locator.update(startLine=5, endLine=5, startByte=len(prefix), endByte=len(prefix) + len(text.encode()))
         segment.save(update_fields=["locator"])

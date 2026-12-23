@@ -66,6 +66,7 @@ class MaterialCommitContractTests(SimpleTestCase):
             "existing": patch.object(material_commit.DerivedRepresentation.objects, "filter"),
             "create": patch.object(material_commit.DerivedRepresentation.objects, "create", return_value=self.row),
             "specification": patch.object(material_commit.ProcessingSpecification.objects, "get_or_create", return_value=(SimpleNamespace(payload=self.spec), True)),
+            "blocks": patch.object(material_commit, "index_verified_text"),
             "segments": patch.object(material_commit, "store_search_segments"),
             "resources": patch.object(material_commit, "register_derived_resource"),
             "mark_chunks": patch.object(material_commit, "mark_search_chunks_published"),
@@ -93,6 +94,7 @@ class MaterialCommitContractTests(SimpleTestCase):
             self.assertEqual(stream.read(), self.content)
         with self.storage.open(self.preview_key) as stream:
             self.assertEqual(stream.read(), self.preview)
+        self.blocks.assert_called_once_with(self.row, self.content)
         self.assertEqual(self.resources.call_count, 2)
         self.mark_chunks.assert_called_once_with(self.representation_id)
 

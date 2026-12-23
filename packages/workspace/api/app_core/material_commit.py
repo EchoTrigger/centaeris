@@ -12,6 +12,7 @@ import re
 from django.db import transaction
 
 from .assets import delete_stored_object, register_derived_resource
+from .material_block_index import index_verified_text
 from .material_contract import KnowledgeError, sha256_bytes
 from .material_identity import MAX_OUTPUT_BYTES, require_representation_input
 from .material_search_index import mark_search_chunks_published, store_search_segments
@@ -117,8 +118,9 @@ def commit_bound_material(bound, specification, spec_digest, commit, stream, *, 
         _validate_manifest(manifest, canonical)
         if existing is not None:
             _require_existing_representation(existing, bound, commit, spec_digest, canonical_key, preview_key, workbook_key)
-            if published is not None:
-                with transaction.atomic():
+            with transaction.atomic():
+                index_verified_text(existing, canonical)
+                if published is not None:
                     published()
             return _commit_response(existing)
         segments = build_search_segments(bound.representation_id, manifest, canonical)
@@ -147,6 +149,7 @@ def commit_bound_material(bound, specification, spec_digest, commit, stream, *, 
                 workbookPreviewSha256=commit.workbook_sha256 or "",
                 manifest=manifest,
             )
+            index_verified_text(representation, canonical)
             store_search_segments(representation, segments)
             register_derived_resource(bound.owner, "storageObject", canonical_key)
             if preview_key:

@@ -387,6 +387,22 @@ references and code examples. Filenames and URLs never select evidence.
 The `workspace.citations.v3` snapshot separates tool sources from the model's
 selection. Snapshot and preview access recheck current authorization.
 
+**Bounded passage previews**
+
+The API publishes a block index with each verified canonical text. Each
+64 KiB block records its digest, the number of preceding newlines and the
+canonical digest and size. Migration 0084 creates the table. Workspace init
+then runs `backfill_material_blocks` to verify existing text in one streaming
+pass per document. A retry skips complete indexes. To verify an individual
+document again, pass `--representation-id` to the command. A mismatch stops
+publication for that document and the command exits with an error.
+
+For a passage preview the API reads one or two complete blocks from its
+existing storage mount. It verifies the blocks, selected bytes and line
+numbers before computing UTF-16 offsets. Missing or inconsistent evidence
+fails the preview. This read does not scan unrelated blocks or change
+`read_material`. Runtime needs no access to the underlying storage volume.
+
 Drain active runs before upgrading the material tool catalog. Apply migration
 0080 and release Workspace API, Runtime, and Web together. Existing runs retain
 their source cards without changes to their recorded messages or receipts.

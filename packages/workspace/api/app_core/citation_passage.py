@@ -2,7 +2,7 @@
 
 from .citation_sentences import MAX_SENTENCE_BYTES
 from .material_contract import sha256_bytes
-from .material_storage import read_stored
+from .material_storage import read_verified_blocks
 
 
 _CONTEXT_LINES = 12
@@ -30,18 +30,23 @@ def _window(content, start, end):
 
 
 def read_passage_lines(citation, representation):
-    content = read_stored(representation.canonicalTextKey, representation.canonicalTextSizeBytes,
-                          representation.canonicalTextSha256)
+    size = representation.canonicalTextSizeBytes
     locator = citation.locator
     start, end = locator.get("startByte"), locator.get("endByte")
     first, last = locator.get("startLine"), locator.get("endLine")
     if (any(type(n) is not int for n in (start, end, first, last))
-            or not 0 <= start < end <= len(content)
+            or not 0 <= start < end <= size
             or end - start > MAX_SENTENCE_BYTES or not 1 <= first <= last):
         raise ValueError("invalid passage bounds")
+    # The extra byte distinguishes clipping inside a line from a newline on
+    # the block boundary. _window aligns the visible edges to UTF-8.
+    content, offset, preceding = read_verified_blocks(
+        representation, max(0, start - _CONTEXT_BYTES - 1), min(size, end + _CONTEXT_BYTES + 1),
+    )
+    start, end = start - offset, end - offset
     selected = content[start:end]
     if (sha256_bytes(selected) != citation.evidenceSha256
-            or content.count(b"\n", 0, start) + 1 != first
+            or preceding + content.count(b"\n", 0, start) + 1 != first
             or selected.count(b"\n") != last - first
             or not selected.strip()):
         raise ValueError("invalid passage evidence")

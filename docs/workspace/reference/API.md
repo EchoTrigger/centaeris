@@ -844,8 +844,9 @@ a no-store response containing `citationId` and consecutive `lines`. Each line
 provides its one-based `number`, `text`, `highlightStart` and `highlightEnd`.
 Offsets count UTF-16 code units in the returned line and exclude the end.
 Both offsets are null for context. Each side includes at most 12 additional
-lines and 8 KiB of context. The server verifies both the representation and
-the selected bytes before returning text. Unknown query parameters return 400.
+lines and 8 KiB of context. The server checks the canonical revision and
+verifies every 64 KiB block covering the window, the selected bytes and the
+recorded line range. It does not read the rest of the file. Unknown query parameters return 400.
 Missing or inaccessible evidence returns 404. Stale versions and inconsistent
 passage boundaries return 409. File previews keep their original route.
 

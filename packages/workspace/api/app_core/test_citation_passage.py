@@ -1,8 +1,10 @@
 """Sentence citation rendering and authorization at the HTTP boundary."""
 
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 from uuid import uuid4
 
+from django.core.files.storage import default_storage
 from django.test import Client, TestCase, override_settings
 from jsonschema import Draft202012Validator
 
@@ -10,6 +12,7 @@ from api.ninja_api import api
 from .assets import store_bytes
 from .library_materials import library_descriptor
 from .library_notes import save_note
+from .material_block_index import BLOCK_BYTES, index_verified_text
 from .material_contract import sha256_bytes
 from .material_identity import representation_id
 from .models import DerivedRepresentation, ProcessingSpecification, SessionCitationProjection, WorkspaceMembership
@@ -42,6 +45,7 @@ class CitationPassageTests(PersonalLibraryMaterialFixture, TestCase):
             ownerContentGeneration=note.contentGeneration, ownerSha256=note.sha256, processingSpecification=self.spec,
             pageCount=1, canonicalTextKey=canonical["storageKey"], canonicalTextSizeBytes=canonical["sizeBytes"],
             canonicalTextSha256=canonical["sha256"], manifest={"pages": []})
+        index_verified_text(representation, text.encode())
         citation = SessionCitationProjection.objects.create(
             citationId="citation:" + uuid4().hex, workspace=self.workspace, session=self.session, agent_run=self.run,
             sequence=2, inputRef=library_descriptor(self.run, note)["inputRef"], ownerRef=note.pk,
@@ -89,6 +93,46 @@ class CitationPassageTests(PersonalLibraryMaterialFixture, TestCase):
         line, = self.client.get(self.url).json()["lines"]
         self.assertLess(len(line["text"].encode()), 17000)
         self.assertEqual(line["text"][line["highlightStart"]:line["highlightEnd"]], "条件。")
+
+    def test_cross_block_citation_checks_only_two_complete_blocks_and_keeps_global_offsets(self):
+        before = "a\n" * (BLOCK_BYTES - 1)
+        quote = "📚一行。\n第二行。"
+        _, citation, rep = self.project(before=before, quote=quote, after="x" * (BLOCK_BYTES * 2))
+        actual_open = default_storage.open
+        reads = []
+
+        def track(key, mode):
+            source = actual_open(key, mode)
+            if key == rep.canonicalTextKey:
+                read = source.read
+
+                def counted(*args):
+                    position = source.tell()
+                    content = read(*args)
+                    reads.append((position, len(content)))
+                    return content
+
+                source.file.read = counted
+            return source
+
+        with patch.object(default_storage, "open", side_effect=track):
+            response = self.client.get(self.url)
+        self.assertEqual(response.status_code, 200, response.content)
+        self.assertEqual(reads, [(BLOCK_BYTES, BLOCK_BYTES), (2 * BLOCK_BYTES, BLOCK_BYTES)])
+        lines = [line for line in response.json()["lines"] if line["highlightStart"] is not None]
+        self.assertEqual([line["number"] for line in lines], [BLOCK_BYTES, BLOCK_BYTES + 1])
+        self.assertEqual([line["highlightEnd"] for line in lines], [5, 4])
+        self.assertEqual(lines[0]["number"], citation.locator["startLine"])
+
+    def test_corrupt_context_and_missing_block_cannot_fall_back_to_an_unverified_read(self):
+        _, _, rep = self.project(before="x" * BLOCK_BYTES, quote="test.", after="y" * BLOCK_BYTES)
+        with default_storage.open(rep.canonicalTextKey, "r+b") as source:
+            source.seek(BLOCK_BYTES - 1)
+            source.write(b"z")
+        self.assertEqual(self.client.get(self.url).status_code, 404)
+        rep.canonicalBlocks.filter(ordinal=0).delete()
+        with patch.object(default_storage, "open", side_effect=AssertionError("unexpected body read")):
+            self.assertEqual(self.client.get(self.url).status_code, 404)
 
     def test_missing_or_inconsistent_evidence_cannot_show_text(self):
         _, citation, representation = self.project()
