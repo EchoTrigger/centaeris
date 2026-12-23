@@ -5,6 +5,7 @@ import { dirname, basename, join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { createServer } from 'vite';
+import { previewPdf } from '../fixtures/preview-pdf.js';
 import { runBrowser, waitFor } from './browserHarness.mjs';
 
 test('Session switching keeps actual sidebar DOM, scroll, disclosure and focus while cached text restores', async () => {
@@ -148,10 +149,11 @@ test('Session information docks beside chat, floats over messages during preview
   const server = await createServer({ root: fileURLToPath(new URL('../..', import.meta.url)), server: { port: 0, host: '127.0.0.1' } });
   try {
     await server.listen();
-    await runBrowser(`${server.resolvedUrls.local[0]}tests/browser/session-navigation-continuity.html`, { width: 1650, height: 825, reduced: true }, profile, async ({ evaluate, frame, send }) => {
+    await runBrowser(`${server.resolvedUrls.local[0]}tests/browser/session-navigation-continuity.html`, { width: 1650, height: 825, reduced: true }, profile, async ({ evaluate, frame, send, press }) => {
       await waitFor(() => evaluate('window.sessionNavigationFixture?.ready()'), 'workspace route');
       await evaluate("sessionNavigationFixture.hydrate('session-4')");
       await waitFor(() => evaluate("document.body.textContent.includes('Readable session-4')"), 'conversation');
+      await evaluate(`window.reviewPdf = ${JSON.stringify(previewPdf().toString('ascii'))}`);
       await evaluate(() => {
         const fetch = window.fetch;
         window.fetch = async (input, options) => {
@@ -165,7 +167,7 @@ test('Session information docks beside chat, floats over messages during preview
             } } });
           if (url.pathname.endsWith('/outputs')) {
             const first = !url.searchParams.has('cursor');
-            const files = first ? ['demo.txt', 'very-long-file-name-'.repeat(4) + 'figure.png', 'review.py', 'overview.md', 'table.csv'] : ['extra.zip'];
+            const files = first ? ['demo.txt', 'very-long-file-name-'.repeat(4) + 'figure.png', 'review.pdf', 'overview.md', 'table.csv'] : ['extra.zip'];
             return Response.json({ sessionId, nextCursor: first ? 'next' : null,
               outputs: files.map(filename => {
                 const id = filename.split('.')[0];
@@ -174,6 +176,10 @@ test('Session information docks beside chat, floats over messages during preview
               }) });
           }
           if (url.pathname === '/api/artifacts/demo/download') return new Response('File contents', { headers: { 'Content-Type': 'text/plain', 'Content-Length': '13' } });
+          if (url.pathname === '/api/artifacts/review/download') {
+            const body = window.reviewPdf;
+            return new Response(body, { headers: { 'Content-Type': 'application/pdf', 'Content-Length': String(body.length) } });
+          }
           return fetch(input, options);
         };
         document.querySelector('button[aria-label="Session information"]').click();
@@ -221,6 +227,44 @@ test('Session information docks beside chat, floats over messages during preview
       assert.deepEqual(await measure(), { ...docked, expanded: true });
       await waitFor(() => evaluate(() => document.activeElement.title === "demo.txt" && Boolean(document.querySelector('button[title="extra.zip"]'))),
         'preview focus returns to the file without resetting pagination');
+
+      await evaluate(() => document.querySelector('button[title="review.pdf"]').click());
+      await waitFor(() => evaluate(() => Boolean(document.querySelector('iframe[title="review.pdf"]'))), 'PDF preview');
+      await frame();
+      const previewBounds = () => evaluate(() => {
+        const { left, top, width, height } = document.querySelector('aside[aria-label="File preview"]').getBoundingClientRect();
+        return { left, width, y: top + height / 2 };
+      });
+      for (const [offset, delta] of [[-3, -90], [3, 90]]) {
+        const { left, width, y } = await previewBounds();
+        const x = left + offset;
+        await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y });
+        await frame();
+        await send('Input.dispatchMouseEvent', { type: 'mousePressed', button: 'left', buttons: 1, clickCount: 1, x, y });
+        await frame();
+        await send('Input.dispatchMouseEvent', { type: 'mouseMoved', button: 'left', buttons: 1, x: x + delta, y });
+        await frame();
+        const dragged = await previewBounds();
+        await send('Input.dispatchMouseEvent', { type: 'mouseReleased', button: 'left', clickCount: 1, x: x + delta, y });
+        assert.ok(Math.abs(dragged.width - width + delta) <= 1, JSON.stringify({ offset, delta, width, dragged }));
+      }
+      await frame();
+      assert.ok(await evaluate(() => {
+        const pdf = document.querySelector('iframe[title="review.pdf"]');
+        const rect = pdf.getBoundingClientRect();
+        return document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2) === pdf;
+      }), 'PDF receives pointer input again after releasing the divider');
+      const beforeKey = await previewBounds();
+      await evaluate(() => document.querySelector('[aria-label="Resize preview panel"]').focus());
+      await press('ArrowLeft');
+      assert.equal((await previewBounds()).width, beforeKey.width + 16);
+      await evaluate(() => document.querySelector('button[aria-label="Close review.pdf"]').click());
+      await waitFor(async () => (await measure()).center === docked.center, 'chat recenters after PDF preview');
+      await evaluate(() => document.querySelector('button[aria-label="Hide sidebar"]').click());
+      await waitFor(async () => (await measure()).center < docked.center - 90, 'chat expands into the hidden sidebar');
+      await evaluate(() => document.querySelector('button[aria-label="Show sidebar"]').click());
+      await waitFor(async () => (await measure()).center === docked.center, 'sidebar reopens beside chat');
+
       await send("Emulation.setDeviceMetricsOverride", { width: 390, height: 740, deviceScaleFactor: 1, mobile: true });
       await frame();
       const narrow = await measure();

@@ -21,13 +21,76 @@ export function WorkspacePreviewToggle({ panelId, open, onToggle, ref }) {
   );
 }
 
-function PreviewPanel({ panel, subagentsRevision, browserWidthPx, onBrowserWidthChange, onCitationLocationChange, onClose }) {
+function PreviewResizeHandle({ browserWidthPx, onBrowserWidthChange }) {
+  const { t } = useTranslation();
+  const [drag, setDrag] = useState(null);
+  const handleRef = useRef(null);
+  const [geometry, setGeometry] = useState({ width: browserWidthPx ?? 270, min: 270, max: 270 });
+  useLayoutEffect(() => {
+    const panel = handleRef.current.parentElement;
+    const workbench = panel.closest(".workspaceWorkbench");
+    const region = workbench?.querySelector(".workspaceChatColumn") || workbench;
+    const measure = () => {
+      const stacked = workbench && (getComputedStyle(workbench).display !== "grid" || getComputedStyle(panel).gridColumnStart !== "3");
+      const available = stacked ? region.getBoundingClientRect().width - 32 : Math.min(window.innerWidth * 0.75, region ? region.getBoundingClientRect().width + panel.getBoundingClientRect().width - 320 : window.innerWidth * 0.75);
+      const max = Math.max(0, Math.floor(available));
+      const min = Math.min(max, 270);
+      const width = panel.getBoundingClientRect().width;
+      setGeometry(previous => previous.width === width && previous.min === min && previous.max === max ? previous : { width, min, max });
+    };
+    const observer = new ResizeObserver(measure);
+    observer.observe(panel);
+    if (workbench) observer.observe(workbench);
+    if (region && region !== workbench) observer.observe(region);
+    measure();
+    return () => observer.disconnect();
+  }, []);
+  const changeWidth = width => onBrowserWidthChange(Math.min(geometry.max, Math.max(geometry.min, width)));
+  const moveResizeHandle = event => {
+    if (drag?.pointerId === event.pointerId) changeWidth(drag.widthPx + drag.clientX - event.clientX);
+  };
+  const endResize = event => {
+    if (drag?.pointerId === event.pointerId) setDrag(null);
+  };
+  return (
+    <div
+      ref={handleRef}
+      className="workspaceContextPanelResizeHandle"
+      data-resizing={drag ? "" : undefined}
+      role="separator"
+      aria-label={t("workspaceContextPanel.resizePreviewPanel")}
+      aria-orientation="vertical"
+      aria-valuemin={geometry.min}
+      aria-valuemax={geometry.max}
+      aria-valuenow={geometry.width}
+      tabIndex={0}
+      onKeyDown={(event) => {
+        if (event.key === "ArrowLeft") changeWidth(geometry.width + 16);
+        else if (event.key === "ArrowRight") changeWidth(geometry.width - 16);
+        else return;
+        event.preventDefault();
+      }}
+      onPointerDown={(event) => {
+        if (event.button !== 0 || drag) return;
+        setDrag({ pointerId: event.pointerId, clientX: event.clientX, widthPx: geometry.width });
+        event.currentTarget.setPointerCapture(event.pointerId);
+      }}
+      onPointerMove={moveResizeHandle}
+      onPointerUp={(event) => {
+        moveResizeHandle(event);
+        endResize(event);
+      }}
+      onPointerCancel={endResize}
+      onLostPointerCapture={endResize}
+    />
+  );
+}
+
+function PreviewPanel({ panel, subagentsRevision, onCitationLocationChange, onClose }) {
   const { t } = useTranslation();
   const isSubagent = panel.mode === "subagentPreview";
   const tabId = useId();
   const contentId = useId();
-  const dragRef = useRef(null);
-  const handleRef = useRef(null);
   const previewBodyRef = useRef(null);
   useLayoutEffect(() => {
     if (panel.status !== "ready" || !panel.citationId) return;
@@ -53,61 +116,8 @@ function PreviewPanel({ panel, subagentsRevision, browserWidthPx, onBrowserWidth
     const mark = body?.querySelector(".documentTextPreview > pre > mark");
     if (mark) body.scrollTop += mark.getBoundingClientRect().top - body.getBoundingClientRect().top - 16;
   }, [panel]);
-  const [geometry, setGeometry] = useState({ width: browserWidthPx ?? 270, min: 270, max: 270 });
-  useLayoutEffect(() => {
-    const panel = handleRef.current.parentElement;
-    const workbench = panel.closest(".workspaceWorkbench");
-    const region = workbench?.querySelector(".workspaceChatColumn") || workbench;
-    const measure = () => {
-      const stacked = workbench && (getComputedStyle(workbench).display !== "grid" || getComputedStyle(panel).gridColumnStart !== "3");
-      const available = stacked ? region.getBoundingClientRect().width - 32 : Math.min(window.innerWidth * 0.75, region ? region.getBoundingClientRect().width + panel.getBoundingClientRect().width - 320 : window.innerWidth * 0.75);
-      const max = Math.max(0, Math.floor(available));
-      const min = Math.min(max, 270);
-      const width = panel.getBoundingClientRect().width;
-      setGeometry(previous => previous.width === width && previous.min === min && previous.max === max ? previous : { width, min, max });
-    };
-    const observer = new ResizeObserver(measure);
-    observer.observe(panel);
-    if (workbench) observer.observe(workbench);
-    if (region && region !== workbench) observer.observe(region);
-    measure();
-    return () => observer.disconnect();
-  }, []);
-  const changeWidth = width => onBrowserWidthChange(Math.min(geometry.max, Math.max(geometry.min, width)));
-  const moveResizeHandle = (clientX) => {
-    const drag = dragRef.current;
-    if (drag) changeWidth(drag.widthPx + drag.clientX - clientX);
-  };
   return (
-    <>
-      <div
-        ref={handleRef}
-        className="workspaceContextPanelResizeHandle"
-        role="separator"
-        aria-label={t("workspaceContextPanel.resizePreviewPanel")}
-        aria-orientation="vertical"
-        aria-valuemin={geometry.min}
-        aria-valuemax={geometry.max}
-        aria-valuenow={geometry.width}
-        tabIndex={0}
-        onKeyDown={(event) => {
-          if (event.key === "ArrowLeft") changeWidth(geometry.width + 16);
-          else if (event.key === "ArrowRight") changeWidth(geometry.width - 16);
-          else return;
-          event.preventDefault();
-        }}
-        onPointerDown={(event) => {
-          dragRef.current = { clientX: event.clientX, widthPx: geometry.width };
-          event.currentTarget.setPointerCapture(event.pointerId);
-        }}
-        onPointerMove={(event) => moveResizeHandle(event.clientX)}
-        onPointerUp={(event) => {
-          moveResizeHandle(event.clientX);
-          dragRef.current = null;
-          event.currentTarget.releasePointerCapture(event.pointerId);
-        }}
-        onPointerCancel={() => { dragRef.current = null; }}
-      />
+    <div className="workspaceFilePreviewPanel">
       <header className="workspaceContextPanelHeader">
         <div className="filePreviewTab">
           <div className="filePreviewTabs" role="tablist" aria-label={t(isSubagent ? "sessionSubagent.conversations" : "workspaceContextPanel.filePreview")}>
@@ -157,15 +167,17 @@ function PreviewPanel({ panel, subagentsRevision, browserWidthPx, onBrowserWidth
           </div>
         ) : null}
       </div>
-    </>
+    </div>
   );
 }
 
 export function WorkspaceContextPanel({ id, panel, open, subagentsRevision = "0", browserWidthPx, onBrowserWidthChange, onCitationLocationChange = undefined, onClose }) {
   const { t } = useTranslation();
-  return <aside id={id} className="workspaceContextPanel workspaceFilePreviewPanel" aria-label={t(panel.mode === "subagentPreview" ? "sessionSubagent.conversations" : "workspaceContextPanel.filePreview")}
+  return <aside id={id} className="workspaceContextPanel" aria-label={t(panel.mode === "subagentPreview" ? "sessionSubagent.conversations" : "workspaceContextPanel.filePreview")}
     inert={!open} aria-hidden={!open}>
-    {panel.mode === "filePreview" || panel.mode === "subagentPreview" ? <PreviewPanel panel={panel} subagentsRevision={subagentsRevision} browserWidthPx={browserWidthPx}
-      onBrowserWidthChange={onBrowserWidthChange} onCitationLocationChange={onCitationLocationChange} onClose={onClose} /> : null}
+    {panel.mode === "filePreview" || panel.mode === "subagentPreview" ? <>
+      <PreviewResizeHandle browserWidthPx={browserWidthPx} onBrowserWidthChange={onBrowserWidthChange} />
+      <PreviewPanel panel={panel} subagentsRevision={subagentsRevision} onCitationLocationChange={onCitationLocationChange} onClose={onClose} />
+    </> : null}
   </aside>;
 }

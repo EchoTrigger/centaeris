@@ -972,7 +972,7 @@ button.agent-operation-summary:focus-visible { outline: 1px solid var(--outline)
 .attachmentPreviewUnavailable svg { width: 34px; height: 34px; color: var(--primary-color); }
 .attachmentPreviewUnavailable a { color: var(--primary-color); }
 
-.workspaceContextPanel { position: relative; grid-column: 3; grid-row: 1 / -1; min-width: 0; height: 100%; margin: 0; overflow: hidden;  border-radius: 0 var(--workspace-frame-radius) var(--workspace-frame-radius) 0; background: var(--surface-color); opacity: var(--workspace-preview-progress); }
+.workspaceContextPanel { position: relative; grid-column: 3; grid-row: 1 / -1; min-width: 0; height: 100%; margin: 0; border-radius: 0 var(--workspace-frame-radius) var(--workspace-frame-radius) 0; background: var(--surface-color); opacity: var(--workspace-preview-progress); }
 @media (min-width: 1170px) {
   .workspaceContextPanel[aria-hidden="false"] { border-left: 1px solid var(--outline-variant); }
 }
@@ -1010,8 +1010,10 @@ button.activityOperationSummary:hover { color: var(--on-surface); }
 .activityOperationOutput.isDiff .isHunk { color: var(--primary-color); }
 .activityOperationOutput.isError, .activityOperation.isFailed .activityOperationFooter { color: var(--danger); }
 .activityOperationFooter { display: flex; min-height: 24px; align-items: center; gap: 9px; color: var(--muted); padding-top: 4px; font-size: 10px; }
-.workspaceFilePreviewPanel { display: grid; grid-template-rows: auto minmax(0, 1fr); background: var(--surface); }
+.workspaceFilePreviewPanel { display: grid; height: 100%; grid-template-rows: auto minmax(0, 1fr); overflow: hidden; border-radius: inherit; background: var(--surface); }
 .workspaceContextPanelResizeHandle { position: absolute; z-index: 4; top: 0; bottom: 0; left: -5px; width: 10px; cursor: col-resize; touch-action: none; }
+/* Keep embedded PDF viewers from intercepting the first move before pointer capture takes effect. */
+.workspaceContextPanelResizeHandle[data-resizing] + .workspaceFilePreviewPanel iframe { pointer-events: none; }
 .workspaceContextPanelResizeHandle:focus-visible { outline: 1px solid var(--outline); outline-offset: -2px; }
 .filePreviewTab { display: flex; min-width: 0; max-width: 200px; height: 32px; align-items: center; border-radius: 6px; background: var(--surface-variant); padding-inline-end: 4px; }
 .filePreviewTabs { min-width: 0; }

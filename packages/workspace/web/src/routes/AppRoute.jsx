@@ -1620,15 +1620,10 @@ export function AppPageContent({ initialSession = null, dockContainer = null, do
     }
   }, [pendingUserMessage, sessionId, transcriptStore]);
   const updateBrowserPanelWidth = useCallback((widthPx) => {
+    if (!Number.isFinite(widthPx)) return;
     transcriptRef.current?.preserveReadingPosition();
-    const sidebarWidth = isSidebarOpen && window.innerWidth > 760
-      ? Number.parseFloat(getComputedStyle(document.documentElement).getPropertyValue("--workspace-sidebar-width"))
-      : 0;
-    const mainWidth = window.innerWidth - sidebarWidth;
-    const wide = window.innerWidth >= (isSidebarOpen ? 1170 : 900);
-    const maxWidthPx = Math.max(270, Math.floor(wide ? Math.min(window.innerWidth * 0.75, mainWidth - 320) : mainWidth - 32));
-    setBrowserPanelWidthPx(Math.min(maxWidthPx, Math.max(270, Math.round(widthPx))));
-  }, [isSidebarOpen]);
+    setBrowserPanelWidthPx(Math.round(widthPx));
+  }, []);
   function setWorkbenchSidebar(open) {
     transcriptRef.current?.preserveReadingPosition();
     setIsSidebarOpen(open);
