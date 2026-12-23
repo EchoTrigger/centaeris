@@ -115,7 +115,7 @@ test("answer links open exact locations and only selected file versions appear b
   expect(await navigator.clipboard.readText()).toBe("**Result** again invalid.");
 });
 
-test("passages retain individual source line numbers while highlighting only the selected clause", async () => {
+test("passages reflow wrapped text without visible line numbers while highlighting only the selected clause", async () => {
   const lines = [
     { number: 190, text: "园区受理相关", highlightStart: 0, highlightEnd: 6 },
     { number: 191, text: "申请。办理时间为工作日。", highlightStart: 0, highlightEnd: 3 },
@@ -125,8 +125,8 @@ test("passages retain individual source line numbers while highlighting only the
   const view = render(<CitationPassagePreview title="办理指南" passage={passage} lines={lines} />);
   const highlights = () => Array.from(view.container.querySelectorAll("mark"), mark => mark.textContent).join("");
   expect(screen.getByRole("article", { name: "Page 8 · Lines 190–191" }).textContent).toBe(lines.map(row => row.text).join(""));
-  expect(screen.getAllByRole("paragraph").map(row => [row.dataset.line, row.textContent]))
-    .toEqual(lines.map(line => [String(line.number), line.text]));
+  const paragraphs = screen.getAllByRole("paragraph");
+  expect(paragraphs.map(row => row.textContent)).toEqual([lines[0].text + lines[1].text, lines[2].text]);
   expect(highlights()).toBe("园区受理相关申请。");
   view.rerender(<CitationPassagePreview title="办理指南" passage={{ ...passage, startLine: 191 }} lines={[
     { ...lines[0], highlightStart: null, highlightEnd: null },
