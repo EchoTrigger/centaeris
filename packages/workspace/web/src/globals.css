@@ -511,7 +511,6 @@ button.attachmentCardContent { border: 0; background: var(--surface-variant); bo
 }
 .workspaceAnswerSourceList { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; margin: 0; padding: 0; list-style: none; }
 .workspaceAnswerSources .fileLinkCardCopy small { overflow-wrap: anywhere; }
-.workspaceAnswerSourceLocator { display: inline-block; max-width: 100%; vertical-align: top; }
 .workspaceAnswerSourceRetry {
   justify-self: start; padding: 4px 6px; border: 0; border-radius: var(--control-radius);
   background: transparent; color: var(--on-surface); font: inherit; cursor: pointer;
@@ -1048,6 +1047,36 @@ button.activityOperationSummary:hover { color: var(--on-surface); }
 .filePreviewBody img { display: block; max-width: calc(100% - 36px); max-height: calc(100% - 36px); margin: 18px auto; object-fit: contain; }
 .filePreviewBody pre { min-height: 100%; margin: 0; background: var(--surface-color); color: var(--on-surface); padding: 30px 28px 72px; font-family: var(--font-mono); font-size: 13px; line-height: 1.75; white-space: pre-wrap; overflow-wrap: anywhere; }
 .filePreviewBody mark { border-radius: 3px; background: var(--surface-variant); color: inherit; box-decoration-break: clone; padding: 1px 2px; }
+.workspaceContextPanelHeader:has(+ .filePreviewLayout .citationPassage) .filePreviewTab { max-width: 100%; }
+.citationPassage {
+  min-height: 100%;
+  padding: 22px clamp(16px, 2vw, 32px) 48px 70px;
+  background: var(--surface-color);
+  color: var(--on-surface);
+  font-size: 15px;
+  line-height: 1.85;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+.citationPassage :is(p,h3) { position: relative; margin: 0 0 12px; }
+.citationPassage h3 { margin-block: 20px 14px; font-size: 16px; font-weight: 600; }
+.citationPassage [data-line]::before {
+  content: attr(data-line);
+  position: absolute;
+  right: calc(100% + 12px);
+  white-space: nowrap;
+  max-width: 55px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--process-text);
+  font: 400 11px/28px var(--font-ui, sans-serif);
+  font-variant-numeric: tabular-nums;
+  user-select: none;
+}
+.citationPassage mark { background: #dbeafe; padding: 2px 0; }
+:root[data-theme="dark"] .citationPassage mark { background: #234b75; }
+.citationPageBreak { display: flex; align-items: center; gap: 12px; margin: 12px 0; color: var(--process-text); font-size: 12px; }
+.citationPageBreak::after { content: ""; height: 1px; flex: 1; background: var(--outline-variant); }
 .codePreview { position: relative; min-width: 0; min-height: 0; overflow: hidden; background: var(--surface-color); color: var(--on-surface); }
 .codePreviewEditorMount { width: 100%; height: 100%; }
 .codePreview .cm-editor { width: 100%; height: 100%; background: var(--surface-color); color: var(--on-surface); font-size: 13px; }

@@ -36,7 +36,7 @@ for (const delivery of ['content', 'execution_file']) test(`material ${delivery}
     normalizedInput: { input_ref: 'library:report', delivery }, resultState: null, operations: [],
     previewTruncated: false, sourceEventId: 'call-event' });
   read.mockResolvedValue({ content: output, startOffset: '0', endOffset: byteLength, hasMore: false });
-  const citation = { citationId: 'citation:report', inputRef: 'library:report', displayName: 'Report', sourceToolCallId: 'call', sourceUrl: '/api/citations/citation:report' };
+  const citation = { citationId: 'citation:report', passage: null, inputRef: 'library:report', displayName: 'Report', sourceToolCallId: 'call', sourceUrl: '/api/citations/citation:report' };
   const later = { ...citation, citationId: 'citation:later', sourceUrl: '/api/citations/citation:later' };
   const onShowCitation = vi.fn();
   render(<TranscriptToolGroupCard store={store} blockIds={['material']} toolOperations={toolOperations}

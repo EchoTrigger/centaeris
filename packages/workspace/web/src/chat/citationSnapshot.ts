@@ -1,25 +1,41 @@
-export type CitationSummary = { citationId: string; inputRef: string; displayName: string; sourceToolCallId: string; sourceUrl: string };
+export type CitationPassage = { startLine: number; endLine: number; pageStart: number | null; pageEnd: number | null };
+export type CitationSummary = {
+  citationId: string; inputRef: string; displayName: string; sourceToolCallId: string; sourceUrl: string;
+  passage: CitationPassage | null;
+};
 export type AnswerReference = { ref: string; citationId: string; number: number };
 export type CitationSnapshot = {
-  schema: "workspace.citations.v2"; sessionId: string; agentRunId: string;
+  schema: "workspace.citations.v3"; sessionId: string; agentRunId: string;
   throughSequence: number; citations: CitationSummary[];
   answer: { sourceSequence: string | null; references: AnswerReference[] } | null;
 };
 
-function exact(value: unknown, keys: string[]): value is Record<string, unknown> {
+export function exact(value: unknown, keys: string[]): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value)
     && Object.keys(value).length === keys.length && keys.every(key => Object.hasOwn(value, key));
 }
 
+function ordered(start: unknown, end: unknown) {
+  return typeof start === "number" && Number.isSafeInteger(start) && start > 0
+    && typeof end === "number" && Number.isSafeInteger(end) && end >= start;
+}
+
+function validPassage(value: unknown) {
+  return value === null || (exact(value, ["startLine", "endLine", "pageStart", "pageEnd"])
+    && ordered(value.startLine, value.endLine)
+    && ((value.pageStart === null && value.pageEnd === null) || ordered(value.pageStart, value.pageEnd)));
+}
+
 export function validateCitationSnapshot(value: unknown, sessionId: string, agentRunId: string, scope: "run" | "tool" = "run"): CitationSnapshot {
   if (!exact(value, ["schema", "sessionId", "agentRunId", "throughSequence", "citations", "answer"])
-    || value.schema !== "workspace.citations.v2" || value.sessionId !== sessionId || value.agentRunId !== agentRunId
+    || value.schema !== "workspace.citations.v3" || value.sessionId !== sessionId || value.agentRunId !== agentRunId
     || !Number.isSafeInteger(value.throughSequence) || (value.throughSequence as number) < 0 || !Array.isArray(value.citations)) {
     throw new Error("citation snapshot invalid");
   }
   const ids = new Set();
   for (const citation of value.citations) {
-    if (!exact(citation, ["citationId", "inputRef", "displayName", "sourceToolCallId", "sourceUrl"])
+    if (!exact(citation, ["citationId", "inputRef", "displayName", "sourceToolCallId", "sourceUrl", "passage"])
+      || !validPassage(citation.passage)
       || [citation.citationId, citation.inputRef, citation.displayName, citation.sourceToolCallId].some((v) => typeof v !== "string" || !v)
       || !/^[A-Za-z0-9:_-]+$/.test(citation.citationId as string)
       || citation.sourceUrl !== `/api/citations/${citation.citationId}` || ids.has(citation.citationId)) {

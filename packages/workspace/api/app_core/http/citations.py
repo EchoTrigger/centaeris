@@ -1,13 +1,19 @@
 from ninja import Router, Status
-from django.http import HttpResponse
+from django.http import HttpResponse, JsonResponse
 
+from app_core.citation_passage import read_passage_lines
 from app_core.citation_text import NATIVE_TEXT_TYPES, native_text_body_lines, original_text_line_offset
+from app_core.material_contract import KnowledgeError
 from app_core.models import AgentRun, DerivedRepresentation, SessionCitationProjection, SessionEvent
 from app_core.session_event import citation_snapshot
 from app_core.shared_materials import is_shared_citation, visible_citations_with_shared_owners
 from app_core.workspace_access import workspace_membership_for
 
-from .response_schema import CitationEnvelope, CitationSnapshotResponse, TranscriptCitationsResponse, COMMON_ERROR_RESPONSES
+from .downloads import resolve_citation_source
+from .response_schema import (
+    CitationEnvelope, CitationPassageResponse, CitationSnapshotResponse,
+    TranscriptCitationsResponse, COMMON_ERROR_RESPONSES,
+)
 from .security import usage_auth
 
 
@@ -91,7 +97,7 @@ def citation_detail(request, response: HttpResponse, citation_id: str):
     if download_path is None:
         return Status(409, {"error": "citation_owner_kind_invalid"})
     download_id = citation.citationId if citation.ownerKind == "userLibraryObject" else citation.ownerRef
-    locator = citation.locator
+    locator = {key: value for key, value in citation.locator.items() if key != "precision"}
     if (is_shared_citation(citation) and shared_owner.contentType in NATIVE_TEXT_TYPES
             and citation.representationId and locator.get("kind") == "textSpan"):
         representation = DerivedRepresentation.objects.filter(
@@ -123,3 +129,29 @@ def citation_detail(request, response: HttpResponse, citation_id: str):
             "originLabel": shared_owner.source.name if is_shared_citation(citation) else "库",
         }
     }
+
+
+@router.get(
+    "/citations/{citation_id}/passage",
+    auth=usage_auth("artifacts:read"),
+    response={200: CitationPassageResponse} | COMMON_ERROR_RESPONSES,
+)
+def citation_passage(request, response: HttpResponse, citation_id: str):
+    response["Cache-Control"] = "no-store"
+    if request.GET:
+        return Status(400, {"error": "citation_passage_query_invalid"})
+    source = resolve_citation_source(request.user.id, citation_id, download=False)
+    if isinstance(source, JsonResponse):
+        source["Cache-Control"] = "no-store"
+        return source
+    citation, _, representation = source
+    if (representation is None or citation.locator.get("kind") != "textSpan"
+            or citation.locator.get("precision") != "sentence"):
+        return Status(404, {"error": "citation_passage_not_available"})
+    try:
+        lines = read_passage_lines(citation, representation)
+    except (KnowledgeError, FileNotFoundError):
+        return Status(404, {"error": "citation_representation_not_available"})
+    except ValueError:
+        return Status(409, {"error": "citation_passage_invalid"})
+    return {"citationId": citation_id, "lines": lines}

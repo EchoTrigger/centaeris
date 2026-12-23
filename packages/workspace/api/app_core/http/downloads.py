@@ -10,7 +10,7 @@ from app_core.artifact_storage import ArtifactLocator
 from app_core.assets import DeferredInputResolutionError
 from app_core.citation_text import NATIVE_TEXT_TYPES, native_text_body_lines
 from app_core.deferred_input import DeferredInputBindingError
-from app_core.shared_materials import is_shared_citation, resolve_shared_input
+from app_core.shared_materials import is_shared_citation, resolve_shared_input, visible_citations
 from app_core.models import (
     Artifact,
     DerivedRepresentation,
@@ -294,8 +294,7 @@ def _select_library_object(user_id: int, library_object_id: str, *, preview: boo
     )
 
 
-@sync_to_async(thread_sensitive=True)
-def _select_citation_content(user_id: int, citation_id: str, *, download: bool):
+def resolve_citation_source(user_id: int, citation_id: str, *, download: bool):
     user = _user_for_id(user_id)
     try:
         citation = SessionCitationProjection.objects.select_related("workspace", "session").get(
@@ -344,7 +343,8 @@ def _select_citation_content(user_id: int, citation_id: str, *, download: bool):
             )
         if item.source.status == "deleted":
             return JsonResponse({"error": "source_deleted"}, status=410)
-        if item.status != "ready":
+        # A selected shared source may have been returned under an attachment alias.
+        if item.status != "ready" or not visible_citations(citation.agent_run, [citation]):
             return JsonResponse(
                 {"error": "citation_source_not_available"},
                 status=404,
@@ -391,6 +391,7 @@ def _select_citation_content(user_id: int, citation_id: str, *, download: bool):
 
     if item.sha256 != citation.ownerSha256:
         return JsonResponse({"error": "citation_source_stale"}, status=409)
+    representation = None
     if citation.representationId and not download:
         if item.contentGeneration != citation.ownerGeneration:
             return JsonResponse({"error": "citation_source_stale"}, status=409)
@@ -407,6 +408,16 @@ def _select_citation_content(user_id: int, citation_id: str, *, download: bool):
             return JsonResponse(
                 {"error": "citation_representation_not_available"}, status=404
             )
+    return citation, item, representation
+
+
+@sync_to_async(thread_sensitive=True)
+def _select_citation_content(user_id: int, citation_id: str, *, download: bool):
+    source = resolve_citation_source(user_id, citation_id, download=download)
+    if isinstance(source, JsonResponse):
+        return source
+    citation, item, representation = source
+    if representation is not None:
         if representation.previewPdfKey:
             return (
                 representation.previewPdfKey,

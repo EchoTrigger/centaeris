@@ -5,6 +5,7 @@ import { useId, useLayoutEffect, useRef, useState } from "react";
 import { apiUrl } from "../api";
 import { DocumentPreview } from "./DocumentPreview";
 import { TextFilePreview } from "./TextFilePreview";
+import { CitationPassagePreview } from "./CitationPassagePreview";
 import { CitationLocationPicker } from "../chat/CitationLocationPicker";
 import { AgentGridMark } from "../chat/SessionSubagentPresentation";
 import { SessionSubagentPreview } from "../chat/SessionSubagentPreview";
@@ -29,8 +30,26 @@ function PreviewPanel({ panel, subagentsRevision, browserWidthPx, onBrowserWidth
   const handleRef = useRef(null);
   const previewBodyRef = useRef(null);
   useLayoutEffect(() => {
-    if (panel.status !== "ready" || !panel.citationId || panel.preview.kind !== "text") return;
+    if (panel.status !== "ready" || !panel.citationId) return;
     const body = previewBodyRef.current;
+    if (panel.preview.kind === "passage") {
+      const marks = body.querySelectorAll("mark");
+      if (!marks.length) return;
+      // A fast response may arrive before the opening panel has its final
+      // width (or height on mobile). Follow reflow only during that transition.
+      const observer = new ResizeObserver(center);
+      function center() {
+        const top = marks[0].getBoundingClientRect().top;
+        const bottom = marks[marks.length - 1].getBoundingClientRect().bottom;
+        const inset = Math.max(16, (body.clientHeight - (bottom - top)) / 2);
+        body.scrollTop += top - body.getBoundingClientRect().top - inset;
+        if (Number(getComputedStyle(body).getPropertyValue("--workspace-preview-progress")) >= 0.999) observer.disconnect();
+      }
+      observer.observe(body);
+      center();
+      return () => observer.disconnect();
+    }
+    if (panel.preview.kind !== "text") return;
     const mark = body?.querySelector(".documentTextPreview > pre > mark");
     if (mark) body.scrollTop += mark.getBoundingClientRect().top - body.getBoundingClientRect().top - 16;
   }, [panel]);
@@ -122,10 +141,12 @@ function PreviewPanel({ panel, subagentsRevision, browserWidthPx, onBrowserWidth
           currentId={panel.citationId} onChange={onCitationLocationChange} /> : null}
         {isSubagent ? <SessionSubagentPreview key={`${panel.sessionId}:${panel.agent.runtimeJobId}`}
           sessionId={panel.sessionId} agent={panel.agent} revision={subagentsRevision} /> : null}
-        {panel.status === "loading" ? <div className="filePreviewState">{t("workspaceContextPanel.loadingReferenceFile")}</div> : null}
+        {panel.status === "loading" ? <div className="filePreviewState" role="status">{t("workspaceContextPanel.loadingReferenceFile")}</div> : null}
         {panel.status === "error" ? <div className="filePreviewState isError" role="alert">{panel.error}</div> : null}
         {panel.status === "ready" ? (
           <div className="filePreviewBody" ref={previewBodyRef}>
+            {panel.preview.kind === "passage" ? <CitationPassagePreview title={panel.displayName}
+              lines={panel.preview.lines} passage={panel.preview.passage} /> : null}
             {panel.preview.kind === "text" ? <TextFilePreview content={panel.preview.content} contentType={panel.preview.contentType} title={panel.displayName} locator={panel.locator} renderMarkdown={!panel.locator} /> : null}
             {panel.preview.kind === "pdf" ? <iframe src={panel.preview.src} title={panel.displayName} /> : null}
             {panel.preview.kind === "office" ? <DocumentPreview src={panel.preview.src} title={panel.displayName} /> : null}

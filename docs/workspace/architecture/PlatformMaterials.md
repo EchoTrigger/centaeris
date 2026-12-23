@@ -344,16 +344,27 @@ derives stable citation IDs across restart. Historical citation rows retain
 their complete original evidence while storage readers reconstruct generic
 Core records. Purging the owning Session also deletes its receipts.
 
-For new runs, `search_materials` and `read_material` attach a `citationRef`
-to each eligible passage. The reference combines the committed Session call
-sequence with the two-digit position in the tool result. Parallel calls and
-receipt replay preserve the same mapping.
+For runs with explicit answer citations, `search_materials` and
+`read_material` assign references within the text returned to the parent.
+A single sentence uses `content` and `citationRef`. A multi-sentence result
+uses `numberedContent` with an inline `[S...]` prefix on each citable sentence.
+The model can cite each sentence independently. A `[context]` prefix identifies
+surrounding text without a sentence reference. If the service cannot identify
+reliable spans or fit the full set of labels, the item keeps its file reference.
+The original byte count and digest cover the unannotated text.
+
+The committed call sequence and two-digit result position identify a tool item.
+Sentence references use the sequence, a three-digit ordinal and the reserved
+suffix `00`. Read pagination reserves space for these markers. The immutable
+receipt records each sentence's canonical UTF-8 byte range, digest, lines and
+pages. Replay checks current access and reuses the stored response. Only
+sentences selected by a committed answer need their own projections.
 
 The model marks supporting passages in final prose with `[[cite:S101]]` or
 `[[cite:S101,S202]]`. The API binds each reference to a visible receipt from
 the same run whose tool result committed before the answer. It ignores unknown
 references and code examples. Filenames and URLs never select evidence.
-The `workspace.citations.v2` snapshot separates tool sources from the model's
+The `workspace.citations.v3` snapshot separates tool sources from the model's
 selection. Snapshot and preview access recheck current authorization.
 
 Drain active runs before upgrading the material tool catalog. Apply migration

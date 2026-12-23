@@ -544,23 +544,51 @@ mod tests {
                 } else {
                     &page["items"]
                 };
-                let reference = passages[0]["citationRef"]
-                    .as_str()
-                    .expect("model-visible passage citationRef");
-                assert!(reference
-                    .strip_prefix('S')
-                    .is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit())));
+                let item = &passages[0];
+                let mut original = String::new();
+                if let Some(numbered) = item["numberedContent"].as_str() {
+                    assert!(item.get("citationRef").is_none());
+                    assert!(item.get("content").is_none());
+                    // This fixture has no literal annotation markers. Remove only
+                    // the model labels before checking each canonical slice.
+                    let annotated = numbered.replace("[context]", "");
+                    let mut chunks = annotated.split("[S");
+                    original.push_str(chunks.next().unwrap());
+                    let mut refs = BTreeSet::new();
+                    for chunk in chunks {
+                        let (id, sentence) = chunk.split_once(']').unwrap();
+                        assert!(!id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()));
+                        assert!(refs.insert(id));
+                        original.push_str(sentence);
+                    }
+                    assert!(!refs.is_empty());
+                } else {
+                    let reference = item["citationRef"].as_str().unwrap();
+                    assert!(
+                        reference.strip_prefix('S').is_some_and(
+                            |id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit())
+                        )
+                    );
+                    original.push_str(item["content"].as_str().unwrap());
+                }
+                {
+                    use sha2::{Digest, Sha256};
+                    assert_eq!(
+                        format!("sha256:{:x}", Sha256::digest(original.as_bytes())),
+                        item["evidenceSha256"].as_str().unwrap()
+                    );
+                }
                 if call.name == "search_materials" {
                     assert_eq!(page["status"], "hits");
                     let hit = &page["hits"][0];
                     assert_eq!(hit["ownerKind"], "sourceObject");
-                    assert!(hit["content"].as_str().unwrap().contains("资料证据编号"));
+                    assert!(original.contains("资料证据编号"));
                     assert_eq!(page["coverage"]["unprocessedMaterials"], 1);
                     assert_eq!(page["coverage"]["complete"], false);
                     assert!(page["citationIds"][0].is_string());
                     next = read(hit["inputRef"].as_str().unwrap());
                 } else {
-                    collected.push_str(page["items"][0]["content"].as_str().unwrap());
+                    collected.push_str(&original);
                     next = page["page"]["nextCursor"]
                         .as_str()
                         .map(

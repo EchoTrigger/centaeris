@@ -1,8 +1,8 @@
-import { Fragment, useEffect, useId, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { useTranslation } from "../i18n";
 import { FilePreviewCard } from "./FileLinkCard";
 import type { ShowCitation } from "./citationDetail";
-import { groupCitationFiles, locatorLabels, useCitationFiles } from "./citationFiles";
+import { groupCitationFiles, useCitationFiles } from "./citationFiles";
 import type { CitationSummary } from "./citationSnapshot";
 
 type Sources = Readonly<{ citations: readonly CitationSummary[]; onShowCitation: ShowCitation }>;
@@ -32,9 +32,7 @@ function AnswerSourceCards({ citations, onShowCitation }: Sources) {
         const elementId = `${id}-${first.citationId}`;
         const description = !result ? t("answerSources.loading")
           : "error" in result ? t(`answerSources.${result.error}`)
-            : <>{result.detail.originLabel}{locatorLabels(result.detail.locator, t).map(label => <Fragment key={label}>
-              {" "}<span className="workspaceAnswerSourceLocator">· {label}</span>
-            </Fragment>)}</>;
+            : result.detail.originLabel;
         const verified = result && "detail" in result ? result : undefined;
         return <li key={first.inputRef}>
           <FilePreviewCard id={elementId} filename={verified?.detail.displayName ?? first.displayName} description={description}

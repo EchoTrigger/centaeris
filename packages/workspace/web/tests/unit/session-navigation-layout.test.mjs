@@ -186,6 +186,50 @@ test("floating chats suppress the context sidebar and restore it when expanded",
   } finally { subject.unmount(); }
 });
 
+test("a later inline selection wins even if the old passage arrives late and revoked passages leave no text", async context => {
+  const previousStorage = globalThis.sessionStorage;
+  const previousWindow = globalThis.window;
+  globalThis.sessionStorage = { getItem: () => null, setItem() {}, removeItem() {} };
+  globalThis.window = { addEventListener() {}, removeEventListener() {}, requestAnimationFrame() {} };
+  context.after(() => { globalThis.sessionStorage = previousStorage; globalThis.window = previousWindow; });
+  const citation = (id) => ({ citationId: id, sourceUrl: `/api/citations/${id}`, inputRef: "source:guide",
+    displayName: "Guide.docx", sourceToolCallId: "read", passage: { startLine: 8, endLine: 8, pageStart: 1, pageEnd: 1 } });
+  const first = deferred();
+  const lines = [{ number: 8, text: "one. two.", highlightStart: 5, highlightEnd: 9 }];
+  const requests = [];
+  const env = environment({ request: async (path, options) => {
+    if (path.startsWith("/api/citations/")) {
+      requests.push({ path, signal: options.signal });
+      if (path === "/api/citations/one/passage") return first.promise;
+      if (path === "/api/citations/two/passage") return { citationId: "two", lines };
+      throw new Error("citation_source_stale");
+    }
+    return path.includes("session-projects") ? { projects: [] } : path.includes("models") ? { models: [] } : { sessions: [session] };
+  } });
+  const subject = renderer(AppPageContent, { initialSession: session, workspaceDraft: false, location: env.location, modelsVersion: 0 }, env);
+  try {
+    await subject.settle();
+    const open = id => component(subject.tree, "TranscriptBlockList").props.onShowCitation(citation(id), { elementId: id, inline: true });
+    const panel = () => component(subject.tree, "WorkspaceContextPanel").props.panel;
+    const slow = open("one");
+    await subject.settle();
+    assert.equal(panel().status, "loading");
+    await open("two");
+    await subject.settle();
+    assert.equal(requests[0].signal.aborted, true);
+    first.resolve({ citationId: "one", lines: [{ ...lines[0], highlightStart: 0, highlightEnd: 4 }] });
+    await slow;
+    await subject.settle();
+    assert.equal(panel().origin.elementId, "two");
+    assert.deepEqual(panel().preview, { kind: "passage", lines, passage: citation("two").passage });
+    await open("revoked");
+    await subject.settle();
+    assert.equal(panel().status, "error");
+    assert.equal(panel().preview, undefined);
+    assert.deepEqual(requests.map(r => r.path), ["/api/citations/one/passage", "/api/citations/two/passage", "/api/citations/revoked/passage"]);
+  } finally { subject.unmount(); }
+});
+
 test("tool sources retain their direct download while answer sources use the version-bound preview only", async context => {
   const previousStorage = globalThis.sessionStorage;
   const previousWindow = globalThis.window;
@@ -193,10 +237,12 @@ test("tool sources retain their direct download while answer sources use the ver
   globalThis.window = { addEventListener() {}, removeEventListener() {}, requestAnimationFrame() {} };
   context.after(() => { globalThis.sessionStorage = previousStorage; globalThis.window = previousWindow; });
   const citation = { citationId: "citation:guide", inputRef: "source:guide", displayName: "Guide.txt", sourceToolCallId: "read",
+    passage: { startLine: 1, endLine: 1, pageStart: null, pageEnd: null },
     sourceUrl: "/api/citations/citation:guide" };
   const detail = { ...citation, originLabel: "Guides", locator: { startLine: 1, endLine: 1 }, previewUrl: `${citation.sourceUrl}/preview`,
     downloadUrl: "/api/source-objects/guide/download" };
-  const next = { ...citation, citationId: "citation:next", sourceUrl: "/api/citations/citation:next" };
+  const next = { ...citation, citationId: "citation:next", sourceUrl: "/api/citations/citation:next",
+    passage: { startLine: 2, endLine: 2, pageStart: null, pageEnd: null } };
   const nextDetail = { ...detail, ...next, locator: { startLine: 2, endLine: 2 }, previewUrl: `${next.sourceUrl}/preview` };
   const requests = [];
   let revoked = false;
@@ -234,7 +280,13 @@ test("tool sources retain their direct download while answer sources use the ver
     assert.equal(panel().status, "error");
     assert.equal(panel().preview, undefined);
     assert.equal(panel().origin.elementId, "answer-citation");
+    await component(subject.tree, "TranscriptBlockList").props.onShowCitation({ ...citation, passage: null },
+      { elementId: "historical", inline: true });
+    await subject.settle();
+    assert.equal(panel().preview.content, "original evidence\nsecond line");
+    assert.equal(panel().locator, undefined);
+    assert.equal(panel().downloadUrl, undefined);
     assert.deepEqual(requests, [citation.sourceUrl, detail.previewUrl, detail.previewUrl,
-      next.sourceUrl, nextDetail.previewUrl, next.sourceUrl, nextDetail.previewUrl]);
+      next.sourceUrl, nextDetail.previewUrl, next.sourceUrl, nextDetail.previewUrl, citation.sourceUrl, detail.previewUrl]);
   } finally { subject.unmount(); }
 });

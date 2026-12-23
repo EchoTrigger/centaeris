@@ -169,7 +169,7 @@ class MaterialReceiptTests(TestCase):
         snapshot = self.client.get(url).json()
         self.assertEqual(snapshot["throughSequence"], result.sequence)
         self.assertEqual(snapshot["citations"], [{"citationId": output["citationIds"][0], "inputRef": "input-1",
-            "displayName": "Source", "sourceToolCallId": "call-1",
+            "displayName": "Source", "sourceToolCallId": "call-1", "passage": None,
             "sourceUrl": f"/api/citations/{output['citationIds'][0]}"}])
         self.assertEqual(self.client.get(url).json(), snapshot)
         self.assertEqual(receipts.SessionCitationProjection.objects.filter(agent_run=self.run).count(), 1)

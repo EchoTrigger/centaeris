@@ -1,5 +1,5 @@
 import { apiJson } from "../api";
-import type { CitationSummary } from "./citationSnapshot";
+import { exact, type CitationSummary } from "./citationSnapshot";
 
 type PageRange = { pageStart: number; pageEnd: number };
 type LineRange = { startLine: number; endLine: number };
@@ -16,7 +16,7 @@ export type CitationDetail = Readonly<{
   previewUrl: string;
 }>;
 
-export type ShowCitation = (citation: CitationSummary, origin: { elementId: string }, detail?: CitationDetail,
+export type ShowCitation = (citation: CitationSummary, origin: { elementId: string; inline?: boolean }, detail?: CitationDetail,
   locations?: readonly CitationSummary[]) => void;
 
 export type CitationNavigation = Readonly<{
@@ -28,6 +28,40 @@ export type CitationNavigation = Readonly<{
 function isRange(start: unknown, end: unknown, minimum = 1) {
   return typeof start === "number" && typeof end === "number"
     && Number.isSafeInteger(start) && Number.isSafeInteger(end) && start >= minimum && end >= start;
+}
+
+export type PassageLine = { number: number; text: string; highlightStart: number | null; highlightEnd: number | null };
+
+function validOffset(text: string, index: unknown): index is number {
+  return typeof index === "number" && Number.isSafeInteger(index) && index >= 0 && index <= text.length
+    && !/[\uDC00-\uDFFF]/.test(text.charAt(index));
+}
+
+export async function readCitationPassage(citation: CitationSummary, signal: AbortSignal): Promise<PassageLine[]> {
+  const body = await apiJson<unknown>(`${citation.sourceUrl}/passage`, { signal, timeoutMs: 10000, cache: "no-store" });
+  const passage = citation.passage;
+  if (!passage || !exact(body, ["citationId", "lines"]) || body.citationId !== citation.citationId || !Array.isArray(body.lines)) {
+    throw new Error("invalid citation passage");
+  }
+  let previous = 0;
+  let first: number | undefined;
+  let last: number | undefined;
+  for (const line of body.lines) {
+    if (!exact(line, ["number", "text", "highlightStart", "highlightEnd"])) throw new Error("invalid passage line");
+    const { number, text, highlightStart, highlightEnd } = line;
+    if (typeof text !== "string" || typeof number !== "number" || !Number.isSafeInteger(number) || number <= previous) {
+      throw new Error("invalid passage line");
+    }
+    previous = number;
+    if (highlightStart === null && highlightEnd === null) continue;
+    if (!validOffset(text, highlightStart) || !validOffset(text, highlightEnd) || highlightStart >= highlightEnd) {
+      throw new Error("invalid passage highlight");
+    }
+    first ??= number;
+    last = number;
+  }
+  if (first !== passage.startLine || last !== passage.endLine) throw new Error("citation passage mismatch");
+  return body.lines as PassageLine[];
 }
 
 function validLocator(locator: CitationLocator) {

@@ -37,7 +37,7 @@ import type { SessionSubagent } from "./sessionSubagents";
 
 
 type Props = Readonly<{
-  ref?: Ref<{ preserveReadingPosition(originElementId?: string): void }>;
+  ref?: Ref<{ preserveReadingPosition(originElementId?: string, keepOriginVisible?: boolean): void }>;
   store: TranscriptViewStore;
   toolOperations?: TranscriptToolOperationRegistry;
   sessionId: string | null;
@@ -219,6 +219,7 @@ export const TranscriptBlockList = memo(function TranscriptBlockList({
   const recoveryAnchorRef = useRef<{ blockId: string; offset: number } | null>(null);
   const readingAnchorRef = useRef<{
     element: HTMLElement;
+    keepVisible?: boolean;
     offset: number;
     detail: Element | null;
     closingContentEnd: number | null;
@@ -284,8 +285,13 @@ export const TranscriptBlockList = memo(function TranscriptBlockList({
       reclaimReadingPadding();
       return;
     }
-    const top = element.scrollTop + anchor.element.getBoundingClientRect().top
-      - element.getBoundingClientRect().top - anchor.offset;
+    const target = anchor.element.getBoundingClientRect();
+    // Stacked previews reduce the chat viewport. Keep the activated link
+    // visible, retaining its original offset for when the preview closes.
+    const offset = anchor.keepVisible
+      ? Math.max(0, Math.min(anchor.offset, element.clientHeight - target.height - 56))
+      : anchor.offset;
+    const top = element.scrollTop + target.top - element.getBoundingClientRect().top - offset;
     if (!anchor.detail?.getAnimations().some(animation => animation.playState === "running")) {
       anchor.closingContentEnd = null;
     }
@@ -324,7 +330,7 @@ export const TranscriptBlockList = memo(function TranscriptBlockList({
   }, [applyTailPadding, setProgrammaticScrollTop]);
 
   useImperativeHandle(ref, () => ({
-    preserveReadingPosition(originElementId) {
+    preserveReadingPosition(originElementId, keepOriginVisible) {
       const viewport = scrollRef.current;
       const content = contentRef.current;
       if (!viewport?.clientHeight || !content) return;
@@ -338,10 +344,12 @@ export const TranscriptBlockList = memo(function TranscriptBlockList({
       const block = firstVisible(content.querySelectorAll<HTMLElement>("[data-block-id]"));
       const origin = originElementId ? document.getElementById(originElementId) : null;
       // Anchor to the visible paragraph rather than the top of a long answer.
-      const element = block ? firstVisible(block.querySelectorAll<HTMLElement>("p, li, pre, table, blockquote")) ?? block : origin;
+      const element = keepOriginVisible && origin ? origin
+        : block ? firstVisible(block.querySelectorAll<HTMLElement>("p, li, pre, table, blockquote")) ?? block : origin;
       if (!element || !content.contains(element)) return;
       readingAnchorRef.current = {
         element,
+        keepVisible: keepOriginVisible,
         offset: element.getBoundingClientRect().top - bounds.top,
         detail: null,
         closingContentEnd: null,

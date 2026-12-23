@@ -3,10 +3,10 @@ import test from "node:test";
 import { citationsForAnswer, createTranscriptCitationReader } from "../../src/chat/transcriptCitations.ts";
 
 const tools = [{ sourceSequence: "3", callId: "call" }, { sourceSequence: "7", callId: "call" }];
-const citation = (run) => ({ citationId: `citation:${run}`, inputRef: "input", displayName: "Material", sourceToolCallId: "call", sourceUrl: `/api/citations/citation:${run}` });
+const citation = (run) => ({ citationId: `citation:${run}`, passage: null, inputRef: "input", displayName: "Material", sourceToolCallId: "call", sourceUrl: `/api/citations/citation:${run}` });
 const response = (sessionId = "session") => ({ sessionId, bindings: tools.map((tool, index) => ({
   sourceSequence: tool.sourceSequence, sourceToolCallId: tool.callId,
-  snapshot: { schema: "workspace.citations.v2", answer: null, sessionId, agentRunId: `run${index}`, throughSequence: 4, citations: [citation(`run${index}`)] },
+  snapshot: { schema: "workspace.citations.v3", answer: null, sessionId, agentRunId: `run${index}`, throughSequence: 4, citations: [citation(`run${index}`)] },
 })) });
 
 test("history and reconnect bind equal call IDs to the exact tool sequence and run", async () => {

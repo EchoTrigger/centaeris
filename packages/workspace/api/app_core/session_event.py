@@ -204,7 +204,9 @@ def rebuild_agent_run_citation_projection(
         )
     for citation in read_citation_projections(agent_run, records):
         merge_read_citation_projection(citations, historical_payloads, citation)
-    for citation in citation_projections(agent_run, through_sequence):
+    final = next((r for r in reversed(records) if r.projects_to_agent_run_stream
+                  and r.payload["type"] == "assistant_message"), None)
+    for citation in citation_projections(agent_run, through_sequence, final=final):
         if citation.citationId in citations:
             raise ValueError("material citation identity conflict")
         citations[citation.citationId] = citation
@@ -228,9 +230,11 @@ def citation_snapshot(agent_run: AgentRun) -> dict:
             payload__type="assistant_message",
         ).order_by("-sequence").first()
         answer = answer_binding(final, citations)
-    return {"schema": "workspace.citations.v2", "agentRunId": agent_run.id, "answer": answer,
+    return {"schema": "workspace.citations.v3", "agentRunId": agent_run.id, "answer": answer,
         "sessionId": agent_run.session_id, "throughSequence": through,
         "citations": [{"citationId": c.citationId, "inputRef": c.inputRef, "displayName": c.displayName,
+            "passage": ({key: c.locator[key] for key in ("startLine", "endLine", "pageStart", "pageEnd")}
+                        if c.locator.get("precision") == "sentence" else None),
             "sourceToolCallId": c.sourceToolCallId, "sourceUrl": f"/api/citations/{c.citationId}"}
             for c in sorted(citations, key=lambda c: (c.sequence, c.citationId))]}
 
