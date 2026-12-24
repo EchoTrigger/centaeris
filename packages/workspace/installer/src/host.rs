@@ -136,6 +136,20 @@ fn quota_active(state: &str) -> bool {
             .is_some_and(|mut l| l.by_ref().eq(["Enforcement:", "ON"]))
 }
 
+fn xfs_features(info: &str) -> Result<()> {
+    for key in ["ftype", "reflink"] {
+        let mut values = info
+            .split(|c: char| c.is_ascii_whitespace() || c == ',')
+            .filter_map(|field| field.split_once('='))
+            .filter_map(|(name, value)| (name == key).then_some(value));
+        require(
+            values.next() == Some("1") && values.next().is_none(),
+            &format!("XFS requires {key}=1"),
+        )?;
+    }
+    Ok(())
+}
+
 fn storage(root: &str) -> Result<()> {
     let opts = run("findmnt", &["-n", "-o", "OPTIONS", "-T", root], None)?;
     require(
@@ -144,12 +158,7 @@ fn storage(root: &str) -> Result<()> {
     )?;
     let mount = run("findmnt", &["-nr", "-o", "TARGET", "-T", root], None)?;
     let info = run("xfs_info", &[&mount], None)?;
-    for flag in ["ftype=1", "reflink=1"] {
-        require(
-            info.split_whitespace().any(|s| s == flag),
-            &format!("XFS requires {flag}"),
-        )?;
-    }
+    xfs_features(&info)?;
     let state = run("xfs_quota", &["-x", "-c", "state -p", &mount], None)?;
     require(
         quota_active(&state),
@@ -327,13 +336,9 @@ pub fn doctor(repair: bool) -> Result<Value> {
         &format!("unresolved quota probe containers: {leftovers}, inspect before retrying"),
     )?;
     let runtime = runtime_path(&info)?;
-    let parent = Path::new(runtime).parent().ok_or("invalid runsc path")?;
-    for file in [
-        Path::new(runtime).to_owned(),
-        parent.join("containerd-shim-runsc-v1"),
-        parent.join("gvisor-bin/runsc-sandbox"),
-    ] {
+    for file in runtime_files(Path::new(runtime))? {
         protected(&file, None)?;
+        require(file.is_file(), "expected a regular gVisor executable")?;
         run(
             "test",
             &["-x", file.to_str().ok_or("invalid runsc path")?],
@@ -356,6 +361,20 @@ pub fn doctor(repair: bool) -> Result<Value> {
     }
     println!("PENDING active storage and runsc probes require authorized init");
     Ok(info)
+}
+
+fn runtime_files(runtime: &Path) -> Result<Vec<std::path::PathBuf>> {
+    let parent = runtime.parent().ok_or("invalid runsc path")?;
+    let mut files = vec![runtime.to_owned(), parent.join("containerd-shim-runsc-v1")];
+    let sidecars = parent.join("gvisor-bin");
+    for entry in fs::read_dir(&sidecars)? {
+        files.push(entry?.path());
+    }
+    require(
+        files.contains(&sidecars.join("gvisor_sentry")),
+        "missing gvisor-bin/gvisor_sentry in the gVisor release",
+    )?;
+    Ok(files)
 }
 
 fn static_helper(bytes: &[u8]) -> Result<()> {
@@ -504,6 +523,48 @@ pub fn verify(info: &Value) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn xfs_info_accepts_delimiters_but_requires_unambiguous_features() {
+        for info in [
+            "reflink=1 bigtime=1\nnaming =version 2 ascii-ci=0, ftype=1, parent=0",
+            "reflink=1,ftype=1",
+        ] {
+            xfs_features(info).unwrap();
+        }
+        for info in [
+            "ftype=1",
+            "ftype=0, reflink=1",
+            "ftype=1, reflink=0",
+            "ftype=10 reflink=1",
+            "noftype=1 reflink=1",
+            "ftype=0 ftype=1 reflink=1",
+        ] {
+            assert!(xfs_features(info).is_err());
+        }
+    }
+    #[test]
+    fn require_packaged_sentry_and_include_all_companions() {
+        let root = std::env::temp_dir().join(hash(random().unwrap()));
+        let sidecars = root.join("gvisor-bin");
+        fs::create_dir(&root).unwrap();
+        fs::create_dir(&sidecars).unwrap();
+        let runtime = root.join("runsc");
+        let helper = sidecars.join("checkpointgofer");
+        fs::write(&helper, []).unwrap();
+        assert!(runtime_files(&runtime).is_err());
+        let sentry = sidecars.join("gvisor_sentry");
+        fs::write(&sentry, []).unwrap();
+        let files = runtime_files(&runtime).unwrap();
+        for file in [
+            runtime,
+            root.join("containerd-shim-runsc-v1"),
+            sentry,
+            helper,
+        ] {
+            assert!(files.contains(&file));
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
     #[test]
     fn tmpfiles_must_preserve_private_control_directories() {
         let base = "# Root-only directories\nd /run/unrelated 0755 root root -\n";

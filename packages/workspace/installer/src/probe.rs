@@ -14,6 +14,49 @@ fn space(root: &str) -> Result<()> {
     )
 }
 
+fn check_boundary(receipt: &str, project: u32, report: &str) -> Result<()> {
+    let extra = receipt
+        .strip_prefix("verified ")
+        .ok_or("missing quota receipt")?
+        .parse::<u64>()?;
+    // 60 MiB was synced before overflow. Allow at most 1 MiB of XFS metadata.
+    require(
+        (3 * 1024 * 1024..=4 * 1024 * 1024).contains(&extra),
+        "unexpected runsc write boundary",
+    )?;
+    let id = format!("#{project}");
+    let mut rows = report
+        .lines()
+        .map(str::split_whitespace)
+        .filter(|fields| fields.clone().next() == Some(id.as_str()));
+    let mut row = rows.next().ok_or("missing XFS project quota")?;
+    let used = row.nth(1).ok_or("missing XFS usage")?.parse::<u64>()?;
+    require(
+        project != 0
+            && rows.next().is_none()
+            && row.nth(1) == Some("65536")
+            && (60 * 1024..=64 * 1024).contains(&used),
+        "expected 64 MiB XFS project hard limit and synced probe data",
+    )
+}
+
+fn check_project(id: &str, root: &str, receipt: &str) -> Result<()> {
+    let upper = docker(&["inspect", "--format", "{{.GraphDriver.Data.UpperDir}}", id])?;
+    require(
+        Path::new(&upper).starts_with(Path::new(root).join("overlay2")),
+        "unexpected Docker upper directory",
+    )?;
+    let stat = run("xfs_io", &["-r", "-c", "stat", &upper], None)?;
+    let project = stat
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("fsxattr.projid = "))
+        .ok_or("missing XFS project ID")?
+        .parse::<u32>()?;
+    let mount = run("findmnt", &["-nr", "-o", "TARGET", "-T", &upper], None)?;
+    let report = run("xfs_quota", &["-x", "-c", "report -p -b -n", &mount], None)?;
+    check_boundary(receipt, project, &report)
+}
+
 pub fn quota(image: &str, root: &str) -> Result<()> {
     space(root)?;
     let nonce = hash(random()?);
@@ -31,8 +74,11 @@ grep -q ' /tmp/.centaeris-rootfs [^ ]* ro[, ]' /proc/mounts
 printf '%s' "$1" >/home/agent/marker
 dd if=/dev/zero of=/home/agent/data bs=1048576 count=60 conv=fsync status=none
 if error=$(LC_ALL=C dd if=/dev/zero of=/home/agent/extra bs=1048576 count=10 conv=fsync status=none 2>&1); then exit 1; fi
-case "$error" in *"Disk quota exceeded"*) ;; *) exit 1;; esac
-printf verified
+case "$error" in *"Disk quota exceeded"|*"No space left on device") ;; *) exit 1;; esac
+extra=$(stat -c %s /home/agent/extra)
+# Docker must be able to recreate the merged mount for the archive read.
+rm /home/agent/extra
+printf 'verified %s' "$extra"
 "#;
     let mount = format!(
         "type=bind,src={},dst=/tmp/.centaeris-rootfs,readonly",
@@ -78,11 +124,9 @@ printf verified
             ])? == "runsc 67108864",
             "StorageOpt.size readback mismatch",
         )?;
-        require(
-            docker(&["start", "-a", &id])? == "verified",
-            "runsc quota not enforced or guest isolation check failed",
-        )?;
+        let receipt = docker(&["start", "-a", &id])?;
         space(root)?;
+        check_project(&id, root, &receipt)?;
         docker(&["cp", &format!("{id}:/home/agent/marker"), &marker])?;
         require(
             fs::read_to_string(&marker)? == nonce,
@@ -127,4 +171,33 @@ pub fn reflink(mount: &str) -> Result<()> {
     }
     fs::remove_dir(&dir).map_err(|_| format!("probe cleanup failed: {}", dir.display()))?;
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quota_requires_matching_project_limit_usage_and_boundary() {
+        let receipt = "verified 4128768";
+        let report = "#8 8 65536 65536 00\n#9 61452 65536 65536 00 [--------]";
+        check_boundary(receipt, 9, report).unwrap();
+        for bad in [
+            "verified",
+            "verified 0",
+            "verified 4194305",
+            "verified 10485760",
+        ] {
+            assert!(check_boundary(bad, 9, report).is_err());
+        }
+        for bad in [
+            "#90 61452 65536 65536",
+            "#9 61452 65536 0",
+            "#9 8 65536 65536",
+            "#9 61452 65536 98304",
+            "#9 61452 65536 65536\n#9 61452 65536 65536",
+        ] {
+            assert!(check_boundary(receipt, 9, bad).is_err());
+        }
+    }
 }
