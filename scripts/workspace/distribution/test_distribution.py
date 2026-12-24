@@ -129,6 +129,9 @@ class DistributionTests(unittest.TestCase):
                 self.assertFalse(any("build" in s or "-test" in name for name, s in services.items()))
                 self.assertEqual([k for k, v in services.items() if v.get("ports")], ["web"])
                 self.assertEqual(services["web"]["ports"][0]["host_ip"], "127.0.0.1")
+                self.assertEqual(services["web"]["restart"], "unless-stopped")
+                for name in ("api-init", "workspace-general", "document-processor", "artifact-init"):
+                    self.assertEqual(services[name]["restart"], "no")
                 for name in ("api", "web"):
                     self.assertEqual(services[name]["environment"]["UPLOAD_BODY_MAX_BYTES"], limit)
                 self.assertEqual(services["api"]["environment"]["WEB_ORIGIN"], origin)

@@ -11,5 +11,6 @@ services:
     ports: !reset []
 
   web:
+    restart: unless-stopped
     ports: !override
       - "127.0.0.1:6767:3000"
