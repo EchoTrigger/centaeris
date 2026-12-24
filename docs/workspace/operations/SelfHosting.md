@@ -18,7 +18,9 @@ A release needs separate clean-host acceptance before it appears in the README.
 
 ## Verify one version · 核验版本
 
-After a candidate has been promoted, obtain the archive, `release.json`, `release.sigstore.json` and `centaeris-source.zip` from the same product release. Copy the approved version and full commit from its release notes independently. The following commands apply to a main build only. The Actions-only branch candidate has a different signing identity and its GHCR references are not public.
+For a staged branch or main build, follow [candidate acceptance](Candidate.md) in the selected revision. 分支候选请按对应提交中的 `docs/workspace/operations/Candidate.md` 验签并准备 GHCR 只读访问。
+
+After promotion, obtain the archive, `release.json`, `release.sigstore.json` and `centaeris-source.zip` from the same product release. Copy the approved version and full commit from its release notes independently. The following commands apply to a main build only.
 
 以下命令仅适用于已获准发布、镜像可取的主线版本。在可信电脑上设置预期的产品标签和完整提交，先验签，再验证包与对应源码。不要执行未验证的安装程序。
 

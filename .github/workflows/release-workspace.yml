@@ -9,7 +9,11 @@ on:
         default: false
 
       candidate_run:
-        description: Existing verified candidate run ID (required for promotion only)
+        description: Staged main run ID (promotion only)
+        type: string
+        default: ''
+      accepted_manifest:
+        description: SHA-256 of release.json confirmed by clean-host acceptance (promotion only)
         type: string
         default: ''
 
@@ -25,4 +29,5 @@ jobs:
     with:
       product: workspace
       candidate_run: ${{ inputs.candidate_run }}
+      accepted_manifest: ${{ inputs.accepted_manifest }}
       publish: ${{ inputs.publish }}

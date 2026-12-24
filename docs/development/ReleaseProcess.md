@@ -11,7 +11,8 @@ passing CI on the same commit may create a public GitHub pre-release.
 ### Build a candidate
 
 Dispatch [Workspace Release](../../.github/workflows/release-workspace.yml)
-with `publish=false` and leave `candidate_run` empty. For a candidate intended
+with `publish=false` and leave both promotion inputs empty. This stages
+six GHCR images without creating a Git tag or GitHub Release. For a candidate intended
 for publication, select `main`. Record the run ID and full commit SHA.
 
 The workflow builds and exercises the candidate. Cosign signs `release.json`
@@ -21,7 +22,15 @@ artifacts for that SHA.
 | Artifact | Contents |
 | --- | --- |
 | `centaeris-workspace-<sha>` | Linux amd64 installation bundle, corresponding source ZIP, `release.json` and `release.sigstore.json` |
-| `workspace-oci-<sha>` | OCI archives for publication, retained for 14 days |
+| `workspace-oci-<sha>` | OCI archives for staging, retained for 14 days |
+
+The staging job verifies the signed assets, OCI checksums, manifests and
+revision labels. It uses `candidate-<sha>-<run>-<attempt>` in each image
+repository. Only the digest in the signed manifest is an installation
+reference. Keep these tags and packages until acceptance and promotion
+finish. If the job stops partway through, do not install from that run.
+Retry the failed staging job while its original artifacts remain available.
+Follow [clean-host acceptance](../workspace/operations/Candidate.md).
 
 Check the manifest against the expected repository, version, revision, run
 and platform. For a candidate from the official main branch, verify the
@@ -46,12 +55,20 @@ describes the host checks and installation flow.
 
 After review and explicit release approval, dispatch Workspace Release on
 `main` with `publish=true` and `candidate_run` set to the original successful
-run ID. The candidate must match the current tip of `main`, with a successful
+run ID. Supply `accepted_manifest`, the lowercase SHA-256 of the exact
+`release.json` recorded by the operator after successful host acceptance.
+This is a manual attestation. CI cannot establish that the host checks ran.
+The candidate must match the current tip of `main`, with a successful
 push CI run for that SHA. If the revision has changed or the
-artifacts have expired, build and review a new candidate.
+installation artifacts have expired, build and test a new candidate on a clean
+host. A branch test never qualifies a main build. A new run or changed digest
+invalidates the earlier acceptance even at the same commit.
 
 Publication verifies the signed manifest and promotes the original image
-bytes to GHCR without rebuilding. The GitHub pre-release carries the
+bytes from GHCR by digest to the product tag without rebuilding. Before
+approved publication, arrange public read access for all six packages.
+Anonymous digest verification must succeed before release creation.
+The GitHub pre-release carries the
 `centaeris-<tag>-linux-amd64.tar.gz`, `centaeris-source.zip`, manifest and
 signature bundle. Verify anonymous pulls at the recorded digests and
 compare the public attachments

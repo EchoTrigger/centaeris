@@ -1,4 +1,4 @@
-"""Stage exact OCI objects as Actions artifacts. Registry writes are a separate manual step."""
+"""Archive exact OCI objects for the separate registry staging job."""
 import hashlib
 import json
 import os
@@ -89,6 +89,7 @@ def package():
         shutil.copy(ROOT / name, BUNDLE)
     shutil.copy(ROOT / "docs/workspace/THIRD_PARTY_NOTICES.md", BUNDLE / "WORKSPACE_NOTICES.md")
     shutil.copy(ROOT / "docs/workspace/operations/SelfHosting.md", BUNDLE / "INSTALL.md")
+    shutil.copy(ROOT / "docs/workspace/operations/Candidate.md", BUNDLE / "Candidate.md")
     archive = ASSETS / f"centaeris-{version}-linux-amd64.tar.gz"
     BUNDLE.chmod(0o700)
     with tarfile.open(archive, "w:gz") as tar:

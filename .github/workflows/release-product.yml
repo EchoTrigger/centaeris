@@ -9,6 +9,9 @@ on:
       candidate_run:
         type: string
         default: ''
+      accepted_manifest:
+        type: string
+        default: ''
       publish:
         type: boolean
         default: false
@@ -134,6 +137,25 @@ jobs:
           compression-level: 0
           retention-days: 14
 
+  stage-workspace:
+    needs: hosted-product
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: read
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab
+        with:
+          cosign-release: v3.1.5
+      - name: Stage signed OCI images under a run-specific GHCR tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/workspace/distribution/registry.sh stage
+
   promote-workspace:
     needs: validate
     if: ${{ inputs.product == 'workspace' && inputs.publish }}
@@ -153,4 +175,5 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           CANDIDATE_RUN: ${{ inputs.candidate_run }}
+          ACCEPTED_MANIFEST: ${{ inputs.accepted_manifest }}
         run: bash scripts/workspace/distribution/promote.sh
