@@ -1,0 +1,19 @@
+[workspace]
+
+[package]
+name = "workspace-installer"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.95"
+license = "AGPL-3.0-only"
+publish = false
+
+[[bin]]
+name = "centaeris"
+path = "src/main.rs"
+
+[dependencies]
+base64 = "=0.22.1"
+getrandom = "=0.4.3"
+serde_json = "=1.0.150"
+sha2 = "=0.10.9"
