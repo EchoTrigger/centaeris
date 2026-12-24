@@ -150,8 +150,8 @@ for (const scenario of [{ width: 1280, language: "en", locale: "en-US" }, { widt
             return box.width > 0 && box.left >= 0 && box.right <= innerWidth && box.bottom <= cards[0].getBoundingClientRect().top;
           }) };
       }), { links: scenario.language === "en"
-        ? ["Guide · Page 1 · Line 3", "Guide · Page 1 · Line 4", "Line 3"]
-        : ["Guide · 第 1 页 · 第 3 行", "Guide · 第 1 页 · 第 4 行", "第 3 行"], cards: 1, raw: false, fits: true });
+        ? ["Guide · Page 1 · Line 3", "Guide · Page 1 · Lines 3–6", "Line 8"]
+        : ["Guide · 第 1 页 · 第 3 行", "Guide · 第 1 页 · 第 3–6 行", "第 8 行"], cards: 1, raw: false, fits: true });
       const layout = await evaluate(() => {
         const row = messageActionsFixture.row("cited");
         const link = row.querySelector('button[aria-label^="Guide.docx · "]');
@@ -168,12 +168,14 @@ for (const scenario of [{ width: 1280, language: "en", locale: "en-US" }, { widt
       await evaluate("document.body.focus()");
       await press("Tab");
       await press("Tab");
-      assert.equal(await evaluate("document.activeElement.textContent.includes('4') && getComputedStyle(document.activeElement).outlineStyle !== 'none'"), true);
+      assert.equal(await evaluate("document.activeElement.textContent.includes('3–6') && getComputedStyle(document.activeElement).outlineStyle !== 'none'"), true);
       await press("Enter");
       await press("Tab");
+      await press("Enter");
       await press("Tab");
       await press("Enter");
-      assert.deepEqual(await evaluate("messageActionsFixture.opened"), ["second", "first"], "inline links and the grouped card open their own locations");
+      assert.deepEqual(await evaluate("messageActionsFixture.opened"), ["first", "later", "first"],
+        "the merged range, separate line after the gap and file card each open their own location");
     });
   } finally {
     await server.close();

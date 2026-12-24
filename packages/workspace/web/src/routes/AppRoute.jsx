@@ -30,7 +30,7 @@ import { createWorkspaceTranscriptTransport } from "../chat/transcriptTransport"
 import { useTranscriptSearchTarget } from "../chat/useTranscriptSearchTarget";
 import { WorkspacePresentationController } from "../chat/workspacePresentationController";
 import { TranscriptBlockList } from "../chat/TranscriptBlockList";
-import { readCitationDetail, readCitationPassage } from "../chat/citationDetail";
+import { readCitationDetail, readInlinePassage } from "../chat/citationDetail";
 import { clearTranscriptContentRangeCache } from "../chat/transcriptContentRanges";
 import { createSessionViewCache } from "../chat/sessionViewCache";
 import { ConversationReadFeedback } from "../chat/ConversationReadFeedback";
@@ -1466,10 +1466,8 @@ export function AppPageContent({ initialSession = null, dockContainer = null, do
     setContextPanel({ ...identity, citationNavigation: switching ? navigation : null, status: "loading" });
     try {
       if (origin.inline && citation.passage) {
-        const lines = await readCitationPassage(citation, controller.signal);
-        if (isCurrent()) setContextPanel({
-          ...identity, status: "ready", preview: { kind: "passage", lines, passage: citation.passage },
-        });
+        const preview = await readInlinePassage(citation, controller.signal, origin.range);
+        if (isCurrent()) setContextPanel({ ...identity, status: "ready", preview });
         return;
       }
       const allowDownload = navigation?.allowDownload ?? (!loadedDetail && !origin.inline);

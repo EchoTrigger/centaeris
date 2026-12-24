@@ -32,14 +32,14 @@ Object.defineProperty(navigator, "clipboard", { configurable: true, value: {
   },
 } });
 const requests: { url: URL; signal: AbortSignal; resolve(value: Response): void }[] = [];
-const source = (id: string) => ({ citationId: id, sourceUrl: `/api/citations/${id}`, inputRef: "library:guide",
-  passage: { startLine: id === "first" ? 3 : 4, endLine: id === "first" ? 3 : 4, pageStart: 1, pageEnd: 1 },
+const source = (id: string, startLine: number, endLine = startLine) => ({ citationId: id, sourceUrl: `/api/citations/${id}`, inputRef: "library:guide",
+  passage: { startLine, endLine, pageStart: 1, pageEnd: 1 },
   sourceToolCallId: "read-guide", displayName: "Guide.docx" });
 const opened: string[] = [];
 window.fetch = ((input: RequestInfo | URL, options?: RequestInit) => {
   const url = new URL(String(input), location.href);
   if (url.pathname === "/api/citations/first") return Promise.resolve(Response.json({ citation: {
-    ...source("first"), originLabel: "Library", previewUrl: "/api/citations/first/preview", locator: { pageStart: 1, pageEnd: 1 },
+    ...source("first", 3), originLabel: "Library", previewUrl: "/api/citations/first/preview", locator: { pageStart: 1, pageEnd: 1 },
   } }));
   if (!url.pathname.endsWith("/transcript/content") && !url.pathname.endsWith("/presentation/operation")) {
     throw new Error(`Unexpected request: ${url.pathname}`);
@@ -94,12 +94,14 @@ Object.assign(window, { messageActionsFixture: {
   opened,
   citedAnswer() {
     store.openTail(page([block("cited", 1, { kind: "assistantText", status: "completed",
-      content: inline("The first chapter covers setup[[cite:S201]]. More details follow[[cite:S403,S201]].") })]));
+      content: inline("The first chapter covers setup[[cite:S201]]. More details follow[[cite:S403,S201]] [[cite:S404]]\n[[cite:S405]].") })]));
     flushSync(() => root.render(<TranscriptBlockRow store={store} blockId="cited" answerSources={{
       onShowCitation(citation) { opened.push(citation.citationId); },
       sources: [
-        { citation: source("first"), reference: { ref: "S201", number: 1, citationId: "first" } },
-        { citation: source("second"), reference: { ref: "S403", number: 2, citationId: "second" } },
+        { citation: source("first", 3), reference: { ref: "S201", number: 1, citationId: "first" } },
+        { citation: source("second", 4, 5), reference: { ref: "S403", number: 2, citationId: "second" } },
+        { citation: source("overlap", 5, 6), reference: { ref: "S404", number: 3, citationId: "overlap" } },
+        { citation: source("later", 8), reference: { ref: "S405", number: 4, citationId: "later" } },
       ],
     }} />));
   },
