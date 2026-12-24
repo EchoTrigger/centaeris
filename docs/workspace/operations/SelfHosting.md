@@ -41,7 +41,7 @@ Transfer the verified archive over a trusted channel. Recheck its digest at the 
 set -eu
 umask 077
 mkdir -m 0700 /opt/centaeris-workspace
-tar --no-same-owner -xzf "centaeris-$VERSION-linux-amd64.tar.gz" -C /opt/centaeris-workspace
+tar --no-same-owner --same-permissions -xzf "centaeris-$VERSION-linux-amd64.tar.gz" -C /opt/centaeris-workspace
 cd /opt/centaeris-workspace/centaeris
 ./centaeris doctor
 ./centaeris init

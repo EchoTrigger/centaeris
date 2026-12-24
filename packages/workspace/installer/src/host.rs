@@ -48,6 +48,15 @@ pub fn mkdir(path: &Path, mode: u32) -> Result<()> {
             builder.mode(mode);
         }
         builder.create(path)?;
+        #[cfg(unix)]
+        {
+            // A private umask may have masked required execute bits. Only set
+            // permissions on the directory just created under a protected parent.
+            use std::os::unix::fs::PermissionsExt;
+            let dir = fs::File::open(path)?;
+            dir.set_permissions(fs::Permissions::from_mode(mode))?;
+            dir.sync_all()?;
+        }
     }
     protected(path, Some(mode))
 }
@@ -432,6 +441,18 @@ pub fn install(info: &Value) -> Result<()> {
     }
     check_boot_directory()?;
     run("systemctl", &["daemon-reload"], None)?;
+    verify_unit()?;
+    run("systemctl", &["enable", "--now", SERVICE], None)?;
+    for _ in 0..100 {
+        if Path::new(SOCKET).try_exists()? {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    verify(info)
+}
+
+fn verify_unit() -> Result<()> {
     require(
         run(
             "systemctl",
@@ -445,18 +466,11 @@ pub fn install(info: &Value) -> Result<()> {
             )?
             .is_empty(),
         "unexpected supervisor unit or drop-ins",
-    )?;
-    run("systemctl", &["enable", "--now", SERVICE], None)?;
-    for _ in 0..100 {
-        if Path::new(SOCKET).try_exists()? {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(100));
-    }
-    verify(info)
+    )
 }
 
 pub fn verify(info: &Value) -> Result<()> {
+    verify_unit()?;
     for (path, data, mode) in files(info)? {
         protected(Path::new(path), Some(mode))?;
         require(fs::read(path)? == data, "supervisor package mismatch")?;
@@ -519,6 +533,20 @@ mod tests {
         assert!(static_helper(&bytes[..175]).is_err());
         bytes[120] = 3;
         assert!(static_helper(&bytes).is_err());
+    }
+    #[test]
+    #[cfg(target_os = "linux")]
+    #[ignore = "requires a disposable root-owned directory under /run"]
+    fn restrictive_umask_preserves_requested_directory_modes() {
+        let root = Path::new("/run").join(format!("centaeris-mkdir-{}", hash(random().unwrap())));
+        let private = root.join("config");
+        mkdir(&private, 0o700).unwrap();
+        protected(&root, Some(0o755)).unwrap();
+        protected(&private, Some(0o700)).unwrap();
+        assert!(mkdir(&private, 0o755).is_err());
+        protected(&private, Some(0o700)).unwrap();
+        fs::remove_dir(private).unwrap();
+        fs::remove_dir(root).unwrap();
     }
     #[test]
     fn quota_must_be_enforced_for_projects() {

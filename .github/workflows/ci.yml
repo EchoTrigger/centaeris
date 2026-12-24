@@ -48,6 +48,8 @@ jobs:
         run: |
           python scripts/workspace/distribution/test_distribution.py
           cargo test --locked --manifest-path packages/workspace/installer/Cargo.toml
+          installer_tests=$(cargo test --locked --manifest-path packages/workspace/installer/Cargo.toml --no-run --message-format=json | jq -r 'select(.profile.test == true and .executable != null) | .executable')
+          sudo sh -c 'umask 077; exec "$1" --ignored --exact host::tests::restrictive_umask_preserves_requested_directory_modes' sh "$installer_tests"
           cargo fmt --manifest-path packages/workspace/installer/Cargo.toml -- --check
       - id: scope
         run: python scripts/ci_scope.py
