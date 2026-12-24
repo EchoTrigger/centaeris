@@ -6,4 +6,6 @@ python manage.py initialize_plugin_catalog
 python manage.py migrate --noinput
 python manage.py backfill_material_blocks
 python manage.py initialize_material_search
-python manage.py bootstrap_superadmin
+if [ "${CENTAERIS_INSTALL_MODE:-automation}" != web ]; then
+    python manage.py bootstrap_superadmin --if-needed
+fi

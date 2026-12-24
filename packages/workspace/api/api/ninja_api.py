@@ -4,6 +4,7 @@ from ninja import NinjaAPI
 
 from app_core.http.app_delegations import router as business_apps_router
 from app_core.http.auth import router as auth_router
+from app_core.http.installation import router as installation_router
 from app_core.http.sso import router as sso_router
 from app_core.http.assistant_connectors import internal_router as internal_assistant_connectors_router
 from app_core.http.artifacts import router as artifacts_router
@@ -40,6 +41,7 @@ api = NinjaAPI(
 install_error_handlers(api)
 api.add_router("", health_router)
 api.add_router("/api", auth_router)
+api.add_router("/api", installation_router)
 api.add_router("/api", business_apps_router)
 api.add_router("/api", sso_router)
 api.add_router("/api", jobs_router)

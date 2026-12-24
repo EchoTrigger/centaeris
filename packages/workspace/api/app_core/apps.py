@@ -1,11 +1,31 @@
 from django.apps import AppConfig
 
 
+def remember_new_schema(using, plan, **kwargs):
+    """Record a fresh schema before the first migration, including across process restarts."""
+    from django.core.signing import Signer
+    from django.db import connections, transaction
+
+    connection = connections[using]
+    initial = any(
+        migration.app_label == "app_core" and migration.name == "0001_initial" and not backwards
+        for migration, backwards in plan
+    )
+    if not initial or connection.introspection.table_names():
+        return
+    with transaction.atomic(using=using), connection.cursor() as cursor:
+        cursor.execute("CREATE TABLE centaeris_initial_schema (proof text NOT NULL PRIMARY KEY)")
+        proof = Signer(salt="centaeris.initial-schema").sign(connection.settings_dict["NAME"])
+        cursor.execute("INSERT INTO centaeris_initial_schema (proof) VALUES (%s)", [proof])
+
+
 class AppCoreConfig(AppConfig):
     default_auto_field = "django.db.models.BigAutoField"
     name = "app_core"
 
     def ready(self):
+        from django.db.models.signals import pre_migrate
+        pre_migrate.connect(remember_new_schema, sender=self)
         from .sso_logging import configure_oauth_logging
         configure_oauth_logging()
         from .upload_temp import initialize_upload_temp_root

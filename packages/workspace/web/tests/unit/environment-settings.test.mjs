@@ -26,6 +26,7 @@ test("workspace environment settings URL resolves to the settings page", async (
     ["react-router", module(`export * from ${JSON.stringify(import.meta.resolve("react-router"))}; export const createBrowserRouter=routes=>routes;`)],
     ["./api", module("export class ApiError extends Error {} export const apiJson=()=>{}, hasAuthenticationRequiredHandler=()=>false, isAuthenticationRequired=()=>false, requireWorkspaces=x=>x, setAuthenticationRequiredHandler=()=>{};")],
     ["./components/SessionExpiredDialog", module("export const SessionExpiredDialog=()=>null;")],
+    ["./routes/InstallRoute", module("export default function InstallRoute(){} export const installLoader=()=>null, loginLoader=()=>null;")],
     ["./routes/PasswordResetRoute", module("export const ForgotPasswordRoute=()=>null, ResetPasswordRoute=()=>null;")],
   ]);
   for (const name of ["LibraryObjectRoute", "LibraryRoute", "ExtensionsRoute", "LoginRoute", "InvitationActivationRoute", "SettingsRoute", "WorkspaceChooserRoute", "WorkspaceHomeRoute", "TrashSessionRoute"]) {

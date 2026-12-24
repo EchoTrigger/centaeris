@@ -11,6 +11,7 @@ import { SessionExpiredDialog } from "./components/SessionExpiredDialog";
 import LibraryObjectRoute from "./routes/LibraryObjectRoute";
 import LibraryRoute from "./routes/LibraryRoute";
 import ExtensionsRoute from "./routes/ExtensionsRoute";
+import InstallRoute, { installLoader, loginLoader } from "./routes/InstallRoute";
 import LoginRoute from "./routes/LoginRoute";
 import { ForgotPasswordRoute, ResetPasswordRoute } from "./routes/PasswordResetRoute";
 import InvitationActivationRoute from "./routes/InvitationActivationRoute";
@@ -140,6 +141,7 @@ async function authLoader({ request }: { request: Request }): Promise<AuthLoader
     lastAuthLoaderData = await apiJson<AuthLoaderData>("/api/me", { signal: request.signal });
     return lastAuthLoaderData;
   } catch (error) {
+    if (error instanceof ApiError && error.status === 403 && error.message === "installation_required") throw redirect("/install");
     if (isAuthenticationRequired(error)) {
       if (lastAuthLoaderData && hasAuthenticationRequiredHandler()) return lastAuthLoaderData;
       const url = new URL(request.url);
@@ -201,7 +203,8 @@ export function createRouter() {
       ErrorBoundary: RouteError,
       HydrateFallback: RouteLoading,
       children: [
-        { path: "login", Component: LoginRoute },
+        { path: "install", loader: installLoader, Component: InstallRoute },
+        { path: "login", loader: loginLoader, Component: LoginRoute },
         { path: "forgot-password", Component: ForgotPasswordRoute },
         { path: "reset-password", Component: ResetPasswordRoute },
         { path: "activate", Component: InvitationActivationRoute },

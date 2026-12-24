@@ -50,6 +50,7 @@ const server = http.createServer(async (request, response) => {
     preview = { role: role || preview.role };
     return json(response, 200, preview);
   }
+  if (url.pathname === "/api/install/status") return json(response, 200, { pending: false });
   if (url.pathname === "/api/csrf") return json(response, 200, { csrfToken: "preview-csrf" });
   if (url.pathname === "/api/me") return json(response, 200, { user: { id: "user_1", email: preview.role === "owner" ? "owner@example.com" : "member@example.com", isStaff: false, isSuperuser: false } });
   if (url.pathname === "/api/workspaces") return json(response, 200, { workspaces: [{ id: "ws_1", name: "Default", avatarUrl: null, navigationItems: null, status: "active", role: preview.role }] });

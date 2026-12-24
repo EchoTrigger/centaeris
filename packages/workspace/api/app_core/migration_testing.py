@@ -64,6 +64,9 @@ def isolated_migration_database(targets, *, route_current_models=False):
         else:
             raise RuntimeError("migration_fixture_backend_unsupported")
         with _fixture_routing(alias, route_current_models):
+            if targets is None:
+                yield isolated
+                return
             executor = MigrationExecutor(isolated)
             target_apps = {app for app, _migration in targets}
             # Old fixtures downgraded only the target app while contrib schemas

@@ -3084,3 +3084,22 @@ class IssueDeliverableResponse(models.Model):
             models.CheckConstraint(condition=models.Q(action__in=["feedback", "accept"]), name="deliverable_response_action_valid"),
             models.UniqueConstraint(fields=["deliverable"], condition=models.Q(action="accept"), name="deliverable_accept_once"),
         ]
+
+
+class Installation(models.Model):
+    """Single database-wide lock. Historical identifiers survive account removal."""
+
+    id = models.PositiveSmallIntegerField(primary_key=True, default=1, editable=False)
+    status = models.CharField(max_length=10, default="blocked")
+    admin_id = models.PositiveBigIntegerField(null=True)
+    workspace_id = models.CharField(max_length=64, blank=True)
+    token_digest = models.CharField(max_length=64, blank=True)
+    expires_at = models.DateTimeField(null=True)
+    generation = models.PositiveBigIntegerField(default=0)
+    window_start = models.DateTimeField(null=True)
+    attempts = models.PositiveSmallIntegerField(default=0)
+
+    class Meta:
+        constraints = [
+            models.CheckConstraint(condition=models.Q(id=1), name="installation_singleton"),
+        ]
