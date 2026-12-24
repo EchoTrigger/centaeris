@@ -6,24 +6,53 @@
 
 English | [简体中文](README.zh-CN.md)
 
-Centaeris is a host-agnostic agent runtime framework written in Rust. Local
-CLI and hosted Workspace products use the same runtime contracts for sessions, model
-requests, tools, events, persistence, and durable continuation.
+Centaeris is an open-source agent platform for individuals and teams. Search across
+your documents, follow citations to the exact passages, and run skills in isolated
+Workspace environments. Connect your tools through MCP. The web workspace and
+Windows client share a Rust execution core.
 
-This repository contains the public runtime, local and hosted products, their
-user interfaces, and separate first-party System Skill bundles. Private plugins,
-credentials, customer data and private deployment state remain external.
+[Self-host Workspace](docs/workspace/operations/SelfHosting.md) ·
+[Windows TUI](docs/getting-started/Windows.md) ·
+[Docs](docs/README.md) ·
+[Architecture](docs/workspace/architecture/Architecture.md) ·
+[License](LICENSE) ·
+[Issues](https://github.com/EchoTrigger/centaeris/issues)
 
-## Features
+![The web workspace answers a campus design question using two documents. The selected passage is highlighted beside the answer.](assets/workspace-citations.png)
 
-- One canonical runtime for model, tool, session, and continuation semantics.
-- A standalone local CLI with interactive, headless and stdio RPC modes.
-- Typed tool contracts, terminal outcomes, safety decisions, and observable runtime events.
-- SQLite storage adapter and MCP adapter behind runtime-owned contracts.
-- Package and skill loading, with three public built-in System Skills and no
-  bundled commercial package content.
+[Watch the 10-second demo](assets/workspace-demo.mp4) ·
+[View the first-run screen](assets/workspace-install.png)
 
-## Repository layout
+The screenshot and silent recording show the Web UI with sample data. The demo
+opens each citation in turn to compare the answer with the site survey and
+planting guide. It uses simulated API responses.
+
+## Choose a product
+
+### Hosted Workspace
+
+Run the web app on a server you control. Give team members access to shared
+materials, configure a model in the browser, and check answers against the
+original documents.
+
+[Check the host requirements](docs/workspace/operations/SelfHosting.md) before
+preparing a machine. Debian 13 on amd64 is the first target awaiting full
+release testing. Workspace requires XFS project quotas, classic Docker
+`overlay2`, gVisor and native host components. The guide covers the installation
+token, administrator setup and first sign-in. No verified public installer is
+available yet.
+
+### Windows TUI
+
+Work in a local project with the interactive terminal client, or run it headless
+or through stdio RPC. The [Windows x64 guide](docs/getting-started/Windows.md)
+covers Git Bash, source builds and model selection. The planned
+`tui-v0.1.0` Preview has its own [release process](docs/development/ReleaseProcess.md).
+A download link will follow public release and verification.
+
+## Development
+
+### Repository layout
 
 | Package | Responsibility |
 | --- | --- |
@@ -52,20 +81,7 @@ See [source and product boundaries](docs/development/SourceUnification.md) and
 [hosted product documentation](docs/workspace/README.md). Root dependency files
 and Compose entries serve independently selectable products.
 
-## Current release scope
-
-Local product distributions currently build and verify Windows x64 artifacts:
-
-- a standalone TUI archive named `centaeris-windows-x64.zip`;
-- corresponding source named `centaeris-source.zip`.
-
-The first release is planned as **v0.1.0 Windows Preview**, a GitHub pre-release.
-A local candidate build does not mean a public download already exists.
-See [Windows setup](docs/getting-started/Windows.md) for installation and model configuration.
-There is no supported macOS/Linux download. Source code may compile elsewhere,
-but that is not a release-platform claim.
-
-## Build from source
+### Build from source
 
 Requirements: the Rust toolchain in `rust-toolchain.toml`, Node.js 22.21.0,
 pnpm 12.10.1 and Python 3.12.

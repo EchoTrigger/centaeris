@@ -6,26 +6,33 @@ another contract.
 
 ## Source and product version
 
-Current Rust workspace and Node package metadata is `0.1.0`. This describes the
-source candidate; it does not assert that a public tag, package-registry
-publication, or GitHub Release already exists.
+The Rust workspace and root Node package currently declare `0.1.0`. The
+release workflows read the numeric version from the root `package.json`
+and prefix it with the selected product. A release of one product leaves
+the other product's release history unchanged.
 
-Before a release, the exact source revision, tag, CLI package
-manifest, bundled Runtime, third-party license payload, and release notes all
-carry the approved product version. An artifact built from another revision is
-not repaired by renaming the file.
+| Product | Planned first tag | Candidate target |
+| --- | --- | --- |
+| Hosted Workspace | `workspace-v0.1.0` | Linux amd64 bundle and OCI images, with Debian 13 pending acceptance |
+| Windows TUI | `tui-v0.1.0` | Windows x64 standalone archive |
 
-The current build matrix produces only:
+These are planned identifiers. A **Preview** is an early product release
+for evaluation. Both workflows mark it as a GitHub **pre-release** and keep
+it out of the stable latest channel. Select the full product tag when
+installing a Preview. Source metadata and Actions candidates do not imply
+that public downloads exist.
 
-- a Windows x64 TUI archive named `centaeris-windows-x64.zip`;
+The tag, release notes, packaged code, corresponding source and notices
+must identify the same reviewed revision. For Workspace, the signed
+`release.json` binds that revision to the product version, platform,
+installation files, source archive and image digests. For TUI, check the
+Windows package manifest and source archive against the release commit.
+A changed build requires fresh verification. See the
+[release process](../development/ReleaseProcess.md).
 
-The source may compile on another operating system, and some Unix transport or
-sandbox code may exist, without creating a supported download or release
-claim. A platform enters the release matrix only with an explicit build target,
-packaging rules, license assembly, and acceptance tests.
-
-The Rust crates and Node workspaces are repository components. The product does not
-claim that they are independently published to crates.io or npm.
+Platform support requires an explicit build target, packaging rules,
+license assembly and passing end-user acceptance. Rust crates and Node
+workspaces are repository components with no implied crates.io or npm release.
 
 ## Plugin package version
 
