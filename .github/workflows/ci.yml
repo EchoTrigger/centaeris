@@ -44,6 +44,11 @@ jobs:
       - run: python -B scripts/test_tui_releases.py
       - run: python -B scripts/test_source_layout.py
       - run: python -B scripts/test_products.py
+      - name: Verify build-free Workspace distribution
+        run: |
+          python scripts/workspace/distribution/test_distribution.py
+          cargo test --locked --manifest-path packages/workspace/installer/Cargo.toml
+          cargo fmt --manifest-path packages/workspace/installer/Cargo.toml -- --check
       - id: scope
         run: python scripts/ci_scope.py
 
