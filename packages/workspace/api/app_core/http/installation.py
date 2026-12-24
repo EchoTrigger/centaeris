@@ -43,7 +43,6 @@ class InstallationResponse(StrictSchema):
 
 
 class InstallationRequest(StrictSchema):
-    token: str = Field(min_length=1, max_length=256)
     email: str = Field(min_length=1, max_length=150)
     password: str = Field(min_length=1, max_length=1024)
 

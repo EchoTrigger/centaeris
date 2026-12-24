@@ -1,4 +1,5 @@
 use super::*;
+use std::io::Write;
 
 const SUPERVISOR: &str = "/usr/local/libexec/centaeris/environment_host_supervisor";
 const UNIT: &str = "/etc/systemd/system/environment-host-supervisor.service";
@@ -151,15 +152,15 @@ fn xfs_features(info: &str) -> Result<()> {
 }
 
 fn storage(root: &str) -> Result<()> {
-    let opts = run("findmnt", &["-n", "-o", "OPTIONS", "-T", root], None)?;
+    let opts = run("findmnt", &["-n", "-o", "OPTIONS", "-T", root])?;
     require(
         opts.split(',').any(|s| matches!(s, "pquota" | "prjquota")),
         "XFS pquota required",
     )?;
-    let mount = run("findmnt", &["-nr", "-o", "TARGET", "-T", root], None)?;
-    let info = run("xfs_info", &[&mount], None)?;
+    let mount = run("findmnt", &["-nr", "-o", "TARGET", "-T", root])?;
+    let info = run("xfs_info", &[&mount])?;
     xfs_features(&info)?;
-    let state = run("xfs_quota", &["-x", "-c", "state -p", &mount], None)?;
+    let state = run("xfs_quota", &["-x", "-c", "state -p", &mount])?;
     require(
         quota_active(&state),
         "enable XFS project accounting and enforcement",
@@ -174,7 +175,6 @@ fn daemon(root: &str) -> Result<()> {
     let pid = run(
         "systemctl",
         &["show", "docker.service", "--property=MainPID", "--value"],
-        None,
     )?
     .parse::<u32>()?;
     let raw = fs::read_to_string(format!("/proc/{pid}/cmdline"))?;
@@ -251,7 +251,6 @@ fn check_boot_directory() -> Result<()> {
     run(
         "systemctl",
         &["is-active", "systemd-tmpfiles-setup.service"],
-        None,
     )?;
     for path in [
         "/run/tmpfiles.d/centaeris-host.conf",
@@ -276,7 +275,7 @@ fn check_boot_directory() -> Result<()> {
         protected(dir, Some(0o700))?
     }
     check_socket_rules(
-        &run("systemd-tmpfiles", &["--cat-config"], None)?,
+        &run("systemd-tmpfiles", &["--cat-config"])?,
         path.try_exists()?,
     )
 }
@@ -286,7 +285,7 @@ pub fn doctor(repair: bool) -> Result<Value> {
         cfg!(all(target_os = "linux", target_arch = "x86_64")),
         "requires Linux amd64",
     )?;
-    require(run("id", &["-u"], None)? == "0", "run as root")?;
+    require(run("id", &["-u"])? == "0", "run as root")?;
     let os = fs::read_to_string("/etc/os-release")?;
     for (key, val) in [("ID=", "debian"), ("VERSION_ID=", "13")] {
         require(
@@ -297,10 +296,7 @@ pub fn doctor(repair: bool) -> Result<Value> {
             "requires Debian 13",
         )?;
     }
-    println!(
-        "PASS Debian 13 amd64, kernel {}",
-        run("uname", &["-r"], None)?
-    );
+    println!("PASS Debian 13 amd64, kernel {}", run("uname", &["-r"])?);
     let info: Value = serde_json::from_str(&docker(&["info", "--format", "{{json .}}"])?)?;
     require(
         info["CgroupVersion"] == "2" && info["ID"].as_str().is_some_and(|s| !s.is_empty()),
@@ -339,11 +335,7 @@ pub fn doctor(repair: bool) -> Result<Value> {
     for file in runtime_files(Path::new(runtime))? {
         protected(&file, None)?;
         require(file.is_file(), "expected a regular gVisor executable")?;
-        run(
-            "test",
-            &["-x", file.to_str().ok_or("invalid runsc path")?],
-            None,
-        )?;
+        run("test", &["-x", file.to_str().ok_or("invalid runsc path")?])?;
         println!(
             "PASS {} sha256 {}",
             file.display(),
@@ -352,7 +344,7 @@ pub fn doctor(repair: bool) -> Result<Value> {
     }
     println!(
         "PASS runsc --overlay2=none --in-sandbox-cgroup=v2: {}",
-        run(runtime, &["--version"], None)?
+        run(runtime, &["--version"])?
     );
     if !repair && Path::new(UNIT).try_exists()? {
         verify(&info)?
@@ -459,9 +451,9 @@ pub fn install(info: &Value) -> Result<()> {
         publish(path, &data, mode)?;
     }
     check_boot_directory()?;
-    run("systemctl", &["daemon-reload"], None)?;
+    run("systemctl", &["daemon-reload"])?;
     verify_unit()?;
-    run("systemctl", &["enable", "--now", SERVICE], None)?;
+    run("systemctl", &["enable", "--now", SERVICE])?;
     for _ in 0..100 {
         if Path::new(SOCKET).try_exists()? {
             break;
@@ -476,12 +468,10 @@ fn verify_unit() -> Result<()> {
         run(
             "systemctl",
             &["show", SERVICE, "-p", "FragmentPath", "--value"],
-            None,
         )? == UNIT
             && run(
                 "systemctl",
                 &["show", SERVICE, "-p", "DropInPaths", "--value"],
-                None,
             )?
             .is_empty(),
         "unexpected supervisor unit or drop-ins",
@@ -494,14 +484,9 @@ pub fn verify(info: &Value) -> Result<()> {
         protected(Path::new(path), Some(mode))?;
         require(fs::read(path)? == data, "supervisor package mismatch")?;
     }
-    run("systemctl", &["is-enabled", SERVICE], None)?;
-    run("systemctl", &["is-active", SERVICE], None)?;
-    let pid = run(
-        "systemctl",
-        &["show", SERVICE, "-p", "MainPID", "--value"],
-        None,
-    )?
-    .parse::<u32>()?;
+    run("systemctl", &["is-enabled", SERVICE])?;
+    run("systemctl", &["is-active", SERVICE])?;
+    let pid = run("systemctl", &["show", SERVICE, "-p", "MainPID", "--value"])?.parse::<u32>()?;
     require(
         fs::read_link(format!("/proc/{pid}/exe"))? == Path::new(SUPERVISOR),
         "unexpected supervisor executable",

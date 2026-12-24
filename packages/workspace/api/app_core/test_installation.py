@@ -1,5 +1,3 @@
-import hashlib
-import io
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import patch
@@ -10,29 +8,22 @@ from django.core.management.base import CommandError
 from django.db import DatabaseError, connections
 from django.db.migrations.executor import MigrationExecutor
 from django.test import Client, TransactionTestCase, override_settings
-from django.utils import timezone
 
-from .installation import issue_token
 from .migration_testing import isolated_migration_database
 from .models import Installation, Workspace, WorkspaceGroup, WorkspaceMembership
 
 
-TOKEN = "installation-token-for-a-disposable-test"
 ORIGIN = "http://localhost:6767"
 EMAIL = "admin@example.test"
 PASSWORD = "A-sufficiently-long-passphrase-4"
 
 
-def digest(token):
-    return hashlib.sha256(token.encode()).hexdigest()
-
-
-def post(token=TOKEN, email=EMAIL, password=PASSWORD, *, csrf=True, origin=ORIGIN):
+def post(email=EMAIL, password=PASSWORD, *, csrf=True, origin=ORIGIN, **extra):
     client = Client(enforce_csrf_checks=True)
     headers = {"HTTP_ORIGIN": origin}
     if csrf:
         headers["HTTP_X_CSRFTOKEN"] = client.get("/api/csrf").json()["csrfToken"]
-    return client.post("/api/install", {"token": token, "email": email, "password": password},
+    return client.post("/api/install", {"email": email, "password": password, **extra},
                        content_type="application/json", **headers)
 
 
@@ -56,13 +47,6 @@ class InstallationTests(TransactionTestCase):
 
     def setUp(self):
         self.assertEqual(Installation.objects.get().status, "pending")
-        self.assertEqual(self.issue(), "issued\n")
-
-    def issue(self, token=TOKEN, rotate=False):
-        output = io.StringIO()
-        with patch("sys.stdin", io.StringIO(digest(token) + "\n")):
-            call_command("installation_token", rotate=rotate, stdout=output)
-        return output.getvalue()
 
     def test_pending_gate_and_missing_state(self):
         self.assertEqual(self.client.get("/health").status_code, 200)
@@ -78,8 +62,6 @@ class InstallationTests(TransactionTestCase):
         Installation.objects.all().delete()
         for path in ("/api/install/status", "/api/login", "/api/install"):
             self.assertEqual(self.client.post(path).status_code, 503)
-        with self.assertRaises(CommandError):
-            self.issue()
         self.assertFalse(Installation.objects.exists())
 
     async def test_pending_blocks_asgi_mcp_and_multipart_before_reservation(self):
@@ -105,41 +87,28 @@ class InstallationTests(TransactionTestCase):
         start.assert_called_once_with("celery", service)
         with self.settings(INSTALL_MODE="automation"):
             call_command("bootstrap_superadmin", if_needed=True)
-            with self.assertRaises(CommandError):
-                self.issue()
+            self.assertEqual(post().status_code, 409)
 
     def test_invalid_input_and_conflicts(self):
-        with patch("sys.stdin", io.StringIO("invalid\n")), self.assertRaises(CommandError):
-            call_command("installation_token", rotate=True)
-        self.assertEqual(post(token="").json(), {"error": "installation_invalid"})
+        self.assertEqual(post(token="obsolete").status_code, 400)
         get_user_model().objects.create_user(username="conflicting")
         self.assertEqual(self.client.get("/api/install/status").status_code, 503)
         self.assertEqual(post().status_code, 503)
-        with self.assertRaises(CommandError):
-            self.issue(rotate=True)
 
-    def test_csrf_invalid_expired_and_rate_limit(self):
+    def test_csrf_invalid_and_rate_limit(self):
         self.assertEqual(post(csrf=False).status_code, 403)
         self.assertEqual(post(origin="https://invalid.example").status_code, 403)
         self.assertEqual(post(password="short").status_code, 400)
         self.assertEqual(post(email="invalid").status_code, 400)
-        Installation.objects.update(expires_at=timezone.now())
-        self.assertEqual(post().status_code, 400)
-        for _ in range(7):
-            self.assertEqual(post("incorrect").status_code, 400)
+        for _ in range(8):
+            self.assertEqual(post(email="invalid").status_code, 400)
         self.assertEqual(post().status_code, 429)
         self.assertFalse(get_user_model().objects.exists())
 
-    def test_rotate_replay_restart_and_login(self):
-        self.assertEqual(self.issue("unused"), "pending\n")
-        self.assertEqual(self.issue("new-token", rotate=True), "issued\n")
-        self.assertEqual(post().status_code, 400)
-        self.assertEqual(post("new-token").json(), {"pending": False})
+    def test_replay_restart_and_login(self):
+        self.assertEqual(post().json(), {"pending": False})
         self.assertEqual(self.client.get("/api/install/status").json(), {"pending": False})
-        self.assertEqual(post("new-token").status_code, 409)
-        self.assertEqual(self.issue(), "complete\n")
-        with self.assertRaises(CommandError):
-            self.issue(rotate=True)
+        self.assertEqual(post().status_code, 409)
         self.assertEqual(self.client.post("/api/login", {"email": EMAIL, "password": PASSWORD},
                                          content_type="application/json").status_code, 200)
         get_user_model().objects.update(is_active=False)
@@ -150,25 +119,10 @@ class InstallationTests(TransactionTestCase):
         self.assertCountEqual(results, [200, 409])
         state = Installation.objects.get()
         self.assertEqual(state.status, "complete")
-        self.assertEqual(state.token_digest, "")
-        self.assertIsNone(state.expires_at)
         self.assertEqual(get_user_model().objects.get().pk, state.admin_id)
         self.assertEqual(Workspace.objects.get().pk, state.workspace_id)
         self.assertEqual(WorkspaceMembership.objects.get().role, "owner")
         self.assertEqual(WorkspaceGroup.objects.get().kind, "all_members")
-
-    def test_rotation_with_submission(self):
-        def rotate():
-            try:
-                return issue_token(digest("next"), rotate=True)
-            except CommandError:
-                return "closed"
-
-        results = race(lambda: post().status_code, rotate)
-        self.assertIn(results, ([200, "closed"], [400, "issued"]))
-        if results[0] == 400:
-            self.assertEqual(post("next").status_code, 200)
-        self.assertEqual(get_user_model().objects.count(), 1)
 
     def test_every_stage_rolls_back(self):
         entities = (get_user_model(), Workspace, WorkspaceMembership, WorkspaceGroup)
@@ -184,7 +138,7 @@ class InstallationTests(TransactionTestCase):
                 self.assertEqual(post().status_code, 503)
                 for entity in entities:
                     self.assertFalse(entity.objects.exists())
-                self.assertEqual(Installation.objects.get().token_digest, digest(TOKEN))
+                self.assertEqual(Installation.objects.get().status, "pending")
         self.assertEqual(post().status_code, 200)
 
 
@@ -202,7 +156,7 @@ class InstallationMigrationTests(TransactionTestCase):
 
     def test_existing_or_unverified_database_never_opens(self):
         previous = [("app_core", "0085_canonical_text_index")]
-        target = [("app_core", "0086_installation")]
+        target = [("app_core", "0087_remove_installation_token")]
         with isolated_migration_database(previous) as db:
             alias = db.alias
             MigrationExecutor(db).migrate(target)

@@ -114,7 +114,7 @@ fn fresh(env: &Path) -> Result<()> {
     )
 }
 
-fn configuration(info: &Value, rotate: bool) -> Result<String> {
+fn configuration(info: &Value) -> Result<String> {
     let dir = std::env::current_dir()?;
     host::protected(&dir, Some(0o700))?;
     let env = dir.join(".env");
@@ -129,7 +129,6 @@ fn configuration(info: &Value, rotate: bool) -> Result<String> {
     }
     let record = Path::new(RECORD);
     if !record.try_exists()? {
-        require(!rotate, "rotation requires an existing instance")?;
         fresh(&env)?;
         host::mkdir(Path::new(STATE), 0o700)?;
         let secrets = generate(&fs::read_to_string(".env.example")?)?;
@@ -147,7 +146,6 @@ fn configuration(info: &Value, rotate: bool) -> Result<String> {
         .as_str()
         .ok_or("missing original configuration")?;
     if !env.try_exists()? {
-        require(!rotate, "missing deployment configuration")?;
         fresh(&env)?;
     }
     host::publish(&env, contents.as_bytes(), 0o600)?;
@@ -189,9 +187,9 @@ fn volume_snapshot(id: &str, root: &str, probe: bool) -> Result<Vec<u8>> {
             expected == Path::new(mount) && fs::canonicalize(mount)? == expected,
             "unexpected Docker volume path",
         )?;
-        let inode = run("stat", &["-c", "%d:%i", mount], None)?;
+        let inode = run("stat", &["-c", "%d:%i", mount])?;
         require(
-            inode.split(':').next() == Some(run("stat", &["-c", "%d", root], None)?.as_str()),
+            inode.split(':').next() == Some(run("stat", &["-c", "%d", root])?.as_str()),
             "volume on another device",
         )?;
         if probe && name.ends_with("_workspace-directory") {
@@ -259,8 +257,8 @@ fn pull() -> Result<String> {
         .to_owned())
 }
 
-pub fn prepare(info: &Value, rotate: bool) -> Result<()> {
-    let id = configuration(info, rotate)?;
+pub fn prepare(info: &Value) -> Result<()> {
+    let id = configuration(info)?;
     let root = info["DockerRootDir"].as_str().ok_or("missing data root")?;
     let record = Path::new(VOLUMES);
     let before = volume_snapshot(&id, root, false)?;
@@ -270,8 +268,6 @@ pub fn prepare(info: &Value, rotate: bool) -> Result<()> {
             fs::read(record)? == before,
             "volume identity changed, restore the matching instance",
         )?;
-    } else {
-        require(!rotate, "no initialized volumes")?;
     }
     for cid in project_containers()?.lines() {
         let path = docker(&[
@@ -284,9 +280,6 @@ pub fn prepare(info: &Value, rotate: bool) -> Result<()> {
             Path::new(&path) == std::env::current_dir()?,
             "container belongs to another deployment",
         )?;
-    }
-    if rotate {
-        return host::verify(info);
     }
     require(
         !Path::new("/etc/centaeris/started").try_exists()? || record.try_exists()?,

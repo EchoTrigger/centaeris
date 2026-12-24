@@ -1,7 +1,7 @@
 use super::*;
 
 fn space(root: &str) -> Result<()> {
-    let value = run("df", &["-B1", "--output=avail", root], None)?;
+    let value = run("df", &["-B1", "--output=avail", root])?;
     let free = value
         .lines()
         .last()
@@ -46,14 +46,14 @@ fn check_project(id: &str, root: &str, receipt: &str) -> Result<()> {
         Path::new(&upper).starts_with(Path::new(root).join("overlay2")),
         "unexpected Docker upper directory",
     )?;
-    let stat = run("xfs_io", &["-r", "-c", "stat", &upper], None)?;
+    let stat = run("xfs_io", &["-r", "-c", "stat", &upper])?;
     let project = stat
         .lines()
         .find_map(|line| line.trim().strip_prefix("fsxattr.projid = "))
         .ok_or("missing XFS project ID")?
         .parse::<u32>()?;
-    let mount = run("findmnt", &["-nr", "-o", "TARGET", "-T", &upper], None)?;
-    let report = run("xfs_quota", &["-x", "-c", "report -p -b -n", &mount], None)?;
+    let mount = run("findmnt", &["-nr", "-o", "TARGET", "-T", &upper])?;
+    let report = run("xfs_quota", &["-x", "-c", "report -p -b -n", &mount])?;
     check_boundary(receipt, project, &report)
 }
 
@@ -157,7 +157,6 @@ pub fn reflink(mount: &str) -> Result<()> {
                 source.to_str().ok_or("bad volume path")?,
                 target.to_str().ok_or("bad volume path")?,
             ],
-            None,
         )?;
         require(
             fs::read(&target)? == fs::read(&source)?,

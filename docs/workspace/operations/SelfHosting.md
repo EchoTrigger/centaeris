@@ -6,6 +6,10 @@ A release needs separate clean-host acceptance before it appears in the README.
 
 **当前仅供候选验收。** 首个验证目标为 Debian 13 amd64 专机，尚未开放正式下载。Ubuntu CI 通过不能替代 Debian 真机验收。默认仅支持在可信本机浏览器或通过 SSH 转发使用 HTTP，无需域名和证书。
 
+Until setup is complete, anyone who can access the installation page can create the first administrator. Use a dedicated host. Restrict local access and SSH forwarding to the installer until the administrator signs in.
+
+首次设置完成前，能访问安装页面的人都可以创建首位管理员。请使用专用宿主机，在管理员登录前仅允许安装人员访问本机和 SSH 转发端口。
+
 ## Before downloading · 宿主准备
 
 - Use a clean Debian 13 amd64 machine with systemd, util-linux, coreutils, xfsprogs, Docker Engine 28 or later and the Docker Compose plugin. Use the local system daemon, its standard socket and an explicit protected `/run/docker` exec-root. Reserve loopback port 6767. Do not reuse an existing Centaeris deployment.
@@ -53,7 +57,7 @@ docker compose ps --all
 
 `doctor` reads host configuration. Review the plan shown by `init` before consenting. It writes a protected .env, records instance identity in /etc/centaeris, pulls by digest and runs bounded quota and reflink probes. It installs HostSupervisor, a static execution helper, a systemd unit and a private runtime directory rule. It prepares the database, migrations, indexes and a versioned bucket with an independent service identity. No administrator password is needed at the command line.
 
-`doctor` 只读检查宿主。确认 `init` 的操作清单后，它会生成配置和独立密钥、验证配额、安装原生宿主组件并准备数据层。安装令牌只在私密终端显示一次，30 分钟有效。不要把它写入地址、命令行、截图或日志。短任务 api-init、workspace-general 和 document-processor 应成功退出，常驻服务应运行。安装页可用时，业务仍处于关闭状态。
+`doctor` 只读检查宿主。确认 `init` 的操作清单后，它会生成配置和独立密钥、验证配额、安装原生宿主组件并准备数据层。短任务 api-init、workspace-general 和 document-processor 应成功退出，常驻服务应运行。安装页可用时，业务仍处于关闭状态。
 
 ## First login · Web 首登
 
@@ -63,15 +67,15 @@ Open http://localhost:6767 in a trusted browser. For a remote server, run this o
 ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:6767:127.0.0.1:6767 user@server
 ~~~
 
-Use the one-time token, administrator email and password on the installation page. Sign in after creation. Configure a model in Settings, upload a PDF, open a cited passage and run a sandbox task. Never expose the plain HTTP endpoint to the LAN. Keep DEBUG off. SSO and email password reset are disabled for this local path.
+Enter the administrator email and password, then confirm the password. Sign in after creation. Configure a model in Settings, upload a PDF, open a cited passage and run a sandbox task. Never expose the plain HTTP endpoint to the LAN. Keep DEBUG off. SSO and email password reset are disabled for this local path.
 
-在浏览器打开上述 localhost 地址。远程服务器先在浏览器所在电脑建立 SSH 转发。输入一次性令牌、管理员邮箱和密码，创建管理员及默认工作区，再登录并配置模型。不要在公网或局域网开放明文端口。检查 PDF 引用对应的文件、页码和高亮，运行一次隔离任务，重启后复查数据及权限。
+在浏览器打开上述 localhost 地址。远程服务器先在浏览器所在电脑建立 SSH 转发。填写管理员邮箱、密码和确认密码，创建管理员及默认工作区，再登录并配置模型。不要在公网或局域网开放明文端口。检查 PDF 引用对应的文件、页码和高亮，运行一次隔离任务，重启后复查数据及权限。
 
 ## Recovery · 恢复
 
-- Retry interrupted setup from the same directory with the original bundle, daemon, volumes and secrets. If the pending token has expired or was lost, run `./centaeris init --rotate` in the private terminal. It invalidates the previous token. Once installation commits, the installer cannot reset an account. If the browser lost the response, reload and sign in.
+- Retry interrupted setup from the same directory with the original bundle, daemon, volumes and secrets. Once installation commits, the installer cannot reset an account. If the browser lost the response, reload and sign in.
 - Retain the original .env, protected host configuration and instance records. Back up PostgreSQL, the exact object versions, application volumes and keys together. Use `docker compose up -d` for subsequent starts. Never use `down --volumes` as recovery. For conflicting state, stop and restore a matching set. There is no upgrade or existing-instance adoption path in this installer.
 
-失败后在同一目录使用原包重试。仅待安装实例能通过 `./centaeris init --rotate` 补发令牌。安装成功后入口关闭，日常启动不需要原管理员密码。配置、卷或数据库身份冲突时，停止并成组恢复。禁止删卷重试。
+失败后在同一目录使用原包重试。安装成功后入口关闭，日常启动不需要原管理员密码。配置、卷或数据库身份冲突时，停止并成组恢复。禁止删卷重试。
 
 The bundled RustFS CLI v0.1.40 is distributed with its Apache and MIT notices under host/. See [RustFS CLI](https://github.com/rustfs/cli/releases/tag/v0.1.40) and the corresponding source archive for licensing details.

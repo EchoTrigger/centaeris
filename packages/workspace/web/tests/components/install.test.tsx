@@ -51,7 +51,8 @@ function open(path: string) {
 async function fill(confirmation = "Example password for tests") {
   const button = await screen.findByRole("button", { name: "Create administrator and workspace" });
   const fields = Array.from(document.querySelectorAll("form input"));
-  for (const [i, value] of ["setup-code", "name@example.test", "Example password for tests", confirmation].entries()) {
+  expect(fields.map(input => input.getAttribute("name"))).toEqual(["email", "password", "confirmation"]);
+  for (const [i, value] of ["name@example.test", "Example password for tests", confirmation].entries()) {
     fireEvent.change(fields[i], { target: { value } });
   }
   fireEvent.click(button);
@@ -69,7 +70,7 @@ test("pending root opens setup and submits only the expected fields with CSRF be
   expect(posts).toHaveLength(1);
   expect(posts[0]).toMatchObject({ method: "POST", cache: "no-store", redirect: "error", mode: "same-origin" });
   expect(new Headers(posts[0].headers).get("X-CSRFToken")).toBe("csrf");
-  expect(JSON.parse(String(posts[0].body))).toEqual({ email: "name@example.test", token: "setup-code", password: "Example password for tests" });
+  expect(JSON.parse(String(posts[0].body))).toEqual({ email: "name@example.test", password: "Example password for tests" });
   expect(window.location.search).toBe("");
 });
 
@@ -78,10 +79,10 @@ test("pending login validates confirmation and clears secrets without echoing th
   await fill("different");
   expect(posts).toHaveLength(0);
   expect((await screen.findByRole("alert")).textContent).toMatch(/do not match/);
-  submit.mockImplementationOnce(() => Response.json({ error: "setup-code" }, { status: 400 }));
+  submit.mockImplementationOnce(() => Response.json({ error: "private-error" }, { status: 400 }));
   const fields = await fill();
-  expect((await screen.findByRole("alert")).textContent).toMatch(/Check the token/);
-  expect(document.body.textContent).not.toContain("setup-code");
+  expect((await screen.findByRole("alert")).textContent).toMatch(/Check the email/);
+  expect(document.body.textContent).not.toContain("private-error");
   expect(fields.every(input => input.value === "")).toBe(true);
   expect(window.location.pathname).toBe("/install");
 });

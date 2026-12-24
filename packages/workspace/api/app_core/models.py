@@ -3093,9 +3093,6 @@ class Installation(models.Model):
     status = models.CharField(max_length=10, default="blocked")
     admin_id = models.PositiveBigIntegerField(null=True)
     workspace_id = models.CharField(max_length=64, blank=True)
-    token_digest = models.CharField(max_length=64, blank=True)
-    expires_at = models.DateTimeField(null=True)
-    generation = models.PositiveBigIntegerField(default=0)
     window_start = models.DateTimeField(null=True)
     attempts = models.PositiveSmallIntegerField(default=0)
 

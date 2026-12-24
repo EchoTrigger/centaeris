@@ -45,7 +45,7 @@ scp -o StrictHostKeyChecking=yes "$bundle" SHA256SUMS ecs-centaeris:/root/centae
 ## 2. 在验收主机安装
 
 通过 `ssh -t ecs-centaeris` 在私密的 root Bash 会话中操作。不要录屏、开启
-shell 跟踪或把安装令牌写入命令。以下步骤仅供首次安装。
+shell 跟踪。以下步骤仅供首次安装。
 
 ```bash
 set -euo pipefail
@@ -92,7 +92,7 @@ docker compose --profile '*' config --images | sort -u
 ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:6767:127.0.0.1:6767 ecs-centaeris
 ```
 
-打开 http://localhost:6767 ，验证首登前业务被拒绝。使用一次性令牌创建管理员
+打开 http://localhost:6767 ，验证首登前业务被拒绝。填写邮箱、密码并确认密码，创建管理员
 及默认工作区，确认重放失败。登录并配置模型，上传 PDF，核对回答中的引用可打开
 原文件、页码和高亮。运行真实沙箱任务，验证跨用户访问被拒绝和任务清理。
 经授权重启服务和宿主后复核账号、配置、模型凭据可用性、文件、引用和任务状态。

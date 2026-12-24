@@ -1,7 +1,5 @@
 """Database-authoritative first installation and automation checks."""
 
-import hashlib
-import secrets
 from datetime import timedelta
 
 from django.contrib.auth import get_user_model
@@ -21,14 +19,10 @@ def installation_state(*, lock=False):
         state = rows.get(pk=1)
     except Installation.DoesNotExist as error:
         raise CommandError("Missing database installation state") from error
-    cleared = not state.token_digest and state.expires_at is None
-    if state.status == "complete" and state.admin_id and state.workspace_id and cleared:
+    if state.status == "complete" and state.admin_id and state.workspace_id:
         return state
     if state.status == "pending" and state.admin_id is None and not state.workspace_id:
-        if state.generation == 0 and cleared:
-            return state
-        if state.generation and len(state.token_digest) == 64 and state.expires_at is not None:
-            return state
+        return state
     raise CommandError("Unverified database installation state")
 
 
@@ -79,31 +73,9 @@ def bootstrap(state, email, password):
     state.status = "complete"
     state.admin_id = user.pk
     state.workspace_id = workspace.pk
-    state.token_digest = ""
-    state.expires_at = state.window_start = None
-    state.attempts = 0
-    state.save()
-
-
-@transaction.atomic
-def issue_token(digest, *, rotate):
-    state = installation_state(lock=True)
-    if state.status == "complete":
-        if rotate:
-            raise CommandError("Installation is complete")
-        return "complete"
-    check_empty()
-    if state.generation and not rotate:
-        return "pending"
-    if secrets.compare_digest(digest, state.token_digest):
-        raise CommandError("A replacement token must be new")
-    state.token_digest = digest
-    state.generation += 1
-    state.expires_at = timezone.now() + timedelta(minutes=30)
-    state.attempts = 0
     state.window_start = None
+    state.attempts = 0
     state.save()
-    return "issued"
 
 
 @transaction.atomic
@@ -120,10 +92,6 @@ def submit(payload):
         return 429, {"error": "installation_rate_limited"}
     state.attempts += 1
     state.save(update_fields=["attempts", "window_start"])
-    digest = hashlib.sha256(payload.token.encode()).hexdigest()
-    if (not state.generation or not state.expires_at or now >= state.expires_at
-            or not secrets.compare_digest(digest, state.token_digest)):
-        return 400, {"error": "installation_invalid"}
     try:
         with transaction.atomic():
             bootstrap(state, payload.email, payload.password)

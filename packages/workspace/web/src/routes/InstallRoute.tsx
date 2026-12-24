@@ -44,7 +44,7 @@ export default function InstallRoute() {
     setError("");
     try {
       const result = await apiJson<Status>("/api/install", {
-        ...jsonOptions("POST", { token: fields.get("token"), email: fields.get("email"), password }),
+        ...jsonOptions("POST", { email: fields.get("email"), password }),
         cache: "no-store", redirect: "error", mode: "same-origin",
       });
       if (result?.pending !== false) throw new Error("installation_response_invalid");
@@ -63,11 +63,6 @@ export default function InstallRoute() {
   return <main className="login">
     <form className="loginForm" onSubmit={submit} method="post" autoComplete="off">
       <LoginBrand heading={t("install.heading")} description="Centaeris Workspace" />
-      <label className="field">
-        <span>{t("install.token")}</span>
-        <input type="password" name="token" maxLength={256} autoComplete="off" required disabled={busy} aria-describedby="token-help" />
-        <small id="token-help">{t("install.tokenHelp")}</small>
-      </label>
       <label className="field">
         <span>{t("install.email")}</span>
         <input type="email" name="email" maxLength={150} autoComplete="username" required disabled={busy} />

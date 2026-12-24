@@ -1,6 +1,5 @@
 """Exercise the staged images on a disposable CI project before any registry upload."""
 import base64
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -36,9 +35,9 @@ def smoke(folder):
     (folder / ".env").write_text("".join(f"{k}={v}\n" for k, v in variables.items()))
     project = "test-install-" + secrets.token_hex(12)
 
-    def compose(*args, stdin=None):
+    def compose(*args):
         return subprocess.check_output(["docker", "compose", "-p", project, *args], cwd=folder,
-                                       input=stdin, text=True, timeout=360).strip()
+                                       text=True, timeout=360).strip()
 
     cookies = str(folder / "cookies")
     origin = "http://localhost:6767"
@@ -61,22 +60,16 @@ def smoke(folder):
             compose("run", "--rm", "-T", "--no-deps", "artifact-init")
         compose("up", "-d", "--wait", "api", "web")
         assert request("install/status") == {"pending": True}
-        token = secrets.token_hex(32)
-        issue = ("run", "--rm", "-T", "--no-deps", "--entrypoint", "python", "api-init",
-                 "manage.py", "installation_token")
-        digest = hashlib.sha256(token.encode()).hexdigest() + "\n"
-        assert compose(*issue, stdin=digest) == "issued"
         account = {"email": "admin@example.test", "password": secrets.token_hex(24)}
         request("login", account, 403)
-        request("install", {**account, "token": "invalid"}, 400)
-        assert request("install", {**account, "token": token}) == {"pending": False}
-        request("install", {**account, "token": token}, 409)
+        request("install", {**account, "password": "short"}, 400)
+        assert request("install", account) == {"pending": False}
+        request("install", account, 409)
         request("login", account)
         compose("up", "-d", "--force-recreate", "--wait", "api-init", "api", "web")
-        assert compose(*issue, stdin=digest) == "complete"
         assert request("install/status") == {"pending": False}
         request("login", account)
-        print("Workspace installation, login, token replay rejection and recreation passed.")
+        print("Workspace installation, login, repeat installation rejection and recreation passed.")
     finally:
         compose("down", "--volumes")
 

@@ -22,7 +22,7 @@ Centaeris 是面向个人与团队的通用开源智能体平台。你可以从�
 
 在自己的服务器上运行 Web 工作台，为团队分配共享资料的访问权限。管理员在浏览器中配置模型，成员可在回答旁直接核对原文。
 
-准备服务器前请先[检查宿主要求](docs/workspace/operations/SelfHosting.md)。首个计划验收的平台是 Debian 13 amd64，仍待完成发行物端到端验证。宿主需要 XFS 项目配额、Docker 经典 `overlay2`、gVisor 和原生执行组件。指南说明如何使用安装令牌、创建管理员和首次登录。目前尚无通过验收的公开安装包。
+准备服务器前请先[检查宿主要求](docs/workspace/operations/SelfHosting.md)。首个计划验收的平台是 Debian 13 amd64，仍待完成发行物端到端验证。宿主需要 XFS 项目配额、Docker 经典 `overlay2`、gVisor 和原生执行组件。指南介绍如何创建管理员并首次登录。目前尚无通过验收的公开安装包。
 
 ### Windows TUI
 

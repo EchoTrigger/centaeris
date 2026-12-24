@@ -18,7 +18,7 @@ class Command(BaseCommand):
         state = installation_state(lock=True)
         if options["if_needed"] and state.status == "complete":
             return
-        if settings.INSTALL_MODE == "web" or state.generation:
+        if settings.INSTALL_MODE == "web":
             raise CommandError("Web installations cannot use automated bootstrap")
         email = required_bootstrap_value("BOOTSTRAP_SUPERADMIN_EMAIL")
         password = required_bootstrap_value("BOOTSTRAP_SUPERADMIN_PASSWORD")

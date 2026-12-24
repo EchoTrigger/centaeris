@@ -38,8 +38,8 @@ original documents.
 [Check the host requirements](docs/workspace/operations/SelfHosting.md) before
 preparing a machine. Debian 13 on amd64 is the first target awaiting full
 release testing. Workspace requires XFS project quotas, classic Docker
-`overlay2`, gVisor and native host components. The guide covers the installation
-token, administrator setup and first sign-in. No verified public installer is
+`overlay2`, gVisor and native host components. The guide covers
+administrator setup and first sign-in. No verified public installer is
 available yet.
 
 ### Windows TUI
