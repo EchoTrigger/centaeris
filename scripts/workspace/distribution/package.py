@@ -24,6 +24,21 @@ def sha(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
+def daemon_reference(ref):
+    """Make Docker's implicit local tag explicit for Skopeo's docker-daemon transport."""
+    if "@" in ref or ":" in ref.rsplit("/", 1)[-1]:
+        return ref
+    return ref + ":latest"
+
+
+def export_oci(ref, archive):
+    host = os.environ.get("DOCKER_HOST")
+    options = ["--src-daemon-host", host] if host else []
+    target = "oci-archive:" + str(archive)
+    run("skopeo", "copy", *options, "--format", "oci", "docker-daemon:" + ref, target)
+    return hashlib.sha256(subprocess.check_output(["skopeo", "inspect", "--raw", target])).hexdigest()
+
+
 def extract(image, path, dest):
     container = run("docker", "create", image)
     try:
@@ -49,17 +64,14 @@ def package():
     ASSETS.mkdir(parents=True)
     OCI.mkdir()
     for role in ROLES:
-        ref = services[role]["image"]
+        ref = daemon_reference(services[role]["image"])
         image = json.loads(run("docker", "image", "inspect", ref))[0]
         labels = image["Config"]["Labels"]
         if (image["Architecture"] != "amd64" or image["Os"] != "linux"
                 or labels["org.opencontainers.image.revision"] != revision
                 or labels["org.opencontainers.image.licenses"] != "AGPL-3.0-only"):
             raise ValueError(f"{role}: unexpected build")
-        archive = OCI / f"{role}.tar"
-        run("skopeo", "copy", "--format", "oci", "docker-daemon:" + ref, "oci-archive:" + str(archive))
-        digest = hashlib.sha256(subprocess.check_output(["skopeo", "inspect", "--raw",
-                                                          "oci-archive:" + str(archive)])).hexdigest()
+        digest = export_oci(ref, OCI / f"{role}.tar")
         images[role] = f"ghcr.io/{os.environ['GITHUB_REPOSITORY'].lower()}-{role}@sha256:{digest}"
     config = write(BUNDLE, images, revision)
     host = BUNDLE / "host"

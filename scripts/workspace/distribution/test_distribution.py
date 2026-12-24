@@ -5,13 +5,46 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from compose import ROOT, ROLES, generate, source, write
+from package import daemon_reference, export_oci
+
+
+class DaemonReferenceTests(unittest.TestCase):
+    def test_export_uses_the_selected_docker_daemon(self):
+        for host in ("", "unix:///run/builder/docker.sock"):
+            with self.subTest(host=host), patch.dict(os.environ, DOCKER_HOST=host), \
+                    patch("package.run") as copy, patch("package.subprocess.check_output", return_value=b"{}"):
+                export_oci(daemon_reference("runtime"), Path("runtime.tar"))
+                options = ["--src-daemon-host", host] if host else []
+                copy.assert_called_once_with("skopeo", "copy", *options, "--format", "oci",
+                                             "docker-daemon:runtime:latest", "oci-archive:runtime.tar")
+
+    def test_only_unqualified_names_get_the_docker_default_tag(self):
+        digest = "sha256:" + "a" * 64
+        for ref, expected in (
+            ("centaeris-workspace-runtime", "centaeris-workspace-runtime:latest"),
+            ("localhost:5000/team/api", "localhost:5000/team/api:latest"),
+            ("team/web:preview", "team/web:preview"),
+            ("team/web@" + digest, "team/web@" + digest),
+        ):
+            with self.subTest(ref=ref):
+                self.assertEqual(daemon_reference(ref), expected)
 
 
 class DistributionTests(unittest.TestCase):
     images = {name: f"ghcr.io/example/{name}@sha256:{i:064x}" for i, name in enumerate(ROLES)}
     revision = "a" * 40
+
+    def test_all_six_local_build_references_are_explicit(self):
+        services = source()["services"]
+        refs = {name: daemon_reference(services[name]["image"]) for name in ROLES}
+        self.assertEqual(len(refs), 6)
+        for name, ref in refs.items():
+            original = services[name]["image"]
+            self.assertIn(":", ref.rsplit("/", 1)[-1])
+            self.assertIn(ref, (original, original + ":latest"))
 
     def test_reject_floating_or_incomplete_images(self):
         for bad in ({}, {**self.images, "api": "api:latest"}):
