@@ -1,53 +1,80 @@
 # Self-hosted Workspace · 自托管工作台
 
-**Candidate validation only.** No supported public Workspace download is available yet.
-The first target is a dedicated Debian 13 amd64 host. Ubuntu CI checks the source build.
-A release needs separate clean-host acceptance before it appears in the README.
+Install Workspace on a dedicated Debian 13 amd64 host. Use a local browser or SSH forwarding. You need no domain, certificate, source checkout or compiler.
 
-**当前仅供候选验收。** 首个验证目标为 Debian 13 amd64 专机，尚未开放正式下载。Ubuntu CI 通过不能替代 Debian 真机验收。默认仅支持在可信本机浏览器或通过 SSH 转发使用 HTTP，无需域名和证书。
+在 Debian 13 amd64 专机上安装 Workspace，通过本机浏览器或 SSH 转发访问。无需域名、证书、源码仓库或编译工具。
 
-Until setup is complete, anyone who can access the installation page can create the first administrator. Use a dedicated host. Restrict local access and SSH forwarding to the installer until the administrator signs in.
+**Restrict access before starting.** Anyone who can reach the installation page can create the first administrator. Until the administrator signs in, allow only the installer to access the host and forwarded port. Never expose this HTTP service to the LAN or the internet.
 
-首次设置完成前，能访问安装页面的人都可以创建首位管理员。请使用专用宿主机，在管理员登录前仅允许安装人员访问本机和 SSH 转发端口。
+**启动前请限制访问。** 能访问安装页面的人都可以创建首位管理员。首次登录前，仅允许安装人员访问宿主机和转发端口。请勿向局域网或公网开放这个 HTTP 服务。
 
 ## Before downloading · 宿主准备
 
-- Use a clean Debian 13 amd64 machine with systemd, util-linux, coreutils, xfsprogs, Docker Engine 28 or later and the Docker Compose plugin. Use the local system daemon, its standard socket and an explicit protected `/run/docker` exec-root. Reserve loopback port 6767. Do not reuse an existing Centaeris deployment.
-- The actual Docker data root must be on XFS with ftype=1, reflink=1 and enforced project quotas (pquota). Use the classic overlay2 driver. [Newer Docker installations can default to the containerd image store](https://docs.docker.com/engine/storage/containerd/). Seeing overlayfs fails this contract. Use a properly provisioned host. The installer never formats a disk, moves Docker state or changes daemon settings.
-- Enable cgroup v2, CPU and memory PSI. Register a complete [gVisor release](https://gvisor.dev/docs/user_guide/install/) in a root-protected directory with runsc, its shim and gvisor-bin companions. Use an absolute runtime path, `--overlay2=none` exactly once and `--in-sandbox-cgroup=v2`. CI exercises systrap. See [the storage and runtime contract](Deployment.md).
-- Plan for the PostgreSQL database, Redis broker, versioned RustFS objects, documents, images and concurrent workspaces. The default sandbox budgets are 4 GiB RAM, two CPUs and 4 GiB writable space per sandbox. The 12 GiB global memory budget is not a host sizing recommendation.
-- Use a trusted workstation with Cosign, jq and SHA-256 utilities for package verification. The host needs network access to the pinned registries and your selected model provider. No checkout or language build toolchain is needed.
+| Check / 检查项 | Requirements / 要求 |
+| --- | --- |
+| Host / 宿主 | Clean Debian 13 amd64 / 全新专机，systemd、util-linux、coreutils、xfsprogs |
+| Docker | Docker Engine 28+ and Compose plugin / Compose 插件，classic `overlay2`，`/run/docker.sock`，protected exec-root / 受保护的 `/run/docker` |
+| Docker data root / Docker 数据目录 | XFS，`ftype=1`，`reflink=1`，enforced project quotas / 强制执行项目配额 `pquota` |
+| Kernel / 内核 | cgroup v2，CPU and memory PSI / CPU 与内存 PSI |
+| [gVisor](https://gvisor.dev/docs/user_guide/install/) | `runsc`，`containerd-shim-runsc-v1`，`gvisor-bin/`，`--overlay2=none`，`--in-sandbox-cgroup=v2` |
+| Network / 网络 | Free loopback port / 本机回环端口 `6767` 可用。Access to image registries and the model provider / 可访问镜像仓库与模型服务 |
 
-宿主必须预先具备 systemd、Docker Compose 插件、classic overlay2、XFS 项目配额强制执行和 reflink、完整注册的 runsc、cgroup v2 及 CPU 和内存 PSI。安装器拒绝不合格存储与陌生实例。请为数据库、版本化对象、资料和任务同时预留空间。请勿在生产主机试装。
+Use the local system Docker daemon with an explicit exec-root. Check the actual storage driver. The [containerd image store](https://docs.docker.com/engine/storage/containerd/) reports `overlayfs`, which fails the storage check. Register the absolute path to `runsc`, include `--overlay2=none` exactly once and keep the complete runtime under root protection. The installer never formats disks, moves Docker data, edits daemon settings or adopts another deployment.
 
-## Verify one version · 核验版本
+使用本机系统级 Docker，显式设置 exec-root。确认实际存储驱动为经典 `overlay2`。若显示 `overlayfs`，宿主检查将失败。用绝对路径注册 `runsc`，仅指定一次 `--overlay2=none`，确保只有 root 能修改整套运行时。安装器不会格式化磁盘、迁移 Docker 数据、修改守护进程配置或接管已有部署。
 
-For a staged branch or main build, follow [candidate acceptance](Candidate.md) in the selected revision. 分支候选请按对应提交中的 `docs/workspace/operations/Candidate.md` 验签并准备 GHCR 只读访问。
+Allow space for PostgreSQL, Redis, versioned RustFS objects, documents, images and concurrent tasks. Each sandbox defaults to 4 GiB RAM, two CPUs and 4 GiB of writable storage. Allow additional host memory beyond the 12 GiB global budget.
 
-After promotion, obtain the archive, `release.json`, `release.sigstore.json` and `centaeris-source.zip` from the same product release. Copy the approved version and full commit from its release notes independently. The following commands apply to a main build only.
+为 PostgreSQL、Redis、RustFS 对象及历史版本、文档、镜像和并发任务预留空间。每个沙箱默认分配 4 GiB 内存、两个 CPU 和 4 GiB 可写空间。除全局 12 GiB 内存预算外，还需为宿主系统预留内存。
 
-以下命令仅适用于已获准发布、镜像可取的主线版本。在可信电脑上设置预期的产品标签和完整提交，先验签，再验证包与对应源码。不要执行未验证的安装程序。
+## Verify the package · 获取并验证安装包
+
+**Actions candidates / Actions 候选包** — Follow [candidate acceptance / 候选验收](Candidate.md) for the exact commit, including verification, registry access and installation. Then continue at [Open Workspace / 访问工作台](#open-workspace--访问工作台). 候选包请按对应提交的验收指南完成验签、镜像授权和安装，然后直接访问工作台。
+
+**Published versions / 已发布版本** — Use the following steps only when the Workspace release is available. On a trusted workstation, save all four files from the same GitHub Release in a new directory. Copy the product tag (`VERSION`) and full source commit (`REVISION`) from the release notes independently of the manifest.
+
+仅在 Workspace 版本发布后使用以下步骤。在可信工作站新建目录，下载同一 GitHub Release 的四个文件。从发行说明获取完整产品标签和源码提交，分别设为 `VERSION` 和 `REVISION`。请勿从待验清单推断这两个值。
+
+- `centaeris-<VERSION>-linux-amd64.tar.gz`
+- `centaeris-source.zip`
+- `release.json`
+- `release.sigstore.json`
+
+Run in Bash with Cosign 3.1.5, jq and sha256sum. Stop if any check fails. 在下载目录用 Bash 执行，任一检查失败请停止。
 
 ~~~bash
-set -eu
-: "${VERSION:?Set the approved workspace-v product tag}"
-: "${REVISION:?Set the approved 40-character source SHA}"
+set -euo pipefail
+: "${VERSION:?Set the workspace-v product tag}"
+: "${REVISION:?Set the 40-character source SHA}"
+[[ $VERSION =~ ^workspace-v[0-9]+\.[0-9]+\.[0-9]+$ && $REVISION =~ ^[0-9a-f]{40}$ ]]
+bundle="centaeris-$VERSION-linux-amd64.tar.gz"
 cosign verify-blob --bundle release.sigstore.json \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com \
   --certificate-identity https://github.com/EchoTrigger/centaeris/.github/workflows/release-product.yml@refs/heads/main \
-  release.json
-jq -e --arg v "$VERSION" --arg r "$REVISION" \
-  '.version == $v and .revision == $r and .platform == "linux/amd64"' release.json
-jq -r '.sha256 | to_entries[] | "\(.value)  \(.key)"' release.json | sha256sum --check
+  --certificate-github-workflow-sha "$REVISION" release.json
+jq -e --arg v "$VERSION" --arg r "$REVISION" --arg b "$bundle" '
+  .repository == "EchoTrigger/centaeris" and .version == $v and
+  .revision == $r and .platform == "linux/amd64" and
+  (.sha256 | keys) == ([$b, "centaeris-source.zip"] | sort) and
+  all(.sha256[]; test("^[a-f0-9]{64}$"))' release.json
+jq -r '.sha256 | to_entries[] | "\(.value)  \(.key)"' release.json | sha256sum --check --strict
+sha256sum "$bundle" > SHA256SUMS
 ~~~
 
-Transfer the verified archive over a trusted channel. Recheck its digest at the destination. In a clean root shell, use a new protected directory and an unrecorded interactive terminal. Keep this directory for the lifetime of the instance.
+## Initialize and start · 初始化与启动
+
+Transfer the verified tarball and `SHA256SUMS` over a trusted channel to a new root-only directory on the host. In that directory, open a private, unrecorded root Bash session and set `VERSION` to the same tag. Keep the extracted directory for the lifetime of this instance.
+
+通过可信通道将已验证的安装压缩包和 `SHA256SUMS` 传至宿主机上仅 root 可访问的新目录。在该目录打开不录屏、不记录输入的 root Bash 会话，重新设置同一 `VERSION`。请长期保留解压后的实例目录。
 
 ~~~bash
-set -eu
+set -euo pipefail
 umask 077
+[[ $VERSION =~ ^workspace-v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+bundle="centaeris-$VERSION-linux-amd64.tar.gz"
+test "$(sha256sum "$bundle")" = "$(cat SHA256SUMS)"
 mkdir -m 0700 /opt/centaeris-workspace
-tar --no-same-owner --same-permissions -xzf "centaeris-$VERSION-linux-amd64.tar.gz" -C /opt/centaeris-workspace
+tar --no-same-owner --same-permissions -xzf "$bundle" -C /opt/centaeris-workspace
 cd /opt/centaeris-workspace/centaeris
 ./centaeris doctor
 ./centaeris init
@@ -55,27 +82,56 @@ docker compose up -d
 docker compose ps --all
 ~~~
 
-`doctor` reads host configuration. Review the plan shown by `init` before consenting. It writes a protected .env, records instance identity in /etc/centaeris, pulls by digest and runs bounded quota and reflink probes. It installs HostSupervisor, a static execution helper, a systemd unit and a private runtime directory rule. It prepares the database, migrations, indexes and a versioned bucket with an independent service identity. Before the first login, a one-off task probes the document image in the configured sandbox and verifies its registration in PostgreSQL. If this fails, check the document image, runsc and database, then rerun `./centaeris init` in the same directory.
+`doctor` runs read-only checks. Review the plan in `init` and type `yes` to proceed. It generates a protected `.env` and instance secrets, records identity in `/etc/centaeris`, pulls images by digest and tests quotas and reflinks. It installs HostSupervisor, the static execution helper, a systemd unit and a private runtime directory rule. It prepares the database, migrations, indexes and versioned bucket with a dedicated service identity. A one-off sandbox task probes the document processor and verifies its registration in PostgreSQL.
 
-`doctor` 只读检查宿主。确认 `init` 的操作清单后，它会生成配置和独立密钥、验证配额、安装原生宿主组件并准备数据层。首次登录前，一次性任务会在隔离环境中探测文档处理镜像，并核验写入 PostgreSQL 的处理规格。若失败，请检查文档镜像、runsc 和数据库后，在原目录重新运行 `./centaeris init`。短任务 api-init、workspace-general 和 document-processor 应成功退出，常驻服务应运行。安装页可用时，业务仍处于关闭状态。
+`doctor` 只读检查宿主。核对 `init` 的操作清单后，输入 `yes` 确认。安装器生成受保护的 `.env` 和独立密钥，在 `/etc/centaeris` 记录实例身份，按摘要拉取镜像并实测配额和 reflink。随后安装 HostSupervisor、静态执行组件、systemd 服务和私有运行目录规则，准备数据库、迁移、索引、启用版本控制的存储桶及独立服务身份。一次性任务在沙箱中探测文档处理器，并核验其在 PostgreSQL 中的注册结果。
 
-## First login · Web 首登
+Expect `api-init`, `workspace-general` and `document-processor` to exit successfully. Long-running services should stay up. 上述短任务应正常退出，常驻服务应保持运行。
 
-Open http://localhost:6767 in a trusted browser. For a remote server, run this on the browser machine after checking the SSH host identity. Keep the tunnel open.
+## Open Workspace · 访问工作台
+
+For a remote server, verify the SSH host fingerprint, replace `user@server` and run this on the browser machine. Keep the tunnel open.
+
+使用远程宿主时，核对 SSH 主机指纹，将 `user@server` 替换为实际登录地址。在浏览器所在电脑执行以下命令并保持隧道开启。
 
 ~~~sh
 ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:6767:127.0.0.1:6767 user@server
 ~~~
 
-Enter the administrator email and password, then confirm the password. Sign in after creation. Configure a model in Settings, upload a PDF, open a cited passage and run a sandbox task. Never expose the plain HTTP endpoint to the LAN. Keep DEBUG off. SSO and email password reset are disabled for this local path.
+Open [http://localhost:6767](http://localhost:6767) in a trusted browser. Keep DEBUG off. SSO and email password reset are disabled for this local setup.
 
-在浏览器打开上述 localhost 地址。远程服务器先在浏览器所在电脑建立 SSH 转发。填写管理员邮箱、密码和确认密码，创建管理员及默认工作区，再登录并配置模型。不要在公网或局域网开放明文端口。检查 PDF 引用对应的文件、页码和高亮，运行一次隔离任务，重启后复查数据及权限。
+在可信浏览器打开上述地址。保持 DEBUG 关闭。本地访问模式下，单点登录和邮件重置密码均已停用。
+
+## Create the administrator · 创建管理员
+
+Enter the administrator email, password and confirmation. Use at least 15 characters. Avoid common passwords, numbers alone and passwords similar to your email. Select **Create administrator and workspace**, then sign in. The setup page closes once the transaction succeeds.
+
+填写管理员邮箱、密码和确认密码。密码至少 15 个字符，不能为纯数字、常见密码或与邮箱过于相似。点击“创建管理员和工作区”，随后登录。完成初始化后，安装入口自动关闭。
+
+## Connect a model · 配置模型
+
+In Settings, select or add a provider, enter its credentials and save. Select an available model in a new chat.
+
+在设置中选择或添加供应商，填写凭据并保存。新建对话，选择可用模型。
+
+## Try a PDF · 上传第一份资料
+
+Upload a PDF and ask a question about a specific passage. Open the citation in the answer to check the file, page and highlighted text. To test the sandbox, ask the agent to create a small text file and report its size.
+
+上传 PDF，针对其中一段内容提问。点击回答中的引用，核对文件、页码和高亮原文。还可以让智能体在沙箱中创建一个小文本文件并报告文件大小，验证隔离任务能否完成。
 
 ## Recovery · 恢复
 
-- Retry interrupted setup from the same directory with the original bundle, daemon, volumes and secrets. Once installation commits, the installer cannot reset an account. If the browser lost the response, reload and sign in.
-- Retain the original .env, protected host configuration and instance records. Back up PostgreSQL, the exact object versions, application volumes and keys together. Use `docker compose up -d` for subsequent starts. Never use `down --volumes` as recovery. For conflicting state, stop and restore a matching set. There is no upgrade or existing-instance adoption path in this installer.
+| Symptom / 情况 | Action / 操作 |
+| --- | --- |
+| `doctor` fails / 宿主检查失败 | Correct the reported prerequisite before retrying. 根据提示补齐宿主条件，再运行检查。 |
+| `init` stops / 初始化中断 | For processor errors, check the image, runsc and PostgreSQL. Retry `./centaeris init` from the original directory with the same bundle, daemon, volumes and secrets. 保留原包、Docker 实例、卷和密钥，在原目录重试。若文档处理器注册失败，检查文档镜像、runsc 和 PostgreSQL。 |
+| No response after creating the administrator / 创建后未收到响应 | Reload and sign in if setup completed. The installer cannot reset an account. 刷新页面，若已完成请直接登录。安装器不能重置账号。 |
+| Later starts / 日常启动 | Run `docker compose up -d` in the instance directory. 在实例目录启动，无需提供初始管理员密码。 |
+| Conflicting state / 实例状态冲突 | Stop and restore a matching backup. Never use `docker compose down --volumes` for recovery. 停止操作，成组恢复匹配的备份。禁止删卷重试。 |
 
-失败后在同一目录使用原包重试。安装成功后入口关闭，日常启动不需要原管理员密码。配置、卷或数据库身份冲突时，停止并成组恢复。禁止删卷重试。
+Back up `.env`, host configuration, instance records, keys, PostgreSQL, exact object versions and application volumes together. The installer supports fresh installations and retries only.
 
-The bundled RustFS CLI v0.1.40 is distributed with its Apache and MIT notices under host/. See [RustFS CLI](https://github.com/rustfs/cli/releases/tag/v0.1.40) and the corresponding source archive for licensing details.
+请将 `.env`、宿主配置、实例记录、密钥、PostgreSQL、对应版本的对象及应用卷一起备份。安装器仅支持全新安装和原实例重试。
+
+The [RustFS CLI v0.1.40](https://github.com/rustfs/cli/releases/tag/v0.1.40) ships with Apache and MIT notices under `host/`. 随包附带的 RustFS CLI 许可证位于 `host/`，详见对应源码包。

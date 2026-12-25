@@ -68,7 +68,10 @@ Publication verifies the signed manifest and promotes the original image
 bytes from GHCR by digest to the product tag without rebuilding. Before
 approved publication, arrange public read access for all six packages.
 Anonymous digest verification must succeed before release creation.
-The GitHub pre-release carries the
+The GitHub pre-release uses the title `Centaeris Workspace v<version>`.
+The [bilingual release notes](../../scripts/workspace/distribution/workspace-release.md)
+include the product tag and full source commit for installer verification.
+The release carries the
 `centaeris-<tag>-linux-amd64.tar.gz`, `centaeris-source.zip`, manifest and
 signature bundle. Verify anonymous pulls at the recorded digests and
 compare the public attachments

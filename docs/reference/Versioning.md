@@ -13,14 +13,14 @@ the other product's release history unchanged.
 
 | Product | Planned first tag | Candidate target |
 | --- | --- | --- |
-| Hosted Workspace | `workspace-v0.1.0` | Linux amd64 bundle and OCI images, with Debian 13 pending acceptance |
+| Hosted Workspace | `workspace-v0.1.0` | Debian 13 amd64 bundle and OCI images |
 | Windows TUI | `tui-v0.1.0` | Windows x64 standalone archive |
 
-These are planned identifiers. A **Preview** is an early product release
-for evaluation. Both workflows mark it as a GitHub **pre-release** and keep
-it out of the stable latest channel. Select the full product tag when
-installing a Preview. Source metadata and Actions candidates do not imply
-that public downloads exist.
+The first Workspace release uses the title `Centaeris Workspace v0.1.0`.
+The Windows setup guide calls its first release a Preview. Both workflows mark their initial
+GitHub releases as **pre-releases** and exclude them from the stable latest
+channel. Use the full product tag to identify a release. Source versions
+and Actions candidates do not imply that public downloads exist.
 
 The tag, release notes, packaged code, corresponding source and notices
 must identify the same reviewed revision. For Workspace, the signed

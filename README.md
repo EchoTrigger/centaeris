@@ -6,10 +6,12 @@
 
 English | [简体中文](README.zh-CN.md)
 
-Centaeris is an open-source agent platform for individuals and teams. Search across
-your documents, follow citations to the exact passages, and run skills in isolated
-Workspace environments. Connect your tools through MCP. The web workspace and
-Windows client share a Rust execution core.
+**A general-purpose open-source agent platform**
+
+Centaeris helps individuals and organizations search their documents, use tools
+and run skills. Ask questions across sources, follow citations to the original
+passages, connect tools through MCP and run tasks in isolated environments.
+The web workspace and Windows client share a Rust execution core.
 
 [Self-host Workspace](docs/workspace/operations/SelfHosting.md) ·
 [Windows TUI](docs/getting-started/Windows.md) ·
@@ -27,28 +29,23 @@ The screenshot and silent recording show the Web UI with sample data. The demo
 opens each citation in turn to compare the answer with the site survey and
 planting guide. It uses simulated API responses.
 
-## Choose a product
+## Self-host Workspace
 
-### Hosted Workspace
+Run Centaeris on your own server. Manage workspaces, connect models, upload
+documents and run agent tasks in your browser. Choose who can access shared
+documents.
 
-Run the web app on a server you control. Give team members access to shared
-materials, configure a model in the browser, and check answers against the
-original documents.
+The first deployment target is a dedicated Debian 13 amd64 server with XFS
+project quotas, Docker's classic `overlay2` storage driver and gVisor.
 
-[Check the host requirements](docs/workspace/operations/SelfHosting.md) before
-preparing a machine. Debian 13 on amd64 is the first target awaiting full
-release testing. Workspace requires XFS project quotas, classic Docker
-`overlay2`, gVisor and native host components. The guide covers
-administrator setup and first sign-in. No verified public installer is
-available yet.
+[Read the self-hosting guide](docs/workspace/operations/SelfHosting.md)
 
-### Windows TUI
+## Windows TUI
 
-Work in a local project with the interactive terminal client, or run it headless
-or through stdio RPC. The [Windows x64 guide](docs/getting-started/Windows.md)
-covers Git Bash, source builds and model selection. The planned
-`tui-v0.1.0` Preview has its own [release process](docs/development/ReleaseProcess.md).
-A download link will follow public release and verification.
+Use the interactive terminal client in a local project or integrate Centaeris
+with other tools through headless mode or stdio RPC.
+
+[Read the Windows setup guide](docs/getting-started/Windows.md)
 
 ## Development
 

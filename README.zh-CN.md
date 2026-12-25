@@ -6,7 +6,9 @@
 
 [English](README.md) | 简体中文
 
-Centaeris 是面向个人与团队的通用开源智能体平台。你可以从多份资料中查找答案，点击引用核对原文，通过 MCP 接入工具，并在 Workspace 的隔离环境中执行技能。Web 工作台和 Windows 本地客户端共用 Rust 执行核心。
+**通用开源智能体平台**
+
+Centaeris 为个人和组织提供知识检索、工具调用与技能执行能力。你可以跨文档提问，点击引用核对原文，通过 MCP 接入工具，并在隔离环境中执行任务。Web 工作台和 Windows 客户端共用 Rust 执行核心。
 
 [Workspace 自托管](docs/workspace/operations/SelfHosting.md) · [Windows TUI](docs/getting-started/Windows.md) · [文档](docs/README.md) · [架构](docs/workspace/architecture/Architecture.md) · [许可证](LICENSE) · [问题与建议](https://github.com/EchoTrigger/centaeris/issues)
 
@@ -16,17 +18,19 @@ Centaeris 是面向个人与团队的通用开源智能体平台。你可以从�
 
 截图与静音演示来自真实 Web 界面，使用合成数据和模拟 API 响应。演示依次打开两条引用，对照校园雨洪调研和植物配置手册中的原文。
 
-## 选择产品
+## Workspace 自托管
 
-### Hosted Workspace
+在自己的服务器上部署 Centaeris，通过浏览器管理工作区、接入模型、上传资料并执行智能体任务。你可以为成员分配共享资料的访问权限。
 
-在自己的服务器上运行 Web 工作台，为团队分配共享资料的访问权限。管理员在浏览器中配置模型，成员可在回答旁直接核对原文。
+首发部署目标为 Debian 13 amd64 专用服务器。宿主需要支持 XFS 项目配额、Docker 经典 `overlay2` 和 gVisor。
 
-准备服务器前请先[检查宿主要求](docs/workspace/operations/SelfHosting.md)。首个计划验收的平台是 Debian 13 amd64，仍待完成发行物端到端验证。宿主需要 XFS 项目配额、Docker 经典 `overlay2`、gVisor 和原生执行组件。指南介绍如何创建管理员并首次登录。目前尚无通过验收的公开安装包。
+[查看自托管指南](docs/workspace/operations/SelfHosting.md)
 
-### Windows TUI
+## Windows TUI
 
-在本地项目目录中使用交互终端，也可以通过无头模式或 stdio RPC 调用客户端。[Windows x64 指南](docs/getting-started/Windows.md)介绍 Git Bash、源码构建和模型选择。计划中的 `tui-v0.1.0` Preview [独立发行](docs/development/ReleaseProcess.md)，公开发布并核验后再提供下载入口。
+在本地项目中使用交互式终端完成开发任务，也可以通过无头模式或 stdio RPC 将 Centaeris 集成到其他工具。
+
+[查看 Windows 安装指南](docs/getting-started/Windows.md)
 
 ## 开发
 
