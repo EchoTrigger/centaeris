@@ -66,6 +66,11 @@ class EventScopeTests(unittest.TestCase):
                 pr = {"base": {"ref": "feat/api", "sha": self.parent}, "stack": stack}
                 self.assertEqual(self.selected("pull_request", pull_request=pr), set(PRODUCTS))
 
+    def test_incomplete_pr_events_run_all_products(self):
+        for event in ({}, {"pull_request": {}}, {"pull_request": {"base": {"ref": "main"}}}):
+            with self.subTest(event=event):
+                self.assertEqual(self.selected("pull_request", **event), set(PRODUCTS))
+
     def test_unlinked_child_runs_all_products(self):
         pr = {"base": {"ref": "feat/api", "sha": self.parent}}
         self.assertEqual(self.selected("pull_request", pull_request=pr), set(PRODUCTS))

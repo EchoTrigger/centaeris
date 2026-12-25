@@ -89,13 +89,14 @@ def changed_paths():
         return None
     event = json.loads(Path(event_path).read_text(encoding="utf-8"))
     if os.environ.get("GITHUB_EVENT_NAME") == "pull_request":
-        pr = event["pull_request"]
+        pr = event.get("pull_request") or {}
+        parent = pr.get("base") or {}
         stack = pr.get("stack")
         if stack is not None:
             # Include changes inherited from lower layers in this run's product gates.
             base = (stack.get("base") or {}).get("sha")
-        elif pr["base"]["ref"] == "main":
-            base = pr["base"]["sha"]
+        elif parent.get("ref") == "main":
+            base = parent.get("sha")
         else:
             # The opened event can arrive before the child is linked to its stack.
             return None
