@@ -74,16 +74,16 @@ test("pending root opens setup and submits only the expected fields with CSRF be
   expect(window.location.search).toBe("");
 });
 
-test("pending login validates confirmation and clears secrets without echoing the server error", async () => {
+test("pending login validates confirmation and retains input without echoing the server error", async () => {
   open("/login");
   await fill("different");
   expect(posts).toHaveLength(0);
   expect((await screen.findByRole("alert")).textContent).toMatch(/do not match/);
   submit.mockImplementationOnce(() => Response.json({ error: "private-error" }, { status: 400 }));
   const fields = await fill();
-  expect((await screen.findByRole("alert")).textContent).toMatch(/Check the email/);
+  expect((await screen.findByRole("alert")).textContent).toMatch(/Setup failed/);
   expect(document.body.textContent).not.toContain("private-error");
-  expect(fields.every(input => input.value === "")).toBe(true);
+  expect(fields.map(input => input.value)).toEqual(["name@example.test", "Example password for tests", "Example password for tests"]);
   expect(window.location.pathname).toBe("/install");
 });
 
@@ -114,4 +114,55 @@ test("a rate limited setup shows a retry message without logging in", async () =
   await fill();
   expect((await screen.findByRole("alert")).textContent).toMatch(/Too many attempts/);
   expect(window.location.pathname).toBe("/install");
+});
+
+test("password focus shows requirements and local failures stay beside their fields", async () => {
+  open("/install");
+  const password = await screen.findByLabelText("Password");
+  expect(screen.queryByText(/common password/)).toBeNull();
+  fireEvent.focus(password);
+  expect(screen.getByText(/common password/)).toBeTruthy();
+  fireEvent.change(password, { target: { value: "123" } });
+  fireEvent.click(screen.getByRole("button", { name: "Create administrator and workspace" }));
+  expect(posts).toHaveLength(0);
+  expect(screen.getAllByRole("alert").map(node => node.textContent)).toEqual([
+    "Enter a valid email address.", expect.stringMatching(/×At least 15 characters×Cannot contain only numbers/), expect.stringMatching(/do not match/),
+  ]);
+  expect(document.activeElement).toBe(screen.getByLabelText("Administrator email"));
+});
+
+test("Django errors are localized and focus the password without exposing unknown details", async () => {
+  open("/install");
+  submit.mockImplementationOnce(() => Response.json({
+    error: "installation_invalid", issues: ["password_too_similar", "password_too_common", "private-error"],
+  }, { status: 400 }));
+  const fields = await fill();
+  await screen.findByRole("alert");
+  expect(screen.getByText(/too similar/).textContent).toMatch(/^×/);
+  expect(screen.getByText(/common password/)).toBeTruthy();
+  expect(document.activeElement).toBe(fields[1]);
+  expect(document.body.textContent).not.toContain("private-error");
+});
+
+test("only submission checks server rules and editing clears stale results", async () => {
+  open("/install");
+  const password = await screen.findByLabelText("Password");
+  const marks = () => Array.from(document.querySelectorAll("#password-help i"), node => node.textContent).join("");
+  fireEvent.focus(password);
+  fireEvent.change(password, { target: { value: "123" } });
+  expect(marks()).toBe("····");
+  fireEvent.change(password, { target: { value: "123456789012345" } });
+  expect(marks()).toBe("✓···");
+  fireEvent.change(password, { target: { value: "Example password for tests" } });
+  expect(marks()).toBe("✓✓··");
+  expect(posts).toHaveLength(0);
+  submit.mockImplementationOnce(() => Response.json({
+    error: "installation_invalid", issues: ["password_too_similar"],
+  }, { status: 400 }));
+  await fill();
+  await screen.findByRole("alert");
+  expect(marks()).toBe("✓✓×✓");
+  fireEvent.change(password, { target: { value: "Updated password for tests" } });
+  expect(marks()).toBe("✓✓··");
+  expect(posts).toHaveLength(1);
 });

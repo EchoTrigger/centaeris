@@ -42,6 +42,10 @@ class InstallationResponse(StrictSchema):
     pending: bool
 
 
+class InstallationError(ErrorResponse):
+    issues: list[str] = Field(default_factory=list)
+
+
 class InstallationRequest(StrictSchema):
     email: str = Field(min_length=1, max_length=150)
     password: str = Field(min_length=1, max_length=1024)
@@ -60,7 +64,7 @@ def install_status(request):
 @router.post(
     "/install",
     auth=require_public_csrf,
-    response={200: InstallationResponse, 400: ErrorResponse, 403: ErrorResponse,
+    response={200: InstallationResponse, 400: InstallationError, 403: ErrorResponse,
               409: ErrorResponse, 429: ErrorResponse, 503: ErrorResponse},
 )
 def install_workspace(request, payload: InstallationRequest):

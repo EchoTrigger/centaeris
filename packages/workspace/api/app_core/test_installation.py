@@ -95,6 +95,16 @@ class InstallationTests(TransactionTestCase):
         self.assertEqual(self.client.get("/api/install/status").status_code, 503)
         self.assertEqual(post().status_code, 503)
 
+    def test_installation_reports_django_rules_without_echoing_credentials(self):
+        response = post(email="invalid", password="123456")
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(response.json(), {
+            "error": "installation_invalid",
+            "issues": ["invalid_email", "password_too_short", "password_too_common", "password_entirely_numeric"],
+        })
+        self.assertEqual(post(password=EMAIL).json()["issues"], ["password_too_similar"])
+        self.assertFalse(get_user_model().objects.exists())
+
     def test_csrf_invalid_and_rate_limit(self):
         self.assertEqual(post(csrf=False).status_code, 403)
         self.assertEqual(post(origin="https://invalid.example").status_code, 403)

@@ -31,19 +31,30 @@ def check_empty():
         raise CommandError("Conflicting account or workspace in pending installation")
 
 
+class InvalidCredentials(CommandError):
+    def __init__(self, message, issues):
+        super().__init__(message)
+        self.issues = issues
+
+
 def bootstrap(state, email, password):
     """Called only with the installation row locked, in the caller's transaction."""
     User = get_user_model()
+    issues = []
     try:
         validate_email(email)
         if len(email) > User._meta.get_field("username").max_length:
             raise ValidationError("Email too long")
-    except ValidationError as error:
-        raise CommandError("BOOTSTRAP_SUPERADMIN_EMAIL must be a valid email address") from error
+    except ValidationError:
+        issues.append("invalid_email")
     try:
         validate_password(password, User(username=email, email=email))
     except ValidationError as error:
-        raise CommandError("BOOTSTRAP_SUPERADMIN_PASSWORD does not meet the configured password policy") from error
+        issues.extend(item.code or "invalid_password" for item in error.error_list)
+    if issues:
+        message = ("BOOTSTRAP_SUPERADMIN_EMAIL must be a valid email address" if "invalid_email" in issues
+                   else "BOOTSTRAP_SUPERADMIN_PASSWORD does not meet the configured password policy")
+        raise InvalidCredentials(message, issues)
 
     if state.status == "complete":
         if not User.objects.filter(pk=state.admin_id, username=email, email=User.objects.normalize_email(email),
@@ -95,6 +106,6 @@ def submit(payload):
     try:
         with transaction.atomic():
             bootstrap(state, payload.email, payload.password)
-    except CommandError:
-        return 400, {"error": "installation_invalid"}
+    except InvalidCredentials as error:
+        return 400, {"error": "installation_invalid", "issues": error.issues}
     return 200, {"pending": False}
