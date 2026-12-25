@@ -55,9 +55,9 @@ docker compose up -d
 docker compose ps --all
 ~~~
 
-`doctor` reads host configuration. Review the plan shown by `init` before consenting. It writes a protected .env, records instance identity in /etc/centaeris, pulls by digest and runs bounded quota and reflink probes. It installs HostSupervisor, a static execution helper, a systemd unit and a private runtime directory rule. It prepares the database, migrations, indexes and a versioned bucket with an independent service identity. No administrator password is needed at the command line.
+`doctor` reads host configuration. Review the plan shown by `init` before consenting. It writes a protected .env, records instance identity in /etc/centaeris, pulls by digest and runs bounded quota and reflink probes. It installs HostSupervisor, a static execution helper, a systemd unit and a private runtime directory rule. It prepares the database, migrations, indexes and a versioned bucket with an independent service identity. Before the first login, a one-off task probes the document image in the configured sandbox and verifies its registration in PostgreSQL. If this fails, check the document image, runsc and database, then rerun `./centaeris init` in the same directory.
 
-`doctor` 只读检查宿主。确认 `init` 的操作清单后，它会生成配置和独立密钥、验证配额、安装原生宿主组件并准备数据层。短任务 api-init、workspace-general 和 document-processor 应成功退出，常驻服务应运行。安装页可用时，业务仍处于关闭状态。
+`doctor` 只读检查宿主。确认 `init` 的操作清单后，它会生成配置和独立密钥、验证配额、安装原生宿主组件并准备数据层。首次登录前，一次性任务会在隔离环境中探测文档处理镜像，并核验写入 PostgreSQL 的处理规格。若失败，请检查文档镜像、runsc 和数据库后，在原目录重新运行 `./centaeris init`。短任务 api-init、workspace-general 和 document-processor 应成功退出，常驻服务应运行。安装页可用时，业务仍处于关闭状态。
 
 ## First login · Web 首登
 

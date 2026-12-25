@@ -315,6 +315,16 @@ pub fn prepare(info: &Value) -> Result<()> {
         !cid.is_empty() && docker(&["wait", &cid])? == "0",
         "api-init did not complete successfully",
     )?;
+    println!("Probing and registering the document processor");
+    let digest = compose(&["run", "--rm", "-T", "--no-deps", "material-init"])
+        .map_err(|_| "document processor initialization failed; check the document image, runsc and database, then retry init in this directory")?;
+    require(
+        digest
+            .strip_prefix("sha256:")
+            .is_some_and(|value| value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit())),
+        "invalid document processor registration receipt",
+    )?;
+    println!("PASS document processor specification {digest}");
     Ok(())
 }
 

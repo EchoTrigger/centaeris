@@ -2,6 +2,7 @@
 import base64
 import json
 import os
+import re
 from pathlib import Path
 import secrets
 import shutil
@@ -55,9 +56,14 @@ def smoke(folder):
         return json.loads(body)
 
     try:
-        compose("up", "-d", "postgres", "redis", "material-broker", "rustfs")
+        compose("up", "-d", "--wait", "postgres", "redis", "material-broker", "rustfs")
         for _ in range(2):
             compose("run", "--rm", "-T", "--no-deps", "artifact-init")
+        compose("up", "--no-deps", "--exit-code-from", "api-init", "api-init")
+        probe = ("run", "--rm", "-T", "--no-deps", "material-init")
+        digest = compose(*probe)
+        assert re.fullmatch(r"sha256:[a-f0-9]{64}", digest)
+        assert compose(*probe) == digest
         compose("up", "-d", "--wait", "api", "web")
         assert request("install/status") == {"pending": True}
         account = {"email": "admin@example.test", "password": secrets.token_hex(24)}

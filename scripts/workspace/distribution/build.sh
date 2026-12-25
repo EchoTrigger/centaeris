@@ -3,6 +3,7 @@
 set -euo pipefail
 test "${GITHUB_ACTIONS:-}" = true
 unset UPLOAD_BODY_MAX_BYTES UPLOAD_TEMP_MAX_BYTES UPLOAD_MAX_CONCURRENT WORK_RETURN_AUDIT_INTERVAL_SECONDS
+bash scripts/workspace/install-ci-runsc.sh
 sudo apt-get update -qq
 sudo apt-get install -y skopeo
 mkdir -p dist/rustfs-cli

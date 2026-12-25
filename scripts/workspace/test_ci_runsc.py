@@ -332,7 +332,7 @@ class HostConfigurationTests(unittest.TestCase):
             self.assertEqual(set(base.iterdir()), {supervisor, helper})
 
     def test_ci_registration_preserves_host_visible_workspace_and_cgroup_v2(self):
-        workflow = (ROOT / ".github/workflows/ci.yml").read_text()
+        workflow = (ROOT / "scripts/workspace/install-ci-runsc.sh").read_text()
         installation = next(shlex.split(line.strip())[2:] for line in workflow.splitlines()
                             if line.strip().startswith('sudo "$runsc_directory/runsc" install '))
         with tempfile.TemporaryDirectory() as temporary:
@@ -353,7 +353,7 @@ Path(sys.argv[1]).write_text(json.dumps({"runtimes":{"runsc":{"runtimeArgs":argu
 
     @unittest.skipIf(os.name == "nt", "native runner installation requires Unix file permissions")
     def test_ci_runsc_install_has_trusted_ancestry_even_with_writable_node_bin(self):
-        workflow = (ROOT / ".github/workflows/ci.yml").read_text()
+        workflow = (ROOT / "scripts/workspace/install-ci-runsc.sh").read_text()
         extraction = next(shlex.split(line.strip())[1:] for line in workflow.splitlines()
                           if line.strip().startswith("sudo tar "))
         variables = {"runsc_directory": next((line.strip().partition("=")[2].strip('"')

@@ -107,11 +107,16 @@ class MaterialWorker:
         self.image = self.client.images.get(os.environ["MATERIAL_PROCESSOR_IMAGE"]).id
         self.cleanup_specifications()
         self.spec = self.load_specification()
-        self.digest = processing_spec_digest(self.spec)
-        specification, _ = ProcessingSpecification.objects.get_or_create(specDigest=self.digest, defaults={"payload": self.spec})
+        self.digest = self.register_specification()
+
+    @transaction.atomic
+    def register_specification(self):
+        digest = processing_spec_digest(self.spec)
+        specification, _ = ProcessingSpecification.objects.get_or_create(specDigest=digest, defaults={"payload": self.spec})
         if specification.payload != self.spec:
             raise ValueError("material_specification_conflict")
         MaterialProcessor.objects.update_or_create(name="document", defaults={"specification": specification})
+        return digest
 
     def cleanup_specifications(self):
         # A kill/lost create reply during startup has no task lease. Retain recent

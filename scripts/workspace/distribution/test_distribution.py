@@ -130,7 +130,7 @@ class DistributionTests(unittest.TestCase):
                 self.assertEqual([k for k, v in services.items() if v.get("ports")], ["web"])
                 self.assertEqual(services["web"]["ports"][0]["host_ip"], "127.0.0.1")
                 self.assertEqual(services["web"]["restart"], "unless-stopped")
-                for name in ("api-init", "workspace-general", "document-processor", "artifact-init"):
+                for name in ("api-init", "workspace-general", "document-processor", "artifact-init", "material-init"):
                     self.assertEqual(services[name]["restart"], "no")
                 for name in ("api", "web"):
                     self.assertEqual(services[name]["environment"]["UPLOAD_BODY_MAX_BYTES"], limit)
@@ -138,6 +138,11 @@ class DistributionTests(unittest.TestCase):
                 self.assertEqual(services["api"]["environment"]["DJANGO_DEBUG"], "0")
                 self.assertEqual(services["runtime"]["environment"]["WORKSPACE_GENERAL_IMAGE"], self.images["workspace-general"])
                 self.assertEqual(services["material-worker"]["environment"]["MATERIAL_PROCESSOR_IMAGE"], self.images["document-processor"])
+                probe = services["material-init"]
+                self.assertEqual(probe["profiles"], ["bootstrap"])
+                self.assertEqual(probe["entrypoint"], ["python", "manage.py", "initialize_material_processor"])
+                for field in ("image", "environment", "volumes", "cap_drop", "security_opt"):
+                    self.assertEqual(probe[field], services["material-worker"][field])
                 for name, service in services.items():
                     variables = service.get("environment", {})
                     if name not in {"rustfs", "artifact-init"}:

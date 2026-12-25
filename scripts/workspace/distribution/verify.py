@@ -57,7 +57,8 @@ def verify(folder, repo, ref, revision, run, version, *, archives=None, accepted
                    for s in services.values())
             or services["api"]["environment"]["CENTAERIS_SOURCE_REVISION"] != revision
             or services["runtime"]["environment"]["WORKSPACE_GENERAL_IMAGE"] != images["workspace-general"]
-            or services["material-worker"]["environment"]["MATERIAL_PROCESSOR_IMAGE"] != images["document-processor"]):
+            or any(services[name]["environment"]["MATERIAL_PROCESSOR_IMAGE"] != images["document-processor"]
+                   for name in ("material-init", "material-worker"))):
         raise ValueError("Compose does not match manifest")
     print("Verified release.json SHA-256:", digest(manifest))
 

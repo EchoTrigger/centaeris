@@ -72,6 +72,14 @@ def generate(config, images, revision):
             mount.setdefault("bind", {})["create_host_path"] = False
     services["runtime"]["environment"]["WORKSPACE_GENERAL_IMAGE"] = images["workspace-general"]
     services["material-worker"]["environment"]["MATERIAL_PROCESSOR_IMAGE"] = images["document-processor"]
+    # Same pinned image, sandbox options and Docker authority as the worker.
+    # Only the probe runs before installation. Queue consumers still wait for administrator creation.
+    services["material-init"] = {
+        **services["material-worker"],
+        "profiles": ["bootstrap"], "restart": "no",
+        "depends_on": {"api-init": {"condition": "service_completed_successfully"}},
+        "entrypoint": ["python", "manage.py", "initialize_material_processor"],
+    }
     services["artifact-init"] = {
         "image": images["api"], "profiles": ["bootstrap"], "restart": "no",
         "networks": ["artifact-storage"], "read_only": True,

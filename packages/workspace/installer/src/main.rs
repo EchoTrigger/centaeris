@@ -104,7 +104,7 @@ fn install() -> Result<()> {
         return Ok(());
     }
     confirm(
-        "Write .env and /etc/centaeris, install /usr/local/libexec/centaeris/environment_host_supervisor and /opt/centaeris/host/execution_agent, write /etc/tmpfiles.d/centaeris-host.conf for the private /run/centaeris-host boot directory, enable /etc/systemd/system/environment-host-supervisor.service (creates missing /run/docker/runtime-runc/moby), pull images, run temporary quota and reflink probes, create volumes, start dependencies, initialize storage and migrate the database."
+        "Write .env and /etc/centaeris, install /usr/local/libexec/centaeris/environment_host_supervisor and /opt/centaeris/host/execution_agent, write /etc/tmpfiles.d/centaeris-host.conf for the private /run/centaeris-host boot directory, enable /etc/systemd/system/environment-host-supervisor.service (creates missing /run/docker/runtime-runc/moby), pull images, run temporary quota and reflink probes, create volumes, start dependencies, initialize storage, migrate the database and register the document processor."
     )?;
     let lock = fs::File::open("/etc")?;
     lock.try_lock()
