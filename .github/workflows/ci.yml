@@ -44,6 +44,13 @@ jobs:
       - run: python -B scripts/test_tui_releases.py
       - run: python -B scripts/test_source_layout.py
       - run: python -B scripts/test_products.py
+      - name: Verify build-free Workspace distribution
+        run: |
+          python scripts/workspace/distribution/test_distribution.py
+          cargo test --locked --manifest-path packages/workspace/installer/Cargo.toml
+          installer_tests=$(cargo test --locked --manifest-path packages/workspace/installer/Cargo.toml --no-run --message-format=json | jq -r 'select(.profile.test == true and .executable != null) | .executable')
+          sudo sh -c 'umask 077; exec "$1" --ignored --exact host::tests::restrictive_umask_preserves_requested_directory_modes' sh "$installer_tests"
+          cargo fmt --manifest-path packages/workspace/installer/Cargo.toml -- --check
       - id: scope
         run: python scripts/ci_scope.py
 
@@ -248,25 +255,7 @@ jobs:
           node-version: 22.21.0
       - name: Install and verify pinned runsc on the disposable runner
         shell: bash
-        run: |
-          set -euo pipefail
-          # Full release includes the shim and gvisor-bin sidecars required by runsc.
-          # https://gvisor.dev/docs/user_guide/install/
-          archive="${RUNNER_TEMP}/gvisor-x86_64.tar.zstd"
-          curl --fail --silent --show-error --location \
-            https://github.com/google/gvisor/releases/download/release-20260921.0/gvisor-x86_64.tar.zstd \
-            --output "$archive"
-          echo "e3e7776afd36b08431c668a60f4271f9e9787ce0def960be680acb1681af3861  $archive" | sha256sum --check
-          # The runner makes /usr/local/bin writable for Node tooling. Native
-          # host control requires root-owned, non-writable executable ancestry.
-          runsc_directory=/usr/libexec/centaeris-ci-runsc
-          sudo install -d --owner=root --group=root --mode=0755 "$runsc_directory"
-          sudo tar --zstd --no-same-owner --extract --file "$archive" --directory "$runsc_directory"
-          "$runsc_directory/runsc" --version
-          sudo "$runsc_directory/runsc" install -- --platform=systrap --in-sandbox-cgroup=v2 --overlay2=none
-          sudo systemctl reload docker
-          docker info --format '{{json .Runtimes}}'
-          docker run --rm --runtime=runsc hello-world@sha256:d1a8d0a4eeb63aff09f5f34d4d80505e0ba81905f36158cc3970d8e07179e59e
+        run: bash scripts/workspace/install-ci-runsc.sh
 
       - name: Prepare ext4 builder and XFS quota-backed runtime
         env:

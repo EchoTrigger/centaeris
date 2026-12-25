@@ -6,24 +6,50 @@
 
 English | [简体中文](README.zh-CN.md)
 
-Centaeris is a host-agnostic agent runtime framework written in Rust. Local
-CLI and hosted Workspace products use the same runtime contracts for sessions, model
-requests, tools, events, persistence, and durable continuation.
+**A general-purpose open-source agent platform**
 
-This repository contains the public runtime, local and hosted products, their
-user interfaces, and separate first-party System Skill bundles. Private plugins,
-credentials, customer data and private deployment state remain external.
+Centaeris helps individuals and organizations search their documents, use tools
+and run skills. Ask questions across sources, follow citations to the original
+passages, connect tools through MCP and run tasks in isolated environments.
+The web workspace and Windows client share a Rust execution core.
 
-## Features
+[Self-host Workspace](docs/workspace/operations/SelfHosting.md) ·
+[Windows TUI](docs/getting-started/Windows.md) ·
+[Docs](docs/README.md) ·
+[Architecture](docs/workspace/architecture/Architecture.md) ·
+[License](LICENSE) ·
+[Issues](https://github.com/EchoTrigger/centaeris/issues)
 
-- One canonical runtime for model, tool, session, and continuation semantics.
-- A standalone local CLI with interactive, headless and stdio RPC modes.
-- Typed tool contracts, terminal outcomes, safety decisions, and observable runtime events.
-- SQLite storage adapter and MCP adapter behind runtime-owned contracts.
-- Package and skill loading, with three public built-in System Skills and no
-  bundled commercial package content.
+![The web workspace answers a campus design question using two documents. The selected passage is highlighted beside the answer.](assets/workspace-citations.png)
 
-## Repository layout
+[Watch the 10-second demo](assets/workspace-demo.mp4) ·
+[View the first-run screen](assets/workspace-install.png)
+
+The screenshot and silent recording show the Web UI with sample data. The demo
+opens each citation in turn to compare the answer with the site survey and
+planting guide. It uses simulated API responses.
+
+## Self-host Workspace
+
+Run Centaeris on your own server. Manage workspaces, connect models, upload
+documents and run agent tasks in your browser. Choose who can access shared
+documents.
+
+The first deployment target is a dedicated Debian 13 amd64 server with XFS
+project quotas, Docker's classic `overlay2` storage driver and gVisor.
+
+[Read the self-hosting guide](docs/workspace/operations/SelfHosting.md)
+
+## Windows TUI
+
+Use the interactive terminal client in a local project or integrate Centaeris
+with other tools through headless mode or stdio RPC.
+
+[Read the Windows setup guide](docs/getting-started/Windows.md)
+
+## Development
+
+### Repository layout
 
 | Package | Responsibility |
 | --- | --- |
@@ -52,20 +78,7 @@ See [source and product boundaries](docs/development/SourceUnification.md) and
 [hosted product documentation](docs/workspace/README.md). Root dependency files
 and Compose entries serve independently selectable products.
 
-## Current release scope
-
-Local product distributions currently build and verify Windows x64 artifacts:
-
-- a standalone TUI archive named `centaeris-windows-x64.zip`;
-- corresponding source named `centaeris-source.zip`.
-
-The first release is planned as **v0.1.0 Windows Preview**, a GitHub pre-release.
-A local candidate build does not mean a public download already exists.
-See [Windows setup](docs/getting-started/Windows.md) for installation and model configuration.
-There is no supported macOS/Linux download. Source code may compile elsewhere,
-but that is not a release-platform claim.
-
-## Build from source
+### Build from source
 
 Requirements: the Rust toolchain in `rust-toolchain.toml`, Node.js 22.21.0,
 pnpm 12.10.1 and Python 3.12.

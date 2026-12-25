@@ -1,30 +1,34 @@
-# Windows setup
+# Windows TUI setup
 
-Windows x64 clients run a native Windows Runtime and execute host commands
-through Git for Windows Bash. Local packaging is verified; the remote release
-runner packages native Windows artifacts.
+The standalone client runs on Windows x64 (AMD64). Install Git for Windows
+so the Runtime can run local commands through Git Bash. To use the client
+before the Preview is published, [build from source](#build-from-source).
 
-## Install a release candidate
+## Install a published Preview
 
-The first public release is planned as **v0.1.0 Windows Preview**, for Windows
-x64 (AMD64). Candidate artifacts may exist before a GitHub Release is published.
-Download only the artifacts attached to the intended release.
+The planned first GitHub pre-release has the exact tag `tui-v0.1.0`. Check
+the [release process](../development/ReleaseProcess.md) and confirm that
+the official release for that tag includes `centaeris-windows-x64.zip`
+and `centaeris-source.zip` before using these instructions.
 
-Install Git for Windows before running local commands. The packaged clients
-include their Runtime and System Skills; building Rust, Node.js or pnpm from
-source is not part of end-user installation.
+Once published, use the installer from the matching source checkout:
 
-Extract `centaeris-windows-x64.zip` and run:
+```powershell
+.\scripts\install-tui.ps1 -Release tui-v0.1.0
+```
+
+The default `latest` selects stable TUI releases only. For a manual install,
+extract `centaeris-windows-x64.zip` and run the following from its directory:
 
 ```powershell
 .\cet.exe --workspace C:\path\to\project
 ```
 
-The first release is a pre-release: `scripts/install-tui.ps1 -Release v0.1.0`
-can select it explicitly once published; the default `latest` selects stable
-releases only. The CLI defaults to the same user data root,
-`%USERPROFILE%\.centaeris`. The TUI runtime lives inside `cet.exe`. Multiple
-CLI windows can share the directory with one writer per session. The raw `rpc` mode needs exclusive access to their data directory.
+The archive includes the Runtime and System Skills. You can run it without
+the build toolchain. The default user data root is
+`%USERPROFILE%\.centaeris`. Multiple CLI windows can share this directory
+with one writer per session. The raw `rpc` mode needs exclusive access to
+the data directory.
 
 ## Build from source
 
@@ -57,10 +61,6 @@ The archive is written to
 `packages/cli/dist/centaeris-windows-x64.zip`. It contains `cet.exe`,
 license material, and a file manifest
 verified by the installer.
-
-After an official GitHub Release exists, `scripts/install-tui.ps1` can install a
-named version or `latest`. Do not use the release installer as a substitute for
-the source build before release assets exist.
 
 ## First run
 

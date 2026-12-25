@@ -35,7 +35,7 @@ function Resolve-Version {
         $response = Invoke-RestMethod -Uri "https://api.github.com/repos/$repoName/releases?per_page=100&page=$page" -Headers @{ "User-Agent" = "centaeris-installer" }
         $releases = @($response)
         foreach ($candidate in $releases) {
-            if (-not $candidate.draft -and -not $candidate.prerelease -and
+            if ($candidate.tag_name -match '^tui-v\d+\.\d+\.\d+$' -and -not $candidate.draft -and -not $candidate.prerelease -and
                 @($candidate.assets | Where-Object { $_.name -eq $assetName }).Count -eq 1) {
                 return $candidate.tag_name
             }

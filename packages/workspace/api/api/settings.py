@@ -53,7 +53,12 @@ INSTALLED_APPS = [
     "app_core",
 ]
 
+INSTALL_MODE = os.environ.get("CENTAERIS_INSTALL_MODE", "automation")
+if INSTALL_MODE not in {"automation", "web"}:
+    raise RuntimeError("Unsupported CENTAERIS_INSTALL_MODE")
+
 MIDDLEWARE = [
+    "app_core.http.installation.InstallationMiddleware",
     "django.middleware.security.SecurityMiddleware",
     "app_core.upload_ingress.UploadLimitMiddleware",
     "corsheaders.middleware.CorsMiddleware",

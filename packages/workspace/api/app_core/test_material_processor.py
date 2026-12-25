@@ -1,17 +1,69 @@
 import io
+import json
 import tarfile
 from tempfile import TemporaryDirectory
 from pathlib import Path
 from datetime import timedelta
 from unittest.mock import Mock, patch
 
+from django.core.management import call_command
 from django.test import SimpleTestCase, TestCase
 from django.utils import timezone
 
 from . import material_processor
 from .material_contract import KnowledgeError
 from .material_leases import MAX_ATTEMPTS
-from .models import MaterialProcessingTask
+from .models import Installation, MaterialProcessingTask, MaterialProcessor, ProcessingSpecification
+from .test_platform_mcp import processing_specification
+
+
+class ProcessorInitializationTests(TestCase):
+    def setUp(self):
+        self.client = Mock()
+        self.spec = processing_specification()
+        self.client.images.get.return_value.id = self.spec["executionImageDigest"]
+        self.client.containers.list.return_value = []
+        self.probe = self.client.containers.create.return_value
+        self.probe.wait.return_value = {"StatusCode": 0}
+        response = dict(self.spec, schema="knowledge.processor_spec.v1")
+        del response["executionImageDigest"]
+        self.probe.logs.return_value = json.dumps(response).encode()
+
+    def initialize(self):
+        env = {"MATERIAL_PROCESSOR_NAMESPACE": "owned", "MATERIAL_PROCESSOR_IMAGE": "processor-image",
+               "MATERIAL_PROCESSOR_DEVICE": "cpu", "MATERIAL_PROCESSOR_RUNTIME": "runsc"}
+        with patch.dict(material_processor.os.environ, env), patch.object(
+                material_processor.docker, "from_env", return_value=self.client):
+            return call_command("initialize_material_processor", stdout=io.StringIO())
+
+    def test_registration_before_first_login_is_repeatable(self):
+        self.assertEqual(Installation.objects.get().status, "pending")
+        digest = material_processor.processing_spec_digest(self.spec)
+        for _ in range(2):
+            self.assertEqual(self.initialize(), digest)
+            registration = MaterialProcessor.objects.select_related("specification").get(name="document")
+            self.assertEqual(registration.specification_id, digest)
+            self.assertEqual(registration.specification.payload, self.spec)
+        self.assertEqual(ProcessingSpecification.objects.count(), 1)
+        self.assertEqual(Installation.objects.get().status, "pending")
+        self.assertEqual(self.probe.remove.call_count, 2)
+
+    def test_failed_probe_preserves_registration_and_retry_uses_current_image(self):
+        previous = self.initialize()
+        self.client.images.get.return_value.id = "sha256:" + "4" * 64
+        self.probe.wait.return_value = {"StatusCode": 1}
+        with self.assertRaisesRegex(ValueError, "material_processor_spec_failed"):
+            self.initialize()
+        self.assertEqual(MaterialProcessor.objects.get().specification_id, previous)
+        self.probe.wait.return_value = {"StatusCode": 0}
+        self.assertNotEqual(self.initialize(), previous)
+
+    def test_conflicting_payload_is_not_published(self):
+        digest = material_processor.processing_spec_digest(self.spec)
+        ProcessingSpecification.objects.create(specDigest=digest, payload={})
+        with self.assertRaisesRegex(ValueError, "material_specification_conflict"):
+            self.initialize()
+        self.assertFalse(MaterialProcessor.objects.exists())
 
 
 class ProcessorArchiveTests(SimpleTestCase):

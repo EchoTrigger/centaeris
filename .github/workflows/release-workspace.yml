@@ -4,11 +4,22 @@ on:
   workflow_dispatch:
     inputs:
       publish:
-        description: Publish the verified candidate as a product-specific Release
+        description: Promote a verified main candidate to GHCR and a GitHub pre-release
         type: boolean
         default: false
 
+      candidate_run:
+        description: Staged main run ID (promotion only)
+        type: string
+        default: ''
+      accepted_manifest:
+        description: SHA-256 of release.json confirmed by clean-host acceptance (promotion only)
+        type: string
+        default: ''
+
 permissions:
+  id-token: write
+  packages: write
   contents: write
   actions: read
 
@@ -17,4 +28,6 @@ jobs:
     uses: ./.github/workflows/release-product.yml
     with:
       product: workspace
+      candidate_run: ${{ inputs.candidate_run }}
+      accepted_manifest: ${{ inputs.accepted_manifest }}
       publish: ${{ inputs.publish }}

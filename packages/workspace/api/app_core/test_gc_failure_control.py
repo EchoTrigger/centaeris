@@ -7,6 +7,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+import unittest
 from unittest.mock import patch
 
 from django.core.management import call_command
@@ -168,6 +169,39 @@ class IndependentGcCollectorTests(SimpleTestCase):
 
 
 class GcEntrypointTests(SimpleTestCase):
+    @unittest.skipUnless(sys.platform == "linux", "container PID and signal semantics require Linux")
+    def test_term_stops_active_collector_or_daily_wait_without_retry(self):
+        script = Path(__file__).resolve().parents[1] / "gc-entrypoint.sh"
+        # Signal only after the child installed its handler. The child must receive
+        # TERM from the entrypoint, even if the parent was still recording its PID.
+        child = """
+import os, signal, sys, time
+def stopped(*_):
+    print("child stopped", flush=True)
+    sys.exit(0)
+signal.signal(signal.SIGTERM, stopped)
+os.kill(os.getppid(), signal.SIGTERM)
+time.sleep(4)
+sys.exit(42)
+"""
+        for phase in ("collect", "sleep"):
+            with self.subTest(phase=phase):
+                result = subprocess.run(
+                    [
+                        "/bin/sh", "-c",
+                        'phase=$2; interpreter=$3; fixture=$4; '
+                        'python() { echo collect; if [ "$phase" = collect ]; then '
+                        'exec "$interpreter" -c "$fixture"; fi; }; '
+                        'sleep() { echo sleep; exec "$interpreter" -c "$fixture"; }; . "$1"',
+                        "gc-fixture", str(script), phase, sys.executable, child,
+                    ],
+                    capture_output=True, text=True, timeout=8,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stderr, "")
+                self.assertEqual(result.stdout.splitlines(),
+                                 ["collect"] + (["sleep"] if phase == "sleep" else []) + ["child stopped"])
+
     def test_failed_command_reaches_wait_before_another_attempt(self):
         shell = shutil.which("sh")
         git_shell = Path("C:/Program Files/Git/bin/bash.exe")

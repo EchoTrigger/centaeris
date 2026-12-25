@@ -9,7 +9,8 @@ from django.core.exceptions import RequestAborted
 from django.core.files.uploadedfile import UploadedFile
 from django.core.files.uploadhandler import FileUploadHandler, StopUpload
 from django.core.handlers.asgi import ASGIHandler
-from django.db import close_old_connections
+from django.core.management.base import CommandError
+from django.db import DatabaseError, close_old_connections
 from django.http import JsonResponse
 
 from .upload_capacity import UploadCapacityError, mark_cleanup_unknown, release_ingress, reserve_ingress
@@ -85,6 +86,18 @@ class StorageIngressApplication:
         # order and other repeated headers while normalizing names consistently.
         scope = {**scope, "headers": normalized_headers}
         content_type = headers.get(b"content-type", b"").split(b";", 1)[0].strip().lower()
+        # MCP bypasses Django and multipart requests reserve capacity before middleware.
+        if settings.INSTALL_MODE == "web" and (
+            scope.get("path") == "/internal/mcp" or content_type == b"multipart/form-data"
+        ):
+            from .installation import installation_state
+
+            try:
+                state = await database_call(installation_state)
+            except (DatabaseError, CommandError):
+                return await reject(send, 503, "installation_unavailable")
+            if state.status != "complete":
+                return await reject(send, 403, "installation_required")
         if scope.get("path") in SNAPSHOT_PATHS or content_type != b"multipart/form-data":
             return await self.application(scope, receive, send)
         maximum = settings.UPLOAD_BODY_MAX_BYTES

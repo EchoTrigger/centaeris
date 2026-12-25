@@ -6,12 +6,18 @@ on:
       product:
         required: true
         type: string
+      candidate_run:
+        type: string
+        default: ''
+      accepted_manifest:
+        type: string
+        default: ''
       publish:
         type: boolean
         default: false
 
 permissions:
-  contents: write
+  contents: read
   actions: read
 
 concurrency:
@@ -38,6 +44,9 @@ jobs:
             *) echo "Unknown product" >&2; exit 64 ;;
           esac
   local-product:
+    permissions:
+      actions: read
+      contents: write
     needs: validate
     if: ${{ inputs.product == 'tui' }}
     runs-on: windows-2022
@@ -89,69 +98,82 @@ jobs:
           $version = (Get-Content package.json -Raw | ConvertFrom-Json).version
           "Source: https://github.com/EchoTrigger/centaeris/commit/$revision" | Set-Content dist/release-candidate/notes.txt
           $assets = @(Get-ChildItem dist/release-candidate -File | Where-Object Extension -in '.exe', '.zip' | ForEach-Object FullName)
-          gh release create "$($env:PRODUCT)-v$version" --target $revision --title "$($env:PRODUCT) $version" --notes-file dist/release-candidate/notes.txt @assets
+          gh release create "$($env:PRODUCT)-v$version" --prerelease --latest=false --target $revision --title "$($env:PRODUCT) $version" --notes-file dist/release-candidate/notes.txt @assets
 
   hosted-product:
     needs: validate
-    if: ${{ inputs.product == 'workspace' }}
+    if: ${{ inputs.product == 'workspace' && !inputs.publish }}
+    permissions:
+      contents: read
+      id-token: write
     runs-on: ubuntu-24.04
     timeout-minutes: 180
-    services:
-      postgres-test:
-        image: postgres:18-alpine@sha256:9a8afca54e7861fd90fab5fdf4c42477a6b1cb7d293595148e674e0a3181de15
-        env:
-          POSTGRES_DB: centaeris
-          POSTGRES_USER: centaeris
-          POSTGRES_PASSWORD: centaeris
-        ports: ['55432:5432']
-        options: >-
-          --health-cmd "pg_isready -U centaeris -d centaeris"
-          --health-interval 5s --health-timeout 5s --health-retries 12
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab
         with:
-          python-version: 3.12.10
-      - name: Install pinned pnpm
-        run: npm install --global pnpm@12.10.1
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
-        with:
-          node-version: 22.21.0
-          cache: pnpm
-      - uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9
-        with:
-          version: 0.11.6
-          enable-cache: true
-      - run: rustup show active-toolchain
-      - run: python scripts/workspace/ci.py
-      - run: python scripts/workspace/build.py
-      - name: Save candidate images and corresponding source
-        shell: bash
+          cosign-release: v3.1.5
+      - name: Build and exercise the Workspace candidate
+        run: bash scripts/workspace/distribution/build.sh
+      - name: Sign the manifest with the workflow identity
         run: |
-          set -euo pipefail
-          export CENTAERIS_SOURCE_REVISION="$(node scripts/workspace/source-revision.mjs)"
-          mkdir -p dist/release-candidate
-          mapfile -t images < <(docker compose --env-file .env.example config --images | grep -E '^centaeris' | sort -u)
-          docker save -o dist/release-candidate/centaeris-workspace-images.tar "${images[@]}"
-          git archive --format=zip --prefix=centaeris/ --output=dist/release-candidate/centaeris-source.zip HEAD
+          cd dist/release-candidate
+          cosign sign-blob --yes --bundle release.sigstore.json release.json
+          cosign verify-blob --bundle release.sigstore.json --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+            --certificate-identity "https://github.com/$GITHUB_REPOSITORY/.github/workflows/release-product.yml@$GITHUB_REF" release.json
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
           name: centaeris-workspace-${{ github.sha }}
           path: dist/release-candidate/*
           if-no-files-found: error
           compression-level: 0
-      - name: Publish only after explicit manual selection
-        if: ${{ inputs.publish }}
-        shell: bash
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: workspace-oci-${{ github.sha }}
+          path: dist/oci/*.tar
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
+
+  stage-workspace:
+    needs: hosted-product
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: read
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab
+        with:
+          cosign-release: v3.1.5
+      - name: Stage signed OCI images under a run-specific GHCR tag
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          test '${{ github.ref }}' = refs/heads/main
-          revision="$(node scripts/workspace/source-revision.mjs)"
-          gh run list --workflow ci.yml --commit "$revision" --json conclusion --jq '.[].conclusion' | grep -Fx success
-          version="$(node -p 'require("./package.json").version')"
-          printf 'Source: https://github.com/EchoTrigger/centaeris/commit/%s\n' "$revision" > dist/release-candidate/notes.txt
-          gh release create "workspace-v$version" --target "$revision" --title "Workspace $version" --notes-file dist/release-candidate/notes.txt dist/release-candidate/centaeris-workspace-images.tar dist/release-candidate/centaeris-source.zip
+        run: bash scripts/workspace/distribution/registry.sh stage
+
+  promote-workspace:
+    needs: validate
+    if: ${{ inputs.product == 'workspace' && inputs.publish }}
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: read
+      packages: write
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab
+        with:
+          cosign-release: v3.1.5
+      - name: Verify signed main candidate and promote without rebuilding
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CANDIDATE_RUN: ${{ inputs.candidate_run }}
+          ACCEPTED_MANIFEST: ${{ inputs.accepted_manifest }}
+        run: bash scripts/workspace/distribution/promote.sh

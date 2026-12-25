@@ -1,5 +1,22 @@
 # Workspace API
 
+## First administrator
+
+In web installation mode, `GET /api/install/status` returns `pending`.
+While setup is pending, submit `email` and `password` to `POST /api/install`
+from the configured origin with a CSRF token. Password confirmation stays
+in the browser. Successful setup creates the administrator and default
+workspace in one transaction and returns `{"pending": false}`. Sign in
+through the normal login page.
+
+A `400 installation_invalid` response can include an `issues` array with
+`invalid_email`, `password_too_short`, `password_entirely_numeric`,
+`password_too_similar` or `password_too_common`. Show each known issue
+beside its field. The server returns codes without the submitted values.
+A completed installation returns `409` on repeat submission. After a lost
+response, check the installation status before retrying. A `429` requires
+waiting, and a `503` indicates unavailable installation state.
+
 ## Agent Run API
 
 Workspace owners and administrators manage API credentials through

@@ -6,19 +6,35 @@
 
 [English](README.md) | 简体中文
 
-Centaeris 是使用 Rust 编写、不依赖特定宿主的智能体运行时框架。本地 CLI 和托管产品共用会话、模型请求、工具、事件、持久化和持久续执行的运行时契约。
+**通用开源智能体平台**
 
-本仓库统一公共运行时、本地产品和托管产品源码，保留各组件职责及两套内置 Skill。私有插件、凭据、客户数据和本地部署状态不进入仓库。
+Centaeris 为个人和组织提供知识检索、工具调用与技能执行能力。你可以跨文档提问，点击引用核对原文，通过 MCP 接入工具，并在隔离环境中执行任务。Web 工作台和 Windows 客户端共用 Rust 执行核心。
 
-## 功能
+[Workspace 自托管](docs/workspace/operations/SelfHosting.md) · [Windows TUI](docs/getting-started/Windows.md) · [文档](docs/README.md) · [架构](docs/workspace/architecture/Architecture.md) · [许可证](LICENSE) · [问题与建议](https://github.com/EchoTrigger/centaeris/issues)
 
-- 模型、工具、会话和续执行语义由同一个运行时定义。
-- 本地 CLI 支持 TUI、无头模式和 stdio RPC。
-- 类型化工具契约、执行终态、安全决策和可观测的运行时事件。
-- SQLite 存储适配器和 MCP 适配器遵循运行时定义的契约。
-- 支持加载扩展包和技能，内置三项公开的 System Skills，不捆绑商业扩展包。
+![Web 工作台综合两份资料回答校园雨水花园选址与植物搭配问题，右侧高亮显示选中引用的原文。](assets/workspace-citations.png)
 
-## 仓库结构
+[观看 10 秒演示](assets/workspace-demo.mp4) · [查看首次安装界面](assets/workspace-install.png)
+
+截图与静音演示来自真实 Web 界面，使用合成数据和模拟 API 响应。演示依次打开两条引用，对照校园雨洪调研和植物配置手册中的原文。
+
+## Workspace 自托管
+
+在自己的服务器上部署 Centaeris，通过浏览器管理工作区、接入模型、上传资料并执行智能体任务。你可以为成员分配共享资料的访问权限。
+
+首发部署目标为 Debian 13 amd64 专用服务器。宿主需要支持 XFS 项目配额、Docker 经典 `overlay2` 和 gVisor。
+
+[查看自托管指南](docs/workspace/operations/SelfHosting.md)
+
+## Windows TUI
+
+在本地项目中使用交互式终端完成开发任务，也可以通过无头模式或 stdio RPC 将 Centaeris 集成到其他工具。
+
+[查看 Windows 安装指南](docs/getting-started/Windows.md)
+
+## 开发
+
+### 仓库结构
 
 | 包 | 职责 |
 | --- | --- |
@@ -44,16 +60,7 @@ Centaeris 是使用 Rust 编写、不依赖特定宿主的智能体运行时框�
 
 目录及产品边界见[源码统一说明](docs/development/SourceUnification.md)，托管产品文档见[Workspace 文档索引](docs/workspace/README.md)。根目录统一依赖与 Compose 入口，各产品分别构建、验证和发行。
 
-## 当前发布范围
-
-本地产品目前仅构建和验证 Windows x64 发布产物：
-
-- 独立 TUI 压缩包 `centaeris-windows-x64.zip`。
-- 对应版本源码 `centaeris-source.zip`。
-
-首发计划为 **v0.1.0 Windows Preview**，通过 GitHub 预发布提供。本地候选包构建完成不代表已经公开发布。安装和模型配置见 [Windows 配置指南](docs/getting-started/Windows.md)。目前尚无受支持的 macOS/Linux 下载；源代码可能在其他平台编译，但这不代表这些平台已获得发布支持。
-
-## 从源码构建
+### 从源码构建
 
 环境要求：`rust-toolchain.toml` 指定的 Rust、Node.js 22.21.0、pnpm 12.10.1 和 Python 3.12。
 

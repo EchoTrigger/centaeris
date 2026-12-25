@@ -1081,6 +1081,9 @@ button.activityOperationSummary:hover { color: var(--on-surface); }
 
 .login { display: grid; min-height: 100vh; place-items: center; padding: 20px; background: var(--shell); }
 .loginForm { display: grid; width: min(390px, 100%); gap: 15px; padding: 28px; border:0; border-radius: 16px; background:var(--surface-variant); box-shadow:none; }
+.installRules { display: grid; gap: 3px; color: var(--muted); }
+.installRules i { display: inline-block; width: 1.4em; font-style: normal; font-weight: 600; }
+.installRules .passed { color: var(--success); }
 .loginFormEmbedded { width: 100%; padding: 0; border: 0; border-radius: 0; background: transparent; box-shadow: none; }
 .ssoLoginOptions { display: grid; gap: 12px; }
 .ssoLoginOptions > button { min-height: 40px; border: 0; border-radius: 8px; background: var(--surface-container); color: var(--on-surface); cursor: pointer; font: inherit; }
