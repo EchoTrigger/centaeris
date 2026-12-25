@@ -88,7 +88,19 @@ def changed_paths():
     if not event_path or os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch":
         return None
     event = json.loads(Path(event_path).read_text(encoding="utf-8"))
-    base = event.get("pull_request", {}).get("base", {}).get("sha") or event.get("before")
+    if os.environ.get("GITHUB_EVENT_NAME") == "pull_request":
+        pr = event["pull_request"]
+        stack = pr.get("stack")
+        if stack is not None:
+            # Include changes inherited from lower layers in this run's product gates.
+            base = (stack.get("base") or {}).get("sha")
+        elif pr["base"]["ref"] == "main":
+            base = pr["base"]["sha"]
+        else:
+            # The opened event can arrive before the child is linked to its stack.
+            return None
+    else:
+        base = event.get("before")
     if not base or set(base) == {"0"}:
         return None
     try:
