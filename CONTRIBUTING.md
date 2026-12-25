@@ -47,6 +47,27 @@ Sign-off is checked during review; no separate automated DCO gate is required.
 Maintainer-authored changes also go through pull requests and CI. While there is
 one maintainer, an additional approving review is not a required merge condition.
 
+### Stacked pull requests
+
+Use separate PRs targeting `main` for independent changes. For dependent
+changes, contributors with push access can use a [GitHub stack](https://docs.github.com/en/pull-requests/how-tos/create-pull-requests/creating-stacked-pull-requests).
+All branches in a stack must live in the same repository. For contributions
+from forks, submit the prerequisite first and base the next PR on updated
+`main` after it lands.
+
+1. Open the bottom PR against `main`. Base the next branch on the first
+   branch and target that branch in the next PR. Select **Create stack** on
+   GitHub to link the PRs. For existing PRs with matching bases, use
+   `gh stack link` with the PR numbers in order, bottom first.
+2. Describe each layer's behavior and validation. Link its prerequisite and
+   the shared issue when applicable. Review the diff against its parent.
+   [CI checks the combined changes](docs/development/Testing.md#stacked-pull-requests)
+   through that layer. Check the latest run after updating a parent.
+3. Before merging, verify the head, discussions and `Required gates` of
+   every layer through the selected PR. Merging a stacked PR also lands
+   all unmerged layers below it. Stop at the first layer that is not ready.
+   Confirm the merged PRs and the remaining bases on GitHub.
+
 ## License
 
 Except where a file or notice says otherwise, the original source code and
