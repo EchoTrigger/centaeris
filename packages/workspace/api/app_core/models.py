@@ -2740,6 +2740,48 @@ class ModelRunLog(models.Model):
     createdAt = models.DateTimeField(auto_now_add=True)
 
 
+class IdentityProviderRegistration(models.Model):
+    """Permanent identity namespace. Removing the deployment entry never frees its ID."""
+    provider_id = models.CharField(max_length=64, primary_key=True)
+    protocol = models.CharField(max_length=24)
+    owner = models.CharField(max_length=24)
+    fingerprint = models.CharField(max_length=64)
+    registered_at = models.DateTimeField(auto_now_add=True)
+
+
+class IdentityProviderRevision(models.Model):
+    revision = models.CharField(max_length=64, primary_key=True)
+    provider = models.ForeignKey(IdentityProviderRegistration, on_delete=models.PROTECT)
+    observed_at = models.DateTimeField(auto_now_add=True)
+
+
+class IdentityAuditEvent(models.Model):
+    """Only server-issued references and fixed result codes survive unlinking."""
+    event_id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    occurred_at = models.DateTimeField(auto_now_add=True)
+    request_id = models.UUIDField(default=uuid.uuid4, db_index=True)
+    action = models.CharField(max_length=32)
+    outcome = models.CharField(max_length=16)
+    reason_code = models.CharField(max_length=64, blank=True)
+    actor_id = models.PositiveBigIntegerField(null=True)
+    user_id = models.PositiveBigIntegerField(null=True)
+    workspace_id = models.CharField(max_length=64, blank=True)
+    resource_type = models.CharField(max_length=32)
+    resource_id = models.CharField(max_length=64, blank=True)
+    provider_id = models.CharField(max_length=64, blank=True)
+    identity_id = models.CharField(max_length=64, blank=True)
+    revision = models.CharField(max_length=64, blank=True)
+
+    class Meta:
+        constraints = [
+            models.CheckConstraint(
+                condition=models.Q(outcome="success", reason_code="")
+                | (models.Q(outcome="rejected") & ~models.Q(reason_code="")),
+                name="identity_audit_outcome_reason",
+            ),
+        ]
+
+
 class ExternalIdentity(models.Model):
     id = models.CharField(primary_key=True, max_length=64, default=new_external_identity_id)
     user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name="external_identities")
@@ -2760,6 +2802,8 @@ class ExternalIdentity(models.Model):
 
 
 class SsoAuthorizationAttempt(models.Model):
+    request_id = models.UUIDField(default=uuid.uuid4)
+    provider_revision = models.CharField(max_length=64, blank=True)
     state_digest = models.CharField(primary_key=True, max_length=64)
     provider_id = models.CharField(max_length=64)
     provider_fingerprint = models.CharField(max_length=64)

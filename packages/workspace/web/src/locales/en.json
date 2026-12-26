@@ -1082,7 +1082,7 @@
   "sso.identityConflict": "This identity belongs to another account, or this account already has a different identity for this provider.",
   "sso.identityUnlinked": "This identity is not linked. Sign in with your local account, then link it in Security.",
   "sso.expired": "This authorization expired or is invalid. Start again from Sign in or Security.",
-  "sso.providerChanged": "The provider configuration changed. Sign in locally and link your identity again.",
+  "sso.providerChanged": "The identity provider configuration changed. Contact your administrator.",
   "sso.providerUnavailable": "This provider is unavailable. Use your local account to sign in.",
   "sso.accountUnavailable": "This account is unavailable. Contact your deployment administrator.",
   "sso.failed": "Unable to complete authorization. Try again or use your local account.",

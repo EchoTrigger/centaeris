@@ -19,12 +19,38 @@ def remember_new_schema(using, plan, **kwargs):
         cursor.execute("INSERT INTO centaeris_initial_schema (proof) VALUES (%s)", [proof])
 
 
+def register_identity_sources(using, apps=None, **kwargs):
+    """Pin deployment namespaces during migrate, before the first authorization."""
+    if apps is None:
+        return
+    try:
+        revision = apps.get_model("app_core", "IdentityProviderRevision")
+    except LookupError:
+        return
+
+    from django.db import router
+    if not router.allow_migrate_model(using, revision):
+        return
+
+    from .identity import audit_identity, register_provider
+    from .identity_contract import SsoRejected
+    from .sso_config import providers
+
+    for provider in providers():
+        try:
+            register_provider(provider.source, using=using)
+        except SsoRejected as error:
+            # One mismatched provider must not disable local login or independent providers.
+            audit_identity("provider_revision_observed", provider=provider.source, reason=error.code, using=using)
+
+
 class AppCoreConfig(AppConfig):
     default_auto_field = "django.db.models.BigAutoField"
     name = "app_core"
 
     def ready(self):
-        from django.db.models.signals import pre_migrate
+        from django.db.models.signals import post_migrate, pre_migrate
+        post_migrate.connect(register_identity_sources, sender=self)
         pre_migrate.connect(remember_new_schema, sender=self)
         from .sso_logging import configure_oauth_logging
         configure_oauth_logging()
