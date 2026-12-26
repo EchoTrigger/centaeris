@@ -16,6 +16,7 @@ export type Configuration = Omit<Client, "name"> & {
   displayName: string;
   subjectField: string;
   displayNameField: string;
+  allowedAttributes: string[];
   scope: string;
   tokenEndpointAuthMethod: "client_secret_basic" | "client_secret_post";
   sessionLifetimeSeconds: number | null;
@@ -52,9 +53,13 @@ function validClient(item: Omit<Client, "name">) {
 
 function validConfiguration(value: Configuration | null) {
   return value !== null && exact(value, [...endpoints, "clientSecretRef", "displayName", "subjectField",
-    "displayNameField", "scope", "tokenEndpointAuthMethod", "sessionLifetimeSeconds", "workspaceIds", "showLoginButton",
+    "displayNameField", "allowedAttributes", "scope", "tokenEndpointAuthMethod", "sessionLifetimeSeconds", "workspaceIds", "showLoginButton",
     "provisioningMode", "targetWorkspaceId"])
     && validClient(value)
+    && Array.isArray(value.allowedAttributes) && value.allowedAttributes.length <= 32
+    && new Set(value.allowedAttributes).size === value.allowedAttributes.length
+    && value.allowedAttributes.every(v => typeof v === "string" && v.length <= 128
+      && /^[A-Za-z_][A-Za-z0-9_-]*(\.[A-Za-z_][A-Za-z0-9_-]*){0,7}$/.test(v))
     && [value.displayName, value.subjectField, value.displayNameField, value.scope, value.clientSecretRef]
       .every(v => typeof v === "string")
     && (value.tokenEndpointAuthMethod === "client_secret_basic" || value.tokenEndpointAuthMethod === "client_secret_post")

@@ -108,6 +108,7 @@ function ProviderForm({ catalog, existing, target, cancel, redirect, saved }: Ed
       body.configuration = {
         ...binding, clientSecretRef: name, displayName: field("displayName"), workspaceIds, provisioningMode, targetWorkspaceId,
         subjectField: field("subjectField"), displayNameField: field("displayNameField"),
+        allowedAttributes: existing?.allowedAttributes ?? [],
         scope: field("scope"), showLoginButton: form.has("showLoginButton"),
         tokenEndpointAuthMethod: field("tokenEndpointAuthMethod") === "client_secret_post"
           ? "client_secret_post" : "client_secret_basic",

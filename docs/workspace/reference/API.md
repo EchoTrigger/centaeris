@@ -109,6 +109,7 @@ contains up to 64 lowercase letters, digits, hyphens or underscores.
 | `clientSecretRef` | Required `name` from `secretRefs`. |
 | `clientId`, `authorizeUrl`, `tokenUrl`, `userinfoUrl`, `logoutUrl` | Copy these fields from the same reference. The optional logout URL defaults to null. |
 | `subjectField` | Required field path for a stable upstream subject. |
+| `allowedAttributes` | Up to 32 distinct [profile field paths](Configuration.md) available to group rules. Defaults to `[]`. |
 | `workspaceIds` | A nonempty list of distinct active workspace IDs. |
 | `provisioningMode` | Defaults to `linkOnly`. Also accepts `automatic` and `approval`. |
 | `targetWorkspaceId` | Null or omitted for `linkOnly`. Other modes require one active ID from `workspaceIds`. |

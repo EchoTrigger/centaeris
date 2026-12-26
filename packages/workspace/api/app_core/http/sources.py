@@ -779,7 +779,9 @@ def create_source_grant(
             id=workspace_group_id,
             workspace_id=membership.workspace_id,
         ).first()
-        if workspace_group is None:
+        if workspace_group is None or (
+            source.audience.exists() and not source.audience.filter(group_id=workspace_group_id).exists()
+        ):
             return Status(400, {"error": "invalid_source_grant"})
         if SourceGrant.objects.filter(
             source=source,

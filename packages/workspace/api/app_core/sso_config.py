@@ -4,10 +4,10 @@ import json
 from urllib.parse import urlsplit
 
 from django.conf import settings
-from pydantic import BaseModel, ConfigDict, Field, SecretStr
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator
 from pydantic.alias_generators import to_camel
 
-from .identity_contract import IdentitySource, SsoRejected
+from .identity_contract import AttributePath, IdentitySource, SsoRejected
 
 
 class OAuthEndpoints(BaseModel):
@@ -24,8 +24,18 @@ class OAuthOptions(OAuthEndpoints):
     scope: str = ""
     subject_field: str
     display_name_field: str = "name"
+    allowed_attributes: list[AttributePath] = Field(
+        default_factory=list, max_length=32, json_schema_extra={"uniqueItems": True}, repr=False,
+    )
     token_endpoint_auth_method: str = "client_secret_basic"
     session_lifetime_seconds: int | None = Field(default=None, gt=0, le=2**31 - 1)
+
+    @field_validator("allowed_attributes")
+    @classmethod
+    def unique_attributes(cls, paths):
+        if len(set(paths)) != len(paths):
+            raise ValueError("Duplicate attribute path")
+        return paths
 
     @property
     def fingerprint(self):
@@ -43,6 +53,7 @@ class OAuthProvider(OAuthOptions):
         return IdentitySource(
             provider_id=self.provider_id, display_name=self.display_name, protocol="oauth2",
             owner="deployment", fingerprint=self.fingerprint, revision=self.revision,
+            allowed_attributes=frozenset(self.allowed_attributes),
             session_lifetime_seconds=self.session_lifetime_seconds, logout_url=self.logout_url,
         )
 
@@ -53,6 +64,8 @@ class OAuthProvider(OAuthOptions):
                          self.scope, self.display_name_field, self.token_endpoint_auth_method]
         if self.session_lifetime_seconds is not None or self.logout_url is not None:
             configuration.extend((self.session_lifetime_seconds, self.logout_url))
+        if self.allowed_attributes:
+            configuration.append(self.allowed_attributes)
         return hashlib.sha256(json.dumps(configuration, separators=(",", ":")).encode()).hexdigest()
 
 

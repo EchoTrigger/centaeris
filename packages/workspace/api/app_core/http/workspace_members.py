@@ -15,6 +15,7 @@ from ninja import Router, Status
 from pydantic import Field, field_validator
 
 from app_core.identity import login_session_valid
+from app_core.identity_groups import active_group_matches
 from app_core.login_sessions import establish_login
 from app_core.models import (
     SourceGrant,
@@ -265,7 +266,7 @@ def delete_workspace_group(request, workspace_id: str, group_id: str):
         ).first()
         if group is None:
             return Status(404, {"error": "workspace_group_not_found"})
-        if group.kind == "all_members":
+        if group.kind == "all_members" or hasattr(group, "identity_group"):
             return Status(409, {"error": "workspace_system_group_immutable"})
         SourceGrant.objects.filter(workspaceGroup=group).delete()
         group.delete()
@@ -291,11 +292,14 @@ def list_workspace_group_members(request, workspace_id: str, group_id: str):
     ).first()
     if group is None:
         return Status(404, {"error": "workspace_group_not_found"})
-    members = (
-        membership.workspace.memberships
-        if group.kind == "all_members"
-        else group.members
-    ).select_related("user").order_by("created_at", "id")
+    if group.kind == "all_members":
+        members = membership.workspace.memberships
+    elif hasattr(group, "identity_group"):
+        matches = active_group_matches(workspace_id).filter(rule__target_id=group.pk)
+        members = membership.workspace.memberships.filter(pk__in=matches.values("verification__membership_id"))
+    else:
+        members = group.members
+    members = members.select_related("user").order_by("created_at", "id")
     return {"members": [_serialize_member(item) for item in members]}
 
 
@@ -318,7 +322,7 @@ def _change_workspace_group_member(
         ).first()
         if group is None:
             return Status(404, {"error": "workspace_group_not_found"})
-        if group.kind == "all_members":
+        if group.kind == "all_members" or hasattr(group, "identity_group"):
             return Status(409, {"error": "workspace_system_group_immutable"})
         target = WorkspaceMembership.objects.select_for_update().filter(
             id=membership_id,

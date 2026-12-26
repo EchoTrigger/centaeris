@@ -9,7 +9,10 @@ from django.db import IntegrityError, transaction
 from django.utils import timezone
 from django.utils.crypto import constant_time_compare
 
-from .identity_contract import IdentitySource, SsoRejected, VerifiedIdentity, check_namespace, check_registration
+from .identity_contract import (
+    IdentitySource, SsoRejected, VerifiedIdentity, attribute_value, check_namespace, check_registration,
+)
+from .identity_groups import reconcile_identity_groups
 from .identity_provisioning import application_key, provision_identity
 from .installation import installation_state
 from .login_sessions import audit_login, digest, establish_login, external_source
@@ -152,8 +155,12 @@ def associate_identity(request, principal: VerifiedIdentity, attempt):
     registration = IdentityProviderRegistration.objects.select_for_update().filter(pk=attempt.provider_id).first()
     provider = provider_for(attempt.provider_id).source
     require_installation()
+    attribute_names = {name for name, _ in principal.attributes}
     if (attempt.purpose not in principal.capabilities
-            or any(key not in provider.allowed_attributes for key, _ in principal.attributes)):
+            or len(attribute_names) != len(principal.attributes)
+            or any(attribute_value(value) != value or value is None for _, value in principal.attributes)
+            or attribute_names & principal.invalid_attributes
+            or not (attribute_names | principal.invalid_attributes) <= provider.allowed_attributes):
         raise SsoRejected("sso_profile_invalid")
     if (principal.provider_id != attempt.provider_id or provider.provider_id != attempt.provider_id
             or provider.fingerprint != attempt.provider_fingerprint or provider.revision != attempt.provider_revision):
@@ -196,6 +203,7 @@ def associate_identity(request, principal: VerifiedIdentity, attempt):
         user_id=identity.user_id, workspace_id__in=provider.workspace_ids, workspace__status="active",
     ).exists():
         raise SsoRejected("sso_workspace_not_allowed", 403)
+    reconcile_identity_groups(identity, provider, registration, principal, attempt)
     identity.last_login_at = timezone.now()
     identity.display_name = principal.display_name
     identity.save(update_fields=["last_login_at", "display_name"])
