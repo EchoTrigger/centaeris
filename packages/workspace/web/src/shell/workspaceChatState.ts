@@ -86,8 +86,9 @@ export type QueuedMessage = Readonly<{
   id: string;
   text: string;
   attachmentRefs: readonly string[];
-  sourceIds: readonly string[];
-  modelId: string;
+  // Null inherits at dispatch. An empty source list explicitly selects none.
+  sourceIds: readonly string[] | null;
+  modelId: string | null;
   thinkingMode: string;
   waitForRunId: string;
   state: "queued" | "paused" | "submitting" | "supplement";
@@ -101,11 +102,13 @@ function isQueuedMessage(value: unknown): value is QueuedMessage {
   const message = value as QueuedMessage;
   const { id, text, attachmentRefs, sourceIds, modelId, thinkingMode, waitForRunId, state, supplementRunId, retryAt, retries } = message;
   return typeof id === "string" && /^queued-[0-9a-f-]{36}$/.test(id)
-    && typeof text === "string" && Boolean(text.trim() || attachmentRefs?.length) && typeof modelId === "string" && Boolean(modelId)
+    && typeof text === "string" && Boolean(text.trim() || attachmentRefs?.length)
+    && (modelId === null ? thinkingMode === "" : typeof modelId === "string" && Boolean(modelId))
     && typeof thinkingMode === "string" && typeof waitForRunId === "string"
     && ["queued", "paused", "submitting", "supplement"].includes(state)
     && (state === "supplement" ? typeof supplementRunId === "string" && Boolean(supplementRunId) : supplementRunId === undefined)
-    && [attachmentRefs, sourceIds].every(ids => Array.isArray(ids) && ids.every(ref => typeof ref === "string" && Boolean(ref)))
+    && Array.isArray(attachmentRefs) && attachmentRefs.every(ref => typeof ref === "string" && Boolean(ref))
+    && (sourceIds === null || parseSourceIds(sourceIds) !== null)
     && (retryAt === undefined || Number.isSafeInteger(retryAt)) && (retries === undefined || Number.isSafeInteger(retries));
 }
 

@@ -1,5 +1,5 @@
 """Bind each new run to an authorized Workspace model and thinking mode."""
-from .chat_policy import member_policy
+from .chat_policy import member_policy, sole_chat_model
 from .model_access import selectable_models
 from .models import ModelConfig, validate_thinking_mode
 from .runtime_contract import require_opaque_ref
@@ -15,7 +15,7 @@ def selected_session_model(workspace_id, model_config_ref, thinking_mode, *, use
 
 
 def session_selection(workspace_id, model_config_ref, thinking_mode, *, user_id,
-                      source_ids=None, use_default_sources=False):
+                      source_ids=None, use_default_sources=False, allow_sole_model=False):
     policy = member_policy(workspace_id, user_id)
     if policy:
         if policy.blocked and not (model_config_ref and policy.can_choose_alternative):
@@ -30,6 +30,10 @@ def session_selection(workspace_id, model_config_ref, thinking_mode, *, user_id,
             model_config_ref = policy.model.pk
             if thinking_mode is None:
                 thinking_mode = policy.mode
+    elif allow_sole_model and model_config_ref is None and thinking_mode is None:
+        model = sole_chat_model(selectable_models(workspace_id, user_id))
+        if model:
+            return model, model.thinkingMode, tuple(source_ids or ())
     if model_config_ref is None:
         raise SessionModelSettingsError("request_invalid")
     try:

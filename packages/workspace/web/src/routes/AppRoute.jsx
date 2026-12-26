@@ -1017,7 +1017,7 @@ export function AppPageContent({ initialSession = null, dockContainer = null, do
     if (fromComposer && sessionId && (hasActiveAgentRun || queuedMessages.length) && !operations.pending()) {
       if (!modelId || uploadingAttachment) return;
       queueStore.update(items => [...items, { id: `queued-${crypto.randomUUID()}`, text, attachmentRefs,
-        sourceIds: [...selectedSourceIds], modelId, thinkingMode, waitForRunId: activeAgentRunId,
+        ...chat.selection, waitForRunId: activeAgentRunId,
         state: activeAgentRunId && !controlSnapshot.stopRequested && items[0]?.state !== "paused" ? "queued" : "paused" }]);
       setDraft("");
       setPendingAttachmentIds([]);
@@ -1031,9 +1031,11 @@ export function AppPageContent({ initialSession = null, dockContainer = null, do
     }
     if (queued && (hasActiveAgentRun || !sessionId || queueStore.getSnapshot()[0] !== queued
       || queued.state === "supplement" || (operations.pending() && operations.pending()?.operationId !== queued.id))) return;
-    if (!(queued?.modelId ?? modelId)) return;
-    const submissionSourceIds = chat.allowSourceSwitch ? queued?.sourceIds ?? selectedSourceIds : [];
-    if (composerSources.items && submissionSourceIds.some(id => composerSources.items.get(id)?.status !== "ready")
+    if (!queued && !modelId) return;
+    const selection = queued ?? chat.selection;
+    const submissionModelId = chat.allowModelSwitch ? selection.modelId : null;
+    const submissionSourceIds = chat.allowSourceSwitch ? selection.sourceIds : null;
+    if (composerSources.items && submissionSourceIds?.some(id => composerSources.items.get(id)?.status !== "ready")
       && !operations.pending()) {
       if (queued) updateQueuedMessage(queued.id, item => ({ ...item, state: "paused" }));
       setComposerError(t("composerSources.selectionUnavailable"));
@@ -1049,7 +1051,6 @@ export function AppPageContent({ initialSession = null, dockContainer = null, do
     pendingBindingRef.current = { request: requestToken, sessionId: null, agentRunId: null };
     setSending(true);
     const targetSessionId = !fromComposer ? sessionId : workspaceDraft || startFresh ? "new" : requestedSessionId || sessionId || "new";
-    const submissionThinkingMode = queued?.thinkingMode ?? thinkingMode;
     setComposerError("");
     if (targetSessionId === "new") composerStartRectRef.current = composerRef.current?.getBoundingClientRect() || null;
     const startedAtMs = Date.now();
@@ -1065,10 +1066,10 @@ export function AppPageContent({ initialSession = null, dockContainer = null, do
       const messageData = await submissionControl.submit(hooks => operations.submit(`/api/workspaces/${workspace.id}/sessions/${targetSessionId}/messages`, {
           text,
           ...(targetSessionId === "new" && requestedProjectId ? { projectId: requestedProjectId } : {}),
-          ...(chat.allowModelSwitch ? { modelConfigRef: queued?.modelId ?? modelId,
-            ...(submissionThinkingMode ? { thinkingMode: submissionThinkingMode } : {}) } : {}),
+          ...(submissionModelId ? { modelConfigRef: submissionModelId,
+            ...(selection.thinkingMode ? { thinkingMode: selection.thinkingMode } : {}) } : {}),
           ...(uploadFiles.length ? {} : { attachmentRefs }),
-          ...(!chat.allowSourceSwitch || (!queued && chat.useDefaultSources) ? { useDefaultSources: true }
+          ...(submissionSourceIds === null ? { useDefaultSources: true }
             : submissionSourceIds.length ? { sourceIds: submissionSourceIds } : {}),
       }, uploadFiles, [], fromComposer, operationId ? { ...hooks, operationId } : hooks));
       accepted = true;
@@ -1156,7 +1157,7 @@ export function AppPageContent({ initialSession = null, dockContainer = null, do
       } else if (errorValue?.message === "source_not_found") {
         composerSources.refresh();
         setComposerError(t("composerSources.selectionUnavailable"));
-      } else if ((!chat.allowModelSwitch && errorValue?.message === "request_invalid") || ["model_not_found", "model_thinking_mode_unsupported", "chat_policy_unavailable", "chat_policy_locked"].includes(errorValue?.message)) {
+      } else if ((!submissionModelId && errorValue?.message === "request_invalid") || ["model_not_found", "model_thinking_mode_unsupported", "chat_policy_unavailable", "chat_policy_locked"].includes(errorValue?.message)) {
         chat.refresh();
         setComposerError(t("appRoute.messageNotSent"));
       } else if (submissionControl.getSnapshot().phase === "unknown" || operations.pending()?.receipt === null) {

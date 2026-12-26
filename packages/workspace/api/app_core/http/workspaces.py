@@ -1387,7 +1387,7 @@ def _message_selection(request, workspace, payload, grant):
         model, mode, sources = session_selection(
             workspace.id, payload.model_config_ref, payload.thinking_mode, user_id=request.user.pk,
             source_ids=payload.source_ids if "source_ids" in payload.model_fields_set else None,
-            use_default_sources=payload.use_default_sources,
+            use_default_sources=payload.use_default_sources, allow_sole_model=grant is None,
         )
     except SessionModelSettingsError as error:
         raise AgentSessionCreationError(400, str(error)) from error

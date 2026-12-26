@@ -168,6 +168,12 @@ def resolve_policy(rows, models, readable_ids):
     return result
 
 
+def sole_chat_model(models):
+    # Diagnostic models require explicit selection, even when alone in the catalog.
+    options = list(models.filter(provider__isnull=False)[:2])
+    return options[0] if len(options) == 1 else None
+
+
 def member_choices(workspace_id, user_id):
     models = selectable_models(workspace_id, user_id).filter(provider__isnull=False)
     return models, member_sources(workspace_id, user_id)

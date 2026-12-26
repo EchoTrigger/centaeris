@@ -178,10 +178,16 @@ export function useChatPreferences(userId: string, workspaceId: string, version:
     thinkingMode: effective?.thinkingMode ?? "",
     allowModelSwitch: effective?.allowModelSwitch ?? false,
     allowSourceSwitch: effective?.allowSourceSwitch ?? false,
-    useDefaultSources: current?.choices.sourceIds === null,
+    // The picker shows effective values. Only send personal selections so
+    // each accepted turn can inherit the latest group settings.
+    selection: {
+      modelId: current?.choices.modelConfigRef ?? null,
+      thinkingMode: current?.choices.thinkingMode ?? "",
+      sourceIds: current?.choices.sourceIds ?? null,
+    },
     sourceIds: current?.choices.unavailableSourceCount ? [...ids, UNAVAILABLE_SOURCE] : ids,
     selectModel: (id: string) => {
-      if (id !== effective?.modelConfigRef) current?.change({ modelConfigRef: id, thinkingMode: null });
+      if (id !== current?.choices.modelConfigRef) current?.change({ modelConfigRef: id, thinkingMode: null });
     },
     selectThinkingMode: (mode: string) => current?.change({ modelConfigRef: effective?.modelConfigRef, thinkingMode: mode }),
     selectSources: (selected: string[]) => {

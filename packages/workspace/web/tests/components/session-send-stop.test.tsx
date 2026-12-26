@@ -122,7 +122,7 @@ async function sendCheckpoint(status: "running" | "completed" | "failed" | "canc
     } });
   });
 }
-async function mountConversation(initialSession: typeof row | null = row, snapshot: TranscriptPage = page, workspaceLayout = false) {
+async function mountUnchangedConversation(initialSession: typeof row | null = row, snapshot: TranscriptPage = page, workspaceLayout = false) {
   fixture.selectedSession = initialSession;
   render(<MemoryRouter initialEntries={[window.location.pathname + window.location.search]}>{workspaceLayout ? <WorkspaceChatLayout /> : <AppPageContent initialSession={initialSession} workspaceDraft={false} location={{ search: "", state: null }} modelsVersion={0} onSessionAccepted={() => {}} />}</MemoryRouter>);
   await waitFor(() => expect(fixture.subscriptions.some(item => item.sessionId === "session" && !item.signal.aborted)).toBe(true));
@@ -133,6 +133,10 @@ async function mountConversation(initialSession: typeof row | null = row, snapsh
     } });
   });
   await sendCheckpoint(null, snapshot.sourceHighWater);
+}
+
+async function mountConversation(...args: Parameters<typeof mountUnchangedConversation>) {
+  await mountUnchangedConversation(...args);
   await chooseModel();
 }
 
@@ -250,7 +254,7 @@ test.each([true, false])("fixed libraries keep file uploads available (switch mo
   const initial = fixture.request.getMockImplementation()!;
   fixture.request.mockImplementation(async (path, options) => {
     if (path === preferencePath) {
-      const settings = fixedSelection();
+      const settings = { ...fixedSelection(), modelConfigRef: allowModelSwitch ? "model" : null };
       settings.effective = { ...settings.effective, allowModelSwitch, allowSourceSwitch: false, modelConfigRef: "model" };
       return settings;
     }
@@ -637,6 +641,67 @@ test.each([false, true])("the queue hint follows the configured submit chord (En
   }
 });
 
+function adjustableDefaults() {
+  const initial = fixture.request.getMockImplementation()!;
+  const preferences = chatPreferencesFixture();
+  fixture.request.mockImplementation(async (path, options) => {
+    if (path === preferencePath) {
+      const settings = preferences(options);
+      return { ...settings, effective: { ...settings.effective,
+        modelConfigRef: settings.modelConfigRef ?? "model", thinkingMode: settings.thinkingMode ?? "high",
+        sourceIds: settings.sourceIds ?? ["guide"] } };
+    }
+    if (path.startsWith("/api/models?")) return { models: [
+      { id: "model", providerId: "provider", modelName: "model", displayName: "Synthetic model", thinkingModes: ["low", "high"] },
+      { id: "alternate", providerId: "provider", modelName: "alternate", displayName: "Alternate model", thinkingModes: ["high"] },
+    ] };
+    if (path.endsWith("/sources")) return { sources: [{ id: "guide", name: "Guide", status: "ready" }] };
+    if (path.endsWith("/messages")) return { ...receiptFor(options), agentRunId: "next-run", turnId: "next-turn" };
+    return initial(path, options);
+  });
+}
+
+test.each([false, true])("an adjustable default binds at acceptance until explicitly selected (selected %s)", async selected => {
+  adjustableDefaults();
+  const user = userEvent.setup();
+  await mountUnchangedConversation();
+  await screen.findByText("Guide");
+  expect(screen.getByRole("button", { name: "appRoute.aiModel" }).textContent).toContain("High");
+  if (selected) await chooseModel();
+  await submitDraft(user, "Ask without refreshing");
+  await waitFor(() => expect(callsFor("/messages")).toHaveLength(1));
+  const body = JSON.parse(String(callsFor("/messages")[0][1]?.body));
+  if (selected) expect(body.modelConfigRef).toBe("model");
+  else expect(body).not.toHaveProperty("modelConfigRef");
+  expect(body).not.toHaveProperty("thinkingMode");
+  expect(body.useDefaultSources).toBe(true);
+  expect(body).not.toHaveProperty("sourceIds");
+});
+
+test.each([false, true])("a queued turn still inherits after later edits to model and libraries (reload %s)", async reload => {
+  adjustableDefaults();
+  const user = userEvent.setup();
+  fixture.activeRun = { agentRunId: "original-run", status: "running", streamCursor: "0" };
+  await mountUnchangedConversation();
+  await screen.findByText("Guide");
+  await queueDraft(user, "Inherit when ready");
+  if (reload) {
+    cleanup();
+    await mountUnchangedConversation();
+    await screen.findByText("Inherit when ready");
+    await screen.findByText("Guide");
+  }
+  await user.click(screen.getByRole("button", { name: "appRoute.aiModel" }));
+  await user.click(await screen.findByRole("menuitemradio", { name: "Alternate model" }));
+  await user.click(screen.getByRole("button", { name: "composerSources.remove" }));
+  fixture.activeRun = null;
+  await sendCheckpoint("completed");
+  await waitFor(() => expect(callsFor("/messages")).toHaveLength(1));
+  const body = JSON.parse(String(callsFor("/messages")[0][1]?.body));
+  expect(body).toMatchObject({ text: "Inherit when ready", useDefaultSources: true });
+  for (const key of ["modelConfigRef", "thinkingMode", "sourceIds"]) expect(body).not.toHaveProperty(key);
+});
+
 test("queue sends one normal message after a successful predecessor and leaves the draft alone", async () => {
   const user = userEvent.setup();
   const initial = fixture.request.getMockImplementation()!;
@@ -677,8 +742,8 @@ test.each([
     let changed = false;
     fixture.request.mockImplementation(async (path, options) => {
       if (path === preferencePath) {
-        const settings = fixedSelection(changed ? null : ["old"]);
-        settings.revision = 1;
+        const settings = { ...fixedSelection(changed ? null : ["old"]), revision: changed ? 2 : 1,
+          modelConfigRef: changed ? null : "model", thinkingMode: changed ? null : "high" };
         settings.effective = { ...settings.effective, modelConfigRef: changed ? "managed" : "model",
           thinkingMode: changed ? "low" : "high", allowModelSwitch: !changed || !lockModel,
           allowSourceSwitch: !changed || !lockSources };
@@ -749,7 +814,8 @@ test("copy and removal act only on the selected queued message", async () => {
   for (const path of ["/cancel", "/messages", "/supplements"]) expect(callsFor(path)).toHaveLength(0);
 });
 
-test("preservation retries the same queued command without posting a supplement", async () => {
+test.each([false, true])("preservation retries the same queued command without a supplement (inherited %s)", async inherited => {
+  if (inherited) adjustableDefaults();
   const user = userEvent.setup();
   const initial = fixture.request.getMockImplementation()!;
   let attempts = 0;
@@ -761,12 +827,20 @@ test("preservation retries the same queued command without posting a supplement"
     return initial(path, options);
   });
   fixture.activeRun = { agentRunId: "original-run", status: "running", streamCursor: "0" };
-  await mountConversation();
+  if (inherited) {
+    await mountUnchangedConversation();
+    await screen.findByText("Guide");
+  } else await mountConversation();
   await queueDraft(user, "Keep the handoff intact");
   fixture.activeRun = null;
   await sendCheckpoint("completed");
   await waitFor(() => expect(callsFor("/messages")).toHaveLength(2), { timeout: 2500 });
   expect(callsFor("/messages")[0][1]?.body).toBe(callsFor("/messages")[1][1]?.body);
+  const body = JSON.parse(String(callsFor("/messages")[0][1]?.body));
+  if (inherited) {
+    expect(body.useDefaultSources).toBe(true);
+    for (const key of ["modelConfigRef", "thinkingMode", "sourceIds"]) expect(body).not.toHaveProperty(key);
+  } else expect(body.modelConfigRef).toBe("model");
   expect(callsFor("/supplements")).toHaveLength(0);
   expect(screen.getAllByText("Keep the handoff intact")).toHaveLength(1);
 });

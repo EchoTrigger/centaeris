@@ -135,11 +135,24 @@ class ChatPreferenceTests(PreferenceFixture, TestCase):
         self.assertEqual(inherited["effective"]["sourceIds"], [second.pk])
         self.assertEqual(self.change(revision=2, sourceIds=[])["unavailableSourceCount"], 0)
 
+    def test_interactive_submission_and_preferences_share_the_only_authorized_model(self):
+        self.assertIsNone(self.client.get(self.url).json()["effective"]["modelConfigRef"])
+        self.assertEqual(self.submit("ambiguous").json(), {"error": "request_invalid"})
+        WorkspaceModelAccess.objects.filter(family_id=self.b.familyId).update(chat_all_members=False)
+        inherited = self.client.get(self.url).json()
+        self.assertIsNone(inherited["modelConfigRef"])
+        self.assertEqual(inherited["effective"]["modelConfigRef"], self.a.pk)
+        accepted = self.submit("sole", useDefaultSources=True)
+        self.assertEqual(accepted.status_code, 202, accepted.content)
+        run = AgentRun.objects.get(pk=accepted.json()["agentRunId"])
+        self.assertEqual((run.modelConfig_id, run.thinkingMode), (self.a.pk, "low"))
+
     def test_diagnostic_model_requires_explicit_selection_and_remains_subject_to_locks(self):
         WorkspaceModelAccess.objects.filter(workspace=self.workspace).update(chat_all_members=False)
         catalog = self.client.get(f"/api/models?workspaceId={self.workspace.pk}").json()
         self.assertEqual([item["id"] for item in catalog["models"]], [self.model.pk])
         self.assertIsNone(self.client.get(self.url).json()["effective"]["modelConfigRef"])
+        self.assertEqual(self.submit("implicit-diagnostic").json(), {"error": "request_invalid"})
         self.save(self.team, expect=409, modelConfigRef=self.model.pk)
         self.change(409, modelConfigRef=self.a.pk)
 

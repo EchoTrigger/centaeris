@@ -249,7 +249,7 @@ Sessions are not entry points for ordinary Session work.
 | Read a Session | `GET /api/sessions/{sessionId}` | No Agent selector |
 | Update Session metadata | `PATCH /api/sessions/{sessionId}` | One or more of `title`, `isPinned`, `isUnread` |
 | Create a Session project | `POST /api/workspaces/{workspaceId}/session-projects` | `name` |
-| Submit a message | `POST /api/workspaces/{workspaceId}/sessions/{sessionId}/messages` | `operationId` is required. Include `modelConfigRef` unless a policy selects a model. Optional `text`, `thinkingMode`, `attachmentRefs`, `sourceIds`, `useDefaultSources`, `projectId`, `tailAction` |
+| Submit a message | `POST /api/workspaces/{workspaceId}/sessions/{sessionId}/messages` | `operationId` is required. Include `modelConfigRef` unless the server resolves a default at acceptance. Optional `text`, `thinkingMode`, `attachmentRefs`, `sourceIds`, `useDefaultSources`, `projectId`, `tailAction` |
 
 Workspace profile updates require a trimmed, non-empty `name` of at most 160
 characters. Omitting `avatarDataUrl` keeps the avatar; `null` removes it.
@@ -271,8 +271,12 @@ accepts `agentId`.
 Session metadata PATCH rejects an empty body, null values and unknown fields.
 
 Send an enabled, current `modelConfigRef` that the caller can use for chat.
-An omitted or null reference requires a [chat policy](#workspace-chat-policy)
-that selects a model. An omitted or null `thinkingMode` uses the policy's
+Omit the reference and effort to inherit the [chat policy](#workspace-chat-policy)
+when a new turn is accepted, including queued turns. Without a policy, an
+interactive member can omit both fields if exactly one authorized provider
+model is available. Diagnostic models always require an explicit choice.
+A failed policy lookup never falls back to another model.
+An omitted or null `thinkingMode` uses the policy's
 effort for its selected model, then the model's configured effort.
 An explicit mode must match the model's supported modes. A locked policy
 rejects a different model or effort with `400 chat_policy_locked`. The
@@ -1437,11 +1441,12 @@ their explicit model requirements and must also respect both locks.
 A stale write or preview returns `409 chat_policy_changed`. Invalid targets,
 incompatible locks, and equal-priority disagreements for overlapping groups
 return issues on preview. Saving them returns `409 chat_policy_invalid` and
-keeps the previous revision. If several groups reference the same unavailable
-model, you can clear one binding at a time. A successful repair still lists
-`model_unavailable` for any remaining broken bindings. Members with a broken
-lock cannot send until you repair their remaining bindings. Policy edits
-never change model audiences or Source grants.
+keeps the previous revision. If several groups have unavailable models, you
+can clear one invalid binding at a time, including its effort and model lock.
+Keep the group's priority and Source settings unchanged. The only issues that
+may remain after this repair are `model_unavailable` on other saved bindings.
+Members with a broken lock cannot send until you repair their remaining
+bindings. Policy edits never change model audiences or Source grants.
 
 A saved target follows new revisions of the same model family. Removing
 and recreating a model under the same name creates a different family.
@@ -1481,6 +1486,11 @@ composer. `unavailableSourceCount` counts inaccessible selections without
 disclosing their IDs. `modelUnavailable` is true when a target needs
 replacement. An authorized manual choice can replace an unavailable
 adjustable default. Submission still checks the current policy and access.
+
+The composer displays `effective` values. It submits only the member's explicit
+model and effort choices. When `sourceIds` is null it sends `useDefaultSources: true`.
+Queued turns preserve these choices, including inheritance, until dispatch.
+Replaying an accepted operation returns its existing receipt.
 
 ## Workspace model defaults
 

@@ -4,7 +4,7 @@ from django.http import HttpResponse
 from ninja import Router, Status
 from pydantic import ConfigDict, model_validator
 
-from app_core.chat_policy import ChatSelection, member_policy, member_sources
+from app_core.chat_policy import ChatSelection, member_policy, member_sources, sole_chat_model
 from app_core.model_access import selectable_models
 from app_core.models import WorkspaceChatPreference
 from app_core.workspace_access import shared_submission_membership_for
@@ -87,10 +87,8 @@ def _resolved(row, policy, models, sources):
         policy.model = None
         policy.mode = None
     elif not policy.model and not policy.blocked:
-        # Diagnostic models are available only by explicit selection.
-        options = list(models.filter(provider__isnull=False)[:2])
-        if len(options) == 1:
-            policy.model = options[0]
+        policy.model = sole_chat_model(models)
+        if policy.model:
             policy.mode = policy.model.thinkingMode or None
 
     selected = None

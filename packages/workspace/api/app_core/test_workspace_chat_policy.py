@@ -314,6 +314,31 @@ class WorkspaceChatPolicyTests(PolicyFixture, TestCase):
 class WorkspaceChatSubmissionTests(PolicyFixture, TransactionTestCase):
     serialized_rollback = True
 
+    def test_adjustable_inheritance_follows_current_policy_but_replay_and_explicit_choices_do_not(self):
+        first_source, second_source = self.source(self.team), self.source(self.everyone)
+        self.save(self.team, modelConfigRef=self.a.pk, thinkingMode="high", sourceIds=[first_source.pk])
+        first = self.submit("first", useDefaultSources=True)
+        self.assertEqual(first.status_code, 202, first.content)
+        run = AgentRun.objects.get(pk=first.json()["agentRunId"])
+        self.assertEqual((run.modelConfig_id, run.thinkingMode), (self.a.pk, "high"))
+        self.save(self.team, revision=1, modelConfigRef=self.b.pk, thinkingMode="low", sourceIds=[second_source.pk])
+        self.assertEqual(self.submit("first", useDefaultSources=True).json(), first.json())
+        run.refresh_from_db()
+        self.assertEqual((run.modelConfig_id, run.thinkingMode), (self.a.pk, "high"))
+        release_simulated_run(self, run)
+        url = f"{self.create_url}/{run.session_id}/messages"
+        second = self.submit("second", url=url, useDefaultSources=True)
+        self.assertEqual(second.status_code, 202, second.content)
+        next_run = AgentRun.objects.get(pk=second.json()["agentRunId"])
+        self.assertEqual((next_run.modelConfig_id, next_run.thinkingMode), (self.b.pk, "low"))
+        self.assertEqual(list(shared_source_ids_for_run(next_run)), [second_source.pk])
+        release_simulated_run(self, next_run)
+        third = self.submit("third", url=url, modelConfigRef=self.a.pk, thinkingMode="high", sourceIds=[first_source.pk])
+        self.assertEqual(third.status_code, 202, third.content)
+        explicit = AgentRun.objects.get(pk=third.json()["agentRunId"])
+        self.assertEqual((explicit.modelConfig_id, explicit.thinkingMode), (self.a.pk, "high"))
+        self.assertEqual(list(shared_source_ids_for_run(explicit)), [first_source.pk])
+
     def test_locks_rechecked_at_acceptance_and_each_turn_without_rebinding_retries(self):
         self.save(self.team, modelConfigRef=self.a.pk, allowModelSwitch=False, thinkingMode="high")
         for values in ({"modelConfigRef": self.b.pk}, {"thinkingMode": "low"}):
