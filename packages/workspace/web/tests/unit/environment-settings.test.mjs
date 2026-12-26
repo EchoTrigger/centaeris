@@ -24,7 +24,7 @@ test("workspace environment settings URL resolves to the settings page", async (
   const module = source => `data:text/javascript;base64,${Buffer.from(source).toString("base64")}`;
   const overrides = new Map([
     ["react-router", module(`export * from ${JSON.stringify(import.meta.resolve("react-router"))}; export const createBrowserRouter=routes=>routes;`)],
-    ["./api", module("export class ApiError extends Error {} export const apiJson=()=>{}, hasAuthenticationRequiredHandler=()=>false, isAuthenticationRequired=()=>false, requireWorkspaces=x=>x, setAuthenticationRequiredHandler=()=>{};")],
+    ["./api", new URL("../../src/api.ts", import.meta.url).href],
     ["./components/SessionExpiredDialog", module("export const SessionExpiredDialog=()=>null;")],
     ["./routes/InstallRoute", module("export default function InstallRoute(){} export const installLoader=()=>null, loginLoader=()=>null;")],
     ["./routes/PasswordResetRoute", module("export const ForgotPasswordRoute=()=>null, ResetPasswordRoute=()=>null;")],

@@ -52,7 +52,9 @@ const server = http.createServer(async (request, response) => {
   }
   if (url.pathname === "/api/install/status") return json(response, 200, { pending: false });
   if (url.pathname === "/api/csrf") return json(response, 200, { csrfToken: "preview-csrf" });
-  if (url.pathname === "/api/me") return json(response, 200, { user: { id: "user_1", email: preview.role === "owner" ? "owner@example.com" : "member@example.com", isStaff: false, isSuperuser: false } });
+  if (url.pathname === "/api/me" || (url.pathname === "/api/login" && request.method === "POST")) {
+    return json(response, 200, { user: { id: "user_1", email: preview.role === "owner" ? "owner@example.com" : "member@example.com", isStaff: false, isSuperuser: false, isExternalLogin: false } });
+  }
   if (url.pathname === "/api/workspaces") return json(response, 200, { workspaces: [{ id: "ws_1", name: "Default", avatarUrl: null, navigationItems: null, status: "active", role: preview.role }] });
   if (url.pathname === "/api/workspaces/ws_1/presentation/events") {
     response.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-store" });
@@ -93,7 +95,7 @@ const server = http.createServer(async (request, response) => {
     const { markdown, ...object } = note;
     return json(response, 200, noteMatch[2] ? { object, markdown } : { object });
   }
-  if (["/api/login", "/api/logout"].includes(url.pathname) && request.method === "POST") return response.writeHead(204).end();
+  if (url.pathname === "/api/logout" && request.method === "POST") return json(response, 200, { ok: true });
   return json(response, 404, { error: "not_found" });
 });
 

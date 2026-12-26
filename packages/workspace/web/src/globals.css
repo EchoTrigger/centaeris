@@ -1265,6 +1265,14 @@ button.activityOperationSummary:hover { color: var(--on-surface); }
 .settingsPanel { padding: 16px; border-radius: 9px; background: var(--surface-variant); }
 .settingsPanel + .settingsPanel { margin-top: 16px; }
 .settingsPanel.settingsListPanel { padding-block: 0; }
+.loginSessions .settingsEditRow { flex-wrap: wrap; gap: 8px 12px; }
+.loginSessions ul { margin: 0; padding: 0; list-style: none; }
+.loginSessions li { border-top: 1px solid var(--outline-variant); }
+.loginDevice { display: grid; flex: 1 1 240px; gap: 4px; min-width: 0; padding-block: 4px; overflow-wrap: anywhere; color: var(--process-text); font-size: 12px; line-height: 1.5; }
+.loginDevice strong { color: var(--on-surface); font-size: 13px; font-weight: 550; }
+.loginDevice [role="alert"], .loginSessions header button { color: var(--danger); }
+.loginDeviceActions { display: flex; flex-wrap: wrap; gap: 8px; }
+.loginSessions button:disabled { opacity: .5; }
 .workspaceNavigationDescription { margin: 6px 0 0; color: var(--process-text); font-size: 14px; }
 .workspaceNavigationOptions h2 { padding-block: 12px 4px; }
 .workspaceNavigationOptions .settingsEditRow { min-height: 42px; cursor: pointer; }
