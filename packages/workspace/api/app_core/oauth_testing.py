@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 
 @contextmanager
-def oauth_server(provider_id="test-oauth", *, userinfo=None, require_post_auth=False):
+def oauth_server(provider_id="test-oauth", *, userinfo=None, require_post_auth=False, tls_context=None):
     path = Path(__file__).resolve().parents[4] / "scripts/workspace/oauth_test_provider.py"
     spec = importlib.util.spec_from_file_location("oauth_fixture", path)
     fixture = importlib.util.module_from_spec(spec)
@@ -29,6 +29,8 @@ def oauth_server(provider_id="test-oauth", *, userinfo=None, require_post_auth=F
         ("127.0.0.1", 0), client_id="centaeris-test-client", client_secret="synthetic-test-only-secret",
         redirect_uri=f"http://testserver/api/sso/{provider_id}/callback",
     ) as server:
+        if tls_context:
+            server.socket = tls_context.wrap_socket(server.socket, server_side=True)
         server.RequestHandlerClass = ProtocolHandler
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()

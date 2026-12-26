@@ -14,6 +14,8 @@ class IdentitySource:
     allowed_attributes: frozenset[str] = frozenset()
     session_lifetime_seconds: int | None = None
     logout_url: str | None = field(default=None, repr=False)
+    workspace_ids: tuple[str, ...] | None = None
+    show_login_button: bool = True
 
 
 class SsoRejected(Exception):

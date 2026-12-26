@@ -14,9 +14,9 @@ from .installation import installation_state
 from .login_sessions import audit_login, digest, establish_login, external_source
 from .models import (
     BrowserLoginSession, ExternalIdentity, IdentityAuditEvent, IdentityProviderRegistration, IdentityProviderRevision,
-    SsoAuthorizationAttempt,
+    SsoAuthorizationAttempt, WorkspaceMembership,
 )
-from .sso_config import providers
+from .sso_config import administrative_sources, providers
 
 
 def require_installation():
@@ -62,8 +62,8 @@ def register_provider(provider: IdentitySource, *, using=None):
 
 
 def configured_sources(*, include_disabled=False):
-    """Deployment configuration selects the sources. Registration gates their use."""
-    sources = [item.source for item in providers()]
+    """Only the registered owner can publish a provider in its identity namespace."""
+    sources = list(administrative_sources()) if include_disabled else [item.source for item in providers()]
     registrations = IdentityProviderRegistration.objects.in_bulk([item.provider_id for item in sources])
     for source in sources:
         row = registrations.get(source.provider_id)
@@ -178,6 +178,10 @@ def associate_identity(request, principal: VerifiedIdentity, attempt, provider: 
         raise SsoRejected("sso_provider_changed", 403)
     if not identity.user.is_active:
         raise SsoRejected("sso_account_unavailable", 403)
+    if provider.workspace_ids is not None and not WorkspaceMembership.objects.select_for_update().filter(
+        user_id=identity.user_id, workspace_id__in=provider.workspace_ids, workspace__status="active",
+    ).exists():
+        raise SsoRejected("sso_workspace_not_allowed", 403)
     if not BrowserLoginSession.objects.select_for_update().filter(
         pk=request.session.session_key, user_id__isnull=True, expire_date__gt=timezone.now(),
     ).exists():

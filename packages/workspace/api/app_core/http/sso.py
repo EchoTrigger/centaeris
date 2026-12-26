@@ -70,7 +70,8 @@ ERROR_RESPONSES = INSTALLATION_ERRORS | {
 
 @router.get("/sso/providers", auth=None, response={200: ProviderList} | INSTALLATION_ERRORS)
 def list_sso_providers(request):
-    return {"providers": [{"id": p.provider_id, "displayName": p.display_name} for p, _ in configured_sources()]}
+    return {"providers": [{"id": p.provider_id, "displayName": p.display_name} for p, _ in configured_sources()
+                          if p.show_login_button]}
 
 
 @router.get("/account/external-identities", auth=session_auth, response={

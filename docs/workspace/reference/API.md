@@ -17,6 +17,82 @@ A completed installation returns `409` on repeat submission. After a lost
 response, check the installation status before retrying. A `429` requires
 waiting, and a `503` indicates unavailable installation state.
 
+## OAuth identity providers
+
+`GET /api/sso/providers` returns `providers` with public `id` and `displayName`
+fields. It lists enabled sign-in buttons. A hidden button does not disable
+the provider. The dedicated Web entry `/login/{providerId}` uses the same
+CSRF-protected `POST /api/sso/{providerId}/login` as the sign-in page.
+Send a site-relative `returnTo` and navigate to the returned
+`authorizationUrl`. Cancellation or failure returns to `/login` with
+`ssoError`. Password sign-in remains available.
+
+Database-managed providers admit an existing linked user only if the user
+belongs to at least one active workspace in `workspaceIds`. Otherwise the
+callback reports `sso_workspace_not_allowed`. The callback does not create
+accounts or change workspace membership, roles or resource access.
+
+### Platform administration
+
+All operations below require an installed platform and an authenticated
+superuser. Writes require a CSRF token. The base path is
+`/api/admin/identity-providers`. The server rejects unknown fields.
+
+| Method and path relative to the base | Result |
+|---|---|
+| `GET` on the base path | Lists `id`, `displayName`, `protocol`, `enabled`, `revision` and `isCurrentLogin` for each source. |
+| `PATCH /{providerId}` | Accepts `enabled` and the current `revision`. Returns `provider` and `signedOut`. Disabling a provider revokes its sessions and pending authorizations. |
+| `GET /manage/configuration` | Returns `providers`, active `workspaces`, `secretRefs` and `callbackBaseUrl`. Append the provider ID and `/callback` to form the registered callback URL. |
+| `POST /manage/validate` | Checks configuration, ownership, client reference, workspace IDs and revision locally. Returns `{"ok": true}`. |
+| `POST /manage/test-connection` | Also checks the three HTTPS endpoints without credentials. Returns `{"ok": true}` on reachability. |
+| `POST /manage/save` | Repeats validation and connection checks, then saves a revision. Returns `provider` and `signedOut`. New providers start disabled. |
+| `POST /manage/test-login` | Accepts a saved `id` and `revision`. Returns `authorizationUrl` for a real OAuth exchange, including for disabled providers. |
+
+Each configuration entry includes `id`, `owner`, `revision` and
+`configuration`. Deployment-owned sources have owner `deployment` and a
+null configuration. Administrators can change availability but cannot
+edit those settings. For owner `database`, the configuration contains a
+reference to a [named OAuth client](Configuration.md#oauth-clients-for-platform-settings).
+The server never returns the client secret.
+
+Validation, connection testing and saving accept `id`, `revision` and
+`configuration`. Use a null revision on creation. For an update, send
+the current opaque revision. The ID starts with a lowercase letter and
+contains up to 64 lowercase letters, digits, hyphens or underscores.
+
+| Configuration field | Value |
+|---|---|
+| `displayName` | Required sign-in label, up to 160 characters. |
+| `clientSecretRef` | Required `name` from `secretRefs`. |
+| `clientId`, `authorizeUrl`, `tokenUrl`, `userinfoUrl`, `logoutUrl` | Copy these fields from the same reference. The optional logout URL defaults to null. |
+| `subjectField` | Required field path for a stable upstream subject. |
+| `workspaceIds` | A nonempty list of distinct active workspace IDs. |
+| `scope`, `displayNameField` | Default to an empty string and `name`, respectively. |
+| `tokenEndpointAuthMethod` | Defaults to `client_secret_basic`. Also accepts `client_secret_post`. |
+| `sessionLifetimeSeconds` | A positive integer up to 2147483647 or null for the default. |
+| `showLoginButton` | Defaults to true. |
+
+Connection checks send separate `HEAD` requests. HTTP 2xx, 400, 401, 403
+and 405 establish reachability. The authorization endpoint may also
+return 302. The server never follows a redirect. Token and user info
+exchanges reject redirects. A failed certificate or connection check
+returns `502 identity_provider_connection_failed`. A failed save leaves
+the current revision in effect.
+
+A stale edit returns `409 identity_provider_changed`. Reload the settings
+before resubmitting. Changing the identity namespace returns
+`409 identity_provider_namespace_conflict`. Use a new provider ID for
+another namespace. A missing client reference blocks authentication.
+Administrators can still disable the provider or select a replacement
+reference for the same client and endpoints.
+
+A trial uses the registered `/api/sso/{providerId}/callback`. If the callback
+matches a valid trial for the same browser and administrator, it returns to
+`/settings/identity-providers` with `ssoNotice=verified` or `ssoError`.
+An invalid, expired or replayed callback returns to `/login`. The trial
+verifies the upstream subject without linking it or changing the
+administrator's local account.
+
 ## Agent Run API
 
 Workspace owners and administrators manage API credentials through
