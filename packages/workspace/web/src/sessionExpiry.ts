@@ -1,5 +1,6 @@
 import { apiJson, clearCsrfToken, isAuthenticationRequired, setAuthenticationRequiredHandler } from "./api";
 import { startExternalSignIn } from "./components/externalSignIn";
+import { requireLoginUser } from "./loginSessions";
 
 export function safeReturnTo(value: string | null) {
   if (!value || !URL.canParse(value, window.location.origin)) return "/";
@@ -23,20 +24,26 @@ export async function resumeExternalLogin(provider: string | null, returnTo: str
   }
 }
 
-export function watchLoginExpiry(external: boolean, prompt: () => void, redirect = (url: string) => window.location.replace(url)) {
+export function watchLoginExpiry(
+  mountedUser: ReturnType<typeof requireLoginUser>,
+  prompt: () => void,
+  redirect = (url: string) => window.location.replace(url),
+) {
   const controller = new AbortController();
   const { signal } = controller;
   let handling = false;
   const remove = setAuthenticationRequiredHandler(async (error, path) => {
     if (handling) return;
     handling = true;
-    if (!external || path === "/api/logout" || path.startsWith("/api/account/login-sessions/")) return prompt();
+    if (!mountedUser.isExternalLogin || path === "/api/logout" || path.startsWith("/api/account/login-sessions/")) return prompt();
 
     // Only /api/me can distinguish natural expiry from an explicit revocation.
     let provider = error.expiredProviderId;
     if (path !== "/api/me") {
       try {
-        await apiJson("/api/me", { signal });
+        const current = requireLoginUser(await apiJson("/api/me", { signal }));
+        if (signal.aborted) return;
+        if (current.id !== mountedUser.id) return prompt();
         handling = false;
         return;
       } catch (challenge) {
