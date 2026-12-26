@@ -107,9 +107,10 @@ def install_error_handlers(api) -> None:
     def public_authentication_required(request, error):
         response = api.create_response(request, {"error": "authentication_required"}, status=401)
         if request.path_info == "/api/me" and request.method == "GET" and "Authorization" not in request.headers:
-            from app_core.login_sessions import expired_identity
-            identity = expired_identity(request)
-            if identity:
+            from app_core.login_sessions import expired_login
+            previous = expired_login(request)
+            if previous:
+                identity, _ = previous
                 response["X-Centaeris-Expired-Provider"] = identity.provider_id
         return response
 

@@ -16,7 +16,7 @@ from .identity import (
     require_installation, require_login_session,
 )
 from .identity_contract import SsoRejected, check_registration
-from .login_sessions import expired_identity
+from .login_sessions import expired_login
 from .models import IdentityProviderRegistration, SsoAuthorizationAttempt
 from .oauth_adapter import OAuthAdapter
 from .sso_config import provider_for
@@ -57,10 +57,15 @@ def begin_authorization(request, provider_id, *, purpose, return_to, current_pas
             raise SsoRejected("sso_already_authenticated", 409)
         register_provider(source)
         with transaction.atomic():
+            resume_digest = ""
             if resume:
-                identity = expired_identity(request, consume_for=provider_id)
-                if not identity:
+                # Serialize the handoff from expired login to pending attempt with logout notices.
+                registration = IdentityProviderRegistration.objects.select_for_update().filter(pk=provider_id).first()
+                check_registration(registration, source)
+                previous = expired_login(request, consume_for=provider_id)
+                if not previous:
                     raise SsoRejected("sso_state_invalid")
+                identity, resume_digest = previous
                 actor = identity.user
                 request.session["resumeIdentityId"] = identity.pk
             now = timezone.now()
@@ -74,7 +79,7 @@ def begin_authorization(request, provider_id, *, purpose, return_to, current_pas
                 state_digest=hashlib.sha256(state.encode()).hexdigest(), provider_id=provider.provider_id,
                 provider_fingerprint=source.fingerprint, provider_revision=source.revision, purpose=purpose,
                 actor=actor, actor_auth_hash=actor.get_session_auth_hash() if actor else "", session_digest=binding,
-                return_to=return_to, expires_at=now + AUTHORIZATION_LIFETIME)
+                resume_upstream_digest=resume_digest, return_to=return_to, expires_at=now + AUTHORIZATION_LIFETIME)
             audit_identity(f"{purpose}_started", provider=source, attempt=attempt)
         return {"authorizationUrl": authorization_url}
     except SsoRejected as error:

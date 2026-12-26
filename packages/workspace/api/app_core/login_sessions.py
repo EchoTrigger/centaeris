@@ -134,7 +134,7 @@ def audit_logout(request):
             row.delete()
 
 
-def expired_identity(request, *, consume_for=None):
+def expired_login(request, *, consume_for=None):
     """Look up an expired credential only to select the original upstream sign-in."""
     key = request.COOKIES.get(settings.SESSION_COOKIE_NAME)
     if not key or request.user.is_authenticated:
@@ -169,7 +169,7 @@ def expired_identity(request, *, consume_for=None):
         if identity.provider_id != consume_for:
             return None
         row.delete()
-    return identity
+    return identity, row.upstream_session_digest
 
 
 def revoke_user_sessions(user_id, *, using=None):
@@ -215,7 +215,15 @@ def apply_verified_logout(provider: IdentitySource, notice: VerifiedLogout):
     if notice.subject:
         identities = identities.filter(subject=notice.subject)
     sessions = BrowserLoginSession.objects.filter(external_identity_id__in=identities.values("pk"))
+    # A resume exchanges the expired browser record for an actor-bound attempt.
+    # Expire matching attempts too, including a callback waiting on its upstream exchange.
+    attempts = SsoAuthorizationAttempt.objects.filter(
+        provider_id=provider.provider_id, purpose="login", actor_id__in=identities.values("user_id"),
+    )
     if notice.upstream_session_id:
-        sessions = sessions.filter(upstream_session_digest=digest("upstream-session", notice.upstream_session_id))
+        sid_digest = digest("upstream-session", notice.upstream_session_id)
+        sessions = sessions.filter(upstream_session_digest=sid_digest)
+        attempts = attempts.filter(resume_upstream_digest=sid_digest)
+    attempts.update(expires_at=timezone.now())
     count, _ = sessions.delete()
     return count

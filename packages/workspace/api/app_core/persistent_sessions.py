@@ -25,7 +25,9 @@ class BrowserSessionMiddleware(SessionMiddleware):
             # A late 401 must neither replace the new authorization cookie nor discard
             # the expired key before the CSRF-protected sign-in request consumes it.
             request.session.get(SESSION_KEY)
-            if request.session.session_key is None:
+            if request.session.session_key is None or (
+                isinstance(request.session, SessionStore) and request.session.expired_during_request()
+            ):
                 patch_vary_headers(response, ("Cookie",))
                 return response
         return super().process_response(request, response)
@@ -65,6 +67,12 @@ class SessionStore(DatabaseSessionStore):
 
     async def aload(self):
         return await sync_to_async(self.load, thread_sensitive=True)()
+
+    def expired_during_request(self):
+        # A view may already have committed before Django renews an unchanged cookie.
+        # Keep that response intact and leave the expired credential for the next 401.
+        return (getattr(self, "_loaded_external_id", "") and self._loaded_expiry is not None
+                and self._loaded_expiry <= timezone.now() and self._loaded_data == self._session)
 
     def save(self, must_create=False):
         data = self._get_session(no_load=must_create)
