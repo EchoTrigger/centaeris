@@ -131,6 +131,7 @@ def _eligible(job, model):
         and agent_run_membership_is_current(run)
         and run_model_allowed(run, receipt=True)
         and title_model_allowed(run, model)
+        and model.resolvedApi == job.modelConfig.resolvedApi
         and model.resolvedApiBase == job.modelConfig.resolvedApiBase
     )
 

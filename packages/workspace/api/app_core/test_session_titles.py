@@ -241,9 +241,15 @@ class SessionTitleTests(TestCase):
             self.assertEqual(job.status, "skipped")
 
     def test_queued_title_cannot_follow_its_family_to_a_new_destination(self):
+        self._check_title_destination_change(apiBase="https://another.invalid/v1")
+
+    def test_queued_title_cannot_change_protocol_at_the_same_address(self):
+        self._check_title_destination_change(api="openai-completions")
+
+    def _check_title_destination_change(self, **changes):
         job = self.job()
         ModelConfig.objects.filter(pk=self.model.pk).update(isCurrent=False, enabled=False)
-        ModelProvider.objects.filter(pk=self.provider.pk).update(apiBase="https://another.invalid/v1")
+        ModelProvider.objects.filter(pk=self.provider.pk).update(**changes)
         self.provider.refresh_from_db()
         replacement = ModelConfig.objects.create(
             provider=self.provider, modelName=self.model.modelName, familyId=self.model.familyId,
