@@ -75,7 +75,7 @@ function GeneralSettings() {
   </div>;
 }
 
-function AccountSecurity() {
+function AccountSecurity({ canVerifyPassword }) {
   const { t } = useTranslation();
   const [editing, setEditing] = useState(false);
   const [sessionRevision, setSessionRevision] = useState(0);
@@ -132,16 +132,16 @@ function AccountSecurity() {
 
   return <div className="preferenceSettings">
     <header className="settingsPageHeading"><h1>{t("settingsRoute.security")}</h1></header>
-    <div className="settingsPanel settingsListPanel">
+    {canVerifyPassword && <div className="settingsPanel settingsListPanel">
       <div className="settingsEditRow">
         <span>{t("loginForm.password")}</span>
         <button className="secondary settingsEditButton" type="button" onClick={() => { setNotice(""); setEditing(true); }}>{t("passwordResetRoute.updatePassword")}</button>
       </div>
       {notice ? <p className="settingsEditNotice" role="status">{notice}</p> : null}
-    </div>
+    </div>}
     <ExternalIdentitySettings onUnlinked={reloadSessions} />
     <LoginSessions key={sessionRevision} reload={reloadSessions} />
-    {editing ? <WorkspaceDialog className="settingsEditDialog" title={t("passwordResetRoute.updatePassword")} error={error} busy={busy} onClose={closeEditor}>
+    {canVerifyPassword && editing ? <WorkspaceDialog className="settingsEditDialog" title={t("passwordResetRoute.updatePassword")} error={error} busy={busy} onClose={closeEditor}>
       <form onSubmit={submit}>
         <label>{t("settingsRoute.currentPassword")}<input autoFocus autoComplete="current-password" type="password" value={currentPassword} onChange={update(setCurrentPassword)} required disabled={busy} /></label>
         <label>
@@ -225,7 +225,7 @@ export default function SettingsPage() {
 
   const body = section === "preferences" ? <Preferences userId={user.id} />
     : section === "identity-providers" ? <IdentityProviders key={user.id} />
-    : section === "security" ? <AccountSecurity key={user.id} />
+    : section === "security" ? <AccountSecurity key={user.id} canVerifyPassword={user.canVerifyPassword} />
     : section === "workspace-profile" ? <WorkspaceProfileSettings key={workspace.id} workspace={workspace} />
     : section === "navigation" ? <WorkspaceNavigationSettings key={workspace.id} workspace={workspace} />
     : section === "plugins" ? <WorkspaceExtensions workspace={workspace} isSuperuser={user.isSuperuser} returnTo={closeTo} />

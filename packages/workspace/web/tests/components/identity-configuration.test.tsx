@@ -4,6 +4,7 @@ import userEvent from "@testing-library/user-event";
 import type { LoaderFunctionArgs } from "react-router";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { clearCsrfToken, configureApi } from "../../src/api";
+import { SsoFeedback } from "../../src/components/ExternalLogin";
 import { IdentityProviders } from "../../src/components/IdentityProviders";
 import { i18n } from "../../src/i18n";
 import { providerLoginLoader } from "../../src/routes/providerLogin";
@@ -17,7 +18,7 @@ const binding = {
 const configuration = {
   ...binding, clientSecretRef: "directory", displayName: "Portal", subjectField: "id", displayNameField: "name",
   scope: "", tokenEndpointAuthMethod: "client_secret_basic", sessionLifetimeSeconds: null,
-  workspaceIds: ["one"], showLoginButton: false,
+  workspaceIds: ["one"], showLoginButton: false, provisioningMode: "linkOnly", targetWorkspaceId: null,
 };
 const catalog = {
   providers: [{ id: provider.id, revision: provider.revision, owner: "database", configuration }],
@@ -123,6 +124,80 @@ test("the administrator form rejects unexpected configuration fields before disp
   expect(post).not.toHaveBeenCalled();
 });
 
+test.each(["automatic", "approval"])("the %s policy joins only the designated eligible workspace", async mode => {
+  const user = userEvent.setup();
+  render(<IdentityProviders redirect={redirect} />);
+  await user.click(await screen.findByRole("button", { name: "设置 Portal" }));
+  const join = await screen.findByLabelText<HTMLSelectElement>("加入方式");
+  expect(join.value).toBe("linkOnly");
+  expect(screen.queryByLabelText("加入工作区")).toBeNull();
+  await user.selectOptions(join, mode);
+  const target = screen.getByLabelText<HTMLSelectElement>("加入工作区");
+  expect(target.value).toBe("one");
+  expect((button("试登录") as HTMLButtonElement).disabled).toBe(true);
+  await user.click(screen.getByRole("checkbox", { name: "Second" }));
+  expect(target.value).toBe("one");
+  await user.click(screen.getByRole("checkbox", { name: "First" }));
+  expect(target.value).toBe("");
+  await user.click(button("保存"));
+  expect(post).not.toHaveBeenCalled();
+  await user.selectOptions(target, "two");
+  post.mockReturnValueOnce(Response.json({ provider, signedOut: false }));
+  await user.click(button("保存"));
+  await screen.findByRole("button", { name: "启用 Portal" });
+  expect(post).toHaveBeenCalledExactlyOnceWith(root + "/manage/save", {
+    id: provider.id, revision: provider.revision,
+    configuration: { ...configuration, workspaceIds: ["two"], provisioningMode: mode, targetWorkspaceId: "two" },
+  });
+});
+
+test("switching an approval policy back to linked accounts clears the join destination", async () => {
+  const user = userEvent.setup();
+  read.mockReturnValueOnce(Response.json({ providers: [provider] })).mockReturnValueOnce(Response.json({
+    ...catalog, providers: [{ ...catalog.providers[0], configuration: {
+      ...configuration, provisioningMode: "approval", targetWorkspaceId: "one",
+    } }],
+  }));
+  render(<IdentityProviders redirect={redirect} />);
+  await user.click(await screen.findByRole("button", { name: "设置 Portal" }));
+  const mode = await screen.findByLabelText<HTMLSelectElement>("加入方式");
+  expect(mode.value).toBe("approval");
+  await user.selectOptions(mode, "linkOnly");
+  expect(screen.queryByLabelText("加入工作区")).toBeNull();
+  post.mockReturnValueOnce(Response.json({ provider, signedOut: false }));
+  await user.click(button("保存"));
+  await screen.findByRole("button", { name: "启用 Portal" });
+  expect(post).toHaveBeenCalledExactlyOnceWith(root + "/manage/save", {
+    id: provider.id, revision: provider.revision, configuration,
+  });
+});
+
+test.each([
+  { provisioningMode: "approval", targetWorkspaceId: "two" },
+  { provisioningMode: "automatic", targetWorkspaceId: null },
+  { provisioningMode: "linkOnly", targetWorkspaceId: "one" },
+  { provisioningMode: "unknown", targetWorkspaceId: null },
+])("invalid joining settings are rejected before editing %o", async invalid => {
+  const user = userEvent.setup();
+  read.mockReturnValueOnce(Response.json({ providers: [provider] })).mockReturnValueOnce(Response.json({
+    ...catalog, providers: [{ ...catalog.providers[0], configuration: { ...configuration, ...invalid } }],
+  }));
+  render(<IdentityProviders redirect={redirect} />);
+  await user.click(await screen.findByRole("button", { name: "设置 Portal" }));
+  await screen.findByRole("alert");
+  expect(screen.queryByLabelText("加入方式")).toBeNull();
+  expect(post).not.toHaveBeenCalled();
+});
+
+test("provisioning outcomes show a local message and never echo callback details", () => {
+  const { rerender } = render(<SsoFeedback search="?ssoError=sso_approval_pending&subject=private" />);
+  expect(screen.getByRole("status").textContent).toBe("等待审批。");
+  rerender(<SsoFeedback search="?ssoError=sso_approval_rejected&subject=private" />);
+  expect(screen.getByRole("alert").textContent).toBe("加入申请未通过。");
+  rerender(<SsoFeedback search="?ssoError=sso_provisioning_conflict&subject=private" />);
+  expect(screen.getByRole("alert").textContent).toBe("请先登录已有账号，再关联此登录方式。");
+});
+
 function enter() {
   return providerLoginLoader({ request: new Request("https://workspace.example/login/portal?next=/login/portal"),
     params: { providerId: "portal" } } as LoaderFunctionArgs);
@@ -141,7 +216,7 @@ test("direct links respect installation and never sign an existing session into 
   read.mockReturnValueOnce(Response.json({ pending: true }));
   expect((await enter()).headers.get("Location")).toBe("/install");
   read.mockReturnValueOnce(Response.json({ pending: false })).mockReturnValueOnce(Response.json({
-    user: { id: "me", email: "member@example.test", isStaff: false, isSuperuser: false, isExternalLogin: false },
+    user: { id: "me", email: "member@example.test", displayName: "", canVerifyPassword: true, isStaff: false, isSuperuser: false, isExternalLogin: false },
   }));
   expect((await enter()).headers.get("Location")).toBe("/");
   expect(post).not.toHaveBeenCalled();

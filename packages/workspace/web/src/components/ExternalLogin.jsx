@@ -14,6 +14,9 @@ const ERROR_KEYS = {
   sso_state_invalid: "sso.expired",
   sso_provider_changed: "sso.providerChanged",
   sso_provider_unavailable: "sso.providerUnavailable",
+  sso_approval_rejected: "sso.approvalRejected",
+  sso_provisioning_conflict: "sso.provisioningConflict",
+  sso_profile_invalid: "sso.invalidProfile",
   sso_workspace_not_allowed: "sso.workspaceNotAllowed",
   sso_account_unavailable: "sso.accountUnavailable",
   sso_too_many_attempts: "sso.tooManyAttempts",
@@ -22,6 +25,9 @@ const ERROR_KEYS = {
 export function SsoFeedback({ search = "" }) {
   const { t } = useTranslation();
   const params = new URLSearchParams(search);
+  if (params.get("ssoError") === "sso_approval_pending") {
+    return <p className="success" role="status">{t("sso.awaitingApproval")}</p>;
+  }
   if (params.has("ssoError")) return <p className="error" role="alert">{t(ERROR_KEYS[params.get("ssoError")] || "sso.failed")}</p>;
   const notice = params.get("ssoNotice");
   return notice === "linked" || notice === "unlinked"

@@ -5,6 +5,7 @@ import { useCallback, useEffect, useState } from "react";
 import { Copy, MoreHorizontal, UserPlus } from "lucide-react";
 import { Link, Navigate, useNavigate, useRouteLoaderData } from "react-router";
 import { ApiError, apiJson, jsonOptions } from "../api";
+import { memberLabel } from "../memberLabel";
 import { ConfirmDialog } from "../components/ConfirmDialog";
 import { WorkspaceDialog } from "../components/WorkspaceDialog";
 import { ShellPage } from "../shell/ShellPage";
@@ -18,6 +19,7 @@ const ERROR_MESSAGES = () => ({
   workspace_member_self_operation_forbidden: t("workspaceMembersRoute.youCannotPerformThisActionOnYourOwnMembership"),
   workspace_member_management_forbidden: t("workspaceMembersRoute.onlyOwnersCanManageAdministrators"),
   workspace_invitation_management_forbidden: t("workspaceMembersRoute.onlyOwnersCanManageAdministratorInvitations"),
+  workspace_owner_transfer_target_unverifiable: t("workspaceMembersRoute.transferUnverifiable"),
   workspace_owner_transfer_required: t("workspaceMembersRoute.theOwnerCanOnlyBeChangedThroughAnOwnership"),
   workspace_owner_reauthentication_failed: t("settingsRoute.theCurrentPasswordIsIncorrect"),
   workspace_invitation_not_pending: t("workspaceMembersRoute.theInvitationStatusHasChanged"),
@@ -132,7 +134,7 @@ export default function WorkspaceMembersRoute({ embedded = false } = {}) {
       );
       const updated = result.member;
       setMembers((items) => items.map((item) => item.membershipId === updated.membershipId ? updated : item));
-      setNotice({ kind: "success", text: t("workspaceMembersRoute.valueIsNowValue", { value1: updated.email, value2: roleLabel(updated.role) }) });
+      setNotice({ kind: "success", text: t("workspaceMembersRoute.valueIsNowValue", { value1: memberLabel(updated), value2: roleLabel(updated.role) }) });
     } catch (error) {
       await handleMutationError(error);
     } finally {
@@ -154,7 +156,7 @@ export default function WorkspaceMembersRoute({ embedded = false } = {}) {
       if (result.ok !== true) throw new Error("workspace_member_remove_result_invalid");
       setMembers((items) => items.filter((item) => item.membershipId !== target.membershipId));
       setRemoveTarget(null);
-      setNotice({ kind: "success", text: t("workspaceMembersRoute.valueWasRemovedFromTheWorkspace", { value1: target.email }) });
+      setNotice({ kind: "success", text: t("workspaceMembersRoute.valueWasRemovedFromTheWorkspace", { value1: memberLabel(target) }) });
     } catch (error) {
       await handleMutationError(error, setDialogError);
     } finally {
@@ -186,7 +188,7 @@ export default function WorkspaceMembersRoute({ embedded = false } = {}) {
       }));
       setTransferTarget(null);
       setTransferPassword("");
-      setNotice({ kind: "success", text: t("workspaceMembersRoute.ownershipTransferredToValue", { value1: owner.email }) });
+      setNotice({ kind: "success", text: t("workspaceMembersRoute.ownershipTransferredToValue", { value1: memberLabel(owner) }) });
     } catch (error) {
       await handleMutationError(error, setDialogError);
     } finally {
@@ -288,17 +290,18 @@ export default function WorkspaceMembersRoute({ embedded = false } = {}) {
           <header><h2>{t("members.count", { count: members.length })}</h2></header>
           <div className="settingsPanel settingsListPanel shWorkspaceMemberList">
             {members.map((member) => {
+              const label = memberLabel(member);
               const isCurrent = member.userId === String(user.id);
               const canMutate = canManageRole(member.role) && !isCurrent;
               const memberBusy = busyKeys.has(`member:${member.membershipId}`);
               return <div className="shWorkspaceMemberRow" key={member.membershipId}>
-                <span className="shWorkspaceMemberAvatar" aria-hidden="true">{member.email.slice(0, 1).toUpperCase()}</span>
-                <span className="shWorkspaceMemberIdentity"><strong>{member.email}{isCurrent ? t("workspaceMembersRoute.you") : ""}</strong><small>{t("workspaceMembersRoute.joined")}{" "}{formatDate(member.createdAt)}</small></span>
-                {canMutate && actorRole === "owner" ? <select value={member.role} disabled={memberBusy} aria-label={t("workspaceMembersRoute.roleForValue", { value1: member.email })} onChange={(event) => void updateRole(member, event.target.value)}>
+                <span className="shWorkspaceMemberAvatar" aria-hidden="true">{label.slice(0, 1).toUpperCase()}</span>
+                <span className="shWorkspaceMemberIdentity"><strong>{label}{isCurrent ? t("workspaceMembersRoute.you") : ""}</strong><small>{t("workspaceMembersRoute.joined")}{" "}{formatDate(member.createdAt)}</small></span>
+                {canMutate && actorRole === "owner" ? <select value={member.role} disabled={memberBusy} aria-label={t("workspaceMembersRoute.roleForValue", { value1: label })} onChange={(event) => void updateRole(member, event.target.value)}>
                   <option value="admin">{t("invitationActivationRoute.administrator")}</option><option value="member">{t("invitationActivationRoute.member")}</option>
                 </select> : <span className="shWorkspaceRoleLabel">{roleLabel(member.role)}</span>}
                 {canMutate && !memberBusy ? <details className="shWorkspaceRowMenu">
-                  <summary role="button" aria-label={t("workspaceMembersRoute.memberActionsForValue", { value1: member.email })}><MoreHorizontal aria-hidden="true" /></summary>
+                  <summary role="button" aria-label={t("workspaceMembersRoute.memberActionsForValue", { value1: label })}><MoreHorizontal aria-hidden="true" /></summary>
                   <div>
                     {actorRole === "owner" ? <button type="button" onClick={(event) => { event.currentTarget.closest("details").removeAttribute("open"); setDialogError(""); setTransferPassword(""); setTransferTarget(member); }}>{t("workspaceMembersRoute.transferOwnership")}</button> : null}
                     <button className="isDanger" type="button" onClick={(event) => { event.currentTarget.closest("details").removeAttribute("open"); setDialogError(""); setRemoveTarget(member); }}>{t("workspaceMembersRoute.removeMember")}</button>
@@ -347,14 +350,14 @@ export default function WorkspaceMembersRoute({ embedded = false } = {}) {
       </form>}
     </WorkspaceDialog> : null}
 
-    {transferTarget ? <WorkspaceDialog title={t("workspaceMembersRoute.transferWorkspaceOwnership")} description={t("workspaceMembersRoute.transferValueToValueYouWillBecomeAnAdministrator", { value1: workspace.name, value2: transferTarget.email })} error={dialogError} busy={transferBusy} onClose={() => { setTransferTarget(null); setTransferPassword(""); }}>
+    {transferTarget ? <WorkspaceDialog title={t("workspaceMembersRoute.transferWorkspaceOwnership")} description={t("workspaceMembersRoute.transferValueToValueYouWillBecomeAnAdministrator", { value1: workspace.name, value2: memberLabel(transferTarget) })} error={dialogError} busy={transferBusy} onClose={() => { setTransferTarget(null); setTransferPassword(""); }}>
       <form onSubmit={transferOwnership}>
         <label>{t("settingsRoute.currentPassword")}<input autoFocus type="password" autoComplete="current-password" required disabled={transferBusy} value={transferPassword} onChange={(event) => { setDialogError(""); setTransferPassword(event.target.value); }} /></label>
         <footer><button type="button" disabled={transferBusy} onClick={() => { setTransferTarget(null); setTransferPassword(""); }}>{t("agentRunRow.cancel")}</button><button className="isDanger" type="submit" disabled={transferBusy || !transferPassword}>{transferBusy ? t("workspaceMembersRoute.transferring") : t("workspaceMembersRoute.confirmTransfer")}</button></footer>
       </form>
     </WorkspaceDialog> : null}
 
-    <ConfirmDialog open={Boolean(removeTarget)} title={t("workspaceMembersRoute.removeMemberTitle", { email: removeTarget?.email })} message={t("workspaceMembersRoute.removeMemberHint")} error={dialogError} busy={removeBusy} onCancel={() => setRemoveTarget(null)} onConfirm={() => void removeMember()} />
+    <ConfirmDialog open={Boolean(removeTarget)} title={t("workspaceMembersRoute.removeMemberTitle", { email: removeTarget && memberLabel(removeTarget) })} message={t("workspaceMembersRoute.removeMemberHint")} error={dialogError} busy={removeBusy} onCancel={() => setRemoveTarget(null)} onConfirm={() => void removeMember()} />
     <ConfirmDialog open={Boolean(reissueTarget)} title={t("workspaceMembersRoute.reissueInvitation", { email: reissueTarget?.email })} message={t("workspaceMembersRoute.reissueHint")} error={dialogError} busy={inviteBusy} onCancel={() => setReissueTarget(null)} onConfirm={() => void issueInvitation(reissueTarget.email, reissueTarget.role)} />
     <ConfirmDialog open={Boolean(revokeTarget)} title={t("workspaceMembersRoute.revokeInvitation", { email: revokeTarget?.email })} message={t("workspaceMembersRoute.revokeHint")} error={dialogError} busy={revokeBusy} onCancel={() => setRevokeTarget(null)} onConfirm={() => void revokeInvitation()} />
   </>;

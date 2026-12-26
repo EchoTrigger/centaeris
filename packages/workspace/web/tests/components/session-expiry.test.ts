@@ -8,7 +8,7 @@ import { safeReturnTo, watchLoginExpiry } from "../../src/sessionExpiry";
 import { createChatDraft } from "../../src/shell/workspaceChatState";
 
 const providerLogin = "https://identity.example/authorize?state=opaque";
-const mountedUser = { id: "alice", email: "alice@example.test", isStaff: false, isSuperuser: false, isExternalLogin: true };
+const mountedUser = { id: "alice", email: "alice@example.test", displayName: "", canVerifyPassword: true, isStaff: false, isSuperuser: false, isExternalLogin: true };
 const requests: string[] = [];
 const redirect = vi.fn();
 const prompt = vi.fn();
