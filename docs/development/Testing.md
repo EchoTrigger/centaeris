@@ -388,6 +388,13 @@ check, compare the selected products in each run's scope job with the paths
 changed from the stack base. Verify that both PRs have distinct runs and
 that the aggregate rejects any missing or unsuccessful required job.
 
+After a parent lands, check the lowest unmerged PR with
+`gh pr view NUMBER --json baseRefName,baseRefOid,headRefName,headRefOid`.
+Confirm that the base is the updated trunk and the head matches
+`git ls-remote origin refs/heads/BRANCH`. If GitHub still shows the previous
+head, wait for the PR to sync. Review the new diff and verify the
+`Required gates` result for that head before merging.
+
 ## Documentation and structural checks
 
 For documentation paths and repository structure, run:
