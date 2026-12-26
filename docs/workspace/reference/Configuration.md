@@ -141,18 +141,34 @@ The link starts sign-in directly. Cancellation or failure returns the user
 to the regular login page, where password sign-in remains available.
 
 The selected workspaces determine sign-in eligibility. A linked account
-must belong to at least one of them. Signing in grants no memberships and
-leaves the user's other memberships intact. Editing the selection applies
-to future sign-ins. Disable the method to sign out existing sessions.
+must belong to at least one of them. Signing in does not change or restore
+its memberships. Editing the selection applies to future sign-ins.
+Disable the method to sign out existing sessions.
+
+### First sign-in
+
+Deployment-defined methods and existing configurations keep the
+**Linked accounts only** policy. For a managed method, choose how to
+handle a verified identity that has no linked account.
+
+- **Linked accounts only** requires the user to link an existing account first.
+- **Automatic registration** creates an account on first sign-in. Use this
+  when the upstream client already restricts access to the intended users.
+- **Require approval** records a request on first sign-in. Once a platform
+  administrator approves it, the user signs in again with the same identity.
+
+For registration or approval, select one eligible workspace. The new
+account has no local password and joins that workspace as a member.
+An email match with an existing account or pending invitation blocks
+registration. See [First login](API.md#first-login) for timing and error codes.
 
 ### Linking existing accounts
 
 An existing user signs in locally, opens **Security → External sign-in**, verifies
 the current password, and authorizes their external identity. The same local User
-and workspace membership are used on subsequent external sign-ins. Unlinked
-identities cannot create accounts. Workspace invitations and roles remain under
-existing membership management. Unlinking requires a usable local password and
-invalidates sessions using that identity; local sessions remain available.
+and workspace membership are used on subsequent external sign-ins.
+Unlinking requires a usable local password and invalidates sessions using
+that identity. Local sessions remain available.
 
 Each `providerId` permanently identifies one OAuth registration. Workspace
 registers configured providers during `migrate` and checks the registration

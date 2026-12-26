@@ -66,7 +66,10 @@ test("password editing keeps validation in the dialog and clears a cancelled dra
   });
   const router = createMemoryRouter([{
     id: "authenticated",
-    loader: () => ({ user: { id: "owner" } }),
+    loader: () => ({ user: {
+      id: "owner", email: "owner@example.test", displayName: "", canVerifyPassword: true,
+      isStaff: false, isSuperuser: false, isExternalLogin: false,
+    } }),
     HydrateFallback: () => null,
     children: [{ path: "settings/security", Component: SettingsRoute }],
   }], { initialEntries: ["/settings/security"] });

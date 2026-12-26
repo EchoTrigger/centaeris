@@ -21,7 +21,7 @@ vi.mock("../../src/i18n", () => {
 });
 
 const member = (id: string, role: string) => ({
-  membershipId: id, userId: id, email: `${id}@example.test`, role, createdAt: "2026-11-10T00:00:00Z",
+  membershipId: id, userId: id, displayName: "", email: `${id}@example.test`, role, createdAt: "2026-11-10T00:00:00Z",
 });
 const invitation = (id: string, role: string) => ({
   id, email: `${id}@example.test`, role, status: "pending",
@@ -52,6 +52,21 @@ async function openMembers(role = "admin") {
   render(<MemoryRouter><WorkspaceMembersRoute embedded /></MemoryRouter>);
   await screen.findByText("peer@example.test");
 }
+
+test("a member without a contact email is identified by display name in the list and actions", async () => {
+  const user = userEvent.setup();
+  fixture.request.mockResolvedValueOnce({ members: [
+    member("actor", "owner"), member("peer", "admin"),
+    { ...member("reader", "member"), email: "", displayName: "Lee" },
+  ] });
+  await openMembers("owner");
+  expect(screen.getByText("Lee")).toBeTruthy();
+  expect(screen.getByRole("combobox", { name: "workspaceMembersRoute.roleForValue Lee" })).toBeTruthy();
+  const actions = screen.getByRole("button", { name: "workspaceMembersRoute.memberActionsForValue Lee" });
+  await user.click(actions);
+  await user.click(within(actions.parentElement!).getByRole("button", { name: "workspaceMembersRoute.removeMember" }));
+  expect(screen.getByRole("dialog", { name: "workspaceMembersRoute.removeMemberTitle Lee" })).toBeTruthy();
+});
 
 test("administrators only get actions for ordinary members and member invitations", async () => {
   const user = userEvent.setup();

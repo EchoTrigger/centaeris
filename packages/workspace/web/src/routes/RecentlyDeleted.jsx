@@ -1,6 +1,7 @@
 import { ChevronDown, LoaderCircle, RotateCcw, Search, Trash2, X } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ApiError, apiJson, jsonOptions } from "../api";
+import { memberLabel } from "../memberLabel";
 import { ConfirmDialog } from "../components/ConfirmDialog";
 import { useTranslation } from "../i18n";
 
@@ -140,7 +141,7 @@ function TrashItemRow({ item, busy, error, onRestore, onPurge, selecting, checke
       <span className="srOnly">{t("libraryRoute.select")} {item.title}</span></label>
     <div className="shTrashOpenRow"><span><strong title={sharedFile ? item.title : undefined}>{item.title}</strong><small>
       {sharedFile ? <bdi style={{ overflowWrap: "anywhere" }}>{item.sourceName}</bdi> : item.kind === "source" ? t("space.sources")
-        : <>{item.location?.label || t("trashPopover.originalLocationUnknown")} · {item.deletedBy?.email || t("trashPopover.deletedByUnknownUser")}</>}
+        : <>{item.location?.label || t("trashPopover.originalLocationUnknown")} · {item.deletedBy ? memberLabel(item.deletedBy) : t("trashPopover.deletedByUnknownUser")}</>}
       {" · "}<RemainingDays expiresAt={item.expiresAt} deletedAt={item.deletedAt} />
     </small>{error ? <small role="alert">{error}</small> : null}</span></div>
     {!selecting && <span className="shTrashActions">
@@ -326,7 +327,7 @@ export function RecentlyDeleted({ workspace, returnTo, Layout }) {
         </select><ChevronDown aria-hidden="true" /></div>
         <div data-active={Boolean(deletedByUserId)}><span>{t("trashPopover.deletedBy")}</span><select aria-label={t("trashPopover.deletedBy")} value={deletedByUserId} disabled={batchBusy} onChange={event => { select(new Set()); setDeletedByUserId(event.target.value); }}>
           <option value="">{t("libraryRoute.all")}</option>
-          {trash.filterOptions.deletedBy.map(item => <option key={item.userId} value={item.userId}>{item.email}</option>)}
+          {trash.filterOptions.deletedBy.map(item => <option key={item.userId} value={item.userId}>{memberLabel(item)}</option>)}
         </select><ChevronDown aria-hidden="true" /></div>
         {empty && (search || location || deletedByUserId) ? <small role="status">{t("common.resultCount", { count: 0 })}</small> : null}
       </div>
