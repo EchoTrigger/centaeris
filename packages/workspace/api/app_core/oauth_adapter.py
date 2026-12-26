@@ -24,10 +24,15 @@ def verified_profile(provider, profile):
     name = name[:150] if isinstance(name, str) else ""
     if not subject.strip() or len(subject) > 255 or "\x00" in subject or "\x00" in name:
         raise SsoRejected("sso_profile_invalid")
-    # OAuth only maps the configured subject and label. No other claims or session IDs are trusted.
+    # Contact and display hints never identify an account or establish an email address.
+    mode = provider.source.provisioning_mode
+    email = profile_value(profile, "email") if mode != "linkOnly" else None
+    login_name = profile_value(profile, "preferred_username") if mode == "approval" else None
     return VerifiedIdentity(
         provider_id=provider.provider_id, subject=subject, display_name=name,
         capabilities=frozenset({"login", "link"}),
+        email_hint=email if isinstance(email, str) else "",
+        login_name=login_name.strip()[:150] if isinstance(login_name, str) and "\x00" not in login_name else "",
     )
 
 

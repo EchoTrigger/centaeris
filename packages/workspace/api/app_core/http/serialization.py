@@ -90,10 +90,15 @@ def serialize_admin_model(model: ModelConfig) -> dict:
     }
 
 
+def user_contact(user) -> dict:
+    return {"email": user.email, "displayName": user.get_full_name()}
+
+
 def serialize_user(user, *, external_login=False) -> dict:
     return {
         "id": str(user.id),
-        "email": user.email or user.username,
+        **user_contact(user),
+        "canVerifyPassword": user.has_usable_password(),
         "isStaff": user.is_staff,
         "isSuperuser": user.is_superuser,
         "isExternalLogin": external_login,

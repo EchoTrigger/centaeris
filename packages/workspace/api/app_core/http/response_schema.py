@@ -43,6 +43,7 @@ class WorkspaceMemberResponse(StrictSchema):
     membership_id: str
     user_id: str
     email: str
+    display_name: str
     role: Literal["owner", "admin", "member"]
     created_at: str
 
@@ -528,6 +529,7 @@ class UploadLimitsResponse(StrictSchema):
 class TrashActorResponse(StrictSchema):
     user_id: str
     email: str
+    display_name: str
 
 
 class TrashLocationResponse(StrictSchema):

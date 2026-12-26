@@ -108,7 +108,7 @@ class AssigneesEnvelope(StrictSchema):
 
 
 def _actor(user):
-    return {"id": str(user.pk), "name": user.get_full_name() or user.email or user.username}
+    return {"id": str(user.pk), "name": user.get_full_name() or user.email or str(user.pk)}
 
 
 def _serialize(issue):

@@ -1,6 +1,10 @@
 """Data that can cross from a protocol adapter into the account service."""
 from dataclasses import dataclass, field
 from datetime import datetime
+from typing import Literal
+
+
+ProvisioningMode = Literal["linkOnly", "automatic", "approval"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -16,6 +20,8 @@ class IdentitySource:
     logout_url: str | None = field(default=None, repr=False)
     workspace_ids: tuple[str, ...] | None = None
     show_login_button: bool = True
+    provisioning_mode: ProvisioningMode = "linkOnly"
+    target_workspace_id: str | None = None
 
 
 class SsoRejected(Exception):
@@ -35,6 +41,8 @@ class VerifiedIdentity:
     authenticated_at: datetime | None = None
     expires_at: datetime | None = None
     eligible_until: datetime | None = None
+    email_hint: str = field(default="", repr=False)
+    login_name: str = field(default="", repr=False)
 
 
 @dataclass(frozen=True, slots=True)

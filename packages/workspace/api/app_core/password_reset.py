@@ -185,7 +185,7 @@ def reset_password(uid: str, token: str, new_password: str) -> str | None:
         user = get_user_model().objects.select_for_update().get(pk=user_id, is_active=True)
     except (TypeError, ValueError, OverflowError, get_user_model().DoesNotExist):
         return "account_password_reset_invalid"
-    if not default_token_generator.check_token(user, token):
+    if not user.has_usable_password() or not default_token_generator.check_token(user, token):
         return "account_password_reset_invalid"
     if user.check_password(new_password):
         return "account_password_unchanged"

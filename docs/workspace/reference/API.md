@@ -29,8 +29,40 @@ Send a site-relative `returnTo` and navigate to the returned
 
 Database-managed providers admit an existing linked user only if the user
 belongs to at least one active workspace in `workspaceIds`. Otherwise the
-callback reports `sso_workspace_not_allowed`. The callback does not create
-accounts or change workspace membership, roles or resource access.
+callback reports `sso_workspace_not_allowed`. A linked user keeps the same
+account and roles. Login never restores a removed membership.
+
+### First login
+
+The provider ID and verified subject identify the account. Deployment
+providers and existing managed configurations default to `linkOnly`.
+An unlinked login returns `sso_identity_unlinked` in this mode.
+
+For `automatic`, the first successful sign-in creates a passwordless
+account and one `member` membership in `targetWorkspaceId`. Every subject
+accepted by this OAuth client qualifies. Use this mode only when the
+upstream service already restricts access to the intended users.
+
+For `approval`, the first sign-in submits an application and returns
+`sso_approval_pending`. The applicant needs a display name or a
+`preferred_username`. Approval grants no session or membership. A new
+sign-in started after approval must verify the same subject again.
+Rejection returns `sso_approval_rejected`. Applications and decisions
+expire seven days after submission. A later sign-in starts a new
+application. Changing the configuration or disabling the source
+invalidates outstanding applications and decisions.
+
+An upstream `email` matching a local account or an active invitation
+returns `sso_provisioning_conflict` for an unlinked login. The callback
+never copies this value to the account or accepts an invitation. Existing
+users can sign in locally and link the source in account security.
+
+User, workspace member and trash actor responses include `displayName`
+and `email`. Missing values are empty strings. The user in `GET /api/me`
+and `POST /api/login` also includes `canVerifyPassword`. Accounts without
+a local password cannot reset a password, unlink their sign-in method
+or accept ownership. An ownership transfer to such an account returns
+`409 workspace_owner_transfer_target_unverifiable`.
 
 ### Platform administration
 
@@ -47,6 +79,8 @@ superuser. Writes require a CSRF token. The base path is
 | `POST /manage/test-connection` | Also checks the three HTTPS endpoints without credentials. Returns `{"ok": true}` on reachability. |
 | `POST /manage/save` | Repeats validation and connection checks, then saves a revision. Returns `provider` and `signedOut`. New providers start disabled. |
 | `POST /manage/test-login` | Accepts a saved `id` and `revision`. Returns `authorizationUrl` for a real OAuth exchange, including for disabled providers. |
+| `GET /manage/applications` | Returns pending `applications` in submission order. Each entry contains `id`, `providerId`, `workspaceId`, `workspaceName`, `displayName`, `loginName`, masked `subjectHint`, `createdAt` and `expiresAt`. |
+| `POST /manage/applications/{applicationId}/decision` | Accepts `decision` with value `approve` or `reject`. Returns `{"ok": true}`. An expired or decided request returns `409 identity_application_unavailable`. A missing request returns `404 identity_application_not_found`. |
 
 Each configuration entry includes `id`, `owner`, `revision` and
 `configuration`. Deployment-owned sources have owner `deployment` and a
@@ -67,6 +101,8 @@ contains up to 64 lowercase letters, digits, hyphens or underscores.
 | `clientId`, `authorizeUrl`, `tokenUrl`, `userinfoUrl`, `logoutUrl` | Copy these fields from the same reference. The optional logout URL defaults to null. |
 | `subjectField` | Required field path for a stable upstream subject. |
 | `workspaceIds` | A nonempty list of distinct active workspace IDs. |
+| `provisioningMode` | Defaults to `linkOnly`. Also accepts `automatic` and `approval`. |
+| `targetWorkspaceId` | Null or omitted for `linkOnly`. Other modes require one active ID from `workspaceIds`. |
 | `scope`, `displayNameField` | Default to an empty string and `name`, respectively. |
 | `tokenEndpointAuthMethod` | Defaults to `client_secret_basic`. Also accepts `client_secret_post`. |
 | `sessionLifetimeSeconds` | A positive integer up to 2147483647 or null for the default. |
