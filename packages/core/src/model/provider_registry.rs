@@ -444,6 +444,10 @@ pub struct TruncatedToolCall {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ModelClientStreamEvent {
+    /// Cumulative evidence for cancellation. Only the terminal result commits normal usage.
+    Usage {
+        usage: crate::runtime::contracts::ProviderTokenUsageV1,
+    },
     /// Full display snapshot for the current provider attempt; empty resets an attempt.
     Reasoning {
         text: String,
@@ -635,7 +639,7 @@ impl ModelClientError {
         mut self,
         usage: crate::runtime::contracts::ProviderTokenUsageV1,
     ) -> Self {
-        if usage.has_values() && usage.validate().is_ok() {
+        if usage.has_values() {
             self.usage = Some(Box::new(usage));
         }
         self

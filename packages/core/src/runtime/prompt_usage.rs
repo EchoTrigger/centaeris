@@ -97,15 +97,9 @@ impl PromptUsageBasisV1 {
         self,
         result: &GenerateResult,
     ) -> Result<PendingOutputUsage, String> {
-        let total = result
-            .total_tokens
-            .and_then(|tokens| u64::try_from(tokens).ok())
-            .filter(|tokens| *tokens > 0)
-            .filter(|tokens| {
-                result
-                    .input_tokens
-                    .is_none_or(|input| input >= 0 && *tokens >= input as u64)
-            });
+        let total = result.usage.total_tokens.filter(|&total| {
+            total > 0 && result.usage.input_tokens.is_none_or(|input| total >= input)
+        });
         let reported_output = match (self.binding_digest.as_ref(), total) {
             (Some(_), Some(total_tokens)) => {
                 let output = ModelMessageV1 {
@@ -365,10 +359,14 @@ mod tests {
             tool_calls: Vec::new(),
             continuation_reasoning_content: None,
             reasoning_content: None,
-            input_tokens: Some(10_000),
-            total_tokens: Some(10_500),
-            prompt_cache_hit_tokens: Some(8_000),
-            prompt_cache_miss_tokens: Some(2_000),
+            usage: crate::runtime::contracts::ProviderTokenUsageV1 {
+                input_tokens: Some(10_000),
+                output_tokens: Some(500),
+                total_tokens: Some(10_500),
+                prompt_cache_hit_tokens: Some(8_000),
+                prompt_cache_miss_tokens: Some(2_000),
+                ..Default::default()
+            },
         }
     }
     fn commit_output(
@@ -499,7 +497,7 @@ mod tests {
         let anchor = commit_output(&mut prompt, Some(&config), &usage(), None).unwrap();
         let mut missing = usage();
         missing.content = "done".into();
-        missing.total_tokens = None;
+        missing.usage.total_tokens = None;
         let retained =
             commit_output(&mut prompt, Some(&config), &missing, Some(anchor.clone())).unwrap();
         assert_eq!(retained, anchor);
@@ -517,10 +515,16 @@ mod tests {
     }
     #[test]
     fn unreported_or_invalid_total_does_not_promote_input_only_usage() {
-        for total in [None, Some(0), Some(-1), Some(9_999)] {
+        assert!(
+            serde_json::from_value::<crate::runtime::contracts::ProviderTokenUsageV1>(
+                serde_json::json!({"totalTokens": -1})
+            )
+            .is_err()
+        );
+        for total in [None, Some(0), Some(9_999)] {
             let mut prompt = prompt();
             let mut result = usage();
-            result.total_tokens = total;
+            result.usage.total_tokens = total;
             assert!(commit_output(
                 &mut prompt,
                 Some(&ModelSessionConfig::default()),

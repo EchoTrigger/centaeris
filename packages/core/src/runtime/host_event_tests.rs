@@ -735,10 +735,7 @@ impl ModelClient for HostEventTestModelClient {
                     },
                     continuation_reasoning_content: None,
                     reasoning_content: None,
-                    input_tokens: None,
-                    total_tokens: None,
-                    prompt_cache_hit_tokens: None,
-                    prompt_cache_miss_tokens: None,
+                    usage: Default::default(),
                 },
                 provider_request_id: None,
                 provider_latency_ms: None,
@@ -1089,10 +1086,7 @@ async fn query_loop_unpaired_tool_repair_diagnostic_distinguishes_host_and_user_
             }],
             continuation_reasoning_content: None,
             reasoning_content: None,
-            input_tokens: None,
-            total_tokens: None,
-            prompt_cache_hit_tokens: None,
-            prompt_cache_miss_tokens: None,
+            usage: Default::default(),
         };
         engine.message_handler.push_model_assistant_message(
             &mut session,

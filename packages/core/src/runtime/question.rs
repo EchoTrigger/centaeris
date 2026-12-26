@@ -700,9 +700,6 @@ fn original_generate(
         tool_calls: vec![wait.tool_call()],
         continuation_reasoning_content: assistant_reasoning,
         reasoning_content: None,
-        input_tokens: None,
-        total_tokens: None,
-        prompt_cache_hit_tokens: None,
-        prompt_cache_miss_tokens: None,
+        usage: Default::default(),
     })
 }

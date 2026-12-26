@@ -11,10 +11,7 @@ pub(super) fn question_generate_result() -> GenerateResult {
         }],
         continuation_reasoning_content: Some("provider-continuation".into()),
         reasoning_content: None,
-        input_tokens: None,
-        total_tokens: None,
-        prompt_cache_hit_tokens: None,
-        prompt_cache_miss_tokens: None,
+        usage: Default::default(),
     }
 }
 

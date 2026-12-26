@@ -1348,6 +1348,7 @@ pub struct AgentRunRequest {
 
 #[derive(Debug, Clone)]
 pub struct GenerateDriverRequest {
+    pub(super) observed_usage: std::sync::Arc<Mutex<Option<ProviderTokenUsageV1>>>,
     pub prompt_compaction: Option<super::prompt_compaction_commit::PreparedCompactionCommit>,
     pub session_id: String,
     pub turn_id: String,
