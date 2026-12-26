@@ -690,6 +690,37 @@ class ModelAccessEvent(models.Model):
         ]
 
 
+class WorkspaceChatPolicy(models.Model):
+    group = models.OneToOneField(WorkspaceGroup, on_delete=models.CASCADE, primary_key=True)
+    revision = models.PositiveBigIntegerField()
+    priority = models.PositiveIntegerField(default=0)
+    model_config = models.ForeignKey("ModelConfig", null=True, on_delete=models.PROTECT)
+    allow_model_switch = models.BooleanField(null=True)
+    thinking_mode = models.CharField(max_length=64, null=True)
+    source_ids = models.JSONField(null=True)
+
+    class Meta:
+        constraints = [
+            models.CheckConstraint(condition=models.Q(revision__gt=0), name="chat_policy_revision_positive"),
+        ]
+
+
+class WorkspaceChatPolicyEvent(models.Model):
+    """Keep the saved revision and its author after the group or a source is removed."""
+
+    workspace = models.ForeignKey(Workspace, on_delete=models.CASCADE)
+    group_id = models.CharField(max_length=64)
+    revision = models.PositiveBigIntegerField()
+    actor_id = models.CharField(max_length=64)
+    occurred_at = models.DateTimeField(auto_now_add=True)
+    policy = models.JSONField()
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=["workspace", "group_id", "revision"], name="chat_policy_event_unique"),
+        ]
+
+
 class WorkspaceModelDefaults(models.Model):
     workspace = models.OneToOneField("Workspace", on_delete=models.CASCADE)
     titleModelConfig = models.ForeignKey("ModelConfig", null=True, blank=True, on_delete=models.PROTECT)

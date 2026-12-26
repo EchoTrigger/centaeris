@@ -46,7 +46,7 @@ from app_core.plugin_catalog import (
     plugin_activation_for_workspace,
 )
 from app_core.agent_run_authorization_factory import create_agent_run_authorization
-from app_core.session_model_settings import selected_session_model, SessionModelSettingsError
+from app_core.session_model_settings import selected_session_model, session_selection, SessionModelSettingsError
 from app_core.session_outputs import published_artifact_fields, published_artifacts, session_output_page
 from app_core.shared_source_scope import can_select_shared_sources
 from app_core.session_deletion import purge_session_runtime, record_session_purge_intent
@@ -116,7 +116,7 @@ from .library import (
     _require_uploads,
     _store_upload_batch,
 )
-from .schema import ErrorResponse, StrictSchema
+from .schema import ErrorResponse, SourceId, StrictSchema
 from .security import session_auth, usage_auth
 from .serialization import (
     serialize_model,
@@ -156,14 +156,12 @@ class RewriteLastUserTailRequest(StrictSchema):
     expected_tail_message_id: str = Field(min_length=1, max_length=160)
 
 
-SourceId = Annotated[str, Field(min_length=36, max_length=36, pattern=r"^src_[0-9a-f]{32}$")]
-
-
 class SessionMessageRequest(StrictSchema):
     operation_id: str = Field(pattern=OPERATION_ID_PATTERN)
     text: str = ""
     project_id: str | None = Field(default=None)
-    model_config_ref: str = Field(min_length=1)
+    model_config_ref: str | None = Field(default=None, min_length=1)
+    use_default_sources: bool = Field(default=False, exclude_if=lambda value: not value)
     thinking_mode: str | None = Field(default=None)
     attachment_refs: list[str] = Field(default_factory=list)
     tail_action: RewriteLastUserTailRequest | None = Field(default=None)
@@ -171,6 +169,12 @@ class SessionMessageRequest(StrictSchema):
         default_factory=list, max_length=16, json_schema_extra={"uniqueItems": True},
         description="Shared Sources to make available to this Run.",
     )
+
+    @model_validator(mode="after")
+    def distinct_source_intent(self):
+        if self.use_default_sources and "source_ids" in self.model_fields_set:
+            raise ValueError("invalid_source_ids")
+        return self
 
     @field_validator("source_ids")
     @classmethod
@@ -1383,11 +1387,13 @@ def _accept_session_message(request, workspace, session, payload, prompt, attach
                             shared_source_ids: tuple[str, ...] = ()):
     """Accept a message in the caller's transaction after authority/session locks."""
     try:
-        model, thinking_mode = selected_session_model(
+        model, thinking_mode, default_sources = session_selection(
             workspace.id, payload.model_config_ref, payload.thinking_mode, user_id=request.user.pk,
         )
     except SessionModelSettingsError as error:
         raise AgentSessionCreationError(400, str(error)) from error
+    if payload.use_default_sources:
+        shared_source_ids = default_sources
     agent_run = AgentRun.objects.create(
         workspace=workspace,
         session=session,
@@ -1447,12 +1453,18 @@ def _schedule_accepted_agent_run(agent_run):
         )
 
 
-MESSAGE_FORM_REQUIRED_FIELDS = ("operationId", "modelConfigRef")
-MESSAGE_FORM_FIELDS = {*MESSAGE_FORM_REQUIRED_FIELDS, "text", "projectId", "thinkingMode", "sourceIds"}
+MESSAGE_FORM_REQUIRED_FIELDS = ("operationId",)
+MESSAGE_FORM_FIELDS = {
+    *MESSAGE_FORM_REQUIRED_FIELDS, "modelConfigRef", "text", "projectId", "thinkingMode", "sourceIds", "useDefaultSources",
+}
 
 
 def _session_message_openapi():
     json_schema = SessionMessageRequest.model_json_schema()
+    json_schema["not"] = {
+        "required": ["sourceIds", "useDefaultSources"],
+        "properties": {"useDefaultSources": {"const": True}},
+    }
     tail_schema = json_schema.pop("$defs")["RewriteLastUserTailRequest"]
     json_schema["properties"]["tailAction"]["anyOf"][0] = tail_schema
     return {"requestBody": {"required": True, "content": {
@@ -1461,6 +1473,7 @@ def _session_message_openapi():
             "type": "object",
             "additionalProperties": False,
             "required": [*MESSAGE_FORM_REQUIRED_FIELDS, "files"],
+            "not": json_schema["not"],
             "properties": {
                 **{name: json_schema["properties"][name] for name in sorted(MESSAGE_FORM_FIELDS)},
                 "files": {"type": "array", "items": {"type": "string", "format": "binary"}},
@@ -1645,7 +1658,7 @@ def create_session_message(
                 if linked_attachment_refs != set(attachment_refs):
                     return Status(403, {"error": "attachment_not_accessible"})
             shared_source_ids = tuple(payload.source_ids)
-            if shared_source_ids and grant is not None:
+            if grant is not None and (shared_source_ids or payload.use_default_sources):
                 raise AgentSessionCreationError(403, "shared_source_scope_forbidden")
             # Source, grant and group writers take Workspace UPDATE. The
             # submission's Workspace SHARE pin keeps this check valid through commit.
@@ -1695,17 +1708,21 @@ def _parse_session_message_request(request):
             return None, uploads, str(error)
         if (
             any(len(request.POST.getlist(name)) != 1 for name in MESSAGE_FORM_REQUIRED_FIELDS)
-            or len(request.POST.getlist("text")) > 1
-            or len(request.POST.getlist("projectId")) > 1
-            or len(request.POST.getlist("thinkingMode")) > 1
+            or any(len(request.POST.getlist(name)) > 1 for name in MESSAGE_FORM_FIELDS - {"sourceIds"})
         ):
             return None, uploads, "message_fields_invalid"
         value = {
             "operationId": request.POST["operationId"],
             "text": request.POST.get("text", ""),
-            "modelConfigRef": request.POST["modelConfigRef"],
-            "sourceIds": request.POST.getlist("sourceIds"),
         }
+        if "modelConfigRef" in request.POST:
+            value["modelConfigRef"] = request.POST["modelConfigRef"]
+        if "sourceIds" in request.POST:
+            value["sourceIds"] = request.POST.getlist("sourceIds")
+        if "useDefaultSources" in request.POST:
+            if request.POST["useDefaultSources"] not in ("true", "false"):
+                return None, uploads, "request_invalid"
+            value["useDefaultSources"] = request.POST["useDefaultSources"] == "true"
         if "thinkingMode" in request.POST:
             value["thinkingMode"] = request.POST["thinkingMode"]
         if "projectId" in request.POST:
