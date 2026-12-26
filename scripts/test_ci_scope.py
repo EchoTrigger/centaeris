@@ -1,6 +1,95 @@
 """Protect affected-product routing and the mandatory aggregate result."""
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
 import unittest
+from unittest.mock import patch
+
+import ci_scope
 from ci_scope import select_products, aggregate_result, PRODUCTS, JOBS
+
+
+class EventScopeTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.event = self.root / "event.json"
+        self.enterContext(patch.object(ci_scope, "ROOT", self.root))
+        self.git("init", "-q")
+        self.trunk = self.commit("README.md")
+        self.parent = self.commit("packages/workspace/api/app_core/test_example.py")
+        self.top = self.commit("packages/workspace/web/src/example.ts")
+
+    def git(self, *args):
+        return subprocess.check_output(
+            ["git", "-c", "user.name=CI", "-c", "user.email=ci@example.org",
+             "-c", "commit.gpgsign=false", *args], cwd=self.root, text=True,
+        ).strip()
+
+    def commit(self, path):
+        target = self.root / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(path, encoding="utf-8")
+        self.git("add", path)
+        self.git("commit", "-qm", path)
+        return self.git("rev-parse", "HEAD")
+
+    def selected(self, name, **event):
+        self.event.write_text(json.dumps(event), encoding="utf-8")
+        with patch.object(os, "environ", {"GITHUB_EVENT_NAME": name, "GITHUB_EVENT_PATH": str(self.event)}):
+            paths = ci_scope.changed_paths()
+        if paths is None:
+            return set(PRODUCTS)
+        return {key for key, value in select_products(paths).items() if value}
+
+    def test_stack_includes_parent_and_current_products(self):
+        pr = {"base": {"ref": "feat/api", "sha": self.parent},
+              "stack": {"base": {"ref": "main", "sha": self.trunk}}}
+        self.assertEqual(self.selected("pull_request", pull_request=pr),
+                         {"workspacePython", "web", "docker"})
+
+    def test_updated_parent_expands_checks_after_replaying_child(self):
+        self.git("checkout", "-q", "--detach", self.parent)
+        updated = self.commit("packages/sdk/index.ts")
+        self.git("cherry-pick", self.top)
+        pr = {"base": {"ref": "feat/api", "sha": updated},
+              "stack": {"base": {"ref": "main", "sha": self.trunk}}}
+        self.assertEqual(self.selected("pull_request", pull_request=pr),
+                         {"workspacePython", "web", "docker", "localNode"})
+
+    def test_stack_routes_both_paths_when_a_file_moves_between_products(self):
+        base = self.commit("packages/sdk/index.ts")
+        parent = self.commit("docs/example.md")
+        self.git("mv", "packages/sdk/index.ts", "packages/workspace/web/src/moved.ts")
+        self.git("commit", "-qm", "Move SDK code to the web app")
+        pr = {"base": {"ref": "feat/docs", "sha": parent},
+              "stack": {"base": {"ref": "main", "sha": base}}}
+        self.assertEqual(self.selected("pull_request", pull_request=pr),
+                         {"localNode", "web", "docker"})
+
+    def test_missing_stack_base_never_narrows_to_parent(self):
+        for stack in ({}, {"base": None}, {"base": {}}, {"base": {"sha": "0" * 40}}):
+            with self.subTest(stack=stack):
+                pr = {"base": {"ref": "feat/api", "sha": self.parent}, "stack": stack}
+                self.assertEqual(self.selected("pull_request", pull_request=pr), set(PRODUCTS))
+
+    def test_incomplete_pr_events_run_all_products(self):
+        for event in ({}, {"pull_request": {}}, {"pull_request": {"base": {"ref": "main"}}}):
+            with self.subTest(event=event):
+                self.assertEqual(self.selected("pull_request", **event), set(PRODUCTS))
+
+    def test_unlinked_child_runs_all_products(self):
+        pr = {"base": {"ref": "feat/api", "sha": self.parent}}
+        self.assertEqual(self.selected("pull_request", pull_request=pr), set(PRODUCTS))
+
+    def test_main_pr_and_push_use_their_own_base(self):
+        pr = {"base": {"ref": "main", "sha": self.parent}, "stack": None}
+        self.assertEqual(self.selected("pull_request", pull_request=pr), {"web", "docker"})
+        self.assertEqual(self.selected("push", before=self.parent), {"web", "docker"})
+        self.assertEqual(self.selected("workflow_dispatch"), set(PRODUCTS))
 
 
 class ScopeTests(unittest.TestCase):
