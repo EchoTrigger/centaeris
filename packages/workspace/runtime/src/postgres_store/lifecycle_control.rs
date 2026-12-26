@@ -433,7 +433,14 @@ impl PostgresRuntimeStore {
             if current.is_none() {return Err("no-effects lease rejected".into());}
             let has_effects=tx.query_one("SELECT EXISTS(SELECT 1 FROM public.app_core_sessionevent WHERE agent_run_id=$1 AND NOT session_level) OR EXISTS(SELECT 1 FROM runtime.execution_instances WHERE agent_run_id=$1)", &[&run]).map_err(|e|e.to_string())?.get::<_,bool>(0);
             let owns_controller=rows.get::<_,Option<String>>(1).as_deref()==Some(run.as_str()) && !rows.get::<_,bool>(2);
-            if has_effects || owns_controller {return Ok(None);}
+            // A bound preparation failure requires full cleanup and an environment
+            // release even when authorization was denied before allocating a controller.
+            if has_effects || owns_controller || super::pre_admission_failure::has_pre_admission_failure(
+                &mut tx, &control.authorization.workspace_id, &control.authorization.session_id,
+                run, &control.authorization_digest,
+            )? {
+                return Ok(None);
+            }
             let payload=serde_json::json!({"schema":"runtime.agent_run.no_effects.v1","agentRunId":run,"sessionId":control.authorization.session_id,"environmentId":rows.get::<_,String>(0),"authorizationDigest":control.authorization_digest,"jobId":job,"scope":"noEffectsForRun","cleanupReceiptId":format!("cleanup:noEffects:{run}"),"releaseReceiptId":format!("release:noOperation:{run}")});
             let event=format!("agent_run_no_effects:{run}");
             tx.execute("INSERT INTO runtime_events(event_id,session_id,task_id,event_type,at_ms,visibility,payload_json) VALUES($1,$2,$3,'runtime.agent_run.no_effects.v1',(EXTRACT(EPOCH FROM clock_timestamp())*1000)::bigint,'internal',$4) ON CONFLICT(event_id) DO NOTHING", &[&event,&control.authorization.session_id,&run,&payload.to_string()]).map_err(|e|e.to_string())?;
