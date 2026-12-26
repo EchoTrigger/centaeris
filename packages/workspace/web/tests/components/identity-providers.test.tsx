@@ -18,6 +18,14 @@ const disabled = { ...provider, enabled: false, revision: "b".repeat(64) };
 const read = vi.fn<() => Response>();
 const patch = vi.fn<(url: string, body: unknown, csrf: string | null) => Response>();
 const redirect = vi.fn();
+const applications = vi.fn<() => Response>();
+const decide = vi.fn<(url: string, body: unknown, csrf: string | null) => Response | Promise<Response>>();
+const pending = base + "/manage/applications";
+const request = {
+  id: "00000000-0000-4000-9000-000000000001", providerId: provider.id, providerName: "Updated sign-in", workspaceId: "team", workspaceName: "Research",
+  displayName: "Taylor", loginName: "taylor", subjectHint: "••••4321",
+  createdAt: "2026-12-26T00:34:00Z", expiresAt: "2027-01-02T00:34:00Z",
+};
 
 beforeEach(async () => {
   await i18n.changeLanguage("zh-CN");
@@ -25,12 +33,18 @@ beforeEach(async () => {
   clearCsrfToken();
   read.mockReset().mockImplementation(() => Response.json({ providers: [provider] }));
   patch.mockReset();
+  applications.mockReset().mockImplementation(() => Response.json({ applications: [] }));
+  decide.mockReset();
   redirect.mockReset();
   vi.stubGlobal("ResizeObserver", class { observe() {} disconnect() {} });
   vi.stubGlobal("fetch", async (url: string, options: RequestInit) => {
     const path = new URL(url).pathname;
     if (path === "/api/csrf") return Response.json({ csrfToken: "test-csrf" });
     if (path === base && !options.method) return read();
+    if (path === pending && !options.method) return applications();
+    if (path.startsWith(pending + "/") && options.method === "POST") {
+      return decide(path, JSON.parse(String(options.body)), new Headers(options.headers).get("X-CSRFToken"));
+    }
     if (options.method === "PATCH") {
       return patch(path, JSON.parse(String(options.body)), new Headers(options.headers).get("X-CSRFToken"));
     }
@@ -57,6 +71,63 @@ function openSettings(isSuperuser: boolean, section: string) {
     hydrationData: { loaderData: { authenticated: { user }, workspace: { workspace } } } });
   render(<RouterProvider router={router} />);
 }
+
+test.each([["通过", "approve"], ["拒绝", "reject"]])("reviewers can %s a single applicant in context", async (label, decision) => {
+  const user = userEvent.setup();
+  applications.mockReturnValueOnce(Response.json({ applications: [request] }));
+  const response = Promise.withResolvers<Response>();
+  decide.mockReturnValueOnce(response.promise);
+  render(<IdentityProviders redirect={redirect} />);
+  const action = await screen.findByRole<HTMLButtonElement>("button", { name: label + " Taylor" });
+  expect(screen.getByText("Research")).toBeTruthy();
+  expect(screen.getByText("••••4321")).toBeTruthy();
+  expect(screen.getByText("taylor")).toBeTruthy();
+  expect(screen.getByRole("listitem").textContent).toContain("Updated sign-in");
+  await user.dblClick(action);
+  expect(action.disabled).toBe(true);
+  expect(decide).toHaveBeenCalledExactlyOnceWith(pending + "/" + request.id + "/decision", { decision }, "test-csrf");
+  response.resolve(Response.json({ ok: true }));
+  await waitFor(() => expect(screen.queryByRole("listitem")).toBeNull());
+  expect(screen.queryByText("待审批")).toBeNull();
+  expect(patch).not.toHaveBeenCalled();
+});
+
+test("a stale decision refreshes without replaying a decision or showing the applicant twice", async () => {
+  const user = userEvent.setup();
+  applications.mockReturnValueOnce(Response.json({ applications: [request] }));
+  decide.mockReturnValueOnce(Response.json({ error: "identity_application_unavailable" }, { status: 409 }));
+  render(<IdentityProviders redirect={redirect} />);
+  await user.click(await screen.findByRole("button", { name: "通过 Taylor" }));
+  await screen.findByText("申请已处理或已过期。");
+  await waitFor(() => expect(applications).toHaveBeenCalledTimes(2));
+  expect(screen.queryByText("Taylor")).toBeNull();
+  expect(decide).toHaveBeenCalledTimes(1);
+});
+
+test("failed decisions refresh the pending list only on retry and do not replay the write", async () => {
+  const user = userEvent.setup();
+  applications.mockImplementation(() => Response.json({ applications: [request] }));
+  decide.mockReturnValueOnce(Response.json({ error: "failed" }, { status: 500 }));
+  render(<IdentityProviders redirect={redirect} />);
+  await user.click(await screen.findByRole("button", { name: "拒绝 Taylor" }));
+  await screen.findByRole("alert");
+  expect(screen.queryByText("Taylor")).toBeNull();
+  await user.click(screen.getByRole("button", { name: "重试" }));
+  await screen.findByText("Taylor");
+  expect(decide).toHaveBeenCalledTimes(1);
+});
+
+test("unexpected application fields fail closed, and a revoked administrator leaves the page", async () => {
+  const user = userEvent.setup();
+  applications.mockReturnValueOnce(Response.json({ applications: [{ ...request, subject: "raw" }] }))
+    .mockReturnValueOnce(Response.json({ error: "superuser_required" }, { status: 403 }));
+  render(<IdentityProviders redirect={redirect} />);
+  await screen.findByRole("alert");
+  expect(screen.queryByText("Taylor")).toBeNull();
+  await user.click(screen.getByRole("button", { name: "重试" }));
+  await waitFor(() => expect(redirect).toHaveBeenCalledWith("/settings/security"));
+  expect(decide).not.toHaveBeenCalled();
+});
 
 test("platform administrators can reach the same provider page from both navigation controls", async () => {
   openSettings(true, "identity-providers");

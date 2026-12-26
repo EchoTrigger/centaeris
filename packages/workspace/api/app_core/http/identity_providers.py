@@ -97,6 +97,7 @@ class ConfigurationOptions(StrictSchema):
 class PendingApplication(StrictSchema):
     id: str
     provider_id: str
+    provider_name: str
     workspace_id: str
     workspace_name: str
     display_name: str
@@ -161,13 +162,16 @@ def identity_provider_configuration(request):
 def list_identity_applications(request):
     if request.GET:
         return Status(400, {"error": "identity_provider_request_invalid"})
-    revisions = [source.revision for source, _ in configured_sources() if source.provisioning_mode == "approval"]
+    provider_names = {
+        source.revision: source.display_name for source, _ in configured_sources()
+        if source.provisioning_mode == "approval"
+    }
     pending = IdentityApplication.objects.filter(
-        revision_id__in=revisions, provider__enabled=True, workspace__status="active",
+        revision_id__in=provider_names.keys(), provider__enabled=True, workspace__status="active",
         status="pending", expires_at__gt=timezone.now(),
     ).annotate(workspace_name=F("workspace__name")).order_by("created_at", "id")
     return {"applications": [{
-        "id": str(row.pk), "providerId": row.provider_id,
+        "id": str(row.pk), "providerId": row.provider_id, "providerName": provider_names[row.revision_id],
         "workspaceId": row.workspace_id, "workspaceName": row.workspace_name,
         "displayName": row.display_name, "loginName": row.login_name, "subjectHint": row.subject_hint,
         "createdAt": row.created_at.isoformat(), "expiresAt": row.expires_at.isoformat(),

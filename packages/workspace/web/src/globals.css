@@ -1292,6 +1292,28 @@ button.activityOperationSummary:hover { color: var(--on-surface); }
 }
 .identityProviders .settingsEditButton { flex: none; }
 .identityProviders .settingsEditNotice { padding-block: 16px; }
+.providerRequests { margin-top: 28px; }
+.providerRequests h2 { display: flex; align-items: baseline; gap: 8px; margin: 0 0 12px; color: var(--on-surface); font-size: 15px; font-weight: 550; }
+.providerRequests h2 span { color: var(--process-text); font-size: 13px; font-weight: 450; }
+.providerRequests ul { margin: 0; list-style: none; }
+.providerRequests .settingsEditRow { display: grid; grid-template-columns: minmax(0, 1.3fr) minmax(0, 1fr) auto; gap: 16px; padding-block: 14px; font-size: 14px; }
+.providerRequests li + li { border-top: 1px solid var(--outline-variant); }
+.providerApplicant, .providerDecisions { display: flex; align-items: center; gap: 10px; }
+.providerApplicant > span:last-child, .providerDestination { display: grid; min-width: 0; gap: 3px; overflow-wrap: anywhere; }
+.providerApplicant strong { font-weight: 550; }
+.providerApplicant .shWorkspaceMemberAvatar { flex: none; background: var(--surface-container); }
+.providerRequests small { color: var(--process-text); font-size: 12px; line-height: 1.5; }
+.providerDecisions button { justify-content: center; min-width: 56px; min-height: var(--control-height-compact); font-size: 13px; }
+.providerDecisions button:disabled { opacity: .5; }
+@media (max-width: 640px) {
+  .providerRequests .settingsEditRow { grid-template-columns: minmax(0, 1fr) auto; gap: 6px 10px; }
+  .providerDestination { grid-column: 1; font-size: 13px; padding-left: 42px; }
+  .providerDecisions { grid-column: 2; grid-row: 1 / span 2; flex-wrap: wrap; }
+}
+@media (max-width: 440px) {
+  .providerRequests .settingsEditRow { grid-template-columns: minmax(0, 1fr); }
+  .providerDecisions { grid-column: 1; grid-row: auto; margin-top: 6px; padding-left: 42px; }
+}
 .loginSessions .settingsEditRow { flex-wrap: wrap; gap: 8px 12px; }
 .loginSessions ul { margin: 0; padding: 0; list-style: none; }
 .loginSessions li { border-top: 1px solid var(--outline-variant); }

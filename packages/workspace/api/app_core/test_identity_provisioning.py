@@ -233,7 +233,7 @@ class ProvisioningTests(ProvisioningFlow, TestCase):
         self.sign_in(PENDING)
         row, = self.pending()
         self.assertEqual(row, {
-            "id": row["id"], "providerId": "campus", "workspaceId": self.workspace.pk,
+            "id": row["id"], "providerId": "campus", "providerName": "Campus", "workspaceId": self.workspace.pk,
             "workspaceName": self.workspace.name, "loginName": "PrivateLogin", "displayName": "",
             "subjectHint": "••••lice", "createdAt": row["createdAt"], "expiresAt": row["expiresAt"],
         })
