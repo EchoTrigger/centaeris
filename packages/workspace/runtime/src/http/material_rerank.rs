@@ -1,8 +1,11 @@
-//! Authenticated, single-batch decision calls. Django checks access for every batch.
+//! Authenticated, single-batch decision calls with a final audience check at dispatch.
+mod authority;
 use super::{
     authorize_internal_request, bounded_json_error_response, http_response, now_ms,
     prepare_http_operation, Body, HttpServerState, Request, Response, State,
 };
+use crate::postgres_store::RequestDeadline;
+use authority::Authority;
 use base64::{engine::general_purpose::URL_SAFE, Engine as _};
 use centaeris_core::model::typed::{TypedAnswer, TypedModelRequest, TypedQuestion};
 use centaeris_model_catalog::{model_catalog, DecisionApi};
@@ -18,6 +21,7 @@ use std::time::Duration;
 
 const SCHEMA: &str = "workspace.material_rerank.sealed.v1";
 const BUDGET_MS: i64 = 8_000;
+const MAX_PERMIT_AGE_MS: i64 = 200;
 const MAX_RESPONSE: usize = 32 * 1024;
 
 #[derive(Deserialize)]
@@ -37,6 +41,33 @@ struct Batch {
     deadline_ms: i64,
 }
 
+// Serde structs also accept positional arrays. Every sealed protocol object
+// must name its fields, preserving duplicate and unknown field rejection.
+fn named_fields<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+    de: D,
+) -> Result<T, D::Error> {
+    struct Fields<T>(std::marker::PhantomData<T>);
+    impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for Fields<T> {
+        type Value = T;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("an object with named fields")
+        }
+
+        fn visit_map<M: serde::de::MapAccess<'de>>(self, fields: M) -> Result<T, M::Error> {
+            T::deserialize(serde::de::value::MapAccessDeserializer::new(fields))
+        }
+    }
+    de.deserialize_map(Fields(std::marker::PhantomData))
+}
+
+fn parse_object<T: DeserializeOwned>(bytes: &[u8]) -> serde_json::Result<T> {
+    let mut de = serde_json::Deserializer::from_slice(bytes);
+    let object = named_fields(&mut de)?;
+    de.end()?;
+    Ok(object)
+}
+
 impl Envelope {
     fn open<T: DeserializeOwned>(self, secret: &[u8]) -> Option<([u8; 12], T)> {
         if self.schema != SCHEMA || secret.is_empty() {
@@ -54,7 +85,7 @@ impl Envelope {
                 &mut bytes,
             )
             .ok()?;
-        Some((nonce, serde_json::from_slice(payload).ok()?))
+        Some((nonce, parse_object(payload).ok()?))
     }
 }
 
@@ -70,7 +101,7 @@ impl Batch {
         if self.body.len() > 96 * 1024 {
             return None;
         }
-        let request: TypedModelRequest = serde_json::from_str(&self.body).ok()?;
+        let request: TypedModelRequest = parse_object(self.body.as_bytes()).ok()?;
         if !model_catalog().decision_models.iter().any(|route| {
             route.api == DecisionApi::SystemOne
                 && route.endpoint == self.endpoint
@@ -150,6 +181,8 @@ struct Permit {
     challenge: String,
     request_nonce: String,
     bearer_token: String,
+    #[serde(deserialize_with = "named_fields")]
+    authority: Authority,
     issued_at_ms: i64,
     deadline_ms: i64,
 }
@@ -159,7 +192,7 @@ impl Permit {
         if self.bearer_token.trim().is_empty() || now < self.issued_at_ms {
             return Err(GrantFailure::Denied);
         }
-        if now >= self.deadline_ms || now.saturating_sub(self.issued_at_ms) > 200 {
+        if now >= self.deadline_ms || now.saturating_sub(self.issued_at_ms) > MAX_PERMIT_AGE_MS {
             return Err(GrantFailure::Timeout);
         }
         let pending = PENDING
@@ -288,6 +321,7 @@ pub(super) async fn dispatch(
     state: State<HttpServerState>,
     request: Request<Body>,
 ) -> Response<Body> {
+    let store = state.job_store.clone();
     let Opened {
         payload: permit,
         deadline,
@@ -310,6 +344,10 @@ pub(super) async fn dispatch(
     if deadline <= tokio::time::Instant::now() {
         return GrantFailure::Timeout.response();
     }
+    let route = match permit.authority.bind(&pending) {
+        Ok(route) => route,
+        Err(error) => return error.response(),
+    };
     let builder = client
         .post(pending.batch.endpoint)
         .bearer_auth(permit.bearer_token)
@@ -317,11 +355,58 @@ pub(super) async fn dispatch(
         .header("Content-Type", "application/json")
         .header("Accept-Encoding", "identity")
         .body(pending.batch.body);
-    match tokio::time::timeout_at(deadline, send(builder, &pending.request)).await {
+    match checked_send(
+        permit.issued_at_ms,
+        deadline,
+        move || permit.authority.current(&store, route),
+        send(builder, &pending.request),
+    )
+    .await
+    {
         Ok(Some(value)) => http_response(200, "application/json", value.to_string().into_bytes()),
         Ok(None) => bounded_json_error_response(502, "material_rerank_failed"),
-        Err(_) => GrantFailure::Timeout.response(),
+        Err(error) => error.response(),
     }
+}
+
+async fn checked_send(
+    issued_at_ms: i64,
+    deadline: tokio::time::Instant,
+    current: impl FnOnce() -> Result<bool, String> + Send + 'static,
+    transport: impl std::future::Future<Output = Option<Value>>,
+) -> Result<Option<Value>, GrantFailure> {
+    // Only the read-only lookup can outlive a cancelled request. Keep the
+    // credential and the unpolled provider future on this task.
+    let remaining = || {
+        let age = now_ms()
+            .map_err(|_| GrantFailure::Denied)?
+            .saturating_sub(issued_at_ms);
+        if age < 0 {
+            return Err(GrantFailure::Denied);
+        }
+        if age > MAX_PERMIT_AGE_MS {
+            return Err(GrantFailure::Timeout);
+        }
+        Ok(Duration::from_millis((MAX_PERMIT_AGE_MS + 1 - age) as u64))
+    };
+    let check_by = deadline.min(tokio::time::Instant::now() + remaining()?);
+    let lookup = tokio::task::spawn_blocking(move || {
+        let _deadline = RequestDeadline::enter(Some(check_by.into_std()));
+        current()
+    });
+    match tokio::time::timeout_at(check_by, lookup).await {
+        Ok(Ok(Ok(true))) => {}
+        Ok(Ok(Ok(false))) => return Err(GrantFailure::Denied),
+        Ok(_) => return Err(GrantFailure::Busy),
+        Err(_) => return Err(GrantFailure::Timeout),
+    }
+    remaining()?;
+    if tokio::time::Instant::now() >= check_by {
+        return Err(GrantFailure::Timeout);
+    }
+    tokio::time::timeout_at(deadline, transport)
+        .await
+        .map_err(|_| GrantFailure::Timeout)
 }
 
 struct Opened<T> {
@@ -353,7 +438,7 @@ async fn read_grant<T: DeserializeOwned>(
             ))
         }
     }
-    let envelope: Envelope = serde_json::from_slice(prepared.request.body())
+    let envelope: Envelope = parse_object(prepared.request.body())
         .map_err(|_| bounded_json_error_response(400, "invalid_rerank_request"))?;
     let secret = std::env::var("AGENT_RUN_AUTHORIZATION_SIGNING_KEY")
         .map_err(|_| GrantFailure::Denied.response())?;
@@ -394,6 +479,16 @@ mod tests {
         }
     }
 
+    fn run_authority() -> Value {
+        json!({
+            "kind": "run", "workspaceId": "workspace", "membershipId": "member",
+            "agentRunId": "run", "revision": 1,
+            "providerId": model_catalog().decision_models[0].provider_id,
+            "credentialId": null, "credentialVersion": null,
+            "credentialTemplateId": null, "credentialApiBase": null,
+        })
+    }
+
     #[test]
     fn sealed_body_is_not_a_permit() {
         let mut altered = envelope();
@@ -419,6 +514,7 @@ mod tests {
                 issued_at_ms: 50_400,
                 deadline_ms: 58_000,
                 bearer_token: "test".into(),
+                authority: serde_json::from_value(run_authority()).unwrap(),
             };
             assert!(permit.claim(50_405).is_ok());
             assert!(matches!(permit.claim(50_406), Err(GrantFailure::Denied)));
@@ -429,6 +525,205 @@ mod tests {
             assert!(matches!(permit.claim(58_000), Err(GrantFailure::Timeout)));
             PENDING.lock().unwrap().remove(&permit.challenge);
         });
+    }
+
+    #[test]
+    fn authority_is_required_and_all_nullable_fields_are_explicit() {
+        let mut permit = json!({
+            "requestNonce": "nonce", "challenge": "challenge", "bearerToken": "synthetic",
+            "issuedAtMs": 50_000, "deadlineMs": 58_000,
+        });
+        assert!(serde_json::from_value::<Permit>(permit.clone()).is_err());
+        permit["authority"] = run_authority();
+        assert!(serde_json::from_value::<Permit>(permit.clone()).is_ok());
+        assert!(
+            parse_object::<Permit>(br#"["nonce","challenge","synthetic",{},50000,58000]"#).is_err()
+        );
+        let mut positional = permit.clone();
+        positional["authority"] = json!([
+            "run",
+            "workspace",
+            "member",
+            "run",
+            1,
+            "typesafe.default",
+            null,
+            null,
+            null,
+            null
+        ]);
+        assert!(serde_json::from_value::<Permit>(positional).is_err());
+        assert!(parse_object::<Envelope>(br#"["schema","nonce","ciphertext"]"#).is_err());
+        assert!(parse_object::<Batch>(br#"["endpoint","body",50000,58000]"#).is_err());
+        assert!(parse_object::<Envelope>(
+            br#"{"schema":"s","schema":"s","nonce":"n","ciphertext":"c"}"#
+        )
+        .is_err());
+        for key in run_authority().as_object().unwrap().keys() {
+            let mut missing = permit.clone();
+            missing["authority"].as_object_mut().unwrap().remove(key);
+            assert!(serde_json::from_value::<Permit>(missing).is_err(), "{key}");
+        }
+        for (name, value) in [
+            ("kind", json!({"run": null})),
+            ("agent_run_id", json!("legacy")),
+            ("revision", json!("1")),
+            ("credentialVersion", json!(false)),
+        ] {
+            let mut invalid = permit.clone();
+            invalid["authority"][name] = value;
+            assert!(serde_json::from_value::<Permit>(invalid).is_err(), "{name}");
+        }
+    }
+
+    fn accepts(batch: Batch, value: Value) -> bool {
+        let permit = Permit {
+            challenge: batch.stage([4; 12], 50_000).unwrap(),
+            request_nonce: URL_SAFE.encode([4; 12]),
+            issued_at_ms: 50_010,
+            deadline_ms: 58_000,
+            bearer_token: "synthetic".to_string(),
+            authority: serde_json::from_value(value).unwrap(),
+        };
+        let pending = permit.claim(50_012).unwrap();
+        permit.authority.bind(&pending).is_ok()
+    }
+
+    #[tokio::test]
+    async fn run_authority_binds_catalog_destination_and_linked_credential_as_a_unit() {
+        assert!(accepts(batch(), run_authority()));
+        for (name, value) in [
+            ("kind", json!("admin")),
+            ("membershipId", json!("")),
+            ("providerId", json!("other")),
+            ("agentRunId", Value::Null),
+            ("revision", json!(0)),
+            ("credentialId", json!("unbound")),
+        ] {
+            let mut invalid = run_authority();
+            invalid[name] = value;
+            assert!(!accepts(batch(), invalid), "{name}");
+        }
+
+        let catalog = model_catalog();
+        let (route, provider) = catalog
+            .decision_models
+            .iter()
+            .find_map(|route| {
+                catalog
+                    .providers
+                    .iter()
+                    .find(|provider| provider.provider_id == route.provider_id)
+                    .map(|provider| (route, provider))
+            })
+            .unwrap();
+        let linked_batch = || {
+            let mut linked = batch();
+            linked.endpoint.clone_from(&route.endpoint);
+            let mut body: Value = serde_json::from_str(&linked.body).unwrap();
+            body["model"] = json!(route.model);
+            linked.body = body.to_string();
+            linked
+        };
+        let mut linked = run_authority();
+        linked["providerId"] = json!(route.provider_id);
+        linked["credentialId"] = json!("credential");
+        linked["credentialVersion"] = json!(1);
+        linked["credentialTemplateId"] = json!(provider.catalog_id);
+        linked["credentialApiBase"] = json!(provider.api_base);
+        assert!(accepts(linked_batch(), linked.clone()));
+        for (name, value) in [
+            ("credentialVersion", json!(0)),
+            ("credentialId", Value::Null),
+            ("credentialTemplateId", json!("other")),
+            ("credentialApiBase", json!("https://other.invalid")),
+        ] {
+            let mut invalid = linked.clone();
+            invalid[name] = value;
+            assert!(!accepts(linked_batch(), invalid), "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn admin_probes_cannot_carry_private_material_or_extra_instructions() {
+        use sha2::Digest;
+
+        let mut probe = run_authority();
+        probe["kind"] = json!("probe");
+        assert!(!accepts(batch(), probe.clone()));
+        probe["agentRunId"] = Value::Null;
+        probe["revision"] = json!(0);
+        assert!(!accepts(batch(), probe.clone()));
+
+        let route = model_catalog()
+            .decision_models
+            .iter()
+            .find(|route| route.provider_id == "typesafe.default")
+            .unwrap();
+        probe["providerId"] = json!(route.provider_id);
+        let body = authority::probe_body(&route.model).unwrap();
+        // Python _request("jev-1.14.0", **probe_inputs()) wire vector.
+        assert_eq!(
+            format!("{:x}", Sha256::digest(&body)),
+            "d64e74f0d62b5096582098229d1bc5d51b3bfdb5cace529313a317f45727c55e"
+        );
+        let sample = |body| Batch {
+            body,
+            endpoint: route.endpoint.clone(),
+            ..batch()
+        };
+        assert!(accepts(sample(body.clone()), probe.clone()));
+        for text in [
+            "Which fruit",
+            "Grass is",
+            "Score this excerpt",
+            "Supplies a fact",
+        ] {
+            assert!(!accepts(
+                sample(body.replace(text, "private")),
+                probe.clone()
+            ));
+        }
+        probe["agentRunId"] = json!("run");
+        assert!(!accepts(sample(body), probe));
+    }
+
+    #[tokio::test]
+    async fn cancellation_or_permit_expiry_during_lookup_never_polls_transport() {
+        for cancel in [false, true] {
+            let (started, entered) = tokio::sync::oneshot::channel();
+            let (release, waiting) = std::sync::mpsc::channel();
+            let (finished, done) = tokio::sync::oneshot::channel();
+            let (sent, observed) = tokio::sync::oneshot::channel();
+            let task = tokio::spawn(checked_send(
+                now_ms().unwrap(),
+                tokio::time::Instant::now() + Duration::from_secs(8),
+                move || {
+                    started.send(()).unwrap();
+                    waiting.recv_timeout(Duration::from_secs(3)).unwrap();
+                    finished.send(()).unwrap();
+                    Ok(true)
+                },
+                async move {
+                    sent.send(()).unwrap();
+                    None
+                },
+            ));
+            entered.await.unwrap();
+            if cancel {
+                task.abort();
+                assert!(task.await.unwrap_err().is_cancelled());
+            } else {
+                tokio::time::pause();
+                // Advance beyond timer-wheel rounding, but stay inside the provider budget.
+                tokio::time::advance(Duration::from_secs(1)).await;
+                assert_eq!(task.await.unwrap(), Err(GrantFailure::Timeout));
+                tokio::time::resume();
+            }
+            release.send(()).unwrap();
+            done.await.unwrap();
+            assert!(observed.await.is_err());
+        }
     }
 
     #[test]
@@ -470,7 +765,7 @@ mod tests {
     }
 
     #[test]
-    fn provider_transport_bounds_encoded_and_oversized_responses() {
+    fn provider_transport_rechecks_access_and_bounds_encoded_and_oversized_responses() {
         tokio::runtime::Runtime::new().unwrap().block_on(async {
             let request = batch().validated().unwrap();
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -479,8 +774,16 @@ mod tests {
                 json!({"model":request.model,"answers":{"c2":{"type":"noul","noul":0.6}}})
                     .to_string();
             let encoded = payload.clone();
+            let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let observed = hits.clone();
             let router = axum::Router::new()
-                .route("/ok", axum::routing::post(move || async move { payload }))
+                .route(
+                    "/ok",
+                    axum::routing::post(move || async move {
+                        observed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        payload
+                    }),
+                )
                 .route(
                     "/encoded",
                     axum::routing::post(move || async move {
@@ -494,7 +797,33 @@ mod tests {
             let server = tokio::spawn(crate::accept_http_connections(listener, router));
             let client = reqwest::Client::builder().no_proxy().build().unwrap();
             let call = |path: &str| client.post(format!("http://{address}/{path}"));
-            assert!(send(call("ok"), &request).await.is_some());
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+            let deliver = || send(call("ok"), &request);
+            assert!(
+                checked_send(now_ms().unwrap(), deadline, || Ok(true), deliver())
+                    .await
+                    .unwrap()
+                    .is_some()
+            );
+            assert_eq!(
+                checked_send(now_ms().unwrap(), deadline, || Ok(false), deliver()).await,
+                Err(GrantFailure::Denied)
+            );
+            assert_eq!(
+                checked_send(
+                    now_ms().unwrap(),
+                    deadline,
+                    || Err("private-db-error".into()),
+                    deliver()
+                )
+                .await,
+                Err(GrantFailure::Busy)
+            );
+            assert_eq!(
+                checked_send(now_ms().unwrap() - 201, deadline, || Ok(true), deliver()).await,
+                Err(GrantFailure::Timeout)
+            );
+            assert_eq!(hits.load(std::sync::atomic::Ordering::Relaxed), 1);
             assert!(send(call("encoded"), &request).await.is_none());
             assert!(send(call("large"), &request).await.is_none());
             server.abort();

@@ -120,7 +120,11 @@ def _acquire_controller(run_id, lease_owner, requested, *, resume_children=False
         purpose = requested
         run, environment, can_execute = _locked_binding(run_id, lease_owner, acquiring=purpose == "execute",
                                            lease_purpose="execute" if purpose == "execute" else None)
-        draining = resume_children and can_execute and _can_resume_children(run, environment)
+        from .model_access import run_model_allowed
+        if purpose == "execute" and not run_model_allowed(run):
+            raise ValueError("environment_controller_model_access_invalid")
+        draining = (resume_children and can_execute and _can_resume_children(run, environment)
+                    and run_model_allowed(run))
         if draining:
             # Retain the original grant and environment. Only the child dispatch
             # path accepts a completed Run under this replacement controller.

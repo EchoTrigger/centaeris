@@ -402,11 +402,11 @@ class WorkspacePluginScopeTests(TestCase):
         )
         model = ModelConfig.objects.create(provider=own, modelName="demo")
         self.assertEqual(
-            selected_session_model(self.workspace.id, model.id, None)[0].id,
+            selected_session_model(self.workspace.id, model.id, None, user_id=self.admin.pk)[0].id,
             model.id,
         )
         with self.assertRaises(SessionModelSettingsError):
-            selected_session_model(self.foreign.id, model.id, None)
+            selected_session_model(self.foreign.id, model.id, None, user_id=self.other.pk)
 
 
 from django.test import SimpleTestCase

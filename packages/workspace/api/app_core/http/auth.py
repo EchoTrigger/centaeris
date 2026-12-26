@@ -2,7 +2,6 @@ from django.conf import settings
 from django.contrib.auth import authenticate, get_user_model, login, logout, update_session_auth_hash
 from django.contrib.auth.password_validation import validate_password
 from django.core.exceptions import ValidationError as DjangoValidationError
-from django.db.models import Q
 from django.db import transaction
 from django.middleware.csrf import get_token
 from ninja import Router, Status
@@ -141,7 +140,7 @@ def current_user(request):
 )
 def available_models(request):
     from app_core.workspace_access import workspace_membership_for
-    from app_core.workspace_resources import models_for_workspace
+    from app_core.model_access import selectable_models
     workspace_id = request.GET.get("workspaceId")
     delegation = getattr(request, "app_delegation", None)
     if (
@@ -154,12 +153,6 @@ def available_models(request):
         return Status(401, {"error": "workspace_not_found"})
     models = [
         serialize_model(model)
-        for model in models_for_workspace(workspace_id).select_related("provider").filter(
-            enabled=True,
-            isCurrent=True,
-        ).filter(
-            Q(provider__isnull=True)
-            | Q(provider__enabled=True, provider__archivedAt__isnull=True)
-        )
+        for model in selectable_models(workspace_id, request.user.pk).select_related("provider")
     ]
     return {"models": models}

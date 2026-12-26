@@ -8,7 +8,7 @@ from django.db.models import F
 from django.test import SimpleTestCase, TestCase, override_settings
 from django.utils import timezone
 
-from .models import AgentRun, ModelConfig, ModelProvider, Session, SessionTitleJob, Workspace, WorkspaceMembership, WorkspaceModelDefaults
+from .models import AgentRun, ModelConfig, ModelProvider, Session, SessionTitleJob, Workspace, WorkspaceMembership, WorkspaceModelAccess, WorkspaceModelDefaults
 from .session_titles import enqueue_session_title, generate_title, process_session_title
 from .testing import create_session
 
@@ -24,12 +24,27 @@ class TitleDeadlineTests(SimpleTestCase):
             client = AsyncMock()
             client.responses.create.return_value = SimpleNamespace(status="completed", output_text=title)
             with patch("app_core.model_adapter.openai_responses.async_open_ai_responses_client", return_value=client):
-                result = asyncio.run(generate_title(model, "請分析這份資料", "low", 1, "session-title"))
+                result = asyncio.run(generate_title(model, "請分析這份資料", "low", 1, "session-title", AsyncMock()))
             self.assertEqual(result, title)
             payload = client.responses.create.call_args.kwargs
             self.assertNotIn("tools", payload)
             self.assertEqual(payload["instructions"], TITLE_INSTRUCTIONS)
             self.assertEqual(payload["input"][0]["content"], "請分析這份資料")
+
+    def test_revocation_after_client_setup_never_sends_the_first_prompt(self):
+        from types import SimpleNamespace
+        from .session_titles import TitleAccessLost
+
+        model = SimpleNamespace(resolvedApi="openai-responses", maxOutputTokens=256,
+            modelName="test", thinkingModes=["low"])
+        client = AsyncMock()
+        authorize = AsyncMock(side_effect=TitleAccessLost)
+        with patch("app_core.model_adapter.openai_responses.async_open_ai_responses_client", return_value=client):
+            with self.assertRaises(TitleAccessLost):
+                asyncio.run(generate_title(model, "private", "low", 1, "title", authorize))
+        client.__aenter__.assert_awaited_once()
+        authorize.assert_awaited_once()
+        client.responses.create.assert_not_called()
 
     def test_request_deadline_cancels_slow_client(self):
         from types import SimpleNamespace
@@ -40,7 +55,7 @@ class TitleDeadlineTests(SimpleTestCase):
 
         with patch("app_core.model_adapter.openai_responses.async_open_ai_responses_client", side_effect=slow):
             with self.assertRaises(TimeoutError):
-                asyncio.run(generate_title(model, "原文", "", 0.01, "session-title"))
+                asyncio.run(generate_title(model, "原文", "", 0.01, "session-title", AsyncMock()))
 
 
 @override_settings(SESSION_TITLE_TIMEOUT_SECONDS=3)
@@ -208,6 +223,22 @@ class SessionTitleTests(TestCase):
                     AgentRun.objects.filter(pk=self.run.pk).update(membership_ref=self.member.pk)
                 ModelConfig.objects.filter(pk=self.model.pk).update(enabled=True)
                 AgentRun.objects.filter(pk=self.run.pk).update(status="queued")
+
+    def test_title_and_chat_authorization_are_separate_and_rechecked_after_queueing(self):
+        policy = WorkspaceModelAccess.objects.filter(workspace=self.workspace, family_id=self.model.familyId)
+        policy.update(title_all_members=False)
+        self.assertIsNone(self.job())
+        self.assertFalse(SessionTitleJob.objects.exists())
+        policy.update(title_all_members=True)
+        job = self.job()
+        for changes in ({"title_all_members": False}, {"chat_all_members": False}, {"requires_review": True}):
+            policy.update(**({"title_all_members": True, "chat_all_members": True} | changes))
+            SessionTitleJob.objects.filter(pk=job.pk).update(status="pending")
+            with patch("app_core.session_titles.generate_title") as send:
+                process_session_title(job.pk)
+                send.assert_not_called()
+            job.refresh_from_db()
+            self.assertEqual(job.status, "skipped")
 
     def test_family_revision_used_for_historical_job(self):
         job = self.job()

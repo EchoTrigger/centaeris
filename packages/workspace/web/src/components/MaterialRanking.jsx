@@ -2,6 +2,14 @@ import { ArrowLeft, ChevronRight, KeyRound } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { apiJson, jsonOptions } from "../api";
 import { useTranslation } from "../i18n";
+import { ModelAudience, validAudience, validGroups } from "./ModelAudience";
+
+function checkAccess({ ranking, groups }) {
+  if (!validGroups(groups) || !Number.isSafeInteger(ranking.revision) || ranking.revision < 0
+      || typeof ranking.requiresReview !== "boolean" || !validAudience(ranking.audience, groups)) {
+    throw new Error("model_access_invalid");
+  }
+}
 
 export function MaterialRankingRow({ apiBase, onOpen, restoreFocus }) {
   const { t } = useTranslation();
@@ -12,7 +20,11 @@ export function MaterialRankingRow({ apiBase, onOpen, restoreFocus }) {
     if (failed) return;
     const controller = new AbortController();
     apiJson(`${apiBase}/material-ranking`, { signal: controller.signal })
-      .then(result => { if (!controller.signal.aborted) setConfig(result); })
+      .then(result => {
+        if (controller.signal.aborted) return;
+        checkAccess(result);
+        setConfig(result);
+      })
       .catch(() => { if (!controller.signal.aborted) setFailed(true); });
     return () => controller.abort();
   }, [apiBase, failed]);
@@ -23,6 +35,7 @@ export function MaterialRankingRow({ apiBase, onOpen, restoreFocus }) {
   const ranking = config?.ranking;
   const value = !config ? t("agentChat.loading")
     : !config.bm25Enabled ? t("ranking.unavailable")
+    : ranking.requiresReview ? t("modelSettings.reviewRequired")
     : ranking.enabled ? `BM25 + ${ranking.displayName || ranking.model}` : "BM25";
   return <button ref={button} type="button" className="modelRankingRow" disabled={!config && !failed}
     onClick={() => failed ? setFailed(false) : onOpen(config)}>
@@ -33,7 +46,8 @@ export function MaterialRankingRow({ apiBase, onOpen, restoreFocus }) {
 
 export function MaterialRankingEditor({ apiBase, config, onBack }) {
   const { t } = useTranslation();
-  const [{ ranking, bm25Enabled }, setSaved] = useState(config);
+  const [{ ranking, groups, bm25Enabled }, setSaved] = useState(config);
+  const [audience, setAudience] = useState(ranking.audience);
   const [enabled, setEnabled] = useState(ranking.enabled);
   const [catalog, setCatalog] = useState(null);
   const [catalogError, setCatalogError] = useState(false);
@@ -66,7 +80,11 @@ export function MaterialRankingEditor({ apiBase, config, onBack }) {
   const linked = route?.credentialProviderId;
   const stored = ranking.hasApiKey && route === saved;
   const valid = !enabled || (bm25Enabled && route && (linked || (secret ? secret.trim() : stored)));
-  const changed = enabled !== ranking.enabled || (enabled && (secret || route !== saved));
+  const accessChanged = audience.allMembers !== ranking.audience.allMembers
+    || audience.groupIds.length !== ranking.audience.groupIds.length
+    || audience.groupIds.some(id => !ranking.audience.groupIds.includes(id));
+  const changed = enabled !== ranking.enabled || (enabled && (secret || route !== saved || accessChanged || ranking.requiresReview));
+  const testPaused = ranking.requiresReview || (ranking.providerId && ranking.providerId !== route?.providerId);
 
   function select(next) {
     setChoice(next);
@@ -75,14 +93,14 @@ export function MaterialRankingEditor({ apiBase, config, onBack }) {
   }
 
   async function submit(test) {
-    if (!valid || pending) return;
+    if (!valid || pending || (test && testPaused)) return;
     const controller = new AbortController();
     action.current = controller;
     setPending(test ? "test" : "save");
     setFeedback(null);
     const payload = { enabled, revision: ranking.revision };
     if (enabled) Object.assign(payload, {
-      providerId: route.providerId, model: route.model,
+      providerId: route.providerId, model: route.model, audience,
       credentialProviderId: linked || null, apiKey: linked ? null : secret || null,
     });
     try {
@@ -93,14 +111,27 @@ export function MaterialRankingEditor({ apiBase, config, onBack }) {
       if (test) {
         setFeedback(response.ok === true ? { key: "ranking.connected" } : { key: "ranking.testFailed", error: true });
       } else {
+        checkAccess(response);
         setSaved(response);
+        setAudience(response.ranking.audience);
         setEnabled(response.ranking.enabled);
         select(null);
         setFeedback({ key: "interface.saved" });
       }
     } catch (error) {
-      if (!controller.signal.aborted) setFeedback({
-        key: error.status === 409 ? "ranking.conflict" : test ? "ranking.testFailed" : "ranking.saveFailed", error: true,
+      if (controller.signal.aborted) return;
+      if (test && error.status === 409 && error.message === "model_access_review_required") {
+        setSaved(current => ({ ...current, ranking: { ...current.ranking, requiresReview: true } }));
+        return;
+      }
+      if (error.message === "decision_credential_required") {
+        setSaved(current => ({ ...current, ranking: { ...current.ranking, hasApiKey: false } }));
+        setFeedback({ key: "ranking.keyRequired", error: true });
+        return;
+      }
+      setFeedback({
+        key: error.message === "model_access_invalid" ? "modelSettings.accessInvalid"
+          : error.status === 409 ? "ranking.conflict" : test ? "ranking.testFailed" : "ranking.saveFailed", error: true,
       });
     } finally {
       if (!controller.signal.aborted) setPending("");
@@ -124,6 +155,7 @@ export function MaterialRankingEditor({ apiBase, config, onBack }) {
             <option value="jev" disabled={!bm25Enabled || !models.length}>BM25 + Jev</option>
           </select>
         </div>
+        {enabled && ranking.requiresReview && <p role="status" className="modelAccessReview">{t("modelSettings.reviewAccess")}</p>}
         {!bm25Enabled ? <p role="status">{t("ranking.bm25Disabled")}</p> : (
           catalogError ? <button type="button" className="workspaceModelsTest" onClick={() => setCatalogError(false)}>{t("ranking.retry")}</button>
           : !catalog ? <p role="status">{t("agentChat.loading")}</p>
@@ -149,13 +181,15 @@ export function MaterialRankingEditor({ apiBase, config, onBack }) {
                   onChange={event => { setSecret(event.target.value); setFeedback(null); }} />
               </div>
             </label>}
+            <ModelAudience label={t("modelSettings.rankingAccess")} groups={groups} value={audience}
+              onChange={next => { setAudience(next); setFeedback(null); }} />
           </>
         )}
         {feedback && <p role={feedback.error ? "alert" : "status"}>{t(feedback.key)}</p>}
       </fieldset>
     </div>
     <footer className="workspaceModelsActions">
-      {enabled && bm25Enabled && <button type="button" disabled={!valid || Boolean(pending)} onClick={() => void submit(true)}>
+      {enabled && bm25Enabled && <button type="button" disabled={!valid || Boolean(pending) || Boolean(testPaused)} onClick={() => void submit(true)}>
         {t(pending === "test" ? "interface.testing" : "ranking.test")}
       </button>}
       <button type="button" className="is-primary" disabled={!changed || !valid || Boolean(pending)} onClick={() => void submit(false)}>

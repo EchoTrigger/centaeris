@@ -73,7 +73,7 @@ class MaterialRerankTests(TestCase):
         )
         self.binding = WorkspaceMaterialRanking.objects.create(
             workspace=fixture.workspace, enabled=True, providerId=GOAT,
-            model=MODEL, credentialProvider=self.provider,
+            model=MODEL, credentialProvider=self.provider, endpoint=BASE + "/systemone",
         )
         self.catalog = self.enterContext(patch.object(material_rerank, "request_model_catalog", return_value=CATALOG))
         self.reserve = self.enterContext(patch.object(material_rerank, "reserve_dispatch"))
@@ -83,7 +83,10 @@ class MaterialRerankTests(TestCase):
 
     def reverse(self, *, endpoint, model, query, passages, authorize, started_at):
         self.assertEqual((endpoint, model, query), (BASE + "/systemone", MODEL, "ledger"))
-        self.assertEqual(authorize(), "test")
+        grant = authorize()
+        self.assertEqual(grant.token, "test")
+        self.assertEqual(grant.authority["agentRunId"], self.fixture.run.pk)
+        self.assertEqual(grant.authority["membershipId"], self.fixture.run.membership_ref)
         return [i / len(passages) for i in range(len(passages))]
 
     def index(self, name, text, source=None):
@@ -281,6 +284,7 @@ class MaterialRerankTests(TestCase):
         for route in CATALOG["decisionModels"]:
             with self.subTest(route=route["providerId"]):
                 self.binding.providerId = route["providerId"]
+                self.binding.endpoint = route["endpoint"]
                 self.binding.model = route["model"]
                 self.binding.credentialProvider = None
                 self.binding.encryptedSecret = encrypt_credential_secret("isolated")

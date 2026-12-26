@@ -7,7 +7,10 @@ from django.test import Client, TestCase, override_settings
 from api.ninja_api import api
 from .credentials import decrypt_credential_secret, encrypt_credential_secret
 from .material_contract import KnowledgeError
-from .models import ModelProvider, ProviderCredential, Workspace, WorkspaceMaterialRanking, WorkspaceMembership
+from .models import (
+    ModelAccessEvent, ModelProvider, ProviderCredential, Workspace, WorkspaceGroup,
+    WorkspaceMaterialRanking, WorkspaceMembership,
+)
 from .test_material_rerank import BASE, CATALOG, GOAT, MODEL
 
 
@@ -80,9 +83,60 @@ class MaterialRankingApiTests(TestCase):
         row.refresh_from_db()
         self.assertEqual(row.encryptedSecret, "")
 
+    def test_group_audience_survives_destination_change_and_requires_separate_review(self):
+        group = WorkspaceGroup.objects.create(workspace=self.workspace, name="Editors", createdBy=self.user)
+        restricted = {"allMembers": False, "groupIds": [group.pk]}
+        everyone = {"allMembers": True, "groupIds": []}
+        initial = self.client.get(self.path).json()
+        self.assertEqual(initial["ranking"]["audience"], everyone)
+        self.assertEqual(initial["groups"], [{"id": group.pk, "name": group.name}])
+        self.assertEqual(self.put(self.link | {"audience": restricted}).json()["ranking"]["audience"], restricted)
+        changed = self.put(self.key | {"revision": 1, "audience": everyone}).json()["ranking"]
+        self.assertTrue(changed["requiresReview"])
+        self.assertEqual(changed["audience"], restricted)
+        self.assertEqual(changed, self.client.get(self.path).json()["ranking"])
+        self.score.side_effect = lambda **kwargs: kwargs["authorize"]()
+        request = self.key | {"revision": 2}
+        self.assertEqual(self.probe(request).json(), {"error": "model_access_review_required"})
+        self.assertTrue(self.put(request).json()["ranking"]["requiresReview"])
+        self.assertEqual(self.put(request | {"audience": restricted}).status_code, 409)
+        reviewed = self.put(self.key | {"revision": 3, "audience": restricted}).json()["ranking"]
+        self.assertFalse(reviewed["requiresReview"])
+        self.assertEqual(reviewed["audience"], restricted)
+        deleted = self.client.delete(f"/api/workspaces/{self.workspace.pk}/groups/{group.pk}")
+        self.assertEqual(deleted.status_code, 200)
+        result = self.client.get(self.path).json()["ranking"]
+        self.assertEqual(result["audience"], {"allMembers": False, "groupIds": []})
+        self.assertEqual(result["revision"], 5)
+        events = ModelAccessEvent.objects.filter(resource_type="materialRanking").order_by("revision")
+        self.assertEqual(list(events.values_list("action", flat=True)),
+                         ["created", "reviewRequired", "updated", "reviewed", "groupRemoved"])
+        self.assertNotIn("test-key", str(list(events.values_list("audience", flat=True))))
+
+    def test_rejects_invalid_audiences_without_saving(self):
+        local = WorkspaceGroup.objects.create(workspace=self.workspace, name="Editors", createdBy=self.user)
+        other = Workspace.objects.create(name="Other", createdBy=self.user)
+        foreign = WorkspaceGroup.objects.create(workspace=other, name="Editors", createdBy=self.user)
+        for audience in (
+            {"allMembers": True, "groupIds": [local.pk]},
+            {"allMembers": False, "groupIds": [local.pk, local.pk]},
+            {"allMembers": False, "groupIds": [foreign.pk]},
+            {"allMembers": False, "groupIds": ["missing"]},
+        ):
+            with self.subTest(audience=audience):
+                response = self.put(self.link | {"audience": audience})
+                self.assertEqual(response.status_code, 400)
+                self.assertEqual(response.json(), {"error": "model_access_invalid"})
+        self.assertFalse(WorkspaceMaterialRanking.objects.exists())
+        self.assertFalse(ModelAccessEvent.objects.exists())
+
     def test_native_probe_is_explicit_fixed_and_does_not_save(self):
         def score(**kwargs):
-            self.assertEqual(kwargs["authorize"](), "linked-secret")
+            grant = kwargs["authorize"]()
+            self.assertEqual(grant.token, "linked-secret")
+            self.assertEqual(grant.authority["membershipId"], self.membership.pk)
+            self.assertEqual(grant.authority["kind"], "probe")
+            self.assertIsNone(grant.authority["agentRunId"])
             self.assertEqual(kwargs["endpoint"], BASE + "/systemone")
             self.assertEqual(kwargs["query"], "Which fruit is yellow?")
             return [0.8, 0.1]
