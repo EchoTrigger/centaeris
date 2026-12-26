@@ -5,17 +5,20 @@ export class ApiError extends Error {
   readonly status: number;
   readonly payload: unknown;
   readonly retryAfter: string | null;
+  readonly expiredProviderId: string | null;
 
   constructor(
     message: string,
     status: number,
     payload: unknown = null,
     retryAfter: string | null = null,
+    expiredProviderId: string | null = null,
   ) {
     super(message);
     this.status = status;
     this.payload = payload;
     this.retryAfter = retryAfter;
+    this.expiredProviderId = expiredProviderId;
   }
 
   retryAfterDeadline(now: number) {
@@ -32,7 +35,8 @@ export function isAuthenticationRequired(error: unknown): error is ApiError {
 
 let apiBaseUrl = "";
 let csrfTokenPromise: Promise<string> | undefined;
-let authenticationRequiredHandler: (() => void) | undefined;
+type AuthenticationRequiredHandler = (error: ApiError, path: string) => void;
+let authenticationRequiredHandler: AuthenticationRequiredHandler | undefined;
 
 export function configureApi(config: RuntimeConfig) {
   apiBaseUrl = config.apiBaseUrl;
@@ -48,7 +52,7 @@ export function clearCsrfToken() {
   csrfTokenPromise = undefined;
 }
 
-export function setAuthenticationRequiredHandler(handler: (() => void) | undefined) {
+export function setAuthenticationRequiredHandler(handler: AuthenticationRequiredHandler | undefined) {
   authenticationRequiredHandler = handler;
   return () => {
     if (authenticationRequiredHandler === handler) authenticationRequiredHandler = undefined;
@@ -122,9 +126,11 @@ export async function apiResponse(path: string, options: ApiRequestOptions = {})
     const message = body && typeof body === "object" && "error" in body && typeof body.error === "string"
       ? body.error
       : `request_failed:${response.status}`;
-    const error = new ApiError(message, response.status, body, response.headers.get("Retry-After"));
+    const provider = path === "/api/me" && (options.method ?? "GET") === "GET"
+      ? response.headers.get("X-Centaeris-Expired-Provider") : null;
+    const error = new ApiError(message, response.status, body, response.headers.get("Retry-After"), provider);
     if (response.status === 403 && message === "csrf_failed") clearCsrfToken();
-    if (isAuthenticationRequired(error)) authenticationRequiredHandler?.();
+    if (isAuthenticationRequired(error)) authenticationRequiredHandler?.(error, path);
     throw error;
   }
   return response;

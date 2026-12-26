@@ -5,9 +5,11 @@ import { workspaceAgentPath } from "./shell/workspaceNavigationItems";
 
 import { useTranslation } from "./i18n";
 import { useEffect, useState } from "react";
-import { Navigate, Outlet, createBrowserRouter, redirect, useLoaderData, useLocation, useRevalidator, useRouteLoaderData } from "react-router";
-import { ApiError, apiJson, hasAuthenticationRequiredHandler, isAuthenticationRequired, requireWorkspaces, setAuthenticationRequiredHandler, type WorkspaceSummary } from "./api";
+import { Navigate, Outlet, createBrowserRouter, redirect, redirectDocument, useLoaderData, useLocation, useRevalidator, useRouteLoaderData } from "react-router";
+import { ApiError, apiJson, hasAuthenticationRequiredHandler, isAuthenticationRequired, requireWorkspaces, type WorkspaceSummary } from "./api";
 import { SessionExpiredDialog } from "./components/SessionExpiredDialog";
+import { requireLoginUser } from "./loginSessions";
+import { resumeExternalLogin, safeReturnTo, watchLoginExpiry } from "./sessionExpiry";
 import LibraryObjectRoute from "./routes/LibraryObjectRoute";
 import LibraryRoute from "./routes/LibraryRoute";
 import ExtensionsRoute from "./routes/ExtensionsRoute";
@@ -21,12 +23,7 @@ import WorkspaceHomeRoute from "./routes/WorkspaceHomeRoute";
 import TrashSessionRoute from "./routes/TrashSessionRoute";
 import WorkPrototypeRoute from "./work/WorkPrototypeRoute";
 
-export type AuthenticatedUser = {
-  id: string;
-  email: string;
-  isStaff: boolean;
-  isSuperuser: boolean;
-};
+export type AuthenticatedUser = ReturnType<typeof requireLoginUser>;
 
 export type AuthLoaderData = { user: AuthenticatedUser };
 export type SessionSummary = { id: string; workspaceId: string; status: string; title: string };
@@ -99,7 +96,7 @@ function RootLayout() {
 
   useEffect(() => {
     if (!auth?.user) return undefined;
-    return setAuthenticationRequiredHandler(() => setSessionExpired(true));
+    return watchLoginExpiry(auth.user.isExternalLogin, () => setSessionExpired(true));
   }, [auth?.user]);
 
   useEffect(() => {
@@ -112,7 +109,7 @@ function RootLayout() {
       open={sessionExpired}
       user={auth?.user}
       onReauthenticated={async () => {
-        await apiJson<AuthLoaderData>("/api/me");
+        requireLoginUser(await apiJson("/api/me"));
         await revalidator.revalidate();
       }}
       onContinue={() => setSessionExpired(false)}
@@ -138,15 +135,18 @@ function RouteError() {
 
 async function authLoader({ request }: { request: Request }): Promise<AuthLoaderData> {
   try {
-    lastAuthLoaderData = await apiJson<AuthLoaderData>("/api/me", { signal: request.signal });
+    lastAuthLoaderData = { user: requireLoginUser(await apiJson("/api/me", { signal: request.signal })) };
     return lastAuthLoaderData;
   } catch (error) {
     if (error instanceof ApiError && error.status === 403 && error.message === "installation_required") throw redirect("/install");
     if (isAuthenticationRequired(error)) {
       if (lastAuthLoaderData && hasAuthenticationRequiredHandler()) return lastAuthLoaderData;
-      const url = new URL(request.url);
-      const next = `${url.pathname}${url.search}${url.hash}`;
-      throw redirect(`/login?${new URLSearchParams({ next })}`);
+      const next = safeReturnTo(request.url);
+      const destination = await resumeExternalLogin(error.expiredProviderId, next, request.signal);
+      if (destination) throw redirectDocument(destination);
+      const query = new URLSearchParams({ next });
+      if (error.expiredProviderId) query.set("ssoError", "sso_authorization_failed");
+      throw redirect(`/login?${query}`);
     }
     throw error;
   }
@@ -211,6 +211,7 @@ export function createRouter() {
         {
           id: "authenticated",
           loader: authLoader,
+          ErrorBoundary: RouteError,
           children: [
             {
               index: true,
