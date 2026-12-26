@@ -3,6 +3,7 @@ import { ApiError, apiJson, clearCsrfToken, jsonOptions } from "../api";
 import { useTranslation } from "../i18n";
 import { clearWorkspaceIdentityCache } from "../shell/workspaceIdentityCache";
 import { ConfirmDialog } from "./ConfirmDialog";
+import { ProviderApplications } from "./ProviderApplications";
 import { ProviderEditor } from "./ProviderEditor";
 import { endpoint } from "./providerConfiguration";
 
@@ -180,6 +181,7 @@ export function IdentityProviders({ redirect = leaveSettings }: { redirect?: (ur
         }}>{t(error === "changed" ? "agentRunRow.reload" : "sso.retry")}</button>}
       </div>}
     </div>
+    {!editor && providers?.some(p => p.enabled) && <ProviderApplications providers={providers} redirect={redirect} />}
     <ConfirmDialog open={!!target} title={t("identityProviders.confirm", { name: target && providerName(target) })}
       message={t(target?.isCurrentLogin ? "identityProviders.currentEffect" : "identityProviders.effect")}
       confirmLabel={t("pluginSettings.disable")} error={problem || ""} busy={saving}
