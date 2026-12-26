@@ -369,6 +369,32 @@ regressions do not establish a production concurrency limit or benchmark result.
 Use [Reproducible product acceptance](Acceptance.md) for product paths,
 expected evidence, diagnostics, and fixture cleanup.
 
+## Stacked pull requests
+
+The CI workflow groups runs by PR number. Different layers can run in
+parallel. A new run for the same PR cancels its previous run. Each layer
+reports its own `Required gates` result.
+
+For a [linked stack](https://docs.github.com/en/pull-requests/how-tos/merge-and-close-pull-requests/optimizing-ci-for-stacked-pull-requests),
+`scripts/ci_scope.py` compares the stack base SHA with the checked-out
+candidate using Git's three-dot diff. A web change on top of an API test
+therefore selects the web, Docker and Workspace Python checks. A PR opened
+against a feature branch before GitHub links the stack runs all product
+checks. Missing or unavailable stack bases also select all products.
+
+Run `python -B scripts/test_ci_scope.py` to exercise this routing with local
+Git history, including a child replayed after a parent update. For a live
+check, compare the selected products in each run's scope job with the paths
+changed from the stack base. Verify that both PRs have distinct runs and
+that the aggregate rejects any missing or unsuccessful required job.
+
+After a parent lands, check the lowest unmerged PR with
+`gh pr view NUMBER --json baseRefName,baseRefOid,headRefName,headRefOid`.
+Confirm that the base is the updated trunk and the head matches
+`git ls-remote origin refs/heads/BRANCH`. If GitHub still shows the previous
+head, wait for the PR to sync. Review the new diff and verify the
+`Required gates` result for that head before merging.
+
 ## Documentation and structural checks
 
 For documentation paths and repository structure, run:
