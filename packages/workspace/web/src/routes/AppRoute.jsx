@@ -1,5 +1,5 @@
 import { ConversationDockContext } from "../shell/ConversationDock";
-import { createChatDraft, createChatQueue, createChatSourceSelection, readSentAttachmentRefs, rememberSentAttachmentRefs } from "../shell/workspaceChatState";
+import { createChatDraft, createChatQueue, readSentAttachmentRefs, rememberSentAttachmentRefs } from "../shell/workspaceChatState";
 import { AttachmentPreviewHeader } from "../chat/AttachmentCard";
 import { TranscriptAttachments } from "../chat/TranscriptAttachments";
 import { createPortal } from "react-dom";
@@ -45,13 +45,8 @@ import {
   attachmentPreviewUrl,
 } from "../chat/attachments.mjs";
 import { MAX_UPLOAD_BATCH_FILES, sessionUploadMatches } from "../upload";
-import {
-  readModelThinkingMode,
-  readPreferredModelIdentity,
-  useEnterStartsNewLine,
-  writeModelThinkingMode,
-  writePreferredModelIdentity,
-} from "../preferences";
+import { useEnterStartsNewLine } from "../preferences";
+import { UNAVAILABLE_SOURCE, useChatPreferences } from "../chat/useChatPreferences";
 import { HomePlane } from "../shell/HomePlane";
 import { ShellSidebar } from "../shell/ShellSidebar";
 import { useWorkspaceSearch, WorkspaceSearch } from "../shell/WorkspaceSearch";
@@ -194,10 +189,6 @@ export function AppPageContent({ initialSession = null, dockContainer = null, do
   const fileInputRef = useRef(null);
   const composerRef = useRef(null);
   const composerStartRectRef = useRef(null);
-  const [models, setModels] = useState([]);
-  const modelsRef = useRef([]);
-  const [modelId, setModelId] = useState("");
-  const [effortSelection, setEffortSelection] = useState(null);
   const [sessionId, setSessionId] = useState(() => workspaceDraft || startFresh ? "" : requestedSessionId);
   const [runControlAttempt, setRunControlAttempt] = useState(0);
   const [contextVersion, setContextVersion] = useState(null);
@@ -240,11 +231,9 @@ export function AppPageContent({ initialSession = null, dockContainer = null, do
       return remaining.length === items.length ? items : remaining;
     });
   }, [queueStore, transcriptStore]);
-  const sourceSelection = useMemo(() => createChatSourceSelection(user.id, workspace.id), [user.id, workspace.id]);
-  const selectedSourceIds = useSyncExternalStore(sourceSelection.subscribe, sourceSelection.getSnapshot, sourceSelection.getSnapshot);
-  useEffect(() => {
-    if (visible) sourceSelection.migrateLegacy(requestScopeKey);
-  }, [sourceSelection, visible, requestScopeKey]);
+  const [composerError, setComposerError] = useState("");
+  const chat = useChatPreferences(user.id, workspace.id, modelsVersion, visible, requestScopeKey, key => setComposerError(t(key)));
+  const { models, modelId, thinkingMode, selectModel, selectThinkingMode, sourceIds: selectedSourceIds } = chat;
   const composerSources = useComposerSources(workspace.id, JSON.stringify([user.id, requestScopeKey]), visible, selectedSourceIds.length > 0);
   const [rejectedSubmissionScopes, setRejectedSubmissionScopes] = useState(() => new Set());
   const [pendingUserMessage, setPendingUserMessage] = useState(null);
@@ -256,7 +245,6 @@ export function AppPageContent({ initialSession = null, dockContainer = null, do
   const [pendingQuestion, setPendingQuestion] = useState(null);
   const answeredQuestionIdsRef = useRef(new Set());
   const enterStartsNewLine = useEnterStartsNewLine(user.id);
-  const [composerError, setComposerError] = useState("");
   const [conversationError, setConversationError] = useState("");
   const [navigationError, setNavigationError] = useState(false);
   const chatPanelId = useId();
@@ -330,19 +318,6 @@ export function AppPageContent({ initialSession = null, dockContainer = null, do
       models: providerModels,
     }));
   }, [models, t]);
-  const thinkingMode = useMemo(() => effortSelection?.userId === user.id && effortSelection.workspaceId === workspace.id
-    && effortSelection.modelId === currentModel?.id && currentModel?.thinkingModes?.includes(effortSelection.mode)
-    ? effortSelection.mode : readModelThinkingMode(user.id, workspace.id, currentModel), [effortSelection, currentModel, user.id, workspace.id]);
-  const selectThinkingMode = useCallback((mode) => {
-    if (!currentModel) return;
-    writeModelThinkingMode(user.id, workspace.id, currentModel, mode);
-    setEffortSelection({ userId: user.id, workspaceId: workspace.id, modelId: currentModel.id, mode });
-  }, [currentModel, user.id, workspace.id]);
-  const selectModel = useCallback((id) => {
-    const selected = models.find((model) => model.id === id);
-    if (selected) writePreferredModelIdentity(user.id, workspace.id, selected);
-    setModelId(id);
-  }, [models, user.id, workspace.id]);
   const acceptedTarget = acceptedRunTarget && (!sessionId || acceptedRunTarget.sessionId === sessionId)
     ? acceptedRunTarget : null;
   const activeAgentRunId = acceptedTarget?.agentRunId || activeTranscriptRun?.agentRunId || "";
@@ -445,25 +420,6 @@ export function AppPageContent({ initialSession = null, dockContainer = null, do
     if (workspaceDraft && sessionId) onReplaceDraftTab?.(sessionId);
   }, [workspaceDraft, sessionId, onReplaceDraftTab]);
 
-  const acceptModels = useCallback((nextModels) => {
-    const previousModels = modelsRef.current;
-    modelsRef.current = nextModels;
-    setModels(nextModels);
-    setModelId((current) => {
-      if (nextModels.some((model) => model.id === current)) return current;
-      if (!current) {
-        if (previousModels.length) return "";
-        const preferred = readPreferredModelIdentity(user.id, workspace.id);
-        return nextModels.find((model) => JSON.stringify([model.providerId, model.modelName]) === preferred)?.id
-          || "";
-      }
-      const previous = previousModels.find((model) => model.id === current);
-      return nextModels.find((model) =>
-        model.providerId === previous?.providerId && model.modelName === previous?.modelName
-      )?.id || "";
-    });
-  }, [user.id, workspace.id]);
-
   const clearContextPanel = useCallback(() => {
     previewRequestIdRef.current += 1;
     citationPreviewRequestRef.current?.abort();
@@ -495,25 +451,7 @@ export function AppPageContent({ initialSession = null, dockContainer = null, do
     streamAbortRef.current?.abort();
     chatControllerRef.current?.dispose();
   }, []);
-  const reportModelLoadError = useEffectEvent(() => setComposerError(t("appRoute.unableToRefreshModelsPleaseTryAgain")));
   const markSelectedSessionRead = useEffectEvent(markSessionRead);
-
-  // biome-ignore lint/correctness/useExhaustiveDependencies: The version is an explicit refresh signal from retained settings routes.
-  useEffect(() => {
-    const controller = new AbortController();
-    async function load() {
-      try {
-        const data = await apiResponse(`/api/models?workspaceId=${encodeURIComponent(workspace.id)}`, { signal: controller.signal }).then(response => response.json());
-        if (!controller.signal.aborted) {
-          acceptModels(data.models);
-        }
-      } catch {
-        if (!controller.signal.aborted) reportModelLoadError();
-      }
-    }
-    load();
-    return () => controller.abort();
-  }, [modelsVersion, acceptModels, workspace.id]);
 
   useEffect(() => {
     if (contextPanel.mode !== "filePreview" || !contextPanel.objectUrl) return undefined;
@@ -1059,7 +997,11 @@ export function AppPageContent({ initialSession = null, dockContainer = null, do
     }
     if (searchEventId) returnToLatest();
     if (messageRequestRef.current || auxiliaryRequestRef.current) return;
-    if (loadingHistory || (!queued && uploadingAttachment)) return;
+    if (loadingHistory || !chat.ready || (!queued && uploadingAttachment)) return;
+    if (!queued && selectedSourceIds.includes(UNAVAILABLE_SOURCE)) {
+      setComposerError(t("composerSources.selectionUnavailable"));
+      return;
+    }
     const requestScope = requestScopeRef.current;
     let ownedSubmission = null;
     const isCurrentRequest = () => {
@@ -1090,7 +1032,7 @@ export function AppPageContent({ initialSession = null, dockContainer = null, do
     if (queued && (hasActiveAgentRun || !sessionId || queueStore.getSnapshot()[0] !== queued
       || queued.state === "supplement" || (operations.pending() && operations.pending()?.operationId !== queued.id))) return;
     if (!(queued?.modelId ?? modelId)) return;
-    const submissionSourceIds = queued?.sourceIds ?? selectedSourceIds;
+    const submissionSourceIds = chat.allowSourceSwitch ? queued?.sourceIds ?? selectedSourceIds : [];
     if (composerSources.items && submissionSourceIds.some(id => composerSources.items.get(id)?.status !== "ready")
       && !operations.pending()) {
       if (queued) updateQueuedMessage(queued.id, item => ({ ...item, state: "paused" }));
@@ -1123,9 +1065,11 @@ export function AppPageContent({ initialSession = null, dockContainer = null, do
       const messageData = await submissionControl.submit(hooks => operations.submit(`/api/workspaces/${workspace.id}/sessions/${targetSessionId}/messages`, {
           text,
           ...(targetSessionId === "new" && requestedProjectId ? { projectId: requestedProjectId } : {}),
-          modelConfigRef: queued?.modelId ?? modelId, ...(submissionThinkingMode ? { thinkingMode: submissionThinkingMode } : {}),
+          ...(queued || chat.allowModelSwitch ? { modelConfigRef: queued?.modelId ?? modelId,
+            ...(submissionThinkingMode ? { thinkingMode: submissionThinkingMode } : {}) } : {}),
           ...(uploadFiles.length ? {} : { attachmentRefs }),
-          ...(submissionSourceIds.length ? { sourceIds: submissionSourceIds } : {}),
+          ...(!chat.allowSourceSwitch || (!queued && chat.useDefaultSources) ? { useDefaultSources: true }
+            : submissionSourceIds.length ? { sourceIds: submissionSourceIds } : {}),
       }, uploadFiles, [], fromComposer, operationId ? { ...hooks, operationId } : hooks));
       accepted = true;
       if (targetSessionId !== "new" && messageData.sessionId !== targetSessionId) throw new Error("AgentRun acceptance identity is invalid");
@@ -1212,17 +1156,9 @@ export function AppPageContent({ initialSession = null, dockContainer = null, do
       } else if (errorValue?.message === "source_not_found") {
         composerSources.refresh();
         setComposerError(t("composerSources.selectionUnavailable"));
-      } else if (errorValue?.message === "model_not_found") {
-        try {
-          const response = await apiResponse(`/api/models?workspaceId=${encodeURIComponent(workspace.id)}`);
-          const data = await response.json();
-          if (isCurrentRequest()) {
-            acceptModels(data.models);
-            setComposerError(t("appRoute.modelListChangedSelectModel"));
-          }
-        } catch {
-          if (isCurrentRequest()) setComposerError(t("appRoute.unableToRefreshModelsPleaseTryAgain"));
-        }
+      } else if ((!chat.allowModelSwitch && errorValue?.message === "request_invalid") || ["model_not_found", "model_thinking_mode_unsupported", "chat_policy_unavailable", "chat_policy_locked"].includes(errorValue?.message)) {
+        chat.refresh();
+        setComposerError(t("appRoute.messageNotSent"));
       } else if (submissionControl.getSnapshot().phase === "unknown" || operations.pending()?.receipt === null) {
         setComposerError(t("operations.deliveryUnconfirmed"));
       } else if (errorValue?.status === 413) {
@@ -1248,11 +1184,11 @@ export function AppPageContent({ initialSession = null, dockContainer = null, do
   const queueHead = queuedMessages[0];
   const queuePredecessor = queueHead?.waitForRunId && terminalFactsRef.current.get(JSON.stringify([sessionId, queueHead.waitForRunId]));
   useEffect(() => {
-    if (!presentationAllowed || !(visible || chatFloating) || searchEventId || loadingHistory || hasActiveAgentRun || sending || controlPending
+    if (!presentationAllowed || !chat.ready || !(visible || chatFloating) || searchEventId || loadingHistory || hasActiveAgentRun || sending || controlPending
       || queueHead?.state !== "queued" || queuePredecessor?.status !== "completed" || operations.pending()) return;
     const timer = setTimeout(() => dispatchQueuedMessage(queueHead.id), Math.max(0, (queueHead.retryAt ?? 0) - Date.now()));
     return () => clearTimeout(timer);
-  }, [presentationAllowed, visible, chatFloating, searchEventId, loadingHistory, hasActiveAgentRun, sending, controlPending, queueHead, queuePredecessor?.status, operations]);
+  }, [presentationAllowed, chat.ready, visible, chatFloating, searchEventId, loadingHistory, hasActiveAgentRun, sending, controlPending, queueHead, queuePredecessor?.status, operations]);
 
   async function checkPendingOperation(preserveChangedDraft = false) {
     if (!requestScopeRef.current.active || auxiliaryRequestRef.current) return;
@@ -1813,7 +1749,7 @@ export function AppPageContent({ initialSession = null, dockContainer = null, do
             pendingAttachments={pendingAttachments}
             pendingUploadFiles={pendingUploadFiles}
             selectedSourceIds={selectedSourceIds}
-            onSourceIdsChange={sourceSelection.setSourceIds}
+            onSourceIdsChange={chat.selectSources}
             composerSources={composerSources}
             onPreviewAttachment={setAttachmentPreview}
             onRemoveAttachment={removePendingAttachment}
@@ -1838,6 +1774,9 @@ export function AppPageContent({ initialSession = null, dockContainer = null, do
             uploadingAttachment={uploadingAttachment}
             onUploadAttachment={uploadAttachment}
             currentModel={currentModel}
+            resourcesReady={chat.ready}
+            allowModelSwitch={chat.allowModelSwitch}
+            allowSourceSwitch={chat.allowSourceSwitch}
             thinkingMode={thinkingMode}
             onThinkingModeChange={selectThinkingMode}
             modelGroups={modelGroups}
