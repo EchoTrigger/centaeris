@@ -43,7 +43,8 @@ Workspace model selection checks current membership before listing the workspace
 models. Providers, installed Plugins, and connector credentials belong to one
 workspace.
 
-Open **Members → Groups → Model permissions** in workspace settings.
+In workspace settings, open **Members and permissions**, then select
+**Groups → Model permissions**.
 Select a model and choose who can use it for chat and title generation.
 New models allow all members for both purposes. Select one or more groups
 to limit access, or clear all checkboxes to disable that use. Save the

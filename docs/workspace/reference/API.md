@@ -1410,7 +1410,9 @@ owner or administrator session. Writes and connection tests also require CSRF.
   `409 material_ranking_changed` response.
 - `POST /material-ranking/test` accepts an enabled configuration and returns
   `{ok: boolean}`. It scores a fixed sample without saving the configuration
-  or sending workspace material.
+  or sending workspace material. If a provider and model are already
+  configured, save a replacement route before testing it. A test against
+  a different unsaved route returns `400 decision_model_invalid`.
 
 When enabled for the member, new BM25 searches can send the query and complete candidate
 segments, including heading and table-header context, to the selected
