@@ -37,7 +37,6 @@ beforeEach(async () => {
   post.mockReset();
   read.mockReset().mockImplementation(path => {
     if (path === root) return Response.json({ providers: [provider] });
-    if (path === root + "/manage/applications") return Response.json({ applications: [] });
     if (path === root + "/manage/configuration") return Response.json(catalog);
     if (path === "/api/install/status") return Response.json({ pending: false });
     if (path === "/api/me") return Response.json({ error: "authentication_required" }, { status: 401 });
@@ -46,6 +45,7 @@ beforeEach(async () => {
   vi.stubGlobal("fetch", async (url: string, options: RequestInit) => {
     const path = new URL(url).pathname;
     if (path === "/api/csrf") return Response.json({ csrfToken: "form-token" });
+    if (!options.method && path === root + "/manage/applications") return Response.json({ applications: [] });
     if (!options.method) return read(path);
     expect(options.method).toBe("POST");
     expect(new Headers(options.headers).get("X-CSRFToken")).toBe("form-token");
