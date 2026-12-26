@@ -9,7 +9,7 @@ from jsonschema import Draft202012Validator
 
 from api.ninja_api import api
 from .migration_testing import isolated_migration_database
-from .models import ModelConfig, SourceGrant, Workspace, WorkspaceChatPreference, WorkspaceModelAccess
+from .models import AgentRun, ModelConfig, SourceGrant, Workspace, WorkspaceChatPreference, WorkspaceModelAccess
 from .test_workspace_chat_policy import JSON, PolicyFixture
 
 
@@ -135,9 +135,40 @@ class ChatPreferenceTests(PreferenceFixture, TestCase):
         self.assertEqual(inherited["effective"]["sourceIds"], [second.pk])
         self.assertEqual(self.change(revision=2, sourceIds=[])["unavailableSourceCount"], 0)
 
+    def test_diagnostic_model_requires_explicit_selection_and_remains_subject_to_locks(self):
+        WorkspaceModelAccess.objects.filter(workspace=self.workspace).update(chat_all_members=False)
+        catalog = self.client.get(f"/api/models?workspaceId={self.workspace.pk}").json()
+        self.assertEqual([item["id"] for item in catalog["models"]], [self.model.pk])
+        self.assertIsNone(self.client.get(self.url).json()["effective"]["modelConfigRef"])
+        self.save(self.team, expect=409, modelConfigRef=self.model.pk)
+        self.change(409, modelConfigRef=self.a.pk)
+
+        choice = {"modelConfigRef": self.model.pk, "thinkingMode": None}
+        saved = self.client.patch(self.url, {"revision": 0, **choice}, content_type=JSON)
+        self.assertEqual(saved.status_code, 200, saved.content)
+        restored = self.client.get(self.url).json()
+        self.assertEqual(restored["modelConfigRef"], self.model.pk)
+        self.assertEqual(restored["effective"]["modelConfigRef"], self.model.pk)
+        submitted = self.submit("diagnostic", **choice)
+        self.assertEqual(submitted.status_code, 202, submitted.content)
+        self.assertEqual(AgentRun.objects.get(pk=submitted.json()["agentRunId"]).modelConfig_id, self.model.pk)
+
+        WorkspaceModelAccess.objects.filter(family_id=self.a.familyId).update(chat_all_members=True)
+        self.save(self.team, modelConfigRef=self.a.pk, allowModelSwitch=False)
+        self.assertEqual(self.client.get(self.url).json()["effective"]["modelConfigRef"], self.a.pk)
+        self.change(409, revision=1, **choice)
+        self.assertEqual(self.submit("locked", **choice).json(), {"error": "chat_policy_locked"})
+
+        self.save(self.team, revision=1)
+        ModelConfig.objects.filter(pk=self.model.pk).update(enabled=False)
+        unavailable = self.client.get(self.url).json()
+        self.assertTrue(unavailable["modelUnavailable"])
+        self.assertIsNone(unavailable["effective"]["modelConfigRef"])
+        self.change(409, revision=1, **choice)
+
     def test_model_permissions_cannot_be_extended_or_silently_replaced(self):
         self.assertIsNone(self.client.get(self.url).json()["effective"]["modelConfigRef"])
-        self.change(409, modelConfigRef=self.model.pk)
+        self.change(409, modelConfigRef="missing")
         self.change(409, modelConfigRef=self.a.pk, thinkingMode="unsupported")
         self.change(409, thinkingMode="high")
         self.change(modelConfigRef=self.a.pk, thinkingMode="high")

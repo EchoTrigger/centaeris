@@ -170,12 +170,15 @@ def resolve_policy(rows, models, readable_ids):
 
 def member_choices(workspace_id, user_id):
     models = selectable_models(workspace_id, user_id).filter(provider__isnull=False)
+    return models, member_sources(workspace_id, user_id)
+
+
+def member_sources(workspace_id, user_id):
     members = WorkspaceMembership.objects.filter(
         workspace_id=workspace_id, workspace__status="active", user_id=user_id,
         user__is_active=True, role__in=WORKSPACE_ROLES,
     )
-    sources = readable_sources_for_memberships(workspace_id, members).filter(status="ready")
-    return models, sources
+    return readable_sources_for_memberships(workspace_id, members).filter(status="ready")
 
 
 def member_policy(workspace_id, user_id):

@@ -1460,7 +1460,9 @@ at least one of the following changes.
 
 - Send `modelConfigRef` and `thinkingMode` together. A specific effort
   requires an explicit, authorized model. A saved model choice follows
-  revisions of the same model family.
+  revisions of the same model family. A member may explicitly select an
+  available diagnostic model. Automatic selection and administrator defaults
+  require a model with a provider.
 - Send `sourceIds` with up to 16 distinct, readable, ready Sources.
   An explicit `[]` clears optional Sources across devices.
 

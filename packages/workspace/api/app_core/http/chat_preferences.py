@@ -4,7 +4,8 @@ from django.http import HttpResponse
 from ninja import Router, Status
 from pydantic import ConfigDict, model_validator
 
-from app_core.chat_policy import ChatSelection, member_choices, member_policy
+from app_core.chat_policy import ChatSelection, member_policy, member_sources
+from app_core.model_access import selectable_models
 from app_core.models import WorkspaceChatPreference
 from app_core.workspace_access import shared_submission_membership_for
 from .chat_policy import ChatPreferences, EffectiveChatPolicy, PolicyRequestError, Reference, SourceSelection
@@ -86,7 +87,8 @@ def _resolved(row, policy, models, sources):
         policy.model = None
         policy.mode = None
     elif not policy.model and not policy.blocked:
-        options = list(models[:2])
+        # Diagnostic models are available only by explicit selection.
+        options = list(models.filter(provider__isnull=False)[:2])
         if len(options) == 1:
             policy.model = options[0]
             policy.mode = policy.model.thinkingMode or None
@@ -119,7 +121,8 @@ def _preferences(request, response, workspace_id, payload=None):
     policy = member_policy(workspace_id, member.user_id) or ChatSelection()
     if policy.blocked and not policy.can_choose_alternative:
         return Status(409, {"error": "chat_policy_unavailable"})
-    models, sources = member_choices(workspace_id, member.user_id)
+    models = selectable_models(workspace_id, member.user_id)
+    sources = member_sources(workspace_id, member.user_id)
     if payload is not None:
         conflict = _save(member, payload, policy, models, sources)
         if conflict:
