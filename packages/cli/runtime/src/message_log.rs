@@ -3314,6 +3314,7 @@ mod tests {
             total_tokens: Some(22),
             prompt_cache_hit_tokens: Some(3),
             prompt_cache_miss_tokens: Some(14),
+            ..Default::default()
         };
         let mut source = started_agent_run_records("parent", "first", "parent-run", "earlier", 1)
             .unwrap()

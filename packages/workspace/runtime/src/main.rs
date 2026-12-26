@@ -8786,11 +8786,13 @@ mod tests {
     fn provider_usage_safe_point_is_durable_and_idempotent() {
         let agent_run_start = agent_run_start();
         let usage = centaeris_core::runtime::contracts::ProviderTokenUsageV1 {
-            input_tokens: Some(10),
+            input_tokens: Some(8),
             output_tokens: Some(2),
             total_tokens: Some(12),
             prompt_cache_hit_tokens: Some(4),
-            prompt_cache_miss_tokens: Some(6),
+            prompt_cache_miss_tokens: Some(4),
+            cache_creation_input_tokens: Some(3),
+            reasoning_tokens: Some(1),
         };
         let mut sequence = agent_run_session_state(&agent_run_start);
         let records =
@@ -8801,7 +8803,11 @@ mod tests {
             records[0].event.event_type,
             SessionRecordType::ProviderUsage
         );
+        assert_eq!(records[0].event.payload["inputTokens"], 8);
+        assert_eq!(records[0].event.payload["outputTokens"], 2);
         assert_eq!(records[0].event.payload["totalTokens"], 12);
+        assert_eq!(records[0].event.payload["cacheCreationInputTokens"], 3);
+        assert_eq!(records[0].event.payload["reasoningTokens"], 1);
         assert!(provider_usage_session_records(
             &agent_run_start,
             "turn_1",

@@ -6212,10 +6212,11 @@ mod tests {
         let identity = native_agent_run_identity(run_id, &session.id, Path::new(session_cwd))?;
         let generation = serde_json::from_value(serde_json::json!({
             "content":"",
-            "tool_calls":[{
+            "usage":{},
+            "toolCalls":[{
                 "id":"question-1",
                 "name":"request_user_input",
-                "args_json":r#"{"question":"Pick","options":["A","B"]}"#
+                "argsJson":r#"{"question":"Pick","options":["A","B"]}"#
             }]
         }))
         .map_err(|e| e.to_string())?;

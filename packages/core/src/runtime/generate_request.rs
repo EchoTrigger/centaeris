@@ -775,6 +775,7 @@ impl<
                 .as_ref()
                 .is_some_and(|commit| commit.event.turn_id == turn_id);
         let request = GenerateDriverRequest {
+            observed_usage: Default::default(),
             prompt_compaction,
             session_id: session_id.into(),
             turn_id: turn_id.into(),

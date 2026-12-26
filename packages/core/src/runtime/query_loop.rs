@@ -11,10 +11,15 @@ pub struct AgentRunResourceUsageV1 {
     pub provider_attempts: u32,
     pub completed_provider_rounds: u32,
     pub estimated_input_tokens: u64,
-    pub actual_input_tokens: u64,
-    pub prompt_cache_hit_tokens: u64,
-    pub prompt_cache_miss_tokens: u64,
-    pub output_tokens: u64,
+    pub actual_input_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+    pub total_tokens: Option<u64>,
+    pub prompt_cache_hit_tokens: Option<u64>,
+    pub prompt_cache_miss_tokens: Option<u64>,
+    pub cache_creation_input_tokens: Option<u64>,
+    pub reasoning_tokens: Option<u64>,
+    #[serde(default)]
+    pub metered_provider_attempts: u32,
     pub tool_call_count: u32,
 }
 
@@ -27,39 +32,27 @@ impl AgentRunResourceUsageV1 {
     ) {
         self.record_provider_attempts(context_token_estimate, provider_attempts);
         self.completed_provider_rounds = self.completed_provider_rounds.saturating_add(1);
-        let actual_input_tokens = non_negative_u64(generate_result.input_tokens);
-        self.actual_input_tokens = self.actual_input_tokens.saturating_add(actual_input_tokens);
-        self.prompt_cache_hit_tokens = self
-            .prompt_cache_hit_tokens
-            .saturating_add(non_negative_u64(generate_result.prompt_cache_hit_tokens));
-        self.prompt_cache_miss_tokens = self
-            .prompt_cache_miss_tokens
-            .saturating_add(non_negative_u64(generate_result.prompt_cache_miss_tokens));
-        let total_tokens = non_negative_u64(generate_result.total_tokens);
-        self.output_tokens = self
-            .output_tokens
-            .saturating_add(total_tokens.saturating_sub(actual_input_tokens));
+        self.record_provider_usage(&generate_result.usage);
         self.tool_call_count = self
             .tool_call_count
             .saturating_add(u32::try_from(generate_result.tool_calls.len()).unwrap_or(u32::MAX));
     }
 
-    pub(super) fn record_failed_provider_usage(
+    pub(super) fn record_provider_usage(
         &mut self,
         usage: &crate::runtime::contracts::ProviderTokenUsageV1,
     ) {
-        self.actual_input_tokens = self
-            .actual_input_tokens
-            .saturating_add(usage.input_tokens.unwrap_or_default());
-        self.output_tokens = self
-            .output_tokens
-            .saturating_add(usage.output_tokens.unwrap_or_default());
-        self.prompt_cache_hit_tokens = self
-            .prompt_cache_hit_tokens
-            .saturating_add(usage.prompt_cache_hit_tokens.unwrap_or_default());
-        self.prompt_cache_miss_tokens = self
-            .prompt_cache_miss_tokens
-            .saturating_add(usage.prompt_cache_miss_tokens.unwrap_or_default());
+        self.merge(&Self {
+            metered_provider_attempts: u32::from(usage.is_complete()),
+            actual_input_tokens: usage.input_tokens,
+            output_tokens: usage.output_tokens,
+            total_tokens: usage.total_tokens,
+            prompt_cache_hit_tokens: usage.prompt_cache_hit_tokens,
+            prompt_cache_miss_tokens: usage.prompt_cache_miss_tokens,
+            cache_creation_input_tokens: usage.cache_creation_input_tokens,
+            reasoning_tokens: usage.reasoning_tokens,
+            ..Self::default()
+        });
     }
 
     pub fn record_provider_attempts(
@@ -74,6 +67,11 @@ impl AgentRunResourceUsageV1 {
     }
 
     pub fn merge(&mut self, other: &Self) {
+        fn accumulate(total: &mut Option<u64>, value: Option<u64>) {
+            if let Some(value) = value {
+                *total = Some(total.unwrap_or_default().saturating_add(value));
+            }
+        }
         self.provider_attempts = self
             .provider_attempts
             .saturating_add(other.provider_attempts);
@@ -83,24 +81,27 @@ impl AgentRunResourceUsageV1 {
         self.estimated_input_tokens = self
             .estimated_input_tokens
             .saturating_add(other.estimated_input_tokens);
-        self.actual_input_tokens = self
-            .actual_input_tokens
-            .saturating_add(other.actual_input_tokens);
-        self.prompt_cache_hit_tokens = self
-            .prompt_cache_hit_tokens
-            .saturating_add(other.prompt_cache_hit_tokens);
-        self.prompt_cache_miss_tokens = self
-            .prompt_cache_miss_tokens
-            .saturating_add(other.prompt_cache_miss_tokens);
-        self.output_tokens = self.output_tokens.saturating_add(other.output_tokens);
+        accumulate(&mut self.actual_input_tokens, other.actual_input_tokens);
+        accumulate(&mut self.output_tokens, other.output_tokens);
+        accumulate(&mut self.total_tokens, other.total_tokens);
+        accumulate(
+            &mut self.prompt_cache_hit_tokens,
+            other.prompt_cache_hit_tokens,
+        );
+        accumulate(
+            &mut self.prompt_cache_miss_tokens,
+            other.prompt_cache_miss_tokens,
+        );
+        accumulate(
+            &mut self.cache_creation_input_tokens,
+            other.cache_creation_input_tokens,
+        );
+        accumulate(&mut self.reasoning_tokens, other.reasoning_tokens);
+        self.metered_provider_attempts = self
+            .metered_provider_attempts
+            .saturating_add(other.metered_provider_attempts);
         self.tool_call_count = self.tool_call_count.saturating_add(other.tool_call_count);
     }
-}
-
-fn non_negative_u64(value: Option<i64>) -> u64 {
-    value
-        .and_then(|value| u64::try_from(value).ok())
-        .unwrap_or(0)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -231,10 +232,7 @@ mod tests {
             tool_calls: calls,
             continuation_reasoning_content: None,
             reasoning_content: None,
-            input_tokens: None,
-            total_tokens: None,
-            prompt_cache_hit_tokens: None,
-            prompt_cache_miss_tokens: None,
+            usage: Default::default(),
         });
     }
 
@@ -301,6 +299,92 @@ mod tests {
     }
 
     #[test]
+    fn generated_tool_arguments_use_the_strict_host_contract() {
+        let mut data = serde_json::json!({
+            "content": "", "usage": {}, "toolCalls": [{"id":"a","name":"read","argsJson":"{}"}]
+        });
+        let generation: GenerateResult = serde_json::from_value(data.clone()).unwrap();
+        assert_eq!(
+            serde_json::to_value(generation).unwrap()["toolCalls"],
+            data["toolCalls"]
+        );
+        data["toolCalls"][0]["args_json"] = serde_json::json!("{}");
+        assert!(serde_json::from_value::<GenerateResult>(data).is_err());
+    }
+
+    #[test]
+    fn run_preserves_reported_output_instead_of_subtracting_input() {
+        let result: GenerateResult = serde_json::from_value(serde_json::json!({
+            "content": "fixture-ok", "toolCalls": [],
+            "usage": {"inputTokens": 8, "outputTokens": 2, "totalTokens": 12}
+        }))
+        .unwrap();
+        let mut run = AgentRunResourceUsageV1::default();
+        run.record_completed_provider_round(&result, 8, 1);
+        assert_eq!(run.output_tokens, Some(2));
+        assert_eq!(run.actual_input_tokens, Some(8));
+        assert_eq!(run.total_tokens, Some(12));
+        assert!(result.usage.has_inconsistent_total());
+        assert_eq!(run.metered_provider_attempts, 1);
+    }
+
+    #[test]
+    fn run_distinguishes_an_unknown_output_from_zero_and_retains_breakdowns() {
+        let mut run = AgentRunResourceUsageV1::default();
+        run.record_provider_usage(&crate::runtime::contracts::ProviderTokenUsageV1 {
+            input_tokens: Some(8),
+            cache_creation_input_tokens: Some(3),
+            ..Default::default()
+        });
+        assert_eq!(run.output_tokens, None);
+        assert_eq!(run.cache_creation_input_tokens, Some(3));
+        run.record_provider_usage(&crate::runtime::contracts::ProviderTokenUsageV1 {
+            output_tokens: Some(0),
+            reasoning_tokens: Some(0),
+            ..Default::default()
+        });
+        assert_eq!(run.output_tokens, Some(0));
+        assert_eq!(run.reasoning_tokens, Some(0));
+        assert_eq!(run.metered_provider_attempts, 0);
+
+        let previous: AgentRunResourceUsageV1 = serde_json::from_value(serde_json::json!({
+            "providerAttempts": 1, "completedProviderRounds": 1, "estimatedInputTokens": 20,
+            "actualInputTokens": 8, "promptCacheHitTokens": 0, "promptCacheMissTokens": 0,
+            "outputTokens": 2, "toolCallCount": 0
+        }))
+        .unwrap();
+        assert_eq!(previous.output_tokens, Some(2));
+        assert_eq!(previous.total_tokens, None);
+        assert_eq!(previous.metered_provider_attempts, 0);
+    }
+
+    #[test]
+    fn run_counts_fully_metered_attempts_separately_from_partial_and_missing_usage() {
+        let mut run = AgentRunResourceUsageV1::default();
+        run.record_provider_attempts(30, 3);
+        run.record_provider_usage(&crate::runtime::contracts::ProviderTokenUsageV1 {
+            input_tokens: Some(8),
+            output_tokens: Some(0),
+            total_tokens: Some(8),
+            ..Default::default()
+        });
+        run.record_provider_usage(&crate::runtime::contracts::ProviderTokenUsageV1 {
+            input_tokens: Some(8),
+            total_tokens: Some(12),
+            ..Default::default()
+        });
+        run.record_provider_usage(&Default::default());
+        assert_eq!(run.reasoning_tokens, None);
+        assert_eq!(run.cache_creation_input_tokens, None);
+        let mut merged = AgentRunResourceUsageV1::default();
+        merged.merge(&run);
+        assert_eq!(merged.provider_attempts, 3);
+        assert_eq!(merged.metered_provider_attempts, 1);
+        assert_eq!(merged.output_tokens, Some(0));
+        assert_eq!(merged.total_tokens, Some(20));
+    }
+
+    #[test]
     fn agent_run_resource_usage_accumulates_provider_cache_and_tool_observations() {
         let mut usage = AgentRunResourceUsageV1::default();
         usage.record_completed_provider_round(
@@ -320,10 +404,14 @@ mod tests {
                 ],
                 continuation_reasoning_content: None,
                 reasoning_content: None,
-                input_tokens: Some(600_000),
-                total_tokens: Some(600_120),
-                prompt_cache_hit_tokens: Some(580_000),
-                prompt_cache_miss_tokens: Some(20_000),
+                usage: crate::runtime::contracts::ProviderTokenUsageV1 {
+                    input_tokens: Some(600_000),
+                    output_tokens: Some(120),
+                    total_tokens: Some(600_120),
+                    prompt_cache_hit_tokens: Some(580_000),
+                    prompt_cache_miss_tokens: Some(20_000),
+                    ..Default::default()
+                },
             },
             30_000,
             3,
@@ -332,10 +420,10 @@ mod tests {
         assert_eq!(usage.provider_attempts, 3);
         assert_eq!(usage.completed_provider_rounds, 1);
         assert_eq!(usage.estimated_input_tokens, 90_000);
-        assert_eq!(usage.actual_input_tokens, 600_000);
-        assert_eq!(usage.prompt_cache_hit_tokens, 580_000);
-        assert_eq!(usage.prompt_cache_miss_tokens, 20_000);
-        assert_eq!(usage.output_tokens, 120);
+        assert_eq!(usage.actual_input_tokens, Some(600_000));
+        assert_eq!(usage.prompt_cache_hit_tokens, Some(580_000));
+        assert_eq!(usage.prompt_cache_miss_tokens, Some(20_000));
+        assert_eq!(usage.output_tokens, Some(120));
         assert_eq!(usage.tool_call_count, 2);
     }
 }

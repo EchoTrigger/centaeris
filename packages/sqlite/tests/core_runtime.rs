@@ -72,10 +72,12 @@ impl ModelClient for FinalModelClient {
                     tool_calls: Vec::new(),
                     continuation_reasoning_content: None,
                     reasoning_content: None,
-                    input_tokens: Some(4),
-                    total_tokens: Some(8),
-                    prompt_cache_hit_tokens: None,
-                    prompt_cache_miss_tokens: None,
+                    usage: centaeris_core::runtime::contracts::ProviderTokenUsageV1 {
+                        input_tokens: Some(4),
+                        output_tokens: Some(4),
+                        total_tokens: Some(8),
+                        ..Default::default()
+                    },
                 },
                 provider_request_id: None,
                 provider_latency_ms: None,

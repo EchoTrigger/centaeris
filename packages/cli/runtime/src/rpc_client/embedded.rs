@@ -38,7 +38,7 @@ impl EmbeddedRuntime {
                 };
                 let output_tokens = if let Some(agent_run_id) = agent_run_id {
                     crate::message_log::agent_run_session_state(&session_id, &agent_run_id)?
-                        .reported_output_tokens()
+                        .complete_output_tokens()
                 } else {
                     None
                 };

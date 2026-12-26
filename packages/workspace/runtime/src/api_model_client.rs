@@ -10,7 +10,7 @@ use centaeris_core::model::{
     ModelDispatchWitness, RetryAfter,
 };
 use centaeris_core::model::{GenerateResult, ToolCallEnvelope};
-use centaeris_core::runtime::contracts::RuntimeProcessState;
+use centaeris_core::runtime::contracts::{ProviderTokenUsageV1, RuntimeProcessState};
 use centaeris_core::runtime::ModelRequestPurposeV1;
 use serde::{Deserialize, Serialize};
 
@@ -684,6 +684,13 @@ impl ApiModelClient {
                         if error.kind.is_output_token_limit() {
                             error.partial_content = streamed_text.into_boxed_str();
                         }
+                        if let Some(usage) =
+                            error.usage.as_deref().filter(|usage| usage.has_values())
+                        {
+                            sink(ModelClientStreamEvent::Usage {
+                                usage: usage.clone(),
+                            });
+                        }
                         observation.first_event();
                         return Err(error);
                     }
@@ -725,13 +732,18 @@ impl ApiModelClient {
                         let fields = event.as_object_mut().expect("validated result object");
                         fields.remove("schema");
                         fields.remove("type");
-                        result = Some(serde_json::from_value::<ModelRunResponse>(event).map_err(
-                            |error| {
+                        let payload =
+                            serde_json::from_value::<ModelRunResponse>(event).map_err(|error| {
                                 ModelClientError::invalid_response(format!(
                                     "decode api model stream result failed: {error}"
                                 ))
-                            },
-                        )?);
+                            })?;
+                        if payload.usage.has_values() {
+                            sink(ModelClientStreamEvent::Usage {
+                                usage: payload.usage.clone(),
+                            });
+                        }
+                        result = Some(payload);
                         observation.first_event();
                         terminal_received = true;
                     }
@@ -792,8 +804,12 @@ impl ApiModelClient {
             self.require_current_receipt(witness, retry)?;
             let mut attempt_has_visible_content = false;
             let mut attempt_has_reasoning = false;
+            let mut observed_usage = None;
             let result = {
                 let mut attempt_sink = |event| {
+                    if let ModelClientStreamEvent::Usage { usage } = &event {
+                        observed_usage = Some(usage.clone());
+                    }
                     if matches!(&event, ModelClientStreamEvent::Reasoning { text } if !text.is_empty())
                     {
                         attempt_has_reasoning = true;
@@ -839,6 +855,11 @@ impl ApiModelClient {
                         .filter(|reason| is_dispatch_denial(reason))
                     {
                         return Err(dispatch_denied(reason, retry));
+                    }
+                    if error.usage.is_none() {
+                        error.usage = observed_usage
+                            .filter(ProviderTokenUsageV1::has_values)
+                            .map(Box::new);
                     }
                     error.provider_attempts = retry.saturating_add(1);
                     if !error.retryable || retry == max_retries {
@@ -1018,7 +1039,7 @@ struct ModelStreamFailure {
     reason_type: String,
     #[serde(deserialize_with = "required_optional_http_status")]
     http_status: Option<u16>,
-    usage: Option<centaeris_core::runtime::contracts::ProviderTokenUsageV1>,
+    usage: Option<ProviderTokenUsageV1>,
     #[serde(default)]
     length_stop: bool,
     #[serde(default, deserialize_with = "present_truncated_tool_calls")]
@@ -1035,7 +1056,7 @@ struct ModelHttpFailure {
     reason_type: String,
     #[serde(deserialize_with = "required_optional_http_status")]
     http_status: Option<u16>,
-    usage: Option<centaeris_core::runtime::contracts::ProviderTokenUsageV1>,
+    usage: Option<ProviderTokenUsageV1>,
     #[serde(default)]
     length_stop: bool,
     #[serde(default, deserialize_with = "present_truncated_tool_calls")]
@@ -1357,11 +1378,6 @@ fn hosted_model_error(failure: ModelStreamFailure) -> Result<ModelClientError, M
     error.retry_after = failure.retry_after.as_deref().and_then(RetryAfter::parse);
     error.provider_code = Some(reason_type);
     error.usage = failure.usage.map(Box::new);
-    if let Some(usage) = &error.usage {
-        usage.validate().map_err(|reason| {
-            ModelClientError::new(ModelClientErrorKind::Provider, reason, false)
-        })?;
-    }
     error.truncated_tool_calls = failure
         .truncated_tool_calls
         .unwrap_or_default()
@@ -1386,11 +1402,7 @@ fn model_response(payload: ModelRunResponse) -> Result<ModelClientResponse, Mode
             args_json: call.args_json,
         })
         .collect::<Vec<_>>();
-    let usage = payload
-        .usage
-        .as_ref()
-        .map(ModelRunUsage::observed)
-        .unwrap_or_default();
+    let usage = payload.usage;
     validate_provider_tool_call_arguments("api.model.run.v1", &tool_calls).map_err(
         |mut error| {
             if usage.has_values() {
@@ -1413,16 +1425,7 @@ fn model_response(payload: ModelRunResponse) -> Result<ModelClientResponse, Mode
             tool_calls,
             continuation_reasoning_content: payload.continuation_reasoning_content,
             reasoning_content: payload.reasoning_content,
-            input_tokens: payload.usage.as_ref().and_then(|usage| usage.prompt_tokens),
-            total_tokens: payload.usage.as_ref().and_then(|usage| usage.total_tokens),
-            prompt_cache_hit_tokens: payload
-                .usage
-                .as_ref()
-                .and_then(|usage| usage.prompt_cache_hit_tokens),
-            prompt_cache_miss_tokens: payload
-                .usage
-                .as_ref()
-                .and_then(|usage| usage.prompt_cache_miss_tokens),
+            usage,
         },
         provider_request_id: None,
         provider_latency_ms: None,
@@ -1460,7 +1463,8 @@ struct ModelRunResponse {
     continuation_reasoning_content: Option<String>,
     #[serde(default)]
     tool_calls: Vec<ModelRunToolCall>,
-    usage: Option<ModelRunUsage>,
+    #[serde(default, deserialize_with = "deserialize_model_run_usage")]
+    usage: ProviderTokenUsageV1,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1471,28 +1475,29 @@ struct ModelRunToolCall {
     args_json: String,
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "snake_case")]
-struct ModelRunUsage {
-    prompt_tokens: Option<i64>,
-    completion_tokens: Option<i64>,
-    total_tokens: Option<i64>,
-    prompt_cache_hit_tokens: Option<i64>,
-    prompt_cache_miss_tokens: Option<i64>,
-}
-
-impl ModelRunUsage {
-    fn observed(&self) -> centaeris_core::runtime::contracts::ProviderTokenUsageV1 {
-        let count = |value: Option<i64>| value.and_then(|value| u64::try_from(value).ok());
-        centaeris_core::runtime::contracts::ProviderTokenUsageV1 {
-            input_tokens: count(self.prompt_tokens),
-            output_tokens: count(self.completion_tokens)
-                .or_else(|| count(self.total_tokens)?.checked_sub(count(self.prompt_tokens)?)),
-            total_tokens: count(self.total_tokens),
-            prompt_cache_hit_tokens: count(self.prompt_cache_hit_tokens),
-            prompt_cache_miss_tokens: count(self.prompt_cache_miss_tokens),
-        }
+fn deserialize_model_run_usage<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<ProviderTokenUsageV1, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct ModelRunUsage {
+        prompt_tokens: Option<u64>,
+        completion_tokens: Option<u64>,
+        total_tokens: Option<u64>,
+        prompt_cache_hit_tokens: Option<u64>,
+        prompt_cache_miss_tokens: Option<u64>,
     }
+    let Some(usage) = Option::<ModelRunUsage>::deserialize(deserializer)? else {
+        return Ok(ProviderTokenUsageV1::default());
+    };
+    Ok(ProviderTokenUsageV1 {
+        input_tokens: usage.prompt_tokens,
+        output_tokens: usage.completion_tokens,
+        total_tokens: usage.total_tokens,
+        prompt_cache_hit_tokens: usage.prompt_cache_hit_tokens,
+        prompt_cache_miss_tokens: usage.prompt_cache_miss_tokens,
+        ..Default::default()
+    })
 }
 
 #[cfg(test)]
@@ -1520,7 +1525,6 @@ mod tests {
         let address = listener.local_addr().unwrap();
         let (next_text, text_ready) = tokio::sync::oneshot::channel();
         let (next_result, result_ready) = tokio::sync::oneshot::channel();
-        let (result_sent, result_received) = tokio::sync::oneshot::channel();
         let (finish_body, finish_ready) = tokio::sync::oneshot::channel();
         let server_clock = elapsed.clone();
         let server = tokio::spawn(async move {
@@ -1544,8 +1548,7 @@ mod tests {
             .await;
             frame(&mut stream, serde_json::json!({"schema":"api.model.stream.v1","type":"delta","delta":"private response"})).await;
             result_ready.await.unwrap();
-            frame(&mut stream, serde_json::json!({"schema":"api.model.stream.v1","type":"result","text":"private response","reasoningContent":null,"toolCalls":[],"usage":null})).await;
-            result_sent.send(()).unwrap();
+            frame(&mut stream, serde_json::json!({"schema":"api.model.stream.v1","type":"result","text":"private response","reasoningContent":null,"toolCalls":[],"usage":{"prompt_tokens":8,"completion_tokens":2,"total_tokens":12}})).await;
             finish_ready.await.unwrap();
             stream.write_all(b"0\r\n\r\n").await.unwrap();
             stream.shutdown().await.unwrap();
@@ -1560,6 +1563,12 @@ mod tests {
                 if matches!(&event, ModelClientStreamEvent::Token { content } if !content.is_empty()) {
                     event_tx.send("text").unwrap();
                 }
+                if let ModelClientStreamEvent::Usage { usage } = event {
+                    assert_eq!(usage.input_tokens, Some(8));
+                    assert_eq!(usage.output_tokens, Some(2));
+                    assert_eq!(usage.total_tokens, Some(12));
+                    event_tx.send("usage").unwrap();
+                }
             }).await
         });
         assert_eq!(event_rx.recv().await.unwrap(), "reasoning");
@@ -1572,7 +1581,12 @@ mod tests {
         assert_eq!(records.lock().unwrap()[2]["phase"], "modelFirstText");
         *elapsed.lock().unwrap() = Duration::from_millis(200);
         next_result.send(()).unwrap();
-        result_received.await.unwrap();
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(5), event_rx.recv())
+                .await
+                .unwrap(),
+            Some("usage")
+        );
         assert!(!generation.is_finished());
         assert_eq!(records.lock().unwrap().len(), 3);
         *elapsed.lock().unwrap() = Duration::from_millis(260);
@@ -1580,6 +1594,7 @@ mod tests {
         let response = generation.await.unwrap().unwrap();
         server.await.unwrap();
         assert_eq!(response.generate_result.content, "private response");
+        assert_eq!(response.generate_result.usage.output_tokens, Some(2));
         let records = records.lock().unwrap();
         assert_eq!(records.len(), 4);
         assert_eq!(records[0]["phase"], "modelResponseHeaders");
@@ -1660,20 +1675,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn streamed_result_mismatch_preserves_the_reported_usage() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            read_http_request(&mut stream).await;
+            let result = serde_json::json!({"schema":"api.model.stream.v1","type":"result","text":"missing delta","toolCalls":[],"usage":{"prompt_tokens":8,"completion_tokens":2,"total_tokens":12}});
+            let body = format!("data: {result}\n\n");
+            stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
+        });
+        let client = model_client(format!("http://{address}"), None, 1_024);
+        let error = client
+            .generate_stream(&model_request(), &mut |_| {})
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind, ModelClientErrorKind::InvalidResponse);
+        assert_eq!(error.provider_attempts, 1);
+        let usage = error.usage.unwrap();
+        assert_eq!(
+            (usage.input_tokens, usage.output_tokens, usage.total_tokens),
+            (Some(8), Some(2), Some(12))
+        );
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
     async fn api_terminal_empty_and_malformed_responses_preserve_usage_without_resampling() {
         for streaming in [false, true] {
-            for (reason, kind) in [
+            for (reason, kind, total) in [
                 (
                     "empty_final_response",
                     ModelClientErrorKind::EmptyFinalResponse,
+                    22,
                 ),
                 (
                     "provider_response_invalid",
                     ModelClientErrorKind::InvalidResponse,
+                    12,
                 ),
                 (
                     "context_length_exceeded",
                     ModelClientErrorKind::ContextOverflow,
+                    22,
                 ),
             ] {
                 let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1683,7 +1727,7 @@ mod tests {
                     read_http_request(&mut stream).await;
                     let mut failure = serde_json::json!({
                         "reasonType": reason, "httpStatus":null,
-                        "usage":{"inputTokens":15,"outputTokens":7,"totalTokens":22,
+                        "usage":{"inputTokens":15,"outputTokens":7,"totalTokens":total,
                             "promptCacheHitTokens":null,"promptCacheMissTokens":null}
                     });
                     let (status, content_type, body) = if streaming {
@@ -1722,7 +1766,10 @@ mod tests {
                 assert_eq!(error.provider_code.as_deref(), Some(reason));
                 assert_eq!(error.provider_attempts, 1);
                 assert!(!error.retryable);
-                assert_eq!(error.usage.unwrap().output_tokens, Some(7));
+                let usage = error.usage.unwrap();
+                assert_eq!(usage.input_tokens, Some(15));
+                assert_eq!(usage.output_tokens, Some(7));
+                assert_eq!(usage.total_tokens, Some(total));
                 server.await.unwrap();
             }
         }
@@ -2223,7 +2270,7 @@ mod tests {
                 name: "bash".to_string(),
                 args_json: r#"{"command":"unterminated""#.to_string(),
             }],
-            usage: None,
+            usage: ProviderTokenUsageV1::default(),
         })
         .expect_err("malformed tool arguments must fail loudly");
 
@@ -2233,6 +2280,39 @@ mod tests {
             Some("malformed_tool_call_arguments")
         );
         assert!(!error.retryable);
+    }
+
+    #[test]
+    fn model_response_preserves_only_reported_usage_on_success_and_empty_answer() {
+        for output in [None, Some(0), Some(2)] {
+            let mut usage = serde_json::json!({"prompt_tokens":8,"total_tokens":12});
+            if let Some(output) = output {
+                usage["completion_tokens"] = serde_json::json!(output);
+            }
+            let expected = ProviderTokenUsageV1 {
+                input_tokens: Some(8),
+                output_tokens: output,
+                total_tokens: Some(12),
+                ..Default::default()
+            };
+            let payload = |text: &str| {
+                serde_json::from_value(serde_json::json!({"text":text,"usage":usage})).unwrap()
+            };
+            let answer = model_response(payload("answer")).unwrap();
+            assert_eq!(answer.generate_result.usage, expected);
+            let failure = model_response(payload("")).unwrap_err();
+            assert_eq!(failure.kind, ModelClientErrorKind::EmptyFinalResponse);
+            assert_eq!(failure.usage.as_deref(), Some(&expected));
+        }
+        for invalid in [
+            serde_json::json!({"completion_tokens": -1}),
+            serde_json::json!({"completionTokens": 2}),
+        ] {
+            assert!(serde_json::from_value::<ModelRunResponse>(
+                serde_json::json!({"text":"answer","usage":invalid})
+            )
+            .is_err());
+        }
     }
 
     #[test]

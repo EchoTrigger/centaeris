@@ -1,0 +1,401 @@
+use super::*;
+use crate::model::ModelClientResponse;
+use crate::runtime::contracts::ProviderTokenUsageV1;
+
+fn http(status_code: u16, body: Value) -> JsonHttpResponse {
+    JsonHttpResponse {
+        timings: None,
+        status_code,
+        headers: HashMap::new(),
+        body_json: body.to_string(),
+    }
+}
+
+async fn generate(
+    api: &WireApi,
+    response: Result<JsonHttpResponse, crate::model::TransportError>,
+    frames: Option<Vec<Value>>,
+) -> Result<ModelClientResponse, ModelClientError> {
+    let streaming = frames.is_some();
+    let transport = MockJsonHttpTransport::with_sse_response_chunks(
+        vec![response],
+        vec![frames
+            .unwrap_or_default()
+            .into_iter()
+            .map(|frame| frame.to_string())
+            .collect()],
+    );
+    let mut request = match api {
+        WireApi::OpenAiChatCompletions => build_model_request("custom.openai_compatible"),
+        WireApi::OpenAiResponses => build_model_request("openai.default"),
+        WireApi::AnthropicMessages => build_anthropic_request(),
+        _ => unreachable!(),
+    };
+    // A zero request limit inherits the provider's default retry count.
+    let mut registry = anthropic_test_registry();
+    let mut provider = registry
+        .get(&request.session_config.provider_id)
+        .unwrap()
+        .clone();
+    provider.auth = AuthSpec::None;
+    provider.default_max_retries = Some(0);
+    registry.insert_user_defined(provider);
+    let client: Box<dyn ModelClient> = match api {
+        WireApi::OpenAiChatCompletions => {
+            Box::new(OpenAiCompatibleModelClient::new(registry, transport))
+        }
+        WireApi::OpenAiResponses => Box::new(OpenAiResponsesModelClient::new(registry, transport)),
+        WireApi::AnthropicMessages => {
+            Box::new(AnthropicMessagesModelClient::new(registry, transport))
+        }
+        _ => unreachable!(),
+    };
+    request.session_config.max_retries = 0;
+    if !streaming {
+        return client.generate(&request).await;
+    }
+    let mut latest = None;
+    let result = client
+        .generate_stream(&request, &mut |event| {
+            if let ModelClientStreamEvent::Usage { usage } = event {
+                latest = Some(usage);
+            }
+        })
+        .await;
+    let usage = match &result {
+        Ok(response) => Some(&response.generate_result.usage),
+        Err(error) => error.usage.as_deref(),
+    };
+    assert_eq!(latest.as_ref(), usage, "{api:?} cancellation snapshot");
+    result
+}
+
+#[tokio::test]
+async fn openai_preserves_independent_counts_and_details_on_success_and_truncation() {
+    for (output, total) in [
+        (Some(2), Some(12)),
+        (Some(0), Some(12)),
+        (None, Some(12)),
+        (Some(2), None),
+    ] {
+        let expected = ProviderTokenUsageV1 {
+            input_tokens: Some(8),
+            output_tokens: output,
+            total_tokens: total,
+            prompt_cache_hit_tokens: Some(3),
+            prompt_cache_miss_tokens: Some(5),
+            reasoning_tokens: output.map(|n| n.min(1)),
+            ..Default::default()
+        };
+        for capped in [false, true] {
+            let finish = if capped { "length" } else { "stop" };
+            let status = if capped { "incomplete" } else { "completed" };
+            let chat_usage = json!({
+                "prompt_tokens":8, "completion_tokens":output, "total_tokens":total,
+                "prompt_tokens_details":{"cached_tokens":3},
+                "completion_tokens_details":{"reasoning_tokens":expected.reasoning_tokens}
+            });
+            let responses = json!({
+                "id":"r", "status":status, "output_text":"ok",
+                "incomplete_details":capped.then(||json!({"reason":"max_output_tokens"})),
+                "usage":{
+                    "input_tokens":8, "output_tokens":output, "total_tokens":total,
+                    "input_tokens_details":{"cached_tokens":3},
+                    "output_tokens_details":{"reasoning_tokens":expected.reasoning_tokens}
+                }
+            });
+            for (api, body, frames) in [
+                (
+                    WireApi::OpenAiChatCompletions,
+                    json!({"choices":[{"message":{"content":"ok"},"finish_reason":finish}],"usage":chat_usage}),
+                    vec![
+                        json!({"choices":[{"delta":{"content":"ok"}}],"usage":{"prompt_tokens":8}}),
+                        json!({"choices":[{"delta":{},"finish_reason":finish}]}),
+                        json!({"choices":[],"usage":chat_usage}),
+                    ],
+                ),
+                (
+                    WireApi::OpenAiResponses,
+                    responses.clone(),
+                    vec![json!({"type":format!("response.{status}"),"response":responses})],
+                ),
+            ] {
+                for frames in [None, Some(frames)] {
+                    let result = generate(&api, Ok(http(200, body.clone())), frames).await;
+                    let usage = if capped {
+                        let error = result.unwrap_err();
+                        assert!(error.kind.is_output_token_limit());
+                        *error.usage.unwrap()
+                    } else {
+                        let result = result.unwrap().generate_result;
+                        assert_eq!(result.content, "ok");
+                        result.usage
+                    };
+                    assert_eq!(usage, expected, "{api:?}");
+                    assert_eq!(
+                        usage.has_inconsistent_total(),
+                        output.is_some() && total.is_some()
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn anthropic_preserves_cache_creation_and_cumulative_output() {
+    for (ordinary, creation) in [(10, 20), (30, 0)] {
+        let start = json!({"input_tokens":ordinary, "cache_creation_input_tokens":creation, "cache_read_input_tokens":40});
+        let mut usage = start.clone();
+        usage["output_tokens"] = json!(300);
+        let body = json!({"id":"m","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":usage});
+        let frames = vec![
+            json!({"type":"message_start","message":{"id":"m","usage":start}}),
+            json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":"ok"}}),
+            json!({"type":"message_delta","usage":{"output_tokens":100}}),
+            json!({"type":"message_delta","usage":{"output_tokens":100}}),
+            json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":300}}),
+            json!({"type":"message_stop"}),
+        ];
+        for frames in [None, Some(frames)] {
+            let result = generate(
+                &WireApi::AnthropicMessages,
+                Ok(http(200, body.clone())),
+                frames,
+            )
+            .await
+            .unwrap()
+            .generate_result;
+            assert_eq!(result.content, "ok");
+            assert_eq!(
+                result.usage,
+                ProviderTokenUsageV1 {
+                    input_tokens: Some(70),
+                    output_tokens: Some(300),
+                    total_tokens: Some(370),
+                    prompt_cache_hit_tokens: Some(40),
+                    prompt_cache_miss_tokens: Some(30),
+                    cache_creation_input_tokens: Some(creation),
+                    ..Default::default()
+                }
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn http_rejection_and_disconnected_stream_keep_partial_usage() {
+    for (api, usage, frame, expected) in [
+        (
+            WireApi::OpenAiChatCompletions,
+            json!({"prompt_tokens":8,"total_tokens":12}),
+            json!({"choices":[],"usage":{"prompt_tokens":8,"total_tokens":12}}),
+            ProviderTokenUsageV1 {
+                input_tokens: Some(8),
+                total_tokens: Some(12),
+                ..Default::default()
+            },
+        ),
+        (
+            WireApi::OpenAiResponses,
+            json!({"input_tokens":8,"total_tokens":12}),
+            json!({"type":"response.in_progress","response":{"id":"r","usage":{"input_tokens":8,"total_tokens":12}}}),
+            ProviderTokenUsageV1 {
+                input_tokens: Some(8),
+                total_tokens: Some(12),
+                ..Default::default()
+            },
+        ),
+        (
+            WireApi::AnthropicMessages,
+            json!({"cache_creation_input_tokens":20}),
+            json!({"type":"message_start","message":{"id":"m","usage":{"cache_creation_input_tokens":20}}}),
+            ProviderTokenUsageV1 {
+                cache_creation_input_tokens: Some(20),
+                ..Default::default()
+            },
+        ),
+    ] {
+        let rejected = http(
+            400,
+            json!({"error":{"message":"invalid request"},"usage":usage}),
+        );
+        let error = generate(&api, Ok(rejected), None).await.unwrap_err();
+        assert_eq!(error.kind, ModelClientErrorKind::InvalidRequest);
+        assert_eq!(error.usage.as_deref(), Some(&expected), "{api:?}");
+        let interrupted = crate::model::TransportError::StreamInterrupted("disconnected".into());
+        let error = generate(&api, Err(interrupted), Some(vec![frame]))
+            .await
+            .unwrap_err();
+        assert_eq!(error.usage.as_deref(), Some(&expected), "{api:?}");
+    }
+}
+
+#[tokio::test]
+async fn failed_responses_stream_keeps_sparse_usage_and_a_conflicting_total() {
+    let frames = vec![
+        json!({"type":"response.in_progress","response":{"id":"r","usage":{
+            "input_tokens":8,"input_tokens_details":{"cached_tokens":3}
+        }}}),
+        json!({"type":"response.failed","response":{"id":"r","error":{"code":"server_error"},"usage":{
+            "input_tokens_details":{},"output_tokens":2,"total_tokens":6
+        }}}),
+    ];
+    let error = generate(
+        &WireApi::OpenAiResponses,
+        Ok(http(200, Value::Null)),
+        Some(frames),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.kind, ModelClientErrorKind::ProviderUnavailable);
+    let usage = *error.usage.unwrap();
+    assert!(usage.has_inconsistent_total());
+    assert_eq!(
+        usage,
+        ProviderTokenUsageV1 {
+            input_tokens: Some(8),
+            output_tokens: Some(2),
+            total_tokens: Some(6),
+            prompt_cache_hit_tokens: Some(3),
+            prompt_cache_miss_tokens: Some(5),
+            ..Default::default()
+        }
+    );
+}
+
+#[tokio::test]
+async fn chat_receipt_after_finish_replaces_a_complete_provisional_count() {
+    let frames = vec![
+        json!({"choices":[{"delta":{"content":"ok"}}],"usage":{
+            "prompt_tokens":8,"completion_tokens":1,"total_tokens":9
+        }}),
+        json!({"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{}}),
+        json!({"choices":[],"usage":{"prompt_tokens":8,"completion_tokens":2,"total_tokens":12}}),
+    ];
+    let response = generate(
+        &WireApi::OpenAiChatCompletions,
+        Ok(http(200, Value::Null)),
+        Some(frames),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        response.generate_result.usage,
+        ProviderTokenUsageV1 {
+            input_tokens: Some(8),
+            output_tokens: Some(2),
+            total_tokens: Some(12),
+            ..Default::default()
+        }
+    );
+}
+
+#[tokio::test]
+async fn foreign_and_unrelated_stream_frames_cannot_supply_usage() {
+    for (api, frames) in [
+        (
+            WireApi::OpenAiResponses,
+            vec![
+                json!({"type":"response.created","response":{"id":"a"}}),
+                json!({"type":"response.in_progress","response":{"id":"b","usage":{"output_tokens":999}}}),
+                json!({"type":"response.output_text.delta","delta":"ok","response":{"id":"a","usage":{"output_tokens":998}}}),
+                json!({"type":"response.in_progress","response":{"usage":{"output_tokens":997}}}),
+            ],
+        ),
+        (
+            WireApi::OpenAiChatCompletions,
+            vec![
+                json!({"id":"a","choices":[{"delta":{"content":"ok"}}]}),
+                json!({"id":"b","choices":[],"usage":{"completion_tokens":999}}),
+                json!({"id":"a","type":"unrelated","usage":{"completion_tokens":998}}),
+            ],
+        ),
+        (
+            WireApi::AnthropicMessages,
+            vec![
+                json!({"type":"message_start","message":{"id":"a"}}),
+                json!({"type":"message_delta","message_id":"b","usage":{"output_tokens":999}}),
+                json!({"type":"ping","usage":{"output_tokens":998}}),
+            ],
+        ),
+    ] {
+        let interrupted = crate::model::TransportError::StreamInterrupted("disconnected".into());
+        let error = generate(&api, Err(interrupted), Some(frames))
+            .await
+            .unwrap_err();
+        assert!(error.usage.is_none(), "{api:?}");
+    }
+}
+
+#[tokio::test]
+async fn responses_final_usage_does_not_inherit_a_provisional_output_count() {
+    for source_id in ["a", "b"] {
+        let frames = vec![
+            json!({"type":"response.created","response":{"id":"a"}}),
+            json!({"type":"response.in_progress","response":{"id":source_id,"usage":{"output_tokens":999}}}),
+            json!({"type":"response.completed","response":{"id":"a","status":"completed","output_text":"ok",
+                "usage":{"input_tokens":8,"total_tokens":12}}}),
+        ];
+        let response = generate(
+            &WireApi::OpenAiResponses,
+            Ok(http(200, Value::Null)),
+            Some(frames),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            response.generate_result.usage,
+            ProviderTokenUsageV1 {
+                input_tokens: Some(8),
+                total_tokens: Some(12),
+                ..Default::default()
+            }
+        );
+    }
+}
+
+#[tokio::test]
+async fn responses_missing_final_usage_clears_provisional_counts() {
+    for value in [None, Some(Value::Null), Some(json!({}))] {
+        let mut final_response = json!({"id":"a","status":"completed","output_text":"ok"});
+        if let Some(value) = value {
+            final_response["usage"] = value;
+        }
+        let frames = vec![
+            json!({"type":"response.in_progress","response":{"id":"a","usage":{"input_tokens":8,"output_tokens":2,"total_tokens":12}}}),
+            json!({"type":"response.completed","response":final_response}),
+        ];
+        let response = generate(
+            &WireApi::OpenAiResponses,
+            Ok(http(200, Value::Null)),
+            Some(frames),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.generate_result.content, "ok");
+        assert_eq!(
+            response.generate_result.usage,
+            ProviderTokenUsageV1::default()
+        );
+    }
+}
+
+#[tokio::test]
+async fn anthropic_stream_errors_only_attach_usage_for_the_active_message() {
+    for (message_id, output) in [("a", Some(9)), ("b", None)] {
+        let frames = vec![
+            json!({"type":"message_start","message":{"id":"a"}}),
+            json!({"type":"error","message_id":message_id,"error":{"type":"overloaded_error"},"usage":{"output_tokens":9}}),
+        ];
+        let error = generate(
+            &WireApi::AnthropicMessages,
+            Ok(http(200, Value::Null)),
+            Some(frames),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.kind, ModelClientErrorKind::ProviderUnavailable);
+        assert_eq!(error.usage.and_then(|usage| usage.output_tokens), output);
+    }
+}
