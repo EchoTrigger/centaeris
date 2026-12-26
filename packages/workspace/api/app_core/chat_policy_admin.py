@@ -50,6 +50,7 @@ def serialize_policy(row):
         "priority": row.priority,
         "modelConfigRef": row.model_config_id,
         "allowModelSwitch": row.allow_model_switch,
+        "allowSourceSwitch": row.allow_source_switch,
         "thinkingMode": row.thinking_mode,
         "sourceIds": row.source_ids,
     }
@@ -109,19 +110,23 @@ def inspect_policy(rows, group, member):
     }
 
 
-def clears_stale_target(previous, draft, rows, issues):
-    """Permit removing one broken binding while another still names the same unavailable model."""
+def clears_stale_target(previous, draft, rows, result):
+    """Allow only removal of an unavailable binding while other groups still need repair."""
     if not previous or draft.model_config_id or draft.thinking_mode or draft.allow_model_switch is False:
+        return False
+    if (draft.priority != previous.priority or draft.source_ids != previous.source_ids
+            or draft.allow_source_switch != previous.allow_source_switch):
+        return False
+    if previous.allow_model_switch is not False and draft.allow_model_switch != previous.allow_model_switch:
         return False
     target = previous.model_config_id
     if not target and (previous.thinking_mode or previous.allow_model_switch is False):
         target = next((row.model_config_id for row in rows.values() if row.group.kind == "all_members"), None)
-    if not target:
+    if not target or any(model["id"] == target for model in result["models"]):
         return False
     return all(
-        issue["code"] == "model_unavailable"
-        and all(pk != draft.group_id and rows[pk].model_config_id == target for pk in issue["groupIds"])
-        for issue in issues
+        issue["code"] == "model_unavailable" and draft.group_id not in issue["groupIds"]
+        for issue in result["issues"]
     )
 
 

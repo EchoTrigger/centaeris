@@ -277,7 +277,10 @@ export default function WorkspaceGroupsRoute({ embedded = false, onModelsChanged
                     (!rosterLoading && groupMemberIds.has(member.membershipId)))}
                   draft={policyDrafts[selected.id]}
                   onDraft={draft => setPolicyDrafts(current => ({ ...current, [selected.id]: draft }))}
-                  onSaved={() => setNotice({ kind: "success", text: t("interface.saved") })}
+                  onSaved={() => {
+                    setNotice({ kind: "success", text: t("interface.saved") });
+                    onModelsChanged?.();
+                  }}
                   onLostAccess={lostAccess} />
               </Tabs.Panel>
             </Tabs.Root>

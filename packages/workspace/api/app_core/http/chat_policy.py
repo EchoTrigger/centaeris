@@ -22,13 +22,14 @@ GROUP_PATH = "/workspaces/{workspace_id}/groups/{group_id}/chat-policy"
 Reference = Annotated[str, Field(min_length=1, max_length=64, pattern=r"^[A-Za-z0-9_.:-]+$")]
 
 
-class ChatPolicy(StrictSchema):
+SourceSelection = Annotated[list[SourceId], Field(max_length=16, json_schema_extra={"uniqueItems": True})]
+
+
+class ChatPreferences(StrictSchema):
     revision: int = Field(ge=0, le=9007199254740991)
-    priority: int = Field(ge=0, le=2147483647)
     model_config_ref: Reference | None
-    allow_model_switch: bool | None
     thinking_mode: str | None
-    source_ids: Annotated[list[SourceId], Field(max_length=16, json_schema_extra={"uniqueItems": True})] | None
+    source_ids: SourceSelection | None
 
     @field_validator("source_ids")
     @classmethod
@@ -45,6 +46,12 @@ class ChatPolicy(StrictSchema):
         if value is not None:
             validate_thinking_mode(value)
         return value
+
+
+class ChatPolicy(ChatPreferences):
+    priority: int = Field(ge=0, le=2147483647)
+    allow_model_switch: bool | None
+    allow_source_switch: bool | None
 
 
 class ChatPolicyPreview(ChatPolicy):
@@ -71,6 +78,7 @@ class ChatPolicyIssue(StrictSchema):
 class EffectiveChatPolicy(StrictSchema):
     model_config_ref: str | None
     allow_model_switch: bool
+    allow_source_switch: bool
     thinking_mode: str | None
     source_ids: list[SourceId]
 
@@ -125,12 +133,13 @@ def _admin_policy(request, workspace_id, group_id, payload=None, *, preview=Fals
             return Status(409, {"error": "chat_policy_changed", "issues": []})
         row = WorkspaceChatPolicy(
             group=group, revision=payload.revision, priority=payload.priority, model_config_id=payload.model_config_ref,
-            allow_model_switch=payload.allow_model_switch, thinking_mode=payload.thinking_mode, source_ids=payload.source_ids,
+            allow_model_switch=payload.allow_model_switch, allow_source_switch=payload.allow_source_switch,
+            thinking_mode=payload.thinking_mode, source_ids=payload.source_ids,
         )
     rows[group.pk] = row
     result = inspect_policy(rows, group, member)
     if payload is not None and not preview:
-        if result["issues"] and not clears_stale_target(previous, row, rows, result["issues"]):
+        if result["issues"] and not clears_stale_target(previous, row, rows, result):
             return Status(409, {"error": "chat_policy_invalid", "issues": result["issues"]})
         save_policy(row, request.user)
         result["policy"] = serialize_policy(row)

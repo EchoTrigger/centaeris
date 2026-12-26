@@ -39,7 +39,7 @@ export function ComposerSourceChips({ catalog, ids, disabled, onChange }) {
   </ul>;
 }
 
-export function ComposerAdd({ isHome, catalog, ids, disabled, uploading, fileInputRef, onChange }) {
+export function ComposerAdd({ allowSourceSwitch, isHome, catalog, ids, disabled, uploading, fileInputRef, onChange }) {
   const { t } = useTranslation();
   const countId = useId();
   const uploadLabel = t("composerSources.uploadFiles");
@@ -56,7 +56,7 @@ export function ComposerAdd({ isHome, catalog, ids, disabled, uploading, fileInp
     button.focus();
   }, []);
 
-  if (disabled && panel) setPanel(null);
+  if (panel && (disabled || (!allowSourceSwitch && panel === "sources"))) setPanel(null);
 
   function showSources() {
     catalog.refresh();
@@ -82,7 +82,7 @@ export function ComposerAdd({ isHome, catalog, ids, disabled, uploading, fileInp
           className="workspaceComposerPickerPositioner workspaceComposerAddPositioner">
           <Popover.Popup className={panel === "sources" ? "workspaceComposerSourcePanel" : "workspaceComposerAddPanel"}
             aria-label={t(panel === "sources" ? "composerSources.label" : "appRoute.add")}>
-            {panel === "sources" ? (
+            {allowSourceSwitch && panel === "sources" ? (
               <ComposerSourcePicker catalog={catalog} ids={ids} onChange={onChange}
                 onBack={showActions} searchRef={focusSourceSearch} />
             ) : (
@@ -94,10 +94,10 @@ export function ComposerAdd({ isHome, catalog, ids, disabled, uploading, fileInp
                   <Paperclip aria-hidden="true" />
                   <span>{uploadLabel}</span>
                 </button>
-                <button type="button" ref={restoreSourceAction} onClick={showSources}>
+                {allowSourceSwitch && <button type="button" ref={restoreSourceAction} onClick={showSources}>
                   <LibraryBig aria-hidden="true" />
                   <span>{sourcesLabel}</span>
-                </button>
+                </button>}
               </>
             )}
           </Popover.Popup>

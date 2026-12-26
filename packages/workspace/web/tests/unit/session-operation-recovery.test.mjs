@@ -1,3 +1,4 @@
+import { chatPreferencesFixture } from "../fixtures/chatPreferences.mjs";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
@@ -25,12 +26,14 @@ const receipt = id => ({ operationId:id, command:"submitMessage", status:"accept
 function fixture(context, request) {
   const previousWindow=globalThis.window,previousDocument=globalThis.document,previousStorage=globalThis.sessionStorage;context.after(()=>{globalThis.window=previousWindow;globalThis.document=previousDocument;globalThis.sessionStorage=previousStorage;});
   const data=new Map(); globalThis.sessionStorage={getItem:k=>data.get(k)??null,setItem:(k,v)=>data.set(k,v),removeItem:k=>data.delete(k)};
+  const preferences = chatPreferencesFixture();
   const calls=[];
   globalThis.document={hidden:false,addEventListener(){},removeEventListener(){}};
   const session={id:"work",workspaceId:"workspace",projectId:null,currentEnvironmentId:null,executionMode:"perRun",title:"work",origin:"user",status:"active",deletedAt:null,isPinned:false,isUnread:false,hasActiveAgentRun:false,updatedAt:"2026-10-23T00:00:00Z",latestAttentionSequence:"0",readThroughSequence:"0",attentionRevision:"0",isManuallyUnread:false};
   globalThis.window={location:{pathname:"/w/workspace/app"},addEventListener(){},removeEventListener(){}};
   const env=environment({tail:async()=>({schema:"transcript.page.v1",sessionId:"work",projectionVersion:"transcript.projection.v1",projectionGeneration:"generation",sourceHighWater:"1",blocks:[],olderCursor:null,hasOlder:false,resumeCursors:[{streamId:"workspace-transcript.v1",cursor:"1"}]}),request:async(path,options)=>{
     calls.push([path,options]); let value;
+    if(path.endsWith("/chat-preferences")) return {json:async()=>preferences(options)};
     if(path==="/api/models?workspaceId=workspace") value={models:[{id:"model",name:"Model",provider:"test",modelName:"test"},{id:"other",name:"Other",provider:"test",modelName:"other"}]};
     else if(path.includes("/operations/")||options?.method==="POST") return request(path,options);
     else if(path.includes("session-projects")) value={projects:[]};

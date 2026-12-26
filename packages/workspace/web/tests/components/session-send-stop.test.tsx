@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { chatPreferencesFixture } from "../fixtures/chatPreferences.mjs";
 import { createHash, webcrypto } from "node:crypto";
 import { act, cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
@@ -121,7 +122,7 @@ async function sendCheckpoint(status: "running" | "completed" | "failed" | "canc
     } });
   });
 }
-async function mountConversation(initialSession: typeof row | null = row, snapshot: TranscriptPage = page, workspaceLayout = false) {
+async function mountUnchangedConversation(initialSession: typeof row | null = row, snapshot: TranscriptPage = page, workspaceLayout = false) {
   fixture.selectedSession = initialSession;
   render(<MemoryRouter initialEntries={[window.location.pathname + window.location.search]}>{workspaceLayout ? <WorkspaceChatLayout /> : <AppPageContent initialSession={initialSession} workspaceDraft={false} location={{ search: "", state: null }} modelsVersion={0} onSessionAccepted={() => {}} />}</MemoryRouter>);
   await waitFor(() => expect(fixture.subscriptions.some(item => item.sessionId === "session" && !item.signal.aborted)).toBe(true));
@@ -132,6 +133,10 @@ async function mountConversation(initialSession: typeof row | null = row, snapsh
     } });
   });
   await sendCheckpoint(null, snapshot.sourceHighWater);
+}
+
+async function mountConversation(...args: Parameters<typeof mountUnchangedConversation>) {
+  await mountUnchangedConversation(...args);
   await chooseModel();
 }
 
@@ -153,7 +158,7 @@ async function submitDraft(user: ReturnType<typeof userEvent.setup>, text: strin
 
 async function chooseModel() {
   const user = userEvent.setup();
-  await user.click(screen.getByRole("button", { name: "appRoute.aiModel" }));
+  await user.click(await screen.findByRole("button", { name: "appRoute.aiModel" }));
   await user.click(await screen.findByRole("menuitemradio", { name: "Synthetic model" }));
 }
 
@@ -163,7 +168,9 @@ beforeEach(() => {
   fixture.workspace = { id: "workspace", name: "Synthetic workspace", avatarUrl: null };
   vi.stubGlobal("crypto", webcrypto);
   window.history.replaceState({}, "", "/w/workspace/sessions/session");
-  fixture.request.mockImplementation(async path => {
+  const preferences = chatPreferencesFixture();
+  fixture.request.mockImplementation(async (path, options) => {
+    if (path.endsWith("/chat-preferences")) return preferences(options);
     if (path === "/api/models?workspaceId=workspace") return { models: [{ id: "model", providerId: "provider", modelName: "model", displayName: "Synthetic model", thinkingModes: [] }] };
     if (path.includes("session-projects")) return { projects: [] };
     if (path.endsWith("/assets")) return { assets: [] };
@@ -174,6 +181,151 @@ beforeEach(() => {
   });
 });
 afterEach(() => { cleanup(); fixture.subscriptions.length = 0; vi.clearAllMocks(); vi.unstubAllGlobals(); sessionStorage.clear(); localStorage.clear(); });
+
+const preferencePath = "/api/workspaces/workspace/chat-preferences";
+function fixedSelection(sourceIds: string[] | null = null) {
+  return {
+    revision: sourceIds ? 1 : 0, modelConfigRef: null, thinkingMode: null, sourceIds, unavailableSourceCount: 0, modelUnavailable: false,
+    effective: { modelConfigRef: "managed", thinkingMode: "high", allowModelSwitch: false, allowSourceSwitch: true, sourceIds: sourceIds ?? ["guide"] },
+  };
+}
+
+function openNewChat(floating = false) {
+  vi.stubGlobal("matchMedia", () => ({ matches: true }));
+  window.history.replaceState({}, "", "/w/workspace/app");
+  return render(<MemoryRouter><AppPageContent chatFloating={floating} workspaceDraft location={{ search: "", state: null }}
+    modelsVersion={0} onSessionAccepted={() => {}} /></MemoryRouter>);
+}
+
+test.each([false, true])("a locked new chat sends with group defaults and no picker (floating %s)", async floating => {
+  const initial = fixture.request.getMockImplementation()!;
+  fixture.request.mockImplementation(async (path, options) => {
+    if (path === preferencePath) return fixedSelection();
+    if (path.endsWith("/sources")) return { sources: [{ id: "guide", name: "Guide", status: "ready" }] };
+    if (path.endsWith("/messages")) return receiptFor(options);
+    return initial(path, options);
+  });
+  const user = userEvent.setup();
+  openNewChat(floating);
+  expect(screen.queryByRole("button", { name: "appRoute.aiModel" })).toBeNull();
+  await screen.findByText("Guide");
+  expect(screen.queryByRole("button", { name: "appRoute.aiModel" })).toBeNull();
+  expect(screen.queryByText(/managed|high/i)).toBeNull();
+  expect(fixture.request.mock.calls.some(([path]) => path.startsWith("/api/models?"))).toBe(false);
+  await user.type(screen.getByRole("textbox", { name: "appRoute.message" }), "Question{Enter}");
+  await waitFor(() => expect(callsFor("/messages")).toHaveLength(1));
+  const payload = JSON.parse(String(callsFor("/messages")[0][1]?.body));
+  expect(payload.useDefaultSources).toBe(true);
+  for (const key of ["modelConfigRef", "thinkingMode", "sourceIds"]) expect(payload).not.toHaveProperty(key);
+});
+
+test("removing the last default library stays empty after signing in on a fresh browser", async () => {
+  let state = fixedSelection();
+  const initial = fixture.request.getMockImplementation()!;
+  fixture.request.mockImplementation(async (path, options) => {
+    if (path === preferencePath) {
+      if (options?.method === "PATCH") {
+        expect(JSON.parse(String(options.body))).toEqual({ revision: 0, sourceIds: [] });
+        state = fixedSelection([]);
+      }
+      return state;
+    }
+    if (path.endsWith("/sources")) return { sources: [{ id: "guide", name: "Guide", status: "ready" }] };
+    if (path.endsWith("/messages")) return receiptFor(options);
+    return initial(path, options);
+  });
+  const user = userEvent.setup();
+  const view = openNewChat();
+  await screen.findByText("Guide");
+  await user.click(screen.getByRole("button", { name: "composerSources.remove" }));
+  expect(state.sourceIds).toEqual([]);
+  view.unmount();
+  sessionStorage.clear();
+  localStorage.clear();
+  openNewChat();
+  await submitDraft(user, "Without sources");
+  await waitFor(() => expect(callsFor("/messages")).toHaveLength(1));
+  const payload = JSON.parse(String(callsFor("/messages")[0][1]?.body));
+  expect(payload).not.toHaveProperty("sourceIds");
+  expect(payload).not.toHaveProperty("useDefaultSources");
+});
+
+test.each([true, false])("fixed libraries keep file uploads available (switch models %s)", async allowModelSwitch => {
+  const initial = fixture.request.getMockImplementation()!;
+  fixture.request.mockImplementation(async (path, options) => {
+    if (path === preferencePath) {
+      const settings = { ...fixedSelection(), modelConfigRef: allowModelSwitch ? "model" : null };
+      settings.effective = { ...settings.effective, allowModelSwitch, allowSourceSwitch: false, modelConfigRef: "model" };
+      return settings;
+    }
+    if (path.endsWith("/messages")) return receiptFor(options);
+    return initial(path, options);
+  });
+  const user = userEvent.setup();
+  openNewChat();
+  const draft = screen.getByRole("textbox", { name: "appRoute.message" });
+  await user.type(draft, "Check");
+  await waitFor(() => expect(screen.getByRole<HTMLButtonElement>("button", { name: "appRoute.send" }).disabled).toBe(false));
+  expect(Boolean(screen.queryByRole("button", { name: "appRoute.aiModel" }))).toBe(allowModelSwitch);
+  expect(screen.queryByRole("list", { name: "composerSources.selected" })).toBeNull();
+  await user.click(screen.getByRole("button", { name: "appRoute.add" }));
+  await screen.findByRole("button", { name: "composerSources.uploadFiles" });
+  expect(screen.queryByRole("button", { name: "composerSources.label" })).toBeNull();
+  expect(fixture.request.mock.calls.some(([path]) => path.endsWith("/sources"))).toBe(false);
+  await user.keyboard("{Escape}");
+  await user.type(draft, "{Enter}");
+  await waitFor(() => expect(callsFor("/messages")).toHaveLength(1));
+  const payload = JSON.parse(String(callsFor("/messages")[0][1]?.body));
+  expect(payload.useDefaultSources).toBe(true);
+  if (allowModelSwitch) expect(payload.modelConfigRef).toBe("model");
+  else expect(payload).not.toHaveProperty("modelConfigRef");
+  expect(payload).not.toHaveProperty("sourceIds");
+});
+
+test("a failed local library import cannot silently send against the new group defaults", async () => {
+  const initial = fixture.request.getMockImplementation()!;
+  localStorage.setItem('centaeris:workspace-source-selection:v1:["user","workspace"]', '["lost"]');
+  fixture.request.mockImplementation(async (path, options) => {
+    if (path === preferencePath) {
+      if (options?.method === "PATCH") throw new ApiError("chat_preferences_invalid", 409);
+      return fixedSelection();
+    }
+    if (path.endsWith("/sources")) return { sources: [{ id: "guide", name: "Guide", status: "ready" }] };
+    return initial(path, options);
+  });
+  const user = userEvent.setup();
+  openNewChat();
+  await screen.findByText("composerSources.unavailable");
+  await user.type(screen.getByRole("textbox", { name: "appRoute.message" }), "Question{Enter}");
+  await screen.findByText("composerSources.selectionUnavailable");
+  expect(callsFor("/messages")).toHaveLength(0);
+  expect(fixture.request.mock.calls.filter(([path, options]) => path === preferencePath && options?.method === "PATCH")).toHaveLength(1);
+});
+
+test("a stale preference edit reloads the current policy once and keeps the draft", async () => {
+  const initial = fixture.request.getMockImplementation()!;
+  let writes = 0;
+  fixture.request.mockImplementation(async (path, options) => {
+    if (path === preferencePath) {
+      if (options?.method === "PATCH") {
+        writes++;
+        throw new ApiError("chat_preferences_changed", 409);
+      }
+      return writes ? fixedSelection([]) : chatPreferencesFixture()();
+    }
+    return initial(path, options);
+  });
+  const user = userEvent.setup();
+  openNewChat();
+  const draft = screen.getByRole<HTMLTextAreaElement>("textbox", { name: "appRoute.message" });
+  await user.type(draft, "unsent");
+  await chooseModel();
+  await screen.findByRole("alert");
+  await waitFor(() => expect(screen.queryByRole("button", { name: "appRoute.aiModel" })).toBeNull());
+  expect(writes).toBe(1);
+  expect(callsFor("/messages")).toHaveLength(0);
+  expect(draft.value).toBe("unsent");
+});
 
 test("retry after interruption sends only 继续 once and leaves the composer intact", async () => {
   const user = userEvent.setup();
@@ -316,9 +468,14 @@ test("the active legacy selection migrates and an explicit removal survives relo
   await mountConversation();
   expect(screen.queryByRole("list", { name: "composerSources.selected" })).toBeNull();
 
-  const key = Object.keys(localStorage).find(name => localStorage.getItem(name) === "[]")!;
+  const key = Object.keys(localStorage).find(name => name.startsWith("centaeris:chat-preferences:"))!;
+  const existing = await initial("/api/workspaces/workspace/chat-preferences") as { revision: number; sourceIds: string[] };
+  expect(existing.sourceIds).toEqual([]);
+  await initial("/api/workspaces/workspace/chat-preferences", { method: "PATCH", body: JSON.stringify({
+    revision: existing.revision, sourceIds: ["other"],
+  }) });
   act(() => {
-    localStorage.setItem(key, JSON.stringify(["other"]));
+    localStorage.setItem(key, String(existing.revision + 1));
     window.dispatchEvent(new StorageEvent("storage", { key, storageArea: localStorage }));
   });
   expect(await screen.findByText("Other draft source")).toBeTruthy();
@@ -484,6 +641,67 @@ test.each([false, true])("the queue hint follows the configured submit chord (En
   }
 });
 
+function adjustableDefaults() {
+  const initial = fixture.request.getMockImplementation()!;
+  const preferences = chatPreferencesFixture();
+  fixture.request.mockImplementation(async (path, options) => {
+    if (path === preferencePath) {
+      const settings = preferences(options);
+      return { ...settings, effective: { ...settings.effective,
+        modelConfigRef: settings.modelConfigRef ?? "model", thinkingMode: settings.thinkingMode ?? "high",
+        sourceIds: settings.sourceIds ?? ["guide"] } };
+    }
+    if (path.startsWith("/api/models?")) return { models: [
+      { id: "model", providerId: "provider", modelName: "model", displayName: "Synthetic model", thinkingModes: ["low", "high"] },
+      { id: "alternate", providerId: "provider", modelName: "alternate", displayName: "Alternate model", thinkingModes: ["high"] },
+    ] };
+    if (path.endsWith("/sources")) return { sources: [{ id: "guide", name: "Guide", status: "ready" }] };
+    if (path.endsWith("/messages")) return { ...receiptFor(options), agentRunId: "next-run", turnId: "next-turn" };
+    return initial(path, options);
+  });
+}
+
+test.each([false, true])("an adjustable default binds at acceptance until explicitly selected (selected %s)", async selected => {
+  adjustableDefaults();
+  const user = userEvent.setup();
+  await mountUnchangedConversation();
+  await screen.findByText("Guide");
+  expect(screen.getByRole("button", { name: "appRoute.aiModel" }).textContent).toContain("High");
+  if (selected) await chooseModel();
+  await submitDraft(user, "Ask without refreshing");
+  await waitFor(() => expect(callsFor("/messages")).toHaveLength(1));
+  const body = JSON.parse(String(callsFor("/messages")[0][1]?.body));
+  if (selected) expect(body.modelConfigRef).toBe("model");
+  else expect(body).not.toHaveProperty("modelConfigRef");
+  expect(body).not.toHaveProperty("thinkingMode");
+  expect(body.useDefaultSources).toBe(true);
+  expect(body).not.toHaveProperty("sourceIds");
+});
+
+test.each([false, true])("a queued turn still inherits after later edits to model and libraries (reload %s)", async reload => {
+  adjustableDefaults();
+  const user = userEvent.setup();
+  fixture.activeRun = { agentRunId: "original-run", status: "running", streamCursor: "0" };
+  await mountUnchangedConversation();
+  await screen.findByText("Guide");
+  await queueDraft(user, "Inherit when ready");
+  if (reload) {
+    cleanup();
+    await mountUnchangedConversation();
+    await screen.findByText("Inherit when ready");
+    await screen.findByText("Guide");
+  }
+  await user.click(screen.getByRole("button", { name: "appRoute.aiModel" }));
+  await user.click(await screen.findByRole("menuitemradio", { name: "Alternate model" }));
+  await user.click(screen.getByRole("button", { name: "composerSources.remove" }));
+  fixture.activeRun = null;
+  await sendCheckpoint("completed");
+  await waitFor(() => expect(callsFor("/messages")).toHaveLength(1));
+  const body = JSON.parse(String(callsFor("/messages")[0][1]?.body));
+  expect(body).toMatchObject({ text: "Inherit when ready", useDefaultSources: true });
+  for (const key of ["modelConfigRef", "thinkingMode", "sourceIds"]) expect(body).not.toHaveProperty(key);
+});
+
 test("queue sends one normal message after a successful predecessor and leaves the draft alone", async () => {
   const user = userEvent.setup();
   const initial = fixture.request.getMockImplementation()!;
@@ -513,6 +731,64 @@ test("queue sends one normal message after a successful predecessor and leaves t
   expect(callsFor("/cancel")).toHaveLength(0);
 });
 
+test.each([
+  { lockModel: true, lockSources: false, retry: false },
+  { lockModel: false, lockSources: true, retry: false },
+  { lockModel: true, lockSources: true, retry: true },
+])("queued turns follow refreshed locks without replacing editable choices ($lockModel, $lockSources, retry $retry)",
+  async ({ lockModel, lockSources, retry }) => {
+    const user = userEvent.setup();
+    const initial = fixture.request.getMockImplementation()!;
+    let changed = false;
+    fixture.request.mockImplementation(async (path, options) => {
+      if (path === preferencePath) {
+        const settings = { ...fixedSelection(changed ? null : ["old"]), revision: changed ? 2 : 1,
+          modelConfigRef: changed ? null : "model", thinkingMode: changed ? null : "high" };
+        settings.effective = { ...settings.effective, modelConfigRef: changed ? "managed" : "model",
+          thinkingMode: changed ? "low" : "high", allowModelSwitch: !changed || !lockModel,
+          allowSourceSwitch: !changed || !lockSources };
+        return settings;
+      }
+      if (path.startsWith("/api/models?")) return { models: [
+        { id: "model", providerId: "provider", modelName: "model", displayName: "Synthetic model", thinkingModes: ["high"] },
+        { id: "managed", providerId: "provider", modelName: "managed", displayName: "Managed", thinkingModes: ["low"] },
+      ] };
+      if (path.endsWith("/sources")) return { sources: ["old", "guide"].map(id => ({ id, name: id, status: "ready" })) };
+      if (path.endsWith("/messages")) {
+        if (retry && callsFor("/messages").length === 1) throw new ApiError("chat_policy_locked", 400);
+        return { ...receiptFor(options), agentRunId: "next-run", turnId: "next-turn" };
+      }
+      return initial(path, options);
+    });
+    fixture.activeRun = { agentRunId: "original-run", status: "running", streamCursor: "0" };
+    await mountConversation();
+    const draft = await queueDraft(user, "Follow up");
+    await user.type(draft, "Keep this draft");
+    changed = true;
+    if (!retry) await act(async () => { window.dispatchEvent(new Event("focus")); });
+    fixture.activeRun = null;
+    await sendCheckpoint("completed");
+    if (retry) {
+      const resume = await screen.findByRole("button", { name: "chatQueue.continue" });
+      expect(callsFor("/messages")).toHaveLength(1);
+      await user.click(resume);
+    }
+    await waitFor(() => expect(callsFor("/messages")).toHaveLength(retry ? 2 : 1));
+    const bodies = callsFor("/messages").map(([, options]) => JSON.parse(String(options?.body)));
+    const sent = bodies.at(-1);
+    expect(sent).toMatchObject({ operationId: bodies[0].operationId, text: "Follow up" });
+    if (lockModel) {
+      expect(sent).not.toHaveProperty("modelConfigRef");
+      expect(sent).not.toHaveProperty("thinkingMode");
+    } else expect(sent).toMatchObject({ modelConfigRef: "model", thinkingMode: "high" });
+    if (lockSources) {
+      expect(sent.useDefaultSources).toBe(true);
+      expect(sent).not.toHaveProperty("sourceIds");
+    } else expect(sent.sourceIds).toEqual(["old"]);
+    expect(screen.queryByRole("button", { name: "chatQueue.continue" })).toBeNull();
+    expect(draft.value).toBe("Keep this draft");
+  });
+
 test("copy and removal act only on the selected queued message", async () => {
   const user = userEvent.setup();
   fixture.activeRun = { agentRunId: "original-run", status: "running", streamCursor: "0" };
@@ -538,7 +814,8 @@ test("copy and removal act only on the selected queued message", async () => {
   for (const path of ["/cancel", "/messages", "/supplements"]) expect(callsFor(path)).toHaveLength(0);
 });
 
-test("preservation retries the same queued command without posting a supplement", async () => {
+test.each([false, true])("preservation retries the same queued command without a supplement (inherited %s)", async inherited => {
+  if (inherited) adjustableDefaults();
   const user = userEvent.setup();
   const initial = fixture.request.getMockImplementation()!;
   let attempts = 0;
@@ -550,12 +827,20 @@ test("preservation retries the same queued command without posting a supplement"
     return initial(path, options);
   });
   fixture.activeRun = { agentRunId: "original-run", status: "running", streamCursor: "0" };
-  await mountConversation();
+  if (inherited) {
+    await mountUnchangedConversation();
+    await screen.findByText("Guide");
+  } else await mountConversation();
   await queueDraft(user, "Keep the handoff intact");
   fixture.activeRun = null;
   await sendCheckpoint("completed");
   await waitFor(() => expect(callsFor("/messages")).toHaveLength(2), { timeout: 2500 });
   expect(callsFor("/messages")[0][1]?.body).toBe(callsFor("/messages")[1][1]?.body);
+  const body = JSON.parse(String(callsFor("/messages")[0][1]?.body));
+  if (inherited) {
+    expect(body.useDefaultSources).toBe(true);
+    for (const key of ["modelConfigRef", "thinkingMode", "sourceIds"]) expect(body).not.toHaveProperty(key);
+  } else expect(body.modelConfigRef).toBe("model");
   expect(callsFor("/supplements")).toHaveLength(0);
   expect(screen.getAllByText("Keep the handoff intact")).toHaveLength(1);
 });
@@ -1107,7 +1392,7 @@ test("a new Session submits the model and thinking mode chosen by its user", asy
     ] })
     : path.endsWith("/messages") ? Promise.resolve(receiptFor(options)) : initial(path, options));
   render(<MemoryRouter><AppPageContent workspaceDraft={false} location={{ search: "?new=1", state: null }} modelsVersion={0} onSessionAccepted={() => {}} /></MemoryRouter>);
-  const modelPicker = screen.getByRole("button", { name: "appRoute.aiModel" });
+  const modelPicker = await screen.findByRole("button", { name: "appRoute.aiModel" });
   await waitFor(() => expect(modelPicker.textContent).toContain("appRoute.selectModel"));
   expect((modelPicker as HTMLButtonElement).disabled).toBe(false);
   await user.click(modelPicker);

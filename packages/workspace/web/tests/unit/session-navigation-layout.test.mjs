@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { chatPreferencesFixture } from "../fixtures/chatPreferences.mjs";
 import { button, deferred, environment, nodes, renderer, subjectLoader } from "./componentHarness.mjs";
 
 // Public callbacks and rendered navigation, using synthetic facts only. This
@@ -34,6 +35,7 @@ test("ordinary Session rows retain running, unread and pin indicators and all me
   const calls = [];
   const env = environment({ location: { search: "?new=1", state: { sidebarTab: "chat" } }, request: async (path, options = {}) => {
     calls.push([path, options]);
+    if (path.endsWith("/chat-preferences")) return { json: async () => chatPreferencesFixture()() };
     const data = path === "/api/models?workspaceId=workspace" ? { models: [] } : path.includes("session-projects") ? { projects: [] }
       : options.method === "PATCH" ? { session: { ...item, ...JSON.parse(options.body), isManuallyUnread:JSON.parse(options.body).isUnread??item.isManuallyUnread, attentionRevision:"1" } } : { sessions: [item] };
     return { ...data, json: async () => data };
@@ -80,6 +82,7 @@ test("the Session sidebar refreshes background work without changing the open dr
   let records = [{ ...session, hasActiveAgentRun: true }];
   const env = environment({ presentation:options=>{subscription=options;return new Promise(resolve=>options.signal.addEventListener("abort",resolve,{once:true}));}, location: { search: "?new=1", state: null }, request: async path => {
     calls.push(path);
+    if (path.endsWith("/chat-preferences")) return { json: async () => chatPreferencesFixture()() };
     const data = path === "/api/models?workspaceId=workspace" ? { models: [] } : path.includes("session-projects") ? { projects: [] } : { sessions: records };
     return { json: async () => data };
   } });

@@ -65,7 +65,7 @@ function Session() {
       <TranscriptBlockList key={target ?? "live"} store={store} sessionId="synthetic-recovery" loadingHistory={false} loadingOlderHistory={false}
         searchTarget={target ? { blockId: target, query: "中文历史正文", onReturnLatest: () => setTarget(null) } : undefined}
         onLoadOlderHistory={async () => { throw new Error("Recovery fixture already loaded its bounded older range"); }} />
-      <WorkspaceComposer fileInputRef={input} isHome={false} onSubmit={event => event.preventDefault()}
+      <WorkspaceComposer allowModelSwitch allowSourceSwitch resourcesReady fileInputRef={input} isHome={false} onSubmit={event => event.preventDefault()}
         pendingAttachments={[]} pendingUploadFiles={[]} selectedSourceIds={[]} composerSources={{ items: new Map(), refresh: noop }} onSourceIdsChange={noop} draft={text} onDraftChange={setText} enterStartsNewLine={false}
         workspaceName="Synthetic workspace" workspaceAvailable sending={false} loadingHistory={false} hasActiveAgentRun={false}
         uploadingAttachment={false} onUploadAttachment={noop} sessionId={null} currentModel={null} thinkingMode=""

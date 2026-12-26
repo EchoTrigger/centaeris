@@ -1,4 +1,7 @@
 import http from "node:http";
+import { chatPreferencesFixture } from "./fixtures/chatPreferences.mjs";
+
+const preferences = chatPreferencesFixture();
 
 const plugins = [
   { name: "banana", displayName: "Banana Extension", shortDescription: "Synthetic extension fixture.", capabilities: ["Synthetic capability"], version: "1.0.0", packageDigest: `sha256:${"a".repeat(64)}`, enabled: true, skills: [{ path: "skills/banana/SKILL.md", digest: `sha256:${"b".repeat(64)}` }], cli: [{ path: "bin/banana", digest: `sha256:${"c".repeat(64)}` }], mcpServers: [{ id: "banana-source", transport: { type: "streamableHttp", endpoint: "https://banana.invalid/mcp" }, auth: { type: "bearer", credentialRef: "banana-token", credentialConfigured: true }, tools: [] }], hooks: [] },
@@ -59,6 +62,8 @@ const server = http.createServer(async (request, response) => {
     response.write(`data: ${JSON.stringify({schema:"workspace.presentation.v1", kind:"navigation", workspaceId:"ws_1", sessionId:null, snapshotId:"preview", offset:0, hasMore:false, sessions:[]})}\n\n`);
     return;
   }
+  if (url.pathname.endsWith("/chat-preferences")) return json(response, 200,
+    preferences(request.method === "PATCH" ? { method: "PATCH", body: JSON.stringify(await readJson(request)) } : undefined));
   if (url.pathname === "/api/models") return json(response, 200, { models: [{ id: "model_1", displayName: "Preview Model", providerId: "preview", providerDisplayName: "预览", modelName: "preview-model" }] });
   if (url.pathname === "/api/workspaces/ws_1/session-projects") return json(response, 200, { projects: [] });
   if (url.pathname === "/api/workspaces/ws_1/sessions") return json(response, 200, { sessions: [] });

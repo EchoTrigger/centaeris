@@ -1382,18 +1382,27 @@ def _canonical_waterline(value: str) -> bool:
     )
 
 
-def _accept_session_message(request, workspace, session, payload, prompt, attachment_refs,
-                            execution_profile, digest, *, grant=None, initial_title=None,
-                            shared_source_ids: tuple[str, ...] = ()):
-    """Accept a message in the caller's transaction after authority/session locks."""
+def _message_selection(request, workspace, payload, grant):
     try:
-        model, thinking_mode, default_sources = session_selection(
+        model, mode, sources = session_selection(
             workspace.id, payload.model_config_ref, payload.thinking_mode, user_id=request.user.pk,
+            source_ids=payload.source_ids if "source_ids" in payload.model_fields_set else None,
+            use_default_sources=payload.use_default_sources, allow_sole_model=grant is None,
         )
     except SessionModelSettingsError as error:
         raise AgentSessionCreationError(400, str(error)) from error
-    if payload.use_default_sources:
-        shared_source_ids = default_sources
+    if grant is not None and (sources or payload.use_default_sources):
+        raise AgentSessionCreationError(403, "shared_source_scope_forbidden")
+    return model, mode, sources
+
+
+def _accept_session_message(request, membership, session, payload, prompt, attachment_refs,
+                            execution_profile, digest, *, grant=None, initial_title=None):
+    """Accept a message in the caller's transaction after authority/session locks."""
+    workspace = membership.workspace
+    model, thinking_mode, shared_source_ids = _message_selection(request, workspace, payload, grant)
+    if not can_select_shared_sources(membership, shared_source_ids):
+        raise AgentSessionCreationError(404, "source_not_found")
     agent_run = AgentRun.objects.create(
         workspace=workspace,
         session=session,
@@ -1517,6 +1526,7 @@ def create_session_message(
     ):
         return Status(400, {"error": "invalid_attachment_refs"})
     try:
+        explicit_empty_sources = "source_ids" in payload.model_fields_set and not payload.source_ids
         digest = request_digest(payload, session_id=session_id, uploads=uploads)
         with transaction.atomic():
             membership = shared_submission_membership_for(request.user, workspace_id)
@@ -1527,8 +1537,10 @@ def create_session_message(
                 additional_scopes=(["sessions:create"] if session_id == "new" else [])
                     + (["attachments:write"] if uploads else []), lock=True, require_active=False)
             lock_operation_identity(request.user, workspace_id, "submitMessage", payload.operation_id)
-            receipt = replay_operation(request.user, workspace_id, "submitMessage", payload.operation_id, digest,
-                                       app_delegation=grant)
+            receipt = replay_operation(
+                request.user, workspace_id, "submitMessage", payload.operation_id, digest, app_delegation=grant,
+                explicit_empty_sources=explicit_empty_sources,
+            )
             if receipt is not None:
                 return Status(202, serialize_operation(receipt))
             if grant is not None:
@@ -1559,11 +1571,9 @@ def create_session_message(
         if selected_session.purgeRequestedAt is not None:
             return Status(409, {"error": "session_delete_pending"})
     try:
-        selected_session_model(
-            workspace.id, payload.model_config_ref, payload.thinking_mode, user_id=request.user.pk,
-        )
-    except SessionModelSettingsError as error:
-        return Status(400, {"error": str(error)})
+        _message_selection(request, workspace, payload, grant)
+    except AgentSessionCreationError as error:
+        return Status(error.status, {"error": error.code})
     try:
         execution_profile = request_execution_profile()
     except RuntimeError:
@@ -1586,8 +1596,10 @@ def create_session_message(
                 additional_scopes=(["sessions:create"] if session_id == "new" else [])
                     + (["attachments:write"] if uploads else []), lock=True, require_active=False)
             lock_operation_identity(request.user, workspace_id, "submitMessage", payload.operation_id)
-            receipt = replay_operation(request.user, workspace_id, "submitMessage", payload.operation_id, digest,
-                                       app_delegation=grant)
+            receipt = replay_operation(
+                request.user, workspace_id, "submitMessage", payload.operation_id, digest, app_delegation=grant,
+                explicit_empty_sources=explicit_empty_sources,
+            )
             if receipt is not None:
                 raise AcceptedOperationReplay(receipt)
             if grant is not None:
@@ -1657,16 +1669,9 @@ def create_session_message(
                 )
                 if linked_attachment_refs != set(attachment_refs):
                     return Status(403, {"error": "attachment_not_accessible"})
-            shared_source_ids = tuple(payload.source_ids)
-            if grant is not None and (shared_source_ids or payload.use_default_sources):
-                raise AgentSessionCreationError(403, "shared_source_scope_forbidden")
-            # Source, grant and group writers take Workspace UPDATE. The
-            # submission's Workspace SHARE pin keeps this check valid through commit.
-            if not can_select_shared_sources(membership, shared_source_ids):
-                raise AgentSessionCreationError(404, "source_not_found")
             agent_run, receipt = _accept_session_message(
-                request, workspace, session, payload, prompt, attachment_refs,
-                execution_profile, digest, grant=grant, shared_source_ids=shared_source_ids,
+                request, membership, session, payload, prompt, attachment_refs,
+                execution_profile, digest, grant=grant,
             )
     except AcceptedOperationReplay as replay:
         _delete_stored_upload_batch(stored)

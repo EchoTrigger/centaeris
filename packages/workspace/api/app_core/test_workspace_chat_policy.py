@@ -26,7 +26,7 @@ from .testing import release_simulated_run
 
 EMPTY = {
     "revision": 0, "priority": 0, "modelConfigRef": None,
-    "allowModelSwitch": None, "thinkingMode": None, "sourceIds": None,
+    "allowModelSwitch": None, "allowSourceSwitch": None, "thinkingMode": None, "sourceIds": None,
 }
 JSON = "application/json"
 
@@ -232,7 +232,8 @@ class WorkspaceChatPolicyTests(PolicyFixture, TestCase):
         self.save(self.everyone, modelConfigRef=self.a.pk, thinkingMode="high", sourceIds=[shared.pk])
         team = self.save(self.team, priority=5, modelConfigRef=self.b.pk, sourceIds=[source.pk])
         self.assertEqual(team["effective"], {
-            "modelConfigRef": self.b.pk, "thinkingMode": "high", "allowModelSwitch": True, "sourceIds": [source.pk],
+            "modelConfigRef": self.b.pk, "thinkingMode": "high", "allowModelSwitch": True,
+            "allowSourceSwitch": True, "sourceIds": [source.pk],
         })
         draft = EMPTY | {"priority": 5, "modelConfigRef": self.a.pk, "sourceIds": []}
         path = self.path(self.review)
@@ -283,7 +284,8 @@ class WorkspaceChatPolicyTests(PolicyFixture, TestCase):
             self.assertEqual(conflict["issues"][0]["code"], "lock_conflict")
         inherited = self.save(self.team, sourceIds=[], allowModelSwitch=False)
         self.assertEqual(inherited["effective"], {
-            "modelConfigRef": self.a.pk, "allowModelSwitch": False, "thinkingMode": "high", "sourceIds": [],
+            "modelConfigRef": self.a.pk, "allowModelSwitch": False, "allowSourceSwitch": True,
+            "thinkingMode": "high", "sourceIds": [],
         })
         self.assertEqual(self.client.get(self.effective).json(), inherited["effective"])
         self.save(self.everyone, revision=1, modelConfigRef=self.a.pk, thinkingMode="high")
@@ -311,6 +313,31 @@ class WorkspaceChatPolicyTests(PolicyFixture, TestCase):
 
 class WorkspaceChatSubmissionTests(PolicyFixture, TransactionTestCase):
     serialized_rollback = True
+
+    def test_adjustable_inheritance_follows_current_policy_but_replay_and_explicit_choices_do_not(self):
+        first_source, second_source = self.source(self.team), self.source(self.everyone)
+        self.save(self.team, modelConfigRef=self.a.pk, thinkingMode="high", sourceIds=[first_source.pk])
+        first = self.submit("first", useDefaultSources=True)
+        self.assertEqual(first.status_code, 202, first.content)
+        run = AgentRun.objects.get(pk=first.json()["agentRunId"])
+        self.assertEqual((run.modelConfig_id, run.thinkingMode), (self.a.pk, "high"))
+        self.save(self.team, revision=1, modelConfigRef=self.b.pk, thinkingMode="low", sourceIds=[second_source.pk])
+        self.assertEqual(self.submit("first", useDefaultSources=True).json(), first.json())
+        run.refresh_from_db()
+        self.assertEqual((run.modelConfig_id, run.thinkingMode), (self.a.pk, "high"))
+        release_simulated_run(self, run)
+        url = f"{self.create_url}/{run.session_id}/messages"
+        second = self.submit("second", url=url, useDefaultSources=True)
+        self.assertEqual(second.status_code, 202, second.content)
+        next_run = AgentRun.objects.get(pk=second.json()["agentRunId"])
+        self.assertEqual((next_run.modelConfig_id, next_run.thinkingMode), (self.b.pk, "low"))
+        self.assertEqual(list(shared_source_ids_for_run(next_run)), [second_source.pk])
+        release_simulated_run(self, next_run)
+        third = self.submit("third", url=url, modelConfigRef=self.a.pk, thinkingMode="high", sourceIds=[first_source.pk])
+        self.assertEqual(third.status_code, 202, third.content)
+        explicit = AgentRun.objects.get(pk=third.json()["agentRunId"])
+        self.assertEqual((explicit.modelConfig_id, explicit.thinkingMode), (self.a.pk, "high"))
+        self.assertEqual(list(shared_source_ids_for_run(explicit)), [first_source.pk])
 
     def test_locks_rechecked_at_acceptance_and_each_turn_without_rebinding_retries(self):
         self.save(self.team, modelConfigRef=self.a.pk, allowModelSwitch=False, thinkingMode="high")
@@ -452,6 +479,82 @@ class WorkspaceChatSubmissionTests(PolicyFixture, TransactionTestCase):
                 HTTP_AUTHORIZATION=f"Bearer {token}", HTTP_IDEMPOTENCY_KEY=f"{int(time.time())}.{uuid.uuid4()}")
         self.assertEqual((response.status_code, response.json()), (400, {"error": "chat_policy_locked"}))
         self.assertFalse(Session.objects.exists())
+
+
+    def test_locked_sources_are_bound_on_every_turn_and_explicit_overrides_are_rejected(self):
+        first, second = self.source(self.team), self.source(self.everyone)
+        ids = sorted([first.pk, second.pk])
+        self.save(self.team, modelConfigRef=self.a.pk, allowSourceSwitch=False, sourceIds=ids)
+        for selected in ([], [first.pk], ids):
+            result = self.submit("override", sourceIds=selected)
+            self.assertEqual((result.status_code, result.json()), (400, {"error": "chat_policy_locked"}))
+        self.profile.assert_not_called()
+        accepted = self.submit("legacy")
+        self.assertEqual(accepted.status_code, 202)
+        run = AgentRun.objects.get(pk=accepted.json()["agentRunId"])
+        self.assertEqual(shared_source_ids_for_run(run), tuple(ids))
+        self.assertEqual(self.submit("legacy").json(), accepted.json())
+        conflict = self.submit("legacy", sourceIds=[])
+        self.assertEqual((conflict.status_code, conflict.json()), (409, {"error": "operation_conflict"}))
+        self.assertEqual(self.schedule.call_count, 1)
+        release_simulated_run(self, run)
+        url = f"{self.create_url}/{run.session_id}/messages"
+        self.assertEqual(self.submit("bypass", url=url, sourceIds=[]).status_code, 400)
+        self.save(self.team, revision=1, modelConfigRef=self.a.pk, allowSourceSwitch=False, sourceIds=[first.pk])
+        continued = self.submit("followup", url=url, modelConfigRef=self.b.pk, useDefaultSources=True)
+        self.assertEqual(continued.status_code, 202)
+        current = AgentRun.objects.get(pk=continued.json()["agentRunId"])
+        self.assertEqual(shared_source_ids_for_run(current), (first.pk,))
+        self.assertEqual(shared_source_ids_for_run(run), tuple(ids))
+
+    def test_revoked_locked_source_blocks_model_override_and_stale_clients(self):
+        keep, lost = self.source(self.team), self.source(self.everyone)
+        self.save(self.team, modelConfigRef=self.a.pk, allowSourceSwitch=False, sourceIds=[keep.pk, lost.pk])
+
+        def revoke():
+            SourceGrant.objects.filter(source=lost).delete()
+            return PROFILE
+
+        self.profile.side_effect = revoke
+        refused = self.submit("late-revocation", useDefaultSources=True)
+        self.assertEqual((refused.status_code, refused.json()), (400, {"error": "chat_policy_unavailable"}))
+        for path in (self.effective, self.base + "/chat-preferences"):
+            self.assertEqual(self.client.get(path).status_code, 409)
+        self.assertEqual(self.submit("explicit", modelConfigRef=self.b.pk).status_code, 400)
+        self.assertFalse(Session.objects.exists())
+        self.schedule.assert_not_called()
+
+    def test_multipart_lock_cannot_be_bypassed_and_accepts_attachments(self):
+        item = self.source(self.team)
+        self.save(self.team, modelConfigRef=self.a.pk, allowSourceSwitch=False, sourceIds=[item.pk])
+
+        def send(**values):
+            return self.client.post(self.submit_url, {
+                "operationId": "with-file", "text": "Read", **values,
+                "files": SimpleUploadedFile("note.txt", b"note", content_type="text/plain"),
+            })
+
+        self.assertEqual(send(sourceIds=[item.pk]).status_code, 400)
+        self.assertEqual(send().status_code, 202)
+        run = AgentRun.objects.get()
+        self.assertEqual(shared_source_ids_for_run(run), (item.pk,))
+        self.assertEqual(run.session.assetLinks.count(), 1)
+
+    def test_issue_and_api_access_do_not_bypass_or_silently_expand_locked_sources(self):
+        _, token = create_credential(self.admin, self.workspace.pk, self.a.pk, name="client")
+        item = self.source(self.everyone)
+        self.save(self.everyone, modelConfigRef=self.a.pk, allowSourceSwitch=False, sourceIds=[item.pk])
+        with patch("app_core.agent_run_api_runs.request_execution_profile", return_value=PROFILE):
+            response = Client().post("/api/v1/agent/execute", {"prompt": "Run"}, content_type=JSON,
+                HTTP_AUTHORIZATION=f"Bearer {token}", HTTP_IDEMPOTENCY_KEY=f"{int(time.time())}.{uuid.uuid4()}")
+        self.assertEqual((response.status_code, response.json()), (403, {"error": "shared_source_scope_forbidden"}))
+        self.assertFalse(Session.objects.exists())
+        issue = Issue.objects.create(workspace=self.workspace, creator=self.user, title="Issue", description="Brief")
+        result = self.client.post(f"{self.base}/issues/{issue.pk}/executions", {
+            "operationId": "issue", "version": 1, "modelConfigRef": self.a.pk,
+        }, content_type=JSON)
+        self.assertEqual(result.status_code, 202, result.content)
+        self.assertEqual(shared_source_ids_for_run(AgentRun.objects.get()), (item.pk,))
 
 
 class WorkspaceChatPolicyMigrationTests(TransactionTestCase):

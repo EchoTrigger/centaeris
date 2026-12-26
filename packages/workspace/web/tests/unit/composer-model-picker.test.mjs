@@ -15,7 +15,8 @@ const load = createJsxSubjectLoader(new Map([
 const { WorkspaceComposer } = await import(await load(fileURLToPath(new URL("../../src/chat/WorkspaceComposer.jsx", import.meta.url))));
 const model = { id: "model-exact", displayName: "Chosen model", thinkingModes: ["low", "high"] };
 function subject(overrides = {}) {
-  return WorkspaceComposer.type({ pendingAttachments: [], pendingUploadFiles: [], selectedSourceIds: [], composerSources: {}, draft: "Retained draft", modelGroups: [{ provider: "provider", label: "Provider", models: [model] }], modelId: model.id, currentModel: model, thinkingMode: "high", fileInputRef: { current: null }, ...overrides });
+  return WorkspaceComposer.type({ allowModelSwitch: true, allowSourceSwitch: true, resourcesReady: true,
+    pendingAttachments: [], pendingUploadFiles: [], selectedSourceIds: [], composerSources: {}, draft: "Retained draft", modelGroups: [{ provider: "provider", label: "Provider", models: [model] }], modelId: model.id, currentModel: model, thinkingMode: "high", fileInputRef: { current: null }, ...overrides });
 }
 const control = (tree, kind) => elements(tree, node => node.type === `${kind}-picker`)[0];
 
@@ -27,6 +28,16 @@ test("the combined model picker is controlled and never chooses during render", 
   assert.equal(control(tree, "model").props.model, model);
   assert.equal(control(tree, "model").props.thinkingMode, "high");
   assert.equal(elements(tree, node => node.type === "textarea")[0].props.value, "Retained draft");
+});
+
+test("locked or loading controls keep a draft editable and do not expose a model", () => {
+  for (const resourcesReady of [true, false]) {
+    const tree = subject({ allowModelSwitch: false, allowSourceSwitch: false, resourcesReady });
+    assert.equal(control(tree, "model"), undefined);
+    assert.equal(Boolean(elements(tree, node => node.type === "textarea")[0].props.disabled), false);
+    const send = elements(tree, node => node.props["aria-label"] === "appRoute.send")[0];
+    assert.equal(Boolean(send.props.disabled), !resourcesReady);
+  }
 });
 
 test("ordinary Session model and effort choices retain separate callbacks", () => {

@@ -690,12 +690,26 @@ class ModelAccessEvent(models.Model):
         ]
 
 
+class WorkspaceChatPreference(models.Model):
+    membership = models.OneToOneField(WorkspaceMembership, on_delete=models.CASCADE, primary_key=True)
+    revision = models.PositiveBigIntegerField()
+    model_family_id = models.CharField(max_length=64, null=True)
+    thinking_mode = models.CharField(max_length=64, null=True)
+    source_ids = models.JSONField(null=True)
+
+    class Meta:
+        constraints = [
+            models.CheckConstraint(condition=models.Q(revision__gt=0), name="chat_preference_revision_positive"),
+        ]
+
+
 class WorkspaceChatPolicy(models.Model):
     group = models.OneToOneField(WorkspaceGroup, on_delete=models.CASCADE, primary_key=True)
     revision = models.PositiveBigIntegerField()
     priority = models.PositiveIntegerField(default=0)
     model_config = models.ForeignKey("ModelConfig", null=True, on_delete=models.PROTECT)
     allow_model_switch = models.BooleanField(null=True)
+    allow_source_switch = models.BooleanField(null=True)
     thinking_mode = models.CharField(max_length=64, null=True)
     source_ids = models.JSONField(null=True)
 

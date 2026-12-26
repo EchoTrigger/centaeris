@@ -10,6 +10,7 @@ from app_core.assets import MAX_DIRECT_INPUT_BYTES, safe_filename
 from app_core.app_delegations import require_delegated_session
 from app_core.model_access import run_model_allowed
 from app_core.models import AgentRun, HostedOperationReceipt, Session
+from app_core.shared_source_scope import shared_source_ids_for_run
 
 
 OPERATION_ID_PATTERN = r"^[A-Za-z0-9_.:-]{1,128}$"
@@ -76,7 +77,8 @@ def lock_operation_identity(user, workspace_id, command, operation_id):
         cursor.execute("SELECT pg_advisory_xact_lock(%s)", [key])
 
 
-def replay_operation(user, workspace_id, command, operation_id, digest=None, *, app_delegation=None):
+def replay_operation(user, workspace_id, command, operation_id, digest=None, *, app_delegation=None,
+                     explicit_empty_sources=False):
     """Caller pins Workspace authorization and serializes identity; authorize before digest comparison."""
     receipt = HostedOperationReceipt.objects.filter(
         user=user, workspace_id=workspace_id, command=command, operationId=operation_id,
@@ -101,6 +103,10 @@ def replay_operation(user, workspace_id, command, operation_id, digest=None, *, 
             raise HostedOperationError(410, "operation_resource_unavailable")
         if not run_model_allowed(run, receipt=True):
             raise HostedOperationError(404, "operation_not_found")
+        # Omission and [] share the historical digest only for an empty scope.
+        # A locked selection can supply Sources when the caller omits the field.
+        if explicit_empty_sources and shared_source_ids_for_run(run):
+            raise HostedOperationError(409, "operation_conflict")
     if digest is not None and receipt.requestDigest != digest:
         raise HostedOperationError(409, "operation_conflict")
     return receipt

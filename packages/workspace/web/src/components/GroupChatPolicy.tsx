@@ -10,6 +10,7 @@ type Policy = {
   modelConfigRef: string | null;
   thinkingMode: string | null;
   allowModelSwitch: boolean | null;
+  allowSourceSwitch: boolean | null;
   sourceIds: string[] | null;
 };
 type Issue = { code: string; groupIds: string[] };
@@ -35,13 +36,16 @@ type Props = {
 
 function sameSettings(a: Policy, b: Policy) {
   return a.priority === b.priority && a.modelConfigRef === b.modelConfigRef &&
-    a.allowModelSwitch === b.allowModelSwitch && a.thinkingMode === b.thinkingMode &&
+    a.allowModelSwitch === b.allowModelSwitch && a.allowSourceSwitch === b.allowSourceSwitch &&
+    a.thinkingMode === b.thinkingMode &&
     (a.sourceIds === b.sourceIds || (a.sourceIds?.length === b.sourceIds?.length &&
       a.sourceIds?.every(id => b.sourceIds?.includes(id))));
 }
 
 function checkResult(result: Settings) {
   if (!Number.isSafeInteger(result?.policy?.revision) || !result.effective ||
+      (result.policy.allowSourceSwitch !== null && typeof result.policy.allowSourceSwitch !== "boolean") ||
+      typeof result.effective.allowSourceSwitch !== "boolean" ||
       !Array.isArray(result.models) || !Array.isArray(result.sources) || !Array.isArray(result.issues)) {
     throw new Error("chat_policy_response_invalid");
   }
@@ -72,6 +76,8 @@ function Preview({ data }: { data: Settings }) {
     {effective.thinkingMode && <><dt>{t("chatPolicy.effort")}</dt><dd>{effective.thinkingMode}</dd></>}
     <dt>{t("chatPolicy.switch")}</dt>
     <dd>{effective.allowModelSwitch ? t("chatPolicy.allow") : t("chatPolicy.lock")}</dd>
+    <dt>{t("chatPolicy.sourceSwitch")}</dt>
+    <dd>{effective.allowSourceSwitch ? t("chatPolicy.allow") : t("chatPolicy.lock")}</dd>
     <dt>{t("chatPolicy.sources")}</dt>
     <dd>{names?.length ? names.join(" / ") : t("chatPolicy.none")}</dd>
   </dl>;
@@ -137,6 +143,24 @@ export function GroupChatPolicy({ workspaceId, group, groups, members, draft, on
     setPreview(null);
   }
 
+  function switchControl(key: "allowModelSwitch" | "allowSourceSwitch", label: string) {
+    return <label className="modelSettingRow">
+      <span>{label}</span>
+      <select value={String(value[key] ?? (custom ? "" : true))} onChange={event => {
+        const allow = event.target.value === "" ? null : event.target.value === "true";
+        if (!custom && key === "allowSourceSwitch" && allow === false && value.sourceIds === null) {
+          edit({ allowSourceSwitch: false, sourceIds: [] });
+        } else {
+          edit({ [key]: allow });
+        }
+      }}>
+        {custom && <option value="">{inherited}</option>}
+        <option value="true">{t("chatPolicy.allow")}</option>
+        <option value="false">{t("chatPolicy.lock")}</option>
+      </select>
+    </label>;
+  }
+
   async function submit(save: boolean, membershipId = memberId) {
     if (pending.current || stale) return;
     const controller = new AbortController();
@@ -198,15 +222,8 @@ export function GroupChatPolicy({ workspaceId, group, groups, members, draft, on
             {currentModel?.thinkingModes.map(mode => <option key={mode} value={mode}>{mode}</option>)}
           </select>
         </label>}
-        <label className="modelSettingRow">
-          <span>{t("chatPolicy.switch")}</span>
-          <select value={String(value.allowModelSwitch ?? (custom ? "" : true))} onChange={event =>
-            edit({ allowModelSwitch: event.target.value === "" ? null : event.target.value === "true" })}>
-            {custom && <option value="">{inherited}</option>}
-            <option value="true">{t("chatPolicy.allow")}</option>
-            <option value="false">{t("chatPolicy.lock")}</option>
-          </select>
-        </label>
+        {switchControl("allowModelSwitch", t("chatPolicy.switch"))}
+        {switchControl("allowSourceSwitch", t("chatPolicy.sourceSwitch"))}
         {custom && <label className="modelSettingRow">
           <span>{t("chatPolicy.priority")}</span>
           <input type="number" min={0} max={2147483647} required value={value.priority}
