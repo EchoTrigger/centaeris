@@ -53,7 +53,7 @@ JOIN public.app_core_modelprovider AS provider
 JOIN public.auth_user AS current_user_row ON current_user_row.id = member.user_id AND current_user_row.is_active
 JOIN public.app_core_workspacemodelaccess AS access
   ON access.workspace_id = workspace.id AND access.family_id = model."familyId"
- AND NOT access.requires_review AND model.enabled AND model."isCurrent"
+ AND model.enabled AND model."isCurrent"
  AND (
      access.chat_all_members OR EXISTS (
          SELECT 1

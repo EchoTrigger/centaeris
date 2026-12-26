@@ -109,7 +109,7 @@ def order_window(window, query, resume, refresh, workspace_id):
 
 def _score(pool, query, refresh, digest, workspace_id):
     started_at = time.monotonic()
-    active = WorkspaceMaterialRanking.objects.filter(workspace_id=workspace_id, enabled=True, requires_review=False)
+    active = WorkspaceMaterialRanking.objects.filter(workspace_id=workspace_id, enabled=True)
     binding = active.defer("encryptedSecret").first()
     if binding is None:
         raise KnowledgeError("material_search_refresh_required")

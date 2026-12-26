@@ -53,26 +53,29 @@ class WorkspaceModelAccessMigrationTests(TransactionTestCase):
                 (first.pk, live.familyId), (first.pk, archived.familyId),
             ])
             self.assertEqual(policies.filter(
-                revision=1, requires_review=False, chat_all_members=True, title_all_members=True,
+                revision=1, chat_all_members=True, title_all_members=True,
             ).count(), 2)
             known = rankings.get(workspace_id=first.pk)
             self.assertTrue(known.enabled and known.all_members)
-            self.assertFalse(known.requires_review)
             self.assertEqual(known.revision, 3)
             self.assertEqual(known.endpoint, "https://api.typesafe.ai/v1/systemone")
             self.assertEqual(known.encryptedSecret, "opaque")
             unknown = rankings.get(workspace_id=second.pk)
-            self.assertTrue(unknown.requires_review)
+            self.assertTrue(unknown.all_members)
             self.assertEqual(unknown.endpoint, "")
             self.assertEqual(events.filter(action="migrated", actor_id=None).count(), 4)
-            self.assertNotIn("opaque", str(list(events.values("audience"))))
+            everyone = {"allMembers": True, "groupIds": []}
+            for event in events.all():
+                expected = ({"ranking": everyone} if event.resource_type == "materialRanking"
+                            else {"chat": everyone, "title": everyone})
+                self.assertEqual(event.audience, expected)
 
             policies.filter(family_id=live.familyId).update(chat_all_members=False, revision=2)
-            rankings.filter(pk=known.pk).update(all_members=False, requires_review=True, revision=4)
+            rankings.filter(pk=known.pk).update(all_members=False, revision=4)
             migration = import_module("app_core.migrations.0089_workspace_model_access")
             migration.preserve_workspace_audiences(state, SimpleNamespace(connection=database))
             self.assertEqual(events.count(), 4)
             self.assertFalse(policies.get(family_id=live.familyId, revision=2).chat_all_members)
             known = rankings.get(pk=known.pk, revision=4)
             self.assertFalse(known.all_members)
-            self.assertTrue(known.requires_review)
+            self.assertEqual(known.endpoint, "https://api.typesafe.ai/v1/systemone")

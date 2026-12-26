@@ -36,7 +36,7 @@ def authorized_models(workspace_id, user_id, *, purpose="chat", membership_ref=N
     members = _members(workspace_id, user_id, membership_ref)
     groups = _groups(workspace_id, members)
     access = WorkspaceModelAccess.objects.filter(
-        workspace_id=workspace_id, family_id=OuterRef("familyId"), requires_review=False,
+        workspace_id=workspace_id, family_id=OuterRef("familyId"),
     )
     if purpose == "chat":
         access = access.filter(Q(chat_all_members=True) | Q(chat_groups__in=groups))
@@ -78,5 +78,5 @@ def authorized_rankings(run):
     members = _members(run.workspace_id, run.user_id, run.membership_ref)
     return WorkspaceMaterialRanking.objects.filter(
         Exists(members), Q(all_members=True) | Q(groups__in=_groups(run.workspace_id, members)),
-        workspace_id=run.workspace_id, enabled=True, requires_review=False,
+        workspace_id=run.workspace_id, enabled=True,
     ).distinct()

@@ -179,6 +179,17 @@ class NativeModelGrantAuthorityTests(NativeGrantFixture):
             cursor.execute("UPDATE runtime.runtime_jobs SET lease_purpose='control' WHERE job_kind='agent_run.lifecycle'")
         self.assertIsNone(stamp(child["subagentJobId"], child["subagentLeaseOwner"]))
 
+    def test_final_dispatch_rejects_database_mismatch_with_signed_chat_model(self):
+        issued = self.grant_request()
+        values = [issued[key] for key in internal_model.NATIVE_MODEL_GRANT_FIELDS]
+        other = ModelConfig.objects.create(provider=self.provider, modelName="other")
+        with connection.cursor() as cursor:
+            cursor.execute(internal_model.NATIVE_MODEL_AUTHORITY_SQL, [*values, None, None])
+            self.assertIsNotNone(cursor.fetchone())
+            AgentRun.objects.filter(pk=self.run.pk).update(modelConfig=other)
+            cursor.execute(internal_model.NATIVE_MODEL_AUTHORITY_SQL, [*values, None, None])
+            self.assertIsNone(cursor.fetchone())
+
     def test_chat_grant_survives_title_only_or_unchanged_access_but_not_revocation(self):
         editor = get_user_model().objects.create_user(username="model-editor")
         WorkspaceMembership.objects.create(workspace=self.workspace, user=editor, role="admin")
@@ -220,9 +231,22 @@ class NativeModelGrantAuthorityTests(NativeGrantFixture):
             seal.assert_not_called()
         group.members.add(self.run.membership_ref)
         self.assertEqual(self.grant(**child).status_code, 200)
-        WorkspaceModelAccess.objects.filter(pk=policy.pk).update(requires_review=True)
-        self.assertEqual(self.grant(**child).status_code, 409)
-        self.assertEqual(self.grant().status_code, 409)
+        WorkspaceMembership.objects.filter(pk=self.run.membership_ref).update(role="admin")
+        self.client.force_login(self.user)
+        result = self.client.patch(
+            f"/api/workspaces/{self.workspace.pk}/model-providers/{self.provider.pk}",
+            {"apiBase": "https://new.invalid/v1", "secret": "new-origin-secret"}, content_type="application/json",
+        )
+        self.assertEqual(result.status_code, 200, result.content)
+        new = ModelConfig.objects.get(provider=self.provider, isCurrent=True)
+        self.assertNotEqual(new.pk, self.model.pk)
+        self.assertEqual(new.familyId, self.model.familyId)
+        self.run.refresh_from_db()
+        self.assertEqual(self.run.modelConfig_id, self.model.pk)
+        with patch.object(internal_model, "_seal_native_model_grant") as seal:
+            self.assertEqual(self.grant(**child).status_code, 409)
+            self.assertEqual(self.grant().status_code, 409)
+            seal.assert_not_called()
 
     def test_rotation_changes_bound_bearer_and_authority_witness(self):
         response = self.grant()

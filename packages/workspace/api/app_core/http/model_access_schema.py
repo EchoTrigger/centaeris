@@ -22,7 +22,3 @@ class InitialModelAccess(StrictSchema):
 
 class ChangeModelAccess(InitialModelAccess):
     revision: int = Field(ge=1)
-
-
-class ModelAccessResponse(ChangeModelAccess):
-    requires_review: bool

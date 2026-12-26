@@ -231,7 +231,7 @@ class SessionTitleTests(TestCase):
         self.assertFalse(SessionTitleJob.objects.exists())
         policy.update(title_all_members=True)
         job = self.job()
-        for changes in ({"title_all_members": False}, {"chat_all_members": False}, {"requires_review": True}):
+        for changes in ({"title_all_members": False}, {"chat_all_members": False}):
             policy.update(**({"title_all_members": True, "chat_all_members": True} | changes))
             SessionTitleJob.objects.filter(pk=job.pk).update(status="pending")
             with patch("app_core.session_titles.generate_title") as send:
@@ -239,6 +239,25 @@ class SessionTitleTests(TestCase):
                 send.assert_not_called()
             job.refresh_from_db()
             self.assertEqual(job.status, "skipped")
+
+    def test_queued_title_cannot_follow_its_family_to_a_new_destination(self):
+        job = self.job()
+        ModelConfig.objects.filter(pk=self.model.pk).update(isCurrent=False, enabled=False)
+        ModelProvider.objects.filter(pk=self.provider.pk).update(apiBase="https://another.invalid/v1")
+        self.provider.refresh_from_db()
+        replacement = ModelConfig.objects.create(
+            provider=self.provider, modelName=self.model.modelName, familyId=self.model.familyId,
+            revision=2, thinkingMode="low", thinkingModes=["low"],
+        )
+        with patch("app_core.session_titles.generate_title") as send:
+            process_session_title(job.pk)
+            send.assert_not_called()
+        job.refresh_from_db()
+        self.assertEqual(job.status, "skipped")
+        session = create_session(workspace=self.workspace, owner=self.user)
+        run = AgentRun.objects.create(workspace=self.workspace, session=session, user=self.user,
+                                      modelConfig=replacement, prompt="new")
+        self.assertEqual(enqueue_session_title(session, run).modelConfig_id, replacement.pk)
 
     def test_family_revision_used_for_historical_job(self):
         job = self.job()

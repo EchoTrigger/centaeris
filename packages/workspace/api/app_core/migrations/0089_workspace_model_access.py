@@ -30,18 +30,17 @@ def preserve_workspace_audiences(apps, schema_editor):
             events.create(
                 workspace_id=workspace_id, resource_type="modelFamily", resource_id=family,
                 revision=1, action="migrated",
-                audience={"chat": everyone, "title": everyone, "requiresReview": False},
+                audience={"chat": everyone, "title": everyone},
             )
     for ranking in rankings.defer("encryptedSecret").iterator():
         if events.filter(workspace_id=ranking.workspace_id, resource_type="materialRanking").exists():
             continue
         ranking.endpoint = DECISION_ENDPOINTS.get((ranking.providerId, ranking.model), "")
-        ranking.requires_review = bool(ranking.providerId and not ranking.endpoint)
-        ranking.save(using=alias, update_fields=["endpoint", "requires_review"])
+        ranking.save(using=alias, update_fields=["endpoint"])
         events.create(
             workspace_id=ranking.workspace_id, resource_type="materialRanking", resource_id=ranking.workspace_id,
             revision=ranking.revision, action="migrated",
-            audience={"ranking": everyone, "requiresReview": ranking.requires_review},
+            audience={"ranking": everyone},
         )
 
 
@@ -67,11 +66,6 @@ class Migration(migrations.Migration):
             name='groups',
             field=models.ManyToManyField(blank=True, related_name='+', to='app_core.workspacegroup'),
         ),
-        migrations.AddField(
-            model_name='workspacematerialranking',
-            name='requires_review',
-            field=models.BooleanField(default=False),
-        ),
         migrations.CreateModel(
             name='ModelAccessEvent',
             fields=[
@@ -95,7 +89,6 @@ class Migration(migrations.Migration):
                 ('id', models.BigAutoField(auto_created=True, primary_key=True, serialize=False, verbose_name='ID')),
                 ('family_id', models.CharField(max_length=64)),
                 ('revision', models.PositiveBigIntegerField(default=1)),
-                ('requires_review', models.BooleanField(default=False)),
                 ('chat_all_members', models.BooleanField(default=True)),
                 ('title_all_members', models.BooleanField(default=True)),
                 ('chat_groups', models.ManyToManyField(blank=True, related_name='+', to='app_core.workspacegroup')),

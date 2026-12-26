@@ -8,7 +8,7 @@ from django.test import Client, TestCase
 
 from api.ninja_api import api
 
-from .credentials import encrypt_credential_secret
+from .credentials import decrypt_credential_secret, encrypt_credential_secret
 from .model_access import authorized_models, selectable_models
 from .models import (
     ModelAccessEvent, ModelConfig, ModelProvider, ProviderCredential, Workspace,
@@ -89,14 +89,14 @@ class WorkspaceModelAccessTests(TestCase):
     def test_default_then_single_purpose_and_immediate_loss_on_group_removal(self):
         model = self.create()
         self.assertEqual(model["access"], {
-            "revision": 1, "requiresReview": False, "chat": EVERYONE, "title": EVERYONE,
+            "revision": 1, "chat": EVERYONE, "title": EVERYONE,
         })
         for user in (self.writer, self.editor, self.owner):
             self.assertIn(model["id"], self.listed(user))
         value = {"revision": 1, "chat": audience(self.team), "title": audience(self.review)}
         saved = self.update(model, access=value)
         self.assertEqual((saved["id"], saved["revision"]), (model["id"], 1))
-        self.assertEqual(saved["access"], value | {"revision": 2, "requiresReview": False})
+        self.assertEqual(saved["access"], value | {"revision": 2})
         self.assertEqual(self.update(model, 409, access=value), "model_access_changed")
         self.assertIn(model["id"], self.listed(self.writer))
         self.assertNotIn(model["id"], self.listed(self.editor))
@@ -154,48 +154,49 @@ class WorkspaceModelAccessTests(TestCase):
         self.assertEqual(ModelConfig.objects.get(provider=self.provider).pk, model["id"])
         self.assertEqual(self.client.get(self.path).json()["models"], [model])
 
-    def test_change_destination_cannot_approve_itself_and_ordinary_edits_do_not_resume(self):
-        chosen = {"chat": audience(self.team), "title": NOBODY}
-        model = self.create(access=chosen)
+    def test_provider_and_protocol_changes_keep_the_audience_for_the_new_revision(self):
+        model = self.create(access={"chat": audience(self.team), "title": NOBODY})
         other = self.make_provider("Another")
-        paused = self.update(model, providerId=other.pk, access={"revision": 1, "chat": EVERYONE, "title": EVERYONE})
-        self.assertEqual(paused["access"], chosen | {"revision": 2, "requiresReview": True})
-        self.assertNotIn(paused["id"], self.listed(self.writer))
-        self.assertNotIn(paused["id"], self.listed(self.editor))
-        with patch("app_core.http.model_management.test_model_config") as send:
-            test = self.client.post(self.path + "/" + paused["id"] + "/test", {}, content_type="application/json")
-            self.assertEqual(test.status_code, 409)
-            self.assertEqual(test.json(), {"error": "model_access_review_required"})
-            send.assert_not_called()
-        renamed = self.update(paused, displayName="Renamed")
-        self.assertTrue(renamed["access"]["requiresReview"])
-        self.assertEqual(self.update(renamed, 409, access=chosen | {"revision": 1}), "model_access_changed")
-        restored = self.update(renamed, access=chosen | {"revision": 2})
-        self.assertEqual(restored["id"], renamed["id"])
-        self.assertEqual(restored["access"], chosen | {"revision": 3, "requiresReview": False})
-        self.assertIn(restored["id"], self.listed(self.writer))
-        self.assertNotIn(restored["id"], self.listed(self.editor))
-        self.assertEqual(list(ModelAccessEvent.objects.order_by("revision").values_list("action", flat=True)),
-                         ["created", "reviewRequired", "reviewed"])
+        for update in ({"providerId": other.pk}, {"displayName": "Renamed"}, {"apiOverride": "openai-completions"}):
+            changed = self.update(model, **update)
+            self.assertEqual(changed["access"], model["access"])
+            self.assertIn(changed["id"], self.listed(self.writer))
+            self.assertNotIn(changed["id"], self.listed(self.editor))
+            self.assertNotIn(model["id"], self.listed(self.writer))
+            model = changed
+        with patch("app_core.http.model_management.test_model_config", return_value=200) as send:
+            result = self.client.post(self.path + "/" + changed["id"] + "/test", {}, content_type="application/json")
+            self.assertEqual(result.status_code, 200)
+            self.assertTrue(result.json()["ok"])
+            sent = send.call_args.args[0]
+            self.assertEqual((sent.pk, sent.provider_id, sent.resolvedApi),
+                             (changed["id"], other.pk, "openai-completions"))
+        self.assertEqual(ModelAccessEvent.objects.get().action, "created")
 
-    def test_rotating_key_is_distinct_from_changing_a_service_address(self):
+    def test_address_change_retains_each_family_and_requires_a_new_key_for_another_origin(self):
         first = self.create(access={"chat": audience(self.team), "title": NOBODY})
         second = self.create(modelName="extra")
         path = self.base + "/model-providers/" + self.provider.pk
         rotated = self.client.post(path + "/credential/rotate", {"secret": "rotated"}, content_type="application/json")
         self.assertEqual(rotated.status_code, 200)
         self.assertIn(first["id"], self.listed(self.writer))
-        self.assertEqual(self.update(first, displayName="Edited")["access"], first["access"])
-        result = self.client.patch(path, {"apiBase": "https://provider.invalid/different"},
-                                   content_type="application/json")
-        self.assertEqual(result.status_code, 200, result.content)
-        rows = self.client.get(self.path).json()["models"]
-        self.assertEqual(len(rows), 2)
-        self.assertTrue(all(row["access"]["requiresReview"] for row in rows))
-        self.assertEqual({row["id"] for row in rows} & {first["id"], second["id"]}, set())
-        self.assertEqual([row for row in rows if row["modelName"] == "primary"][0]["access"]["chat"],
-                         audience(self.team))
-        self.assertFalse(set(self.listed(self.writer)) & {row["id"] for row in rows})
+        other = {"apiBase": "https://new.invalid/v1"}
+        rejected = self.client.patch(path, other, content_type="application/json")
+        self.assertEqual(rejected.status_code, 400)
+        self.assertEqual(rejected.json(), {"error": "provider_api_key_required"})
+        self.assertEqual(decrypt_credential_secret(ProviderCredential.objects.get().encryptedSecret), "rotated")
+        previous = [first, second]
+        for value in ({"apiBase": "https://provider.invalid/different"}, other | {"secret": "new-key"}):
+            result = self.client.patch(path, value, content_type="application/json")
+            self.assertEqual(result.status_code, 200, result.content)
+            rows = self.client.get(self.path).json()["models"]
+            self.assertEqual({row["modelName"]: row["access"] for row in rows},
+                             {"primary": first["access"], "extra": second["access"]})
+            self.assertFalse({row["id"] for row in rows} & {row["id"] for row in previous})
+            self.assertEqual(set(self.listed(self.writer)), {row["id"] for row in rows})
+            self.assertEqual(self.listed(self.editor), [row["id"] for row in rows if row["modelName"] == "extra"])
+            previous = rows
+        self.assertEqual(decrypt_credential_secret(ProviderCredential.objects.get().encryptedSecret), "new-key")
 
     def test_delete_last_group_revisions_both_purposes_without_fallback(self):
         chosen = {"chat": audience(self.team), "title": audience(self.team)}
@@ -203,7 +204,7 @@ class WorkspaceModelAccessTests(TestCase):
         response = self.client.delete(self.base + "/groups/" + self.team.pk)
         self.assertEqual(response.status_code, 200, response.content)
         self.assertEqual(self.client.get(self.path).json()["models"][0]["access"],
-                         {"revision": 2, "requiresReview": False, "chat": NOBODY, "title": NOBODY})
+                         {"revision": 2, "chat": NOBODY, "title": NOBODY})
         self.assertNotIn(model["id"], self.listed(self.writer))
         self.assertEqual(ModelAccessEvent.objects.get(action="groupRemoved").revision, 2)
 
@@ -230,8 +231,8 @@ class WorkspaceModelAccessTests(TestCase):
         spec = api.get_openapi_schema()
         schemas = spec["components"]["schemas"]
         self.assertEqual(set(schemas["Audience"]["properties"]), {"allMembers", "groupIds"})
-        self.assertEqual(set(schemas["ModelAccessResponse"]["properties"]),
-                         {"revision", "chat", "title", "requiresReview"})
+        self.assertEqual(set(schemas["ChangeModelAccess"]["properties"]),
+                         {"revision", "chat", "title"})
         for suffix, verb, ok in (("", "get", "200"), ("", "post", "201"), ("/{model_id}", "patch", "200")):
             operation = spec["paths"]["/api/workspaces/{workspace_id}/models" + suffix][verb]
             self.assertTrue({ok, "400", "403", "404", "409"} <= set(map(str, operation["responses"])))

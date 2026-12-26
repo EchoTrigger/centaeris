@@ -32,7 +32,6 @@ SELECT EXISTS (
      AND linked.enabled AND linked."archivedAt" IS NULL
      AND linked.template_id = requested.template_id AND linked."apiBase" = requested.api_base
     WHERE COALESCE(ranking.revision, 0) = requested.revision
-      AND NOT COALESCE(ranking.requires_review, false)
       AND (
           (requested.credential_id IS NULL AND requested.credential_version IS NULL
            AND requested.template_id IS NULL AND requested.api_base IS NULL)
@@ -44,7 +43,8 @@ SELECT EXISTS (
            AND requested.child_job_id IS NULL AND requested.child_lease_owner IS NULL
            AND requested.material_call_ref IS NULL
            AND (ranking.id IS NULL OR ranking."providerId" = ''
-                OR (ranking."providerId" = requested.provider_id AND ranking.endpoint = requested.endpoint)))
+                OR (ranking."providerId" = requested.provider_id AND ranking.endpoint = requested.endpoint
+                    AND ranking.model = requested.model)))
           OR (
               requested.kind = 'run' AND ranking.enabled
               AND ranking."providerId" = requested.provider_id AND ranking.endpoint = requested.endpoint
@@ -73,9 +73,9 @@ SELECT EXISTS (
                    AND provider.enabled AND provider."archivedAt" IS NULL
                   LEFT JOIN public.app_core_workspacemodelaccess AS access
                     ON access.workspace_id = workspace.id AND access.family_id = model."familyId"
-                   AND NOT access.requires_review
                   WHERE run.id = requested.run_id AND run.workspace_id = workspace.id
                     AND run.membership_ref = member.id AND run.user_id = actor.id
+                    AND grant_row.payload->>'modelConfigRef' = model.id
                     AND (
                         (requested.child_job_id IS NULL AND run.status = 'running' AND EXISTS (
                             SELECT 1 FROM public.app_core_sessionevent AS origin

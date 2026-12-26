@@ -256,7 +256,7 @@ def update_model_provider(request, provider_id: str, payload: UpdateModelProvide
             if secret is not None:
                 _rotate_credential(credential, secret, request.user)
             if old_route != (provider.api, provider.apiBase):
-                _replace_provider_model_revisions(provider, request.user)
+                _replace_provider_model_revisions(provider)
     except ModelProvider.DoesNotExist:
         return Status(404, {"error": "model_provider_not_found"})
     except ModelProviderError:
@@ -397,11 +397,7 @@ def update_model(request, model_id: str, payload: UpdateModelRequest):
             current.enabled = False
             current.save(update_fields=["isCurrent", "enabled", "updatedAt"])
             model.save()
-            access = save_model_access(
-                model, request.user, payload.access,
-                changed_destination=(current.provider_id, current.resolvedApiBase, current.resolvedApi)
-                != (model.provider_id, model.resolvedApiBase, model.resolvedApi),
-            )
+            access = save_model_access(model, request.user, payload.access)
     except ModelConfig.DoesNotExist:
         return Status(404, {"error": "model_not_found"})
     except ModelProvider.DoesNotExist:
@@ -437,8 +433,7 @@ def test_model(request, model_id: str, payload: EmptyRequest | None = None):
     started_at = perf_counter()
     try:
         model = ModelConfig.objects.select_related("provider").get(id=model_id, isCurrent=True, provider__workspace=getattr(request, "resource_workspace", None))
-        if locked_access(model).requires_review:
-            return Status(409, {"error": "model_access_review_required"})
+        locked_access(model)
         credential = credential_for_provider(model.provider)
         http_status = test_model_config(model)
     except AccessError:
@@ -566,7 +561,7 @@ def _new_model_config(
     return ModelConfig(**values)
 
 
-def _replace_provider_model_revisions(provider: ModelProvider, actor) -> None:
+def _replace_provider_model_revisions(provider: ModelProvider) -> None:
     current_models = list(
         ModelConfig.objects.select_for_update(of=("self",)).filter(provider=provider, isCurrent=True)
     )
@@ -588,7 +583,7 @@ def _replace_provider_model_revisions(provider: ModelProvider, actor) -> None:
         current.enabled = False
         current.save(update_fields=["isCurrent", "enabled", "updatedAt"])
         replacement.save()
-        save_model_access(replacement, actor, None, changed_destination=True)
+        locked_access(replacement)
 
 
 def _record_credential_audit(credential: ProviderCredential, action: str, actor) -> None:

@@ -43,7 +43,6 @@ def ranking_audience(row):
 def serialize_access(access):
     return {
         "revision": access.revision,
-        "requiresReview": access.requires_review,
         "chat": _audience(access.chat_all_members, access.chat_groups, access.workspace_id),
         "title": _audience(access.title_all_members, access.title_groups, access.workspace_id),
     }
@@ -73,7 +72,7 @@ def _record(row, actor, action):
     if isinstance(row, WorkspaceMaterialRanking):
         kind = "materialRanking"
         resource_id = row.workspace_id
-        audience = {"ranking": ranking_audience(row), "requiresReview": row.requires_review}
+        audience = {"ranking": ranking_audience(row)}
     else:
         kind = "modelFamily"
         resource_id = row.family_id
@@ -85,57 +84,41 @@ def _record(row, actor, action):
     )
 
 
-def save_model_access(model, actor, value, *, initial=False, changed_destination=False):
+def save_model_access(model, actor, value, *, initial=False):
     access = locked_access(model)
     if value is not None:
         if not initial and value.revision != access.revision:
             raise AccessError("model_access_changed", 409)
         validate_audience(access.workspace_id, value.chat)
         validate_audience(access.workspace_id, value.title)
-    if changed_destination:
-        # The change of destination can never double as its own approval.
-        access.requires_review = True
-        action = "reviewRequired"
-    elif initial or value is not None:
-        action = "created" if initial else "reviewed" if access.requires_review else "updated"
-        if value is not None:
-            access.chat_all_members = value.chat.all_members
-            access.title_all_members = value.title.all_members
-            access.chat_groups.set(value.chat.group_ids)
-            access.title_groups.set(value.title.group_ids)
-        access.requires_review = False
-    else:
+        access.chat_all_members = value.chat.all_members
+        access.title_all_members = value.title.all_members
+        access.chat_groups.set(value.chat.group_ids)
+        access.title_groups.set(value.title.group_ids)
+    elif not initial:
         return serialize_access(access)
     if not initial:
         access.revision += 1
     access.save()
-    _record(access, actor, action)
+    _record(access, actor, "created" if initial else "updated")
     return serialize_access(access)
 
 
-def save_ranking_access(row, actor, value, *, route, initial):
-    changed = bool(route and row.providerId and (
-        row.providerId != route.provider_id or row.endpoint != route.endpoint
-    ))
-    action = "created" if initial else "updated"
+def save_ranking_access(row, actor, value, *, route=None):
+    initial = row.pk is None
+    if not initial:
+        row.revision += 1
     if value is not None:
         validate_audience(row.workspace_id, value)
-    if changed:
-        row.requires_review = True
-        action = "reviewRequired"
-    elif value is not None:
         row.all_members = value.all_members
-        if row.requires_review and route:
-            row.requires_review = False
-            action = "reviewed"
     if route:
         row.providerId = route.provider_id
         row.model = route.model
         row.endpoint = route.endpoint
     row.save()
-    if value is not None and not changed:
+    if value is not None:
         row.groups.set(value.group_ids)
-    _record(row, actor, action)
+    _record(row, actor, "created" if initial else "updated")
 
 
 def remove_group_access(group, actor):

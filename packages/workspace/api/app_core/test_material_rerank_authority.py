@@ -166,8 +166,8 @@ class MaterialRerankAuthorityTests(TestCase):
             (self.workspace, {"status": "archived"}), (self.actor, {"is_active": False}),
             (self.agent_run, {"status": "cancelled"}), (self.model, {"enabled": False}),
             (self.model, {"isCurrent": False}), (self.chat, {"enabled": False}),
-            (self.access, {"requires_review": True}), (self.access, {"chat_all_members": False}),
-            (self.ranking, {"enabled": False}), (self.ranking, {"requires_review": True}),
+            (self.access, {"chat_all_members": False}),
+            (self.ranking, {"enabled": False}),
             (self.ranking, {"all_members": False}), (self.ranking, {"revision": 2}),
             (self.ranking, {"providerId": "other"}), (self.ranking, {"model": "other"}),
             (self.ranking, {"endpoint": "https://changed.invalid"}),
@@ -182,6 +182,14 @@ class MaterialRerankAuthorityTests(TestCase):
         replacement = WorkspaceMembership.objects.create(workspace=self.workspace, user=self.actor)
         self.assertFalse(self.allowed())
         self.assertFalse(self.allowed(membershipId=replacement.pk))
+
+    def test_final_check_rejects_database_mismatch_with_signed_chat_model(self):
+        self.start(self.agent_run)
+        self.assertTrue(self.allowed())
+        other = ModelConfig.objects.create(provider=self.chat, modelName="writer-next")
+        # AgentRun.save forbids this change. Simulate a storage mismatch directly.
+        AgentRun.objects.filter(pk=self.agent_run.pk).update(modelConfig=other)
+        self.assertFalse(self.allowed())
 
     def test_api_run_requires_current_admin_and_live_execution_authority(self):
         self.member.role = "admin"
@@ -259,7 +267,7 @@ class MaterialRerankAuthorityTests(TestCase):
         self.assertFalse(self.allowed())
         self.assertTrue(self.allowed(**DEDICATED))
 
-    def test_probe_requires_a_current_admin_matching_revision_and_reviewed_destination(self):
+    def test_catalog_probe_requires_a_current_admin_and_matching_revision_without_an_execution(self):
         self.start(self.agent_run)
         with connection.cursor() as cursor:
             cursor.execute("DELETE FROM runtime.runtime_jobs")
@@ -271,8 +279,10 @@ class MaterialRerankAuthorityTests(TestCase):
         self.assertFalse(self.allowed(**(probe | {"leaseOwner": self.permit["leaseOwner"]})))
         self.assertFalse(self.allowed(**probe, credentialVersion=2))
         self.assertFalse(self.allowed(**probe, endpoint="https://changed.invalid"))
+        self.assertFalse(self.allowed(**probe, model="other"))
+        self.assertFalse(self.allowed(**probe, providerId="other"))
         self.assertFalse(self.allowed(**probe, revision=0))
-        WorkspaceMaterialRanking.objects.filter(pk=self.ranking.pk).update(requires_review=True)
+        WorkspaceMaterialRanking.objects.filter(pk=self.ranking.pk).update(revision=2)
         self.assertFalse(self.allowed(**probe))
         self.ranking.delete()
         self.assertFalse(self.allowed(**probe))
