@@ -1,4 +1,4 @@
-"""Deployment-owned OAuth client configuration; no account policy lives here."""
+"""OAuth client schema and provider lookup. Account policy belongs to the identity service."""
 import hashlib
 import json
 from urllib.parse import urlsplit
@@ -10,21 +10,33 @@ from pydantic.alias_generators import to_camel
 from .identity_contract import IdentitySource, SsoRejected
 
 
-class OAuthProvider(BaseModel):
+class OAuthEndpoints(BaseModel):
     model_config = ConfigDict(alias_generator=to_camel, extra="forbid", strict=True, frozen=True, validate_by_name=False)
-    provider_id: str = Field(pattern=r"^[a-z][a-z0-9_-]{0,63}$")
-    display_name: str = Field(min_length=1, max_length=160)
     client_id: str = Field(min_length=1)
-    client_secret: SecretStr
     authorize_url: str
     token_url: str
     userinfo_url: str
+    logout_url: str | None = Field(default=None, repr=False)
+
+
+class OAuthOptions(OAuthEndpoints):
+    display_name: str = Field(min_length=1, max_length=160)
     scope: str = ""
     subject_field: str
     display_name_field: str = "name"
     token_endpoint_auth_method: str = "client_secret_basic"
     session_lifetime_seconds: int | None = Field(default=None, gt=0, le=2**31 - 1)
-    logout_url: str | None = Field(default=None, repr=False)
+
+    @property
+    def fingerprint(self):
+        # Labels and secret rotation do not change the external identity namespace.
+        registration = [self.client_id, self.authorize_url, self.token_url, self.userinfo_url, self.subject_field]
+        return hashlib.sha256(json.dumps(registration, separators=(",", ":")).encode()).hexdigest()
+
+
+class OAuthProvider(OAuthOptions):
+    provider_id: str = Field(pattern=r"^[a-z][a-z0-9_-]{0,63}$")
+    client_secret: SecretStr
 
     @property
     def source(self):
@@ -33,12 +45,6 @@ class OAuthProvider(BaseModel):
             owner="deployment", fingerprint=self.fingerprint, revision=self.revision,
             session_lifetime_seconds=self.session_lifetime_seconds, logout_url=self.logout_url,
         )
-
-    @property
-    def fingerprint(self):
-        # Labels and secret rotation do not change the external identity namespace.
-        registration = [self.client_id, self.authorize_url, self.token_url, self.userinfo_url, self.subject_field]
-        return hashlib.sha256(json.dumps(registration, separators=(",", ":")).encode()).hexdigest()
 
     @property
     def revision(self):
@@ -93,13 +99,38 @@ def parse_providers(value, *, allow_insecure_http=False):
     return validate_providers(values, allow_insecure_http=allow_insecure_http)
 
 
-def providers():
+def deployment_providers():
     return validate_providers(getattr(settings, "SSO_PROVIDERS", ()),
         allow_insecure_http=settings.DEBUG and getattr(settings, "SSO_ALLOW_INSECURE_HTTP", False))
 
 
+def administrative_sources(provider_id=None):
+    from .managed_oauth import saved_configurations
+
+    deployed = deployment_providers()
+    reserved = {item.provider_id for item in deployed}
+    for item in deployed:
+        if provider_id is None or provider_id == item.provider_id:
+            yield item.source
+    for source, _, _ in saved_configurations(provider_id):
+        if source.provider_id not in reserved:
+            yield source
+
+
+def providers():
+    from .managed_oauth import managed_providers
+
+    deployed = deployment_providers()
+    reserved = {item.provider_id for item in deployed}
+    return (*deployed, *(item for item in managed_providers() if item.provider_id not in reserved))
+
+
 def provider_for(provider_id):
-    provider = next((p for p in providers() if p.provider_id == provider_id), None)
+    from .managed_oauth import managed_providers
+
+    provider = next((p for p in deployment_providers() if p.provider_id == provider_id), None)
+    if provider is None:
+        provider = next(managed_providers(provider_id), None)
     if provider is None:
         raise SsoRejected("sso_provider_unavailable", 404)
     return provider

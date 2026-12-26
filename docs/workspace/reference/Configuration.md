@@ -83,7 +83,9 @@ Run snapshots and request records require no database rewrite.
 
 ## External OAuth sign-in
 
-`SSO_PROVIDERS_JSON` is a server-side JSON array; `[]` disables external sign-in.
+Use `SSO_PROVIDERS_JSON` for providers defined by the deployment. The default
+empty array adds no providers. Platform administrators can enable or disable
+these providers. Edit their settings in the deployment configuration.
 Each provider requires `providerId`, `displayName`, `clientId`, `clientSecret`,
 `authorizeUrl`, `tokenUrl`, `userinfoUrl` and `subjectField`.
 
@@ -108,6 +110,42 @@ validation are not implemented; `openid` scope is rejected.
 Keep provider secrets in deployment configuration outside Git and image layers.
 Providers and `WEB_ORIGIN` require HTTPS. `SSO_ALLOW_INSECURE_HTTP=1` is permitted
 only with `DJANGO_DEBUG=1` for an isolated local test deployment.
+
+### OAuth clients for platform settings
+
+To let platform administrators configure sign-in, set `SSO_CLIENT_SECRETS_JSON`
+to a JSON object in the API environment. Each key names one client. Its value
+contains `clientId`, `clientSecret`, `authorizeUrl`, `tokenUrl`, `userinfoUrl`
+and optionally `logoutUrl`. Use HTTPS endpoints without credentials, query
+strings or fragments. Use an HTTPS `WEB_ORIGIN` for the callback.
+
+The administrator selects the client by name. The deployment fixes the client
+ID and endpoints together so that a client secret can only go to its configured
+token endpoint. The browser receives the reference and the public settings.
+The secret stays on the server.
+
+Managed clients use the default Requests CA bundle for connection tests and
+sign-in. They ignore environment proxies and `.netrc` credentials. Existing
+deployment-defined providers retain their environment proxy and CA settings.
+For both types, supply the final token and userinfo URLs. The API rejects
+redirects from these endpoints.
+
+Open **Settings → Platform → Single sign-on** to add a sign-in method.
+New methods start disabled. Save the settings, test the sign-in and enable
+the method when ready. The test uses the saved settings and leaves the
+administrator's account, links and browser session unchanged.
+
+By default, enabled methods appear on the login page. Clear the visibility
+checkbox to offer a method only via its portal link, `/login/{providerId}`.
+The link starts sign-in directly. Cancellation or failure returns the user
+to the regular login page, where password sign-in remains available.
+
+The selected workspaces determine sign-in eligibility. A linked account
+must belong to at least one of them. Signing in grants no memberships and
+leaves the user's other memberships intact. Editing the selection applies
+to future sign-ins. Disable the method to sign out existing sessions.
+
+### Linking existing accounts
 
 An existing user signs in locally, opens **Security → External sign-in**, verifies
 the current password, and authorizes their external identity. The same local User
@@ -147,6 +185,25 @@ authorization codes, tokens, passwords, external subjects, and profile data.
 The standalone `scripts/workspace/oauth_test_provider.py` supplies synthetic
 Alice/Bob identities for local acceptance. Its fixed credentials and account
 selector are test fixtures. Keep it on an isolated test host.
+
+### Provider availability
+
+Platform superusers can use `GET /api/admin/identity-providers` to list configured
+providers that match their registered namespaces. Each item in `providers` has
+`id`, `displayName`, `protocol`, `enabled`, `isCurrentLogin`, and `revision`.
+The public `GET /api/sso/providers` returns only `id` and `displayName` for
+enabled providers.
+
+Send `enabled` and the latest opaque `revision` in a CSRF-protected
+`PATCH /api/admin/identity-providers/{providerId}` request. The response
+contains the updated `provider` and a `signedOut` flag. A stale revision
+returns `409 identity_provider_changed`. Reload the list before retrying.
+
+Disabling a provider ends its sessions and cancels pending sign-ins and
+account links. Existing links and password sessions remain intact. When
+`isCurrentLogin` is true, disabling the provider also signs out the caller.
+Restoring its deployment entry keeps the disabled state. Enabling it again
+allows new sign-ins. Upgraded registrations start enabled.
 
 ### Browser login sessions
 
