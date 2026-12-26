@@ -3,7 +3,7 @@ import requests
 from authlib.integrations.django_client import OAuth
 from django.conf import settings
 
-from .identity_contract import SsoRejected, VerifiedIdentity
+from .identity_contract import SsoRejected, VerifiedIdentity, public_identity_label
 from .sso_logging import private_oauth_transport
 
 
@@ -21,18 +21,20 @@ def verified_profile(provider, profile):
         raise SsoRejected("sso_profile_invalid")
     subject = str(raw_subject)
     name = profile_value(profile, provider.display_name_field)
-    name = name[:150] if isinstance(name, str) else ""
+    name = name if isinstance(name, str) else ""
     if not subject.strip() or len(subject) > 255 or "\x00" in subject or "\x00" in name:
         raise SsoRejected("sso_profile_invalid")
     # Contact and display hints never identify an account or establish an email address.
     mode = provider.source.provisioning_mode
-    email = profile_value(profile, "email") if mode != "linkOnly" else None
+    email = profile_value(profile, "email")
+    email = email if isinstance(email, str) else ""
     login_name = profile_value(profile, "preferred_username") if mode == "approval" else None
+    login_name = login_name if isinstance(login_name, str) and "\x00" not in login_name else ""
     return VerifiedIdentity(
-        provider_id=provider.provider_id, subject=subject, display_name=name,
+        provider_id=provider.provider_id, subject=subject, display_name=public_identity_label(name, subject, email),
         capabilities=frozenset({"login", "link"}),
-        email_hint=email if isinstance(email, str) else "",
-        login_name=login_name.strip()[:150] if isinstance(login_name, str) and "\x00" not in login_name else "",
+        email_hint=email if mode != "linkOnly" else "",
+        login_name=public_identity_label(login_name, subject, email),
     )
 
 

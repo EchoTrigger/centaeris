@@ -185,6 +185,9 @@ def associate_identity(request, principal: VerifiedIdentity, attempt):
         if identity is None:
             # Commit the application without creating a user or an authenticated session.
             return "sso_approval_pending"
+    # A later callback may already have redeemed and removed the application.
+    if identity.approved_at is not None and attempt.started_at <= identity.approved_at:
+        raise SsoRejected("sso_state_invalid")
     if identity.provider_fingerprint != registration.fingerprint:
         raise SsoRejected("sso_provider_changed", 403)
     if not identity.user.is_active:

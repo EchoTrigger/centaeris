@@ -66,6 +66,71 @@ class ProvisioningFlow(ManagedProviderFlow):
 
 @override_settings(WEB_ORIGIN=ORIGIN)
 class ProvisioningTests(ProvisioningFlow, TestCase):
+    def assert_private_labels(self, guest):
+        identity = ExternalIdentity.objects.select_related("user").get()
+        user = identity.user
+        me = guest.get("/api/me").json()["user"]
+        members = self.browser.get(f"/api/workspaces/{self.workspace.pk}/members").json()["members"]
+        member = next(row for row in members if row["userId"] == str(user.pk))
+        account = guest.get("/api/account/external-identities").json()["providers"][0]["identity"]
+        self.assertEqual((me["email"], member["email"], user.email), ("", "", ""))
+        self.assertEqual((me["displayName"], member["displayName"], user.first_name), ("", "", ""))
+        self.assertEqual((account["displayName"], identity.display_name), ("", ""))
+        responses = str((me, member, account)).casefold()
+        for private in (user.username, identity.subject, self.server.claims["email"].strip()):
+            self.assertNotIn(private.casefold(), responses)
+
+    def test_automatic_private_labels_never_become_contact_or_account_names(self):
+        self.enable()
+        self.server.claims = {"sub": "X9Z", "email": " Private@Example.test ", "name": "  PRIVATE@example.TEST "}
+        self.assert_private_labels(self.sign_in())
+        self.server.claims["name"] = "  x9z "
+        self.assert_private_labels(self.sign_in())
+
+    def test_approval_uses_only_non_private_labels_in_review_and_after_creation(self):
+        self.enable("approval")
+        self.server.claims = {"name": " TEST-ALICE ", "email": " Private@Example.test ",
+                              "preferred_username": " private@EXAMPLE.test "}
+        self.sign_in("/login?ssoError=sso_profile_invalid")
+        self.assertEqual(self.pending(), [])
+        self.server.claims["preferred_username"] = "  Applicant  "
+        self.sign_in(PENDING)
+        row, = self.pending()
+        self.assertEqual((row["displayName"], row["loginName"]), ("", "Applicant"))
+        self.decide(row["id"])
+        self.server.claims["name"] = "private@example.test"
+        self.assert_private_labels(self.sign_in())
+        self.server.claims["name"] = "test-alice"
+        self.assert_private_labels(self.sign_in())
+
+    def test_existing_local_binding_preserves_local_labels_without_applying_new_account_requirements(self):
+        self.enable("approval")
+        self.user.first_name = "Local name"
+        self.user.save(update_fields=["first_name"])
+        self.server.claims = {"email": self.user.email, "name": self.user.email.upper()}
+        guest, started_before_link = self.begin()
+        callback = self.approve(self.post(LINK, {"currentPassword": self.password}))
+        self.assertIn("ssoNotice=linked", self.browser.get(callback)["Location"])
+        self.assertEqual(ExternalIdentity.objects.get().display_name, "")
+        self.server.claims["name"] = " TEST-ALICE "
+        self.assertEqual(guest.get(started_before_link)["Location"], ORIGIN + "/workspaces")
+        me = guest.get("/api/me").json()["user"]
+        self.assertEqual((me["id"], me["displayName"], me["email"]), (str(self.user.pk), "Local name", self.user.email))
+        self.assertEqual(ExternalIdentity.objects.get().display_name, "")
+        self.assertEqual(self.pending(), [])
+
+    def test_preapproval_callback_cannot_use_a_binding_created_by_a_later_login(self):
+        self.enable("approval")
+        self.sign_in(PENDING)
+        early, callback = self.begin()
+        self.decide(self.pending()[0]["id"])
+        current = self.sign_in()
+        self.assertFalse(IdentityApplication.objects.exists())
+        self.assertEqual(early.get(callback)["Location"], ORIGIN + "/login?ssoError=sso_state_invalid")
+        self.assertEqual(early.get("/api/me").status_code, 401)
+        self.assertEqual(current.get("/api/me").status_code, 200)
+        self.assertEqual(self.sign_in().get("/api/me").json(), current.get("/api/me").json())
+
     def test_link_only_defaults_invalid_targets_and_mutable_subjects(self):
         for invalid in (
             {"provisioningMode": "automatic"}, {"provisioningMode": "approval", "targetWorkspaceId": "other"},
@@ -378,7 +443,7 @@ class IdentityApplicationMigrationTests(TransactionTestCase):
 
     def test_existing_managed_revisions_keep_exact_bytes_and_default_to_link_only(self):
         previous = [("app_core", "0093_managed_identity_providers")]
-        target = [("app_core", "0094_identity_applications")]
+        target = [("app_core", "0095_identity_approval_time")]
         data = {
             "clientId": "client", "authorizeUrl": "https://id.example.test/authorize",
             "tokenUrl": "https://id.example.test/token", "userinfoUrl": "https://id.example.test/userinfo",
@@ -397,6 +462,10 @@ class IdentityApplicationMigrationTests(TransactionTestCase):
             old.get_model("app_core", "IdentityProviderRevision").objects.create(revision=revision, provider=provider)
             old.get_model("app_core", "IdentityProviderConfiguration").objects.create(
                 revision_id=revision, provider=provider, configuration=data)
+            existing = old.get_model("auth", "User").objects.create(username="local-account")
+            old.get_model("app_core", "ExternalIdentity").objects.create(
+                provider_id=provider.pk, provider_name="Old", user_id=existing.pk,
+                subject="existing-subject", provider_fingerprint=fingerprint)
             old.get_model("app_core", "SsoAuthorizationAttempt").objects.create(
                 provider_id=provider.pk, provider_revision=revision, provider_fingerprint=fingerprint,
                 state_digest="a" * 64, session_digest="b" * 64, purpose="login", return_to="/",
@@ -407,10 +476,16 @@ class IdentityApplicationMigrationTests(TransactionTestCase):
             self.assertEqual((source.revision, config.provisioning_mode, config.target_workspace_id),
                              (revision, "linkOnly", None))
             self.assertEqual(config.revision_data(), data)
+            binding = ExternalIdentity.objects.get()
+            self.assertEqual((binding.user_id, binding.approved_at), (existing.pk, None))
             apps = MigrationExecutor(db).loader.project_state(target).apps
             self.assertEqual(apps.get_model("app_core", "SsoAuthorizationAttempt").objects.get().provider_revision,
                              revision)
             self.assertFalse(IdentityApplication.objects.exists())
+            ExternalIdentity.objects.update(approved_at=timezone.now())
+            with self.assertRaisesRegex(RuntimeError, "Cannot discard identity approval times"):
+                MigrationExecutor(db).migrate([("app_core", "0094_identity_applications")])
+            ExternalIdentity.objects.update(approved_at=None)
             apps.get_model("app_core", "IdentityProviderConfiguration").objects.update(
                 configuration={**data, "provisioningMode": "approval", "targetWorkspaceId": "workspace"})
             with self.assertRaisesRegex(RuntimeError, "Cannot discard identity applications"):

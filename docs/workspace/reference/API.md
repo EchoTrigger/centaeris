@@ -47,6 +47,8 @@ For `approval`, the first sign-in submits an application and returns
 `sso_approval_pending`. The applicant needs a display name or a
 `preferred_username`. Approval grants no session or membership. A new
 sign-in started after approval must verify the same subject again.
+Earlier sign-ins cannot reuse the new binding. A late callback from
+before approval returns `sso_state_invalid` once the account exists.
 Rejection returns `sso_approval_rejected`. Applications and decisions
 expire seven days after submission. A later sign-in starts a new
 application. Changing the configuration or disabling the source
@@ -56,6 +58,13 @@ An upstream `email` matching a local account or an active invitation
 returns `sso_provisioning_conflict` for an unlinked login. The callback
 never copies this value to the account or accepts an invitation. Existing
 users can sign in locally and link the source in account security.
+
+The server omits upstream labels that repeat the subject or an email
+address, ignoring surrounding whitespace and case. An automatic account
+can have an empty display name. Approval requires a remaining display
+name or login name, otherwise the callback returns `sso_profile_invalid`.
+The login name appears only in the application. Linking preserves the
+existing user's local name and email.
 
 User, workspace member and trash actor responses include `displayName`
 and `email`. Missing values are empty strings. The user in `GET /api/me`
