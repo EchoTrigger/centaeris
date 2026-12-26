@@ -1328,6 +1328,41 @@ an owned active, unarchived interactive Session. The title is read from the
 currently visible Issue, not from an old snapshot. Web uses this origin to return
 to the Issue and expand the corresponding execution's results after refresh.
 
+## Workspace model access
+
+`GET /api/workspaces/{workspaceId}/models` lists models for resource
+administrators. The response includes the workspace's custom `groups` with
+`id` and `name`. Each model's `access` contains `chat`, `title`, `revision`
+and `requiresReview`. A member's chat picker only lists models they can use.
+Permission to configure a provider does not grant permission to use it.
+
+Each audience has two fields, `allMembers` and `groupIds`.
+
+| `allMembers` | `groupIds` | Who can use the model for this purpose |
+|---|---|---|
+| `true` | Empty | All current workspace members |
+| `false` | One or more distinct custom group IDs in this workspace | Current members of any listed group |
+| `false` | Empty | Nobody |
+
+An audience that combines `allMembers: true` with group IDs, repeats a group
+or refers to an unknown group returns `400 model_access_invalid`. Deleting
+the last selected group leaves an empty audience.
+
+Under `/api/workspaces/{workspaceId}`, `POST /models` and
+`POST /model-provider-templates/{templateId}/instantiate` accept an optional
+`access` with both audiences. If you omit `access`, both default to
+all members. To edit either audience, send both in `PATCH /models/{modelId}`
+with the current `access.revision`. Reload on `409 model_access_changed`.
+An access-only update keeps the model ID. Omitting `access` on an ordinary
+edit preserves the existing selection.
+
+Changing the provider, API protocol or endpoint preserves the selection
+and sets `requiresReview`. The change cannot approve its own destination.
+Fetch the current model ID and access revision, check the audiences and
+save them in a separate request. Model tests return
+`409 model_access_review_required` while review is pending. Rotating a key
+or editing a display name alone does not trigger review.
+
 ## Workspace model defaults
 
 `GET /api/workspaces/{workspaceId}/model-defaults` returns
@@ -1357,11 +1392,15 @@ owner or administrator session. Writes and connection tests also require CSRF.
 - `GET /decision-models` lists native decision routes. Each entry in `models`
   includes `providerId`, `providerName`, `model`, `displayName`, and the matching
   workspace `credentialProviderId` if available.
-- `GET /material-ranking` returns `bm25Enabled` and `ranking`. The initial
+- `GET /material-ranking` returns `groups`, `bm25Enabled` and `ranking`. The initial
   selection has `enabled: false` and `revision: 0`. A saved selection includes
   the route, the linked credential reference or `hasApiKey`, and its revision.
+  The response also includes `ranking.audience` and `ranking.requiresReview`.
   The API never returns key material.
-- `PUT /material-ranking` accepts the current `revision` and `enabled`. To enable
+- `PUT /material-ranking` accepts the current `revision`, `enabled` and an
+  optional `audience` using the [model access](#workspace-model-access)
+  fields. When the provider or endpoint changes, review the saved audience
+  and submit it again with the updated revision before resuming. To enable
   reranking, include `providerId`, `model`, and either `credentialProviderId` or
   `apiKey`. Omit both credentials to reuse the saved dedicated key for the same
   route. Disabling preserves the selection and credential. Reload after a
@@ -1370,7 +1409,7 @@ owner or administrator session. Writes and connection tests also require CSRF.
   `{ok: boolean}`. It scores a fixed sample without saving the configuration
   or sending workspace material.
 
-When enabled, new BM25 searches can send the query and complete candidate
+When enabled for the member, new BM25 searches can send the query and complete candidate
 segments, including heading and table-header context, to the selected
 provider in multiple batches. A failed batch leaves the BM25 order intact.
 
