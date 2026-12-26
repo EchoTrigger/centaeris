@@ -13,11 +13,11 @@ const all = { id: "all", name: "Everyone", kind: "all_members" };
 const group = { id: "east", name: "East", kind: "custom" };
 const member = { email: "member@example.org", membershipId: "m1", role: "member" };
 const empty = {
-  revision: 0, priority: 0, modelConfigRef: null, allowModelSwitch: null, sourceIds: null, thinkingMode: null,
+  revision: 0, priority: 0, modelConfigRef: null, allowModelSwitch: null, allowSourceSwitch: null, sourceIds: null, thinkingMode: null,
 };
 const result = {
   policy: empty, inheritedModelConfigRef: null,
-  effective: { modelConfigRef: "m", allowModelSwitch: true, sourceIds: [], thinkingMode: "high" },
+  effective: { modelConfigRef: "m", allowModelSwitch: true, allowSourceSwitch: true, sourceIds: [], thinkingMode: "high" },
   models: [{ id: "m", displayName: "Model One", thinkingMode: "high", thinkingModes: ["low", "high"] }],
   sources: [{ id: "a", name: "Shared notes" }],
   issues: [],
@@ -134,6 +134,36 @@ test("server conflicts identify both groups and stale writes keep edits until re
   await user.click(button("Reload"));
   await waitFor(() => expect(box("Default model").value).toBe(""));
   expect(write).toHaveBeenCalledTimes(2);
+});
+
+test("admins lock multiple libraries independently from model selection", async () => {
+  const { user, openChat, chooseGroup, read, write } = await setup();
+  await chooseGroup();
+  const sources = [...result.sources, { id: "b", name: "Handbook" }];
+  read.mockResolvedValueOnce({ ...result, sources });
+  await openChat();
+  const libraries = box("Allow members to switch libraries");
+  expect(libraries.value).toBe("");
+  await user.selectOptions(libraries, "false");
+  expect(button("Save").disabled).toBe(false);
+  expect(box("Allow members to switch models").value).toBe("");
+  await user.click(screen.getByRole("checkbox", { name: "Use workspace settings" }));
+  await user.click(screen.getByRole("checkbox", { name: "Shared notes" }));
+  await user.click(screen.getByRole("checkbox", { name: "Handbook" }));
+  const payload = { ...empty, allowSourceSwitch: false, sourceIds: ["a", "b"] };
+  const effective = { ...result.effective, allowSourceSwitch: false, sourceIds: ["a", "b"] };
+  write.mockResolvedValueOnce({ ...result, policy: payload, sources, effective });
+  await user.click(button("Preview"));
+  await screen.findByText("Shared notes / Handbook");
+  expect(write).toHaveBeenLastCalledWith(chat("east") + "/preview", "POST", payload);
+  write.mockResolvedValueOnce({ ...result, sources, effective, policy: { ...payload, revision: 1 } });
+  await user.click(button("Save"));
+  await screen.findByText("Saved");
+  expect(write).toHaveBeenLastCalledWith(chat("east"), "PUT", payload);
+  expect(button("Save").disabled).toBe(true);
+  await user.selectOptions(libraries, "");
+  expect(button("Save").disabled).toBe(false);
+  expect(screen.getByRole<HTMLInputElement>("checkbox", { name: "Handbook" }).checked).toBe(true);
 });
 
 test("a deleted library can be removed and a seventeenth selection is prevented", async () => {
