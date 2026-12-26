@@ -1,10 +1,12 @@
--- Recheck both audiences in one snapshot. The API separately validates the
--- material selection and the original or child execution lease for each batch.
+-- Recheck both audiences and the original material call's execution lease
+-- together at dispatch. Administrative probes cannot carry a run or call.
 WITH requested AS (
     SELECT $1::text AS kind, $2::text AS workspace_id, $3::text AS membership_id,
            $4::text AS run_id, $5::bigint AS revision, $6::text AS provider_id,
            $7::text AS endpoint, $8::text AS model, $9::text AS credential_id,
-           $10::integer AS credential_version, $11::text AS template_id, $12::text AS api_base
+           $10::integer AS credential_version, $11::text AS template_id, $12::text AS api_base,
+           $13::text AS authorization_digest, $14::text AS lease_owner, $15::text AS child_job_id,
+           $16::text AS child_lease_owner, $17::text AS material_call_ref
 ), member_groups AS (
     SELECT team.id
     FROM requested
@@ -38,6 +40,9 @@ SELECT EXISTS (
       )
       AND (
           (requested.kind = 'probe' AND requested.run_id IS NULL AND member.role IN ('owner', 'admin')
+           AND requested.authorization_digest IS NULL AND requested.lease_owner IS NULL
+           AND requested.child_job_id IS NULL AND requested.child_lease_owner IS NULL
+           AND requested.material_call_ref IS NULL
            AND (ranking.id IS NULL OR ranking."providerId" = ''
                 OR (ranking."providerId" = requested.provider_id AND ranking.endpoint = requested.endpoint)))
           OR (
@@ -56,6 +61,12 @@ SELECT EXISTS (
                   JOIN public.app_core_session AS session
                     ON session.id = run.session_id AND session.workspace_id = workspace.id
                    AND session.owner_id = actor.id AND session."deletedAt" IS NULL
+                   AND session.current_environment_id = run.environment_id
+                  JOIN public.app_core_agentrunauthorization AS grant_row
+                    ON grant_row.agent_run_id = run.id AND grant_row.digest = requested.authorization_digest
+                  JOIN LATERAL (
+                      /* model_execution_authority */
+                  ) job ON job.lease_owner = requested.lease_owner
                   JOIN public.app_core_modelconfig AS model ON model.id = run."modelConfig_id"
                   LEFT JOIN public.app_core_modelprovider AS provider
                     ON provider.id = model.provider_id AND provider.workspace_id = workspace.id
@@ -65,16 +76,29 @@ SELECT EXISTS (
                    AND NOT access.requires_review
                   WHERE run.id = requested.run_id AND run.workspace_id = workspace.id
                     AND run.membership_ref = member.id AND run.user_id = actor.id
-                    AND run.status IN ('queued', 'running', 'completed') AND run."preAdmissionCancelledAt" IS NULL
                     AND (
-                        session.purpose = 'interactive'
+                        (requested.child_job_id IS NULL AND run.status = 'running' AND EXISTS (
+                            SELECT 1 FROM public.app_core_sessionevent AS origin
+                            WHERE origin."eventId" = requested.material_call_ref AND origin.agent_run_id = run.id
+                              AND origin.workspace_id = workspace.id AND origin.session_id = session.id
+                              AND origin.payload->>'type' = 'tool_call'
+                              AND origin.payload#>>'{payload,providerId}' = 'workspace.materials'
+                              AND origin.payload#>>'{payload,toolName}' = 'search_materials'
+                        ))
+                        OR (requested.child_job_id IS NOT NULL AND EXISTS (
+                            SELECT 1 FROM public.app_core_subagentmaterialcall AS origin
+                            WHERE origin.id = requested.material_call_ref AND origin.agent_run_id = run.id
+                              AND origin.job_id = requested.child_job_id
+                        ))
+                    )
+                    AND (
+                        (session.purpose = 'interactive' AND grant_row.payload->>'schema' = 'workspace.agent_run_authorization.v2')
                         OR (
                             session.purpose = 'agentRunApi' AND member.role IN ('owner', 'admin')
                             AND EXISTS (
                                 SELECT 1
                                 FROM public.app_core_agentrunapioperation AS operation
                                 JOIN public.app_core_agentrunapicredential AS sponsor ON sponsor.id = operation.credential_id
-                                JOIN public.app_core_agentrunauthorization AS grant_row ON grant_row.agent_run_id = run.id
                                 WHERE operation."agentRunId" = run.id AND operation."sessionId" = session.id
                                   AND sponsor.workspace_id = workspace.id AND sponsor.user_id = actor.id
                                   AND sponsor.membership_ref = member.id AND sponsor."modelConfig_id" = model.id

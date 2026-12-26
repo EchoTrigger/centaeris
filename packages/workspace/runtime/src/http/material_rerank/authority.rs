@@ -4,8 +4,14 @@ use centaeris_model_catalog::{model_catalog, DecisionApi, DecisionModelDefinitio
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
+use std::sync::LazyLock;
 
-const SQL: &str = include_str!("../../../../api/app_core/material_rerank_authority.sql");
+static SQL: LazyLock<String> = LazyLock::new(|| {
+    include_str!("../../../../api/app_core/material_rerank_authority.sql").replace(
+        "/* model_execution_authority */",
+        include_str!("../../../../api/app_core/model_execution_authority.sql"),
+    )
+});
 const PROBE: &str = include_str!("../../../../api/app_core/model_adapter/material_probe.json");
 
 #[derive(Deserialize)]
@@ -16,6 +22,16 @@ pub(super) struct Authority {
     membership_id: String,
     #[serde(deserialize_with = "Option::deserialize")]
     agent_run_id: Option<String>,
+    #[serde(deserialize_with = "Option::deserialize")]
+    authorization_digest: Option<String>,
+    #[serde(deserialize_with = "Option::deserialize")]
+    lease_owner: Option<String>,
+    #[serde(deserialize_with = "Option::deserialize")]
+    subagent_job_id: Option<String>,
+    #[serde(deserialize_with = "Option::deserialize")]
+    subagent_lease_owner: Option<String>,
+    #[serde(deserialize_with = "Option::deserialize")]
+    material_call_ref: Option<String>,
     revision: i64,
     provider_id: String,
     #[serde(deserialize_with = "Option::deserialize")]
@@ -36,10 +52,25 @@ impl Authority {
         if self.workspace_id.trim().is_empty() || self.membership_id.trim().is_empty() {
             return Err(GrantFailure::Denied);
         }
-        match (self.kind.as_str(), &self.agent_run_id) {
-            ("run", Some(run)) if !run.trim().is_empty() && self.revision > 0 => {}
-            ("probe", None)
+        let execution = [
+            self.agent_run_id.as_deref(),
+            self.authorization_digest.as_deref(),
+            self.lease_owner.as_deref(),
+            self.material_call_ref.as_deref(),
+        ];
+        let child = [
+            self.subagent_job_id.as_deref(),
+            self.subagent_lease_owner.as_deref(),
+        ];
+        let present = |value: &Option<&str>| value.is_some_and(|id| !id.trim().is_empty());
+        match self.kind.as_str() {
+            "run"
+                if self.revision > 0
+                    && execution.iter().all(present)
+                    && (child.iter().all(Option::is_none) || child.iter().all(present)) => {}
+            "probe"
                 if self.revision >= 0
+                    && execution.iter().chain(&child).all(Option::is_none)
                     && probe_body(&pending.request.model)? == pending.batch.body => {}
             _ => return Err(GrantFailure::Denied),
         }
@@ -84,7 +115,7 @@ impl Authority {
         store.with_execution_control_client(|client| {
             client
                 .query_one(
-                    SQL,
+                    SQL.as_str(),
                     &[
                         &self.kind,
                         &self.workspace_id,
@@ -98,6 +129,11 @@ impl Authority {
                         &self.credential_version,
                         &self.credential_template_id,
                         &self.credential_api_base,
+                        &self.authorization_digest,
+                        &self.lease_owner,
+                        &self.subagent_job_id,
+                        &self.subagent_lease_owner,
+                        &self.material_call_ref,
                     ],
                 )
                 .and_then(|row| row.try_get(0))

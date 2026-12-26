@@ -483,6 +483,9 @@ mod tests {
         json!({
             "kind": "run", "workspaceId": "workspace", "membershipId": "member",
             "agentRunId": "run", "revision": 1,
+            "authorizationDigest": "digest", "leaseOwner": "lifecycle-owner",
+            "subagentJobId": null, "subagentLeaseOwner": null,
+            "materialCallRef": "material-call",
             "providerId": model_catalog().decision_models[0].provider_id,
             "credentialId": null, "credentialVersion": null,
             "credentialTemplateId": null, "credentialApiBase": null,
@@ -545,6 +548,11 @@ mod tests {
             "workspace",
             "member",
             "run",
+            "digest",
+            "lifecycle-owner",
+            null,
+            null,
+            "material-call",
             1,
             "typesafe.default",
             null,
@@ -592,11 +600,20 @@ mod tests {
     #[tokio::test]
     async fn run_authority_binds_catalog_destination_and_linked_credential_as_a_unit() {
         assert!(accepts(batch(), run_authority()));
+        let mut child = run_authority();
+        child["subagentJobId"] = json!("subagent.run:worker");
+        child["subagentLeaseOwner"] = json!("child-owner");
+        assert!(accepts(batch(), child));
         for (name, value) in [
             ("kind", json!("admin")),
             ("membershipId", json!("")),
             ("providerId", json!("other")),
             ("agentRunId", Value::Null),
+            ("authorizationDigest", Value::Null),
+            ("leaseOwner", json!("")),
+            ("materialCallRef", Value::Null),
+            ("subagentJobId", json!("subagent.run:worker")),
+            ("subagentLeaseOwner", json!("child-owner")),
             ("revision", json!(0)),
             ("credentialId", json!("unbound")),
         ] {
@@ -652,6 +669,9 @@ mod tests {
         probe["kind"] = json!("probe");
         assert!(!accepts(batch(), probe.clone()));
         probe["agentRunId"] = Value::Null;
+        probe["authorizationDigest"] = Value::Null;
+        probe["leaseOwner"] = Value::Null;
+        probe["materialCallRef"] = Value::Null;
         probe["revision"] = json!(0);
         assert!(!accepts(batch(), probe.clone()));
 
@@ -684,8 +704,18 @@ mod tests {
                 probe.clone()
             ));
         }
-        probe["agentRunId"] = json!("run");
-        assert!(!accepts(sample(body), probe));
+        for field in [
+            "agentRunId",
+            "authorizationDigest",
+            "leaseOwner",
+            "subagentJobId",
+            "subagentLeaseOwner",
+            "materialCallRef",
+        ] {
+            let mut invalid = probe.clone();
+            invalid[field] = json!("unexpected");
+            assert!(!accepts(sample(body.clone()), invalid), "{field}");
+        }
     }
 
     #[tokio::test]

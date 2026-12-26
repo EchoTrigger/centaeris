@@ -38,12 +38,19 @@ def decision_routes(catalog):
     return routes
 
 
-def dispatch_authority(*, workspace_id, membership_id, revision, route, credential, run_id=None):
+def dispatch_authority(*, workspace_id, membership_id, revision, route, credential,
+                       access=None, lease_owner=None, call_ref=None):
+    child = access.child if access else None
     return {
-        "kind": "probe" if run_id is None else "run",
+        "kind": "run" if access else "probe",
         "workspaceId": workspace_id,
         "membershipId": membership_id,
-        "agentRunId": run_id,
+        "agentRunId": access.agent_run.pk if access else None,
+        "authorizationDigest": access.authorization_digest if access else None,
+        "leaseOwner": lease_owner,
+        "subagentJobId": child.job_id if child else None,
+        "subagentLeaseOwner": child.lease_owner if child else None,
+        "materialCallRef": call_ref,
         "revision": revision,
         "providerId": route.provider_id,
         "credentialId": credential.pk if credential else None,

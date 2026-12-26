@@ -37,7 +37,7 @@ def probe_inputs() -> dict:
 @dataclass(frozen=True)
 class DispatchGrant:
     token: str = field(repr=False)
-    authority: dict
+    authority: dict = field(repr=False)
 
 
 class _BatchTooLarge(ValueError):

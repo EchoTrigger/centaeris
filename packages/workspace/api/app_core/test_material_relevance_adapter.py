@@ -35,9 +35,12 @@ class PassageScoringTests(SimpleTestCase):
         self.grant = adapter.DispatchGrant("private-token", {
             "kind": "run", "workspaceId": "private-workspace", "membershipId": "private-membership",
             "agentRunId": "private-run", "revision": 3, "providerId": "test-provider",
+            "authorizationDigest": "private-digest", "leaseOwner": "private-owner",
+            "subagentJobId": None, "subagentLeaseOwner": None, "materialCallRef": "private-call",
             "credentialId": "private-credential", "credentialVersion": 2,
             "credentialTemplateId": "test-template", "credentialApiBase": "https://provider.invalid/v1",
         })
+        self.assertNotIn("private-", repr(self.grant))
         self.authorize = Mock(return_value=self.grant)
         self.args = dict(
             endpoint="https://provider.invalid/v1/systemone", model="test-model",
@@ -132,6 +135,7 @@ class PassageScoringTests(SimpleTestCase):
     def test_probe_uses_only_the_fixed_sample_and_regular_questions(self):
         self.grant = adapter.DispatchGrant("private-token", self.grant.authority | {
             "kind": "probe", "agentRunId": None, "revision": 0, "credentialId": None,
+            "authorizationDigest": None, "leaseOwner": None, "materialCallRef": None,
             "credentialVersion": None, "credentialTemplateId": None, "credentialApiBase": None,
         })
         self.authorize.return_value = self.grant
@@ -195,6 +199,8 @@ class PassageScoringTests(SimpleTestCase):
             adapter.DispatchGrant("changed-token", self.grant.authority),
             adapter.DispatchGrant(self.grant.token, self.grant.authority | {"revision": 4}),
             adapter.DispatchGrant(self.grant.token, self.grant.authority | {"credentialVersion": 3}),
+            adapter.DispatchGrant(self.grant.token, self.grant.authority | {"leaseOwner": "different-owner"}),
+            adapter.DispatchGrant(self.grant.token, self.grant.authority | {"materialCallRef": "different-call"}),
             "private-token", None, KnowledgeError("material_search_refresh_required"),
         )
         for revoked in revoked_grants:
