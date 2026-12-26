@@ -15,6 +15,7 @@ type Policy = {
 type Issue = { code: string; groupIds: string[] };
 type Settings = {
   policy: Policy;
+  inheritedModelConfigRef: string | null;
   effective: Omit<Policy, "revision" | "priority">;
   models: { id: string; displayName: string; thinkingModes: string[] }[];
   sources: { id: string; name: string }[];
@@ -99,7 +100,7 @@ export function GroupChatPolicy({ workspaceId, group, groups, members, draft, on
       if (!controller.signal.aborted) setSettings(data);
     }).catch(reason => {
       if (controller.signal.aborted) return;
-      if (reason instanceof ApiError && (reason.status === 403 || reason.message === "workspace_not_found")) onLostAccess();
+      if (reason instanceof ApiError && reason.message === "workspace_not_found") onLostAccess();
       else setError("loadFailed");
     });
     return () => {
@@ -121,7 +122,8 @@ export function GroupChatPolicy({ workspaceId, group, groups, members, draft, on
   const changed = !sameSettings(value, baseline);
   const stale = error === "changed" || value.revision !== baseline.revision;
   const custom = group.kind === "custom";
-  const currentModel = settings.models.find(model => model.id === value.modelConfigRef);
+  const modelRef = value.modelConfigRef ?? settings.inheritedModelConfigRef;
+  const currentModel = settings.models.find(model => model.id === modelRef);
   const unavailable = value.sourceIds?.filter(id => !settings.sources.some(source => source.id === id)) ?? [];
   const sources = [...settings.sources, ...unavailable.map(id => ({ id, name: t("chatPolicy.source_unavailable") }))];
   const inherited = custom ? t("chatPolicy.inherit") : t("chatPolicy.unset");
@@ -160,8 +162,9 @@ export function GroupChatPolicy({ workspaceId, group, groups, members, draft, on
       }
     } catch (reason) {
       if (controller.signal.aborted) return;
+      if (!save && membershipId) setMemberId("");
       if (reason instanceof ApiError) {
-        if (reason.status === 403 || reason.message === "workspace_not_found") return onLostAccess();
+        if (reason.message === "workspace_not_found") return onLostAccess();
         if (reason.message === "chat_policy_changed") return setError("changed");
         const problems = (reason.payload as { issues?: Issue[] } | null)?.issues;
         if (Array.isArray(problems) && problems.length) return setIssues(problems);

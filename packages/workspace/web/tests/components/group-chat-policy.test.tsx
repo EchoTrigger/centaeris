@@ -16,7 +16,7 @@ const empty = {
   revision: 0, priority: 0, modelConfigRef: null, allowModelSwitch: null, sourceIds: null, thinkingMode: null,
 };
 const result = {
-  policy: empty,
+  policy: empty, inheritedModelConfigRef: null,
   effective: { modelConfigRef: "m", allowModelSwitch: true, sourceIds: [], thinkingMode: "high" },
   models: [{ id: "m", displayName: "Model One", thinkingMode: "high", thinkingModes: ["low", "high"] }],
   sources: [{ id: "a", name: "Shared notes" }],
@@ -155,6 +155,52 @@ test("a deleted library can be removed and a seventeenth selection is prevented"
   expect(write).toHaveBeenCalledExactlyOnceWith(chat("all"), "PUT", { ...empty, revision: 2, sourceIds: [...ids, "s0"] });
   expect(library.checked).toBe(true);
   expect(button("Save").disabled).toBe(false);
+});
+
+test("the inherited model offers its own effort levels without pinning a model", async () => {
+  const { user, openChat, chooseGroup, read, write } = await setup();
+  await chooseGroup();
+  read.mockResolvedValueOnce({ ...result, inheritedModelConfigRef: "m" });
+  expect((await openChat()).value).toBe("");
+  await user.selectOptions(box("Thinking effort"), "low");
+  const payload = { ...empty, thinkingMode: "low" };
+  write.mockResolvedValueOnce({ ...result, inheritedModelConfigRef: "m", policy: { ...payload, revision: 1 } });
+  await user.click(button("Save"));
+  await screen.findByText("Saved");
+  expect(write).toHaveBeenCalledExactlyOnceWith(chat("east"), "PUT", payload);
+  expect(box("Default model").value).toBe("");
+});
+
+test("a CSRF rejection leaves the draft editable for a deliberate retry", async () => {
+  const { user, openChat, write } = await setup();
+  await user.selectOptions(await openChat(), "m");
+  write.mockRejectedValueOnce(new ApiError("csrf_failed", 403));
+  await user.click(button("Save"));
+  await screen.findByRole("alert");
+  expect(write).toHaveBeenCalledTimes(1);
+  expect(box("Default model").value).toBe("m");
+  const payload = { ...empty, modelConfigRef: "m" };
+  write.mockResolvedValueOnce({ ...result, policy: { ...payload, revision: 1 } });
+  await user.click(button("Save"));
+  await screen.findByText("Saved");
+  expect(write).toHaveBeenLastCalledWith(chat("all"), "PUT", payload);
+});
+
+test("a removed preview member does not prevent the next group preview", async () => {
+  const { user, openChat, chooseGroup, write } = await setup();
+  await chooseGroup();
+  await openChat();
+  write.mockResolvedValueOnce(result);
+  await user.click(button("Preview"));
+  const who = await screen.findByRole("combobox", { name: "Preview" });
+  write.mockRejectedValueOnce(new ApiError("workspace_member_not_found", 404));
+  await user.selectOptions(who, member.email);
+  await screen.findByRole("alert");
+  write.mockResolvedValueOnce(result);
+  await user.click(button("Preview"));
+  await screen.findByRole("combobox", { name: "Preview" });
+  expect(box("Preview").value).toBe("");
+  expect(write).toHaveBeenLastCalledWith(chat("east") + "/preview", "POST", empty);
 });
 
 test("a late response from another group never populates the visible controls", async () => {
