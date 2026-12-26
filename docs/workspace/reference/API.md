@@ -88,7 +88,7 @@ superuser. Writes require a CSRF token. The base path is
 | `POST /manage/test-connection` | Also checks the three HTTPS endpoints without credentials. Returns `{"ok": true}` on reachability. |
 | `POST /manage/save` | Repeats validation and connection checks, then saves a revision. Returns `provider` and `signedOut`. New providers start disabled. |
 | `POST /manage/test-login` | Accepts a saved `id` and `revision`. Returns `authorizationUrl` for a real OAuth exchange, including for disabled providers. |
-| `GET /manage/applications` | Returns pending `applications` in submission order. Each entry contains `id`, `providerId`, `workspaceId`, `workspaceName`, `displayName`, `loginName`, masked `subjectHint`, `createdAt` and `expiresAt`. |
+| `GET /manage/applications` | Returns pending `applications` in submission order. Each entry contains `id`, `providerId`, `providerName`, `workspaceId`, `workspaceName`, `displayName`, `loginName`, masked `subjectHint`, `createdAt` and `expiresAt`. |
 | `POST /manage/applications/{applicationId}/decision` | Accepts `decision` with value `approve` or `reject`. Returns `{"ok": true}`. An expired or decided request returns `409 identity_application_unavailable`. A missing request returns `404 identity_application_not_found`. |
 
 Each configuration entry includes `id`, `owner`, `revision` and

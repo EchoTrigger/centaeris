@@ -181,7 +181,8 @@ export function IdentityProviders({ redirect = leaveSettings }: { redirect?: (ur
         }}>{t(error === "changed" ? "agentRunRow.reload" : "sso.retry")}</button>}
       </div>}
     </div>
-    {!editor && providers?.some(p => p.enabled) && <ProviderApplications providers={providers} redirect={redirect} />}
+    {!editor && providers && <ProviderApplications key={providers.map(p => p.revision).join(":")}
+      providers={providers} redirect={redirect} />}
     <ConfirmDialog open={!!target} title={t("identityProviders.confirm", { name: target && providerName(target) })}
       message={t(target?.isCurrentLogin ? "identityProviders.currentEffect" : "identityProviders.effect")}
       confirmLabel={t("pluginSettings.disable")} error={problem || ""} busy={saving}

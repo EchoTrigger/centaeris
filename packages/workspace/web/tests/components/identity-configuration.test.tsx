@@ -37,6 +37,7 @@ beforeEach(async () => {
   post.mockReset();
   read.mockReset().mockImplementation(path => {
     if (path === root) return Response.json({ providers: [provider] });
+    if (path === root + "/manage/applications") return Response.json({ applications: [] });
     if (path === root + "/manage/configuration") return Response.json(catalog);
     if (path === "/api/install/status") return Response.json({ pending: false });
     if (path === "/api/me") return Response.json({ error: "authentication_required" }, { status: 401 });
