@@ -2747,6 +2747,8 @@ class IdentityProviderRegistration(models.Model):
     owner = models.CharField(max_length=24)
     fingerprint = models.CharField(max_length=64)
     registered_at = models.DateTimeField(auto_now_add=True)
+    enabled = models.BooleanField(default=True)
+    access_revision = models.PositiveBigIntegerField(default=0)
 
 
 class IdentityProviderRevision(models.Model):

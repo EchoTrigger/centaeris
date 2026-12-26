@@ -30,7 +30,7 @@ class IdentityProviderMigrationTests(TransactionTestCase):
     serialized_rollback = True
     previous = [("app_core", "0087_remove_installation_token")]
     target = [("app_core", "0088_identity_provider_registration")]
-    sessions = [("app_core", "0091_federated_sessions")]
+    sessions = [("app_core", "0092_identity_provider_access")]
 
     @override_settings(SSO_PROVIDERS=[PROVIDER], WEB_ORIGIN="https://app.example.test")
     def test_deployment_registers_once_and_rejects_namespace_changes_before_any_login(self):
@@ -64,6 +64,12 @@ class IdentityProviderMigrationTests(TransactionTestCase):
                 self.assertNotIn(private, str(list(events.values())))
             from .models import IdentityProviderRegistration
             self.assertFalse(IdentityProviderRegistration.objects.filter(pk="independent").exists())
+            managed = IdentityProviderRegistration.objects.using(db.alias).filter(pk="example")
+            managed.update(enabled=False, access_revision=1)
+            migrate()
+            with self.assertRaisesRegex(RuntimeError, "Cannot discard disabled identity providers"):
+                MigrationExecutor(db).migrate([("app_core", "0091_federated_sessions")])
+            self.assertFalse(managed.get().enabled)
 
     @override_settings(SSO_PROVIDERS=[PROVIDER], WEB_ORIGIN="https://app.example.test")
     def test_registration_preserves_signed_sessions_account_bindings_and_memberships(self):
@@ -123,6 +129,9 @@ class IdentityProviderMigrationTests(TransactionTestCase):
             # Now upgrade to the current runtime before exercising the browser.
             MigrationExecutor(db).migrate(self.sessions)
             MigrationExecutor(db).migrate(self.sessions)
+            from .models import IdentityProviderRegistration
+            kept = IdentityProviderRegistration.objects.get(pk=registration.pk)
+            self.assertEqual((kept.enabled, kept.access_revision, kept.fingerprint), (True, 0, FINGERPRINT))
             self.assertEqual(local.get("/api/me").json()["user"]["id"], str(owner.pk))
             self.assertEqual(external.get("/api/me").status_code, 401)
             rows = local.get("/api/account/login-sessions").json()["sessions"]

@@ -148,6 +148,25 @@ The standalone `scripts/workspace/oauth_test_provider.py` supplies synthetic
 Alice/Bob identities for local acceptance. Its fixed credentials and account
 selector are test fixtures. Keep it on an isolated test host.
 
+### Provider availability
+
+Platform superusers can use `GET /api/admin/identity-providers` to list configured
+providers that match their registered namespaces. Each item in `providers` has
+`id`, `displayName`, `protocol`, `enabled`, `isCurrentLogin`, and `revision`.
+The public `GET /api/sso/providers` returns only `id` and `displayName` for
+enabled providers.
+
+Send `enabled` and the latest opaque `revision` in a CSRF-protected
+`PATCH /api/admin/identity-providers/{providerId}` request. The response
+contains the updated `provider` and a `signedOut` flag. A stale revision
+returns `409 identity_provider_changed`. Reload the list before retrying.
+
+Disabling a provider ends its sessions and cancels pending sign-ins and
+account links. Existing links and password sessions remain intact. When
+`isCurrentLogin` is true, disabling the provider also signs out the caller.
+Restoring its deployment entry keeps the disabled state. Enabling it again
+allows new sign-ins. Upgraded registrations start enabled.
+
 ### Browser login sessions
 
 External sessions expire seven days after sign-in by default. Activity never
