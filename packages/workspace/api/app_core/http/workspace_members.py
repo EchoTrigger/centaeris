@@ -6,7 +6,7 @@ from typing import Literal
 from urllib.parse import quote
 
 from django.conf import settings
-from django.contrib.auth import get_user_model, login
+from django.contrib.auth import get_user_model
 from django.contrib.auth.password_validation import validate_password
 from django.core.exceptions import ValidationError
 from django.db import IntegrityError, transaction
@@ -15,6 +15,7 @@ from ninja import Router, Status
 from pydantic import Field, field_validator
 
 from app_core.identity import login_session_valid
+from app_core.login_sessions import establish_login
 from app_core.models import (
     SourceGrant,
     Workspace,
@@ -460,8 +461,11 @@ def transfer_workspace_ownership(
         if locked is None:
             return Status(404, {"error": "workspace_not_found"})
         workspace, owner_membership = locked
-        if not request.user.check_password(payload.current_password):
+        actor = get_user_model().objects.select_for_update().filter(pk=request.user.pk, is_active=True).first()
+        if not actor or not actor.check_password(payload.current_password):
             return Status(403, {"error": "workspace_owner_reauthentication_failed"})
+        if not login_session_valid(request, lock=True):
+            return Status(401, {"error": "authentication_required"})
         target = (
             WorkspaceMembership.objects.select_for_update()
             .select_related("user")
@@ -740,11 +744,7 @@ def accept_workspace_invitation(
         )
 
     if user_created:
-        login(
-            request,
-            accepted_user,
-            backend=settings.AUTHENTICATION_BACKENDS[0],
-        )
+        establish_login(request, accepted_user)
     return {
         "workspaceId": invitation.workspace_id,
         "membershipId": membership.id,

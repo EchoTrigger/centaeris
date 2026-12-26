@@ -28,6 +28,7 @@ class UserResponse(StrictSchema):
     email: str
     is_staff: bool
     is_superuser: bool
+    is_external_login: bool
 
 
 class UserEnvelope(StrictSchema):

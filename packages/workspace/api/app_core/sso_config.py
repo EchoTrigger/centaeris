@@ -23,12 +23,15 @@ class OAuthProvider(BaseModel):
     subject_field: str
     display_name_field: str = "name"
     token_endpoint_auth_method: str = "client_secret_basic"
+    session_lifetime_seconds: int | None = Field(default=None, gt=0, le=2**31 - 1)
+    logout_url: str | None = Field(default=None, repr=False)
 
     @property
     def source(self):
         return IdentitySource(
             provider_id=self.provider_id, display_name=self.display_name, protocol="oauth2",
             owner="deployment", fingerprint=self.fingerprint, revision=self.revision,
+            session_lifetime_seconds=self.session_lifetime_seconds, logout_url=self.logout_url,
         )
 
     @property
@@ -42,6 +45,8 @@ class OAuthProvider(BaseModel):
         # Include the provider ID so identical deployments have independent histories.
         configuration = ["oauth2", self.provider_id, self.fingerprint, self.display_name,
                          self.scope, self.display_name_field, self.token_endpoint_auth_method]
+        if self.session_lifetime_seconds is not None or self.logout_url is not None:
+            configuration.extend((self.session_lifetime_seconds, self.logout_url))
         return hashlib.sha256(json.dumps(configuration, separators=(",", ":")).encode()).hexdigest()
 
 
@@ -60,6 +65,14 @@ def validate_providers(values, *, allow_insecure_http=False):
             for field in [provider.subject_field, provider.display_name_field]:
                 if not field or any(not part for part in field.split(".")):
                     raise ValueError
+            if provider.logout_url is not None:
+                # Redirect only to a fixed, credential-free HTTPS endpoint, even in debug mode.
+                target = urlsplit(provider.logout_url)
+                if (target.scheme != "https" or not target.hostname or target.username is not None
+                        or target.password is not None or target.query or target.fragment
+                        or "\\" in provider.logout_url or any(ord(c) <= 32 for c in provider.logout_url)):
+                    raise ValueError
+                _ = target.port
             for value in [provider.authorize_url, provider.token_url, provider.userinfo_url]:
                 parsed = urlsplit(value)
                 if (parsed.scheme not in ({"https", "http"} if allow_insecure_http else {"https"})
