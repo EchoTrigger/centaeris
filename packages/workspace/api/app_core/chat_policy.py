@@ -98,6 +98,12 @@ def resolve_policy(rows, models, readable_ids):
         if len(result.source_ids) != len(sources.source_ids):
             result.report("source_unavailable", sources)
 
+    # A group may inherit an explicit workspace target. The catalog's size
+    # and an overlapping group's target can both change independently.
+    for row in rows:
+        if row.thinking_mode and not (row.model_config_id or (baseline and baseline.model_config_id)):
+            result.report("model_required", row)
+
     target = pick("model_config_id", "model_conflict")
     mode = pick("thinking_mode", "thinking_mode_conflict")
     pick("allow_model_switch", "switch_conflict")
@@ -120,7 +126,7 @@ def resolve_policy(rows, models, readable_ids):
         result.model = models.get(target.model_config_id)
         if result.model is None:
             result.report("model_unavailable", target)
-    elif not locks and len(models) == 1:
+    elif not locks and not mode and len(models) == 1:
         result.model = next(iter(models.values()))
     if result.model:
         result.mode = result.model.thinkingMode or None
@@ -129,8 +135,6 @@ def resolve_policy(rows, models, readable_ids):
                 result.mode = mode.thinking_mode
             else:
                 result.report("thinking_mode_unsupported", mode, target or mode)
-    elif mode and mode.thinking_mode and not target:
-        result.report("model_required", mode)
     return result
 
 

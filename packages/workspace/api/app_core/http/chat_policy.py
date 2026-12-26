@@ -7,7 +7,7 @@ from ninja import Router, Status
 from pydantic import Field, field_validator
 
 from app_core.chat_policy import ChatSelection, member_policy, policy_rows
-from app_core.chat_policy_admin import inspect_policy, save_policy, serialize_policy
+from app_core.chat_policy_admin import clears_stale_target, inspect_policy, save_policy, serialize_policy
 from app_core.models import WorkspaceChatPolicy, WorkspaceGroup, WORKSPACE_ROLES, validate_thinking_mode
 from app_core.workspace_access import (
     WORKSPACE_ADMIN_ROLES, locked_workspace_membership_for, shared_submission_membership_for,
@@ -77,6 +77,7 @@ class EffectiveChatPolicy(StrictSchema):
 
 class ChatPolicyEnvelope(StrictSchema):
     policy: ChatPolicy
+    inherited_model_config_ref: str | None
     effective: EffectiveChatPolicy
     models: list[PolicyModel]
     sources: list[PolicySource]
@@ -117,18 +118,19 @@ def _admin_policy(request, workspace_id, group_id, payload=None, *, preview=Fals
             return Status(404, {"error": "workspace_member_not_found"})
 
     rows = policy_rows(workspace_id)
-    row = rows.setdefault(group.pk, WorkspaceChatPolicy(group=group, revision=0))
+    previous = rows.get(group.pk)
+    row = previous or WorkspaceChatPolicy(group=group, revision=0)
     if payload is not None:
         if payload.revision != row.revision:
             return Status(409, {"error": "chat_policy_changed", "issues": []})
-        row.priority = payload.priority
-        row.model_config_id = payload.model_config_ref
-        row.allow_model_switch = payload.allow_model_switch
-        row.thinking_mode = payload.thinking_mode
-        row.source_ids = payload.source_ids
+        row = WorkspaceChatPolicy(
+            group=group, revision=payload.revision, priority=payload.priority, model_config_id=payload.model_config_ref,
+            allow_model_switch=payload.allow_model_switch, thinking_mode=payload.thinking_mode, source_ids=payload.source_ids,
+        )
+    rows[group.pk] = row
     result = inspect_policy(rows, group, member)
     if payload is not None and not preview:
-        if result["issues"]:
+        if result["issues"] and not clears_stale_target(previous, row, rows, result["issues"]):
             return Status(409, {"error": "chat_policy_invalid", "issues": result["issues"]})
         save_policy(row, request.user)
         result["policy"] = serialize_policy(row)

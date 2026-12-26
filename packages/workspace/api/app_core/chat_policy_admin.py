@@ -61,6 +61,9 @@ def inspect_policy(rows, group, member):
     audience = baseline + ([custom[group.pk]] if group.kind == "custom" else [])
     options, readable = _group_choices(group)
     models = options.in_bulk()
+    inherited = baseline[0].model_config_id if baseline and group.kind == "custom" else None
+    if inherited not in models:
+        inherited = None
     sources = readable.in_bulk()
     selection = resolve_policy(audience, models, sources)
     issues = set(selection.issues)
@@ -83,13 +86,17 @@ def inspect_policy(rows, group, member):
         audience = baseline + [custom[pk] for pk in ids]
         options, readable = member_choices(group.workspace_id, member.user_id)
         sources = readable.in_bulk({pk for row in audience for pk in row.source_ids or ()})
-        selection = resolve_policy(audience, options.in_bulk(), sources)
+        member_models = options.in_bulk()
+        if inherited not in member_models:
+            inherited = None
+        selection = resolve_policy(audience, member_models, sources)
         issues.update(selection.issues)
         models = {selection.model.pk: selection.model} if selection.model else {}
         sources = {pk: sources[pk] for pk in selection.source_ids}
 
     return {
         "policy": serialize_policy(rows[group.pk]),
+        "inheritedModelConfigRef": inherited,
         "effective": selection.serialize(),
         "models": [
             {"id": model.pk, "displayName": model.displayName or model.modelName,
@@ -100,6 +107,22 @@ def inspect_policy(rows, group, member):
                     for source in sorted(sources.values(), key=lambda s: (s.name, s.pk))],
         "issues": [item.serialize() for item in sorted(issues)],
     }
+
+
+def clears_stale_target(previous, draft, rows, issues):
+    """Permit removing one broken binding while another still names the same unavailable model."""
+    if not previous or draft.model_config_id or draft.thinking_mode or draft.allow_model_switch is False:
+        return False
+    target = previous.model_config_id
+    if not target and (previous.thinking_mode or previous.allow_model_switch is False):
+        target = next((row.model_config_id for row in rows.values() if row.group.kind == "all_members"), None)
+    if not target:
+        return False
+    return all(
+        issue["code"] == "model_unavailable"
+        and all(pk != draft.group_id and rows[pk].model_config_id == target for pk in issue["groupIds"])
+        for issue in issues
+    )
 
 
 def save_policy(row, actor):

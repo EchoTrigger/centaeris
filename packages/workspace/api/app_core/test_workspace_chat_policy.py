@@ -80,6 +80,86 @@ class PolicyFixture(OperationFixture):
         return self.client.post(url or self.submit_url, {"operationId": identity, "text": "hello", **values}, content_type=JSON)
 
 
+class ChatPolicyRepairTests(PolicyFixture, TestCase):
+    def repair_pair(self, first, second, **clear):
+        for group in (first, second):
+            self.save(group, modelConfigRef=self.a.pk, allowModelSwitch=False)
+        self.assertEqual(self.manager.delete(f"{self.base}/models/{self.a.pk}").status_code, 204)
+        self.save(first, expect=409, revision=1, modelConfigRef=self.b.pk, allowModelSwitch=False)
+        self.save(first, expect=409, revision=1, sourceIds=[new_source_id()])
+        result = self.save(first, revision=1, **clear)
+        self.assertEqual(result["issues"], [{"code": "model_unavailable", "groupIds": [second.pk]}])
+        self.assertEqual(result["policy"]["revision"], 2)
+        self.assertEqual(self.client.get(self.effective).status_code, 409)
+        self.assertEqual(self.submit("repair", modelConfigRef=self.b.pk).json(), {"error": "chat_policy_unavailable"})
+        self.assertFalse(Session.objects.exists())
+        self.save(second, revision=1, modelConfigRef=self.b.pk, allowModelSwitch=False)
+        self.assertEqual(self.submit("repair").status_code, 202)
+        self.assertEqual(AgentRun.objects.get().modelConfig_id, self.b.pk)
+
+    def test_clear_workspace_lock_while_custom_lock_needs_repair(self):
+        self.repair_pair(self.everyone, self.team, allowModelSwitch=True)
+
+    def test_clear_custom_lock_while_workspace_lock_needs_repair(self):
+        self.repair_pair(self.team, self.everyone)
+
+    def test_clear_one_of_two_overlapping_custom_locks(self):
+        self.review.members.add(self.member)
+        self.repair_pair(self.team, self.review)
+
+    def test_cannot_remove_workspace_target_while_effort_depends_on_it(self):
+        self.save(self.everyone, modelConfigRef=self.a.pk)
+        self.save(self.team, thinkingMode="high")
+        self.assertEqual(self.manager.delete(f"{self.base}/models/{self.a.pk}").status_code, 204)
+        result = self.save(self.everyone, revision=1, expect=409)
+        self.assertEqual(result["issues"], [{"code": "model_required", "groupIds": [self.team.pk]}])
+        self.save(self.team, revision=1)
+        self.save(self.everyone, revision=1)
+        self.assertEqual(self.client.get(self.effective).status_code, 200)
+
+    def test_effort_requires_a_configured_model_even_when_one_choice_is_available(self):
+        access = WorkspaceModelAccess.objects.get(family_id=self.b.familyId)
+        access.chat_all_members = False
+        access.save()
+        access.chat_groups.add(self.team)
+        for group in (self.everyone, self.review):
+            path = self.path(group)
+            draft = EMPTY | {"thinkingMode": "high"}
+            expected = [{"code": "model_required", "groupIds": [group.pk]}]
+            with self.subTest(group=group.name):
+                preview = self.manager.post(path + "/preview", draft, content_type=JSON).json()
+                self.assertEqual(preview["issues"], expected)
+                self.assertIsNone(preview["effective"]["modelConfigRef"])
+                self.assertEqual(self.save(group, expect=409, **draft)["issues"], expected)
+        self.assertFalse(WorkspaceChatPolicy.objects.exists())
+        self.assertEqual(self.submit("choose-a", modelConfigRef=self.a.pk).status_code, 202)
+        self.assertEqual(self.submit("choose-b", modelConfigRef=self.b.pk).status_code, 202)
+        self.save(self.review, modelConfigRef=self.a.pk, thinkingMode="high")
+        self.assertFalse(self.save(self.everyone, allowModelSwitch=True)["issues"])
+
+    def test_inherited_target_is_explicit_current_and_authorized(self):
+        self.review.members.add(self.member)
+        baseline = self.save(self.everyone, modelConfigRef=self.a.pk)
+        self.assertIsNone(baseline["inheritedModelConfigRef"])
+        team = self.save(self.team, thinkingMode="high")
+        self.assertEqual(team["inheritedModelConfigRef"], self.a.pk)
+        self.save(self.review, priority=1, modelConfigRef=self.b.pk)
+        draft = EMPTY | {"revision": 1, "thinkingMode": "high", "membershipId": self.member.pk}
+        preview = self.manager.post(self.path(self.team) + "/preview", draft, content_type=JSON).json()
+        self.assertFalse(preview["issues"])
+        self.assertEqual(preview["inheritedModelConfigRef"], self.a.pk)
+        self.assertEqual(preview["effective"]["modelConfigRef"], self.b.pk)
+        self.assertEqual(preview["effective"]["thinkingMode"], "high")
+        self.assertEqual(self.client.get(self.effective).json(), preview["effective"])
+        self.assertNotIn("inheritedModelConfigRef", self.client.get(self.effective).json())
+        self.save(self.everyone, revision=1, modelConfigRef=self.a.pk, allowModelSwitch=True)
+        WorkspaceModelAccess.objects.filter(family_id=self.a.familyId).update(chat_all_members=False)
+        self.assertIsNone(self.manager.get(self.path(self.team)).json()["inheritedModelConfigRef"])
+        response = self.manager.post(self.path(self.team) + "/preview", draft, content_type=JSON)
+        self.assertIsNone(response.json()["inheritedModelConfigRef"])
+        self.assertNotIn(self.a.pk.encode(), response.content)
+
+
 class WorkspaceChatPolicyTests(PolicyFixture, TestCase):
     def test_authority_strict_wire_csrf_and_documented_responses(self):
         path = self.path(self.team)

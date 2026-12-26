@@ -1387,8 +1387,11 @@ signed-in browser session. PUT and POST require a CSRF token.
 
 The group endpoints require a workspace owner or administrator. Preview
 accepts an optional `membershipId` for an active member of that group.
-A member preview includes only the effective model and shared Sources.
-Each issue has a `code` and the affected `groupIds`.
+The `models` and `sources` lists in a member preview include only the
+effective model and shared Sources. The group envelope also contains
+`inheritedModelConfigRef`. For custom groups this is the explicit workspace
+model ID if the group and any previewed member can use it. Otherwise it
+is null. Each issue has a `code` and the affected `groupIds`.
 
 | Issue code | Cause |
 | --- | --- |
@@ -1412,8 +1415,9 @@ Send all six fields in a draft or a replacement policy.
 The all-members group supplies workspace defaults. Each null field in a
 custom group inherits independently. Higher priority wins for each field.
 A group's Source list replaces the workspace list. A policy can select the
-only available model if no model is specified. A lock needs a specific
-model, either on the group or inherited from the workspace. Locks take
+only available model if no model is specified. Setting a lock or an effort
+requires an explicit group model or an explicit workspace model to inherit.
+A single available model cannot satisfy that requirement. Locks take
 precedence over adjustable defaults. A group cannot lift a workspace lock.
 Issue executions and API credentials keep their explicit model requirements
 and must also respect the lock.
@@ -1421,8 +1425,11 @@ and must also respect the lock.
 A stale write or preview returns `409 chat_policy_changed`. Invalid targets,
 incompatible locks, and equal-priority disagreements for overlapping groups
 return issues on preview. Saving them returns `409 chat_policy_invalid` and
-keeps the previous revision. Publish a corrected policy using the current
-revision. Policy edits never change model audiences or Source grants.
+keeps the previous revision. If several groups reference the same unavailable
+model, you can clear one binding at a time. A successful repair still lists
+`model_unavailable` for any remaining broken bindings. Members with a broken
+lock cannot send until you repair their remaining bindings. Policy edits
+never change model audiences or Source grants.
 
 A saved target follows new revisions of the same model family. Removing
 and recreating a model under the same name creates a different family.
