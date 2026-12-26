@@ -117,8 +117,9 @@ available through an authorized attachment.
 For the main model request, Workspace lists the selected, readable Source names
 in a `<shared_sources>` element with one escaped `<source>` per name. This
 message omits Source IDs and document text. The model can use the material
-tools to inspect files as needed. The API rechecks access and verifies the
-rendered message before dispatch.
+tools to inspect files as needed. Before dispatch, the runtime verifies the
+rendered message and the API rechecks access and the context digest. When
+the API forwards the model request, it also verifies the rendered message.
 
 Library notes retain their original titles, including titles without a filename
 extension. The document processor accepts exact `text/markdown` and `text/plain`
