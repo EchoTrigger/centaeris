@@ -2757,6 +2757,20 @@ class IdentityProviderRevision(models.Model):
     observed_at = models.DateTimeField(auto_now_add=True)
 
 
+class IdentityProviderConfiguration(models.Model):
+    """Only client references and public configuration are retained per revision."""
+    revision = models.OneToOneField(IdentityProviderRevision, primary_key=True, on_delete=models.PROTECT)
+    provider = models.ForeignKey(IdentityProviderRegistration, on_delete=models.PROTECT)
+    configuration = models.JSONField()
+    active = models.BooleanField(default=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=["provider"], condition=models.Q(active=True),
+                                    name="one_active_identity_provider_configuration"),
+        ]
+
+
 class IdentityAuditEvent(models.Model):
     """Only server-issued references and fixed result codes survive unlinking."""
     event_id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
@@ -2819,7 +2833,7 @@ class SsoAuthorizationAttempt(models.Model):
     consumed_at = models.DateTimeField(null=True)
 
     class Meta:
-        constraints = [models.CheckConstraint(condition=models.Q(purpose__in=["login", "link"]), name="sso_attempt_purpose_valid")]
+        constraints = [models.CheckConstraint(condition=models.Q(purpose__in=["login", "link", "test"]), name="sso_attempt_purpose_valid")]
 
 
 class BrowserLoginSession(AbstractBaseSession):

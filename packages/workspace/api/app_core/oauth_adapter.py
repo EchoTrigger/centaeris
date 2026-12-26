@@ -1,4 +1,5 @@
 """Authlib OAuth authorization code flow. The profile stays inside this adapter."""
+import requests
 from authlib.integrations.django_client import OAuth
 from django.conf import settings
 
@@ -30,6 +31,30 @@ def verified_profile(provider, profile):
     )
 
 
+def reject_redirects(response, **kwargs):
+    if 300 <= response.status_code < 400:
+        raise SsoRejected("sso_authorization_failed")
+
+
+@private_oauth_transport()
+def probe_provider(provider):
+    """HEAD checks reachability without sending credentials, codes, or cookies."""
+    for field in ("authorize_url", "token_url", "userinfo_url"):
+        url = getattr(provider, field)
+        try:
+            with requests.Session() as session:
+                session.trust_env = False
+                with session.head(url, allow_redirects=False, timeout=(3, 5)) as response:
+                    status = response.status_code
+                    if 200 <= status < 300 or status in {400, 401, 403, 405}:
+                        continue
+                    if field == "authorize_url" and status == 302:
+                        continue
+        except (requests.RequestException, OSError):
+            pass
+        raise SsoRejected("identity_provider_connection_failed", 502)
+
+
 class OAuthAdapter:
     def __init__(self, provider):
         self.provider = provider
@@ -38,7 +63,9 @@ class OAuthAdapter:
             client_secret=provider.client_secret.get_secret_value(), authorize_url=provider.authorize_url,
             access_token_url=provider.token_url, client_kwargs={
                 "scope": provider.scope, "code_challenge_method": "S256",
-                "token_endpoint_auth_method": provider.token_endpoint_auth_method, "timeout": 10,
+                "token_endpoint_auth_method": provider.token_endpoint_auth_method, "default_timeout": 10,
+                "trust_env": provider.source.owner == "deployment",
+                "max_redirects": 0, "hooks": {"response": [reject_redirects]},
             })
 
     @private_oauth_transport()
