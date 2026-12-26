@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { act } from "@testing-library/react";
 import { matchRoutes } from "react-router";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { apiJson, clearCsrfToken, configureApi, csrfHeaders, jsonOptions } from "../../src/api";
@@ -7,6 +8,7 @@ import { safeReturnTo, watchLoginExpiry } from "../../src/sessionExpiry";
 import { createChatDraft } from "../../src/shell/workspaceChatState";
 
 const providerLogin = "https://identity.example/authorize?state=opaque";
+const mountedUser = { id: "alice", email: "alice@example.test", isStaff: false, isSuperuser: false, isExternalLogin: true };
 const requests: string[] = [];
 const redirect = vi.fn();
 const prompt = vi.fn();
@@ -96,7 +98,7 @@ test("a denied automatic attempt returns to manual login with no provider redire
 test("concurrent expiry starts once with fresh CSRF, preserving this tab's chat draft without replaying failed writes", async () => {
   await csrfHeaders("POST");
   createChatDraft("alice", "team", "composer").setDraft("Pending question");
-  dispose = watchLoginExpiry(true, prompt, redirect);
+  dispose = watchLoginExpiry(mountedUser, prompt, redirect);
   await Promise.all([
     expect(apiJson("/api/action", jsonOptions("POST", { changes: true }))).rejects.toThrow("authentication_required"),
     expect(apiJson("/api/workspaces")).rejects.toThrow("authentication_required"),
@@ -110,9 +112,35 @@ test("concurrent expiry starts once with fresh CSRF, preserving this tab's chat 
   expect(prompt).not.toHaveBeenCalled();
 });
 
+test.each([
+  { name: "a different signed-in account", user: { ...mountedUser, id: "bob", email: "bob@example.test" } },
+  { name: "an incomplete current user", user: { id: mountedUser.id } },
+])("a rejected write prompts for explicit login if the probe returns $name", async ({ user }) => {
+  me.mockReturnValueOnce(Response.json({ user }));
+  dispose = watchLoginExpiry(mountedUser, prompt, redirect);
+  await expect(apiJson("/api/action", jsonOptions("POST", { changes: true }))).rejects.toThrow("authentication_required");
+  await vi.waitFor(() => expect(prompt).toHaveBeenCalledTimes(1));
+  expect(redirect).not.toHaveBeenCalled();
+  expect(requests).toEqual(["/api/csrf", "/api/action", "/api/me"]);
+});
+
+test("a matching user keeps working after a stale 401 and can still be challenged later", async () => {
+  me.mockReturnValueOnce(Response.json({ user: mountedUser })).mockReturnValueOnce(challenge());
+  dispose = watchLoginExpiry(mountedUser, prompt, redirect);
+  await act(async () => {
+    await expect(apiJson("/api/action", jsonOptions("POST", { changes: true }))).rejects.toThrow("authentication_required");
+  });
+  expect(requests).toEqual(["/api/csrf", "/api/action", "/api/me"]);
+  expect(prompt).not.toHaveBeenCalled();
+  await expect(apiJson("/api/workspaces")).rejects.toThrow("authentication_required");
+  await vi.waitFor(() => expect(prompt).toHaveBeenCalledTimes(1));
+  expect(me).toHaveBeenCalledTimes(2);
+  expect(redirect).not.toHaveBeenCalled();
+});
+
 test.each([true, false])("a revoked session prompts for explicit login without contacting a provider (external %s)", async external => {
   me.mockImplementation(() => challenge());
-  dispose = watchLoginExpiry(external, prompt, redirect);
+  dispose = watchLoginExpiry({ ...mountedUser, isExternalLogin: external }, prompt, redirect);
   await expect(apiJson("/api/workspaces")).rejects.toThrow("authentication_required");
   await vi.waitFor(() => expect(prompt).toHaveBeenCalledTimes(1));
   expect(me).toHaveBeenCalledTimes(external ? 1 : 0);
@@ -121,7 +149,7 @@ test.each([true, false])("a revoked session prompts for explicit login without c
 });
 
 test("a rejected logout never sends the browser back to its provider", async () => {
-  dispose = watchLoginExpiry(true, prompt, redirect);
+  dispose = watchLoginExpiry(mountedUser, prompt, redirect);
   await expect(apiJson("/api/account/login-sessions/logout-upstream", jsonOptions("POST", {}))).rejects.toThrow("authentication_required");
   expect(prompt).toHaveBeenCalledTimes(1);
   expect(me).not.toHaveBeenCalled();
@@ -131,7 +159,7 @@ test("a rejected logout never sends the browser back to its provider", async () 
 
 test("an unavailable provider prompts once and never auto-retries or follows malformed URLs", async () => {
   authorize.mockReturnValueOnce(Response.json({ authorizationUrl: "javascript:alert(1)" }));
-  dispose = watchLoginExpiry(true, prompt, redirect);
+  dispose = watchLoginExpiry(mountedUser, prompt, redirect);
   await expect(apiJson("/api/me")).rejects.toThrow("authentication_required");
   await vi.waitFor(() => expect(prompt).toHaveBeenCalledTimes(1));
   await expect(apiJson("/api/workspaces")).rejects.toThrow("authentication_required");

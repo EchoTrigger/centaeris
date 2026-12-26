@@ -96,7 +96,7 @@ function RootLayout() {
 
   useEffect(() => {
     if (!auth?.user) return undefined;
-    return watchLoginExpiry(auth.user.isExternalLogin, () => setSessionExpired(true));
+    return watchLoginExpiry(auth.user, () => setSessionExpired(true));
   }, [auth?.user]);
 
   useEffect(() => {
