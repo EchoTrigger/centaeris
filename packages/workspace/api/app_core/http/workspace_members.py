@@ -264,6 +264,8 @@ def delete_workspace_group(request, workspace_id: str, group_id: str):
             return Status(404, {"error": "workspace_group_not_found"})
         if group.kind == "all_members":
             return Status(409, {"error": "workspace_system_group_immutable"})
+        from app_core.model_access_admin import remove_group_access
+        remove_group_access(group, request.user)
         SourceGrant.objects.filter(workspaceGroup=group).delete()
         group.delete()
     return {"ok": True}

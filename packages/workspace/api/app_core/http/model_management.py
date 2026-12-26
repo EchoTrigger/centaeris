@@ -6,6 +6,7 @@ from django.utils import timezone
 from ninja import Status
 from pydantic import Field
 
+from app_core.model_access_admin import AccessError, locked_access, save_model_access
 from app_core.model_adapter import (
     ModelProviderError,
     credential_for_provider,
@@ -26,6 +27,7 @@ from app_core.models import (
 from app_core.runtime_client import request_model_catalog
 from app_core.workspace_resources import workspace_resource_admin
 
+from .model_access_schema import ChangeModelAccess, InitialModelAccess
 from .schema import StrictSchema
 from .serialization import (
     serialize_admin_model,
@@ -46,7 +48,11 @@ def _model_resource_authority(action):
                 request.resource_workspace = workspace_resource_admin(user, workspace.pk)
             except PermissionError:
                 return Status(403, {"error": "workspace_resource_forbidden"})
-            return action(request, *args, **kwargs)
+            try:
+                return action(request, *args, **kwargs)
+            except AccessError as error:
+                transaction.set_rollback(True)
+                return Status(error.status, {"error": error.code})
     return authorized
 
 
@@ -104,11 +110,16 @@ class ProviderSecretRequest(StrictSchema):
     secret: str = Field(repr=False, json_schema_extra={"writeOnly": True})
 
 
+class InstantiateProviderRequest(ProviderSecretRequest):
+    access: InitialModelAccess = Field(default=None)
+
+
 class RotateProviderCredentialRequest(ProviderSecretRequest):
     expected_api_base: str = Field(default=None)
 
 
 class CreateModelRequest(StrictSchema):
+    access: InitialModelAccess = Field(default=None)
     display_name: str = Field(default='')
     provider_id: str
     model_name: str
@@ -121,6 +132,7 @@ class CreateModelRequest(StrictSchema):
 
 
 class UpdateModelRequest(StrictSchema):
+    access: ChangeModelAccess = Field(default=None)
     display_name: str = Field(default=None)
     provider_id: str = Field(default=None)
     model_name: str = Field(default=None)
@@ -146,7 +158,7 @@ def list_model_provider_templates(request):
 def instantiate_model_provider_template(
     request,
     template_id: str,
-    payload: ProviderSecretRequest,
+    payload: InstantiateProviderRequest,
 ):
     templates, route_overrides = _catalog_templates()
     template = templates.get(template_id)
@@ -164,7 +176,7 @@ def instantiate_model_provider_template(
                 secret=secret,
             )
             for values in template["models"]:
-                _new_model_config(
+                model = _new_model_config(
                     provider=provider,
                     display_name=values["displayName"],
                     model_name=values["modelName"],
@@ -177,7 +189,9 @@ def instantiate_model_provider_template(
                     thinking_mode=values.get("thinkingMode"),
                     thinking_modes=values.get("thinkingModes", []),
                     enabled=True,
-                ).save()
+                )
+                model.save()
+                save_model_access(model, request.user, payload.access, initial=True)
     except IntegrityError:
         return Status(409, {"error": "model_provider_conflict"})
     except ModelEndpointValidationError as error:
@@ -331,6 +345,7 @@ def create_model(request, payload: CreateModelRequest):
                 enabled=payload.enabled,
             )
             model.save()
+            access = save_model_access(model, request.user, payload.access, initial=True)
     except ModelProvider.DoesNotExist:
         return Status(400, {"error": "model_provider_unavailable"})
     except ModelProviderError:
@@ -341,7 +356,7 @@ def create_model(request, payload: CreateModelRequest):
         return Status(409, {"error": "model_provider_model_conflict"})
     except (TypeError, ValueError):
         return Status(400, {"error": "model_config_invalid"})
-    return Status(201, {"model": serialize_admin_model(model)})
+    return Status(201, {"model": serialize_admin_model(model, access)})
 
 
 @_model_resource_authority
@@ -351,6 +366,11 @@ def update_model(request, model_id: str, payload: UpdateModelRequest):
             raise ValueError
         with transaction.atomic():
             current = ModelConfig.objects.select_for_update(of=("self",)).get(id=model_id, isCurrent=True, provider__workspace=getattr(request, "resource_workspace", None))
+            if payload.model_fields_set == {"access"}:
+                access = save_model_access(current, request.user, payload.access)
+                return {"model": serialize_admin_model(current, access)}
+            if current.provider.template_id is not None:
+                return Status(400, {"error": "preset_provider_models_read_only"})
             provider_id = (
                 payload.provider_id.strip()
                 if "provider_id" in payload.model_fields_set
@@ -377,6 +397,7 @@ def update_model(request, model_id: str, payload: UpdateModelRequest):
             current.enabled = False
             current.save(update_fields=["isCurrent", "enabled", "updatedAt"])
             model.save()
+            access = save_model_access(model, request.user, payload.access)
     except ModelConfig.DoesNotExist:
         return Status(404, {"error": "model_not_found"})
     except ModelProvider.DoesNotExist:
@@ -389,7 +410,7 @@ def update_model(request, model_id: str, payload: UpdateModelRequest):
         return Status(409, {"error": "model_provider_model_conflict"})
     except (TypeError, ValueError):
         return Status(400, {"error": "model_config_invalid"})
-    return {"model": serialize_admin_model(model)}
+    return {"model": serialize_admin_model(model, access)}
 
 
 @_model_resource_authority
@@ -412,8 +433,11 @@ def test_model(request, model_id: str, payload: EmptyRequest | None = None):
     started_at = perf_counter()
     try:
         model = ModelConfig.objects.select_related("provider").get(id=model_id, isCurrent=True, provider__workspace=getattr(request, "resource_workspace", None))
+        locked_access(model)
         credential = credential_for_provider(model.provider)
         http_status = test_model_config(model)
+    except AccessError:
+        raise
     except ModelConfig.DoesNotExist:
         return Status(404, {"error": "model_not_found"})
     except ModelEndpointValidationError as error:
@@ -559,6 +583,7 @@ def _replace_provider_model_revisions(provider: ModelProvider) -> None:
         current.enabled = False
         current.save(update_fields=["isCurrent", "enabled", "updatedAt"])
         replacement.save()
+        locked_access(replacement)
 
 
 def _record_credential_audit(credential: ProviderCredential, action: str, actor) -> None:

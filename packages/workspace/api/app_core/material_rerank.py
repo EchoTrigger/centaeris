@@ -9,14 +9,16 @@ from django.db.models import Q
 import redis
 
 from .credentials import CredentialDecryptionError, decrypt_credential_secret
-from .decision_models import decision_routes, linked_credentials
+from .decision_models import decision_routes, dispatch_authority, linked_credentials
+from .delegated_execution import current_execution_lease
 from .material_context import indexed_text
 from .material_contract import KnowledgeError, sha256_bytes
 from .material_identity import canonical_json, representation_id, require_representation_input
+from .model_access import run_model_allowed
 from .model_adapter.common import release_model_connection
-from .model_adapter.material_relevance import score_passages
+from .model_adapter.material_relevance import DispatchGrant, score_passages
 from .models import DerivedRepresentation, MaterialResultSnapshot, ProviderCredential, WorkspaceMaterialRanking
-from .runtime_client import has_execution_lease, request_model_catalog
+from .runtime_client import request_model_catalog
 
 
 POOL = 50
@@ -24,7 +26,9 @@ PAGE = 8
 
 
 def enabled(run):
-    return WorkspaceMaterialRanking.objects.filter(workspace_id=run.workspace_id, enabled=True).exists()
+    return WorkspaceMaterialRanking.objects.filter(
+        workspace_id=run.workspace_id, enabled=True,
+    ).exists() and run_model_allowed(run)
 
 
 def _route(binding):
@@ -113,46 +117,52 @@ def _score(pool, query, refresh, digest, workspace_id):
         raise KnowledgeError("material_search_refresh_required")
     selected = active.filter(
         pk=binding.pk, revision=binding.revision, providerId=binding.providerId, model=binding.model,
-        credentialProvider_id=binding.credentialProvider_id,
+        credentialProvider_id=binding.credentialProvider_id, endpoint=binding.endpoint,
     )
-    credentials = None
+    credentials = identity = None
+    execution = None
 
     def check():
+        nonlocal execution
         access, current, call_pk = refresh()
-        run = access.agent_run
-        # Child refresh() checks the child lease and original tool call even after a completed parent.
-        if (run.workspace_id != workspace_id or (not getattr(access, "child", None) and (
-                run.status != "running" or not has_execution_lease(run, access.authorization_digest, reject_cancelled=True)))
+        run, child = access.agent_run, access.child
+        lease_owner = current_execution_lease(
+            run, access.authorization_digest, child.job_id if child else None, child.lease_owner if child else None,
+        )
+        # A replacement worker cannot inherit the original batch or its reservation.
+        observed = (call_pk, run.pk, run.membership_ref, access.authorization_digest, lease_owner, child)
+        if (not lease_owner or run.workspace_id != workspace_id or (not child and run.status != "running")
+                or (execution is not None and observed != execution)
                 or _fingerprint(current[:POOL]) != digest
+                or not run_model_allowed(run)
                 or not selected.exists()
                 or (credentials is not None and not credentials.exists())):
             raise KnowledgeError("material_search_refresh_required")
-        return call_pk
+        execution = observed
+        return call_pk, access, lease_owner
 
     release_model_connection()
     route = _route(binding)
-    if route is None:
+    if route is None or route.endpoint != binding.endpoint:
         check()
         return None
     if binding.credentialProvider_id:
         available = linked_credentials(workspace_id, route).filter(provider_id=binding.credentialProvider_id)
-        identity = available.values("pk", "version").first()
+        identity = available.only("pk", "version").first()
         if not identity:
             check()
             return None
-        credentials = available.filter(**identity)
+        credentials = available.filter(pk=identity.pk, version=identity.version)
 
-    reserved_call = None
+    reserved = False
 
     def authorize():
-        nonlocal reserved_call
-        call_pk = check()
-        if reserved_call is None:
+        nonlocal reserved
+        call_pk, _, _ = check()
+        if not reserved:
             reserve_dispatch(call_pk)
-            reserved_call = call_pk
+            reserved = True
             check()
-        elif call_pk != reserved_call:
-            raise KnowledgeError("material_search_refresh_required")
         try:
             source = credentials if credentials is not None else selected
             secret = decrypt_credential_secret(source.values_list("encryptedSecret", flat=True).get())
@@ -160,8 +170,11 @@ def _score(pool, query, refresh, digest, workspace_id):
             raise KnowledgeError("material_search_refresh_required") from None
         except CredentialDecryptionError:
             return None
-        check()
-        return secret
+        call_pk, access, lease_owner = check()
+        return DispatchGrant(secret, dispatch_authority(
+            workspace_id=workspace_id, membership_id=access.agent_run.membership_ref, access=access,
+            lease_owner=lease_owner, call_ref=call_pk, revision=binding.revision, route=route, credential=identity,
+        ))
 
     scores = score_passages(
         endpoint=route.endpoint, model=binding.model, started_at=started_at,

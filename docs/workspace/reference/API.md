@@ -1328,6 +1328,41 @@ an owned active, unarchived interactive Session. The title is read from the
 currently visible Issue, not from an old snapshot. Web uses this origin to return
 to the Issue and expand the corresponding execution's results after refresh.
 
+## Workspace model access
+
+`GET /api/workspaces/{workspaceId}/models` lists models for resource
+administrators. The response includes the workspace's custom `groups` with
+`id` and `name`. Each model's `access` contains `chat`, `title` and
+`revision`. A member's chat picker only lists models they can use.
+Permission to configure a provider does not grant permission to use it.
+
+Each audience has two fields, `allMembers` and `groupIds`.
+
+| `allMembers` | `groupIds` | Who can use the model for this purpose |
+|---|---|---|
+| `true` | Empty | All current workspace members |
+| `false` | One or more distinct custom group IDs in this workspace | Current members of any listed group |
+| `false` | Empty | Nobody |
+
+An audience that combines `allMembers: true` with group IDs, repeats a group
+or refers to an unknown group returns `400 model_access_invalid`. Deleting
+the last selected group leaves an empty audience.
+
+Under `/api/workspaces/{workspaceId}`, `POST /models` and
+`POST /model-provider-templates/{templateId}/instantiate` accept an optional
+`access` with both audiences. If you omit `access`, both default to
+all members. To edit either audience, send both in `PATCH /models/{modelId}`
+with the current `access.revision`. Reload on `409 model_access_changed`.
+An access-only update keeps the model ID. Omitting `access` on an ordinary
+edit preserves the existing selection.
+
+Changing a model's provider, protocol or endpoint preserves its audiences.
+Each new turn must reference a current model ID. Use the updated ID from
+the response or refresh the model list after a provider change. Accepted
+turns retain their original model ID and thinking mode. Before dispatch,
+the runtime checks that the model, credentials and permissions are still
+valid. Replaying a submission returns the original receipt if authorized.
+
 ## Workspace model defaults
 
 `GET /api/workspaces/{workspaceId}/model-defaults` returns
@@ -1360,19 +1395,23 @@ owner or administrator session. Writes and connection tests also require CSRF.
 - `GET /material-ranking` returns `bm25Enabled` and `ranking`. The initial
   selection has `enabled: false` and `revision: 0`. A saved selection includes
   the route, the linked credential reference or `hasApiKey`, and its revision.
-  The API never returns key material.
-- `PUT /material-ranking` accepts the current `revision` and `enabled`. To enable
-  reranking, include `providerId`, `model`, and either `credentialProviderId` or
+  The response excludes key material.
+- `PUT /material-ranking` takes the current `revision` and `enabled`. The
+  setting applies to the entire workspace. To enable reranking, include
+  `providerId`, `model`, and either `credentialProviderId` or
   `apiKey`. Omit both credentials to reuse the saved dedicated key for the same
   route. Disabling preserves the selection and credential. Reload after a
   `409 material_ranking_changed` response.
 - `POST /material-ranking/test` accepts an enabled configuration and returns
   `{ok: boolean}`. It scores a fixed sample without saving the configuration
-  or sending workspace material.
+  or sending workspace material. If a provider and model are already
+  configured, save a replacement route before testing it. A test against
+  a different unsaved route returns `400 decision_model_invalid`.
 
-When enabled, new BM25 searches can send the query and complete candidate
-segments, including heading and table-header context, to the selected
-provider in multiple batches. A failed batch leaves the BM25 order intact.
+When reranking is enabled, BM25 searches can send the query and complete
+candidate segments to the selected provider in multiple batches. Candidates
+include heading and table-header context from material the member can read.
+A failed batch leaves the BM25 order intact.
 
 The title worker runs `celery -A api.title_queue:app worker -Q session_titles`,
 using `MATERIAL_BROKER_URL` and its own queue. `SESSION_TITLE_TIMEOUT_SECONDS`

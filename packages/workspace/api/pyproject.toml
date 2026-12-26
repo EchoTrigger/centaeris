@@ -40,6 +40,8 @@ app_core = [
   "contracts/*.json",
   "workspace_snapshot_gc_witness.sql",
   "native_model_authority.sql",
+  "material_rerank_authority.sql",
+  "model_adapter/material_probe.json",
   "model_execution_authority.sql",
 ]
 

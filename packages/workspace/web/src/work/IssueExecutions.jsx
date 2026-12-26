@@ -23,11 +23,8 @@ export function IssueExecutions({ workspaceId, userId, issue, onChanged }) {
   const [expanded, setExpanded] = useState(false);
   const activeExecution = params.get("execution") || "";
   const [instructions, setInstructions] = useState("");
-  const [models, setModels] = useState([]);
-  const [modelId, setModelId] = useState("");
-  const [thinkingMode, setThinkingMode] = useState("");
+  const [catalog, setCatalog] = useState(null);
   const [pending, setPending] = useState(false);
-  const [loadingModels, setLoadingModels] = useState(false);
   const [error, setError] = useState(null);
   const [revision, setRevision] = useState(0);
   const mounted = useRef(true);
@@ -40,22 +37,32 @@ export function IssueExecutions({ workspaceId, userId, issue, onChanged }) {
     }).catch(failure => { if (!controller.signal.aborted) { setExecutions([]); setTotal(0); setError(["issue_material_unavailable", "issue_material_version_changed"].includes(failure.message) ? t("issues.materialsChanged") : failure.message); } });
     return () => controller.abort();
   }, [endpoint, issue.version, revision]);
+  const request = useMemo(() => ({ workspaceId, userId, revision }), [workspaceId, userId, revision]);
   useEffect(() => {
-    if (!expanded) return;
+    if (!expanded) {
+      setCatalog(null);
+      return;
+    }
     const controller = new AbortController();
-    setLoadingModels(true);
-    apiJson(`/api/workspaces/${encodeURIComponent(workspaceId)}/models`, { signal: controller.signal }).then(result => {
+    const { userId, workspaceId } = request;
+    apiJson(`/api/models?workspaceId=${encodeURIComponent(workspaceId)}`, { signal: controller.signal }).then(({ models }) => {
       if (controller.signal.aborted) return;
-      const available = result.models.filter(model => model.enabled);
-      setModels(available);
       const identity = readPreferredModelIdentity(userId, workspaceId);
-      const preferred = available.find(model => JSON.stringify([model.providerId, model.modelName]) === identity);
-      setModelId(preferred?.id || "");
-      setThinkingMode(preferred ? readModelThinkingMode(userId, workspaceId, preferred) : "");
-    }).catch(failure => { if (!controller.signal.aborted) setError(["issue_material_unavailable", "issue_material_version_changed"].includes(failure.message) ? t("issues.materialsChanged") : failure.message); })
-      .finally(() => { if (!controller.signal.aborted) setLoadingModels(false); });
+      setCatalog(previous => {
+        const refreshing = previous?.request.workspaceId === workspaceId && previous.request.userId === userId && !previous.failed;
+        const selected = refreshing ? models.find(model => model.id === previous.modelId)
+          : models.find(model => JSON.stringify([model.providerId, model.modelName]) === identity);
+        const thinkingMode = refreshing && selected?.thinkingModes.includes(previous.thinkingMode)
+          ? previous.thinkingMode : readModelThinkingMode(userId, workspaceId, selected);
+        return { request, models, modelId: selected?.id || "", thinkingMode };
+      });
+    }).catch(() => {
+      if (!controller.signal.aborted) setCatalog({ request, models: [], failed: true });
+    });
     return () => controller.abort();
-  }, [expanded, workspaceId, userId, t]);
+  }, [expanded, request]);
+  const loadingModels = expanded && catalog?.request !== request;
+  const { models = [], modelId = "", thinkingMode = "", failed } = loadingModels ? {} : catalog || {};
   const selectedModel = models.find(model => model.id === modelId);
   async function openReceipt(receipt) {
     const result = await apiJson(`/api/sessions/${encodeURIComponent(receipt.sessionId)}`);
@@ -68,27 +75,40 @@ export function IssueExecutions({ workspaceId, userId, issue, onChanged }) {
     setRevision(value => value + 1);
   }
   async function launch() {
-    if (pending || !modelId) return;
+    if (pending || loadingModels || !selectedModel) return;
     setPending(true); setError(null);
     try {
       const receipt = await operations.submit(endpoint, { version: issue.version, modelConfigRef: modelId, ...(thinkingMode ? { thinkingMode } : {}), ...(instructions.trim() ? { instructions: instructions.trim() } : {}) });
       await openReceipt(receipt);
-    } catch (failure) { if (mounted.current) setError(["issue_material_unavailable", "issue_material_version_changed"].includes(failure.message) ? t("issues.materialsChanged") : failure.message); }
-    finally { if (mounted.current) setPending(false); }
+    } catch (failure) {
+      if (!mounted.current) return;
+      if (failure.message === "model_not_found") {
+        setCatalog(current => current && { ...current, modelId: "", thinkingMode: "" });
+        setRevision(value => value + 1);
+        setError(t("issues.executionModelUnavailable"));
+      } else {
+        setError(["issue_material_unavailable", "issue_material_version_changed"].includes(failure.message) ? t("issues.materialsChanged") : failure.message);
+      }
+    } finally { if (mounted.current) setPending(false); }
   }
   return <section className="issueExecutions" aria-busy={pending}>
     <header className="issueExecutionsHeader"><h2>{t("issues.conversations")}</h2><div className="issueExecutionActions">
       {executions.length ? <Button variant="ghost" size="icon" aria-label={t("issues.refreshExecutions")} disabled={pending} onClick={() => { setError(null); setRevision(value => value + 1); }}><RefreshCw aria-hidden="true" /></Button> : null}
       {!issue.archivedAt ? <Button variant="ghost" className="issueExecutionNew" aria-expanded={expanded} disabled={pending} onClick={() => setExpanded(value => !value)}><Plus aria-hidden="true" />{t(executions.length ? "issues.newExecution" : "issues.runWithAgent")}</Button> : null}
     </div></header>
-    {expanded && !issue.archivedAt ? <form className="issueExecutionForm" onSubmit={event => { event.preventDefault(); void launch(); }}>
+    {expanded && !issue.archivedAt ? <form className="issueExecutionForm" aria-busy={loadingModels} onSubmit={event => { event.preventDefault(); void launch(); }}>
       <label className="issueExecutionInstructions">{t("issues.executionInstructions")}<Textarea rows={3} maxLength={8192} value={instructions} disabled={pending} onChange={event => setInstructions(event.target.value)} /></label>
       <div className="selectField">{t("issues.executionModel")}<select aria-label={t("issues.executionModel")} value={modelId} disabled={pending || loadingModels} onChange={event => {
+        if (error === t("issues.executionModelUnavailable")) setError(null);
         const model = models.find(item => item.id === event.target.value);
-        setModelId(event.target.value); setThinkingMode(model ? readModelThinkingMode(userId, workspaceId, model) : "");
+        setCatalog({ ...catalog, modelId: event.target.value, thinkingMode: readModelThinkingMode(userId, workspaceId, model) });
       }}><option value="">{t("appRoute.selectAnOption")}</option>{models.map(model => <option key={model.id} value={model.id}>{model.displayName || model.modelName}</option>)}</select></div>
-      {selectedModel?.thinkingModes?.length ? <div className="selectField">{t("issues.executionThinking")}<select aria-label={t("issues.executionThinking")} value={thinkingMode} disabled={pending} onChange={event => setThinkingMode(event.target.value)}>{selectedModel.thinkingModes.map(mode => <option key={mode} value={mode}>{mode}</option>)}</select></div> : null}
-      <Button type="submit" variant="ghost" disabled={!modelId || pending || loadingModels}>{t("issues.startExecution")}</Button>
+      {selectedModel?.thinkingModes?.length ? <div className="selectField">{t("issues.executionThinking")}<select aria-label={t("issues.executionThinking")} value={thinkingMode} disabled={pending} onChange={event => setCatalog({ ...catalog, thinkingMode: event.target.value })}>{selectedModel.thinkingModes.map(mode => <option key={mode} value={mode}>{mode}</option>)}</select></div> : null}
+      {failed && <div className="issueExecutionError" role="alert">
+        <span>{t("appRoute.unableToRefreshModelsPleaseTryAgain")}</span>
+        <Button type="button" variant="ghost" onClick={() => setRevision(value => value + 1)}>{t("agentChat.retry")}</Button>
+      </div>}
+      <Button type="submit" variant="ghost" disabled={!selectedModel || pending || loadingModels}>{t("issues.startExecution")}</Button>
     </form> : null}
     {error ? <div className="issueExecutionError" role="alert"><span>{error}</span>{error === t("issues.materialsChanged") ? <Button variant="ghost" disabled={pending} onClick={onChanged}>{t("issues.reload")}</Button> : null}<Button variant="ghost" disabled={pending} onClick={async () => {
       setPending(true); setError(null);

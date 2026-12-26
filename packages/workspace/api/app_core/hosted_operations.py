@@ -8,6 +8,7 @@ from django.db import connection
 
 from app_core.assets import MAX_DIRECT_INPUT_BYTES, safe_filename
 from app_core.app_delegations import require_delegated_session
+from app_core.model_access import run_model_allowed
 from app_core.models import AgentRun, HostedOperationReceipt, Session
 
 
@@ -91,11 +92,15 @@ def replay_operation(user, workspace_id, command, operation_id, digest=None, *, 
         require_delegated_session(app_delegation, session.id, require_active=False)
     if session.status != "active":
         raise HostedOperationError(410, "operation_resource_unavailable")
-    if receipt.agentRunId is not None and not AgentRun.objects.filter(
-        id=receipt.agentRunId, turn_id=receipt.turnId, session=session,
-        user=user, workspace_id=workspace_id,
-    ).exists():
-        raise HostedOperationError(410, "operation_resource_unavailable")
+    if receipt.agentRunId is not None:
+        run = AgentRun.objects.filter(
+            id=receipt.agentRunId, turn_id=receipt.turnId, session=session,
+            user=user, workspace_id=workspace_id,
+        ).only("workspace_id", "user_id", "membership_ref", "modelConfig_id").first()
+        if run is None:
+            raise HostedOperationError(410, "operation_resource_unavailable")
+        if not run_model_allowed(run, receipt=True):
+            raise HostedOperationError(404, "operation_not_found")
     if digest is not None and receipt.requestDigest != digest:
         raise HostedOperationError(409, "operation_conflict")
     return receipt

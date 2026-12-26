@@ -51,7 +51,9 @@
 .issueExecutionForm :is(label, .selectField) { display: grid; gap: 6px; color: var(--process-text); }
 .issueExecutionForm .issueExecutionInstructions { flex-basis:100%; min-width:0; }
 .issueExecutionInstructions textarea { width:100%; resize:vertical; }
-.issueExecutionForm select { color: var(--on-surface); background: var(--surface-input); border: 0; border-radius: 6px; padding: 8px; font: inherit; max-width: 100%; }
+.issueExecutionForm .selectField { min-width: 0; max-width: 100%; }
+.issueExecutionForm .issueExecutionError { flex-wrap: wrap; overflow-wrap: anywhere; }
+.issueExecutionForm select { min-width: 0; color: var(--on-surface); background: var(--surface-input); border: 0; border-radius: 6px; padding: 8px; font: inherit; max-width: 100%; }
 .issueExecutionError { display: flex; align-items: center; gap: 8px; color: var(--error); }
 .issueExecutionList { display: grid; gap: 6px; list-style: none; padding: 0; }
 .issueExecutionRow { display:flex; align-items:center; gap:12px; min-width:0; padding-block:4px; }

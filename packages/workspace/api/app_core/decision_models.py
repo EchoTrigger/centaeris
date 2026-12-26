@@ -38,6 +38,28 @@ def decision_routes(catalog):
     return routes
 
 
+def dispatch_authority(*, workspace_id, membership_id, revision, route, credential,
+                       access=None, lease_owner=None, call_ref=None):
+    child = access.child if access else None
+    return {
+        "kind": "run" if access else "probe",
+        "workspaceId": workspace_id,
+        "membershipId": membership_id,
+        "agentRunId": access.agent_run.pk if access else None,
+        "authorizationDigest": access.authorization_digest if access else None,
+        "leaseOwner": lease_owner,
+        "subagentJobId": child.job_id if child else None,
+        "subagentLeaseOwner": child.lease_owner if child else None,
+        "materialCallRef": call_ref,
+        "revision": revision,
+        "providerId": route.provider_id,
+        "credentialId": credential.pk if credential else None,
+        "credentialVersion": credential.version if credential else None,
+        "credentialTemplateId": route.template_id if credential else None,
+        "credentialApiBase": route.api_base if credential else None,
+    }
+
+
 def linked_credentials(workspace_id, route):
     if not route.template_id or not route.api_base:
         return ProviderCredential.objects.none()

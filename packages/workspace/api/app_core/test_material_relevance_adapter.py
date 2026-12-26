@@ -32,7 +32,16 @@ def _response(payload, **kwargs):
                    AGENT_RUN_AUTHORIZATION_SIGNING_KEY="test-grant-key")
 class PassageScoringTests(SimpleTestCase):
     def setUp(self):
-        self.authorize = Mock(return_value="private-token")
+        self.grant = adapter.DispatchGrant("private-token", {
+            "kind": "run", "workspaceId": "private-workspace", "membershipId": "private-membership",
+            "agentRunId": "private-run", "revision": 3, "providerId": "test-provider",
+            "authorizationDigest": "private-digest", "leaseOwner": "private-owner",
+            "subagentJobId": None, "subagentLeaseOwner": None, "materialCallRef": "private-call",
+            "credentialId": "private-credential", "credentialVersion": 2,
+            "credentialTemplateId": "test-template", "credentialApiBase": "https://provider.invalid/v1",
+        })
+        self.assertNotIn("private-", repr(self.grant))
+        self.authorize = Mock(return_value=self.grant)
         self.args = dict(
             endpoint="https://provider.invalid/v1/systemone", model="test-model",
             query="private-query", passages=["private-text"], authorize=self.authorize,
@@ -76,7 +85,10 @@ class PassageScoringTests(SimpleTestCase):
                               "requestNonce": sealed["nonce"]})
         self.assertEqual(str(request.url), "http://runtime.invalid/internal/material-rerank")
         nonce, batch = self.prepared[-1]
-        self.assertEqual(set(grant), {"challenge", "requestNonce", "bearerToken", "issuedAtMs", "deadlineMs"})
+        self.assertEqual(set(grant), {
+            "challenge", "requestNonce", "bearerToken", "authority", "issuedAtMs", "deadlineMs",
+        })
+        self.assertEqual(grant["authority"], self.grant.authority)
         self.assertEqual(grant["bearerToken"], "private-token")
         self.assertEqual(grant["requestNonce"], nonce)
         self.assertEqual(grant["challenge"], "A" * 32)
@@ -120,6 +132,24 @@ class PassageScoringTests(SimpleTestCase):
         self.assertFalse(self.client.call_args.kwargs["trust_env"])
         self.transport.assert_called_once()
 
+    def test_probe_uses_only_the_fixed_sample_and_regular_questions(self):
+        self.grant = adapter.DispatchGrant("private-token", self.grant.authority | {
+            "kind": "probe", "agentRunId": None, "revision": 0, "credentialId": None,
+            "authorizationDigest": None, "leaseOwner": None, "materialCallRef": None,
+            "credentialVersion": None, "credentialTemplateId": None, "credentialApiBase": None,
+        })
+        self.authorize.return_value = self.grant
+        self.transport.return_value = _response(self.payload | {"scores": {"c0": 1, "c1": 0}})
+        self.assertEqual(self.score(**adapter.probe_inputs()), [1, 0])
+        self.assertEqual(json.loads(self.batch()["state"]), {
+            "query": "Which fruit is yellow?",
+            "candidates": [
+                {"ref": "c0", "text": "A ripe banana is yellow."},
+                {"ref": "c1", "text": "Grass is green."},
+            ],
+        })
+        self.assertEqual(set(self.batch()["questions"]), {"c0", "c1"})
+
     def test_authorization_exceptions_propagate_before_io(self):
         self.authorize.side_effect = ValueError("permission denied")
         with self.assertRaisesRegex(ValueError, "permission denied"):
@@ -153,13 +183,42 @@ class PassageScoringTests(SimpleTestCase):
         self.authorize.assert_not_called()
         self.transport.assert_not_called()
 
+    def test_unavailable_and_legacy_grants_do_not_prepare_or_release_a_secret(self):
+        self.assertNotIn("private-token", repr(self.grant))
+        self.authorize.return_value = None
+        self.assertIsNone(self.score())
+        for invalid in ("private-token", adapter.DispatchGrant("", self.grant.authority),
+                        adapter.DispatchGrant("private-token", {})):
+            self.authorize.return_value = invalid
+            with self.assertRaisesRegex(KnowledgeError, "material_search_refresh_required"):
+                self.score()
+        self.client.assert_not_called()
+
     def test_authority_lost_after_preparation_blocks_final_request(self):
-        for revoked in ("changed-token", None, KnowledgeError("material_search_refresh_required")):
-            self.authorize.side_effect = ["private-token", revoked]
+        revoked_grants = (
+            adapter.DispatchGrant("changed-token", self.grant.authority),
+            adapter.DispatchGrant(self.grant.token, self.grant.authority | {"revision": 4}),
+            adapter.DispatchGrant(self.grant.token, self.grant.authority | {"credentialVersion": 3}),
+            adapter.DispatchGrant(self.grant.token, self.grant.authority | {"leaseOwner": "different-owner"}),
+            adapter.DispatchGrant(self.grant.token, self.grant.authority | {"materialCallRef": "different-call"}),
+            "private-token", None, KnowledgeError("material_search_refresh_required"),
+        )
+        for revoked in revoked_grants:
+            self.authorize.side_effect = [self.grant, revoked]
             with self.assertRaisesRegex(KnowledgeError, "material_search_refresh_required"):
                 self.score()
             self.transport.assert_not_called()
-        self.assertEqual(len(self.prepared), 3)
+        self.assertEqual(len(self.prepared), len(revoked_grants))
+
+    def test_reused_authority_changed_during_preparation_blocks_final_request(self):
+        def authorize():
+            if self.prepared:
+                self.grant.authority["membershipId"] = "replacement"
+            return self.grant
+
+        with self.assertRaisesRegex(KnowledgeError, "material_search_refresh_required"):
+            self.score(authorize=authorize)
+        self.transport.assert_not_called()
 
     def test_mismatched_challenge_does_not_release_secret(self):
         reply = {"schema": "runtime.material_rerank.ready.v1", "challenge": "A" * 32,

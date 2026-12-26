@@ -650,6 +650,46 @@ class WorkspaceGroup(models.Model):
         return super().save(*args, **kwargs)
 
 
+class WorkspaceModelAccess(models.Model):
+    """An audience follows a model family across revisions within one workspace."""
+
+    workspace = models.ForeignKey(Workspace, on_delete=models.CASCADE)
+    family_id = models.CharField(max_length=64)
+    revision = models.PositiveBigIntegerField(default=1)
+    chat_all_members = models.BooleanField(default=True)
+    chat_groups = models.ManyToManyField(WorkspaceGroup, related_name="+", blank=True)
+    title_all_members = models.BooleanField(default=True)
+    title_groups = models.ManyToManyField(WorkspaceGroup, related_name="+", blank=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=["workspace", "family_id"], name="workspace_model_access_unique"),
+            models.CheckConstraint(condition=models.Q(revision__gt=0), name="workspace_model_access_revision_positive"),
+        ]
+
+
+class ModelAccessEvent(models.Model):
+    """Record the saved audience without provider secrets, addresses or member profiles."""
+
+    event_id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    occurred_at = models.DateTimeField(auto_now_add=True)
+    workspace = models.ForeignKey(Workspace, on_delete=models.CASCADE)
+    actor_id = models.CharField(max_length=64, null=True)
+    resource_type = models.CharField(max_length=32)
+    resource_id = models.CharField(max_length=64)
+    revision = models.PositiveBigIntegerField()
+    action = models.CharField(max_length=32)
+    audience = models.JSONField()
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=["workspace", "resource_type", "resource_id", "revision"],
+                name="model_access_event_revision_unique",
+            ),
+        ]
+
+
 class WorkspaceModelDefaults(models.Model):
     workspace = models.OneToOneField("Workspace", on_delete=models.CASCADE)
     titleModelConfig = models.ForeignKey("ModelConfig", null=True, blank=True, on_delete=models.PROTECT)
@@ -657,6 +697,7 @@ class WorkspaceModelDefaults(models.Model):
 
 
 class WorkspaceMaterialRanking(models.Model):
+    endpoint = models.CharField(max_length=512, blank=True, default="")
     workspace = models.OneToOneField("Workspace", on_delete=models.CASCADE)
     enabled = models.BooleanField(default=False)
     providerId = models.CharField(max_length=128, blank=True, default="")
@@ -791,6 +832,16 @@ class ModelConfig(models.Model):
             self.resolvedApiBase = provider.apiBase
         require_enum("ModelConfig.resolvedApi", self.resolvedApi, MODEL_API_IDS)
         validate_model_endpoint(self.resolvedApiBase)
+        if self._state.adding and self.revision == 1 and provider.workspace_id:
+            # A family and its initial audience become visible together. Later
+            # revisions must never recreate a missing or revoked policy.
+            using = kwargs.get("using") or router.db_for_write(type(self), instance=self)
+            with transaction.atomic(using=using):
+                super().save(*args, **kwargs)
+                WorkspaceModelAccess.objects.using(using).create(
+                    workspace_id=provider.workspace_id, family_id=self.familyId,
+                )
+            return
         return super().save(*args, **kwargs)
 
 

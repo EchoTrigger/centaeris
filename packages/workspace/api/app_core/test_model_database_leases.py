@@ -33,7 +33,7 @@ import psycopg
 
 from api.urls import urlpatterns as application_patterns
 from . import tests as fixtures
-from .models import AgentRun, ModelConfig, ModelRunLog, SessionEvent, Workspace
+from .models import AgentRun, ModelConfig, ModelRunLog, SessionEvent, Workspace, WorkspaceModelAccess
 from .http.internal_model import _model_dispatch, _model_stream_response
 from .http.stream_response import OwnedAsyncStreamingHttpResponse
 from .model_adapter import run_model, stream_model_async
@@ -122,6 +122,7 @@ class ModelDatabaseLeaseTests(TransactionTestCase):
         workspace.members.add(self.admin)
         self.provider.workspace = workspace
         self.provider.save(update_fields=["workspace"])
+        WorkspaceModelAccess.objects.create(workspace=workspace, family_id=self.model.familyId)
         session = fixtures.create_session(workspace=workspace, owner=self.admin)
         run = AgentRun.objects.create(
             workspace=workspace, session=session, user=self.admin,

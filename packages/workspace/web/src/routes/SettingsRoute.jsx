@@ -226,7 +226,7 @@ export default function SettingsPage() {
     : section === "developer" ? <DeveloperSettings key={workspace.id} workspaceId={workspace.id} canManage={canManageWorkspace}
       topic={docTopic} lastTopic={lastDocTopic} navigationState={developerNavigation} />
     : section === "environment" ? <EnvironmentSettings key={workspace.id} workspace={workspace} />
-      : section === "groups" ? <WorkspaceGroupsRoute embedded />
+      : section === "groups" ? <WorkspaceGroupsRoute key={workspace.id} embedded onModelsChanged={chat?.onModelsChanged} />
         : section === "models" ? <ModelSettings key={workspace.id} workspace={workspace} onModelsChanged={() => chat?.onModelsChanged?.()} />
           : <GeneralSettings />;
   return (

@@ -3,6 +3,7 @@ from typing import Annotated, Literal
 from ninja.responses import codes_4xx, codes_5xx
 from pydantic import Field, JsonValue
 
+from .model_access_schema import ChangeModelAccess
 from .schema import ErrorResponse, ModelResponse, StrictSchema
 
 
@@ -693,6 +694,7 @@ class ModelCatalogReconciliationEnvelope(StrictSchema):
 
 
 class AdminModelResponse(ModelResponse):
+    access: ChangeModelAccess
     api: str
     api_override: str | None
     api_base: str

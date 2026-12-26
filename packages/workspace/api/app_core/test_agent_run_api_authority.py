@@ -21,7 +21,9 @@ from .models import (
     Source,
     SourceObject,
     Workspace,
+    WorkspaceGroup,
     WorkspaceMembership,
+    WorkspaceModelAccess,
 )
 from .agent_run_api_credentials import (
     CredentialRejected,
@@ -151,6 +153,28 @@ class AgentRunApiCredentialAuthorityTests(TransactionTestCase):
         self.membership.delete()
         WorkspaceMembership.objects.create(workspace=self.workspace, user=self.user, role="owner")
         self.assertFalse(authority_is_current(credential))
+
+    def test_credential_creation_replay_and_runs_require_current_group_access(self):
+        provider = ModelProvider.objects.create(workspace=self.workspace, displayName="Provider",
+            api="openai-responses", apiBase="https://example.invalid/v1")
+        self.model = ModelConfig.objects.create(provider=provider)
+        policy = WorkspaceModelAccess.objects.get(workspace=self.workspace, family_id=self.model.familyId)
+        policy.chat_all_members = False
+        policy.save(update_fields=["chat_all_members"])
+        group = WorkspaceGroup.objects.create(workspace=self.workspace, name="Allowed", createdBy=self.user)
+        policy.chat_groups.add(group)
+        with self.assertRaisesRegex(CredentialRejected, "model_not_found"):
+            self.credential()
+        self.assertFalse(AgentRunApiCredential.objects.exists())
+        group.members.add(self.membership)
+        credential, token = self.credential()
+        run = self.create_run(credential)
+        self.assertTrue(agent_run_membership_is_current(run))
+        self.assertEqual(authenticate_credential(token).pk, credential.pk)
+        group.members.remove(self.membership)
+        self.assertFalse(agent_run_membership_is_current(run))
+        with self.assertRaisesRegex(CredentialRejected, "api_credential_revoked"):
+            authenticate_credential(token)
 
     def test_only_current_admin_can_create_with_an_accessible_model(self):
         with self.assertRaisesRegex(CredentialRejected, "api_credential_forbidden"):
