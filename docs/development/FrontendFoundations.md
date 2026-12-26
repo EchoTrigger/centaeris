@@ -75,6 +75,16 @@ state copy; active searches report a compact result count beside the query.
 Loading, errors and actionable configuration or authorization blockers remain
 separate feedback. Guide actions do not generate sample business records.
 
+Selecting a group under **Groups** opens **Members**. The **Chat** tab lets
+administrators choose a model, thinking effort, switching policy and shared
+libraries. **All members** supplies the workspace defaults. Custom groups can
+inherit them or choose their own. Selecting a library never grants read access.
+
+Preview resolves the unsaved settings for the group or one of its members.
+It does not publish settings. Conflicts identify the affected groups. Edits
+remain local to the selected group when switching tabs or groups. Reloading
+after a revision conflict discards that draft.
+
 The **Title generation** selector in **Models** is optional. Clearing
 it disables asynchronous session titles; selecting it uses low reasoning when
 supported, independently of conversation model preferences. Issue execution opens
