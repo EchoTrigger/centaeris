@@ -40,21 +40,34 @@ class PolicyIssue:
 class ChatSelection:
     model: ModelConfig | None = None
     allow_switch: bool = True
+    allow_source_switch: bool = True
     mode: str | None = None
     source_ids: tuple[str, ...] = ()
+    unavailable_source_count: int = 0
     issues: set[PolicyIssue] = field(default_factory=set)
 
     def report(self, code, *rows):
         self.issues.add(PolicyIssue(code, tuple(sorted({row.group_id for row in rows}))))
 
     @property
+    def sources_blocked(self):
+        return not self.allow_source_switch and self.unavailable_source_count > 0
+
+    @property
     def blocked(self):
-        return any(issue.code != "source_unavailable" for issue in self.issues)
+        return self.sources_blocked or any(issue.code != "source_unavailable" for issue in self.issues)
+
+    @property
+    def can_choose_alternative(self):
+        return self.allow_switch and not self.sources_blocked and all(
+            issue.code in {"model_unavailable", "source_unavailable"} for issue in self.issues
+        )
 
     def serialize(self):
         return {
             "modelConfigRef": self.model.pk if self.model else None,
             "allowModelSwitch": self.allow_switch,
+            "allowSourceSwitch": self.allow_source_switch,
             "thinkingMode": self.mode,
             "sourceIds": list(self.source_ids),
         }
@@ -70,7 +83,7 @@ def _lock_values(row, baseline, models):
 
 def has_overrides(rows):
     return any(row.model_config_id or row.thinking_mode or row.allow_model_switch is not None
-               or row.source_ids is not None for row in rows)
+               or row.source_ids is not None or row.allow_source_switch is not None for row in rows)
 
 
 def resolve_policy(rows, models, readable_ids):
@@ -92,10 +105,27 @@ def resolve_policy(rows, models, readable_ids):
             result.report(conflict, *top)
         return top[0]
 
-    sources = pick("source_ids", "sources_conflict")
-    if sources:
+    source_locks = [row for row in rows if row.allow_source_switch is False]
+    if source_locks:
+        result.allow_source_switch = False
+        fixed = baseline if baseline in source_locks else source_locks[0]
+        sources = fixed if fixed.source_ids is not None else baseline
+        binding = sources.source_ids if sources else None
+        # Individual group overrides cannot relax a workspace lock. For
+        # overlapping groups a single lock wins over adjustable defaults.
+        for row in rows if fixed == baseline else source_locks:
+            other = row if row.source_ids is not None else baseline
+            if not other or other.source_ids is None:
+                result.report("sources_required", row)
+            elif row.allow_source_switch or other.source_ids != binding:
+                result.report("source_lock_conflict", fixed, row)
+    else:
+        pick("allow_source_switch", "source_switch_conflict")
+        sources = pick("source_ids", "sources_conflict")
+    if sources and sources.source_ids is not None:
         result.source_ids = tuple(pk for pk in sources.source_ids if pk in readable_ids)
-        if len(result.source_ids) != len(sources.source_ids):
+        result.unavailable_source_count = len(sources.source_ids) - len(result.source_ids)
+        if result.unavailable_source_count:
             result.report("source_unavailable", sources)
 
     # A group may inherit an explicit workspace target. The catalog's size

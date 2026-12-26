@@ -296,14 +296,21 @@ Native interactive message submission can select up to 16 distinct Workspace
 Sources with `sourceIds`. Use an array in JSON or repeat the form field for each
 Source in a multipart upload. The accepting transaction verifies current read
 access and stores the selection for that Run. Subsequent messages select their
-own Sources. An empty or omitted selection adds no shared Sources.
+own Sources. When members can switch Sources, an empty or omitted selection
+adds no shared Sources.
 
 To select the policy defaults, send `useDefaultSources: true` in JSON or
 `useDefaultSources=true` in the form. Omit `sourceIds` in that case.
-The server excludes defaults that no longer have read access or are no
-longer ready. An explicit unreadable, foreign, or unready Source returns
-`404 source_not_found`. App-delegated submissions cannot use either kind
-of shared Source selection.
+For adjustable defaults, the server excludes Sources that are no longer
+readable or ready. An explicit unreadable, foreign, or unready Source
+returns `404 source_not_found`.
+
+A fixed selection applies even when both fields are absent. Any explicit
+`sourceIds` array, including `[]`, returns `400 chat_policy_locked` under a
+lock. Losing access to any fixed Source blocks submission with
+`400 chat_policy_unavailable`. Attachments remain available. App-delegated
+submissions cannot select shared Sources. For a nonempty fixed selection,
+delegated apps and API credentials receive `403 shared_source_scope_forbidden`.
 
 The receipt binds the request for defaults or the explicit set of IDs.
 Reordering IDs preserves the same identity. Changing the selection or the
@@ -1380,7 +1387,7 @@ signed-in browser session. PUT and POST require a CSRF token.
 
 | Request | Result |
 | --- | --- |
-| `GET /chat-policy` | Current member's effective `modelConfigRef`, `allowModelSwitch`, `thinkingMode`, and `sourceIds` |
+| `GET /chat-policy` | Current member's effective `modelConfigRef`, `allowModelSwitch`, `thinkingMode`, `sourceIds`, and `allowSourceSwitch` |
 | `GET /groups/{groupId}/chat-policy` | Saved `policy`, group `effective` settings, authorized `models` and `sources`, and `issues` |
 | `POST /groups/{groupId}/chat-policy/preview` | The same envelope for a draft, without saving it |
 | `PUT /groups/{groupId}/chat-policy` | The saved envelope with the next revision |
@@ -1399,9 +1406,10 @@ is null. Each issue has a `code` and the affected `groupIds`.
 | `model_unavailable`, `source_unavailable` | The group lacks access or the resource is unavailable. |
 | `model_required`, `thinking_mode_unsupported` | The lock or effort has no target, or the model does not support the effort. |
 | `model_conflict`, `thinking_mode_conflict`, `switch_conflict`, `sources_conflict` | Equal-priority groups disagree on a setting. |
-| `lock_conflict` | Multiple locks disagree, or a group tries to override the workspace lock. |
+| `sources_required` | A Source lock lacks an explicit or inherited list. |
+| `lock_conflict`, `source_lock_conflict` | Multiple locks disagree on the model or Sources, or a group tries to override a workspace lock. |
 
-Send all six fields in a draft or a replacement policy.
+Send all seven fields in a draft or a replacement policy.
 
 | Field | Value |
 | --- | --- |
@@ -1411,16 +1419,20 @@ Send all six fields in a draft or a replacement policy.
 | `allowModelSwitch` | Boolean or null. False locks both the model and thinking mode. |
 | `thinkingMode` | One of the selected model's supported modes, or null |
 | `sourceIds` | Up to 16 distinct ready, readable shared Source IDs, or null. An empty array clears the inherited selection. |
+| `allowSourceSwitch` | Boolean or null. False locks the Source list independently of the model. |
 
 The all-members group supplies workspace defaults. Each null field in a
 custom group inherits independently. Higher priority wins for each field.
 A group's Source list replaces the workspace list. A policy can select the
-only available model if no model is specified. Setting a lock or an effort
+only available model if no model is specified. Setting a model lock or effort
 requires an explicit group model or an explicit workspace model to inherit.
-A single available model cannot satisfy that requirement. Locks take
-precedence over adjustable defaults. A group cannot lift a workspace lock.
-Issue executions and API credentials keep their explicit model requirements
-and must also respect the lock.
+A single available model cannot satisfy that requirement.
+
+A Source lock needs an explicit list in the group or its workspace.
+The list can include several Sources. Use `[]` to prevent selection of any
+shared Sources. A lock takes precedence over adjustable defaults. A group
+cannot lift a workspace lock. Issue executions and API credentials keep
+their explicit model requirements and must also respect both locks.
 
 A stale write or preview returns `409 chat_policy_changed`. Invalid targets,
 incompatible locks, and equal-priority disagreements for overlapping groups
@@ -1438,6 +1450,35 @@ that arise after publication block submission with `400 chat_policy_unavailable`
 Members who may switch models can still explicitly select an authorized
 alternative when their configured model is unavailable. The member endpoint
 returns `409 chat_policy_unavailable` when it cannot resolve the policy.
+
+## Personal chat preferences
+
+Use `GET` or `PATCH /api/workspaces/{workspaceId}/chat-preferences` with
+the current member's session. A read returns `revision` zero until the
+first write. A write requires CSRF protection, the last `revision`, and
+at least one of the following changes.
+
+- Send `modelConfigRef` and `thinkingMode` together. A specific effort
+  requires an explicit, authorized model. A saved model choice follows
+  revisions of the same model family.
+- Send `sourceIds` with up to 16 distinct, readable, ready Sources.
+  An explicit `[]` clears optional Sources across devices.
+
+Omitted fields retain their previous values. Null restores inheritance
+for the corresponding fields. A lock hides the affected personal choice
+and preserves it until switching becomes available again. Sending a locked
+field or an invalid selection returns `409 chat_preferences_invalid`.
+A stale revision returns `409 chat_preferences_changed`. Reload before
+saving again. A conflicting policy or an unavailable fixed target returns
+`409 chat_policy_unavailable`.
+
+Both operations return `revision`, `modelConfigRef`, `thinkingMode`,
+`sourceIds`, and `effective` with the same shape as the
+[member policy](#workspace-chat-policy). Use `effective` to populate the
+composer. `unavailableSourceCount` counts inaccessible selections without
+disclosing their IDs. `modelUnavailable` is true when a target needs
+replacement. An authorized manual choice can replace an unavailable
+adjustable default. Submission still checks the current policy and access.
 
 ## Workspace model defaults
 

@@ -96,12 +96,12 @@ def _execution_context(request, workspace_id, issue_id, payload, digest):
             session__purpose="interactive", session__archivedAt__isnull=True,
             session__purgeRequestedAt__isnull=True).exists():
             raise HostedOperationError(410, "operation_resource_unavailable")
-        return membership.workspace, issue, receipt
+        return membership, issue, receipt
     if issue.archivedAt is not None:
         raise HostedOperationError(409, "issue_archived")
     if issue.version != payload.version:
         raise HostedOperationError(409, "issue_version_conflict")
-    return membership.workspace, issue, None
+    return membership, issue, None
 
 
 @router.post("/workspaces/{workspace_id}/issues/{issue_id}/executions", auth=session_auth,
@@ -125,7 +125,7 @@ def create_issue_execution(request, workspace_id: str, issue_id: str, payload: I
         except RuntimeError:
             return Status(503, {"error": "runtime_execution_profile_unavailable"})
         with transaction.atomic():
-            workspace, issue, receipt = _execution_context(request, workspace_id, issue_id, payload, digest)
+            membership, issue, receipt = _execution_context(request, workspace_id, issue_id, payload, digest)
             if receipt is not None:
                 return Status(202, serialize_operation(receipt))
             prompt = issue_execution_prompt(issue)
@@ -135,10 +135,10 @@ def create_issue_execution(request, workspace_id: str, issue_id: str, payload: I
                 "operationId": payload.operation_id, "text": prompt,
                 "modelConfigRef": payload.model_config_ref, "thinkingMode": payload.thinking_mode,
             })
-            session = Session.objects.create(workspace=workspace, owner=request.user, purpose="interactive")
+            session = Session.objects.create(workspace=membership.workspace, owner=request.user, purpose="interactive")
             attachment_refs = bind_issue_materials(issue, session, request.user)
             agent_run, receipt = workspaces._accept_session_message(
-                request, workspace, session, message, prompt, attachment_refs, execution_profile, digest,
+                request, membership, session, message, prompt, attachment_refs, execution_profile, digest,
                 initial_title=issue.title[:200],
             )
             IssueExecution.objects.create(issue=issue, issuer=request.user, session=session,

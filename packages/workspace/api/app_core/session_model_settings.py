@@ -14,14 +14,14 @@ def selected_session_model(workspace_id, model_config_ref, thinking_mode, *, use
     return model, mode
 
 
-def session_selection(workspace_id, model_config_ref, thinking_mode, *, user_id):
+def session_selection(workspace_id, model_config_ref, thinking_mode, *, user_id,
+                      source_ids=None, use_default_sources=False):
     policy = member_policy(workspace_id, user_id)
     if policy:
-        if policy.blocked and not (
-            model_config_ref and policy.allow_switch
-            and all(issue.code in {"model_unavailable", "source_unavailable"} for issue in policy.issues)
-        ):
+        if policy.blocked and not (model_config_ref and policy.can_choose_alternative):
             raise SessionModelSettingsError("chat_policy_unavailable")
+        if not policy.allow_source_switch and source_ids is not None:
+            raise SessionModelSettingsError("chat_policy_locked")
         if not policy.allow_switch and (
             model_config_ref not in (None, policy.model.pk) or thinking_mode not in (None, policy.mode)
         ):
@@ -46,4 +46,6 @@ def session_selection(workspace_id, model_config_ref, thinking_mode, *, user_id)
         if thinking_mode not in model.thinkingModes:
             raise SessionModelSettingsError("model_thinking_mode_unsupported")
         mode = thinking_mode
-    return model, mode, policy.source_ids if policy else ()
+    if policy and (use_default_sources or not policy.allow_source_switch):
+        return model, mode, policy.source_ids
+    return model, mode, tuple(source_ids or ())

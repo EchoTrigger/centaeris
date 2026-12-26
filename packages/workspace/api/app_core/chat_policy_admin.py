@@ -50,6 +50,7 @@ def serialize_policy(row):
         "priority": row.priority,
         "modelConfigRef": row.model_config_id,
         "allowModelSwitch": row.allow_model_switch,
+        "allowSourceSwitch": row.allow_source_switch,
         "thinkingMode": row.thinking_mode,
         "sourceIds": row.source_ids,
     }
