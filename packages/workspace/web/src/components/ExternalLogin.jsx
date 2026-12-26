@@ -14,6 +14,7 @@ const ERROR_KEYS = {
   sso_state_invalid: "sso.expired",
   sso_provider_changed: "sso.providerChanged",
   sso_provider_unavailable: "sso.providerUnavailable",
+  sso_workspace_not_allowed: "sso.workspaceNotAllowed",
   sso_account_unavailable: "sso.accountUnavailable",
   sso_too_many_attempts: "sso.tooManyAttempts",
 };

@@ -15,6 +15,7 @@ import LibraryRoute from "./routes/LibraryRoute";
 import ExtensionsRoute from "./routes/ExtensionsRoute";
 import InstallRoute, { installLoader, loginLoader } from "./routes/InstallRoute";
 import LoginRoute from "./routes/LoginRoute";
+import { providerLoginLoader } from "./routes/providerLogin";
 import { ForgotPasswordRoute, ResetPasswordRoute } from "./routes/PasswordResetRoute";
 import InvitationActivationRoute from "./routes/InvitationActivationRoute";
 import SettingsRoute from "./routes/SettingsRoute";
@@ -205,6 +206,7 @@ export function createRouter() {
       children: [
         { path: "install", loader: installLoader, Component: InstallRoute },
         { path: "login", loader: loginLoader, Component: LoginRoute },
+        { path: "login/:providerId", loader: providerLoginLoader, Component: LoginRoute },
         { path: "forgot-password", Component: ForgotPasswordRoute },
         { path: "reset-password", Component: ResetPasswordRoute },
         { path: "activate", Component: InvitationActivationRoute },

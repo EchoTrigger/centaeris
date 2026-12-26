@@ -1,8 +1,10 @@
-import { useEffect, useState } from "react";
+import { Fragment, useEffect, useState } from "react";
 import { ApiError, apiJson, clearCsrfToken, jsonOptions } from "../api";
 import { useTranslation } from "../i18n";
 import { clearWorkspaceIdentityCache } from "../shell/workspaceIdentityCache";
 import { ConfirmDialog } from "./ConfirmDialog";
+import { ProviderEditor } from "./ProviderEditor";
+import { endpoint } from "./providerConfiguration";
 
 type Provider = {
   id: string;
@@ -12,8 +14,6 @@ type Provider = {
   isCurrentLogin: boolean;
   revision: string;
 };
-
-const endpoint = "/api/admin/identity-providers";
 
 function isProvider(value: unknown): value is Provider {
   if (!value || typeof value !== "object") return false;
@@ -35,8 +35,47 @@ export function IdentityProviders({ redirect = leaveSettings }: { redirect?: (ur
   const [providers, setProviders] = useState<Provider[] | null>(null);
   const [target, setTarget] = useState<Provider | null>(null);
   const [saving, setSaving] = useState(false);
-  const [error, setError] = useState<"loadFailed" | "changed" | "updateFailed" | null>(null);
+  const [error, setError] = useState<"loadFailed" | "changed" | "updateFailed" | "unavailableClient" | null>(null);
   const [reload, setReload] = useState(0);
+  const [editor, setEditor] = useState<Provider | "new" | null>(null);
+  const [notice, setNotice] = useState(() => {
+    const query = new URLSearchParams(window.location.search);
+    if (query.has("ssoError")) return "trialFailed";
+    return query.get("ssoNotice") === "verified" ? "verified" : "";
+  });
+
+  useEffect(() => {
+    if (notice !== "verified" && notice !== "trialFailed") return;
+    const url = new URL(window.location.href);
+    url.searchParams.delete("ssoError");
+    url.searchParams.delete("ssoNotice");
+    window.history.replaceState(window.history.state, "", url);
+  }, [notice]);
+
+  function edit(item: Provider | "new") {
+    setError(null);
+    setNotice("");
+    setEditor(item);
+  }
+
+  function saved(result: unknown, id: string) {
+    if (!result || typeof result !== "object" || Object.keys(result).length !== 2
+      || !("provider" in result) || !isProvider(result.provider) || result.provider.id !== id
+      || !("signedOut" in result) || typeof result.signedOut !== "boolean") {
+      throw new Error("provider_update_invalid");
+    }
+    if (result.signedOut) {
+      clearWorkspaceIdentityCache();
+      clearCsrfToken();
+      redirect("/login");
+      return;
+    }
+    const item = result.provider;
+    setProviders(list => !list ? null : editor === "new" ? [...list, item]
+      : list.map(old => old.id === id ? item : old));
+    setEditor(null);
+    setNotice("saved");
+  }
 
   // biome-ignore lint/correctness/useExhaustiveDependencies(reload): Explicit retry after a failed read or a version conflict.
   useEffect(() => {
@@ -58,6 +97,7 @@ export function IdentityProviders({ redirect = leaveSettings }: { redirect?: (ur
   async function change(provider: Provider) {
     if (saving) return;
     setSaving(true);
+    setNotice("");
     setError(null);
     try {
       const enabled = !provider.enabled;
@@ -86,7 +126,9 @@ export function IdentityProviders({ redirect = leaveSettings }: { redirect?: (ur
         setError("changed");
       } else {
         if (reason instanceof ApiError && reason.status === 401) setTarget(null);
-        setError("updateFailed");
+        setError(reason instanceof ApiError &&
+          ["identity_provider_secret_unavailable", "identity_provider_endpoint_untrusted"].includes(reason.message)
+          ? "unavailableClient" : "updateFailed");
       }
     } finally {
       setSaving(false);
@@ -101,20 +143,35 @@ export function IdentityProviders({ redirect = leaveSettings }: { redirect?: (ur
 
   const problem = error && t("identityProviders." + error);
   return <div className="preferenceSettings">
-    <header className="settingsPageHeading"><h1>{t("identityProviders.title")}</h1></header>
+    <header className="settingsPageHeading providerHeading">
+      <h1>{t("identityProviders.title")}</h1>
+      {providers && !editor && <button type="button" className="shPrimaryButton" disabled={saving}
+        onClick={() => edit("new")}>{t("identityProviders.add")}</button>}
+    </header>
+    {notice && <p className={notice === "trialFailed" ? "error" : "success"}
+      role={notice === "trialFailed" ? "alert" : "status"}>
+      {notice === "saved" ? t("interface.saved") : t("identityProviders." + notice)}
+    </p>}
     <div className="settingsPanel settingsListPanel identityProviders" aria-busy={saving}>
       {!providers && !error && <p className="settingsEditNotice" role="status">{t("agentChat.loading")}</p>}
-      {providers?.length === 0 && <p className="settingsEditNotice">{t("identityProviders.empty")}</p>}
-      {providers?.map(item => <div key={item.id} className="settingsEditRow">
+      {editor === "new" && <ProviderEditor target={null} redirect={redirect} cancel={() => setEditor(null)} saved={saved} />}
+      {!editor && providers?.length === 0 && <p className="settingsEditNotice">{t("identityProviders.empty")}</p>}
+      {providers?.map(item => <Fragment key={item.id}><div className="settingsEditRow">
         <span>{providerName(item)}</span>
-        <button type="button" className="secondary settingsEditButton" disabled={saving}
+        <button type="button" className="secondary settingsEditButton" disabled={saving || !!editor}
+          aria-label={t("identityProviders.configure") + " " + providerName(item)}
+          aria-expanded={editor === item}
+          onClick={() => edit(item)}>{t("identityProviders.configure")}</button>
+        <button type="button" className="secondary settingsEditButton" disabled={saving || !!editor}
           aria-label={t(item.enabled ? "pluginSettings.disable" : "pluginSettings.enable") + " " + providerName(item)}
           onClick={() => {
             setError(null);
             if (item.enabled) setTarget(item);
             else void change(item);
           }}>{t(item.enabled ? "pluginSettings.disable" : "pluginSettings.enable")}</button>
-      </div>)}
+      </div>
+        {editor === item && <ProviderEditor target={item} redirect={redirect} cancel={() => setEditor(null)} saved={saved} />}
+      </Fragment>)}
       {!target && problem && <div className="settingsEditRow">
         <p className="error" role="alert">{problem}</p>
         {!providers && <button className="secondary settingsEditButton" type="button" onClick={() => {
