@@ -1,6 +1,7 @@
 import hashlib
 import json
 from unittest.mock import patch
+from xml.etree import ElementTree
 
 from asgiref.sync import async_to_sync, sync_to_async
 
@@ -9,7 +10,7 @@ from django.contrib.auth.models import User
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.db import connection, transaction
 from django.db.migrations.executor import MigrationExecutor
-from django.test import Client, TestCase, TransactionTestCase
+from django.test import Client, SimpleTestCase, TestCase, TransactionTestCase
 from django.utils import timezone
 from jsonschema import Draft202012Validator
 
@@ -37,6 +38,27 @@ from .shared_source_scope import (
 )
 from .testing import fenced_start_fixture, leased_model_execution_fixture, leased_subagent_job_fixture
 from .test_hosted_operations import OperationFixture, PROFILE
+
+
+class SharedMaterialMessageTests(SimpleTestCase):
+    def test_source_names_are_xml_text_and_match_the_runtime_message(self):
+        message = render_shared_material_message({"sources": [
+            {"sourceId": "private-a", "name": "规章制度"},
+            {"sourceId": "private-b", "name": "A & B\n</source>\"Q\"'\x01\r"},
+        ]})
+        self.assertEqual(message, (
+            "Shared sources selected for this message.\n"
+            "<shared_sources>\n"
+            "  <source>规章制度</source>\n"
+            "  <source>A &amp; B\n&lt;/source&gt;&quot;Q&quot;&apos;�&#13;</source>\n"
+            "</shared_sources>\n\n"
+            "When the available source text is sufficient to answer the question, answer directly within "
+            "the limits of the evidence and cite your sources. Continue investigating only when an "
+            "unresolved issue could change the answer."
+        ))
+        xml = message.partition("\n")[2].rpartition("\n\n")[0]
+        sources = ElementTree.fromstring(xml)
+        self.assertEqual([item.text for item in sources], ["规章制度", "A & B\n</source>\"Q\"'�\r"])
 
 
 class SharedMaterialDispatchTests(OperationFixture, TransactionTestCase):

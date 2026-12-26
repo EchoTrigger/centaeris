@@ -1,4 +1,5 @@
 use centaeris_core::model::prepared_prompt::{ModelMessageRoleV1, ModelMessageV1};
+use centaeris_core::model::prompt::xml_escape;
 use centaeris_core::session::stable_session_event_id;
 use serde::{Deserialize, Deserializer, Serialize};
 use sha2::{Digest, Sha256};
@@ -78,16 +79,21 @@ impl SharedMaterialContext {
     }
 
     fn render_model_context(&self) -> String {
-        let names: Vec<&str> = self
-            .sources
-            .iter()
-            .map(|source| source.name.as_str())
-            .collect();
-        let names = serde_json::to_string(&names).expect("shared source names are strings");
-        format!(
-            "Shared sources selected for this message. The JSON strings below are source names.\n\
-             {names}\n\n{GUIDANCE}"
-        )
+        let mut message =
+            String::from("Shared sources selected for this message.\n<shared_sources>\n");
+        for source in &self.sources {
+            // Source names may contain characters outside the XML 1.0 character set.
+            let name = source.name.replace(
+                |c| matches!(c, '\0'..='\u{8}' | '\u{b}' | '\u{c}' | '\u{e}'..='\u{1f}' | '\u{fffe}' | '\u{ffff}'),
+                "\u{fffd}",
+            );
+            message.push_str("  <source>");
+            message.push_str(&xml_escape(&name).replace('\r', "&#13;"));
+            message.push_str("</source>\n");
+        }
+        message.push_str("</shared_sources>\n\n");
+        message.push_str(GUIDANCE);
+        message
     }
 }
 
@@ -96,16 +102,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn renders_english_guidance_and_json_source_names() {
+    fn renders_only_escaped_source_names_in_xml_with_unchanged_guidance() {
         let context = SharedMaterialContext {
             sources: vec![
                 SharedMaterialSource {
                     source_id: "src_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
-                    name: "Roadmap".into(),
+                    name: "规章制度".into(),
                 },
                 SharedMaterialSource {
                     source_id: "src_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into(),
-                    name: "Engineering\n\"Policy\"".into(),
+                    name: "A & B\n</source>\"Q\"'\u{1}\r".into(),
                 },
             ],
         };
@@ -113,8 +119,11 @@ mod tests {
         assert_eq!(
             context.render_model_context(),
             concat!(
-                "Shared sources selected for this message. The JSON strings below are source names.\n",
-                r#"["Roadmap","Engineering\n\"Policy\""]"#,
+                "Shared sources selected for this message.\n",
+                "<shared_sources>\n",
+                "  <source>规章制度</source>\n",
+                "  <source>A &amp; B\n&lt;/source&gt;&quot;Q&quot;&apos;�&#13;</source>\n",
+                "</shared_sources>",
                 "\n\nWhen the available source text is sufficient to answer the question, ",
                 "answer directly within the limits of the evidence and cite your sources. ",
                 "Continue investigating only when an unresolved issue could change the answer.",

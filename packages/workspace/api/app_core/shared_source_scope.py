@@ -1,5 +1,7 @@
 import hashlib
 import json
+import re
+from xml.sax.saxutils import escape
 
 from django.db.models import QuerySet
 
@@ -52,11 +54,14 @@ def shared_material_context_digest(context: dict) -> str:
 
 
 def render_shared_material_message(context: dict) -> str:
-    names = json.dumps([source["name"] for source in context["sources"]],
-                       ensure_ascii=False, separators=(",", ":"))
+    lines = ["Shared sources selected for this message.", "<shared_sources>"]
+    for source in context["sources"]:
+        name = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\ufffe\uffff]", "\ufffd", source["name"])
+        escaped = escape(name, {'"': "&quot;", "'": "&apos;", "\r": "&#13;"})
+        lines.append(f"  <source>{escaped}</source>")
+    lines.append("</shared_sources>")
     return (
-        "Shared sources selected for this message. The JSON strings below are source names.\n"
-        f"{names}\n\n"
+        "\n".join(lines) + "\n\n"
         "When the available source text is sufficient to answer the question, answer directly within "
         "the limits of the evidence and cite your sources. Continue investigating only when an "
         "unresolved issue could change the answer."
