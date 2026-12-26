@@ -62,7 +62,7 @@ MIDDLEWARE = [
     "django.middleware.security.SecurityMiddleware",
     "app_core.upload_ingress.UploadLimitMiddleware",
     "corsheaders.middleware.CorsMiddleware",
-    "django.contrib.sessions.middleware.SessionMiddleware",
+    "app_core.persistent_sessions.BrowserSessionMiddleware",
     "django.middleware.common.CommonMiddleware",
     "django.middleware.csrf.CsrfViewMiddleware",
     "django.contrib.auth.middleware.AuthenticationMiddleware",
@@ -180,6 +180,7 @@ if SSO_PROVIDERS and not WEB_ORIGIN.startswith("https://") and not SSO_ALLOW_INS
     raise RuntimeError("OAuth login requires an HTTPS WEB_ORIGIN")
 CORS_ALLOWED_ORIGINS = CSRF_TRUSTED_ORIGINS.copy()
 CORS_ALLOW_CREDENTIALS = True
+CORS_EXPOSE_HEADERS = ["X-Centaeris-Expired-Provider"]
 CORS_ALLOW_HEADERS = ["Content-Type", "Last-Event-ID", "X-CSRFToken"]
 CORS_ALLOW_METHODS = ["DELETE", "GET", "PATCH", "POST", "PUT", "OPTIONS"]
 INTERNAL_API_TOKEN = required_env("INTERNAL_API_TOKEN")

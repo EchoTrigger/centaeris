@@ -25,7 +25,9 @@ class BrowserFlow:
         )
         self.workspace = Workspace.objects.create(name="Existing workspace", createdBy=self.user)
         self.membership = WorkspaceMembership.objects.create(workspace=self.workspace, user=self.user, role="owner")
-        Installation.objects.update(status="complete", admin_id=self.user.pk, workspace_id=self.workspace.pk)
+        Installation.objects.update_or_create(
+            pk=1, defaults={"status": "complete", "admin_id": self.user.pk, "workspace_id": self.workspace.pk},
+        )
         self.browser = Client(enforce_csrf_checks=True)
         self.browser.force_login(self.user)
 
@@ -110,7 +112,8 @@ class OAuthBindingFlowTests(BrowserFlow, TestCase):
             callback = self.approve(self.post("/api/sso/test-oauth/login", {"returnTo": "/workspaces"}))
             result = self.browser.get(callback)
             self.assertEqual(result["Location"], "http://testserver/workspaces")
-            self.assertEqual(self.browser.get("/api/me").json(), original)
+            self.assertFalse(original["user"]["isExternalLogin"])
+            self.assertEqual(self.browser.get("/api/me").json(), {"user": original["user"] | {"isExternalLogin": True}})
             self.assertEqual(get_user_model().objects.count(), 1)
             membership.refresh_from_db()
             self.assertEqual((membership.user_id, membership.role, workspace.createdBy_id),

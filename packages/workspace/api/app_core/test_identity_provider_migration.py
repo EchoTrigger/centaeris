@@ -30,6 +30,7 @@ class IdentityProviderMigrationTests(TransactionTestCase):
     serialized_rollback = True
     previous = [("app_core", "0087_remove_installation_token")]
     target = [("app_core", "0088_identity_provider_registration")]
+    sessions = [("app_core", "0091_federated_sessions")]
 
     @override_settings(SSO_PROVIDERS=[PROVIDER], WEB_ORIGIN="https://app.example.test")
     def test_deployment_registers_once_and_rejects_namespace_changes_before_any_login(self):
@@ -89,11 +90,16 @@ class IdentityProviderMigrationTests(TransactionTestCase):
                 provider_fingerprint=FINGERPRINT, purpose="login", return_to="/",
                 expires_at=timezone.now() + timedelta(minutes=5))
             local, external = Client(), Client()
-            for browser in (local, external):
-                browser.force_login(owner)
-            session = external.session
-            session["externalIdentityId"] = identity.pk
-            session.save()
+            # Use the released decoder and old schema. Current login models have more columns.
+            with self.settings(SESSION_ENGINE="django.contrib.sessions.backends.db"):
+                for browser in (local, external):
+                    browser.force_login(owner)
+                    session = browser.session
+                    if browser is external:
+                        session["externalIdentityId"] = identity.pk
+                    old.get_model("app_core", "BrowserLoginSession").objects.create(
+                        session_key=session.session_key, session_data=session.encode(dict(session)), expire_date=None)
+                    session.delete()
 
             def snapshot(apps):
                 return {name: list(apps.get_model("app_core", name).objects.using(db.alias).order_by("pk").values())
@@ -113,8 +119,18 @@ class IdentityProviderMigrationTests(TransactionTestCase):
             self.assertEqual((registration.pk, registration.fingerprint), ("example", FINGERPRINT))
             imported = current.get_model("app_core", "IdentityAuditEvent").objects.get()
             self.assertEqual((imported.action, imported.provider_id), ("provider_imported", "example"))
-            for browser in (local, external):
-                self.assertEqual(browser.get("/api/me").json()["user"]["id"], str(owner.pk))
+            # Both original signed credentials survived registration byte for byte.
+            # Now upgrade to the current runtime before exercising the browser.
+            MigrationExecutor(db).migrate(self.sessions)
+            MigrationExecutor(db).migrate(self.sessions)
+            self.assertEqual(local.get("/api/me").json()["user"]["id"], str(owner.pk))
+            self.assertEqual(external.get("/api/me").status_code, 401)
+            rows = local.get("/api/account/login-sessions").json()["sessions"]
+            self.assertEqual(len(rows), 1)
+            self.assertTrue(rows[0]["isCurrent"])
+            self.assertIsNone(rows[0]["authenticatedAt"])
+            self.assertIsNone(rows[0]["expiresAt"])
+            self.assertIsNone(rows[0]["deviceName"])
             with self.settings(SSO_PROVIDERS=[{**PROVIDER, "clientId": "new-client"}]):
                 self.assertEqual(external.get("/api/me").status_code, 401)
                 self.assertEqual(local.get("/api/me").status_code, 200)
@@ -167,7 +183,8 @@ class IdentityProviderMigrationTests(TransactionTestCase):
                 user_id=owner.pk, provider_id="test-oauth", provider_name="Old label", subject="42",
                 provider_fingerprint=fingerprint)
             MigrationExecutor(db).migrate(self.target)
-            current = MigrationExecutor(db).loader.project_state(self.target).apps
+            MigrationExecutor(db).migrate(self.sessions)
+            current = MigrationExecutor(db).loader.project_state(self.sessions).apps
             browser = Client(enforce_csrf_checks=True)
             with self.settings(SSO_PROVIDERS=[config]), transaction.atomic(using=db.alias):
                 csrf = browser.get("/api/csrf").json()["csrfToken"]

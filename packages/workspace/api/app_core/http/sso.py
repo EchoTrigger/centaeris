@@ -1,7 +1,7 @@
 from ninja import Router, Status
 from pydantic import Field
 
-from app_core.identity import audit_identity, unlink_identity
+from app_core.identity import RevokedLogin, audit_identity, unlink_identity
 from app_core.identity_contract import SsoRejected
 from app_core.sso import begin_authorization, complete_authorization
 from app_core.sso_config import providers
@@ -13,6 +13,7 @@ router = Router(tags=["auth"], by_alias=True)
 
 
 class AuthorizationRequest(StrictSchema):
+    resume: bool = False
     return_to: str = Field(default="/", min_length=1, max_length=2048)
 
 
@@ -96,7 +97,10 @@ def list_external_identities(request):
 @router.post("/sso/{provider_id}/login", auth=require_public_csrf, response={200: AuthorizationResponse} | ERROR_RESPONSES)
 def start_sso_login(request, provider_id: str, payload: AuthorizationRequest):
     try:
-        return begin_authorization(request, provider_id, purpose="login", return_to=payload.return_to)
+        if request.GET:
+            return Status(400, {"error": "sso_request_invalid"})
+        return begin_authorization(request, provider_id, purpose="login",
+                                   return_to=payload.return_to, resume=payload.resume)
     except SsoRejected as error:
         return Status(error.status, {"error": error.code})
 
@@ -130,6 +134,9 @@ def sso_callback(request, provider_id: str):
 def unlink_external_identity(request, identity_id: str, payload: UnlinkRequest):
     try:
         return unlink_identity(request, identity_id, payload.current_password)
+    except RevokedLogin as error:
+        error.sign_out(request)
+        return Status(401, {"error": "authentication_required"})
     except SsoRejected as error:
         audit_identity("unlink", actor_id=request.user.pk, reason=error.code)
         return Status(error.status, {"error": error.code})
