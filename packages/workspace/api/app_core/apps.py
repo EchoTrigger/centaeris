@@ -25,6 +25,9 @@ def register_identity_sources(using, apps=None, **kwargs):
         return
     try:
         revision = apps.get_model("app_core", "IdentityProviderRevision")
+        registration = apps.get_model("app_core", "IdentityProviderRegistration")
+        if not hasattr(registration, "access_revision"):
+            return
     except LookupError:
         return
 

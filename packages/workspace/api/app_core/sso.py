@@ -57,11 +57,11 @@ def begin_authorization(request, provider_id, *, purpose, return_to, current_pas
             raise SsoRejected("sso_already_authenticated", 409)
         register_provider(source)
         with transaction.atomic():
+            # Serialize every new attempt with provider changes and upstream logout.
+            registration = IdentityProviderRegistration.objects.select_for_update().filter(pk=provider_id).first()
+            check_registration(registration, source)
             resume_digest = ""
             if resume:
-                # Serialize the handoff from expired login to pending attempt with logout notices.
-                registration = IdentityProviderRegistration.objects.select_for_update().filter(pk=provider_id).first()
-                check_registration(registration, source)
                 previous = expired_login(request, consume_for=provider_id)
                 if not previous:
                     raise SsoRejected("sso_state_invalid")

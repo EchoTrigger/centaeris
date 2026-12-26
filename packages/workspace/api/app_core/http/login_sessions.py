@@ -2,10 +2,9 @@ from uuid import UUID
 
 from django.contrib.auth import get_user_model, logout
 from django.db import transaction
-from django.utils.crypto import constant_time_compare
 from ninja import Router, Status
 
-from app_core.identity import login_session_valid
+from app_core.identity import locked_actor, login_session_valid
 from app_core.login_sessions import active_logins, audit_login, revoke_user_sessions
 from app_core.models import BrowserLoginSession, IdentityAuditEvent
 from .schema import ErrorResponse, OkResponse, StrictSchema
@@ -73,13 +72,6 @@ def list_login_sessions(request):
     if not any(row["isCurrent"] for row in sessions):
         return Status(401, {"error": "authentication_required"})
     return {"sessions": sorted(sessions, key=lambda row: not row["isCurrent"])}
-
-
-def locked_actor(request, users):
-    actor = users.get(request.user.pk)
-    return (actor and actor.is_active
-            and constant_time_compare(actor.get_session_auth_hash(), request.user.get_session_auth_hash())
-            and login_session_valid(request, lock=True))
 
 
 @router.post(ACCOUNT + "/{sessionId}/revoke", auth=session_auth,

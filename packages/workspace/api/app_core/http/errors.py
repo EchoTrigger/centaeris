@@ -17,6 +17,7 @@ VALIDATION_ERROR_CODES = {
     "install_workspace": "installation_invalid",
     "update_workspace_profile": "workspace_profile_invalid",
     "update_workspace_navigation": "workspace_navigation_invalid",
+    "update_identity_provider": "identity_provider_request_invalid",
     "start_sso_login": "sso_request_invalid",
     "start_sso_link": "sso_request_invalid",
     "unlink_external_identity": "sso_request_invalid",
