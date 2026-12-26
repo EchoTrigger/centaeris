@@ -1,5 +1,6 @@
 use super::openai_responses::build_openai_responses_reasoning;
 mod reasoning;
+mod terminal;
 mod usage;
 use super::{
     built_in_model_profile, built_in_model_profiles, built_in_model_providers,
@@ -64,7 +65,7 @@ fn provider_adapters_preserve_inline_image_order() {
 }
 use crate::model::{
     ModelClientError, ModelClientErrorKind, ModelClientRequest, ModelClientStreamEvent,
-    DEFAULT_MODEL_MAX_RETRIES, MODEL_PROVIDER_WAITING_STREAM_EVENT_TYPE,
+    ModelDelivery, DEFAULT_MODEL_MAX_RETRIES, MODEL_PROVIDER_WAITING_STREAM_EVENT_TYPE,
 };
 use crate::runtime::contracts::RuntimeProcessState;
 use crate::session::state::{
@@ -425,6 +426,63 @@ fn build_model_request(provider_id: &str) -> ModelClientRequest {
     }
 }
 
+fn client_for_protocol<'a>(
+    api: &WireApi,
+    transport: impl JsonHttpTransport + 'a,
+) -> (Box<dyn ModelClient + 'a>, ModelClientRequest) {
+    let request = match api {
+        WireApi::OpenAiChatCompletions => build_model_request("custom.openai_compatible"),
+        WireApi::OpenAiResponses => build_model_request("openai.default"),
+        WireApi::AnthropicMessages => build_anthropic_request(),
+        _ => unreachable!(),
+    };
+    let mut registry = anthropic_test_registry();
+    let mut provider = registry
+        .get(&request.session_config.provider_id)
+        .unwrap()
+        .clone();
+    provider.auth = AuthSpec::None;
+    registry.insert_user_defined(provider);
+    let client: Box<dyn ModelClient + 'a> = match api {
+        WireApi::OpenAiChatCompletions => {
+            Box::new(OpenAiCompatibleModelClient::new(registry, transport))
+        }
+        WireApi::OpenAiResponses => Box::new(OpenAiResponsesModelClient::new(registry, transport)),
+        WireApi::AnthropicMessages => {
+            Box::new(AnthropicMessagesModelClient::new(registry, transport))
+        }
+        _ => unreachable!(),
+    };
+    (client, request)
+}
+
+fn assert_single_unknown_attempt(
+    error: &ModelClientError,
+    kind: ModelClientErrorKind,
+    transport: &MockJsonHttpTransport,
+    events: &[ModelClientStreamEvent],
+) {
+    assert_eq!(error.kind, kind);
+    assert_eq!(error.delivery, ModelDelivery::Unknown);
+    assert!(!error.retryable);
+    assert!(!error.can_retry_generation());
+    assert_eq!(error.provider_attempts, 1);
+    assert_eq!(transport.take_requests().len(), 1);
+    let timings = error.request_timings.as_ref().unwrap();
+    assert_eq!(timings.attempts.len(), 1);
+    assert_eq!(timings.retry_wait_ms, 0);
+    assert!(!events.iter().any(|event| matches!(
+        event,
+        ModelClientStreamEvent::ToolCallReady { .. }
+            | ModelClientStreamEvent::Done { .. }
+            | ModelClientStreamEvent::ReplaceContent { .. }
+            | ModelClientStreamEvent::Status {
+                process_state: RuntimeProcessState::Retrying,
+                ..
+            }
+    )));
+}
+
 fn assert_output_limit_tool_identity(
     error: &ModelClientError,
     call_id: Option<&str>,
@@ -599,7 +657,7 @@ async fn provider_clients_preserve_unknown_or_overflowed_token_usage() {
         );
         let responses = OpenAiResponsesModelClient::new(
             ModelProviderRegistry::new(),
-            response(json!({"output_text": "ok", "usage": usage})),
+            response(json!({"id":"r","status":"completed","output_text": "ok", "usage": usage})),
         );
         let anthropic = AnthropicMessagesModelClient::new(
             anthropic_test_registry(),
@@ -882,24 +940,22 @@ async fn chat_non_object_delta_is_malformed_even_when_stop_claims_completion() {
 }
 
 #[tokio::test]
-async fn responses_failed_event_distinguishes_transient_provider_errors() {
+async fn responses_failed_event_preserves_error_kind_without_allowing_replay() {
     let mut provider = built_in_model_providers().remove("openai.default").unwrap();
     provider.auth = AuthSpec::None;
     provider.default_max_retries = Some(0);
     let registry = ModelProviderRegistry::new()
         .with_user_defined(HashMap::from([(provider.provider_key.clone(), provider)]));
-    for (code, kind, retryable) in [
+    for (code, kind) in [
         (
             json!("server_error"),
             ModelClientErrorKind::ProviderUnavailable,
-            true,
         ),
         (
             json!("rate_limit_exceeded"),
             ModelClientErrorKind::ProviderBusyOrRateLimited,
-            true,
         ),
-        (json!({}), ModelClientErrorKind::InvalidResponse, false),
+        (json!({}), ModelClientErrorKind::InvalidResponse),
     ] {
         let frame = json!({"type": "response.failed", "response": {"status":"failed",
             "error":{"code":code},"usage":{"input_tokens":10,"output_tokens":3,"total_tokens":13}
@@ -922,7 +978,7 @@ async fn responses_failed_event_distinguishes_transient_provider_errors() {
             .await
             .unwrap_err();
         assert_eq!(error.kind, kind);
-        assert_eq!(error.retryable, retryable);
+        assert_single_unknown_attempt(&error, kind, &client.transport, &[]);
         assert_eq!(error.usage.unwrap().output_tokens, Some(3));
         assert_eq!(client.transport.take_requests().len(), 1);
     }
@@ -1405,7 +1461,7 @@ async fn openai_responses_prompt_cache_key_is_model_scoped_and_serialized() {
         status_code: 200,
         headers: HashMap::new(),
         body_json:
-            "{\"id\":\"resp_cache_key\",\"output_text\":\"done\",\"usage\":{\"input_tokens\":12,\"output_tokens\":1,\"total_tokens\":13}}"
+            "{\"id\":\"resp_cache_key\",\"status\":\"completed\",\"output_text\":\"done\",\"usage\":{\"input_tokens\":12,\"output_tokens\":1,\"total_tokens\":13}}"
                 .to_string(),
     }));
     let client = OpenAiResponsesModelClient::new(ModelProviderRegistry::new(), transport);
@@ -1447,7 +1503,8 @@ async fn xai_responses_keeps_cache_routing_without_openai_retention_extension() 
             timings: None,
             status_code: 200,
             headers: HashMap::new(),
-            body_json: "{\"id\":\"xai\",\"output_text\":\"ok\"}".to_string(),
+            body_json: "{\"id\":\"xai\",\"status\":\"completed\",\"output_text\":\"ok\"}"
+                .to_string(),
         })),
     );
     let mut request = build_model_request("xai.default");
@@ -2421,7 +2478,7 @@ async fn prepared_prompt_output_limit_above_model_capability_fails() {
 }
 
 #[tokio::test]
-async fn openai_compatible_client_retries_json_network_errors_before_success() {
+async fn openai_compatible_client_does_not_repeat_a_timed_out_request() {
     let transport = MockJsonHttpTransport::with_responses(vec![
         Err(crate::model::TransportError::Timeout("network timeout".to_string())),
         Ok(JsonHttpResponse {
@@ -2436,14 +2493,13 @@ async fn openai_compatible_client_retries_json_network_errors_before_success() {
     request.session_config.max_retries = 1;
     request.session_config.retry_backoff_ms = 0;
 
-    let response = client
-        .generate(&request)
-        .await
-        .expect("generate should retry and succeed");
-
-    assert_eq!(response.generate_result.content, "ok after retry");
-    assert_eq!(response.provider_attempts, 2);
-    assert_eq!(client.transport.take_requests().len(), 2);
+    let error = client.generate(&request).await.unwrap_err();
+    assert_single_unknown_attempt(
+        &error,
+        ModelClientErrorKind::Timeout,
+        &client.transport,
+        &[],
+    );
 }
 
 #[tokio::test]
@@ -2497,7 +2553,7 @@ async fn openai_compatible_client_terminates_reasoning_only_empty_final_response
 }
 
 #[tokio::test]
-async fn openai_compatible_stream_retries_partial_uncommitted_response() {
+async fn openai_compatible_stream_preserves_preview_without_replaying_on_timeout() {
     let transport = MockJsonHttpTransport::with_sse_response_chunks(
         vec![
             Err(crate::model::TransportError::Timeout("stream timeout".to_string())),
@@ -2525,29 +2581,19 @@ async fn openai_compatible_stream_retries_partial_uncommitted_response() {
     request.session_config.retry_backoff_ms = 0;
     let mut events = vec![];
 
-    let response = client
+    let error = client
         .generate_stream(&request, &mut |event| events.push(event))
         .await
-        .expect("partial response is not committed and should retry");
-
-    assert_eq!(response.generate_result.content, "done");
-    assert_eq!(response.provider_attempts, 2);
-    assert_eq!(client.transport.take_requests().len(), 2);
-    assert!(events.iter().any(|event| {
-        matches!(event, ModelClientStreamEvent::Token { content } if content == "hello")
-    }));
-    assert!(events.iter().any(|event| {
-        matches!(event, ModelClientStreamEvent::ReplaceContent { content } if content.is_empty())
-    }));
-    assert!(events.iter().any(|event| {
-        matches!(
-            event,
-            ModelClientStreamEvent::Status {
-                process_state: RuntimeProcessState::Retrying,
-                ..
-            }
-        )
-    }));
+        .unwrap_err();
+    assert_single_unknown_attempt(
+        &error,
+        ModelClientErrorKind::Timeout,
+        &client.transport,
+        &events,
+    );
+    assert!(matches!(events.as_slice(),
+        [ModelClientStreamEvent::Token { content }] if content == "hello"
+    ));
 }
 
 #[tokio::test]
@@ -2790,7 +2836,7 @@ async fn openai_compatible_client_parses_tool_calls() {
         timings: None,
         status_code: 200,
         headers: HashMap::new(),
-        body_json: "{\"id\":\"resp_2\",\"choices\":[{\"message\":{\"content\":\"\",\"reasoning_content\":\"\",\"tool_calls\":[{\"id\":\"call_1\",\"function\":{\"name\":\"file_read\",\"arguments\":\"{\\\"path\\\":\\\"README.md\\\"}\"}}]}}],\"usage\":{\"prompt_tokens\":11,\"total_tokens\":25,\"prompt_cache_hit_tokens\":7,\"prompt_cache_miss_tokens\":4}}".to_string(),
+        body_json: "{\"id\":\"resp_2\",\"choices\":[{\"finish_reason\":\"tool_calls\",\"message\":{\"content\":\"\",\"reasoning_content\":\"\",\"tool_calls\":[{\"id\":\"call_1\",\"function\":{\"name\":\"file_read\",\"arguments\":\"{\\\"path\\\":\\\"README.md\\\"}\"}}]}}],\"usage\":{\"prompt_tokens\":11,\"total_tokens\":25,\"prompt_cache_hit_tokens\":7,\"prompt_cache_miss_tokens\":4}}".to_string(),
     }));
     let client = OpenAiCompatibleModelClient::new(ModelProviderRegistry::new(), transport);
     let request = build_model_request("custom.openai_compatible");
@@ -3603,12 +3649,6 @@ async fn openai_compatible_malformed_tool_arguments_do_not_commit_completion_eve
     assert!(events.iter().all(|event| matches!(
         event,
         ModelClientStreamEvent::ToolCallPreparing { name } if name == "write"
-    ) || matches!(
-        event,
-        ModelClientStreamEvent::Status {
-            process_state: RuntimeProcessState::Retrying,
-            ..
-        }
     )));
     assert!(!events.iter().any(|event| matches!(
         event,
@@ -3617,7 +3657,7 @@ async fn openai_compatible_malformed_tool_arguments_do_not_commit_completion_eve
 }
 
 #[tokio::test]
-async fn openai_compatible_stream_retry_replaces_partial_text_and_commits_only_valid_tools() {
+async fn openai_compatible_stream_keeps_partial_tools_out_of_the_next_request() {
     let response = || {
         Ok(JsonHttpResponse {
             timings: None,
@@ -3662,28 +3702,34 @@ async fn openai_compatible_stream_retry_replaces_partial_text_and_commits_only_v
     let request = build_model_request("custom.openai_compatible");
     let mut events = Vec::new();
 
+    let error = client
+        .generate_stream(&request, &mut |event| events.push(event))
+        .await
+        .unwrap_err();
+    assert_single_unknown_attempt(
+        &error,
+        ModelClientErrorKind::ProviderResponseInterrupted,
+        &client.transport,
+        &events,
+    );
+    assert!(events.iter().any(|event| matches!(event,
+        ModelClientStreamEvent::Token { content } if content == "draft"
+    )));
+    events.clear();
     let result = client
         .generate_stream(&request, &mut |event| events.push(event))
         .await
-        .expect("second complete response should succeed");
-
-    assert_eq!(result.provider_attempts, 2);
+        .unwrap();
+    assert_eq!(result.provider_attempts, 1);
+    assert_eq!(client.transport.take_requests().len(), 2);
+    assert_eq!(result.generate_result.tool_calls.len(), 1);
     assert_eq!(result.generate_result.tool_calls[0].id, "call_good");
-    assert!(events.iter().any(|event| matches!(
-        event,
-        ModelClientStreamEvent::ReplaceContent { content } if content.is_empty()
-    )));
-    assert_eq!(
-        events
-            .iter()
-            .filter(|event| matches!(event, ModelClientStreamEvent::ToolCallReady { .. }))
-            .count(),
-        1
-    );
-    assert!(events.iter().any(|event| matches!(
-        event,
-        ModelClientStreamEvent::ToolCallReady { call_id, .. } if call_id == "call_good"
-    )));
+    assert!(matches!(events.as_slice(), [
+        ModelClientStreamEvent::ToolCallPreparing { .. },
+        ModelClientStreamEvent::ToolCallReady { call_id, .. },
+        ModelClientStreamEvent::Done { .. }]
+        if call_id == "call_good"
+    ));
 }
 
 #[tokio::test]
@@ -3812,7 +3858,7 @@ async fn openai_compatible_stream_projects_provider_waiting_status() {
 }
 
 #[tokio::test]
-async fn openai_compatible_stream_retries_after_provider_waiting_only_failure() {
+async fn openai_compatible_stream_does_not_repeat_after_only_a_heartbeat() {
     let provider_waiting = serde_json::json!({
         "type": MODEL_PROVIDER_WAITING_STREAM_EVENT_TYPE,
         "processState": RuntimeProcessState::ProviderWaiting.as_str(),
@@ -3842,17 +3888,27 @@ async fn openai_compatible_stream_retries_after_provider_waiting_only_failure() 
     request.session_config.retry_backoff_ms = 0;
     let mut events = vec![];
 
-    let response = client
+    let error = client
         .generate_stream(&request, &mut |event| events.push(event))
         .await
-        .expect("provider waiting heartbeat should not prevent retry");
-
-    assert_eq!(response.generate_result.content, "ok");
-    assert_eq!(client.transport.take_requests().len(), 2);
+        .unwrap_err();
+    assert_single_unknown_attempt(
+        &error,
+        ModelClientErrorKind::Timeout,
+        &client.transport,
+        &events,
+    );
+    assert!(matches!(
+        events.as_slice(),
+        [ModelClientStreamEvent::Status {
+            process_state: RuntimeProcessState::ProviderWaiting,
+            ..
+        }]
+    ));
 }
 
 #[tokio::test]
-async fn openai_compatible_stream_discards_tentative_tool_events_before_retry() {
+async fn openai_compatible_stream_never_delivers_tentative_tools_on_connection_loss() {
     let first_attempt_chunks = vec![json!({
         "id": "chatcmpl_first",
         "choices": [{
@@ -3906,28 +3962,38 @@ async fn openai_compatible_stream_discards_tentative_tool_events_before_retry() 
     request.session_config.retry_backoff_ms = 0;
     let mut events = Vec::new();
 
+    let error = client
+        .generate_stream(&request, &mut |event| events.push(event))
+        .await
+        .unwrap_err();
+    assert_single_unknown_attempt(
+        &error,
+        ModelClientErrorKind::Network,
+        &client.transport,
+        &events,
+    );
+    assert!(matches!(events.as_slice(), [
+        ModelClientStreamEvent::ToolCallPreparing {name}
+    ] if name=="bash"));
+    events.clear();
     let response = client
         .generate_stream(&request, &mut |event| events.push(event))
         .await
-        .expect("retry should use only the completed second response");
-
+        .unwrap();
     assert_eq!(client.transport.take_requests().len(), 2);
-    assert_eq!(response.provider_attempts, 2);
+    assert_eq!(response.provider_attempts, 1);
     assert_eq!(response.generate_result.tool_calls.len(), 1);
     assert_eq!(response.generate_result.tool_calls[0].id, "call_second");
-    assert!(events.iter().any(|event| matches!(
-        event,
-        ModelClientStreamEvent::ToolCallReady { call_id, .. } if call_id == "call_second"
-    )));
-    assert!(!events.iter().any(|event| matches!(
-        event,
-        ModelClientStreamEvent::ToolCallReady { call_id, .. }
-            if call_id == "call_first"
-    )));
+    assert!(matches!(events.as_slice(), [
+        ModelClientStreamEvent::ToolCallPreparing { .. },
+        ModelClientStreamEvent::ToolCallReady { call_id, .. },
+        ModelClientStreamEvent::Done { .. }]
+        if call_id == "call_second"
+    ));
 }
 
 #[tokio::test]
-async fn openai_compatible_stream_retries_clean_early_end_before_terminal_event() {
+async fn openai_compatible_stream_rejects_clean_early_end_without_replay() {
     let transport = MockJsonHttpTransport::with_sse_response_chunks(
         vec![
             Ok(JsonHttpResponse {
@@ -3957,14 +4023,18 @@ async fn openai_compatible_stream_retries_clean_early_end_before_terminal_event(
     request.session_config.max_retries = 1;
     request.session_config.retry_backoff_ms = 0;
 
-    let response = client
-        .generate_stream(&request, &mut |_| {})
+    let mut events = Vec::new();
+    let error = client
+        .generate_stream(&request, &mut |event| events.push(event))
         .await
-        .expect("clean early end without output should retry");
-
-    assert_eq!(response.generate_result.content, "ok");
-    assert_eq!(response.provider_attempts, 2);
-    assert_eq!(client.transport.take_requests().len(), 2);
+        .unwrap_err();
+    assert_single_unknown_attempt(
+        &error,
+        ModelClientErrorKind::ProviderResponseInterrupted,
+        &client.transport,
+        &events,
+    );
+    assert!(events.is_empty());
 }
 
 #[tokio::test]
@@ -4089,11 +4159,11 @@ async fn openai_compatible_client_maps_auth_and_provider_failures() {
         ModelClientErrorKind::ProviderUnavailable
     );
     assert_eq!(provider_error.kind.as_str(), "provider_unavailable");
-    assert!(provider_error.retryable);
+    assert!(!provider_error.retryable);
 }
 
 #[tokio::test]
-async fn deepseek_insufficient_system_resource_finish_is_retryable() {
+async fn deepseek_insufficient_system_resource_finish_stops_after_one_attempt() {
     let response = || {
         Ok(JsonHttpResponse {
             timings: None,
@@ -4119,16 +4189,20 @@ async fn deepseek_insufficient_system_resource_finish_is_retryable() {
         .expect_err("resource exhaustion must not be accepted as a completed answer");
 
     assert_eq!(error.kind, ModelClientErrorKind::ProviderUnavailable);
-    assert!(error.retryable);
+    assert_single_unknown_attempt(
+        &error,
+        ModelClientErrorKind::ProviderUnavailable,
+        &client.transport,
+        &[],
+    );
     assert_eq!(
         error.provider_code.as_deref(),
         Some("insufficient_system_resource")
     );
-    assert_eq!(error.provider_attempts, 2);
 }
 
 #[tokio::test]
-async fn deepseek_stream_insufficient_system_resource_finish_is_retryable() {
+async fn deepseek_stream_insufficient_system_resource_finish_stops_after_one_attempt() {
     let response = || {
         Ok(JsonHttpResponse {
             timings: None,
@@ -4151,25 +4225,21 @@ async fn deepseek_stream_insufficient_system_resource_finish_is_retryable() {
     let error = client
         .generate_stream(&request, &mut |event| events.push(event))
         .await
-        .expect_err("stream resource exhaustion must be retryable");
+        .expect_err("stream resource exhaustion must stop the attempt");
 
     assert_eq!(error.kind, ModelClientErrorKind::ProviderUnavailable);
-    assert!(error.retryable);
+    assert_single_unknown_attempt(
+        &error,
+        ModelClientErrorKind::ProviderUnavailable,
+        &client.transport,
+        &events,
+    );
     assert_eq!(
         error.provider_code.as_deref(),
         Some("insufficient_system_resource")
     );
-    assert_eq!(error.provider_attempts, 2);
-    assert!(
-        events.iter().all(|event| matches!(
-            event,
-            ModelClientStreamEvent::Status {
-                process_state: RuntimeProcessState::Retrying,
-                ..
-            }
-        )),
-        "failed response must not publish completion events"
-    );
+
+    assert!(events.is_empty());
 }
 
 #[test]
@@ -4180,7 +4250,7 @@ fn deepseek_http_resource_code_overrides_status_classification() {
     );
 
     assert_eq!(error.kind, ModelClientErrorKind::ProviderUnavailable);
-    assert!(error.retryable);
+    assert!(!error.retryable);
     assert_eq!(
         error.provider_code.as_deref(),
         Some("insufficient_system_resource")
@@ -4223,11 +4293,16 @@ async fn openai_compatible_client_maps_response_body_interrupt() {
         ModelClientErrorKind::ProviderResponseInterrupted
     );
     assert_eq!(error.kind.as_str(), "provider_response_interrupted");
-    assert!(error.retryable);
+    assert_single_unknown_attempt(
+        &error,
+        ModelClientErrorKind::ProviderResponseInterrupted,
+        &client.transport,
+        &[],
+    );
 }
 
 #[tokio::test]
-async fn openai_compatible_client_retries_retryable_http_status_before_success() {
+async fn openai_compatible_client_returns_a_rejection_to_the_host_without_replay() {
     let transport = MockJsonHttpTransport::with_responses(vec![
         Ok(JsonHttpResponse {
             timings: None,
@@ -4249,13 +4324,12 @@ async fn openai_compatible_client_retries_retryable_http_status_before_success()
     request.session_config.max_retries = 1;
     request.session_config.retry_backoff_ms = 0;
 
-    let response = client
-        .generate(&request)
-        .await
-        .expect("status retry should succeed");
-
-    assert_eq!(response.generate_result.content, "ok");
-    assert_eq!(client.transport.take_requests().len(), 2);
+    let error = client.generate(&request).await.unwrap_err();
+    assert_eq!(error.kind, ModelClientErrorKind::ProviderBusyOrRateLimited);
+    assert_eq!(error.delivery, ModelDelivery::Rejected);
+    assert!(error.can_retry_generation());
+    assert_eq!(error.provider_attempts, 1);
+    assert_eq!(client.transport.take_requests().len(), 1);
 }
 
 #[tokio::test]
@@ -4264,7 +4338,7 @@ async fn openai_responses_client_builds_responses_request() {
         timings: None,
         status_code: 200,
         headers: HashMap::new(),
-        body_json: "{\"id\":\"resp_3\",\"output_text\":\"done\",\"usage\":{\"input_tokens\":12,\"output_tokens\":6,\"total_tokens\":18}}".to_string(),
+        body_json: "{\"id\":\"resp_3\",\"status\":\"completed\",\"output_text\":\"done\",\"usage\":{\"input_tokens\":12,\"output_tokens\":6,\"total_tokens\":18}}".to_string(),
     }));
     let client = OpenAiResponsesModelClient::new(ModelProviderRegistry::new(), transport);
     std::env::set_var("OPENAI_API_KEY", "test-openai-key");
@@ -4303,7 +4377,7 @@ async fn openai_responses_client_serializes_tool_context_as_function_output() {
         status_code: 200,
         headers: HashMap::new(),
         body_json:
-            "{\"id\":\"resp_tool_ctx\",\"output_text\":\"done\",\"usage\":{\"input_tokens\":4,\"output_tokens\":1,\"total_tokens\":5}}"
+            "{\"id\":\"resp_tool_ctx\",\"status\":\"completed\",\"output_text\":\"done\",\"usage\":{\"input_tokens\":4,\"output_tokens\":1,\"total_tokens\":5}}"
                 .to_string(),
     }));
     let client = OpenAiResponsesModelClient::new(ModelProviderRegistry::new(), transport);
@@ -4363,7 +4437,7 @@ async fn openai_responses_client_parses_message_and_tool_calls() {
         timings: None,
         status_code: 200,
         headers: HashMap::from([("x-request-id".to_string(), "req_123".to_string())]),
-        body_json: "{\"output\":[{\"type\":\"reasoning\",\"summary\":[{\"type\":\"summary_text\",\"text\":\"Need to inspect the file first.\"}]},{\"type\":\"function_call\",\"call_id\":\"call_7\",\"name\":\"file_read\",\"arguments\":\"{\\\"path\\\":\\\"README.md\\\"}\"},{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"I will inspect the file.\"}]}],\"usage\":{\"input_tokens\":14,\"output_tokens\":9,\"input_tokens_details\":{\"cached_tokens\":6}}}".to_string(),
+        body_json: "{\"id\":\"resp-tool\",\"status\":\"completed\",\"output\":[{\"type\":\"reasoning\",\"summary\":[{\"type\":\"summary_text\",\"text\":\"Need to inspect the file first.\"}]},{\"type\":\"function_call\",\"call_id\":\"call_7\",\"name\":\"file_read\",\"arguments\":\"{\\\"path\\\":\\\"README.md\\\"}\"},{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"I will inspect the file.\"}]}],\"usage\":{\"input_tokens\":14,\"output_tokens\":9,\"input_tokens_details\":{\"cached_tokens\":6}}}".to_string(),
     }));
     let client = OpenAiResponsesModelClient::new(ModelProviderRegistry::new(), transport);
     std::env::set_var("OPENAI_API_KEY", "test-openai-key");
@@ -4374,7 +4448,7 @@ async fn openai_responses_client_parses_message_and_tool_calls() {
         .await
         .expect("generate should succeed");
 
-    assert_eq!(response.provider_request_id.as_deref(), Some("req_123"));
+    assert_eq!(response.provider_request_id.as_deref(), Some("resp-tool"));
     assert_eq!(response.generate_result.content, "I will inspect the file.");
     assert_eq!(
         response.generate_result.reasoning_content.as_deref(),
@@ -4408,6 +4482,7 @@ async fn openai_responses_client_rejects_malformed_tool_arguments() {
         headers: HashMap::new(),
         body_json: json!({
             "id": "resp_malformed_tool",
+            "status": "completed",
             "output": [{
                 "type": "function_call",
                 "call_id": "call_malformed",
@@ -4452,7 +4527,7 @@ async fn openai_responses_client_streams_text_deltas() {
             "{\"type\":\"response.created\",\"response\":{\"id\":\"resp_stream_1\"}}",
             "{\"type\":\"response.output_text.delta\",\"delta\":\"Hello\"}",
             "{\"type\":\"response.output_text.delta\",\"delta\":\" world\"}",
-            "{\"type\":\"response.completed\",\"response\":{\"id\":\"resp_stream_1\",\"output_text\":\"Hello world\",\"usage\":{\"input_tokens\":9,\"output_tokens\":2,\"total_tokens\":11,\"input_tokens_details\":{\"cached_tokens\":6}}}}",
+            "{\"type\":\"response.completed\",\"response\":{\"id\":\"resp_stream_1\",\"status\":\"completed\",\"output_text\":\"Hello world\",\"usage\":{\"input_tokens\":9,\"output_tokens\":2,\"total_tokens\":11,\"input_tokens_details\":{\"cached_tokens\":6}}}}",
         ],
     );
     let client = OpenAiResponsesModelClient::new(ModelProviderRegistry::new(), transport);
@@ -4493,6 +4568,55 @@ async fn openai_responses_client_streams_text_deltas() {
 }
 
 #[tokio::test]
+async fn openai_responses_rejects_invalid_completion_even_if_another_follows() {
+    std::env::set_var("OPENAI_API_KEY", "test-openai-key");
+    for frame in [
+        r#"{"type":"response.completed"}"#,
+        r#"{"type":"response.completed","response":{}}"#,
+        r#"{"type":"response.completed","response":{"id":"expected","output":[]}}"#,
+        r#"{"type":"response.completed","response":{"status":"completed","id":" ","output":[]}}"#,
+        r#"{"type":"response.completed","response":{"status":"completed","id":"wrong","output":[]}}"#,
+        r#"{"type":"response.completed","response":{"status":"completed","id":"expected"}}"#,
+        r#"{"type":"response.completed","response":{"status":"completed","id":"expected","output":{}}}"#,
+        r#"{"type":"response.completed","response":{"status":"completed","id":"expected","output":[7]}}"#,
+        r#"{"type":"response.completed","response":{"status":"completed","id":"expected","output":[{}],"output_text":"ignored"}}"#,
+        r#"{"type":"response.completed","response":{"status":"completed","id":"expected","output":[{"type":" "}]}}"#,
+        r#"{"type":"response.completed","response":{"status":"completed","id":"expected","output":[],"error":{"message":"error"}}}"#,
+        r#"{"type":"response.completed","response":{"status":"completed","id":"expected","output":[],"incomplete_details":{"reason":"max_output_tokens"}}}"#,
+        r#"{"type":"response.completed","response":{"id":"expected","output_text":"missing status"}}"#,
+        r#"{"type":"response.completed","response":{"status":"completed","output_text":"missing id"}}"#,
+    ] {
+        let transport = MockJsonHttpTransport::with_sse(
+            Ok(JsonHttpResponse {
+                timings: None,
+                status_code: 200,
+                headers: HashMap::new(),
+                body_json: String::new(),
+            }),
+            vec![
+                r#"{"type":"response.created","response":{"id":"expected"}}"#,
+                frame,
+                r#"{"type":"response.completed","response":{"id":"expected","status":"completed","output_text":"ignored"}}"#,
+            ],
+        );
+        let client = OpenAiResponsesModelClient::new(ModelProviderRegistry::new(), &transport);
+        let mut events = Vec::new();
+        let error = client
+            .generate_stream(&build_model_request("openai.default"), &mut |event| {
+                events.push(event)
+            })
+            .await
+            .expect_err(frame);
+        assert_single_unknown_attempt(
+            &error,
+            ModelClientErrorKind::InvalidResponse,
+            &transport,
+            &events,
+        );
+    }
+}
+
+#[tokio::test]
 async fn openai_responses_requires_authoritative_completion_to_stop_the_stream() {
     let transport = MockJsonHttpTransport::with_sse(
         Ok(JsonHttpResponse {
@@ -4503,18 +4627,6 @@ async fn openai_responses_requires_authoritative_completion_to_stop_the_stream()
         }),
         vec![
             r#"{"type":"response.created","response":{"id":"expected"}}"#,
-            r#"{"type":"response.completed"}"#,
-            r#"{"type":"response.completed","response":{}}"#,
-            r#"{"type":"response.completed","response":{"id":"expected","output":[]}}"#,
-            r#"{"type":"response.completed","response":{"status":"completed","id":" ","output":[]}}"#,
-            r#"{"type":"response.completed","response":{"status":"completed","id":"wrong","output":[]}}"#,
-            r#"{"type":"response.completed","response":{"status":"completed","id":"expected"}}"#,
-            r#"{"type":"response.completed","response":{"status":"completed","id":"expected","output":{}}}"#,
-            r#"{"type":"response.completed","response":{"status":"completed","id":"expected","output":[7]}}"#,
-            r#"{"type":"response.completed","response":{"status":"completed","id":"expected","output":[{}],"output_text":"ignored"}}"#,
-            r#"{"type":"response.completed","response":{"status":"completed","id":"expected","output":[{"type":" "}]}}"#,
-            r#"{"type":"response.completed","response":{"status":"completed","id":"expected","output":[],"error":{"message":"error"}}}"#,
-            r#"{"type":"response.completed","response":{"status":"completed","id":"expected","output":[],"incomplete_details":{"reason":"max_output_tokens"}}}"#,
             r#"{"type":"response.completed","response":{"status":"completed","id":"expected","output":[],"usage":{"input_tokens":3,"output_tokens":1}}}"#,
             r#"{"malformed":"#,
         ],
@@ -4783,7 +4895,7 @@ async fn openai_responses_client_projects_completed_tool_call_only() {
             "{\"type\":\"response.function_call_arguments.delta\",\"item_id\":\"item_1\",\"delta\":\"{\\\"command\\\":\"}",
             "{\"type\":\"response.function_call_arguments.delta\",\"item_id\":\"item_1\",\"delta\":\"\\\"rg --files -g README.md\\\"}\"}",
             "{\"type\":\"response.output_item.done\",\"item\":{\"id\":\"item_1\",\"type\":\"function_call\",\"call_id\":\"call_1\",\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"rg --files -g README.md\\\"}\"}}",
-            "{\"type\":\"response.completed\",\"response\":{\"id\":\"resp_stream_tool\",\"output\":[{\"type\":\"function_call\",\"call_id\":\"call_1\",\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"rg --files -g README.md\\\"}\"}],\"usage\":{\"input_tokens\":9,\"output_tokens\":2,\"total_tokens\":11}}}",
+            "{\"type\":\"response.completed\",\"response\":{\"id\":\"resp_stream_tool\",\"status\":\"completed\",\"output\":[{\"type\":\"function_call\",\"call_id\":\"call_1\",\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"rg --files -g README.md\\\"}\"}],\"usage\":{\"input_tokens\":9,\"output_tokens\":2,\"total_tokens\":11}}}",
         ],
     );
     let client = OpenAiResponsesModelClient::new(ModelProviderRegistry::new(), transport);

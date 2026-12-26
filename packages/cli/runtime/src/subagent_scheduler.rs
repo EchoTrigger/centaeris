@@ -970,6 +970,7 @@ impl ElectronSubagentRunner {
         runtime.prepare_subagent_tool_contracts(&binding).await?;
         let (model_config, registry) =
             agent_runtime::model_session_config_and_registry(&runtime_config)?;
+        let settings = registry.resolve_session_config(&model_config)?;
         let wire_api = agent_runtime::model_config_wire_api(&registry, &model_config)?;
         let config_store = agent_runtime::SingleModelSessionConfigStore {
             session_id: binding.child_session_id.clone(),
@@ -1014,7 +1015,11 @@ impl ElectronSubagentRunner {
         };
         let outcome = match wire_api {
             WireApi::AnthropicMessages => {
-                let client = AnthropicMessagesModelClient::new(registry, transport);
+                let client = crate::model_client::LocalModelClient::new(
+                    AnthropicMessagesModelClient::new(registry, transport),
+                    &settings,
+                    None,
+                );
                 let runner =
                     ModelClientSubagentRunner::new(&runtime, &client, &config_store, runner_config)
                         .with_stream_sink(stream_sink)
@@ -1022,7 +1027,11 @@ impl ElectronSubagentRunner {
                 runner.run_async(req).await
             }
             WireApi::OpenAiResponses => {
-                let client = OpenAiResponsesModelClient::new(registry, transport);
+                let client = crate::model_client::LocalModelClient::new(
+                    OpenAiResponsesModelClient::new(registry, transport),
+                    &settings,
+                    None,
+                );
                 let runner =
                     ModelClientSubagentRunner::new(&runtime, &client, &config_store, runner_config)
                         .with_stream_sink(stream_sink)
@@ -1030,7 +1039,11 @@ impl ElectronSubagentRunner {
                 runner.run_async(req).await
             }
             WireApi::OpenAiChatCompletions => {
-                let client = OpenAiCompatibleModelClient::new(registry, transport);
+                let client = crate::model_client::LocalModelClient::new(
+                    OpenAiCompatibleModelClient::new(registry, transport),
+                    &settings,
+                    None,
+                );
                 let runner =
                     ModelClientSubagentRunner::new(&runtime, &client, &config_store, runner_config)
                         .with_stream_sink(stream_sink)

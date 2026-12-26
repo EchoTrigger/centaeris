@@ -1,4 +1,5 @@
 use super::*;
+use centaeris_model_catalog::continuation::is_minimax_provider;
 use std::sync::Arc;
 
 pub struct AnthropicMessagesModelClient<T: JsonHttpTransport> {
@@ -123,8 +124,6 @@ impl<T: JsonHttpTransport> AnthropicMessagesModelClient<T> {
             headers,
             timeout_ms: resolved.effective_timeout_ms,
             sse_idle_timeout_ms: DEFAULT_MODEL_SSE_IDLE_TIMEOUT_MS,
-            max_retries: resolved.effective_max_retries,
-            retry_backoff_ms: resolved.effective_retry_backoff_ms,
             body_json: body_json.into(),
         })
     }
@@ -149,6 +148,22 @@ impl<T: JsonHttpTransport> AnthropicMessagesModelClient<T> {
             })?;
         let usage = parsed.usage.unwrap_or_default().snapshot();
         let attach_usage = |error: ModelClientError| error.with_usage(usage.clone());
+        if parsed.error.is_some()
+            || parsed
+                .id
+                .as_deref()
+                .is_some_and(|id| !valid_response_id(id))
+            || parsed.content.iter().any(|block| {
+                block
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .is_none_or(|kind| kind.trim().is_empty())
+            })
+        {
+            return Err(attach_usage(ModelClientError::invalid_response(
+                "anthropic-messages response contained an invalid message",
+            )));
+        }
         let finish = parsed.stop_reason.as_deref();
         reject_anthropic_stop_reason(finish).map_err(|error| {
             attach_usage(if error.kind.is_output_token_limit() {
@@ -203,7 +218,7 @@ impl<T: JsonHttpTransport> ModelClient for AnthropicMessagesModelClient<T> {
             let http_request = self
                 .build_http_request(request, false)
                 .map_err(|error| preparation_failure(error, request_started))?;
-            execute_json_model_response_with_retries(
+            execute_json_model_response_once(
                 &self.transport,
                 &http_request,
                 request_started,
@@ -229,48 +244,19 @@ impl<T: JsonHttpTransport> ModelClient for AnthropicMessagesModelClient<T> {
                 .build_http_request(request, true)
                 .map_err(|error| preparation_failure(error, request_started))?;
             let mut stream_state = AnthropicMessagesStreamState::default();
-            let mut pending_completion_events = Vec::<ModelClientStreamEvent>::new();
-            let mut attempt_has_visible_content = false;
             let mut emitted_reasoning = String::new();
-            let attempted = execute_sse_with_retries(
+            let attempted = execute_sse_once(
                 &self.transport,
                 &http_request,
                 request_started,
-                &mut |event| {
-                    let chunk = match event {
-                        SseAttemptEvent::Start { attempt } => {
-                            stream_state = AnthropicMessagesStreamState::default();
-                            pending_completion_events.clear();
-                            let had_reasoning = !emitted_reasoning.is_empty();
-                            emitted_reasoning.clear();
-                            if attempt > 0 {
-                                if had_reasoning {
-                                    sink(ModelClientStreamEvent::Reasoning {
-                                        text: String::new(),
-                                    });
-                                }
-                                if attempt_has_visible_content {
-                                    sink(ModelClientStreamEvent::ReplaceContent {
-                                        content: String::new(),
-                                    });
-                                }
-                                sink(ModelClientStreamEvent::Status {
-                                    message: None,
-                                    process_state: RuntimeProcessState::Retrying,
-                                });
-                            }
-                            attempt_has_visible_content = false;
-                            return SseAttemptProgress::default();
-                        }
-                        SseAttemptEvent::Data { attempt, frame } => (attempt, frame),
-                    };
-                    let (attempt, chunk) = chunk;
+                &mut |chunk| {
                     let mut progress = SseAttemptProgress::default();
-                    let updates = match stream_state.consume_chunk(chunk.as_str(), attempt, sink) {
+                    let updates = match stream_state.consume_chunk(chunk.as_str(), 1, sink) {
                         Ok(updates) => updates,
                         Err(error) => {
                             return SseAttemptProgress {
                                 terminal: true,
+                                stop_after_frame: true,
                                 terminal_error: Some(error),
                                 ..Default::default()
                             };
@@ -291,35 +277,19 @@ impl<T: JsonHttpTransport> ModelClient for AnthropicMessagesModelClient<T> {
                                 process_state,
                             }),
                             AnthropicMessagesStreamUpdate::Token { content } => {
-                                attempt_has_visible_content = true;
                                 sink(ModelClientStreamEvent::Token { content });
                             }
                             AnthropicMessagesStreamUpdate::ToolCallPreparing { name } => {
                                 sink(ModelClientStreamEvent::ToolCallPreparing { name });
                             }
-                            AnthropicMessagesStreamUpdate::ToolCallReady {
-                                call_id,
-                                provider_item_id,
-                                name,
-                                args_json,
-                                args_preview,
-                            } => pending_completion_events.push(
-                                ModelClientStreamEvent::ToolCallReady {
-                                    call_id,
-                                    provider_item_id,
-                                    name,
-                                    args_json,
-                                    args_preview,
-                                },
-                            ),
                             AnthropicMessagesStreamUpdate::Error { error } => {
                                 progress.terminal = true;
+                                progress.stop_after_frame = true;
                                 progress.terminal_error = Some(error);
                             }
                             AnthropicMessagesStreamUpdate::Done { finish_reason } => {
                                 progress.terminal = true;
-                                progress.stop_after_frame =
-                                    finish_reason.as_deref() == Some("max_tokens");
+                                progress.stop_after_frame = true;
                                 progress.terminal_error =
                                     reject_anthropic_stop_reason(finish_reason.as_deref())
                                         .err()
@@ -347,8 +317,6 @@ impl<T: JsonHttpTransport> ModelClient for AnthropicMessagesModelClient<T> {
                                             )
                                             .err()
                                         });
-                                pending_completion_events
-                                    .push(ModelClientStreamEvent::Done { finish_reason });
                             }
                         }
                     }
@@ -356,9 +324,7 @@ impl<T: JsonHttpTransport> ModelClient for AnthropicMessagesModelClient<T> {
                 },
             )
             .await
-            .map_err(|error| {
-                map_attempted_transport_error(error).with_usage(stream_state.usage.snapshot())
-            })?;
+            .map_err(|error| error.with_usage(stream_state.usage.snapshot()))?;
             let response = attempted.response;
             if response.status_code >= 400 {
                 return Err(map_anthropic_messages_http_error(
@@ -366,10 +332,13 @@ impl<T: JsonHttpTransport> ModelClient for AnthropicMessagesModelClient<T> {
                     response.body_json.as_str(),
                 )
                 .with_usage(stream_state.usage.snapshot())
+                .with_http_response(response.status_code, &response.headers)
                 .with_provider_attempts(attempted.attempts)
                 .with_request_timings(attempted.request_timings));
             }
+            let item_ids = std::mem::take(&mut stream_state.item_ids);
             let parsed = stream_state.into_response();
+            let finish_reason = parsed.stop_reason.clone();
             let mut parsed_response = self
                 .parse_http_response(
                     JsonHttpResponse {
@@ -398,9 +367,7 @@ impl<T: JsonHttpTransport> ModelClient for AnthropicMessagesModelClient<T> {
             let mut timings = attempted.request_timings;
             timings.total_ms = request_started.elapsed().as_millis() as u64;
             parsed_response.request_timings = Some(timings);
-            for event in pending_completion_events {
-                sink(event);
-            }
+            emit_stream_completion(sink, &parsed_response, item_ids, finish_reason);
             Ok(parsed_response)
         })
     }
@@ -458,6 +425,7 @@ pub(super) enum AnthropicToolChoice {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(super) struct AnthropicMessageResponse {
+    error: Option<Value>,
     id: Option<String>,
     content: Vec<Value>,
     stop_reason: Option<String>,
@@ -479,6 +447,7 @@ pub(super) struct AnthropicErrorEnvelope {
 
 #[derive(Debug, Clone, Deserialize)]
 pub(super) struct AnthropicErrorObject {
+    code: Option<String>,
     #[serde(rename = "type")]
     error_type: Option<String>,
     message: Option<String>,
@@ -486,6 +455,9 @@ pub(super) struct AnthropicErrorObject {
 
 #[derive(Debug, Default)]
 pub(super) struct AnthropicMessagesStreamState {
+    started: bool,
+    stopped: bool,
+    item_ids: HashMap<String, String>,
     provider_request_id: Option<String>,
     content: String,
     content_blocks_by_index: HashMap<usize, Value>,
@@ -514,13 +486,6 @@ pub(super) enum AnthropicMessagesStreamUpdate {
     },
     ToolCallPreparing {
         name: String,
-    },
-    ToolCallReady {
-        call_id: String,
-        provider_item_id: Option<String>,
-        name: String,
-        args_json: String,
-        args_preview: String,
     },
     Error {
         error: ModelClientError,
@@ -590,7 +555,10 @@ pub(super) fn build_anthropic_messages(
                 let replay = if is_minimax_provider(&request.session_config.provider_id) {
                     item.reasoning_content
                         .as_deref()
-                        .map(parse_minimax_content_blocks)
+                        .map(|raw| {
+                            centaeris_model_catalog::continuation::parse_minimax_content_blocks(raw)
+                                .map_err(invalid_openai_compatible_request)
+                        })
                         .transpose()?
                 } else {
                     None
@@ -699,48 +667,6 @@ pub(super) fn build_anthropic_messages(
     Ok((system, messages))
 }
 
-fn is_minimax_provider(provider_id: &str) -> bool {
-    matches!(provider_id, "minimax.default" | "minimax-cn.default")
-}
-
-pub(super) fn minimax_replayed_thinking_bytes(
-    provider_id: &str,
-    raw: &str,
-) -> Result<Option<usize>, ModelClientError> {
-    if !is_minimax_provider(provider_id) {
-        return Ok(None);
-    }
-    let blocks = parse_minimax_content_blocks(raw)?;
-    blocks
-        .iter()
-        .filter(|block| block.get("type").and_then(Value::as_str) == Some("thinking"))
-        .try_fold(0usize, |bytes, block| {
-            anthropic_string(block, "thinking").map(|text| bytes.saturating_add(text.len()))
-        })
-        .map(Some)
-}
-
-fn parse_minimax_content_blocks(raw: &str) -> Result<Vec<Value>, ModelClientError> {
-    let blocks = serde_json::from_str::<Vec<Value>>(raw).map_err(|_| {
-        invalid_openai_compatible_request(
-            "MiniMax continuation requires saved content blocks".to_string(),
-        )
-    })?;
-    if blocks.is_empty()
-        || blocks.iter().any(|block| {
-            !matches!(
-                block.get("type").and_then(Value::as_str),
-                Some("thinking" | "text" | "tool_use")
-            )
-        })
-    {
-        return Err(invalid_openai_compatible_request(
-            "MiniMax continuation has invalid content blocks".to_string(),
-        ));
-    }
-    Ok(blocks)
-}
-
 pub(super) fn push_anthropic_message(
     messages: &mut Vec<AnthropicMessage>,
     role: &str,
@@ -831,17 +757,30 @@ impl AnthropicMessagesStreamState {
             .get("type")
             .and_then(Value::as_str)
             .unwrap_or_default();
+        if self.stopped || (self.started && event_type == "message_start") {
+            return Err(ModelClientError::invalid_response(
+                "anthropic-messages stream contained a duplicate message",
+            ));
+        }
         let source = match event_type {
             "message_start" => parsed.get("message"),
             "message_delta" | "message_stop" | "error" => Some(&parsed),
             _ => None,
         };
-        if let Some(source) = source {
-            let id = source.get("id").or_else(|| parsed.get("message_id"));
-            if matches_stream_id(&mut self.provider_request_id, id) {
+        let matches_id = matches_stream_id(&mut self.provider_request_id, parsed.get("message_id"))
+            && matches_stream_id(
+                &mut self.provider_request_id,
+                source.and_then(|source| source.get("id")),
+            );
+        if matches_id {
+            if let Some(source) = source {
                 self.usage
                     .observe(source.get("usage"), UsageFrame::Cumulative, sink);
             }
+        } else if event_type != "error" {
+            return Err(ModelClientError::invalid_response(
+                "anthropic-messages message ID changed",
+            ));
         }
         Ok(match event_type {
             MODEL_PROVIDER_WAITING_STREAM_EVENT_TYPE | "ping" => {
@@ -851,18 +790,34 @@ impl AnthropicMessagesStreamState {
                 }]
             }
             "message_start" => {
+                self.started = true;
                 vec![AnthropicMessagesStreamUpdate::Status {
                     message: None,
                     process_state: RuntimeProcessState::Thinking,
                 }]
             }
             "content_block_start" => {
-                let Some(index) = parsed.get("index").and_then(Value::as_u64) else {
-                    return Ok(Vec::new());
-                };
-                let Some(content_block) = parsed.get("content_block") else {
-                    return Ok(Vec::new());
-                };
+                let index = parsed
+                    .get("index")
+                    .and_then(Value::as_u64)
+                    .filter(|index| {
+                        !self
+                            .content_blocks_by_index
+                            .contains_key(&(*index as usize))
+                    })
+                    .ok_or_else(|| {
+                        ModelClientError::invalid_response(
+                            "anthropic-messages block index is missing or repeated",
+                        )
+                    })?;
+                let content_block = parsed
+                    .get("content_block")
+                    .filter(|block| block.get("type").is_some_and(Value::is_string))
+                    .ok_or_else(|| {
+                        ModelClientError::invalid_response(
+                            "anthropic-messages content block is missing",
+                        )
+                    })?;
                 self.content_blocks_by_index
                     .insert(index as usize, content_block.clone());
                 if content_block.get("type").and_then(Value::as_str) == Some("text") {
@@ -979,14 +934,17 @@ impl AnthropicMessagesStreamState {
                         }
                     }
                     "input_json_delta" => {
-                        let Some(index) = parsed.get("index").and_then(Value::as_u64) else {
-                            return Ok(Vec::new());
-                        };
+                        let index =
+                            parsed.get("index").and_then(Value::as_u64).ok_or_else(|| {
+                                invalid_provider_tool_call_identity("anthropic-messages")
+                            })?;
                         let partial_json =
                             anthropic_string(delta.expect("tool arguments delta"), "partial_json")?;
                         self.tool_calls_by_index
-                            .entry(index as usize)
-                            .or_default()
+                            .get_mut(&(index as usize))
+                            .ok_or_else(|| {
+                                invalid_provider_tool_call_identity("anthropic-messages")
+                            })?
                             .input_json
                             .push_str(partial_json);
                         Vec::new()
@@ -998,10 +956,26 @@ impl AnthropicMessagesStreamState {
                 let Some(index) = parsed.get("index").and_then(Value::as_u64) else {
                     return Ok(Vec::new());
                 };
-                self.finish_tool_call(index as usize).into_iter().collect()
+                self.finish_tool_call(index as usize);
+                Vec::new()
             }
             "message_delta" => {
-                if let Some(reason) = parsed.pointer("/delta/stop_reason").and_then(Value::as_str) {
+                if let Some(reason) = parsed
+                    .pointer("/delta/stop_reason")
+                    .filter(|reason| !reason.is_null())
+                {
+                    let reason = reason
+                        .as_str()
+                        .filter(|reason| {
+                            self.stop_reason
+                                .as_deref()
+                                .is_none_or(|previous| previous == *reason)
+                        })
+                        .ok_or_else(|| {
+                            ModelClientError::invalid_response(
+                                "anthropic-messages stop reason is invalid or changed",
+                            )
+                        })?;
                     self.stop_reason = Some(reason.to_string());
                 }
                 if self.stop_reason.as_deref() == Some("max_tokens") {
@@ -1012,9 +986,12 @@ impl AnthropicMessagesStreamState {
                     Vec::new()
                 }
             }
-            "message_stop" => vec![AnthropicMessagesStreamUpdate::Done {
-                finish_reason: self.stop_reason.clone(),
-            }],
+            "message_stop" => {
+                self.stopped = true;
+                vec![AnthropicMessagesStreamUpdate::Done {
+                    finish_reason: self.stop_reason.clone(),
+                }]
+            }
             "error" => vec![AnthropicMessagesStreamUpdate::Error {
                 error: map_anthropic_stream_error(&parsed),
             }],
@@ -1022,34 +999,40 @@ impl AnthropicMessagesStreamState {
         })
     }
 
-    fn finish_tool_call(&mut self, index: usize) -> Option<AnthropicMessagesStreamUpdate> {
-        let identity = self.tool_calls_by_index.get(&index).and_then(|state| {
-            required_provider_tool_call_identity(
-                "anthropic-messages",
-                state.id.as_deref(),
-                state.name.as_deref(),
-            )
-            .ok()
-        })?;
-        let state = self.tool_calls_by_index.remove(&index)?;
-        let (call_id, name) = identity;
-        let args_json = normalize_stream_tool_arguments(state.input_json, None);
-        if let Some(block) = self.content_blocks_by_index.get_mut(&index) {
-            block["input"] = serde_json::from_str(args_json.as_str())
-                .unwrap_or_else(|_| Value::Object(Default::default()));
-        }
+    fn finish_tool_call(&mut self, index: usize) {
+        let Some(state) = self.tool_calls_by_index.get(&index) else {
+            return;
+        };
+        let Ok((id, name)) = required_provider_tool_call_identity(
+            "anthropic-messages",
+            state.id.as_deref(),
+            state.name.as_deref(),
+        ) else {
+            // Preserve incomplete identities for output-limit diagnostics.
+            return;
+        };
+        let Some(block) = self.content_blocks_by_index.get_mut(&index) else {
+            return;
+        };
+        let args_json = if state.input_json.is_empty() {
+            let Some(input) = block.get("input") else {
+                return;
+            };
+            input.to_string()
+        } else {
+            let raw = state.input_json.trim();
+            if let Ok(input) = serde_json::from_str::<Value>(raw) {
+                block["input"] = input;
+            }
+            raw.to_string()
+        };
+        self.tool_calls_by_index.remove(&index);
+        self.item_ids.insert(id.clone(), index.to_string());
         self.completed_tool_calls.push(ToolCallEnvelope {
-            id: call_id.clone(),
-            name: name.clone(),
-            args_json: args_json.clone(),
-        });
-        Some(AnthropicMessagesStreamUpdate::ToolCallReady {
-            call_id,
-            provider_item_id: Some(index.to_string()),
+            id,
             name,
-            args_preview: preview_tool_arguments_json(args_json.as_str()),
             args_json,
-        })
+        });
     }
 
     fn validate_terminal_tool_calls(&self) -> Result<(), ModelClientError> {
@@ -1062,12 +1045,7 @@ impl AnthropicMessagesStreamState {
         )
     }
 
-    fn into_response(mut self) -> AnthropicMessageResponse {
-        let mut indexes = self.tool_calls_by_index.keys().copied().collect::<Vec<_>>();
-        indexes.sort_unstable();
-        for index in indexes {
-            let _ = self.finish_tool_call(index);
-        }
+    fn into_response(self) -> AnthropicMessageResponse {
         let mut ordered = self.content_blocks_by_index.into_iter().collect::<Vec<_>>();
         ordered.sort_unstable_by_key(|(index, _)| *index);
         let content = if ordered.is_empty() {
@@ -1080,16 +1058,12 @@ impl AnthropicMessagesStreamState {
             if !self.content.is_empty() {
                 content.push(json!({"type": "text", "text": self.content}));
             }
-            for tool_call in self.completed_tool_calls {
-                let input = serde_json::from_str::<Value>(tool_call.args_json.as_str())
-                    .unwrap_or_else(|_| Value::Object(Default::default()));
-                content.push(json!({"type": "tool_use", "id": tool_call.id, "name": tool_call.name, "input": input}));
-            }
             content
         } else {
             ordered.into_iter().map(|(_, block)| block).collect()
         };
         AnthropicMessageResponse {
+            error: None,
             id: self.provider_request_id,
             content,
             stop_reason: self.stop_reason,
@@ -1155,8 +1129,10 @@ pub(super) fn extract_anthropic_tool_calls(
                 id,
                 name,
                 args_json: anthropic_tool_input(item)?
-                    .map(normalize_tool_arguments_value)
-                    .unwrap_or_else(|| "{}".to_string()),
+                    .ok_or_else(|| {
+                        ModelClientError::invalid_response("anthropic tool input is missing")
+                    })?
+                    .to_string(),
             })
         })
         .collect()
@@ -1192,6 +1168,24 @@ impl WireUsage for AnthropicUsage {
             .or(self.cache_read_input_tokens);
     }
 
+    fn recovered_snapshot(&self, raw: &Value) -> ProviderTokenUsageV1 {
+        // A malformed cache count cannot use the protocol's default for an omitted count.
+        let invalid = |key: &str| {
+            raw.get(key)
+                .is_some_and(|value| !value.is_null() && !value.is_i64())
+        };
+        let invalid_creation = invalid("cache_creation_input_tokens");
+        let mut usage = self.snapshot();
+        if invalid_creation {
+            usage.prompt_cache_miss_tokens = None;
+        }
+        if invalid_creation || invalid("cache_read_input_tokens") {
+            usage.input_tokens = None;
+            usage.total_tokens = None;
+        }
+        usage
+    }
+
     fn snapshot(&self) -> ProviderTokenUsageV1 {
         // Ordinary input, cache creation and cache reads are disjoint.
         let miss = checked_token_sum(
@@ -1216,6 +1210,7 @@ pub(super) fn reject_anthropic_stop_reason(
 ) -> Result<(), ModelClientError> {
     match stop_reason {
         Some("max_tokens") => Err(ModelClientError {
+            delivery: ModelDelivery::Unknown,
             request_timings: None,
             retry_after: None,
             kind: ModelClientErrorKind::OutputTokenLimit,
@@ -1249,9 +1244,9 @@ fn validate_anthropic_final_answer(
     content: &str,
     has_tools: bool,
 ) -> Result<(), ModelClientError> {
-    if stop_reason == Some("tool_use") && !has_tools {
+    if (stop_reason == Some("tool_use")) != has_tools {
         Err(ModelClientError::invalid_response(
-            "anthropic-messages tool use contained no tool call",
+            "anthropic-messages tool calls do not match the stop reason",
         ))
     } else if !has_tools && content.trim().is_empty() {
         Err(ModelClientError::empty_final_response())
@@ -1277,14 +1272,16 @@ pub(super) fn map_anthropic_messages_http_error(
     body_json: &str,
 ) -> ModelClientError {
     let parsed = serde_json::from_str::<AnthropicErrorEnvelope>(body_json).ok();
-    anthropic_error(status_code, parsed).with_usage(AnthropicUsage::from_error_body(body_json))
+    let mut error = anthropic_error(status_code, parsed);
+    error.retryable = is_unmetered_rate_limit(status_code, body_json);
+    error.with_usage(AnthropicUsage::from_error_body(body_json))
 }
 
 fn anthropic_error(status_code: u16, parsed: Option<AnthropicErrorEnvelope>) -> ModelClientError {
     let provider_code = parsed
         .as_ref()
         .and_then(|item| item.error.as_ref())
-        .and_then(|item| item.error_type.clone());
+        .and_then(|item| item.code.clone().or_else(|| item.error_type.clone()));
     let message = parsed
         .as_ref()
         .and_then(|item| item.error.as_ref())
@@ -1308,11 +1305,12 @@ fn anthropic_error(status_code: u16, parsed: Option<AnthropicErrorEnvelope>) -> 
         _ => ModelClientErrorKind::Unknown,
     };
     ModelClientError {
+        delivery: ModelDelivery::Unknown,
         request_timings: None,
         retry_after: None,
         kind,
         message,
-        retryable: is_retryable_model_client_error_kind(kind),
+        retryable: false,
         provider_code,
         provider_attempts: 0,
         usage: None,

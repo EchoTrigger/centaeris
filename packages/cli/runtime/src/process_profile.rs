@@ -151,7 +151,6 @@ impl<T> ProfileTransport<T> {
                     "SingleResponse permits one physical model request".into(),
                 ));
             }
-            request.max_retries = 0;
             request.timeout_ms = timeout_ms.get();
         }
         Ok(request)
@@ -250,15 +249,12 @@ mod tests {
             headers: Default::default(),
             timeout_ms: 30_000,
             sse_idle_timeout_ms: 5000,
-            max_retries: 2,
-            retry_backoff_ms: 100,
             body_json: "{}".into(),
         };
         let transport = ProfileTransport::new((), profile);
         let request = transport.prepare(&request).unwrap();
         assert_eq!(request.timeout_ms, 2500);
         assert_eq!(request.sse_idle_timeout_ms, 5000);
-        assert_eq!(request.max_retries, 0);
         assert!(transport.prepare(&request).is_err());
     }
     #[test]

@@ -8,9 +8,9 @@ use base64::Engine as _;
 use centaeris_core::model::{
     AnthropicMessagesModelClient, AuthSpec, JsonHttpFuture, JsonHttpRequest, JsonHttpResponse,
     JsonHttpTransport, ModelClient, ModelClientError, ModelClientErrorKind, ModelClientRequest,
-    ModelClientResponse, ModelClientStreamEvent, ModelProviderKind, ModelProviderRegistry,
-    ModelSessionConfig, OpenAiCompatibleModelClient, OpenAiResponsesModelClient, RetryAfter,
-    TransportError, CUSTOM_OPENAI_COMPATIBLE_PROVIDER_ID,
+    ModelClientResponse, ModelClientStreamEvent, ModelDelivery, ModelProviderKind,
+    ModelProviderRegistry, ModelSessionConfig, OpenAiCompatibleModelClient,
+    OpenAiResponsesModelClient, RetryAfter, TransportError, CUSTOM_OPENAI_COMPATIBLE_PROVIDER_ID,
 };
 use centaeris_core::runtime::contracts::ProviderTokenUsageV1;
 use centaeris_model_http::{build_model_http_client, ReqwestJsonHttpTransport};
@@ -23,6 +23,7 @@ use std::sync::{
     Arc, LazyLock, Mutex, OnceLock,
 };
 use std::time::Duration;
+use tokio::time::Instant;
 
 static AUTHORITY_SQL: LazyLock<String> = LazyLock::new(|| {
     include_str!("../../api/app_core/native_model_authority.sql").replace(
@@ -513,10 +514,14 @@ impl NativeModelClient {
         request: &ModelClientRequest,
         shared_material: Option<SharedMaterialCheck<'_>>,
         child: Option<&SubagentDispatch>,
+        deadline: Instant,
     ) -> Result<ModelClientResponse, ModelClientError> {
         self.validate_request(request, child)?;
         let attempt = Attempt::new(&self.0.authority, shared_material);
-        let result = self.client(&attempt, child).generate(request).await;
+        let result = self
+            .client(&attempt, child, deadline)
+            .generate(request)
+            .await;
         attempt.finish(result).await
     }
 
@@ -526,12 +531,13 @@ impl NativeModelClient {
         sink: &mut (dyn FnMut(ModelClientStreamEvent) + Send),
         shared_material: Option<SharedMaterialCheck<'_>>,
         child: Option<&SubagentDispatch>,
+        deadline: Instant,
     ) -> Result<ModelClientResponse, ModelClientError> {
         self.validate_request(request, child)?;
         let attempt = Attempt::new(&self.0.authority, shared_material);
         let mut completion = Vec::new();
         let result = self
-            .client(&attempt, child)
+            .client(&attempt, child, deadline)
             .generate_stream(request, &mut |event| {
                 attempt.forward_event(event, &mut completion, sink);
             })
@@ -547,6 +553,7 @@ impl NativeModelClient {
         &'a self,
         attempt: &'a Attempt<'a>,
         child: Option<&'a SubagentDispatch>,
+        deadline: Instant,
     ) -> Box<dyn ModelClient + 'a> {
         self.0.api.client(
             self.0.registry.clone(),
@@ -554,6 +561,7 @@ impl NativeModelClient {
                 run: &self.0,
                 attempt,
                 child,
+                deadline,
             },
         )
     }
@@ -563,6 +571,7 @@ struct FencedTransport<'a> {
     run: &'a NativeRun,
     attempt: &'a Attempt<'a>,
     child: Option<&'a SubagentDispatch>,
+    deadline: Instant,
 }
 
 fn native_provider_message(body: &str, bearer: &str) -> Option<String> {
@@ -644,6 +653,13 @@ impl FencedTransport<'_> {
             .await
             .map_err(|_| TransportError::Build("native_model_authority_unavailable".into()))?
             .map_err(TransportError::Build)?;
+        let remaining = self.deadline.saturating_duration_since(Instant::now());
+        if remaining.as_millis() == 0 {
+            return Err(TransportError::Timeout(
+                "native_model_dispatch_timeout".into(),
+            ));
+        }
+        request.timeout_ms = request.timeout_ms.min(remaining.as_millis() as u64);
         self.attempt.dispatched.store(true, Ordering::Relaxed);
         Ok((transport, request))
     }
@@ -663,13 +679,6 @@ impl FencedTransport<'_> {
                 }
                 Ok(response)
             }
-            Err(
-                TransportError::Network(_)
-                | TransportError::Timeout(_)
-                | TransportError::StreamInterrupted(_),
-            ) => Err(TransportError::StreamInterrupted(
-                "model_provider_outcome_unknown".into(),
-            )),
             Err(error) => Err(error),
         }
     }
@@ -758,6 +767,10 @@ impl<'a> Attempt<'a> {
                 usage: response.generate_result.usage.clone(),
             },
             Err(error) => {
+                if !self.dispatched.load(Ordering::Relaxed) {
+                    error.delivery = ModelDelivery::NotSent;
+                    error.retryable = false;
+                }
                 let status =
                     self.http
                         .lock()
@@ -826,6 +839,7 @@ fn classify_attempt_failure(
     status: Option<u16>,
     message: Option<String>,
 ) -> &'static str {
+    error.retryable = error.can_retry_generation();
     let reason = failure_reason(error);
     let public_reason = if reason == "model_provider_outcome_unknown" {
         "provider_stream_interrupted"
@@ -843,12 +857,14 @@ fn failure_reason(error: &ModelClientError) -> &'static str {
     match error.message.as_str() {
         "native_model_authority_denied" => return "native_model_authority_denied",
         "native_model_authority_unavailable" => return "native_model_authority_unavailable",
-        "model_provider_outcome_unknown" | "SSE stream ended before a terminal response event" => {
-            return "model_provider_outcome_unknown";
-        }
         _ => {}
     }
     match error.kind {
+        ModelClientErrorKind::Network | ModelClientErrorKind::ProviderResponseInterrupted
+            if error.delivery == ModelDelivery::Unknown =>
+        {
+            "model_provider_outcome_unknown"
+        }
         ModelClientErrorKind::Timeout => "provider_timeout",
         ModelClientErrorKind::Network => "provider_unreachable",
         ModelClientErrorKind::ProviderBusyOrRateLimited => "provider_rate_limited",

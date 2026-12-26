@@ -530,8 +530,18 @@ impl ModelClientErrorKind {
     }
 }
 
+/// Evidence about delivery of a failed generation. A generic transport
+/// error or server failure cannot establish that generation never began.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModelDelivery {
+    NotSent,
+    Rejected,
+    Unknown,
+}
+
 #[derive(Debug, Clone)]
 pub struct ModelClientError {
+    pub delivery: ModelDelivery,
     pub request_timings: Option<Box<super::ModelRequestTimings>>,
     pub retry_after: Option<super::RetryAfter>,
     pub kind: ModelClientErrorKind,
@@ -549,6 +559,7 @@ pub struct ModelClientError {
 impl ModelClientError {
     pub fn new(kind: ModelClientErrorKind, message: impl Into<String>, retryable: bool) -> Self {
         Self {
+            delivery: ModelDelivery::Unknown,
             kind,
             message: message.into(),
             retryable,
@@ -625,6 +636,29 @@ impl ModelClientError {
         }
     }
 
+    /// Hosts also check their cancellation, deadline, retry budget and authority.
+    pub fn can_retry_generation(&self) -> bool {
+        self.retryable
+            && self.usage.is_none()
+            && matches!(
+                self.delivery,
+                ModelDelivery::NotSent | ModelDelivery::Rejected
+            )
+    }
+
+    pub(super) fn with_http_response(
+        mut self,
+        status: u16,
+        headers: &HashMap<String, String>,
+    ) -> Self {
+        if status == 429 && self.kind == ModelClientErrorKind::ProviderBusyOrRateLimited {
+            self.delivery = ModelDelivery::Rejected;
+            self.retry_after = super::RetryAfter::from_headers(headers);
+        }
+        self.retryable = self.can_retry_generation();
+        self
+    }
+
     pub fn with_request_timings(mut self, timings: super::ModelRequestTimings) -> Self {
         self.request_timings = Some(Box::new(timings));
         self
@@ -654,18 +688,6 @@ impl ModelClientError {
         self.partial_content = content.into_boxed_str();
         self
     }
-}
-
-pub(super) fn is_retryable_model_client_error_kind(kind: ModelClientErrorKind) -> bool {
-    matches!(
-        kind,
-        ModelClientErrorKind::Timeout
-            | ModelClientErrorKind::ProviderBusyOrRateLimited
-            | ModelClientErrorKind::ProviderUnavailable
-            | ModelClientErrorKind::ProviderResponseInterrupted
-            | ModelClientErrorKind::Network
-            | ModelClientErrorKind::Provider
-    )
 }
 
 pub type ModelClientFuture<'a, TValue> =

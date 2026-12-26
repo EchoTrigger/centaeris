@@ -29,8 +29,6 @@ fn request(url: &str, bytes: usize) -> JsonHttpRequest {
         headers: HashMap::from([("content-type".into(), "application/json".into())]),
         timeout_ms: 30_000,
         sse_idle_timeout_ms: 30_000,
-        max_retries: 0,
-        retry_backoff_ms: 0,
         body_json: body.into(),
     }
 }

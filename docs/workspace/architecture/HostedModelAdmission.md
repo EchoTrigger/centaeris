@@ -56,13 +56,13 @@ already-running synchronous SDK request; it remains bounded by its timeout.
 Runtime handles provider failures and retry advice in the model loop.
 A retry must pass the same authorization checks as the initial request.
 
-Connection failures, lost responses (`model_provider_outcome_unknown`) and
-retryable provider errors share one budget per model step. The default is five
-retries after the initial request, at most six attempts in total. Runtime
-rechecks dispatch authority and resends the prepared prompt with completed tool
-results. It clears partial streaming output before retrying and does not replay
-the tools. If the provider already processed a lost request, it may charge again.
-An explicit terminal failure frame keeps its own retry classification.
+Each model step has a finite host retry budget. Only a proven pre-send
+connection failure or explicit provider rate-limit rejection can qualify.
+Runtime stops if the attempt produced output or usage, if the wait would
+exhaust the deadline, or if the dispatch is no longer authorized. A lost
+response (`model_provider_outcome_unknown`), timeout, generic server error or
+partial stream can represent a processed request. Runtime preserves the
+observed usage and ends that generation without resending the prompt.
 Closing the browser ends the subscription. The backend Run continues.
 
 For JSON and SSE failures, the API can include an optional `providerMessage`
