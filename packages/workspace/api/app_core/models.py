@@ -2810,6 +2810,7 @@ class SsoAuthorizationAttempt(models.Model):
     purpose = models.CharField(max_length=5)
     actor = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, on_delete=models.CASCADE)
     actor_auth_hash = models.CharField(max_length=64, blank=True)
+    resume_upstream_digest = models.CharField(max_length=64, blank=True)
     session_digest = models.CharField(max_length=64)
     return_to = models.CharField(max_length=2048)
     expires_at = models.DateTimeField(db_index=True)

@@ -350,3 +350,57 @@ class FederatedSessionTests(BrowserFlow, TestCase):
         self.assertEqual(current["id"], str(row.login_id))
         self.assertEqual(current["expiresAt"], row.expire_date.isoformat())
         self.assertEqual(self.browser.get("/api/me").status_code, 401)
+
+    def test_verified_sid_logout_cancels_only_the_corresponding_pending_resume(self):
+        first = self.external(upstream_session_id="first-private-id")
+        second = self.external(upstream_session_id="second-private-id")
+        with patch("django.utils.timezone.now", return_value=timezone.now() + timedelta(days=8)):
+            first_callback = self.approve(self.post(LOGIN, {"resume": True}, first))
+            second_callback = self.approve(self.post(LOGIN, {"resume": True}, second))
+            notice = VerifiedLogout("test-oauth", "logout-first", upstream_session_id="first-private-id")
+            apply_verified_logout(self.source, notice)
+            self.assertIn("sso_state_invalid", first.get(first_callback)["Location"])
+            self.assertEqual(first.get("/api/me").status_code, 401)
+            self.assertEqual(second.get(second_callback)["Location"], "http://testserver/")
+            self.assertEqual(second.get("/api/me").status_code, 200)
+            self.assertEqual(self.browser.get("/api/me").status_code, 200)
+
+    def test_verified_subject_logout_during_exchange_cancels_consumed_resume(self):
+        browser = self.external()
+        verify = OAuthAdapter.verify
+
+        def notify_before_callback(adapter, request):
+            principal = verify(adapter, request)
+            notice = VerifiedLogout("test-oauth", "logout-subject", subject=self.identity.subject)
+            apply_verified_logout(self.source, notice)
+            return principal
+
+        with patch("django.utils.timezone.now", return_value=timezone.now() + timedelta(days=8)):
+            callback = self.approve(self.post(LOGIN, {"resume": True}, browser))
+            with patch.object(OAuthAdapter, "verify", notify_before_callback):
+                self.assertIn("sso_state_invalid", browser.get(callback)["Location"])
+            self.assertEqual(browser.get("/api/me").status_code, 401)
+            self.assertNotIn(HINT, browser.get("/api/me"))
+            self.assertEqual(self.browser.get("/api/me").status_code, 200)
+
+    def test_unchanged_login_expiring_after_mutation_does_not_replace_the_committed_response(self):
+        from .http import login_sessions
+
+        browser = self.external()
+        row = BrowserLoginSession.objects.get(pk=browser.session.session_key)
+        target = browser.get(SESSIONS).json()["sessions"][1]["id"]
+        audit = login_sessions.audit_login
+        with patch("django.utils.timezone.now", return_value=row.expire_date - timedelta(seconds=1)) as clock:
+            def finish_commit(*args):
+                audit(*args)
+                clock.return_value = row.expire_date + timedelta(seconds=1)
+
+            with patch.object(login_sessions, "audit_login", finish_commit):
+                result = self.post(f"{SESSIONS}/{target}/revoke", {}, browser)
+            self.assertEqual(result.status_code, 200)
+            self.assertEqual(result.json(), {"ok": True, "signedOut": False})
+            self.assertNotIn("sessionid", result.cookies)
+            self.assertEqual(self.browser.get("/api/me").status_code, 401)
+            expired = browser.get("/api/me")
+            self.assertEqual(expired.status_code, 401)
+            self.assertEqual(expired[HINT], "test-oauth")

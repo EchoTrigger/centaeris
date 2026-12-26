@@ -57,6 +57,8 @@ class Migration(migrations.Migration):
         migrations.AddField("browserloginsession", "reauthenticated_at", models.DateTimeField(null=True)),
         migrations.AddField("browserloginsession", "proof_digest", models.CharField(blank=True, max_length=64)),
         migrations.AddField("browserloginsession", "proof_expires_at", models.DateTimeField(null=True)),
+        migrations.AddField("ssoauthorizationattempt", "resume_upstream_digest",
+                            models.CharField(blank=True, max_length=64)),
         migrations.RunPython(index_browser_logins, protect_federated_logins),
         migrations.AlterField("browserloginsession", "login_id",
                               models.UUIDField(default=uuid.uuid4, editable=False, unique=True)),
