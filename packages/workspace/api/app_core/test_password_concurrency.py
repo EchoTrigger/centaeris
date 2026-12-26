@@ -9,7 +9,7 @@ from unittest.mock import patch
 from django.contrib.auth import get_user_model
 from django.contrib.auth.tokens import default_token_generator
 from django.db import connection, connections, close_old_connections
-from django.test import TransactionTestCase
+from django.test import Client, TransactionTestCase
 from django.utils.encoding import force_bytes
 from django.utils.http import urlsafe_base64_encode
 
@@ -27,13 +27,20 @@ class PasswordConcurrencyTests(TransactionTestCase):
     def setUp(self):
         self.user = get_user_model().objects.create_user(username="password-race", password=self.old)
         self.uid = urlsafe_base64_encode(force_bytes(self.user.pk))
-        self.token = default_token_generator.make_token(self.user)
 
     def race(self, first_kind, second_kind):
         entered, release, second_started = Event(), Event(), Event()
         second_pid = []
         # Deliberately retain stale authenticated request objects in both lanes.
         users = [get_user_model().objects.get(pk=self.user.pk) for _ in range(2)]
+        sessions = []
+        for user in users:
+            browser = Client()
+            browser.force_login(user)
+            sessions.append(browser.session)
+        self.user.refresh_from_db()
+        self.token = default_token_generator.make_token(self.user)
+
         def action(kind, lane):
             close_old_connections()
             try:
@@ -45,7 +52,8 @@ class PasswordConcurrencyTests(TransactionTestCase):
                 password = self.first if lane == 0 else self.second
                 if kind == "reset":
                     return reset_password(self.uid, self.token, password)
-                response = auth.change_password(SimpleNamespace(user=users[lane]), SimpleNamespace(current_password=self.old, new_password=password))
+                response = auth.change_password(SimpleNamespace(user=users[lane], session=sessions[lane]),
+                                                SimpleNamespace(current_password=self.old, new_password=password))
                 return None if isinstance(response, dict) else response.value["error"]
             finally:
                 connections.close_all()

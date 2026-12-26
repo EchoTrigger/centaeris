@@ -52,7 +52,12 @@ test("password editing keeps validation in the dialog and clears a cancelled dra
   const writes: unknown[] = [];
   vi.stubGlobal("fetch", async (url: string, options?: RequestInit) => {
     if (url.endsWith("/api/csrf")) return Response.json({ csrfToken: "csrf-token" });
-    if (url.endsWith("/api/account/external-identities")) return Response.json({ providers: [] });
+    if (url.endsWith("/api/account/external-identities")) return Response.json({ providers: [], canVerifyPassword: true });
+    if (url.endsWith("/api/account/login-sessions")) {
+      const current = { id: "00000000-0000-4000-9000-000000000001", isCurrent: true, deviceName: "Desktop", providerId: null, providerName: null,
+        authenticatedAt: null, expiresAt: null, absoluteExpiresAt: null, canLogoutUpstream: false };
+      return Response.json({ sessions: writes.length ? [current] : [current, { ...current, id: "00000000-0000-4000-9000-000000000002", isCurrent: false, deviceName: "Phone" }] });
+    }
     if (url.endsWith("/api/account/password")) {
       writes.push(JSON.parse(String(options?.body)));
       return Response.json({});
@@ -67,6 +72,7 @@ test("password editing keeps validation in the dialog and clears a cancelled dra
   }], { initialEntries: ["/settings/security"] });
   render(<RouterProvider router={router} />);
   const edit = await screen.findByRole("button", { name: "passwordResetRoute.updatePassword" });
+  expect(await screen.findByText("Phone")).toBeTruthy();
   expect(screen.queryByLabelText("settingsRoute.currentPassword")).toBeNull();
   await user.click(edit);
   let dialog = within(screen.getByRole("dialog", { name: "passwordResetRoute.updatePassword" }));
@@ -90,6 +96,32 @@ test("password editing keeps validation in the dialog and clears a cancelled dra
   expect(await screen.findByText("settingsRoute.passwordUpdatedThisDeviceStaysSignedInOtherSessions")).toBeTruthy();
   expect(screen.queryByRole("dialog")).toBeNull();
   expect(writes).toEqual([{ currentPassword: "current password", newPassword: "new test password" }]);
+  await screen.findByText("loginSessions.current");
+  expect(screen.queryByText("Phone")).toBeNull();
+});
+
+test("the sidebar signs out only this browser without a device or provider request", async () => {
+  const user = userEvent.setup();
+  const workspace = { id: "research", name: "Research", role: "member" };
+  const requests: string[] = [];
+  vi.stubGlobal("fetch", async (url: string, options: RequestInit) => {
+    const path = new URL(url).pathname;
+    if (path === "/api/csrf") return Response.json({ csrfToken: "csrf-token" });
+    requests.push(`${options.method} ${path}`);
+    return Response.json({ ok: true });
+  });
+  const router = createMemoryRouter([{
+    id: "authenticated", loader: () => ({ user: { id: "owner" } }), HydrateFallback: () => null,
+    children: [{
+      id: "workspace", path: "w/research/app", loader: () => ({ workspace }),
+      element: <ShellSidebar workspace={workspace} agentPath="/w/research/app" />,
+    }],
+  }, { path: "/login", element: <h1>Sign in</h1> }], { initialEntries: ["/w/research/app"] });
+  render(<RouterProvider router={router} />);
+  await user.click(await screen.findByRole("button", { name: "shellSidebar.valueWorkspaceMenu" }));
+  await user.click(await screen.findByRole("menuitem", { name: "shellSidebar.signOut" }));
+  await screen.findByRole("heading", { name: "Sign in" });
+  expect(requests).toEqual(["POST /api/logout"]);
 });
 
 test("archive deletion confirms its scope and retries only conversations that failed", async () => {

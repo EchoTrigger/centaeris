@@ -24,6 +24,10 @@ VALIDATION_ERROR_CODES = {
     "update_business_app": "business_app_request_invalid",
     "approve_assistant_credential": "mcp_connector_request_invalid",
     "bind_assistant_connector": "mcp_connector_request_invalid",
+    "revoke_login_session": "login_session_request_invalid",
+    "revoke_all_login_sessions": "login_session_request_invalid",
+    "admin_revoke_login_sessions": "login_session_request_invalid",
+    "logout_upstream": "login_session_request_invalid",
     "change_password": "account_password_request_invalid",
     "request_password_reset": "account_password_reset_request_invalid",
     "confirm_password_reset": "account_password_reset_request_invalid",
@@ -101,11 +105,14 @@ def install_error_handlers(api) -> None:
 
     @api.exception_handler(PublicAuthenticationRequired)
     def public_authentication_required(request, error):
-        return api.create_response(
-            request,
-            {"error": "authentication_required"},
-            status=401,
-        )
+        response = api.create_response(request, {"error": "authentication_required"}, status=401)
+        if request.path_info == "/api/me" and request.method == "GET" and "Authorization" not in request.headers:
+            from app_core.login_sessions import expired_login
+            previous = expired_login(request)
+            if previous:
+                identity, _ = previous
+                response["X-Centaeris-Expired-Provider"] = identity.provider_id
+        return response
 
     @api.exception_handler(InternalAuthenticationRequired)
     def internal_authentication_required(request, error):

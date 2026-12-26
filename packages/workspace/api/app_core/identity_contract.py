@@ -1,5 +1,6 @@
 """Data that can cross from a protocol adapter into the account service."""
 from dataclasses import dataclass, field
+from datetime import datetime
 
 
 @dataclass(frozen=True, slots=True)
@@ -11,6 +12,8 @@ class IdentitySource:
     fingerprint: str
     revision: str
     allowed_attributes: frozenset[str] = frozenset()
+    session_lifetime_seconds: int | None = None
+    logout_url: str | None = field(default=None, repr=False)
 
 
 class SsoRejected(Exception):
@@ -27,3 +30,22 @@ class VerifiedIdentity:
     capabilities: frozenset[str]
     attributes: tuple[tuple[str, str], ...] = field(default=(), repr=False)
     upstream_session_id: str | None = field(default=None, repr=False)
+    authenticated_at: datetime | None = None
+    expires_at: datetime | None = None
+    eligible_until: datetime | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class VerifiedLogout:
+    """Only adapters that verified issuer, authenticity, audience and time may supply this."""
+    provider_id: str
+    notification_id: str = field(repr=False)
+    upstream_session_id: str | None = field(default=None, repr=False)
+    subject: str | None = field(default=None, repr=False)
+
+
+def check_registration(registration, provider: IdentitySource):
+    if (registration is None or registration.provider_id != provider.provider_id
+            or registration.protocol != provider.protocol or registration.owner != provider.owner
+            or registration.fingerprint != provider.fingerprint):
+        raise SsoRejected("sso_provider_changed", 403)

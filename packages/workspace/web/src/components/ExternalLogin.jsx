@@ -2,11 +2,13 @@ import { useEffect, useRef, useState } from "react";
 import { useLocation } from "react-router";
 import { ApiError, apiJson, clearCsrfToken, jsonOptions } from "../api";
 import { useTranslation } from "../i18n";
+import { startExternalSignIn } from "./externalSignIn";
 
 const redirectBrowser = url => window.location.assign(url);
 const ERROR_KEYS = {
   account_current_password_invalid: "sso.passwordInvalid",
   sso_cancelled: "sso.cancelled",
+  sso_logout_failed: "loginSessions.upstreamFailed",
   sso_identity_conflict: "sso.identityConflict",
   sso_identity_unlinked: "sso.identityUnlinked",
   sso_state_invalid: "sso.expired",
@@ -45,8 +47,7 @@ export function SsoLoginOptions({ returnTo = "/", redirect = redirectBrowser }) 
     if (busy.current) return;
     busy.current = true; setLoading(true); setError("");
     try {
-      const result = await apiJson(`/api/sso/${encodeURIComponent(provider.id)}/login`, jsonOptions("POST", { returnTo }));
-      redirect(result.authorizationUrl);
+      redirect(await startExternalSignIn(provider.id, returnTo));
     } catch (requestError) {
       setError(ERROR_KEYS[requestError instanceof ApiError ? requestError.message : ""] || "sso.failed");
       busy.current = false; setLoading(false);
@@ -61,7 +62,7 @@ export function SsoLoginOptions({ returnTo = "/", redirect = redirectBrowser }) 
   </div>;
 }
 
-export function ExternalIdentitySettings({ returnTo, redirect = redirectBrowser }) {
+export function ExternalIdentitySettings({ returnTo, redirect = redirectBrowser, onUnlinked }) {
   const { t } = useTranslation();
   const location = useLocation();
   const [data, setData] = useState(null);
@@ -105,7 +106,7 @@ export function ExternalIdentitySettings({ returnTo, redirect = redirectBrowser 
         if (result.signedOut) {
           clearCsrfToken(); redirect("/login?ssoNotice=unlinked"); return;
         }
-        setNotice("sso.unlinkedNotice"); setRefresh(value => value + 1);
+        setNotice("sso.unlinkedNotice"); setRefresh(value => value + 1); onUnlinked?.();
       } else {
         const result = await apiJson(`/api/account/external-identities/${encodeURIComponent(confirmation.id)}/link`, jsonOptions("POST", { currentPassword: password, returnTo: returnTo || location.pathname }));
         setPassword(""); redirect(result.authorizationUrl);

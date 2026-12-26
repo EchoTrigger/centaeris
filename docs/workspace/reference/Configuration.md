@@ -85,9 +85,16 @@ Run snapshots and request records require no database rewrite.
 
 `SSO_PROVIDERS_JSON` is a server-side JSON array; `[]` disables external sign-in.
 Each provider requires `providerId`, `displayName`, `clientId`, `clientSecret`,
-`authorizeUrl`, `tokenUrl`, `userinfoUrl` and `subjectField`. Optional fields are
-`scope` (default empty), `displayNameField` (default `name`) and
-`tokenEndpointAuthMethod` (`client_secret_basic`, default, or `client_secret_post`).
+`authorizeUrl`, `tokenUrl`, `userinfoUrl` and `subjectField`.
+
+| Optional field | Default | Meaning |
+| --- | --- | --- |
+| `scope` | Empty | Requested OAuth scopes |
+| `displayNameField` | `name` | Profile field for the display name |
+| `tokenEndpointAuthMethod` | `client_secret_basic` | Client authentication method. Also accepts `client_secret_post`. |
+| `sessionLifetimeSeconds` | `604800` | Fixed external session lifetime in seconds. Accepts integers from 1 through 2147483647. |
+| `logoutUrl` | Unset | Registered HTTPS logout endpoint. Omit credentials, query strings, and fragments. |
+
 Profile field paths may use dots for nested JSON objects. The subject must be the
 provider's stable user identifier; email does not automatically link accounts.
 
@@ -127,8 +134,9 @@ Back up the database before upgrading. The upgrade checks the fingerprints
 in existing links and authorization attempts. If records for an ID disagree,
 review the original deployment configuration and resolve the conflicting
 records before retrying. The upgrade preserves accounts, memberships, links,
-and signed browser sessions. Restart any unfinished authorization attempts
-after the upgrade or a configuration revision change.
+and signed password sessions. External sessions without a recorded deadline
+require a new sign-in. Restart unfinished authorization attempts after the
+upgrade or a configuration revision change.
 
 A configuration revision identifies a provider's settings without its client
 secret. Reapplying the same settings reuses the revision. Audit records tie
@@ -139,6 +147,42 @@ authorization codes, tokens, passwords, external subjects, and profile data.
 The standalone `scripts/workspace/oauth_test_provider.py` supplies synthetic
 Alice/Bob identities for local acceptance. Its fixed credentials and account
 selector are test fixtures. Keep it on an isolated test host.
+
+### Browser login sessions
+
+External sessions expire seven days after sign-in by default. Activity never
+extends the deadline. A verified upstream or eligibility deadline can shorten
+it. Increasing the provider lifetime applies to new sessions. Workspace also
+checks shorter limits when it validates an existing session. Local password
+sessions keep their existing lifetime.
+
+The browser cookie can outlast server authorization. If the browser still
+presents a naturally expired session, `GET /api/me` returns 401. Its
+`X-Centaeris-Expired-Provider` header identifies the original provider only
+while the signed session, account, identity, and provider remain available.
+The web client can start normal authorization once with `resume: true` and a
+relative `returnTo` on `POST /api/sso/{providerId}/login`. The callback must
+resolve to the same account and external identity. If the cookie or record
+is gone, the user signs in manually. Revocation and explicit logout do not
+start another sign-in.
+
+`GET /api/account/login-sessions` lists the caller's active devices. Device
+labels use recognized browser and platform names. The public session ID is
+independent of the cookie. All browser mutations require CSRF protection.
+
+| POST path | JSON body | Effect |
+| --- | --- | --- |
+| `/api/logout` | `{}` | End this browser session. |
+| `/api/account/login-sessions/{sessionId}/revoke` | `{}` | End one of the caller's sessions. |
+| `/api/account/login-sessions/revoke-all` | `{"confirm":true}` | End all the caller's sessions. |
+| `/api/admin/users/{userId}/login-sessions/revoke-all` | `{"confirm":true}` | A platform superuser can end another account's sessions. |
+| `/api/account/login-sessions/logout-upstream` | `{}` | End the current session and return its registered `logoutUrl`. |
+
+An unavailable upstream logout page leaves the local session closed.
+The OAuth profile cannot prove a new authentication or a logout notification.
+Those operations require a protocol adapter that verifies the provider's
+evidence. The server accepts each reauthentication proof once, for its own
+session and operation, for up to five minutes.
 
 ## Service addresses
 

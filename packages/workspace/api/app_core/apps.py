@@ -49,7 +49,10 @@ class AppCoreConfig(AppConfig):
     name = "app_core"
 
     def ready(self):
-        from django.db.models.signals import post_migrate, pre_migrate
+        from django.conf import settings
+        from django.db.models.signals import post_migrate, post_save, pre_migrate
+        from .login_sessions import revoke_disabled_account
+        post_save.connect(revoke_disabled_account, sender=settings.AUTH_USER_MODEL)
         post_migrate.connect(register_identity_sources, sender=self)
         pre_migrate.connect(remember_new_schema, sender=self)
         from .sso_logging import configure_oauth_logging

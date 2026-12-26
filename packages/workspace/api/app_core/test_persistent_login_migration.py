@@ -4,6 +4,7 @@ from importlib import import_module
 from unittest.mock import patch
 
 from django.contrib.auth import get_user_model
+from django.db import transaction
 from django.db.migrations.executor import MigrationExecutor
 from django.test import Client, TransactionTestCase, override_settings
 from django.utils import timezone
@@ -37,6 +38,7 @@ class PersistentBrowserLoginMigrationTests(TransactionTestCase):
             self.assertEqual(list(moved.order_by("session_key").values()),
                              sorted(rows, key=lambda row: row["session_key"]))
             self.assertFalse(current.get_model("sessions", "Session").objects.using(alias).exists())
+            MigrationExecutor(isolated).migrate([("app_core", "0091_federated_sessions")])
             store = import_module("app_core.persistent_sessions").SessionStore
             loaded = store("valid-browser")._get_session_from_db()
             self.assertIsNotNone(loaded)
@@ -76,13 +78,15 @@ class PersistentBrowserLoginMigrationTests(TransactionTestCase):
             login = current.get_model("app_core", "BrowserLoginSession").objects.using(alias)
             migrated = login.get(pk=key)
             self.assertEqual((migrated.session_data, migrated.expire_date), (original_data, original_expiry))
+            MigrationExecutor(isolated).migrate([("app_core", "0091_federated_sessions")])
             with patch("django.utils.timezone.now", return_value=now + timedelta(hours=7)):
                 self.assertEqual(browser.get("/api/me").status_code, 200)
                 self.assertEqual(expired_browser.get("/api/me").status_code, 401)
                 self.assertEqual(browser.session.session_key, key)
                 self.assertIsNone(login.get(pk=key).expire_date)
                 csrf = browser.get("/api/csrf").json()["csrfToken"]
-                self.assertEqual(browser.post("/api/logout", HTTP_X_CSRFTOKEN=csrf).status_code, 200)
+                with transaction.atomic(using=alias):
+                    self.assertEqual(browser.post("/api/logout", HTTP_X_CSRFTOKEN=csrf).status_code, 200)
             self.assertFalse(login.filter(pk=key).exists())
             self.assertFalse(old.filter(pk=key).exists())
             browser.cookies["sessionid"] = key

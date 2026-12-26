@@ -50,7 +50,7 @@ beforeEach(async () => {
   vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} disconnect() {} });
   vi.stubGlobal("fetch", async (url: string, options?: RequestInit) => {
     const path = new URL(url).pathname;
-    if (path === "/api/me") return Response.json({ user: { id: "owner", email: "owner@example.com", isStaff: false, isSuperuser: false } });
+    if (path === "/api/me") return Response.json({ user: { id: "owner", email: "owner@example.com", isStaff: false, isSuperuser: false, isExternalLogin: false } });
     if (path === "/api/workspaces") return Response.json({ workspaces: [fixture.workspace] });
     if (path === "/api/workspaces/demo/navigation" && options?.method === "PATCH") {
       const payload = JSON.parse(String(options.body));

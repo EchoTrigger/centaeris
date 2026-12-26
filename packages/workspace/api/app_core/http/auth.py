@@ -1,5 +1,5 @@
 from django.conf import settings
-from django.contrib.auth import authenticate, get_user_model, login, logout, update_session_auth_hash
+from django.contrib.auth import authenticate, get_user_model, logout, update_session_auth_hash
 from django.contrib.auth.password_validation import validate_password
 from django.core.exceptions import ValidationError as DjangoValidationError
 from django.db.models import Q
@@ -7,6 +7,9 @@ from django.db import transaction
 from django.middleware.csrf import get_token
 from ninja import Router, Status
 
+from app_core.identity import login_session_valid
+from app_core.identity_contract import SsoRejected
+from app_core.login_sessions import audit_logout, establish_login
 from app_core.models import ModelConfig
 from app_core.password_reset import queue_password_reset, reset_password
 
@@ -50,7 +53,10 @@ def log_in(request, payload: LoginRequest):
     # A password login must not inherit an external identity or its pending links.
     if request.session.get("externalIdentityId"):
         request.session.flush()
-    login(request, user)
+    try:
+        establish_login(request, user)
+    except SsoRejected:
+        return Status(401, {"error": "invalid_credentials"})
     return {"user": serialize_user(user)}
 
 
@@ -59,7 +65,9 @@ def log_in(request, payload: LoginRequest):
     auth=require_public_csrf,
     response={200: OkResponse, 403: ErrorResponse},
 )
+@transaction.atomic
 def log_out(request):
+    audit_logout(request)
     logout(request)
     return {"ok": True}
 
@@ -81,6 +89,8 @@ def change_password(request, payload: PasswordChangeRequest):
         user = get_user_model().objects.select_for_update().get(pk=request.user.pk, is_active=True)
     except get_user_model().DoesNotExist:
         return Status(403, {"error": "account_current_password_invalid"})
+    if not login_session_valid(request, lock=True):
+        return Status(401, {"error": "authentication_required"})
     if not user.check_password(payload.current_password):
         return Status(403, {"error": "account_current_password_invalid"})
     if user.check_password(payload.new_password):
@@ -132,10 +142,13 @@ def confirm_password_reset(request, payload: PasswordResetConfirmRequest):
 @router.get(
     "/me",
     auth=session_auth,
-    response={200: UserEnvelope, 401: ErrorResponse},
+    response={200: UserEnvelope, 400: ErrorResponse, 401: ErrorResponse, 403: ErrorResponse, 503: ErrorResponse},
+    openapi_extra={"responses": {401: {"headers": {
+        "X-Centaeris-Expired-Provider": {"schema": {"type": "string"}},
+    }}}},
 )
 def current_user(request):
-    return {"user": serialize_user(request.user)}
+    return {"user": serialize_user(request.user, external_login=bool(request.session.get("externalIdentityId")))}
 
 
 @router.get(
