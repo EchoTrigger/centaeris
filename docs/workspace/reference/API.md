@@ -1392,18 +1392,12 @@ owner or administrator session. Writes and connection tests also require CSRF.
 - `GET /decision-models` lists native decision routes. Each entry in `models`
   includes `providerId`, `providerName`, `model`, `displayName`, and the matching
   workspace `credentialProviderId` if available.
-- `GET /material-ranking` returns `groups`, `bm25Enabled` and `ranking`. The initial
+- `GET /material-ranking` returns `bm25Enabled` and `ranking`. The initial
   selection has `enabled: false` and `revision: 0`. A saved selection includes
   the route, the linked credential reference or `hasApiKey`, and its revision.
-  The response includes `ranking.audience` and excludes key material.
-- `PATCH /material-ranking` takes the current `revision` and an `audience`
-  using the [model access](#workspace-model-access) fields. It changes who
-  can use reranking and returns the updated configuration. It preserves the
-  route, credentials and enabled state. The first permissions-only update
-  saves revision 1 with reranking disabled.
-- `PUT /material-ranking` accepts the current `revision`, `enabled` and an
-  optional `audience`. Omit the audience to keep the saved groups when
-  changing providers or endpoints. To enable reranking, include
+  The response excludes key material.
+- `PUT /material-ranking` takes the current `revision` and `enabled`. The
+  setting applies to the entire workspace. To enable reranking, include
   `providerId`, `model`, and either `credentialProviderId` or
   `apiKey`. Omit both credentials to reuse the saved dedicated key for the same
   route. Disabling preserves the selection and credential. Reload after a
@@ -1414,9 +1408,10 @@ owner or administrator session. Writes and connection tests also require CSRF.
   configured, save a replacement route before testing it. A test against
   a different unsaved route returns `400 decision_model_invalid`.
 
-When enabled for the member, new BM25 searches can send the query and complete candidate
-segments, including heading and table-header context, to the selected
-provider in multiple batches. A failed batch leaves the BM25 order intact.
+When reranking is enabled, BM25 searches can send the query and complete
+candidate segments to the selected provider in multiple batches. Candidates
+include heading and table-header context from material the member can read.
+A failed batch leaves the BM25 order intact.
 
 The title worker runs `celery -A api.title_queue:app worker -Q session_titles`,
 using `MATERIAL_BROKER_URL` and its own queue. `SESSION_TITLE_TIMEOUT_SECONDS`

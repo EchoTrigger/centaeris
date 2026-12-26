@@ -41,9 +41,6 @@ class MaterialRankingApiTests(TestCase):
     def put(self, body):
         return self.client.put(self.path, json.dumps(body), content_type="application/json")
 
-    def patch(self, body):
-        return self.client.patch(self.path, json.dumps(body), content_type="application/json")
-
     def probe(self, body):
         return self.client.post(self.test_path, json.dumps(body), content_type="application/json")
 
@@ -86,20 +83,22 @@ class MaterialRankingApiTests(TestCase):
         row.refresh_from_db()
         self.assertEqual(row.encryptedSecret, "")
 
-    def test_unconfigured_audience_and_route_changes_are_independent(self):
+    def test_only_workspace_configuration_controls_ranking_and_route_changes(self):
         group = WorkspaceGroup.objects.create(workspace=self.workspace, name="Editors", createdBy=self.user)
-        restricted = {"allMembers": False, "groupIds": [group.pk]}
-        everyone = {"allMembers": True, "groupIds": []}
         initial = self.client.get(self.path).json()
-        self.assertEqual(initial["ranking"]["audience"], everyone)
-        self.assertEqual(initial["groups"], [{"id": group.pk, "name": group.name}])
-        with self.settings(MATERIAL_BM25_ENABLED=False):
-            saved = self.patch({"revision": 0, "audience": restricted})
-            self.assertEqual(saved.status_code, 200, saved.content)
-            self.assertEqual(saved.json(), self.client.get(self.path).json())
-            self.assertEqual(saved.json()["ranking"], initial["ranking"] | {"revision": 1, "audience": restricted})
-        self.catalog.assert_not_called()
-        self.assertEqual(self.put(self.link | {"revision": 1}).json()["ranking"]["audience"], restricted)
+        self.assertEqual(set(initial), {"bm25Enabled", "ranking"})
+        self.assertEqual(set(initial["ranking"]), {
+            "enabled", "revision", "providerId", "model", "displayName", "credentialProviderId", "hasApiKey",
+        })
+        saved = self.put(self.link).json()
+        self.assertEqual(saved, self.client.get(self.path).json())
+        self.assertEqual(saved["ranking"]["revision"], 1)
+        group.members.add(self.membership)
+        self.assertEqual(self.client.get(self.path).json(), saved)
+        deleted = self.client.delete(f"/api/workspaces/{self.workspace.pk}/groups/{group.pk}")
+        self.assertEqual(deleted.status_code, 200)
+        self.assertEqual(self.client.get(self.path).json(), saved)
+        self.assertFalse(ModelAccessEvent.objects.filter(resource_type="materialRanking").exists())
 
         def score(**kwargs):
             grant = kwargs["authorize"]()
@@ -108,38 +107,16 @@ class MaterialRankingApiTests(TestCase):
             return [0.8, 0.1]
 
         self.score.side_effect = score
-        request = self.key | {"revision": 2}
+        request = self.key | {"revision": 1}
         rejected = self.probe(request)
         self.assertEqual(rejected.status_code, 400)
         self.assertEqual(rejected.json(), {"error": "decision_model_invalid"})
         changed = self.put(request).json()["ranking"]
-        self.assertEqual(self.probe(request | {"revision": 3, "apiKey": None}).json(), {"ok": True})
+        self.assertEqual(self.probe(request | {"revision": 2, "apiKey": None}).json(), {"ok": True})
         self.assertTrue(changed["enabled"])
-        self.assertEqual(changed["audience"], restricted)
+        self.assertEqual(changed["revision"], 2)
         self.assertEqual(changed, self.client.get(self.path).json()["ranking"])
-        row = WorkspaceMaterialRanking.objects.get()
-        credentials = (row.endpoint, row.credentialProvider_id, row.encryptedSecret)
-        self.catalog.reset_mock()
-        stale = self.patch({"revision": 2, "audience": everyone})
-        self.assertEqual(stale.status_code, 409)
-        self.assertEqual(stale.json(), {"error": "material_ranking_changed"})
-        result = self.patch({"revision": 3, "audience": everyone})
-        self.assertEqual(result.status_code, 200, result.content)
-        self.assertNotIn(b"test-key", result.content)
-        self.assertNotIn(row.encryptedSecret.encode(), result.content)
-        row.refresh_from_db()
-        self.assertTrue(row.enabled)
-        self.assertEqual((row.endpoint, row.credentialProvider_id, row.encryptedSecret), credentials)
-        self.assertEqual(self.patch({"revision": 4, "audience": restricted}).status_code, 200)
-        self.catalog.assert_not_called()
-        deleted = self.client.delete(f"/api/workspaces/{self.workspace.pk}/groups/{group.pk}")
-        self.assertEqual(deleted.status_code, 200)
-        result = self.client.get(self.path).json()["ranking"]
-        self.assertEqual(result["audience"], {"allMembers": False, "groupIds": []})
-        self.assertEqual(result["revision"], 6)
-        events = ModelAccessEvent.objects.filter(resource_type="materialRanking").order_by("revision")
-        self.assertEqual(list(events.values_list("action", flat=True)), ["created"] + ["updated"] * 4 + ["groupRemoved"])
-        self.assertEqual(events.last().audience, {"ranking": result["audience"]})
+        self.assertFalse(ModelAccessEvent.objects.filter(resource_type="materialRanking").exists())
 
     def test_catalog_endpoint_change_never_reuses_a_stored_key(self):
         self.assertEqual(self.put(self.key).status_code, 200)
@@ -162,39 +139,19 @@ class MaterialRankingApiTests(TestCase):
         self.assertEqual(stored.endpoint, destination)
         self.assertEqual(decrypt_credential_secret(stored.encryptedSecret), "new-value")
 
-    def test_audience_patch_cannot_change_the_configuration(self):
-        payload = {"revision": 0, "audience": {"allMembers": False, "groupIds": []}}
-        for extra in ({"enabled": True}, {"apiKey": "ignored"}, {"revision": True},
-                      {"providerId": GOAT}, {"audience": None}, {"audience": {"allMembers": True}}):
-            self.assertEqual(self.patch(payload | extra).status_code, 400)
+    def test_rejects_group_fields_and_has_no_permissions_route(self):
+        audience = {"allMembers": True, "groupIds": []}
+        rejected = self.client.patch(self.path, {"revision": 0, "audience": audience}, content_type="application/json")
+        self.assertEqual(rejected.status_code, 405)
+        for extra in ({"audience": audience}, {"audience": None}, {"groups": []},
+                      {"allMembers": True}, {"groupIds": []}):
+            for operation in (self.put, self.probe):
+                with self.subTest(extra=extra, operation=operation.__name__):
+                    self.assertEqual(operation(self.link | extra).status_code, 400)
         self.assertFalse(WorkspaceMaterialRanking.objects.exists())
-        csrf = Client(enforce_csrf_checks=True)
-        csrf.force_login(self.user)
-        self.assertEqual(csrf.patch(self.path, payload, content_type="application/json").status_code, 403)
-        self.membership.role = "member"
-        self.membership.save()
-        self.assertEqual(self.patch(payload).status_code, 404)
         self.assertFalse(ModelAccessEvent.objects.exists())
         self.catalog.assert_not_called()
         self.score.assert_not_called()
-
-    def test_rejects_invalid_audiences_without_saving(self):
-        local = WorkspaceGroup.objects.create(workspace=self.workspace, name="Editors", createdBy=self.user)
-        other = Workspace.objects.create(name="Other", createdBy=self.user)
-        foreign = WorkspaceGroup.objects.create(workspace=other, name="Editors", createdBy=self.user)
-        for audience in (
-            {"allMembers": True, "groupIds": [local.pk]},
-            {"allMembers": False, "groupIds": [local.pk, local.pk]},
-            {"allMembers": False, "groupIds": [foreign.pk]},
-            {"allMembers": False, "groupIds": ["missing"]},
-        ):
-            with self.subTest(audience=audience):
-                for response in (self.put(self.link | {"audience": audience}),
-                                 self.patch({"revision": 0, "audience": audience})):
-                    self.assertEqual(response.status_code, 400)
-                    self.assertEqual(response.json(), {"error": "model_access_invalid"})
-        self.assertFalse(WorkspaceMaterialRanking.objects.exists())
-        self.assertFalse(ModelAccessEvent.objects.exists())
 
     def test_native_probe_is_explicit_fixed_and_does_not_save(self):
         def score(**kwargs):
@@ -265,9 +222,15 @@ class MaterialRankingApiTests(TestCase):
         self.assertEqual(self.probe(self.link).status_code, 409)
 
     def test_openapi(self):
-        paths = api.get_openapi_schema()["paths"]
+        spec = api.get_openapi_schema()
+        paths = spec["paths"]
+        self.assertEqual(set(paths["/api/workspaces/{workspace_id}/material-ranking"]), {"get", "put"})
+        schemas = spec["components"]["schemas"]
+        self.assertEqual(set(schemas["RankingEnvelope"]["properties"]), {"bm25Enabled", "ranking"})
+        for name in ("Ranking", "RankingInput"):
+            self.assertFalse({"audience", "groups", "allMembers", "groupIds"} & schemas[name]["properties"].keys())
         for path, method in (("decision-models", "get"), ("material-ranking", "put"),
-                             ("material-ranking", "get"), ("material-ranking", "patch"),
+                             ("material-ranking", "get"),
                              ("material-ranking/test", "post")):
             operation = paths["/api/workspaces/{workspace_id}/" + path][method]
             self.assertTrue({"200", "400", "403", "404", "409", "503"} <= set(map(str, operation["responses"])))

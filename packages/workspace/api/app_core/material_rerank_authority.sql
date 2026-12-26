@@ -1,5 +1,5 @@
--- Recheck both audiences and the original material call's execution lease
--- together at dispatch. Administrative probes cannot carry a run or call.
+-- Recheck the workspace setting, chat access and execution lease at dispatch.
+-- Administrative probes cannot carry a run or call.
 WITH requested AS (
     SELECT $1::text AS kind, $2::text AS workspace_id, $3::text AS membership_id,
            $4::text AS run_id, $5::bigint AS revision, $6::text AS provider_id,
@@ -50,11 +50,6 @@ SELECT EXISTS (
               AND ranking."providerId" = requested.provider_id AND ranking.endpoint = requested.endpoint
               AND ranking.model = requested.model AND ranking."credentialProvider_id" IS NOT DISTINCT FROM linked.id
               AND (linked.id IS NOT NULL OR ranking."encryptedSecret" <> '')
-              AND (ranking.all_members OR EXISTS (
-                  SELECT 1 FROM public.app_core_workspacematerialranking_groups AS permitted
-                  JOIN member_groups ON member_groups.id = permitted.workspacegroup_id
-                  WHERE permitted.workspacematerialranking_id = ranking.id
-              ))
               AND EXISTS (
                   SELECT 1
                   FROM public.app_core_agentrun AS run

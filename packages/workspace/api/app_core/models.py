@@ -697,8 +697,6 @@ class WorkspaceModelDefaults(models.Model):
 
 
 class WorkspaceMaterialRanking(models.Model):
-    all_members = models.BooleanField(default=True)
-    groups = models.ManyToManyField(WorkspaceGroup, related_name="+", blank=True)
     endpoint = models.CharField(max_length=512, blank=True, default="")
     workspace = models.OneToOneField("Workspace", on_delete=models.CASCADE)
     enabled = models.BooleanField(default=False)

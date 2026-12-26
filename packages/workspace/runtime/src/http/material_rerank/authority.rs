@@ -142,8 +142,8 @@ impl Authority {
     }
 }
 
-// Probe authority is independent of the material audience. Match every byte
-// including instructions and criteria, since the original body goes upstream.
+// Administrative probes send a fixed sample. Match every byte, including
+// instructions and criteria, since the original body goes upstream.
 pub(super) fn probe_body(model: &str) -> Result<String, GrantFailure> {
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]

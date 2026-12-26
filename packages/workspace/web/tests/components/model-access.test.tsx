@@ -8,7 +8,13 @@ import { i18n } from "../../src/i18n";
 import WorkspaceGroupsRoute from "../../src/routes/WorkspaceGroupsRoute";
 
 vi.mock("../../src/api", async original => ({ ...await original<typeof import("../../src/api")>(), apiJson: vi.fn() }));
-afterEach(() => { cleanup(); vi.restoreAllMocks(); vi.resetAllMocks(); });
+afterEach(() => {
+  const requests = vi.mocked(apiJson).mock.calls.map(([path]) => path);
+  cleanup();
+  vi.restoreAllMocks();
+  vi.resetAllMocks();
+  expect(requests).not.toContain(base + "/material-ranking");
+});
 
 const base = "/api/workspaces/one";
 const groups = [{ id: "editors", name: "Editors" }, { id: "research", name: "Research" }];
@@ -18,8 +24,6 @@ const editors = { allMembers: false, groupIds: ["editors"] };
 const model = { id: "alpha", displayName: "Alpha", modelName: "alpha-id", providerDisplayName: "Provider",
   access: { chat: editors, title: all, revision: 3 } };
 const preset = { ...model, id: "preset", displayName: "Beta", modelName: "beta-id", access: { revision: 1, chat: all, title: all } };
-const ranking = { enabled: false, providerId: null, model: null, displayName: null, credentialProviderId: null,
-  hasApiKey: false, revision: 0, audience: all };
 const button = (name: string) => screen.getByRole<HTMLButtonElement>("button", { name });
 function checkbox(purpose: string, name: string) {
   return within(screen.getByRole("group", { name: purpose })).getByRole<HTMLInputElement>("checkbox", { name });
@@ -29,7 +33,6 @@ async function setup(role = "admin", language = "en") {
   await i18n.changeLanguage(language);
   const workspace = { id: "one", name: "Research space", role, avatarUrl: null, navigationItems: null };
   const models = vi.fn().mockResolvedValue({ groups, models: [model, preset] });
-  const getRanking = vi.fn().mockResolvedValue({ groups, bm25Enabled: true, ranking });
   const write = vi.fn();
   const changed = vi.fn();
   vi.mocked(apiJson).mockImplementation(async (path, options = {}) => {
@@ -37,7 +40,6 @@ async function setup(role = "admin", language = "en") {
     if (path === base + "/groups") return { groups: groups.map(group => ({ ...group, kind: "custom" })) };
     if (path === base + "/members" || path === base + "/groups/editors/members") return { members: [] };
     if (path === base + "/models") return models(options.signal);
-    if (path === base + "/material-ranking") return getRanking();
     if (path === "/api/workspaces") return { workspaces: [{ ...workspace, role: "member" }] };
     throw new Error(path);
   });
@@ -55,7 +57,7 @@ async function setup(role = "admin", language = "en") {
     await user.click(button(name));
     return screen.findByRole("dialog", { name });
   };
-  return { user, models, write, changed, getRanking, open };
+  return { user, models, write, changed, open };
 }
 
 test("groups link back to members and grant chat independently of title generation", async () => {
@@ -68,6 +70,8 @@ test("groups link back to members and grant chat independently of title generati
   expect(models).not.toHaveBeenCalled();
   await open();
   await screen.findByRole("option", { name: "Alpha · Provider" });
+  expect(screen.getAllByRole("option").map(option => option.textContent)).toEqual(["Alpha · Provider", "Beta · Provider"]);
+  expect(screen.getAllByRole("group")).toHaveLength(2);
   const chat = (name: string) => checkbox("Chat", name);
   const title = (name: string) => checkbox("Title generation", name);
   expect(chat("Editors").checked).toBe(true);
@@ -110,17 +114,17 @@ test("owner selects a preset and edits only that model's audience", async () => 
     { access: { revision: 1, chat: editors, title: all } });
 });
 
-test("unconfigured reranking can be restricted without changing credentials or enabling retrieval", async () => {
-  const { open, user, write } = await setup("admin", "zh-CN");
-  await open();
-  await user.selectOptions(await screen.findByRole("combobox", { name: "模型" }), "资料重排");
-  expect(screen.queryByRole("group", { name: "对话" })).toBeNull();
-  expect(checkbox("资料重排", "全员").checked).toBe(true);
-  await user.click(checkbox("资料重排", "Editors"));
-  write.mockResolvedValueOnce({ groups, bm25Enabled: true, ranking: { ...ranking, revision: 1, audience: editors } });
-  await user.click(button("保存"));
-  await screen.findByText("已保存");
-  expect(write).toHaveBeenCalledExactlyOnceWith(base + "/material-ranking", "PATCH", { revision: 0, audience: editors });
+test("an empty model list has no permission fields or save action", async () => {
+  const { open, models, user, write } = await setup("admin", "zh-CN");
+  models.mockResolvedValueOnce({ groups, models: [] });
+  const dialog = within(await open());
+  await dialog.findByText("0 个模型");
+  expect(dialog.queryByRole("combobox")).toBeNull();
+  expect(dialog.queryByRole("checkbox")).toBeNull();
+  expect(dialog.queryByRole("button", { name: "保存" })).toBeNull();
+  await user.click(button("取消"));
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(write).not.toHaveBeenCalled();
 });
 
 test("cancel abandons the draft and Escape cancels a pending load without showing stale choices", async () => {
@@ -144,21 +148,19 @@ test("cancel abandons the draft and Escape cancels a pending load without showin
   expect(write).not.toHaveBeenCalled();
 });
 
-test.each(["model_access_changed", "material_ranking_changed"])("a stale %s edit stays visible until explicitly reloaded", async code => {
+test("a stale model edit stays visible until explicitly reloaded", async () => {
   const { open, user, write } = await setup();
   await open();
-  const select = await screen.findByRole("combobox");
-  const purpose = code === "model_access_changed" ? "Chat" : "Material reranking";
-  if (purpose !== "Chat") await user.selectOptions(select, "Material reranking");
-  await user.click(checkbox(purpose, "Research"));
-  write.mockRejectedValueOnce(new ApiError(code, 409));
+  await screen.findByRole("combobox");
+  await user.click(checkbox("Chat", "Research"));
+  write.mockRejectedValueOnce(new ApiError("model_access_changed", 409));
   await user.click(button("Save"));
   await screen.findByRole("alert");
-  expect(checkbox(purpose, "Research").checked).toBe(true);
+  expect(checkbox("Chat", "Research").checked).toBe(true);
   expect(button("Save").disabled).toBe(true);
   await user.click(button("Reload"));
   await screen.findByRole("combobox");
-  expect(checkbox(purpose, "Research").checked).toBe(false);
+  expect(checkbox("Chat", "Research").checked).toBe(false);
   expect(write).toHaveBeenCalledTimes(1);
 });
 
@@ -180,14 +182,13 @@ test("failed writes keep the draft and an unrelated acknowledgement is not succe
   expect(screen.getByRole("dialog")).toBeTruthy();
 });
 
-test("a named group remains distinct from all members, including in a workspace without chat models", async () => {
-  const { open, getRanking, models } = await setup();
-  models.mockResolvedValueOnce({ groups: [], models: [] });
-  getRanking.mockResolvedValueOnce({ groups: [{ id: "same", name: "All members" }], bm25Enabled: false, ranking });
+test("a named group remains distinct from all members", async () => {
+  const { open, models } = await setup();
+  models.mockResolvedValueOnce({ groups: [{ id: "same", name: "All members" }], models: [preset] });
   await open();
   await screen.findByRole("combobox");
-  expect(checkbox("Material reranking", "Group “All members”").checked).toBe(false);
-  expect(checkbox("Material reranking", "All members").checked).toBe(true);
+  expect(checkbox("Chat", "Group “All members”").checked).toBe(false);
+  expect(checkbox("Chat", "All members").checked).toBe(true);
 });
 
 test("invalid audiences and failed reads offer a reload, never a permissive fallback", async () => {

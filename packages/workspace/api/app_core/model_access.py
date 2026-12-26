@@ -5,7 +5,6 @@ from django.db.models import Exists, OuterRef, Q
 from .models import (
     WORKSPACE_ROLES,
     WorkspaceGroup,
-    WorkspaceMaterialRanking,
     WorkspaceMembership,
     WorkspaceModelAccess,
 )
@@ -70,13 +69,3 @@ def title_model_allowed(run, model):
         run.workspace_id, run.user_id, purpose="title", membership_ref=run.membership_ref,
     ).filter(pk=model.pk, enabled=True, isCurrent=True, provider__enabled=True,
              provider__archivedAt__isnull=True).exists())
-
-
-def authorized_rankings(run):
-    if not run.membership_ref:
-        return WorkspaceMaterialRanking.objects.none()
-    members = _members(run.workspace_id, run.user_id, run.membership_ref)
-    return WorkspaceMaterialRanking.objects.filter(
-        Exists(members), Q(all_members=True) | Q(groups__in=_groups(run.workspace_id, members)),
-        workspace_id=run.workspace_id, enabled=True,
-    ).distinct()
