@@ -10,13 +10,14 @@ from django.utils import timezone
 from django.utils.crypto import constant_time_compare
 
 from .identity_contract import IdentitySource, SsoRejected, VerifiedIdentity, check_namespace, check_registration
+from .identity_provisioning import application_key, provision_identity
 from .installation import installation_state
 from .login_sessions import audit_login, digest, establish_login, external_source
 from .models import (
-    BrowserLoginSession, ExternalIdentity, IdentityAuditEvent, IdentityProviderRegistration, IdentityProviderRevision,
-    SsoAuthorizationAttempt, WorkspaceMembership,
+    BrowserLoginSession, ExternalIdentity, IdentityApplication, IdentityAuditEvent,
+    IdentityProviderRegistration, IdentityProviderRevision, SsoAuthorizationAttempt, WorkspaceMembership,
 )
-from .sso_config import administrative_sources, providers
+from .sso_config import administrative_sources, provider_for, providers
 
 
 def require_installation():
@@ -147,7 +148,9 @@ def link_identity(request, principal, attempt, provider_name):
 
 
 @transaction.atomic
-def associate_identity(request, principal: VerifiedIdentity, attempt, provider: IdentitySource):
+def associate_identity(request, principal: VerifiedIdentity, attempt):
+    registration = IdentityProviderRegistration.objects.select_for_update().filter(pk=attempt.provider_id).first()
+    provider = provider_for(attempt.provider_id).source
     require_installation()
     if (attempt.purpose not in principal.capabilities
             or any(key not in provider.allowed_attributes for key, _ in principal.attributes)):
@@ -155,24 +158,35 @@ def associate_identity(request, principal: VerifiedIdentity, attempt, provider: 
     if (principal.provider_id != attempt.provider_id or provider.provider_id != attempt.provider_id
             or provider.fingerprint != attempt.provider_fingerprint or provider.revision != attempt.provider_revision):
         raise SsoRejected("sso_provider_changed", 403)
-    registration = IdentityProviderRegistration.objects.select_for_update().filter(pk=principal.provider_id).first()
     check_registration(registration, provider)
     # Disabling and restoring a source during the exchange must not revive its old callback.
     if not SsoAuthorizationAttempt.objects.filter(pk=attempt.pk, expires_at__gt=timezone.now()).exists():
         raise SsoRejected("sso_state_invalid")
     if attempt.purpose == "link":
         identity = link_identity(request, principal, attempt, provider.display_name)
+        if provider.provisioning_mode == "approval":
+            IdentityApplication.objects.filter(**application_key(principal)).delete()
         audit_identity("link", identity=identity, attempt=attempt)
         return
     identity = ExternalIdentity.objects.select_for_update().select_related("user").filter(
         provider_id=principal.provider_id, subject=principal.subject).first()
-    if not identity:
-        raise SsoRejected("sso_identity_unlinked", 403)
     resume_id = request.session.pop("resumeIdentityId", None)
     if attempt.actor_id is not None and (
-        resume_id != identity.pk or identity.user_id != attempt.actor_id
+        not identity or resume_id != identity.pk or identity.user_id != attempt.actor_id
         or not constant_time_compare(identity.user.get_session_auth_hash(), attempt.actor_auth_hash)
     ):
+        raise SsoRejected("sso_state_invalid")
+    if not BrowserLoginSession.objects.select_for_update().filter(
+        pk=request.session.session_key, user_id__isnull=True, expire_date__gt=timezone.now(),
+    ).exists():
+        raise RevokedLogin()
+    if not identity:
+        identity = provision_identity(principal, provider, attempt)
+        if identity is None:
+            # Commit the application without creating a user or an authenticated session.
+            return "sso_approval_pending"
+    # A later callback may already have redeemed and removed the application.
+    if identity.approved_at is not None and attempt.started_at <= identity.approved_at:
         raise SsoRejected("sso_state_invalid")
     if identity.provider_fingerprint != registration.fingerprint:
         raise SsoRejected("sso_provider_changed", 403)
@@ -182,10 +196,6 @@ def associate_identity(request, principal: VerifiedIdentity, attempt, provider: 
         user_id=identity.user_id, workspace_id__in=provider.workspace_ids, workspace__status="active",
     ).exists():
         raise SsoRejected("sso_workspace_not_allowed", 403)
-    if not BrowserLoginSession.objects.select_for_update().filter(
-        pk=request.session.session_key, user_id__isnull=True, expire_date__gt=timezone.now(),
-    ).exists():
-        raise RevokedLogin()
     identity.last_login_at = timezone.now()
     identity.display_name = principal.display_name
     identity.save(update_fields=["last_login_at", "display_name"])

@@ -1,6 +1,32 @@
 """Data that can cross from a protocol adapter into the account service."""
 from dataclasses import dataclass, field
 from datetime import datetime
+from typing import Literal
+
+from django.core.exceptions import ValidationError
+from django.core.validators import validate_email
+
+
+ProvisioningMode = Literal["linkOnly", "automatic", "approval"]
+
+
+def subject_hint(subject):
+    # Leave at least one character hidden even for short subjects.
+    return "••••" + subject.strip()[1:][-4:]
+
+
+def public_identity_label(value, subject, email=""):
+    """Keep identifiers out of upstream labels, including those from older bindings."""
+    label = value.strip()
+    private = {subject.strip().casefold(), email.strip().casefold()}
+    if not label or label.casefold() in private:
+        return ""
+    try:
+        validate_email(label)
+    except ValidationError:
+        rendered = label[:150].strip()
+        return "" if rendered.casefold() in private else rendered
+    return ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -16,6 +42,8 @@ class IdentitySource:
     logout_url: str | None = field(default=None, repr=False)
     workspace_ids: tuple[str, ...] | None = None
     show_login_button: bool = True
+    provisioning_mode: ProvisioningMode = "linkOnly"
+    target_workspace_id: str | None = None
 
 
 class SsoRejected(Exception):
@@ -35,6 +63,8 @@ class VerifiedIdentity:
     authenticated_at: datetime | None = None
     expires_at: datetime | None = None
     eligible_until: datetime | None = None
+    email_hint: str = field(default="", repr=False)
+    login_name: str = field(default="", repr=False)
 
 
 @dataclass(frozen=True, slots=True)

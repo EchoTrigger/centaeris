@@ -62,6 +62,13 @@ function ProviderForm({ catalog, existing, target, cancel, redirect, saved }: Ed
   const { t } = useTranslation();
   const [id, setId] = useState(target?.id ?? "");
   const [reference, setReference] = useState(existing?.clientSecretRef ?? "");
+  const [provisioningMode, setProvisioningMode] = useState<Configuration["provisioningMode"]>(
+    existing?.provisioningMode ?? "linkOnly");
+  const [workspaceIds, setWorkspaceIds] = useState(() =>
+    catalog.workspaces.filter(w => existing?.workspaceIds.includes(w.id)).map(w => w.id));
+  const [targetId, setTargetId] = useState(existing?.targetWorkspaceId ?? "");
+  const eligible = catalog.workspaces.filter(w => workspaceIds.includes(w.id));
+  const targetWorkspaceId = provisioningMode === "linkOnly" ? null : targetId;
   const [status, setStatus] = useState<string>();
   const [error, setError] = useState<string>();
   const [busy, setBusy] = useState(false);
@@ -73,6 +80,13 @@ function ProviderForm({ catalog, existing, target, cancel, redirect, saved }: Ed
   const validId = /^[a-z][a-z0-9_-]{0,63}$/.test(id);
   const available = !deployment && catalog.secretRefs.length > 0 && catalog.workspaces.length > 0;
 
+  function selectWorkspace(id: string, checked: boolean) {
+    const next = checked ? [...workspaceIds, id] : workspaceIds.filter(value => value !== id);
+    setWorkspaceIds(next);
+    if (!checked && id === targetId) setTargetId("");
+    if (checked && next.length === 1) setTargetId(id);
+  }
+
   async function submit(element: HTMLFormElement, action: "save" | "test-login" | "test-connection") {
     if (pending.current) return;
     const body: Record<string, unknown> = { id, revision: target?.revision ?? null };
@@ -82,14 +96,17 @@ function ProviderForm({ catalog, existing, target, cancel, redirect, saved }: Ed
       if (!client || !available || !validId) return;
       const form = new FormData(element);
       const field = (key: string) => String(form.get(key) ?? "").trim();
-      const workspaceIds = form.getAll("workspaceIds").map(String);
       if (!workspaceIds.length) {
         setError("workspaceInvalid");
         return;
       }
+      if (targetWorkspaceId !== null && !workspaceIds.includes(targetWorkspaceId)) {
+        setError("targetRequired");
+        return;
+      }
       const { name, ...binding } = client;
       body.configuration = {
-        ...binding, clientSecretRef: name, displayName: field("displayName"), workspaceIds,
+        ...binding, clientSecretRef: name, displayName: field("displayName"), workspaceIds, provisioningMode, targetWorkspaceId,
         subjectField: field("subjectField"), displayNameField: field("displayNameField"),
         scope: field("scope"), showLoginButton: form.has("showLoginButton"),
         tokenEndpointAuthMethod: field("tokenEndpointAuthMethod") === "client_secret_post"
@@ -166,11 +183,31 @@ function ProviderForm({ catalog, existing, target, cancel, redirect, saved }: Ed
         <fieldset className="providerWorkspaces">
           <legend>{t("identityProviders.workspaces")}</legend>
           {catalog.workspaces.map(w => <label key={w.id}>
-            <input type="checkbox" name="workspaceIds" value={w.id} defaultChecked={existing?.workspaceIds.includes(w.id)} />
+            <input type="checkbox" name="workspaceIds" value={w.id} checked={workspaceIds.includes(w.id)}
+              onChange={event => selectWorkspace(w.id, event.target.checked)} />
             {w.name}
           </label>)}
           {!catalog.workspaces.length && <p className="settingsEditNotice">{t("identityProviders.noWorkspaces")}</p>}
         </fieldset>
+        <label><span>{t("identityProviders.joinMode")}</span>
+          <select value={provisioningMode} onChange={event => {
+            const next = event.target.value;
+            if (next !== "automatic" && next !== "approval" && next !== "linkOnly") return;
+            setProvisioningMode(next);
+            if (eligible.length === 1) setTargetId(eligible[0].id);
+          }}>
+            <option value="linkOnly">{t("identityProviders.linkOnly")}</option>
+            <option value="automatic">{t("identityProviders.automatic")}</option>
+            <option value="approval">{t("identityProviders.approval")}</option>
+          </select>
+        </label>
+        {provisioningMode !== "linkOnly" && <label><span>{t("identityProviders.joinWorkspace")}</span>
+          <select required value={eligible.some(w => w.id === targetId) ? targetId : ""}
+            onChange={event => setTargetId(event.target.value)}>
+            <option disabled value="">{t("identityProviders.targetRequired")}</option>
+            {eligible.map(w => <option key={w.id} value={w.id}>{w.name}</option>)}
+          </select>
+        </label>}
         <label className="providerShow"><input type="checkbox" name="showLoginButton" defaultChecked={existing?.showLoginButton ?? true} />
           {t("identityProviders.show")}
         </label>

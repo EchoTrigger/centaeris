@@ -26,6 +26,8 @@ class OkResponse(StrictSchema):
 class UserResponse(StrictSchema):
     id: str
     email: str
+    display_name: str
+    can_verify_password: bool
     is_staff: bool
     is_superuser: bool
     is_external_login: bool

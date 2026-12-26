@@ -21,6 +21,8 @@ export type Configuration = Omit<Client, "name"> & {
   sessionLifetimeSeconds: number | null;
   workspaceIds: string[];
   showLoginButton: boolean;
+  provisioningMode: "linkOnly" | "automatic" | "approval";
+  targetWorkspaceId: string | null;
 };
 
 type Workspace = { id: string; name: string };
@@ -50,14 +52,18 @@ function validClient(item: Omit<Client, "name">) {
 
 function validConfiguration(value: Configuration | null) {
   return value !== null && exact(value, [...endpoints, "clientSecretRef", "displayName", "subjectField",
-    "displayNameField", "scope", "tokenEndpointAuthMethod", "sessionLifetimeSeconds", "workspaceIds", "showLoginButton"])
+    "displayNameField", "scope", "tokenEndpointAuthMethod", "sessionLifetimeSeconds", "workspaceIds", "showLoginButton",
+    "provisioningMode", "targetWorkspaceId"])
     && validClient(value)
     && [value.displayName, value.subjectField, value.displayNameField, value.scope, value.clientSecretRef]
       .every(v => typeof v === "string")
     && (value.tokenEndpointAuthMethod === "client_secret_basic" || value.tokenEndpointAuthMethod === "client_secret_post")
     && (value.sessionLifetimeSeconds === null || (Number.isInteger(value.sessionLifetimeSeconds) && value.sessionLifetimeSeconds > 0))
     && Array.isArray(value.workspaceIds) && value.workspaceIds.every(id => typeof id === "string" && id.length > 0)
-    && typeof value.showLoginButton === "boolean";
+    && typeof value.showLoginButton === "boolean"
+    && (value.provisioningMode === "linkOnly" ? value.targetWorkspaceId === null
+      : (value.provisioningMode === "automatic" || value.provisioningMode === "approval")
+        && typeof value.targetWorkspaceId === "string" && value.workspaceIds.includes(value.targetWorkspaceId));
 }
 
 export async function loadConfiguration(signal: AbortSignal) {
