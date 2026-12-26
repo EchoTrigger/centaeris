@@ -7,14 +7,14 @@ const path = endpoint + "/manage/applications";
 const fields = ["id", "providerId", "providerName", "workspaceId", "workspaceName", "displayName",
   "loginName", "subjectHint", "createdAt", "expiresAt"] as const;
 type Application = Record<typeof fields[number], string>;
-type Provider = { id: string; enabled: boolean; displayName: string };
+type Provider = { id: string; displayName: string };
 
 function isApplication(value: unknown): value is Application {
   if (!value || typeof value !== "object" || Object.keys(value).length !== fields.length) return false;
   const row = value as Application;
   return fields.every(key => typeof row[key] === "string")
     && /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(row.id)
-    && !!row.providerId && !!row.providerName.trim() && !!row.workspaceId && !!row.workspaceName.trim()
+    && /^[a-z][a-z0-9_-]{0,63}$/.test(row.providerId) && !!row.providerName.trim() && !!row.workspaceId && !!row.workspaceName.trim()
     && !!(row.displayName.trim() || row.loginName.trim()) && /^••••.{0,4}$/su.test(row.subjectHint)
     && Date.parse(row.createdAt) < Date.parse(row.expiresAt);
 }
@@ -62,8 +62,7 @@ export function ProviderApplications({ providers, redirect }: {
         if (controller.signal.aborted || pending.current) return;
         const list = data?.applications;
         if (!Array.isArray(list) || Object.keys(data).length !== 1 || !list.every(isApplication)
-          || new Set(list.map(row => row.id)).size !== list.length
-          || !list.every(row => providers.some(p => p.id === row.providerId && p.enabled))) {
+          || new Set(list.map(row => row.id)).size !== list.length) {
           throw new Error("identity_applications_invalid");
         }
         setRows(list);
@@ -85,7 +84,7 @@ export function ProviderApplications({ providers, redirect }: {
       document.removeEventListener("visibilitychange", refresh);
       window.clearInterval(interval);
     };
-  }, [providers, redirect, busy, error]);
+  }, [redirect, busy, error]);
 
   async function decide(row: Application, decision: "approve" | "reject") {
     if (pending.current) return;
@@ -121,6 +120,15 @@ export function ProviderApplications({ providers, redirect }: {
   }
 
   if (!rows.length && !error && !notice) return null;
+  const names = new Map<string, Set<string>>();
+  function register(id: string, label: string) {
+    const key = label.trim();
+    const ids = names.get(key) ?? new Set<string>();
+    ids.add(id);
+    names.set(key, ids);
+  }
+  for (const provider of providers) register(provider.id, provider.displayName);
+  for (const row of rows) register(row.providerId, row.providerName);
   return <>
     {notice && <p role="status" className={notice === "decided" ? "srOnly" : "settingsEditNotice"}>
       {t("identityProviders." + notice)}
@@ -135,8 +143,7 @@ export function ProviderApplications({ providers, redirect }: {
         {rows.map(row => {
           const name = row.displayName || row.loginName;
           const source = row.providerName;
-          const duplicate = providers.some(item => item.id !== row.providerId && item.displayName.trim() === source.trim())
-            || rows.some(item => item.providerId !== row.providerId && item.providerName.trim() === source.trim());
+          const duplicate = (names.get(source.trim())?.size ?? 0) > 1;
           const login = row.loginName !== name ? row.loginName : "";
           return <ApplicantRow key={row.id} name={name} workspace={row.workspaceName}
             source={duplicate ? source + " (" + row.providerId + ")" : source}

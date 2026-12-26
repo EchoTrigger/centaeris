@@ -92,6 +92,24 @@ test.each([["通过", "approve"], ["拒绝", "reject"]])("reviewers can %s a sin
   expect(patch).not.toHaveBeenCalled();
 });
 
+test("returning to an open page includes requests from providers enabled by a second administrator", async () => {
+  read.mockReturnValueOnce(Response.json({ providers: [disabled] }));
+  render(<IdentityProviders redirect={redirect} />);
+  await waitFor(() => expect(applications).toHaveBeenCalledTimes(1));
+  expect(screen.queryByText("待审批")).toBeNull();
+  const second = {
+    ...request, id: "00000000-0000-4000-9000-000000000002", providerId: "another", displayName: "Casey",
+  };
+  applications.mockReturnValueOnce(Response.json({ applications: [request, second] }));
+  document.dispatchEvent(new Event("visibilitychange"));
+  await screen.findByRole("button", { name: "通过 Casey" });
+  expect(screen.getByRole("button", { name: "通过 Taylor" })).toBeTruthy();
+  expect(screen.getByText("Updated sign-in (another)")).toBeTruthy();
+  expect(screen.getByText("Updated sign-in (company)")).toBeTruthy();
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(decide).not.toHaveBeenCalled();
+});
+
 test("a stale decision refreshes without replaying a decision or showing the applicant twice", async () => {
   const user = userEvent.setup();
   applications.mockReturnValueOnce(Response.json({ applications: [request] }));
