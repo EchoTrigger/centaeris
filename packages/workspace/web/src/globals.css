@@ -1265,6 +1265,10 @@ button.activityOperationSummary:hover { color: var(--on-surface); }
 .settingsPanel { padding: 16px; border-radius: 9px; background: var(--surface-variant); }
 .settingsPanel + .settingsPanel { margin-top: 16px; }
 .settingsPanel.settingsListPanel { padding-block: 0; }
+.identityProviders .settingsEditRow + .settingsEditRow { border-top: 1px solid var(--outline-variant); }
+.identityProviders .settingsEditRow > span { overflow-wrap: anywhere; }
+.identityProviders .settingsEditButton { flex: none; }
+.identityProviders .settingsEditNotice { padding-block: 16px; }
 .loginSessions .settingsEditRow { flex-wrap: wrap; gap: 8px 12px; }
 .loginSessions ul { margin: 0; padding: 0; list-style: none; }
 .loginSessions li { border-top: 1px solid var(--outline-variant); }
