@@ -7,7 +7,6 @@ import { ApiError, apiJson as api } from "../api";
 import { ConfirmDialog } from "../components/ConfirmDialog";
 import { ProviderLogo } from "../components/ProviderLogo";
 import { MaterialRankingEditor, MaterialRankingRow } from "../components/MaterialRanking";
-import { ModelAccessFields, newModelAccess, validAudience, validGroups } from "../components/ModelAudience";
 import { ModelDefaults } from "../components/ModelDefaults";
 import { localizedModelError, modelErrorText } from "../modelErrors";
 
@@ -30,7 +29,6 @@ function providerValues(provider) {
     api: provider.api,
     apiBase: provider.apiBase,
     secret: "",
-    ...(provider.isDraft && provider.templateId ? { access: newModelAccess() } : {}),
   };
 }
 
@@ -43,11 +41,6 @@ function modelValues(model) {
     maxOutputTokens: String(model.maxOutputTokens || 16384),
     thinkingModes: (model.thinkingModes || []).join(", "),
     enabled: model.enabled !== false,
-    access: model.isDraft ? model.access : {
-      revision: model.access.revision,
-      chat: model.access.chat,
-      title: model.access.title,
-    },
   };
 }
 
@@ -55,40 +48,6 @@ function positiveInteger(value, label) {
   const number = Number(value);
   if (!Number.isSafeInteger(number) || number <= 0) throw new Error(`${label}_invalid`);
   return number;
-}
-
-function modelPayload(model, form, preset) {
-  const { access, ...fields } = form;
-  const original = modelValues(model);
-  if (preset || (!model.isDraft && Object.keys(fields).every(key => fields[key] === original[key]))) {
-    return { access };
-  }
-  const contextTokens = positiveInteger(form.contextTokens, "context_tokens");
-  const maxOutputTokens = positiveInteger(form.maxOutputTokens, "max_output_tokens");
-  if (maxOutputTokens >= contextTokens) throw new Error("max_output_tokens_must_be_smaller_than_context_tokens");
-  const thinkingModes = form.thinkingModes.split(",").map((value) => value.trim()).filter(Boolean);
-  if (new Set(thinkingModes).size !== thinkingModes.length) throw new Error("thinking_modes_must_be_unique");
-  const thinkingMode = recommendedEffort(thinkingModes);
-  const payload = {
-    displayName: form.displayName.trim(),
-    providerId: model.providerId,
-    modelName: form.modelName.trim(),
-    apiOverride: form.apiOverride || null,
-    contextTokens,
-    maxOutputTokens,
-    thinkingMode,
-    thinkingModes,
-    enabled: form.enabled,
-    access,
-  };
-  if (!payload.modelName) throw new Error("model_id_required");
-  return payload;
-}
-
-function validModelAccess(access, groups) {
-  return Boolean(access) && Object.keys(access).length === 4
-    && Number.isSafeInteger(access.revision) && access.revision > 0 && typeof access.requiresReview === "boolean"
-    && validAudience(access.chat, groups) && validAudience(access.title, groups);
 }
 
 function testSummary(result, t) {
@@ -108,8 +67,6 @@ const MODEL_FORM_ERRORS = new Map([
   ["thinking_modes_must_be_unique", "modelSettings.thinkingModesInvalid"],
   ["thinking_mode_must_be_supported", "modelSettings.thinkingModesInvalid"],
   ["model_id_required", "modelSettings.modelIdRequired"],
-  ["model_access_invalid", "modelSettings.accessInvalid"],
-  ["model_access_changed", "modelSettings.accessChanged"],
 ]);
 
 export default function ModelSettings({ workspace, onModelsChanged }) {
@@ -122,7 +79,6 @@ export default function ModelSettings({ workspace, onModelsChanged }) {
   };
   const [providers, setProviders] = useState([]);
   const [models, setModels] = useState([]);
-  const [groups, setGroups] = useState([]);
   const [templates, setTemplates] = useState([]);
   const [draftProviders, setDraftProviders] = useState([]);
   const [draftModels, setDraftModels] = useState([]);
@@ -160,11 +116,6 @@ export default function ModelSettings({ workspace, onModelsChanged }) {
       api(`${apiBase}/models`),
       api(`${apiBase}/model-provider-templates`),
     ]);
-    if (!validGroups(modelsResult.groups) || !modelsResult.models.every(model => validModelAccess(model.access, modelsResult.groups))) {
-      throw new Error("model_access_invalid");
-    }
-    setGroups(modelsResult.groups);
-    setModelTest(null);
     setProviders(providersResult.providers);
     setModels(modelsResult.models);
     setTemplates(templatesResult.templates);
@@ -197,14 +148,10 @@ export default function ModelSettings({ workspace, onModelsChanged }) {
   }, [pickerOpen]);
 
   function updateProviderForm(providerId, patch) {
-    setMessage("");
-    setError("");
     setProviderForms((current) => ({ ...current, [providerId]: { ...current[providerId], ...patch } }));
   }
 
   function updateModelForm(modelId, patch) {
-    setMessage("");
-    setError("");
     setModelForms((current) => ({ ...current, [modelId]: { ...current[modelId], ...patch } }));
   }
 
@@ -219,12 +166,8 @@ export default function ModelSettings({ workspace, onModelsChanged }) {
   }
 
   function back() {
-    if (selection.kind === "model") {
-      if (selectedModel && !selectedModel.isDraft) {
-        setModelForms(current => ({ ...current, [selectedModel.id]: modelValues(selectedModel) }));
-      }
-      setSelection({ kind: "provider", providerId: selectedProviderId });
-    } else setSelection({ kind: "empty" });
+    if (selection.kind === "model") setSelection({ kind: "provider", providerId: selectedProviderId });
+    else setSelection({ kind: "empty" });
     setError("");
     setMessage("");
   }
@@ -299,7 +242,6 @@ export default function ModelSettings({ workspace, onModelsChanged }) {
       thinkingMode: null,
       thinkingModes: [],
       enabled: true,
-      access: newModelAccess(),
       isDraft: true,
     };
     setDraftModels((current) => [...current, model]);
@@ -321,7 +263,7 @@ export default function ModelSettings({ workspace, onModelsChanged }) {
         saved = selectedProvider.templateId
           ? (await api(`${apiBase}/model-provider-templates/${selectedProvider.templateId}/instantiate`, {
             method: "POST",
-            body: JSON.stringify({ secret: form.secret.trim(), access: form.access }),
+            body: JSON.stringify({ secret: form.secret.trim() }),
           })).provider
           : (await api(`${apiBase}/model-providers`, {
             method: "POST",
@@ -380,11 +322,27 @@ export default function ModelSettings({ workspace, onModelsChanged }) {
     setError("");
     setMessage("");
     try {
-      const payload = modelPayload(selectedModel, selectedModelForm, selectedProvider.templateId);
+      const contextTokens = positiveInteger(selectedModelForm.contextTokens, "context_tokens");
+      const maxOutputTokens = positiveInteger(selectedModelForm.maxOutputTokens, "max_output_tokens");
+      if (maxOutputTokens >= contextTokens) throw new Error("max_output_tokens_must_be_smaller_than_context_tokens");
+      const thinkingModes = selectedModelForm.thinkingModes.split(",").map((value) => value.trim()).filter(Boolean);
+      if (new Set(thinkingModes).size !== thinkingModes.length) throw new Error("thinking_modes_must_be_unique");
+      const thinkingMode = recommendedEffort(thinkingModes);
+      const payload = {
+        displayName: selectedModelForm.displayName.trim(),
+        providerId: selectedModel.providerId,
+        modelName: selectedModelForm.modelName.trim(),
+        apiOverride: selectedModelForm.apiOverride || null,
+        contextTokens,
+        maxOutputTokens,
+        thinkingMode,
+        thinkingModes,
+        enabled: selectedModelForm.enabled,
+      };
+      if (!payload.modelName) throw new Error("model_id_required");
       const saved = selectedModel.isDraft
         ? (await api(`${apiBase}/models`, { method: "POST", body: JSON.stringify(payload) })).model
         : (await api(`${apiBase}/models/${selectedModel.id}`, { method: "PATCH", body: JSON.stringify(payload) })).model;
-      if (!validModelAccess(saved.access, groups)) throw new Error("model_access_invalid");
       setDraftModels((current) => current.filter((model) => model.id !== selectedModel.id));
       setModelForms((current) => {
         const { [selectedModel.id]: removed, ...rest } = current;
@@ -447,20 +405,14 @@ export default function ModelSettings({ workspace, onModelsChanged }) {
   }
 
   async function testModel(model = selectedModel) {
-    if (!model || model.isDraft || model.access.requiresReview) return;
+    if (!model || model.isDraft) return;
     setBusyAction("test-model");
-    setMessage("");
     setError("");
     setModelTest(null);
     try {
       const result = await api(`${apiBase}/models/${model.id}/test`, { method: "POST", body: "{}" });
       setModelTest({ ...result, modelId: model.id });
     } catch (testError) {
-      if (testError.status === 409 && testError.message === "model_access_review_required") {
-        setModels(current => current.map(item => item.id === model.id
-          ? { ...item, access: { ...item.access, requiresReview: true } } : item));
-        return;
-      }
       setModelTest({ modelId: model.id, ok: false, failureMessage: errorText(testError),
         httpStatus: testError instanceof ApiError ? testError.status : null });
     } finally {
@@ -494,21 +446,17 @@ export default function ModelSettings({ workspace, onModelsChanged }) {
           {error ? <div className="workspaceModelsEmpty" role="alert">{error}</div> : null}
           {allProviders.length ? <div className="settingsPanel settingsListPanel managementProviderList">{allProviders.map(provider => {
             const name = providerForms[provider.id]?.displayName || provider.displayName;
-            const review = models.some(model => model.providerId === provider.id && model.access.requiresReview);
             return <div key={provider.id}>
-              <button type="button" className="managementRow managementRowButton" aria-label={review ? `${name} · ${t("modelSettings.reviewRequired")}` : name} onClick={() => showProvider(provider.id)}>
+              <button type="button" className="managementRow managementRowButton" aria-label={name} onClick={() => showProvider(provider.id)}>
                 <span className="managementRowIcon"><ProviderLogo svg={templates.find(template => template.id === provider.templateId)?.logoSvg} name={name} /></span>
                 <span className="managementRowCopy"><strong>{name}</strong><small>{provider.apiBase || provider.api}</small></span>
-                <span className="managementRowEnd">{review ? <span className="managementAttention">{t("modelSettings.reviewRequired")}</span>
-                  : t(provider.credentialVersion ? "modelSettings.configured" : "modelSettings.notConfiguredYet")}<ChevronRight aria-hidden="true" /></span>
+                <span className="managementRowEnd">{t(provider.credentialVersion ? "modelSettings.configured" : "modelSettings.notConfiguredYet")}<ChevronRight aria-hidden="true" /></span>
               </button>
             </div>;
           })}</div> : null}
         </> : null}
 
         {selection.kind === "provider" && selectedProvider && selectedProviderForm ? !writable(selectedProvider) ? <p role="alert">{t("workspaceResources.sharedReadOnly")}</p> : selectedProvider.templateId ? <section className="settingsPanel workspaceModelsPreset">
-          {selectedProvider.isDraft && <ModelAccessFields groups={groups} access={selectedProviderForm.access}
-            disabled={Boolean(busyAction)} onChange={access => updateProviderForm(selectedProvider.id, { access })} />}
           <div className="workspaceModelsSectionHeader"><span>{t("interface.apiKey")}</span><small className={selectedProvider.credentialVersion ? "is-configured" : ""}><i aria-hidden="true" />{selectedProvider.credentialVersion ? t("modelSettings.configured") : t("modelSettings.notConfiguredYet")}</small></div>
           <div className="workspaceModelsField">
             <div className="workspaceModelsKeyLine"><div className="workspaceModelsKeyInput"><KeyRound aria-hidden="true" /><input id={providerKeyInputId} name="providerApiKey" aria-label={t("interface.apiKey")} type="password" autoComplete="new-password" spellCheck={false} value={selectedProviderForm.secret} onChange={(event) => updateProviderForm(selectedProvider.id, { secret: event.target.value })} placeholder={selectedProvider.credentialVersion ? t("modelSettings.enterANewKeyToReplaceIt") : t("modelSettings.enterApiKey")} /></div>
@@ -532,7 +480,7 @@ export default function ModelSettings({ workspace, onModelsChanged }) {
         </section> : null}
 
         {selection.kind === "provider" && selectedProvider ? <section className="settingsPanel managementModelList" aria-label={t("appRoute.models")}>
-          <div className="managementToolbar"><h3>{t("appRoute.models")} <small>{selectedProvider.isDraft && selectedProvider.templateId ? selectedProvider.models.length : providerModels.length}</small></h3>
+          <div className="managementToolbar"><h3>{t("appRoute.models")} <small>{providerModels.length}</small></h3>
             {writable(selectedProvider) && !selectedProvider.templateId ? <button type="button" className="workspaceModelsAddProvider" disabled={Boolean(busyAction) || selectedProvider.isDraft} onClick={() => addModel(selectedProvider.id)}><Plus aria-hidden="true" />{t("models.addModel")}</button> : null}
           </div>
           {providerModels.map(model => {
@@ -540,44 +488,28 @@ export default function ModelSettings({ workspace, onModelsChanged }) {
             const name = form?.displayName || form?.modelName || t("interface.newModel");
             return <div className="managementModelItem" key={model.id}>
               <div className="managementModelRow">
-                <button type="button" className="managementRow managementRowButton" disabled={Boolean(busyAction)} onClick={() => {
-                  setError("");
-                  setMessage("");
-                  setSelection({ kind: "model", providerId: selectedProviderId, modelId: model.id });
-                }}>
-                  <span className="managementRowCopy">
-                    <strong>{name}</strong>
-                    {form?.modelName && form.modelName !== name ? <small>{form.modelName}</small> : null}
-                    {model.access.requiresReview && <small className="managementAttention">{t("modelSettings.reviewRequired")}</small>}
-                  </span>
+                <button type="button" className="managementRow managementRowButton" disabled={Boolean(busyAction)} onClick={() => setSelection({ kind: "model", providerId: selectedProviderId, modelId: model.id })}>
+                  <span className="managementRowCopy"><strong>{name}</strong>{form?.modelName && form.modelName !== name ? <small>{form.modelName}</small> : null}</span>
                   <span className="managementRowEnd"><ChevronRight aria-hidden="true" /></span>
                 </button>
-                {writable(model) ? <button className="workspaceModelsTest" type="button" disabled={Boolean(busyAction) || model.isDraft || model.access.requiresReview} onClick={() => void testModel(model)}>{t("interface.test")}</button> : null}
+                {writable(model) ? <button className="workspaceModelsTest" type="button" disabled={Boolean(busyAction) || model.isDraft} onClick={() => void testModel(model)}>{t("interface.test")}</button> : null}
               </div>
               {modelTest?.modelId === model.id ? <div className={modelTest.ok ? "workspaceModelsTestResult is-ok" : "workspaceModelsTestResult is-error"} role="status">{testSummary(modelTest, t)}</div> : null}
             </div>;
           })}
         </section> : null}
 
-        {selection.kind === "model" && selectedModel && selectedModelForm ? <fieldset disabled={!writable(selectedModel) || Boolean(busyAction)} className="settingsPanel workspaceModelsForm">
+        {selection.kind === "model" && selectedModel && selectedModelForm ? <fieldset disabled={!writable(selectedModel)} className="settingsPanel workspaceModelsForm">
           {!writable(selectedModel) ? <p>{t("workspaceResources.sharedReadOnly")}</p> : null}
-          <div className="workspaceModelsSectionHeader"><span>{t("interface.model")}</span><span>
-            <button type="button" className="workspaceModelsTest" disabled={selectedModel.isDraft || selectedModel.access.requiresReview} onClick={() => void testModel()}>{busyAction === "test-model" ? t("interface.testing") : t("interface.test")}</button>
-            {!selectedProvider.templateId && <button type="button" className="workspaceModelsDanger" onClick={() => { setError(""); setConfirmAction("model"); }}>{t("interface.remove")}</button>}
-          </span></div>
-          {selectedModel.access.requiresReview && <p role="status" className="modelAccessReview">{t("modelSettings.reviewAccess")}</p>}
+          <div className="workspaceModelsSectionHeader"><span>{t("interface.model")}</span><span><button type="button" className="workspaceModelsTest" disabled={selectedModel.isDraft || Boolean(busyAction)} onClick={() => void testModel()}>{busyAction === "test-model" ? t("interface.testing") : t("interface.test")}</button><button type="button" className="workspaceModelsDanger" disabled={Boolean(busyAction)} onClick={() => { setError(""); setConfirmAction("model"); }}>{t("interface.remove")}</button></span></div>
           {selectedTest ? <div className={selectedTest.ok ? "workspaceModelsTestResult is-ok" : "workspaceModelsTestResult is-error"}>{testSummary(selectedTest, t)}</div> : null}
-          <fieldset className="workspaceModelsForm workspaceModelsParameters" disabled={Boolean(selectedProvider.templateId)}>
-            <div className="workspaceModelsFormGrid">
-              <label className="workspaceModelsField"><span>ID *</span><input value={selectedModelForm.modelName} onChange={(event) => updateModelForm(selectedModel.id, { modelName: event.target.value })} placeholder="model-id" /></label>
-              <label className="workspaceModelsField"><span>{t("interface.name")}</span><input value={selectedModelForm.displayName} onChange={(event) => updateModelForm(selectedModel.id, { displayName: event.target.value })} placeholder={t("interface.displayName")} /></label>
-            </div>
-            <div className="workspaceModelsField"><span>{t("interface.apiOverride")}</span><select aria-label={t("interface.apiOverride")} value={selectedModelForm.apiOverride} onChange={(event) => updateModelForm(selectedModel.id, { apiOverride: event.target.value })}><option value="">{t("interface.inheritNone")}</option>{API_OPTIONS.map((api) => <option key={api} value={api}>{api}</option>)}</select></div>
-            <div className="workspaceModelsFormGrid"><label className="workspaceModelsField"><span>{t("interface.contextWindowTokens")}</span><input inputMode="numeric" value={selectedModelForm.contextTokens} onChange={(event) => updateModelForm(selectedModel.id, { contextTokens: event.target.value })} /></label><label className="workspaceModelsField"><span>{t("interface.maxOutputTokens")}</span><input inputMode="numeric" value={selectedModelForm.maxOutputTokens} onChange={(event) => updateModelForm(selectedModel.id, { maxOutputTokens: event.target.value })} /></label></div>
-            <label className="workspaceModelsField"><span>{t("interface.supportedEfforts")}</span><input value={selectedModelForm.thinkingModes} onChange={(event) => updateModelForm(selectedModel.id, { thinkingModes: event.target.value })} placeholder="low, medium, high" /></label>
-          </fieldset>
-          <ModelAccessFields groups={groups} access={selectedModelForm.access}
-            onChange={access => updateModelForm(selectedModel.id, { access })} />
+          <div className="workspaceModelsFormGrid">
+            <label className="workspaceModelsField"><span>ID *</span><input value={selectedModelForm.modelName} onChange={(event) => updateModelForm(selectedModel.id, { modelName: event.target.value })} placeholder="model-id" /></label>
+            <label className="workspaceModelsField"><span>{t("interface.name")}</span><input value={selectedModelForm.displayName} onChange={(event) => updateModelForm(selectedModel.id, { displayName: event.target.value })} placeholder={t("interface.displayName")} /></label>
+          </div>
+          <div className="workspaceModelsField"><span>{t("interface.apiOverride")}</span><select aria-label={t("interface.apiOverride")} value={selectedModelForm.apiOverride} onChange={(event) => updateModelForm(selectedModel.id, { apiOverride: event.target.value })}><option value="">{t("interface.inheritNone")}</option>{API_OPTIONS.map((api) => <option key={api} value={api}>{api}</option>)}</select></div>
+          <div className="workspaceModelsFormGrid"><label className="workspaceModelsField"><span>{t("interface.contextWindowTokens")}</span><input inputMode="numeric" value={selectedModelForm.contextTokens} onChange={(event) => updateModelForm(selectedModel.id, { contextTokens: event.target.value })} /></label><label className="workspaceModelsField"><span>{t("interface.maxOutputTokens")}</span><input inputMode="numeric" value={selectedModelForm.maxOutputTokens} onChange={(event) => updateModelForm(selectedModel.id, { maxOutputTokens: event.target.value })} /></label></div>
+          <label className="workspaceModelsField"><span>{t("interface.supportedEfforts")}</span><input value={selectedModelForm.thinkingModes} onChange={(event) => updateModelForm(selectedModel.id, { thinkingModes: event.target.value })} placeholder="low, medium, high" /></label>
         </fieldset> : null}
       </div>
       {selection.kind !== "empty" && !(selectedProvider?.templateId && selection.kind === "provider") ? <footer className="workspaceModelsActions">

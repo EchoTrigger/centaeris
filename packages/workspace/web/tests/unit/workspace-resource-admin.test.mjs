@@ -14,7 +14,7 @@ const { default: ModelSettings } = await import(await load(fileURLToPath(new URL
 const { default: PluginSettings } = await import(await load(fileURLToPath(new URL("../../src/routes/PluginSettings.jsx", import.meta.url))));
 const provider = { id: "local-provider", displayName: "Local provider", api: "openai-completions", apiBase: "https://example.test", credentialVersion: 2, scope: "workspace", writable: true };
 const allMembers = { allMembers: true, groupIds: [] };
-const access = { revision: 1, requiresReview: false, chat: allMembers, title: allMembers };
+const access = { revision: 1, chat: allMembers, title: allMembers };
 const plugin = { name: "example", displayName: "Example", packageDigest: "digest", enabled: true, errors: [], capabilities: ["skills", "mcp"], hooks: [], scope: "workspace", writable: true, mcpServers: [{ id: "service", transport: { type: "streamableHttp" }, auth: { type: "bearer", credentialRef: "service-key" }, tools: [] }] };
 function modelEnvironment(catalog = provider, save = () => ({ provider: catalog })) {
   const requests = [];
@@ -93,7 +93,7 @@ test("saving a model uses the recommended effort instead of the first supported 
     if (url.endsWith("/models")) return { groups: [], models: [model] };
     if (url.endsWith("/models/custom") && options.method === "PATCH") {
       requests.push(JSON.parse(options.body));
-      return { model: { ...model, ...requests[0], access: { ...access, ...requests[0].access } } };
+      return { model: { ...model, ...requests[0] } };
     }
     throw new Error("Unexpected model request");
   } });
@@ -111,7 +111,7 @@ test("saving a model uses the recommended effort instead of the first supported 
   button(subject.tree, "modelSettings.save").props.onClick();
   await subject.settle();
   assert.deepEqual(requests.map(body => body.thinkingMode), ["high"]);
-  assert.deepEqual(requests[0].access, { revision: 1, chat: allMembers, title: allMembers });
+  assert.equal(Object.hasOwn(requests[0], "access"), false);
   subject.unmount();
 });
 test("model probe shows upstream HTTP status on success and failure", async () => {

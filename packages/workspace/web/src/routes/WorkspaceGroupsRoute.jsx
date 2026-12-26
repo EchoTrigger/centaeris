@@ -5,6 +5,7 @@ import { Plus, ShieldCheck, Trash2, UsersRound } from "lucide-react";
 import { Link, Navigate, useNavigate, useRouteLoaderData } from "react-router";
 import { ApiError, apiJson, jsonOptions } from "../api";
 import { ConfirmDialog } from "../components/ConfirmDialog";
+import { ModelPermissionsDialog } from "../components/ModelAudience";
 import { ShellPage } from "../shell/ShellPage";
 import { redirectAfterWorkspaceNotFound } from "../workspaceAccess";
 
@@ -26,7 +27,7 @@ function roleLabel(role) {
   return { owner: t("workspaceChooserRoute.owner"), admin: t("invitationActivationRoute.administrator"), member: t("invitationActivationRoute.member") }[role] || role;
 }
 
-export default function WorkspaceGroupsRoute({ embedded = false } = {}) {
+export default function WorkspaceGroupsRoute({ embedded = false, onModelsChanged } = {}) {
   const { t } = useTranslation();
   const { workspace } = useRouteLoaderData("workspace");
   const navigate = useNavigate();
@@ -46,6 +47,7 @@ export default function WorkspaceGroupsRoute({ embedded = false } = {}) {
   const [renaming, setRenaming] = useState(false);
   const [busyKeys, setBusyKeys] = useState(() => new Set());
   const [deleteTarget, setDeleteTarget] = useState(null);
+  const [editingPermissions, setEditingPermissions] = useState(false);
 
   function setBusy(key, busy) {
     setBusyKeys((current) => {
@@ -215,7 +217,13 @@ export default function WorkspaceGroupsRoute({ embedded = false } = {}) {
 
   const content = <>
     <div className={`shWorkspaceSettingsPage ${embedded ? "isEmbedded" : ""}`}>
-      <header className="shWorkspaceSettingsHeader"><div><span>{workspace.name}</span><h1>{t("settingsRoute.groups")}</h1></div></header>
+      <header className="shWorkspaceSettingsHeader modelPermissionsHeader">
+        <div><span>{workspace.name}</span><h1>{t("settingsRoute.groups")}</h1></div>
+        <button type="button" className="shPrimaryButton" disabled={loading || Boolean(pageError)}
+          onClick={() => { setNotice(null); setEditingPermissions(true); }}>
+          <ShieldCheck aria-hidden="true" />{t("workspaceGroupsRoute.modelPermissions")}
+        </button>
+      </header>
       <nav className="shWorkspaceSettingsTabs" aria-label={t("workspaceGroupsRoute.permissionSettings")}>
         <Link to={`${base}/settings/members`}>{t("workspaceGroupsRoute.membersAndInvitations")}</Link>
         <span className="isActive" aria-current="page">{t("settingsRoute.groups")}</span>
@@ -248,6 +256,13 @@ export default function WorkspaceGroupsRoute({ embedded = false } = {}) {
       </div> : null}
     </div>
     {notice ? <div className={`shWorkspaceToast ${notice.kind === "error" ? "isError" : ""}`} role={notice.kind === "error" ? "alert" : "status"}>{notice.text}</div> : null}
+    {editingPermissions && <ModelPermissionsDialog workspaceId={workspace.id} onLostAccess={lostAccess}
+      onClose={() => setEditingPermissions(false)}
+      onSaved={() => {
+        setEditingPermissions(false);
+        setNotice({ kind: "success", text: t("interface.saved") });
+        onModelsChanged?.();
+      }} />}
     <ConfirmDialog open={Boolean(deleteTarget)} title={t("workspaceGroupsRoute.deleteGroup", { name: deleteTarget?.name })} message={t("workspaceGroupsRoute.deleteHint")} busy={deleteBusy} onCancel={() => setDeleteTarget(null)} onConfirm={() => void deleteGroup()} />
   </>;
   return embedded ? content : <ShellPage>{content}</ShellPage>;

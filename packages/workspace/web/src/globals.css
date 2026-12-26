@@ -1339,7 +1339,7 @@ button.activityOperationSummary:hover { color: var(--on-surface); }
 .managementRowCopy small, .managementRowEnd { color: var(--process-text); font-size: 12px; line-height: 1.5; }
 .managementRowEnd { display: flex; flex: none; align-items: center; gap: 8px; }
 .managementRowEnd svg, .managementBack svg { width: 15px; height: 15px; flex: none; }
-.managementAttention, .managementRowCopy .managementAttention { color: var(--warning); }
+.managementAttention { color: var(--warning); }
 .managementToolbar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 10px; color: var(--process-text); font-size: 12px; }
 .managementToolbar :is(h2, h3) { margin: 0; color: var(--on-surface); font-size: 13px; font-weight: 550; }
 .managementToolbar small { margin-inline-start: 4px; color: var(--process-text); font-size: 12px; font-weight: 400; }
@@ -1531,20 +1531,6 @@ button.activityOperationSummary:hover { color: var(--on-surface); }
 .workspaceModelsKeyInput input { min-width: 0; height: 100%; flex: 1; padding: 0; border: 0; border-radius: 0; background: transparent; color: var(--on-surface); box-shadow: none; }
 .workspaceModelsKeyInput button { width: 27px; height: 27px; display: grid; place-items: center; border: 0; border-radius: 5px; background: transparent; }
 .workspaceModelsForm { min-inline-size: 0; margin: 0; border: 0; }
-.workspaceModelsParameters { padding: 0; }
-.modelAudience { min-inline-size: 0; margin: 16px 0 0; padding: 0; border: 0; }
-.workspaceModelsPreset > .modelAudience:first-child { margin-top: 0; }
-.modelAudience + .workspaceModelsSectionHeader { margin-top: 16px; }
-.modelAudience legend { padding: 0; color: var(--process-text); font-size: 12px; font-weight: 500; }
-.modelAudience > div { display: flex; flex-wrap: wrap; column-gap: 18px; margin-top: 4px; }
-.modelAudience label { display: flex; min-width: 0; min-height: var(--control-height-compact); align-items: center; gap: 7px; font-size: 13px; overflow-wrap: anywhere; cursor: pointer; }
-.modelAudience input { flex: none; width: 15px; height: 15px; margin: 0; accent-color: var(--solid-surface); }
-.modelAudience input:focus-visible { outline: 1px solid var(--outline); outline-offset: 2px; }
-.modelAudience:disabled label { cursor: default; }
-.modelAudience small, .workspaceModelsLayout .modelAccessReview { color: var(--warning); font-size: 12px; line-height: 1.5; overflow-wrap: anywhere; }
-.workspaceModelsLayout .modelAccessReview { margin: 14px 0 0; }
-.workspaceModelsActions small { min-width: 0; overflow-wrap: anywhere; }
-.workspaceModelsActions button { flex: none; }
 .workspaceModelsPreset .workspaceModelsSectionHeader small { display: inline-flex; align-items: center; gap: 6px; }
 .workspaceModelsPreset .workspaceModelsSectionHeader small i { width: 7px; height: 7px; border-radius: 50%; background: var(--surface-hover); }
 .workspaceModelsPreset .workspaceModelsSectionHeader small.is-configured i { background: var(--success); }
@@ -1556,7 +1542,7 @@ button.activityOperationSummary:hover { color: var(--on-surface); }
 .workspaceModelsDanger { min-height: 32px; padding: 0 11px; border: 0; border-radius: 6px; background: var(--danger-button-fill); color: var(--error); }
 .workspaceModelsTest { color: var(--process-text); }
 .workspaceModelsTestResult.is-ok { color: var(--success); }
-.workspaceModelsActions { min-height: 58px; display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 8px; padding: 10px 18px; border-top: 1px solid var(--outline-variant); background: var(--surface-color); }
+.workspaceModelsActions { min-height: 58px; display: flex; align-items: center; justify-content: flex-end; gap: 8px; padding: 10px 18px; border-top: 1px solid var(--outline-variant); background: var(--surface-color); }
 .workspaceModelsActions .is-primary { background: var(--primary-color); color: var(--solid-text); }
 .workspaceModelsActions button:disabled, .workspaceModelsDanger:disabled { opacity: .6; }
 .workspaceModelsPicker { min-height: 0; flex: 1; display: flex; flex-direction: column; background: var(--surface-color); }
@@ -1664,7 +1650,6 @@ button.activityOperationSummary:hover { color: var(--on-surface); }
   .pluginCredentialForm { grid-template-columns: 1fr; }
   .managementRow { gap: 8px; }
   .workspaceModelsFormGrid { grid-template-columns: 1fr; }
-  .workspaceModelsActions small { flex-basis: 100%; }
   .workspaceModelsPickerGrid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .workspaceModelsCustomCard { width: calc((100% - 8px) / 2); }
   .libraryShell { display: block; }
