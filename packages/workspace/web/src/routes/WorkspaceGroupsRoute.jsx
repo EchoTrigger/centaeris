@@ -236,7 +236,15 @@ export default function WorkspaceGroupsRoute({ embedded = false, onModelsChanged
         <aside aria-label={t("workspaceGroupsRoute.groupList")}>
           <header><button type="button" aria-label={t("workspaceGroupsRoute.newGroup")} onClick={() => setCreating(true)}><Plus aria-hidden="true" /></button></header>
           {creating ? <form onSubmit={createGroup}><input autoFocus maxLength={160} required aria-label={t("workspaceGroupsRoute.newGroupName")} value={createName} onChange={(event) => setCreateName(event.target.value)} /><span><button type="button" onClick={() => { setCreating(false); setCreateName(""); }}>{t("agentRunRow.cancel")}</button><button type="submit" disabled={busyKeys.has("create") || !createName.trim()}>{t("libraryRoute.create")}</button></span></form> : null}
-          <nav>{groups.map((group) => <button className={group.id === selectedId ? "isActive" : ""} type="button" key={group.id} onClick={() => { setSelectedId(group.id); setRenaming(false); }}><span><UsersRound aria-hidden="true" />{group.name}</span><small>{group.kind === "all_members" ? t("libraryRoute.system") : t("workspaceGroupsRoute.custom")}</small></button>)}</nav>
+          <nav>
+            {groups.map((group) => (
+              <button key={group.id} type="button" aria-current={group.id === selectedId ? "true" : undefined}
+                onClick={() => { setSelectedId(group.id); setRenaming(false); }}>
+                <span><UsersRound aria-hidden="true" />{group.name}</span>
+                <small>{group.kind === "all_members" ? t("libraryRoute.system") : t("workspaceGroupsRoute.custom")}</small>
+              </button>
+            ))}
+          </nav>
         </aside>
 
         <section className="shWorkspaceGroupDetail">

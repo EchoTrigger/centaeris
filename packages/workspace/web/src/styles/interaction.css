@@ -55,14 +55,19 @@
 
 /* Use fill rather than changing type weight in the workspace rails. */
 @media (hover: hover) {
-  :is(.shPrimaryNav .shRow, .shNavGroupToggle, .workspaceSettingsNav a):hover {
-    background-color: color-mix(in srgb, var(--on-surface) 6%, transparent);
+  :is(.shPrimaryNav .shRow, .shNavGroupToggle, .workspaceSettingsNav a):hover,
+  .shWorkspaceGroupLayout > aside > nav > button:hover {
+    background-color: color-mix(in srgb, var(--on-surface) 6%, var(--navigation-fill-base, transparent));
   }
 }
-:is(.shPrimaryNav .shRow, .workspaceSettingsNav a)[aria-current="page"] {
-  background-color: color-mix(in srgb, var(--on-surface) 11%, transparent);
+:is(.shPrimaryNav .shRow, .workspaceSettingsNav a)[aria-current="page"],
+.shWorkspaceGroupLayout > aside > nav > button[aria-current="true"] {
+  background-color: color-mix(in srgb, var(--on-surface) 11%, var(--navigation-fill-base, transparent));
 }
-:is(.shPrimaryNav .shRow, .workspaceSettingsNav a):focus-visible { outline-offset: -2px; }
+:is(.shPrimaryNav .shRow, .workspaceSettingsNav a, .shWorkspaceGroupLayout > aside > nav > button):focus-visible { outline-offset: -2px; }
+@media (forced-colors: active) {
+  .shWorkspaceGroupLayout > aside > nav > button[aria-current="true"] { outline: 2px solid Highlight; outline-offset: -2px; }
+}
 
 /* Floating controls use a static raised plane; keyboard focus stays neutral. */
 :root :is([data-slot="dialog-content"], [data-slot="alert-dialog-content"], [data-slot="dropdown-menu-content"], [data-slot="popover-content"], [data-slot="select-content"]) {

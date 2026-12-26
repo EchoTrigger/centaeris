@@ -559,12 +559,16 @@
 .shWorkspaceGroupLayout > aside > form span, .shWorkspaceGroupDetail form { display: flex; gap: 5px; }
 .shWorkspaceGroupLayout > aside > form span { justify-content: flex-end; }
 .shWorkspaceGroupLayout button { border: 0; background: transparent; }
-.shWorkspaceGroupLayout > aside > nav { display: grid; gap: 2px; }
-.shWorkspaceGroupLayout > aside > nav > button { display: flex; min-height: 38px; align-items: center; justify-content: space-between; gap: 8px; border-radius: 7px; color: var(--on-surface); padding: 0 8px; text-align: left; }
-.shWorkspaceGroupLayout > aside > nav > button.isActive { font-weight: var(--navigation-selected-weight); }
-.shWorkspaceGroupLayout > aside > nav span { display: flex; min-width: 0; align-items: center; gap: 7px; overflow: hidden; font-size: 12px; text-overflow: ellipsis; white-space: nowrap; }
-.shWorkspaceGroupLayout > aside > nav svg { width: 14px; flex: none; color: var(--process-text); }
-.shWorkspaceGroupLayout > aside > nav small { color: var(--process-text); font-size: 10px; }
+.shWorkspaceGroupLayout > aside > nav { display: grid; grid-template-columns: minmax(0, 1fr); gap: 2px; }
+.shWorkspaceGroupLayout > aside > nav > button {
+  --navigation-fill-base: var(--workspace-rail);
+  display: flex; min-height: var(--navigation-row-height); align-items: center; justify-content: space-between;
+  gap: 8px; border-radius: 6px; color: var(--on-surface); padding: 0 8px; text-align: left;
+  font-size: var(--navigation-font-size); font-weight: var(--navigation-font-weight);
+}
+.shWorkspaceGroupLayout > aside > nav span { display: flex; min-width: 0; align-items: center; gap: 8px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.shWorkspaceGroupLayout > aside > nav svg { width: var(--navigation-icon-size); height: var(--navigation-icon-size); stroke-width: var(--navigation-icon-stroke); flex: none; color: var(--process-text); }
+.shWorkspaceGroupLayout > aside > nav small { flex: none; color: var(--process-text); font-size: 10px; }
 .shWorkspaceGroupDetail { padding: 20px 0 0 24px; }
 .shWorkspaceGroupDetail > header { display: flex; min-height: 52px; align-items: flex-start; justify-content: space-between; gap: 12px; }
 .shWorkspaceGroupDetail h2 { margin: 0; font-size: 18px; }
@@ -731,7 +735,8 @@
   .shWorkspaceInvitationRow { grid-template-columns: minmax(0, 1fr) auto; }
   .shWorkspaceInvitationRow > :nth-child(2), .shWorkspaceInvitationRow > :nth-child(3) { grid-column: 1; }
   .shWorkspaceInvitationActions { grid-column: 2; grid-row: 1 / span 3; flex-direction: column; }
-  .shWorkspaceGroupLayout { grid-template-columns: 1fr; }
+  .shWorkspaceGroupLayout { grid-template-columns: minmax(0, 1fr); }
+  .shWorkspaceGroupLayout > aside > nav > button { min-height: 38px; }
   .shWorkspaceGroupLayout > aside { padding-right: 0; padding-bottom: 14px; border-right: 0;  }
   .shWorkspaceGroupDetail { padding-left: 0; }
   .shAgentBanner { justify-content: flex-start; overflow-x: auto; }
