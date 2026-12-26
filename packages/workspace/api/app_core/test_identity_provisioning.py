@@ -26,6 +26,7 @@ from .models import (
     Workspace, WorkspaceInvitation, WorkspaceMembership,
 )
 from .oauth_adapter import OAuthAdapter
+from .provider_management import decide_application
 from .test_managed_identity_providers import LINK, LOGIN, MANAGE, ORIGIN, ManagedProviderFlow
 
 
@@ -366,8 +367,7 @@ class ProvisioningTests(ProvisioningFlow, TestCase):
 class ConcurrentProvisioningTests(ProvisioningFlow, TransactionTestCase):
     serialized_rollback = True
 
-    def test_simultaneous_first_logins_share_only_one_account_binding_and_membership(self):
-        self.enable()
+    def simultaneous_sign_ins(self, expected):
         attempts = [self.begin(), self.begin()]
         ready = Barrier(2, timeout=15)
         verify = OAuthAdapter.verify
@@ -385,13 +385,73 @@ class ConcurrentProvisioningTests(ProvisioningFlow, TransactionTestCase):
                 connections.close_all()
 
         with patch.object(OAuthAdapter, "verify", overlap), ThreadPoolExecutor(max_workers=2) as pool:
-            self.assertEqual(list(pool.map(finish, attempts)), [ORIGIN + "/workspaces"] * 2)
+            self.assertEqual(list(pool.map(finish, attempts)), [ORIGIN + expected] * 2)
+        return [browser for browser, _ in attempts]
+
+    def test_simultaneous_first_logins_share_only_one_account_binding_and_membership(self):
+        self.enable()
+        browsers = self.simultaneous_sign_ins("/workspaces")
         identity = ExternalIdentity.objects.get()
-        self.assertEqual([browser.get("/api/me").json()["user"]["id"] for browser, _ in attempts],
+        self.assertEqual([browser.get("/api/me").json()["user"]["id"] for browser in browsers],
                          [str(identity.user_id)] * 2)
         self.assertEqual(get_user_model().objects.count(), 3)
         self.assertEqual(identity.user.workspace_memberships.get().role, "member")
         self.assertEqual(IdentityAuditEvent.objects.filter(action="account_provisioned").count(), 1)
+
+    def test_simultaneous_applications_share_one_pending_request_without_membership(self):
+        self.enable("approval")
+        for browser in self.simultaneous_sign_ins(PENDING):
+            self.assertEqual(browser.get("/api/me").status_code, 401)
+        row, = self.pending()
+        application = IdentityApplication.objects.get()
+        self.assertEqual((str(application.pk), application.status), (row["id"], "pending"))
+        submitted = IdentityAuditEvent.objects.get(action="application_submitted")
+        self.assertEqual((submitted.resource_id, submitted.workspace_id), (row["id"], self.workspace.pk))
+        self.no_account()
+
+    def test_simultaneous_approval_and_rejection_commit_one_audited_decision(self):
+        self.enable("approval")
+        self.sign_in(PENDING)
+        row, = self.pending()
+        get_user_model().objects.filter(pk=self.user.pk).update(is_superuser=True)
+        reviewers = [("approve", self.admin, self.actor.pk), ("reject", self.browser, self.user.pk)]
+        ready = Barrier(2, timeout=15)
+
+        def overlap(request, application_id, decision):
+            ready.wait()
+            return decide_application(request, application_id, decision)
+
+        def submit(reviewer):
+            decision, browser, _ = reviewer
+            try:
+                return self.post(f"{APPLICATIONS}/{row['id']}/decision", {"decision": decision}, browser)
+            finally:
+                connections.close_all()
+
+        with patch("app_core.http.identity_providers.decide_application", overlap), ThreadPoolExecutor(max_workers=2) as pool:
+            responses = list(pool.map(submit, reviewers))
+        statuses = [response.status_code for response in responses]
+        self.assertCountEqual(statuses, [200, 409])
+        winner, loser = statuses.index(200), statuses.index(409)
+        self.assertEqual(self.contract(responses[winner], DECISION), {"ok": True})
+        self.assertEqual(self.contract(responses[loser], DECISION, 409), {"error": "identity_application_unavailable"})
+        status = "approved" if reviewers[winner][0] == "approve" else "rejected"
+        self.assertEqual(self.pending(), [])
+        self.assertEqual(IdentityApplication.objects.get().status, status)
+        event = IdentityAuditEvent.objects.get(action__in=["application_approved", "application_rejected"])
+        self.assertEqual((event.action, event.actor_id, event.resource_id, event.outcome),
+                         ("application_" + status, reviewers[winner][2], row["id"], "success"))
+        stale = IdentityAuditEvent.objects.get(action="application_decision", outcome="rejected")
+        self.assertEqual((stale.actor_id, stale.reason_code), (reviewers[loser][2], "identity_application_unavailable"))
+        self.no_account()
+        if status == "approved":
+            guest = self.sign_in()
+            identity = ExternalIdentity.objects.get()
+            self.assertEqual(guest.get("/api/me").json()["user"]["id"], str(identity.user_id))
+            self.assertEqual(identity.user.workspace_memberships.get().role, "member")
+        else:
+            self.sign_in("/login?ssoError=sso_approval_rejected")
+            self.no_account()
 
     def test_invitation_acceptance_during_oauth_does_not_merge_the_account_or_role(self):
         self.enable()
