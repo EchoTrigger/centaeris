@@ -60,6 +60,16 @@ class EventScopeTests(unittest.TestCase):
         self.assertEqual(self.selected("pull_request", pull_request=pr),
                          {"workspacePython", "web", "docker", "localNode"})
 
+    def test_stack_routes_both_paths_when_a_file_moves_between_products(self):
+        base = self.commit("packages/sdk/index.ts")
+        parent = self.commit("docs/example.md")
+        self.git("mv", "packages/sdk/index.ts", "packages/workspace/web/src/moved.ts")
+        self.git("commit", "-qm", "Move SDK code to the web app")
+        pr = {"base": {"ref": "feat/docs", "sha": parent},
+              "stack": {"base": {"ref": "main", "sha": base}}}
+        self.assertEqual(self.selected("pull_request", pull_request=pr),
+                         {"localNode", "web", "docker"})
+
     def test_missing_stack_base_never_narrows_to_parent(self):
         for stack in ({}, {"base": None}, {"base": {}}, {"base": {"sha": "0" * 40}}):
             with self.subTest(stack=stack):

@@ -105,7 +105,9 @@ def changed_paths():
     if not base or set(base) == {"0"}:
         return None
     try:
-        return subprocess.check_output(["git", "diff", "--name-only", base + "...HEAD"], cwd=ROOT, text=True).splitlines()
+        return subprocess.check_output(
+            ["git", "diff", "--no-renames", "--name-only", base + "...HEAD"], cwd=ROOT, text=True,
+        ).splitlines()
     except subprocess.CalledProcessError:
         return None
 
