@@ -1,3 +1,4 @@
+from copy import deepcopy
 import json
 import logging
 from urllib.parse import parse_qs, urlsplit
@@ -5,7 +6,8 @@ from unittest.mock import patch
 
 import requests
 from django.contrib.auth import get_user_model
-from django.test import Client, TestCase, override_settings
+from django.db import connections
+from django.test import Client, TestCase, TransactionTestCase, override_settings
 
 from app_core.models import (
     ExternalIdentity, IdentityAuditEvent, IdentityProviderRegistration, IdentityProviderRevision,
@@ -14,7 +16,7 @@ from app_core.models import (
 from app_core.oauth_testing import oauth_configuration, oauth_server
 
 
-class ExternalLoginTests(TestCase):
+class BrowserFlow:
     password = "Test-only-current-passphrase!2026"
 
     def setUp(self):
@@ -32,6 +34,20 @@ class ExternalLoginTests(TestCase):
         csrf = browser.get("/api/csrf").json()["csrfToken"]
         return browser.post(path, json.dumps(body), content_type="application/json", HTTP_X_CSRFTOKEN=csrf)
 
+    def approve(self, response, *, account="alice", cancel=False):
+        self.assertEqual(response.status_code, 200, response.content)
+        target = response.json()["authorizationUrl"]
+        params = parse_qs(urlsplit(target).query)
+        self.assertEqual(params["code_challenge_method"], ["S256"])
+        self.assertNotIn("synthetic-test-only-secret", target)
+        external = requests.get(target, params={"cancel": "1"} if cancel else {"account": account},
+            allow_redirects=False, timeout=5)
+        self.assertEqual(external.status_code, 302, external.content)
+        url = urlsplit(external.headers["Location"])
+        return url.path + "?" + url.query
+
+
+class ExternalLoginTests(BrowserFlow, TestCase):
     def test_disabled_sso_has_no_public_providers_and_preserves_local_login(self):
         response = self.browser.get("/api/sso/providers")
         self.assertEqual(response.status_code, 200)
@@ -56,7 +72,7 @@ class ExternalLoginTests(TestCase):
 
 
 @override_settings(WEB_ORIGIN="http://testserver", DEBUG=True, SSO_ALLOW_INSECURE_HTTP=True)
-class OAuthBindingFlowTests(ExternalLoginTests):
+class OAuthBindingFlowTests(BrowserFlow, TestCase):
     @classmethod
     def setUpClass(cls):
         super().setUpClass()
@@ -72,18 +88,6 @@ class OAuthBindingFlowTests(ExternalLoginTests):
     def start_link(self, browser=None, **changes):
         return self.post("/api/account/external-identities/test-oauth/link",
             {"currentPassword": self.password, "returnTo": "/settings/security", **changes}, browser)
-
-    def approve(self, response, *, account="alice", cancel=False):
-        self.assertEqual(response.status_code, 200, response.content)
-        target = response.json()["authorizationUrl"]
-        params = parse_qs(urlsplit(target).query)
-        self.assertEqual(params["code_challenge_method"], ["S256"])
-        self.assertNotIn("synthetic-test-only-secret", target)
-        external = requests.get(target, params={"cancel": "1"} if cancel else {"account": account},
-            allow_redirects=False, timeout=5)
-        self.assertEqual(external.status_code, 302, external.content)
-        url = urlsplit(external.headers["Location"])
-        return url.path + "?" + url.query
 
     def bind(self, browser=None, **kwargs):
         browser = browser or self.browser
@@ -280,6 +284,93 @@ class OAuthBindingFlowTests(ExternalLoginTests):
                 "provider_id", "user_id")), {"test-oauth": self.user.pk, "other": user.pk})
             self.assertEqual(WorkspaceMembership.objects.count(), 1)
 
+    def sign_in_externally(self):
+        self.bind()
+        browser = Client(enforce_csrf_checks=True)
+        browser.get(self.approve(self.post("/api/sso/test-oauth/login", {}, browser)))
+        return browser, browser.session["externalIdentityId"]
+
+    def unlink_from_local_browser(self, identity_id):
+        path = f"/api/account/external-identities/{identity_id}/unlink"
+        self.assertEqual(self.post(path, {"currentPassword": self.password}).status_code, 200)
+
+    def test_password_login_replaces_external_login_and_invalidates_earlier_pending_links(self):
+        with oauth_server("other") as other, self.settings(
+            SSO_PROVIDERS=[self.configuration, oauth_configuration(other, "other")],
+        ):
+            browser, identity_id = self.sign_in_externally()
+            callback = self.approve(self.post("/api/account/external-identities/other/link",
+                                              {"currentPassword": self.password}, browser))
+            account = {"email": self.user.username, "password": self.password}
+            self.assertEqual(self.post("/api/login", account, browser).status_code, 200)
+            self.unlink_from_local_browser(identity_id)
+            self.assertEqual(browser.get("/api/me").status_code, 200)
+            self.assertIn("ssoError=sso_state_invalid", browser.get(callback)["Location"])
+            self.assertFalse(ExternalIdentity.objects.exists())
+
+    def test_revoked_login_cannot_finish_another_link_or_exchange_its_code(self):
+        with oauth_server("other") as other, self.settings(
+            SSO_PROVIDERS=[self.configuration, oauth_configuration(other, "other")],
+        ):
+            browser, identity_id = self.sign_in_externally()
+            callback = self.approve(self.post("/api/account/external-identities/other/link",
+                                              {"currentPassword": self.password}, browser))
+            self.unlink_from_local_browser(identity_id)
+            result = browser.get(callback)
+            self.assertIn("ssoError=sso_state_invalid", result["Location"])
+            self.assertIn(parse_qs(urlsplit(callback).query)["code"][0], other.codes)
+            rejected = IdentityAuditEvent.objects.get(action="link", provider_id="other")
+            self.assertEqual((rejected.outcome, rejected.reason_code), ("rejected", "sso_state_invalid"))
+            self.assertEqual(rejected.request_id, IdentityAuditEvent.objects.get(
+                action="link_started", provider_id="other",
+            ).request_id)
+            self.assertFalse(ExternalIdentity.objects.exists())
+            self.assertEqual(browser.get("/api/me").status_code, 401)
+            self.assertEqual(self.browser.get("/api/me").status_code, 200)
+
+    def test_login_source_changed_during_profile_fetch_cannot_authorize_another_link(self):
+        def change_source(profile):
+            self.configuration["subjectField"] = "different.subject"
+            return profile
+
+        with oauth_server("other", userinfo=change_source) as other, self.settings(
+            SSO_PROVIDERS=[self.configuration, oauth_configuration(other, "other")],
+        ):
+            browser, identity_id = self.sign_in_externally()
+            callback = self.approve(self.post("/api/account/external-identities/other/link",
+                                              {"currentPassword": self.password}, browser))
+            result = browser.get(callback)
+            self.assertIn("ssoError=sso_state_invalid", result["Location"])
+            self.assertEqual(ExternalIdentity.objects.get().pk, identity_id)
+            self.configuration["subjectField"] = "sub"
+            self.assertEqual(browser.get("/api/me").status_code, 401)
+            self.assertTrue(IdentityAuditEvent.objects.filter(
+                action="session", identity_id=identity_id, reason_code="sso_provider_changed",
+            ).exists())
+            self.assertFalse(IdentityAuditEvent.objects.filter(
+                action="link", provider_id="other", outcome="success").exists())
+
+    def test_revoked_external_session_cannot_accept_an_existing_account_invitation(self):
+        owner = get_user_model().objects.create_user(username="other@example.test")
+        workspace = Workspace.objects.create(name="Other workspace", createdBy=owner)
+        WorkspaceMembership.objects.create(workspace=workspace, user=owner, role="owner")
+        inviter = Client(enforce_csrf_checks=True)
+        inviter.force_login(owner)
+        issued = self.post(f"/api/workspaces/{workspace.pk}/invitations",
+                           {"email": self.user.email, "role": "member"}, inviter)
+        token = parse_qs(urlsplit(issued.json()["inviteUrl"]).fragment)["token"][0]
+        path = "/api/invitations/accept"
+        with self.configured():
+            browser, identity_id = self.sign_in_externally()
+            self.unlink_from_local_browser(identity_id)
+            result = self.post(path, {"token": token}, browser)
+            self.assertEqual(result.status_code, 401)
+            self.assertEqual(result.json(), {"error": "invitation_login_required"})
+            self.assertFalse(WorkspaceMembership.objects.filter(user=self.user, workspace=workspace).exists())
+            self.assertEqual(browser.get("/api/me").status_code, 401)
+            self.assertEqual(self.post(path, {"token": token}).status_code, 200)
+            self.assertTrue(WorkspaceMembership.objects.filter(user=self.user, workspace=workspace).exists())
+
     def test_pending_installation_blocks_start_and_existing_callback_in_both_modes(self):
         with self.configured():
             callback = self.approve(self.start_link())
@@ -443,3 +534,35 @@ class OAuthBindingFlowTests(ExternalLoginTests):
             with self.subTest(invalid=invalid), self.assertRaises(SsoRejected) as rejected:
                 verified_profile(provider, {**profile, "sub": invalid})
             self.assertEqual(rejected.exception.code, "sso_profile_invalid")
+
+
+@override_settings(WEB_ORIGIN="http://testserver", DEBUG=True, SSO_ALLOW_INSECURE_HTTP=True)
+class ConcurrentBrowserLogoutTests(BrowserFlow, TransactionTestCase):
+    serialized_rollback = True
+
+    def test_logging_out_while_fetching_the_profile_prevents_binding(self):
+        another_tab = Client(enforce_csrf_checks=True)
+        logout_status = []
+
+        def logout_before_response(profile):
+            try:
+                logout_status.append(self.post("/api/logout", {}, another_tab).status_code)
+                return profile
+            finally:
+                connections.close_all()
+
+        with oauth_server(userinfo=logout_before_response) as provider, self.settings(
+            SSO_PROVIDERS=[oauth_configuration(provider)],
+        ):
+            start = self.post("/api/account/external-identities/test-oauth/link",
+                              {"currentPassword": self.password})
+            another_tab.cookies = deepcopy(self.browser.cookies)
+            result = self.browser.get(self.approve(start))
+            self.assertEqual(logout_status, [200])
+            self.assertEqual(result.status_code, 302)
+            self.assertIn("ssoError=sso_state_invalid", result["Location"])
+            self.assertFalse(ExternalIdentity.objects.exists())
+            self.assertEqual(self.browser.get("/api/me").status_code, 401)
+            self.assertTrue(IdentityAuditEvent.objects.filter(
+                action="link", outcome="rejected", reason_code="sso_state_invalid",
+            ).exists())

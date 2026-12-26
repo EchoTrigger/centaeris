@@ -12,27 +12,16 @@ from django.utils import timezone
 from django.utils.crypto import constant_time_compare, salted_hmac
 
 from .identity import (
-    associate_identity, audit_identity, check_registration, register_provider, require_installation,
+    RevokedLogin, associate_identity, audit_identity, check_registration, register_provider,
+    require_installation, require_login_session,
 )
 from .identity_contract import SsoRejected
-from .models import ExternalIdentity, IdentityProviderRegistration, SsoAuthorizationAttempt
+from .models import IdentityProviderRegistration, SsoAuthorizationAttempt
 from .oauth_adapter import OAuthAdapter
-from .sso_config import validate_providers
+from .sso_config import provider_for
 
 
 AUTHORIZATION_LIFETIME = timedelta(minutes=10)
-
-
-def providers():
-    return validate_providers(getattr(settings, "SSO_PROVIDERS", ()),
-        allow_insecure_http=settings.DEBUG and getattr(settings, "SSO_ALLOW_INSECURE_HTTP", False))
-
-
-def provider_for(provider_id):
-    provider = next((p for p in providers() if p.provider_id == provider_id), None)
-    if provider is None:
-        raise SsoRejected("sso_provider_unavailable", 404)
-    return provider
 
 
 def safe_return_to(value):
@@ -130,11 +119,17 @@ def complete_authorization(request, provider_id):
             check_registration(IdentityProviderRegistration.objects.filter(pk=provider_id).first(), source)
             if attempt.provider_revision != source.revision or attempt.provider_fingerprint != source.fingerprint:
                 raise SsoRejected("sso_provider_changed", 403)
+            if attempt.purpose == "link":
+                require_login_session(request)
             principal = adapter.verify(request)
         finally:
             adapter.discard(request)
         associate_identity(request, principal, attempt, provider_for(provider_id).source)
         return return_response(attempt.return_to, **({"ssoNotice": "linked"} if attempt.purpose == "link" else {}))
+    except RevokedLogin as error:
+        # Save the logout after any failed association transaction has rolled back.
+        error.sign_out(request)
+        code = "sso_state_invalid"
     except SsoRejected as error:
         code = error.code
     except Exception:
@@ -145,21 +140,3 @@ def complete_authorization(request, provider_id):
     audit_identity(attempt.purpose if attempt else "callback", provider=source, attempt=attempt, reason=code)
     destination = attempt.return_to if attempt and attempt.purpose == "link" else "/login"
     return return_response(destination, ssoError=code)
-
-
-def external_session_valid(request):
-    identity_id = request.session.get("externalIdentityId")
-    if not identity_id:
-        return True
-    identity = ExternalIdentity.objects.filter(pk=identity_id, user_id=request.user.pk).first()
-    if identity:
-        try:
-            provider = provider_for(identity.provider_id).source
-            check_registration(IdentityProviderRegistration.objects.filter(pk=provider.provider_id).first(), provider)
-            if provider.fingerprint != identity.provider_fingerprint:
-                raise SsoRejected("sso_provider_changed", 403)
-            return True
-        except SsoRejected as error:
-            audit_identity("session", identity=identity, reason=error.code)
-    logout(request)
-    return False

@@ -3,10 +3,11 @@ import hashlib
 import json
 from urllib.parse import urlsplit
 
+from django.conf import settings
 from pydantic import BaseModel, ConfigDict, Field, SecretStr
 from pydantic.alias_generators import to_camel
 
-from .identity_contract import IdentitySource
+from .identity_contract import IdentitySource, SsoRejected
 
 
 class OAuthProvider(BaseModel):
@@ -77,3 +78,15 @@ def parse_providers(value, *, allow_insecure_http=False):
     except (ValueError, TypeError):
         raise RuntimeError("Invalid OAuth provider configuration") from None
     return validate_providers(values, allow_insecure_http=allow_insecure_http)
+
+
+def providers():
+    return validate_providers(getattr(settings, "SSO_PROVIDERS", ()),
+        allow_insecure_http=settings.DEBUG and getattr(settings, "SSO_ALLOW_INSECURE_HTTP", False))
+
+
+def provider_for(provider_id):
+    provider = next((p for p in providers() if p.provider_id == provider_id), None)
+    if provider is None:
+        raise SsoRejected("sso_provider_unavailable", 404)
+    return provider

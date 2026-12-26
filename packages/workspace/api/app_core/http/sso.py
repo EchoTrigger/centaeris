@@ -3,7 +3,8 @@ from pydantic import Field
 
 from app_core.identity import audit_identity, unlink_identity
 from app_core.identity_contract import SsoRejected
-from app_core.sso import begin_authorization, complete_authorization, providers
+from app_core.sso import begin_authorization, complete_authorization
+from app_core.sso_config import providers
 from .schema import ErrorResponse, StrictSchema
 from .security import require_public_csrf, session_auth
 
@@ -61,18 +62,20 @@ class UnlinkResponse(StrictSchema):
     signed_out: bool
 
 
-ERROR_RESPONSES = {400: ErrorResponse, 401: ErrorResponse, 403: ErrorResponse, 404: ErrorResponse,
-                   409: ErrorResponse, 429: ErrorResponse, 503: ErrorResponse}
+INSTALLATION_ERRORS = {403: ErrorResponse, 503: ErrorResponse}
+ERROR_RESPONSES = INSTALLATION_ERRORS | {
+    400: ErrorResponse, 401: ErrorResponse, 404: ErrorResponse, 409: ErrorResponse, 429: ErrorResponse,
+}
 
 
-@router.get("/sso/providers", auth=None, response={200: ProviderList})
+@router.get("/sso/providers", auth=None, response={200: ProviderList} | INSTALLATION_ERRORS)
 def list_sso_providers(request):
     return {"providers": [{"id": p.provider_id, "displayName": p.display_name} for p in providers()]}
 
 
 @router.get("/account/external-identities", auth=session_auth, response={
     200: AccountProviders, 400: ErrorResponse, 401: ErrorResponse,
-})
+} | INSTALLATION_ERRORS)
 def list_external_identities(request):
     identities = {item.provider_id: item for item in request.user.external_identities.all()}
     configured = {p.provider_id: p for p in providers()}
@@ -110,7 +113,7 @@ def start_sso_link(request, provider_id: str, payload: LinkRequest):
 @router.get(
     "/sso/{provider_id}/callback",
     auth=None,
-    response={302: None},
+    response={302: None} | INSTALLATION_ERRORS,
     openapi_extra={
         "responses": {302: {
             "headers": {"Location": {"schema": {"type": "string", "format": "uri"}}},
@@ -122,8 +125,8 @@ def sso_callback(request, provider_id: str):
 
 
 @router.post("/account/external-identities/{identity_id}/unlink", auth=session_auth, response={
-    200: UnlinkResponse, 400: ErrorResponse, 401: ErrorResponse, 403: ErrorResponse, 404: ErrorResponse, 409: ErrorResponse,
-})
+    200: UnlinkResponse, 400: ErrorResponse, 401: ErrorResponse, 404: ErrorResponse, 409: ErrorResponse,
+} | INSTALLATION_ERRORS)
 def unlink_external_identity(request, identity_id: str, payload: UnlinkRequest):
     try:
         return unlink_identity(request, identity_id, payload.current_password)

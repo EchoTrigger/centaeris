@@ -4,12 +4,16 @@ from django.conf import settings
 from django.contrib.auth import get_user_model, login, logout
 from django.core.management.base import CommandError
 from django.db import IntegrityError, transaction
+from django.db.models import Q
 from django.utils import timezone
 from django.utils.crypto import constant_time_compare
 
 from .identity_contract import IdentitySource, SsoRejected, VerifiedIdentity
 from .installation import installation_state
-from .models import ExternalIdentity, IdentityAuditEvent, IdentityProviderRegistration, IdentityProviderRevision
+from .models import (
+    BrowserLoginSession, ExternalIdentity, IdentityAuditEvent, IdentityProviderRegistration, IdentityProviderRevision,
+)
+from .sso_config import provider_for
 
 
 def require_installation():
@@ -61,10 +65,53 @@ def register_provider(provider: IdentitySource, *, using=None):
             audit_identity("provider_revision_observed", provider=provider, using=using)
 
 
-def link_identity(principal, attempt, provider_name):
+class RevokedLogin(Exception):
+    def __init__(self, identity=None, reason="sso_state_invalid"):
+        self.identity = identity
+        self.reason = reason
+
+    def sign_out(self, request):
+        audit_identity("session", identity=self.identity, actor_id=request.user.pk, reason=self.reason)
+        logout(request)
+
+
+def require_login_session(request, *, lock=False):
+    # At a write boundary the user is already locked, as in unlink_identity.
+    # Also serialize against logout while a provider exchange was in flight.
+    if lock and not BrowserLoginSession.objects.select_for_update().filter(
+        Q(expire_date__isnull=True) | Q(expire_date__gt=timezone.now()),
+        session_key=request.session.session_key,
+    ).exists():
+        raise RevokedLogin()
+    identity_id = request.session.get("externalIdentityId")
+    if not identity_id:
+        return
+    identity = ExternalIdentity.objects.filter(pk=identity_id, user_id=request.user.pk).first()
+    if identity is None:
+        raise RevokedLogin()
+    try:
+        provider = provider_for(identity.provider_id).source
+        check_registration(IdentityProviderRegistration.objects.filter(pk=provider.provider_id).first(), provider)
+        if provider.fingerprint != identity.provider_fingerprint:
+            raise SsoRejected("sso_provider_changed", 403)
+    except SsoRejected as error:
+        raise RevokedLogin(identity, error.code) from None
+
+
+def login_session_valid(request, *, lock=False):
+    try:
+        require_login_session(request, lock=lock)
+    except RevokedLogin as error:
+        error.sign_out(request)
+        return False
+    return True
+
+
+def link_identity(request, principal, attempt, provider_name):
     actor = get_user_model().objects.select_for_update().filter(pk=attempt.actor_id, is_active=True).first()
     if not actor or not constant_time_compare(actor.get_session_auth_hash(), attempt.actor_auth_hash):
         raise SsoRejected("sso_state_invalid")
+    require_login_session(request, lock=True)
     existing = ExternalIdentity.objects.filter(provider_id=principal.provider_id, subject=principal.subject).first()
     if existing:
         if existing.user_id != actor.pk or existing.provider_fingerprint != attempt.provider_fingerprint:
@@ -92,7 +139,7 @@ def associate_identity(request, principal: VerifiedIdentity, attempt, provider: 
     registration = IdentityProviderRegistration.objects.select_for_update().filter(pk=principal.provider_id).first()
     check_registration(registration, provider)
     if attempt.purpose == "link":
-        identity = link_identity(principal, attempt, provider.display_name)
+        identity = link_identity(request, principal, attempt, provider.display_name)
         audit_identity("link", identity=identity, attempt=attempt)
         return
     identity = ExternalIdentity.objects.select_for_update().select_related("user").filter(

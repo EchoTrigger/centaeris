@@ -34,7 +34,7 @@ def register_identity_sources(using, apps=None, **kwargs):
 
     from .identity import audit_identity, register_provider
     from .identity_contract import SsoRejected
-    from .sso import providers
+    from .sso_config import providers
 
     for provider in providers():
         try:

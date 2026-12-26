@@ -46,6 +46,10 @@ def log_in(request, payload: LoginRequest):
     )
     if user is None:
         return Status(401, {"error": "invalid_credentials"})
+    # Django retains session data when the same user signs in again.
+    # A password login must not inherit an external identity or its pending links.
+    if request.session.get("externalIdentityId"):
+        request.session.flush()
     login(request, user)
     return {"user": serialize_user(user)}
 
