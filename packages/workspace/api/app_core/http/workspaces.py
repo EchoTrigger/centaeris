@@ -1526,6 +1526,7 @@ def create_session_message(
     ):
         return Status(400, {"error": "invalid_attachment_refs"})
     try:
+        explicit_empty_sources = "source_ids" in payload.model_fields_set and not payload.source_ids
         digest = request_digest(payload, session_id=session_id, uploads=uploads)
         with transaction.atomic():
             membership = shared_submission_membership_for(request.user, workspace_id)
@@ -1536,8 +1537,10 @@ def create_session_message(
                 additional_scopes=(["sessions:create"] if session_id == "new" else [])
                     + (["attachments:write"] if uploads else []), lock=True, require_active=False)
             lock_operation_identity(request.user, workspace_id, "submitMessage", payload.operation_id)
-            receipt = replay_operation(request.user, workspace_id, "submitMessage", payload.operation_id, digest,
-                                       app_delegation=grant)
+            receipt = replay_operation(
+                request.user, workspace_id, "submitMessage", payload.operation_id, digest, app_delegation=grant,
+                explicit_empty_sources=explicit_empty_sources,
+            )
             if receipt is not None:
                 return Status(202, serialize_operation(receipt))
             if grant is not None:
@@ -1593,8 +1596,10 @@ def create_session_message(
                 additional_scopes=(["sessions:create"] if session_id == "new" else [])
                     + (["attachments:write"] if uploads else []), lock=True, require_active=False)
             lock_operation_identity(request.user, workspace_id, "submitMessage", payload.operation_id)
-            receipt = replay_operation(request.user, workspace_id, "submitMessage", payload.operation_id, digest,
-                                       app_delegation=grant)
+            receipt = replay_operation(
+                request.user, workspace_id, "submitMessage", payload.operation_id, digest, app_delegation=grant,
+                explicit_empty_sources=explicit_empty_sources,
+            )
             if receipt is not None:
                 raise AcceptedOperationReplay(receipt)
             if grant is not None:

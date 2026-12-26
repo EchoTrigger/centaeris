@@ -494,6 +494,8 @@ class WorkspaceChatSubmissionTests(PolicyFixture, TransactionTestCase):
         run = AgentRun.objects.get(pk=accepted.json()["agentRunId"])
         self.assertEqual(shared_source_ids_for_run(run), tuple(ids))
         self.assertEqual(self.submit("legacy").json(), accepted.json())
+        conflict = self.submit("legacy", sourceIds=[])
+        self.assertEqual((conflict.status_code, conflict.json()), (409, {"error": "operation_conflict"}))
         self.assertEqual(self.schedule.call_count, 1)
         release_simulated_run(self, run)
         url = f"{self.create_url}/{run.session_id}/messages"

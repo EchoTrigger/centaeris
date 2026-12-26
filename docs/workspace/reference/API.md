@@ -311,7 +311,9 @@ returns `404 source_not_found`.
 
 A fixed selection applies even when both fields are absent. Any explicit
 `sourceIds` array, including `[]`, returns `400 chat_policy_locked` under a
-lock. Losing access to any fixed Source blocks submission with
+lock. If omission selected fixed Sources, a retry with the same operation
+ID and an explicit empty list returns `409 operation_conflict`.
+Losing access to any fixed Source blocks submission with
 `400 chat_policy_unavailable`. Attachments remain available. App-delegated
 submissions cannot select shared Sources. For a nonempty fixed selection,
 delegated apps and API credentials receive `403 shared_source_scope_forbidden`.
