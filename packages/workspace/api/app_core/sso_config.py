@@ -6,9 +6,11 @@ from urllib.parse import urlsplit
 from pydantic import BaseModel, ConfigDict, Field, SecretStr
 from pydantic.alias_generators import to_camel
 
+from .identity_contract import IdentitySource
+
 
 class OAuthProvider(BaseModel):
-    model_config = ConfigDict(alias_generator=to_camel, extra="forbid", strict=True, validate_by_name=False)
+    model_config = ConfigDict(alias_generator=to_camel, extra="forbid", strict=True, frozen=True, validate_by_name=False)
     provider_id: str = Field(pattern=r"^[a-z][a-z0-9_-]{0,63}$")
     display_name: str = Field(min_length=1, max_length=160)
     client_id: str = Field(min_length=1)
@@ -22,10 +24,24 @@ class OAuthProvider(BaseModel):
     token_endpoint_auth_method: str = "client_secret_basic"
 
     @property
+    def source(self):
+        return IdentitySource(
+            provider_id=self.provider_id, display_name=self.display_name, protocol="oauth2",
+            owner="deployment", fingerprint=self.fingerprint, revision=self.revision,
+        )
+
+    @property
     def fingerprint(self):
         # Labels and secret rotation do not change the external identity namespace.
         registration = [self.client_id, self.authorize_url, self.token_url, self.userinfo_url, self.subject_field]
         return hashlib.sha256(json.dumps(registration, separators=(",", ":")).encode()).hexdigest()
+
+    @property
+    def revision(self):
+        # Include the provider ID so identical deployments have independent histories.
+        configuration = ["oauth2", self.provider_id, self.fingerprint, self.display_name,
+                         self.scope, self.display_name_field, self.token_endpoint_auth_method]
+        return hashlib.sha256(json.dumps(configuration, separators=(",", ":")).encode()).hexdigest()
 
 
 def validate_providers(values, *, allow_insecure_http=False):

@@ -51,6 +51,25 @@ test("provider login posts a local return target and follows the issued authoriz
   subject.unmount();
 });
 
+test("a changed identity namespace shows feedback before redirecting", async () => {
+  const redirects = [];
+  const subject = renderer(SsoLoginOptions, { redirect: url => redirects.push(url) }, environment({
+    request: async (_url, options) => {
+      if (!options?.method) return { providers: [provider] };
+      throw new ApiError("sso_provider_changed", 403);
+    },
+  }));
+  try {
+    await subject.settle();
+    await buttons(subject)[0].props.onClick();
+    await subject.settle();
+    assert.deepEqual(redirects, []);
+    const alerts = nodes(subject.tree, node => node.props.role === "alert");
+    assert.deepEqual(alerts.map(node => node.props.children), ["sso.providerChanged"]);
+    assert.equal(buttons(subject)[0].props.disabled, false);
+  } finally { subject.unmount(); }
+});
+
 test("binding verifies the current password before leaving the current page", async () => {
   const writes = [], redirects = [], pending = deferred();
   const env = environment({ request: async (url, options) => {

@@ -109,11 +109,32 @@ identities cannot create accounts. Workspace invitations and roles remain under
 existing membership management. Unlinking requires a usable local password and
 invalidates sessions using that identity; local sessions remain available.
 
-Treat `providerId` as a permanent identity namespace. Changing client ID, endpoint
-URLs or subject mapping invalidates existing associations and their external
-sessions; sign in locally, unlink, then link again. Display labels and secret
-rotation do not change the identity namespace. Back up the database before
-applying the additive external-identity migration.
+Each `providerId` permanently identifies one OAuth registration. Workspace
+registers configured providers during `migrate` and checks the registration
+before starting authorization. Removing a provider or unlinking its last
+account keeps the registration reserved. Secret rotation and display name
+changes preserve existing links and sessions.
+
+Changing `clientId`, any of the three endpoint URLs, or `subjectField` changes
+the identity namespace. Workspace rejects sign-in and linking with
+`sso_provider_changed` and invalidates external sessions for that provider
+on their next authenticated request. Restore the original settings to keep
+using the registration. To switch namespaces, choose a new `providerId`,
+register its callback URL, and ask users to link the new provider from
+their local accounts. Other providers and local sign-in remain available.
+
+Back up the database before upgrading. The upgrade checks the fingerprints
+in existing links and authorization attempts. If records for an ID disagree,
+review the original deployment configuration and resolve the conflicting
+records before retrying. The upgrade preserves accounts, memberships, links,
+and signed browser sessions. Restart any unfinished authorization attempts
+after the upgrade or a configuration revision change.
+
+A configuration revision identifies a provider's settings without its client
+secret. Reapplying the same settings reuses the revision. Audit records tie
+the start and outcome of each verified authorization attempt to a request ID
+and revision. They contain local identifiers and result codes. They omit
+authorization codes, tokens, passwords, external subjects, and profile data.
 
 The standalone `scripts/workspace/oauth_test_provider.py` supplies synthetic
 Alice/Bob identities for local acceptance. Its fixed credentials and account

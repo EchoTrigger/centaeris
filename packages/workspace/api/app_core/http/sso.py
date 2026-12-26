@@ -1,11 +1,9 @@
-from django.contrib.auth import get_user_model, logout
-from django.db import transaction
 from ninja import Router, Status
 from pydantic import Field
 
-from app_core.models import ExternalIdentity
-from app_core.sso import SsoRejected, begin_authorization, complete_authorization, providers
-from app_core.sso import provider_for
+from app_core.identity import audit_identity, unlink_identity
+from app_core.identity_contract import SsoRejected
+from app_core.sso import begin_authorization, complete_authorization, providers
 from .schema import ErrorResponse, StrictSchema
 from .security import require_public_csrf, session_auth
 
@@ -26,16 +24,55 @@ class UnlinkRequest(StrictSchema):
     current_password: str = Field(min_length=1, max_length=4096)
 
 
+class ProviderResponse(StrictSchema):
+    id: str
+    display_name: str
+
+
+class ProviderList(StrictSchema):
+    providers: list[ProviderResponse]
+
+
+class ExternalIdentityResponse(StrictSchema):
+    id: str
+    display_name: str
+    subject_hint: str
+    created_at: str
+    last_login_at: str | None
+    is_current_session: bool
+
+
+class AccountProvider(ProviderResponse):
+    enabled: bool
+    identity: ExternalIdentityResponse | None
+
+
+class AccountProviders(StrictSchema):
+    providers: list[AccountProvider]
+    can_verify_password: bool
+
+
+class AuthorizationResponse(StrictSchema):
+    authorization_url: str
+
+
+class UnlinkResponse(StrictSchema):
+    ok: bool
+    signed_out: bool
+
+
 ERROR_RESPONSES = {400: ErrorResponse, 401: ErrorResponse, 403: ErrorResponse, 404: ErrorResponse,
-                   409: ErrorResponse, 429: ErrorResponse}
+                   409: ErrorResponse, 429: ErrorResponse, 503: ErrorResponse}
 
 
-@router.get("/sso/providers", auth=None, response={200: dict})
+@router.get("/sso/providers", auth=None, response={200: ProviderList})
 def list_sso_providers(request):
     return {"providers": [{"id": p.provider_id, "displayName": p.display_name} for p in providers()]}
 
 
-@router.get("/account/external-identities", auth=session_auth, response={200: dict, 401: ErrorResponse})
+@router.get("/account/external-identities", auth=session_auth, response={
+    200: AccountProviders, 400: ErrorResponse, 401: ErrorResponse,
+})
 def list_external_identities(request):
     identities = {item.provider_id: item for item in request.user.external_identities.all()}
     configured = {p.provider_id: p for p in providers()}
@@ -53,18 +90,18 @@ def list_external_identities(request):
     return {"providers": result, "canVerifyPassword": request.user.has_usable_password()}
 
 
-@router.post("/sso/{provider_id}/login", auth=require_public_csrf, response={200: dict} | ERROR_RESPONSES)
+@router.post("/sso/{provider_id}/login", auth=require_public_csrf, response={200: AuthorizationResponse} | ERROR_RESPONSES)
 def start_sso_login(request, provider_id: str, payload: AuthorizationRequest):
     try:
-        return begin_authorization(request, provider_for(provider_id), purpose="login", return_to=payload.return_to)
+        return begin_authorization(request, provider_id, purpose="login", return_to=payload.return_to)
     except SsoRejected as error:
         return Status(error.status, {"error": error.code})
 
 
-@router.post("/account/external-identities/{provider_id}/link", auth=session_auth, response={200: dict} | ERROR_RESPONSES)
+@router.post("/account/external-identities/{provider_id}/link", auth=session_auth, response={200: AuthorizationResponse} | ERROR_RESPONSES)
 def start_sso_link(request, provider_id: str, payload: LinkRequest):
     try:
-        return begin_authorization(request, provider_for(provider_id), purpose="link",
+        return begin_authorization(request, provider_id, purpose="link",
             return_to=payload.return_to, current_password=payload.current_password)
     except SsoRejected as error:
         return Status(error.status, {"error": error.code})
@@ -84,19 +121,12 @@ def sso_callback(request, provider_id: str):
     return complete_authorization(request, provider_id)
 
 
-@router.post("/account/external-identities/{identity_id}/unlink", auth=session_auth, response={200: dict} | ERROR_RESPONSES)
-@transaction.atomic
+@router.post("/account/external-identities/{identity_id}/unlink", auth=session_auth, response={
+    200: UnlinkResponse, 400: ErrorResponse, 401: ErrorResponse, 403: ErrorResponse, 404: ErrorResponse, 409: ErrorResponse,
+})
 def unlink_external_identity(request, identity_id: str, payload: UnlinkRequest):
-    user = get_user_model().objects.select_for_update().get(pk=request.user.pk, is_active=True)
-    if not user.has_usable_password():
-        return Status(409, {"error": "sso_local_login_required"})
-    if not user.check_password(payload.current_password):
-        return Status(403, {"error": "account_current_password_invalid"})
-    identity = ExternalIdentity.objects.filter(pk=identity_id, user=user).first()
-    if not identity:
-        return Status(404, {"error": "sso_identity_not_found"})
-    signed_out = request.session.get("externalIdentityId") == identity.pk
-    identity.delete()
-    if signed_out:
-        logout(request)
-    return {"ok": True, "signedOut": signed_out}
+    try:
+        return unlink_identity(request, identity_id, payload.current_password)
+    except SsoRejected as error:
+        audit_identity("unlink", actor_id=request.user.pk, reason=error.code)
+        return Status(error.status, {"error": error.code})
