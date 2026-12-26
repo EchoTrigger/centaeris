@@ -537,9 +537,9 @@
 @media (pointer: coarse) {
   .shWorkspaceDialog form input, .shWorkspaceDialog form select, .shWorkspaceMemberRow > select { font-size: 16px; }
 }
-.shWorkspaceSettingsHeader.modelPermissionsHeader { flex-direction: row; flex-wrap: wrap; align-items: center; gap: 12px; }
-.modelPermissionsHeader > div { min-width: 0; overflow-wrap: anywhere; }
-.modelPermissionsHeader > .shPrimaryButton { flex: none; }
+.shWorkspaceSettingsHeader.modelPermissionsHeader { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 0 12px; overflow-wrap: anywhere; }
+.modelPermissionsHeader > div { grid-column: 1 / -1; }
+.modelPermissionsHeader > .shPrimaryButton { justify-content: center; text-align: center; }
 .modelPermissionsDialog form { margin-top: 12px; }
 .modelPermissionsDialog form :is(select, label) { min-width: 0; max-width: 100%; }
 .modelPermissionsDialog .modelAudience { min-inline-size: 0; margin: 0; border: 0; padding: 0; }

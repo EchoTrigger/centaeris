@@ -1,7 +1,7 @@
 import { t } from "../i18n";
 import { useTranslation } from "../i18n";
 import { useCallback, useEffect, useState } from "react";
-import { Plus, ShieldCheck, Trash2, UsersRound } from "lucide-react";
+import { Plus, Trash2, UsersRound } from "lucide-react";
 import { Link, Navigate, useNavigate, useRouteLoaderData } from "react-router";
 import { ApiError, apiJson, jsonOptions } from "../api";
 import { ConfirmDialog } from "../components/ConfirmDialog";
@@ -218,10 +218,11 @@ export default function WorkspaceGroupsRoute({ embedded = false, onModelsChanged
   const content = <>
     <div className={`shWorkspaceSettingsPage ${embedded ? "isEmbedded" : ""}`}>
       <header className="shWorkspaceSettingsHeader modelPermissionsHeader">
-        <div><span>{workspace.name}</span><h1>{t("settingsRoute.groups")}</h1></div>
+        <div><span>{workspace.name}</span></div>
+        <h1>{t("settingsRoute.groups")}</h1>
         <button type="button" className="shPrimaryButton" disabled={loading || Boolean(pageError)}
           onClick={() => { setNotice(null); setEditingPermissions(true); }}>
-          <ShieldCheck aria-hidden="true" />{t("workspaceGroupsRoute.modelPermissions")}
+          {t("workspaceGroupsRoute.modelPermissions")}
         </button>
       </header>
       <nav className="shWorkspaceSettingsTabs" aria-label={t("workspaceGroupsRoute.permissionSettings")}>
@@ -235,7 +236,7 @@ export default function WorkspaceGroupsRoute({ embedded = false, onModelsChanged
         <aside aria-label={t("workspaceGroupsRoute.groupList")}>
           <header><button type="button" aria-label={t("workspaceGroupsRoute.newGroup")} onClick={() => setCreating(true)}><Plus aria-hidden="true" /></button></header>
           {creating ? <form onSubmit={createGroup}><input autoFocus maxLength={160} required aria-label={t("workspaceGroupsRoute.newGroupName")} value={createName} onChange={(event) => setCreateName(event.target.value)} /><span><button type="button" onClick={() => { setCreating(false); setCreateName(""); }}>{t("agentRunRow.cancel")}</button><button type="submit" disabled={busyKeys.has("create") || !createName.trim()}>{t("libraryRoute.create")}</button></span></form> : null}
-          <nav>{groups.map((group) => <button className={group.id === selectedId ? "isActive" : ""} type="button" key={group.id} onClick={() => { setSelectedId(group.id); setRenaming(false); }}><span>{group.kind === "all_members" ? <ShieldCheck aria-hidden="true" /> : <UsersRound aria-hidden="true" />}{group.name}</span><small>{group.kind === "all_members" ? t("libraryRoute.system") : t("workspaceGroupsRoute.custom")}</small></button>)}</nav>
+          <nav>{groups.map((group) => <button className={group.id === selectedId ? "isActive" : ""} type="button" key={group.id} onClick={() => { setSelectedId(group.id); setRenaming(false); }}><span><UsersRound aria-hidden="true" />{group.name}</span><small>{group.kind === "all_members" ? t("libraryRoute.system") : t("workspaceGroupsRoute.custom")}</small></button>)}</nav>
         </aside>
 
         <section className="shWorkspaceGroupDetail">
