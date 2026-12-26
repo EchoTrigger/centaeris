@@ -8,6 +8,7 @@ from app_core.http.installation import router as installation_router
 from app_core.http.sso import router as sso_router
 from app_core.http.assistant_connectors import internal_router as internal_assistant_connectors_router
 from app_core.http.artifacts import router as artifacts_router
+from app_core.http.chat_policy import router as chat_policy_router
 from app_core.http.citations import router as citations_router
 from app_core.http.downloads import router as downloads_router
 from app_core.http.errors import install_error_handlers
@@ -51,6 +52,7 @@ api.add_router("/api", session_subagents_router)
 api.add_router("/api", workspace_profile_router)
 api.add_router("/api", environment_settings_router)
 api.add_router("/api", workspace_members_router)
+api.add_router("/api", chat_policy_router)
 api.add_router("/api", citations_router)
 api.add_router("/api", sources_router)
 api.add_router("/api", library_router)

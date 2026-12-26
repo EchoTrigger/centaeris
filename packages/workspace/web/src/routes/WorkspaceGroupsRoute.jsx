@@ -1,7 +1,9 @@
 import { t } from "../i18n";
 import { useTranslation } from "../i18n";
 import { useCallback, useEffect, useState } from "react";
-import { Plus, ShieldCheck, Trash2, UsersRound } from "lucide-react";
+import { Tabs } from "@centaeris/ui/primitives/tabs";
+import { GroupChatPolicy } from "../components/GroupChatPolicy";
+import { Plus, Trash2, UsersRound } from "lucide-react";
 import { Link, Navigate, useNavigate, useRouteLoaderData } from "react-router";
 import { ApiError, apiJson, jsonOptions } from "../api";
 import { ConfirmDialog } from "../components/ConfirmDialog";
@@ -48,6 +50,8 @@ export default function WorkspaceGroupsRoute({ embedded = false, onModelsChanged
   const [busyKeys, setBusyKeys] = useState(() => new Set());
   const [deleteTarget, setDeleteTarget] = useState(null);
   const [editingPermissions, setEditingPermissions] = useState(false);
+  const [policyDrafts, setPolicyDrafts] = useState({});
+  const [permissionRevision, setPermissionRevision] = useState(0);
 
   function setBusy(key, busy) {
     setBusyKeys((current) => {
@@ -218,10 +222,11 @@ export default function WorkspaceGroupsRoute({ embedded = false, onModelsChanged
   const content = <>
     <div className={`shWorkspaceSettingsPage ${embedded ? "isEmbedded" : ""}`}>
       <header className="shWorkspaceSettingsHeader modelPermissionsHeader">
-        <div><span>{workspace.name}</span><h1>{t("settingsRoute.groups")}</h1></div>
+        <div><span>{workspace.name}</span></div>
+        <h1>{t("settingsRoute.groups")}</h1>
         <button type="button" className="shPrimaryButton" disabled={loading || Boolean(pageError)}
           onClick={() => { setNotice(null); setEditingPermissions(true); }}>
-          <ShieldCheck aria-hidden="true" />{t("workspaceGroupsRoute.modelPermissions")}
+          {t("workspaceGroupsRoute.modelPermissions")}
         </button>
       </header>
       <nav className="shWorkspaceSettingsTabs" aria-label={t("workspaceGroupsRoute.permissionSettings")}>
@@ -235,7 +240,15 @@ export default function WorkspaceGroupsRoute({ embedded = false, onModelsChanged
         <aside aria-label={t("workspaceGroupsRoute.groupList")}>
           <header><button type="button" aria-label={t("workspaceGroupsRoute.newGroup")} onClick={() => setCreating(true)}><Plus aria-hidden="true" /></button></header>
           {creating ? <form onSubmit={createGroup}><input autoFocus maxLength={160} required aria-label={t("workspaceGroupsRoute.newGroupName")} value={createName} onChange={(event) => setCreateName(event.target.value)} /><span><button type="button" onClick={() => { setCreating(false); setCreateName(""); }}>{t("agentRunRow.cancel")}</button><button type="submit" disabled={busyKeys.has("create") || !createName.trim()}>{t("libraryRoute.create")}</button></span></form> : null}
-          <nav>{groups.map((group) => <button className={group.id === selectedId ? "isActive" : ""} type="button" key={group.id} onClick={() => { setSelectedId(group.id); setRenaming(false); }}><span>{group.kind === "all_members" ? <ShieldCheck aria-hidden="true" /> : <UsersRound aria-hidden="true" />}{group.name}</span><small>{group.kind === "all_members" ? t("libraryRoute.system") : t("workspaceGroupsRoute.custom")}</small></button>)}</nav>
+          <nav>
+            {groups.map((group) => (
+              <button key={group.id} type="button" aria-current={group.id === selectedId ? "true" : undefined}
+                onClick={() => { setSelectedId(group.id); setRenaming(false); }}>
+                <span><UsersRound aria-hidden="true" />{group.name}</span>
+                <small>{group.kind === "all_members" ? t("libraryRoute.system") : t("workspaceGroupsRoute.custom")}</small>
+              </button>
+            ))}
+          </nav>
         </aside>
 
         <section className="shWorkspaceGroupDetail">
@@ -244,13 +257,30 @@ export default function WorkspaceGroupsRoute({ embedded = false, onModelsChanged
               <div>{renaming ? <form onSubmit={renameGroup}><input autoFocus maxLength={160} required aria-label={t("workspaceGroupsRoute.groupName")} value={renameName} onChange={(event) => setRenameName(event.target.value)} /><button type="button" onClick={() => setRenaming(false)}>{t("agentRunRow.cancel")}</button><button type="submit" disabled={busyKeys.has(`rename:${selected.id}`) || !renameName.trim()}>{t("modelSettings.save")}</button></form> : <><h2>{selected.name}</h2><p>{selected.kind === "all_members" ? t("workspaceGroupsRoute.automaticallyIncludesAllCurrentlyActiveMembers") : t("workspaceGroupsRoute.valueMembers", { value1: groupMemberIds.size })}</p></>}</div>
               {selected.kind === "custom" && !renaming ? <span><button type="button" onClick={() => { setRenameName(selected.name); setRenaming(true); }}>{t("appRoute.rename")}</button><button className="isDanger" type="button" aria-label={t("workspaceGroupsRoute.deleteValue", { value1: selected.name })} onClick={() => setDeleteTarget(selected)}><Trash2 aria-hidden="true" />{t("appRoute.delete")}</button></span> : null}
             </header>
-            {rosterLoading ? <div className="shWorkspaceSettingsState">{t("workspaceGroupsRoute.loadingGroupMembers")}</div> : <div className="settingsPanel settingsListPanel shWorkspaceGroupMembers">
-              {members.map((member) => {
-                const checked = selected.kind === "all_members" || groupMemberIds.has(member.membershipId);
-                const rowBusy = busyKeys.has(`member:${member.membershipId}`);
-                return <label key={member.membershipId}><input type="checkbox" checked={checked} disabled={selected.kind === "all_members" || rowBusy} onChange={() => void toggleMember(member)} /><span className="shWorkspaceMemberAvatar" aria-hidden="true">{member.email.slice(0, 1).toUpperCase()}</span><span><strong>{member.email}</strong><small>{roleLabel(member.role)}</small></span></label>;
-              })}
-            </div>}
+            <Tabs.Root key={selected.id} defaultValue="members">
+              <Tabs.List className="groupSections" aria-label={selected.name}>
+                <Tabs.Tab value="members">{t("chatPolicy.members")}</Tabs.Tab>
+                <Tabs.Tab value="chat">{t("workspaceGroupsRoute.chatAccess")}</Tabs.Tab>
+              </Tabs.List>
+              <Tabs.Panel value="members">
+                {rosterLoading ? <div className="shWorkspaceSettingsState">{t("workspaceGroupsRoute.loadingGroupMembers")}</div> : <div className="settingsPanel settingsListPanel shWorkspaceGroupMembers">
+                  {members.map((member) => {
+                    const checked = selected.kind === "all_members" || groupMemberIds.has(member.membershipId);
+                    const rowBusy = busyKeys.has(`member:${member.membershipId}`);
+                    return <label key={member.membershipId}><input type="checkbox" checked={checked} disabled={selected.kind === "all_members" || rowBusy} onChange={() => void toggleMember(member)} /><span className="shWorkspaceMemberAvatar" aria-hidden="true">{member.email.slice(0, 1).toUpperCase()}</span><span><strong>{member.email}</strong><small>{roleLabel(member.role)}</small></span></label>;
+                  })}
+                </div>}
+              </Tabs.Panel>
+              <Tabs.Panel value="chat">
+                <GroupChatPolicy key={permissionRevision} workspaceId={workspace.id} group={selected} groups={groups}
+                  members={members.filter(member => selected.kind === "all_members" ||
+                    (!rosterLoading && groupMemberIds.has(member.membershipId)))}
+                  draft={policyDrafts[selected.id]}
+                  onDraft={draft => setPolicyDrafts(current => ({ ...current, [selected.id]: draft }))}
+                  onSaved={() => setNotice({ kind: "success", text: t("interface.saved") })}
+                  onLostAccess={lostAccess} />
+              </Tabs.Panel>
+            </Tabs.Root>
           </> : null}
         </section>
       </div> : null}
@@ -260,6 +290,7 @@ export default function WorkspaceGroupsRoute({ embedded = false, onModelsChanged
       onClose={() => setEditingPermissions(false)}
       onSaved={() => {
         setEditingPermissions(false);
+        setPermissionRevision(current => current + 1);
         setNotice({ kind: "success", text: t("interface.saved") });
         onModelsChanged?.();
       }} />}
