@@ -13,15 +13,11 @@ from app_core.credentials import (
 from app_core.decision_models import decision_routes, dispatch_authority, linked_credentials
 from app_core.material_contract import KnowledgeError
 from app_core.model_adapter.material_relevance import DispatchGrant, probe_inputs, score_passages
-from app_core.model_access_admin import (
-    AccessError, group_choices, ranking_audience, save_ranking_access, validate_audience,
-)
 from app_core.models import WorkspaceMaterialRanking
 from app_core.runtime_client import request_model_catalog
 from app_core.workspace_access import (
     WORKSPACE_ADMIN_ROLES, locked_workspace_membership_for, workspace_membership_for,
 )
-from .model_access_schema import AccessGroup, Audience
 from .response_schema import COMMON_ERROR_RESPONSES
 from .schema import OkResponse, StrictSchema
 from .security import session_auth
@@ -42,7 +38,6 @@ class DecisionModels(StrictSchema):
 
 
 class Ranking(StrictSchema):
-    audience: Audience
     enabled: bool
     revision: int
     provider_id: str | None
@@ -53,18 +48,11 @@ class Ranking(StrictSchema):
 
 
 class RankingEnvelope(StrictSchema):
-    groups: list[AccessGroup]
     bm25_enabled: bool
     ranking: Ranking
 
 
-class RankingAccessInput(StrictSchema):
-    revision: int = Field(ge=0)
-    audience: Audience
-
-
 class RankingInput(StrictSchema):
-    audience: Audience = Field(default=None)
     revision: int = Field(ge=0)
     enabled: bool
     provider_id: str | None = None
@@ -84,9 +72,8 @@ def _match(routes, provider_id, model):
     return next((route for route in routes if route.provider_id == provider_id and route.model == model), None)
 
 
-def _serialize(workspace_id, row, route=None):
-    return {"groups": group_choices(workspace_id), "bm25Enabled": settings.MATERIAL_BM25_ENABLED, "ranking": {
-        "audience": ranking_audience(row),
+def _serialize(row, route=None):
+    return {"bm25Enabled": settings.MATERIAL_BM25_ENABLED, "ranking": {
         "enabled": bool(row and row.enabled),
         "revision": row.revision if row else 0,
         "providerId": row.providerId or None if row else None,
@@ -123,7 +110,7 @@ def read_material_ranking(request, workspace_id: str):
         return Status(404, {"error": "workspace_not_found"})
     row = WorkspaceMaterialRanking.objects.filter(workspace_id=workspace_id).first()
     route = _match(_routes(), row.providerId, row.model) if row and row.providerId else None
-    return _serialize(workspace_id, row, route)
+    return _serialize(row, route)
 
 
 class RankingError(Exception):
@@ -149,18 +136,13 @@ def _resolve(request, workspace_id, payload):
     return route
 
 
-def _locked_ranking(request, workspace_id, revision):
+def _locked_config(request, workspace_id, payload, route):
     member = locked_workspace_membership_for(request.user, workspace_id, allowed_roles=WORKSPACE_ADMIN_ROLES)
     if member is None:
         raise RankingError(404, "workspace_not_found")
     row = WorkspaceMaterialRanking.objects.select_for_update().filter(workspace_id=workspace_id).first()
-    if revision != (row.revision if row else 0):
+    if payload.revision != (row.revision if row else 0):
         raise RankingError(409, "material_ranking_changed")
-    return row, member
-
-
-def _locked_config(request, workspace_id, payload, route):
-    row, member = _locked_ranking(request, workspace_id, payload.revision)
     if route is None:
         return row, None, member, None
     if payload.credential_provider_id is not None:
@@ -181,22 +163,6 @@ def _locked_config(request, workspace_id, payload, route):
     return row, row.encryptedSecret, member, None
 
 
-@router.patch("/workspaces/{workspace_id}/material-ranking",
-              response={200: RankingEnvelope} | COMMON_ERROR_RESPONSES)
-def update_material_ranking_access(request, workspace_id: str, payload: RankingAccessInput):
-    try:
-        with transaction.atomic():
-            row, _ = _locked_ranking(request, workspace_id, payload.revision)
-            if row is None:
-                row = WorkspaceMaterialRanking(workspace_id=workspace_id)
-            save_ranking_access(row, request.user, payload.audience)
-            return _serialize(workspace_id, row)
-    except AccessError as error:
-        return Status(error.status, {"error": error.code})
-    except RankingError as error:
-        return error.response
-
-
 @router.put("/workspaces/{workspace_id}/material-ranking",
             response={200: RankingEnvelope} | COMMON_ERROR_RESPONSES)
 def save_material_ranking(request, workspace_id: str, payload: RankingInput):
@@ -204,18 +170,21 @@ def save_material_ranking(request, workspace_id: str, payload: RankingInput):
         route = _resolve(request, workspace_id, payload)
         with transaction.atomic():
             row, encrypted, _, _ = _locked_config(request, workspace_id, payload, route)
-            if not row and not route and payload.audience is None:
-                return _serialize(workspace_id, None)
+            if not row and not route:
+                return _serialize(None)
             if row is None:
                 row = WorkspaceMaterialRanking(workspace_id=workspace_id)
+            else:
+                row.revision += 1
             row.enabled = payload.enabled
             if route:
+                row.providerId = route.provider_id
+                row.model = route.model
+                row.endpoint = route.endpoint
                 row.credentialProvider_id = payload.credential_provider_id
                 row.encryptedSecret = "" if payload.credential_provider_id else encrypted
-            save_ranking_access(row, request.user, payload.audience, route=route)
-            return _serialize(workspace_id, row, route)
-    except AccessError as error:
-        return Status(error.status, {"error": error.code})
+            row.save()
+            return _serialize(row, route)
     except RankingError as error:
         return error.response
 
@@ -235,11 +204,6 @@ def test_material_ranking(request, workspace_id: str, payload: RankingInput):
                     row.providerId, row.model, row.endpoint
                 ) != (route.provider_id, route.model, route.endpoint):
                     raise RankingError(400, "decision_model_invalid")
-                if payload.audience is not None:
-                    try:
-                        validate_audience(workspace_id, payload.audience)
-                    except AccessError as error:
-                        raise RankingError(error.status, error.code) from None
                 try:
                     return DispatchGrant(decrypt_credential_secret(encrypted), dispatch_authority(
                         workspace_id=workspace_id, membership_id=member.pk, revision=payload.revision,

@@ -21,20 +21,14 @@ function validAccess(access, groups) {
     && validAudience(access.chat, groups) && validAudience(access.title, groups);
 }
 
-function permissionTargets({ groups, models }, rankingConfig) {
+function permissionTargets({ groups, models }) {
   if (!validGroups(groups) || !Array.isArray(models)
     || !models.every(model => typeof model?.id === "string" && model.id && validAccess(model.access, groups))
     || new Set(models.map(model => model.id)).size !== models.length) throw new Error("model_access_invalid");
-  const { ranking, groups: rankingGroups } = rankingConfig;
-  if (!validGroups(rankingGroups) || !Number.isSafeInteger(ranking.revision) || ranking.revision < 0
-    || !validAudience(ranking.audience, rankingGroups)) throw new Error("model_access_invalid");
-  const targets = models.map(model => ({
-    id: model.id, path: "models/" + encodeURIComponent(model.id), groups, access: model.access,
-    label: [model.displayName || model.modelName, model.providerDisplayName].filter(Boolean).join(" · "),
+  return models.map(model => ({
+    id: model.id, groups, access: model.access,
+    label: [model.displayName || model.modelName || model.id, model.providerDisplayName].filter(Boolean).join(" · "),
   }));
-  targets.push({ path: "material-ranking", groups: rankingGroups,
-    access: { revision: ranking.revision, audience: ranking.audience } });
-  return targets;
 }
 
 function sameAudience(left, right) {
@@ -43,17 +37,13 @@ function sameAudience(left, right) {
 }
 
 function sameAccess(left, right) {
-  return left.audience ? sameAudience(left.audience, right.audience)
-    : sameAudience(left.chat, right.chat) && sameAudience(left.title, right.title);
+  return sameAudience(left.chat, right.chat) && sameAudience(left.title, right.title);
 }
 
 function savedAccess(result, target, draft) {
-  const saved = target.id ? result.model?.access : result.ranking;
-  if (saved?.revision !== draft.revision + 1) return false;
-  if (target.id) {
-    return result.model.id === target.id && validAccess(saved, target.groups) && sameAccess(draft, saved);
-  }
-  return validGroups(result.groups) && validAudience(saved.audience, result.groups) && sameAccess(draft, saved);
+  const saved = result.model?.access;
+  return result.model?.id === target.id && validAccess(saved, target.groups)
+    && saved.revision === draft.revision + 1 && sameAccess(draft, saved);
 }
 
 function ModelAudience({ label, groups, value, onChange, disabled }) {
@@ -93,7 +83,7 @@ export function ModelPermissionsDialog({ workspaceId, onLostAccess, onClose, onS
   const [error, setError] = useState("");
   const [saving, setSaving] = useState(false);
   const pending = useRef(null);
-  const target = targets?.find(item => item.path === selected) ?? targets?.[0];
+  const target = targets?.find(item => item.id === selected) ?? targets?.[0];
   const access = draft ?? target?.access;
   const changed = draft && !sameAccess(draft, target.access);
   const needsReload = error === "accessLoadFailed" || error === "accessChanged";
@@ -104,12 +94,9 @@ export function ModelPermissionsDialog({ workspaceId, onLostAccess, onClose, onS
     setTargets(null);
     setDraft(null);
     setError("");
-    const options = { signal: controller.signal };
     try {
-      const [models, ranking] = await Promise.all([
-        apiJson(base + "/models", options), apiJson(base + "/material-ranking", options),
-      ]);
-      if (!controller.signal.aborted) setTargets(permissionTargets(models, ranking));
+      const models = await apiJson(base + "/models", { signal: controller.signal });
+      if (!controller.signal.aborted) setTargets(permissionTargets(models));
     } catch (reason) {
       if (controller.signal.aborted) return;
       if (lostPermission(reason)) void onLostAccess();
@@ -132,8 +119,9 @@ export function ModelPermissionsDialog({ workspaceId, onLostAccess, onClose, onS
     setSaving(true);
     setError("");
     try {
-      const payload = target.id ? { access: draft } : draft;
-      const result = await apiJson(base + "/" + target.path, { ...jsonOptions("PATCH", payload), signal: controller.signal });
+      const result = await apiJson(base + "/models/" + encodeURIComponent(target.id), {
+        ...jsonOptions("PATCH", { access: draft }), signal: controller.signal,
+      });
       if (controller.signal.aborted) return;
       if (!savedAccess(result, target, draft)) setError("accessChanged");
       else onSaved();
@@ -156,19 +144,17 @@ export function ModelPermissionsDialog({ workspaceId, onLostAccess, onClose, onS
   return <WorkspaceDialog className="settingsEditDialog modelPermissionsDialog"
     title={t("workspaceGroupsRoute.modelPermissions")} busy={saving} onClose={onClose}
     error={error ? t("workspaceGroupsRoute." + error) : ""}>
-    {!target && !error && <p role="status">{t("agentChat.loading")}</p>}
+    {!target && !error && <p role="status">{targets === null ? t("agentChat.loading") : t("models.count", { count: 0 })}</p>}
     <form onSubmit={save}>
       {target && <>
         <label>{t("developer.model")}
-          <select value={target.path} disabled={saving || needsReload || Boolean(changed)}
+          <select value={target.id} disabled={saving || needsReload || Boolean(changed)}
             onChange={event => { setSelected(event.target.value); setDraft(null); setError(""); }}>
-            {targets.map(item => <option key={item.path} value={item.path}>{item.label || t("workspaceGroupsRoute.rankingAccess")}</option>)}
+            {targets.map(item => <option key={item.id} value={item.id}>{item.label}</option>)}
           </select>
         </label>
-        {target.id ? <>
-          {audience("chat", t("workspaceGroupsRoute.chatAccess"))}
-          {audience("title", t("workspaceGroupsRoute.titleAccess"))}
-        </> : audience("audience", t("workspaceGroupsRoute.rankingAccess"))}
+        {audience("chat", t("workspaceGroupsRoute.chatAccess"))}
+        {audience("title", t("workspaceGroupsRoute.titleAccess"))}
       </>}
       <footer>
         <button type="button" disabled={saving} onClick={onClose}>{t("agentRunRow.cancel")}</button>

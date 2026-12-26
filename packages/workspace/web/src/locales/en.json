@@ -612,7 +612,6 @@
   "workspaceGroupsRoute.modelPermissions": "Model permissions",
   "workspaceGroupsRoute.chatAccess": "Chat",
   "workspaceGroupsRoute.titleAccess": "Title generation",
-  "workspaceGroupsRoute.rankingAccess": "Material reranking",
   "workspaceGroupsRoute.allMembers": "All members",
   "workspaceGroupsRoute.namedGroup": "Group “{{name}}”",
   "workspaceGroupsRoute.noMembers": "No members have access.",

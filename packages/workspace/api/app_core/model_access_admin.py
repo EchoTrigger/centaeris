@@ -2,7 +2,7 @@
 
 from django.db.models import Q
 
-from .models import ModelAccessEvent, WorkspaceGroup, WorkspaceMaterialRanking, WorkspaceModelAccess
+from .models import ModelAccessEvent, WorkspaceGroup, WorkspaceModelAccess
 
 
 class AccessError(Exception):
@@ -34,12 +34,6 @@ def _audience(everyone, groups, workspace_id):
     )}
 
 
-def ranking_audience(row):
-    if row is None:
-        return {"allMembers": True, "groupIds": []}
-    return _audience(row.all_members, row.groups, row.workspace_id)
-
-
 def serialize_access(access):
     return {
         "revision": access.revision,
@@ -69,17 +63,10 @@ def locked_access(model):
 
 
 def _record(row, actor, action):
-    if isinstance(row, WorkspaceMaterialRanking):
-        kind = "materialRanking"
-        resource_id = row.workspace_id
-        audience = {"ranking": ranking_audience(row)}
-    else:
-        kind = "modelFamily"
-        resource_id = row.family_id
-        audience = serialize_access(row)
-        audience.pop("revision")
+    audience = serialize_access(row)
+    audience.pop("revision")
     ModelAccessEvent.objects.create(
-        workspace_id=row.workspace_id, resource_type=kind, resource_id=resource_id,
+        workspace_id=row.workspace_id, resource_type="modelFamily", resource_id=row.family_id,
         revision=row.revision, actor_id=str(actor.pk), action=action, audience=audience,
     )
 
@@ -104,23 +91,6 @@ def save_model_access(model, actor, value, *, initial=False):
     return serialize_access(access)
 
 
-def save_ranking_access(row, actor, value, *, route=None):
-    initial = row.pk is None
-    if not initial:
-        row.revision += 1
-    if value is not None:
-        validate_audience(row.workspace_id, value)
-        row.all_members = value.all_members
-    if route:
-        row.providerId = route.provider_id
-        row.model = route.model
-        row.endpoint = route.endpoint
-    row.save()
-    if value is not None:
-        row.groups.set(value.group_ids)
-    _record(row, actor, "created" if initial else "updated")
-
-
 def remove_group_access(group, actor):
     # The last selected custom group disappearing leaves an empty audience.
     affected = WorkspaceModelAccess.objects.filter(workspace_id=group.workspace_id).filter(
@@ -132,10 +102,3 @@ def remove_group_access(group, actor):
         access.revision += 1
         access.save(update_fields=["revision"])
         _record(access, actor, "groupRemoved")
-    for row in WorkspaceMaterialRanking.objects.select_for_update().filter(
-        workspace_id=group.workspace_id, groups=group,
-    ):
-        row.groups.remove(group)
-        row.revision += 1
-        row.save(update_fields=["revision", "updatedAt"])
-        _record(row, actor, "groupRemoved")

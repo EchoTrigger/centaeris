@@ -168,7 +168,7 @@ class MaterialRerankAuthorityTests(TestCase):
             (self.model, {"isCurrent": False}), (self.chat, {"enabled": False}),
             (self.access, {"chat_all_members": False}),
             (self.ranking, {"enabled": False}),
-            (self.ranking, {"all_members": False}), (self.ranking, {"revision": 2}),
+            (self.ranking, {"revision": 2}),
             (self.ranking, {"providerId": "other"}), (self.ranking, {"model": "other"}),
             (self.ranking, {"endpoint": "https://changed.invalid"}),
             (self.linked, {"enabled": False}), (self.linked, {"apiBase": "https://changed.invalid"}),
@@ -226,7 +226,18 @@ class MaterialRerankAuthorityTests(TestCase):
         self.assertIsNone(operation.credential_id)
         self.assertFalse(self.allowed())
 
-    def test_both_audiences_apply_to_accepted_child_after_parent_completion(self):
+    def test_workspace_reranking_is_independent_of_unrelated_groups(self):
+        self.start(self.agent_run)
+        group = WorkspaceGroup.objects.create(workspace=self.workspace, name="Project", createdBy=self.actor)
+        self.assertTrue(self.allowed())
+        group.members.add(self.member)
+        self.assertTrue(self.allowed())
+        group.members.remove(self.member)
+        self.assertTrue(self.allowed())
+        WorkspaceMaterialRanking.objects.filter(pk=self.ranking.pk).update(enabled=False)
+        self.assertFalse(self.allowed())
+
+    def test_chat_access_applies_to_accepted_child_after_parent_completion(self):
         self.start(self.agent_run)
         child = self.child("worker")
         SessionEvent.objects.create(
@@ -240,12 +251,10 @@ class MaterialRerankAuthorityTests(TestCase):
         self.assertFalse(self.allowed())
         self.permit.update(child)
         WorkspaceModelAccess.objects.filter(pk=self.access.pk).update(chat_all_members=False, title_all_members=False)
-        WorkspaceMaterialRanking.objects.filter(pk=self.ranking.pk).update(all_members=False)
+        self.assertFalse(self.allowed())
         group = WorkspaceGroup.objects.create(workspace=self.workspace, name="Authorized", createdBy=self.actor)
         group.members.add(self.member)
         self.access.chat_groups.add(group)
-        self.assertFalse(self.allowed())
-        self.ranking.groups.add(group)
         self.assertTrue(self.allowed())
         self.access.chat_groups.clear()
         self.assertFalse(self.allowed())

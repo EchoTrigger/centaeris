@@ -14,10 +14,8 @@ const goat = { providerId: "command-code-goat.default", model: "typesafe/jev-1.1
 const direct = { providerId: "typesafe.default", model: "jev-1.14.0", displayName: "Jev 1.14.0",
   providerName: "TypeSafe", credentialProviderId: null };
 const unconnected = { ...goat, providerId: "opencode-go.default", providerName: "OpenCode Go", credentialProviderId: null };
-const groups = [{ id: "editors", name: "Editors" }];
-const audience = { allMembers: false, groupIds: ["editors"] };
-const empty = { audience: { allMembers: true, groupIds: [] }, enabled: false, providerId: null, model: null, credentialProviderId: null, hasApiKey: false, revision: 0, displayName: null };
-const active = { audience, enabled: true, providerId: goat.providerId, model: goat.model, credentialProviderId: "linked", hasApiKey: false, revision: 7, displayName: goat.displayName };
+const empty = { enabled: false, providerId: null, model: null, credentialProviderId: null, hasApiKey: false, revision: 0, displayName: null };
+const active = { enabled: true, providerId: goat.providerId, model: goat.model, credentialProviderId: "linked", hasApiKey: false, revision: 7, displayName: goat.displayName };
 const workspace = { id: "workspace" };
 const base = "/api/workspaces/workspace";
 const button = (name: string | RegExp) => screen.getByRole("button", { name }) as HTMLButtonElement;
@@ -25,14 +23,14 @@ const field = (name: string) => screen.getByRole("combobox", { name }) as HTMLSe
 
 async function setup(ranking = { ...empty } as typeof empty | typeof active, language = "en") {
   await i18n.changeLanguage(language);
-  const getRanking = vi.fn().mockResolvedValue({ groups, ranking, bm25Enabled: true });
+  const getRanking = vi.fn().mockResolvedValue({ ranking, bm25Enabled: true });
   const testRoute = vi.fn().mockResolvedValue({ ok: true });
-  const save = vi.fn().mockResolvedValue({ groups, ranking: active, bm25Enabled: true });
+  const save = vi.fn().mockResolvedValue({ ranking: active, bm25Enabled: true });
   const loadModels = vi.fn().mockResolvedValue({ models: [direct, unconnected, goat] });
   vi.mocked(apiJson).mockImplementation(async (path, options = {}) => {
     if (path === base + "/model-defaults") return { defaults: { titleModelConfigRef: null, titleThinkingMode: "low" } };
     if (path === base + "/model-providers") return { providers: [] };
-    if (path === base + "/models") return { groups, models: [] };
+    if (path === base + "/models") return { groups: [], models: [] };
     if (path === base + "/model-provider-templates") return { templates: [] };
     if (path === base + "/decision-models") return loadModels();
     if (path === base + "/material-ranking/test" && options.method === "POST") return testRoute(JSON.parse(String(options.body)), options.signal);
@@ -84,7 +82,7 @@ test("open from the keyboard, use a linked key, test separately and save without
   await screen.findByText("Saved");
   expect(save).toHaveBeenCalledWith(payload);
   expect(button("Save").disabled).toBe(true);
-  getRanking.mockResolvedValue({ groups, ranking: active, bm25Enabled: true });
+  getRanking.mockResolvedValue({ ranking: active, bm25Enabled: true });
   await user.click(button("Back to models"));
   await screen.findByRole("button", { name: "Retrieval enhancement BM25 + Jev 1.14.0" });
   await waitFor(() => expect(document.activeElement).toBe(button(/Retrieval enhancement/)));

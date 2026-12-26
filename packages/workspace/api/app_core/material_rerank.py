@@ -14,7 +14,7 @@ from .delegated_execution import current_execution_lease
 from .material_context import indexed_text
 from .material_contract import KnowledgeError, sha256_bytes
 from .material_identity import canonical_json, representation_id, require_representation_input
-from .model_access import authorized_rankings, run_model_allowed
+from .model_access import run_model_allowed
 from .model_adapter.common import release_model_connection
 from .model_adapter.material_relevance import DispatchGrant, score_passages
 from .models import DerivedRepresentation, MaterialResultSnapshot, ProviderCredential, WorkspaceMaterialRanking
@@ -26,7 +26,9 @@ PAGE = 8
 
 
 def enabled(run):
-    return authorized_rankings(run).exists() and run_model_allowed(run)
+    return WorkspaceMaterialRanking.objects.filter(
+        workspace_id=run.workspace_id, enabled=True,
+    ).exists() and run_model_allowed(run)
 
 
 def _route(binding):
@@ -133,7 +135,6 @@ def _score(pool, query, refresh, digest, workspace_id):
                 or (execution is not None and observed != execution)
                 or _fingerprint(current[:POOL]) != digest
                 or not run_model_allowed(run)
-                or not authorized_rankings(run).filter(pk=binding.pk, revision=binding.revision).exists()
                 or not selected.exists()
                 or (credentials is not None and not credentials.exists())):
             raise KnowledgeError("material_search_refresh_required")

@@ -612,7 +612,6 @@
   "workspaceGroupsRoute.modelPermissions": "模型权限",
   "workspaceGroupsRoute.chatAccess": "对话",
   "workspaceGroupsRoute.titleAccess": "标题生成",
-  "workspaceGroupsRoute.rankingAccess": "资料重排",
   "workspaceGroupsRoute.allMembers": "全员",
   "workspaceGroupsRoute.namedGroup": "用户组「{{name}}」",
   "workspaceGroupsRoute.noMembers": "无人可用",

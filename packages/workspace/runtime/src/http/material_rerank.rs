@@ -1,4 +1,4 @@
-//! Authenticated, single-batch decision calls with a final audience check at dispatch.
+//! Authenticate each reranking batch and recheck dispatch authority.
 mod authority;
 use super::{
     authorize_internal_request, bounded_json_error_response, http_response, now_ms,

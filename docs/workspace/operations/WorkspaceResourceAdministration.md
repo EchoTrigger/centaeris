@@ -51,10 +51,10 @@ to limit access, or clear all checkboxes to disable that use. Save the
 selection. Removing a member from their last authorized group blocks
 their next request to that model.
 
-Set the audience for retrieval enhancement separately. Saving that audience
-keeps the current provider, credentials and enabled state. See the
-[model access API](../reference/API.md#workspace-model-access) for the
-audience and revision fields.
+To turn reranking on or off for the entire workspace, open **Models →
+Retrieval enhancement**. Each search can use only material the member
+can read. See the [model access API](../reference/API.md#workspace-model-access)
+for chat and title permissions.
 
 Changing a provider, protocol or service address keeps the existing
 permissions. New turns use the current configuration. A turn already

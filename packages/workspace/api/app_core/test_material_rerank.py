@@ -21,7 +21,7 @@ from .material_search_index import store_search_segments
 from .material_segments import build_search_segments
 from .models import (
     KnowledgeSegment, MaterialEvidenceReceipt, ModelConfig, ModelProvider, ProviderCredential,
-    SourceObject, Workspace, WorkspaceMaterialRanking,
+    SourceObject, Workspace, WorkspaceGroup, WorkspaceMaterialRanking, WorkspaceModelAccess,
 )
 
 
@@ -344,6 +344,24 @@ class MaterialRerankTests(TestCase):
         self.binding.save()
         self.assertEqual(len(self.search()["hits"]), 2)
         self.score.assert_called_once()
+
+    def test_workspace_ranking_still_requires_active_membership_and_chat_access(self):
+        fixture = self.fixture
+        group = WorkspaceGroup.objects.create(workspace=fixture.workspace, name="Team", createdBy=fixture.user)
+        self.assertTrue(material_rerank.enabled(fixture.run))
+        group.members.add(fixture.membership)
+        self.assertTrue(material_rerank.enabled(fixture.run))
+        group.members.remove(fixture.membership)
+        self.assertTrue(material_rerank.enabled(fixture.run))
+        policy = WorkspaceModelAccess.objects.get(workspace=fixture.workspace, family_id=fixture.model.familyId)
+        policy.chat_all_members = False
+        policy.save(update_fields=["chat_all_members"])
+        policy.chat_groups.add(group)
+        self.assertFalse(material_rerank.enabled(fixture.run))
+        group.members.add(fixture.membership)
+        self.assertTrue(material_rerank.enabled(fixture.run))
+        fixture.membership.delete()
+        self.assertFalse(material_rerank.enabled(fixture.run))
 
     def test_changed_ranking_during_reservation_blocks_secret_and_dispatch(self):
         self.index("one.txt", "ledger")
