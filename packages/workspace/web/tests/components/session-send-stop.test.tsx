@@ -666,6 +666,64 @@ test("queue sends one normal message after a successful predecessor and leaves t
   expect(callsFor("/cancel")).toHaveLength(0);
 });
 
+test.each([
+  { lockModel: true, lockSources: false, retry: false },
+  { lockModel: false, lockSources: true, retry: false },
+  { lockModel: true, lockSources: true, retry: true },
+])("queued turns follow refreshed locks without replacing editable choices ($lockModel, $lockSources, retry $retry)",
+  async ({ lockModel, lockSources, retry }) => {
+    const user = userEvent.setup();
+    const initial = fixture.request.getMockImplementation()!;
+    let changed = false;
+    fixture.request.mockImplementation(async (path, options) => {
+      if (path === preferencePath) {
+        const settings = fixedSelection(changed ? null : ["old"]);
+        settings.revision = 1;
+        settings.effective = { ...settings.effective, modelConfigRef: changed ? "managed" : "model",
+          thinkingMode: changed ? "low" : "high", allowModelSwitch: !changed || !lockModel,
+          allowSourceSwitch: !changed || !lockSources };
+        return settings;
+      }
+      if (path.startsWith("/api/models?")) return { models: [
+        { id: "model", providerId: "provider", modelName: "model", displayName: "Synthetic model", thinkingModes: ["high"] },
+        { id: "managed", providerId: "provider", modelName: "managed", displayName: "Managed", thinkingModes: ["low"] },
+      ] };
+      if (path.endsWith("/sources")) return { sources: ["old", "guide"].map(id => ({ id, name: id, status: "ready" })) };
+      if (path.endsWith("/messages")) {
+        if (retry && callsFor("/messages").length === 1) throw new ApiError("chat_policy_locked", 400);
+        return { ...receiptFor(options), agentRunId: "next-run", turnId: "next-turn" };
+      }
+      return initial(path, options);
+    });
+    fixture.activeRun = { agentRunId: "original-run", status: "running", streamCursor: "0" };
+    await mountConversation();
+    const draft = await queueDraft(user, "Follow up");
+    await user.type(draft, "Keep this draft");
+    changed = true;
+    if (!retry) await act(async () => { window.dispatchEvent(new Event("focus")); });
+    fixture.activeRun = null;
+    await sendCheckpoint("completed");
+    if (retry) {
+      const resume = await screen.findByRole("button", { name: "chatQueue.continue" });
+      expect(callsFor("/messages")).toHaveLength(1);
+      await user.click(resume);
+    }
+    await waitFor(() => expect(callsFor("/messages")).toHaveLength(retry ? 2 : 1));
+    const bodies = callsFor("/messages").map(([, options]) => JSON.parse(String(options?.body)));
+    const sent = bodies.at(-1);
+    expect(sent).toMatchObject({ operationId: bodies[0].operationId, text: "Follow up" });
+    if (lockModel) {
+      expect(sent).not.toHaveProperty("modelConfigRef");
+      expect(sent).not.toHaveProperty("thinkingMode");
+    } else expect(sent).toMatchObject({ modelConfigRef: "model", thinkingMode: "high" });
+    if (lockSources) {
+      expect(sent.useDefaultSources).toBe(true);
+      expect(sent).not.toHaveProperty("sourceIds");
+    } else expect(sent.sourceIds).toEqual(["old"]);
+    expect(screen.queryByRole("button", { name: "chatQueue.continue" })).toBeNull();
+    expect(draft.value).toBe("Keep this draft");
+  });
+
 test("copy and removal act only on the selected queued message", async () => {
   const user = userEvent.setup();
   fixture.activeRun = { agentRunId: "original-run", status: "running", streamCursor: "0" };

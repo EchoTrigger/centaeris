@@ -1065,7 +1065,7 @@ export function AppPageContent({ initialSession = null, dockContainer = null, do
       const messageData = await submissionControl.submit(hooks => operations.submit(`/api/workspaces/${workspace.id}/sessions/${targetSessionId}/messages`, {
           text,
           ...(targetSessionId === "new" && requestedProjectId ? { projectId: requestedProjectId } : {}),
-          ...(queued || chat.allowModelSwitch ? { modelConfigRef: queued?.modelId ?? modelId,
+          ...(chat.allowModelSwitch ? { modelConfigRef: queued?.modelId ?? modelId,
             ...(submissionThinkingMode ? { thinkingMode: submissionThinkingMode } : {}) } : {}),
           ...(uploadFiles.length ? {} : { attachmentRefs }),
           ...(!chat.allowSourceSwitch || (!queued && chat.useDefaultSources) ? { useDefaultSources: true }
