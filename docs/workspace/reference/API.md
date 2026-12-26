@@ -1332,8 +1332,8 @@ to the Issue and expand the corresponding execution's results after refresh.
 
 `GET /api/workspaces/{workspaceId}/models` lists models for resource
 administrators. The response includes the workspace's custom `groups` with
-`id` and `name`. Each model's `access` contains `chat`, `title`, `revision`
-and `requiresReview`. A member's chat picker only lists models they can use.
+`id` and `name`. Each model's `access` contains `chat`, `title` and
+`revision`. A member's chat picker only lists models they can use.
 Permission to configure a provider does not grant permission to use it.
 
 Each audience has two fields, `allMembers` and `groupIds`.
@@ -1356,12 +1356,12 @@ with the current `access.revision`. Reload on `409 model_access_changed`.
 An access-only update keeps the model ID. Omitting `access` on an ordinary
 edit preserves the existing selection.
 
-Changing the provider, API protocol or endpoint preserves the selection
-and sets `requiresReview`. The change cannot approve its own destination.
-Fetch the current model ID and access revision, check the audiences and
-save them in a separate request. Model tests return
-`409 model_access_review_required` while review is pending. Rotating a key
-or editing a display name alone does not trigger review.
+Changing a model's provider, protocol or endpoint preserves its audiences.
+Each new turn must reference a current model ID. Use the updated ID from
+the response or refresh the model list after a provider change. Accepted
+turns retain their original model ID and thinking mode. Before dispatch,
+the runtime checks that the model, credentials and permissions are still
+valid. Replaying a submission returns the original receipt if authorized.
 
 ## Workspace model defaults
 
@@ -1395,13 +1395,16 @@ owner or administrator session. Writes and connection tests also require CSRF.
 - `GET /material-ranking` returns `groups`, `bm25Enabled` and `ranking`. The initial
   selection has `enabled: false` and `revision: 0`. A saved selection includes
   the route, the linked credential reference or `hasApiKey`, and its revision.
-  The response also includes `ranking.audience` and `ranking.requiresReview`.
-  The API never returns key material.
+  The response includes `ranking.audience` and excludes key material.
+- `PATCH /material-ranking` takes the current `revision` and an `audience`
+  using the [model access](#workspace-model-access) fields. It changes who
+  can use reranking and returns the updated configuration. It preserves the
+  route, credentials and enabled state. The first permissions-only update
+  saves revision 1 with reranking disabled.
 - `PUT /material-ranking` accepts the current `revision`, `enabled` and an
-  optional `audience` using the [model access](#workspace-model-access)
-  fields. When the provider or endpoint changes, review the saved audience
-  and submit it again with the updated revision before resuming. To enable
-  reranking, include `providerId`, `model`, and either `credentialProviderId` or
+  optional `audience`. Omit the audience to keep the saved groups when
+  changing providers or endpoints. To enable reranking, include
+  `providerId`, `model`, and either `credentialProviderId` or
   `apiKey`. Omit both credentials to reuse the saved dedicated key for the same
   route. Disabling preserves the selection and credential. Reload after a
   `409 material_ranking_changed` response.
