@@ -193,13 +193,11 @@ def _classify_provider_error(error: Exception) -> ModelProviderError | None:
     retry_after = headers.get("retry-after") if headers is not None else None
     if isinstance(error, AuthenticationError):
         return ModelProviderError("provider_authentication_failed", getattr(error, "status_code", 401))
-    if isinstance(error, RateLimitError):
-        return ModelProviderError("provider_rate_limited", getattr(error, "status_code", 429), retry_after)
     if isinstance(error, (APITimeoutError, AnthropicAPITimeoutError)):
         return ModelProviderError("provider_timeout")
     if isinstance(error, (APIConnectionError, AnthropicAPIConnectionError)):
         return ModelProviderError("provider_unreachable")
-    status_code = getattr(error, "status_code", None)
+    status_code = getattr(error, "status_code", 429 if isinstance(error, RateLimitError) else None)
     body = getattr(error, "body", None)
     details = body.get("error", body) if isinstance(body, dict) else {}
     if isinstance(details, dict) and details.get("code") == "context_length_exceeded":
@@ -207,6 +205,18 @@ def _classify_provider_error(error: Exception) -> ModelProviderError | None:
     if status_code in {401, 403}:
         return ModelProviderError("provider_authentication_failed", status_code)
     if status_code == 429:
+        # The SDK uses the same HTTP status for transient throttling and exhausted quota.
+        if (body is not None and not isinstance(body, dict)) or not isinstance(details, dict):
+            return ModelProviderError("provider_request_rejected", status_code)
+        envelope = body or {}
+        limit_codes = (None, "rate_limit_error", "rate_limit_exceeded")
+        signals = (envelope.get("code"), details.get("code"), details.get("type"))
+        if "error" in envelope and envelope.get("type") not in (None, "error"):
+            signals += (envelope.get("type"),)
+        reports = (envelope.get("usage"), details.get("usage"))
+        if any(code not in limit_codes for code in signals) or any(raw not in (None, {}) for raw in reports):
+            usage = _failure_usage(reports[0]) or _failure_usage(reports[1])
+            return ModelProviderError("provider_request_rejected", status_code, usage=usage)
         return ModelProviderError("provider_rate_limited", status_code, retry_after)
     if status_code == 408:
         return ModelProviderError("provider_timeout", status_code, retry_after)
@@ -223,6 +233,22 @@ def _classify_provider_error(error: Exception) -> ModelProviderError | None:
             retry_after,
         )
     return None
+
+
+def _failure_usage(raw) -> dict | None:
+    """Pass through individual counts without filling gaps in a failed response."""
+    if not isinstance(raw, dict):
+        return None
+
+    def count(key):
+        value = raw.get(key)
+        return value if type(value) is int and 0 <= value < 2**63 else None
+
+    usage = {key: count(key) for key in (
+        "prompt_tokens", "completion_tokens", "total_tokens",
+        "prompt_cache_hit_tokens", "prompt_cache_miss_tokens",
+    )}
+    return usage if any(value is not None for value in usage.values()) else None
 
 
 def validated_usage(raw_usage) -> dict:

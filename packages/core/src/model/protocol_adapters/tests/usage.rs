@@ -25,32 +25,7 @@ async fn generate(
             .map(|frame| frame.to_string())
             .collect()],
     );
-    let mut request = match api {
-        WireApi::OpenAiChatCompletions => build_model_request("custom.openai_compatible"),
-        WireApi::OpenAiResponses => build_model_request("openai.default"),
-        WireApi::AnthropicMessages => build_anthropic_request(),
-        _ => unreachable!(),
-    };
-    // A zero request limit inherits the provider's default retry count.
-    let mut registry = anthropic_test_registry();
-    let mut provider = registry
-        .get(&request.session_config.provider_id)
-        .unwrap()
-        .clone();
-    provider.auth = AuthSpec::None;
-    provider.default_max_retries = Some(0);
-    registry.insert_user_defined(provider);
-    let client: Box<dyn ModelClient> = match api {
-        WireApi::OpenAiChatCompletions => {
-            Box::new(OpenAiCompatibleModelClient::new(registry, transport))
-        }
-        WireApi::OpenAiResponses => Box::new(OpenAiResponsesModelClient::new(registry, transport)),
-        WireApi::AnthropicMessages => {
-            Box::new(AnthropicMessagesModelClient::new(registry, transport))
-        }
-        _ => unreachable!(),
-    };
-    request.session_config.max_retries = 0;
+    let (client, request) = client_for_protocol(api, transport);
     if !streaming {
         return client.generate(&request).await;
     }

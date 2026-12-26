@@ -23,6 +23,7 @@ pub(super) fn parse_sse_json_frame(
     attempt: u32,
 ) -> Result<Value, ModelClientError> {
     serde_json::from_str(frame).map_err(|error| ModelClientError {
+        delivery: ModelDelivery::Unknown,
         request_timings: None,
         retry_after: None,
         kind: ModelClientErrorKind::InvalidResponse,
@@ -61,13 +62,17 @@ pub(super) fn prepared_prompt_max_output_tokens(
     Ok(Some(request.prepared_prompt.max_output_tokens))
 }
 
-/// Bind usage to the first response ID on this attempt. Some stream protocols
+pub(super) fn valid_response_id(id: &str) -> bool {
+    !id.is_empty() && id.trim() == id
+}
+
+/// Bind output and usage to the first response ID on this attempt. Some stream protocols
 /// send the ID only on the first frame.
 pub(super) fn matches_stream_id(current: &mut Option<String>, id: Option<&Value>) -> bool {
     let Some(id) = id else {
         return true;
     };
-    let Some(id) = id.as_str().filter(|id| !id.trim().is_empty()) else {
+    let Some(id) = id.as_str().filter(|id| valid_response_id(id)) else {
         return false;
     };
     match current {
@@ -117,16 +122,85 @@ pub(super) trait WireUsage: serde::de::DeserializeOwned + Default {
 
     fn from_error_body(body: &str) -> ProviderTokenUsageV1 {
         #[derive(Deserialize)]
-        struct Envelope<T> {
-            usage: Option<T>,
+        struct Envelope {
+            usage: Option<Value>,
         }
-
-        serde_json::from_str::<Envelope<Self>>(body)
+        let Some(usage) = serde_json::from_str::<Envelope>(body)
             .ok()
-            .and_then(|envelope| envelope.usage)
+            .and_then(|body| body.usage)
+        else {
+            return ProviderTokenUsageV1::default();
+        };
+        if let Ok(parsed) = Self::deserialize(&usage) {
+            return parsed.snapshot();
+        }
+        // An invalid count must not discard independent counters on an error receipt.
+        let mut recovered = usage.clone();
+        let Some(fields) = recovered.as_object_mut() else {
+            return ProviderTokenUsageV1::default();
+        };
+        fields.retain(|name, value| {
+            if name.ends_with("_tokens_details") {
+                if let Some(details) = value.as_object_mut() {
+                    details.retain(|_, count| count.is_i64());
+                    return true;
+                }
+                return false;
+            }
+            value.is_i64()
+        });
+        Self::deserialize(recovered)
             .unwrap_or_default()
-            .snapshot()
+            .recovered_snapshot(&usage)
     }
+
+    fn recovered_snapshot(&self, _raw: &Value) -> ProviderTokenUsageV1 {
+        self.snapshot()
+    }
+}
+
+/// A quota or unrecognised rejection is not evidence of a temporary rate limit.
+/// Explicit usage fields prevent a replay even when their counts cannot be decoded.
+pub(super) fn is_unmetered_rate_limit(status: u16, body: &str) -> bool {
+    if status != 429 {
+        return false;
+    }
+    if body.trim().is_empty() {
+        return true;
+    }
+    #[derive(Deserialize)]
+    struct Rejection {
+        code: Option<String>,
+        #[serde(rename = "type")]
+        kind: Option<String>,
+        usage: Option<Value>,
+    }
+    #[derive(Deserialize)]
+    struct Envelope {
+        error: Option<Rejection>,
+        code: Option<String>,
+        #[serde(rename = "type")]
+        kind: Option<String>,
+        usage: Option<Value>,
+    }
+    let Ok(envelope) = serde_json::from_str::<Envelope>(body) else {
+        return false;
+    };
+    let unmetered = |usage: Option<Value>| {
+        usage.is_none_or(|usage| usage.as_object().is_some_and(|fields| fields.is_empty()))
+    };
+    let limited = |code: Option<String>| {
+        matches!(
+            code.as_deref(),
+            None | Some("rate_limit_exceeded" | "rate_limit_error")
+        )
+    };
+    unmetered(envelope.usage)
+        && limited(envelope.code)
+        && (envelope.kind.as_deref() == Some("error") || limited(envelope.kind))
+        && envelope.error.is_none_or(|error| {
+            unmetered(error.usage) && limited(error.code) && limited(error.kind)
+        })
 }
 
 pub(super) fn token_count(value: Option<i64>) -> Option<u64> {

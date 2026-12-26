@@ -147,8 +147,6 @@ impl TypedModelRequest {
             headers,
             timeout_ms: 180_000,
             sse_idle_timeout_ms: 180_000,
-            max_retries: 0,
-            retry_backoff_ms: 0,
             body_json: serde_json::to_string(self)
                 .map_err(|e| invalid(e.to_string()))?
                 .into(),
@@ -222,7 +220,6 @@ mod tests {
         let wire = request
             .http_request("http://127.0.0.1/evaluate", "secret", "attempt-1")
             .unwrap();
-        assert_eq!(wire.max_retries, 0);
         assert_eq!(
             serde_json::from_str::<Value>(&wire.body_json).unwrap(),
             serde_json::to_value(&request).unwrap()

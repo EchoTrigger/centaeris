@@ -112,8 +112,6 @@ impl<T: JsonHttpTransport> OpenAiResponsesModelClient<T> {
             headers,
             timeout_ms: resolved.effective_timeout_ms,
             sse_idle_timeout_ms: DEFAULT_MODEL_SSE_IDLE_TIMEOUT_MS,
-            max_retries: resolved.effective_max_retries,
-            retry_backoff_ms: resolved.effective_retry_backoff_ms,
             body_json: body_json.into(),
         })
     }
@@ -149,7 +147,11 @@ impl<T: JsonHttpTransport> OpenAiResponsesModelClient<T> {
         } else {
             parsed.status.as_deref()
         };
-        let usage = parsed.usage.unwrap_or_default().snapshot();
+        let usage = parsed
+            .usage
+            .as_ref()
+            .map(WireUsage::snapshot)
+            .unwrap_or_default();
         let attach_usage = |error: ModelClientError| error.with_usage(usage.clone());
         if let Err(error) = reject_openai_responses_finish_reason(finish_reason) {
             return Err(attach_usage(
@@ -171,10 +173,8 @@ impl<T: JsonHttpTransport> OpenAiResponsesModelClient<T> {
                 },
             ));
         }
-        let provider_request_id = parsed
-            .id
-            .clone()
-            .or_else(|| response.headers.get("x-request-id").cloned());
+        parsed.validate_completion().map_err(attach_usage)?;
+        let provider_request_id = parsed.id;
         let tool_calls =
             extract_openai_responses_tool_calls(parsed.output.as_deref()).map_err(attach_usage)?;
         validate_provider_tool_call_arguments("openai-responses", &tool_calls)
@@ -184,15 +184,7 @@ impl<T: JsonHttpTransport> OpenAiResponsesModelClient<T> {
         let content =
             extract_openai_responses_text(parsed.output_text.clone(), parsed.output.as_deref());
         if content.trim().is_empty() && tool_calls.is_empty() {
-            return Err(attach_usage(
-                if parsed.status.as_deref() == Some("completed") {
-                    ModelClientError::empty_final_response()
-                } else {
-                    ModelClientError::invalid_response(
-                        "openai-responses response did not contain a completed answer",
-                    )
-                },
-            ));
+            return Err(attach_usage(ModelClientError::empty_final_response()));
         }
         Ok(ModelClientResponse {
             request_timings: None,
@@ -220,7 +212,7 @@ impl<T: JsonHttpTransport> ModelClient for OpenAiResponsesModelClient<T> {
             let http_request = self
                 .build_http_request(request, false)
                 .map_err(|error| preparation_failure(error, request_started))?;
-            execute_json_model_response_with_retries(
+            execute_json_model_response_once(
                 &self.transport,
                 &http_request,
                 request_started,
@@ -241,48 +233,19 @@ impl<T: JsonHttpTransport> ModelClient for OpenAiResponsesModelClient<T> {
                 .build_http_request(request, true)
                 .map_err(|error| preparation_failure(error, request_started))?;
             let mut stream_state = OpenAiResponsesStreamState::default();
-            let mut pending_completion_events = Vec::<ModelClientStreamEvent>::new();
-            let mut attempt_has_visible_content = false;
             let mut emitted_reasoning = String::new();
-            let attempted = execute_sse_with_retries(
+            let attempted = execute_sse_once(
                 &self.transport,
                 &http_request,
                 request_started,
-                &mut |event| {
-                    let chunk = match event {
-                        SseAttemptEvent::Start { attempt } => {
-                            stream_state = OpenAiResponsesStreamState::default();
-                            pending_completion_events.clear();
-                            let had_reasoning = !emitted_reasoning.is_empty();
-                            emitted_reasoning.clear();
-                            if attempt > 0 {
-                                if had_reasoning {
-                                    sink(ModelClientStreamEvent::Reasoning {
-                                        text: String::new(),
-                                    });
-                                }
-                                if attempt_has_visible_content {
-                                    sink(ModelClientStreamEvent::ReplaceContent {
-                                        content: String::new(),
-                                    });
-                                }
-                                sink(ModelClientStreamEvent::Status {
-                                    message: None,
-                                    process_state: RuntimeProcessState::Retrying,
-                                });
-                            }
-                            attempt_has_visible_content = false;
-                            return SseAttemptProgress::default();
-                        }
-                        SseAttemptEvent::Data { attempt, frame } => (attempt, frame),
-                    };
-                    let (attempt, chunk) = chunk;
+                &mut |chunk| {
                     let mut progress = SseAttemptProgress::default();
-                    let updates = match stream_state.consume_chunk(chunk.as_str(), attempt, sink) {
+                    let updates = match stream_state.consume_chunk(chunk.as_str(), 1, sink) {
                         Ok(updates) => updates,
                         Err(error) => {
                             return SseAttemptProgress {
                                 terminal: true,
+                                stop_after_frame: true,
                                 terminal_error: Some(error),
                                 ..Default::default()
                             };
@@ -296,7 +259,6 @@ impl<T: JsonHttpTransport> ModelClient for OpenAiResponsesModelClient<T> {
                     for update in updates {
                         match update {
                             OpenAiResponsesStreamUpdate::Token { content } => {
-                                attempt_has_visible_content = true;
                                 sink(ModelClientStreamEvent::Token { content });
                             }
                             OpenAiResponsesStreamUpdate::Status {
@@ -313,37 +275,11 @@ impl<T: JsonHttpTransport> ModelClient for OpenAiResponsesModelClient<T> {
                             OpenAiResponsesStreamUpdate::ToolCallPreparing { name } => {
                                 sink(ModelClientStreamEvent::ToolCallPreparing { name });
                             }
-                            OpenAiResponsesStreamUpdate::ToolCallReady {
-                                call_id,
-                                provider_item_id,
-                                name,
-                                args_json,
-                                args_preview,
-                            } => pending_completion_events.push(
-                                ModelClientStreamEvent::ToolCallReady {
-                                    call_id,
-                                    provider_item_id,
-                                    name,
-                                    args_json,
-                                    args_preview,
-                                },
-                            ),
-                            OpenAiResponsesStreamUpdate::Done {
-                                finish_reason,
-                                authoritative_completion,
-                            } => {
+                            OpenAiResponsesStreamUpdate::Done { finish_reason } => {
                                 progress.terminal = true;
                                 progress.terminal_error =
                                     stream_state.terminal_error(finish_reason.as_deref());
-                                progress.await_terminal_usage = finish_reason.as_deref()
-                                    == Some("completed")
-                                    && stream_state.completed_response.is_none();
-                                progress.stop_after_frame = authoritative_completion
-                                    || finish_reason.as_deref() == Some("max_output_tokens");
-                                if progress.terminal_error.is_none() {
-                                    pending_completion_events
-                                        .push(ModelClientStreamEvent::Done { finish_reason });
-                                }
+                                progress.stop_after_frame = true;
                             }
                         }
                     }
@@ -351,9 +287,7 @@ impl<T: JsonHttpTransport> ModelClient for OpenAiResponsesModelClient<T> {
                 },
             )
             .await
-            .map_err(|error| {
-                map_attempted_transport_error(error).with_usage(stream_state.usage.snapshot())
-            })?;
+            .map_err(|error| error.with_usage(stream_state.usage.snapshot()))?;
             let response = attempted.response;
             if response.status_code >= 400 {
                 return Err(map_openai_responses_http_error(
@@ -361,10 +295,20 @@ impl<T: JsonHttpTransport> ModelClient for OpenAiResponsesModelClient<T> {
                     response.body_json.as_str(),
                 )
                 .with_usage(stream_state.usage.snapshot())
+                .with_http_response(response.status_code, &response.headers)
                 .with_provider_attempts(attempted.attempts)
                 .with_request_timings(attempted.request_timings));
             }
-            let parsed = stream_state.into_response();
+            let item_ids = std::mem::take(&mut stream_state.item_ids);
+            let parsed = stream_state.completed_response.ok_or_else(|| {
+                ModelClientError::invalid_response(
+                    "openai-responses stream is missing a terminal result",
+                )
+                .with_provider_attempts(attempted.attempts)
+                .with_usage(stream_state.usage.snapshot())
+                .with_request_timings(attempted.request_timings.clone())
+            })?;
+            let finish_reason = parsed.status.clone();
             let mut parsed_response = self
                 .parse_http_response(JsonHttpResponse {
                     timings: response.timings,
@@ -388,9 +332,7 @@ impl<T: JsonHttpTransport> ModelClient for OpenAiResponsesModelClient<T> {
             let mut timings = attempted.request_timings;
             timings.total_ms = request_started.elapsed().as_millis() as u64;
             parsed_response.request_timings = Some(timings);
-            for event in pending_completion_events {
-                sink(event);
-            }
+            emit_stream_completion(sink, &parsed_response, item_ids, finish_reason);
             Ok(parsed_response)
         })
     }
@@ -516,6 +458,7 @@ pub(super) struct OpenAiResponsesReasoning {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(super) struct OpenAiResponsesResponse {
+    error: Option<Value>,
     id: Option<String>,
     status: Option<String>,
     incomplete_details: Option<OpenAiResponsesIncompleteDetails>,
@@ -525,20 +468,59 @@ pub(super) struct OpenAiResponsesResponse {
 }
 
 impl OpenAiResponsesResponse {
-    fn is_authoritative_completion(&self, expected_id: Option<&str>) -> bool {
-        self.status.as_deref() == Some("completed")
-            && self.id.as_deref().is_some_and(|id| {
-                !id.trim().is_empty() && expected_id.is_none_or(|expected| id == expected)
-            })
-            && self.incomplete_details.is_none()
-            && match self.output.as_deref() {
-                Some(output) => output.iter().all(|item| {
-                    item.get("type")
-                        .and_then(Value::as_str)
-                        .is_some_and(|item_type| !item_type.trim().is_empty())
-                }),
-                None => self.output_text.is_some(),
+    fn validate_completion(&self) -> Result<(), ModelClientError> {
+        let invalid = || {
+            ModelClientError::invalid_response(
+                "openai-responses response contained an invalid terminal result",
+            )
+        };
+        if self.status.as_deref() != Some("completed")
+            || !self.id.as_deref().is_some_and(valid_response_id)
+            || self.error.is_some()
+            || self.incomplete_details.is_some()
+            || (self.output.is_none() && self.output_text.is_none())
+        {
+            return Err(invalid());
+        }
+        let mut item_ids = std::collections::HashSet::new();
+        for item in self.output.as_deref().unwrap_or_default() {
+            let kind = item
+                .get("type")
+                .and_then(Value::as_str)
+                .filter(|kind| !kind.trim().is_empty())
+                .ok_or_else(invalid)?;
+            if let Some(id) = item.get("id") {
+                let id = id
+                    .as_str()
+                    .filter(|id| valid_response_id(id))
+                    .ok_or_else(invalid)?;
+                if !item_ids.insert(id) {
+                    return Err(invalid());
+                }
             }
+            if item
+                .get("status")
+                .is_some_and(|status| status != "completed")
+                || item.get("error").is_some_and(|error| !error.is_null())
+            {
+                return Err(invalid());
+            }
+            if kind == "message" {
+                let parts = item
+                    .get("content")
+                    .and_then(Value::as_array)
+                    .ok_or_else(invalid)?;
+                for part in parts {
+                    match part.get("type").and_then(Value::as_str) {
+                        Some("output_text" | "text")
+                            if part.get("text").is_some_and(Value::is_string) => {}
+                        Some("refusal") if part.get("refusal").is_some_and(Value::is_string) => {}
+                        _ => return Err(invalid()),
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -592,10 +574,11 @@ pub(super) enum OpenAiResponsesToolChoice {
 
 #[derive(Debug, Default)]
 pub(super) struct OpenAiResponsesStreamState {
+    item_ids: HashMap<String, String>,
     reasoning_parts: std::collections::BTreeMap<(u64, u64), String>,
     completed_response: Option<OpenAiResponsesResponse>,
     accumulated_output_text: String,
-    tool_calls: Vec<ToolCallEnvelope>,
+    created: bool,
     usage: OpenAiResponsesUsage,
     provider_request_id: Option<String>,
     function_calls_by_item: HashMap<String, OpenAiResponsesStreamFunctionCallState>,
@@ -606,7 +589,7 @@ pub(super) struct OpenAiResponsesStreamFunctionCallState {
     call_id: Option<String>,
     name: Option<String>,
     arguments: String,
-    preparing_emitted: bool,
+    done: bool,
 }
 
 pub(super) enum OpenAiResponsesStreamUpdate {
@@ -624,16 +607,8 @@ pub(super) enum OpenAiResponsesStreamUpdate {
     ToolCallPreparing {
         name: String,
     },
-    ToolCallReady {
-        call_id: String,
-        provider_item_id: Option<String>,
-        name: String,
-        args_json: String,
-        args_preview: String,
-    },
     Done {
         finish_reason: Option<String>,
-        authoritative_completion: bool,
     },
 }
 
@@ -794,13 +769,6 @@ impl OpenAiResponsesStreamState {
                     call.arguments.as_str(),
                 )
             })
-            .chain(self.tool_calls.iter().map(|call| {
-                truncated_tool_call(
-                    Some(call.id.as_str()),
-                    Some(call.name.as_str()),
-                    call.args_json.as_str(),
-                )
-            }))
             .collect()
     }
 
@@ -815,6 +783,11 @@ impl OpenAiResponsesStreamState {
             .get("type")
             .and_then(Value::as_str)
             .unwrap_or_default();
+        if self.completed_response.is_some() || (event_type == "response.created" && self.created) {
+            return Err(ModelClientError::invalid_response(
+                "openai-responses stream contained a duplicate response",
+            ));
+        }
         let source = match event_type {
             "response.created"
             | "response.in_progress"
@@ -824,10 +797,23 @@ impl OpenAiResponsesStreamState {
             "error" => Some(parsed.get("response").unwrap_or(&parsed)),
             _ => None,
         };
+        let response_id = parsed.get("response_id");
+        let nested_id = source.and_then(|source| source.get("id"));
+        if !matches_stream_id(&mut self.provider_request_id, response_id)
+            || !matches_stream_id(&mut self.provider_request_id, nested_id)
+        {
+            if event_type == "response.in_progress" {
+                return Ok(vec![]);
+            }
+            return Err(ModelClientError::invalid_response(
+                "openai-responses response ID changed",
+            ));
+        }
         if let Some(source) = source {
-            let id = source.get("id").or_else(|| parsed.get("response_id"));
-            if (id.is_some() || self.provider_request_id.is_none())
-                && matches_stream_id(&mut self.provider_request_id, id)
+            if matches!(event_type, "response.failed" | "error")
+                || nested_id.is_some()
+                || response_id.is_some()
+                || self.provider_request_id.is_none()
             {
                 let frame = if matches!(event_type, "response.completed" | "response.incomplete") {
                     UsageFrame::Snapshot
@@ -878,6 +864,7 @@ impl OpenAiResponsesStreamState {
                 }]
             }
             "response.created" => {
+                self.created = true;
                 vec![OpenAiResponsesStreamUpdate::Status {
                     message: None,
                     process_state: RuntimeProcessState::Thinking,
@@ -898,208 +885,116 @@ impl OpenAiResponsesStreamState {
                     }]
                 }
             }
-            "response.output_item.added" => {
-                if let Some(item) = parsed.get("item").and_then(Value::as_object) {
-                    if item.get("type").and_then(Value::as_str) == Some("function_call") {
-                        let item_id = item
-                            .get("id")
-                            .and_then(Value::as_str)
-                            .map(ToString::to_string)
-                            .unwrap_or_else(|| {
-                                item.get("call_id")
-                                    .and_then(Value::as_str)
-                                    .map(ToString::to_string)
-                                    .unwrap_or_else(|| {
-                                        format!(
-                                            "missing-item-id:{}",
-                                            self.function_calls_by_item.len() + 1
-                                        )
-                                    })
-                            });
-                        let entry = self
-                            .function_calls_by_item
-                            .entry(item_id.clone())
-                            .or_default();
-                        entry.call_id = item
-                            .get("call_id")
-                            .and_then(Value::as_str)
-                            .map(ToString::to_string)
-                            .or_else(|| entry.call_id.clone());
-                        entry.name = item
-                            .get("name")
-                            .and_then(Value::as_str)
-                            .map(ToString::to_string)
-                            .or_else(|| entry.name.clone());
-                        if let Some(arguments) = item.get("arguments") {
-                            entry.arguments = normalize_tool_arguments_value(arguments);
-                        }
-                        if !entry.preparing_emitted {
-                            if let Some(name) = entry
-                                .name
-                                .as_deref()
-                                .filter(|name| is_bounded_canonical_tool_name(name))
-                            {
-                                entry.preparing_emitted = true;
-                                return Ok(vec![OpenAiResponsesStreamUpdate::ToolCallPreparing {
-                                    name: name.to_string(),
-                                }]);
-                            }
-                        }
-                        return Ok(vec![]);
+            "response.output_item.added" | "response.output_item.done" => {
+                let item = parsed.get("item").ok_or_else(|| {
+                    ModelClientError::invalid_response(
+                        "openai-responses output event is missing its item",
+                    )
+                })?;
+                if item.get("type").and_then(Value::as_str) != Some("function_call") {
+                    return Ok(vec![]);
+                }
+                let item_id = item
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .filter(|id| valid_response_id(id))
+                    .ok_or_else(|| invalid_provider_tool_call_identity("openai-responses"))?;
+                let done = event_type == "response.output_item.done";
+                let existing = self.function_calls_by_item.contains_key(item_id);
+                let entry = self
+                    .function_calls_by_item
+                    .entry(item_id.to_owned())
+                    .or_default();
+                if entry.done
+                    || (existing && !done)
+                    || !matches_stream_id(&mut entry.call_id, item.get("call_id"))
+                    || !matches_stream_id(&mut entry.name, item.get("name"))
+                {
+                    return Err(invalid_provider_tool_call_identity("openai-responses"));
+                }
+                if let Some(arguments) = item.get("arguments") {
+                    entry.arguments = normalize_tool_arguments_value(arguments);
+                }
+                entry.done = done;
+                if !existing {
+                    if let Some(name) = entry
+                        .name
+                        .as_deref()
+                        .filter(|name| is_bounded_canonical_tool_name(name))
+                    {
+                        return Ok(vec![OpenAiResponsesStreamUpdate::ToolCallPreparing {
+                            name: name.to_string(),
+                        }]);
                     }
                 }
                 vec![]
             }
-            "response.function_call_arguments.delta" => {
+            "response.function_call_arguments.delta" | "response.function_call_arguments.done" => {
                 let item_id = parsed
                     .get("item_id")
                     .and_then(Value::as_str)
-                    .unwrap_or_default();
-                if item_id.is_empty() {
-                    return Ok(vec![]);
-                }
-                let delta = parsed
-                    .get("delta")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
+                    .filter(|id| valid_response_id(id))
+                    .ok_or_else(|| invalid_provider_tool_call_identity("openai-responses"))?;
                 let entry = self
                     .function_calls_by_item
-                    .entry(item_id.to_string())
+                    .entry(item_id.to_owned())
                     .or_default();
-                entry.arguments.push_str(delta);
-                vec![]
-            }
-            "response.function_call_arguments.done" | "response.output_item.done" => {
-                if let Some(item) = parsed.get("item").and_then(Value::as_object) {
-                    if item.get("type").and_then(Value::as_str) == Some("function_call") {
-                        let item_id = item
-                            .get("id")
-                            .and_then(Value::as_str)
-                            .map(ToString::to_string)
-                            .unwrap_or_default();
-                        let mut call_state = self
-                            .function_calls_by_item
-                            .remove(item_id.as_str())
-                            .unwrap_or_default();
-                        let preparing_emitted = call_state.preparing_emitted;
-                        call_state.name = item
-                            .get("name")
-                            .and_then(Value::as_str)
-                            .map(ToString::to_string)
-                            .or(call_state.name);
-                        call_state.call_id = item
-                            .get("call_id")
-                            .and_then(Value::as_str)
-                            .map(ToString::to_string)
-                            .or(call_state.call_id);
-                        let args_json = normalize_stream_tool_arguments(
-                            call_state.arguments,
-                            item.get("arguments"),
-                        );
-                        call_state.arguments = args_json.clone();
-                        let Ok((call_id, name)) = required_provider_tool_call_identity(
-                            "openai-responses",
-                            call_state.call_id.as_deref(),
-                            call_state.name.as_deref(),
-                        ) else {
-                            self.function_calls_by_item.insert(item_id, call_state);
-                            return Ok(vec![]);
-                        };
-                        self.tool_calls.push(ToolCallEnvelope {
-                            id: call_id.clone(),
-                            name: name.clone(),
-                            args_json: args_json.clone(),
-                        });
-                        let args_preview = preview_tool_arguments_json(args_json.as_str());
-                        let should_emit_preparing =
-                            !preparing_emitted && is_bounded_canonical_tool_name(name.as_str());
-                        let mut updates =
-                            Vec::with_capacity(if should_emit_preparing { 2 } else { 1 });
-                        if should_emit_preparing {
-                            updates.push(OpenAiResponsesStreamUpdate::ToolCallPreparing {
-                                name: name.clone(),
-                            });
-                        }
-                        updates.push(OpenAiResponsesStreamUpdate::ToolCallReady {
-                            call_id,
-                            provider_item_id: if item_id.is_empty() {
-                                None
-                            } else {
-                                Some(item_id)
-                            },
-                            name,
-                            args_json,
-                            args_preview,
-                        });
-                        return Ok(updates);
-                    }
+                let done = event_type.ends_with(".done");
+                let raw = parsed
+                    .get(if done { "arguments" } else { "delta" })
+                    .and_then(Value::as_str)
+                    .filter(|_| !entry.done)
+                    .ok_or_else(|| invalid_provider_tool_call_identity("openai-responses"))?;
+                if done {
+                    entry.arguments = raw.to_string();
+                } else {
+                    entry.arguments.push_str(raw);
                 }
                 vec![]
             }
             "response.completed" => {
+                let completed = parsed
+                    .get("response")
+                    .and_then(|value| OpenAiResponsesResponse::deserialize(value).ok())
+                    .ok_or_else(|| {
+                        ModelClientError::invalid_response(
+                            "openai-responses stream contained an invalid terminal response",
+                        )
+                    })?;
+                completed.validate_completion()?;
+                self.validate_terminal_tool_calls(completed.output.as_deref())?;
                 let mut updates = Vec::new();
-                let mut authoritative_completion = false;
-                if let Some(response) = parsed.get("response") {
-                    if let Some(text) = extract_openai_responses_reasoning(
-                        response
-                            .get("output")
-                            .and_then(Value::as_array)
-                            .map(Vec::as_slice),
-                    )? {
-                        self.reasoning_parts.clear();
-                        self.reasoning_parts.insert((0, 0), text);
-                    }
-                    if let Ok(mut completed) = OpenAiResponsesResponse::deserialize(response) {
-                        authoritative_completion = completed
-                            .is_authoritative_completion(self.provider_request_id.as_deref())
-                            && response.get("error").is_none_or(Value::is_null);
-                        let has_output = completed
-                            .output_text
-                            .as_ref()
-                            .is_some_and(|text| !text.trim().is_empty())
-                            || completed.output.as_ref().is_some_and(|output| {
-                                !output.is_empty()
-                                    && output.iter().all(|item| {
-                                        item.get("type")
-                                            .and_then(Value::as_str)
-                                            .is_some_and(|kind| !kind.trim().is_empty())
-                                    })
-                            });
-                        let legacy_completion = completed.status.is_none()
-                            && response.get("error").is_none_or(Value::is_null)
-                            && has_output;
-                        if authoritative_completion || legacy_completion {
-                            // The final snapshot supersedes provisional counts, even
-                            // when the provider omitted its final usage entirely.
-                            if self.usage.snapshot().has_values()
-                                && completed
-                                    .usage
-                                    .as_ref()
-                                    .is_none_or(|u| !u.snapshot().has_values())
-                            {
-                                self.usage = Default::default();
-                                sink(ModelClientStreamEvent::Usage {
-                                    usage: Default::default(),
-                                });
-                            }
-                            if !self.accumulated_output_text.is_empty() {
-                                completed.output_text = Some(self.accumulated_output_text.clone());
-                            } else {
-                                let content = extract_openai_responses_text(
-                                    completed.output_text.clone(),
-                                    completed.output.as_deref(),
-                                );
-                                if !content.is_empty() {
-                                    updates.push(OpenAiResponsesStreamUpdate::Token { content });
-                                }
-                            }
-                            self.completed_response = Some(completed);
-                        }
-                    }
+                if let Some(text) = extract_openai_responses_reasoning(completed.output.as_deref())?
+                {
+                    self.reasoning_parts.clear();
+                    self.reasoning_parts.insert((0, 0), text);
                 }
+                let content = extract_openai_responses_text(
+                    completed.output_text.clone(),
+                    completed.output.as_deref(),
+                );
+                if self.accumulated_output_text.is_empty() {
+                    if !content.is_empty() {
+                        updates.push(OpenAiResponsesStreamUpdate::Token { content });
+                    }
+                } else if content != self.accumulated_output_text {
+                    sink(ModelClientStreamEvent::ReplaceContent { content });
+                }
+                // A complete snapshot supersedes provisional counts, including omitted usage.
+                if self.usage.snapshot().has_values()
+                    && completed
+                        .usage
+                        .as_ref()
+                        .is_none_or(|u| !u.snapshot().has_values())
+                {
+                    self.usage = Default::default();
+                    sink(ModelClientStreamEvent::Usage {
+                        usage: Default::default(),
+                    });
+                }
+                self.completed_response = Some(completed);
                 updates.push(OpenAiResponsesStreamUpdate::Done {
                     finish_reason: Some("completed".to_string()),
-                    authoritative_completion,
                 });
                 updates
             }
@@ -1116,12 +1011,12 @@ impl OpenAiResponsesStreamState {
                     Some("server_error") => ModelClientError::new(
                         ModelClientErrorKind::ProviderUnavailable,
                         "provider reported a server error in the Responses stream",
-                        true,
+                        false,
                     ),
                     Some("rate_limit_exceeded") => ModelClientError::new(
                         ModelClientErrorKind::ProviderBusyOrRateLimited,
                         "provider reported a rate limit in the Responses stream",
-                        true,
+                        false,
                     ),
                     _ => ModelClientError::invalid_response(
                         "provider returned a failed Responses stream",
@@ -1167,7 +1062,6 @@ impl OpenAiResponsesStreamState {
                 }
                 updates.push(OpenAiResponsesStreamUpdate::Done {
                     finish_reason: Some(finish_reason),
-                    authoritative_completion: false,
                 });
                 updates
             }
@@ -1187,66 +1081,39 @@ impl OpenAiResponsesStreamState {
                     error
                 }
             })
-            .or_else(|| {
-                (self.completed_response.is_none()).then(|| {
-                    ModelClientError::invalid_response(
-                        "openai-responses stream contained an invalid terminal response",
-                    )
-                })
-            })
-            .or_else(|| self.validate_terminal_tool_calls().err())
     }
 
-    fn validate_terminal_tool_calls(&self) -> Result<(), ModelClientError> {
-        if !self.function_calls_by_item.is_empty() {
-            return Err(invalid_provider_tool_call_identity("openai-responses"));
-        }
-        let tool_calls = match self.completed_response.as_ref() {
-            Some(response) => extract_openai_responses_tool_calls(response.output.as_deref())?,
-            None => self.tool_calls.clone(),
-        };
-        validate_provider_tool_call_arguments("openai-responses", tool_calls.as_slice())
-    }
-
-    fn into_response(self) -> OpenAiResponsesResponse {
-        if let Some(mut response) = self.completed_response {
-            response.usage = Some(self.usage);
-            return response;
-        }
-        let output = if self.tool_calls.is_empty() && self.accumulated_output_text.trim().is_empty()
-        {
-            None
-        } else {
-            let mut items = vec![];
-            if !self.accumulated_output_text.trim().is_empty() {
-                items.push(json!({
-                    "type": "message",
-                    "content": [
-                        {
-                            "type": "output_text",
-                            "text": self.accumulated_output_text,
-                        }
-                    ]
-                }));
+    fn validate_terminal_tool_calls(
+        &mut self,
+        output: Option<&[Value]>,
+    ) -> Result<(), ModelClientError> {
+        let calls = extract_openai_responses_tool_calls(output)?;
+        validate_provider_tool_call_arguments("openai-responses", &calls)?;
+        let items = output
+            .unwrap_or_default()
+            .iter()
+            .filter(|item| item.get("type").and_then(Value::as_str) == Some("function_call"));
+        for (call, item) in calls.iter().zip(items) {
+            if let Some(id) = item.get("id").and_then(Value::as_str) {
+                self.item_ids.insert(call.id.clone(), id.to_string());
             }
-            for tool_call in self.tool_calls {
-                items.push(json!({
-                    "type": "function_call",
-                    "call_id": tool_call.id,
-                    "name": tool_call.name,
-                    "arguments": tool_call.args_json,
-                }));
-            }
-            Some(items)
-        };
-        OpenAiResponsesResponse {
-            id: self.provider_request_id,
-            status: Some("completed".to_string()),
-            incomplete_details: None,
-            output_text: None,
-            output,
-            usage: Some(self.usage),
         }
+        for (item_id, pending) in &self.function_calls_by_item {
+            let call = calls
+                .iter()
+                .find(|call| pending.call_id.as_deref() == Some(&call.id))
+                .ok_or_else(|| invalid_provider_tool_call_identity("openai-responses"))?;
+            if !pending.done
+                || pending.name.as_deref() != Some(call.name.as_str())
+                || self.item_ids.get(&call.id).is_some_and(|id| id != item_id)
+                || serde_json::from_str::<Value>(&pending.arguments).ok()
+                    != serde_json::from_str::<Value>(&call.args_json).ok()
+            {
+                return Err(invalid_provider_tool_call_identity("openai-responses"));
+            }
+            self.item_ids.insert(call.id.clone(), item_id.clone());
+        }
+        Ok(())
     }
 }
 
@@ -1256,6 +1123,7 @@ fn reject_openai_responses_finish_reason(
     match finish_reason {
         Some("context_length_exceeded") => Err(ModelClientError::context_overflow("provider rejected the model context")),
         Some("max_output_tokens") => Err(ModelClientError {
+            delivery: ModelDelivery::Unknown,
             request_timings: None,
             retry_after: None,
             kind: ModelClientErrorKind::OutputTokenLimit,
@@ -1268,6 +1136,7 @@ fn reject_openai_responses_finish_reason(
             partial_content: Box::default(),
         }),
         Some("incomplete") => Err(ModelClientError {
+            delivery: ModelDelivery::Unknown,
             request_timings: None,
             retry_after: None,
             kind: ModelClientErrorKind::IncompleteResponse,
@@ -1279,8 +1148,8 @@ fn reject_openai_responses_finish_reason(
             truncated_tool_calls: Box::default(),
             partial_content: Box::default(),
         }),
-        Some("completed") | None => Ok(()),
-        Some(_) => Err(ModelClientError::invalid_response("openai-responses response contained an invalid terminal status")),
+        Some("completed") => Ok(()),
+        _ => Err(ModelClientError::invalid_response("openai-responses response contained an invalid terminal status")),
     }
 }
 
@@ -1325,8 +1194,10 @@ pub(super) fn extract_openai_responses_text(
             }
             continue;
         }
-        if let Some(text) = extract_openai_responses_content_text(item) {
-            segments.push(text);
+        if item_type == "output_text" {
+            if let Some(text) = extract_openai_responses_content_text(item) {
+                segments.push(text);
+            }
         }
     }
     segments.join("\n")
@@ -1389,8 +1260,14 @@ pub(super) fn extract_openai_responses_tool_calls(
         )?;
         let args_json = map
             .get("arguments")
-            .map(normalize_tool_arguments_value)
-            .unwrap_or_else(|| "{}".to_string());
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                ModelClientError::invalid_response(
+                    "openai-responses function arguments are missing or invalid",
+                )
+            })?
+            .trim()
+            .to_string();
         tool_calls.push(ToolCallEnvelope {
             id,
             name,
@@ -1444,10 +1321,7 @@ pub(super) fn extract_openai_responses_content_text(item: &Value) -> Option<Stri
                     .filter(|value| !value.is_empty())
                     .map(ToString::to_string);
             }
-            map.get("text")
-                .and_then(Value::as_str)
-                .filter(|value| !value.is_empty())
-                .map(ToString::to_string)
+            None
         }
         _ => None,
     }
@@ -1488,8 +1362,9 @@ pub(super) fn map_openai_responses_http_error(
         500..=599 => ModelClientErrorKind::ProviderUnavailable,
         _ => ModelClientErrorKind::Unknown,
     };
-    let retryable = is_retryable_model_client_error_kind(kind);
+    let retryable = is_unmetered_rate_limit(status_code, body_json);
     ModelClientError {
+        delivery: ModelDelivery::Unknown,
         request_timings: None,
         retry_after: None,
         kind,

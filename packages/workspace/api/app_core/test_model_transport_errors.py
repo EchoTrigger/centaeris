@@ -43,6 +43,29 @@ class ModelTransportErrorTests(SimpleTestCase):
         })
         self.assertEqual(str(failure), "provider_rate_limited")
 
+    def test_quota_or_usage_cannot_be_mistaken_for_retryable_rate_limiting(self):
+        response = httpx.Response(429, headers={"Retry-After": "0"},
+                                  request=httpx.Request("POST", "https://synthetic.invalid"))
+        for sdk in (openai, anthropic):
+            for body, reason in (
+                ({"code": "insufficient_quota"}, "provider_request_rejected"),
+                ({"error": {"type": "insufficient_quota"}}, "provider_request_rejected"),
+                ({"error": {"code": "unknown"}}, "provider_request_rejected"),
+                ({"code": "rate_limit_exceeded", "type": "insufficient_quota"}, "provider_request_rejected"),
+                ({"code": "insufficient_quota", "error": {"type": "rate_limit_error"}}, "provider_request_rejected"),
+                ({"usage": None, "error": {"usage": {"completion_tokens": 2}}}, "provider_request_rejected"),
+                ({"error": {"code": "rate_limit_exceeded"}, "usage": {"completion_tokens": 2}},
+                 "provider_request_rejected"),
+                ({"type": "error", "error": {"type": "rate_limit_error"}}, "provider_rate_limited"),
+            ):
+                with self.subTest(sdk=sdk.__name__, body=body):
+                    failure = provider_error(sdk.RateLimitError("failed", response=response, body=body))
+                    self.assertEqual((failure.reasonType, failure.httpStatus), (reason, 429))
+                    if "usage" in body:
+                        self.assertEqual(failure.usage["completion_tokens"], 2)
+                        self.assertIsNone(failure.usage["prompt_tokens"])
+                        self.assertIsNone(failure.usage["total_tokens"])
+
     def test_display_text_is_bounded_and_never_uses_http_body_or_credentials(self):
         response = httpx.Response(401, request=httpx.Request("POST", "https://synthetic.invalid"))
         def message(body):

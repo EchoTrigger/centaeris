@@ -1781,9 +1781,14 @@ async fn run_agent_query_loop(
         )?,
         profile,
     );
+    let settings = registry.resolve_session_config(&model_config)?;
     match model_config_wire_api(&registry, &model_config)? {
         WireApi::AnthropicMessages => {
-            let client = AnthropicMessagesModelClient::new(registry, transport);
+            let client = crate::model_client::LocalModelClient::new(
+                AnthropicMessagesModelClient::new(registry, transport),
+                &settings,
+                Some(cancellation_probe),
+            );
             runtime
                 .process_turn_loop_online_with_model_client_stream_controlled_and_tool_safe_point_async(
                     request,
@@ -1797,7 +1802,11 @@ async fn run_agent_query_loop(
                 .await
         }
         WireApi::OpenAiResponses => {
-            let client = OpenAiResponsesModelClient::new(registry, transport);
+            let client = crate::model_client::LocalModelClient::new(
+                OpenAiResponsesModelClient::new(registry, transport),
+                &settings,
+                Some(cancellation_probe),
+            );
             let response = runtime
                 .process_turn_loop_online_with_model_client_stream_controlled_and_tool_safe_point_async(
                     request,
@@ -1812,7 +1821,11 @@ async fn run_agent_query_loop(
             response
         }
         WireApi::OpenAiChatCompletions => {
-            let client = OpenAiCompatibleModelClient::new(registry, transport);
+            let client = crate::model_client::LocalModelClient::new(
+                OpenAiCompatibleModelClient::new(registry, transport),
+                &settings,
+                Some(cancellation_probe),
+            );
             let response = runtime
                 .process_turn_loop_online_with_model_client_stream_controlled_and_tool_safe_point_async(
                     request,
@@ -1851,9 +1864,14 @@ async fn run_manual_context_compaction(
         ReqwestJsonHttpTransport::for_session(session_id, &model_config.provider_id, || {
             event_writer.model_http_client()
         })?;
+    let settings = registry.resolve_session_config(&model_config)?;
     match model_config_wire_api(&registry, &model_config)? {
         WireApi::AnthropicMessages => {
-            let client = AnthropicMessagesModelClient::new(registry, transport);
+            let client = crate::model_client::LocalModelClient::new(
+                AnthropicMessagesModelClient::new(registry, transport),
+                &settings,
+                None,
+            );
             runtime
                 .compact_session_online_with_model_client_and_event_sink_async(
                     session_id,
@@ -1866,7 +1884,11 @@ async fn run_manual_context_compaction(
                 .await
         }
         WireApi::OpenAiResponses => {
-            let client = OpenAiResponsesModelClient::new(registry, transport);
+            let client = crate::model_client::LocalModelClient::new(
+                OpenAiResponsesModelClient::new(registry, transport),
+                &settings,
+                None,
+            );
             runtime
                 .compact_session_online_with_model_client_and_event_sink_async(
                     session_id,
@@ -1879,7 +1901,11 @@ async fn run_manual_context_compaction(
                 .await
         }
         WireApi::OpenAiChatCompletions => {
-            let client = OpenAiCompatibleModelClient::new(registry, transport);
+            let client = crate::model_client::LocalModelClient::new(
+                OpenAiCompatibleModelClient::new(registry, transport),
+                &settings,
+                None,
+            );
             runtime
                 .compact_session_online_with_model_client_and_event_sink_async(
                     session_id,

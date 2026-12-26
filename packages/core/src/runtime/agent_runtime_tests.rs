@@ -2518,6 +2518,7 @@ impl ModelClient for OutputLimitRecoveryModelClient {
         let nonstream_content = self.nonstream_content;
         Box::pin(async move {
             Err(ModelClientError {
+                delivery: crate::model::ModelDelivery::Unknown,
                 request_timings: None,
                 retry_after: None,
                 kind: ModelClientErrorKind::OutputTokenLimit,
@@ -2593,6 +2594,7 @@ impl ModelClient for OutputLimitRecoveryModelClient {
         });
         Box::pin(async move {
             Err(ModelClientError {
+                delivery: crate::model::ModelDelivery::Unknown,
                 request_timings: None,
                 retry_after: None,
                 kind: ModelClientErrorKind::OutputTokenLimit,

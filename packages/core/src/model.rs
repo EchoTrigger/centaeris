@@ -37,6 +37,7 @@ pub mod provider_polling;
 mod provider_registry;
 mod settings;
 mod store;
+mod timings;
 mod transport;
 pub mod typed;
 
@@ -48,12 +49,11 @@ pub use provider_registry::*;
 pub use settings::*;
 pub use store::EmptyModelSessionConfigStore;
 pub use transport::{
-    EncodedJsonBody, HttpAttemptTimings, HttpTimings, JsonHttpFuture, JsonHttpRequest,
-    JsonHttpResponse, JsonHttpTransport, ModelRequestTimings, RetryAfter, TransportError,
+    EncodedJsonBody, JsonHttpFuture, JsonHttpRequest, JsonHttpResponse, JsonHttpTransport,
+    TransportError,
 };
 
-use provider_registry::is_retryable_model_client_error_kind;
+pub use timings::{HttpAttemptTimings, HttpTimings, ModelRequestTimings, RetryAfter};
 use transport::{
-    execute_json_model_response_with_retries, execute_sse_with_retries,
-    map_attempted_transport_error, preparation_failure, SseAttemptEvent, SseAttemptProgress,
+    execute_json_model_response_once, execute_sse_once, preparation_failure, SseAttemptProgress,
 };
