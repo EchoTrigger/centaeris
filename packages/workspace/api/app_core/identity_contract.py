@@ -3,8 +3,30 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Literal
 
+from django.core.exceptions import ValidationError
+from django.core.validators import validate_email
+
 
 ProvisioningMode = Literal["linkOnly", "automatic", "approval"]
+
+
+def subject_hint(subject):
+    # Leave at least one character hidden even for short subjects.
+    return "••••" + subject.strip()[1:][-4:]
+
+
+def public_identity_label(value, subject, email=""):
+    """Keep identifiers out of upstream labels, including those from older bindings."""
+    label = value.strip()
+    private = {subject.strip().casefold(), email.strip().casefold()}
+    if not label or label.casefold() in private:
+        return ""
+    try:
+        validate_email(label)
+    except ValidationError:
+        rendered = label[:150].strip()
+        return "" if rendered.casefold() in private else rendered
+    return ""
 
 
 @dataclass(frozen=True, slots=True)

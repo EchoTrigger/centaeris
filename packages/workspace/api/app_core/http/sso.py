@@ -2,7 +2,7 @@ from ninja import Router, Status
 from pydantic import Field
 
 from app_core.identity import RevokedLogin, audit_identity, configured_sources, unlink_identity
-from app_core.identity_contract import SsoRejected
+from app_core.identity_contract import SsoRejected, public_identity_label, subject_hint
 from app_core.sso import begin_authorization, complete_authorization
 from .schema import ErrorResponse, StrictSchema
 from .security import require_public_csrf, session_auth
@@ -86,8 +86,8 @@ def list_external_identities(request):
         identity = identities.get(provider_id)
         result.append({"id": provider_id, "displayName": provider.display_name if provider else identity.provider_name,
             "enabled": bool(provider), "identity": None if not identity else {
-                "id": identity.pk, "displayName": identity.display_name,
-                "subjectHint": "••••" + identity.subject[-4:],
+                "id": identity.pk, "displayName": public_identity_label(identity.display_name, identity.subject),
+                "subjectHint": subject_hint(identity.subject),
                 "createdAt": identity.created_at.isoformat(),
                 "lastLoginAt": identity.last_login_at.isoformat() if identity.last_login_at else None,
                 "isCurrentSession": request.session.get("externalIdentityId") == identity.pk}})

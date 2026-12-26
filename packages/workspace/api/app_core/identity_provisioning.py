@@ -8,7 +8,7 @@ from django.db import IntegrityError, transaction
 from django.db.models import Q
 from django.utils import timezone
 
-from .identity_contract import SsoRejected
+from .identity_contract import SsoRejected, subject_hint
 from .login_sessions import digest
 from .models import (
     ExternalIdentity, IdentityApplication, IdentityAuditEvent, Workspace, WorkspaceInvitation,
@@ -35,19 +35,14 @@ def audit_application(application, action, *, actor_id=None, attempt=None):
     )
 
 
-def approved(principal, provider, attempt, now):
-    # A duplicate subject or email in a display field must not undo masking.
-    private = {principal.subject.strip(), principal.email_hint.strip()}
-    name = principal.display_name.strip()
-    display_name = "" if name in private else name
-    login_name = "" if principal.login_name in private else principal.login_name
-    if not (display_name or login_name):
+def approval_time(principal, provider, attempt, now):
+    if not (principal.display_name or principal.login_name):
         raise SsoRejected("sso_profile_invalid")
     IdentityApplication.objects.filter(provider_id=provider.provider_id, expires_at__lte=now).delete()
     application, created = IdentityApplication.objects.get_or_create(**application_key(principal), defaults={
         "revision_id": provider.revision, "workspace_id": provider.target_workspace_id,
-        "display_name": display_name, "login_name": login_name,
-        "subject_hint": "••••" + principal.subject[1:][-4:],
+        "display_name": principal.display_name, "login_name": principal.login_name,
+        "subject_hint": subject_hint(principal.subject),
         "expires_at": now + APPLICATION_LIFETIME,
     })
     if created:
@@ -57,7 +52,9 @@ def approved(principal, provider, attempt, now):
     if application.status == "rejected":
         raise SsoRejected("sso_approval_rejected", 403)
     # An authorization already in flight when the administrator approved cannot redeem the grant.
-    return application.status == "approved" and attempt.started_at > application.decided_at
+    if application.status == "approved" and attempt.started_at > application.decided_at:
+        return application.decided_at
+    return None
 
 
 def check_contact_conflict(principal):
@@ -88,8 +85,11 @@ def provision_identity(principal, provider, attempt):
         attempt.expires_at, principal.eligible_until, principal.expires_at,
     )):
         raise SsoRejected("sso_session_expired", 401)
-    if provider.provisioning_mode == "approval" and not approved(principal, provider, attempt, now):
-        return None
+    approved_at = None
+    if provider.provisioning_mode == "approval":
+        approved_at = approval_time(principal, provider, attempt, now)
+        if approved_at is None:
+            return None
     try:
         with transaction.atomic():
             user = get_user_model().objects.create_user(
@@ -98,6 +98,7 @@ def provision_identity(principal, provider, attempt):
             identity = ExternalIdentity.objects.create(
                 user=user, provider_id=provider.provider_id, provider_name=provider.display_name,
                 provider_fingerprint=provider.fingerprint, subject=principal.subject, display_name=principal.display_name,
+                approved_at=approved_at,
             )
             WorkspaceMembership.objects.create(user=user, workspace_id=target, role="member")
     except IntegrityError:

@@ -2833,6 +2833,7 @@ class ExternalIdentity(models.Model):
     provider_fingerprint = models.CharField(max_length=64)
     subject = models.CharField(max_length=255)
     display_name = models.CharField(max_length=150, blank=True)
+    approved_at = models.DateTimeField(null=True)
     created_at = models.DateTimeField(auto_now_add=True)
     last_login_at = models.DateTimeField(null=True, blank=True)
 
