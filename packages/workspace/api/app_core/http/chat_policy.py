@@ -139,7 +139,7 @@ def _admin_policy(request, workspace_id, group_id, payload=None, *, preview=Fals
     rows[group.pk] = row
     result = inspect_policy(rows, group, member)
     if payload is not None and not preview:
-        if result["issues"] and not clears_stale_target(previous, row, rows, result["issues"]):
+        if result["issues"] and not clears_stale_target(previous, row, rows, result):
             return Status(409, {"error": "chat_policy_invalid", "issues": result["issues"]})
         save_policy(row, request.user)
         result["policy"] = serialize_policy(row)
