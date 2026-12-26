@@ -29,6 +29,7 @@ const models = [
 const groups = [{ provider: "provider", label: "Provider", models }];
 
 const composerProps = {
+  allowModelSwitch: true, allowSourceSwitch: true, resourcesReady: true,
   pendingAttachments: [], pendingUploadFiles: [], selectedSourceIds: [], draft: "", onDraftChange: () => {},
   composerSources: { items: new Map(), refresh: () => {} }, onSourceIdsChange: () => {},
   modelGroups: groups, modelId: "a", currentModel: models[0], thinkingMode: "high",
