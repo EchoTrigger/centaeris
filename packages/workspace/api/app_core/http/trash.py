@@ -25,6 +25,7 @@ from . import sources as source_actions
 from .response_schema import COMMON_ERROR_RESPONSES, TrashEnvelope
 from .schema import StrictSchema
 from .security import session_auth
+from .serialization import user_contact
 from .trash_pagination import TRASH_PAGE_SIZE, read_trash_cursor, trash_page
 
 
@@ -106,7 +107,7 @@ def _after_cursor(queryset, kind: str, position: tuple[datetime, str, str] | Non
 def _actor(user) -> dict | None:
     if user is None:
         return None
-    return {"userId": str(user.id), "email": user.email or user.username}
+    return {"userId": str(user.id), **user_contact(user)}
 
 
 def _location(kind: str, identity: str | None, label: str) -> dict:

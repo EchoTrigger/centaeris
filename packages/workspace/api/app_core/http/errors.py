@@ -22,6 +22,7 @@ VALIDATION_ERROR_CODES = {
     "test_identity_provider_connection": "identity_provider_request_invalid",
     "save_identity_provider": "identity_provider_request_invalid",
     "test_identity_provider_login": "identity_provider_request_invalid",
+    "decide_identity_application": "identity_provider_request_invalid",
     "start_sso_login": "sso_request_invalid",
     "start_sso_link": "sso_request_invalid",
     "unlink_external_identity": "sso_request_invalid",

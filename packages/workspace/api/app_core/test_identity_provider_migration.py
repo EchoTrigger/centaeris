@@ -30,7 +30,7 @@ class IdentityProviderMigrationTests(TransactionTestCase):
     serialized_rollback = True
     previous = [("app_core", "0087_remove_installation_token")]
     target = [("app_core", "0088_identity_provider_registration")]
-    sessions = [("app_core", "0092_identity_provider_access")]
+    sessions = [("app_core", "0094_identity_applications")]
 
     @override_settings(SSO_PROVIDERS=[PROVIDER], WEB_ORIGIN="https://app.example.test")
     def test_deployment_registers_once_and_rejects_namespace_changes_before_any_login(self):

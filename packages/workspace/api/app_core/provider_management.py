@@ -5,13 +5,14 @@ from django.db import transaction
 from django.utils import timezone
 
 from .identity import audit_identity, locked_actor, register_provider, require_installation
-from .identity_contract import SsoRejected
+from .identity_contract import SsoRejected, check_registration
+from .identity_provisioning import audit_application
 from .login_sessions import digest
 from .managed_oauth import ProviderConfiguration
 from .models import (
-    IdentityProviderConfiguration, IdentityProviderRegistration, SsoAuthorizationAttempt, Workspace,
+    IdentityApplication, IdentityProviderConfiguration, IdentityProviderRegistration, SsoAuthorizationAttempt, Workspace,
 )
-from .sso_config import deployment_providers
+from .sso_config import deployment_providers, provider_for
 
 
 def revision_token(revision, registration):
@@ -27,6 +28,29 @@ def require_admin(request):
         raise SsoRejected("authentication_required", 401)
     if not users[request.user.pk].is_superuser:
         raise SsoRejected("superuser_required", 403)
+
+
+@transaction.atomic
+def decide_application(request, application_id, decision):
+    registration = IdentityProviderRegistration.objects.select_for_update(of=("self",)).filter(
+        identityapplication=application_id).first()
+    require_admin(request)
+    if not registration:
+        raise SsoRejected("identity_application_not_found", 404)
+    source = provider_for(registration.pk).source
+    check_registration(registration, source)
+    application = IdentityApplication.objects.select_for_update().filter(
+        pk=application_id, provider=registration, revision_id=source.revision,
+        workspace_id=source.target_workspace_id, workspace__status="active", status="pending",
+    ).first()
+    now = timezone.now()
+    if source.provisioning_mode != "approval" or not application or application.expires_at <= now:
+        raise SsoRejected("identity_application_unavailable", 409)
+    application.status = "approved" if decision == "approve" else "rejected"
+    application.decided_at = now
+    application.display_name = application.login_name = application.subject_hint = ""
+    application.save(update_fields=["status", "decided_at", "display_name", "login_name", "subject_hint"])
+    audit_application(application, "application_" + application.status, actor_id=request.user.pk)
 
 
 def check_current(source):
@@ -93,9 +117,10 @@ def save_configuration(request, provider, revision):
     if current:
         current.active = False
         current.save(update_fields=["active"])
+        IdentityApplication.objects.filter(provider=row).delete()
     IdentityProviderConfiguration.objects.update_or_create(
         revision_id=source.revision, provider=row,
-        defaults={"configuration": provider.configuration.model_dump(by_alias=True), "active": True})
+        defaults={"configuration": provider.configuration.revision_data(), "active": True})
     row.access_revision += 1
     row.save(update_fields=["access_revision"])
     SsoAuthorizationAttempt.objects.filter(provider_id=row.pk).update(expires_at=timezone.now())
