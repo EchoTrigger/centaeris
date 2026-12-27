@@ -50,8 +50,17 @@ the request ID and the assertion before issuing a single-use handoff lasting
 at most 60 seconds. The original browser session is required to redeem it.
 An unsuccessful SAML browser response with a known outstanding request
 returns through the same callback to the original sign-in or settings page.
-Malformed or unrelated posts return 400. Logout notices apply only to matching sessions and
-block matching in-flight logins. Unsigned CAS logout requests are rejected.
+A valid browser response for a known but expired request redirects to
+`/login?ssoError=sso_state_invalid` with HTTP 303 and grants no session.
+Malformed or unrelated posts return 400. Logout notices apply only to
+matching sessions and block matching in-flight logins. Unsigned CAS
+logout requests are rejected.
+
+A fresh OIDC or SAML confirmation starts a new fixed local session, even
+when the original upstream authentication is older. The OIDC ID token
+must be valid at verification. Its `exp` does not set the local deadline.
+SAML `SessionNotOnOrAfter` and earlier eligibility deadlines still apply.
+See [Browser login sessions](Configuration.md#browser-login-sessions).
 
 ### First login
 
@@ -106,7 +115,7 @@ superuser. Writes require a CSRF token. The base path is
 | `PATCH /{providerId}` | Accepts `enabled` and the current `revision`. Returns `provider` and `signedOut`. Disabling a provider revokes its sessions and pending authorizations. |
 | `GET /manage/configuration` | Returns `providers`, active `workspaces`, `secretRefs` and `callbackBaseUrl`. Append the provider ID and `/callback` to form the registered callback URL. |
 | `POST /manage/validate` | Checks configuration, ownership, client reference, workspace IDs and revision locally. Returns `{"ok": true}`. |
-| `POST /manage/test-connection` | Also checks the three HTTPS endpoints without credentials. Returns `{"ok": true}` on reachability. |
+| `POST /manage/test-connection` | Runs the protocol-specific checks below. Returns `{"ok": true}` on success. |
 | `POST /manage/save` | Repeats validation and connection checks, then saves a revision. Returns `provider` and `signedOut`. New providers start disabled. |
 | `POST /manage/test-login` | Accepts a saved `id` and `revision`. Returns `authorizationUrl` for a sign-in test, including for disabled providers. |
 | `GET /manage/applications` | Returns pending `applications` in submission order. Each entry contains `id`, `providerId`, `providerName`, `workspaceId`, `workspaceName`, `displayName`, `loginName`, masked `subjectHint`, `createdAt` and `expiresAt`. |
@@ -146,10 +155,12 @@ and adds `casVersion` (`2.0` or `3.0`). All four accept `logoutUrl`.
 | `showLoginButton` | Defaults to true. |
 
 OIDC checks discovery and signing keys. SAML validates the generated SP
-metadata locally and sends a HEAD request to the sign-in endpoint. CAS checks login and ticket validation endpoints. OAuth
-connection checks send separate `HEAD` requests. HTTP 2xx, 400, 401, 403
-and 405 establish reachability. The authorization endpoint may also
-return 302. GitHub's fixed public token endpoint also returns 404 on HEAD.
+metadata locally and sends a `HEAD` request to the sign-in endpoint.
+CAS checks login and ticket validation endpoints. OAuth sends separate
+`HEAD` requests to the authorization, token and user info endpoints
+without credentials. HTTP 2xx, 400, 401, 403 and 405 establish reachability
+for `HEAD` checks. The OAuth authorization and SAML sign-in endpoints can
+also return 302. GitHub's fixed public token endpoint also returns 404 on `HEAD`.
 The check never sends a grant or follows a redirect. Token and user info
 exchanges reject redirects. A failed certificate or connection check
 returns `502 identity_provider_connection_failed`. A failed save leaves
@@ -189,7 +200,10 @@ A condition names an allowed `attribute`, an `operator` and a `values` list.
 Use one value for `equals` or array `contains`, up to 64 distinct values for
 `in`, and an empty list for `exists`. Use one rule per group and provider.
 Groups with manual members cannot become automatic groups. A group needs
-the same exclusive set across providers.
+the same exclusive set across providers. Preview and save reject identical
+conditions for different groups in the same set and provider. Audit events
+`identity_group_matched` and `identity_group_unmatched` record rule matches.
+Effective access also depends on other matches and membership status.
 
 Group list entries include `identityManaged`. Managed groups expose a read-only
 roster. Changing a rule clears its previous matches. The next successful

@@ -2,12 +2,12 @@
 from contextlib import contextmanager
 from dataclasses import replace
 from datetime import UTC, datetime
-import time
 from urllib.parse import urlsplit
 
 import requests
 from authlib.integrations.django_client import OAuth
 from django.conf import settings
+from django.utils import timezone
 from joserfc import jwt
 from joserfc.errors import InvalidKeyIdError
 from joserfc.jwk import KeySet
@@ -104,9 +104,10 @@ def _check_claims(claims):
     for name in ("iat", "exp", "nbf", "auth_time"):
         if name in claims and type(claims[name]) is not int:
             raise ValueError
-    now = time.time()
+    now = timezone.now()
     # An exchanged token or logout notice must be fresh within the ten-minute sign-in window.
-    if claims["exp"] <= now or claims["iat"] < now - 600 or claims.get("auth_time", 0) > claims["iat"]:
+    if (datetime.fromtimestamp(claims["exp"], UTC) <= now or claims["iat"] < now.timestamp() - 600
+            or claims.get("auth_time", 0) > claims["iat"]):
         raise ValueError
     for name in ("sub", "sid"):
         if name in claims:
@@ -167,13 +168,13 @@ class OidcAdapter:
             profile = dict(claims)
             if "userinfo_endpoint" in self.client.server_metadata:
                 userinfo = self.client.userinfo(token=token)
+                _check_claims(claims)
                 if userinfo.get("sub") != claims["sub"]:
                     raise ValueError
                 profile = {**userinfo, **claims}
             identity = verified_profile(self.provider, profile)
             return replace(identity, upstream_session_id=claims.get("sid"),
-                           authenticated_at=datetime.fromtimestamp(claims.get("auth_time", claims["iat"]), UTC),
-                           expires_at=datetime.fromtimestamp(claims["exp"], UTC))
+                           authenticated_at=datetime.fromtimestamp(claims.get("auth_time", claims["iat"]), UTC))
 
     def discard(self, request):
         self.client.framework.clear_state_data(request.session, request.GET["state"])

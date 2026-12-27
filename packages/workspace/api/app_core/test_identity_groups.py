@@ -63,6 +63,18 @@ class IdentityGroupLoginTests(ProvisioningFlow, TestCase):
         self.assertEqual(response.status_code, 200, response.content)
         return {source["name"] for source in response.json()["sources"]}
 
+    def test_rule_matches_do_not_report_grants_when_two_categories_conflict(self):
+        browser = self.sign_in()
+        self.server.claims = {"org": {"types": ["student", "staff"]}}
+        self.sign_in()
+        self.assertEqual(self.visible(browser), set())
+        events = IdentityAuditEvent.objects.filter(resource_type="identity_group_rule")
+        self.assertCountEqual(events.values_list("action", flat=True), ["identity_group_matched"] * 2)
+        self.server.claims = {"org": {"types": ["staff"]}}
+        self.sign_in()
+        self.assertEqual(self.visible(browser), {"staff"})
+        self.assertEqual(events.filter(action="identity_group_unmatched").count(), 1)
+
     def test_first_login_and_role_change_recheck_an_open_session_and_its_selection(self):
         browser = self.sign_in()
         member = self.member()

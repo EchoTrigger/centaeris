@@ -114,7 +114,7 @@ class OidcTests(SimpleTestCase):
                          ("subject", "Alex", "session"))
         self.assertEqual(identity.attributes, (("groups", ("A",)),))
         self.assertEqual(identity.authenticated_at, datetime.fromtimestamp(claims["auth_time"], UTC))
-        self.assertEqual(identity.expires_at, datetime.fromtimestamp(claims["exp"], UTC))
+        self.assertIsNone(identity.expires_at)
         token_request, = [r for r, _ in self.calls if r.method == "POST"]
         body = parse_qs(token_request.body)
         self.assertEqual(body["grant_type"], ["authorization_code"])
@@ -190,7 +190,7 @@ class OidcTests(SimpleTestCase):
         for changes in (
             {"iss": "wrong"}, {"aud": "wrong", "azp": "client"}, {"aud": ["client", "other"]},
             {"azp": "wrong"}, {"iat": now + 300}, {"iat": now - 900, "auth_time": now - 950},
-            {"exp": now - 5}, {"exp": True}, {"nonce": "wrong", "nonce_supported": False},
+            {"exp": now - 5}, {"exp": True}, {"exp": 10**25}, {"nonce": "wrong", "nonce_supported": False},
             {"sub": 123}, {"sid": ""}, {"auth_time": now + 300}, {"at_hash": "wrong"},
         ):
             with self.subTest(changes=changes):
@@ -200,6 +200,18 @@ class OidcTests(SimpleTestCase):
                     OidcAdapter(self.provider).verify(self.callback)
         claims = self.start()
         self.token["id_token"] = self.old.sign(claims)
+        with self.assertRaises(SsoRejected):
+            OidcAdapter(self.provider).verify(self.callback)
+
+    def test_id_token_must_still_be_valid_after_fetching_userinfo(self):
+        claims = self.start()
+
+        def delayed_profile():
+            expired = datetime.fromtimestamp(claims["exp"], UTC)
+            self.enterContext(patch("django.utils.timezone.now", return_value=expired))
+            return {"sub": "subject", "name": "Alex"}
+
+        self.documents[self.op.metadata["userinfo_endpoint"]] = delayed_profile
         with self.assertRaises(SsoRejected):
             OidcAdapter(self.provider).verify(self.callback)
 
