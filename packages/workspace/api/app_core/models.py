@@ -3197,9 +3197,6 @@ class BrowserLoginSession(AbstractBaseSession):
     external_identity_id = models.CharField(max_length=64, blank=True, db_index=True)
     absolute_expires_at = models.DateTimeField(null=True)
     upstream_session_digest = models.CharField(max_length=64, blank=True, db_index=True)
-    reauthenticated_at = models.DateTimeField(null=True)
-    proof_digest = models.CharField(max_length=64, blank=True)
-    proof_expires_at = models.DateTimeField(null=True)
 
     class Meta:
         verbose_name = "browser login"
