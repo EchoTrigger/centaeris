@@ -2,11 +2,12 @@ import { Fragment, useEffect, useRef, useState, type FormEvent } from "react";
 import { ApiError, apiJson, jsonOptions } from "../api";
 import { useTranslation } from "../i18n";
 import { authorizationUrl } from "./externalSignIn";
+import { ProviderDirectory } from "./ProviderDirectory";
 import {
   type Catalog, type Configuration, type Protocol, endpoint, isProtocol, loadConfiguration, protocols, validAttributes,
 } from "./providerConfiguration";
 
-type Target = { id: string; revision: string; protocol: Protocol } | null;
+type Target = { id: string; revision: string; protocol: Protocol; enabled: boolean } | null;
 type EditorProps = {
   target: Target;
   cancel: () => void;
@@ -94,7 +95,7 @@ function ProviderForm({ catalog, existing, target, cancel, redirect, saved }: Ed
   }
 
   async function submit(element: HTMLFormElement, action: "save" | "test-login" | "test-connection") {
-    if (pending.current) return;
+    if (busy || pending.current) return;
     const body: Record<string, unknown> = { id, revision: target?.revision ?? null };
     if (action === "test-login") {
       if (!target || dirty) return;
@@ -287,6 +288,9 @@ function ProviderForm({ catalog, existing, target, cancel, redirect, saved }: Ed
           </label>
         </details>
       </>}
+      {target && (target.protocol === "oidc" || target.protocol === "saml") &&
+        <ProviderDirectory provider={target} callbackBaseUrl={catalog.callbackBaseUrl}
+          busy={busy} setBusy={setBusy} redirect={redirect} />}
       {error && <p role="alert" className="error">{t("identityProviders." + error)}</p>}
       {status && <p role="status">{t("identityProviders." + status)}</p>}
       <div className="providerActions">

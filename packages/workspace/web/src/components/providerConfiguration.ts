@@ -54,7 +54,7 @@ export type Catalog = {
   callbackBaseUrl: string;
 };
 
-function exact(obj: unknown, fields: string[]) {
+export function exact(obj: unknown, fields: string[]) {
   return !!obj && typeof obj === "object" && Object.keys(obj).length === fields.length &&
     fields.every(key => Object.hasOwn(obj, key));
 }
