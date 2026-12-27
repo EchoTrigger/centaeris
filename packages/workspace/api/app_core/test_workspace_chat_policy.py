@@ -540,6 +540,25 @@ class WorkspaceChatSubmissionTests(PolicyFixture, TransactionTestCase):
         self.assertEqual(shared_source_ids_for_run(run), (item.pk,))
         self.assertEqual(run.session.assetLinks.count(), 1)
 
+    def test_an_unavailable_chat_library_does_not_block_an_issue_or_relax_its_model_lock(self):
+        item = self.source(self.everyone)
+        self.save(self.everyone, modelConfigRef=self.a.pk, allowModelSwitch=False,
+                  allowSourceSwitch=False, sourceIds=[item.pk])
+        Source.objects.filter(pk=item.pk).update(status="deleted", deletedFromStatus="ready", deletedAt=timezone.now())
+        self.assertEqual(self.submit("chat", modelConfigRef=self.a.pk).json(), {"error": "chat_policy_unavailable"})
+        issue = Issue.objects.create(workspace=self.workspace, creator=self.user, title="Issue", description="Brief")
+        path = f"{self.base}/issues/{issue.pk}/executions"
+        denied = self.client.post(path, {
+            "operationId": "denied", "version": 1, "modelConfigRef": self.b.pk,
+        }, content_type=JSON)
+        self.assertEqual((denied.status_code, denied.json()), (400, {"error": "chat_policy_locked"}))
+        accepted = self.client.post(path, {
+            "operationId": "accepted", "version": 1, "modelConfigRef": self.a.pk,
+        }, content_type=JSON)
+        self.assertEqual(accepted.status_code, 202, accepted.content)
+        run = AgentRun.objects.get()
+        self.assertEqual((run.modelConfig_id, shared_source_ids_for_run(run)), (self.a.pk, ()))
+
     def test_issue_keeps_its_own_context_and_credentials_cannot_inherit_locked_chat_sources(self):
         _, token = create_credential(self.admin, self.workspace.pk, self.a.pk, name="client")
         item = self.source(self.everyone)

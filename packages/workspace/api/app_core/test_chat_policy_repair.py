@@ -103,17 +103,37 @@ class UnavailableDefaultRepairTests(PolicyFixture, TestCase):
         })
         self.assertEqual(WorkspaceChatPolicyEvent.objects.count(), 4)
 
-    def test_clear_one_of_two_overlapping_locks_with_unsupported_modes(self):
+    def test_clearing_an_unsupported_mode_preserves_single_group_members_model_lock(self):
         self.review.members.add(self.member)
+        self.team.members.add(self.admin_member)
         for group in (self.team, self.review):
             self.save(group, modelConfigRef=self.a.pk, allowModelSwitch=False, thinkingMode="high")
-        current = self.remove_high_mode()
-        self.save(self.team, revision=1, expect=409, modelConfigRef=current, allowModelSwitch=False)
-        result = self.save(self.team, revision=1)
-        self.assertEqual(result["issues"], [{"code": "thinking_mode_unsupported", "groupIds": [self.review.pk]}])
+        locked = {"modelConfigRef": self.remove_high_mode(), "allowModelSwitch": False}
+        self.assertEqual(self.manager.get(self.effective).status_code, 409)
+        self.save(self.team, revision=1, expect=409)
+        result = self.save(self.team, revision=1, **locked)
+        self.assertEqual(result["policy"], EMPTY | locked | {"revision": 2})
+        self.assertIn("lock_conflict", {issue["code"] for issue in result["issues"]})
         self.assertEqual(self.client.get(self.effective).status_code, 409)
-        self.save(self.review, revision=1, modelConfigRef=current, allowModelSwitch=False)
-        self.assertEqual(self.client.get(self.effective).json()["thinkingMode"], "low")
+        effective = self.manager.get(self.effective).json()
+        self.assertEqual(effective["modelConfigRef"], locked["modelConfigRef"])
+        self.assertEqual(effective["thinkingMode"], "low")
+        self.assertFalse(effective["allowModelSwitch"])
+        rejected = self.manager.post(self.submit_url, {
+            "operationId": "single-group", "text": "hello", "modelConfigRef": self.b.pk,
+        }, content_type=JSON)
+        self.assertEqual(rejected.json(), {"error": "chat_policy_locked"})
+        self.assertFalse(self.save(self.review, revision=1, **locked)["issues"])
+        self.assertEqual(self.client.get(self.effective).json(), effective)
+
+    def test_clearing_an_unsupported_mode_cannot_bypass_a_different_locked_model(self):
+        self.save(self.team, modelConfigRef=self.a.pk, allowModelSwitch=False, thinkingMode="high")
+        self.save(self.review, modelConfigRef=self.b.pk, allowModelSwitch=False, thinkingMode="high")
+        self.review.members.add(self.member)
+        current = self.remove_high_mode()
+        result = self.save(self.team, revision=1, expect=409, modelConfigRef=current, allowModelSwitch=False)
+        self.assertIn("lock_conflict", {issue["code"] for issue in result["issues"]})
+        self.assertEqual(WorkspaceChatPolicyEvent.objects.count(), 2)
 
     def test_clear_inherited_and_explicit_source_locks_after_archiving(self):
         source, replacement = self.source(self.everyone), self.source(self.everyone)
@@ -196,3 +216,66 @@ class UnavailableDefaultRepairTests(PolicyFixture, TestCase):
             "thinkingMode": "low", "sourceIds": [replacement.pk], "allowSourceSwitch": False,
         })
         self.assertEqual(WorkspaceChatPolicyEvent.objects.count(), 5)
+
+    def test_overlapping_groups_can_repair_locked_sources_and_mode_without_workspace_defaults(self):
+        lost, keep, other = [self.source(self.everyone) for _ in range(3)]
+        self.review.members.add(self.member)
+        self.team.members.add(self.admin_member)
+        original = {"sourceIds": [keep.pk, lost.pk], "allowSourceSwitch": False}
+        for group in (self.team, self.review):
+            self.save(group, modelConfigRef=self.a.pk, allowModelSwitch=False, thinkingMode="high", **original)
+        locked = {"modelConfigRef": self.remove_high_mode(), "allowModelSwitch": False, "allowSourceSwitch": False}
+        self.assertEqual(self.manager.delete(f"{self.base}/sources/{lost.pk}").status_code, 200)
+        for change in ({"sourceIds": []}, {"sourceIds": [other.pk]}, {"priority": 1},
+                       {"allowModelSwitch": None}, {"allowSourceSwitch": None}):
+            self.save(self.team, revision=1, expect=409, **(locked | original | change))
+        self.save(self.team, revision=1, **(locked | original))
+        self.assertEqual(self.manager.get(self.effective).status_code, 409)
+        self.assertEqual(self.client.get(self.effective).status_code, 409)
+        for ids in ([], [other.pk], [keep.pk, other.pk]):
+            self.save(self.team, revision=2, expect=409, sourceIds=ids, **locked)
+        self.save(self.team, revision=2, sourceIds=[keep.pk], **locked)
+        expected = locked | {"sourceIds": [keep.pk], "thinkingMode": "low"}
+        self.assertEqual(self.manager.get(self.effective).json(), expected)
+        self.assertEqual(self.client.get(self.effective).status_code, 409)
+        self.save(self.review, revision=1, thinkingMode="high", sourceIds=[keep.pk], **locked)
+        self.assertEqual(self.client.get(self.effective).status_code, 409)
+        self.assertFalse(self.save(self.review, revision=2, sourceIds=[keep.pk], **locked)["issues"])
+        self.assertEqual(self.client.get(self.effective).json(), expected)
+        self.assertEqual(WorkspaceChatPolicyEvent.objects.count(), 6)
+
+    def test_clearing_a_mode_cannot_bypass_distinct_archived_source_locks(self):
+        first, second = self.source(self.everyone), self.source(self.everyone)
+        for group, source in ((self.team, first), (self.review, second)):
+            self.save(group, modelConfigRef=self.a.pk, allowModelSwitch=False, thinkingMode="high",
+                      sourceIds=[source.pk], allowSourceSwitch=False)
+        self.review.members.add(self.member)
+        current = self.remove_high_mode()
+        for source in (first, second):
+            self.assertEqual(self.manager.delete(f"{self.base}/sources/{source.pk}").status_code, 200)
+        result = self.save(self.team, revision=1, expect=409, modelConfigRef=current, allowModelSwitch=False,
+                           sourceIds=[first.pk], allowSourceSwitch=False)
+        self.assertIn("source_lock_conflict", {issue["code"] for issue in result["issues"]})
+        self.assertEqual(WorkspaceChatPolicyEvent.objects.count(), 2)
+
+    def test_three_groups_can_alternate_removing_the_same_archived_source_and_mode(self):
+        source = self.source(self.everyone)
+        third = self.group("Third")
+        for group in (self.team, self.review, third):
+            group.members.add(self.member)
+            self.save(group, modelConfigRef=self.a.pk, allowModelSwitch=False, thinkingMode="high",
+                      sourceIds=[source.pk], allowSourceSwitch=False)
+        locked = {"modelConfigRef": self.remove_high_mode(), "allowModelSwitch": False, "allowSourceSwitch": False}
+        self.assertEqual(self.manager.delete(f"{self.base}/sources/{source.pk}").status_code, 200)
+        for group, revision, mode, ids in (
+            (self.team, 1, "high", []), (self.review, 1, None, [source.pk]), (third, 1, "high", []),
+            (self.team, 2, None, []), (self.review, 2, None, []),
+        ):
+            result = self.save(group, revision=revision, thinkingMode=mode, sourceIds=ids, **locked)
+            self.assertEqual(result["policy"], EMPTY | locked | {
+                "revision": revision + 1, "thinkingMode": mode, "sourceIds": ids,
+            })
+            self.assertEqual(self.client.get(self.effective).status_code, 409)
+        self.assertFalse(self.save(third, revision=2, sourceIds=[], **locked)["issues"])
+        self.assertEqual(self.client.get(self.effective).json(), locked | {"thinkingMode": "low", "sourceIds": []})
+        self.assertEqual(WorkspaceChatPolicyEvent.objects.count(), 9)
