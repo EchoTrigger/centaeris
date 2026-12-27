@@ -239,8 +239,7 @@ independent of the cookie. All browser mutations require CSRF protection.
 An unavailable upstream logout page leaves the local session closed.
 The OAuth profile cannot prove a new authentication or a logout notification.
 Those operations require a protocol adapter that verifies the provider's
-evidence. The server accepts each reauthentication proof once, for its own
-session and operation, for up to five minutes.
+evidence.
 
 ## Service addresses
 
