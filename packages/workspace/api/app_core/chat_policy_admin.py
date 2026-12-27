@@ -109,20 +109,31 @@ def inspect_policy(rows, group, member):
     }
 
 
-def clears_stale_target(previous, draft, rows, issues):
-    """Permit removing one broken binding while another still names the same unavailable model."""
-    if not previous or draft.model_config_id or draft.thinking_mode or draft.allow_model_switch is False:
+def clears_stale_target(previous, draft, rows, result):
+    """Allow only removal of a broken binding while other groups still need repair."""
+    if not previous or any(draft.group_id in issue["groupIds"] for issue in result["issues"]):
+        return False
+    changed = {key for key, value in serialize_policy(previous).items() if result["policy"][key] != value}
+    codes = {issue["code"] for issue in result["issues"]}
+    if not changed:
+        return False
+    if not changed <= {"modelConfigRef", "thinkingMode", "allowModelSwitch"} or draft.thinking_mode:
+        return False
+    if "allowModelSwitch" in changed and previous.allow_model_switch is not False:
         return False
     target = previous.model_config_id
     if not target and (previous.thinking_mode or previous.allow_model_switch is False):
         target = next((row.model_config_id for row in rows.values() if row.group.kind == "all_members"), None)
     if not target:
         return False
-    return all(
-        issue["code"] == "model_unavailable"
-        and all(pk != draft.group_id and rows[pk].model_config_id == target for pk in issue["groupIds"])
-        for issue in issues
-    )
+    model = next((model for model in result["models"] if model["id"] == target), None)
+    if model is None:
+        return codes == {"model_unavailable"} and not draft.model_config_id and draft.allow_model_switch is not False
+    if codes != {"thinking_mode_unsupported"} or not previous.thinking_mode:
+        return False
+    if previous.thinking_mode in model["thinkingModes"]:
+        return False
+    return changed == {"thinkingMode"} or (not draft.model_config_id and draft.allow_model_switch is None)
 
 
 def save_policy(row, actor):
