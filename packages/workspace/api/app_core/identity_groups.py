@@ -4,10 +4,11 @@ from django.db.models.functions import Now
 from django.utils import timezone
 
 from .identity_mapping import GroupConditions
+from .identity_provisioning import application_key
 from .login_sessions import absolute_deadline
 from .models import (
     IdentityAuditEvent, IdentityGroupMatch, IdentityGroupPause, IdentityGroupRule,
-    IdentityGroupVerification, WorkspaceMembership,
+    IdentityGroupVerification, IdentitySubjectState, WorkspaceMembership,
 )
 from .sso_config import providers
 
@@ -80,7 +81,12 @@ def _verify_membership(membership, identity, provider, registration, principal, 
     if verification and attempt.started_at <= verification.started_at:
         return
     if not verification:
-        verification = IdentityGroupVerification(membership=membership, identity=identity)
+        # Unlinking removes the verification. The subject's last status change
+        # survives relinking, so an earlier job cannot inherit the new grant.
+        cutoff = IdentitySubjectState.objects.filter(**application_key(principal)).values_list(
+            "changed_at", flat=True,
+        ).first()
+        verification = IdentityGroupVerification(membership=membership, identity=identity, revoked_at=cutoff)
     now = timezone.now()
     verification.revision_id = provider.revision
     verification.access_revision = registration.access_revision

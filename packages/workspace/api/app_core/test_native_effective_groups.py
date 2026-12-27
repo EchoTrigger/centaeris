@@ -12,13 +12,14 @@ from .http import internal_model
 from .identity import register_provider
 from .identity_contract import VerifiedIdentity
 from .identity_groups import reconcile_identity_groups
+from .identity_provisioning import subject_digest
 from .identity_sync import _disable
 from .agent_run_api_credentials import authority_is_current, create_credential
 from .migration_testing import isolated_migration_database
 from .model_access import run_model_allowed
 from .models import (
     AgentRun, ExternalIdentity, IdentityGroup, IdentityGroupPause, IdentityGroupRule,
-    IdentityGroupVerification, IdentityProviderRegistration, SessionEvent, SsoAuthorizationAttempt,
+    IdentityGroupVerification, IdentityProviderRegistration, IdentitySubjectState, SessionEvent, SsoAuthorizationAttempt,
     WorkspaceGroup, WorkspaceMaterialRanking, WorkspaceMembership, WorkspaceModelAccess,
 )
 from .sso_config import provider_for
@@ -153,6 +154,27 @@ class NativeEffectiveGroupTests(NativeGrantFixture):
         independent.members.add(member)
         self.assert_dispatch(True)
         self.assertTrue(authority_is_current(credential))
+
+    def test_relinking_a_restored_subject_cannot_reauthorize_a_queued_job(self):
+        self.verify("staff")
+        self.assert_dispatch(True)
+        subject = self.identity.subject
+        with transaction.atomic():
+            _disable(self.identity, timezone.now())
+            self.identity.delete()
+        self.assertFalse(IdentityGroupVerification.objects.exists())
+        restored = timezone.now()
+        IdentitySubjectState.objects.create(
+            provider=self.registration, subject_digest=subject_digest("campus", subject),
+            observed_at=restored, enabled=True, changed_at=restored,
+        )
+        self.identity = ExternalIdentity.objects.create(
+            user=self.user, provider_id="campus", provider_fingerprint=self.source.fingerprint,
+            provider_name="Campus", subject=subject, display_name="Teacher",
+        )
+        self.verify("staff")
+        self.assertEqual(IdentityGroupVerification.objects.get().revoked_at, restored)
+        self.assert_dispatch(False)
 
     def test_reinstatement_does_not_revive_previously_admitted_calls(self):
         self.verify("staff")
