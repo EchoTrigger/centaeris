@@ -1,8 +1,10 @@
 import json
 
 from django.test import TestCase, override_settings
+from django.utils import timezone
 from jsonschema import Draft202012Validator
 
+from .deleted_resource_gc import expire_trash
 from .models import (
     IdentityAuditEvent, IdentityGroup, IdentityGroupRule, Source, SourceGrant, Workspace, WorkspaceGroup,
 )
@@ -14,7 +16,7 @@ from .test_managed_identity_providers import ORIGIN
 class GroupManagementTests(ProvisioningFlow, TestCase):
     def setUp(self):
         super().setUp()
-        self.enable(allowedAttributes=["category"])
+        self.version = self.enable(allowedAttributes=["category"])
         self.server.claims = {"category": "student", "privateField": "private-value"}
         self.group = WorkspaceGroup.objects.create(workspace=self.workspace, name="Students", createdBy=self.user)
         self.source = Source.objects.create(
@@ -88,6 +90,45 @@ class GroupManagementTests(ProvisioningFlow, TestCase):
         self.operation("put", self.path, current, 409)
         self.assertTrue(self.group.members.filter(pk=self.membership.pk).exists())
         self.assertFalse(IdentityGroupRule.objects.exists())
+
+    def test_disabled_source_allows_retaining_unchanged_rules_but_no_new_assignments(self):
+        data = self.initial()
+        other = WorkspaceGroup.objects.create(workspace=self.workspace, createdBy=self.user, name="Other")
+        data["revision"] = self.operation("get", self.path)["revision"]
+        data["rules"].append({**self.rule, "groupId": other.pk})
+        self.operation("put", self.path, data)
+        self.toggle(self.version, False)
+        disabled = self.operation("get", self.path)
+        self.assertEqual(disabled["providers"], [])
+        payload = {"revision": disabled["revision"], "rules": [self.rule]}
+        saved = self.operation("put", self.path, payload)
+        self.assertEqual(saved["rules"], [self.rule])
+        self.operation("put", self.path, {**data, "revision": saved["revision"]}, 409)
+
+    def check_trash(self, *, expire):
+        config = self.operation("put", self.path, self.initial())
+        data = {"revision": self.operation("get", self.library)["revision"], "groupIds": [self.group.pk]}
+        self.operation("put", self.library, data)
+        path = self.prefix + f"/sources/{self.source.pk}"
+        csrf = self.browser.get("/api/csrf").json()["csrfToken"]
+        self.assertEqual(self.browser.delete(path, HTTP_X_CSRFTOKEN=csrf).status_code, 200)
+        removal = {"revision": config["revision"], "rules": []}
+        self.operation("put", self.path, removal, 409)
+        self.assertTrue(self.source.audience.exists())
+        if expire:
+            expire_trash(timezone.now(), dry_run=True)
+            self.assertTrue(self.source.audience.exists())
+            expire_trash(timezone.now(), dry_run=False)
+        else:
+            self.assertEqual(self.browser.delete(path + "/trash", HTTP_X_CSRFTOKEN=csrf).status_code, 200)
+        self.assertFalse(self.source.audience.exists())
+        self.operation("put", self.path, removal)
+
+    def test_purge_releases_audience_only_after_permanent_deletion(self):
+        self.check_trash(expire=False)
+
+    def test_expired_source_no_longer_blocks_rule_removal(self):
+        self.check_trash(expire=True)
 
     def test_restricted_library_requires_both_a_grant_and_a_group_and_blocks_rule_removal(self):
         config = self.operation("put", self.path, self.initial())

@@ -132,12 +132,12 @@ def _diff(payload, current, groups, sources):
         exclusive = rule.exclusive_set.strip()
         if targets.setdefault(gid, exclusive) != exclusive:
             conflicts.add((gid, "exclusive_set"))
-        source = sources.get(rule.provider_id)
-        if not source or not rule.attributes <= source.allowed_attributes:
-            conflicts.add((gid, "attribute_unavailable"))
         desired[key] = rule.conditions_json()
         old = current.get(key)
         if not old or old.conditions != desired[key] or old.target.exclusive_set != exclusive:
+            source = sources.get(rule.provider_id)
+            if not source or not rule.attributes <= source.allowed_attributes:
+                conflicts.add((gid, "attribute_unavailable"))
             changes.add(key)
     changes.update(current.keys() - desired.keys())
     removed = {gid for gid, _ in current} - targets.keys()

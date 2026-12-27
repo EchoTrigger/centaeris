@@ -104,6 +104,7 @@ def expire_trash(cutoff, dry_run: bool) -> TrashExpirationReport:
                     ownerId__in=locked.sourceObjects.values_list("id", flat=True),
                 ).exclude(state="cleaned").update(tombstonedAt=cutoff)
             elif whole_source:
+                locked.audience.all().delete()
                 locked.purgedAt = now
                 locked.save(update_fields=["purgedAt", "updatedAt"])
     return report

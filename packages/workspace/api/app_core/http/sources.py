@@ -344,6 +344,7 @@ def _permanently_delete_source(request, workspace_id: str, source_id: str, *, ex
                 return Status(409, {"error": "source_changed"})
             if not trash_is_restorable(source.deletedAt, source.purgedAt):
                 return Status(410, {"error": "source_expired"})
+        source.audience.all().delete()
         source.purgedAt = timezone.now()
         source.save(update_fields=["purgedAt", "updatedAt"])
     return {"ok": True}
