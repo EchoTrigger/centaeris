@@ -91,6 +91,16 @@ class EnvironmentControllerContentionTests(ExecutionPublicationFixture, Transact
             status='cancelled', preAdmissionCancelledAt=timezone.now())
         return acquire_environment_cleanup_controller(self.run.pk, self.owner)
 
+    def test_suspension_fences_execution_but_keeps_cleanup_available(self):
+        member = WorkspaceMembership.all_objects.filter(pk=self.run.membership_ref)
+        member.update(suspended_at=self.run.createdAt, revoked_at=self.run.createdAt)
+        with self.assertRaisesRegex(ValueError, "environment_controller_membership_invalid"):
+            acquire_environment_controller(self.run.pk, self.owner)
+        member.update(suspended_at=None)
+        with self.assertRaisesRegex(ValueError, "environment_controller_membership_invalid"):
+            acquire_environment_controller(self.run.pk, self.owner)
+        self.assertEqual(self.cleanup_authority()["controllerEpoch"], 1)
+
     def test_every_authority_lock_is_bounded_and_cannot_commit_an_epoch(self):
         before = self.state()
         for stage, table, key, identity in self.lock_stages():

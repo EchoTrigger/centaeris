@@ -292,6 +292,33 @@ account links. Existing links and password sessions remain intact. When
 Restoring its deployment entry keeps the disabled state. Enabling it again
 allows new sign-ins. Upgraded registrations start enabled.
 
+### Personnel changes
+
+Sign-in verifies the person who signs in. It does not fetch a roster.
+The personnel reconciliation service uses the registered provider and
+its stable subject identifier. It never creates accounts or matches by email.
+A complete profile replaces the previous mapping result for that identity.
+An empty profile clears its matches. A status update without attributes
+does not renew group membership or extend a browser session.
+
+An explicit suspension ends browser sessions for that identity and suspends
+the workspace membership created through that identity. It preserves separate
+invitations and grants from other sources. For an invited member, the affected
+identity stops granting access to managed groups. Restoring the identity
+requires a newer observation. A new profile or sign-in must establish group
+eligibility again. Jobs and API credentials issued before suspension cannot
+reuse that restored grant. Independent permissions continue to apply.
+
+Workspace rechecks eligibility before the next model dispatch and when
+opening protected material. Revocation cannot recall a request already sent
+to a provider. A partial roster can report explicit suspensions. Missing rows
+in a partial roster never suspend people or extend eligibility.
+
+Run `migrate` after changing deployment-managed providers and before starting
+workers. The database records the active provider revision for dispatch.
+Once synchronization history exists, downgrading past the personnel migration
+is blocked to preserve revocations.
+
 ### Browser login sessions
 
 External sessions expire seven days after sign-in by default. Activity never

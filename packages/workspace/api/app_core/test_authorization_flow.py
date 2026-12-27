@@ -20,7 +20,7 @@ class AuthorizationFlowTests(SimpleTestCase):
         self.run.authorization = SimpleNamespace(payload=payload, digest=authorization_digest(payload),
             signature=authorization_signature(payload, KEY))
         self.digest = self.run.authorization.digest
-        self.membership = self.enterContext(patch.object(inputs, "agent_run_membership_is_current", return_value=True))
+        self.membership = self.enterContext(patch.object(inputs, "agent_run_actor_active", return_value=True))
         self.enterContext(patch("app_core.runtime_client.agent_run_membership_is_current", return_value=True))
         self.resource_lookup = self.enterContext(patch("app_core.library_materials.resolve_library_input", return_value=None))
 
@@ -41,7 +41,7 @@ class AuthorizationFlowTests(SimpleTestCase):
         self.resource_lookup.assert_not_called()
 
     def test_membership_failure_precedes_corrupt_payload(self):
-        self.membership.return_value = False
+        self.membership.return_value = None
         self.run.authorization.payload = {}
         with self.assertRaisesRegex(inputs.DeferredInputBindingError, "Membership"):
             self.resolve()
@@ -149,7 +149,7 @@ class AuthorizationFlowTests(SimpleTestCase):
         self.resolved["sourceVersion"] = "2"
         with self.assertRaisesRegex(inputs.DeferredInputBindingError, "identity changed"):
             read("input_1")
-        self.membership.return_value = False
+        self.membership.return_value = None
         with self.assertRaisesRegex(inputs.DeferredInputBindingError, "Membership"):
             read("input_1")
 

@@ -16,7 +16,7 @@ JOIN public.app_core_workspacepluginenablement AS enablement
 JOIN public.app_core_mcp_bearer_credential AS credential
   ON credential.workspace_id = current_run.workspace_id AND credential.plugin_name = requested.plugin_name
  AND credential.credential_ref = requested.credential_ref AND credential.version > 0
-WHERE current_run.session_status = 'active'
+WHERE current_run.session_status = 'active' AND current_run.actor_active
   AND current_run.acting_app_id IS NULL AND current_run.app_delegation_id IS NULL
   AND EXISTS (
       SELECT 1

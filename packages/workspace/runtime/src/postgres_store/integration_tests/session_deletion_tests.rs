@@ -49,6 +49,7 @@ fn postgres_session_purge_erases_descendants_atomically_and_preserves_receipts()
     let (_url, store, mut db) = retained_instance_tests::setup();
     db.batch_execute(r#"
         UPDATE public.app_core_session SET owner_id='1';
+        UPDATE public.auth_user SET id='1';
         UPDATE public.app_core_workspacemembership SET user_id='1';
         ALTER TABLE public.app_core_session ADD COLUMN status text DEFAULT 'active',ADD COLUMN purpose text DEFAULT 'interactive',ADD COLUMN title text DEFAULT 'private title',ADD COLUMN "archivedAt" timestamptz,ADD COLUMN "deletedBy_id" text,ADD COLUMN "purgedAt" timestamptz,ADD COLUMN "purgeRequestedAt" timestamptz,ADD COLUMN "updatedAt" timestamptz;
         ALTER TABLE public.app_core_agentrun ADD COLUMN IF NOT EXISTS prompt text DEFAULT 'private prompt',ADD COLUMN IF NOT EXISTS agent_instructions text DEFAULT 'private instructions';
