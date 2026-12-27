@@ -1397,10 +1397,13 @@ def _message_selection(request, workspace, payload, grant):
 
 
 def _accept_session_message(request, membership, session, payload, prompt, attachment_refs,
-                            execution_profile, digest, *, grant=None, initial_title=None):
+                            execution_profile, digest, *, grant=None, issue=None):
     """Accept a message in the caller's transaction after authority/session locks."""
     workspace = membership.workspace
     model, thinking_mode, shared_source_ids = _message_selection(request, workspace, payload, grant)
+    if issue is not None:
+        # Issue attachments define the task context. Group source defaults belong to chat.
+        shared_source_ids = ()
     if not can_select_shared_sources(membership, shared_source_ids):
         raise AgentSessionCreationError(404, "source_not_found")
     agent_run = AgentRun.objects.create(
@@ -1435,8 +1438,8 @@ def _accept_session_message(request, membership, session, payload, prompt, attac
         check_original_budget(agent_run)
     except KnowledgeError as error:
         raise AgentSessionCreationError(error.status, error.code) from error
-    if initial_title is not None:
-        session.title = initial_title
+    if issue is not None:
+        session.title = issue.title[:200]
     elif prompt and session.title == "New chat" and session.titleRevision == 0:
         session.title = prompt[:80]
     session.updatedAt = timezone.now()

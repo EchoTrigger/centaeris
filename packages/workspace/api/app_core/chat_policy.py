@@ -120,7 +120,6 @@ def resolve_policy(rows, models, readable_ids):
             elif row.allow_source_switch or other.source_ids != binding:
                 result.report("source_lock_conflict", fixed, row)
     else:
-        pick("allow_source_switch", "source_switch_conflict")
         sources = pick("source_ids", "sources_conflict")
     if sources and sources.source_ids is not None:
         result.source_ids = tuple(pk for pk in sources.source_ids if pk in readable_ids)

@@ -111,23 +111,39 @@ def inspect_policy(rows, group, member):
 
 
 def clears_stale_target(previous, draft, rows, result):
-    """Allow only removal of an unavailable binding while other groups still need repair."""
-    if not previous or draft.model_config_id or draft.thinking_mode or draft.allow_model_switch is False:
+    """Allow only removal of a broken binding while other groups still need repair."""
+    if not previous or any(draft.group_id in issue["groupIds"] for issue in result["issues"]):
         return False
-    if (draft.priority != previous.priority or draft.source_ids != previous.source_ids
-            or draft.allow_source_switch != previous.allow_source_switch):
+    changed = {key for key, value in serialize_policy(previous).items() if result["policy"][key] != value}
+    codes = {issue["code"] for issue in result["issues"]}
+    if not changed or not codes <= {"model_unavailable", "thinking_mode_unsupported", "source_unavailable"}:
         return False
-    if previous.allow_model_switch is not False and draft.allow_model_switch != previous.allow_model_switch:
+    if changed <= {"sourceIds", "allowSourceSwitch"}:
+        if "source_unavailable" not in codes or draft.source_ids is not None:
+            return False
+        if "allowSourceSwitch" in changed and previous.allow_source_switch is not False:
+            return False
+        if result["effective"]["allowSourceSwitch"]:
+            return False
+        readable = {source["id"] for source in result["sources"]}
+        return previous.source_ids is None or any(pk not in readable for pk in previous.source_ids)
+    if not changed <= {"modelConfigRef", "thinkingMode", "allowModelSwitch"} or draft.thinking_mode:
+        return False
+    if "allowModelSwitch" in changed and previous.allow_model_switch is not False:
         return False
     target = previous.model_config_id
     if not target and (previous.thinking_mode or previous.allow_model_switch is False):
         target = next((row.model_config_id for row in rows.values() if row.group.kind == "all_members"), None)
-    if not target or any(model["id"] == target for model in result["models"]):
+    if not target:
         return False
-    return all(
-        issue["code"] == "model_unavailable" and draft.group_id not in issue["groupIds"]
-        for issue in result["issues"]
-    )
+    model = next((model for model in result["models"] if model["id"] == target), None)
+    if model is None:
+        return "model_unavailable" in codes and not draft.model_config_id and draft.allow_model_switch is not False
+    if "thinking_mode_unsupported" not in codes or not previous.thinking_mode:
+        return False
+    if previous.thinking_mode in model["thinkingModes"]:
+        return False
+    return changed == {"thinkingMode"} or (not draft.model_config_id and draft.allow_model_switch is None)
 
 
 def save_policy(row, actor):
