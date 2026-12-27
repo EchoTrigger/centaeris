@@ -1625,8 +1625,10 @@ A single available model cannot satisfy that requirement.
 A Source lock needs an explicit list in the group or its workspace.
 The list can include several Sources. Use `[]` to prevent selection of any
 shared Sources. A lock takes precedence over adjustable defaults. A group
-cannot lift a workspace lock. Issue executions and API credentials keep
-their explicit model requirements and must also respect both locks.
+cannot lift a workspace lock. Issue executions keep the explicit model
+requirement and obey model restrictions. They use the Issue's own
+attachments and never connect the group's chat Sources. API credentials
+cannot inherit shared Sources or override a model lock.
 
 A stale write or preview returns `409 chat_policy_changed`. Invalid targets,
 incompatible locks, and equal-priority disagreements for overlapping groups

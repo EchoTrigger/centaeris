@@ -139,7 +139,7 @@ def create_issue_execution(request, workspace_id: str, issue_id: str, payload: I
             attachment_refs = bind_issue_materials(issue, session, request.user)
             agent_run, receipt = workspaces._accept_session_message(
                 request, membership, session, message, prompt, attachment_refs, execution_profile, digest,
-                initial_title=issue.title[:200],
+                issue=issue,
             )
             IssueExecution.objects.create(issue=issue, issuer=request.user, session=session,
                 agent_run=agent_run, issueVersion=issue.version,
