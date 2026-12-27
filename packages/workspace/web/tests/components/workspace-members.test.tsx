@@ -76,6 +76,7 @@ test("administrators only get actions for ordinary members and member invitation
   expect(screen.queryByRole("button", { name: "workspaceMembersRoute.memberActionsForValue owner@example.test" })).toBeNull();
   expect(screen.queryByRole("button", { name: "workspaceMembersRoute.memberActionsForValue actor@example.test" })).toBeNull();
   await user.click(screen.getByRole("button", { name: "workspaceMembersRoute.memberActionsForValue reader@example.test" }));
+  expect(screen.queryByRole("button", { name: "workspaceMembersRoute.pauseIdentityGroups" })).toBeNull();
   await user.click(screen.getByRole("button", { name: "workspaceMembersRoute.removeMember" }));
   const remove = screen.getByRole("dialog", { name: "workspaceMembersRoute.removeMemberTitle reader@example.test" });
   expect(remove.textContent).toContain("reader@example.test");
@@ -87,6 +88,45 @@ test("administrators only get actions for ordinary members and member invitation
   expect(screen.getAllByRole("button", { name: "workspaceMembersRoute.revoke" })).toHaveLength(1);
   await user.click(screen.getByRole("button", { name: "workspaceMembersRoute.reissue" }));
   expect(screen.getByRole("dialog", { name: "workspaceMembersRoute.reissueInvitation member-invite@example.test" }).textContent).toContain("member-invite@example.test");
+});
+
+test("managed workspaces let administrators pause and resume grouping from a member's actions", async () => {
+  const user = userEvent.setup();
+  fixture.request.mockResolvedValueOnce({ members: [
+    member("actor", "admin"), member("peer", "admin"),
+    { ...member("reader", "member"), identityGroupsPaused: false },
+  ] });
+  await openMembers();
+  const actions = { name: "workspaceMembersRoute.memberActionsForValue reader@example.test" };
+  for (const paused of [true, false]) {
+    await user.click(await screen.findByRole("button", actions));
+    const name = paused ? "workspaceMembersRoute.pauseIdentityGroups" : "workspaceMembersRoute.resumeIdentityGroups";
+    fixture.request.mockResolvedValueOnce({ identityGroupsPaused: paused });
+    await user.click(screen.getByRole("button", { name }));
+    expect(screen.queryByRole("dialog")).toBeNull();
+    const [path, options] = fixture.request.mock.calls.at(-1)!;
+    expect(path).toBe("/api/workspaces/workspace/members/reader/identity-groups");
+    expect(options.method).toBe("PATCH");
+    expect(JSON.parse(options.body)).toEqual({ identityGroupsPaused: paused });
+    await waitFor(() => expect(Boolean(screen.queryByText(/workspaceMembersRoute.identityGroupsPaused/))).toBe(paused));
+  }
+});
+
+test("a failed pause preserves the previous member state and permits retry", async () => {
+  const user = userEvent.setup();
+  fixture.request.mockResolvedValueOnce({ members: [
+    member("actor", "owner"), member("peer", "admin"),
+    { ...member("reader", "member"), identityGroupsPaused: false },
+  ] });
+  await openMembers("owner");
+  const actions = { name: "workspaceMembersRoute.memberActionsForValue reader@example.test" };
+  const pause = { name: "workspaceMembersRoute.pauseIdentityGroups" };
+  await user.click(screen.getByRole("button", actions));
+  fixture.request.mockRejectedValueOnce(new Error("network"));
+  await user.click(screen.getByRole("button", pause));
+  expect((await screen.findByRole("alert")).textContent).toBe("workspaceMembersRoute.identityGroupsFailed");
+  await user.click(screen.getByRole("button", actions));
+  expect(screen.getByRole("button", pause)).toBeTruthy();
 });
 
 test("administrator invitations only offer and submit the member role", async () => {

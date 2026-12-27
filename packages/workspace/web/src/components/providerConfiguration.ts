@@ -51,15 +51,19 @@ function validClient(item: Omit<Client, "name">) {
     && (item.logoutUrl === null || typeof item.logoutUrl === "string");
 }
 
+export function validAttributes(fields: unknown): fields is string[] {
+  return Array.isArray(fields) && fields.length <= 32
+    && new Set(fields).size === fields.length
+    && fields.every(v => typeof v === "string" && v.length <= 128
+      && /^[A-Za-z_][A-Za-z0-9_-]*(\.[A-Za-z_][A-Za-z0-9_-]*){0,7}$/.test(v));
+}
+
 function validConfiguration(value: Configuration | null) {
   return value !== null && exact(value, [...endpoints, "clientSecretRef", "displayName", "subjectField",
     "displayNameField", "allowedAttributes", "scope", "tokenEndpointAuthMethod", "sessionLifetimeSeconds", "workspaceIds", "showLoginButton",
     "provisioningMode", "targetWorkspaceId"])
     && validClient(value)
-    && Array.isArray(value.allowedAttributes) && value.allowedAttributes.length <= 32
-    && new Set(value.allowedAttributes).size === value.allowedAttributes.length
-    && value.allowedAttributes.every(v => typeof v === "string" && v.length <= 128
-      && /^[A-Za-z_][A-Za-z0-9_-]*(\.[A-Za-z_][A-Za-z0-9_-]*){0,7}$/.test(v))
+    && validAttributes(value.allowedAttributes)
     && [value.displayName, value.subjectField, value.displayNameField, value.scope, value.clientSecretRef]
       .every(v => typeof v === "string")
     && (value.tokenEndpointAuthMethod === "client_secret_basic" || value.tokenEndpointAuthMethod === "client_secret_post")

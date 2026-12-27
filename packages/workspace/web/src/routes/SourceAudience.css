@@ -1,0 +1,33 @@
+.sourceAudience {
+  display: grid;
+  justify-items: start;
+  gap: 6px;
+  margin-bottom: 12px;
+  font-size: 14px;
+}
+
+.sourceAudience label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 30px;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+
+.sourceAudience input {
+  flex: none;
+  margin: 0;
+  accent-color: var(--on-surface);
+}
+
+.sourceAudienceChoices {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 18px;
+  max-height: 12rem;
+  overflow: auto;
+}
+
+.sourceAudience p { margin: 0; }

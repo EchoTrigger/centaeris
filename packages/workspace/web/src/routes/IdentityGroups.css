@@ -1,0 +1,70 @@
+.shWorkspaceSettingsHeader.identityGroupHeader {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 0 12px;
+  overflow-wrap: anywhere;
+}
+.identityGroupHeader > div { grid-column: 1 / -1; }
+.identityGroupHeader > .shPrimaryButton { justify-content: center; text-align: center; }
+
+.themeConfirmDialog.identityGroupsDialog {
+  max-height: calc(100dvh - 36px);
+  overflow: auto;
+  overscroll-behavior: contain;
+  border: 0;
+}
+.identityGroupsDialog form { margin-top: 16px; }
+.identityGroupsDialog fieldset {
+  display: grid;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  gap: 12px;
+}
+.identityGroupsDialog form p { margin: 0; overflow-wrap: anywhere; }
+.identityGroupRule {
+  display: grid;
+  min-width: 0;
+  gap: 12px;
+  padding: 0 0 12px;
+  border-bottom: 1px solid var(--outline-variant);
+}
+.identityGroupTarget, .identityGroupCondition {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr)) minmax(0, 1.3fr);
+  gap: 10px;
+}
+.identityGroupCondition {
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) minmax(0, .7fr) minmax(0, 1.3fr) auto;
+}
+.identityGroupCondition p { grid-column: 1 / -1; }
+.identityGroupRule :is(label, input, select, .identityGroupValues) { min-width: 0; }
+.identityGroupTools, .identityGroupValues > div, .identityGroupsDialog .identityGroupAdd {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.identityGroupTools { flex-wrap: wrap; }
+.identityGroupTools button:last-child { margin-inline-start: auto; }
+.identityGroupsDialog form .identityGroupTools select { width: auto; }
+.identityGroupsDialog .identityGroupAdd { justify-self: start; }
+.identityGroupRule button { padding: 0 6px; }
+.identityGroupRule button[aria-label] {
+  display: grid;
+  width: var(--control-height-compact);
+  height: var(--control-height);
+  place-items: center;
+  padding: 0;
+  flex: none;
+}
+.identityGroupCondition > button { margin-top: 26px; grid-column: -2; }
+.identityGroupsDialog form button svg { width: 15px; height: 15px; }
+.identityGroupValues label { flex: 1; }
+.identityGroupValues > div { align-items: end; margin-bottom: 4px; }
+@media (max-width: 640px) {
+  .identityGroupTarget, .identityGroupCondition { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .identityGroupTarget label:last-child, .identityGroupCondition .identityGroupValues { grid-column: 1 / -1; }
+  .identityGroupCondition > button { margin: 0; justify-self: end; }
+}

@@ -1,5 +1,7 @@
 import { useEffect, useId, useRef, useState } from "react";
 import { Upload } from "lucide-react";
+import { useRouteLoaderData } from "react-router";
+import { SourceAudience, useSourceAudience } from "./SourceAudience";
 import { apiJson, jsonOptions } from "../api";
 import { ConfirmDialog } from "../components/ConfirmDialog";
 import { WorkspaceDialog } from "../components/WorkspaceDialog";
@@ -24,6 +26,7 @@ function AccessSelect({ level, disabled, onChange }) {
 
 export function SourceGroupAccess({ endpoint, workspaceEndpoint, onChange }) {
   const { t } = useTranslation();
+  const { workspace } = useRouteLoaderData("workspace");
   const [groupId, setGroupId] = useState("");
   const [level, setLevel] = useState("read");
   const [revision, setRevision] = useState(0);
@@ -31,9 +34,11 @@ export function SourceGroupAccess({ endpoint, workspaceEndpoint, onChange }) {
   const [feedback, setFeedback] = useState("");
   const [action, setAction] = useState(null);
   const [editLevel, setEditLevel] = useState("read");
-  const { pending, error, mutate, clearError } = useSourceMutation();
+  const { pending: changingGrant, error, mutate, clearError } = useSourceMutation();
   const headingId = useId();
   const view = result?.revision === revision ? result : { status: "loading" };
+  const audience = useSourceAudience(endpoint, workspace.role === "admin" || workspace.role === "owner", view.grants);
+  const pending = changingGrant || audience.pending;
 
   useEffect(() => {
     const controller = new AbortController();
@@ -48,6 +53,7 @@ export function SourceGroupAccess({ endpoint, workspaceEndpoint, onChange }) {
   }, [endpoint, workspaceEndpoint, revision]);
 
   function reload() {
+    audience.clearError();
     setRevision(value => value + 1);
     setGroupId("");
     setFeedback("");
@@ -56,7 +62,7 @@ export function SourceGroupAccess({ endpoint, workspaceEndpoint, onChange }) {
 
   async function grantAccess(event) {
     event.preventDefault();
-    if (!groupId) return;
+    if (!selectedGroup || pending) return;
     setFeedback("");
     const receipt = await mutate(signal => apiJson(`${endpoint}/grants`, {
       ...jsonOptions("POST", { workspaceGroupId: groupId, accessLevel: level }), signal,
@@ -104,7 +110,8 @@ export function SourceGroupAccess({ endpoint, workspaceEndpoint, onChange }) {
 
   const groupsById = new Map(view.groups?.map(group => [group.id, group.name]));
   const grantedGroupIds = new Set(view.grants?.map(grant => grant.workspaceGroupId));
-  const availableGroups = view.groups?.filter(group => !grantedGroupIds.has(group.id)) || [];
+  const availableGroups = view.groups?.filter(group => !grantedGroupIds.has(group.id) && audience.canGrant(group.id)) || [];
+  const selectedGroup = availableGroups.some(group => group.id === groupId) ? groupId : "";
   const groupName = grant => groupsById.get(grant.workspaceGroupId) || t("space.grantUnavailableGroup");
 
   return <section className="spaceSourceSection" aria-labelledby={headingId}>
@@ -112,6 +119,7 @@ export function SourceGroupAccess({ endpoint, workspaceEndpoint, onChange }) {
     {view.status === "loading" && <p role="status">{t("agentChat.loading")}</p>}
     {view.status === "error" && <><p className="spaceSourceError" role="alert">{t("space.grantLoadFailed")}</p><button className="workspacePageSecondaryButton" type="button" onClick={reload}>{t("issues.reload")}</button></>}
     {view.status === "loaded" && <>
+      <SourceAudience audience={audience} busy={pending} groupName={groupName} reload={reload} />
       {view.grants.length ? <ul className="spaceSourceGrants">{view.grants.map(grant => <li key={grant.id}>
         <div className="spaceSourceGrantIdentity"><span>{groupName(grant)}</span><small>{t(`space.access.${grant.accessLevel}`)}</small></div>
         <div className="spaceSourceActions">
@@ -121,12 +129,12 @@ export function SourceGroupAccess({ endpoint, workspaceEndpoint, onChange }) {
       </li>)}</ul> : <p className="catalogDescription">{t("space.grantNone")}</p>}
       {view.groups.length === 0 && <p className="catalogDescription">{t("space.grantNoGroups")}</p>}
       {availableGroups.length > 0 && <form className="spaceSourceForm" onSubmit={grantAccess}>
-        <div className="selectField"><span>{t("space.grantGroup")}</span><select aria-label={t("space.grantGroup")} value={groupId} required disabled={pending} onChange={event => { setGroupId(event.target.value); setFeedback(""); clearError(); }}>
+        <div className="selectField"><span>{t("space.grantGroup")}</span><select aria-label={t("space.grantGroup")} value={selectedGroup} required disabled={pending} onChange={event => { setGroupId(event.target.value); setFeedback(""); clearError(); }}>
           <option value="">{t("space.grantChooseGroup")}</option>
           {availableGroups.map(group => <option key={group.id} value={group.id}>{group.name}</option>)}
         </select></div>
         <AccessSelect level={level} disabled={pending} onChange={value => { setLevel(value); clearError(); }} />
-        <button className="workspacePageSecondaryButton" type="submit" disabled={!groupId || pending}>{t("space.grantSubmit")}</button>
+        <button className="workspacePageSecondaryButton" type="submit" disabled={!selectedGroup || pending}>{t("space.grantSubmit")}</button>
       </form>}
       {!action && error && <p className="spaceSourceError" role="alert">{t(error.status === 409 ? "space.grantExists" : "space.grantFailed")}</p>}
       {!action && error?.status === 409 && <button className="workspacePageSecondaryButton" type="button" onClick={reload}>{t("issues.reload")}</button>}

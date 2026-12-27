@@ -107,6 +107,29 @@ test("editing a login button retains provider-approved attributes", async () => 
   });
 });
 
+test("advanced settings validate and save only explicitly selected grouping fields", async () => {
+  const user = userEvent.setup();
+  render(<IdentityProviders redirect={redirect} />);
+  await user.click(await screen.findByRole("button", { name: "设置 Portal" }));
+  await user.click(await screen.findByText("高级设置"));
+  const input = screen.getByLabelText("可用于分组的字段");
+  for (const value of ["org.type, org.type", "roles..type", Array.from({ length: 33 }, (_, i) => "a" + i).join(",")]) {
+    await user.clear(input);
+    await user.type(input, value);
+    await user.click(button("保存"));
+    expect((await screen.findByRole("alert")).textContent).toContain("32");
+    expect(post).not.toHaveBeenCalled();
+  }
+  await user.clear(input);
+  await user.type(input, "org.type， roles");
+  post.mockReturnValueOnce(Response.json({ provider, signedOut: false }));
+  await user.click(button("保存"));
+  await screen.findByRole("button", { name: "启用 Portal" });
+  expect(post).toHaveBeenCalledExactlyOnceWith(root + "/manage/save", {
+    id: provider.id, revision: provider.revision, configuration: { ...configuration, allowedAttributes: ["org.type", "roles"] },
+  });
+});
+
 test("edits retain a failed draft, never start a trial on unsaved settings, and can be cancelled", async () => {
   const user = userEvent.setup();
   render(<IdentityProviders redirect={redirect} />);

@@ -139,6 +139,42 @@ An invalid, expired or replayed callback returns to `/login`. The trial
 verifies the upstream subject without linking it or changing the
 administrator's local account.
 
+## Sign-in groups and library access
+
+The following paths are relative to `/api/workspaces/{workspaceId}`. Use an
+owner or administrator session and send a CSRF token with each write.
+
+| Method and path | Result |
+|---|---|
+| `GET /identity-groups` | Returns `revision`, available `providers` with their allowed `attributes`, custom `groups` with `manualCount`, and current `rules`. |
+| `POST /identity-groups/preview` | Checks `{revision, rules}` and returns `affectedGroupIds` and `conflicts` without changing membership. |
+| `PUT /identity-groups` | Rechecks and saves the full rule list. Returns the updated editor data. |
+| `PATCH /members/{membershipId}/identity-groups` | Sets and returns `{identityGroupsPaused}`. The existing member management hierarchy applies. |
+| `GET /sources/{sourceId}/audience` | Returns `revision`, eligible `groups`, and selected `groupIds`. |
+| `PUT /sources/{sourceId}/audience` | Saves `{revision, groupIds}` and returns the updated audience. An empty list removes the restriction. |
+
+Each rule names a `providerId`, a `groupId`, an `exclusiveSet` (empty for
+independent groups), a `match` mode (`all` or `any`) and 1–16 `conditions`.
+A condition names an allowed `attribute`, an `operator` and a `values` list.
+Use one value for `equals` or array `contains`, up to 64 distinct values for
+`in`, and an empty list for `exists`. Use one rule per group and provider.
+Groups with manual members cannot become automatic groups. A group needs
+the same exclusive set across providers.
+
+Group list entries include `identityManaged`. Managed groups expose a read-only
+roster. Changing a rule clears its previous matches. The next successful
+sign-in evaluates the new rule. Conflicting matches in the same exclusive
+set grant neither group. When the workspace has managed groups, member list
+entries include `identityGroupsPaused`. Pausing blocks automatic access
+across sessions and preserves manual memberships.
+
+A restricted library requires a matching group grant. Selecting an audience
+does not create a grant. Owners and workspace administrators retain control.
+Library controllers cannot edit the audience. Remove conflicting grants
+explicitly before saving. A restricted group must leave the audience before
+its last rule can be removed. A stale revision or conflicting write returns
+HTTP 409 and leaves the saved configuration intact.
+
 ## Agent Run API
 
 Workspace owners and administrators manage API credentials through

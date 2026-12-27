@@ -48,8 +48,12 @@ class WorkspaceMemberResponse(StrictSchema):
     created_at: str
 
 
+class WorkspaceMemberListItem(WorkspaceMemberResponse):
+    identity_groups_paused: bool | None = None
+
+
 class WorkspaceMembersEnvelope(StrictSchema):
-    members: list[WorkspaceMemberResponse]
+    members: list[WorkspaceMemberListItem]
 
 
 class WorkspaceMemberEnvelope(StrictSchema):
@@ -60,6 +64,7 @@ class WorkspaceGroupResponse(StrictSchema):
     id: str
     name: str
     kind: Literal["custom", "all_members"]
+    identity_managed: bool
     created_at: str
 
 
