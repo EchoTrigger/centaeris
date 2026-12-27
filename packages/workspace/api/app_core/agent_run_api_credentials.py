@@ -5,6 +5,7 @@ import secrets
 import string
 
 from django.db import transaction
+from django.db.models import OuterRef, Q
 
 from .credentials import encrypt_credential_secret
 from .models import AgentRunApiCredential, AgentRunApiOperation, ConversationResetPolicy, SourceObject, WorkspaceMembership
@@ -32,12 +33,15 @@ def authority_is_current(credential) -> bool:
         workspace__status="active",
         user__is_active=True,
         membership_ref__in=WorkspaceMembership.objects.filter(
+            Q(revoked_at__isnull=True) | Q(revoked_at__lt=OuterRef("createdAt")),
             pk=credential.membership_ref,
             workspace_id=credential.workspace_id,
             user_id=credential.user_id,
             role__in=WORKSPACE_ADMIN_ROLES,
         ).values("pk"),
-        modelConfig_id__in=selectable_models(credential.workspace_id, credential.user_id).values("pk"),
+        modelConfig_id__in=selectable_models(
+            credential.workspace_id, credential.user_id, issued_at=credential.createdAt,
+        ).values("pk"),
     ).exists()
 
 

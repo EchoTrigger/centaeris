@@ -8,7 +8,8 @@ from pydantic import Field, field_validator
 
 from app_core.chat_policy import ChatSelection, member_policy, policy_rows
 from app_core.chat_policy_admin import clears_stale_target, inspect_policy, save_policy, serialize_policy
-from app_core.models import WorkspaceChatPolicy, WorkspaceGroup, WORKSPACE_ROLES, validate_thinking_mode
+from app_core.effective_groups import active_members, group_assignments
+from app_core.models import WorkspaceChatPolicy, WorkspaceGroup, validate_thinking_mode
 from app_core.workspace_access import (
     WORKSPACE_ADMIN_ROLES, locked_workspace_membership_for, shared_submission_membership_for,
 )
@@ -118,11 +119,9 @@ def _admin_policy(request, workspace_id, group_id, payload=None, *, preview=Fals
         return Status(404, {"error": "workspace_group_not_found"})
     member = None
     if preview and payload.membership_id is not None:
-        members = group.workspace.memberships if group.kind == "all_members" else group.members
-        member = members.filter(
-            pk=payload.membership_id, workspace_id=workspace_id, user__is_active=True, role__in=WORKSPACE_ROLES,
-        ).first()
-        if member is None:
+        members = active_members(workspace_id).filter(pk=payload.membership_id)
+        member = members.first()
+        if member is None or (group.kind == "custom" and not group_assignments(workspace_id, members, [group.pk]).exists()):
             return Status(404, {"error": "workspace_member_not_found"})
 
     rows = policy_rows(workspace_id)

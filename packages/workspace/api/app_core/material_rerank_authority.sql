@@ -7,13 +7,6 @@ WITH requested AS (
            $10::integer AS credential_version, $11::text AS template_id, $12::text AS api_base,
            $13::text AS authorization_digest, $14::text AS lease_owner, $15::text AS child_job_id,
            $16::text AS child_lease_owner, $17::text AS material_call_ref
-), member_groups AS (
-    SELECT team.id
-    FROM requested
-    JOIN public.app_core_workspacegroup AS team
-      ON team.workspace_id = requested.workspace_id AND team.kind = 'custom'
-    JOIN public.app_core_workspacegroup_members AS belonging
-      ON belonging.workspacegroup_id = team.id AND belonging.workspacemembership_id = requested.membership_id
 )
 SELECT EXISTS (
     SELECT 1
@@ -22,7 +15,7 @@ SELECT EXISTS (
       ON workspace.id = requested.workspace_id AND workspace.status = 'active'
     JOIN public.app_core_workspacemembership AS member
       ON member.workspace_id = workspace.id AND member.id = requested.membership_id
-     AND member.role IN ('owner', 'admin', 'member')
+     AND member.role IN ('owner', 'admin', 'member') AND member.suspended_at IS NULL
     JOIN public.auth_user AS actor ON actor.id = member.user_id AND actor.is_active
     LEFT JOIN public.app_core_workspacematerialranking AS ranking ON ranking.workspace_id = workspace.id
     LEFT JOIN public.app_core_providercredential AS credential
@@ -70,6 +63,7 @@ SELECT EXISTS (
                     ON access.workspace_id = workspace.id AND access.family_id = model."familyId"
                   WHERE run.id = requested.run_id AND run.workspace_id = workspace.id
                     AND run.membership_ref = member.id AND run.user_id = actor.id
+                    AND (member.revoked_at IS NULL OR run."createdAt" > member.revoked_at)
                     AND grant_row.payload->>'modelConfigRef' = model.id
                     AND (
                         (requested.child_job_id IS NULL AND run.status = 'running' AND EXISTS (
@@ -97,6 +91,7 @@ SELECT EXISTS (
                                 WHERE operation."agentRunId" = run.id AND operation."sessionId" = session.id
                                   AND sponsor.workspace_id = workspace.id AND sponsor.user_id = actor.id
                                   AND sponsor.membership_ref = member.id AND sponsor."modelConfig_id" = model.id
+                                  AND (member.revoked_at IS NULL OR sponsor."createdAt" > member.revoked_at)
                                   AND grant_row.payload->>'schema' = 'workspace.agent_run_authorization.v3'
                                   AND grant_row.payload#>>'{executionPolicy,purpose}' = 'agentRunApi'
                                   AND (grant_row.payload#>>'{executionPolicy,deadlineAtMs}')::bigint
@@ -109,7 +104,10 @@ SELECT EXISTS (
                         OR (provider.id IS NOT NULL AND model.enabled AND model."isCurrent"
                             AND (access.chat_all_members OR EXISTS (
                                 SELECT 1 FROM public.app_core_workspacemodelaccess_chat_groups AS permitted
-                                JOIN member_groups ON member_groups.id = permitted.workspacegroup_id
+                                JOIN public.app_core_effective_group_membership AS belonging
+                                  ON belonging.group_id = permitted.workspacegroup_id
+                                 AND belonging.workspace_id = workspace.id AND belonging.membership_id = member.id
+                                 AND (belonging.revoked_at IS NULL OR run."createdAt" > belonging.revoked_at)
                                 WHERE permitted.workspacemodelaccess_id = access.id
                             )))
                     )
