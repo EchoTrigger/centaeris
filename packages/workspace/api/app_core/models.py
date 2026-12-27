@@ -2982,6 +2982,65 @@ class ExternalIdentity(models.Model):
         ]
 
 
+class DirectoryConnection(models.Model):
+    """One incoming directory per registered sign-in namespace."""
+    provider = models.OneToOneField(IdentityProviderRegistration, primary_key=True, on_delete=models.PROTECT)
+    token_digest = models.CharField(max_length=64, unique=True, null=True)
+    managed = models.BooleanField(default=False)
+    managed_at = models.DateTimeField(null=True)
+    last_sync_at = models.DateTimeField(null=True)
+    control_generation = models.PositiveBigIntegerField(default=0)
+    generation = models.PositiveBigIntegerField(default=0)
+
+
+class DirectoryResource(models.Model):
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    connection = models.ForeignKey(DirectoryConnection, on_delete=models.PROTECT)
+    external_id = models.CharField(max_length=255, blank=True)
+    version = models.PositiveBigIntegerField(default=1)
+    created_at = models.DateTimeField(auto_now_add=True)
+    modified_at = models.DateTimeField(auto_now=True)
+    deleted_at = models.DateTimeField(null=True)
+
+    class Meta:
+        abstract = True
+
+
+class DirectoryUser(DirectoryResource):
+    """The directory identifier, login subject and local account have independent lifetimes."""
+    user_name = models.CharField(max_length=255)
+    profile = models.JSONField(default=dict)
+    active = models.BooleanField(default=True)
+    status_changed_at = models.DateTimeField(default=timezone.now)
+    subject_digest = models.CharField(max_length=64, null=True)
+    identity = models.OneToOneField(ExternalIdentity, null=True, on_delete=models.SET_NULL, related_name="directory_user")
+    linked_user_id = models.PositiveBigIntegerField(null=True)
+    previous_identity_id = models.CharField(max_length=64, blank=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(Lower("user_name"), "connection", condition=models.Q(deleted_at__isnull=True),
+                                    name="directory_user_name"),
+            models.UniqueConstraint(fields=["connection", "external_id"], condition=models.Q(deleted_at__isnull=True),
+                                    name="directory_user_external"),
+            models.UniqueConstraint(fields=["connection", "subject_digest"], name="directory_user_subject"),
+        ]
+
+
+class DirectoryGroup(DirectoryResource):
+    display_name = models.CharField(max_length=255)
+    members = models.ManyToManyField(DirectoryUser, related_name="directory_groups")
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(Lower("display_name"), "connection", condition=models.Q(deleted_at__isnull=True),
+                                    name="directory_group_name"),
+            models.UniqueConstraint(fields=["connection", "external_id"],
+                                    condition=models.Q(deleted_at__isnull=True) & ~models.Q(external_id=""),
+                                    name="directory_group_external"),
+        ]
+
+
 class IdentityGroup(models.Model):
     """Ordinary workspace groups whose membership comes only from identity rules."""
     group = models.OneToOneField(
@@ -3007,6 +3066,7 @@ class IdentityGroupRule(models.Model):
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     target = models.ForeignKey(IdentityGroup, on_delete=models.CASCADE, related_name="rules")
     provider = models.ForeignKey(IdentityProviderRegistration, on_delete=models.PROTECT)
+    directory_group = models.ForeignKey("DirectoryGroup", null=True, on_delete=models.PROTECT)
     conditions = models.JSONField()
 
     def save(self, *args, **kwargs):
@@ -3019,6 +3079,10 @@ class IdentityGroupRule(models.Model):
         base_manager_name = "objects"
         constraints = [
             models.UniqueConstraint(fields=["target", "provider"], name="unique_identity_group_provider"),
+            models.CheckConstraint(
+                condition=models.Q(directory_group__isnull=True) | models.Q(conditions={}),
+                name="identity_rule_single_source",
+            ),
         ]
 
 
@@ -3028,6 +3092,7 @@ class IdentityGroupVerification(models.Model):
     identity = models.ForeignKey(ExternalIdentity, on_delete=models.CASCADE)
     revision = models.ForeignKey(IdentityProviderRevision, on_delete=models.PROTECT)
     access_revision = models.PositiveBigIntegerField()
+    directory_verified = models.BooleanField(default=False)
     started_at = models.DateTimeField()
     verified_at = models.DateTimeField()
     expires_at = models.DateTimeField()
@@ -3046,6 +3111,19 @@ class IdentityGroupMatch(models.Model):
     class Meta:
         constraints = [
             models.UniqueConstraint(fields=["verification", "rule"], name="unique_identity_group_match"),
+        ]
+
+
+class IdentityGroupRevocation(models.Model):
+    """Keep a rule's cutoff across deletion, reassignment, and identity relinking."""
+    membership = models.ForeignKey(WorkspaceMembership, on_delete=models.CASCADE)
+    provider = models.ForeignKey(IdentityProviderRegistration, on_delete=models.CASCADE)
+    group = models.ForeignKey(WorkspaceGroup, on_delete=models.CASCADE)
+    revoked_at = models.DateTimeField()
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=["membership", "provider", "group"], name="identity_group_cutoff"),
         ]
 
 

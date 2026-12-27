@@ -5,6 +5,7 @@ from django.utils import timezone
 from jsonschema import Draft202012Validator
 
 from .deleted_resource_gc import expire_trash
+from .identity_groups import active_group_matches
 from .models import (
     IdentityAuditEvent, IdentityGroup, IdentityGroupRule, Source, SourceGrant, Workspace, WorkspaceGroup,
 )
@@ -69,6 +70,22 @@ class GroupManagementTests(ProvisioningFlow, TestCase):
         self.assertEqual(self.browser.get(path).json()["members"], [])
         self.assertEqual(member.get("/api/me").status_code, 200)
         self.assertEqual(IdentityAuditEvent.objects.filter(action="identity_group_rules_saved").count(), 2)
+
+    def test_recreating_a_profile_rule_does_not_reauthorize_earlier_work(self):
+        config = self.operation("put", self.path, self.initial())
+        self.sign_in()
+        issued = timezone.now()
+
+        def authorized(at):
+            return active_group_matches(self.workspace.pk, issued_at=at).filter(rule__target_id=self.group.pk).exists()
+
+        self.assertTrue(authorized(issued))
+        self.operation("put", self.path, {"revision": config["revision"], "rules": []})
+        self.assertFalse(authorized(issued))
+        self.operation("put", self.path, self.initial())
+        self.sign_in()
+        self.assertFalse(authorized(issued))
+        self.assertTrue(authorized(timezone.now()))
 
     def test_nonadmin_manual_members_cross_workspace_and_unapproved_fields(self):
         guest = self.sign_in()

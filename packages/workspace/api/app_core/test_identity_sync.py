@@ -9,13 +9,15 @@ from pydantic import ValidationError
 from .identity_contract import SsoRejected
 from .identity_groups import active_group_matches
 from .identity_sync import PersonnelBatch, reconcile_people
+from .model_access import authorized_models
 from .models import (
     ExternalIdentity, IdentityAuditEvent, IdentityGroup, IdentityGroupPause, IdentityGroupRule,
-    IdentityGroupVerification, IdentitySubjectState, IdentitySyncReceipt, Workspace, WorkspaceGroup,
-    WorkspaceMembership,
+    IdentityGroupVerification, IdentitySubjectState, IdentitySyncReceipt, ModelConfig, ModelProvider,
+    Source, SourceAudience, SourceGrant, Workspace, WorkspaceGroup, WorkspaceMembership, WorkspaceModelAccess,
 )
 from .test_identity_provisioning import ProvisioningFlow
 from .test_managed_identity_providers import ORIGIN
+from .workspace_access import readable_sources_for_memberships
 
 
 @override_settings(WEB_ORIGIN=ORIGIN)
@@ -72,6 +74,49 @@ class LifecycleTests(ProvisioningFlow, TestCase):
         self.assertEqual(reconcile_people(batch, apply=True), applied)
         self.assertEqual(self.groups(), [])
         self.assertEqual(IdentitySyncReceipt.objects.count(), 2)
+
+    def test_rejoining_staff_requires_fresh_model_and_library_authority(self):
+        provider = ModelProvider.objects.create(
+            workspace=self.workspace, displayName="Fixture", api="openai-responses", apiBase="https://models.test/v1",
+        )
+        model = ModelConfig.objects.create(provider=provider)
+        policy = WorkspaceModelAccess.objects.get(workspace=self.workspace, family_id=model.familyId)
+        policy.chat_all_members = False
+        policy.save(update_fields=["chat_all_members"])
+        policy.chat_groups.add(self.staff)
+        manual = WorkspaceGroup.objects.create(workspace=self.workspace, createdBy=self.user, name="Project")
+        manual.members.add(self.member)
+
+        def library(group):
+            source = Source.objects.create(
+                workspace=self.workspace, createdBy=self.user, sourceType="fileTree", name=group.name, status="ready",
+            )
+            SourceGrant.objects.create(workspace=self.workspace, source=source, workspaceGroup=group, createdBy=self.user)
+            return source
+
+        staff = library(self.staff)
+        SourceAudience.objects.create(group=self.staff.identity_group, source=staff)
+        project = library(manual)
+        members = WorkspaceMembership.objects.filter(pk=self.member.pk)
+
+        def check(issued, allowed):
+            models = authorized_models(
+                self.workspace.pk, self.member.user_id, membership_ref=self.member.pk, run_created_at=issued,
+            )
+            self.assertEqual(models.filter(pk=model.pk).exists(), allowed)
+            sources = readable_sources_for_memberships(self.workspace.pk, members, issued_at=issued)
+            expected = {staff.pk, project.pk} if allowed else {project.pk}
+            self.assertEqual(set(sources.values_list("pk", flat=True)), expected)
+
+        reconcile_people(self.update({"roles": ["staff"]}), apply=True)
+        for _ in range(2):
+            issued = timezone.now()
+            check(issued, True)
+            reconcile_people(self.update({"roles": ["student"]}), apply=True)
+            check(issued, False)
+            reconcile_people(self.update({"roles": ["staff"]}), apply=True)
+            check(issued, False)
+            check(timezone.now(), True)
 
     def test_disable_is_scoped_and_old_callbacks_do_not_revive(self):
         independent = Workspace.objects.create(name="Independent", createdBy=self.user)
