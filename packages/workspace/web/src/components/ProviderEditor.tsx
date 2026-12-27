@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useRef, useState, type FormEvent } from "react";
+import { Fragment, useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import { ApiError, apiJson, jsonOptions } from "../api";
 import { useTranslation } from "../i18n";
 import { authorizationUrl } from "./externalSignIn";
@@ -10,7 +10,7 @@ import {
 type Target = { id: string; revision: string; protocol: Protocol; enabled: boolean } | null;
 type EditorProps = {
   target: Target;
-  cancel: () => void;
+  cancel: (stale: boolean) => void;
   saved: (result: unknown, id: string) => void;
   redirect: (url: string) => void;
 };
@@ -52,7 +52,7 @@ export function ProviderEditor(props: EditorProps) {
       || (entry?.configuration && (entry.configuration.protocol ?? "oauth2") !== target.protocol)))) {
     return <div className="settingsEditRow">
       <p className="error" role="alert">{t(failure ? "identityProviders.loadFailed" : "identityProviders.changed")}</p>
-      <button type="button" className="secondary settingsEditButton" onClick={cancel}>{t("agentRunRow.cancel")}</button>
+      <button type="button" className="secondary settingsEditButton" onClick={() => cancel(!failure)}>{t("agentRunRow.cancel")}</button>
     </div>;
   }
   if (!catalog) return <p role="status">{t("agentChat.loading")}</p>;
@@ -78,6 +78,9 @@ function ProviderForm({ catalog, existing, target, cancel, redirect, saved }: Ed
   const [error, setError] = useState<string>();
   const [busy, setBusy] = useState(false);
   const [dirty, setDirty] = useState(false);
+  const [stale, setStale] = useState(false);
+  const markStale = useCallback(() => setStale(true), []);
+  const problem = stale ? "changed" : error;
   const pending = useRef<AbortController | null>(null);
   useEffect(() => () => pending.current?.abort(), []);
   const deployment = existing === null;
@@ -169,7 +172,11 @@ function ProviderForm({ catalog, existing, target, cancel, redirect, saved }: Ed
     } catch (reason) {
       if (controller.signal.aborted) return;
       if (reason instanceof ApiError && reason.message === "superuser_required") redirect("/settings/security");
-      else setError(message(reason));
+      else {
+        const code = message(reason);
+        if (target && code === "changed") markStale();
+        else setError(code);
+      }
     } finally {
       pending.current = null;
       if (!controller.signal.aborted) setBusy(false);
@@ -288,13 +295,13 @@ function ProviderForm({ catalog, existing, target, cancel, redirect, saved }: Ed
           </label>
         </details>
       </>}
-      {target && (target.protocol === "oidc" || target.protocol === "saml") &&
+      {!stale && target && (target.protocol === "oidc" || target.protocol === "saml") &&
         <ProviderDirectory provider={target} callbackBaseUrl={catalog.callbackBaseUrl}
-          busy={busy} setBusy={setBusy} redirect={redirect} />}
-      {error && <p role="alert" className="error">{t("identityProviders." + error)}</p>}
-      {status && <p role="status">{t("identityProviders." + status)}</p>}
+          busy={busy} setBusy={setBusy} redirect={redirect} onProviderChanged={markStale} />}
+      {problem && <p role="alert" className="error">{t("identityProviders." + problem)}</p>}
+      {!stale && status && <p role="status">{t("identityProviders." + status)}</p>}
       <div className="providerActions">
-        <button type="button" className="secondary settingsEditButton" onClick={cancel}>{t("agentRunRow.cancel")}</button>
+        <button type="button" className="secondary settingsEditButton" onClick={() => cancel(stale)}>{t("agentRunRow.cancel")}</button>
         {!deployment && <button type="button" onClick={event => {
           const form = event.currentTarget.form;
           if (form?.reportValidity()) void submit(form, "test-connection");

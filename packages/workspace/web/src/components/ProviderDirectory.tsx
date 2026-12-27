@@ -7,6 +7,8 @@ import { endpoint, exact } from "./providerConfiguration";
 
 type Directory = {
   revision: string;
+  providerRevision: string;
+  activationRevision: string;
   baseUrl: string;
   managed: boolean;
   hasToken: boolean;
@@ -19,20 +21,29 @@ type Directory = {
 };
 type Action = "rotate" | "revoke" | "enable" | "disable";
 type Props = {
-  provider: { id: string; enabled: boolean };
+  provider: { id: string; enabled: boolean; revision: string };
   callbackBaseUrl: string;
   busy: boolean;
   setBusy: (value: boolean) => void;
   redirect: (url: string) => void;
+  onProviderChanged: () => void;
 };
 
 function valid(data: Directory, expected: string) {
   const counts = ["userCount", "groupCount", "linkedCount", "unmatchedCount", "conflictCount"] as const;
-  return exact(data, ["revision", "baseUrl", "managed", "hasToken", "lastSyncAt", ...counts])
-    && data.baseUrl === expected && typeof data.revision === "string" && /^[a-f0-9]{64}$/.test(data.revision)
+  const revisions = ["revision", "providerRevision", "activationRevision"] as const;
+  return exact(data, [...revisions, "baseUrl", "managed", "hasToken", "lastSyncAt", ...counts])
+    && revisions.every(key => typeof data[key] === "string" && /^[a-f0-9]{64}$/.test(data[key]))
+    && data.baseUrl === expected
     && typeof data.managed === "boolean" && typeof data.hasToken === "boolean"
     && (data.lastSyncAt === null || (typeof data.lastSyncAt === "string" && Number.isFinite(Date.parse(data.lastSyncAt))))
     && counts.every(key => Number.isSafeInteger(data[key]) && data[key] >= 0);
+}
+
+function providerChanged(reason: unknown) {
+  return reason instanceof ApiError &&
+    (reason.message === "identity_provider_changed" || reason.message === "sso_provider_changed"
+      || (reason.status === 404 && reason.message === "directory_unavailable"));
 }
 
 function CopyField({ label, value, copy }: { label: string; value: string; copy: string }) {
@@ -55,7 +66,8 @@ export function ProviderDirectory(props: Props) {
   </details>;
 }
 
-function DirectorySettings({ provider, callbackBaseUrl, busy, setBusy, redirect, refresh }: Props & { refresh: () => void }) {
+function DirectorySettings({ provider, callbackBaseUrl, busy, setBusy, redirect, onProviderChanged, refresh }:
+  Props & { refresh: () => void }) {
   const { t, i18n } = useTranslation();
   const [data, setData] = useState<Directory>();
   const [token, setToken] = useState<string | null>(null);
@@ -70,24 +82,27 @@ function DirectorySettings({ provider, callbackBaseUrl, busy, setBusy, redirect,
     apiJson<Directory>(path, { signal: controller.signal, cache: "no-store" }).then(result => {
       if (controller.signal.aborted) return;
       if (!valid(result, expected)) throw new Error("directory_invalid");
-      setData(result);
+      if (result.providerRevision !== provider.revision) onProviderChanged();
+      else setData(result);
     }).catch(reason => {
       if (controller.signal.aborted) return;
       if (reason instanceof ApiError && reason.message === "superuser_required") redirect("/settings/security");
+      else if (providerChanged(reason)) onProviderChanged();
       else setError("loadFailed");
     });
     return () => { controller.abort(); pending.current?.abort(); };
-  }, [expected, path, redirect]);
+  }, [expected, onProviderChanged, path, provider.revision, redirect]);
 
   async function change(action: Action) {
     if (!data || busy || pending.current) return;
+    const revision = action === "enable" ? data.activationRevision : data.revision;
     const controller = new AbortController();
     pending.current = controller;
     setBusy(true);
     setToken(null);
     try {
       const result = await apiJson<{ directory: Directory; token: string | null }>(path, {
-        ...jsonOptions("POST", { action, revision: data.revision }), signal: controller.signal, cache: "no-store",
+        ...jsonOptions("POST", { action, revision }), signal: controller.signal, cache: "no-store",
       });
       if (controller.signal.aborted) return;
       if (!exact(result, ["directory", "token"]) || !valid(result.directory, expected)
@@ -96,11 +111,16 @@ function DirectorySettings({ provider, callbackBaseUrl, busy, setBusy, redirect,
         || result.directory.hasToken !== (action === "rotate" || action === "enable")) {
         throw new Error("directory_update_invalid");
       }
+      if (result.directory.providerRevision !== provider.revision) {
+        onProviderChanged();
+        return;
+      }
       setData(result.directory);
       setToken(result.token);
     } catch (reason) {
       if (controller.signal.aborted) return;
       if (reason instanceof ApiError && reason.message === "superuser_required") redirect("/settings/security");
+      else if (providerChanged(reason)) onProviderChanged();
       else {
         setData(undefined);
         setError(reason instanceof ApiError && reason.status === 409 ? "changed" : "updateFailed");

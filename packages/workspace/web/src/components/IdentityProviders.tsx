@@ -59,6 +59,17 @@ export function IdentityProviders({ redirect = leaveSettings }: { redirect?: (ur
     setEditor(item);
   }
 
+  function reloadProviders() {
+    setProviders(null);
+    setError(null);
+    setReload(value => value + 1);
+  }
+
+  function cancelEditor(stale: boolean) {
+    setEditor(null);
+    if (stale) reloadProviders();
+  }
+
   function saved(result: unknown, id: string) {
     if (!result || typeof result !== "object" || Object.keys(result).length !== 2
       || !("provider" in result) || !isProvider(result.provider) || result.provider.id !== id
@@ -81,7 +92,7 @@ export function IdentityProviders({ redirect = leaveSettings }: { redirect?: (ur
   // biome-ignore lint/correctness/useExhaustiveDependencies(reload): Explicit retry after a failed read or a version conflict.
   useEffect(() => {
     const controller = new AbortController();
-    apiJson<{ providers: unknown[] }>(endpoint, { signal: controller.signal }).then(data => {
+    apiJson<{ providers: unknown[] }>(endpoint, { signal: controller.signal, cache: "no-store" }).then(data => {
       if (controller.signal.aborted) return;
       const list = data?.providers;
       if (!Array.isArray(list) || Object.keys(data).length !== 1 || !list.every(isProvider)
@@ -155,7 +166,7 @@ export function IdentityProviders({ redirect = leaveSettings }: { redirect?: (ur
     </p>}
     <div className="settingsPanel settingsListPanel identityProviders" aria-busy={saving}>
       {!providers && !error && <p className="settingsEditNotice" role="status">{t("agentChat.loading")}</p>}
-      {editor === "new" && <ProviderEditor target={null} redirect={redirect} cancel={() => setEditor(null)} saved={saved} />}
+      {editor === "new" && <ProviderEditor target={null} redirect={redirect} cancel={cancelEditor} saved={saved} />}
       {!editor && providers?.length === 0 && <p className="settingsEditNotice">{t("identityProviders.empty")}</p>}
       {providers?.map(item => <Fragment key={item.id}><div className="settingsEditRow">
         <span>{providerName(item)}</span>
@@ -171,14 +182,12 @@ export function IdentityProviders({ redirect = leaveSettings }: { redirect?: (ur
             else void change(item);
           }}>{t(item.enabled ? "pluginSettings.disable" : "pluginSettings.enable")}</button>
       </div>
-        {editor === item && <ProviderEditor target={item} redirect={redirect} cancel={() => setEditor(null)} saved={saved} />}
+        {editor === item && <ProviderEditor target={item} redirect={redirect} cancel={cancelEditor} saved={saved} />}
       </Fragment>)}
       {!target && problem && <div className="settingsEditRow">
         <p className="error" role="alert">{problem}</p>
-        {!providers && <button className="secondary settingsEditButton" type="button" onClick={() => {
-          setError(null);
-          setReload(value => value + 1);
-        }}>{t(error === "changed" ? "agentRunRow.reload" : "sso.retry")}</button>}
+        {!providers && <button className="secondary settingsEditButton" type="button" onClick={reloadProviders}>
+          {t(error === "changed" ? "agentRunRow.reload" : "sso.retry")}</button>}
       </div>}
     </div>
     {!editor && providers && <ProviderApplications key={providers.map(p => p.revision).join(":")}
