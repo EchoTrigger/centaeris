@@ -1,5 +1,6 @@
 """Validate drafts against the group audience and its active overlaps."""
 from collections import defaultdict
+from copy import copy
 
 from django.db.models import Q
 
@@ -110,30 +111,38 @@ def inspect_policy(rows, group, member):
 
 
 def clears_stale_target(previous, draft, rows, result):
-    """Allow only removal of a broken binding while other groups still need repair."""
-    if not previous or any(draft.group_id in issue["groupIds"] for issue in result["issues"]):
+    """Only a broken binding may change while another group still needs repair."""
+    if not previous:
         return False
     changed = {key for key, value in serialize_policy(previous).items() if result["policy"][key] != value}
     codes = {issue["code"] for issue in result["issues"]}
-    if not changed:
-        return False
-    if not changed <= {"modelConfigRef", "thinkingMode", "allowModelSwitch"} or draft.thinking_mode:
-        return False
-    if "allowModelSwitch" in changed and previous.allow_model_switch is not False:
+    if not changed or not changed <= {"modelConfigRef", "thinkingMode", "allowModelSwitch"} or draft.thinking_mode:
         return False
     target = previous.model_config_id
     if not target and (previous.thinking_mode or previous.allow_model_switch is False):
         target = next((row.model_config_id for row in rows.values() if row.group.kind == "all_members"), None)
     if not target:
         return False
-    model = next((model for model in result["models"] if model["id"] == target), None)
+    model = next((item for item in result["models"] if item["id"] == target), None)
     if model is None:
-        return codes == {"model_unavailable"} and not draft.model_config_id and draft.allow_model_switch is not False
-    if codes != {"thinking_mode_unsupported"} or not previous.thinking_mode:
+        return (codes == {"model_unavailable"} and not draft.model_config_id and draft.allow_model_switch is not False
+                and ("allowModelSwitch" not in changed or previous.allow_model_switch is False)
+                and all(draft.group_id not in issue["groupIds"] for issue in result["issues"]))
+    if changed != {"thinkingMode"} or previous.thinking_mode in model["thinkingModes"]:
         return False
-    if previous.thinking_mode in model["thinkingModes"]:
+    if not codes <= {"thinking_mode_unsupported", "lock_conflict"}:
         return False
-    return changed == {"thinkingMode"} or (not draft.model_config_id and draft.allow_model_switch is None)
+    if "lock_conflict" not in codes:
+        return True
+    if draft.group.kind != "custom" or draft.allow_model_switch is not False:
+        return False
+    # Recheck the same cleanup on the other locks without changing saved policies.
+    comparison = rows.copy()
+    for pk, row in rows.items():
+        if row.group.kind == "custom" and row.allow_model_switch is False and row.thinking_mode == previous.thinking_mode:
+            comparison[pk] = copy(row)
+            comparison[pk].thinking_mode = None
+    return not inspect_policy(comparison, draft.group, None)["issues"]
 
 
 def save_policy(row, actor):

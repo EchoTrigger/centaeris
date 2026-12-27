@@ -89,14 +89,34 @@ class UnavailableDefaultRepairTests(PolicyFixture, TestCase):
         self.assertEqual(self.client.get(self.effective).json(), locked | {"thinkingMode": "low", "sourceIds": []})
         self.assertEqual(WorkspaceChatPolicyEvent.objects.count(), 4)
 
-    def test_clear_one_of_two_overlapping_locks_with_unsupported_modes(self):
+    def test_clearing_an_unsupported_mode_preserves_single_group_members_model_lock(self):
         self.review.members.add(self.member)
+        self.team.members.add(self.admin_member)
         for group in (self.team, self.review):
             self.save(group, modelConfigRef=self.a.pk, allowModelSwitch=False, thinkingMode="high")
-        current = self.remove_high_mode()
-        self.save(self.team, revision=1, expect=409, modelConfigRef=current, allowModelSwitch=False)
-        result = self.save(self.team, revision=1)
-        self.assertEqual(result["issues"], [{"code": "thinking_mode_unsupported", "groupIds": [self.review.pk]}])
+        locked = {"modelConfigRef": self.remove_high_mode(), "allowModelSwitch": False}
+        self.assertEqual(self.manager.get(self.effective).status_code, 409)
+        self.save(self.team, revision=1, expect=409)
+        result = self.save(self.team, revision=1, **locked)
+        self.assertEqual(result["policy"], EMPTY | locked | {"revision": 2})
+        self.assertIn("lock_conflict", {issue["code"] for issue in result["issues"]})
         self.assertEqual(self.client.get(self.effective).status_code, 409)
-        self.save(self.review, revision=1, modelConfigRef=current, allowModelSwitch=False)
-        self.assertEqual(self.client.get(self.effective).json()["thinkingMode"], "low")
+        effective = self.manager.get(self.effective).json()
+        self.assertEqual(effective["modelConfigRef"], locked["modelConfigRef"])
+        self.assertEqual(effective["thinkingMode"], "low")
+        self.assertFalse(effective["allowModelSwitch"])
+        rejected = self.manager.post(self.submit_url, {
+            "operationId": "single-group", "text": "hello", "modelConfigRef": self.b.pk,
+        }, content_type=JSON)
+        self.assertEqual(rejected.json(), {"error": "chat_policy_locked"})
+        self.assertFalse(self.save(self.review, revision=1, **locked)["issues"])
+        self.assertEqual(self.client.get(self.effective).json(), effective)
+
+    def test_clearing_an_unsupported_mode_cannot_bypass_a_different_locked_model(self):
+        self.save(self.team, modelConfigRef=self.a.pk, allowModelSwitch=False, thinkingMode="high")
+        self.save(self.review, modelConfigRef=self.b.pk, allowModelSwitch=False, thinkingMode="high")
+        self.review.members.add(self.member)
+        current = self.remove_high_mode()
+        result = self.save(self.team, revision=1, expect=409, modelConfigRef=current, allowModelSwitch=False)
+        self.assertIn("lock_conflict", {issue["code"] for issue in result["issues"]})
+        self.assertEqual(WorkspaceChatPolicyEvent.objects.count(), 2)
