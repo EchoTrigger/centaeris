@@ -5,6 +5,7 @@ from datetime import UTC, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import StringIO
 from threading import Thread
+from unittest.mock import patch
 from urllib.parse import parse_qsl, urlsplit
 
 from cryptography import x509
@@ -27,13 +28,13 @@ ISSUER = "https://login.example.test"
 NS = SAML.NSMAP
 
 
-def signing_pair():
+def signing_pair(*, days=1):
     key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
     name = x509.Name([x509.NameAttribute(x509.NameOID.COMMON_NAME, "Synthetic signer")])
     now = datetime.now(UTC)
     cert = (x509.CertificateBuilder().subject_name(name).issuer_name(name).public_key(key.public_key())
             .serial_number(x509.random_serial_number()).not_valid_before(now - timedelta(minutes=5))
-            .not_valid_after(now + timedelta(days=1)).sign(key, hashes.SHA256()))
+            .not_valid_after(now + timedelta(days=days)).sign(key, hashes.SHA256()))
     return (cert.public_bytes(serialization.Encoding.PEM).decode(),
             key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
                               serialization.NoEncryption()).decode())
@@ -178,6 +179,25 @@ class SamlAdapterTests(SimpleTestCase):
         self.assertEqual(request.get("ID"), request_id)
         self.assertEqual(request.get("AssertionConsumerServiceURL"), acs.get("Location"))
         self.assertEqual(request.findtext("saml:Issuer", namespaces=NS), entity.get("entityID"))
+
+    def test_pinned_certificates_are_rechecked_after_startup(self):
+        replacement = signing_pair(days=5)
+        provider = SamlProvider.model_validate({
+            **self.config, "idpCertificates": [self.idp[0], replacement[0]],
+            "spCertificate": None, "spPrivateKey": None,
+        })
+        with patch("app_core.saml_adapter.datetime", wraps=datetime) as clock:
+            clock.now.return_value = datetime.now(UTC) + timedelta(days=2)
+            adapter = SamlAdapter(provider)
+            with self.assertRaises(SsoRejected):
+                SamlAdapter(self.adapter.provider)
+            clock.now.return_value = datetime.now(UTC) + timedelta(days=6)
+            with self.assertRaises(SsoRejected):
+                SamlAdapter(provider)
+        with self.assertRaises(SsoRejected):
+            adapter.verify_response(signed_response(self.idp, "_rotation"), "_rotation")
+        self.assertEqual(adapter.verify_response(signed_response(replacement, "_rotation"), "_rotation").subject,
+                         "campus-42")
 
     def test_signed_assertion_preserves_session_and_only_configured_attributes_during_rotation(self):
         provider = SamlProvider.model_validate({

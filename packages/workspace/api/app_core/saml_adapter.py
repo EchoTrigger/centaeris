@@ -26,24 +26,37 @@ DIGEST_METHODS = {SAML.SHA256, SAML.SHA384, SAML.SHA512}
 NS = SAML.NSMAP
 
 
-def _certificate_key(pem):
+def _certificate(pem):
     cert = x509.load_pem_x509_certificate(pem.encode())
     key = cert.public_key()
     if (not isinstance(key, rsa.RSAPublicKey) or key.key_size < 2048
-            or not cert.not_valid_before_utc <= datetime.now(UTC) < cert.not_valid_after_utc
             or "".join(pem.split()) != "".join(cert.public_bytes(serialization.Encoding.PEM).decode().split())):
         raise ValueError
-    return key
+    return cert
+
+
+def _current_signers(provider):
+    pins = provider.idp_certificates
+    certs = [_certificate(pin) for pin in pins]
+    if not 1 <= len(pins) <= 2 or len({cert.public_key().public_numbers() for cert in certs}) != len(pins):
+        raise ValueError
+    now = datetime.now(UTC)
+    current = [pin for pin, cert in zip(pins, certs) if cert.not_valid_before_utc <= now < cert.not_valid_after_utc]
+    if not current:
+        raise ValueError
+    if provider.sp_certificate:
+        sp = _certificate(provider.sp_certificate)
+        if not sp.not_valid_before_utc <= now < sp.not_valid_after_utc:
+            raise ValueError
+    return current
 
 
 def validate_saml_keys(provider) -> None:
     try:
-        pins = provider.idp_certificates
-        if not 1 <= len(pins) <= 2 or len({_certificate_key(pin).public_numbers() for pin in pins}) != len(pins):
-            raise ValueError
+        _current_signers(provider)
         if provider.sp_certificate is None and provider.sp_private_key is None:
             return
-        public_key = _certificate_key(provider.sp_certificate)
+        public_key = _certificate(provider.sp_certificate).public_key()
         private_key = serialization.load_pem_private_key(provider.sp_private_key.get_secret_value().encode(), None)
         if not isinstance(private_key, rsa.RSAPrivateKey) or private_key.public_key() != public_key:
             raise ValueError
@@ -141,7 +154,7 @@ class SamlAdapter:
         idp = {
             "entityId": provider.idp_entity_id,
             "singleSignOnService": {"url": provider.sso_url, "binding": SAML.BINDING_HTTP_REDIRECT},
-            "x509certMulti": {"signing": list(provider.idp_certificates)},
+            "x509certMulti": {"signing": _current_signers(provider)},
         }
         if provider.slo_url:
             sp["singleLogoutService"] = {"url": self.sls, "binding": SAML.BINDING_HTTP_REDIRECT}

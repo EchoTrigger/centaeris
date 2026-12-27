@@ -38,7 +38,7 @@ def start_saml(provider, state, attempt):
     return url
 
 
-def accept_response(provider, state, response):
+def accept_response(provider, state, response, *, browser=False):
     """Do not touch a cross-site browser session or confer any authority on this request."""
     from .saml_adapter import SamlAdapter
 
@@ -53,14 +53,24 @@ def accept_response(provider, state, response):
     exchange = SamlExchange.objects.filter(pk=key, encrypted_result=None, expires_at__gt=timezone.now()).first()
     if not attempt or not exchange:
         raise SsoRejected("sso_state_invalid")
-    principal = SamlAdapter(provider).verify_response(response, exchange.authn_request_id)
+    try:
+        principal = SamlAdapter(provider).verify_response(response, exchange.authn_request_id)
+    except SsoRejected:
+        if not browser:
+            raise
+        # Return to the initiating session for normal login, link and trial error handling.
+        return _redirect(provider, state, error="access_denied")
     encrypted = _cipher(state).encrypt(_principal.dump_json(principal))
     updated = SamlExchange.objects.filter(pk=key, encrypted_result=None, expires_at__gt=timezone.now()).update(
         encrypted_result=encrypted, expires_at=min(attempt.expires_at, timezone.now() + timedelta(seconds=HANDOFF_SECONDS)),
     )
     if not updated:
         raise SsoRejected("sso_state_invalid")
-    query = urlencode({"state": state})
+    return _redirect(provider, state)
+
+
+def _redirect(provider, state, **message):
+    query = urlencode({"state": state, **message})
     result = HttpResponseRedirect(f"{settings.WEB_ORIGIN}/api/sso/{provider.provider_id}/callback?{query}", status=303)
     result["Cache-Control"] = "no-store"
     result["Referrer-Policy"] = "no-referrer"
@@ -69,6 +79,8 @@ def accept_response(provider, state, response):
 
 @transaction.atomic
 def redeem_saml(request, attempt):
+    if set(request.GET) == {"state", "error"} and request.GET.getlist("error") == ["access_denied"]:
+        raise SsoRejected("sso_authorization_failed")
     if set(request.GET) != {"state"}:
         raise SsoRejected("sso_state_invalid")
     exchange = SamlExchange.objects.select_for_update().filter(

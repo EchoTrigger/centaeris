@@ -48,7 +48,9 @@ origin and callback path identical to the registered values.
 POST forms use `application/x-www-form-urlencoded`. The SAML POST verifies
 the request ID and the assertion before issuing a single-use handoff lasting
 at most 60 seconds. The original browser session is required to redeem it.
-Invalid posts return 400. Logout notices apply only to matching sessions and
+An unsuccessful SAML browser response with a known outstanding request
+returns through the same callback to the original sign-in or settings page.
+Malformed or unrelated posts return 400. Logout notices apply only to matching sessions and
 block matching in-flight logins. Unsigned CAS logout requests are rejected.
 
 ### First login
@@ -144,7 +146,7 @@ and adds `casVersion` (`2.0` or `3.0`). All four accept `logoutUrl`.
 | `showLoginButton` | Defaults to true. |
 
 OIDC checks discovery and signing keys. SAML validates the generated SP
-metadata locally. CAS checks login and ticket validation endpoints. OAuth
+metadata locally and sends a HEAD request to the sign-in endpoint. CAS checks login and ticket validation endpoints. OAuth
 connection checks send separate `HEAD` requests. HTTP 2xx, 400, 401, 403
 and 405 establish reachability. The authorization endpoint may also
 return 302. GitHub's fixed public token endpoint also returns 404 on HEAD.

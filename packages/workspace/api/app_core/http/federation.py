@@ -88,7 +88,9 @@ def saml_acs(request, provider_id: str):
         provider = _protocol(provider_id, "saml")
         source = provider.source
         data = _form(request, ("RelayState", "SAMLResponse"), 2 * 1024 * 1024)
-        return accept_response(provider, data["RelayState"], data["SAMLResponse"])
+        browser = (request.headers.get("Sec-Fetch-Dest") == "document"
+                   or "text/html" in request.headers.get("Accept", ""))
+        return accept_response(provider, data["RelayState"], data["SAMLResponse"], browser=browser)
     except SsoRejected as exc:
         audit_identity("callback", provider=source, reason=exc.code)
         return _private(JsonResponse({"error": "sso_authorization_failed"}, status=400))

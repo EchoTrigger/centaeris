@@ -5,6 +5,7 @@ from urllib.parse import parse_qs, parse_qsl, urlencode, urlsplit
 
 import requests
 from django.test import Client, TestCase, override_settings
+from django.utils import timezone
 from jsonschema import Draft202012Validator
 from onelogin.saml2.utils import OneLogin_Saml2_Utils as Utils
 from onelogin.saml2.xml_utils import OneLogin_Saml2_XML as XML
@@ -12,7 +13,7 @@ from onelogin.saml2.xml_utils import OneLogin_Saml2_XML as XML
 from .identity_contract import SsoRejected
 from .identity import register_provider
 from .models import (
-    ExternalIdentity, IdentityGroup, IdentityGroupRule, Source, SourceAudience, SourceGrant, WorkspaceGroup,
+    ExternalIdentity, IdentityApplication, IdentityGroup, IdentityGroupRule, Source, SourceAudience, SourceGrant, WorkspaceGroup,
     WorkspaceMembership,
 )
 from .oauth_adapter import probe_provider
@@ -132,6 +133,30 @@ class FederatedFlows(BrowserFlow, TestCase):
         self.assertEqual(response.status_code, 400)
         self.assertNotIn(ticket.encode(), response.content)
         self.assertEqual(self.guest.get("/api/me").status_code, 200)
+
+    def test_deployment_revision_replaces_pending_and_approved_requests(self):
+        server = self.enterContext(cas_server())
+        self.enterContext(self.settings(DEBUG=True, SSO_ALLOW_INSECURE_HTTP=True))
+        previous = None
+        for label in ("first", "second", "third"):
+            config = {
+                "providerId": "campus", "displayName": label, "protocol": "cas", "casVersion": "3.0",
+                "serverUrl": server.server_url, "displayNameField": "displayName",
+                "provisioningMode": "approval", "workspaceIds": [self.workspace.pk],
+                "targetWorkspaceId": self.workspace.pk,
+            }
+            with self.settings(SSO_PROVIDERS=[config]):
+                service = self.begin()["service"]
+                result = self.guest.get(service + "&ticket=" + server.issue(service))
+                self.assertEqual(result["Location"], ORIGIN + "/login?ssoError=sso_approval_pending")
+                application = IdentityApplication.objects.get(provider_id="campus")
+                self.assertEqual(application.revision_id, provider_for("campus").source.revision)
+                self.assertEqual(application.status, "pending")
+                self.assertNotEqual(application.pk, previous)
+                previous = application.pk
+                if label == "second":
+                    IdentityApplication.objects.filter(pk=previous).update(status="approved", decided_at=timezone.now())
+        self.assertFalse(ExternalIdentity.objects.exists())
 
     def test_cas_two_service_ticket(self):
         self.cas_login("2.0")
@@ -276,6 +301,16 @@ class FederatedFlows(BrowserFlow, TestCase):
         self.assertIn("sso_state_invalid", self.guest.get(handoff["Location"])["Location"])
         self.assertFalse(ExternalIdentity.objects.exists())
         self.assert_signed_out()
+
+    def test_failed_saml_navigation_returns_to_login_in_original_browser(self):
+        data = self.saml_request() | {"SAMLResponse": "invalid"}
+        handoff = Client(enforce_csrf_checks=True).post(
+            CALLBACK, urlencode(data), content_type="application/x-www-form-urlencoded", HTTP_ACCEPT="text/html",
+        )
+        self.assertEqual(handoff.status_code, 303)
+        self.assertEqual(self.guest.get(handoff["Location"])["Location"],
+                         ORIGIN + "/login?ssoError=sso_authorization_failed")
+        self.assertFalse(ExternalIdentity.objects.exists())
 
     def test_saml_rejects_ambiguous_form_and_invalid_or_unrelated_response(self):
         fields = self.saml_request()
