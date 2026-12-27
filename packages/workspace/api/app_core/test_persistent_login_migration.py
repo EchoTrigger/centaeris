@@ -9,7 +9,7 @@ from django.db.migrations.executor import MigrationExecutor
 from django.test import Client, TransactionTestCase, override_settings
 from django.utils import timezone
 
-from .migration_testing import isolated_migration_database
+from .migration_testing import isolated_migration_database, migrate_current
 
 
 class PersistentBrowserLoginMigrationTests(TransactionTestCase):
@@ -78,7 +78,18 @@ class PersistentBrowserLoginMigrationTests(TransactionTestCase):
             login = current.get_model("app_core", "BrowserLoginSession").objects.using(alias)
             migrated = login.get(pk=key)
             self.assertEqual((migrated.session_data, migrated.expire_date), (original_data, original_expiry))
-            MigrationExecutor(isolated).migrate([("app_core", "0099_effective_group_membership")])
+            previous = [("app_core", "0101_directory_group_access")]
+            old_session = MigrationExecutor(isolated).migrate(previous).apps.get_model("app_core", "BrowserLoginSession")
+            old_session.objects.using(alias).filter(pk=key).update(
+                proof_digest="a" * 64, proof_expires_at=now + timedelta(minutes=1), reauthenticated_at=now,
+            )
+            latest = migrate_current(isolated).get_model("app_core", "BrowserLoginSession")
+            login = latest.objects.using(alias)
+            self.assertEqual(login.get(pk=key).session_data, original_data)
+            removed = {"proof_digest", "proof_expires_at", "reauthenticated_at"}
+            with isolated.cursor() as cursor:
+                columns = isolated.introspection.get_table_description(cursor, latest._meta.db_table)
+            self.assertTrue(removed.isdisjoint(column.name for column in columns))
             with patch("django.utils.timezone.now", return_value=now + timedelta(hours=7)):
                 self.assertEqual(browser.get("/api/me").status_code, 200)
                 self.assertEqual(expired_browser.get("/api/me").status_code, 401)

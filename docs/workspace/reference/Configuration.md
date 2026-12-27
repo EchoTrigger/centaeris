@@ -42,6 +42,10 @@ session-specific expiry and anonymous sessions remain finite. Browser sessions d
 not determine business application grant expiry or the lifetime of Agents and
 accepted work.
 
+Migration `0102_retire_login_proofs` removes three unused proof columns.
+Stop the previous API and workers before migrating. Start all processes
+on the same revision. Existing login IDs and session deadlines are preserved.
+
 ## Workspace Sessions and Runs
 
 Each interactive Session belongs to one user and one Workspace. A project groups

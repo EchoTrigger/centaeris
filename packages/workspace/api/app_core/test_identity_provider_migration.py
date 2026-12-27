@@ -13,7 +13,7 @@ from django.db.migrations.executor import MigrationExecutor
 from django.test import Client, TransactionTestCase, override_settings
 from django.utils import timezone
 
-from .migration_testing import isolated_migration_database
+from .migration_testing import isolated_migration_database, migrate_current
 from .oauth_testing import oauth_configuration, oauth_server
 
 
@@ -30,7 +30,6 @@ class IdentityProviderMigrationTests(TransactionTestCase):
     serialized_rollback = True
     previous = [("app_core", "0087_remove_installation_token")]
     target = [("app_core", "0088_identity_provider_registration")]
-    sessions = [("app_core", "0099_effective_group_membership")]
 
     @override_settings(SSO_PROVIDERS=[PROVIDER], WEB_ORIGIN="https://app.example.test")
     def test_deployment_registers_once_and_rejects_namespace_changes_before_any_login(self):
@@ -127,8 +126,8 @@ class IdentityProviderMigrationTests(TransactionTestCase):
             self.assertEqual((imported.action, imported.provider_id), ("provider_imported", "example"))
             # Both original signed credentials survived registration byte for byte.
             # Now upgrade to the current runtime before exercising the browser.
-            MigrationExecutor(db).migrate(self.sessions)
-            MigrationExecutor(db).migrate(self.sessions)
+            migrate_current(db)
+            migrate_current(db)
             from .models import IdentityProviderRegistration
             kept = IdentityProviderRegistration.objects.get(pk=registration.pk)
             self.assertEqual((kept.enabled, kept.access_revision, kept.fingerprint), (True, 0, FINGERPRINT))
@@ -192,8 +191,7 @@ class IdentityProviderMigrationTests(TransactionTestCase):
                 user_id=owner.pk, provider_id="test-oauth", provider_name="Old label", subject="42",
                 provider_fingerprint=fingerprint)
             MigrationExecutor(db).migrate(self.target)
-            MigrationExecutor(db).migrate(self.sessions)
-            current = MigrationExecutor(db).loader.project_state(self.sessions).apps
+            current = migrate_current(db)
             browser = Client(enforce_csrf_checks=True)
             with self.settings(SSO_PROVIDERS=[config]), transaction.atomic(using=db.alias):
                 csrf = browser.get("/api/csrf").json()["csrfToken"]

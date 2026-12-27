@@ -52,7 +52,7 @@ An unsuccessful SAML browser response with a known outstanding request
 returns through the same callback to the original sign-in or settings page.
 A valid browser response for a known but expired request redirects to
 `/login?ssoError=sso_state_invalid` with HTTP 303 and grants no session.
-Malformed or unrelated posts return 400. Logout notices apply only to
+Malformed forms and unknown request states return 400. Logout notices apply only to
 matching sessions and block matching in-flight logins. Unsigned CAS
 logout requests are rejected.
 
@@ -1647,12 +1647,13 @@ cannot inherit shared Sources or override a model lock.
 A stale write or preview returns `409 chat_policy_changed`. Invalid targets,
 incompatible locks, and equal-priority disagreements for overlapping groups
 return issues on preview. Saving them returns `409 chat_policy_invalid` and
-keeps the previous revision. If several groups have unavailable models, you
-can clear one invalid binding at a time, including its effort and model lock.
-Keep the group's priority and Source settings unchanged. The only issues that
-may remain after this repair are `model_unavailable` on other saved bindings.
-Members with a broken lock cannot send until you repair their remaining
-bindings. Policy edits never change model audiences or Source grants.
+keeps the previous revision. If several groups need repair, you can clear
+an unavailable model or remove an unsupported thinking mode one group at
+a time. Clearing the mode keeps the model and its lock in place.
+You can also remove unavailable Sources while keeping the readable entries.
+Keep unrelated settings unchanged. A successful repair lists any remaining
+issues. Members with a broken lock cannot send until their policies agree.
+Policy edits never change model audiences or Source grants.
 
 A saved target follows new revisions of the same model family. Removing
 and recreating a model under the same name creates a different family.

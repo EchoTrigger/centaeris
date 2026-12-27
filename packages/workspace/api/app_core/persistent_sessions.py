@@ -80,7 +80,7 @@ class SessionStore(DatabaseSessionStore):
             return super().save(must_create=must_create)
 
         # Middleware saves the cookie on every request. Update only Django's payload,
-        # leaving revocation, external deadlines and one-time proofs under row locks.
+        # leaving revocation and external deadlines under row locks.
         using = router.db_for_write(self.model)
         rows = self.model.objects.using(using).filter(pk=self.session_key)
         if data.get("externalIdentityId"):

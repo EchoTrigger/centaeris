@@ -20,7 +20,7 @@ from django.utils.http import urlsafe_base64_encode
 from jsonschema import Draft202012Validator
 
 from .managed_oauth import saved_configurations
-from .migration_testing import isolated_migration_database
+from .migration_testing import isolated_migration_database, migrate_current
 from .models import (
     ExternalIdentity, IdentityApplication, IdentityAuditEvent, Installation, PasswordResetMail,
     Workspace, WorkspaceInvitation, WorkspaceMembership,
@@ -503,7 +503,6 @@ class IdentityApplicationMigrationTests(TransactionTestCase):
 
     def test_existing_managed_revisions_keep_exact_bytes_and_default_to_link_only(self):
         previous = [("app_core", "0093_managed_identity_providers")]
-        target = [("app_core", "0099_effective_group_membership")]
         data = {
             "clientId": "client", "authorizeUrl": "https://id.example.test/authorize",
             "tokenUrl": "https://id.example.test/token", "userinfoUrl": "https://id.example.test/userinfo",
@@ -530,15 +529,14 @@ class IdentityApplicationMigrationTests(TransactionTestCase):
                 provider_id=provider.pk, provider_revision=revision, provider_fingerprint=fingerprint,
                 state_digest="a" * 64, session_digest="b" * 64, purpose="login", return_to="/",
                 expires_at=timezone.now() + timedelta(minutes=5))
-            MigrationExecutor(db).migrate(target)
-            MigrationExecutor(db).migrate(target)
+            migrate_current(db)
+            apps = migrate_current(db)
             source, config, _ = next(saved_configurations())
             self.assertEqual((source.revision, config.provisioning_mode, config.target_workspace_id),
                              (revision, "linkOnly", None))
             self.assertEqual(config.revision_data(), data)
             binding = ExternalIdentity.objects.get()
             self.assertEqual((binding.user_id, binding.approved_at), (existing.pk, None))
-            apps = MigrationExecutor(db).loader.project_state(target).apps
             self.assertEqual(apps.get_model("app_core", "SsoAuthorizationAttempt").objects.get().provider_revision,
                              revision)
             self.assertFalse(IdentityApplication.objects.exists())
