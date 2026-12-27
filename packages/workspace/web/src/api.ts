@@ -115,6 +115,7 @@ export async function apiResponse(path: string, options: ApiRequestOptions = {})
   for (const [name, value] of Object.entries(await csrfHeaders(options.method, signal))) {
     headers.set(name, value);
   }
+  signal?.throwIfAborted();
   const response = await waitForSignal(fetch(apiUrl(path), {
     ...requestOptions,
     signal,
