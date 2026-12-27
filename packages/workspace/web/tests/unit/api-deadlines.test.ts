@@ -39,15 +39,20 @@ test("JSON consumption remains bounded after successful response headers", async
   await boundedFailure(apiJson("/body", { timeoutMs: 30 }));
 });
 
-test("closing the directory during header preparation cancels the read before dispatch", async t => {
-  await server(t, (_request, response) => response.end("{}"));
-  const dispatch = t.mock.method(globalThis, "fetch");
-  const controller = new AbortController();
-  const pending = apiJson("/api/admin/identity-providers/portal/directory", { signal: controller.signal });
-  controller.abort();
-  await assert.rejects(pending, { name: "AbortError" });
-  assert.equal(dispatch.mock.callCount(), 0);
-});
+for (const [name, path] of [
+  ["leaving login while preparing headers cancels the provider read before dispatch", "/api/sso/providers"],
+  ["closing the directory during header preparation cancels the read before dispatch", "/api/admin/identity-providers/portal/directory"],
+] as const) {
+  test(name, async t => {
+    await server(t, (_request, response) => response.end("{}"));
+    const dispatch = t.mock.method(globalThis, "fetch");
+    const controller = new AbortController();
+    const pending = apiJson(path, { signal: controller.signal });
+    controller.abort();
+    await assert.rejects(pending, { name: "AbortError" });
+    assert.equal(dispatch.mock.callCount(), 0);
+  });
+}
 
 test("a caller can stop waiting for shared CSRF without cancelling another write", async t => {
   let releaseToken;
