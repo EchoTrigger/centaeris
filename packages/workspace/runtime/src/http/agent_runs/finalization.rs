@@ -221,6 +221,7 @@ pub(crate) enum PlatformFailure {
     Invalid,
     ControllerBusy,
     ControllerOwned,
+    ModelAccessInvalid,
     LeaseLost,
 }
 
@@ -231,6 +232,7 @@ impl PlatformFailure {
             Self::Invalid => (409, "agent_run_finalize_platform_rejected"),
             Self::ControllerBusy => (409, "environment_controller_busy"),
             Self::ControllerOwned => (409, "environment_controller_owned"),
+            Self::ModelAccessInvalid => (409, "environment_controller_model_access_invalid"),
             Self::LeaseLost => (409, "agent_run_lifecycle_lease_lost"),
         };
         Failure::rejected(status, code)
@@ -332,6 +334,11 @@ impl Platform {
         }
         let failure = if status.as_u16() == 409 {
             let body = serde_json::from_slice::<serde_json::Value>(&bytes).ok();
+            if route == "/internal/agent-run-lifecycle/resolve"
+                && body == Some(json!({"error": "environment_controller_model_access_invalid"}))
+            {
+                return Err(PlatformFailure::ModelAccessInvalid);
+            }
             match body
                 .as_ref()
                 .and_then(|body| body.get("error"))

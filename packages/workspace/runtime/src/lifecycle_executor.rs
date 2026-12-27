@@ -572,6 +572,36 @@ fn transition(platform: &Platform, run: &str, state: &str, reason: &str) -> Resu
     Ok(())
 }
 
+fn reject_revoked_model(
+    store: &PostgresRuntimeStore,
+    job: &RuntimeJobRecord,
+) -> Result<Next, Failure> {
+    let binding = binding(job)?;
+    let session = job.session_id.as_ref().ok_or("lifecycle Session missing")?;
+    let workspace = store.with_client(|client| {
+        client
+            .query_one(
+                "SELECT workspace_id FROM runtime.execution_job_tenants WHERE job_id=$1",
+                &[&job.job_id],
+            )
+            .map(|row| row.get(0))
+            .map_err(|error| error.to_string())
+    })?;
+    let fence = RuntimeJobLeaseFence {
+        job_id: job.job_id.clone(),
+        job_kind: job.job_kind.clone(),
+        lease_owner: owner(job)?.into(),
+    };
+    // The fenced commit rejects admitted runs and hands recovery to the cleanup lane.
+    store
+        .session_log(workspace, session.clone(), String::new())
+        .commit_pre_admission_failure(binding.run, binding.digest, &fence)?;
+    Ok(Next::Yield {
+        at: now_ms()?,
+        reason: "control_cleanup_pending".into(),
+    })
+}
+
 fn advance(
     state: &HttpServerState,
     platform: &Platform,
@@ -579,7 +609,15 @@ fn advance(
     job: &RuntimeJobRecord,
     lease: &lease::Lease,
 ) -> Result<Next, Failure> {
-    let resolved = resolve(platform, config, job)?;
+    let resolved = match resolve(platform, config, job) {
+        Err(Failure::Rejected { status: 409, code })
+            if code == "environment_controller_model_access_invalid" =>
+        {
+            lease.require()?;
+            return reject_revoked_model(&state.job_store, job);
+        }
+        result => result?,
+    };
     let (agent_run_start, drain) = match resolved {
         Resolution::Ready {
             agent_run_start, ..
