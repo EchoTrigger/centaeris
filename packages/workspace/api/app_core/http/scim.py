@@ -13,10 +13,11 @@ from django.utils import timezone
 from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.cache import never_cache
 from scim2_models import (
-    AuthenticationScheme, EnterpriseUser, Error, ETag, Filter, Group, InvalidSyntaxException, InvalidValueException,
-    PayloadTooLargeException, ResourceType, SCIMException, ScimPolicy, ScimProvider,
-    UnauthorizedException,
+    AuthenticationScheme, BaseModel, EnterpriseUser, Error, ETag, Filter, Group, InvalidSyntaxException,
+    InvalidValueException, Path, PayloadTooLargeException, Resource, ResourceType, SCIMException,
+    ScimPolicy, ScimProvider, UnauthorizedException,
 )
+from scim2_models.path import LogicalExpr, Not
 from scim2_server.handler import ScimHandler
 from scim2_server.requests import ScimRequest
 from scim2_server.responses import SCIM_MEDIA_TYPE
@@ -31,7 +32,64 @@ from app_core.scim_storage import DirectoryStorage, ProvisionedUser
 from app_core.sso_config import provider_for
 
 
+def _check_filter(model, node):
+    if isinstance(node, LogicalExpr):
+        for term in node.terms:
+            _check_filter(model, term)
+    elif isinstance(node, Not):
+        _check_filter(model, node.expr)
+    elif isinstance(model, type) and issubclass(model, BaseModel):
+        _check_names(Path[model](str(node.attr_path)))
+
+
+def _check_names(path, value=None):
+    # SCIM bindings also accept Python field names. Compare the original spelling
+    # with the declared attribute before those names become indistinguishable.
+    model = path.model
+    if model is None:
+        binding = path.resolve()
+        if not binding or path.attr.lower() != binding.urn.rpartition(":")[2].lower():
+            raise InvalidValueException()
+        if path.value_filter:
+            _check_filter(binding.field_type, path.value_filter)
+        model = binding.target_type
+    if not isinstance(model, type) or not issubclass(model, BaseModel):
+        return
+    for item in value if isinstance(value, list) else [value]:
+        if isinstance(item, dict):
+            for key, child in item.items():
+                _check_names(Path[model](key), child)
+
+
+def _check_projection(params):
+    for path in params.attributes or params.excluded_attributes or ():
+        _check_names(path)
+    return params
+
+
 class DirectoryService(ScimService):
+    def read_body(self, model, body, content_type, scim_ctx):
+        message = super().read_body(model, body, content_type, scim_ctx)
+        if isinstance(message, Resource):
+            _check_names(Path[model](""), self.decode_body(body, content_type))
+        return message
+
+    def read_patch(self, resource_type, body, content_type):
+        patch = super().read_patch(resource_type, body, content_type)
+        root = Path[self.get_model(resource_type)]("")
+        for operation in patch.operations:
+            _check_names(operation.path or root, operation.value)
+        return patch
+
+    def read_response_parameters(self, resource_type, query):
+        return _check_projection(super().read_response_parameters(resource_type, query))
+
+    def read_search(self, resource_types, payload):
+        search, position = super().read_search(resource_types, payload)
+        if search.filter and len(resource_types) == 1:
+            _check_filter(search.filter.model, search.filter.ast)
+        return _check_projection(search), position
+
     def query_response(self, base_url, resource, response_parameters, conditions):
         response = super().query_response(base_url, resource, response_parameters, conditions)
         if (isinstance(resource, Group) and response.body and not response_parameters.attributes

@@ -8,7 +8,7 @@ from django.db.models.functions import Lower
 from django.utils import timezone
 from scim2_models import (
     EnterpriseUser, Group, InvalidFilterException, InvalidValueException, Meta, MutabilityException,
-    NotFoundException, PreconditionFailedException, Resource, UniquenessException, User,
+    NotFoundException, Path, PreconditionFailedException, Resource, UniquenessException, User,
 )
 from scim2_models.path import CompareOperator, Comparison, LogicalExpr, LogicalOperator
 from scim2_server.storage import ScimStorage, SearchPage
@@ -79,13 +79,12 @@ def _criteria(expression, node):
     raise InvalidFilterException()
 
 
-def _include_members(params):
+def _includes(params, model, attribute):
     if params is None:
         return True
-    if params.attributes:
-        return any(path.parts[0].casefold() == "members" for path in params.attributes)
-    return not any(len(path.parts) == 1 and path.parts[0].casefold() == "members"
-                   for path in params.excluded_attributes or [])
+    paths = Path[model].iter_paths(include_subattributes=False, attributes=params.attributes,
+                                   excluded_attributes=params.excluded_attributes)
+    return any(path.attr == attribute for path in paths)
 
 
 def _etag(row):
@@ -100,7 +99,10 @@ def _resource(row):
                      last_modified=row.modified_at, version=_etag(row)),
     }
     if user:
-        return ProvisionedUser[EnterpriseUser](**shared, **row.profile, user_name=row.user_name, active=row.active)
+        groups = [{"value": str(group.pk), "type": "direct", "$ref": f"Groups/{group.pk}",
+                   "display": group.display_name} for group in getattr(row, "visible_groups", ())]
+        return ProvisionedUser[EnterpriseUser](**shared, **row.profile, user_name=row.user_name,
+                                                active=row.active, groups=groups)
     members = [{"value": str(member.pk), "type": "User", "$ref": f"Users/{member.pk}"}
                for member in getattr(row, "visible_members", ())]
     return Group(**shared, display_name=row.display_name, members=members)
@@ -117,19 +119,23 @@ class DirectoryStorage(ScimStorage):
         return DirectoryUser.objects.filter(connection=self.connection, deleted_at__isnull=True)
 
     def _rows(self, resource_type, parameters=None):
+        groups = DirectoryGroup.objects.filter(connection=self.connection, deleted_at__isnull=True)
+        people = self._people()
         if resource_type.name == "User":
-            return self._people().alias(folded_name=Lower("user_name"),
-                                        folded_display=Lower(KeyTextTransform("displayName", "profile")))
+            if _includes(parameters, ProvisionedUser, "groups"):
+                people = people.prefetch_related(Prefetch(
+                    "directory_groups", queryset=groups.only("id", "display_name").order_by("pk"),
+                    to_attr="visible_groups",
+                ))
+            return people.alias(folded_name=Lower("user_name"),
+                                folded_display=Lower(KeyTextTransform("displayName", "profile")))
         if resource_type.name != "Group":
             raise NotFoundException()
-        groups = DirectoryGroup.objects.filter(
-            connection=self.connection, deleted_at__isnull=True,
-        ).alias(folded_display=Lower("display_name"))
-        if _include_members(parameters):
+        if _includes(parameters, Group, "members"):
             groups = groups.prefetch_related(Prefetch(
-                "members", queryset=self._people().only("id").order_by("pk"), to_attr="visible_members",
+                "members", queryset=people.only("id").order_by("pk"), to_attr="visible_members",
             ))
-        return groups
+        return groups.alias(folded_display=Lower("display_name"))
 
     def _row(self, resource_type, resource_id, expected_version=None, parameters=None):
         row = self._rows(resource_type, parameters).filter(pk=_uuid(resource_id)).first()
@@ -215,7 +221,11 @@ class DirectoryStorage(ScimStorage):
         previous.save(update_fields=["subject_digest", "identity", "linked_user_id", "previous_identity_id", "external_id"])
         return True
 
+    def _touch_users(self, user_ids, modified_at):
+        self._people().filter(pk__in=user_ids).update(version=F("version") + 1, modified_at=modified_at)
+
     def _group(self, row, resource):
+        renamed = row.display_name != resource.display_name
         row.display_name = _identifier(resource.display_name)
         if resource.external_id:
             row.external_id = _identifier(resource.external_id)
@@ -228,10 +238,12 @@ class DirectoryStorage(ScimStorage):
             raise InvalidValueException()
         current = {item.pk for item in getattr(row, "visible_members", ())}
         row.save()
-        if current != wanted:
+        changed = current ^ wanted
+        if changed:
             row.members.set(wanted)
             if self.connection.managed:
-                refresh_directory_groups(self.connection, current ^ wanted)
+                refresh_directory_groups(self.connection, changed)
+        self._touch_users(current | wanted if renamed else changed, row.modified_at)
 
     def delete(self, resource_type, resource_id, *, expected_version=None):
         row = self._row(resource_type, resource_id, expected_version)
@@ -255,6 +267,7 @@ class DirectoryStorage(ScimStorage):
             row.external_id = row.display_name = ""
             row.save()
             row.members.clear()
+            self._touch_users(related, row.deleted_at)
         if self.connection.managed:
             refresh_directory_groups(self.connection, related)
         self._record(row, "deleted")

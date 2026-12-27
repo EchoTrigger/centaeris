@@ -263,6 +263,108 @@ class ScimTests(BrowserFlow, TestCase):
                     self.assertEqual(item["members"], [{"value": user["id"]}])
                     self.assertNotIn("displayName", item)
 
+    def test_users_project_direct_groups_in_their_own_directory(self):
+        tokens = {owner: self.manage(owner, "rotate")["token"] for owner in ("okta", "entra")}
+        for owner, token in tokens.items():
+            with self.subTest(owner=owner):
+                user, peer = self.create(token), self.create(token, "bob")
+                group = self.group(token, [user])
+                self.assertEqual([member["value"] for member in group["members"]], [user["id"]])
+                # Even stale joins to another connection or a retired group must stay invisible.
+                person = DirectoryUser.objects.get(pk=user["id"])
+                person.directory_groups.add(
+                    DirectoryGroup.objects.create(connection_id=owner, display_name="Retired", deleted_at=timezone.now()),
+                    DirectoryGroup.objects.create(connection_id="entra" if owner == "okta" else "okta",
+                                                  display_name="Elsewhere"),
+                )
+                path = "/Users/" + user["id"]
+                expected = [{"value": group["id"], "type": "direct", "display": "Students",
+                             "$ref": ORIGIN + SCIM + "/Groups/" + group["id"]}]
+                for endpoint in (path, "/Users"):
+                    for query, groups in (({}, expected), ({"attributes": "GROUPS"}, expected),
+                                          ({"attributes": CORE + "User:groups.value"}, [{"value": group["id"]}]),
+                                          ({"excludedAttributes": "groups"}, None), ({"attributes": "userName"}, None)):
+                        result = self.send(token, "GET", endpoint, query=query)
+                        if endpoint == "/Users":
+                            people = {item["id"]: item for item in result["Resources"]}
+                            self.assertNotIn("groups", people[peer["id"]])
+                            result = people[user["id"]]
+                        if groups is None:
+                            self.assertNotIn("groups", result)
+                        else:
+                            self.assertEqual(result["groups"], groups)
+
+    def test_group_changes_version_only_users_whose_memberships_change(self):
+        token = self.manage("okta", "rotate")["token"]
+        first, second, third = self.create(token), self.create(token, "bob"), self.create(token, "carol")
+
+        def people():
+            return {item["id"]: item for item in self.send(token, "GET", "/Users")["Resources"]}
+
+        group = self.group(token, [first, second])
+        path = "/Groups/" + group["id"]
+        enrolled = people()
+        self.send(token, "PATCH", "/Users/" + first["id"], patch({"op": "replace", "path": "active",
+                  "value": False}), status=412, HTTP_IF_MATCH=first["meta"]["version"])
+        self.assertEqual(enrolled[third["id"]], third)
+        for user in (first, second):
+            self.assertNotEqual(enrolled[user["id"]]["meta"]["version"], user["meta"]["version"])
+        self.send(token, "PUT", path, {"schemas": [CORE + "Group"], "displayName": "Students",
+                  "members": [{"value": user["id"]} for user in (second, third)]})
+        changed = people()
+        self.assertEqual(changed[second["id"]], enrolled[second["id"]])
+        self.assertNotIn("groups", changed[first["id"]])
+        for user in (first, third):
+            self.assertNotEqual(changed[user["id"]]["meta"]["version"], enrolled[user["id"]]["meta"]["version"])
+        self.send(token, "PUT", path, {"schemas": [CORE + "Group"], "displayName": "New"})
+        renamed = people()
+        self.send(token, "DELETE", path, status=204)
+        removed = people()
+        for user in (second, third):
+            key = user["id"]
+            self.assertEqual(renamed[key]["groups"][0]["display"], "New")
+            self.assertNotIn("groups", removed[key])
+            self.assertNotEqual(renamed[key]["meta"]["version"], changed[key]["meta"]["version"])
+            self.assertNotEqual(removed[key]["meta"]["version"], renamed[key]["meta"]["version"])
+        self.assertEqual(removed[first["id"]], changed[first["id"]])
+
+    def test_only_scim_attribute_spellings_are_writable(self):
+        for owner in ("entra", "okta"):
+            with self.subTest(owner=owner):
+                token = self.manage(owner, "rotate")["token"]
+                body = {"schemas": [CORE + "User"], "userName": "alice", "externalId": str(uuid4())}
+                for key, alias in (("userName", "user_name"), ("externalId", "external_id")):
+                    invalid = body.copy()
+                    invalid[alias] = invalid.pop(key)
+                    self.send(token, "POST", "/Users", invalid, status=400)
+                self.send(token, "POST", "/Users", body | {"name": {"given_name": "Alias"}}, status=400)
+                self.assertFalse(DirectoryUser.objects.filter(connection_id=owner).exists())
+                user = self.send(token, "POST", "/Users", {
+                    "schemas": body["schemas"], "USERname": "alice", "ExternalID": body["externalId"],
+                    "NAME": {"GivenNAME": "Alice"},
+                }, status=201)
+                self.assertEqual(user["name"], {"givenName": "Alice"})
+                path = "/Users/" + user["id"]
+                self.send(token, "PUT", path, body | {"display_name": "Alias"}, status=400)
+                for change in ({"path": "name.given_name", "value": "Alias"},
+                               {"path": "name", "value": {"given_name": "Alias"}},
+                               {"value": {CORE + "User:display_name": "Alias"}}):
+                    self.send(token, "PATCH", path, patch({"op": "replace", "path": "active", "value": False},
+                              {"op": "replace", **change}), status=400)
+                self.assertEqual(self.send(token, "GET", path), user)
+                self.send(token, "PATCH", path, patch({
+                    "op": "Replace", "path": "name.GIVENname", "value": "New",
+                }), status=204)
+                self.assertEqual(self.send(token, "GET", path)["name"]["givenName"], "New")
+                for query in ({"attributes": "name.given_name"}, {"filter": 'user_name eq "alice"'}):
+                    self.send(token, "GET", "/Users", query=query, status=400)
+                group = "/Groups/" + self.group(token, [user])["id"]
+                for field, status in (("ref", 400), ("$ref", 204)):
+                    self.send(token, "PATCH", group, patch({
+                        "op": "remove", "path": f'members[{field} eq "Users/{user["id"]}"]',
+                    }), status=status)
+                self.assertEqual(self.send(token, "GET", group)["members"], [])
+
     def test_declared_user_fields_round_trip_or_reject_unsupported_mappings(self):
         token = self.manage("okta", "rotate")["token"]
         definition = self.send(token, "GET", "/Schemas/" + CORE + "User")
