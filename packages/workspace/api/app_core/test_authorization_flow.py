@@ -2,6 +2,7 @@
 from types import SimpleNamespace
 from unittest.mock import patch
 from django.test import SimpleTestCase, override_settings
+from django.utils import timezone
 from . import deferred_input as inputs
 from .runtime_client import _validate_agent_run_binding
 from .runtime_contract import authorization_digest, authorization_signature
@@ -80,6 +81,7 @@ class AuthorizationFlowTests(SimpleTestCase):
         self.run.pk = self.run.id
         self.run.session.purpose = "agentRunApi"
         self.run.membership_ref = "membership-test"
+        self.run.createdAt = timezone.now()
         self.run.turn_id = "turn-test"
         self.run.prompt = "Generate a document"
         self.run.agent_instructions = ""
