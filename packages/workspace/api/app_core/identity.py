@@ -1,5 +1,6 @@
 """Verified external principals, provider registrations and explicit local associations."""
 
+from dataclasses import replace
 from datetime import timedelta
 import secrets
 
@@ -204,12 +205,19 @@ def associate_identity(request, principal: VerifiedIdentity, attempt):
         user_id=identity.user_id, workspace_id__in=provider.workspace_ids, workspace__status="active",
     ).exists():
         raise SsoRejected("sso_workspace_not_allowed", 403)
-    reconcile_identity_groups(identity, provider, registration, principal, attempt)
-    identity.last_login_at = timezone.now()
+    confirmed_at = timezone.now()
+    login_principal = principal
+    if provider.protocol in {"oidc", "saml"}:
+        # A fresh signed response can confirm an older upstream authentication.
+        if not principal.authenticated_at or principal.authenticated_at > confirmed_at:
+            raise SsoRejected("sso_session_expired", 401)
+        login_principal = replace(principal, authenticated_at=confirmed_at)
+    reconcile_identity_groups(identity, provider, registration, login_principal, attempt)
+    identity.last_login_at = confirmed_at
     identity.display_name = principal.display_name
     identity.save(update_fields=["last_login_at", "display_name"])
     audit_identity("login", identity=identity, attempt=attempt)
-    establish_login(request, identity.user, identity=identity, provider=provider, principal=principal)
+    establish_login(request, identity.user, identity=identity, provider=provider, principal=login_principal)
 
 
 @transaction.atomic
