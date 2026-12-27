@@ -1,8 +1,5 @@
 """Verified external principals, provider registrations and explicit local associations."""
 
-from datetime import timedelta
-import secrets
-
 from django.contrib.auth import get_user_model, logout
 from django.core.management.base import CommandError
 from django.db import IntegrityError, transaction
@@ -15,7 +12,7 @@ from .identity_contract import (
 from .identity_groups import reconcile_identity_groups
 from .identity_provisioning import application_key, provision_identity
 from .installation import installation_state
-from .login_sessions import audit_login, digest, establish_login, external_source
+from .login_sessions import establish_login, external_source
 from .models import (
     BrowserLoginSession, ExternalIdentity, IdentityApplication, IdentityAuditEvent,
     IdentityProviderRegistration, IdentityProviderRevision, SsoAuthorizationAttempt, WorkspaceMembership,
@@ -228,54 +225,3 @@ def unlink_identity(request, identity_id, password):
     if signed_out:
         logout(request)
     return {"ok": True, "signedOut": signed_out}
-
-
-REAUTHENTICATION_LIFETIME = timedelta(minutes=5)
-
-
-def _proof_session(request):
-    actor = get_user_model().objects.select_for_update().filter(pk=request.user.pk, is_active=True).first()
-    if not actor or not constant_time_compare(actor.get_session_auth_hash(), request.user.get_session_auth_hash()):
-        raise RevokedLogin()
-    require_login_session(request, lock=True)
-    if not request.browser_login.external_identity_id:
-        raise SsoRejected("sso_reauthentication_required", 403)
-    return request.browser_login
-
-
-@transaction.atomic
-def issue_reauthentication_proof(request, principal: VerifiedIdentity, *, purpose):
-    """For an adapter that verified an explicit reauthentication, never an OAuth profile."""
-    row = _proof_session(request)
-    now = timezone.now()
-    authenticated = principal.authenticated_at
-    if (not purpose or "reauthenticate" not in principal.capabilities or not authenticated
-            or authenticated <= (row.reauthenticated_at or row.authenticated_at) or authenticated > now
-            or not ExternalIdentity.objects.filter(pk=row.external_identity_id, user_id=row.user_id,
-                provider_id=principal.provider_id, subject=principal.subject).exists()):
-        raise SsoRejected("sso_reauthentication_required", 403)
-    deadline = min(value for value in (
-        authenticated + REAUTHENTICATION_LIFETIME, row.expire_date, principal.expires_at, principal.eligible_until,
-    ) if value is not None)
-    if deadline <= now:
-        raise SsoRejected("sso_reauthentication_required", 403)
-    proof = secrets.token_urlsafe(32)
-    row.reauthenticated_at = authenticated
-    row.proof_digest = digest("reauthentication." + purpose, proof)
-    row.proof_expires_at = deadline
-    row.save(update_fields=["reauthenticated_at", "proof_digest", "proof_expires_at"])
-    audit_login("reauthenticated", row, request.user.pk)
-    return proof
-
-
-@transaction.atomic
-def consume_reauthentication_proof(request, *, purpose, proof):
-    """Call inside the protected operation's transaction so only one consumer can commit."""
-    row = _proof_session(request)
-    if (not row.proof_digest or not row.proof_expires_at or row.proof_expires_at <= timezone.now()
-            or not constant_time_compare(row.proof_digest, digest("reauthentication." + purpose, proof))):
-        raise SsoRejected("sso_reauthentication_required", 403)
-    row.proof_digest = ""
-    row.proof_expires_at = None
-    row.save(update_fields=["proof_digest", "proof_expires_at"])
-    audit_login("reauthentication_consumed", row, request.user.pk)
