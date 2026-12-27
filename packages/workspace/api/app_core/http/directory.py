@@ -76,16 +76,18 @@ def _settings(source, registration, directory):
     linked = links.count()
     unmatched = identities.exclude(pk__in=links.values("identity_id")).count()
     disabled = IdentitySubjectState.objects.filter(provider_id=provider_id, enabled=False)
-    conflicts = links.filter(Q(active=False) | Q(subject_digest__in=disabled.values("subject_digest"))).count()
+    inactive_relink = ~Q(previous_identity_id="") & Q(identity__user__is_active=False)
+    conflicts = links.filter(
+        Q(active=False) | Q(subject_digest__in=disabled.values("subject_digest")) | inactive_relink
+    ).count()
     conflicts += IdentityApplication.objects.filter(
         provider_id=provider_id, revision_id=source.revision, status__in=["pending", "approved"],
         expires_at__gt=timezone.now(),
     ).count()
     # Ordinary sync traffic must not prevent an administrator from stopping it.
     current = revision_token(source.revision, registration)
-    token = directory.token_digest if directory else None
-    managed_at = directory.managed_at if directory else None
-    revision = digest("directory-control", f"{current}:{managed_at}:{token}")
+    control = directory.control_generation if directory else 0
+    revision = digest("directory-control", f"{current}:{control}")
     generation = directory.generation if directory else 0
     snapshot = digest("directory-activation", f"{revision}:{generation}:{linked}:{unmatched}:{conflicts}")
     return {
@@ -145,7 +147,7 @@ def _update(request, source, payload):
         directory.managed_at = timezone.now()
         if not enable:
             directory.token_digest = None
-    directory.generation += 1
+    directory.control_generation += 1
     directory.save()
     if action == "enable":
         reconcile_directory_links(directory)

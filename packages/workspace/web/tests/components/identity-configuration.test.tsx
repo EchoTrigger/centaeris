@@ -469,6 +469,15 @@ test.each([
   expect(post).not.toHaveBeenCalled();
 });
 
+test("a directory conflict alone blocks activation even when all accounts are linked", async () => {
+  const user = await openDirectory({ ...connected, linkedCount: connected.userCount, unmatchedCount: 0, conflictCount: 1 });
+  await screen.findByText("未关联 0 · 冲突 1");
+  const enable = button("启用目录管理") as HTMLButtonElement;
+  expect(enable.disabled).toBe(true);
+  await user.click(enable);
+  expect(post).not.toHaveBeenCalled();
+});
+
 test("a previously linked directory gates activation and asks before stopping management", async () => {
   const user = await openDirectory({ ...connected, activationRevision: "f".repeat(64), unmatchedCount: 1, conflictCount: 1 }, "saml");
   await screen.findByText("未关联 1 · 冲突 1");

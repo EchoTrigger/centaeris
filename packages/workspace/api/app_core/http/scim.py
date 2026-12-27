@@ -51,11 +51,14 @@ class DirectoryService(ScimService):
 
 
 class EntraService(DirectoryService):
-    """Adapt two Entra group representations before the library applies them."""
+    """Normalize Entra's placeholders before standard SCIM validation."""
 
     def read_creation(self, resource_type, body, content_type):
-        if resource_type.name == "Group":
-            payload = self.decode_body(body, content_type)
+        payload = self.decode_body(body, content_type)
+        if resource_type.name == "User" and isinstance(payload, dict) and payload.get("roles") == []:
+            del payload["roles"]
+            body = json.dumps(payload).encode()
+        elif resource_type.name == "Group":
             marker = "http://schemas.microsoft.com/2006/11/ResourceManagement/ADSCIM/2.0/Group"
             # This marker names no attributes and is not a SCIM extension URN.
             if isinstance(payload, dict) and payload.get("schemas") in (

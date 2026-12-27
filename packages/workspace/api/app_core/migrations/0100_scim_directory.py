@@ -29,6 +29,7 @@ class Migration(migrations.Migration):
                 ('managed', models.BooleanField(default=False)),
                 ('managed_at', models.DateTimeField(null=True)),
                 ('last_sync_at', models.DateTimeField(null=True)),
+                ('control_generation', models.PositiveBigIntegerField(default=0)),
                 ('generation', models.PositiveBigIntegerField(default=0)),
             ],
         ),

@@ -318,6 +318,7 @@ class DirectorySignInTests(BrowserFlow, TestCase):
         member.user.is_active = False
         member.user.save(update_fields=["is_active"])
         before = self.directory_state()
+        self.assertEqual((before["linkedCount"], before["unmatchedCount"], before["conflictCount"]), (1, 0, 1))
         self.assertEqual(self.manage("enable", status=409)["error"], "directory_not_ready")
         self.assertEqual(self.directory_state(), before)
         self.assertFalse(IdentityAuditEvent.objects.filter(action="directory_enable").exists())

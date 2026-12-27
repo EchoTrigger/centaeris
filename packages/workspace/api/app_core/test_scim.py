@@ -61,7 +61,8 @@ class ScimTests(BrowserFlow, TestCase):
             response = self.post(url, {"action": action, "revision": revision}, browser)
         else:
             response = browser.get(url)
-        self.assertEqual(response.status_code, code, response.content)
+        # A successful action can contain a one-time token.
+        self.assertEqual(response.status_code, code)
         self.assertIn("no-store", response["Cache-Control"])
         responses = self.schema["paths"][ADMIN]["post" if action else "get"]["responses"]
         spec = next(value for key, value in responses.items() if str(code) == str(key))
@@ -101,6 +102,18 @@ class ScimTests(BrowserFlow, TestCase):
             "schemas": [CORE + "Group"], "displayName": name,
             "members": [{"value": user["id"]} for user in members],
         }, status=201)
+
+    def test_revocation_invalidates_a_delayed_initial_token_request(self):
+        initial = self.manage()["revision"]
+        self.manage(action="rotate", revision=initial)
+        revoked = self.manage(action="revoke")["directory"]
+        self.assertFalse(revoked["hasToken"])
+        rejected = self.manage(action="rotate", revision=initial, code=409)
+        self.assertEqual(rejected["error"], "directory_changed")
+        self.assertNotEqual(revoked["revision"], initial)
+        self.assertEqual(self.manage(), revoked)
+        self.assertEqual(IdentityAuditEvent.objects.filter(action="directory_rotate").count(), 1)
+        self.assertTrue(self.manage(action="rotate", revision=revoked["revision"])["directory"]["hasToken"])
 
     def test_admin_and_machine_use_different_credentials(self):
         self.manage(client=self.browser, code=403)
@@ -188,6 +201,27 @@ class ScimTests(BrowserFlow, TestCase):
                   "externalId": str(uuid4())}, status=409)
         self.assertEqual(self.send(other, "GET", "/Users")["totalResults"], 1)
 
+    def test_microsoft_empty_role_placeholder_is_not_a_role_mapping(self):
+        token = self.manage(action="rotate")["token"]
+        okta = self.manage("okta", "rotate")["token"]
+        enterprise = "urn:ietf:params:scim:schemas:extension:enterprise:2.0:User"
+        body = {
+            "schemas": [CORE + "User", enterprise], "userName": "employee", "externalId": str(uuid4()),
+            "active": True, "meta": {"resourceType": "User"}, "roles": [],
+            "name": {"formatted": "A Person", "familyName": "Person", "givenName": "A"},
+            "emails": [{"primary": True, "type": "work", "value": "employee@example.com"}],
+        }
+        self.send(okta, "POST", "/Users", body, status=400)
+        for unexpected in ({"roles": [{"value": "owner"}]}, {"roles": None}, {"unmapped": []}):
+            self.send(token, "POST", "/Users", body | unexpected, status=400)
+        self.assertFalse(DirectoryUser.objects.exists())
+        user = self.send(token, "POST", "/Users", body, status=201)
+        self.assertNotIn("roles", user)
+        self.assertNotIn("roles", DirectoryUser.objects.get().profile)
+        self.assertEqual(user["name"], body["name"])
+        self.assertEqual(user["emails"], body["emails"])
+        self.assertFalse(ExternalIdentity.objects.exists())
+
     def test_microsoft_group_marker_does_not_enable_arbitrary_extensions(self):
         token = self.manage(action="rotate")["token"]
         okta = self.manage("okta", "rotate")["token"]
@@ -241,7 +275,10 @@ class ScimTests(BrowserFlow, TestCase):
         enterprise = "urn:ietf:params:scim:schemas:extension:enterprise:2.0:User"
         fields = {"name": {"givenName": "Alice"}, "emails": [{"type": "work", "value": "alice@example.com"}],
                   "displayName": "Display", enterprise: {"department": "Development"}}
-        user = self.create(token, schemas=[CORE + "User", enterprise], **fields)
+        user = self.create(token, schemas=[CORE + "User", enterprise], externalId="stable",
+                           groups=[], locale="en-US", password="ignored-placeholder", **fields)
+        self.assertNotIn("password", user)
+        self.assertNotIn("ignored-placeholder", str(DirectoryUser.objects.get().profile))
         path = "/Users/" + user["id"]
         self.send(token, "PATCH", path, patch({
             "op": "replace", "path": 'addresses[type eq "work"].country', "value": "US",

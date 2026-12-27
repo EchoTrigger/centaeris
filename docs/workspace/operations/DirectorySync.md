@@ -55,7 +55,9 @@ provider with the entity ID `https://sts.windows.net/{tenant-id}/`.
    **Test Connection**. Scope provisioning to assigned users and groups.
 3. Explicitly map user `objectId` to `externalId` and a unique sign-in
    name to `userName`. Map account status to `active`. Check the actual
-   mapping before enabling provisioning.
+   mapping before enabling provisioning. Entra may send an empty `roles`
+   array when creating a user. Workspace ignores that placeholder and
+   rejects role assignments.
 4. Check the signed ID token for `tid` and `oid`. For SAML, send the
    single-valued attributes `http://schemas.microsoft.com/identity/claims/tenantid`
    and `http://schemas.microsoft.com/identity/claims/objectidentifier`.
@@ -161,7 +163,8 @@ Queries support equality predicates joined by `and`, index-based pagination,
 and attribute projection. Use `userName` or `externalId` for user lookups
 and `displayName` for groups. The page limit is 200. Each group represents
 direct user membership only. An explicit empty `members` list clears a
-group. A name-only PUT preserves the members.
+group. A name-only PUT preserves the members. A null `members` value in
+a replacement is rejected.
 
 When creating a user again after DELETE, send `active` explicitly. A
 profile update without `active` keeps the stored account status.
