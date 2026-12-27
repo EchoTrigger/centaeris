@@ -295,6 +295,12 @@ allows new sign-ins. Upgraded registrations start enabled.
 ### Personnel changes
 
 Sign-in verifies the person who signs in. It does not fetch a roster.
+For an OIDC or SAML directory that pushes changes, configure
+[SCIM 2.0 provisioning](../operations/DirectorySync.md). While the directory
+manages a sign-in method, the roster command can only preview changes.
+After stopping directory management, obtain a fresh roster before applying
+another batch.
+
 Use the Django management command `sync_identity_people` when your identity
 provider supplies a separate roster or change feed. An operator or a scheduled
 job must verify the source and the completeness of the export before submitting
