@@ -120,7 +120,7 @@ class SessionStore(DatabaseSessionStore):
         with transaction.atomic(using=using):
             previous = rows.select_for_update().filter(pk=self.session_key).values(
                 "login_id", "device_name", "authenticated_at", "expire_date", "external_identity_id",
-                "absolute_expires_at", "upstream_session_digest", "reauthenticated_at",
+                "absolute_expires_at", "upstream_session_digest",
             ).first()
             if not previous or (previous["expire_date"] and previous["expire_date"] <= timezone.now()):
                 raise UpdateError
