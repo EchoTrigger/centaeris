@@ -1382,12 +1382,13 @@ def _canonical_waterline(value: str) -> bool:
     )
 
 
-def _message_selection(request, workspace, payload, grant):
+def _message_selection(request, workspace, payload, grant, *, include_sources=True):
     try:
         model, mode, sources = session_selection(
             workspace.id, payload.model_config_ref, payload.thinking_mode, user_id=request.user.pk,
             source_ids=payload.source_ids if "source_ids" in payload.model_fields_set else None,
             use_default_sources=payload.use_default_sources, allow_sole_model=grant is None,
+            include_sources=include_sources,
         )
     except SessionModelSettingsError as error:
         raise AgentSessionCreationError(400, str(error)) from error
@@ -1400,10 +1401,9 @@ def _accept_session_message(request, membership, session, payload, prompt, attac
                             execution_profile, digest, *, grant=None, issue=None):
     """Accept a message in the caller's transaction after authority/session locks."""
     workspace = membership.workspace
-    model, thinking_mode, shared_source_ids = _message_selection(request, workspace, payload, grant)
-    if issue is not None:
-        # Issue attachments define the task context. Group source defaults belong to chat.
-        shared_source_ids = ()
+    model, thinking_mode, shared_source_ids = _message_selection(
+        request, workspace, payload, grant, include_sources=issue is None,
+    )
     if not can_select_shared_sources(membership, shared_source_ids):
         raise AgentSessionCreationError(404, "source_not_found")
     agent_run = AgentRun.objects.create(

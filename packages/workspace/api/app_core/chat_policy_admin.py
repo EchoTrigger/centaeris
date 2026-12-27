@@ -1,5 +1,6 @@
 """Validate drafts against the group audience and its active overlaps."""
 from collections import defaultdict
+from copy import copy
 
 from django.db.models import Q
 
@@ -110,40 +111,88 @@ def inspect_policy(rows, group, member):
     }
 
 
+def _compatible_locks(rows, previous, draft, model, issues):
+    # Simulate only the same cleanup on overlapping custom locks. The normal
+    # resolver still decides compatibility. Only the submitted draft is saved.
+    locks = defaultdict(set)
+    for issue in issues:
+        locks[issue["code"]].update(issue["groupIds"])
+    modes, sources = locks["lock_conflict"], locks["source_lock_conflict"]
+    if not modes and not sources:
+        return True
+    if draft.group.kind != "custom" or any(rows[pk].group.kind != "custom" for pk in modes | sources):
+        return False
+    bound = set()
+    original = remaining = None
+    if modes:
+        bound = {rows[pk].thinking_mode for pk in modes} | {previous.thinking_mode}
+        bound.discard(None)
+        if (not model or draft.allow_model_switch is not False or len(bound) != 1
+                or not bound.isdisjoint(model["thinkingModes"])):
+            return False
+    if sources:
+        if draft.allow_source_switch is not False or previous.source_ids is None:
+            return False
+        bindings = [previous.source_ids] + [rows[pk].source_ids for pk in sources if rows[pk].source_ids is not None]
+        original = max(bindings, key=len)
+        ready = set(Source.objects.filter(
+            workspace_id=draft.group.workspace_id, status="ready", pk__in=original,
+        ).values_list("pk", flat=True))
+        remaining = [pk for pk in original if pk in ready]
+        if any(ids not in (original, remaining) for ids in bindings):
+            return False
+    comparison = rows.copy()
+    for pk, row in rows.items():
+        if row.group.kind != "custom":
+            continue
+        mode = row.allow_model_switch is False and row.thinking_mode in bound
+        source = original is not None and row.allow_source_switch is False and row.source_ids == original
+        if mode or source:
+            comparison[pk] = copy(row)
+            if mode:
+                comparison[pk].thinking_mode = None
+            if source:
+                comparison[pk].source_ids = remaining
+    checked = inspect_policy(comparison, draft.group, None)
+    return all(issue["code"] in {"source_unavailable", "thinking_mode_unsupported"} for issue in checked["issues"])
+
+
 def clears_stale_target(previous, draft, rows, result):
-    """Allow only removal of a broken binding while other groups still need repair."""
-    if not previous or any(draft.group_id in issue["groupIds"] for issue in result["issues"]):
+    """Only a broken binding may change while another group still needs repair."""
+    if not previous:
         return False
     changed = {key for key, value in serialize_policy(previous).items() if result["policy"][key] != value}
     codes = {issue["code"] for issue in result["issues"]}
-    if not changed or not codes <= {"model_unavailable", "thinking_mode_unsupported", "source_unavailable"}:
-        return False
-    if changed <= {"sourceIds", "allowSourceSwitch"}:
-        if "source_unavailable" not in codes or draft.source_ids is not None:
-            return False
-        if "allowSourceSwitch" in changed and previous.allow_source_switch is not False:
-            return False
-        if result["effective"]["allowSourceSwitch"]:
-            return False
-        readable = {source["id"] for source in result["sources"]}
-        return previous.source_ids is None or any(pk not in readable for pk in previous.source_ids)
-    if not changed <= {"modelConfigRef", "thinkingMode", "allowModelSwitch"} or draft.thinking_mode:
-        return False
-    if "allowModelSwitch" in changed and previous.allow_model_switch is not False:
+    unavailable_only = codes <= {"model_unavailable", "thinking_mode_unsupported", "source_unavailable"}
+    if not changed:
         return False
     target = previous.model_config_id
     if not target and (previous.thinking_mode or previous.allow_model_switch is False):
         target = next((row.model_config_id for row in rows.values() if row.group.kind == "all_members"), None)
-    if not target:
+    model = next((item for item in result["models"] if item["id"] == target), None)
+    if changed <= {"sourceIds", "allowSourceSwitch"}:
+        readable = {source["id"] for source in result["sources"]}
+        if draft.source_ids is None:
+            return ("source_unavailable" in codes and unavailable_only
+                    and not result["effective"]["allowSourceSwitch"]
+                    and ("allowSourceSwitch" not in changed or previous.allow_source_switch is False)
+                    and (previous.source_ids is None or any(pk not in readable for pk in previous.source_ids)))
+        if (changed != {"sourceIds"} or draft.allow_source_switch is not False or not previous.source_ids
+                or draft.source_ids != [pk for pk in previous.source_ids if pk in readable]):
+            return False
+    elif changed <= {"modelConfigRef", "thinkingMode", "allowModelSwitch"} and target and not draft.thinking_mode:
+        if model is None:
+            return ("model_unavailable" in codes and unavailable_only
+                    and not draft.model_config_id and draft.allow_model_switch is not False
+                    and ("allowModelSwitch" not in changed or previous.allow_model_switch is False)
+                    and all(draft.group_id not in issue["groupIds"] for issue in result["issues"]))
+        if changed != {"thinkingMode"} or previous.thinking_mode in model["thinkingModes"]:
+            return False
+    else:
         return False
-    model = next((model for model in result["models"] if model["id"] == target), None)
-    if model is None:
-        return "model_unavailable" in codes and not draft.model_config_id and draft.allow_model_switch is not False
-    if "thinking_mode_unsupported" not in codes or not previous.thinking_mode:
+    if not codes <= {"thinking_mode_unsupported", "source_unavailable", "lock_conflict", "source_lock_conflict"}:
         return False
-    if previous.thinking_mode in model["thinkingModes"]:
-        return False
-    return changed == {"thinkingMode"} or (not draft.model_config_id and draft.allow_model_switch is None)
+    return _compatible_locks(rows, previous, draft, model, result["issues"])
 
 
 def save_policy(row, actor):
