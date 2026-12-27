@@ -304,6 +304,25 @@ class NinjaContractTests(TestCase):
         self.assertNotContains(listed, "synthetic-local-secret")
         self.assertNotContains(listed, "synthetic-shared-secret")
 
+    def test_federated_protocol_responses_publish_their_wire_formats(self):
+        paths = api.get_openapi_schema()["paths"]
+        formats = {
+            ("get", "callback"): "302", ("post", "callback"): "303",
+            ("get", "logout"): "302", ("post", "logout"): "200",
+            ("get", "metadata"): "200",
+        }
+        for (method, endpoint), status in formats.items():
+            with self.subTest(method=method, endpoint=endpoint):
+                operation = paths["/api/sso/{provider_id}/" + endpoint][method]
+                responses = {str(code): spec for code, spec in operation["responses"].items()}
+                success = responses[status]
+                if endpoint == "metadata":
+                    self.assertEqual(success["content"]["application/samlmetadata+xml"]["schema"], {"type": "string"})
+                else:
+                    self.assertNotIn("content", success)
+                if status.startswith("3"):
+                    self.assertEqual(success["headers"]["Location"]["schema"], {"type": "string", "format": "uri"})
+
     def test_ordinary_public_json_operations_publish_success_schemas(self):
         schema = api.get_openapi_schema()
         raw_response_paths = {
@@ -311,6 +330,8 @@ class NinjaContractTests(TestCase):
             "/api/agents/{agent_id}/avatar",
             "/api/agent-definitions/{definition_id}/avatar",
             "/api/sso/{provider_id}/callback",
+            "/api/sso/{provider_id}/metadata",
+            "/api/sso/{provider_id}/logout",
             "/api/agents/{agent_id}/messages/{message_id}/files/{input_ref}/{action}",
             "/api/agents/{agent_id}/inputs/{input_id}/attachments/{input_ref}/{action}",
             "/api/agents/{agent_id}/attachments/{input_ref}/{action}",

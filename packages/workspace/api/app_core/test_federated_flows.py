@@ -57,6 +57,9 @@ class FederatedFlows(BrowserFlow, TestCase):
             self.assertIn("Location", spec["headers"])
         elif action == "metadata":
             self.assertIn(response["Content-Type"].split(";")[0], spec["content"])
+        elif action == "logout":
+            self.assertEqual(response.content, b"")
+            self.assertNotIn("content", spec)
         if method == "post":
             self.assertIn("application/x-www-form-urlencoded", operation["requestBody"]["content"])
 
