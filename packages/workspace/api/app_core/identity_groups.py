@@ -12,7 +12,7 @@ from .models import (
 from .sso_config import providers
 
 
-def active_group_matches(workspace_id):
+def active_group_matches(workspace_id, *, issued_at=None):
     # Deployment providers can disappear without a database write. Database changes
     # additionally invalidate the generation in the same query that grants access.
     revisions = [
@@ -26,11 +26,13 @@ def active_group_matches(workspace_id):
         rule__target__group__workspace_id=workspace_id,
         rule__target__group__kind="custom",
         verification__membership__workspace_id=workspace_id,
+        verification__membership__suspended_at__isnull=True,
         verification__membership__user_id=F("verification__identity__user_id"),
         verification__identity__provider_id=F("rule__provider_id"),
         verification__identity__provider_fingerprint=F("rule__provider__fingerprint"),
         verification__revision__provider_id=F("rule__provider_id"),
         verification__revision_id__in=revisions,
+        verification__revision_id=F("rule__provider__active_revision"),
         verification__access_revision=F("rule__provider__access_revision"),
         rule__provider__enabled=True,
         verification__expires_at__gt=Now(),
@@ -39,7 +41,12 @@ def active_group_matches(workspace_id):
         verification__membership_id=OuterRef("verification__membership_id"),
         rule__target__exclusive_set=OuterRef("rule__target__exclusive_set"),
     ).exclude(rule__target_id=OuterRef("rule__target_id"))
-    return eligible.filter(Q(rule__target__exclusive_set="") | ~Exists(other))
+    current = eligible.filter(Q(rule__target__exclusive_set="") | ~Exists(other))
+    if issued_at is not None:
+        current = current.filter(
+            Q(verification__revoked_at__isnull=True) | Q(verification__revoked_at__lt=issued_at)
+        )
+    return current
 
 
 def _record_change(verification, rule_id, attempt, action):

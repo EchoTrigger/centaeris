@@ -503,7 +503,7 @@ class IdentityApplicationMigrationTests(TransactionTestCase):
 
     def test_existing_managed_revisions_keep_exact_bytes_and_default_to_link_only(self):
         previous = [("app_core", "0093_managed_identity_providers")]
-        target = [("app_core", "0095_identity_approval_time")]
+        target = [("app_core", "0099_effective_group_membership")]
         data = {
             "clientId": "client", "authorizeUrl": "https://id.example.test/authorize",
             "tokenUrl": "https://id.example.test/token", "userinfoUrl": "https://id.example.test/userinfo",

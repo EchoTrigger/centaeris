@@ -598,7 +598,7 @@ def create_workspace_invitation(
         account = get_user_model().objects.filter(
             username__iexact=payload.email
         ).first()
-        if account is not None and WorkspaceMembership.objects.filter(
+        if account is not None and WorkspaceMembership.all_objects.filter(
             workspace=workspace,
             user=account,
         ).exists():
@@ -784,7 +784,7 @@ def accept_workspace_invitation(
                 return Status(409, {"error": "invitation_account_created_concurrently"})
             user_created = True
 
-        if WorkspaceMembership.objects.filter(
+        if WorkspaceMembership.all_objects.filter(
             workspace=invitation.workspace,
             user=accepted_user,
         ).exists():

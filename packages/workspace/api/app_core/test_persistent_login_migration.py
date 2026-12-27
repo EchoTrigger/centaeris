@@ -78,7 +78,7 @@ class PersistentBrowserLoginMigrationTests(TransactionTestCase):
             login = current.get_model("app_core", "BrowserLoginSession").objects.using(alias)
             migrated = login.get(pk=key)
             self.assertEqual((migrated.session_data, migrated.expire_date), (original_data, original_expiry))
-            MigrationExecutor(isolated).migrate([("app_core", "0091_federated_sessions")])
+            MigrationExecutor(isolated).migrate([("app_core", "0099_effective_group_membership")])
             with patch("django.utils.timezone.now", return_value=now + timedelta(hours=7)):
                 self.assertEqual(browser.get("/api/me").status_code, 200)
                 self.assertEqual(expired_browser.get("/api/me").status_code, 401)

@@ -372,7 +372,19 @@ class Workspace(models.Model):
         return super().save(*args, **kwargs)
 
 
+class CurrentMemberships(models.Manager):
+    def get_queryset(self):
+        return super().get_queryset().filter(suspended_at__isnull=True)
+
+
 class WorkspaceMembership(models.Model):
+    objects = CurrentMemberships()
+    all_objects = models.Manager()
+    # Preserve the provenance of the original admission without transferring it
+    # to a later invitation for the same person.
+    provisioned_by = models.CharField(max_length=64, blank=True)
+    suspended_at = models.DateTimeField(null=True)
+    revoked_at = models.DateTimeField(null=True)
     id = models.CharField(
         primary_key=True,
         max_length=64,
@@ -2846,6 +2858,35 @@ class IdentityProviderRegistration(models.Model):
     registered_at = models.DateTimeField(auto_now_add=True)
     enabled = models.BooleanField(default=True)
     access_revision = models.PositiveBigIntegerField(default=0)
+    active_revision = models.CharField(max_length=64, blank=True)
+
+
+class IdentitySubjectState(models.Model):
+    """A per-source status survives unlinking and prevents stale notifications from restoring access."""
+    provider = models.ForeignKey(IdentityProviderRegistration, on_delete=models.CASCADE)
+    subject_digest = models.CharField(max_length=64)
+    observed_at = models.DateTimeField()
+    enabled = models.BooleanField()
+    changed_at = models.DateTimeField(null=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=["provider", "subject_digest"], name="identity_subject_state_unique"),
+        ]
+
+
+class IdentitySyncReceipt(models.Model):
+    request_id = models.UUIDField(primary_key=True)
+    provider = models.ForeignKey(IdentityProviderRegistration, on_delete=models.PROTECT)
+    revision = models.CharField(max_length=64)
+    observed_at = models.DateTimeField()
+    completed_at = models.DateTimeField(auto_now_add=True)
+    kind = models.CharField(max_length=16)
+    payload_digest = models.CharField(max_length=64)
+    counts = models.JSONField()
+
+    class Meta:
+        indexes = [models.Index(fields=["provider", "kind", "observed_at"], name="identity_snapshot_time")]
 
 
 class IdentityProviderRevision(models.Model):
@@ -2990,6 +3031,7 @@ class IdentityGroupVerification(models.Model):
     started_at = models.DateTimeField()
     verified_at = models.DateTimeField()
     expires_at = models.DateTimeField()
+    revoked_at = models.DateTimeField(null=True)
 
     class Meta:
         constraints = [

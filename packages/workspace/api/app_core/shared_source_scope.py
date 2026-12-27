@@ -7,14 +7,16 @@ from .models import AgentRun, RunMaterialScope, Source, SourceObject, WORKSPACE_
 from .workspace_access import readable_sources_for_memberships
 
 
-def _ready_shared_sources(*, workspace_id, user_id, membership_ref, source_ids):
+def _ready_shared_sources(*, workspace_id, user_id, membership_ref, source_ids, issued_at=None):
     if not source_ids:
         return Source.objects.none()
     memberships = WorkspaceMembership.objects.filter(
         pk=membership_ref, workspace_id=workspace_id, user_id=user_id,
         workspace__status="active", role__in=WORKSPACE_ROLES,
     )
-    return readable_sources_for_memberships(workspace_id, memberships).filter(pk__in=source_ids, status="ready")
+    return readable_sources_for_memberships(workspace_id, memberships, issued_at=issued_at).filter(
+        pk__in=source_ids, status="ready",
+    )
 
 
 def can_select_shared_sources(membership: WorkspaceMembership, source_ids: tuple[str, ...]) -> bool:
@@ -34,7 +36,7 @@ def shared_source_ids_for_run(run: AgentRun) -> tuple[str, ...]:
 def authorized_shared_sources(run: AgentRun) -> QuerySet[Source]:
     return _ready_shared_sources(
         workspace_id=run.workspace_id, user_id=run.user_id,
-        membership_ref=run.membership_ref, source_ids=shared_source_ids_for_run(run),
+        membership_ref=run.membership_ref, source_ids=shared_source_ids_for_run(run), issued_at=run.createdAt,
     )
 
 
