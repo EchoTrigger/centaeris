@@ -173,8 +173,12 @@ def _plan(batch, source, registration):
 def _preview_id(source, registration, fingerprint, pending):
     # Include the local identities and status versions, not just the total. A
     # different set of users with the same count must not inherit approval.
-    rows = [(key, identity.pk if identity else "", str(state.observed_at) if state else "")
-            for key, _, identity, state in pending]
+    # A same-time suspension can change the plan without advancing observed_at.
+    rows = [
+        (key, identity.pk if identity else "", str(state.observed_at) if state else "",
+         state.enabled if state else None)
+        for key, _, identity, state in pending
+    ]
     return digest("identity-sync-preview", json.dumps([
         source.revision, registration.access_revision, fingerprint, rows,
     ]))
