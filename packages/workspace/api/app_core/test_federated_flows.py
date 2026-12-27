@@ -36,6 +36,20 @@ def form(path, fields):
     )
 
 
+def json_endpoints(case, documents):
+    def send(request, **kwargs):
+        response = requests.Response()
+        response.request = request
+        response.url = request.url
+        response.status_code = 200
+        response.headers["Content-Type"] = "application/json"
+        response._content = json.dumps(documents[request.url]).encode()
+        response._content_consumed = True
+        return response
+
+    return case.enterContext(patch("requests.adapters.HTTPAdapter.send", side_effect=send))
+
+
 @override_settings(WEB_ORIGIN=ORIGIN)
 class FederatedFlows(BrowserFlow, TestCase):
     @classmethod
@@ -57,6 +71,9 @@ class FederatedFlows(BrowserFlow, TestCase):
             self.assertIn("Location", spec["headers"])
         elif action == "metadata":
             self.assertIn(response["Content-Type"].split(";")[0], spec["content"])
+        elif action == "logout":
+            self.assertEqual(response.content, b"")
+            self.assertNotIn("content", spec)
         if method == "post":
             self.assertIn("application/x-www-form-urlencoded", operation["requestBody"]["content"])
 
@@ -164,19 +181,6 @@ class FederatedFlows(BrowserFlow, TestCase):
     def test_cas_three_service_ticket(self):
         self.cas_login("3.0")
 
-    def json_endpoints(self, documents):
-        def send(request, **kwargs):
-            response = requests.Response()
-            response.request = request
-            response.url = request.url
-            response.status_code = 200
-            response.headers["Content-Type"] = "application/json"
-            response._content = json.dumps(documents[request.url]).encode()
-            response._content_consumed = True
-            return response
-
-        return self.enterContext(patch("requests.adapters.HTTPAdapter.send", side_effect=send))
-
     def oidc_login(self, issuer, *, profile_origin=None):
         op = OidcIssuer(issuer)
         if profile_origin:
@@ -188,7 +192,7 @@ class FederatedFlows(BrowserFlow, TestCase):
             op.metadata["jwks_uri"]: op.jwks,
             op.metadata["userinfo_endpoint"]: {"sub": "subject", "name": "Campus User"},
         }
-        self.json_endpoints(documents)
+        json_endpoints(self, documents)
         query = self.begin()
         self.assertEqual(query["redirect_uri"], BASE + "/callback")
         self.assertEqual(query["code_challenge_method"], "S256")
@@ -244,7 +248,7 @@ class FederatedFlows(BrowserFlow, TestCase):
             token: {"access_token": "test-only", "token_type": "bearer"},
             profile: {"id": 13579, "login": "old-login", "name": None},
         }
-        calls = self.json_endpoints(documents)
+        calls = json_endpoints(self, documents)
         result = self.post("/api/account/external-identities/campus/link", {"currentPassword": self.password})
         query = dict(parse_qsl(urlsplit(result.json()["authorizationUrl"]).query))
         self.assertIn("ssoNotice=linked", self.browser.get(CALLBACK, {"state": query["state"], "code": "a"})["Location"])
