@@ -36,6 +36,13 @@ to the immutable directory identifier. User names, email addresses, the OIDC
 subject, and the SAML NameID cannot substitute for this mapping. Keep the
 login subject stable when changing a person's name.
 
+Check `/Schemas` before enabling optional mappings. The user profile accepts
+`name`, `displayName`, `nickName`, `title`, `userType`, `preferredLanguage`,
+`locale`, `timezone`, `emails`, and the SCIM enterprise user extension. Remove
+other mappings, including phone numbers, postal addresses, roles, and
+entitlements. Push direct membership through groups. Directory fields never
+grant local administrator rights.
+
 ### Microsoft Entra ID
 
 Use a tenant-specific OIDC issuer at
@@ -56,6 +63,9 @@ provider with the entity ID `https://sts.windows.net/{tenant-id}/`.
 5. Enable group provisioning if the tenant supports it. Map a unique
    `displayName` and direct members. Run both initial and incremental
    provisioning. Test removing one member from a group with two members.
+   Check the remaining membership with GET after both a filtered removal and
+   a removal by value with a null `$ref`. A 204 alone cannot establish which
+   memberships changed.
 
 See Microsoft's [SCIM provisioning guide](https://learn.microsoft.com/en-us/entra/identity/app-provisioning/use-scim-to-provision-users-and-groups),
 [application restrictions](https://learn.microsoft.com/en-us/entra/identity/app-provisioning/known-issues),
