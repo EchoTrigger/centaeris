@@ -15,7 +15,7 @@ from django.views.decorators.cache import never_cache
 from scim2_models import (
     AuthenticationScheme, BaseModel, EnterpriseUser, Error, ETag, Filter, Group, InvalidSyntaxException,
     InvalidValueException, Path, PayloadTooLargeException, Resource, ResourceType, SCIMException,
-    ScimPolicy, ScimProvider, UnauthorizedException,
+    ResponseParameters, ScimPolicy, ScimProvider, SearchRequest, UnauthorizedException,
 )
 from scim2_models.path import LogicalExpr, Not
 from scim2_server.handler import ScimHandler
@@ -61,6 +61,13 @@ def _check_names(path, value=None):
                 _check_names(Path[model](key), child)
 
 
+def _check_query_names(model, query):
+    # The server drops unrecognized URL parameters. Check known Python names before it does.
+    for key in query:
+        if key.lower() in model.model_fields:
+            _check_names(Path[model](key))
+
+
 def _check_projection(params):
     for path in params.attributes or params.excluded_attributes or ():
         _check_names(path)
@@ -82,9 +89,16 @@ class DirectoryService(ScimService):
         return patch
 
     def read_response_parameters(self, resource_type, query):
+        _check_query_names(ResponseParameters, query)
         return _check_projection(super().read_response_parameters(resource_type, query))
 
+    def read_search_query(self, resource_types, query):
+        _check_query_names(SearchRequest, query)
+        return super().read_search_query(resource_types, query)
+
     def read_search(self, resource_types, payload):
+        if isinstance(payload, dict):
+            _check_query_names(SearchRequest, payload)
         search, position = super().read_search(resource_types, payload)
         if search.filter and len(resource_types) == 1:
             _check_filter(search.filter.model, search.filter.ast)

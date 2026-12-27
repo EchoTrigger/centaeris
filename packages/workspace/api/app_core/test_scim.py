@@ -251,6 +251,29 @@ class ScimTests(BrowserFlow, TestCase):
             self.send(token, "PATCH", path, patch({"op": "Remove", "path": attribute, "value": [member]}), status=204)
             self.assertEqual([m["value"] for m in self.send(token, "GET", path)["members"]], [second["id"]])
 
+    def test_search_parameters_reject_python_field_names(self):
+        for owner in ("entra", "okta"):
+            token = self.manage(owner, "rotate")["token"]
+            group = self.group(token, [self.create(token)])
+            search = {"schemas": [MESSAGE + "SearchRequest"]}
+            for key, value, status in (("excluded_attributes", "members", 400), ("sort_by", "displayName", 400),
+                                       ("sort_order", "ascending", 400), ("start_index", 2, 400),
+                                       ("sortBy", "displayName", 501), ("excludedAttributes", "members", 200)):
+                with self.subTest(owner=owner, key=key):
+                    page = self.send(token, "GET", "/Groups", query={key: value}, status=status)
+                    body = search | {key: [value] if value == "members" else value}
+                    posted = self.send(token, "POST", "/Groups/.search", body, status=status)
+                    if status == 200:
+                        self.assertNotIn("members", page["Resources"][0])
+                        self.assertEqual(posted, page)
+            mixed = {"sortBy": "displayName", "sort_by": "displayName"}
+            self.send(token, "GET", "/Groups", query=mixed, status=400)
+            self.send(token, "POST", "/Groups/.search", search | mixed, status=400)
+            path = "/Groups/" + group["id"]
+            self.send(token, "GET", path, query={"excluded_attributes": "members"}, status=400)
+            page = self.send(token, "GET", "/Groups", query={"other_parameter": "ignore"})
+            self.assertEqual(page["Resources"], [group])
+
     def test_group_projections_treat_qualified_and_short_paths_equally(self):
         token = self.manage(action="rotate")["token"]
         user = self.create(token)

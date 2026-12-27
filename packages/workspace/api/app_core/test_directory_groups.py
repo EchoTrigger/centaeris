@@ -149,6 +149,18 @@ class DirectoryGroupTests(DirectoryGroupFixture, TestCase):
         self.request("put", self.update({**self.rule, "directoryGroupId": str(same_name.pk)}))
         self.assert_groups(self.group.pk)
 
+    def test_one_directory_group_cannot_fill_two_slots_in_an_exclusive_set(self):
+        other = WorkspaceGroup.objects.create(workspace=self.workspace, createdBy=self.user, name="Writers")
+        rule = {**self.rule, "exclusiveSet": "category"}
+        payload = self.update(rule, {**rule, "groupId": other.pk})
+        self.assertCountEqual(self.request("post", payload)["conflicts"], [
+            {"groupId": group.pk, "reason": "exclusive_set"} for group in (self.group, other)
+        ])
+        self.request("put", payload, status=409)
+        self.assertEqual(self.request()["rules"], [])
+        payload["rules"][1]["exclusiveSet"] = ""
+        self.request("put", payload)
+
     def test_forbidden_provider_mixed_rule_unauthorized_and_unknown_fields(self):
         payload = self.update(self.rule)
         self.request("put", payload, status=403, csrf=False)
@@ -213,7 +225,7 @@ class DirectoryGroupTests(DirectoryGroupFixture, TestCase):
         for _ in range(2):
             refresh_directory_groups(self.directory, {self.person.pk})
         self.assertEqual(IdentityGroupVerification.objects.get().expires_at, expiry)
-        self.assertEqual(IdentityAuditEvent.objects.filter(action="identity_group_revoked").count(), 1)
+        self.assertEqual(IdentityAuditEvent.objects.filter(action="identity_group_unmatched").count(), 1)
         self.assert_groups(staff.pk, self.group.pk)
         self.assert_groups(staff.pk, issued=issued)
         self.verify()
