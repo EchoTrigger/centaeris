@@ -59,6 +59,129 @@ afterEach(() => {
 });
 
 const button = (name: string) => screen.getByRole("button", { name });
+const oidc = { protocol: "oidc", issuer: "https://id.example", clientId: "public", logoutUrl: null };
+const saml = { protocol: "saml", idpEntityId: "urn:example:idp", ssoUrl: "https://id.example/sso", sloUrl: null, logoutUrl: null };
+const cas = { protocol: "cas", serverUrl: "https://id.example/cas/", logoutUrl: null };
+const references = [
+  ...catalog.secretRefs, { name: "tenant", ...oidc }, { name: "campus", ...cas }, { name: "company", ...saml },
+];
+
+async function startAdding() {
+  const user = userEvent.setup();
+  read.mockReturnValueOnce(Response.json({ providers: [] }))
+    .mockReturnValueOnce(Response.json({ ...catalog, providers: [], secretRefs: references }));
+  render(<IdentityProviders redirect={redirect} />);
+  await user.click(await screen.findByRole("button", { name: "添加登录方式" }));
+  const protocol = await screen.findByLabelText<HTMLSelectElement>("认证协议");
+  expect(protocol.value).toBe("oidc");
+  await user.type(screen.getByLabelText("登录方式名称"), "Portal");
+  await user.type(screen.getByLabelText("来源标识"), "portal");
+  await user.click(screen.getByLabelText("First"));
+  return { protocol, user };
+}
+
+test.each([
+  { ref: "tenant", label: "OIDC 客户端", config: { ...oidc, scope: "openid profile", tokenEndpointAuthMethod: "client_secret_basic" } },
+  { ref: "company", label: "SAML 配置", config: saml },
+  { ref: "campus", label: "CAS 服务", config: { ...cas, casVersion: "3.0" } },
+  { ref: "campus", label: "CAS 服务", config: { ...cas, casVersion: "2.0" } },
+])("create, reload and edit $config.protocol with only its own options", async ({ ref, label, config }) => {
+  const { protocol, user } = await startAdding();
+  if (config.protocol !== "oidc") await user.selectOptions(protocol, config.protocol);
+  expect(screen.queryByLabelText("用户标识字段")).toBeNull();
+  const clients = screen.getByLabelText<HTMLSelectElement>(label);
+  expect([...clients.options].map(option => option.value)).toEqual(["", ref]);
+  await user.selectOptions(clients, ref);
+  const metadata = screen.queryByLabelText<HTMLInputElement>("元数据地址");
+  if (config.protocol === "saml") {
+    expect(metadata?.readOnly).toBe(true);
+    expect(metadata?.value).toBe(catalog.callbackBaseUrl + "portal/metadata");
+  } else expect(metadata).toBeNull();
+  if ("casVersion" in config) {
+    const version = screen.getByLabelText<HTMLSelectElement>("CAS 版本");
+    expect(version.value).toBe("3.0");
+    await user.selectOptions(version, config.casVersion);
+  }
+  if (config.protocol !== "oidc") {
+    expect(screen.queryByLabelText("授权范围")).toBeNull();
+    expect(screen.queryByLabelText("客户端认证方式")).toBeNull();
+  }
+  const settings = {
+    ...config, clientSecretRef: ref, displayName: "Portal", displayNameField: "name", allowedAttributes: [],
+    provisioningMode: "linkOnly", targetWorkspaceId: null, workspaceIds: ["one"], sessionLifetimeSeconds: null, showLoginButton: true,
+  };
+  const update = { provider: { ...provider, protocol: config.protocol }, signedOut: false };
+  post.mockImplementation(() => Response.json(update));
+  await user.click(button("保存"));
+  expect(post).toHaveBeenCalledExactlyOnceWith(root + "/manage/save", { id: "portal", revision: null, configuration: settings });
+  read.mockReturnValueOnce(Response.json({ ...catalog, providers: [{ ...catalog.providers[0], configuration: settings }], secretRefs: references }));
+  await user.click(await screen.findByRole("button", { name: "设置 Portal" }));
+  const locked = await screen.findByLabelText<HTMLSelectElement>("认证协议");
+  expect(locked.value).toBe(config.protocol);
+  expect(locked.disabled).toBe(true);
+  await user.click(screen.getByLabelText("在登录页显示"));
+  await user.click(button("保存"));
+  expect(post).toHaveBeenLastCalledWith(root + "/manage/save", {
+    id: "portal", revision: provider.revision, configuration: { ...settings, showLoginButton: false },
+  });
+});
+
+test("deployment-managed SAML exposes registration URLs and a trial without an editable configuration", async () => {
+  const user = userEvent.setup();
+  read.mockReturnValueOnce(Response.json({ providers: [{ ...provider, protocol: "saml" }] }))
+    .mockReturnValueOnce(Response.json({
+      ...catalog, providers: [{ ...catalog.providers[0], owner: "deployment", configuration: null }], secretRefs: [],
+    }));
+  render(<IdentityProviders redirect={redirect} />);
+  await user.click(await screen.findByRole("button", { name: "设置 Portal" }));
+  const metadata = await screen.findByLabelText<HTMLInputElement>("元数据地址");
+  expect(metadata.value).toBe(catalog.callbackBaseUrl + "portal/metadata");
+  expect(screen.getByLabelText<HTMLInputElement>("回调地址").value).toBe(catalog.callbackBaseUrl + "portal/callback");
+  expect(screen.queryByLabelText("SAML 配置")).toBeNull();
+  expect(screen.queryByRole("button", { name: "保存" })).toBeNull();
+  post.mockReturnValueOnce(Response.json({ authorizationUrl: saml.ssoUrl }));
+  await user.click(button("试登录"));
+  await waitFor(() => expect(redirect).toHaveBeenCalledWith(saml.ssoUrl));
+  expect(post).toHaveBeenCalledExactlyOnceWith(root + "/manage/test-login", { id: provider.id, revision: provider.revision });
+});
+
+test("switching protocol clears the old binding, connection result and incompatible values", async () => {
+  const { protocol, user } = await startAdding();
+  await user.selectOptions(screen.getByLabelText("OIDC 客户端"), "tenant");
+  post.mockReturnValueOnce(Response.json({ ok: true }));
+  await user.click(button("测试连接"));
+  await screen.findByText("连接成功");
+  await user.selectOptions(protocol, "oauth2");
+  expect(screen.queryByText("连接成功")).toBeNull();
+  expect((button("保存") as HTMLButtonElement).disabled).toBe(true);
+  expect(screen.getByLabelText<HTMLInputElement>("授权范围").value).toBe("");
+  protocol.focus();
+  await user.tab();
+  expect(document.activeElement).toBe(screen.getByLabelText("登录方式名称"));
+  await user.selectOptions(protocol, "cas");
+  await user.selectOptions(screen.getByLabelText("CAS 服务"), "campus");
+  await user.click(screen.getByText("高级设置"));
+  await user.type(screen.getByLabelText("可用于分组的字段"), "org.type");
+  await user.click(button("保存"));
+  expect((await screen.findByRole("alert")).textContent).toContain("CAS");
+  expect(post).toHaveBeenCalledTimes(1);
+});
+
+test.each([
+  { ...saml, spPrivateKey: "unexpected" }, { ...cas, clientId: "unexpected" }, { ...oidc, protocol: "unknown" },
+  { ...oidc, tokenEndpointAuthMethod: "client_secret_post" }, { ...saml, sloUrl: false },
+])("reject unknown or private fields in %o", async reference => {
+  const user = userEvent.setup();
+  read.mockReturnValueOnce(Response.json({ providers: [] })).mockReturnValueOnce(Response.json({
+    ...catalog, providers: [], secretRefs: [{ name: "test", ...reference }],
+  }));
+  render(<IdentityProviders redirect={redirect} />);
+  await user.click(await screen.findByRole("button", { name: "添加登录方式" }));
+  await screen.findByRole("alert");
+  expect(screen.queryByLabelText("认证协议")).toBeNull();
+  expect(post).not.toHaveBeenCalled();
+});
+
 test("adding a source defaults to visible and only sends the selected reference and workspaces", async () => {
   const user = userEvent.setup();
   read.mockReturnValueOnce(Response.json({ providers: [] }))
@@ -69,6 +192,7 @@ test("adding a source defaults to visible and only sends the selected reference 
   await user.type(screen.getByLabelText("来源标识"), "portal");
   expect(screen.getByLabelText<HTMLInputElement>("专用登录链接").value).toBe("https://workspace.example/login/portal");
   expect(screen.getByLabelText<HTMLInputElement>("回调地址").value).toBe("https://workspace.example/api/sso/portal/callback");
+  await user.selectOptions(screen.getByLabelText("认证协议"), "oauth2");
   await user.selectOptions(screen.getByLabelText("OAuth 客户端"), "directory");
   await user.type(screen.getByLabelText("用户标识字段"), "id");
   const show = screen.getByLabelText<HTMLInputElement>("在登录页显示");

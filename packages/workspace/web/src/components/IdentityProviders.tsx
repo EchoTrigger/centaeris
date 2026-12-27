@@ -5,12 +5,12 @@ import { clearWorkspaceIdentityCache } from "../shell/workspaceIdentityCache";
 import { ConfirmDialog } from "./ConfirmDialog";
 import { ProviderApplications } from "./ProviderApplications";
 import { ProviderEditor } from "./ProviderEditor";
-import { endpoint } from "./providerConfiguration";
+import { type Protocol, endpoint, isProtocol } from "./providerConfiguration";
 
 type Provider = {
   id: string;
   displayName: string;
-  protocol: string;
+  protocol: Protocol;
   enabled: boolean;
   isCurrentLogin: boolean;
   revision: string;
@@ -21,7 +21,7 @@ function isProvider(value: unknown): value is Provider {
   const item = value as Record<string, unknown>;
   return Object.keys(item).length === 6 && typeof item.id === "string" && /^[a-z][a-z0-9_-]{0,63}$/.test(item.id)
     && typeof item.displayName === "string" && !!item.displayName.trim()
-    && typeof item.protocol === "string" && !!item.protocol.trim()
+    && isProtocol(item.protocol)
     && typeof item.enabled === "boolean" && typeof item.isCurrentLogin === "boolean"
     && (!item.isCurrentLogin || item.enabled)
     && typeof item.revision === "string" && /^[a-f0-9]{64}$/.test(item.revision);
