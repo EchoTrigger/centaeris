@@ -81,6 +81,19 @@ class IdentityProviderAccessTests(BrowserFlow, TestCase):
                                     (anonymous.patch(UPDATE.format(providerId="test-oauth")), True)):
                 self.assertEqual(self.check(response, status, write=write), {"error": reason})
 
+    def test_deployment_oauth_can_hide_its_button_without_disabling_direct_login(self):
+        original = provider_for("test-oauth").source
+        with self.settings(SSO_PROVIDERS=[{**self.config, "showLoginButton": True}]):
+            self.assertEqual(provider_for("test-oauth").source.revision, original.revision)
+            self.assertEqual(Client().get(PUBLIC).json()["providers"][0]["id"], "test-oauth")
+        with self.settings(SSO_PROVIDERS=[{**self.config, "showLoginButton": False}]):
+            hidden = provider_for("test-oauth").source
+            self.assertEqual(hidden.fingerprint, original.fingerprint)
+            self.assertNotEqual(hidden.revision, original.revision)
+            self.assertEqual(Client().get(PUBLIC).json(), {"providers": []})
+            self.assertTrue(self.read()["enabled"])
+            self.external(self.user)
+
     def test_admin_and_public_contracts_are_separate(self):
         self.check(Client().get(ADMIN), 401)
         self.check(self.browser.get(ADMIN), 403)
