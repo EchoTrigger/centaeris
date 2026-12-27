@@ -225,17 +225,149 @@ class DirectorySignInTests(BrowserFlow, TestCase):
         self.sign_in()
         self.assertEqual(ExternalIdentity.objects.count(), 1)
 
+    directory_path = "/api/admin/identity-providers/campus/directory"
+
+    def directory_state(self):
+        result = self.browser.get(self.directory_path)
+        self.assertEqual(result.status_code, 200)
+        return result.json()
+
+    def manage(self, action, *, revision=None, status=200):
+        if revision is None:
+            revision = self.directory_state()["activationRevision" if action == "enable" else "revision"]
+        response = self.post(self.directory_path, {"action": action, "revision": revision})
+        self.assertEqual(response.status_code, status)
+        return response.json()
+
+    def unlink_owner(self, identity):
+        if not identity.user.has_usable_password():
+            identity.user.set_password(self.password)
+            identity.user.save(update_fields=["password"])
+        local = Client(enforce_csrf_checks=True)
+        local.force_login(identity.user)
+        path = f"/api/account/external-identities/{identity.pk}/unlink"
+        self.assertEqual(self.post(path, {"currentPassword": self.password}, local).status_code, 200)
+        return local
+
+    def rebind_in_setup(self, *, managed_at_unlink, other_account=False):
+        self.oidc()
+        self.sign_in()
+        self.user.is_superuser = True
+        self.user.save(update_fields=["is_superuser"])
+        identity = ExternalIdentity.objects.get()
+        member = WorkspaceMembership.objects.get(user=identity.user)
+        if not managed_at_unlink:
+            self.manage("disable")
+        local = self.unlink_owner(identity)
+        if managed_at_unlink:
+            self.manage("disable")
+        self.sign_in("/settings/security?ssoNotice=linked", link=self.browser if other_account else local)
+        member.refresh_from_db()
+        self.assertEqual(member.provisioned_by, identity.pk)
+        self.assertEqual(member.suspended_at is not None, managed_at_unlink)
+        self.manage("rotate")
+        return member
+
+    def test_managed_unlink_then_setup_relink_restores_only_on_activation(self):
+        member = self.rebind_in_setup(managed_at_unlink=True)
+        cutoff = member.revoked_at
+        self.assertIsNotNone(cutoff)
+        self.manage("enable")
+        member.refresh_from_db()
+        self.assertEqual(member.provisioned_by, ExternalIdentity.objects.get().pk)
+        self.assertIsNone(member.suspended_at)
+        self.assertEqual(member.revoked_at, cutoff)
+        self.sign_in()
+        self.change(False)
+        self.assertFalse(WorkspaceMembership.objects.filter(pk=member.pk).exists())
+
+    def test_unlink_and_relink_outside_management_retargets_the_next_stop(self):
+        member = self.rebind_in_setup(managed_at_unlink=False)
+        self.manage("enable")
+        self.change(False)
+        self.assertFalse(WorkspaceMembership.objects.filter(pk=member.pk).exists())
+
+    def test_activation_cannot_transfer_an_admission_to_a_different_local_account(self):
+        member = self.rebind_in_setup(managed_at_unlink=True, other_account=True)
+        self.assertEqual(self.directory_state()["unmatchedCount"], 1)
+        self.assertEqual(self.manage("enable", status=409)["error"], "directory_not_ready")
+        member.refresh_from_db()
+        self.assertIsNotNone(member.suspended_at)
+        self.assertNotEqual(member.user_id, ExternalIdentity.objects.get().user_id)
+
+    def test_activation_does_not_recreate_a_deleted_membership(self):
+        member = self.rebind_in_setup(managed_at_unlink=True)
+        member.delete()
+        self.manage("enable")
+        self.assertFalse(WorkspaceMembership.all_objects.filter(user=member.user).exists())
+
+    def test_activation_of_a_relink_does_not_take_over_a_new_invitation(self):
+        member = self.rebind_in_setup(managed_at_unlink=True)
+        member.delete()
+        invited = WorkspaceMembership.objects.create(user=member.user, workspace=self.workspace, invited_by=self.user)
+        self.manage("enable")
+        self.change(False)
+        self.assertEqual(WorkspaceMembership.all_objects.filter(user=member.user).get(), invited)
+        invited.refresh_from_db()
+        self.assertEqual(invited.provisioned_by, "")
+        self.assertIsNone(invited.suspended_at)
+
+    def test_disabled_owner_aborts_activation_without_transferring_the_admission(self):
+        member = self.rebind_in_setup(managed_at_unlink=True)
+        previous = member.provisioned_by
+        member.user.is_active = False
+        member.user.save(update_fields=["is_active"])
+        before = self.directory_state()
+        self.assertEqual(self.manage("enable", status=409)["error"], "directory_not_ready")
+        self.assertEqual(self.directory_state(), before)
+        self.assertFalse(IdentityAuditEvent.objects.filter(action="directory_enable").exists())
+        member.refresh_from_db()
+        self.assertEqual(member.provisioned_by, previous)
+        self.assertIsNotNone(member.suspended_at)
+
+    def test_same_counts_but_a_new_link_requires_a_fresh_activation_review(self):
+        member = self.rebind_in_setup(managed_at_unlink=True)
+        before = self.directory_state()
+        local = self.unlink_owner(ExternalIdentity.objects.get())
+        self.sign_in("/settings/security?ssoNotice=linked", link=local)
+        after = self.directory_state()
+        self.assertEqual(before["linkedCount"], after["linkedCount"])
+        self.assertEqual(before["revision"], after["revision"])
+        result = self.manage("enable", status=409, revision=before["activationRevision"])
+        self.assertEqual(result["error"], "directory_changed")
+        self.sign_in("/settings/security?ssoNotice=linked", link=local)
+        self.assertEqual(self.directory_state(), after)
+        self.manage("enable")
+        member.refresh_from_db()
+        self.assertIsNone(member.suspended_at)
+        self.assertEqual(member.provisioned_by, ExternalIdentity.objects.get().pk)
+
+    def test_unlink_in_setup_keeps_the_group_cutoff_after_a_new_login(self):
+        self.oidc(managed=False, allowedAttributes=["groups"])
+        group = WorkspaceGroup.objects.create(workspace=self.workspace, createdBy=self.user, name="Readers")
+        IdentityGroupRule.objects.create(
+            target=IdentityGroup.objects.create(group=group), provider_id="campus",
+            conditions={"match": "all", "conditions": [
+                {"attribute": "groups", "operator": "contains", "values": ["readers"]},
+            ]},
+        )
+        claims = {"scimId": EXTERNAL, "groups": ["readers"]}
+        self.sign_in(claims=claims)
+        issued = timezone.now()
+        self.assertTrue(active_group_matches(self.workspace.pk, issued_at=issued).exists())
+        identity = ExternalIdentity.objects.get()
+        local = self.unlink_owner(identity)
+        self.sign_in("/settings/security?ssoNotice=linked", link=local)
+        self.sign_in(claims=claims)
+        self.assertTrue(active_group_matches(self.workspace.pk).exists())
+        self.assertFalse(active_group_matches(self.workspace.pk, issued_at=issued).exists())
+
     def test_explicit_relink_keeps_the_local_owner_and_revocation_cutoff(self):
         self.oidc()
         guest = self.sign_in()
         identity = ExternalIdentity.objects.get()
         member = WorkspaceMembership.objects.get(user=identity.user)
-        identity.user.set_password(self.password)
-        identity.user.save(update_fields=["password"])
-        local = Client(enforce_csrf_checks=True)
-        local.force_login(identity.user)
-        path = f"/api/account/external-identities/{identity.pk}/unlink"
-        self.assertEqual(self.post(path, {"currentPassword": self.password}, local).status_code, 200)
+        local = self.unlink_owner(identity)
         self.assertFalse(WorkspaceMembership.objects.filter(pk=member.pk).exists())
         self.assertEqual(guest.get("/api/me").status_code, 401)
         self.sign_in(CONFLICT)

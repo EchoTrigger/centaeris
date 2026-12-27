@@ -57,7 +57,7 @@ class ScimTests(BrowserFlow, TestCase):
         url = ADMIN.format(providerId=owner)
         if action:
             if revision is None:
-                revision = self.manage(owner)["revision"]
+                revision = self.manage(owner)["activationRevision" if action == "enable" else "revision"]
             response = self.post(url, {"action": action, "revision": revision}, browser)
         else:
             response = browser.get(url)
@@ -91,8 +91,8 @@ class ScimTests(BrowserFlow, TestCase):
             self.assertEqual(response["ETag"], result["meta"]["version"])
         return result
 
-    def create(self, token, name="alice", **attrs):
-        data = {"schemas": [CORE + "User"], "externalId": str(uuid4()), "userName": name,
+    def create(self, token, username="alice", **attrs):
+        data = {"schemas": [CORE + "User"], "externalId": str(uuid4()), "userName": username,
                 "active": True, **attrs}
         return self.send(token, "POST", "/Users/", data, status=201, media="application/json")
 
@@ -138,6 +138,27 @@ class ScimTests(BrowserFlow, TestCase):
         self.send(newer, "GET", "/Users", status=401)
         self.assertFalse(DirectoryConnection.objects.get().token_digest)
 
+    def test_only_enabling_management_requires_a_current_roster(self):
+        initial = self.manage(action="rotate")
+        token, snapshot = initial["token"], initial["directory"]
+        self.create(token)
+        latest = self.manage()
+        self.assertEqual(latest["providerRevision"], snapshot["providerRevision"])
+        self.assertEqual(latest["revision"], snapshot["revision"])
+        self.assertNotEqual(latest["activationRevision"], snapshot["activationRevision"])
+        self.assertEqual(self.manage(action="enable", revision=snapshot["activationRevision"], code=409)["error"],
+                         "directory_changed")
+        enabled = self.manage(action="enable", revision=latest["activationRevision"])["directory"]
+        self.create(token, "new-member")
+        rotated = self.manage(action="rotate", revision=enabled["revision"])
+        self.manage(action="revoke", revision=enabled["revision"], code=409)
+        self.create(rotated["token"], "newer-member")
+        self.manage(action="revoke", revision=rotated["directory"]["revision"])
+        resumed = self.manage(action="rotate")
+        self.create(resumed["token"], "final-member")
+        self.manage(action="disable", revision=resumed["directory"]["revision"])
+        self.send(resumed["token"], "GET", "/Users", status=401)
+
     def test_discovery_and_lookups_are_scoped_before_pagination(self):
         token = self.manage(action="rotate")["token"]
         other = self.manage("okta", "rotate")["token"]
@@ -166,6 +187,69 @@ class ScimTests(BrowserFlow, TestCase):
         self.send(token, "POST", "/Users", {"schemas": [CORE + "User"], "userName": "ALICE",
                   "externalId": str(uuid4())}, status=409)
         self.assertEqual(self.send(other, "GET", "/Users")["totalResults"], 1)
+
+    def test_microsoft_group_marker_does_not_enable_arbitrary_extensions(self):
+        token = self.manage(action="rotate")["token"]
+        okta = self.manage("okta", "rotate")["token"]
+        marker = "http://schemas.microsoft.com/2006/11/ResourceManagement/ADSCIM/2.0/Group"
+        group = {"schemas": [CORE + "Group", marker], "displayName": "Engineering",
+                 "externalId": str(uuid4()), "meta": {"resourceType": "Group"}}
+        self.send(okta, "POST", "/Groups", group, status=400)
+        for invalid in ({marker: {"extra": True}}, {"schemas": [marker]},
+                        {"schemas": [CORE + "Group", marker, "urn:example:other"]}):
+            self.send(token, "POST", "/Groups", group | invalid, status=400)
+        self.assertFalse(DirectoryGroup.objects.exists())
+        created = self.send(token, "POST", "/Groups", group, status=201)
+        self.assertEqual(created["schemas"], [CORE + "Group"])
+        self.assertEqual(created["externalId"], group["externalId"])
+
+    def test_microsoft_null_member_reference_removes_only_the_requested_user(self):
+        token = self.manage(action="rotate")["token"]
+        first, second = self.create(token), self.create(token, "bob")
+        path = "/Groups/" + self.group(token, [second])["id"]
+        member = {"$ref": None, "value": first["id"]}
+        self.send(token, "PATCH", path, patch({"op": "Add", "path": "members", "value": [member]}), status=204)
+        self.assertEqual({m["value"] for m in self.send(token, "GET", path)["members"]}, {first["id"], second["id"]})
+        self.send(token, "PATCH", path, patch({
+            "op": "Remove", "path": "members", "value": [{"type": "User"}],
+        }), status=400)
+        for attribute in ("members", "MEMBERS"):
+            self.send(token, "PATCH", path, patch({"op": "Remove", "path": attribute, "value": [member]}), status=204)
+            self.assertEqual([m["value"] for m in self.send(token, "GET", path)["members"]], [second["id"]])
+
+    def test_group_projections_treat_qualified_and_short_paths_equally(self):
+        token = self.manage(action="rotate")["token"]
+        user = self.create(token)
+        group = self.group(token, [user])
+        for path in ("/Groups", "/Groups/" + group["id"]):
+            for name in ("members.value", CORE + "Group:members.value"):
+                with self.subTest(path=path, attribute=name):
+                    result = self.send(token, "GET", path, query={"attributes": name})
+                    item = result["Resources"][0] if path == "/Groups" else result
+                    self.assertEqual(item["members"], [{"value": user["id"]}])
+                    self.assertNotIn("displayName", item)
+
+    def test_declared_user_fields_round_trip_or_reject_unsupported_mappings(self):
+        token = self.manage("okta", "rotate")["token"]
+        definition = self.send(token, "GET", "/Schemas/" + CORE + "User")
+        names = {a["name"] for a in definition["attributes"]}
+        self.assertFalse(names & {"addresses", "phoneNumbers", "roles", "entitlements"})
+        self.assertTrue({"emails", "displayName", "active"} <= names)
+        self.send(token, "POST", "/Users", {"schemas": [CORE + "User"], "externalId": "stable", "userName": "one",
+                  "phoneNumbers": [{"type": "work", "value": "123"}]}, status=400)
+        self.assertFalse(DirectoryUser.objects.exists())
+        enterprise = "urn:ietf:params:scim:schemas:extension:enterprise:2.0:User"
+        fields = {"name": {"givenName": "Alice"}, "emails": [{"type": "work", "value": "alice@example.com"}],
+                  "displayName": "Display", enterprise: {"department": "Development"}}
+        user = self.create(token, schemas=[CORE + "User", enterprise], **fields)
+        path = "/Users/" + user["id"]
+        self.send(token, "PATCH", path, patch({
+            "op": "replace", "path": 'addresses[type eq "work"].country', "value": "US",
+        }), status=400)
+        current = self.send(token, "GET", path)
+        self.assertEqual(current["meta"]["version"], user["meta"]["version"])
+        for key, value in fields.items():
+            self.assertEqual(current[key], value)
 
     def test_entra_both_member_removals_and_account_changes(self):
         token = self.manage(action="rotate")["token"]
@@ -206,6 +290,7 @@ class ScimTests(BrowserFlow, TestCase):
         group = self.group(token, [first, second])
         path = "/Groups/" + group["id"]
         rename = {"schemas": [CORE + "Group"], "displayName": "Students 2"}
+        self.send(token, "PUT", path, dict(rename, members=None), status=400)
         self.assertEqual(len(self.send(token, "PUT", path, rename)["members"]), 2)
         updated = self.send(token, "PUT", path, dict(rename, members=[{"value": first["id"]}]))
         self.assertEqual([m["value"] for m in updated["members"]], [first["id"]])
@@ -359,14 +444,14 @@ class ScimTests(BrowserFlow, TestCase):
             self.assertEqual(browser.get("/api/me").status_code, 401)
         identity = ExternalIdentity.objects.get()
         self.assertFalse(WorkspaceMembership.objects.filter(user=identity.user).exists())
-        other = self.create(token, name="alice", externalId="different-id")
+        other = self.create(token, username="alice", externalId="different-id")
         self.assertIsNone(DirectoryUser.objects.get(pk=other["id"]).identity_id)
         self.send(token, "POST", "/Users", {
             "schemas": [CORE + "User"], "userName": "new-alice", "externalId": "stable-id",
         }, status=400)
         self.assertFalse(WorkspaceMembership.objects.filter(user=identity.user).exists())
         self.assertIsNotNone(DirectoryUser.objects.get(pk=user["id"]).identity_id)
-        replacement = self.create(token, name="new-alice", externalId="stable-id")
+        replacement = self.create(token, username="new-alice", externalId="stable-id")
         self.assertNotEqual(user["id"], replacement["id"])
         self.assertEqual(DirectoryUser.objects.get(pk=replacement["id"]).identity_id, identity.pk)
         self.assertFalse(active_group_matches(self.workspace.pk).exists())

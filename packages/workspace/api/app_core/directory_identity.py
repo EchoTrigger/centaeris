@@ -2,6 +2,8 @@
 import re
 from uuid import UUID
 
+from django.contrib.auth import get_user_model
+from django.db.models import F
 from django.utils import timezone
 
 from .identity_contract import SsoRejected
@@ -56,6 +58,15 @@ def directory_identifier(provider, signed):
     return None
 
 
+def _save_link(user, identity):
+    user.identity = identity
+    if identity:
+        user.linked_user_id = identity.user_id
+    user.save(update_fields=["identity", "linked_user_id", "previous_identity_id"])
+    # Unlinking and linking again can leave every count unchanged.
+    DirectoryConnection.objects.filter(pk=user.connection_id).update(generation=F("generation") + 1)
+
+
 def directory_sign_in(registration, principal, attempt):
     """The caller holds the provider lock until both association and admission commit."""
     if registration.protocol not in {"oidc", "saml"}:
@@ -74,8 +85,7 @@ def directory_sign_in(registration, principal, attempt):
         # A stale trial match must count as unlinked during activation. Keep the
         # original subject reservation, even if another directory entry has that name.
         if previous.identity_id:
-            previous.identity = None
-            previous.save(update_fields=["identity"])
+            _save_link(previous, None)
         return None
     user = previous
     if not user and principal.directory_id:
@@ -101,6 +111,37 @@ def directory_sign_in(registration, principal, attempt):
     return user
 
 
+def _retarget_admission(user, identity):
+    # Only an existing membership granted by that exact link can follow it.
+    # A manual invitation has independent provenance. Keep the old cutoff.
+    WorkspaceMembership.all_objects.filter(
+        user_id=identity.user_id, provisioned_by=user.previous_identity_id,
+    ).update(provisioned_by=identity.pk, suspended_at=None)
+    user.previous_identity_id = ""
+
+
+def reconcile_directory_links(connection):
+    """Apply re-links made during setup only when management takes effect."""
+    if not connection.managed:
+        return
+    registration = connection.provider
+    pending = DirectoryUser.objects.select_for_update(of=("self",)).select_related("identity").filter(
+        connection=connection, identity__isnull=False,
+    ).exclude(previous_identity_id="").order_by("linked_user_id")
+    for user in pending:
+        identity = user.identity
+        if (not user.active or user.deleted_at or user.linked_user_id != identity.user_id
+                or identity.provider_id != registration.pk or identity.provider_fingerprint != registration.fingerprint
+                or user.subject_digest != subject_digest(registration.pk, identity.subject)
+                or not get_user_model().objects.select_for_update().filter(pk=identity.user_id, is_active=True).exists()
+                or IdentitySubjectState.objects.filter(
+                    provider=registration, subject_digest=user.subject_digest, enabled=False,
+                ).exists()):
+            raise SsoRejected("directory_not_ready", 409)
+        _retarget_admission(user, identity)
+        user.save(update_fields=["previous_identity_id"])
+
+
 def bind_directory_user(user, identity):
     if not user or user.identity_id == identity.pk:
         return
@@ -109,27 +150,26 @@ def bind_directory_user(user, identity):
             raise SsoRejected("sso_identity_conflict", 409)
         return
     if user.previous_identity_id and user.connection.managed:
-        # Transfer only an original admission on an explicit re-link by its owner.
-        # A deleted membership or a subsequent invitation cannot be restored here.
-        WorkspaceMembership.all_objects.filter(
-            user_id=identity.user_id, provisioned_by=user.previous_identity_id, suspended_at__isnull=False,
-        ).update(provisioned_by=identity.pk, suspended_at=None)
-        user.previous_identity_id = ""
-    user.identity = identity
-    user.linked_user_id = identity.user_id
-    user.save(update_fields=["identity", "linked_user_id", "previous_identity_id"])
+        _retarget_admission(user, identity)
+    _save_link(user, identity)
 
 
 def detach_directory_user(identity):
-    user = DirectoryUser.objects.select_for_update(of=("self",)).filter(
-        connection_id=identity.provider_id, connection__managed=True, identity=identity,
+    user = DirectoryUser.objects.select_for_update(of=("self",)).select_related("connection").filter(
+        connection_id=identity.provider_id, linked_user_id=identity.user_id,
+        subject_digest=subject_digest(identity.provider_id, identity.subject),
     ).first()
     if not user:
         return
+    # Several trial links can come and go before management resumes. Keep the
+    # original admission reference until it has actually been transferred.
+    if not user.previous_identity_id:
+        user.previous_identity_id = identity.pk
+    _save_link(user, None)
+    if not user.connection.managed:
+        return
     now = timezone.now()
     _disable(identity, now)
-    user.previous_identity_id = identity.pk
-    user.save(update_fields=["previous_identity_id"])
     # Keep a cutoff for earlier requests even if this person explicitly links again.
     state, _ = IdentitySubjectState.objects.get_or_create(
         provider_id=identity.provider_id, subject_digest=user.subject_digest,

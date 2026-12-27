@@ -1,6 +1,7 @@
 """An authenticated SCIM 2.0 endpoint separate from browser and model credentials."""
 from functools import lru_cache
 from http import HTTPStatus
+import json
 import logging
 import re
 
@@ -12,9 +13,9 @@ from django.utils import timezone
 from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.cache import never_cache
 from scim2_models import (
-    AuthenticationScheme, EnterpriseUser, Error, ETag, Filter, Group, InvalidSyntaxException,
+    AuthenticationScheme, EnterpriseUser, Error, ETag, Filter, Group, InvalidSyntaxException, InvalidValueException,
     PayloadTooLargeException, ResourceType, SCIMException, ScimPolicy, ScimProvider,
-    UnauthorizedException, User,
+    UnauthorizedException,
 )
 from scim2_server.handler import ScimHandler
 from scim2_server.requests import ScimRequest
@@ -26,7 +27,7 @@ from app_core.identity import require_installation
 from app_core.identity_contract import SsoRejected, check_registration
 from app_core.login_sessions import digest
 from app_core.models import DirectoryConnection, IdentityAuditEvent, IdentityProviderRegistration
-from app_core.scim_storage import DirectoryStorage
+from app_core.scim_storage import DirectoryStorage, ProvisionedUser
 from app_core.sso_config import provider_for
 
 
@@ -41,9 +42,46 @@ class DirectoryService(ScimService):
     def apply_replacement(self, current, replacement, conditions):
         # A name-only group update carries no membership information. Only
         # an explicit list (including []) replaces the complete member set.
-        if isinstance(current, Group) and "members" not in replacement.model_fields_set:
-            replacement.members = current.members
+        if isinstance(current, Group):
+            if "members" not in replacement.model_fields_set:
+                replacement.members = current.members
+            elif replacement.members is None:
+                raise InvalidValueException()
         return super().apply_replacement(current, replacement, conditions)
+
+
+class EntraService(DirectoryService):
+    """Adapt two Entra group representations before the library applies them."""
+
+    def read_creation(self, resource_type, body, content_type):
+        if resource_type.name == "Group":
+            payload = self.decode_body(body, content_type)
+            marker = "http://schemas.microsoft.com/2006/11/ResourceManagement/ADSCIM/2.0/Group"
+            # This marker names no attributes and is not a SCIM extension URN.
+            if isinstance(payload, dict) and payload.get("schemas") in (
+                [Group.__schema__, marker], [marker, Group.__schema__],
+            ):
+                payload["schemas"] = [Group.__schema__]
+                body = json.dumps(payload).encode()
+        return super().read_creation(resource_type, body, content_type)
+
+    def read_patch(self, resource_type, body, content_type):
+        patch = super().read_patch(resource_type, body, content_type)
+        if resource_type.name == "Group":
+            for operation in patch.operations:
+                path = operation.path
+                if (operation.op != "remove" or not path or len(path.parts) != 1
+                        or path.parts[0].casefold() != "members" or path.value_filter or operation.value is None):
+                    continue
+                # The library compares every supplied key. Entra uses a null
+                # reference as a placeholder alongside the actual member ID.
+                members = operation.value if isinstance(operation.value, list) else [operation.value]
+                for member in members:
+                    if not isinstance(member, dict) or not isinstance(member.get("value"), str) or not member["value"]:
+                        raise InvalidValueException()
+                    if member.get("$ref") is None:
+                        member.pop("$ref", None)
+        return patch
 
 
 @lru_cache(maxsize=2)
@@ -57,11 +95,11 @@ def _service(entra):
     )]
     policy = ScimPolicy(remove_value_as_filter="apply", unmatched_path_filter="create") if entra else None
     provider = ScimProvider(
-        models=[User, Group, EnterpriseUser],
-        resource_types=[ResourceType.from_resource(User[EnterpriseUser]), ResourceType.from_resource(Group)],
+        models=[ProvisionedUser, Group, EnterpriseUser],
+        resource_types=[ResourceType.from_resource(ProvisionedUser[EnterpriseUser]), ResourceType.from_resource(Group)],
         config=config, policy=policy,
     )
-    return DirectoryService(provider)
+    return EntraService(provider) if entra else DirectoryService(provider)
 
 
 def _authenticate(request):

@@ -8,7 +8,7 @@ from django.db.models.functions import Lower
 from django.utils import timezone
 from scim2_models import (
     EnterpriseUser, Group, InvalidFilterException, InvalidValueException, Meta, MutabilityException,
-    NotFoundException, PreconditionFailedException, UniquenessException, User,
+    NotFoundException, PreconditionFailedException, Resource, UniquenessException, User,
 )
 from scim2_models.path import CompareOperator, Comparison, LogicalExpr, LogicalOperator
 from scim2_server.storage import ScimStorage, SearchPage
@@ -17,6 +17,23 @@ from .directory_identity import apply_directory_status
 from .identity_groups import refresh_directory_groups
 from .login_sessions import digest
 from .models import DirectoryGroup, DirectoryUser, IdentityAuditEvent
+
+
+_PROFILE = {"name", "display_name", "nick_name", "emails", "title", "user_type",
+            "preferred_language", "locale", "timezone"}
+
+
+def _user_schema():
+    # Publish and validate the same profile fields. Use the library's core
+    # types and mutability rules, including the write-only password placeholder.
+    schema = User.to_schema()
+    names = {User.model_fields[field].serialization_alias for field in _PROFILE}
+    names.update({"userName", "active", "password", "groups"})
+    schema.attributes = [a for a in schema.attributes if a.name in names]
+    return Resource.from_schema(schema)
+
+
+ProvisionedUser = _user_schema()
 
 
 def _uuid(value, error=NotFoundException):
@@ -66,8 +83,9 @@ def _include_members(params):
     if params is None:
         return True
     if params.attributes:
-        return any(str(path).split(".")[0].split(":")[-1].lower() == "members" for path in params.attributes)
-    return not any(str(path).split(":")[-1].lower() == "members" for path in params.excluded_attributes or [])
+        return any(path.parts[0].casefold() == "members" for path in params.attributes)
+    return not any(len(path.parts) == 1 and path.parts[0].casefold() == "members"
+                   for path in params.excluded_attributes or [])
 
 
 def _etag(row):
@@ -82,7 +100,7 @@ def _resource(row):
                      last_modified=row.modified_at, version=_etag(row)),
     }
     if user:
-        return User[EnterpriseUser](**shared, **row.profile, user_name=row.user_name, active=row.active)
+        return ProvisionedUser[EnterpriseUser](**shared, **row.profile, user_name=row.user_name, active=row.active)
     members = [{"value": str(member.pk), "type": "User", "$ref": f"Users/{member.pk}"}
                for member in getattr(row, "visible_members", ())]
     return Group(**shared, display_name=row.display_name, members=members)
@@ -177,10 +195,7 @@ class DirectoryStorage(ScimStorage):
             row.status_changed_at = timezone.now()
         row.active = active
         # Neither a placeholder password nor access assertions belong to the directory profile.
-        row.profile = resource.model_dump(include={
-            "name", "display_name", "nick_name", "emails", "title", "user_type",
-            "preferred_language", "locale", "timezone", "EnterpriseUser",
-        })
+        row.profile = resource.model_dump(include=_PROFILE | {"EnterpriseUser"})
         row.save()
         if changed:
             apply_directory_status(self.connection, row)

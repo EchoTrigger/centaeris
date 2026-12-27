@@ -8,6 +8,7 @@ from django.db.models import F, Q
 from django.utils import timezone
 from ninja import Router, Status
 
+from app_core.directory_identity import reconcile_directory_links
 from app_core.identity import register_provider
 from app_core.identity_contract import SsoRejected, check_namespace
 from app_core.identity_groups import refresh_directory_groups
@@ -29,7 +30,9 @@ DIRECTORY = PATH + "/{providerId}/directory"
 
 
 class DirectorySettings(StrictSchema):
+    provider_revision: Revision
     revision: Revision
+    activation_revision: Revision
     base_url: str
     managed: bool
     has_token: bool
@@ -78,12 +81,16 @@ def _settings(source, registration, directory):
         provider_id=provider_id, revision_id=source.revision, status__in=["pending", "approved"],
         expires_at__gt=timezone.now(),
     ).count()
-    # Bind the decision to the observed configuration and the directory snapshot.
-    generation = directory.generation if directory else 0
+    # Ordinary sync traffic must not prevent an administrator from stopping it.
     current = revision_token(source.revision, registration)
-    revision = digest("directory", f"{current}:{generation}:{linked}:{unmatched}:{conflicts}")
+    token = directory.token_digest if directory else None
+    managed_at = directory.managed_at if directory else None
+    revision = digest("directory-control", f"{current}:{managed_at}:{token}")
+    generation = directory.generation if directory else 0
+    snapshot = digest("directory-activation", f"{revision}:{generation}:{linked}:{unmatched}:{conflicts}")
     return {
-        "revision": revision, "baseUrl": settings.WEB_ORIGIN.rstrip("/") + "/api/scim/v2",
+        "providerRevision": current, "revision": revision, "activationRevision": snapshot,
+        "baseUrl": settings.WEB_ORIGIN.rstrip("/") + "/api/scim/v2",
         "managed": bool(directory and directory.managed), "hasToken": bool(directory and directory.token_digest),
         "lastSyncAt": directory.last_sync_at.isoformat() if directory and directory.last_sync_at else None,
         "userCount": people.count(),
@@ -111,9 +118,10 @@ def _update(request, source, payload):
     check_current(source)
     directory, _ = DirectoryConnection.objects.select_for_update().get_or_create(provider=registration)
     state = _settings(source, registration, directory)
-    if state["revision"] != payload.revision:
-        raise SsoRejected("directory_changed", 409)
     action = payload.action
+    expected = state["activationRevision" if action == "enable" else "revision"]
+    if expected != payload.revision:
+        raise SsoRejected("directory_changed", 409)
     if action in {"rotate", "enable"}:
         if (not registration.enabled or registration.active_revision != source.revision
                 or provider_for(registration.pk).source.revision != source.revision):
@@ -139,6 +147,8 @@ def _update(request, source, payload):
             directory.token_digest = None
     directory.generation += 1
     directory.save()
+    if action == "enable":
+        reconcile_directory_links(directory)
     if action in {"enable", "disable"}:
         refresh_directory_groups(directory, actor_id=request.user.pk)
     IdentityAuditEvent.objects.create(
