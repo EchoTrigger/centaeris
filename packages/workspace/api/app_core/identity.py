@@ -13,7 +13,7 @@ from .directory_identity import bind_directory_user, detach_directory_user, dire
 from .identity_contract import (
     IdentitySource, SsoRejected, VerifiedIdentity, attribute_value, check_namespace, check_registration,
 )
-from .identity_groups import reconcile_identity_groups
+from .identity_groups import reconcile_identity_groups, revoke_identity_matches
 from .identity_provisioning import application_key, provision_identity
 from .installation import installation_state
 from .login_sessions import audit_login, check_logout_window, digest, establish_login, external_source
@@ -246,6 +246,7 @@ def unlink_identity(request, identity_id, password):
     if not identity:
         raise SsoRejected("sso_identity_not_found", 404)
     signed_out = request.session.get("externalIdentityId") == identity.pk
+    revoke_identity_matches(identity, user.pk)
     detach_directory_user(identity)
     audit_identity("unlink", identity=identity, actor_id=user.pk)
     identity.delete()

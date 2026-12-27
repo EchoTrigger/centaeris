@@ -450,8 +450,10 @@ def update_workspace_member_role(
         if locked is None:
             return Status(404, {"error": "workspace_not_found"})
         workspace, actor_membership = locked
+        # User details are only displayed here. Locking the account after the
+        # membership would invert the lock order used by identity changes.
         target = (
-            WorkspaceMembership.objects.select_for_update()
+            WorkspaceMembership.objects.select_for_update(of=("self",))
             .select_related("user")
             .filter(id=membership_id, workspace=workspace)
             .first()
@@ -486,8 +488,7 @@ def remove_workspace_member(request, workspace_id: str, membership_id: str):
             return Status(404, {"error": "workspace_not_found"})
         workspace, actor_membership = locked
         target = (
-            WorkspaceMembership.objects.select_for_update()
-            .select_related("user")
+            WorkspaceMembership.objects.select_for_update(of=("self",))
             .filter(id=membership_id, workspace=workspace)
             .first()
         )

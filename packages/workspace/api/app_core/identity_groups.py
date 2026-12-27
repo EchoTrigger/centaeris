@@ -84,14 +84,21 @@ def _replace_matches(matches, wanted, *, request_id, actor_id):
     removed, added = existing.keys() - wanted, wanted - existing.keys()
     if not removed and not added:
         return
-    changed = removed | added
-    verifications = IdentityGroupVerification.objects.select_related("identity", "membership").in_bulk(
-        {vid for vid, _ in changed}
+    # Provider locks serialize rule edits and sign-ins. Workspace removal instead locks
+    # the member before cascading through verifications. Pin only affected members in
+    # workspace order and discard pairs whose member was removed while we waited.
+    verifications = (
+        IdentityGroupVerification.objects.select_related("identity", "membership")
+        .select_for_update(of=("membership",))
+        .order_by("membership__workspace_id", "membership_id")
+        .in_bulk({vid for vid, _ in removed | added})
     )
+    removed = {pair for pair in removed if pair[0] in verifications}
+    added = {pair for pair in added if pair[0] in verifications}
     targets = dict(IdentityGroupRule.objects.filter(pk__in={rid for _, rid in removed}).values_list("id", "target_id"))
     now = timezone.now()
     revocations, events = [], []
-    for vid, rid in changed:
+    for vid, rid in removed | added:
         verification = verifications[vid]
         if (vid, rid) in removed:
             revocations.append(IdentityGroupRevocation(
@@ -115,6 +122,12 @@ def _replace_matches(matches, wanted, *, request_id, actor_id):
         IdentityGroupMatch(verification_id=vid, rule_id=rid) for vid, rid in added
     ])
     IdentityAuditEvent.objects.bulk_create(events)
+
+
+def revoke_identity_matches(identity, actor_id):
+    """Retain per-group cutoffs before unlinking cascades through the sign-in evidence."""
+    matches = IdentityGroupMatch.objects.filter(verification__identity=identity)
+    _replace_matches(matches, set(), request_id=uuid4(), actor_id=actor_id)
 
 
 def revoke_rule_matches(rule_ids, actor_id):

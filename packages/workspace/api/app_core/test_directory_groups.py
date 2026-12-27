@@ -1,5 +1,8 @@
 """A directory controls group evidence only after sign-in and explicit management."""
+from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
+from queue import Queue
+import time
 
 from django.contrib.auth import get_user_model
 from django.db import connection, transaction
@@ -9,9 +12,11 @@ from django.test import Client, TestCase, TransactionTestCase
 from django.utils import timezone
 from jsonschema import Draft202012Validator
 
+from .effective_groups import effective_group_ids
 from .identity import register_provider
 from .identity_contract import VerifiedIdentity
 from .identity_groups import active_group_matches, reconcile_identity_groups, refresh_directory_groups
+from .identity_provisioning import subject_digest
 from .migration_testing import isolated_migration_database
 from .models import (
     DirectoryConnection, DirectoryGroup, DirectoryUser, ExternalIdentity, IdentityAuditEvent, IdentityGroup,
@@ -30,7 +35,7 @@ def login_provider(key, **options):
     }
 
 
-class DirectoryGroupTests(BrowserFlow, TestCase):
+class DirectoryGroupFixture(BrowserFlow):
     @classmethod
     def setUpClass(cls):
         super().setUpClass()
@@ -64,10 +69,19 @@ class DirectoryGroupTests(BrowserFlow, TestCase):
         )
         self.person = DirectoryUser.objects.create(
             connection=self.directory, user_name="directory-name", external_id="object",
-            identity=self.identity, linked_user_id=reader.pk,
+            identity=self.identity, linked_user_id=reader.pk, subject_digest=subject_digest("main", self.identity.subject),
         )
         self.team.members.add(self.person)
 
+    def local_browser(self):
+        reader = self.member.user
+        reader.set_password(self.password)
+        reader.save(update_fields=["password"])
+        local = Client(enforce_csrf_checks=True)
+        local.force_login(reader)
+        return local
+
+    @transaction.atomic
     def verify(self, *attributes):
         principal = VerifiedIdentity("main", self.identity.subject, "", frozenset({"login"}), attributes=attributes,
                                      directory_id=self.person.external_id)
@@ -101,6 +115,8 @@ class DirectoryGroupTests(BrowserFlow, TestCase):
             """, [self.member.pk, issued or timezone.now()])
             self.assertCountEqual([row[0] for row in cursor.fetchall()], expected)
 
+
+class DirectoryGroupTests(DirectoryGroupFixture, TestCase):
     def test_preview_save_rename_delete_and_recreate_with_same_name(self):
         self.assertEqual(self.request()["providers"], [{
             "id": "main", "displayName": "main", "attributes": [],
@@ -210,6 +226,35 @@ class DirectoryGroupTests(BrowserFlow, TestCase):
         refresh_directory_groups(self.directory, {self.person.pk})
         self.assert_groups(staff.pk)
 
+    def test_unlinking_and_switching_subjects_preserves_only_independent_authority(self):
+        self.request("put", self.update(self.rule))
+        self.verify()
+        reader = self.member.user
+        manual = WorkspaceGroup.objects.create(workspace=self.workspace, createdBy=self.user, name="Manual")
+        manual.members.add(self.member)
+        members = WorkspaceMembership.objects.filter(pk=self.member.pk)
+        issued = timezone.now()
+
+        def earlier_grants():
+            return set(effective_group_ids(self.workspace.pk, members, issued_at=issued))
+
+        self.assertEqual(earlier_grants(), {manual.pk, self.group.pk})
+        local = self.local_browser()
+        path = f"/api/account/external-identities/{self.identity.pk}/unlink"
+        self.assertEqual(self.post(path, {"currentPassword": self.password}, local).status_code, 200)
+        self.assertEqual(earlier_grants(), {manual.pk})
+        self.identity = ExternalIdentity.objects.create(
+            user=reader, provider_id="main", provider_fingerprint=self.provider.fingerprint, subject="new",
+        )
+        self.person = DirectoryUser.objects.create(
+            connection=self.directory, user_name="new-reader", external_id="new-object",
+            identity=self.identity, linked_user_id=reader.pk, subject_digest=subject_digest("main", "new"),
+        )
+        self.team.members.add(self.person)
+        self.verify()
+        self.assertEqual(earlier_grants(), {manual.pk})
+        self.assertEqual(set(effective_group_ids(self.workspace.pk, members)), {manual.pk, self.group.pk})
+
     def test_removing_a_mapping_and_recreating_it_does_not_restore_old_authority(self):
         self.request("put", self.update(self.rule))
         self.verify()
@@ -290,6 +335,101 @@ class DirectoryGroupTests(BrowserFlow, TestCase):
         self.team.members.remove(self.person)
         refresh_directory_groups(self.directory, {self.person.pk})
         self.assertFalse(can_select_shared_sources(self.member, (source.pk,)))
+
+
+class DirectoryGroupConcurrencyTests(DirectoryGroupFixture, TransactionTestCase):
+    serialized_rollback = True
+
+    def check_removal(self, *, grant):
+        self.request("put", self.update(self.rule))
+        if grant:
+            self.team.members.remove(self.person)
+        self.verify()
+        self.assertEqual(IdentityGroupMatch.objects.exists(), not grant)
+        backend = Queue()
+
+        def update_group():
+            try:
+                with transaction.atomic():
+                    IdentityProviderRegistration.objects.select_for_update().get(pk=self.directory.pk)
+                    directory = DirectoryConnection.objects.select_for_update().get(pk=self.directory.pk)
+                    if grant:
+                        self.team.members.add(self.person)
+                    else:
+                        self.team.members.remove(self.person)
+                    backend.put(connection.connection.info.backend_pid)
+                    refresh_directory_groups(directory, {self.person.pk})
+            finally:
+                connection.close()
+
+        path = self.prefix + f"/members/{self.member.pk}"
+        token = self.browser.get("/api/csrf").json()["csrfToken"]
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            with transaction.atomic():
+                response = self.browser.delete(path, HTTP_X_CSRFTOKEN=token)
+                self.assertEqual(response.status_code, 200, response.content)
+                write = pool.submit(update_group)
+                pid = backend.get(timeout=10)
+                # The directory transaction sees the last committed membership until removal commits.
+                deadline = time.monotonic() + 10
+                with connection.cursor() as cursor:
+                    while time.monotonic() < deadline:
+                        if write.done():
+                            write.result()
+                            self.fail("Directory update did not serialize with membership removal")
+                        cursor.execute("SELECT pg_backend_pid() = ANY(pg_blocking_pids(%s))", [pid])
+                        if cursor.fetchone()[0]:
+                            break
+                        time.sleep(0.01)
+                    else:
+                        self.fail("Directory update never encountered the pending membership removal")
+            write.result(timeout=10)
+        self.assertEqual(self.team.members.filter(pk=self.person.pk).exists(), grant)
+        self.assertFalse(WorkspaceMembership.all_objects.filter(pk=self.member.pk).exists())
+        self.assertFalse(IdentityGroupVerification.objects.filter(identity=self.identity).exists())
+        self.assert_groups()
+
+    def check_unlink(self, *, remove):
+        self.request("put", self.update(self.rule))
+        self.verify()
+        local = self.local_browser()
+        path = self.prefix + f"/members/{self.member.pk}"
+        headers = {"HTTP_X_CSRFTOKEN": self.browser.get("/api/csrf").json()["csrfToken"]}
+
+        def change_member():
+            try:
+                if remove:
+                    return self.browser.delete(path, **headers)
+                return self.browser.patch(path, {"role": "admin"}, content_type="application/json", **headers)
+            finally:
+                connection.close()
+
+        with ThreadPoolExecutor(max_workers=1) as pool, transaction.atomic():
+            # Unlink takes these locks before changing the member's group grants.
+            # An administrator updating the membership must not wait for the login account.
+            IdentityProviderRegistration.objects.select_for_update().get(pk=self.directory.pk)
+            get_user_model().objects.select_for_update().get(pk=self.member.user_id)
+            result = pool.submit(change_member).result(timeout=15)
+            self.assertEqual(result.status_code, 200, result.content)
+            unlink = f"/api/account/external-identities/{self.identity.pk}/unlink"
+            response = self.post(unlink, {"currentPassword": self.password}, local)
+            self.assertEqual(response.status_code, 200, response.content)
+        self.assertFalse(ExternalIdentity.objects.filter(pk=self.identity.pk).exists())
+        role = WorkspaceMembership.all_objects.filter(pk=self.member.pk).values_list("role", flat=True).first()
+        self.assertEqual(role, None if remove else "admin")
+        self.assert_groups()
+
+    def test_unlink_does_not_deadlock_removal(self):
+        self.check_unlink(remove=True)
+
+    def test_unlink_does_not_deadlock_role_change(self):
+        self.check_unlink(remove=False)
+
+    def test_deleted_member_cannot_be_regranted_by_concurrent_group_add(self):
+        self.check_removal(grant=True)
+
+    def test_concurrent_group_removal_commits_after_workspace_member_deletion(self):
+        self.check_removal(grant=False)
 
 
 class DirectoryViewMigrationTests(TransactionTestCase):
