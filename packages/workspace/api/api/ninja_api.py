@@ -27,6 +27,7 @@ from app_core.http.sources import router as sources_router
 from app_core.http.streaming import router as streaming_router
 from app_core.http.presentation import router as presentation_router
 from app_core.http.trash import router as trash_router
+from app_core.http.directory import router as directory_router
 from app_core.http.identity_groups import router as identity_groups_router
 from app_core.http.workspace_members import router as workspace_members_router
 from app_core.http.workspaces import router as workspaces_router
@@ -48,6 +49,7 @@ install_error_handlers(api)
 api.add_router("", health_router)
 api.add_router("/api", auth_router)
 api.add_router("/api", identity_providers_router)
+api.add_router("/api", directory_router)
 api.add_router("/api", login_sessions_router)
 api.add_router("/api", installation_router)
 api.add_router("/api", business_apps_router)

@@ -47,7 +47,9 @@ class GroupManagementTests(ProvisioningFlow, TestCase):
 
     def initial(self):
         config = self.operation("get", self.path)
-        self.assertEqual(config["providers"], [{"id": "campus", "displayName": "Campus", "attributes": ["category"]}])
+        self.assertEqual(config["providers"], [{
+            "id": "campus", "displayName": "Campus", "attributes": ["category"], "directoryGroups": [],
+        }])
         return {"revision": config["revision"], "rules": [self.rule]}
 
     def test_preview_then_save_and_replace_revokes_old_result_without_affecting_an_unchanged_rule(self):

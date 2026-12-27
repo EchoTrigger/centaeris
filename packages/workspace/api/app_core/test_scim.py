@@ -1,0 +1,376 @@
+"""Entra and Okta request shapes at the Django and PostgreSQL boundary."""
+import json
+import logging
+from unittest.mock import patch as mock_patch
+from uuid import uuid4
+
+from django.contrib.auth import get_user_model
+from django.db import DatabaseError
+from django.test import Client, TestCase, override_settings
+from django.utils import timezone
+from jsonschema import Draft202012Validator
+
+from .models import (
+    DirectoryConnection, DirectoryGroup, DirectoryUser, ExternalIdentity, IdentityAuditEvent,
+    IdentityProviderRegistration, Installation, WorkspaceMembership,
+)
+from .scim_storage import DirectoryStorage
+from .sso_logging import OAuthCallbackFilter
+from .test_sso import BrowserFlow
+
+
+SCIM = "/api/scim/v2"
+ADMIN = "/api/admin/identity-providers/{providerId}/directory"
+CORE = "urn:ietf:params:scim:schemas:core:2.0:"
+MESSAGE = "urn:ietf:params:scim:api:messages:2.0:"
+ENTRA = "https://login.microsoftonline.com/aaaaaaaa-1111-2222-3333-bbbbbbbbbbbb/v2.0"
+ORIGIN = "https://workspace.example.com"
+MEDIA = "application/scim+json"
+
+
+def provider(name, issuer):
+    return {"providerId": name, "displayName": name, "protocol": "oidc", "issuer": issuer,
+            "clientId": name + "-client", "clientSecret": "test-only-value"}
+
+
+def patch(*operations):
+    return {"schemas": [MESSAGE + "PatchOp"], "Operations": list(operations)}
+
+
+@override_settings(WEB_ORIGIN=ORIGIN, SSO_PROVIDERS=[provider("entra", ENTRA), provider("okta", "https://org.example.com")])
+class ScimTests(BrowserFlow, TestCase):
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        from api.ninja_api import api
+        cls.schema = api.get_openapi_schema()
+
+    def setUp(self):
+        super().setUp()
+        self.admin = Client(enforce_csrf_checks=True)
+        self.actor = get_user_model().objects.create_superuser(username="directory-admin")
+        self.admin.force_login(self.actor)
+        self.machine = Client(enforce_csrf_checks=True)
+
+    def manage(self, owner="entra", action=None, *, code=200, revision=None, client=None):
+        browser = client or self.admin
+        url = ADMIN.format(providerId=owner)
+        if action:
+            if revision is None:
+                revision = self.manage(owner)["revision"]
+            response = self.post(url, {"action": action, "revision": revision}, browser)
+        else:
+            response = browser.get(url)
+        self.assertEqual(response.status_code, code, response.content)
+        self.assertIn("no-store", response["Cache-Control"])
+        responses = self.schema["paths"][ADMIN]["post" if action else "get"]["responses"]
+        spec = next(value for key, value in responses.items() if str(code) == str(key))
+        body = spec["content"]["application/json"]["schema"]
+        Draft202012Validator({**body, "components": self.schema["components"]}).validate(response.json())
+        return response.json()
+
+    def send(self, token, method, path, body=None, *, status=200, query=None, media=MEDIA, client=None, **headers):
+        if token:
+            headers["HTTP_AUTHORIZATION"] = "Bearer " + token
+        response = (client or self.machine).generic(
+            method, SCIM + path, json.dumps(body) if body is not None else b"", media,
+            query_params=query, **headers,
+        )
+        self.assertEqual(response.status_code, status, response.content)
+        self.assertEqual(response["Content-Type"], MEDIA)
+        self.assertIn("no-store", response["Cache-Control"])
+        if status == 204:
+            self.assertFalse(response.content)
+            return None
+        result = response.json()
+        if status >= 400:
+            self.assertEqual(result["status"], str(status))
+            self.assertEqual(result["schemas"], [MESSAGE + "Error"])
+        if status == 201:
+            self.assertEqual(response["Location"], ORIGIN + SCIM + path.rstrip("/") + "/" + result["id"])
+            self.assertEqual(response["ETag"], result["meta"]["version"])
+        return result
+
+    def create(self, token, name="alice", **attrs):
+        data = {"schemas": [CORE + "User"], "externalId": str(uuid4()), "userName": name,
+                "active": True, **attrs}
+        return self.send(token, "POST", "/Users/", data, status=201, media="application/json")
+
+    def group(self, token, members, name="Students"):
+        return self.send(token, "POST", "/Groups", {
+            "schemas": [CORE + "Group"], "displayName": name,
+            "members": [{"value": user["id"]} for user in members],
+        }, status=201)
+
+    def test_admin_and_machine_use_different_credentials(self):
+        self.manage(client=self.browser, code=403)
+        self.manage(client=self.machine, code=401)
+        initial = self.manage()
+        self.assertFalse(initial["managed"] or initial["hasToken"])
+        self.assertEqual(initial["baseUrl"], ORIGIN + SCIM)
+        url = ADMIN.format(providerId="entra")
+        self.assertEqual(self.admin.post(url, {"action": "rotate", "revision": initial["revision"]},
+                                         content_type="application/json").status_code, 403)
+        token = self.manage(action="rotate")["token"]
+        self.assertNotIn(token, str(self.manage()))
+        self.assertNotEqual(DirectoryConnection.objects.get().token_digest, token)
+        self.manage(action="rotate", revision=initial["revision"], code=409)
+        self.send(None, "GET", "/Users", status=401, client=self.admin)
+        self.send(token, "GET", "/Users", status=401, client=self.admin)
+        self.send("unrelated-key", "GET", "/Users", status=401)
+        self.assertEqual(self.manage(action="enable", code=409)["error"], "directory_not_ready")
+        current = self.manage(action="rotate")["token"]
+        self.send(token, "GET", "/Users", status=401)
+        self.create(current)
+        self.assertFalse(ExternalIdentity.objects.exists())
+        self.assertEqual(WorkspaceMembership.objects.count(), 1)
+        enabled = self.manage(action="enable")["directory"]
+        self.assertTrue(enabled["managed"])
+        self.assertEqual(enabled["userCount"], 1)
+        self.assertIsNotNone(enabled["lastSyncAt"])
+        paused = self.manage(action="revoke")
+        self.assertTrue(paused["directory"]["managed"])
+        self.assertIsNone(paused["token"])
+        self.send(current, "GET", "/Users", status=401)
+        newer = self.manage(action="rotate")["token"]
+        self.assertEqual(self.send(newer, "GET", "/Users")["totalResults"], 1)
+        self.assertFalse(self.manage(action="disable")["directory"]["managed"])
+        self.send(newer, "GET", "/Users", status=401)
+        self.assertFalse(DirectoryConnection.objects.get().token_digest)
+
+    def test_discovery_and_lookups_are_scoped_before_pagination(self):
+        token = self.manage(action="rotate")["token"]
+        other = self.manage("okta", "rotate")["token"]
+        config = self.send(token, "GET", "/ServiceProviderConfig")
+        self.assertTrue(config["filter"]["supported"] and config["patch"]["supported"])
+        self.assertFalse(config["bulk"]["supported"] or config["changePassword"]["supported"])
+        for resource in ("Schemas", "ResourceTypes"):
+            self.assertGreaterEqual(self.send(token, "GET", "/" + resource)["totalResults"], 2)
+        result = self.send(token, "GET", "/Users", query={"filter": 'userName eq "random"'})
+        self.assertEqual((result["totalResults"], result["Resources"]), (0, []))
+        user = self.create(token, displayName="Alice", password="unused-password")
+        self.assertNotIn("password", user)
+        self.assertNotIn("unused-password", str(DirectoryUser.objects.get().profile))
+        self.create(other, externalId=user["externalId"])
+        path = "/Users/" + user["id"]
+        self.send(other, "GET", path, status=404)
+        self.send(other, "DELETE", path, status=404)
+        self.send(other, "POST", "/Groups", {"schemas": [CORE + "Group"], "displayName": "Group",
+                  "members": [{"value": user["id"]}]}, status=400)
+        self.assertFalse(DirectoryGroup.objects.exists())
+        for query in ('userName eq "ALICE"', 'displayName eq "Alice"',
+                      f'externalId eq "{user["externalId"]}" and userName eq "alice"'):
+            page = self.send(token, "GET", "/Users", query={"filter": query, "count": "100", "startIndex": "1"})
+            self.assertEqual([item["id"] for item in page["Resources"]], [user["id"]])
+        self.send(token, "GET", "/Users", query={"filter": "not valid"}, status=400)
+        self.send(token, "POST", "/Users", {"schemas": [CORE + "User"], "userName": "ALICE",
+                  "externalId": str(uuid4())}, status=409)
+        self.assertEqual(self.send(other, "GET", "/Users")["totalResults"], 1)
+
+    def test_entra_both_member_removals_and_account_changes(self):
+        token = self.manage(action="rotate")["token"]
+        first, second = self.create(token), self.create(token, "bob")
+        group = self.group(token, [first, second])
+        path = "/Groups/" + group["id"]
+        page = self.send(token, "GET", "/Groups", query={
+            "filter": 'displayName eq "Students"', "excludedAttributes": "members",
+        })
+        self.assertNotIn("members", page["Resources"][0])
+        self.send(token, "PATCH", path, patch({
+            "op": "Remove", "path": "members", "value": [{"value": first["id"]}],
+        }), status=204)
+        self.assertEqual([m["value"] for m in self.send(token, "GET", path)["members"]], [second["id"]])
+        self.send(token, "PATCH", path, patch({
+            "op": "remove", "path": f'members[value eq "{second["id"]}"]',
+        }), status=204)
+        self.assertFalse(self.send(token, "GET", path).get("members"))
+        user_path = "/Users/" + first["id"]
+        for value, enabled in (("False", False), (True, True), (False, False)):
+            self.send(token, "PATCH", user_path, patch({"op": "Replace", "path": "active", "value": value}), status=204)
+            self.assertIs(self.send(token, "GET", user_path)["active"], enabled)
+        self.send(token, "DELETE", user_path, status=204)
+        self.send(token, "GET", user_path, status=404)
+        replacement = self.create(token, externalId=first["externalId"])
+        self.assertNotEqual(replacement["id"], first["id"])
+
+    def test_okta_put_group_replacement_version_and_failed_patch(self):
+        token = self.manage("okta", "rotate")["token"]
+        first = self.create(token, externalId="immutable-A")
+        second = self.create(token, "bob", externalId="immutable-B")
+        path = "/Users/" + first["id"]
+        update = {"schemas": [CORE + "User"], "userName": "renamed", "externalId": "immutable-A", "active": False}
+        saved = self.send(token, "PUT", path, update)
+        self.assertEqual((saved["id"], saved["active"]), (first["id"], False))
+        self.send(token, "PUT", path, dict(update, externalId="immutable-B"), status=400)
+        self.send(token, "PUT", path, dict(update, userName="again"), status=412, HTTP_IF_MATCH=first["meta"]["version"])
+        group = self.group(token, [first, second])
+        path = "/Groups/" + group["id"]
+        rename = {"schemas": [CORE + "Group"], "displayName": "Students 2"}
+        self.assertEqual(len(self.send(token, "PUT", path, rename)["members"]), 2)
+        updated = self.send(token, "PUT", path, dict(rename, members=[{"value": first["id"]}]))
+        self.assertEqual([m["value"] for m in updated["members"]], [first["id"]])
+        self.send(token, "PATCH", path, patch(
+            {"op": "replace", "path": "displayName", "value": "changed"},
+            {"op": "add", "path": "members", "value": [{"value": str(uuid4())}]},
+        ), status=400)
+        self.assertEqual(self.send(token, "GET", path), updated)
+        self.assertFalse(self.send(token, "PUT", path, dict(rename, members=[])).get("members"))
+        self.assertTrue(IdentityAuditEvent.objects.filter(action="directory_request_failed").exists())
+
+    def test_write_failure_rolls_back_membership_and_does_not_expose_the_request(self):
+        token = self.manage(action="rotate")["token"]
+        user = self.create(token)
+        group = self.group(token, [user])
+        path = "/Groups/" + group["id"]
+        before = self.manage()
+        with mock_patch.object(DirectoryStorage, "_record", side_effect=DatabaseError("private database detail")):
+            error = self.send(token, "PUT", path, {
+                "schemas": [CORE + "Group"], "displayName": "private group name", "members": [],
+            }, status=500)
+        self.assertEqual(self.send(token, "GET", path), group)
+        self.assertEqual(self.manage(), before)
+        event = IdentityAuditEvent.objects.get(action="directory_request_failed")
+        self.assertEqual(event.reason_code, "scim_500")
+        for private in (token, "private database detail", "private group name"):
+            self.assertNotIn(private, str(error))
+            self.assertNotIn(private, str(vars(event)))
+
+    def test_connection_status_and_group_changes_do_not_activate_a_user(self):
+        token = self.manage(action="rotate")["token"]
+        original = self.create(token)
+        path = "/Users/" + original["id"]
+        self.manage(action="enable")
+        self.send(token, "PATCH", path, patch({"op": "replace", "path": "active", "value": False}), status=204)
+        self.group(token, [original])
+        renamed = self.send(token, "PUT", path, {"schemas": [CORE + "User"], "userName": "alice-renamed"})
+        self.assertIs(renamed["active"], False)
+        self.assertEqual(renamed["externalId"], original["externalId"])
+        IdentityProviderRegistration.objects.filter(pk="entra").update(enabled=False)
+        self.send(token, "GET", path, status=403)
+        self.manage(action="rotate", code=409)
+        self.assertTrue(self.manage(action="revoke")["directory"]["managed"])
+        self.assertFalse(self.manage(action="disable")["directory"]["managed"])
+
+    def test_scim_lookup_filters_and_failures_are_private(self):
+        token = self.manage(action="rotate")["token"]
+        query = "sensitive-name"
+        record = logging.LogRecord("uvicorn.access", logging.INFO, "", 0, "%s %s %s %s %s",
+                                   ("peer", "GET", SCIM + "/Users?filter=" + query, "1.1", 400), None)
+        OAuthCallbackFilter().filter(record)
+        self.assertNotIn(query, record.getMessage())
+        self.assertIn("/Users", record.getMessage())
+        error = self.send(token, "GET", "/Users", query={"filter": query}, status=400)
+        audit = str(list(IdentityAuditEvent.objects.values()))
+        for private in (query, token):
+            self.assertNotIn(private, audit)
+            self.assertNotIn(private, str(error))
+        self.send(token, "POST", "/Users", {"schemas": [CORE + "User"], "userName": "one",
+                  "externalId": str(uuid4()), "administrator": True}, status=400)
+        self.assertFalse(DirectoryUser.objects.exists())
+        self.send(token, "POST", "/Users", {"schemas": [CORE + "User"], "userName": "x"}, status=400)
+        self.send(token, "GET", "/Users/not-a-uuid", status=404)
+        with self.settings(INSTALL_MODE="web"):
+            for state, status in (("pending", 403), ("blocked", 503)):
+                Installation.objects.update(status=state, admin_id=None, workspace_id="")
+                for path in ("", "/", "/Users"):
+                    self.send(token, "GET", path, status=status)
+
+    def test_over_one_hundred_users_are_paged_without_duplicates_or_foreign_counts(self):
+        token = self.manage("okta", "rotate")["token"]
+        other = self.manage(action="rotate")["token"]
+        self.create(other)
+        DirectoryUser.objects.bulk_create([
+            DirectoryUser(connection_id="okta", external_id=str(n), user_name=f"user-{n}")
+            for n in range(205)
+        ])
+        received = []
+        for page, length in ((1, 100), (101, 100), (201, 5)):
+            data = self.send(token, "GET", "/Users", query={"startIndex": page, "count": 100})
+            self.assertEqual((data["totalResults"], data["startIndex"], data["itemsPerPage"]), (205, page, length))
+            received.extend(item["id"] for item in data["Resources"])
+        self.assertEqual(received, sorted(set(received)))
+        self.assertEqual(len(received), 205)
+        group = self.group(token, [{"id": i} for i in received])
+        self.assertEqual({m["value"] for m in group["members"]}, set(received))
+        path = "/Groups/" + group["id"]
+        self.send(token, "PUT", path, {"schemas": [CORE + "Group"], "displayName": "New", "members": []})
+        self.assertEqual(self.send(token, "GET", path)["members"], [])
+        self.assertNotIn("members", self.send(token, "GET", path, query={"excludedAttributes": "members"}))
+        self.assertEqual(self.send(token, "GET", "/Users", query={"count": 0})["Resources"], [])
+
+    def test_profile_and_membership_have_distinct_authority_at_every_http_boundary(self):
+        from urllib.parse import parse_qsl, urlsplit
+
+        from .identity_groups import active_group_matches
+        from .models import WorkspaceGroup
+        from .test_federated_flows import json_endpoints
+        from .test_oidc_adapter import OidcIssuer
+
+        issuer = OidcIssuer("https://org.example.com", "okta-client")
+        config = dict(provider("okta", issuer.issuer), provisioningMode="automatic",
+                      workspaceIds=[self.workspace.pk], targetWorkspaceId=self.workspace.pk)
+        self.enterContext(self.settings(SSO_PROVIDERS=[config]))
+        documents = {issuer.issuer + "/.well-known/openid-configuration": issuer.metadata,
+                     issuer.metadata["jwks_uri"]: issuer.jwks}
+        json_endpoints(self, documents)
+
+        def login():
+            guest = Client(enforce_csrf_checks=True)
+            response = self.post("/api/sso/okta/login", {"returnTo": "/workspaces"}, guest)
+            query = dict(parse_qsl(urlsplit(response.json()["authorizationUrl"]).query))
+            claims = issuer.id_claims(query["nonce"]) | {"scimId": "stable-id"}
+            documents[issuer.metadata["token_endpoint"]] = {
+                "token_type": "Bearer", "access_token": "fixture", "id_token": issuer.sign(claims),
+            }
+            documents[issuer.metadata["userinfo_endpoint"]] = {"sub": claims["sub"], "name": "Employee"}
+            reply = guest.get("/api/sso/okta/callback", {"code": "ok", "state": query["state"]})
+            self.assertEqual(reply["Location"], ORIGIN + "/workspaces")
+            return guest
+
+        original = login()
+        token = self.manage("okta", "rotate")["token"]
+        user = self.create(token, externalId="stable-id")
+        user_path = "/Users/" + user["id"]
+        group = self.group(token, [user])
+        group_path = "/Groups/" + group["id"]
+        self.assertEqual(self.manage("okta")["unmatchedCount"], 1)
+        self.manage("okta", "enable", code=409)
+        guest = login()
+        self.assertEqual(self.manage("okta")["linkedCount"], 1)
+        self.manage("okta", "enable")
+        target = WorkspaceGroup.objects.create(workspace=self.workspace, createdBy=self.user, name="Class")
+        rules_path = f"/api/workspaces/{self.workspace.pk}/identity-groups"
+        rule = {"providerId": "okta", "groupId": target.pk, "directoryGroupId": group["id"], "exclusiveSet": ""}
+        saved = self.browser.put(rules_path, {"revision": self.browser.get(rules_path).json()["revision"],
+                                 "rules": [rule]}, content_type="application/json",
+                                 HTTP_X_CSRFTOKEN=self.browser.get("/api/csrf").json()["csrfToken"])
+        self.assertEqual(saved.status_code, 200, saved.content)
+        self.assertEqual(active_group_matches(self.workspace.pk).get().rule.target_id, target.pk)
+        admitted = timezone.now()
+        empty = {"schemas": [CORE + "Group"], "displayName": "Class", "members": []}
+        self.send(token, "PUT", group_path, empty)
+        self.assertFalse(active_group_matches(self.workspace.pk).exists())
+        self.assertEqual(guest.get("/api/me").status_code, 200)
+        self.send(token, "PUT", group_path, dict(empty, members=[{"value": user["id"]}]))
+        self.assertTrue(active_group_matches(self.workspace.pk).exists())
+        self.assertFalse(active_group_matches(self.workspace.pk, issued_at=admitted).exists())
+        self.send(token, "DELETE", user_path, status=204)
+        for browser in (guest, original):
+            self.assertEqual(browser.get("/api/me").status_code, 401)
+        identity = ExternalIdentity.objects.get()
+        self.assertFalse(WorkspaceMembership.objects.filter(user=identity.user).exists())
+        other = self.create(token, name="alice", externalId="different-id")
+        self.assertIsNone(DirectoryUser.objects.get(pk=other["id"]).identity_id)
+        self.send(token, "POST", "/Users", {
+            "schemas": [CORE + "User"], "userName": "new-alice", "externalId": "stable-id",
+        }, status=400)
+        self.assertFalse(WorkspaceMembership.objects.filter(user=identity.user).exists())
+        self.assertIsNotNone(DirectoryUser.objects.get(pk=user["id"]).identity_id)
+        replacement = self.create(token, name="new-alice", externalId="stable-id")
+        self.assertNotEqual(user["id"], replacement["id"])
+        self.assertEqual(DirectoryUser.objects.get(pk=replacement["id"]).identity_id, identity.pk)
+        self.assertFalse(active_group_matches(self.workspace.pk).exists())
+        self.assertEqual(login().get("/api/me").status_code, 200)
+        self.assertEqual(ExternalIdentity.objects.count(), 1)
+        self.assertEqual(guest.get("/api/me").status_code, 401)
+        self.assertFalse(active_group_matches(self.workspace.pk).exists())

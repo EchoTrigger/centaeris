@@ -16,6 +16,13 @@ router = Router(tags=["installation"], by_alias=True)
 PUBLIC_PATHS = {"/health", "/api/csrf", "/api/install/status", "/api/install"}
 
 
+def _installation_error(request, status, code):
+    if request.path_info == "/api/scim/v2" or request.path_info.startswith("/api/scim/v2/"):
+        from .scim import unavailable
+        return unavailable(status)
+    return JsonResponse({"error": code}, status=status, headers={"Cache-Control": "no-store"})
+
+
 class InstallationMiddleware:
     def __init__(self, get_response):
         self.get_response = get_response
@@ -27,11 +34,9 @@ class InstallationMiddleware:
             try:
                 request.install_pending = installation_state().status == "pending"
                 if request.install_pending and request.path_info not in PUBLIC_PATHS:
-                    return JsonResponse({"error": "installation_required"}, status=403,
-                                        headers={"Cache-Control": "no-store"})
+                    return _installation_error(request, 403, "installation_required")
             except (DatabaseError, CommandError):
-                return JsonResponse({"error": "installation_unavailable"}, status=503,
-                                    headers={"Cache-Control": "no-store"})
+                return _installation_error(request, 503, "installation_unavailable")
         response = self.get_response(request)
         if request.path_info in PUBLIC_PATHS:
             add_never_cache_headers(response)

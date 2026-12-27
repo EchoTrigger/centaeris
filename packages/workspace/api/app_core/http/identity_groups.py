@@ -1,7 +1,9 @@
 """Workspace administration of sign-in rules and restricted library audiences."""
+from collections import defaultdict
 from hashlib import sha256
 import json
 from typing import Literal
+from uuid import UUID
 
 from django.db import transaction
 from django.db.models import Count
@@ -9,9 +11,11 @@ from ninja import Router, Status
 from pydantic import Field
 
 from app_core.identity import configured_sources, register_provider
+from app_core.identity_groups import refresh_directory_groups, revoke_rule_matches
 from app_core.identity_mapping import GroupConditions
 from app_core.models import (
-    IdentityAuditEvent, IdentityGroup, IdentityGroupRule, Source, SourceAudience, WorkspaceGroup,
+    DirectoryConnection, DirectoryGroup, IdentityAuditEvent, IdentityGroup, IdentityGroupRule,
+    IdentityProviderRegistration, Source, SourceAudience, WorkspaceGroup,
 )
 from app_core.workspace_access import WORKSPACE_ADMIN_ROLES, locked_workspace_membership_for, workspace_membership_for
 
@@ -25,33 +29,39 @@ RULES = "/workspaces/{workspace_id}/identity-groups"
 AUDIENCE = "/workspaces/{workspace_id}/sources/{source_id}/audience"
 
 
+class GroupOption(StrictSchema):
+    id: str
+    name: str
+
+
 class ProviderFields(StrictSchema):
     id: str
     display_name: str
     attributes: list[str]
-
-
-class GroupOption(StrictSchema):
-    id: str
-    name: str
+    directory_groups: list[GroupOption]
 
 
 class RuleTarget(GroupOption):
     manual_count: int
 
 
-class Rule(StrictSchema, GroupConditions):
+class RuleFields(StrictSchema):
     group_id: str = Field(min_length=1, max_length=64)
     provider_id: str = Field(min_length=1, max_length=64)
     exclusive_set: str = Field(max_length=64, pattern=r"^[^\x00-\x1f]*$")
 
-    def conditions_json(self):
-        return self.model_dump(include={"match", "conditions"})
+
+class AttributeRule(RuleFields, GroupConditions):
+    pass
+
+
+class DirectoryRule(RuleFields):
+    directory_group_id: str = Field(pattern=r"^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$")
 
 
 class RuleUpdate(StrictSchema):
     revision: str = Field(pattern=r"^[a-f0-9]{64}$")
-    rules: list[Rule] = Field(max_length=512)
+    rules: list[AttributeRule | DirectoryRule] = Field(max_length=512)
 
 
 class RuleEditor(RuleUpdate):
@@ -92,25 +102,32 @@ def _catalog(workspace_id):
                   .annotate(manualCount=Count("members")).order_by("pk").values("id", "name", "manualCount"))
     sources = {
         source.provider_id: source for source, _ in configured_sources()
-        if source.allowed_attributes and (source.workspace_ids is None or workspace_id in source.workspace_ids)
+        if source.workspace_ids is None or workspace_id in source.workspace_ids
     }
+    directories = defaultdict(list)
+    for provider_id, group_id, name in DirectoryGroup.objects.filter(
+        connection_id__in=sources, connection__managed=True, deleted_at__isnull=True,
+    ).order_by("display_name", "pk").values_list("connection_id", "pk", "display_name"):
+        directories[provider_id].append({"id": str(group_id), "name": name})
     rules = IdentityGroupRule.objects.filter(target__group__workspace_id=workspace_id).select_related("target")
     existing = {(rule.target_id, rule.provider_id): rule for rule in rules}
     config = {
         "providers": [
-            {"id": key, "displayName": source.display_name, "attributes": sorted(source.allowed_attributes)}
-            for key, source in sorted(sources.items())
+            {"id": key, "displayName": source.display_name, "attributes": sorted(source.allowed_attributes),
+             "directoryGroups": directories[key]}
+            for key, source in sorted(sources.items()) if source.allowed_attributes or directories[key]
         ],
         "groups": groups,
         "rules": [
             {"groupId": rule.target_id, "providerId": rule.provider_id,
-             "exclusiveSet": rule.target.exclusive_set, **rule.conditions}
+             "exclusiveSet": rule.target.exclusive_set,
+             **({"directoryGroupId": str(rule.directory_group_id)} if rule.directory_group_id else rule.conditions)}
             for _, rule in sorted(existing.items())
         ],
     }
     config["revision"] = _revision([config, [str(existing[k].pk) for k in sorted(existing)],
                                     {key: source.revision for key, source in sources.items()}])
-    return config, existing, sources
+    return config, existing, sources, {(pid, option["id"]) for pid, options in directories.items() for option in options}
 
 
 @router.get(RULES, auth=session_auth, response={200: RuleEditor} | COMMON_ERROR_RESPONSES)
@@ -120,7 +137,7 @@ def workspace_identity_groups(request, workspace_id: str):
     return _catalog(workspace_id)[0]
 
 
-def _diff(payload, current, groups, sources):
+def _diff(payload, current, groups, sources, directories):
     changes, conflicts, targets, desired = set(), set(), {}, {}
     for rule in payload.rules:
         gid = rule.group_id
@@ -132,11 +149,20 @@ def _diff(payload, current, groups, sources):
         exclusive = rule.exclusive_set.strip()
         if targets.setdefault(gid, exclusive) != exclusive:
             conflicts.add((gid, "exclusive_set"))
-        desired[key] = rule.conditions_json()
-        old = current.get(key)
-        if not old or old.conditions != desired[key] or old.target.exclusive_set != exclusive:
+        replacement = IdentityGroupRule(target_id=gid, provider_id=rule.provider_id)
+        if isinstance(rule, DirectoryRule):
+            replacement.directory_group_id = UUID(rule.directory_group_id)
+            replacement.conditions = {}
+            available = (rule.provider_id, rule.directory_group_id) in directories
+        else:
+            replacement.conditions = rule.model_dump(include={"match", "conditions"})
             source = sources.get(rule.provider_id)
-            if not source or not rule.attributes <= source.allowed_attributes:
+            available = source and rule.attributes <= source.allowed_attributes
+        desired[key] = replacement
+        old = current.get(key)
+        if (not old or old.conditions != replacement.conditions or old.target.exclusive_set != exclusive
+                or old.directory_group_id != replacement.directory_group_id):
+            if not available:
                 conflicts.add((gid, "attribute_unavailable"))
             changes.add(key)
     changes.update(current.keys() - desired.keys())
@@ -151,15 +177,24 @@ def _diff(payload, current, groups, sources):
 
 
 def _edit(request, workspace_id, payload, *, save):
-    if not _admin(request, workspace_id, lock=save):
+    if not _admin(request, workspace_id):
         return Status(404, {"error": "workspace_not_found"})
-    config, current, sources = _catalog(workspace_id)
+    if save:
+        # Lock providers before the workspace, in the same order as login and directory updates.
+        provider_ids = set(IdentityGroupRule.objects.filter(
+            target__group__workspace_id=workspace_id,
+        ).values_list("provider_id", flat=True))
+        provider_ids.update(rule.provider_id for rule in payload.rules)
+        list(IdentityProviderRegistration.objects.select_for_update().filter(pk__in=provider_ids).order_by("pk"))
+        if not _admin(request, workspace_id, lock=True):
+            return Status(404, {"error": "workspace_not_found"})
+    config, current, sources, directories = _catalog(workspace_id)
     if payload.revision != config["revision"]:
         return Status(409, {"error": "identity_groups_changed"})
     groups = {g["id"]: g["manualCount"] for g in config["groups"]}
     if any(rule.group_id not in groups for rule in payload.rules):
         return Status(400, {"error": "identity_groups_invalid"})
-    preview, changes, desired, targets, removed = _diff(payload, current, groups, sources)
+    preview, changes, desired, targets, removed = _diff(payload, current, groups, sources, directories)
     if not save:
         return preview
     if preview["conflicts"]:
@@ -168,15 +203,20 @@ def _edit(request, workspace_id, payload, *, save):
         return config
     for key in sorted({pid for gid, pid in changes if (gid, pid) in desired}):
         register_provider(sources[key])
-    IdentityGroupRule.objects.filter(pk__in=[current[k].pk for k in changes if k in current]).delete()
+    replaced = [current[k].pk for k in changes if k in current]
+    revoke_rule_matches(replaced, request.user.pk)
+    IdentityGroupRule.objects.filter(pk__in=replaced).delete()
     IdentityGroup.objects.filter(pk__in=removed).delete()
     for gid in preview["affectedGroupIds"]:
         if gid in targets:
             IdentityGroup.objects.update_or_create(group_id=gid, defaults={"exclusive_set": targets[gid]})
-    IdentityGroupRule.objects.bulk_create([
-        IdentityGroupRule(target_id=gid, provider_id=pid, conditions=desired[gid, pid])
-        for gid, pid in sorted(changes) if (gid, pid) in desired
-    ])
+    created = IdentityGroupRule.objects.bulk_create([desired[key] for key in sorted(changes) if key in desired])
+    directory_rules = defaultdict(set)
+    for rule in created:
+        if rule.directory_group_id:
+            directory_rules[rule.provider_id].add(rule.pk)
+    for connection in DirectoryConnection.objects.filter(pk__in=directory_rules):
+        refresh_directory_groups(connection, rule_ids=directory_rules[connection.pk], actor_id=request.user.pk)
     updated = _catalog(workspace_id)[0]
     IdentityAuditEvent.objects.bulk_create([
         IdentityAuditEvent(action="identity_group_rules_saved", outcome="success", actor_id=request.user.pk,
