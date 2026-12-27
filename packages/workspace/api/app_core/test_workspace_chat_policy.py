@@ -540,7 +540,7 @@ class WorkspaceChatSubmissionTests(PolicyFixture, TransactionTestCase):
         self.assertEqual(shared_source_ids_for_run(run), (item.pk,))
         self.assertEqual(run.session.assetLinks.count(), 1)
 
-    def test_issue_and_api_access_do_not_bypass_or_silently_expand_locked_sources(self):
+    def test_issue_keeps_its_own_context_and_credentials_cannot_inherit_locked_chat_sources(self):
         _, token = create_credential(self.admin, self.workspace.pk, self.a.pk, name="client")
         item = self.source(self.everyone)
         self.save(self.everyone, modelConfigRef=self.a.pk, allowSourceSwitch=False, sourceIds=[item.pk])
@@ -554,7 +554,11 @@ class WorkspaceChatSubmissionTests(PolicyFixture, TransactionTestCase):
             "operationId": "issue", "version": 1, "modelConfigRef": self.a.pk,
         }, content_type=JSON)
         self.assertEqual(result.status_code, 202, result.content)
-        self.assertEqual(shared_source_ids_for_run(AgentRun.objects.get()), (item.pk,))
+        run = AgentRun.objects.get()
+        self.assertEqual(shared_source_ids_for_run(run), ())
+        self.assertEqual(run.modelConfig_id, self.a.pk)
+        self.assertIn("Brief", run.prompt)
+        self.assertEqual(run.session.title, issue.title)
 
 
 class WorkspaceChatPolicyMigrationTests(TransactionTestCase):

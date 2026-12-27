@@ -8,11 +8,11 @@ from urllib.parse import urlencode
 from cryptography.fernet import Fernet
 from django.conf import settings
 from django.db import transaction
-from django.http import HttpResponseRedirect
 from django.utils import timezone
 from django.utils.crypto import salted_hmac
 from pydantic import TypeAdapter
 
+from .identity import audit_identity
 from .identity_contract import SsoRejected, VerifiedIdentity
 from .models import SamlExchange, SsoAuthorizationAttempt
 
@@ -38,7 +38,7 @@ def start_saml(provider, state, attempt):
     return url
 
 
-def accept_response(provider, state, response, *, browser=False):
+def accept_response(provider, state, response, *, browser=False) -> str:
     """Do not touch a cross-site browser session or confer any authority on this request."""
     from .saml_adapter import SamlAdapter
 
@@ -46,35 +46,37 @@ def accept_response(provider, state, response, *, browser=False):
         raise SsoRejected("sso_state_invalid")
     key = hashlib.sha256(state.encode()).hexdigest()
     source = provider.source
-    attempt = SsoAuthorizationAttempt.objects.filter(
+    attempts = SsoAuthorizationAttempt.objects.filter(
         pk=key, provider_id=provider.provider_id, provider_revision=source.revision,
-        provider_fingerprint=source.fingerprint, consumed_at__isnull=True, expires_at__gt=timezone.now(),
-    ).first()
-    exchange = SamlExchange.objects.filter(pk=key, encrypted_result=None, expires_at__gt=timezone.now()).first()
-    if not attempt or not exchange:
+        provider_fingerprint=source.fingerprint, consumed_at__isnull=True,
+    )
+    expires_at = attempts.values_list("expires_at", flat=True).first()
+    exchange = SamlExchange.objects.filter(pk=key, encrypted_result=None).first()
+    if not expires_at or not exchange:
         raise SsoRejected("sso_state_invalid")
+    deadline = min(expires_at, exchange.expires_at)
+    callback = f"{settings.WEB_ORIGIN}/api/sso/{provider.provider_id}/callback?" + urlencode({"state": state})
     try:
         principal = SamlAdapter(provider).verify_response(response, exchange.authn_request_id)
     except SsoRejected:
-        if not browser:
+        if not browser or deadline <= timezone.now():
             raise
         # Return to the initiating session for normal login, link and trial error handling.
-        return _redirect(provider, state, error="access_denied")
+        return callback + "&error=access_denied"
+    if deadline <= timezone.now():
+        if not browser:
+            raise SsoRejected("sso_state_invalid")
+        audit_identity("callback", provider=source, reason="sso_state_invalid")
+        return settings.WEB_ORIGIN + "/login?ssoError=sso_state_invalid"
     encrypted = _cipher(state).encrypt(_principal.dump_json(principal))
-    updated = SamlExchange.objects.filter(pk=key, encrypted_result=None, expires_at__gt=timezone.now()).update(
-        encrypted_result=encrypted, expires_at=min(attempt.expires_at, timezone.now() + timedelta(seconds=HANDOFF_SECONDS)),
+    now = timezone.now()
+    pending = attempts.filter(expires_at__gt=now).values("pk")
+    updated = SamlExchange.objects.filter(pk__in=pending, encrypted_result=None, expires_at__gt=now).update(
+        encrypted_result=encrypted, expires_at=min(deadline, now + timedelta(seconds=HANDOFF_SECONDS)),
     )
     if not updated:
         raise SsoRejected("sso_state_invalid")
-    return _redirect(provider, state)
-
-
-def _redirect(provider, state, **message):
-    query = urlencode({"state": state, **message})
-    result = HttpResponseRedirect(f"{settings.WEB_ORIGIN}/api/sso/{provider.provider_id}/callback?{query}", status=303)
-    result["Cache-Control"] = "no-store"
-    result["Referrer-Policy"] = "no-referrer"
-    return result
+    return callback
 
 
 @transaction.atomic

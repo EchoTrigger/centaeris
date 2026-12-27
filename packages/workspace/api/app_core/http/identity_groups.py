@@ -58,6 +58,9 @@ class AttributeRule(RuleFields, GroupConditions):
 class DirectoryRule(RuleFields):
     directory_group_id: str = Field(pattern=r"^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$")
 
+    def matching_key(self):
+        return self.directory_group_id
+
 
 class RuleUpdate(StrictSchema):
     revision: str = Field(pattern=r"^[a-f0-9]{64}$")
@@ -139,6 +142,7 @@ def workspace_identity_groups(request, workspace_id: str):
 
 def _diff(payload, current, groups, sources, directories):
     changes, conflicts, targets, desired = set(), set(), {}, {}
+    exclusive_rules = {}
     for rule in payload.rules:
         gid = rule.group_id
         key = gid, rule.provider_id
@@ -149,6 +153,11 @@ def _diff(payload, current, groups, sources, directories):
         exclusive = rule.exclusive_set.strip()
         if targets.setdefault(gid, exclusive) != exclusive:
             conflicts.add((gid, "exclusive_set"))
+        if exclusive:
+            signature = rule.provider_id, exclusive, rule.matching_key()
+            other = exclusive_rules.setdefault(signature, gid)
+            if other != gid:
+                conflicts.update(((gid, "exclusive_set"), (other, "exclusive_set")))
         replacement = IdentityGroupRule(target_id=gid, provider_id=rule.provider_id)
         if isinstance(rule, DirectoryRule):
             replacement.directory_group_id = UUID(rule.directory_group_id)

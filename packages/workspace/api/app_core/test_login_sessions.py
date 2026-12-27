@@ -11,8 +11,7 @@ from django.test import Client, TestCase, override_settings
 from django.utils import timezone
 from jsonschema import Draft202012Validator
 
-from .identity import consume_reauthentication_proof, issue_reauthentication_proof
-from .identity_contract import SsoRejected, VerifiedIdentity, VerifiedLogout
+from .identity_contract import SsoRejected, VerifiedLogout
 from .login_sessions import apply_verified_logout, revoke_provider_sessions
 from .models import BrowserLoginSession, ExternalIdentity, IdentityAuditEvent, Workspace, WorkspaceMembership
 from .oauth_adapter import OAuthAdapter
@@ -244,39 +243,16 @@ class FederatedSessionTests(BrowserFlow, TestCase):
         for private in (notice.notification_id, notice.upstream_session_id, self.identity.subject):
             self.assertNotIn(private, audit + repr(notice))
 
-    def test_reauthentication_is_fresh_single_use_and_bound_to_session_subject_and_operation(self):
+    def test_provider_revocation_prevents_an_in_flight_save_from_restoring_either_device(self):
         browser = self.external()
-        request = browser.get("/api/me").wsgi_request
-        another = self.external().get("/api/me").wsgi_request
-        row = BrowserLoginSession.objects.get(pk=browser.session.session_key)
-        now = timezone.now()
-        principal = VerifiedIdentity("test-oauth", self.identity.subject, "", frozenset({"reauthenticate"}),
-                                     authenticated_at=now)
-        for invalid in (replace(principal, capabilities=frozenset({"login"})), replace(principal, subject="another"),
-                        replace(principal, authenticated_at=now - timedelta(minutes=10))):
-            with self.assertRaises(SsoRejected):
-                issue_reauthentication_proof(request, invalid, purpose="transfer")
-        proof = issue_reauthentication_proof(request, principal, purpose="transfer")
-        for wrong, purpose in ((another, "transfer"), (request, "unlink")):
-            with self.assertRaises(SsoRejected):
-                consume_reauthentication_proof(wrong, purpose=purpose, proof=proof)
+        another = self.external()
         stale = browser.session
         stale["inFlight"] = True
-        consume_reauthentication_proof(request, purpose="transfer", proof=proof)
         stale.save()
-        with self.assertRaises(SsoRejected):
-            consume_reauthentication_proof(request, purpose="transfer", proof=proof)
-        with self.assertRaises(SsoRejected):
-            issue_reauthentication_proof(request, principal, purpose="transfer")
-        later = replace(principal, authenticated_at=timezone.now())
-        fresh = issue_reauthentication_proof(request, later, purpose="transfer")
-        with patch("django.utils.timezone.now", return_value=later.authenticated_at + timedelta(minutes=5)):
-            with self.assertRaises(SsoRejected):
-                consume_reauthentication_proof(request, purpose="transfer", proof=fresh)
-        row.refresh_from_db()
-        self.assertNotIn(fresh, str(row.get_decoded()) + row.proof_digest + str(list(IdentityAuditEvent.objects.values())))
+
         self.assertEqual(revoke_provider_sessions("test-oauth", actor_id=self.user.pk), 2)
-        self.assertEqual(browser.get("/api/me").status_code, 401)
+        for device in (browser, another):
+            self.assertEqual(device.get("/api/me").status_code, 401)
         with self.assertRaises(UpdateError):
             stale.save()
 

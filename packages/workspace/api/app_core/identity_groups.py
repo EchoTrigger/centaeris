@@ -106,7 +106,7 @@ def _replace_matches(matches, wanted, *, request_id, actor_id):
                 group_id=targets[rid], revoked_at=now,
             ))
         events.append(IdentityAuditEvent(
-            action="identity_group_revoked" if (vid, rid) in removed else "identity_group_granted",
+            action="identity_group_unmatched" if (vid, rid) in removed else "identity_group_matched",
             outcome="success", actor_id=actor_id, request_id=request_id,
             provider_id=verification.identity.provider_id, user_id=verification.membership.user_id,
             workspace_id=verification.membership.workspace_id, identity_id=verification.identity_id,

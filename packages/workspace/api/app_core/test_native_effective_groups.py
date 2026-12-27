@@ -5,6 +5,7 @@ from unittest.mock import patch
 
 from django.conf import settings
 from django.db import connection, transaction
+from django.db.migrations.exceptions import IrreversibleError
 from django.db.migrations.executor import MigrationExecutor
 from django.test import TransactionTestCase, override_settings
 from django.utils import timezone
@@ -112,6 +113,8 @@ class NativeEffectiveGroupTests(NativeGrantFixture):
         with patch.object(internal_model, "_seal_native_model_grant") as seal:
             self.assertEqual(self.grant(**self.child).status_code, 409)
             seal.assert_not_called()
+        self.verify("staff")
+        self.assert_dispatch(False)
         manual = WorkspaceGroup.objects.create(workspace=self.workspace, createdBy=self.user, name="project")
         self.policy.chat_groups.add(manual)
         manual.members.add(self.run.membership_ref)
@@ -331,3 +334,36 @@ class EffectiveGroupUpgradeTests(TransactionTestCase):
                 cursor.execute("SELECT workspace_id, membership_id, group_id FROM app_core_effective_group_membership")
                 self.assertEqual(cursor.fetchall(), [(workspace.pk, member.pk, manual.pk)])
             self.assertEqual(managed.members.get().pk, member.pk)
+
+            # A verified profile and an independent manual grant already exist before the cutoff table.
+            now = timezone.now()
+            original_pk, identity_pk = refs[0]
+            verification = records("IdentityGroupVerification").create(
+                membership_id=original_pk, identity_id=identity_pk, revision_id=revision.pk,
+                access_revision=provider.access_revision, started_at=now, verified_at=now,
+                expires_at=now + timedelta(hours=1), revoked_at=now - timedelta(seconds=1),
+            )
+            rule = records("IdentityGroupRule").create(
+                provider_id=provider.pk, target_id=managed.pk,
+                conditions={"match": "all", "conditions": [{"attribute": "role", "operator": "exists", "values": []}]},
+            )
+            records("IdentityGroupMatch").create(verification=verification, rule=rule)
+
+            def check_view(cutoff):
+                with db.cursor() as cursor:
+                    cursor.execute("SELECT membership_id, group_id, revoked_at FROM app_core_effective_group_membership")
+                    expected = [(member.pk, manual.pk, None), (original_pk, managed.pk, cutoff)]
+                    self.assertCountEqual(cursor.fetchall(), expected)
+
+            check_view(verification.revoked_at)
+            target = [("app_core", "0101_directory_group_access")]
+            apps = MigrationExecutor(db).migrate(target).apps
+            check_view(verification.revoked_at)
+            records("IdentityGroupRevocation").create(
+                provider_id=provider.pk, membership_id=original_pk, group_id=managed.pk, revoked_at=now,
+            )
+            MigrationExecutor(db).migrate(target)
+            check_view(now)
+            with self.assertRaises(IrreversibleError):
+                MigrationExecutor(db).migrate(current)
+            check_view(now)

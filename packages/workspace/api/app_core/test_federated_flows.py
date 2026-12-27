@@ -1,4 +1,5 @@
 """Exercise the public HTTP callbacks through real protocol adapters and account admission."""
+from datetime import datetime, timedelta
 import json
 from unittest.mock import patch
 from urllib.parse import parse_qs, parse_qsl, urlencode, urlsplit
@@ -12,15 +13,17 @@ from onelogin.saml2.xml_utils import OneLogin_Saml2_XML as XML
 
 from .identity_contract import SsoRejected
 from .identity import register_provider
+from .login_sessions import revoke_provider_sessions
 from .models import (
-    ExternalIdentity, IdentityApplication, IdentityGroup, IdentityGroupRule, Source, SourceAudience, SourceGrant, WorkspaceGroup,
-    WorkspaceMembership,
+    ExternalIdentity, IdentityApplication, IdentityGroup, IdentityGroupRule, IdentityGroupVerification,
+    SamlExchange, Source, SourceAudience, SourceGrant, SsoAuthorizationAttempt, WorkspaceGroup, WorkspaceMembership,
 )
 from .oauth_adapter import probe_provider
+from .saml_adapter import SamlAdapter
 from .sso_config import provider_for
 from .test_cas_adapter import cas_server
 from .test_oidc_adapter import OidcIssuer
-from .test_saml_adapter import BASE, ISSUER, ORIGIN, signed_logout, signed_response, signing_pair
+from .test_saml_adapter import BASE, ISSUER, NS, ORIGIN, instant, signed_logout, signed_response, signing_pair
 from .test_sso import BrowserFlow
 
 
@@ -29,10 +32,10 @@ CALLBACK = PATH + "/callback"
 LOGOUT = PATH + "/logout"
 
 
-def form(path, fields):
+def form(path, fields, **headers):
     # The IdP's POST does not carry the original browser's SameSite=Lax cookies.
     return Client(enforce_csrf_checks=True).post(
-        path, urlencode(fields, doseq=True), content_type="application/x-www-form-urlencoded", HTTP_ORIGIN=ISSUER,
+        path, urlencode(fields, doseq=True), content_type="application/x-www-form-urlencoded", HTTP_ORIGIN=ISSUER, **headers,
     )
 
 
@@ -181,7 +184,7 @@ class FederatedFlows(BrowserFlow, TestCase):
     def test_cas_three_service_ticket(self):
         self.cas_login("3.0")
 
-    def oidc_login(self, issuer, *, profile_origin=None):
+    def oidc_login(self, issuer, *, profile_origin=None, **claims):
         op = OidcIssuer(issuer)
         if profile_origin:
             op.metadata["userinfo_endpoint"] = profile_origin + "/oidc/userinfo"
@@ -197,10 +200,28 @@ class FederatedFlows(BrowserFlow, TestCase):
         self.assertEqual(query["redirect_uri"], BASE + "/callback")
         self.assertEqual(query["code_challenge_method"], "S256")
         documents[op.metadata["token_endpoint"]] = {
-            "token_type": "Bearer", "access_token": "test-only", "id_token": op.sign(op.id_claims(query["nonce"]) | {"groups": ["faculty", "science"]}),
+            "token_type": "Bearer", "access_token": "test-only",
+            "id_token": op.sign(op.id_claims(query["nonce"]) | {"groups": ["faculty", "science"]} | claims),
         }
         self.admitted(self.guest.get(CALLBACK, {"state": query["state"], "code": "ok"}), "subject", "Campus User")
         return op
+
+    def test_fresh_oidc_confirmation_starts_a_fixed_week_even_with_an_old_authentication(self):
+        started = timezone.now()
+        self.oidc_login("https://id.example.test", auth_time=int((started - timedelta(days=8)).timestamp()))
+        sessions = "/api/account/login-sessions"
+        row, = self.guest.get(sessions).json()["sessions"]
+        confirmed = datetime.fromisoformat(row["authenticatedAt"])
+        self.assertGreaterEqual(confirmed, started)
+        deadline = confirmed + timedelta(days=7)
+        self.assertEqual(IdentityGroupVerification.objects.get().expires_at, deadline)
+        with patch("django.utils.timezone.now", return_value=deadline - timedelta(seconds=1)):
+            current, = self.guest.get(sessions).json()["sessions"]
+            self.assertEqual(current["expiresAt"], deadline.isoformat())
+        with patch("django.utils.timezone.now", return_value=deadline):
+            expired = self.guest.get("/api/me")
+            self.assertEqual(expired.status_code, 401)
+            self.assertEqual(expired["X-Centaeris-Expired-Provider"], "campus")
 
     def test_single_tenant_oidc_with_explicit_graph_profile_origin(self):
         self.oidc_login("https://login.microsoftonline.com/00000000-0000-0000-0000-000000000001/v2.0",
@@ -262,7 +283,7 @@ class FederatedFlows(BrowserFlow, TestCase):
         self.assertEqual(result["Location"], ORIGIN + "/workspaces")
         self.assertEqual(self.guest.get("/api/me").json()["user"]["id"], str(self.user.pk))
 
-    def saml_request(self):
+    def saml_request(self, *, change=None):
         self.idp = signing_pair()
         cert, key = signing_pair()
         self.configure("saml", idpEntityId=ISSUER, ssoUrl=ISSUER + "/sso", sloUrl=ISSUER + "/slo",
@@ -270,7 +291,22 @@ class FederatedFlows(BrowserFlow, TestCase):
                        allowedAttributes=["org.groups"])
         query = self.begin()
         request = XML.to_etree(Utils.decode_base64_and_inflate(query["SAMLRequest"]))
-        return {"RelayState": query["RelayState"], "SAMLResponse": signed_response(self.idp, request.get("ID"))}
+        return {"RelayState": query["RelayState"],
+                "SAMLResponse": signed_response(self.idp, request.get("ID"), change=change)}
+
+    def test_fresh_saml_confirmation_respects_the_upstream_session_deadline(self):
+        deadline = instant(1200)
+
+        def reuse_session(assertion):
+            statement = assertion.find("saml:AuthnStatement", NS)
+            statement.set("AuthnInstant", instant(-8 * 86400))
+            statement.set("SessionNotOnOrAfter", deadline)
+
+        handoff = form(CALLBACK, self.saml_request(change=reuse_session))
+        self.admitted(self.guest.get(handoff["Location"]), "campus-42", "Campus User")
+        row, = self.guest.get("/api/account/login-sessions").json()["sessions"]
+        self.assertEqual(datetime.fromisoformat(row["expiresAt"]), datetime.fromisoformat(deadline))
+        self.assertEqual(IdentityGroupVerification.objects.get().expires_at, datetime.fromisoformat(deadline))
 
     def test_saml_metadata_and_post_are_bound_to_original_browser(self):
         fields = self.saml_request()
@@ -298,6 +334,20 @@ class FederatedFlows(BrowserFlow, TestCase):
         self.assertEqual(response["Location"].split("?")[0], ISSUER + "/slo")
         self.assert_signed_out()
 
+    def test_revocation_during_saml_verification_prevents_handoff(self):
+        fields = self.saml_request()
+        verify = SamlAdapter.verify_response
+
+        def revoke(adapter, response, request_id):
+            principal = verify(adapter, response, request_id)
+            revoke_provider_sessions("campus", actor_id=self.user.pk)
+            return principal
+
+        with patch.object(SamlAdapter, "verify_response", revoke):
+            self.contract(form(CALLBACK, fields, HTTP_ACCEPT="text/html"), "post", "callback", 400)
+        self.assertFalse(SamlExchange.objects.filter(encrypted_result__isnull=False).exists())
+        self.assert_signed_out()
+
     def test_saml_logout_before_first_redemption_blocks_account_creation(self):
         handoff = form(CALLBACK, self.saml_request())
         self.assertEqual(handoff.status_code, 303)
@@ -308,13 +358,31 @@ class FederatedFlows(BrowserFlow, TestCase):
 
     def test_failed_saml_navigation_returns_to_login_in_original_browser(self):
         data = self.saml_request() | {"SAMLResponse": "invalid"}
-        handoff = Client(enforce_csrf_checks=True).post(
-            CALLBACK, urlencode(data), content_type="application/x-www-form-urlencoded", HTTP_ACCEPT="text/html",
-        )
+        handoff = form(CALLBACK, data, HTTP_ACCEPT="text/html")
         self.assertEqual(handoff.status_code, 303)
         self.assertEqual(self.guest.get(handoff["Location"])["Location"],
                          ORIGIN + "/login?ssoError=sso_authorization_failed")
         self.assertFalse(ExternalIdentity.objects.exists())
+
+    def test_expired_saml_navigation_requires_a_matching_response_and_never_signs_in(self):
+        fields = self.saml_request()
+        expired = timezone.now() - timedelta(seconds=1)
+        SsoAuthorizationAttempt.objects.update(expires_at=expired)
+        SamlExchange.objects.update(expires_at=expired)
+        self.contract(form(CALLBACK, fields), "post", "callback", 400)
+        for changes in ({"RelayState": "unknown"}, {"SAMLResponse": "invalid"},
+                        {"SAMLResponse": signed_response(self.idp, "_other")}, {"extra": "field"}):
+            result = form(CALLBACK, fields | changes, HTTP_ACCEPT="text/html")
+            self.contract(result, "post", "callback", 400)
+            self.assertEqual(result.json(), {"error": "sso_authorization_failed"})
+        result = form(CALLBACK, fields, HTTP_SEC_FETCH_DEST="document")
+        self.contract(result, "post", "callback", 303)
+        self.assertEqual(result["Location"], ORIGIN + "/login?ssoError=sso_state_invalid")
+        self.assertIn("no-store", result["Cache-Control"])
+        self.assertEqual(result["Referrer-Policy"], "no-referrer")
+        self.assertFalse(SamlExchange.objects.filter(encrypted_result__isnull=False).exists())
+        self.assertFalse(ExternalIdentity.objects.exists())
+        self.assert_signed_out()
 
     def test_saml_rejects_ambiguous_form_and_invalid_or_unrelated_response(self):
         fields = self.saml_request()
