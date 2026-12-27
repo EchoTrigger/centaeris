@@ -50,6 +50,20 @@ class GroupManagementTests(ProvisioningFlow, TestCase):
         self.assertEqual(config["providers"], [{"id": "campus", "displayName": "Campus", "attributes": ["category"]}])
         return {"revision": config["revision"], "rules": [self.rule]}
 
+    def test_mutually_exclusive_groups_cannot_share_the_same_provider_condition(self):
+        other = WorkspaceGroup.objects.create(workspace=self.workspace, name="Staff", createdBy=self.user)
+        payload = self.initial()
+        payload["rules"].append({**self.rule, "match": "any", "groupId": other.pk})
+        preview = self.operation("post", self.path + "/preview", payload)
+        self.assertCountEqual(preview["conflicts"], [
+            {"groupId": group.pk, "reason": "exclusive_set"} for group in (self.group, other)
+        ])
+        self.operation("put", self.path, payload, 409)
+        self.assertFalse(IdentityGroup.objects.exists())
+        payload["rules"][1]["exclusiveSet"] = ""
+        self.assertEqual(self.operation("post", self.path + "/preview", payload)["conflicts"], [])
+        self.operation("put", self.path, payload)
+
     def test_preview_then_save_and_replace_revokes_old_result_without_affecting_an_unchanged_rule(self):
         payload = self.initial()
         preview = self.operation("post", self.path + "/preview", payload)
@@ -95,7 +109,10 @@ class GroupManagementTests(ProvisioningFlow, TestCase):
         data = self.initial()
         other = WorkspaceGroup.objects.create(workspace=self.workspace, createdBy=self.user, name="Other")
         data["revision"] = self.operation("get", self.path)["revision"]
-        data["rules"].append({**self.rule, "groupId": other.pk})
+        data["rules"].append({
+            **self.rule, "groupId": other.pk,
+            "conditions": [{"attribute": "category", "operator": "equals", "values": ["staff"]}],
+        })
         self.operation("put", self.path, data)
         self.toggle(self.version, False)
         disabled = self.operation("get", self.path)

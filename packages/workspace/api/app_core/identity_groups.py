@@ -92,10 +92,10 @@ def _verify_membership(membership, identity, provider, registration, principal, 
     if removed:
         verification.matches.filter(rule_id__in=removed).delete()
         for rule_id in removed:
-            _record_change(verification, rule_id, attempt, "identity_group_revoked")
+            _record_change(verification, rule_id, attempt, "identity_group_unmatched")
     if added:
         IdentityGroupMatch.objects.bulk_create(
             [IdentityGroupMatch(verification=verification, rule_id=rule_id) for rule_id in added]
         )
         for rule_id in added:
-            _record_change(verification, rule_id, attempt, "identity_group_granted")
+            _record_change(verification, rule_id, attempt, "identity_group_matched")

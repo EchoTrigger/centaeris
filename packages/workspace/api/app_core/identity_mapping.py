@@ -54,6 +54,12 @@ class GroupConditions(BaseModel):
     def attributes(self):
         return frozenset(item.attribute for item in self.conditions)
 
+    def matching_key(self):
+        tests = frozenset(
+            (item.attribute, item.operator, frozenset(item.values)) for item in self.conditions
+        )
+        return (self.match if len(tests) > 1 else None, tests)
+
     def matches(self, principal: VerifiedIdentity, allowed: frozenset[str]) -> bool:
         fields = self.attributes
         if not fields <= allowed or fields & principal.invalid_attributes:

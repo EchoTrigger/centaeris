@@ -159,7 +159,10 @@ A condition names an allowed `attribute`, an `operator` and a `values` list.
 Use one value for `equals` or array `contains`, up to 64 distinct values for
 `in`, and an empty list for `exists`. Use one rule per group and provider.
 Groups with manual members cannot become automatic groups. A group needs
-the same exclusive set across providers.
+the same exclusive set across providers. Preview and save reject identical
+conditions for different groups in the same set and provider. Audit events
+`identity_group_matched` and `identity_group_unmatched` record rule matches.
+Effective access also depends on other matches and membership status.
 
 Group list entries include `identityManaged`. Managed groups expose a read-only
 roster. Changing a rule clears its previous matches. The next successful

@@ -122,6 +122,7 @@ def workspace_identity_groups(request, workspace_id: str):
 
 def _diff(payload, current, groups, sources):
     changes, conflicts, targets, desired = set(), set(), {}, {}
+    exclusive_rules = {}
     for rule in payload.rules:
         gid = rule.group_id
         key = gid, rule.provider_id
@@ -132,6 +133,11 @@ def _diff(payload, current, groups, sources):
         exclusive = rule.exclusive_set.strip()
         if targets.setdefault(gid, exclusive) != exclusive:
             conflicts.add((gid, "exclusive_set"))
+        if exclusive:
+            signature = rule.provider_id, exclusive, rule.matching_key()
+            other = exclusive_rules.setdefault(signature, gid)
+            if other != gid:
+                conflicts.update(((gid, "exclusive_set"), (other, "exclusive_set")))
         desired[key] = rule.conditions_json()
         old = current.get(key)
         if not old or old.conditions != desired[key] or old.target.exclusive_set != exclusive:
