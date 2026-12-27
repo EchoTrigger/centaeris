@@ -437,7 +437,7 @@ Sessions are not entry points for ordinary Session work.
 | Read a Session | `GET /api/sessions/{sessionId}` | No Agent selector |
 | Update Session metadata | `PATCH /api/sessions/{sessionId}` | One or more of `title`, `isPinned`, `isUnread` |
 | Create a Session project | `POST /api/workspaces/{workspaceId}/session-projects` | `name` |
-| Submit a message | `POST /api/workspaces/{workspaceId}/sessions/{sessionId}/messages` | `operationId`, `modelConfigRef`; optional `text`, `thinkingMode`, `attachmentRefs`, `sourceIds`, `projectId`, `tailAction` |
+| Submit a message | `POST /api/workspaces/{workspaceId}/sessions/{sessionId}/messages` | `operationId` is required. Include `modelConfigRef` unless the server resolves a default at acceptance. Optional `text`, `thinkingMode`, `attachmentRefs`, `sourceIds`, `useDefaultSources`, `projectId`, `tailAction` |
 
 Workspace profile updates require a trimmed, non-empty `name` of at most 160
 characters. Omitting `avatarDataUrl` keeps the avatar; `null` removes it.
@@ -458,12 +458,17 @@ accepts `agentId`.
 
 Session metadata PATCH rejects an empty body, null values and unknown fields.
 
-Message submission requires an explicit `modelConfigRef` from the models
-available to that Workspace. The referenced model must be enabled and current.
-An omitted or null `thinkingMode` uses that selected model's configured effort;
-a nonempty explicit effort must be supported by that model. There is no Workspace model
-fallback or catalog-first selection. The browser's saved model preference is
-only a user selection aid.
+Send an enabled, current `modelConfigRef` that the caller can use for chat.
+Omit the reference and effort to inherit the [chat policy](#workspace-chat-policy)
+when a new turn is accepted, including queued turns. Without a policy, an
+interactive member can omit both fields if exactly one authorized provider
+model is available. Diagnostic models always require an explicit choice.
+A failed policy lookup never falls back to another model.
+An omitted or null `thinkingMode` uses the policy's
+effort for its selected model, then the model's configured effort.
+An explicit mode must match the model's supported modes. A locked policy
+rejects a different model or effort with `400 chat_policy_locked`. The
+server checks the policy again when accepting each turn.
 
 `sessionId=new` creates a Session while accepting its first message. A
 `projectId` is allowed only for this new-Session path. Existing Session messages
@@ -483,10 +488,28 @@ Native interactive message submission can select up to 16 distinct Workspace
 Sources with `sourceIds`. Use an array in JSON or repeat the form field for each
 Source in a multipart upload. The accepting transaction verifies current read
 access and stores the selection for that Run. Subsequent messages select their
-own Sources. An empty or omitted selection preserves the default scope. The
-order of IDs does not affect operation replay. A different selection under the
-same operation ID conflicts. An unreadable, foreign or unready Source returns
-`404 source_not_found`. App-delegated submission cannot select shared Sources.
+own Sources. When members can switch Sources, an empty or omitted selection
+adds no shared Sources.
+
+To select the policy defaults, send `useDefaultSources: true` in JSON or
+`useDefaultSources=true` in the form. Omit `sourceIds` in that case.
+For adjustable defaults, the server excludes Sources that are no longer
+readable or ready. An explicit unreadable, foreign, or unready Source
+returns `404 source_not_found`.
+
+A fixed selection applies even when both fields are absent. Any explicit
+`sourceIds` array, including `[]`, returns `400 chat_policy_locked` under a
+lock. If omission selected fixed Sources, a retry with the same operation
+ID and an explicit empty list returns `409 operation_conflict`.
+Losing access to any fixed Source blocks submission with
+`400 chat_policy_unavailable`. Attachments remain available. App-delegated
+submissions cannot select shared Sources. For a nonempty fixed selection,
+delegated apps and API credentials receive `403 shared_source_scope_forbidden`.
+
+The receipt binds the request for defaults or the explicit set of IDs.
+Reordering IDs preserves the same identity. Changing the selection or the
+request for defaults under the same operation ID conflicts. Retrying after
+a policy change returns the original receipt if the caller still has access.
 
 ### Library upload limits
 
@@ -1516,6 +1539,149 @@ an owned active, unarchived interactive Session. The title is read from the
 currently visible Issue, not from an old snapshot. Web uses this origin to return
 to the Issue and expand the corresponding execution's results after refresh.
 
+## Workspace model access
+
+`GET /api/workspaces/{workspaceId}/models` lists models for resource
+administrators. The response includes the workspace's custom `groups` with
+`id` and `name`. Each model's `access` contains `chat`, `title` and
+`revision`. A member's chat picker only lists models they can use.
+Permission to configure a provider does not grant permission to use it.
+
+Each audience has two fields, `allMembers` and `groupIds`.
+
+| `allMembers` | `groupIds` | Who can use the model for this purpose |
+|---|---|---|
+| `true` | Empty | All current workspace members |
+| `false` | One or more distinct custom group IDs in this workspace | Current members of any listed group |
+| `false` | Empty | Nobody |
+
+An audience that combines `allMembers: true` with group IDs, repeats a group
+or refers to an unknown group returns `400 model_access_invalid`. Deleting
+the last selected group leaves an empty audience.
+
+Under `/api/workspaces/{workspaceId}`, `POST /models` and
+`POST /model-provider-templates/{templateId}/instantiate` accept an optional
+`access` with both audiences. If you omit `access`, both default to
+all members. To edit either audience, send both in `PATCH /models/{modelId}`
+with the current `access.revision`. Reload on `409 model_access_changed`.
+An access-only update keeps the model ID. Omitting `access` on an ordinary
+edit preserves the existing selection.
+
+Changing a model's provider, protocol or endpoint preserves its audiences.
+Each explicit selection must reference a current model ID. Use the updated
+ID from the response or refresh the list after a provider change. Accepted
+turns retain their original model ID and thinking mode. Before dispatch,
+the runtime checks that the model, credentials and permissions are still
+valid. Replaying a submission returns the original receipt if authorized.
+
+## Workspace chat policy
+
+The following paths start with `/api/workspaces/{workspaceId}`. All use the
+signed-in browser session. PUT and POST require a CSRF token.
+
+| Request | Result |
+| --- | --- |
+| `GET /chat-policy` | Current member's effective `modelConfigRef`, `allowModelSwitch`, `thinkingMode`, `sourceIds`, and `allowSourceSwitch` |
+| `GET /groups/{groupId}/chat-policy` | Saved `policy`, group `effective` settings, authorized `models` and `sources`, and `issues` |
+| `POST /groups/{groupId}/chat-policy/preview` | The same envelope for a draft, without saving it |
+| `PUT /groups/{groupId}/chat-policy` | The saved envelope with the next revision |
+
+The group endpoints require a workspace owner or administrator. Preview
+accepts an optional `membershipId` for an active member of that group.
+The `models` and `sources` lists in a member preview include only the
+effective model and shared Sources. The group envelope also contains
+`inheritedModelConfigRef`. For custom groups this is the explicit workspace
+model ID if the group and any previewed member can use it. Otherwise it
+is null. Each issue has a `code` and the affected `groupIds`.
+
+| Issue code | Cause |
+| --- | --- |
+| `priority_invalid` | The all-members group has a nonzero priority. |
+| `model_unavailable`, `source_unavailable` | The group lacks access or the resource is unavailable. |
+| `model_required`, `thinking_mode_unsupported` | The lock or effort has no target, or the model does not support the effort. |
+| `model_conflict`, `thinking_mode_conflict`, `switch_conflict`, `sources_conflict` | Equal-priority groups disagree on a setting. |
+| `sources_required` | A Source lock lacks an explicit or inherited list. |
+| `lock_conflict`, `source_lock_conflict` | Multiple locks disagree on the model or Sources, or a group tries to override a workspace lock. |
+
+Send all seven fields in a draft or a replacement policy.
+
+| Field | Value |
+| --- | --- |
+| `revision` | Current revision, initially 0 |
+| `priority` | Integer from 0 through 2147483647. Use 0 for the all-members group. |
+| `modelConfigRef` | Current model ID authorized for chat for the whole group, or null |
+| `allowModelSwitch` | Boolean or null. False locks both the model and thinking mode. |
+| `thinkingMode` | One of the selected model's supported modes, or null |
+| `sourceIds` | Up to 16 distinct ready, readable shared Source IDs, or null. An empty array clears the inherited selection. |
+| `allowSourceSwitch` | Boolean or null. False locks the Source list independently of the model. |
+
+The all-members group supplies workspace defaults. Each null field in a
+custom group inherits independently. Higher priority wins for each field.
+A group's Source list replaces the workspace list. A policy can select the
+only available model if no model is specified. Setting a model lock or effort
+requires an explicit group model or an explicit workspace model to inherit.
+A single available model cannot satisfy that requirement.
+
+A Source lock needs an explicit list in the group or its workspace.
+The list can include several Sources. Use `[]` to prevent selection of any
+shared Sources. A lock takes precedence over adjustable defaults. A group
+cannot lift a workspace lock. Issue executions and API credentials keep
+their explicit model requirements and must also respect both locks.
+
+A stale write or preview returns `409 chat_policy_changed`. Invalid targets,
+incompatible locks, and equal-priority disagreements for overlapping groups
+return issues on preview. Saving them returns `409 chat_policy_invalid` and
+keeps the previous revision. If several groups have unavailable models, you
+can clear one invalid binding at a time, including its effort and model lock.
+Keep the group's priority and Source settings unchanged. The only issues that
+may remain after this repair are `model_unavailable` on other saved bindings.
+Members with a broken lock cannot send until you repair their remaining
+bindings. Policy edits never change model audiences or Source grants.
+
+A saved target follows new revisions of the same model family. Removing
+and recreating a model under the same name creates a different family.
+An unavailable target never selects another model automatically. Conflicts
+that arise after publication block submission with `400 chat_policy_unavailable`.
+Members who may switch models can still explicitly select an authorized
+alternative when their configured model is unavailable. The member endpoint
+returns `409 chat_policy_unavailable` when it cannot resolve the policy.
+
+## Personal chat preferences
+
+Use `GET` or `PATCH /api/workspaces/{workspaceId}/chat-preferences` with
+the current member's session. A read returns `revision` zero until the
+first write. A write requires CSRF protection, the last `revision`, and
+at least one of the following changes.
+
+- Send `modelConfigRef` and `thinkingMode` together. A specific effort
+  requires an explicit, authorized model. A saved model choice follows
+  revisions of the same model family. A member may explicitly select an
+  available diagnostic model. Automatic selection and administrator defaults
+  require a model with a provider.
+- Send `sourceIds` with up to 16 distinct, readable, ready Sources.
+  An explicit `[]` clears optional Sources across devices.
+
+Omitted fields retain their previous values. Null restores inheritance
+for the corresponding fields. A lock hides the affected personal choice
+and preserves it until switching becomes available again. Sending a locked
+field or an invalid selection returns `409 chat_preferences_invalid`.
+A stale revision returns `409 chat_preferences_changed`. Reload before
+saving again. A conflicting policy or an unavailable fixed target returns
+`409 chat_policy_unavailable`.
+
+Both operations return `revision`, `modelConfigRef`, `thinkingMode`,
+`sourceIds`, and `effective` with the same shape as the
+[member policy](#workspace-chat-policy). Use `effective` to populate the
+composer. `unavailableSourceCount` counts inaccessible selections without
+disclosing their IDs. `modelUnavailable` is true when a target needs
+replacement. An authorized manual choice can replace an unavailable
+adjustable default. Submission still checks the current policy and access.
+
+The composer displays `effective` values. It submits only the member's explicit
+model and effort choices. When `sourceIds` is null it sends `useDefaultSources: true`.
+Queued turns preserve these choices, including inheritance, until dispatch.
+Replaying an accepted operation returns its existing receipt.
+
 ## Workspace model defaults
 
 `GET /api/workspaces/{workspaceId}/model-defaults` returns
@@ -1548,19 +1714,23 @@ owner or administrator session. Writes and connection tests also require CSRF.
 - `GET /material-ranking` returns `bm25Enabled` and `ranking`. The initial
   selection has `enabled: false` and `revision: 0`. A saved selection includes
   the route, the linked credential reference or `hasApiKey`, and its revision.
-  The API never returns key material.
-- `PUT /material-ranking` accepts the current `revision` and `enabled`. To enable
-  reranking, include `providerId`, `model`, and either `credentialProviderId` or
+  The response excludes key material.
+- `PUT /material-ranking` takes the current `revision` and `enabled`. The
+  setting applies to the entire workspace. To enable reranking, include
+  `providerId`, `model`, and either `credentialProviderId` or
   `apiKey`. Omit both credentials to reuse the saved dedicated key for the same
   route. Disabling preserves the selection and credential. Reload after a
   `409 material_ranking_changed` response.
 - `POST /material-ranking/test` accepts an enabled configuration and returns
   `{ok: boolean}`. It scores a fixed sample without saving the configuration
-  or sending workspace material.
+  or sending workspace material. If a provider and model are already
+  configured, save a replacement route before testing it. A test against
+  a different unsaved route returns `400 decision_model_invalid`.
 
-When enabled, new BM25 searches can send the query and complete candidate
-segments, including heading and table-header context, to the selected
-provider in multiple batches. A failed batch leaves the BM25 order intact.
+When reranking is enabled, BM25 searches can send the query and complete
+candidate segments to the selected provider in multiple batches. Candidates
+include heading and table-header context from material the member can read.
+A failed batch leaves the BM25 order intact.
 
 The title worker runs `celery -A api.title_queue:app worker -Q session_titles`,
 using `MATERIAL_BROKER_URL` and its own queue. `SESSION_TITLE_TIMEOUT_SECONDS`

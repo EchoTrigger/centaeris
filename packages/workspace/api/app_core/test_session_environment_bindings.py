@@ -52,6 +52,50 @@ class SessionEnvironmentHttpTests(OperationFixture, TransactionTestCase):
                           first_run.authorization.signature), signed)
         self.assertEqual(self.environment(session_id), environment_id)
 
+    def test_explicit_model_switch_signs_each_turn_once_and_keeps_the_previous_binding(self):
+        from django.conf import settings
+        from .credentials import encrypt_credential_secret
+        from .models import ModelConfig, ModelProvider, ProviderCredential
+        from .runtime_contract import verify_agent_run_authorization_signature
+        from .testing import release_simulated_run
+
+        provider = ModelProvider.objects.create(
+            workspace=self.workspace, displayName="Models", api="openai-responses", apiBase="https://models.invalid/v1",
+        )
+        ProviderCredential.objects.create(
+            provider=provider, displayName="Models", encryptedSecret=encrypt_credential_secret("fixture"),
+            createdBy=self.user, updatedBy=self.user,
+        )
+        first, second = [ModelConfig.objects.create(provider=provider, modelName=name) for name in ("a", "b")]
+        session_id = self.create().json()["sessionId"]
+        url = self.create_url + f"/{session_id}/messages"
+        signed = []
+        for index, model in enumerate((first, second), start=1):
+            payload = {"operationId": f"submit-{index}", "modelConfigRef": model.pk}
+            response = self.post(url, **payload)
+            self.assertEqual(response.status_code, 202, response.content)
+            replay = self.post(url, **payload)
+            self.assertEqual(replay.status_code, 202, replay.content)
+            self.assertEqual(replay.json(), response.json())
+            self.assertEqual(self.schedule.call_count, index)
+            run = AgentRun.objects.get(pk=response.json()["agentRunId"], session_id=session_id)
+            grant = run.authorization
+            self.assertEqual(run.modelConfig_id, model.pk)
+            self.assertEqual(grant.payload["modelConfigRef"], model.pk)
+            verify_agent_run_authorization_signature(
+                grant.payload, settings.AGENT_RUN_AUTHORIZATION_SIGNING_KEY, grant.signature,
+            )
+            signed.append((run.pk, grant.digest, grant.signature))
+            if index == 1:
+                release_simulated_run(self, run)
+        self.assertNotEqual(signed[0][0], signed[1][0])
+        self.assertNotEqual(signed[0][1], signed[1][1])
+        self.assertNotEqual(signed[0][2], signed[1][2])
+        original = AgentRun.objects.get(pk=signed[0][0])
+        self.assertEqual(original.modelConfig_id, first.pk)
+        self.assertEqual((original.authorization.digest, original.authorization.signature), signed[0][1:])
+        self.assertEqual(AgentRun.objects.filter(session_id=session_id).count(), 2)
+
     def test_new_message_allocates_a_distinct_environment_and_reads_do_not_write(self):
         first = self.post()
         second = self.post(operationId="other-submit")

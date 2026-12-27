@@ -13,13 +13,15 @@ const load = subjectLoader({ extraOverrides: [
 const { default: ModelSettings } = await import(await load(fileURLToPath(new URL("../../src/routes/ModelSettings.jsx", import.meta.url))));
 const { default: PluginSettings } = await import(await load(fileURLToPath(new URL("../../src/routes/PluginSettings.jsx", import.meta.url))));
 const provider = { id: "local-provider", displayName: "Local provider", api: "openai-completions", apiBase: "https://example.test", credentialVersion: 2, scope: "workspace", writable: true };
+const allMembers = { allMembers: true, groupIds: [] };
+const access = { revision: 1, chat: allMembers, title: allMembers };
 const plugin = { name: "example", displayName: "Example", packageDigest: "digest", enabled: true, errors: [], capabilities: ["skills", "mcp"], hooks: [], scope: "workspace", writable: true, mcpServers: [{ id: "service", transport: { type: "streamableHttp" }, auth: { type: "bearer", credentialRef: "service-key" }, tools: [] }] };
 function modelEnvironment(catalog = provider, save = () => ({ provider: catalog })) {
   const requests = [];
   const env = environment({ workspace: { id: "one", role: "admin" }, request: async (url, options) => {
     requests.push([url, options]);
     if (url.endsWith("/model-providers")) return { providers: [catalog] };
-    if (url.endsWith("/models")) return { models: [] };
+    if (url.endsWith("/models")) return { groups: [], models: [] };
     if (url.endsWith("/model-provider-templates")) return { templates: [] };
     return save(url, options);
   } });
@@ -82,13 +84,13 @@ test("a key update from a stale provider form asks to refresh without retrying",
   subject.unmount();
 });
 test("saving a model uses the recommended effort instead of the first supported value", async () => {
-  const model = { id: "custom", providerId: provider.id, displayName: "Custom", modelName: "Custom", scope: "workspace",
+  const model = { access, id: "custom", providerId: provider.id, displayName: "Custom", modelName: "Custom", scope: "workspace",
     writable: true, thinkingMode: "low", thinkingModes: ["low", "high", "max"] };
   const requests = [];
   const env = environment({ workspace: { id: "one", role: "admin" }, request: async (url, options) => {
     if (url.endsWith("/model-providers")) return { providers: [provider] };
     if (url.endsWith("/model-provider-templates")) return { templates: [] };
-    if (url.endsWith("/models")) return { models: [model] };
+    if (url.endsWith("/models")) return { groups: [], models: [model] };
     if (url.endsWith("/models/custom") && options.method === "PATCH") {
       requests.push(JSON.parse(options.body));
       return { model: { ...model, ...requests[0] } };
@@ -103,18 +105,22 @@ test("saving a model uses the recommended effort instead of the first supported 
     && nodes(node, child => child.props.children === model.displayName).length > 0);
   edit.props.onClick();
   await subject.settle();
+  const name = nodes(subject.tree, node => node.type === "input" && node.props.placeholder === "interface.displayName")[0];
+  name.props.onChange({ target: { value: "Edited model" } });
+  await subject.settle();
   button(subject.tree, "modelSettings.save").props.onClick();
   await subject.settle();
   assert.deepEqual(requests.map(body => body.thinkingMode), ["high"]);
+  assert.equal(Object.hasOwn(requests[0], "access"), false);
   subject.unmount();
 });
 test("model probe shows upstream HTTP status on success and failure", async () => {
   const env = environment({ workspace: { id: "one", role: "admin" }, request: async (url) => {
     if (url.endsWith("/model-providers")) return { providers: [provider] };
     if (url.endsWith("/model-provider-templates")) return { templates: [] };
-    if (url.endsWith("/models")) return { models: [
-      { id: "one-model", displayName: "One model", providerId: provider.id, scope: "workspace", writable: true },
-      { id: "busy-model", displayName: "Busy model", providerId: provider.id, scope: "workspace", writable: true },
+    if (url.endsWith("/models")) return { groups: [], models: [
+      { access, id: "one-model", displayName: "One model", providerId: provider.id, scope: "workspace", writable: true },
+      { access, id: "busy-model", displayName: "Busy model", providerId: provider.id, scope: "workspace", writable: true },
     ] };
     if (url.endsWith("/one-model/test")) return { ok: true, httpStatus: 200, latencyMs: 22 };
     if (url.endsWith("/busy-model/test")) return { ok: false, httpStatus: 429, latencyMs: 19, errorKeyword: "provider_rate_limited" };

@@ -9,8 +9,9 @@ from uuid import uuid4
 from django.db import connection
 from django.test import SimpleTestCase, TestCase, override_settings
 
-from . import material_rerank, runtime_client, test_shared_material_retrieval as shared
-from .testing import leased_lifecycle_job_fixture
+from . import material_rerank, test_shared_material_retrieval as shared
+from .delegated_execution import current_execution_lease
+from .testing import leased_model_execution_fixture
 from .credentials import decrypt_credential_secret, encrypt_credential_secret
 from .material_rerank_config import material_rerank_config
 from .model_adapter import material_relevance as adapter
@@ -20,7 +21,7 @@ from .material_search_index import store_search_segments
 from .material_segments import build_search_segments
 from .models import (
     KnowledgeSegment, MaterialEvidenceReceipt, ModelConfig, ModelProvider, ProviderCredential,
-    SourceObject, Workspace, WorkspaceMaterialRanking,
+    SourceObject, Workspace, WorkspaceGroup, WorkspaceMaterialRanking, WorkspaceModelAccess,
 )
 
 
@@ -73,17 +74,27 @@ class MaterialRerankTests(TestCase):
         )
         self.binding = WorkspaceMaterialRanking.objects.create(
             workspace=fixture.workspace, enabled=True, providerId=GOAT,
-            model=MODEL, credentialProvider=self.provider,
+            model=MODEL, credentialProvider=self.provider, endpoint=BASE + "/systemone",
         )
         self.catalog = self.enterContext(patch.object(material_rerank, "request_model_catalog", return_value=CATALOG))
         self.reserve = self.enterContext(patch.object(material_rerank, "reserve_dispatch"))
-        self.lease = self.enterContext(patch.object(material_rerank, "has_execution_lease", return_value=True))
+        self.lease = self.enterContext(patch.object(
+            material_rerank, "current_execution_lease", return_value="fixture:material:owner",
+        ))
         self.secret = self.enterContext(patch.object(material_rerank, "decrypt_credential_secret", wraps=decrypt_credential_secret))
         self.score = self.enterContext(patch.object(material_rerank, "score_passages", side_effect=self.reverse))
 
     def reverse(self, *, endpoint, model, query, passages, authorize, started_at):
         self.assertEqual((endpoint, model, query), (BASE + "/systemone", MODEL, "ledger"))
-        self.assertEqual(authorize(), "test")
+        grant = authorize()
+        self.assertEqual(grant.token, "test")
+        self.assertEqual(grant.authority["agentRunId"], self.fixture.run.pk)
+        self.assertEqual(grant.authority["membershipId"], self.fixture.run.membership_ref)
+        self.assertEqual(grant.authority["authorizationDigest"], self.fixture.run.authorization.digest)
+        self.assertEqual(grant.authority["materialCallRef"], self.reserve.call_args.args[0])
+        self.assertTrue(grant.authority["leaseOwner"])
+        self.assertIsNone(grant.authority["subagentJobId"])
+        self.assertIsNone(grant.authority["subagentLeaseOwner"])
         return [i / len(passages) for i in range(len(passages))]
 
     def index(self, name, text, source=None):
@@ -264,6 +275,20 @@ class MaterialRerankTests(TestCase):
         self.reserve.assert_called_once()
         self.assertFalse(MaterialEvidenceReceipt.objects.exists())
 
+    def test_replacement_lease_after_preparation_cannot_inherit_the_batch(self):
+        self.split_batches()
+
+        async def replace(client, suffix, sealed, timeout):
+            self.assertEqual(suffix, "/prepare")
+            self.lease.return_value = "fixture:replacement:owner"
+            return await self.responses([])(client, suffix, sealed, timeout)
+
+        with patch.object(adapter, "_post", side_effect=replace) as post:
+            with self.assertRaisesRegex(KnowledgeError, "material_search_refresh_required"):
+                self.search()
+        post.assert_awaited_once()
+        self.assertFalse(MaterialEvidenceReceipt.objects.exists())
+
     def test_recent_unbound_and_other_provider_never_dispatch(self):
         self.index("one.txt", "ledger")
         self.index("two.txt", "ledger ledger")
@@ -281,6 +306,7 @@ class MaterialRerankTests(TestCase):
         for route in CATALOG["decisionModels"]:
             with self.subTest(route=route["providerId"]):
                 self.binding.providerId = route["providerId"]
+                self.binding.endpoint = route["endpoint"]
                 self.binding.model = route["model"]
                 self.binding.credentialProvider = None
                 self.binding.encryptedSecret = encrypt_credential_secret("isolated")
@@ -318,6 +344,24 @@ class MaterialRerankTests(TestCase):
         self.binding.save()
         self.assertEqual(len(self.search()["hits"]), 2)
         self.score.assert_called_once()
+
+    def test_workspace_ranking_still_requires_active_membership_and_chat_access(self):
+        fixture = self.fixture
+        group = WorkspaceGroup.objects.create(workspace=fixture.workspace, name="Team", createdBy=fixture.user)
+        self.assertTrue(material_rerank.enabled(fixture.run))
+        group.members.add(fixture.membership)
+        self.assertTrue(material_rerank.enabled(fixture.run))
+        group.members.remove(fixture.membership)
+        self.assertTrue(material_rerank.enabled(fixture.run))
+        policy = WorkspaceModelAccess.objects.get(workspace=fixture.workspace, family_id=fixture.model.familyId)
+        policy.chat_all_members = False
+        policy.save(update_fields=["chat_all_members"])
+        policy.chat_groups.add(group)
+        self.assertFalse(material_rerank.enabled(fixture.run))
+        group.members.add(fixture.membership)
+        self.assertTrue(material_rerank.enabled(fixture.run))
+        fixture.membership.delete()
+        self.assertFalse(material_rerank.enabled(fixture.run))
 
     def test_changed_ranking_during_reservation_blocks_secret_and_dispatch(self):
         self.index("one.txt", "ledger")
@@ -451,10 +495,8 @@ class MaterialRerankTests(TestCase):
 
     def install_live_lease(self):
         run = self.fixture.run
-        leased_lifecycle_job_fixture(self, run)
-        with connection.cursor() as cursor:
-            cursor.execute("CREATE TABLE runtime.runtime_events(event_id text PRIMARY KEY, event_type text NOT NULL)")
-        self.lease.side_effect = runtime_client.has_execution_lease
+        leased_model_execution_fixture(self, run)
+        self.lease.side_effect = current_execution_lease
 
     def cancel_run(self):
         with connection.cursor() as cursor:

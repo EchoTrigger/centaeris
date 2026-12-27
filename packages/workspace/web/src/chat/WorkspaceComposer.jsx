@@ -33,6 +33,9 @@ export const WorkspaceComposer = memo(function WorkspaceComposer({
   uploadingAttachment,
   onUploadAttachment,
   currentModel,
+  allowModelSwitch,
+  allowSourceSwitch,
+  resourcesReady,
   thinkingMode,
   onThinkingModeChange,
   modelGroups,
@@ -68,7 +71,7 @@ export const WorkspaceComposer = memo(function WorkspaceComposer({
           </div>
         ) : null}
         <div className="workspaceComposerAdd">
-          <ComposerAdd isHome={isHome} catalog={composerSources} ids={selectedSourceIds} onChange={onSourceIdsChange}
+          <ComposerAdd allowSourceSwitch={allowSourceSwitch} isHome={isHome} catalog={composerSources} ids={selectedSourceIds} onChange={onSourceIdsChange}
             disabled={sending} uploading={uploadingAttachment} fileInputRef={fileInputRef} />
           <input ref={fileInputRef} className="srOnly" type="file" multiple tabIndex={-1} aria-label={t("appRoute.selectOneOrMoreMaterials")} onChange={onUploadAttachment} />
         </div>
@@ -91,7 +94,7 @@ export const WorkspaceComposer = memo(function WorkspaceComposer({
         <div className="workspaceComposerSendActions">
           {hasContent || showStop ? (
             <button className="workspaceSendButton" type={showStop ? "button" : "submit"}
-              aria-label={actionLabel} title={actionLabel} aria-busy={controlBusy || pending}
+              aria-label={actionLabel} title={actionLabel} aria-busy={controlBusy || pending} disabled={!showStop && !resourcesReady}
               onClick={showStop ? onCancelActiveAgentRun : undefined}>
               {pending ? <LoaderCircle className="statusIcon" aria-hidden="true" /> : <>
                 <SendIcon className="composerSendIcon" aria-hidden="true" />
@@ -102,11 +105,11 @@ export const WorkspaceComposer = memo(function WorkspaceComposer({
         </div>
         {feedback}
       </div>
-      <div className="workspaceComposerFooter">
+      {allowModelSwitch && <div className="workspaceComposerFooter">
         <ModelPicker groups={modelGroups} model={currentModel} value={modelId} onChange={onModelIdChange}
           thinkingMode={thinkingMode} onThinkingModeChange={onThinkingModeChange}
           disabled={!modelGroups.length || sending} />
-      </div>
+      </div>}
     </form>
   );
 });

@@ -8,6 +8,7 @@ import WorkPrototypeRoute from '../../src/work/WorkPrototypeRoute';
 import SettingsRoute from '../../src/routes/SettingsRoute';
 import { rememberSentAttachmentRefs } from '../../src/shell/workspaceChatState';
 import type { TranscriptBlock } from '../../src/chat/transcriptContract';
+import { chatPreferencesFixture } from '../fixtures/chatPreferences.mjs';
 import '../../src/globals.css';
 
 // Actual route, sidebar, transcript and transport; only the HTTP server is synthetic.
@@ -52,6 +53,8 @@ const rows = Array.from({ length: 48 }, (_, index) => ({ id: `session-${index}`,
   projectId: index < 4 ? 'project' : null, currentEnvironmentId: null, executionMode: null, title: index === 5 ? `Conversation 5 ${"long title ".repeat(20)}`.trim() : `Conversation ${index}`,
   origin: 'user', status: 'active', deletedAt: null, isPinned: fixtureParams.has('favorites'), isUnread: false, hasActiveAgentRun: false,
   updatedAt: '2026-11-07T00:00:00Z', latestAttentionSequence: '0', readThroughSequence: '0', attentionRevision: '0', isManuallyUnread: false }));
+
+const preferences = chatPreferencesFixture();
 const requests: string[] = [], failures: string[] = [], mutations: string[] = [];
 const streams = new Map<string, ReadableStreamDefaultController<Uint8Array>>();
 const encoder = new TextEncoder();
@@ -129,6 +132,7 @@ window.fetch = async (input, options) => {
   if (url.pathname.endsWith('/issues/CW-12/executions')) return Response.json({ executions: [
     { id: 'execution', sessionId: 'session-6', title: 'Review notes', status: 'completed', createdAt: '2026-11-12T01:00:00Z' },
   ], total: 1 });
+  if (url.pathname.endsWith("/chat-preferences")) return Response.json(preferences(options));
   if (url.pathname === '/api/models') return Response.json({ models: chat ? [{
     id: 'preview-model', providerId: 'preview', modelName: 'preview', displayName: 'Preview model', thinkingModes: ['low', 'high'],
   }] : [] });

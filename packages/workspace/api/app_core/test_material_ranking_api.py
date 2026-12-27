@@ -7,7 +7,10 @@ from django.test import Client, TestCase, override_settings
 from api.ninja_api import api
 from .credentials import decrypt_credential_secret, encrypt_credential_secret
 from .material_contract import KnowledgeError
-from .models import ModelProvider, ProviderCredential, Workspace, WorkspaceMaterialRanking, WorkspaceMembership
+from .models import (
+    ModelAccessEvent, ModelProvider, ProviderCredential, Workspace, WorkspaceGroup,
+    WorkspaceMaterialRanking, WorkspaceMembership,
+)
 from .test_material_rerank import BASE, CATALOG, GOAT, MODEL
 
 
@@ -80,9 +83,83 @@ class MaterialRankingApiTests(TestCase):
         row.refresh_from_db()
         self.assertEqual(row.encryptedSecret, "")
 
+    def test_only_workspace_configuration_controls_ranking_and_route_changes(self):
+        group = WorkspaceGroup.objects.create(workspace=self.workspace, name="Editors", createdBy=self.user)
+        initial = self.client.get(self.path).json()
+        self.assertEqual(set(initial), {"bm25Enabled", "ranking"})
+        self.assertEqual(set(initial["ranking"]), {
+            "enabled", "revision", "providerId", "model", "displayName", "credentialProviderId", "hasApiKey",
+        })
+        saved = self.put(self.link).json()
+        self.assertEqual(saved, self.client.get(self.path).json())
+        self.assertEqual(saved["ranking"]["revision"], 1)
+        group.members.add(self.membership)
+        self.assertEqual(self.client.get(self.path).json(), saved)
+        deleted = self.client.delete(f"/api/workspaces/{self.workspace.pk}/groups/{group.pk}")
+        self.assertEqual(deleted.status_code, 200)
+        self.assertEqual(self.client.get(self.path).json(), saved)
+        self.assertFalse(ModelAccessEvent.objects.filter(resource_type="materialRanking").exists())
+
+        def score(**kwargs):
+            grant = kwargs["authorize"]()
+            self.assertEqual(grant.token, "test-key")
+            self.assertEqual(grant.authority["providerId"], self.key["providerId"])
+            return [0.8, 0.1]
+
+        self.score.side_effect = score
+        request = self.key | {"revision": 1}
+        rejected = self.probe(request)
+        self.assertEqual(rejected.status_code, 400)
+        self.assertEqual(rejected.json(), {"error": "decision_model_invalid"})
+        changed = self.put(request).json()["ranking"]
+        self.assertEqual(self.probe(request | {"revision": 2, "apiKey": None}).json(), {"ok": True})
+        self.assertTrue(changed["enabled"])
+        self.assertEqual(changed["revision"], 2)
+        self.assertEqual(changed, self.client.get(self.path).json()["ranking"])
+        self.assertFalse(ModelAccessEvent.objects.filter(resource_type="materialRanking").exists())
+
+    def test_catalog_endpoint_change_never_reuses_a_stored_key(self):
+        self.assertEqual(self.put(self.key).status_code, 200)
+        provider_id = self.key["providerId"]
+        destination = "https://changed.invalid/decision"
+        self.catalog.return_value = CATALOG | {"decisionModels": [
+            route | {"endpoint": destination} if route["providerId"] == provider_id else route
+            for route in CATALOG["decisionModels"]
+        ]}
+        self.assertFalse(self.client.get(self.path).json()["ranking"]["hasApiKey"])
+        self.score.side_effect = lambda **kwargs: kwargs["authorize"]()
+        previous = self.key | {"revision": 1, "apiKey": None}
+        for call in (self.probe, self.put):
+            rejected = call(previous)
+            self.assertEqual(rejected.status_code, 400)
+            self.assertEqual(rejected.json(), {"error": "decision_credential_required"})
+        response = self.put(previous | {"apiKey": "new-value"})
+        self.assertEqual(response.status_code, 200)
+        stored = WorkspaceMaterialRanking.objects.get()
+        self.assertEqual(stored.endpoint, destination)
+        self.assertEqual(decrypt_credential_secret(stored.encryptedSecret), "new-value")
+
+    def test_rejects_group_fields_and_has_no_permissions_route(self):
+        audience = {"allMembers": True, "groupIds": []}
+        rejected = self.client.patch(self.path, {"revision": 0, "audience": audience}, content_type="application/json")
+        self.assertEqual(rejected.status_code, 405)
+        for extra in ({"audience": audience}, {"audience": None}, {"groups": []},
+                      {"allMembers": True}, {"groupIds": []}):
+            for operation in (self.put, self.probe):
+                with self.subTest(extra=extra, operation=operation.__name__):
+                    self.assertEqual(operation(self.link | extra).status_code, 400)
+        self.assertFalse(WorkspaceMaterialRanking.objects.exists())
+        self.assertFalse(ModelAccessEvent.objects.exists())
+        self.catalog.assert_not_called()
+        self.score.assert_not_called()
+
     def test_native_probe_is_explicit_fixed_and_does_not_save(self):
         def score(**kwargs):
-            self.assertEqual(kwargs["authorize"](), "linked-secret")
+            grant = kwargs["authorize"]()
+            self.assertEqual(grant.token, "linked-secret")
+            self.assertEqual(grant.authority["membershipId"], self.membership.pk)
+            self.assertEqual(grant.authority["kind"], "probe")
+            self.assertIsNone(grant.authority["agentRunId"])
             self.assertEqual(kwargs["endpoint"], BASE + "/systemone")
             self.assertEqual(kwargs["query"], "Which fruit is yellow?")
             return [0.8, 0.1]
@@ -145,8 +222,15 @@ class MaterialRankingApiTests(TestCase):
         self.assertEqual(self.probe(self.link).status_code, 409)
 
     def test_openapi(self):
-        paths = api.get_openapi_schema()["paths"]
+        spec = api.get_openapi_schema()
+        paths = spec["paths"]
+        self.assertEqual(set(paths["/api/workspaces/{workspace_id}/material-ranking"]), {"get", "put"})
+        schemas = spec["components"]["schemas"]
+        self.assertEqual(set(schemas["RankingEnvelope"]["properties"]), {"bm25Enabled", "ranking"})
+        for name in ("Ranking", "RankingInput"):
+            self.assertFalse({"audience", "groups", "allMembers", "groupIds"} & schemas[name]["properties"].keys())
         for path, method in (("decision-models", "get"), ("material-ranking", "put"),
-                             ("material-ranking", "get"), ("material-ranking/test", "post")):
+                             ("material-ranking", "get"),
+                             ("material-ranking/test", "post")):
             operation = paths["/api/workspaces/{workspace_id}/" + path][method]
             self.assertTrue({"200", "400", "403", "404", "409", "503"} <= set(map(str, operation["responses"])))

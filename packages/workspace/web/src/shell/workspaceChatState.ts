@@ -39,9 +39,6 @@ export function writeChatLayout(userId: string, workspaceId: string, value: Chat
 }
 
 export const MAX_CHAT_SOURCE_IDS = 16;
-const emptySourceIds: readonly string[] = Object.freeze([]);
-const sourceChanges = new EventTarget();
-
 function parseSourceIds(value: unknown): readonly string[] | null {
   return Array.isArray(value) && value.length <= MAX_CHAT_SOURCE_IDS
     && value.every(id => typeof id === "string" && id.length > 0)
@@ -49,54 +46,14 @@ function parseSourceIds(value: unknown): readonly string[] | null {
     : null;
 }
 
-export function createChatSourceSelection(userId: string, workspaceId: string) {
+export function readLegacySourceIds(userId: string, workspaceId: string, scope: string) {
   const key = `centaeris:workspace-source-selection:v1:${JSON.stringify([userId, workspaceId])}`;
-  function readSelection() {
-    try { return parseSourceIds(JSON.parse(localStorage.getItem(key) || "null")); }
-    catch { return null; }
-  }
-  let snapshot = readSelection();
-
-  function writeSelection(ids: readonly string[]) {
-    try { localStorage.setItem(key, JSON.stringify(ids)); }
-    catch { /* Browser storage may be unavailable. */ }
-    sourceChanges.dispatchEvent(new CustomEvent(key, { detail: ids }));
-    snapshot = ids;
-  }
-
-  return {
-    getSnapshot: () => snapshot ?? emptySourceIds,
-    subscribe(listener: () => void) {
-      function update(ids: readonly string[] | null) {
-        if (ids === snapshot || (ids && snapshot && ids.length === snapshot.length
-          && ids.every((id, index) => id === snapshot?.[index]))) return;
-        snapshot = ids;
-        listener();
-      }
-      const change = (event: Event) => update((event as CustomEvent<readonly string[]>).detail);
-      const storageChange = (event: StorageEvent) => {
-        if (event.key === key || event.key === null) {
-          update(readSelection());
-        }
-      };
-      sourceChanges.addEventListener(key, change);
-      window.addEventListener("storage", storageChange);
-      update(readSelection() ?? snapshot);
-      return () => {
-        sourceChanges.removeEventListener(key, change);
-        window.removeEventListener("storage", storageChange);
-      };
-    },
-    setSourceIds(ids: readonly string[]) {
-      const next = parseSourceIds(ids);
-      if (next) writeSelection(next);
-    },
-    migrateLegacy(scope: string) {
-      if (snapshot !== null || readSelection() !== null) return;
-      const legacy = parseSourceIds(read(storageKey(userId, workspaceId, "sourceIds", scope)));
-      if (legacy) writeSelection(legacy);
-    },
-  };
+  try {
+    const stored = parseSourceIds(JSON.parse(localStorage.getItem(key) || "null"));
+    if (stored) return [...stored];
+  } catch { /* Local storage may be unavailable. */ }
+  const legacy = parseSourceIds(read(storageKey(userId, workspaceId, "sourceIds", scope)));
+  return legacy && [...legacy];
 }
 
 // Drafts are scoped to one browser tab, user, workspace and composer. No transcript is stored.
@@ -129,8 +86,9 @@ export type QueuedMessage = Readonly<{
   id: string;
   text: string;
   attachmentRefs: readonly string[];
-  sourceIds: readonly string[];
-  modelId: string;
+  // Null inherits at dispatch. An empty source list explicitly selects none.
+  sourceIds: readonly string[] | null;
+  modelId: string | null;
   thinkingMode: string;
   waitForRunId: string;
   state: "queued" | "paused" | "submitting" | "supplement";
@@ -144,11 +102,13 @@ function isQueuedMessage(value: unknown): value is QueuedMessage {
   const message = value as QueuedMessage;
   const { id, text, attachmentRefs, sourceIds, modelId, thinkingMode, waitForRunId, state, supplementRunId, retryAt, retries } = message;
   return typeof id === "string" && /^queued-[0-9a-f-]{36}$/.test(id)
-    && typeof text === "string" && Boolean(text.trim() || attachmentRefs?.length) && typeof modelId === "string" && Boolean(modelId)
+    && typeof text === "string" && Boolean(text.trim() || attachmentRefs?.length)
+    && (modelId === null ? thinkingMode === "" : typeof modelId === "string" && Boolean(modelId))
     && typeof thinkingMode === "string" && typeof waitForRunId === "string"
     && ["queued", "paused", "submitting", "supplement"].includes(state)
     && (state === "supplement" ? typeof supplementRunId === "string" && Boolean(supplementRunId) : supplementRunId === undefined)
-    && [attachmentRefs, sourceIds].every(ids => Array.isArray(ids) && ids.every(ref => typeof ref === "string" && Boolean(ref)))
+    && Array.isArray(attachmentRefs) && attachmentRefs.every(ref => typeof ref === "string" && Boolean(ref))
+    && (sourceIds === null || parseSourceIds(sourceIds) !== null)
     && (retryAt === undefined || Number.isSafeInteger(retryAt)) && (retries === undefined || Number.isSafeInteger(retries));
 }
 
