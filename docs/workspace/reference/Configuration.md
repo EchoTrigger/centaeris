@@ -135,8 +135,9 @@ New methods start disabled. Save the settings, test the sign-in and enable
 the method when ready. The test uses the saved settings and leaves the
 administrator's account, links and browser session unchanged.
 
-By default, enabled methods appear on the login page. Clear the visibility
-checkbox to offer a method only via its portal link, `/login/{providerId}`.
+Enabled methods appear on the login page by default. To offer a method
+only via `/login/{providerId}`, clear its visibility checkbox or set
+`showLoginButton` to `false` in its deployment configuration.
 The link starts sign-in directly. Cancellation or failure returns the user
 to the regular login page, where password sign-in remains available.
 

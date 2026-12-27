@@ -37,12 +37,14 @@ class OAuthOptions(OAuthEndpoints):
 class OAuthProvider(OAuthOptions):
     provider_id: str = Field(pattern=r"^[a-z][a-z0-9_-]{0,63}$")
     client_secret: SecretStr
+    show_login_button: bool = True
 
     @property
     def source(self):
         return IdentitySource(
             provider_id=self.provider_id, display_name=self.display_name, protocol="oauth2",
             owner="deployment", fingerprint=self.fingerprint, revision=self.revision,
+            show_login_button=self.show_login_button,
             session_lifetime_seconds=self.session_lifetime_seconds, logout_url=self.logout_url,
         )
 
@@ -53,6 +55,8 @@ class OAuthProvider(OAuthOptions):
                          self.scope, self.display_name_field, self.token_endpoint_auth_method]
         if self.session_lifetime_seconds is not None or self.logout_url is not None:
             configuration.extend((self.session_lifetime_seconds, self.logout_url))
+        if not self.show_login_button:
+            configuration.append(False)
         return hashlib.sha256(json.dumps(configuration, separators=(",", ":")).encode()).hexdigest()
 
 
