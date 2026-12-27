@@ -4,6 +4,7 @@ from django.contrib.auth import get_user_model
 from django.db import transaction
 from django.utils import timezone
 
+from .directory_identity import check_directory_approval
 from .identity import audit_identity, locked_actor, register_provider, require_installation
 from .identity_contract import SsoRejected, check_registration
 from .identity_provisioning import audit_application
@@ -46,6 +47,8 @@ def decide_application(request, application_id, decision):
     now = timezone.now()
     if source.provisioning_mode != "approval" or not application or application.expires_at <= now:
         raise SsoRejected("identity_application_unavailable", 409)
+    if decision == "approve":
+        check_directory_approval(application)
     application.status = "approved" if decision == "approve" else "rejected"
     application.decided_at = now
     application.display_name = application.login_name = application.subject_hint = ""
