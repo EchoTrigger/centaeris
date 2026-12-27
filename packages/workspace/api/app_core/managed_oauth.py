@@ -1,20 +1,18 @@
-"""Resolve database-managed OAuth settings against deployment-owned clients."""
+"""Resolve database-managed settings against deployment-owned clients."""
 
 import hashlib
 import json
 import re
-from typing import Annotated
-from urllib.parse import urlsplit
 
 from django.conf import settings
-from pydantic import Field, SecretStr
+from pydantic import Field, SecretStr, TypeAdapter
 
 from .identity_contract import IdentitySource, ProvisioningMode, SsoRejected
+from .managed_protocols import (
+    CasConfiguration, ManagedSource, OidcConfiguration, ReferenceName, SamlConfiguration,
+)
+from .protocol_config import CasEndpoints, OidcClient, SamlClient, WorkspaceId, endpoint
 from .sso_config import OAuthEndpoints, OAuthOptions, OAuthProvider, validate_providers
-
-
-ReferenceName = Annotated[str, Field(pattern=r"^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$")]
-WorkspaceId = Annotated[str, Field(min_length=1, max_length=64)]
 
 
 class NamedClient(OAuthEndpoints):
@@ -24,13 +22,7 @@ class NamedClient(OAuthEndpoints):
         return self.model_dump(by_alias=True, exclude={"client_secret"})
 
 
-def _check_endpoint(value):
-    parsed = urlsplit(value)
-    if (parsed.scheme != "https" or not parsed.hostname or not value.startswith("https://")
-            or parsed.username is not None or parsed.password is not None or parsed.port == 0
-            or any(c in value for c in ("?", "#", "\\"))
-            or any(ord(c) <= 32 or ord(c) == 127 for c in value)):
-        raise ValueError
+_clients = TypeAdapter(NamedClient | OidcClient | SamlClient | CasEndpoints)
 
 
 def parse_clients(value):
@@ -49,13 +41,15 @@ def parse_clients(value):
         for name, data in entries.items():
             if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}", name):
                 raise ValueError
-            client = NamedClient.model_validate(data)
-            if not client.client_id.strip() or not client.client_secret.get_secret_value().strip():
-                raise ValueError
-            for url in (client.authorize_url, client.token_url, client.userinfo_url):
-                _check_endpoint(url)
-            if client.logout_url is not None:
-                _check_endpoint(client.logout_url)
+            client = _clients.validate_python(data)
+            if isinstance(client, NamedClient):
+                if not client.client_id.strip() or not client.client_secret.get_secret_value().strip():
+                    raise ValueError
+                for url in (client.authorize_url, client.token_url, client.userinfo_url, client.logout_url):
+                    if url is not None:
+                        endpoint(url)
+                        if not url.startswith("https://"):
+                            raise ValueError
             clients[name] = client
         return clients
     except (ValueError, TypeError):
@@ -94,7 +88,7 @@ class ProviderConfiguration(OAuthOptions):
             raise SsoRejected("identity_provider_secret_unavailable")
         if not settings.WEB_ORIGIN.startswith("https://"):
             raise SsoRejected("identity_provider_configuration_invalid")
-        if any(getattr(self, key) != getattr(client, key) for key in OAuthEndpoints.model_fields):
+        if self.model_dump(by_alias=True, include=set(OAuthEndpoints.model_fields)) != client.endpoints():
             raise SsoRejected("identity_provider_endpoint_untrusted")
         if (not self.display_name.strip() or not self.subject_field.strip() or not self.display_name_field.strip()
                 or any("\x00" in value for value in (self.display_name, self.scope, self.subject_field,
@@ -119,16 +113,12 @@ class ProviderConfiguration(OAuthOptions):
         return ManagedOAuthProvider(**original.model_dump(by_alias=True), configuration=self)
 
 
-class ManagedOAuthProvider(OAuthProvider):
+class ManagedOAuthProvider(ManagedSource, OAuthProvider):
     configuration: ProviderConfiguration
 
-    @property
-    def source(self):
-        return self.configuration.source(self.provider_id)
 
-    @property
-    def revision(self):
-        return self.source.revision
+Configuration = ProviderConfiguration | OidcConfiguration | SamlConfiguration | CasConfiguration
+parse_configuration = TypeAdapter(Configuration).validate_python
 
 
 def saved_configurations(provider_id=None):
@@ -138,7 +128,7 @@ def saved_configurations(provider_id=None):
     if provider_id is not None:
         rows = rows.filter(provider_id=provider_id)
     for row in rows.order_by("provider_id"):
-        config = ProviderConfiguration.model_validate(row.configuration)
+        config = parse_configuration(row.configuration)
         source = config.source(row.provider_id)
         if row.revision_id != source.revision or row.provider.fingerprint != source.fingerprint:
             raise SsoRejected("identity_provider_namespace_conflict", 409)

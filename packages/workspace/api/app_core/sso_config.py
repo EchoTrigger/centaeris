@@ -8,6 +8,7 @@ from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator
 from pydantic.alias_generators import to_camel
 
 from .identity_contract import AttributePath, IdentitySource, SsoRejected
+from .protocol_config import PROVIDERS, SignInProvider
 
 
 class OAuthEndpoints(BaseModel):
@@ -69,14 +70,33 @@ class OAuthProvider(OAuthOptions):
         return hashlib.sha256(json.dumps(configuration, separators=(",", ":")).encode()).hexdigest()
 
 
+def _provider(value, allow_insecure_http):
+    if isinstance(value, (OAuthProvider, SignInProvider)):
+        return value
+    if not isinstance(value, dict):
+        raise ValueError
+    if "protocol" not in value:
+        return OAuthProvider.model_validate(value)
+    if value["protocol"] == "oauth2":
+        return OAuthProvider.model_validate({k: v for k, v in value.items() if k != "protocol"})
+    cls = PROVIDERS.get(value["protocol"])
+    if not cls:
+        raise ValueError
+    return cls.model_validate(value, context={"loopback": allow_insecure_http})
+
+
 def validate_providers(values, *, allow_insecure_http=False):
     try:
         if not isinstance(values, (list, tuple)):
             raise ValueError
-        providers = tuple(OAuthProvider.model_validate(value) for value in values)
+        providers = tuple(_provider(value, allow_insecure_http) for value in values)
         if len({p.provider_id for p in providers}) != len(providers):
             raise ValueError
         for provider in providers:
+            if isinstance(provider, SignInProvider):
+                if provider.protocol == "cas" and not allow_insecure_http and not provider.server_url.startswith("https://"):
+                    raise ValueError
+                continue
             if (not provider.display_name.strip() or not provider.client_secret.get_secret_value()
                     or provider.token_endpoint_auth_method not in {"client_secret_basic", "client_secret_post"}
                     or "openid" in provider.scope.split()):

@@ -1,4 +1,4 @@
-"""Administration of the active OAuth revision and its deployment-bound client."""
+"""Administration of the active sign-in revision and its deployment-bound client."""
 
 from django.contrib.auth import get_user_model
 from django.db import transaction
@@ -8,7 +8,7 @@ from .identity import audit_identity, locked_actor, register_provider, require_i
 from .identity_contract import SsoRejected, check_registration
 from .identity_provisioning import audit_application
 from .login_sessions import digest
-from .managed_oauth import ProviderConfiguration
+from .managed_oauth import parse_configuration
 from .models import (
     IdentityApplication, IdentityProviderConfiguration, IdentityProviderRegistration, SsoAuthorizationAttempt, Workspace,
 )
@@ -61,7 +61,7 @@ def check_current(source):
     ).first()
     if not row:
         raise SsoRejected("identity_provider_changed", 409)
-    return ProviderConfiguration.model_validate(row.configuration)
+    return parse_configuration(row.configuration)
 
 
 def check_workspaces(configuration, *, lock=False):

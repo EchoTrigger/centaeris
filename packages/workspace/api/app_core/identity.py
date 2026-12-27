@@ -15,7 +15,7 @@ from .identity_contract import (
 from .identity_groups import reconcile_identity_groups
 from .identity_provisioning import application_key, provision_identity
 from .installation import installation_state
-from .login_sessions import audit_login, digest, establish_login, external_source
+from .login_sessions import audit_login, check_logout_window, digest, establish_login, external_source
 from .models import (
     BrowserLoginSession, ExternalIdentity, IdentityApplication, IdentityAuditEvent,
     IdentityProviderRegistration, IdentityProviderRevision, SsoAuthorizationAttempt, WorkspaceMembership,
@@ -166,6 +166,7 @@ def associate_identity(request, principal: VerifiedIdentity, attempt):
             or provider.fingerprint != attempt.provider_fingerprint or provider.revision != attempt.provider_revision):
         raise SsoRejected("sso_provider_changed", 403)
     check_registration(registration, provider)
+    check_logout_window(principal, attempt)
     # Disabling and restoring a source during the exchange must not revive its old callback.
     if not SsoAuthorizationAttempt.objects.filter(pk=attempt.pk, expires_at__gt=timezone.now()).exists():
         raise SsoRejected("sso_state_invalid")

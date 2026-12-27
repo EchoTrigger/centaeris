@@ -3,7 +3,7 @@ from pydantic import Field
 
 from app_core.identity import RevokedLogin, audit_identity, configured_sources, unlink_identity
 from app_core.identity_contract import SsoRejected, public_identity_label, subject_hint
-from app_core.sso import begin_authorization, complete_authorization
+from app_core.sso import begin_authorization
 from .schema import ErrorResponse, StrictSchema
 from .security import require_public_csrf, session_auth
 
@@ -112,20 +112,6 @@ def start_sso_link(request, provider_id: str, payload: LinkRequest):
             return_to=payload.return_to, current_password=payload.current_password)
     except SsoRejected as error:
         return Status(error.status, {"error": error.code})
-
-
-@router.get(
-    "/sso/{provider_id}/callback",
-    auth=None,
-    response={302: None} | INSTALLATION_ERRORS,
-    openapi_extra={
-        "responses": {302: {
-            "headers": {"Location": {"schema": {"type": "string", "format": "uri"}}},
-        }},
-    },
-)
-def sso_callback(request, provider_id: str):
-    return complete_authorization(request, provider_id)
 
 
 @router.post("/account/external-identities/{identity_id}/unlink", auth=session_auth, response={
