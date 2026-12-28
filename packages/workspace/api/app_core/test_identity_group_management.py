@@ -48,7 +48,9 @@ class GroupManagementTests(ProvisioningFlow, TestCase):
 
     def initial(self):
         config = self.operation("get", self.path)
-        self.assertEqual(config["providers"], [{"id": "campus", "displayName": "Campus", "attributes": ["category"]}])
+        self.assertEqual(config["providers"], [{
+            "id": "campus", "displayName": "Campus", "attributes": ["category"], "directoryGroups": [],
+        }])
         return {"revision": config["revision"], "rules": [self.rule]}
 
     def test_mutually_exclusive_groups_cannot_share_the_same_provider_condition(self):

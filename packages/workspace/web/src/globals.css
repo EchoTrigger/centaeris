@@ -1286,6 +1286,12 @@ button.activityOperationSummary:hover { color: var(--on-surface); }
 .providerForm :is(.providerShow, .providerWorkspaces label) { cursor: pointer; }
 .providerForm input[type=checkbox] { flex: none; margin: 0; accent-color: var(--on-surface); }
 .providerForm + .settingsEditRow { border-top: 1px solid var(--outline-variant); }
+.directorySettings { display: grid; gap: 8px; font-size: 14px; }
+.directorySettings p { margin: 0; }
+.directoryRow { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.directoryRow > label, .directoryRow > span:not(.developerCopy) { flex: 1 1 250px; min-width: 0; overflow-wrap: anywhere; }
+.directoryRow .developerCopy { max-width: 100%; }
+.directoryRow .developerCopy > button { flex: none; }
 @media (max-width: 640px) {
   .providerForm label:has(> span) { grid-template-columns: minmax(0, 1fr); }
   .providerActions { gap: 6px; }

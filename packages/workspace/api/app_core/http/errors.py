@@ -20,6 +20,7 @@ VALIDATION_ERROR_CODES = {
     "update_workspace_profile": "workspace_profile_invalid",
     "update_workspace_navigation": "workspace_navigation_invalid",
     "update_identity_provider": "identity_provider_request_invalid",
+    "update_directory": "identity_provider_request_invalid",
     "validate_identity_provider": "identity_provider_request_invalid",
     "test_identity_provider_connection": "identity_provider_request_invalid",
     "save_identity_provider": "identity_provider_request_invalid",

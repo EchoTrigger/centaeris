@@ -1,7 +1,9 @@
 """Exercise the same final SQL decisions for issued model grants and rerank calls."""
+from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 from unittest.mock import patch
 
+from django.conf import settings
 from django.db import connection, transaction
 from django.db.migrations.exceptions import IrreversibleError
 from django.db.migrations.executor import MigrationExecutor
@@ -12,14 +14,15 @@ from .credentials import encrypt_credential_secret
 from .http import internal_model
 from .identity import register_provider
 from .identity_contract import VerifiedIdentity
-from .identity_groups import reconcile_identity_groups
+from .identity_groups import reconcile_identity_groups, refresh_directory_groups
 from .identity_provisioning import subject_digest
 from .identity_sync import _disable
 from .agent_run_api_credentials import authority_is_current, create_credential
 from .migration_testing import isolated_migration_database
 from .model_access import run_model_allowed
 from .models import (
-    AgentRun, ExternalIdentity, IdentityGroup, IdentityGroupPause, IdentityGroupRule,
+    AgentRun, DirectoryConnection, DirectoryGroup, DirectoryUser, ExternalIdentity, IdentityGroup,
+    IdentityGroupPause, IdentityGroupRule, Installation,
     IdentityGroupVerification, IdentityProviderRegistration, IdentitySubjectState, SessionEvent, SsoAuthorizationAttempt,
     WorkspaceGroup, WorkspaceMaterialRanking, WorkspaceMembership, WorkspaceModelAccess,
 )
@@ -157,6 +160,96 @@ class NativeEffectiveGroupTests(NativeGrantFixture):
         independent.members.add(member)
         self.assert_dispatch(True)
         self.assertTrue(authority_is_current(credential))
+
+    def start_directory_access(self):
+        self.enterContext(self.settings(SSO_PROVIDERS=[*settings.SSO_PROVIDERS, {
+            "providerId": "directory", "displayName": "Directory", "protocol": "oidc",
+            "issuer": "https://directory.example.test", "clientId": "directory", "clientSecret": "fixture",
+        }]))
+        provider = provider_for("directory").source
+        register_provider(provider)
+        directory = DirectoryConnection.objects.create(provider_id=provider.provider_id, managed=True)
+        team = DirectoryGroup.objects.create(connection=directory, display_name="Faculty")
+        IdentityGroupRule.objects.create(
+            target=self.staff.identity_group, provider=directory.provider, directory_group=team, conditions={},
+        )
+        WorkspaceMembership.objects.filter(pk=self.run.membership_ref).update(role="admin")
+        person = self.verify_directory_subject(team, "first")
+        credential, _ = create_credential(self.user, self.workspace.pk, self.model.pk, name="Service")
+        self.assertTrue(authority_is_current(credential))
+        self.assert_dispatch(True)
+        return team, person, credential
+
+    @transaction.atomic
+    def verify_directory_subject(self, team, subject):
+        provider = provider_for(team.connection_id).source
+        registration = IdentityProviderRegistration.objects.select_for_update().get(pk=provider.provider_id)
+        identity = ExternalIdentity.objects.create(
+            user=self.user, provider_id=provider.provider_id, provider_fingerprint=provider.fingerprint, subject=subject,
+        )
+        person = DirectoryUser.objects.create(
+            identity=identity, linked_user_id=self.user.pk, connection=team.connection, user_name=subject,
+            external_id="object-" + subject, subject_digest=subject_digest(provider.provider_id, subject),
+        )
+        team.members.add(person)
+        principal = VerifiedIdentity(provider.provider_id, identity.subject, "", frozenset({"login"}),
+                                     directory_id=person.external_id)
+        reconcile_identity_groups(identity, provider, registration, principal, SsoAuthorizationAttempt(),
+                                  directory_user=person)
+        return person
+
+    def test_switching_directory_subjects_does_not_reauthorize_an_earlier_job_or_credential(self):
+        team, person, credential = self.start_directory_access()
+        # This member was invited independently. Only the directory grant should be revoked.
+        password = "fixture-only-unlink"
+        self.user.set_password(password)
+        self.user.save(update_fields=["password"])
+        Installation.objects.update_or_create(
+            pk=1, defaults={"status": "complete", "admin_id": self.user.pk, "workspace_id": self.workspace.pk},
+        )
+        self.client.force_login(self.user)
+        response = self.client.post(
+            f"/api/account/external-identities/{person.identity_id}/unlink",
+            {"currentPassword": password}, content_type="application/json",
+        )
+        self.assertEqual(response.status_code, 200, response.content)
+        self.assertTrue(WorkspaceMembership.objects.filter(pk=self.run.membership_ref, revoked_at__isnull=True).exists())
+        self.assert_dispatch(False)
+        self.verify_directory_subject(team, "second")
+        self.assert_dispatch(False)
+        self.assertFalse(authority_is_current(credential))
+        fresh, _ = create_credential(self.user, self.workspace.pk, self.model.pk, name="New service")
+        self.assertTrue(authority_is_current(fresh))
+        # The same group can independently be granted by another provider.
+        self.verify("staff")
+        self.assert_dispatch(True)
+        self.assertTrue(authority_is_current(credential))
+
+    def test_directory_revocation_reaches_dispatch_at_commit_and_rejoin_requires_fresh_authority(self):
+        team, person, credential = self.start_directory_access()
+        directory = team.connection
+
+        def dispatch_from_another_connection():
+            try:
+                self.assert_dispatch(True)
+            finally:
+                connection.close()
+
+        with transaction.atomic():
+            IdentityProviderRegistration.objects.select_for_update().get(pk=directory.pk)
+            team.members.remove(person)
+            refresh_directory_groups(directory, {person.pk})
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                pool.submit(dispatch_from_another_connection).result(timeout=20)
+        self.assert_dispatch(False)
+        self.assertFalse(authority_is_current(credential))
+        with transaction.atomic():
+            team.members.add(person)
+            refresh_directory_groups(directory, {person.pk})
+        self.assert_dispatch(False)
+        self.assertFalse(authority_is_current(credential))
+        fresh, _ = create_credential(self.user, self.workspace.pk, self.model.pk, name="New service")
+        self.assertTrue(authority_is_current(fresh))
 
     def test_relinking_a_restored_subject_cannot_reauthorize_a_queued_job(self):
         self.verify("staff")

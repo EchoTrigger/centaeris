@@ -11,13 +11,12 @@ from django.utils.crypto import constant_time_compare
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
 from pydantic.alias_generators import to_camel
 
-from .identity import require_installation
 from .identity_contract import SsoRejected, VerifiedIdentity, attribute_value, check_registration
 from .identity_groups import reconcile_identity_groups
 from .identity_provisioning import subject_digest
 from .login_sessions import absolute_deadline, digest
 from .models import (
-    BrowserLoginSession, ExternalIdentity, IdentityApplication, IdentityAuditEvent,
+    BrowserLoginSession, DirectoryConnection, ExternalIdentity, IdentityApplication, IdentityAuditEvent,
     IdentityGroupVerification, IdentityProviderRegistration, IdentitySubjectState, IdentitySyncReceipt,
     WorkspaceMembership,
 )
@@ -91,28 +90,34 @@ def _disable(identity, now):
     IdentityGroupVerification.objects.filter(identity=identity).update(expires_at=now, revoked_at=now)
 
 
-def _apply(source, registration, item, observation, now):
-    key, person, identity, state = item
-    changed = not state or state.enabled != person.enabled
+def apply_subject_status(registration, key, identity, state, *, enabled, observed_at, now):
+    """Apply an explicit status under the provider lock from either personnel writer."""
+    changed = not state or state.enabled != enabled
     if not state:
         state = IdentitySubjectState(provider=registration, subject_digest=key)
-    if changed and (not person.enabled or state.pk):
+    if changed and (not enabled or state.pk):
         state.changed_at = now
-    state.observed_at = observation.started_at
-    state.enabled = person.enabled
+    state.observed_at = observed_at
+    state.enabled = enabled
     state.save()
-    if not person.enabled:
+    if not enabled:
         IdentityApplication.objects.filter(provider=registration, subject_digest=key).delete()
         if identity:
             _disable(identity, now)
-    elif identity:
-        if changed:
-            WorkspaceMembership.all_objects.filter(
-                user_id=identity.user_id, provisioned_by=identity.pk, suspended_at__isnull=False,
-            ).update(suspended_at=None)
-        if person.attributes is not None:
-            principal = _profile(source, person, observation.started_at)
-            reconcile_identity_groups(identity, source, registration, principal, observation)
+    elif identity and changed:
+        WorkspaceMembership.all_objects.filter(
+            user_id=identity.user_id, provisioned_by=identity.pk, suspended_at__isnull=False,
+        ).update(suspended_at=None)
+    return changed
+
+
+def _apply(source, registration, item, observation, now):
+    key, person, identity, state = item
+    changed = apply_subject_status(registration, key, identity, state, enabled=person.enabled,
+                                   observed_at=observation.started_at, now=now)
+    if identity and person.attributes is not None:
+        principal = _profile(source, person, observation.started_at)
+        reconcile_identity_groups(identity, source, registration, principal, observation)
     if changed:
         IdentityAuditEvent.objects.create(
             action="identity_enabled" if person.enabled else "identity_disabled",
@@ -202,6 +207,8 @@ def reconcile_people(batch: PersonnelBatch, *, apply=False, confirmation=None):
 
 @transaction.atomic
 def _reconcile(batch, apply, confirmation):
+    from .identity import require_installation
+
     require_installation()
     registration = IdentityProviderRegistration.objects.select_for_update().filter(pk=batch.provider_id).first()
     source = provider_for(batch.provider_id).source
@@ -214,6 +221,13 @@ def _reconcile(batch, apply, confirmation):
         if not constant_time_compare(receipt.payload_digest, fingerprint):
             raise SsoRejected("identity_sync_conflict", 409)
         return {"requestId": str(receipt.pk), "status": "completed", "counts": receipt.counts}
+    if apply:
+        directory = DirectoryConnection.objects.filter(provider=registration).first()
+        if directory and directory.managed:
+            raise SsoRejected("identity_sync_directory_managed", 409)
+        if directory and directory.managed_at and batch.observed_at <= directory.managed_at:
+            # An uncommitted command must not outlive a change of personnel writer.
+            raise SsoRejected("identity_sync_expired", 409)
     now = timezone.now()
     if batch.observed_at > now:
         raise SsoRejected("identity_sync_time_invalid")

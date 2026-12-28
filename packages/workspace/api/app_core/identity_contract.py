@@ -84,6 +84,7 @@ class VerifiedIdentity:
     email_hint: str = field(default="", repr=False)
     login_name: str = field(default="", repr=False)
     invalid_attributes: frozenset[str] = field(default=frozenset(), repr=False)
+    directory_id: str | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True, slots=True)

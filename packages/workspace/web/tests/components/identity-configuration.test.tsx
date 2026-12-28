@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { cleanup, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import type { LoaderFunctionArgs } from "react-router";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
@@ -74,6 +74,7 @@ async function startAdding() {
   await user.click(await screen.findByRole("button", { name: "添加登录方式" }));
   const protocol = await screen.findByLabelText<HTMLSelectElement>("认证协议");
   expect(protocol.value).toBe("oidc");
+  expect(screen.queryByText("人员同步")).toBeNull();
   await user.type(screen.getByLabelText("登录方式名称"), "Portal");
   await user.type(screen.getByLabelText("来源标识"), "portal");
   await user.click(screen.getByLabelText("First"));
@@ -355,6 +356,241 @@ test.each([
   await screen.findByRole("alert");
   expect(screen.queryByLabelText("加入方式")).toBeNull();
   expect(post).not.toHaveBeenCalled();
+});
+
+const directoryPath = root + "/portal/directory";
+const directory = {
+  providerRevision: provider.revision, activationRevision: "a".repeat(64),
+  revision: "1".repeat(64), baseUrl: "https://workspace.example/api/scim/v2", managed: false, hasToken: false,
+  lastSyncAt: null, userCount: 0, groupCount: 0, linkedCount: 0, unmatchedCount: 0, conflictCount: 0,
+};
+const connected = { ...directory, activationRevision: "d".repeat(64), revision: "2".repeat(64), hasToken: true, userCount: 2,
+  linkedCount: 1, groupCount: 1, lastSyncAt: "2026-01-19T12:00:00Z" };
+
+async function openDirectory(data: unknown, protocol = "oidc", enabled = true) {
+  const user = userEvent.setup();
+  read.mockReturnValueOnce(Response.json({ providers: [{ ...provider, protocol, enabled }] }))
+    .mockReturnValueOnce(Response.json({ ...catalog, providers: [
+      { ...catalog.providers[0], owner: "deployment", configuration: null },
+    ] }))
+    .mockReturnValueOnce(Response.json(data));
+  render(<IdentityProviders redirect={redirect} />);
+  await user.click(await screen.findByRole("button", { name: "设置 Portal" }));
+  const summary = await screen.findByText("人员同步");
+  expect(read).not.toHaveBeenCalledWith(directoryPath);
+  await user.click(summary);
+  await waitFor(() => expect(read).toHaveBeenCalledWith(directoryPath));
+  return user;
+}
+
+test("directory credentials are scoped to the saved method and disappear on collapse", async () => {
+  const user = await openDirectory(directory);
+  const url = await screen.findByLabelText<HTMLInputElement>("SCIM 地址");
+  expect(url.value).toBe(directory.baseUrl);
+  expect(url.readOnly).toBe(true);
+  await user.click(button("复制地址"));
+  expect(await navigator.clipboard.readText()).toBe(directory.baseUrl);
+  expect((button("启用目录管理") as HTMLButtonElement).disabled).toBe(true);
+  const next = { ...directory, hasToken: true, revision: "2".repeat(64) };
+  post.mockReturnValueOnce(Response.json({ directory: next, token: "issued-once" }));
+  await user.click(button("生成令牌"));
+  expect(post).toHaveBeenCalledExactlyOnceWith(directoryPath, { action: "rotate", revision: directory.revision });
+  await user.click(await screen.findByRole("button", { name: "复制令牌" }));
+  expect(await navigator.clipboard.readText()).toBe("issued-once");
+  expect((button("启用目录管理") as HTMLButtonElement).disabled).toBe(true);
+  const summary = screen.getByText("人员同步");
+  await user.click(summary);
+  await waitFor(() => expect(screen.queryByDisplayValue("issued-once")).toBeNull());
+  read.mockReturnValueOnce(Response.json(next));
+  await user.click(summary);
+  await screen.findByRole("button", { name: "轮换令牌" });
+  expect(screen.queryByDisplayValue("issued-once")).toBeNull();
+  expect(post).toHaveBeenCalledTimes(1);
+});
+
+test("a sign-in method that changed before its settings loaded refreshes the list on cancel", async () => {
+  const user = userEvent.setup();
+  const latest = { ...provider, displayName: "Updated", revision: "c".repeat(64) };
+  read.mockReturnValueOnce(Response.json({ providers: [provider] }))
+    .mockReturnValueOnce(Response.json({ ...catalog, providers: [{ ...catalog.providers[0], revision: latest.revision }] }))
+    .mockReturnValueOnce(Response.json({ providers: [latest] }));
+  render(<IdentityProviders redirect={redirect} />);
+  await user.click(await screen.findByRole("button", { name: "设置 Portal" }));
+  expect((await screen.findByRole("alert")).textContent).toContain("登录方式已变更");
+  await user.click(button("取消"));
+  await screen.findByRole("button", { name: "设置 Updated" });
+  expect(post).not.toHaveBeenCalled();
+});
+
+test("opening the directory under a stale sign-in method cannot administer a new configuration", async () => {
+  const replaced = { ...connected, providerRevision: "c".repeat(64) };
+  const user = await openDirectory(replaced);
+  expect((await screen.findByRole("alert")).textContent).toBe("登录方式已变更，请重新加载。");
+  expect(screen.queryByLabelText("SCIM 地址")).toBeNull();
+  expect(screen.queryByRole("button", { name: "启用目录管理" })).toBeNull();
+  expect(screen.queryByRole("button", { name: "轮换令牌" })).toBeNull();
+  expect(screen.queryByRole("button", { name: "重新读取" })).toBeNull();
+  const latest = { ...provider, displayName: "Updated", protocol: "oidc", enabled: true, revision: replaced.providerRevision };
+  read.mockReturnValueOnce(Response.json({ providers: [latest] }))
+    .mockReturnValueOnce(Response.json({ ...catalog, providers: [
+      { id: latest.id, revision: latest.revision, owner: "deployment", configuration: null },
+    ] }))
+    .mockReturnValueOnce(Response.json(replaced));
+  await user.click(button("取消"));
+  await user.click(await screen.findByRole("button", { name: "设置 Updated" }));
+  await user.click(await screen.findByText("人员同步"));
+  expect((await screen.findByRole<HTMLButtonElement>("button", { name: "启用目录管理" })).disabled).toBe(false);
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(post).not.toHaveBeenCalled();
+});
+
+test("an update for another provider revision never displays the returned token", async () => {
+  const user = await openDirectory(directory);
+  post.mockReturnValueOnce(Response.json({
+    directory: { ...connected, providerRevision: "e".repeat(64) }, token: "unexpected-secret",
+  }));
+  await user.click(await screen.findByRole("button", { name: "生成令牌" }));
+  expect((await screen.findByRole("alert")).textContent).toBe("登录方式已变更，请重新加载。");
+  expect(screen.queryByDisplayValue("unexpected-secret")).toBeNull();
+  expect(screen.queryByRole("button", { name: "复制令牌" })).toBeNull();
+  expect(screen.queryByRole("button", { name: "重新读取" })).toBeNull();
+  expect(screen.queryByRole("button", { name: "生成令牌" })).toBeNull();
+  expect(post).toHaveBeenCalledExactlyOnceWith(directoryPath, { action: "rotate", revision: directory.revision });
+});
+
+test.each([
+  { providerRevision: "B".repeat(64) },
+  { activationRevision: "A".repeat(64) },
+  { activationRevision: undefined },
+])("invalid directory revisions prevent editing %o", async invalid => {
+  await openDirectory({ ...connected, ...invalid });
+  expect((await screen.findByRole("alert")).textContent).toContain("无法读取人员同步设置");
+  expect(screen.queryByRole("button", { name: "启用目录管理" })).toBeNull();
+  expect(post).not.toHaveBeenCalled();
+});
+
+test("a directory conflict alone blocks activation even when all accounts are linked", async () => {
+  const user = await openDirectory({ ...connected, linkedCount: connected.userCount, unmatchedCount: 0, conflictCount: 1 });
+  await screen.findByText("未关联 0 · 冲突 1");
+  const enable = button("启用目录管理") as HTMLButtonElement;
+  expect(enable.disabled).toBe(true);
+  await user.click(enable);
+  expect(post).not.toHaveBeenCalled();
+});
+
+test("a previously linked directory gates activation and asks before stopping management", async () => {
+  const user = await openDirectory({ ...connected, activationRevision: "f".repeat(64), unmatchedCount: 1, conflictCount: 1 }, "saml");
+  await screen.findByText("未关联 1 · 冲突 1");
+  expect((button("启用目录管理") as HTMLButtonElement).disabled).toBe(true);
+  read.mockReturnValueOnce(Response.json(connected));
+  await user.click(button("重新读取"));
+  const managed = { ...connected, managed: true, revision: "3".repeat(64) };
+  post.mockReturnValueOnce(Response.json({ directory: managed, token: null }));
+  await user.click(await screen.findByRole("button", { name: "启用目录管理" }));
+  expect(post).toHaveBeenCalledExactlyOnceWith(directoryPath, { action: "enable", revision: connected.activationRevision });
+  await user.click(await screen.findByRole("button", { name: "退出目录管理" }));
+  expect((await screen.findByRole("dialog")).textContent).toContain("已停用的账号不会恢复");
+  await user.keyboard("{Escape}");
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  expect(post).toHaveBeenCalledTimes(1);
+  await user.click(button("退出目录管理"));
+  post.mockReturnValueOnce(Response.json({ directory: { ...connected, hasToken: false }, token: null }));
+  await user.click(within(await screen.findByRole("dialog")).getByRole("button", { name: "退出目录管理" }));
+  await screen.findByRole("button", { name: "生成令牌" });
+  expect(post).toHaveBeenLastCalledWith(directoryPath, { action: "disable", revision: managed.revision });
+  expect((button("启用目录管理") as HTMLButtonElement).disabled).toBe(true);
+});
+
+test("a removal from a managed directory no longer shows pre-activation blockers", async () => {
+  await openDirectory({ ...connected, managed: true, linkedCount: 0, unmatchedCount: 1 });
+  await screen.findByRole("button", { name: "退出目录管理" });
+  expect(screen.queryByText(/未关联.*冲突/)).toBeNull();
+});
+
+test("a disabled provider can still revoke a token without ending directory management", async () => {
+  const managed = { ...connected, managed: true };
+  const user = await openDirectory(managed, "oidc", false);
+  await user.click(await screen.findByRole("button", { name: "撤销令牌" }));
+  expect(screen.queryByRole("button", { name: "轮换令牌" })).toBeNull();
+  expect(post).not.toHaveBeenCalled();
+  post.mockReturnValueOnce(Response.json({ directory: { ...managed, hasToken: false }, token: null }));
+  await user.click(within(await screen.findByRole("dialog")).getByRole("button", { name: "撤销令牌" }));
+  await screen.findByText(/同步已暂停/);
+  expect(post).toHaveBeenCalledExactlyOnceWith(directoryPath, { action: "revoke", revision: managed.revision });
+  expect(screen.queryByRole("button", { name: "生成令牌" })).toBeNull();
+  expect(button("退出目录管理")).toBeTruthy();
+});
+
+test("directory updates never save or replace edits to the sign-in method", async () => {
+  const user = userEvent.setup();
+  const saved = { ...configuration, ...oidc, scope: "openid profile",
+    subjectField: undefined, authorizeUrl: undefined, tokenUrl: undefined, userinfoUrl: undefined };
+  read.mockReturnValueOnce(Response.json({ providers: [{ ...provider, protocol: "oidc", enabled: true }] }))
+    .mockReturnValueOnce(Response.json({ ...catalog, secretRefs: [{ name: "directory", ...oidc }],
+      providers: [{ ...catalog.providers[0], configuration: saved }] }))
+    .mockReturnValueOnce(Response.json(connected));
+  render(<IdentityProviders redirect={redirect} />);
+  await user.click(await screen.findByRole("button", { name: "设置 Portal" }));
+  const name = await screen.findByLabelText<HTMLInputElement>("登录方式名称");
+  await user.type(name, " edited");
+  await user.click(screen.getByText("人员同步"));
+  await user.click(await screen.findByRole("button", { name: "轮换令牌" }));
+  post.mockReturnValueOnce(Response.json({ directory: { ...connected, revision: "3".repeat(64) }, token: "new-credential" }));
+  await user.click(within(await screen.findByRole("dialog")).getByRole("button", { name: "轮换令牌" }));
+  const token = await screen.findByDisplayValue("new-credential");
+  for (const field of [screen.getByLabelText("SCIM 地址"), token]) {
+    await user.click(field);
+    await user.keyboard("{Enter}");
+  }
+  expect(post).toHaveBeenCalledExactlyOnceWith(directoryPath, { action: "rotate", revision: connected.revision });
+  expect(name.value).toBe("Portal edited");
+  expect((button("保存") as HTMLButtonElement).disabled).toBe(false);
+
+  read.mockReturnValueOnce(Response.json({ ...connected, providerRevision: "e".repeat(64) }));
+  await user.click(button("重新读取"));
+  expect((await screen.findByRole("alert")).textContent).toBe("登录方式已变更，请重新加载。");
+  expect(screen.queryByRole("button", { name: "轮换令牌" })).toBeNull();
+  expect(screen.queryByDisplayValue("new-credential")).toBeNull();
+  expect(screen.getByLabelText<HTMLInputElement>("登录方式名称").value).toBe("Portal edited");
+  expect((button("保存") as HTMLButtonElement).disabled).toBe(false);
+  expect(screen.queryByRole("button", { name: "重新读取" })).toBeNull();
+  expect(read.mock.calls.filter(([path]) => path === root)).toHaveLength(1);
+  await user.type(name, " again");
+  expect(name.value).toBe("Portal edited again");
+  expect(screen.getByRole("alert").textContent).toContain("登录方式已变更");
+  await user.click(button("取消"));
+  await waitFor(() => expect(read.mock.calls.filter(([path]) => path === root)).toHaveLength(2));
+  expect(post).toHaveBeenCalledTimes(1);
+});
+
+test("provider conflicts on write refresh the whole provider list only after cancellation", async () => {
+  const user = await openDirectory(directory);
+  post.mockReturnValueOnce(Response.json({ error: "identity_provider_changed" }, { status: 409 }));
+  await user.click(await screen.findByRole("button", { name: "生成令牌" }));
+  expect((await screen.findByRole("alert")).textContent).toContain("登录方式已变更");
+  expect(screen.queryByRole("button", { name: "重新读取" })).toBeNull();
+  expect(read.mock.calls.filter(([path]) => path === root)).toHaveLength(1);
+  read.mockReturnValueOnce(Response.json({ providers: [] }));
+  await user.click(button("取消"));
+  await waitFor(() => expect(read.mock.calls.filter(([path]) => path === root)).toHaveLength(2));
+  expect(screen.queryByRole("button", { name: "设置 Portal" })).toBeNull();
+  expect(post).toHaveBeenCalledTimes(1);
+});
+
+test("a stale rotation cannot reveal response details or proceed with an old revision", async () => {
+  const user = await openDirectory(connected);
+  await user.click(await screen.findByRole("button", { name: "轮换令牌" }));
+  expect(post).not.toHaveBeenCalled();
+  post.mockReturnValueOnce(Response.json({ error: "directory_changed", token: "unexpected-secret" }, { status: 409 }));
+  await user.click(within(await screen.findByRole("dialog")).getByRole("button", { name: "轮换令牌" }));
+  expect((await screen.findByRole("alert")).textContent).toContain("状态已更改");
+  expect(screen.queryByRole("button", { name: "轮换令牌" })).toBeNull();
+  expect(screen.queryByDisplayValue("unexpected-secret")).toBeNull();
+  read.mockReturnValueOnce(Response.json({ ...directory, token: "unexpected-secret" }));
+  await user.click(button("重新读取"));
+  await screen.findByText("无法读取人员同步设置。");
+  expect(screen.queryByDisplayValue("unexpected-secret")).toBeNull();
+  expect(post).toHaveBeenCalledTimes(1);
 });
 
 test("provisioning outcomes show a local message and never echo callback details", () => {
