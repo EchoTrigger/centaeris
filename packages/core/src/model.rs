@@ -11,6 +11,7 @@ use crate::runtime::contracts::RuntimeProcessState;
 use crate::tool::ModelToolChoice;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ToolCallEnvelope {
     pub id: String,
     pub name: String,
@@ -18,18 +19,15 @@ pub struct ToolCallEnvelope {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct GenerateResult {
     pub content: String,
     pub tool_calls: Vec<ToolCallEnvelope>,
     pub reasoning_content: Option<String>,
     /// Provider-specific continuation state, separate from display reasoning. It may
     /// contain the exact signed blocks needed for a multi-step tool call.
-    #[serde(rename = "continuationReasoningContent")]
     pub continuation_reasoning_content: Option<String>,
-    pub input_tokens: Option<i64>,
-    pub total_tokens: Option<i64>,
-    pub prompt_cache_hit_tokens: Option<i64>,
-    pub prompt_cache_miss_tokens: Option<i64>,
+    pub usage: crate::runtime::contracts::ProviderTokenUsageV1,
 }
 
 pub mod prepared_prompt;

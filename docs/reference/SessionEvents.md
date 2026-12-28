@@ -158,7 +158,7 @@ Session. `Stream` says whether the record is projected into AgentRun replay.
 | `tool_call_closure` | turn + run | no | tool result fields plus `recovery`, `callEventId`, `triggerAgentRunId`, `triggerTurnId` |
 | `reasoning_block` | turn + run | yes | `blockId`, `requestId`, `text`, `status` |
 | `model_request_started` | turn + run | no | `requestId`, `purpose`, `loopIndex`, `toolChoice`, `maxOutputTokens`, `promptCacheKey`, `promptCacheRetention`, `preparedPromptSchema`, `contextTokenEstimate`, `contextTokenBreakdown`, `agentComposition`, `observations` |
-| `provider_usage` | turn + run | no | `inputTokens`, `outputTokens`, `totalTokens`, `promptCacheHitTokens`, `promptCacheMissTokens` |
+| `provider_usage` | turn + run | no | `inputTokens`, `outputTokens`, `totalTokens`, `promptCacheHitTokens`, `promptCacheMissTokens`, optional `cacheCreationInputTokens` and `reasoningTokens` |
 | `phase_event` | turn + run | yes | `stage`, `message` |
 | `external_evidence_ref` | turn + run | yes | `objectRef`, `contentType`, `sha256`, `byteLength`, `sourceKind`, `locator` |
 | `source_associated` | turn + run | yes | `associationId`, `inputRef`, `sourceIdentity`, `sourceToolCallId`, `sourceToolName`, optional `range` |
@@ -170,6 +170,19 @@ Session. `Stream` says whether the record is projected into AgentRun replay.
 | `agent_run_completed` | turn + run | yes | `doneReason` |
 | `agent_run_failed` | turn + run | yes | `reasonType`, `message` |
 | `agent_run_interrupted` | turn + run | yes | `reasonType`, `message`, `retryable` |
+
+### Provider usage
+
+Core stores each reported count independently. A missing count stays unknown.
+A reported zero stays zero. Output never comes from subtracting input from
+the total. Cache creation and reasoning are breakdowns of the input and
+output respectively. Do not add them to the total again.
+
+The Session projection sums known counts and sets `sessionIncomplete` when
+any recorded attempt lacks input, output, or total usage. Replaying a record
+without the two optional breakdowns leaves those values unknown. A Run
+reports `meteredProviderAttempts` alongside `providerAttempts` so a reader can
+identify partial totals.
 
 ### Metadata and message rules
 

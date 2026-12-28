@@ -251,10 +251,7 @@ where
                     tool_calls: Vec::new(),
                     reasoning_content: None,
                     continuation_reasoning_content: None,
-                    input_tokens: None,
-                    total_tokens: None,
-                    prompt_cache_hit_tokens: None,
-                    prompt_cache_miss_tokens: None,
+                    usage: Default::default(),
                 },
                 provider_request_id: None,
                 provider_latency_ms: None,
@@ -634,8 +631,9 @@ async fn query_loop_preserves_total_usage_anchor_when_later_responses_omit_usage
                     .generate_next_async(request)
                     .await?;
                 if self.0.fetch_add(1, Ordering::SeqCst) == 0 {
-                    outcome.generate_result.input_tokens = Some(10_000);
-                    outcome.generate_result.total_tokens = Some(10_100);
+                    outcome.generate_result.usage.input_tokens = Some(10_000);
+                    outcome.generate_result.usage.output_tokens = Some(100);
+                    outcome.generate_result.usage.total_tokens = Some(10_100);
                 }
                 Ok(outcome)
             })
@@ -1042,7 +1040,9 @@ async fn context_overflow_allowance_is_restored_for_the_same_run_from_the_failed
     let usage = projected.provider_usage().expect("combined metered usage");
     assert_eq!(usage.latest.output_tokens, Some(8));
     assert_eq!(usage.session.output_tokens, Some(40));
+    assert!(usage.session_incomplete);
     assert_eq!(state.reported_output_tokens(), Some(40));
+    assert_eq!(state.complete_output_tokens(), None);
 
     let mut older_snapshot = model_prompt_compaction_session(session_id);
     state
@@ -1308,10 +1308,7 @@ async fn dynamic_catalog_refreshes_requests_and_preserves_delegated_contracts() 
                 }],
                 reasoning_content: None,
                 continuation_reasoning_content: None,
-                input_tokens: None,
-                total_tokens: None,
-                prompt_cache_hit_tokens: None,
-                prompt_cache_miss_tokens: None,
+                usage: Default::default(),
             },
             None,
             None,

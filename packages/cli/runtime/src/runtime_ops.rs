@@ -84,13 +84,10 @@ pub(crate) struct AgentContextTokenBreakdownResponse {
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct AgentTokenUsageSummary {
-    pub(crate) input_tokens: Option<u64>,
-    pub(crate) output_tokens: Option<u64>,
-    pub(crate) total_tokens: Option<u64>,
-    pub(crate) prompt_cache_hit_tokens: Option<u64>,
-    pub(crate) prompt_cache_miss_tokens: Option<u64>,
+    #[serde(flatten)]
+    usage: ProviderTokenUsageV1,
     pub(crate) prompt_cache_total_tokens: Option<u64>,
     pub(crate) prompt_cache_hit_rate: Option<f64>,
 }
@@ -487,11 +484,7 @@ fn agent_token_usage_from_provider(
         _ => None,
     };
     Ok(AgentTokenUsageSummary {
-        input_tokens: usage.input_tokens,
-        output_tokens: usage.output_tokens,
-        total_tokens: usage.total_tokens,
-        prompt_cache_hit_tokens: usage.prompt_cache_hit_tokens,
-        prompt_cache_miss_tokens: usage.prompt_cache_miss_tokens,
+        usage: usage.clone(),
         prompt_cache_total_tokens,
         prompt_cache_hit_rate: match (usage.prompt_cache_hit_tokens, prompt_cache_total_tokens) {
             (Some(hit), Some(total)) if total > 0 => Some(hit as f64 / total as f64),

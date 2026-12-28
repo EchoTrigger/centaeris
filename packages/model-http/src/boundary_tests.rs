@@ -171,8 +171,8 @@ async fn responses_adapter_completes_without_http_body_eof() {
     );
     assert_eq!(response.provider_attempts, 1);
     assert_eq!(response.generate_result.content, "ok");
-    assert_eq!(response.generate_result.input_tokens, Some(8));
-    assert_eq!(response.generate_result.total_tokens, Some(10));
+    assert_eq!(response.generate_result.usage.input_tokens, Some(8));
+    assert_eq!(response.generate_result.usage.total_tokens, Some(10));
     let timings = response.request_timings.unwrap();
     assert_eq!(timings.attempts.len(), 1);
     assert_eq!(timings.attempts[0].status_code, Some(200));

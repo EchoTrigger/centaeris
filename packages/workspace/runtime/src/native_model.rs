@@ -12,6 +12,7 @@ use centaeris_core::model::{
     ModelSessionConfig, OpenAiCompatibleModelClient, OpenAiResponsesModelClient, RetryAfter,
     TransportError, CUSTOM_OPENAI_COMPATIBLE_PROVIDER_ID,
 };
+use centaeris_core::runtime::contracts::ProviderTokenUsageV1;
 use centaeris_model_http::{build_model_http_client, ReqwestJsonHttpTransport};
 use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
@@ -139,23 +140,16 @@ impl Protocol {
         self,
         registry: Arc<ModelProviderRegistry>,
         transport: T,
-        output_tokens: Arc<OnceLock<i64>>,
     ) -> Box<dyn ModelClient + 'a> {
-        let observe = move |tokens| {
-            let _ = output_tokens.set(tokens);
-        };
         match self {
-            Self::OpenaiResponses => Box::new(
-                OpenAiResponsesModelClient::with_shared_registry(registry, transport)
-                    .with_output_tokens_observer(observe),
-            ),
-            Self::OpenaiCompletions => Box::new(
-                OpenAiCompatibleModelClient::with_shared_registry(registry, transport)
-                    .with_output_tokens_observer(observe),
-            ),
+            Self::OpenaiResponses => Box::new(OpenAiResponsesModelClient::with_shared_registry(
+                registry, transport,
+            )),
+            Self::OpenaiCompletions => Box::new(OpenAiCompatibleModelClient::with_shared_registry(
+                registry, transport,
+            )),
             Self::AnthropicMessages => Box::new(
-                AnthropicMessagesModelClient::with_shared_registry(registry, transport)
-                    .with_output_tokens_observer(observe),
+                AnthropicMessagesModelClient::with_shared_registry(registry, transport),
             ),
         }
     }
@@ -433,21 +427,37 @@ impl Authority {
         })
     }
 
-    fn write_log(&self, log: AttemptOutcome) -> Result<(), String> {
+    fn write_log(&self, log: AttemptOutcome) -> Result<(), &'static str> {
+        let input = log_token_count(log.usage.input_tokens)?;
+        let output = log_token_count(log.usage.output_tokens)?;
+        let total = log_token_count(log.usage.total_tokens)?;
+        let cache_hit = log_token_count(log.usage.prompt_cache_hit_tokens)?;
+        let cache_miss = log_token_count(log.usage.prompt_cache_miss_tokens)?;
+        let cache_creation = log_token_count(log.usage.cache_creation_input_tokens)?;
+        let reasoning = log_token_count(log.usage.reasoning_tokens)?;
         self.store.with_client(|client| {
             client.execute(
                 r#"INSERT INTO app_core_modelrunlog
                     (id,"agentRunId","modelConfig_id",status,"promptTokens","completionTokens",
-                    "totalTokens","promptCacheHitTokens","promptCacheMissTokens",error,"createdAt")
-                    VALUES ('model_run_' || replace(gen_random_uuid()::text,'-',''),$1,$2,$3,$4,$5,$6,$7,$8,$9,clock_timestamp())"#,
+                    "totalTokens","promptCacheHitTokens","promptCacheMissTokens",
+                    "cacheCreationInputTokens","reasoningTokens",error,"createdAt")
+                    VALUES ('model_run_' || replace(gen_random_uuid()::text,'-',''),$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,clock_timestamp())"#,
                 &[
-                    &self.agent_run_id, &self.model_config_ref, &log.status, &log.input, &log.output,
-                    &log.total, &log.cache_hit, &log.cache_miss, &log.error,
+                    &self.agent_run_id, &self.model_config_ref, &log.status,
+                    &input, &output, &total, &cache_hit, &cache_miss,
+                    &cache_creation, &reasoning, &log.error,
                 ],
             ).map_err(|_| "native_model_log_unavailable".to_owned())?;
             Ok(())
-        })
+        }).map_err(|_| "native_model_log_unavailable")
     }
+}
+
+fn log_token_count(value: Option<u64>) -> Result<Option<i64>, &'static str> {
+    value
+        .map(i64::try_from)
+        .transpose()
+        .map_err(|_| "native_model_usage_out_of_range")
 }
 
 #[derive(Clone)]
@@ -523,15 +533,7 @@ impl NativeModelClient {
         let result = self
             .client(&attempt, child)
             .generate_stream(request, &mut |event| {
-                if matches!(
-                    event,
-                    ModelClientStreamEvent::Done { .. }
-                        | ModelClientStreamEvent::ToolCallReady { .. }
-                ) {
-                    completion.push(event);
-                } else {
-                    sink(event);
-                }
+                attempt.forward_event(event, &mut completion, sink);
             })
             .await;
         let response = attempt.finish(result).await?;
@@ -553,7 +555,6 @@ impl NativeModelClient {
                 attempt,
                 child,
             },
-            attempt.output_tokens.clone(),
         )
     }
 }
@@ -699,153 +700,123 @@ impl JsonHttpTransport for FencedTransport<'_> {
 }
 
 struct Attempt<'a> {
-    authority: &'a Authority,
+    log: &'a dyn AttemptLog,
     dispatched: AtomicBool,
     shared_material: Option<SharedMaterialCheck<'a>>,
     shared_material_denied: AtomicBool,
     http: Mutex<Option<(u16, Option<RetryAfter>)>>,
     provider_message: OnceLock<String>,
-    output_tokens: Arc<OnceLock<i64>>,
+    observed_usage: Mutex<ProviderTokenUsageV1>,
 }
 
 impl<'a> Attempt<'a> {
-    fn new(authority: &'a Authority, shared_material: Option<SharedMaterialCheck<'a>>) -> Self {
+    fn new(log: &'a dyn AttemptLog, shared_material: Option<SharedMaterialCheck<'a>>) -> Self {
         Self {
-            authority,
+            log,
             dispatched: AtomicBool::new(false),
             shared_material,
             shared_material_denied: AtomicBool::new(false),
             http: Mutex::new(None),
             provider_message: OnceLock::new(),
-            output_tokens: Arc::new(OnceLock::new()),
+            observed_usage: Mutex::default(),
         }
+    }
+
+    fn forward_event(
+        &self,
+        event: ModelClientStreamEvent,
+        completion: &mut Vec<ModelClientStreamEvent>,
+        sink: &mut (dyn FnMut(ModelClientStreamEvent) + Send),
+    ) {
+        match &event {
+            ModelClientStreamEvent::Done { .. } | ModelClientStreamEvent::ToolCallReady { .. } => {
+                completion.push(event);
+                return;
+            }
+            ModelClientStreamEvent::Usage { usage } => {
+                *self
+                    .observed_usage
+                    .lock()
+                    .unwrap_or_else(|err| err.into_inner()) = usage.clone();
+            }
+            _ => {}
+        }
+        sink(event);
     }
 
     async fn finish(
         self,
-        result: Result<ModelClientResponse, ModelClientError>,
+        mut result: Result<ModelClientResponse, ModelClientError>,
     ) -> Result<ModelClientResponse, ModelClientError> {
         if self.shared_material_denied.load(Ordering::Relaxed) {
             return Err(shared_material_context_denied(0));
         }
-        let result = result.and_then(|response| {
-            let log = AttemptOutcome::success(&response, self.output_tokens.get().copied())
-                .ok_or_else(|| {
-                    ModelClientError::new(
-                        ModelClientErrorKind::InvalidResponse,
-                        "provider_usage_invalid",
-                        false,
-                    )
-                })?;
-            Ok((response, log))
-        });
-        let (outcome, log) =
-            match result {
-                Ok((response, log)) => (Ok(response), log),
-                Err(mut error) => {
-                    let status = self.http.lock().ok().and_then(|http| *http).and_then(
-                        |(status, advice)| {
+        let outcome = match &mut result {
+            Ok(response) => AttemptOutcome {
+                status: "success",
+                error: "",
+                usage: response.generate_result.usage.clone(),
+            },
+            Err(error) => {
+                let status =
+                    self.http
+                        .lock()
+                        .ok()
+                        .and_then(|http| *http)
+                        .and_then(|(status, advice)| {
                             error.retry_after = advice.or(error.retry_after);
                             (400..=599).contains(&status).then_some(status)
-                        },
-                    );
-                    let reason = classify_attempt_failure(
-                        &mut error,
-                        status,
-                        self.provider_message.get().cloned(),
-                    );
-                    let log = AttemptOutcome::error(reason).with_usage(error.usage.as_deref());
-                    (Err(error), log)
+                        });
+                let reason =
+                    classify_attempt_failure(error, status, self.provider_message.get().cloned());
+                AttemptOutcome {
+                    status: "error",
+                    error: reason,
+                    usage: error.usage.as_deref().cloned().unwrap_or_default(),
                 }
-            };
+            }
+        };
         if self.dispatched.swap(false, Ordering::Relaxed) {
-            let authority = self.authority.clone();
-            let _ = tokio::task::spawn_blocking(move || record(authority, log)).await;
+            let _ = self.log.record(outcome).await;
         }
-        outcome
+        result
     }
 }
 
 impl Drop for Attempt<'_> {
     fn drop(&mut self) {
         if self.dispatched.swap(false, Ordering::Relaxed) {
-            let authority = self.authority.clone();
-            tokio::task::spawn_blocking(move || {
-                record(
-                    authority,
-                    AttemptOutcome::error("provider_stream_cancelled"),
-                );
+            let usage = std::mem::take(
+                self.observed_usage
+                    .get_mut()
+                    .unwrap_or_else(|err| err.into_inner()),
+            );
+            self.log.record(AttemptOutcome {
+                status: "error",
+                error: "provider_stream_cancelled",
+                usage,
             });
         }
-    }
-}
-
-fn record(authority: Authority, log: AttemptOutcome) {
-    if authority.write_log(log).is_err() {
-        eprintln!(
-            "Native model attempt log unavailable; transitionReason=native_model_log_unavailable"
-        );
     }
 }
 
 struct AttemptOutcome {
     status: &'static str,
     error: &'static str,
-    input: Option<i32>,
-    output: Option<i32>,
-    total: Option<i32>,
-    cache_hit: Option<i32>,
-    cache_miss: Option<i32>,
+    usage: ProviderTokenUsageV1,
 }
 
-impl AttemptOutcome {
-    fn error(error: &'static str) -> Self {
-        Self {
-            status: "error",
-            error,
-            input: None,
-            output: None,
-            total: None,
-            cache_hit: None,
-            cache_miss: None,
-        }
-    }
+trait AttemptLog: Sync {
+    fn record(&self, outcome: AttemptOutcome) -> tokio::task::JoinHandle<()>;
+}
 
-    fn with_usage(
-        mut self,
-        usage: Option<&centaeris_core::runtime::contracts::ProviderTokenUsageV1>,
-    ) -> Self {
-        if let Some(usage) = usage {
-            let count = |value: Option<u64>| value.and_then(|count| i32::try_from(count).ok());
-            self.input = count(usage.input_tokens);
-            self.output = count(usage.output_tokens);
-            self.total = count(usage.total_tokens);
-            self.cache_hit = count(usage.prompt_cache_hit_tokens);
-            self.cache_miss = count(usage.prompt_cache_miss_tokens);
-        }
-        self
-    }
-
-    fn success(response: &ModelClientResponse, output_tokens: Option<i64>) -> Option<Self> {
-        fn count(tokens: i64) -> Option<i32> {
-            i32::try_from(tokens).ok().filter(|value| *value >= 0)
-        }
-        let result = &response.generate_result;
-        let input = count(result.input_tokens?)?;
-        let total = count(result.total_tokens?)?;
-        let output = count(output_tokens?)?;
-        let optional = |value: Option<i64>| match value {
-            Some(value) => count(value).map(Some),
-            None => Some(None),
-        };
-        Some(Self {
-            status: "success",
-            error: "",
-            input: Some(input),
-            output: Some(output),
-            total: Some(total),
-            cache_hit: optional(result.prompt_cache_hit_tokens)?,
-            cache_miss: optional(result.prompt_cache_miss_tokens)?,
+impl AttemptLog for Authority {
+    fn record(&self, outcome: AttemptOutcome) -> tokio::task::JoinHandle<()> {
+        let authority = self.clone();
+        tokio::task::spawn_blocking(move || {
+            if let Err(reason) = authority.write_log(outcome) {
+                eprintln!("Native model attempt log unavailable; transitionReason={reason}");
+            }
         })
     }
 }
@@ -875,7 +846,6 @@ fn failure_reason(error: &ModelClientError) -> &'static str {
         "model_provider_outcome_unknown" | "SSE stream ended before a terminal response event" => {
             return "model_provider_outcome_unknown";
         }
-        "provider_usage_invalid" => return "provider_usage_invalid",
         _ => {}
     }
     match error.kind {

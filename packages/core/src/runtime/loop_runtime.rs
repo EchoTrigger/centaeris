@@ -2398,6 +2398,7 @@ impl<
                     .map(|definition| definition.name.clone())
                     .collect::<HashSet<_>>();
                 let prompt_usage_basis = generate_req.prompt_usage_basis.clone();
+                let observed_usage = generate_req.observed_usage.clone();
                 let prepared_turn = PreparedTurnGeneration::new(
                     session_id.clone(),
                     turn_id.clone(),
@@ -2427,6 +2428,15 @@ impl<
                 let turn_req_result = match generate_step {
                     GenerateStep::Completed(result) => result,
                     GenerateStep::Cancelled(reason) => {
+                        let usage = observed_usage.lock().expect("stream usage lock").take();
+                        if let (Some(sink), Some(usage)) = (tool_safe_point, usage) {
+                            sink.commit(ToolSafePoint::ProviderUsage {
+                                turn_id: turn_id.clone(),
+                                context_overflow_request_id: None,
+                                usage,
+                                recorded_at_ms: crate::runtime::contracts::current_timestamp_ms(),
+                            })?;
+                        }
                         if let Some(sink) = stream_sink.as_deref_mut() {
                             sink(TurnUpdate::ModelDone {
                                 session_id: session_id.clone(),
@@ -2445,7 +2455,7 @@ impl<
                     agent_run_resource_usage
                         .record_provider_attempts(context_token_estimate, error.provider_attempts);
                     if let Some(usage) = error.usage.as_deref() {
-                        agent_run_resource_usage.record_failed_provider_usage(usage);
+                        agent_run_resource_usage.record_provider_usage(usage);
                     }
                     if error.is_context_overflow() {
                         if let (Some(sink), Some(request_id)) =
@@ -2573,12 +2583,12 @@ impl<
                         refresh_session_context_window(&mut session);
                         self.session_manager.save_session_owned(session)?;
                     }
-                    if let (Some(sink), Some(usage)) = (tool_safe_point, error.usage.as_deref()) {
-                        if usage.has_values() {
+                    if let Some(sink) = tool_safe_point {
+                        if error.provider_attempts > 0 || error.usage.is_some() {
                             sink.commit(ToolSafePoint::ProviderUsage {
                                 turn_id: turn_id.clone(),
                                 context_overflow_request_id: None,
-                                usage: usage.clone(),
+                                usage: error.usage.as_deref().cloned().unwrap_or_default(),
                                 recorded_at_ms: crate::runtime::contracts::current_timestamp_ms(),
                             })?;
                         }
@@ -2609,13 +2619,12 @@ impl<
                 context_token_estimate,
                 provider_attempts,
             );
-            let provider_usage = provider_token_usage(&turn_req.generate_result)?;
             turn_req.agent_run_resource_usage = agent_run_resource_usage.clone();
             if let Some(sink) = tool_safe_point {
                 sink.commit(ToolSafePoint::ProviderUsage {
                     turn_id: turn_id.clone(),
                     context_overflow_request_id: None,
-                    usage: provider_usage,
+                    usage: turn_req.generate_result.usage.clone(),
                     recorded_at_ms: crate::runtime::contracts::current_timestamp_ms(),
                 })?;
             }
@@ -3555,40 +3564,6 @@ fn model_context_changed(
                     || previous.tool_call_id != next.tool_call_id
                     || previous.reasoning_content != next.reasoning_content
             })
-}
-
-fn provider_token_usage(generate_result: &GenerateResult) -> Result<ProviderTokenUsageV1, String> {
-    fn non_negative(value: Option<i64>, field: &str) -> Result<Option<u64>, String> {
-        value
-            .map(|value| {
-                u64::try_from(value)
-                    .map_err(|_| format!("provider_usage_{field}_must_be_non_negative"))
-            })
-            .transpose()
-    }
-    let input_tokens = non_negative(generate_result.input_tokens, "input_tokens")?;
-    let total_tokens = non_negative(generate_result.total_tokens, "total_tokens")?;
-    let usage =
-        ProviderTokenUsageV1 {
-            input_tokens,
-            output_tokens: match (total_tokens, input_tokens) {
-                (Some(total), Some(input)) => Some(total.checked_sub(input).ok_or_else(|| {
-                    "provider_usage_total_tokens_less_than_input_tokens".to_string()
-                })?),
-                _ => None,
-            },
-            total_tokens,
-            prompt_cache_hit_tokens: non_negative(
-                generate_result.prompt_cache_hit_tokens,
-                "prompt_cache_hit_tokens",
-            )?,
-            prompt_cache_miss_tokens: non_negative(
-                generate_result.prompt_cache_miss_tokens,
-                "prompt_cache_miss_tokens",
-            )?,
-        };
-    usage.validate()?;
-    Ok(usage)
 }
 
 fn should_auto_continue_after_resume_wait(

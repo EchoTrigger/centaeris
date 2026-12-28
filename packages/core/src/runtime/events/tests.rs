@@ -906,10 +906,14 @@ fn final_event_includes_provider_prompt_cache_usage_when_available() {
         tool_calls: vec![],
         continuation_reasoning_content: None,
         reasoning_content: None,
-        input_tokens: Some(100),
-        total_tokens: Some(120),
-        prompt_cache_hit_tokens: Some(90),
-        prompt_cache_miss_tokens: Some(10),
+        usage: crate::runtime::contracts::ProviderTokenUsageV1 {
+            input_tokens: Some(100),
+            output_tokens: Some(20),
+            total_tokens: Some(120),
+            prompt_cache_hit_tokens: Some(90),
+            prompt_cache_miss_tokens: Some(10),
+            ..Default::default()
+        },
     };
 
     let event = build_runtime_event_final_event(
@@ -924,6 +928,7 @@ fn final_event_includes_provider_prompt_cache_usage_when_available() {
         .and_then(|meta| meta.get("modelUsage"))
         .expect("model usage meta");
 
+    assert_eq!(usage["outputTokens"], 20);
     assert_eq!(
         usage.get("promptCacheHitTokens").and_then(Value::as_i64),
         Some(90)

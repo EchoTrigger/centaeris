@@ -1,12 +1,9 @@
 use super::*;
 use std::sync::Arc;
 
-type OutputTokensObserver = dyn Fn(i64) + Send + Sync;
-
 pub struct OpenAiResponsesModelClient<T: JsonHttpTransport> {
     registry: Arc<ModelProviderRegistry>,
     pub(super) transport: T,
-    output_tokens_observer: Option<Arc<OutputTokensObserver>>,
 }
 
 impl<T: JsonHttpTransport> OpenAiResponsesModelClient<T> {
@@ -19,17 +16,7 @@ impl<T: JsonHttpTransport> OpenAiResponsesModelClient<T> {
         Self {
             registry,
             transport,
-            output_tokens_observer: None,
         }
-    }
-
-    /// Observes the provider-reported output count for an accepted response.
-    pub fn with_output_tokens_observer(
-        mut self,
-        observer: impl Fn(i64) + Send + Sync + 'static,
-    ) -> Self {
-        self.output_tokens_observer = Some(Arc::new(observer));
-        self
     }
 
     fn build_http_request(
@@ -146,6 +133,9 @@ impl<T: JsonHttpTransport> OpenAiResponsesModelClient<T> {
                 ModelClientError::invalid_response(format!(
                     "parse openai-responses response failed: {err}"
                 ))
+                .with_usage(OpenAiResponsesUsage::from_error_body(
+                    response.body_json.as_str(),
+                ))
             })?;
         let incomplete_reason = parsed
             .incomplete_details
@@ -159,9 +149,8 @@ impl<T: JsonHttpTransport> OpenAiResponsesModelClient<T> {
         } else {
             parsed.status.as_deref()
         };
-        let attach_usage = |error: ModelClientError| {
-            error.with_usage(openai_responses_provider_usage(parsed.usage.as_ref()))
-        };
+        let usage = parsed.usage.unwrap_or_default().snapshot();
+        let attach_usage = |error: ModelClientError| error.with_usage(usage.clone());
         if let Err(error) = reject_openai_responses_finish_reason(finish_reason) {
             return Err(attach_usage(
                 if finish_reason == Some("max_output_tokens") {
@@ -205,12 +194,6 @@ impl<T: JsonHttpTransport> OpenAiResponsesModelClient<T> {
                 },
             ));
         }
-        if let (Some(observer), Some(output_tokens)) = (
-            &self.output_tokens_observer,
-            parsed.usage.as_ref().and_then(|usage| usage.output_tokens),
-        ) {
-            observer(output_tokens);
-        }
         Ok(ModelClientResponse {
             request_timings: None,
             generate_result: GenerateResult {
@@ -218,25 +201,7 @@ impl<T: JsonHttpTransport> OpenAiResponsesModelClient<T> {
                 tool_calls,
                 continuation_reasoning_content: None,
                 reasoning_content: reasoning,
-                input_tokens: parsed.usage.as_ref().and_then(|usage| usage.input_tokens),
-                total_tokens: parsed.usage.as_ref().and_then(|usage| {
-                    usage
-                        .total_tokens
-                        .or_else(|| match (usage.input_tokens, usage.output_tokens) {
-                            (Some(input_tokens), Some(output_tokens)) => {
-                                input_tokens.checked_add(output_tokens)
-                            }
-                            _ => None,
-                        })
-                }),
-                prompt_cache_hit_tokens: parsed
-                    .usage
-                    .as_ref()
-                    .and_then(openai_responses_cached_tokens),
-                prompt_cache_miss_tokens: parsed
-                    .usage
-                    .as_ref()
-                    .and_then(openai_responses_cache_miss_tokens),
+                usage,
             },
             provider_request_id,
             provider_latency_ms: None,
@@ -313,7 +278,7 @@ impl<T: JsonHttpTransport> ModelClient for OpenAiResponsesModelClient<T> {
                     };
                     let (attempt, chunk) = chunk;
                     let mut progress = SseAttemptProgress::default();
-                    let updates = match stream_state.consume_chunk(chunk.as_str(), attempt) {
+                    let updates = match stream_state.consume_chunk(chunk.as_str(), attempt, sink) {
                         Ok(updates) => updates,
                         Err(error) => {
                             return SseAttemptProgress {
@@ -386,13 +351,16 @@ impl<T: JsonHttpTransport> ModelClient for OpenAiResponsesModelClient<T> {
                 },
             )
             .await
-            .map_err(map_attempted_transport_error)?;
+            .map_err(|error| {
+                map_attempted_transport_error(error).with_usage(stream_state.usage.snapshot())
+            })?;
             let response = attempted.response;
             if response.status_code >= 400 {
                 return Err(map_openai_responses_http_error(
                     response.status_code,
                     response.body_json.as_str(),
                 )
+                .with_usage(stream_state.usage.snapshot())
                 .with_provider_attempts(attempted.attempts)
                 .with_request_timings(attempted.request_timings));
             }
@@ -459,42 +427,37 @@ pub(super) fn stable_model_client_hash(value: &str) -> String {
     format!("{hash:016x}")
 }
 
-pub(super) fn openai_responses_input_tokens(usage: &OpenAiResponsesUsage) -> Option<i64> {
-    usage.input_tokens
-}
+impl WireUsage for OpenAiResponsesUsage {
+    fn merge(&mut self, update: Self) {
+        self.input_tokens = update.input_tokens.or(self.input_tokens);
+        self.output_tokens = update.output_tokens.or(self.output_tokens);
+        self.total_tokens = update.total_tokens.or(self.total_tokens);
+        OpenAiTokenDetails::merge(&mut self.input_tokens_details, update.input_tokens_details);
+        OpenAiTokenDetails::merge(
+            &mut self.prompt_tokens_details,
+            update.prompt_tokens_details,
+        );
+        OpenAiTokenDetails::merge(
+            &mut self.output_tokens_details,
+            update.output_tokens_details,
+        );
+    }
 
-pub(super) fn openai_responses_cached_tokens(usage: &OpenAiResponsesUsage) -> Option<i64> {
-    usage
-        .input_tokens_details
-        .as_ref()
-        .and_then(|details| details.cached_tokens)
-        .or_else(|| {
-            usage
-                .prompt_tokens_details
+    fn snapshot(&self) -> ProviderTokenUsageV1 {
+        openai_usage(
+            self.input_tokens,
+            self.output_tokens,
+            self.total_tokens,
+            self.input_tokens_details
                 .as_ref()
                 .and_then(|details| details.cached_tokens)
-        })
-}
-
-pub(super) fn openai_responses_cache_miss_tokens(usage: &OpenAiResponsesUsage) -> Option<i64> {
-    let input_tokens = openai_responses_input_tokens(usage)?;
-    let cached_tokens = openai_responses_cached_tokens(usage)?;
-    Some(input_tokens.saturating_sub(cached_tokens))
-}
-
-fn openai_responses_provider_usage(
-    usage: Option<&OpenAiResponsesUsage>,
-) -> crate::runtime::contracts::ProviderTokenUsageV1 {
-    let Some(usage) = usage else {
-        return Default::default();
-    };
-    super::shared::provider_usage(
-        usage.input_tokens,
-        usage.output_tokens,
-        usage.total_tokens,
-        openai_responses_cached_tokens(usage),
-        openai_responses_cache_miss_tokens(usage),
-    )
+                .or_else(|| self.prompt_tokens_details.as_ref()?.cached_tokens),
+            None,
+            self.output_tokens_details
+                .as_ref()
+                .and_then(|details| details.reasoning_tokens),
+        )
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -584,12 +547,13 @@ pub(super) struct OpenAiResponsesIncompleteDetails {
     reason: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub(super) struct OpenAiResponsesUsage {
     input_tokens: Option<i64>,
     output_tokens: Option<i64>,
     total_tokens: Option<i64>,
     input_tokens_details: Option<OpenAiTokenDetails>,
+    output_tokens_details: Option<OpenAiTokenDetails>,
     prompt_tokens_details: Option<OpenAiTokenDetails>,
 }
 
@@ -632,7 +596,7 @@ pub(super) struct OpenAiResponsesStreamState {
     completed_response: Option<OpenAiResponsesResponse>,
     accumulated_output_text: String,
     tool_calls: Vec<ToolCallEnvelope>,
-    usage: Option<OpenAiResponsesUsage>,
+    usage: OpenAiResponsesUsage,
     provider_request_id: Option<String>,
     function_calls_by_item: HashMap<String, OpenAiResponsesStreamFunctionCallState>,
 }
@@ -844,12 +808,35 @@ impl OpenAiResponsesStreamState {
         &mut self,
         chunk: &str,
         attempt: u32,
+        sink: &mut (dyn FnMut(ModelClientStreamEvent) + Send),
     ) -> Result<Vec<OpenAiResponsesStreamUpdate>, ModelClientError> {
         let parsed = parse_sse_json_frame("openai-responses", chunk, attempt)?;
         let event_type = parsed
             .get("type")
             .and_then(Value::as_str)
             .unwrap_or_default();
+        let source = match event_type {
+            "response.created"
+            | "response.in_progress"
+            | "response.completed"
+            | "response.incomplete"
+            | "response.failed" => parsed.get("response"),
+            "error" => Some(parsed.get("response").unwrap_or(&parsed)),
+            _ => None,
+        };
+        if let Some(source) = source {
+            let id = source.get("id").or_else(|| parsed.get("response_id"));
+            if (id.is_some() || self.provider_request_id.is_none())
+                && matches_stream_id(&mut self.provider_request_id, id)
+            {
+                let frame = if matches!(event_type, "response.completed" | "response.incomplete") {
+                    UsageFrame::Snapshot
+                } else {
+                    UsageFrame::Cumulative
+                };
+                self.usage.observe(source.get("usage"), frame, sink);
+            }
+        }
         Ok(match event_type {
             "response.reasoning_summary_text.delta" | "response.reasoning_summary_text.done" => {
                 let index = parsed
@@ -891,11 +878,6 @@ impl OpenAiResponsesStreamState {
                 }]
             }
             "response.created" => {
-                self.provider_request_id = parsed
-                    .get("response")
-                    .and_then(|response| response.get("id"))
-                    .and_then(Value::as_str)
-                    .map(ToString::to_string);
                 vec![OpenAiResponsesStreamUpdate::Status {
                     message: None,
                     process_state: RuntimeProcessState::Thinking,
@@ -1067,9 +1049,6 @@ impl OpenAiResponsesStreamState {
                         self.reasoning_parts.clear();
                         self.reasoning_parts.insert((0, 0), text);
                     }
-                    self.usage = response
-                        .get("usage")
-                        .and_then(|usage| OpenAiResponsesUsage::deserialize(usage).ok());
                     if let Ok(mut completed) = OpenAiResponsesResponse::deserialize(response) {
                         authoritative_completion = completed
                             .is_authoritative_completion(self.provider_request_id.as_deref())
@@ -1090,6 +1069,19 @@ impl OpenAiResponsesStreamState {
                             && response.get("error").is_none_or(Value::is_null)
                             && has_output;
                         if authoritative_completion || legacy_completion {
+                            // The final snapshot supersedes provisional counts, even
+                            // when the provider omitted its final usage entirely.
+                            if self.usage.snapshot().has_values()
+                                && completed
+                                    .usage
+                                    .as_ref()
+                                    .is_none_or(|u| !u.snapshot().has_values())
+                            {
+                                self.usage = Default::default();
+                                sink(ModelClientStreamEvent::Usage {
+                                    usage: Default::default(),
+                                });
+                            }
                             if !self.accumulated_output_text.is_empty() {
                                 completed.output_text = Some(self.accumulated_output_text.clone());
                             } else {
@@ -1113,9 +1105,6 @@ impl OpenAiResponsesStreamState {
             }
             "response.failed" | "error" => {
                 let response = parsed.get("response").unwrap_or(&parsed);
-                let usage = response
-                    .get("usage")
-                    .and_then(|value| OpenAiResponsesUsage::deserialize(value).ok());
                 let code = response
                     .pointer("/error/code")
                     .or_else(|| response.get("code"))
@@ -1138,7 +1127,7 @@ impl OpenAiResponsesStreamState {
                         "provider returned a failed Responses stream",
                     ),
                 };
-                return Err(error.with_usage(openai_responses_provider_usage(usage.as_ref())));
+                return Err(error);
             }
             "response.incomplete" => {
                 let response = parsed.get("response").cloned();
@@ -1187,13 +1176,7 @@ impl OpenAiResponsesStreamState {
     }
 
     fn terminal_error(&mut self, finish_reason: Option<&str>) -> Option<ModelClientError> {
-        let usage = self
-            .completed_response
-            .as_ref()
-            .and_then(|response| response.usage.as_ref())
-            .or(self.usage.as_ref());
-        let usage = openai_responses_provider_usage(usage);
-        let error = reject_openai_responses_finish_reason(finish_reason)
+        reject_openai_responses_finish_reason(finish_reason)
             .err()
             .map(|error| {
                 if error.kind == ModelClientErrorKind::OutputTokenLimit {
@@ -1211,8 +1194,7 @@ impl OpenAiResponsesStreamState {
                     )
                 })
             })
-            .or_else(|| self.validate_terminal_tool_calls().err());
-        error.map(|error| error.with_usage(usage))
+            .or_else(|| self.validate_terminal_tool_calls().err())
     }
 
     fn validate_terminal_tool_calls(&self) -> Result<(), ModelClientError> {
@@ -1227,7 +1209,8 @@ impl OpenAiResponsesStreamState {
     }
 
     fn into_response(self) -> OpenAiResponsesResponse {
-        if let Some(response) = self.completed_response {
+        if let Some(mut response) = self.completed_response {
+            response.usage = Some(self.usage);
             return response;
         }
         let output = if self.tool_calls.is_empty() && self.accumulated_output_text.trim().is_empty()
@@ -1262,7 +1245,7 @@ impl OpenAiResponsesStreamState {
             incomplete_details: None,
             output_text: None,
             output,
-            usage: self.usage,
+            usage: Some(self.usage),
         }
     }
 }
@@ -1485,7 +1468,8 @@ pub(super) fn map_openai_responses_http_error(
         .and_then(|error| error.message.clone())
         .unwrap_or_else(|| format!("openai-responses request failed with status {status_code}"));
     if provider_code.as_deref() == Some("context_length_exceeded") {
-        return ModelClientError::context_overflow(message);
+        return ModelClientError::context_overflow(message)
+            .with_usage(OpenAiResponsesUsage::from_error_body(body_json));
     }
     let kind = match status_code {
         400 => ModelClientErrorKind::InvalidRequest,
@@ -1517,4 +1501,5 @@ pub(super) fn map_openai_responses_http_error(
         truncated_tool_calls: Box::default(),
         partial_content: Box::default(),
     }
+    .with_usage(OpenAiResponsesUsage::from_error_body(body_json))
 }

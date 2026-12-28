@@ -120,11 +120,11 @@ tokio = {{ version = "=1.52.3", features = ["macros", "rt", "time", "net"] }}
 
 def build(args):
     candidate = args.candidate.resolve()
-    harness = candidate / "packages/sqlite/examples/runtime_working_set.rs"
     args.output.mkdir(parents=True, exist_ok=True)
     target = args.target.resolve()
     results = {}
     for label, root in (("baseline", args.baseline), ("candidate", candidate)):
+        harness = root / "packages/sqlite/examples/runtime_working_set.rs"
         with tempfile.TemporaryDirectory(prefix="centaeris-working-set-build-") as folder:
             wrapper = Path(folder)
             (wrapper / "Cargo.toml").write_text(manifest(root, harness), encoding="utf-8")

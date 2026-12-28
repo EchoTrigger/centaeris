@@ -56,10 +56,7 @@ mod tests {
             }],
             continuation_reasoning_content: None,
             reasoning_content: None,
-            input_tokens: None,
-            total_tokens: None,
-            prompt_cache_hit_tokens: None,
-            prompt_cache_miss_tokens: None,
+            usage: Default::default(),
         }
     }
 

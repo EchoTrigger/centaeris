@@ -1110,6 +1110,8 @@ mod tests {
                 total_tokens: Some(12),
                 prompt_cache_hit_tokens: Some(4),
                 prompt_cache_miss_tokens: Some(6),
+                cache_creation_input_tokens: Some(3),
+                reasoning_tokens: Some(1),
             };
             message_log::append_provider_usage(
                 protocol_created.id.as_str(),
@@ -1132,9 +1134,9 @@ mod tests {
                 &centaeris_core::runtime::contracts::ProviderTokenUsageV1 {
                     input_tokens: Some(20),
                     output_tokens: Some(3),
-                    total_tokens: Some(23),
-                    prompt_cache_hit_tokens: None,
-                    prompt_cache_miss_tokens: None,
+                    cache_creation_input_tokens: Some(2),
+                    reasoning_tokens: Some(0),
+                    ..Default::default()
                 },
                 current_timestamp_ms(),
             )?;
@@ -1145,8 +1147,26 @@ mod tests {
             if usage.latest_turn_id != "turn-count:2"
                 || usage.session.input_tokens != Some(30)
                 || usage.session.output_tokens != Some(5)
+                || !usage.session_incomplete
+                || usage.session.total_tokens != Some(12)
+                || usage.session.cache_creation_input_tokens != Some(5)
+                || usage.session.reasoning_tokens != Some(1)
+                || usage.latest.reasoning_tokens != Some(0)
             {
                 return Err("provider usage projection mismatch".to_string());
+            }
+            let context = crate::runtime_ops::agent_context_usage_get(
+                crate::runtime_ops::AgentContextUsageGetRequest {
+                    session_id: protocol_created.id.clone(),
+                },
+            )?;
+            let context = serde_json::to_value(context).map_err(|error| error.to_string())?;
+            if context["latestUsage"]["cacheCreationInputTokens"] != 2
+                || context["latestUsage"]["reasoningTokens"] != 0
+                || context["latestUsage"]["outputTokens"] != 3
+                || context["latestUsage"].get("totalTokens") != Some(&serde_json::Value::Null)
+            {
+                return Err("latest usage serialization mismatch".to_string());
             }
             message_log::append_assistant_message(
                 protocol_created.id.as_str(),

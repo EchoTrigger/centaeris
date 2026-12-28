@@ -312,6 +312,11 @@ impl<'a, M: ModelClient, S: ModelSessionConfigStore> AsyncGenerateDriver
                     };
                     if has_output {
                         if let Some(fence) = output_fence.take() {
+                            // Visible output proves a dispatch even if cancellation wins before usage.
+                            req.observed_usage
+                                .lock()
+                                .expect("stream usage lock")
+                                .get_or_insert_with(Default::default);
                             if let Err(error) = fence.commit(ToolSafePoint::ModelOutputReady) {
                                 dispatch.set_request_id(None);
                                 safe_point_error = Some(error);
@@ -454,6 +459,9 @@ fn forward_model_client_stream_event(
     event: ModelClientStreamEvent,
 ) {
     match event {
+        ModelClientStreamEvent::Usage { usage } => {
+            *req.observed_usage.lock().expect("stream usage lock") = Some(usage);
+        }
         ModelClientStreamEvent::Reasoning { .. } => {}
         ModelClientStreamEvent::RequestStart {
             message,

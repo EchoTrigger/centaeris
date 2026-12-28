@@ -639,7 +639,18 @@ impl AgentRunSessionState {
         Ok(())
     }
 
+    /// A display total requires an output count from every recorded generation.
+    pub fn complete_output_tokens(&self) -> Option<u64> {
+        let mut counts = self.output_counts();
+        let first = counts.next()??;
+        counts.try_fold(first, |sum, count| sum.checked_add(count?))
+    }
+
     pub fn reported_output_tokens(&self) -> Option<u64> {
+        self.output_counts().flatten().reduce(u64::saturating_add)
+    }
+
+    fn output_counts(&self) -> impl Iterator<Item = Option<u64>> + '_ {
         self.provider_usages
             .values()
             .chain(
@@ -647,8 +658,7 @@ impl AgentRunSessionState {
                     .values()
                     .filter_map(|fact| fact.get("usage")),
             )
-            .filter_map(|usage| usage.get("outputTokens").and_then(Value::as_u64))
-            .reduce(u64::saturating_add)
+            .map(|usage| usage.get("outputTokens").and_then(Value::as_u64))
     }
 
     pub fn has_supplement(&self, supplement_id: &str) -> bool {
@@ -1581,7 +1591,6 @@ pub fn provider_usage_record(
     usage: &ProviderTokenUsageV1,
     created_at_ms: i64,
 ) -> Result<SessionLogRecord, String> {
-    usage.validate()?;
     canonical_session_record(
         format!("evt:provider_usage:{session_id}:{turn_id}"),
         SessionRecordType::ProviderUsage,
@@ -2327,6 +2336,7 @@ pub struct SessionProjection {
     latest_provider_usage_updated_at_ms: Option<i64>,
     latest_provider_usage_context_token_estimate: Option<u64>,
     session_provider_usage: ProviderTokenUsageV1,
+    session_provider_usage_incomplete: bool,
     latest_model_request_purpose: Option<String>,
     latest_model_request_agent_run_id: Option<String>,
     latest_main_context_token_estimate: Option<u64>,
@@ -2341,6 +2351,7 @@ impl SessionProjection {
             latest_turn_id: self.latest_provider_usage_turn_id.clone()?,
             latest: self.latest_provider_usage.clone()?,
             session: self.session_provider_usage.clone(),
+            session_incomplete: self.session_provider_usage_incomplete,
         })
     }
 
@@ -4324,32 +4335,33 @@ fn validate_provider_usage(event: &SessionLogRecord) -> Result<(), String> {
         if !request_id.starts_with("model_request:") {
             return Err("invalid model request identity in context-overflow usage fact".into());
         }
-        let usage =
-            serde_json::from_value::<Option<ProviderTokenUsageV1>>(event.payload["usage"].clone())
-                .map_err(|error| {
-                    format!("decode provider context-overflow usage failed: {error}")
-                })?;
-        return usage.map_or(Ok(()), |usage| usage.validate());
+        return serde_json::from_value::<Option<ProviderTokenUsageV1>>(
+            event.payload["usage"].clone(),
+        )
+        .map(|_| ())
+        .map_err(|error| format!("decode provider context-overflow usage failed: {error}"));
     }
-    require_exact_payload_fields(
-        payload,
-        &[
-            "inputTokens",
-            "outputTokens",
-            "totalTokens",
-            "promptCacheHitTokens",
-            "promptCacheMissTokens",
-        ],
-        event,
-    )?;
+    let mut fields = vec![
+        "inputTokens",
+        "outputTokens",
+        "totalTokens",
+        "promptCacheHitTokens",
+        "promptCacheMissTokens",
+    ];
+    for field in ["cacheCreationInputTokens", "reasoningTokens"] {
+        if payload.contains_key(field) {
+            fields.push(field);
+        }
+    }
+    require_exact_payload_fields(payload, &fields, event)?;
     serde_json::from_value::<ProviderTokenUsageV1>(event.payload.clone())
         .map_err(|error| {
             format!(
                 "session.event.v1 {} provider_usage payload is invalid: {error}",
                 event.event_id
             )
-        })?
-        .validate()
+        })
+        .map(|_| ())
 }
 
 fn validate_compaction(event: &SessionLogRecord) -> Result<(), String> {
@@ -4920,6 +4932,7 @@ fn reduce_provider_usage(
             serde_json::from_value::<Option<ProviderTokenUsageV1>>(event.payload["usage"].clone())
                 .expect("validated overflow usage")
         else {
+            projection.session_provider_usage_incomplete = true;
             return Ok(());
         };
         usage
@@ -4938,6 +4951,7 @@ fn reduce_provider_usage(
         }
         usage
     };
+    projection.session_provider_usage_incomplete |= !usage.is_complete();
     projection.session_provider_usage = projection.session_provider_usage.checked_add(&usage)?;
     projection.latest_provider_usage_turn_id = Some(turn_id);
     projection.latest_provider_usage = Some(usage);
@@ -6651,6 +6665,68 @@ mod tests {
     }
 
     #[test]
+    fn provider_usage_replays_partial_history_and_preserves_optional_details() {
+        let old = provider_usage_record(
+            "s",
+            "first",
+            "run",
+            &ProviderTokenUsageV1 {
+                input_tokens: Some(10),
+                total_tokens: Some(12),
+                ..Default::default()
+            },
+            1,
+        )
+        .unwrap();
+        assert_eq!(
+            old.payload,
+            json!({
+                "inputTokens": 10, "outputTokens": null, "totalTokens": 12,
+                "promptCacheHitTokens": null, "promptCacheMissTokens": null
+            })
+        );
+
+        let mut next = provider_usage_record(
+            "s",
+            "last",
+            "run",
+            &ProviderTokenUsageV1 {
+                input_tokens: Some(8),
+                output_tokens: Some(2),
+                total_tokens: Some(12),
+                cache_creation_input_tokens: Some(3),
+                reasoning_tokens: Some(0),
+                ..Default::default()
+            },
+            2,
+        )
+        .unwrap();
+        let usage = reduce_events("s", [&old, &next])
+            .unwrap()
+            .provider_usage()
+            .unwrap();
+        assert!(usage.session_incomplete);
+        assert_eq!(usage.latest.output_tokens, Some(2));
+        assert_eq!(usage.latest.total_tokens, Some(12));
+        assert!(usage.latest.has_inconsistent_total());
+        assert_eq!(usage.session.input_tokens, Some(18));
+        assert_eq!(usage.session.output_tokens, Some(2));
+        assert_eq!(usage.session.total_tokens, Some(24));
+        assert_eq!(usage.session.cache_creation_input_tokens, Some(3));
+        assert_eq!(usage.session.reasoning_tokens, Some(0));
+
+        next.payload["totalTokens"] = json!(6);
+        let inconsistent = reduce_events("s", [&next])
+            .unwrap()
+            .provider_usage()
+            .unwrap();
+        assert_eq!(inconsistent.latest.total_tokens, Some(6));
+        assert!(inconsistent.latest.has_inconsistent_total());
+        next.payload["reasoning_tokens"] = json!(1);
+        assert!(validate_event_shape(&next).is_err());
+    }
+
+    #[test]
     fn session_log_aggregates_raw_provider_usage_records_on_read() {
         let first = provider_usage_record(
             "session-1",
@@ -6662,6 +6738,7 @@ mod tests {
                 total_tokens: Some(12),
                 prompt_cache_hit_tokens: Some(4),
                 prompt_cache_miss_tokens: Some(6),
+                ..Default::default()
             },
             1,
         )
@@ -6676,6 +6753,7 @@ mod tests {
                 total_tokens: Some(23),
                 prompt_cache_hit_tokens: None,
                 prompt_cache_miss_tokens: None,
+                ..Default::default()
             },
             2,
         )
@@ -6686,6 +6764,7 @@ mod tests {
         assert_eq!(usage.latest_turn_id, "turn-2");
         assert_eq!(usage.latest.input_tokens, Some(20));
         assert_eq!(usage.session.input_tokens, Some(30));
+        assert!(!usage.session_incomplete);
         assert_eq!(usage.session.output_tokens, Some(5));
 
         let mut run = AgentRunSessionState::new("session-1", "agent-run-1").expect("empty run");
@@ -6693,6 +6772,7 @@ mod tests {
         run.record(first.clone()).expect("first committed usage");
         run.record(second.clone()).expect("second committed usage");
         assert_eq!(run.reported_output_tokens(), Some(5));
+        assert_eq!(run.complete_output_tokens(), Some(5));
 
         let error = reduce_events("session-1", [&first, &first])
             .expect_err("duplicate turn usage must fail");

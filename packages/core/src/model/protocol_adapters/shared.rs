@@ -1,8 +1,20 @@
 use super::*;
+pub(super) use crate::runtime::contracts::ProviderTokenUsageV1;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub(super) struct OpenAiTokenDetails {
     pub(super) cached_tokens: Option<i64>,
+    pub(super) reasoning_tokens: Option<i64>,
+}
+
+impl OpenAiTokenDetails {
+    pub(super) fn merge(current: &mut Option<Self>, update: Option<Self>) {
+        if let Some(update) = update {
+            let current = current.get_or_insert_default();
+            current.cached_tokens = update.cached_tokens.or(current.cached_tokens);
+            current.reasoning_tokens = update.reasoning_tokens.or(current.reasoning_tokens);
+        }
+    }
 }
 
 pub(super) fn parse_sse_json_frame(
@@ -49,19 +61,186 @@ pub(super) fn prepared_prompt_max_output_tokens(
     Ok(Some(request.prepared_prompt.max_output_tokens))
 }
 
-pub(super) fn provider_usage(
+/// Bind usage to the first response ID on this attempt. Some stream protocols
+/// send the ID only on the first frame.
+pub(super) fn matches_stream_id(current: &mut Option<String>, id: Option<&Value>) -> bool {
+    let Some(id) = id else {
+        return true;
+    };
+    let Some(id) = id.as_str().filter(|id| !id.trim().is_empty()) else {
+        return false;
+    };
+    match current {
+        Some(expected) => expected == id,
+        None => {
+            *current = Some(id.to_owned());
+            true
+        }
+    }
+}
+
+// Keep independent counts when an HTTP error repeats a field. Going through
+// Value first would silently take the last (possibly contradictory) number.
+struct ErrorCounts(Value);
+
+impl<'de> Deserialize<'de> for ErrorCounts {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Counts;
+        impl<'de> serde::de::Visitor<'de> for Counts {
+            type Value = ErrorCounts;
+            fn expecting(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                fmt.write_str("a usage object")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut fields = serde_json::Map::new();
+                while let Some((key, value)) = map.next_entry::<String, Value>()? {
+                    if let Some(prior) = fields.get_mut(&key) {
+                        *prior = Value::Null;
+                    } else {
+                        fields.insert(key, value);
+                    }
+                }
+                Ok(ErrorCounts(Value::Object(fields)))
+            }
+        }
+        deserializer.deserialize_map(Counts)
+    }
+}
+
+// Two locations in one error describe the same attempt, not successive updates.
+fn reconcile_counts(counts: &mut Value, other: Value) {
+    if let (Some(fields), Value::Object(extra)) = (counts.as_object_mut(), other) {
+        for (key, value) in extra {
+            if let Some(prior) = fields.get_mut(&key) {
+                if key.ends_with("_tokens_details") && prior.is_object() && value.is_object() {
+                    reconcile_counts(prior, value);
+                } else if prior != &value {
+                    *prior = Value::Null;
+                }
+            } else {
+                fields.insert(key, value);
+            }
+        }
+    }
+}
+
+pub(super) enum UsageFrame {
+    Snapshot,
+    Cumulative,
+}
+
+/// Keep cumulative wire fields separate from the counts computed from them.
+/// An update may omit unchanged fields, including cache reads and writes.
+pub(super) trait WireUsage: serde::de::DeserializeOwned + Default {
+    fn merge(&mut self, update: Self);
+    fn snapshot(&self) -> ProviderTokenUsageV1;
+
+    /// Returns whether this frame itself carried complete counts.
+    fn observe(
+        &mut self,
+        value: Option<&Value>,
+        frame: UsageFrame,
+        sink: &mut (dyn FnMut(ModelClientStreamEvent) + Send),
+    ) -> bool {
+        let Some(update) = value.and_then(Self::decode_counts) else {
+            return false;
+        };
+        let reported = update.snapshot();
+        if !reported.has_values() {
+            return false;
+        }
+        let complete = reported.is_complete();
+        match frame {
+            UsageFrame::Snapshot => *self = update,
+            UsageFrame::Cumulative => self.merge(update),
+        }
+        sink(ModelClientStreamEvent::Usage {
+            usage: self.snapshot(),
+        });
+        complete
+    }
+
+    // A malformed counter does not invalidate the independent fields on a receipt.
+    fn decode_counts(raw: &Value) -> Option<Self> {
+        let object = raw.as_object()?;
+        if let Ok(usage) = Self::deserialize(raw) {
+            return Some(usage);
+        }
+        let mut fields = object.clone();
+        fields.retain(|name, value| {
+            if name.ends_with("_tokens_details") {
+                if let Some(details) = value.as_object_mut() {
+                    details.retain(|_, count| count.is_i64());
+                    return true;
+                }
+                return false;
+            }
+            // Messages distinguishes a malformed cache count from an omitted one.
+            matches!(
+                name.as_str(),
+                "cache_creation_input_tokens" | "cache_read_input_tokens"
+            ) || value.is_i64()
+        });
+        Self::deserialize(Value::Object(fields)).ok()
+    }
+
+    fn from_error_body(body: &str) -> ProviderTokenUsageV1 {
+        #[derive(Deserialize)]
+        struct Envelope {
+            usage: Option<ErrorCounts>,
+            error: Option<Detail>,
+        }
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Detail {
+            WithUsage { usage: ErrorCounts },
+            Other(serde::de::IgnoredAny),
+        }
+
+        let Ok(envelope) = serde_json::from_str::<Envelope>(body) else {
+            return Default::default();
+        };
+        let mut counts = envelope
+            .usage
+            .map(|u| u.0)
+            .unwrap_or_else(|| Value::Object(Default::default()));
+        if let Some(Detail::WithUsage { usage: inner }) = envelope.error {
+            reconcile_counts(&mut counts, inner.0);
+        }
+        Self::decode_counts(&counts).unwrap_or_default().snapshot()
+    }
+}
+
+pub(super) fn token_count(value: Option<i64>) -> Option<u64> {
+    value.and_then(|value| u64::try_from(value).ok())
+}
+
+pub(super) fn checked_token_sum(left: Option<i64>, right: Option<i64>) -> Option<i64> {
+    left.filter(|n| *n >= 0)?
+        .checked_add(right.filter(|n| *n >= 0)?)
+}
+
+pub(super) fn openai_usage(
     input: Option<i64>,
     output: Option<i64>,
     total: Option<i64>,
-    hit: Option<i64>,
+    cached: Option<i64>,
     miss: Option<i64>,
-) -> crate::runtime::contracts::ProviderTokenUsageV1 {
-    let count = |value: Option<i64>| value.and_then(|value| u64::try_from(value).ok());
-    crate::runtime::contracts::ProviderTokenUsageV1 {
-        input_tokens: count(input),
-        output_tokens: count(output).or_else(|| count(total)?.checked_sub(count(input)?)),
-        total_tokens: count(total).or_else(|| count(input)?.checked_add(count(output)?)),
-        prompt_cache_hit_tokens: count(hit),
-        prompt_cache_miss_tokens: count(miss),
+    reasoning: Option<i64>,
+) -> ProviderTokenUsageV1 {
+    let input_tokens = token_count(input);
+    let prompt_cache_hit_tokens = token_count(cached);
+    ProviderTokenUsageV1 {
+        input_tokens,
+        output_tokens: token_count(output),
+        total_tokens: token_count(total),
+        prompt_cache_hit_tokens,
+        prompt_cache_miss_tokens: token_count(miss)
+            .or_else(|| input_tokens?.checked_sub(prompt_cache_hit_tokens?)),
+        reasoning_tokens: token_count(reasoning),
+        ..Default::default()
     }
 }

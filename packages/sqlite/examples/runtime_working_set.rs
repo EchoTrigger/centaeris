@@ -224,10 +224,12 @@ impl ModelClient for Client {
                         tool_calls,
                         reasoning_content: None,
                         continuation_reasoning_content: None,
-                        input_tokens: Some(i64::from(request.context_token_estimate)),
-                        total_tokens: Some(i64::from(request.context_token_estimate) + 24),
-                        prompt_cache_hit_tokens: None,
-                        prompt_cache_miss_tokens: None,
+                        usage: centaeris_core::runtime::contracts::ProviderTokenUsageV1 {
+                            input_tokens: Some(u64::from(request.context_token_estimate)),
+                            output_tokens: Some(24),
+                            total_tokens: Some(u64::from(request.context_token_estimate) + 24),
+                            ..Default::default()
+                        },
                     },
                     provider_request_id: None,
                     provider_latency_ms: None,
@@ -235,31 +237,30 @@ impl ModelClient for Client {
                 })
             };
             if let Ok(result) = &response {
-                let input = result.generate_result.input_tokens.unwrap_or(0).max(0);
-                let output = result
-                    .generate_result
-                    .total_tokens
-                    .unwrap_or(input)
-                    .saturating_sub(input)
-                    .max(0);
+                let reported = &result.generate_result.usage;
+                let input = reported.input_tokens.unwrap_or_default();
+                let output = reported.output_tokens.unwrap_or_default();
                 let cost = (input as f64 * self.input_rate + output as f64 * self.output_rate)
                     / 1_000_000.0;
-                if self.live.is_some() && result.generate_result.input_tokens.is_some() {
+                if self.live.is_some()
+                    && reported.input_tokens.is_some()
+                    && reported.output_tokens.is_some()
+                {
                     if let Ok(mut remaining) = self.remaining_usd.lock() {
                         *remaining += reservation - cost;
                     }
                 }
                 if let Ok(mut usage) = self.usage.lock() {
                     usage["inputTokens"] =
-                        json!(usage["inputTokens"].as_i64().unwrap_or(0) + input);
+                        json!(usage["inputTokens"].as_u64().unwrap_or(0) + input);
                     usage["outputTokens"] =
-                        json!(usage["outputTokens"].as_i64().unwrap_or(0) + output);
+                        json!(usage["outputTokens"].as_u64().unwrap_or(0) + output);
                     if let Some(requests) = usage["requests"].as_array_mut() {
                         let mut observation = json!({"turnId":request.turn_id,"summary":is_summary,
                             "estimatedInputTokens":request.context_token_estimate,
-                            "actualInputTokens":result.generate_result.input_tokens,
-                            "cacheHitTokens":result.generate_result.prompt_cache_hit_tokens,
-                            "cacheMissTokens":result.generate_result.prompt_cache_miss_tokens,
+                            "actualInputTokens":reported.input_tokens,
+                            "cacheHitTokens":reported.prompt_cache_hit_tokens,
+                            "cacheMissTokens":reported.prompt_cache_miss_tokens,
                             "providerRequestId":result.provider_request_id,"providerAttempts":result.provider_attempts});
                         if self.live.is_some() {
                             observation["requestBoundary"] = json!("modelClientPreparedPrompt");

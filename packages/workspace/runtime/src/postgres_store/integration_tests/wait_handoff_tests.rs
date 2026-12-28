@@ -589,10 +589,7 @@ fn question_checkpoint(recovery: &RuntimeRecoveryCheckpointV1) -> CheckpointReco
         }],
         reasoning_content: None,
         continuation_reasoning_content: None,
-        input_tokens: None,
-        total_tokens: None,
-        prompt_cache_hit_tokens: None,
-        prompt_cache_miss_tokens: None,
+        usage: Default::default(),
     };
     let question = centaeris_core::runtime::question::QuestionCheckpoint::new(
         &RuntimeAgentRunIdentityV1 {

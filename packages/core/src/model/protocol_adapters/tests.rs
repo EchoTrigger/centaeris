@@ -1,5 +1,6 @@
 use super::openai_responses::build_openai_responses_reasoning;
 mod reasoning;
+mod usage;
 use super::{
     built_in_model_profile, built_in_model_profiles, built_in_model_providers,
     is_bounded_canonical_tool_name, AnthropicMessagesModelClient, AuthSpec, JsonHttpFuture,
@@ -552,7 +553,8 @@ async fn provider_clients_preserve_unknown_or_overflowed_token_usage() {
                 "prompt_tokens": 0,
                 "input_tokens": 0,
                 "completion_tokens": 0,
-                "output_tokens": 0
+                "output_tokens": 0,
+                "total_tokens": 0
             }),
             [Some(0); 3],
             Some(0),
@@ -564,7 +566,7 @@ async fn provider_clients_preserve_unknown_or_overflowed_token_usage() {
                 "completion_tokens": 1,
                 "output_tokens": 1
             }),
-            [Some(i64::MAX); 3],
+            [Some(i64::MAX as u64); 3],
             None,
         ),
         (
@@ -576,7 +578,7 @@ async fn provider_clients_preserve_unknown_or_overflowed_token_usage() {
                 "completion_tokens": 1,
                 "output_tokens": 1
             }),
-            [None, Some(i64::MAX), None],
+            [None, Some(i64::MAX as u64), None],
             None,
         ),
     ] {
@@ -632,8 +634,8 @@ async fn provider_clients_preserve_unknown_or_overflowed_token_usage() {
                 .await
                 .expect("incomplete usage does not invalidate model content")
                 .generate_result;
-            assert_eq!(result.input_tokens, expected_input, "{name}: {usage}");
-            assert_eq!(result.total_tokens, expected_total, "{name}: {usage}");
+            assert_eq!(result.usage.input_tokens, expected_input, "{name}: {usage}");
+            assert_eq!(result.usage.total_tokens, expected_total, "{name}: {usage}");
         }
     }
 }
@@ -679,10 +681,20 @@ async fn anthropic_messages_projects_request_and_parses_tool_result() {
         response.generate_result.tool_calls[0].args_json,
         r#"{"path":"README.md"}"#
     );
-    assert_eq!(response.generate_result.input_tokens, Some(20));
-    assert_eq!(response.generate_result.total_tokens, Some(26));
-    assert_eq!(response.generate_result.prompt_cache_hit_tokens, Some(3));
-    assert_eq!(response.generate_result.prompt_cache_miss_tokens, Some(17));
+    assert_eq!(
+        response.generate_result.usage.cache_creation_input_tokens,
+        Some(5)
+    );
+    assert_eq!(response.generate_result.usage.input_tokens, Some(20));
+    assert_eq!(response.generate_result.usage.total_tokens, Some(26));
+    assert_eq!(
+        response.generate_result.usage.prompt_cache_hit_tokens,
+        Some(3)
+    );
+    assert_eq!(
+        response.generate_result.usage.prompt_cache_miss_tokens,
+        Some(17)
+    );
 
     let requests = transport.take_requests();
     assert_eq!(requests.len(), 1);
@@ -1156,10 +1168,35 @@ async fn anthropic_messages_stream_accumulates_tool_json_before_completion() {
         .expect("anthropic stream response");
 
     assert_eq!(response.provider_request_id.as_deref(), Some("msg-stream"));
-    assert_eq!(response.generate_result.input_tokens, Some(35));
-    assert_eq!(response.generate_result.total_tokens, Some(39));
-    assert_eq!(response.generate_result.prompt_cache_hit_tokens, Some(20));
-    assert_eq!(response.generate_result.prompt_cache_miss_tokens, Some(15));
+    let observed: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            ModelClientStreamEvent::Usage { usage } => Some((
+                usage.input_tokens,
+                usage.output_tokens,
+                usage.cache_creation_input_tokens,
+            )),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        observed,
+        [1, 3, 4].map(|output| (Some(35), Some(output), Some(5)))
+    );
+    assert_eq!(
+        response.generate_result.usage.cache_creation_input_tokens,
+        Some(5)
+    );
+    assert_eq!(response.generate_result.usage.input_tokens, Some(35));
+    assert_eq!(response.generate_result.usage.total_tokens, Some(39));
+    assert_eq!(
+        response.generate_result.usage.prompt_cache_hit_tokens,
+        Some(20)
+    );
+    assert_eq!(
+        response.generate_result.usage.prompt_cache_miss_tokens,
+        Some(15)
+    );
     assert_eq!(response.generate_result.tool_calls.len(), 1);
     assert_eq!(
         response.generate_result.tool_calls[0].args_json,
@@ -2774,10 +2811,16 @@ async fn openai_compatible_client_parses_tool_calls() {
         response.generate_result.tool_calls[0].args_json,
         "{\"path\":\"README.md\"}"
     );
-    assert_eq!(response.generate_result.input_tokens, Some(11));
-    assert_eq!(response.generate_result.total_tokens, Some(25));
-    assert_eq!(response.generate_result.prompt_cache_hit_tokens, Some(7));
-    assert_eq!(response.generate_result.prompt_cache_miss_tokens, Some(4));
+    assert_eq!(response.generate_result.usage.input_tokens, Some(11));
+    assert_eq!(response.generate_result.usage.total_tokens, Some(25));
+    assert_eq!(
+        response.generate_result.usage.prompt_cache_hit_tokens,
+        Some(7)
+    );
+    assert_eq!(
+        response.generate_result.usage.prompt_cache_miss_tokens,
+        Some(4)
+    );
 }
 
 #[tokio::test]
@@ -3264,10 +3307,17 @@ async fn openai_compatible_client_derives_input_tokens_from_deepseek_cache_usage
         .expect("generate should succeed");
 
     assert_eq!(response.generate_result.content, "ok");
-    assert_eq!(response.generate_result.input_tokens, Some(24));
-    assert_eq!(response.generate_result.total_tokens, Some(30));
-    assert_eq!(response.generate_result.prompt_cache_hit_tokens, Some(21));
-    assert_eq!(response.generate_result.prompt_cache_miss_tokens, Some(3));
+    assert_eq!(response.generate_result.usage.input_tokens, Some(24));
+    assert_eq!(response.generate_result.usage.output_tokens, Some(6));
+    assert_eq!(response.generate_result.usage.total_tokens, None);
+    assert_eq!(
+        response.generate_result.usage.prompt_cache_hit_tokens,
+        Some(21)
+    );
+    assert_eq!(
+        response.generate_result.usage.prompt_cache_miss_tokens,
+        Some(3)
+    );
 }
 
 #[tokio::test]
@@ -3286,10 +3336,17 @@ async fn openai_compatible_client_parses_standard_cached_tokens() {
         .await
         .expect("generate should succeed");
 
-    assert_eq!(response.generate_result.input_tokens, Some(42));
-    assert_eq!(response.generate_result.total_tokens, Some(50));
-    assert_eq!(response.generate_result.prompt_cache_hit_tokens, Some(32));
-    assert_eq!(response.generate_result.prompt_cache_miss_tokens, Some(10));
+    assert_eq!(response.generate_result.usage.input_tokens, Some(42));
+    assert_eq!(response.generate_result.usage.output_tokens, Some(8));
+    assert_eq!(response.generate_result.usage.total_tokens, None);
+    assert_eq!(
+        response.generate_result.usage.prompt_cache_hit_tokens,
+        Some(32)
+    );
+    assert_eq!(
+        response.generate_result.usage.prompt_cache_miss_tokens,
+        Some(10)
+    );
 }
 
 #[tokio::test]
@@ -3324,16 +3381,22 @@ async fn openai_compatible_client_projects_completed_tool_call_only() {
         Some("inspect the manifest")
     );
     assert_eq!(response.generate_result.tool_calls[0].id, "call_1");
-    assert_eq!(response.generate_result.input_tokens, Some(42));
-    assert_eq!(response.generate_result.total_tokens, Some(50));
-    assert_eq!(response.generate_result.prompt_cache_hit_tokens, Some(40));
-    assert_eq!(response.generate_result.prompt_cache_miss_tokens, Some(2));
+    assert_eq!(response.generate_result.usage.input_tokens, Some(42));
+    assert_eq!(response.generate_result.usage.total_tokens, Some(50));
+    assert_eq!(
+        response.generate_result.usage.prompt_cache_hit_tokens,
+        Some(40)
+    );
+    assert_eq!(
+        response.generate_result.usage.prompt_cache_miss_tokens,
+        Some(2)
+    );
     assert!(events.iter().any(|event| matches!(event, ModelClientStreamEvent::Reasoning { text } if text == "inspect the manifest")));
     let events: Vec<_> = events
         .iter()
         .filter(|event| !matches!(event, ModelClientStreamEvent::Reasoning { .. }))
         .collect();
-    assert_eq!(events.len(), 4);
+    assert_eq!(events.len(), 5);
     assert!(matches!(
         &events[0],
         ModelClientStreamEvent::Status {
@@ -3345,15 +3408,18 @@ async fn openai_compatible_client_projects_completed_tool_call_only() {
         &events[1],
         ModelClientStreamEvent::ToolCallPreparing { name } if name == "bash"
     ));
+    assert!(
+        matches!(&events[2], ModelClientStreamEvent::Usage { usage } if usage == &response.generate_result.usage)
+    );
     assert!(matches!(
-        &events[2],
+        &events[3],
         ModelClientStreamEvent::ToolCallReady {
             call_id,
             args_json,
             ..
         } if call_id == "call_1" && args_json == "{\"command\":\"rg --files -g README.md\"}"
     ));
-    assert!(matches!(events[3], ModelClientStreamEvent::Done { .. }));
+    assert!(matches!(events[4], ModelClientStreamEvent::Done { .. }));
 }
 
 #[tokio::test]
@@ -3914,7 +3980,7 @@ async fn openai_compatible_stream_preserves_terminal_outcome_and_trailing_usage(
     ] {
         for reports_usage in [false, true] {
             let mut chunks = vec![
-                json!({"id": "response", "choices": [
+                json!({"id": "response", "usage": {}, "choices": [
                     {"delta": {"content": content, "reasoning_content": "provider analysis"}}
                 ]})
                 .to_string(),
@@ -3963,7 +4029,7 @@ async fn openai_compatible_stream_preserves_terminal_outcome_and_trailing_usage(
                     assert_eq!(response.generate_result.content, content);
                     assert_eq!(response.provider_attempts, 1);
                     assert_eq!(
-                        response.generate_result.total_tokens,
+                        response.generate_result.usage.total_tokens,
                         reports_usage.then_some(107)
                     );
                 }
@@ -4321,10 +4387,17 @@ async fn openai_responses_client_parses_message_and_tool_calls() {
         response.generate_result.tool_calls[0].args_json,
         "{\"path\":\"README.md\"}"
     );
-    assert_eq!(response.generate_result.input_tokens, Some(14));
-    assert_eq!(response.generate_result.total_tokens, Some(23));
-    assert_eq!(response.generate_result.prompt_cache_hit_tokens, Some(6));
-    assert_eq!(response.generate_result.prompt_cache_miss_tokens, Some(8));
+    assert_eq!(response.generate_result.usage.input_tokens, Some(14));
+    assert_eq!(response.generate_result.usage.output_tokens, Some(9));
+    assert_eq!(response.generate_result.usage.total_tokens, None);
+    assert_eq!(
+        response.generate_result.usage.prompt_cache_hit_tokens,
+        Some(6)
+    );
+    assert_eq!(
+        response.generate_result.usage.prompt_cache_miss_tokens,
+        Some(8)
+    );
 }
 
 #[tokio::test]
@@ -4393,11 +4466,17 @@ async fn openai_responses_client_streams_text_deltas() {
         .expect("stream generate should succeed");
 
     assert_eq!(response.generate_result.content, "Hello world");
-    assert_eq!(response.generate_result.input_tokens, Some(9));
-    assert_eq!(response.generate_result.total_tokens, Some(11));
-    assert_eq!(response.generate_result.prompt_cache_hit_tokens, Some(6));
-    assert_eq!(response.generate_result.prompt_cache_miss_tokens, Some(3));
-    assert_eq!(events.len(), 4);
+    assert_eq!(response.generate_result.usage.input_tokens, Some(9));
+    assert_eq!(response.generate_result.usage.total_tokens, Some(11));
+    assert_eq!(
+        response.generate_result.usage.prompt_cache_hit_tokens,
+        Some(6)
+    );
+    assert_eq!(
+        response.generate_result.usage.prompt_cache_miss_tokens,
+        Some(3)
+    );
+    assert_eq!(events.len(), 5);
     assert!(matches!(events[0], ModelClientStreamEvent::Status { .. }));
     assert!(matches!(
         events[1],
@@ -4407,7 +4486,10 @@ async fn openai_responses_client_streams_text_deltas() {
         events[2],
         ModelClientStreamEvent::Token { ref content } if content == " world"
     ));
-    assert!(matches!(events[3], ModelClientStreamEvent::Done { .. }));
+    assert!(
+        matches!(&events[3], ModelClientStreamEvent::Usage { usage } if usage == &response.generate_result.usage)
+    );
+    assert!(matches!(events[4], ModelClientStreamEvent::Done { .. }));
 }
 
 #[tokio::test]
@@ -4447,7 +4529,10 @@ async fn openai_responses_requires_authoritative_completion_to_stop_the_stream()
 
     assert_eq!(error.kind, ModelClientErrorKind::EmptyFinalResponse);
     assert_eq!(error.provider_attempts, 1);
-    assert_eq!(error.usage.unwrap().total_tokens, Some(4));
+    let usage = error.usage.unwrap();
+    assert_eq!(usage.input_tokens, Some(3));
+    assert_eq!(usage.output_tokens, Some(1));
+    assert_eq!(usage.total_tokens, None);
 }
 
 #[tokio::test]
@@ -4713,21 +4798,24 @@ async fn openai_responses_client_projects_completed_tool_call_only() {
 
     assert_eq!(response.generate_result.tool_calls.len(), 1);
     assert_eq!(response.generate_result.tool_calls[0].id, "call_1");
-    assert_eq!(events.len(), 4);
+    assert_eq!(events.len(), 5);
     assert!(matches!(events[0], ModelClientStreamEvent::Status { .. }));
     assert!(matches!(
         &events[1],
         ModelClientStreamEvent::ToolCallPreparing { name } if name == "bash"
     ));
+    assert!(
+        matches!(&events[2], ModelClientStreamEvent::Usage { usage } if usage == &response.generate_result.usage)
+    );
     assert!(matches!(
-        &events[2],
+        &events[3],
         ModelClientStreamEvent::ToolCallReady {
             call_id,
             args_json,
             ..
         } if call_id == "call_1" && args_json == "{\"command\":\"rg --files -g README.md\"}"
     ));
-    assert!(matches!(events[3], ModelClientStreamEvent::Done { .. }));
+    assert!(matches!(events[4], ModelClientStreamEvent::Done { .. }));
 }
 
 #[tokio::test]

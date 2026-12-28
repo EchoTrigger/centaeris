@@ -55,10 +55,7 @@ fn postgres_question_wait_presentation_changes_are_atomic_and_idempotent() {
             }],
             continuation_reasoning_content: None,
             reasoning_content: None,
-            input_tokens: None,
-            total_tokens: None,
-            prompt_cache_hit_tokens: None,
-            prompt_cache_miss_tokens: None,
+            usage: Default::default(),
         },
     )
     .unwrap();

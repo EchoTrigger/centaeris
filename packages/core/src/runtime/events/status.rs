@@ -240,33 +240,23 @@ pub(crate) fn build_runtime_event_final_event(
 }
 
 fn build_model_usage_event_meta(generate_result: &GenerateResult) -> Option<Value> {
-    if generate_result.input_tokens.is_none()
-        && generate_result.total_tokens.is_none()
-        && generate_result.prompt_cache_hit_tokens.is_none()
-        && generate_result.prompt_cache_miss_tokens.is_none()
-    {
+    let usage = &generate_result.usage;
+    if !usage.has_values() {
         return None;
     }
     let prompt_cache_total_tokens = match (
-        generate_result.prompt_cache_hit_tokens,
-        generate_result.prompt_cache_miss_tokens,
+        usage.prompt_cache_hit_tokens,
+        usage.prompt_cache_miss_tokens,
     ) {
-        (Some(hit), Some(miss)) => Some(hit + miss),
+        (Some(hit), Some(miss)) => hit.checked_add(miss),
         _ => None,
     };
-    let prompt_cache_hit_rate = match (
-        generate_result.prompt_cache_hit_tokens,
-        prompt_cache_total_tokens,
-    ) {
+    let prompt_cache_hit_rate = match (usage.prompt_cache_hit_tokens, prompt_cache_total_tokens) {
         (Some(hit), Some(total)) if total > 0 => Some(hit as f64 / total as f64),
         _ => None,
     };
-    Some(json!({
-        "inputTokens": generate_result.input_tokens,
-        "totalTokens": generate_result.total_tokens,
-        "promptCacheHitTokens": generate_result.prompt_cache_hit_tokens,
-        "promptCacheMissTokens": generate_result.prompt_cache_miss_tokens,
-        "promptCacheTotalTokens": prompt_cache_total_tokens,
-        "promptCacheHitRate": prompt_cache_hit_rate,
-    }))
+    let mut meta = json!(usage);
+    meta["promptCacheTotalTokens"] = json!(prompt_cache_total_tokens);
+    meta["promptCacheHitRate"] = json!(prompt_cache_hit_rate);
+    Some(meta)
 }

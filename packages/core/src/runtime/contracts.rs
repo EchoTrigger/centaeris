@@ -271,6 +271,10 @@ pub struct ProviderTokenUsageV1 {
     pub total_tokens: Option<u64>,
     pub prompt_cache_hit_tokens: Option<u64>,
     pub prompt_cache_miss_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache_creation_input_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning_tokens: Option<u64>,
 }
 
 impl ProviderTokenUsageV1 {
@@ -280,14 +284,18 @@ impl ProviderTokenUsageV1 {
             || self.total_tokens.is_some()
             || self.prompt_cache_hit_tokens.is_some()
             || self.prompt_cache_miss_tokens.is_some()
+            || self.cache_creation_input_tokens.is_some()
+            || self.reasoning_tokens.is_some()
     }
 
-    pub fn validate(&self) -> Result<(), String> {
-        if matches!((self.input_tokens, self.total_tokens), (Some(input), Some(total)) if total < input)
-        {
-            return Err("provider_usage_total_tokens_less_than_input_tokens".to_string());
-        }
-        Ok(())
+    pub fn is_complete(&self) -> bool {
+        self.input_tokens.is_some() && self.output_tokens.is_some() && self.total_tokens.is_some()
+    }
+
+    /// Only meaningful when the protocol specifies an additive total.
+    pub fn has_inconsistent_total(&self) -> bool {
+        matches!((self.input_tokens, self.output_tokens, self.total_tokens),
+            (Some(input), Some(output), Some(total)) if input.checked_add(output) != Some(total))
     }
 
     pub fn checked_add(&self, other: &Self) -> Result<Self, String> {
@@ -315,6 +323,16 @@ impl ProviderTokenUsageV1 {
                 other.prompt_cache_miss_tokens,
                 "prompt_cache_miss_tokens",
             )?,
+            cache_creation_input_tokens: add(
+                self.cache_creation_input_tokens,
+                other.cache_creation_input_tokens,
+                "cache_creation_input_tokens",
+            )?,
+            reasoning_tokens: add(
+                self.reasoning_tokens,
+                other.reasoning_tokens,
+                "reasoning_tokens",
+            )?,
         })
     }
 }
@@ -326,6 +344,8 @@ pub struct ProviderUsageV1 {
     pub latest_turn_id: String,
     pub latest: ProviderTokenUsageV1,
     pub session: ProviderTokenUsageV1,
+    #[serde(default)]
+    pub session_incomplete: bool,
 }
 
 impl ProviderUsageV1 {
@@ -333,9 +353,7 @@ impl ProviderUsageV1 {
         if self.schema != PROVIDER_USAGE_SCHEMA_V1 {
             return Err(format!("unsupported_provider_usage_schema:{}", self.schema));
         }
-        validate_required_identity(self.latest_turn_id.as_str(), "latestTurnId")?;
-        self.latest.validate()?;
-        self.session.validate()
+        validate_required_identity(self.latest_turn_id.as_str(), "latestTurnId")
     }
 }
 

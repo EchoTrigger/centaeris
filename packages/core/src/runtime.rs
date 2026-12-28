@@ -1546,10 +1546,7 @@ fn generate_result_from_persisted_tool_batch(
                 .collect(),
             continuation_reasoning_content: reasoning_content.clone(),
             reasoning_content: None,
-            input_tokens: None,
-            total_tokens: None,
-            prompt_cache_hit_tokens: None,
-            prompt_cache_miss_tokens: None,
+            usage: Default::default(),
         });
     }
     found.ok_or_else(|| "runtime wait tool batch is missing from Session transcript".to_string())

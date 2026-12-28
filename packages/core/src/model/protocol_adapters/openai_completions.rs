@@ -1,12 +1,9 @@
 use super::*;
 use std::sync::Arc;
 
-type OutputTokensObserver = dyn Fn(i64) + Send + Sync;
-
 pub struct OpenAiCompatibleModelClient<T: JsonHttpTransport> {
     registry: Arc<ModelProviderRegistry>,
     pub(super) transport: T,
-    output_tokens_observer: Option<Arc<OutputTokensObserver>>,
 }
 
 impl<T: JsonHttpTransport> OpenAiCompatibleModelClient<T> {
@@ -19,17 +16,7 @@ impl<T: JsonHttpTransport> OpenAiCompatibleModelClient<T> {
         Self {
             registry,
             transport,
-            output_tokens_observer: None,
         }
-    }
-
-    /// Observes the provider-reported output count for an accepted response.
-    pub fn with_output_tokens_observer(
-        mut self,
-        observer: impl Fn(i64) + Send + Sync + 'static,
-    ) -> Self {
-        self.output_tokens_observer = Some(Arc::new(observer));
-        self
     }
 
     pub(super) fn build_http_request(
@@ -150,10 +137,12 @@ impl<T: JsonHttpTransport> OpenAiCompatibleModelClient<T> {
                 ModelClientError::invalid_response(format!(
                     "parse openai-compatible response failed: {error}"
                 ))
+                .with_usage(OpenAiCompatibleUsage::from_error_body(
+                    response.body_json.as_str(),
+                ))
             })?;
-        let usage = parsed.usage.as_ref();
-        let attach_usage =
-            |error: ModelClientError| error.with_usage(openai_compatible_provider_usage(usage));
+        let usage = parsed.usage.unwrap_or_default().snapshot();
+        let attach_usage = |error: ModelClientError| error.with_usage(usage.clone());
         let choice = parsed.choices.into_iter().next().ok_or_else(|| {
             attach_usage(ModelClientError::invalid_response(
                 "openai-compatible response contained no choices",
@@ -177,9 +166,10 @@ impl<T: JsonHttpTransport> OpenAiCompatibleModelClient<T> {
             extract_openai_compatible_tool_calls(raw_tool_calls.clone()).map_err(attach_usage)?;
         let gemini_continuation =
             if *provider_kind == ModelProviderKind::Gemini && !tool_calls.is_empty() {
-                Some(gemini_tool_continuation(
-                    raw_tool_calls.as_deref().unwrap_or_default(),
-                )?)
+                Some(
+                    gemini_tool_continuation(raw_tool_calls.as_deref().unwrap_or_default())
+                        .map_err(attach_usage)?,
+                )
             } else {
                 None
             };
@@ -200,12 +190,6 @@ impl<T: JsonHttpTransport> OpenAiCompatibleModelClient<T> {
             finish_reason.as_deref(),
         )
         .map_err(attach_usage)?;
-        if let (Some(observer), Some(tokens)) = (
-            &self.output_tokens_observer,
-            usage.and_then(|usage| usage.completion_tokens),
-        ) {
-            observer(tokens);
-        }
         Ok(ModelClientResponse {
             request_timings: None,
             generate_result: GenerateResult {
@@ -214,10 +198,7 @@ impl<T: JsonHttpTransport> OpenAiCompatibleModelClient<T> {
                 continuation_reasoning_content: gemini_continuation
                     .or_else(|| reasoning_content.clone()),
                 reasoning_content,
-                input_tokens: usage.and_then(openai_compatible_input_tokens),
-                total_tokens: usage.and_then(openai_compatible_total_tokens),
-                prompt_cache_hit_tokens: usage.and_then(openai_compatible_cached_tokens),
-                prompt_cache_miss_tokens: usage.and_then(openai_compatible_cache_miss_tokens),
+                usage,
             },
             provider_request_id,
             provider_latency_ms: None,
@@ -296,14 +277,12 @@ impl<T: JsonHttpTransport> ModelClient for OpenAiCompatibleModelClient<T> {
                     };
                     let (attempt, chunk) = chunk;
                     let mut progress = SseAttemptProgress::default();
-                    let updates = match stream_state.consume_chunk(chunk.as_str(), attempt) {
+                    let updates = match stream_state.consume_chunk(chunk.as_str(), attempt, sink) {
                         Ok(updates) => updates,
                         Err(error) => {
                             return SseAttemptProgress {
                                 terminal: true,
-                                terminal_error: Some(error.with_usage(
-                                    openai_compatible_provider_usage(stream_state.usage.as_ref()),
-                                )),
+                                terminal_error: Some(error),
                                 ..Default::default()
                             };
                         }
@@ -311,13 +290,9 @@ impl<T: JsonHttpTransport> ModelClient for OpenAiCompatibleModelClient<T> {
                     if stream_state.finish_reason.is_some() {
                         // Chat Completions can send the usage receipt after the finish reason.
                         progress.terminal = true;
-                        progress.await_terminal_usage = stream_state.usage.is_none();
+                        progress.await_terminal_usage = !stream_state.complete_usage_in_frame;
                         progress.stop_after_frame = !progress.await_terminal_usage;
-                        progress.terminal_error = stream_state.terminal_error().map(|error| {
-                            error.with_usage(openai_compatible_provider_usage(
-                                stream_state.usage.as_ref(),
-                            ))
-                        });
+                        progress.terminal_error = stream_state.terminal_error();
                     }
                     let reasoning = stream_state.reasoning_content.clone().unwrap_or_default();
                     if reasoning != emitted_reasoning {
@@ -365,13 +340,16 @@ impl<T: JsonHttpTransport> ModelClient for OpenAiCompatibleModelClient<T> {
                 },
             )
             .await
-            .map_err(map_attempted_transport_error)?;
+            .map_err(|error| {
+                map_attempted_transport_error(error).with_usage(stream_state.usage.snapshot())
+            })?;
             let response = attempted.response;
             if response.status_code >= 400 {
                 return Err(map_openai_compatible_http_error(
                     response.status_code,
                     response.body_json.as_str(),
                 )
+                .with_usage(stream_state.usage.snapshot())
                 .with_provider_attempts(attempted.attempts)
                 .with_request_timings(attempted.request_timings));
             }
@@ -581,12 +559,13 @@ pub(super) struct OpenAiChatToolChoiceFunction {
     name: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub(super) struct OpenAiCompatibleUsage {
     prompt_tokens: Option<i64>,
     completion_tokens: Option<i64>,
     total_tokens: Option<i64>,
     prompt_tokens_details: Option<OpenAiTokenDetails>,
+    completion_tokens_details: Option<OpenAiTokenDetails>,
     prompt_cache_hit_tokens: Option<i64>,
     prompt_cache_miss_tokens: Option<i64>,
 }
@@ -596,51 +575,43 @@ pub(super) struct OpenAiCompatibleErrorEnvelope {
     error: Option<OpenAiCompatibleErrorObject>,
 }
 
-pub(super) fn openai_compatible_input_tokens(usage: &OpenAiCompatibleUsage) -> Option<i64> {
-    usage.prompt_tokens.or_else(|| {
-        match (
-            usage.prompt_cache_hit_tokens,
-            usage.prompt_cache_miss_tokens,
-        ) {
-            (Some(hit), Some(miss)) => hit.checked_add(miss),
-            _ => None,
-        }
-    })
-}
+impl WireUsage for OpenAiCompatibleUsage {
+    fn merge(&mut self, update: Self) {
+        self.prompt_tokens = update.prompt_tokens.or(self.prompt_tokens);
+        self.completion_tokens = update.completion_tokens.or(self.completion_tokens);
+        self.total_tokens = update.total_tokens.or(self.total_tokens);
+        self.prompt_cache_hit_tokens = update
+            .prompt_cache_hit_tokens
+            .or(self.prompt_cache_hit_tokens);
+        self.prompt_cache_miss_tokens = update
+            .prompt_cache_miss_tokens
+            .or(self.prompt_cache_miss_tokens);
+        OpenAiTokenDetails::merge(
+            &mut self.prompt_tokens_details,
+            update.prompt_tokens_details,
+        );
+        OpenAiTokenDetails::merge(
+            &mut self.completion_tokens_details,
+            update.completion_tokens_details,
+        );
+    }
 
-fn openai_compatible_total_tokens(usage: &OpenAiCompatibleUsage) -> Option<i64> {
-    usage
-        .total_tokens
-        .or_else(|| openai_compatible_input_tokens(usage)?.checked_add(usage.completion_tokens?))
-}
-
-pub(super) fn openai_compatible_cached_tokens(usage: &OpenAiCompatibleUsage) -> Option<i64> {
-    usage
-        .prompt_cache_hit_tokens
-        .or_else(|| usage.prompt_tokens_details.as_ref()?.cached_tokens)
-}
-
-pub(super) fn openai_compatible_cache_miss_tokens(usage: &OpenAiCompatibleUsage) -> Option<i64> {
-    usage.prompt_cache_miss_tokens.or_else(|| {
-        let input_tokens = openai_compatible_input_tokens(usage)?;
-        let cached_tokens = openai_compatible_cached_tokens(usage)?;
-        Some(input_tokens.saturating_sub(cached_tokens))
-    })
-}
-
-fn openai_compatible_provider_usage(
-    usage: Option<&OpenAiCompatibleUsage>,
-) -> crate::runtime::contracts::ProviderTokenUsageV1 {
-    let Some(usage) = usage else {
-        return Default::default();
-    };
-    super::shared::provider_usage(
-        openai_compatible_input_tokens(usage),
-        usage.completion_tokens,
-        openai_compatible_total_tokens(usage),
-        openai_compatible_cached_tokens(usage),
-        openai_compatible_cache_miss_tokens(usage),
-    )
+    fn snapshot(&self) -> ProviderTokenUsageV1 {
+        let input = self.prompt_tokens.or_else(|| {
+            checked_token_sum(self.prompt_cache_hit_tokens, self.prompt_cache_miss_tokens)
+        });
+        openai_usage(
+            input,
+            self.completion_tokens,
+            self.total_tokens,
+            self.prompt_cache_hit_tokens
+                .or_else(|| self.prompt_tokens_details.as_ref()?.cached_tokens),
+            self.prompt_cache_miss_tokens,
+            self.completion_tokens_details
+                .as_ref()
+                .and_then(|details| details.reasoning_tokens),
+        )
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -658,7 +629,8 @@ pub(super) struct OpenAiCompatibleStreamState {
     reasoning_content: Option<String>,
     reasoning_field: Option<&'static str>,
     thinking_status_emitted: bool,
-    usage: Option<OpenAiCompatibleUsage>,
+    usage: OpenAiCompatibleUsage,
+    complete_usage_in_frame: bool,
     tool_calls_by_index: HashMap<usize, OpenAiCompatibleStreamToolCallState>,
     completed_tool_calls: Vec<ToolCallEnvelope>,
     completed_tool_extra_content: HashMap<String, Value>,
@@ -1167,6 +1139,7 @@ impl OpenAiCompatibleStreamState {
         &mut self,
         chunk: &str,
         attempt: u32,
+        sink: &mut (dyn FnMut(ModelClientStreamEvent) + Send),
     ) -> Result<Vec<OpenAiCompatibleStreamUpdate>, ModelClientError> {
         let finished = self.finish_reason.is_some();
         let parsed = match parse_sse_json_frame("openai-completions", chunk, attempt) {
@@ -1182,21 +1155,23 @@ impl OpenAiCompatibleStreamState {
                 process_state: RuntimeProcessState::ProviderWaiting,
             }]);
         }
-        if let Some(id) = parsed
-            .get("id")
-            .and_then(Value::as_str)
-            .map(ToString::to_string)
+        self.complete_usage_in_frame = false;
+        let choices = parsed.get("choices").and_then(Value::as_array);
+        if (choices.is_some() || parsed.get("error").is_some())
+            && matches_stream_id(&mut self.provider_request_id, parsed.get("id"))
         {
-            self.provider_request_id = Some(id);
-        }
-        if let Some(usage) = parsed.get("usage") {
-            if !usage.is_null() {
-                if let Ok(parsed_usage) =
-                    serde_json::from_value::<OpenAiCompatibleUsage>(usage.clone())
-                {
-                    self.usage = Some(parsed_usage);
-                }
-            }
+            let receipt = finished
+                || choices.is_some_and(|items| {
+                    items
+                        .iter()
+                        .any(|item| item.get("finish_reason").is_some_and(Value::is_string))
+                });
+            let frame = if receipt {
+                UsageFrame::Snapshot
+            } else {
+                UsageFrame::Cumulative
+            };
+            self.complete_usage_in_frame = self.usage.observe(parsed.get("usage"), frame, sink);
         }
         if finished {
             return Ok(vec![]);
@@ -1440,7 +1415,7 @@ impl OpenAiCompatibleStreamState {
                 },
                 finish_reason: self.finish_reason,
             }],
-            usage: self.usage,
+            usage: Some(self.usage),
         }
     }
 }
@@ -1534,7 +1509,8 @@ pub(super) fn map_openai_compatible_http_error(
         .and_then(|error| error.message.clone())
         .unwrap_or_else(|| format!("openai-compatible request failed with status {status_code}"));
     if provider_code.as_deref() == Some("context_length_exceeded") {
-        return ModelClientError::context_overflow(message);
+        return ModelClientError::context_overflow(message)
+            .with_usage(OpenAiCompatibleUsage::from_error_body(body_json));
     }
     let kind = if provider_code.as_deref() == Some("insufficient_system_resource") {
         ModelClientErrorKind::ProviderUnavailable
@@ -1570,4 +1546,5 @@ pub(super) fn map_openai_compatible_http_error(
         truncated_tool_calls: Box::default(),
         partial_content: Box::default(),
     }
+    .with_usage(OpenAiCompatibleUsage::from_error_body(body_json))
 }

@@ -201,9 +201,7 @@ async fn hosted_command_preserves_images_effort_system_prompt_and_tool_call() {
     let grant = serde_json::from_value::<Grant>(completions_grant()).unwrap();
     let (registry, config) = grant.model_session("scoped-provider").unwrap();
     assert_eq!(config.provider_kind, ModelProviderKind::CommandCode);
-    let client = grant
-        .api
-        .client(Arc::new(registry), CommandReply, Arc::new(OnceLock::new()));
+    let client = grant.api.client(Arc::new(registry), CommandReply);
     let mut request = fixture_request("root", "turn", config);
     let prompt = &mut request.prepared_prompt;
     prompt.system_prompt = Some("workspace prompt".into());
@@ -296,11 +294,9 @@ async fn only_sealed_model_modes_bypass_protocol_effort_defaults() {
             grant["thinkingMode"] = serde_json::json!(effort);
             let grant: Grant = serde_json::from_value(grant).unwrap();
             let (registry, config) = grant.model_session("workspace-provider").unwrap();
-            let client = grant.api.client(
-                Arc::new(registry),
-                ThinkingReply(grant.api, effort),
-                Arc::new(OnceLock::new()),
-            );
+            let client = grant
+                .api
+                .client(Arc::new(registry), ThinkingReply(grant.api, effort));
             let mut request = fixture_request("root", "turn", config);
             client
                 .generate(&request)
@@ -354,9 +350,7 @@ async fn anthropic_grant_normalizes_the_messages_path_once() {
             target,
             r#"{"content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}"#,
         );
-        let client = grant
-            .api
-            .client(Arc::new(registry), reply, Arc::new(OnceLock::new()));
+        let client = grant.api.client(Arc::new(registry), reply);
         client
             .generate(&fixture_request("root", "turn", config))
             .await
@@ -382,45 +376,211 @@ impl JsonHttpTransport for FixtureReply {
     }
 }
 
+#[test]
+fn native_receipt_preserves_nullable_bigints_and_rejects_overflow() {
+    assert_eq!(log_token_count(None), Ok(None));
+    assert_eq!(log_token_count(Some(0)), Ok(Some(0)));
+    assert_eq!(log_token_count(Some(i64::MAX as u64)), Ok(Some(i64::MAX)));
+    assert_eq!(
+        log_token_count(Some(i64::MAX as u64 + 1)),
+        Err("native_model_usage_out_of_range")
+    );
+}
+
+impl AttemptLog for tokio::sync::mpsc::UnboundedSender<AttemptOutcome> {
+    fn record(&self, outcome: AttemptOutcome) -> tokio::task::JoinHandle<()> {
+        let sender = self.clone();
+        tokio::spawn(async move {
+            assert!(sender.send(outcome).is_ok());
+        })
+    }
+}
+
+fn fixture_client(
+    api: Protocol,
+    transport: impl JsonHttpTransport + 'static,
+    attempt: &Attempt<'_>,
+) -> (Box<dyn ModelClient>, ModelClientRequest) {
+    let mut registry = ModelProviderRegistry::new();
+    let mut provider = registry.get(api.adapter()).unwrap().clone();
+    provider.auth = AuthSpec::None;
+    provider.default_max_retries = Some(0);
+    let config = ModelSessionConfig {
+        provider_id: provider.provider_key.clone(),
+        provider_kind: provider.provider_kind.clone(),
+        api_base: Some("https://provider.invalid/v1".into()),
+        model: "sample".into(),
+        max_output_tokens: Some(64),
+        max_retries: 0,
+        ..Default::default()
+    };
+    registry.insert_user_defined(provider);
+    attempt.dispatched.store(true, Ordering::Relaxed);
+    (
+        api.client(Arc::new(registry), transport),
+        fixture_request("session", "turn", config),
+    )
+}
+
+async fn fixture_result(
+    api: Protocol,
+    reply: FixtureReply,
+) -> (
+    Result<ModelClientResponse, ModelClientError>,
+    AttemptOutcome,
+) {
+    let (log, mut records) = tokio::sync::mpsc::unbounded_channel();
+    let attempt = Attempt::new(&log, None);
+    let (client, request) = fixture_client(api, reply, &attempt);
+    let result = attempt.finish(client.generate(&request).await).await;
+    drop(log);
+    let outcome = records.recv().await.expect("dispatched attempt receipt");
+    assert!(records.recv().await.is_none());
+    (result, outcome)
+}
+
+const COMPLETIONS: &str = "https://provider.invalid/v1/chat/completions";
+
 #[tokio::test]
 async fn completions_and_messages_report_actual_provider_usage() {
-    for (api, url, reply) in [
+    for (api, url, reply, total) in [
         (
             Protocol::OpenaiCompletions,
-            "https://provider.invalid/v1/chat/completions",
+            COMPLETIONS,
             r#"{"choices":[{"message":{"content":"fixture-ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":8,"completion_tokens":2,"total_tokens":12}}"#,
+            12,
         ),
         (
             Protocol::AnthropicMessages,
             "https://provider.invalid/v1/messages",
             r#"{"content":[{"type":"text","text":"fixture-ok"}],"stop_reason":"end_turn","usage":{"input_tokens":8,"output_tokens":2}}"#,
+            10,
         ),
     ] {
-        let mut registry = ModelProviderRegistry::new();
-        let mut provider = registry.get(api.adapter()).unwrap().clone();
-        provider.auth = AuthSpec::None;
-        provider.default_max_retries = Some(0);
-        let config = ModelSessionConfig {
-            provider_id: provider.provider_key.clone(),
-            provider_kind: provider.provider_kind.clone(),
-            api_base: Some("https://provider.invalid/v1".into()),
-            model: "sample".into(),
-            max_output_tokens: Some(64),
-            max_retries: 0,
-            ..Default::default()
-        };
-        registry.insert_user_defined(provider);
-        let output = Arc::new(OnceLock::new());
-        let client = api.client(Arc::new(registry), FixtureReply(url, reply), output.clone());
-        let response = client
-            .generate(&fixture_request("session", "turn", config))
-            .await
-            .unwrap();
-        let log = AttemptOutcome::success(&response, output.get().copied()).expect("usage receipt");
-        assert_eq!(log.input, Some(8));
-        assert_eq!(log.output, Some(2));
-        assert_eq!(response.generate_result.content, "fixture-ok");
+        let (response, log) = fixture_result(api, FixtureReply(url, reply)).await;
+        let result = response.unwrap().generate_result;
+        assert_eq!(result.content, "fixture-ok");
+        assert_eq!(log.status, "success");
+        assert_eq!(log.error, "");
+        assert_eq!(log.usage, result.usage);
+        assert_eq!(log.usage.input_tokens, Some(8));
+        assert_eq!(log.usage.output_tokens, Some(2));
+        assert_eq!(log.usage.total_tokens, Some(total));
     }
+}
+
+#[tokio::test]
+async fn an_answer_survives_absent_partial_and_zero_usage() {
+    for (reply, expected) in [
+        (
+            r#"{"choices":[{"message":{"content":"fixture-ok"},"finish_reason":"stop"}]}"#,
+            ProviderTokenUsageV1::default(),
+        ),
+        (
+            r#"{"choices":[{"message":{"content":"fixture-ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":8,"total_tokens":12}}"#,
+            ProviderTokenUsageV1 {
+                input_tokens: Some(8),
+                total_tokens: Some(12),
+                ..Default::default()
+            },
+        ),
+        (
+            r#"{"choices":[{"message":{"content":"fixture-ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":0,"completion_tokens":0,"total_tokens":0}}"#,
+            ProviderTokenUsageV1 {
+                input_tokens: Some(0),
+                output_tokens: Some(0),
+                total_tokens: Some(0),
+                ..Default::default()
+            },
+        ),
+    ] {
+        let (response, log) = fixture_result(
+            Protocol::OpenaiCompletions,
+            FixtureReply(COMPLETIONS, reply),
+        )
+        .await;
+        let result = response.unwrap().generate_result;
+        assert_eq!(result.content, "fixture-ok");
+        assert_eq!(result.usage, expected);
+        assert_eq!(log.status, "success");
+        assert_eq!(log.usage, expected);
+    }
+}
+
+#[tokio::test]
+async fn failed_answer_keeps_usage_and_only_a_stable_reason_in_the_receipt() {
+    let reply = FixtureReply(
+        COMPLETIONS,
+        r#"{"choices":[{"message":{"content":"private answer"},"finish_reason":"length"}],"usage":{"prompt_tokens":8,"completion_tokens":2,"total_tokens":12}}"#,
+    );
+    let (result, log) = fixture_result(Protocol::OpenaiCompletions, reply).await;
+    let error = result.unwrap_err();
+    assert!(error.kind.is_output_token_limit());
+    assert_eq!(log.status, "error");
+    assert_eq!(Some(log.error), error.terminal_response_reason());
+    assert_eq!(error.usage.as_deref(), Some(&log.usage));
+    assert_eq!(log.usage.input_tokens, Some(8));
+    assert_eq!(log.usage.output_tokens, Some(2));
+    assert_eq!(log.usage.total_tokens, Some(12));
+}
+
+struct PendingUsageStream;
+
+impl JsonHttpTransport for PendingUsageStream {
+    fn execute_json<'a>(&'a self, _: &'a JsonHttpRequest) -> JsonHttpFuture<'a> {
+        panic!("expected streaming request")
+    }
+
+    fn execute_sse<'a>(
+        &'a self,
+        _: &'a JsonHttpRequest,
+        on_data: &'a mut (dyn FnMut(String) -> ControlFlow<()> + Send),
+    ) -> JsonHttpFuture<'a> {
+        Box::pin(async move {
+            for count in [100, 100, 300] {
+                let frame = serde_json::json!({
+                    "choices": [],
+                    "usage": {"prompt_tokens":8,"completion_tokens":count}
+                });
+                assert!(on_data(frame.to_string()).is_continue());
+            }
+            std::future::pending().await
+        })
+    }
+}
+
+#[tokio::test]
+async fn cancelling_after_dispatch_records_the_latest_usage_once() {
+    use futures::FutureExt;
+
+    let (log, mut records) = tokio::sync::mpsc::unbounded_channel();
+    drop(Attempt::new(&log, None));
+    let mut forwarded = None;
+    let pending = async {
+        let attempt = Attempt::new(&log, None);
+        let (client, request) =
+            fixture_client(Protocol::OpenaiCompletions, PendingUsageStream, &attempt);
+        let mut completion = Vec::new();
+        let result = client
+            .generate_stream(&request, &mut |event| {
+                attempt.forward_event(event, &mut completion, &mut |event| {
+                    if let ModelClientStreamEvent::Usage { usage } = event {
+                        forwarded = Some(usage);
+                    }
+                });
+            })
+            .await;
+        attempt.finish(result).await
+    };
+    assert!(pending.now_or_never().is_none());
+    drop(log);
+    let outcome = records.recv().await.expect("cancelled attempt receipt");
+    assert_eq!(outcome.status, "error");
+    assert_eq!(outcome.error, "provider_stream_cancelled");
+    assert_eq!(outcome.usage.input_tokens, Some(8));
+    assert_eq!(outcome.usage.output_tokens, Some(300));
+    assert_eq!(Some(outcome.usage), forwarded);
+    assert!(records.recv().await.is_none());
 }
 
 #[derive(Deserialize)]
@@ -512,8 +672,9 @@ async fn hosted_responses_fixture() {
         .await
         .expect("native provider returns a complete response");
     assert_eq!(result.generate_result.content, "fixture-ok");
-    assert_eq!(result.generate_result.input_tokens, Some(8));
-    assert_eq!(result.generate_result.total_tokens, Some(12));
+    assert_eq!(result.generate_result.usage.input_tokens, Some(8));
+    assert_eq!(result.generate_result.usage.output_tokens, Some(2));
+    assert_eq!(result.generate_result.usage.total_tokens, Some(12));
     assert_eq!(result.provider_attempts, 1);
     assert_eq!(
         events
@@ -638,20 +799,39 @@ async fn hosted_responses_fixture() {
     let usage = store
         .with_client(|db| {
             db.query_one(
-                r#"SELECT status,"promptTokens","completionTokens","totalTokens"
+                r#"SELECT status,"promptTokens","completionTokens","totalTokens",
+                          "promptCacheHitTokens","promptCacheMissTokens","cacheCreationInputTokens","reasoningTokens"
                    FROM public.app_core_modelrunlog WHERE "agentRunId"=$1"#,
                 &[&start.agent_run_id],
             )
             .map(|row| {
                 (
                     row.get::<_, String>(0),
-                    row.get::<_, i32>(1),
-                    row.get::<_, i32>(2),
-                    row.get::<_, i32>(3),
+                    row.get::<_, i64>(1),
+                    row.get::<_, i64>(2),
+                    row.get::<_, i64>(3),
+                    row.get::<_, Option<i64>>(4),
+                    row.get::<_, Option<i64>>(5),
+                    row.get::<_, Option<i64>>(6),
+                    row.get::<_, Option<i64>>(7),
                 )
             })
             .map_err(|error| error.to_string())
         })
         .expect("read durable fixture usage");
-    assert_eq!(usage, ("success".to_owned(), 8, 2, 12));
+    let reported = result.generate_result.usage;
+    let count = |tokens: Option<u64>| tokens.map(|value| i64::try_from(value).unwrap());
+    assert_eq!(
+        usage,
+        (
+            "success".to_owned(),
+            8,
+            2,
+            12,
+            count(reported.prompt_cache_hit_tokens),
+            count(reported.prompt_cache_miss_tokens),
+            count(reported.cache_creation_input_tokens),
+            count(reported.reasoning_tokens),
+        )
+    );
 }

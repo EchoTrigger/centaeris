@@ -1612,10 +1612,7 @@ impl ModelClient for SubagentReadModelClient {
                         tool_calls: vec![],
                         continuation_reasoning_content: None,
                         reasoning_content: None,
-                        input_tokens: None,
-                        total_tokens: None,
-                        prompt_cache_hit_tokens: None,
-                        prompt_cache_miss_tokens: None,
+                        usage: Default::default(),
                     }
                 },
                 provider_request_id: None,
@@ -1665,10 +1662,7 @@ impl ModelClient for CompleteTurnTestModelClient {
                     tool_calls,
                     continuation_reasoning_content: None,
                     reasoning_content: None,
-                    input_tokens: None,
-                    total_tokens: None,
-                    prompt_cache_hit_tokens: None,
-                    prompt_cache_miss_tokens: None,
+                    usage: Default::default(),
                 },
                 provider_request_id: None,
                 provider_latency_ms: None,
@@ -1763,10 +1757,7 @@ impl ModelClient for RuntimeJobWaitModelClient {
                     tool_calls,
                     continuation_reasoning_content: None,
                     reasoning_content: None,
-                    input_tokens: None,
-                    total_tokens: None,
-                    prompt_cache_hit_tokens: None,
-                    prompt_cache_miss_tokens: None,
+                    usage: Default::default(),
                 },
                 provider_request_id: None,
                 provider_latency_ms: None,
@@ -1802,10 +1793,7 @@ impl AnswerNowBoundaryModelClient {
                 tool_calls,
                 continuation_reasoning_content: None,
                 reasoning_content: None,
-                input_tokens: None,
-                total_tokens: None,
-                prompt_cache_hit_tokens: None,
-                prompt_cache_miss_tokens: None,
+                usage: Default::default(),
             },
             provider_request_id: None,
             provider_latency_ms: None,
@@ -1928,10 +1916,12 @@ impl ModelClient for CompleteBatchModelClient {
                     tool_calls,
                     continuation_reasoning_content: None,
                     reasoning_content: Some("one complete response boundary".to_string()),
-                    input_tokens: Some(64),
-                    total_tokens: Some(80),
-                    prompt_cache_hit_tokens: None,
-                    prompt_cache_miss_tokens: None,
+                    usage: crate::runtime::contracts::ProviderTokenUsageV1 {
+                        input_tokens: Some(64),
+                        output_tokens: Some(16),
+                        total_tokens: Some(80),
+                        ..Default::default()
+                    },
                 },
                 provider_request_id: None,
                 provider_latency_ms: None,
@@ -1963,10 +1953,7 @@ impl StreamExecutionBoundaryModelClient {
                 tool_calls,
                 continuation_reasoning_content: None,
                 reasoning_content: Some("complete the model response first".to_string()),
-                input_tokens: None,
-                total_tokens: None,
-                prompt_cache_hit_tokens: None,
-                prompt_cache_miss_tokens: None,
+                usage: Default::default(),
             },
             provider_request_id: None,
             provider_latency_ms: None,
@@ -2077,10 +2064,7 @@ impl NoToolSupplementBoundaryModelClient {
                 tool_calls: Vec::new(),
                 continuation_reasoning_content: None,
                 reasoning_content: None,
-                input_tokens: None,
-                total_tokens: None,
-                prompt_cache_hit_tokens: None,
-                prompt_cache_miss_tokens: None,
+                usage: Default::default(),
             },
             provider_request_id: None,
             provider_latency_ms: None,
@@ -2401,10 +2385,14 @@ impl ModelClient for UnboundedToolLoopModelClient {
                     tool_calls,
                     continuation_reasoning_content: None,
                     reasoning_content: None,
-                    input_tokens: Some(40_000),
-                    total_tokens: Some(40_100),
-                    prompt_cache_hit_tokens: Some(38_000),
-                    prompt_cache_miss_tokens: Some(2_000),
+                    usage: crate::runtime::contracts::ProviderTokenUsageV1 {
+                        input_tokens: Some(40_000),
+                        output_tokens: Some(100),
+                        total_tokens: Some(40_100),
+                        prompt_cache_hit_tokens: Some(38_000),
+                        prompt_cache_miss_tokens: Some(2_000),
+                        ..Default::default()
+                    },
                 },
                 provider_request_id: None,
                 provider_latency_ms: None,
@@ -2457,6 +2445,7 @@ impl ModelClient for PartialStreamFailureModelClient {
 
 #[derive(Debug)]
 struct PendingStreamModelClient {
+    report_usage: bool,
     dropped: Arc<AtomicBool>,
 }
 
@@ -2469,6 +2458,29 @@ impl Drop for PendingStreamGuard {
 }
 
 impl ModelClient for PendingStreamModelClient {
+    fn generate_stream<'a>(
+        &'a self,
+        request: &'a ModelClientRequest,
+        sink: &'a mut (dyn FnMut(ModelClientStreamEvent) + Send),
+    ) -> ModelClientFuture<'a, ModelClientResponse> {
+        Box::pin(async move {
+            sink(ModelClientStreamEvent::Token {
+                content: "preview".into(),
+            });
+            for count in [1, 1, 2].into_iter().filter(|_| self.report_usage) {
+                sink(ModelClientStreamEvent::Usage {
+                    usage: ProviderTokenUsageV1 {
+                        input_tokens: Some(8),
+                        output_tokens: Some(count),
+                        cache_creation_input_tokens: Some(3),
+                        ..Default::default()
+                    },
+                });
+            }
+            self.generate(request).await
+        })
+    }
+
     fn generate<'a>(
         &'a self,
         _request: &'a ModelClientRequest,
@@ -2563,10 +2575,12 @@ impl ModelClient for OutputLimitRecoveryModelClient {
                         tool_calls: vec![],
                         continuation_reasoning_content: None,
                         reasoning_content: None,
-                        input_tokens: Some(10),
-                        total_tokens: Some(11),
-                        prompt_cache_hit_tokens: None,
-                        prompt_cache_miss_tokens: None,
+                        usage: crate::runtime::contracts::ProviderTokenUsageV1 {
+                            input_tokens: Some(10),
+                            output_tokens: Some(1),
+                            total_tokens: Some(11),
+                            ..Default::default()
+                        },
                     },
                     provider_request_id: None,
                     provider_latency_ms: None,
@@ -2618,6 +2632,7 @@ async fn failed_stream_retracts_tentative_content_before_runtime_error() {
     };
     let driver = ModelClientGenerateDriver::new(&model_client, &config_store);
     let request = GenerateDriverRequest {
+        observed_usage: Default::default(),
         request_only_message_ids: Vec::new(),
         context_was_compacted: false,
         prompt_usage_basis: None,
@@ -3005,6 +3020,7 @@ async fn query_loop_preserves_dynamic_description_at_durable_model_request_bound
         .expect("prompt token estimate")
         .total_tokens();
     let request = GenerateDriverRequest {
+        observed_usage: Default::default(),
         request_only_message_ids: Vec::new(),
         context_was_compacted: false,
         prompt_usage_basis: None,
@@ -3095,6 +3111,7 @@ async fn query_loop_persistence_fences_provider_dispatch_and_stream_output() {
         .expect("prompt token estimate")
         .total_tokens();
     let request = GenerateDriverRequest {
+        observed_usage: Default::default(),
         request_only_message_ids: Vec::new(),
         context_was_compacted: false,
         prompt_usage_basis: None,
@@ -3231,10 +3248,7 @@ impl ModelClient for PromptCompactionModelClient {
                         tool_calls: vec![],
                         continuation_reasoning_content: None,
                         reasoning_content: None,
-                        input_tokens: None,
-                        total_tokens: None,
-                        prompt_cache_hit_tokens: None,
-                        prompt_cache_miss_tokens: None,
+                        usage: Default::default(),
                     },
                     provider_request_id: Some("provider-request-compact".to_string()),
                     provider_latency_ms: Some(12),
@@ -3285,10 +3299,7 @@ impl AsyncGenerateDriver for TestPromptCompactionAsyncDriver {
                     tool_calls: vec![],
                     continuation_reasoning_content: None,
                     reasoning_content: None,
-                    input_tokens: None,
-                    total_tokens: None,
-                    prompt_cache_hit_tokens: None,
-                    prompt_cache_miss_tokens: None,
+                    usage: Default::default(),
                 },
                 provider_attempts: 1,
             })
@@ -3305,10 +3316,12 @@ impl AsyncGenerateDriver for TestPromptCompactionAsyncDriver {
                 tool_calls: Vec::new(),
                 continuation_reasoning_content: None,
                 reasoning_content: None,
-                input_tokens: Some(i64::from(request.prompt_token_estimate)),
-                total_tokens: Some(i64::from(request.prompt_token_estimate)),
-                prompt_cache_hit_tokens: None,
-                prompt_cache_miss_tokens: None,
+                usage: crate::runtime::contracts::ProviderTokenUsageV1 {
+                    input_tokens: Some(u64::from(request.prompt_token_estimate)),
+                    output_tokens: Some(0),
+                    total_tokens: Some(u64::from(request.prompt_token_estimate)),
+                    ..Default::default()
+                },
             };
             let mut resource_usage = AgentRunResourceUsageV1::default();
             resource_usage.record_completed_provider_round(
@@ -3389,12 +3402,14 @@ impl ModelClient for OnlinePromptCompactionModelClient {
                         tool_calls: vec![],
                         continuation_reasoning_content: None,
                         reasoning_content: None,
-                        input_tokens: Some(i64::from(request.context_token_estimate)),
-                        total_tokens: Some(i64::from(
-                            request.context_token_estimate.saturating_add(64),
-                        )),
-                        prompt_cache_hit_tokens: None,
-                        prompt_cache_miss_tokens: None,
+                        usage: crate::runtime::contracts::ProviderTokenUsageV1 {
+                            input_tokens: Some(u64::from(request.context_token_estimate)),
+                            output_tokens: Some(64),
+                            total_tokens: Some(u64::from(
+                                request.context_token_estimate.saturating_add(64),
+                            )),
+                            ..Default::default()
+                        },
                     },
                     provider_request_id: Some("compaction-provider-request-compact".to_string()),
                     provider_latency_ms: Some(7),
@@ -3409,12 +3424,14 @@ impl ModelClient for OnlinePromptCompactionModelClient {
                     tool_calls: vec![],
                     continuation_reasoning_content: None,
                     reasoning_content: None,
-                    input_tokens: Some(i64::from(request.context_token_estimate)),
-                    total_tokens: Some(i64::from(
-                        request.context_token_estimate.saturating_add(12),
-                    )),
-                    prompt_cache_hit_tokens: None,
-                    prompt_cache_miss_tokens: None,
+                    usage: crate::runtime::contracts::ProviderTokenUsageV1 {
+                        input_tokens: Some(u64::from(request.context_token_estimate)),
+                        output_tokens: Some(12),
+                        total_tokens: Some(u64::from(
+                            request.context_token_estimate.saturating_add(12),
+                        )),
+                        ..Default::default()
+                    },
                 },
                 provider_request_id: Some("compaction-provider-request-main".to_string()),
                 provider_latency_ms: Some(9),
@@ -3565,10 +3582,7 @@ fn read_generate_result(call_id: &str, path: &str) -> GenerateResult {
         }],
         continuation_reasoning_content: None,
         reasoning_content: None,
-        input_tokens: None,
-        total_tokens: None,
-        prompt_cache_hit_tokens: None,
-        prompt_cache_miss_tokens: None,
+        usage: Default::default(),
     }
 }
 
@@ -3613,10 +3627,7 @@ async fn user_prompt_submit_hook_blocks_before_model_input_is_persisted() {
                     tool_calls: vec![],
                     continuation_reasoning_content: None,
                     reasoning_content: None,
-                    input_tokens: None,
-                    total_tokens: None,
-                    prompt_cache_hit_tokens: None,
-                    prompt_cache_miss_tokens: None,
+                    usage: Default::default(),
                 },
                 agent_run_resource_usage: AgentRunResourceUsageV1::default(),
             },
@@ -3650,10 +3661,7 @@ async fn empty_final_response_fails_before_assistant_commit() {
                     tool_calls: vec![],
                     continuation_reasoning_content: None,
                     reasoning_content: Some("unfinished analysis".to_string()),
-                    input_tokens: None,
-                    total_tokens: None,
-                    prompt_cache_hit_tokens: None,
-                    prompt_cache_miss_tokens: None,
+                    usage: Default::default(),
                 },
                 agent_run_resource_usage: AgentRunResourceUsageV1::default(),
             },
@@ -3805,10 +3813,7 @@ async fn mcp_dynamic_tool_uses_the_common_lifecycle_chain() {
                 }],
                 continuation_reasoning_content: None,
                 reasoning_content: None,
-                input_tokens: None,
-                total_tokens: None,
-                prompt_cache_hit_tokens: None,
-                prompt_cache_miss_tokens: None,
+                usage: Default::default(),
             },
             None,
         )
@@ -3916,10 +3921,7 @@ async fn protected_root_recursive_delete_is_blocked_while_scoped_cleanup_execute
         ],
         continuation_reasoning_content: None,
         reasoning_content: None,
-        input_tokens: None,
-        total_tokens: None,
-        prompt_cache_hit_tokens: None,
-        prompt_cache_miss_tokens: None,
+        usage: Default::default(),
     };
 
     let preview = engine.build_tool_permission_preview(
@@ -4183,10 +4185,7 @@ async fn durable_tool_receipts_prevent_tool_and_post_hook_reexecution() {
         }],
         continuation_reasoning_content: None,
         reasoning_content: None,
-        input_tokens: None,
-        total_tokens: None,
-        prompt_cache_hit_tokens: None,
-        prompt_cache_miss_tokens: None,
+        usage: Default::default(),
     };
 
     let first = engine
@@ -4290,10 +4289,7 @@ async fn query_loop_formatted_receipt_replay_preserves_the_original_facts_and_to
         }],
         continuation_reasoning_content: None,
         reasoning_content: None,
-        input_tokens: None,
-        total_tokens: None,
-        prompt_cache_hit_tokens: None,
-        prompt_cache_miss_tokens: None,
+        usage: Default::default(),
     };
     let first = engine
         .execute_tool_calls_async(session_id, turn_id, &session, generate(original_args), None)
@@ -4372,10 +4368,7 @@ async fn query_loop_hook_rewritten_receipt_requires_the_original_model_arguments
         }],
         continuation_reasoning_content: None,
         reasoning_content: None,
-        input_tokens: None,
-        total_tokens: None,
-        prompt_cache_hit_tokens: None,
-        prompt_cache_miss_tokens: None,
+        usage: Default::default(),
     };
     let first = engine
         .execute_tool_calls_async(session_id, turn_id, &session, generate(original_args), None)
@@ -4622,10 +4615,7 @@ async fn assert_unsettled_intent(
                 }],
                 continuation_reasoning_content: None,
                 reasoning_content: None,
-                input_tokens: None,
-                total_tokens: None,
-                prompt_cache_hit_tokens: None,
-                prompt_cache_miss_tokens: None,
+                usage: Default::default(),
             },
             None,
         )
@@ -4678,10 +4668,7 @@ async fn new_user_generate_preflight_pairs_interrupted_tool_intent_before_materi
             tool_calls: vec![call],
             continuation_reasoning_content: None,
             reasoning_content: None,
-            input_tokens: None,
-            total_tokens: None,
-            prompt_cache_hit_tokens: None,
-            prompt_cache_miss_tokens: None,
+            usage: Default::default(),
         }),
     );
     engine
@@ -4881,10 +4868,7 @@ async fn corrupt_tool_receipt_source_identity_loud_fails() {
                 }],
                 continuation_reasoning_content: None,
                 reasoning_content: None,
-                input_tokens: None,
-                total_tokens: None,
-                prompt_cache_hit_tokens: None,
-                prompt_cache_miss_tokens: None,
+                usage: Default::default(),
             },
             None,
         )
@@ -5331,10 +5315,7 @@ async fn new_user_turn_closes_unpaired_tool_calls_in_assistant_order() {
         ],
         continuation_reasoning_content: None,
         reasoning_content: None,
-        input_tokens: None,
-        total_tokens: None,
-        prompt_cache_hit_tokens: None,
-        prompt_cache_miss_tokens: None,
+        usage: Default::default(),
     };
     let mut session = SessionStateSnapshot::new(session_id.to_string(), 1);
     engine
@@ -5363,10 +5344,7 @@ async fn new_user_turn_closes_unpaired_tool_calls_in_assistant_order() {
                     tool_calls: vec![],
                     continuation_reasoning_content: None,
                     reasoning_content: None,
-                    input_tokens: None,
-                    total_tokens: None,
-                    prompt_cache_hit_tokens: None,
-                    prompt_cache_miss_tokens: None,
+                    usage: Default::default(),
                 },
                 agent_run_resource_usage: AgentRunResourceUsageV1::default(),
             },
@@ -5426,10 +5404,7 @@ async fn new_user_turn_closes_unpaired_tool_call() {
             }],
             continuation_reasoning_content: None,
             reasoning_content: None,
-            input_tokens: None,
-            total_tokens: None,
-            prompt_cache_hit_tokens: None,
-            prompt_cache_miss_tokens: None,
+            usage: Default::default(),
         }),
     );
     engine
@@ -5449,10 +5424,7 @@ async fn new_user_turn_closes_unpaired_tool_call() {
                     tool_calls: vec![],
                     continuation_reasoning_content: None,
                     reasoning_content: None,
-                    input_tokens: None,
-                    total_tokens: None,
-                    prompt_cache_hit_tokens: None,
-                    prompt_cache_miss_tokens: None,
+                    usage: Default::default(),
                 },
                 agent_run_resource_usage: AgentRunResourceUsageV1::default(),
             },
@@ -5842,10 +5814,7 @@ fn model_assistant_semantics_do_not_replay_display_reasoning() {
         tool_calls: vec![],
         continuation_reasoning_content: None,
         reasoning_content: Some("display summary without provider signatures".to_string()),
-        input_tokens: None,
-        total_tokens: None,
-        prompt_cache_hit_tokens: None,
-        prompt_cache_miss_tokens: None,
+        usage: Default::default(),
     };
     let ModelMessageSemanticsV1::Assistant {
         reasoning_content, ..
@@ -5871,10 +5840,7 @@ fn model_assistant_semantics_preserve_empty_reasoning_content() {
         }],
         continuation_reasoning_content: Some(String::new()),
         reasoning_content: Some(String::new()),
-        input_tokens: None,
-        total_tokens: None,
-        prompt_cache_hit_tokens: None,
-        prompt_cache_miss_tokens: None,
+        usage: Default::default(),
     };
 
     let semantics = build_model_assistant_semantics(&generate_result);
@@ -8926,10 +8892,10 @@ async fn query_loop_continues_until_natural_final_while_usage_remains_observatio
     assert_eq!(usage.provider_attempts, 56);
     assert_eq!(usage.completed_provider_rounds, 56);
     assert!(usage.estimated_input_tokens > 500_000);
-    assert_eq!(usage.actual_input_tokens, 2_240_000);
-    assert_eq!(usage.prompt_cache_hit_tokens, 2_128_000);
-    assert_eq!(usage.prompt_cache_miss_tokens, 112_000);
-    assert_eq!(usage.output_tokens, 5_600);
+    assert_eq!(usage.actual_input_tokens, Some(2_240_000));
+    assert_eq!(usage.prompt_cache_hit_tokens, Some(2_128_000));
+    assert_eq!(usage.prompt_cache_miss_tokens, Some(112_000));
+    assert_eq!(usage.output_tokens, Some(5_600));
     assert_eq!(usage.tool_call_count, 55);
     assert!(store
         .list_checkpoints("chat-unbounded-tool-loop", 100, 0)
@@ -9060,10 +9026,16 @@ async fn query_loop_external_cancel_stops_before_another_provider_request() {
 
 #[tokio::test]
 async fn cancellation_drops_in_flight_provider_request_and_keeps_session_input() {
+    check_cancelled_stream(true).await;
+    check_cancelled_stream(false).await;
+}
+
+async fn check_cancelled_stream(report_usage: bool) {
     let store = AgentRuntimeTestStore::new();
     let engine = AgentRuntime::new_for_test(store.clone(), AgentRuntimeConfig::default());
     let dropped = Arc::new(AtomicBool::new(false));
     let model_client = PendingStreamModelClient {
+        report_usage,
         dropped: dropped.clone(),
     };
     let config_store = StaticModelSessionConfigStore {
@@ -9075,9 +9047,10 @@ async fn cancellation_drops_in_flight_provider_request_and_keeps_session_input()
             .then(|| "agent_run_cancel_requested".to_string()))
     };
     let mut events = Vec::new();
+    let mut receipts = Vec::new();
 
     let response = engine
-        .process_turn_loop_online_with_model_client_stream_cancellable_async(
+        .process_turn_loop_online_with_model_client_stream_cancellable_and_tool_safe_point_async(
             AgentRunRequest {
                 session_id: "chat-cancel-in-flight-provider".to_string(),
                 agent_run_identity: None,
@@ -9093,6 +9066,12 @@ async fn cancellation_drops_in_flight_provider_request_and_keeps_session_input()
             &config_store,
             &mut |event| events.push(event),
             &cancellation_probe,
+            &mut |point| {
+                if let ToolSafePoint::ProviderUsage { usage, .. } = point {
+                    receipts.push(usage);
+                }
+                Ok(())
+            },
         )
         .await
         .expect("cancel in-flight provider request");
@@ -9102,6 +9081,14 @@ async fn cancellation_drops_in_flight_provider_request_and_keeps_session_input()
         AgentRunStop::Cancelled("agent_run_cancel_requested".to_string())
     );
     assert!(dropped.load(Ordering::SeqCst));
+    assert_eq!(receipts.len(), 1);
+    assert_eq!(receipts[0].output_tokens, report_usage.then_some(2));
+    assert_eq!(receipts[0].input_tokens, report_usage.then_some(8));
+    assert_eq!(
+        receipts[0].cache_creation_input_tokens,
+        report_usage.then_some(3)
+    );
+    assert_eq!(receipts[0].total_tokens, None);
     assert!(events.iter().any(|event| {
         matches!(event, TurnUpdate::ModelDone { finish_reason: Some(reason), .. } if reason == "user_cancelled")
     }));
@@ -10625,10 +10612,7 @@ fn complete_turn_tool_rejects_success_status_with_error() {
         }],
         continuation_reasoning_content: None,
         reasoning_content: None,
-        input_tokens: None,
-        total_tokens: None,
-        prompt_cache_hit_tokens: None,
-        prompt_cache_miss_tokens: None,
+        usage: Default::default(),
     };
     let result = ToolExecutionResult {
         tool_call_id: "call-false-success".to_string(),
@@ -10669,10 +10653,7 @@ fn complete_turn_tool_rejects_call_and_tool_identity_mismatches() {
         }],
         continuation_reasoning_content: None,
         reasoning_content: None,
-        input_tokens: None,
-        total_tokens: None,
-        prompt_cache_hit_tokens: None,
-        prompt_cache_miss_tokens: None,
+        usage: Default::default(),
     };
 
     for (tool_call_id, tool_name) in [
@@ -10837,11 +10818,15 @@ async fn prompt_compaction_uses_context_pressure_and_preserves_large_usage_telem
         provider_attempts: 40,
         completed_provider_rounds: 40,
         estimated_input_tokens: 900_000,
-        actual_input_tokens: 800_000,
-        prompt_cache_hit_tokens: 760_000,
-        prompt_cache_miss_tokens: 40_000,
-        output_tokens: 12_000,
+        actual_input_tokens: Some(800_000),
+        prompt_cache_hit_tokens: Some(760_000),
+        prompt_cache_miss_tokens: Some(40_000),
+        output_tokens: Some(12_000),
         tool_call_count: 39,
+        cache_creation_input_tokens: None,
+        reasoning_tokens: None,
+        total_tokens: Some(812_000),
+        metered_provider_attempts: 40,
     };
 
     let request = engine
@@ -10868,10 +10853,12 @@ async fn prompt_compaction_uses_context_pressure_and_preserves_large_usage_telem
     assert_eq!(usage.provider_attempts, 41);
     assert_eq!(usage.completed_provider_rounds, 41);
     assert!(usage.estimated_input_tokens > 900_000);
-    assert!(usage.actual_input_tokens > 800_000);
-    assert_eq!(usage.prompt_cache_hit_tokens, 760_000);
-    assert_eq!(usage.prompt_cache_miss_tokens, 40_000);
-    assert_eq!(usage.output_tokens, 12_000);
+    assert!(usage
+        .actual_input_tokens
+        .is_some_and(|tokens| tokens > 800_000));
+    assert_eq!(usage.prompt_cache_hit_tokens, Some(760_000));
+    assert_eq!(usage.prompt_cache_miss_tokens, Some(40_000));
+    assert_eq!(usage.output_tokens, Some(12_000));
     assert_eq!(usage.tool_call_count, 39);
 }
 
@@ -11272,10 +11259,7 @@ async fn process_resume_probe(
                     tool_calls: vec![],
                     continuation_reasoning_content: None,
                     reasoning_content: None,
-                    input_tokens: None,
-                    total_tokens: None,
-                    prompt_cache_hit_tokens: None,
-                    prompt_cache_miss_tokens: None,
+                    usage: Default::default(),
                 },
                 agent_run_resource_usage: AgentRunResourceUsageV1::default(),
             },
@@ -12197,10 +12181,7 @@ async fn tool_failure_emits_only_tool_result_session_event() {
                     }],
                     continuation_reasoning_content: None,
                     reasoning_content: None,
-                    input_tokens: None,
-                    total_tokens: None,
-                    prompt_cache_hit_tokens: None,
-                    prompt_cache_miss_tokens: None,
+                    usage: Default::default(),
                 },
                 agent_run_resource_usage: AgentRunResourceUsageV1::default(),
             },
@@ -12549,6 +12530,7 @@ fn canonical_model_request_record_embeds_ordered_observations() {
                 total_tokens: Some(22),
                 prompt_cache_hit_tokens: None,
                 prompt_cache_miss_tokens: None,
+                ..Default::default()
             },
             2,
         )
@@ -12655,6 +12637,7 @@ async fn query_loop_reasoning_commits_before_return_and_persistence_failure_stop
         .expect("prompt token estimate")
         .total_tokens();
     let request = GenerateDriverRequest {
+        observed_usage: Default::default(),
         request_only_message_ids: Vec::new(),
         context_was_compacted: false,
         prompt_usage_basis: None,
@@ -12815,10 +12798,7 @@ impl ModelClient for LiveReasoningModel {
                     reasoning_content: (self.mode != "stream-only")
                         .then(|| "second attempt".to_string()),
                     continuation_reasoning_content: None,
-                    input_tokens: None,
-                    total_tokens: None,
-                    prompt_cache_hit_tokens: None,
-                    prompt_cache_miss_tokens: None,
+                    usage: Default::default(),
                 },
                 provider_request_id: None,
                 provider_latency_ms: None,
@@ -12849,6 +12829,7 @@ async fn query_loop_live_reasoning_seals_failure_cancel_and_retry_without_mixing
         .expect("prompt token estimate")
         .total_tokens();
     let request = GenerateDriverRequest {
+        observed_usage: Default::default(),
         request_only_message_ids: Vec::new(),
         context_was_compacted: false,
         prompt_usage_basis: None,
@@ -13003,10 +12984,14 @@ impl ModelClient for CountingToolLoopModelClient {
                     tool_calls,
                     continuation_reasoning_content: None,
                     reasoning_content: None,
-                    input_tokens: Some(40_000),
-                    total_tokens: Some(40_100),
-                    prompt_cache_hit_tokens: Some(38_000),
-                    prompt_cache_miss_tokens: Some(2_000),
+                    usage: crate::runtime::contracts::ProviderTokenUsageV1 {
+                        input_tokens: Some(40_000),
+                        output_tokens: Some(100),
+                        total_tokens: Some(40_100),
+                        prompt_cache_hit_tokens: Some(38_000),
+                        prompt_cache_miss_tokens: Some(2_000),
+                        ..Default::default()
+                    },
                 },
                 provider_request_id: None,
                 provider_latency_ms: None,
