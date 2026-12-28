@@ -53,18 +53,33 @@ function fixture(context, request) {
   };
   env.response=async(...args)=>{const value=await env.request(...args);return {...value,json:async()=>value};};
   const props={workspaceDraft:true,location:{search:"",state:null},modelsVersion:0,onSessionAccepted:()=>{}};
-  return {data,calls,props,session,subject:renderer(AppPageContent,props,env)};
+  const subject = renderer(AppPageContent, props, env);
+  async function send(text) {
+    if (!composer(subject).modelId) {
+      composer(subject).onModelIdChange("model");
+      await subject.settle();
+    }
+    composer(subject).onDraftChange(text);
+    await subject.settle();
+    composer(subject).onSubmit({ preventDefault() {} });
+    subject.render();
+    assert.equal(composer(subject).sending, true, "submission did not start");
+    await context.waitFor(async () => {
+      await subject.settle();
+      assert.equal(composer(subject).sending, false, "submission did not finish");
+    }, { interval: 5, timeout: 5000 });
+  }
+  return {data,calls,props,session,subject,send};
 }
-async function send(subject,text) {if (!composer(subject).modelId) { composer(subject).onModelIdChange("model"); await subject.settle(); } composer(subject).onDraftChange(text);await subject.settle();await composer(subject).onSubmit({preventDefault(){}});await new Promise(resolve=>setTimeout(resolve,20));await subject.settle();}
 for(const change of ["text","model","attachment"]) test(`ordinary submit corrects unaccepted ${change} with the original operation identity`,async context=>{
   let posts=0;const f=fixture(context,async(path,options)=>{
     if(!options) throw new ApiError("operation_not_found",404);
     posts++;if(posts===1) throw new TypeError("offline");return receipt(inputBody(options).operationId);
   });
-  try {await f.subject.settle();await send(f.subject,"original");const id=JSON.parse(f.data.get(pendingKey)).operationId;
+  try {await f.subject.settle();await f.send("original");const id=JSON.parse(f.data.get(pendingKey)).operationId;
     if(change==="model") {composer(f.subject).onModelIdChange("other");await f.subject.settle();}
     if(change==="attachment") {await composer(f.subject).onUploadAttachment({currentTarget:{files:[new File(["content"],"edited.txt",{type:"text/plain"})],value:""}});await f.subject.settle();}
-    await send(f.subject,change==="text"?"edited":"original");assert.equal(posts,2);
+    await f.send(change==="text"?"edited":"original");assert.equal(posts,2);
     const body=inputBody(f.calls.filter(([,o])=>o?.method==="POST").at(-1)[1]);assert.equal(body.operationId,id);assert.equal(body.text,change==="text"?"edited":"original");if(change==="attachment")assert.equal(body.files.name,"edited.txt");
   }finally{f.subject.unmount();}
 });
@@ -73,7 +88,7 @@ for(const outcome of ["accepted","conflict","offline"])test(`changed resubmit pr
    if(!options){lookups++;if(lookups===1||outcome==="conflict"&&lookups===2)throw new ApiError("operation_not_found",404);if(outcome==="offline")throw new TypeError("offline");return receipt(JSON.parse(f.data.get(pendingKey)).operationId);}
    posts++;if(posts===1)throw new TypeError("offline");throw new ApiError("operation_conflict",409);
  });
- try{await f.subject.settle();await send(f.subject,"original");const id=JSON.parse(f.data.get(pendingKey)).operationId;await send(f.subject,"edited");
+ try{await f.subject.settle();await f.send("original");const id=JSON.parse(f.data.get(pendingKey)).operationId;await f.send("edited");
  assert.equal(composer(f.subject).draft,"edited");assert.equal(JSON.parse(f.data.get(pendingKey)).operationId,id);assert.equal(posts,outcome==="conflict"?2:1);if(outcome!=="offline")assert.equal(nodes(composer(f.subject).feedback,n=>n.type==="a"&&n.props.children==="operations.reviewSeparate").length,1);
  }finally{f.subject.unmount();}
 });
@@ -81,13 +96,13 @@ for(const outcome of ["accepted","conflict","offline"])test(`changed resubmit pr
 test("modified submit with an already accepted receipt restores review while keeping the new draft",async context=>{
  const f=fixture(context,async(_path,options)=>{assert.equal(options,undefined);return receipt("old");});
  f.data.set(pendingKey,JSON.stringify({operationId:"old",fingerprint:"a".repeat(64),assetIds:[],inputChanged:false,receipt:receipt("old")}));
- try{await f.subject.settle();await send(f.subject,"edited");assert.equal(composer(f.subject).draft,"edited");assert.equal(f.calls.filter(([,o])=>o?.method==="POST").length,0);assert.equal(nodes(composer(f.subject).feedback,n=>n.type==="a"&&n.props.children==="operations.reviewSeparate").length,1);}
+ try{await f.subject.settle();await f.send("edited");assert.equal(composer(f.subject).draft,"edited");assert.equal(f.calls.filter(([,o])=>o?.method==="POST").length,0);assert.equal(nodes(composer(f.subject).feedback,n=>n.type==="a"&&n.props.children==="operations.reviewSeparate").length,1);}
  finally{f.subject.unmount();}
 });
 
 test("accepted original in the current Session restores history without consuming the edited draft",async context=>{
  const f=fixture(context,async(_path,options)=>{assert.equal(options,undefined);return receipt("old");});
  f.props.workspaceDraft=false;f.props.initialSession=f.session;
- try{await f.subject.settle();f.data.set(pendingKey,JSON.stringify({operationId:"old",fingerprint:"a".repeat(64),assetIds:[],inputChanged:false,receipt:receipt("old")}));await send(f.subject,"edited");assert.equal(composer(f.subject).draft,"edited");assert.equal(f.calls.filter(([,o])=>o?.method==="POST").length,0);assert.equal(composer(f.subject).feedback.props.children[0].props.children,"operations.inputUnconfirmed");assert.equal(f.data.has(pendingKey),false);}
+ try{await f.subject.settle();f.data.set(pendingKey,JSON.stringify({operationId:"old",fingerprint:"a".repeat(64),assetIds:[],inputChanged:false,receipt:receipt("old")}));await f.send("edited");assert.equal(composer(f.subject).draft,"edited");assert.equal(f.calls.filter(([,o])=>o?.method==="POST").length,0);assert.equal(composer(f.subject).feedback.props.children[0].props.children,"operations.inputUnconfirmed");assert.equal(f.data.has(pendingKey),false);}
  finally{f.subject.unmount();}
 });

@@ -64,11 +64,21 @@ release requirements call for them. Generic skill checklists do not expand the
 agreed scope. Sub-agents receive a bounded validation scope and report existing
 results for reuse instead of repeating each other's checks.
 
-The hosted Python CI runs independent Contracts, Support, RuntimePostgres and
-ApiPostgres matrix jobs with fail-fast disabled. Runtime and API jobs each own
-their PostgreSQL service; pure checks do not start one. Every selected job must
-pass the required aggregate check. Each invocation owns its test database and
-temporary storage. Skipped tests and discovery/execution mismatches fail the
+Hosted Python CI runs Contracts, Support, RuntimePostgres, and two ApiPostgres
+jobs with fail-fast disabled. The runtime and API jobs each own a PostgreSQL
+service. Pure checks run without one.
+
+Both API jobs discover the full Django suite. Modules and classes whose names
+contain `migration` (case-insensitive) run in the `migrations` job. The `regular`
+job runs all other tests and the MCP client check. Each job reports a digest
+of the complete test ID to job mapping after its tests pass. The required
+check rejects missing or mismatched digests. To reproduce one job, append
+`--api-part regular` or `--api-part migrations` to
+`python scripts/workspace/ci.py --stage ApiPostgres`. Omit the flag to run both
+sets together.
+
+The aggregate check requires every selected job to pass. Each invocation owns
+its test database and temporary storage. Skipped tests and discovery/execution mismatches fail the
 discovery gate. The API suite creates and migrates a fresh PostgreSQL database;
 schema drift is checked separately without a running database. Each gate reports
 its elapsed time.

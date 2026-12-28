@@ -189,6 +189,21 @@ class ScopeTests(unittest.TestCase):
         self.assertFalse(aggregate_result({key: value for key, value in needs.items() if key != "web"}))
         self.assertFalse(aggregate_result({**needs, "scope": {"result": "failure"}}))
 
+    def test_python_requires_both_api_jobs_to_agree_on_the_test_plan(self):
+        selected = dict.fromkeys(PRODUCTS, "false")
+        selected["workspacePython"] = "true"
+        needs = {"scope": {"result": "success", "outputs": selected}}
+        needs.update({job: {"result": "skipped"} for job in JOBS.values()})
+        needs["rust-format"] = {"result": "skipped"}
+        job = needs["workspace-python"] = {"result": "success"}
+        self.assertFalse(aggregate_result(needs))
+        job["outputs"] = {"regular": "a" * 64}
+        self.assertFalse(aggregate_result(needs))
+        job["outputs"]["migrations"] = "b" * 64
+        self.assertFalse(aggregate_result(needs))
+        job["outputs"]["migrations"] = job["outputs"]["regular"]
+        self.assertTrue(aggregate_result(needs))
+
     def test_rust_format_is_required_when_either_rust_product_is_selected(self):
         for product in ("coreRust", "workspaceRust"):
             with self.subTest(product=product):

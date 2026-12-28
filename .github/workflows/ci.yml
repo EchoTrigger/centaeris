@@ -158,7 +158,17 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        stage: [Contracts, Support, RuntimePostgres, ApiPostgres]
+        include:
+          - stage: Contracts
+          - stage: Support
+          - stage: RuntimePostgres
+          - stage: ApiPostgres
+            part: regular
+          - stage: ApiPostgres
+            part: migrations
+    outputs:
+      regular: ${{ steps.gate.outputs.regular }}
+      migrations: ${{ steps.gate.outputs.migrations }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -183,7 +193,7 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: ${{ runner.os }}-rust-${{ hashFiles('rust-toolchain.toml') }}-workspace-python-${{ matrix.stage }}-${{ hashFiles('Cargo.lock') }}
+          key: ${{ runner.os }}-rust-${{ hashFiles('rust-toolchain.toml') }}-workspace-python-${{ matrix.stage }}-${{ matrix.part || 'all' }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
             ${{ runner.os }}-rust-${{ hashFiles('rust-toolchain.toml') }}-workspace-python-
       - name: Start PostgreSQL with the search extension
@@ -214,7 +224,8 @@ jobs:
           done
           docker logs live-transport-redis
           exit 1
-      - run: python scripts/workspace/ci.py --stage ${{ matrix.stage }}
+      - id: gate
+        run: python scripts/workspace/ci.py --stage ${{ matrix.stage }} ${{ matrix.part && format('--api-part {0}', matrix.part) || '' }}
 
   web:
     needs: scope

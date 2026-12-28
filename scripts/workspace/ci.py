@@ -40,12 +40,17 @@ def run(label, args, capture=False):
     return result.stdout or ""
 
 
-def main(skip_frontend_tests=False, stage="All"):
+def main(skip_frontend_tests=False, stage="All", api_part=None):
+    if api_part and (stage != "ApiPostgres" or api_part not in ("regular", "migrations")):
+        raise ValueError("Select regular or migrations only for ApiPostgres")
     if stage not in STAGES:
         raise ValueError(f"Unknown hosted gate stage: {stage}")
     py = sys.executable
     pnpm = "pnpm.cmd" if os.name == "nt" else "pnpm"
     api = ["uv", "run", "--frozen", "--package", "api", "python"]
+    django = [*api, "scripts/workspace/python_test_gate.py", "api"]
+    if api_part:
+        django.extend(["--api-part", api_part])
     gates = [
         ("Portable CI behavior", [py, "-B", "scripts/workspace/test_ci.py"]),
         ("Workspace Harbor adapter regressions", ["uv", "run", "--no-project", "--with", "harbor==0.21.0", "python", "-B",
@@ -69,7 +74,7 @@ def main(skip_frontend_tests=False, stage="All"):
         ("Presentation delivery scenario", ["node", "--test", "perf/tests/presentation-delivery.test.mjs"]),
         ("Document processor tests", ["uv", "run", "--frozen", "--package", "centaeris-document-processor", "python", "scripts/workspace/python_test_gate.py", "document_processor"]),
         ("Django migration drift", [*api, "packages/workspace/api/manage.py", "makemigrations", "--check", "--dry-run", "--settings=api.migration_test_settings", "--skip-checks"]),
-        ("Full Django PostgreSQL suite", [*api, "scripts/workspace/python_test_gate.py", "api"]),
+        ("Django PostgreSQL suite", django),
         ("First-party MCP Rust/Python client", [*api, "scripts/workspace/platform-mcp-client-gate.py"]),
         ("Node install", [pnpm, "install", "--frozen-lockfile"]),
         ("Performance artifact validation", ["node", "--test", "scripts/workspace/performance-eval-artifact.test.mjs"]),
@@ -95,12 +100,14 @@ def main(skip_frontend_tests=False, stage="All"):
                       "Authorization gate guards", "AgentRun authorization parity", "Deployment identity contracts",
                       "Django migration drift", "Agent Run API reference drift"},
         "RuntimePostgres": {"Outbox PostgreSQL regressions"},
-        "ApiPostgres": {"Full Django PostgreSQL suite", "First-party MCP Rust/Python client"},
+        "ApiPostgres": {"Django PostgreSQL suite", "First-party MCP Rust/Python client"},
         "Support": {"Workspace Harbor adapter regressions", "Python discovery gate regressions", "Worker tests",
                     "Retained acceptance fixture guards", "Performance harness isolation", "Performance workload metrics",
                     "Presentation delivery scenario",
                     "Document processor tests", "Performance artifact validation"},
     }
+    if api_part == "migrations":
+        backend_labels["ApiPostgres"].remove("First-party MCP Rust/Python client")
     if stage == "Rust":
         gates = [gate for gate in gates if gate[0] in rust_labels] + rust_gates
     elif stage == "Web":
@@ -134,5 +141,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--skip-frontend-tests", action="store_true")
     parser.add_argument("--stage", choices=STAGES, default="All")
+    parser.add_argument("--api-part", choices=("regular", "migrations"))
     args = parser.parse_args()
-    main(args.skip_frontend_tests, args.stage)
+    main(args.skip_frontend_tests, args.stage, args.api_part)

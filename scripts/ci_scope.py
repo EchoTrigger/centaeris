@@ -69,6 +69,10 @@ def aggregate_result(needs):
     if scope.get("result") != "success":
         return False
     outputs = scope.get("outputs", {})
+    if outputs.get("workspacePython") == "true":
+        plans = needs.get("workspace-python", {}).get("outputs", {})
+        if not plans.get("regular") or plans["regular"] != plans.get("migrations"):
+            return False
     checks = [(outputs.get(product), job) for product, job in JOBS.items()]
     rust_selected = any(outputs.get(product) == "true" for product in ("coreRust", "workspaceRust"))
     checks.append(("true" if rust_selected else "false", "rust-format"))
