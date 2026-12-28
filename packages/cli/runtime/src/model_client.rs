@@ -12,19 +12,23 @@ type CancellationProbe<'a> = &'a (dyn Fn() -> Result<Option<String>, String> + S
 
 pub(crate) struct LocalModelClient<'a, C> {
     inner: C,
-    settings: &'a ResolvedModelSessionConfig,
+    timeout_ms: u64,
+    max_retries: u32,
+    retry_backoff_ms: u64,
     cancelled: Option<CancellationProbe<'a>>,
 }
 
 impl<'a, C: ModelClient> LocalModelClient<'a, C> {
     pub(crate) fn new(
         inner: C,
-        settings: &'a ResolvedModelSessionConfig,
+        settings: &ResolvedModelSessionConfig,
         cancelled: Option<CancellationProbe<'a>>,
     ) -> Self {
         Self {
             inner,
-            settings,
+            timeout_ms: settings.effective_timeout_ms,
+            max_retries: settings.effective_max_retries,
+            retry_backoff_ms: settings.effective_retry_backoff_ms,
             cancelled,
         }
     }
@@ -36,7 +40,7 @@ impl<'a, C: ModelClient> LocalModelClient<'a, C> {
     ) -> Result<ModelClientResponse, ModelClientError> {
         let started = Instant::now();
         let timeout = match request.session_config.timeout_ms {
-            0 => self.settings.effective_timeout_ms,
+            0 => self.timeout_ms,
             ms => ms,
         };
         let budget = Duration::from_millis(timeout);
@@ -99,10 +103,7 @@ impl<'a, C: ModelClient> LocalModelClient<'a, C> {
                 }
                 Err(error) => error,
             };
-            let backoff = self
-                .settings
-                .effective_retry_backoff_ms
-                .saturating_mul(u64::from(retries) + 1);
+            let backoff = self.retry_backoff_ms.saturating_mul(u64::from(retries) + 1);
             let delay = error
                 .retry_after
                 .map_or(Duration::from_millis(backoff), |advice| {
@@ -111,7 +112,7 @@ impl<'a, C: ModelClient> LocalModelClient<'a, C> {
                     })
                 });
             if !error.can_retry_generation()
-                || retries >= self.settings.effective_max_retries
+                || retries >= self.max_retries
                 || delay >= budget.saturating_sub(started.elapsed())
             {
                 return Err(error

@@ -9,6 +9,39 @@ fn request(manager: &Manager, op: &str, script: &str) -> StartRequest {
         timeout_ms: 3000,
     }
 }
+
+#[cfg(not(windows))]
+use request as lifecycle_request;
+
+// Killing Git Bash during MSYS initialization can block unrelated Bash processes.
+#[cfg(windows)]
+fn lifecycle_request(manager: &Manager, op: &str, script: &str) -> StartRequest {
+    StartRequest {
+        program: std::env::current_exe().unwrap().to_str().unwrap().into(),
+        args: vec![
+            "--ignored".into(),
+            "--exact".into(),
+            "process_sessions::tests::windows_lifecycle_child".into(),
+            format!("child:{script}"),
+        ],
+        ..request(manager, op, script)
+    }
+}
+
+#[cfg(windows)]
+#[test]
+#[ignore = "spawned by lifecycle_request"]
+fn windows_lifecycle_child() {
+    // The second exact filter carries the action only for a spawned child.
+    match std::env::args().next_back().as_deref() {
+        Some("child:sleep 30") => thread::sleep(Duration::from_secs(30)),
+        Some("child:sleep 1") => thread::sleep(Duration::from_secs(1)),
+        Some("child:exit 7") => std::process::exit(7),
+        Some(arg) if arg.starts_with("child:") => panic!("unknown lifecycle action {arg}"),
+        _ => {}
+    }
+}
+
 fn target(id: &str) -> Target {
     Target {
         session_id: "session-test".into(),
@@ -99,12 +132,22 @@ fn wait_does_not_kill_stop_is_scoped_and_repeated_stop_is_safe() {
     let manager = Manager::default();
     let cwd = std::env::current_dir().unwrap();
     let a = manager
-        .start_at(request(&manager, "a", "sleep 30"), cwd.clone())
+        .start_at(lifecycle_request(&manager, "a", "sleep 30"), cwd.clone())
         .unwrap();
     let b = manager
-        .start_at(request(&manager, "b", "sleep 30"), cwd)
+        .start_at(lifecycle_request(&manager, "b", "sleep 30"), cwd)
         .unwrap();
-    assert_eq!(read(&manager, &a, "0", 30).process.state, "running");
+    // Drain any libtest startup output so we exercise a wait with no new bytes.
+    let mut cursor = String::from("0");
+    loop {
+        let output = read(&manager, &a, &cursor, 30);
+        assert_eq!(output.process.state, "running");
+        assert!(output.process.error.is_none());
+        if output.chunks.is_empty() {
+            break;
+        }
+        cursor = output.next_cursor;
+    }
     assert!(manager.has_active());
     assert!(manager.ensure_deletable(&["session-test".into()]).is_err());
     manager.stop(target(&a)).unwrap();
@@ -118,21 +161,20 @@ fn wait_does_not_kill_stop_is_scoped_and_repeated_stop_is_safe() {
 #[test]
 fn timeout_and_nonzero_exit_are_distinct() {
     let manager = Manager::default();
-    let mut req = request(&manager, "timeout", "sleep 30");
+    let mut req = lifecycle_request(&manager, "timeout", "sleep 30");
     req.timeout_ms = 50;
     let id = manager
         .start_at(req, std::env::current_dir().unwrap())
         .unwrap();
     assert_eq!(finished(&manager, &id).termination_reason, Some("timedOut"));
+    let mut failed = lifecycle_request(&manager, "failed", "exit 7");
+    // Let the child exit naturally. The test still bounds the wait in finished().
+    failed.timeout_ms = 0;
     let id = manager
-        .start_at(
-            request(&manager, "failed", "exit 7"),
-            std::env::current_dir().unwrap(),
-        )
+        .start_at(failed, std::env::current_dir().unwrap())
         .unwrap();
     let s = finished(&manager, &id);
-    assert_eq!(s.exit_code, Some(7));
-    assert_eq!(s.termination_reason, None);
+    assert_eq!((s.exit_code, s.termination_reason), (Some(7), None));
     manager.shutdown().unwrap();
 }
 #[test]
@@ -185,7 +227,7 @@ fn concurrent_start_reuses_one_process() {
             let m = manager.clone();
             thread::spawn(move || {
                 m.start_at(
-                    request(&m, "same", "sleep 1"),
+                    lifecycle_request(&m, "same", "sleep 1"),
                     std::env::current_dir().unwrap(),
                 )
                 .unwrap()

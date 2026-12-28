@@ -339,13 +339,17 @@ mod tests {
     #[test]
     #[cfg(target_os = "windows")]
     fn windows_sidecar_starts_and_stops_under_job_ownership() {
-        let workspace = unique_temp_dir("sidecar-windows");
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path();
         let mut store = SidecarStoreState::default();
         let response = start(
             &mut store,
             SidecarStartRequest {
                 command: String::from("bash"),
-                args: Some(vec![String::from("-c"), String::from("sleep 30")]),
+                args: Some(vec![
+                    String::from("-c"),
+                    String::from("printf ready > ready; sleep 30"),
+                ]),
                 workspace_root: Some(workspace.to_string_lossy().to_string()),
                 cwd: None,
                 env: None,
@@ -354,6 +358,19 @@ mod tests {
         )
         .expect("start Windows sidecar through Git Bash");
         assert!(response.pid.is_some());
+
+        // Let Git Bash finish shared MSYS initialization before terminating its job.
+        let ready = workspace.join("ready");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+        while !ready.is_file() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "Git Bash did not start"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+
+        assert_eq!(list(&mut store).sidecars[0].pid, response.pid);
 
         let stopped = stop(
             &mut store,
@@ -364,6 +381,6 @@ mod tests {
         .expect("stop Windows sidecar");
 
         assert!(stopped.ok);
-        let _ = fs::remove_dir_all(workspace);
+        assert_eq!(list(&mut store).sidecars[0].pid, None);
     }
 }

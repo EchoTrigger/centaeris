@@ -1757,6 +1757,47 @@ fn persist_agent_turn_setup_error(
     }
 }
 
+fn main_model_client<'a>(
+    event_writer: &EventWriter,
+    runtime_config: &runtime_config::AgentRuntimeConfigResponse,
+    session_id: &str,
+    profile: ProcessProfile,
+    cancellation_probe: &'a (dyn Fn() -> Result<Option<String>, String> + Sync),
+) -> Result<(impl ModelClient + 'a, SingleModelSessionConfigStore), String> {
+    let (mut config, mut registry) = model_session_config_and_registry(runtime_config)?;
+    profile.configure_model(&mut config, &mut registry)?;
+    let settings = registry.resolve_session_config(&config)?;
+    let wire_api = match settings.provider.info.wire_api.clone() {
+        api @ (WireApi::AnthropicMessages
+        | WireApi::OpenAiResponses
+        | WireApi::OpenAiChatCompletions) => api,
+        ref unsupported => {
+            return Err(format!(
+                "model wire API {:?} is not supported by the Local Runtime Host",
+                unsupported
+            ))
+        }
+    };
+    let transport = ProfileTransport::new(
+        ReqwestJsonHttpTransport::for_session(session_id, &config.provider_id, || {
+            event_writer.model_http_client()
+        })?,
+        profile,
+    );
+    let client = crate::model_client::LocalModelClient::new(
+        GatewayModelClient::new(wire_api, registry, transport),
+        &settings,
+        Some(cancellation_probe),
+    );
+    Ok((
+        client,
+        SingleModelSessionConfigStore {
+            session_id: session_id.to_owned(),
+            config,
+        },
+    ))
+}
+
 // Keep the service owner explicit alongside the existing query-loop callbacks.
 #[allow(clippy::too_many_arguments)]
 async fn run_agent_query_loop(
@@ -1769,84 +1810,24 @@ async fn run_agent_query_loop(
     turn_control: &TurnControl,
     tool_safe_point: &mut (dyn FnMut(ToolSafePoint) -> Result<(), String> + Send),
 ) -> Result<centaeris_core::runtime::AgentRunResult, String> {
-    let (mut model_config, mut registry) = model_session_config_and_registry(runtime_config)?;
-    let profile = ProcessProfile::from_env()?;
-    profile.configure_model(&mut model_config, &mut registry)?;
-    let config_store = SingleModelSessionConfigStore {
-        session_id: request.session_id.clone(),
-        config: model_config.clone(),
-    };
-    let transport = ProfileTransport::new(
-        ReqwestJsonHttpTransport::for_session(
-            &request.session_id,
-            &model_config.provider_id,
-            || event_writer.model_http_client(),
-        )?,
-        profile,
-    );
-    let settings = registry.resolve_session_config(&model_config)?;
-    match model_config_wire_api(&registry, &model_config)? {
-        WireApi::AnthropicMessages => {
-            let client = crate::model_client::LocalModelClient::new(
-                GatewayModelClient::new(WireApi::AnthropicMessages, registry, transport),
-                &settings,
-                Some(cancellation_probe),
-            );
-            runtime
-                .process_turn_loop_online_with_model_client_stream_controlled_and_tool_safe_point_async(
-                    request,
-                    &client,
-                    &config_store,
-                    stream_sink,
-                    cancellation_probe,
-                    turn_control,
-                    tool_safe_point,
-                )
-                .await
-        }
-        WireApi::OpenAiResponses => {
-            let client = crate::model_client::LocalModelClient::new(
-                GatewayModelClient::new(WireApi::OpenAiResponses, registry, transport),
-                &settings,
-                Some(cancellation_probe),
-            );
-            let response = runtime
-                .process_turn_loop_online_with_model_client_stream_controlled_and_tool_safe_point_async(
-                    request,
-                    &client,
-                    &config_store,
-                    stream_sink,
-                    cancellation_probe,
-                    turn_control,
-                    tool_safe_point,
-                )
-                .await;
-            response
-        }
-        WireApi::OpenAiChatCompletions => {
-            let client = crate::model_client::LocalModelClient::new(
-                GatewayModelClient::new(WireApi::OpenAiChatCompletions, registry, transport),
-                &settings,
-                Some(cancellation_probe),
-            );
-            let response = runtime
-                .process_turn_loop_online_with_model_client_stream_controlled_and_tool_safe_point_async(
-                    request,
-                    &client,
-                    &config_store,
-                    stream_sink,
-                    cancellation_probe,
-                    turn_control,
-                    tool_safe_point,
-                )
-                .await;
-            response
-        }
-        unsupported => Err(format!(
-            "model wire API {:?} is not supported by the Local Runtime Host",
-            unsupported
-        )),
-    }
+    let (client, config_store) = main_model_client(
+        event_writer,
+        runtime_config,
+        &request.session_id,
+        ProcessProfile::from_env()?,
+        cancellation_probe,
+    )?;
+    runtime
+        .process_turn_loop_online_with_model_client_stream_controlled_and_tool_safe_point_async(
+            request,
+            &client,
+            &config_store,
+            stream_sink,
+            cancellation_probe,
+            turn_control,
+            tool_safe_point,
+        )
+        .await
 }
 
 async fn run_manual_context_compaction(
