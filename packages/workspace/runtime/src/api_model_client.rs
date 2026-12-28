@@ -176,6 +176,7 @@ fn is_dispatch_denial(reason: &str) -> bool {
         SHARED_MATERIAL_CONTEXT_AUTHORITY_DENIED
             | "model_dispatch_authority_denied"
             | "native_model_authority_denied"
+            | "native_model_authority_unavailable"
     )
 }
 

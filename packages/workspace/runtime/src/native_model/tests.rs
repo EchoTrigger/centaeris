@@ -429,7 +429,7 @@ fn fixture_client(
     api: Protocol,
     transport: impl JsonHttpTransport + 'static,
     attempt: &Attempt<'_>,
-) -> (Box<dyn ModelClient>, ModelClientRequest) {
+) -> (impl ModelClient, ModelClientRequest) {
     let mut registry = ModelProviderRegistry::new();
     let mut provider = registry.get(api.adapter()).unwrap().clone();
     provider.auth = AuthSpec::None;
@@ -777,7 +777,38 @@ async fn hosted_responses_fixture() {
     );
     assert_eq!(revoked.provider_attempts, 0);
 
+    // Once bound to a root turn, neither entry point may dispatch without its witness.
+    let bound = client
+        .clone()
+        .with_shared_material_context(None, session_id, &seed.lease_owner);
+    for denied in [
+        bound.generate(&request).await,
+        bound
+            .generate_stream(&request, &mut |_| {
+                panic!("missing witness emitted a preview")
+            })
+            .await,
+    ] {
+        let error = denied.expect_err("missing dispatch witness");
+        assert_eq!(error.delivery, ModelDelivery::NotSent);
+        assert_eq!(error.provider_attempts, 0);
+        assert_eq!(
+            error.provider_code.as_deref(),
+            Some(SHARED_MATERIAL_CONTEXT_AUTHORITY_DENIED)
+        );
+    }
+
     let assert_no_dispatch = |client: ApiModelClient, request: ModelClientRequest| async move {
+        let failure = client
+            .generate(&request)
+            .await
+            .expect_err("non-streaming dispatch must also recheck authority");
+        assert_eq!(
+            failure.provider_code.as_deref(),
+            Some("native_model_authority_denied")
+        );
+        assert_eq!(failure.delivery, ModelDelivery::NotSent);
+        assert!(!failure.retryable);
         let error = client
             .generate_stream(&request, &mut |_| {})
             .await
@@ -791,6 +822,32 @@ async fn hosted_responses_fixture() {
 
     let mut unbound = request.clone();
     unbound.session_id = "child-session".into();
+
+    // PostgreSQL rejects NUL in a text parameter, so authority lookup fails
+    // before it can decide whether this child is allowed to dispatch.
+    let unavailable = client
+        .clone()
+        .for_subagent(crate::api_model_client::SubagentDispatch::new(
+            "subagent.run:\0",
+            &unbound.session_id,
+            "fixture-child-lease",
+        ));
+    for result in [
+        unavailable.generate(&unbound).await,
+        unavailable.generate_stream(&unbound, &mut |_| {}).await,
+    ] {
+        let error = result.expect_err("authority lookup failed before dispatch");
+        assert_eq!(
+            error.provider_code.as_deref(),
+            Some("native_model_authority_unavailable")
+        );
+        assert_eq!(error.delivery, ModelDelivery::NotSent);
+        assert!(!error.retryable);
+        assert_eq!(error.provider_attempts, 0);
+        let failure = crate::api_model_client::hosted_model_failure(&error.message).unwrap();
+        assert_eq!(failure.reason_type, "native_model_authority_unavailable");
+    }
+
     let missing_child =
         client
             .clone()
@@ -800,6 +857,23 @@ async fn hosted_responses_fixture() {
                 "fixture-child-lease",
             ));
     assert_no_dispatch(missing_child, unbound).await;
+
+    let set_cancelled = |cancelled: bool| {
+        let changed = store
+            .with_execution_control_client(|db| {
+                db.execute(
+                    r#"UPDATE public.app_core_agentrun SET "preAdmissionCancelledAt" =
+                     CASE WHEN $2 THEN clock_timestamp() ELSE NULL END WHERE id=$1"#,
+                    &[&start.agent_run_id, &cancelled],
+                )
+                .map_err(|error| error.to_string())
+            })
+            .expect("toggle fixture cancellation");
+        assert_eq!(changed, 1);
+    };
+    set_cancelled(true);
+    assert_no_dispatch(client.clone(), request.clone()).await;
+    set_cancelled(false);
 
     http.post(format!("{api_url}/__native_fixture/rotate"))
         .send()

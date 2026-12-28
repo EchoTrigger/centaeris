@@ -140,28 +140,17 @@ impl Protocol {
         }
     }
 
-    fn client<'a, T: JsonHttpTransport + 'a>(
+    fn client<T: JsonHttpTransport>(
         self,
         registry: Arc<ModelProviderRegistry>,
         transport: T,
-    ) -> Box<dyn ModelClient + 'a> {
-        match self {
-            Self::OpenaiResponses => Box::new(GatewayModelClient::new(
-                WireApi::OpenAiResponses,
-                registry,
-                transport,
-            )),
-            Self::OpenaiCompletions => Box::new(GatewayModelClient::new(
-                WireApi::OpenAiChatCompletions,
-                registry,
-                transport,
-            )),
-            Self::AnthropicMessages => Box::new(GatewayModelClient::new(
-                WireApi::AnthropicMessages,
-                registry,
-                transport,
-            )),
-        }
+    ) -> GatewayModelClient<T> {
+        let wire_api = match self {
+            Self::OpenaiResponses => WireApi::OpenAiResponses,
+            Self::OpenaiCompletions => WireApi::OpenAiChatCompletions,
+            Self::AnthropicMessages => WireApi::AnthropicMessages,
+        };
+        GatewayModelClient::new(wire_api, registry, transport)
     }
 
     fn adapter(self) -> &'static str {
@@ -220,7 +209,7 @@ impl Grant {
         } else if self.api == Protocol::AnthropicMessages && template != Some("anthropic") {
             provider.provider_kind = ModelProviderKind::Custom;
         }
-        // The Core adapter uses these catalog keys to retain signed MiniMax
+        // The gateway uses these catalog keys to retain signed MiniMax
         // thinking blocks. Authorization always uses the workspace provider ID.
         provider.provider_key = match (self.api, template) {
             (Protocol::AnthropicMessages, Some("minimax")) => "minimax.default".to_owned(),
@@ -409,32 +398,37 @@ struct Authority {
 
 impl Authority {
     fn verify(&self, child: Option<&SubagentDispatch>) -> Result<(), String> {
-        self.store.with_execution_control_client(|client| {
-            let row = client
-                .query_opt(
-                    AUTHORITY_SQL.as_str(),
-                    &[
-                        &self.agent_run_id,
-                        &self.authorization_ref,
-                        &self.authorization_digest,
-                        &self.lease_owner,
-                        &self.provider_id,
-                        &child.map(|child| child.job_id.as_str()),
-                        &child.map(|child| child.lease_owner.as_str()),
-                    ],
-                )
-                .map_err(|_| "native_model_authority_unavailable")?;
-            let row = row.ok_or("native_model_authority_denied")?;
-            let session: Option<String> = row.get(1);
-            if child.map(|dispatch| dispatch.session_id.as_str()) != session.as_deref() {
-                return Err("native_model_authority_denied".into());
-            }
-            let stamp: String = row.get(0);
-            if format!("sha256:{:x}", Sha256::digest(stamp.as_bytes())) != self.digest {
-                return Err("native_model_authority_denied".into());
-            }
-            Ok(())
-        })
+        self.store
+            .with_execution_control_client(|client| {
+                let row = client
+                    .query_opt(
+                        AUTHORITY_SQL.as_str(),
+                        &[
+                            &self.agent_run_id,
+                            &self.authorization_ref,
+                            &self.authorization_digest,
+                            &self.lease_owner,
+                            &self.provider_id,
+                            &child.map(|child| child.job_id.as_str()),
+                            &child.map(|child| child.lease_owner.as_str()),
+                        ],
+                    )
+                    .map_err(|_| "native_model_authority_unavailable")?;
+                let row = row.ok_or("native_model_authority_denied")?;
+                let session: Option<String> = row.get(1);
+                if child.map(|dispatch| dispatch.session_id.as_str()) != session.as_deref() {
+                    return Err("native_model_authority_denied".into());
+                }
+                let stamp: String = row.get(0);
+                if format!("sha256:{:x}", Sha256::digest(stamp.as_bytes())) != self.digest {
+                    return Err("native_model_authority_denied".into());
+                }
+                Ok(())
+            })
+            .map_err(|reason| match reason.as_str() {
+                "native_model_authority_denied" => reason,
+                _ => "native_model_authority_unavailable".to_owned(),
+            })
     }
 
     fn write_log(&self, log: AttemptOutcome) -> Result<(), &'static str> {
@@ -563,7 +557,7 @@ impl NativeModelClient {
         attempt: &'a Attempt<'a>,
         child: Option<&'a SubagentDispatch>,
         deadline: Instant,
-    ) -> Box<dyn ModelClient + 'a> {
+    ) -> GatewayModelClient<FencedTransport<'a>> {
         self.0.api.client(
             self.0.registry.clone(),
             FencedTransport {
