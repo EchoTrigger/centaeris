@@ -7,6 +7,7 @@ import { ApiError, apiJson, jsonOptions } from "../api";
 import { IdentityGroupsDialog } from "./IdentityGroupsDialog";
 import { memberLabel } from "../memberLabel";
 import { ConfirmDialog } from "../components/ConfirmDialog";
+import { ModelPermissionsDialog } from "../components/ModelAudience";
 import { ShellPage } from "../shell/ShellPage";
 import { redirectAfterWorkspaceNotFound } from "../workspaceAccess";
 
@@ -28,7 +29,7 @@ function roleLabel(role) {
   return { owner: t("workspaceChooserRoute.owner"), admin: t("invitationActivationRoute.administrator"), member: t("invitationActivationRoute.member") }[role] || role;
 }
 
-export default function WorkspaceGroupsRoute({ embedded = false } = {}) {
+export default function WorkspaceGroupsRoute({ embedded = false, onModelsChanged } = {}) {
   const { t } = useTranslation();
   const { workspace } = useRouteLoaderData("workspace");
   const navigate = useNavigate();
@@ -48,6 +49,7 @@ export default function WorkspaceGroupsRoute({ embedded = false } = {}) {
   const [renaming, setRenaming] = useState(false);
   const [busyKeys, setBusyKeys] = useState(() => new Set());
   const [deleteTarget, setDeleteTarget] = useState(null);
+  const [editingPermissions, setEditingPermissions] = useState(false);
   const [editingRules, setEditingRules] = useState(false);
 
   function setBusy(key, busy) {
@@ -223,6 +225,10 @@ export default function WorkspaceGroupsRoute({ embedded = false } = {}) {
         <h1>{t("settingsRoute.groups")}</h1>
         <button type="button" className="shPrimaryButton" disabled={loading || Boolean(pageError)}
           onClick={() => { setNotice(null); setEditingRules(true); }}>{t("identityGroups.title")}</button>
+        <button type="button" className="shPrimaryButton" disabled={loading || Boolean(pageError)}
+          onClick={() => { setNotice(null); setEditingPermissions(true); }}>
+          {t("workspaceGroupsRoute.modelPermissions")}
+        </button>
       </header>
       <nav className="shWorkspaceSettingsTabs" aria-label={t("workspaceGroupsRoute.permissionSettings")}>
         <Link to={`${base}/settings/members`}>{t("workspaceGroupsRoute.membersAndInvitations")}</Link>
@@ -257,6 +263,13 @@ export default function WorkspaceGroupsRoute({ embedded = false } = {}) {
       </div> : null}
     </div>
     {notice ? <div className={`shWorkspaceToast ${notice.kind === "error" ? "isError" : ""}`} role={notice.kind === "error" ? "alert" : "status"}>{notice.text}</div> : null}
+    {editingPermissions && <ModelPermissionsDialog workspaceId={workspace.id} onLostAccess={lostAccess}
+      onClose={() => setEditingPermissions(false)}
+      onSaved={() => {
+        setEditingPermissions(false);
+        setNotice({ kind: "success", text: t("interface.saved") });
+        onModelsChanged?.();
+      }} />}
     {editingRules && <IdentityGroupsDialog key={workspace.id} workspaceId={workspace.id}
       onClose={() => setEditingRules(false)} onLostAccess={lostAccess}
       onSaved={() => {

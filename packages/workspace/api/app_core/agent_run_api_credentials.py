@@ -5,7 +5,6 @@ import secrets
 import string
 
 from django.db import transaction
-from django.db.models import Q
 
 from .credentials import encrypt_credential_secret
 from .models import AgentRunApiCredential, AgentRunApiOperation, ConversationResetPolicy, SourceObject, WorkspaceMembership
@@ -16,7 +15,7 @@ from .plugin_catalog import (
     validate_plugin_names,
 )
 from .workspace_access import WORKSPACE_ADMIN_ROLES, locked_workspace_membership_for
-from .workspace_resources import models_for_workspace
+from .model_access import selectable_models
 
 
 class CredentialRejected(ValueError):
@@ -24,15 +23,6 @@ class CredentialRejected(ValueError):
         self.code = code
         self.status = status
         super().__init__(code)
-
-
-def _enabled_models(workspace_id):
-    return models_for_workspace(workspace_id).filter(
-        Q(provider__isnull=True)
-        | Q(provider__enabled=True, provider__archivedAt__isnull=True),
-        enabled=True,
-        isCurrent=True,
-    )
 
 
 def authority_is_current(credential) -> bool:
@@ -47,7 +37,7 @@ def authority_is_current(credential) -> bool:
             user_id=credential.user_id,
             role__in=WORKSPACE_ADMIN_ROLES,
         ).values("pk"),
-        modelConfig_id__in=_enabled_models(credential.workspace_id).values("pk"),
+        modelConfig_id__in=selectable_models(credential.workspace_id, credential.user_id).values("pk"),
     ).exists()
 
 
@@ -113,7 +103,7 @@ def create_credential(
         )
         if membership is None:
             raise CredentialRejected("api_credential_forbidden")
-        model = _enabled_models(workspace_id).filter(pk=model_config_ref).first()
+        model = selectable_models(workspace_id, user.pk).filter(pk=model_config_ref).first()
         if model is None:
             raise CredentialRejected("model_not_found", 404)
         try:

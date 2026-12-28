@@ -1,6 +1,6 @@
 .shWorkspaceSettingsHeader.identityGroupHeader {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
+  grid-template-columns: minmax(0, 1fr) auto auto;
   align-items: center;
   gap: 0 12px;
   overflow-wrap: anywhere;
@@ -64,6 +64,8 @@
 .identityGroupValues label { flex: 1; }
 .identityGroupValues > div { align-items: end; margin-bottom: 4px; }
 @media (max-width: 640px) {
+  .shWorkspaceSettingsHeader.identityGroupHeader { grid-template-columns: auto auto; justify-content: start; row-gap: 8px; }
+  .identityGroupHeader > h1 { grid-column: 1 / -1; }
   .identityGroupTarget, .identityGroupCondition { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .identityGroupTarget label:last-child, .identityGroupCondition .identityGroupValues { grid-column: 1 / -1; }
   .identityGroupCondition > button { margin: 0; justify-self: end; }

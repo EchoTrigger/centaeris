@@ -78,7 +78,9 @@ def accept_run(credential, operation_id, payload, *, message=False):
         replay = _replay(current, operation_id, digest)
         if replay is not None:
             return replay, None
-        model, thinking_mode = selected_session_model(current.workspace_id, current.modelConfig_id, None)
+        model, thinking_mode = selected_session_model(
+            current.workspace_id, current.modelConfig_id, None, user_id=current.user_id,
+        )
         sources = list(SourceObject.objects.select_related("source").filter(id__in=refs))
         if len(sources) != len(refs) or any(not source_object_allowed(current, item) for item in sources):
             raise HostedOperationError(404, "source_object_not_found")

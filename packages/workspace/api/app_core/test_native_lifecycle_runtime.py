@@ -90,6 +90,106 @@ class NativeLifecycleRuntimeTests(EnvironmentRuntimeFixture, LiveServerTestCase)
                                ["agent_run_no_effects:" + self.run.pk])
                 self.assertIsNotNone(cursor.fetchone())
 
+    def test_revoked_model_before_first_resolve_releases_session_for_another_turn(self):
+        self.check_revocation()
+
+    def test_revoked_model_cleanup_survives_lease_loss_before_controller_acquisition(self):
+        from .environment_lifecycle import acquire_environment_cleanup_controller
+
+        expired = []
+
+        def expire_once(run_id, lease_owner):
+            if not expired:
+                with connection.cursor() as cursor:
+                    cursor.execute("UPDATE runtime.runtime_jobs SET lease_expires_at_ms=1 "
+                                   "WHERE job_id=%s AND lease_owner=%s AND lease_purpose='control'",
+                                   ["agent_run.lifecycle:" + run_id, lease_owner])
+                    if cursor.rowcount:
+                        expired.append(lease_owner)
+            return acquire_environment_cleanup_controller(run_id, lease_owner)
+
+        with patch("app_core.http.internal.acquire_environment_cleanup_controller", side_effect=expire_once):
+            self.check_revocation()
+        self.assertEqual(len(expired), 1)
+        with connection.cursor() as cursor:
+            cursor.execute("SELECT count(*) FROM runtime.runtime_events WHERE event_type='runtime_job_lease_reclaimed' "
+                           "AND payload_json::jsonb->>'leaseOwner'=%s", [expired[0]])
+            self.assertEqual(cursor.fetchone()[0], 1)
+
+    def check_revocation(self):
+        from django.core.signals import request_started
+
+        from .credentials import encrypt_credential_secret
+        from .models import ModelConfig, ModelProvider, ModelRunLog, ProviderCredential
+        from .test_hosted_operations import PROFILE
+        from .test_workspace_model_access import EVERYONE, NOBODY
+
+        self.client.force_login(self.user)
+        base = f"/api/workspaces/{self.workspace.pk}"
+        provider = ModelProvider.objects.create(
+            workspace=self.workspace, displayName="Remote", api="openai-responses", apiBase="https://provider.invalid/v1",
+        )
+        ProviderCredential.objects.create(
+            provider=provider, displayName="Test", encryptedSecret=encrypt_credential_secret("private-fixture"),
+            createdBy=self.user, updatedBy=self.user,
+        )
+        revoked = ModelConfig.objects.create(provider=provider, modelName="revoked")
+        with patch("app_core.http.workspaces.request_execution_profile", return_value=PROFILE), \
+                patch("app_core.http.workspaces.schedule_agent_run_lifecycle"):
+            first = self.client.post(f"{base}/sessions/new/messages", {
+                "operationId": "first", "text": "before revocation", "modelConfigRef": revoked.pk,
+            }, content_type="application/json")
+        self.assertEqual(first.status_code, 202, first.content)
+        self.run = AgentRun.objects.get(pk=first.json()["agentRunId"])
+        runtime_url = self.start_runtime()
+        model_requests = []
+
+        def observe_model_requests(sender, environ, **kwargs):
+            path = environ["PATH_INFO"]
+            if path in {"/internal/model-runs", "/internal/model-runs/native-grant"}:
+                model_requests.append(path)
+
+        request_started.connect(observe_model_requests)
+        self.addCleanup(request_started.disconnect, observe_model_requests)
+        with override_settings(RUNTIME_URL=runtime_url), patch(
+            "app_core.model_adapter.fake_model_response", side_effect=self.response,
+        ):
+            self.assertEqual(runtime_client.schedule_agent_run_lifecycle(self.run), "inserted")
+            changed = self.client.patch(f"{base}/models/{revoked.pk}", {
+                "access": {"revision": 1, "chat": NOBODY, "title": EVERYONE},
+            }, content_type="application/json")
+            self.assertEqual(changed.status_code, 200, changed.content)
+            self.start_native()
+            self.wait_for(self.completed)
+            self.assertEqual(model_requests, [])
+            self.assertFalse(ModelRunLog.objects.filter(agentRunId=self.run.pk).exists())
+            self.run.refresh_from_db()
+            self.assertEqual(self.run.status, "failed")
+            self.assertIsNone(self.run.startedAt)
+            self.assertFalse(self.run.events.exists())
+            self.assertEqual(self.run.environment_release.authorization_digest, self.run.authorization.digest)
+            with connection.cursor() as cursor:
+                cursor.execute("SELECT event_type FROM runtime.runtime_events WHERE task_id=%s "
+                               "AND event_type IN ('runtime.agent_run.pre_admission_failure.v1', "
+                               "'runtime.agent_run.no_effects.v1')", [self.run.pk])
+                self.assertEqual(cursor.fetchall(), [("runtime.agent_run.pre_admission_failure.v1",)])
+                cursor.execute("SELECT cleanup_complete FROM runtime.agent_run_cleanup_receipts "
+                               "WHERE agent_run_id=%s AND authorization_digest=%s",
+                               [self.run.pk, self.run.authorization.digest])
+                self.assertEqual(cursor.fetchall(), [(True,)])
+            second = self.client.post(f"{base}/sessions/{self.run.session_id}/messages", {
+                "operationId": "second", "text": "after revocation", "modelConfigRef": self.model.pk,
+            }, content_type="application/json")
+            self.assertEqual(second.status_code, 202, second.content)
+            self.assertEqual(second.json()["sessionId"], self.run.session_id)
+            self.run = AgentRun.objects.get(pk=second.json()["agentRunId"])
+            self.assertEqual(self.run.modelConfig_id, self.model.pk)
+            self.wait_for(self.completed)
+            self.run.refresh_from_db()
+            self.assertEqual(self.run.status, "completed")
+            self.assertIn("/internal/model-runs", model_requests)
+            self.assert_lifecycle_cleanup(self.run)
+
     def test_native_completed_session_purge_erases_body_after_release(self):
         runtime_url = self.start_runtime()
         authorization = self.run.authorization.payload

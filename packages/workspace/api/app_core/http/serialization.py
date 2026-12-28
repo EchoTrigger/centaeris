@@ -78,8 +78,9 @@ def serialize_session_project(project: SessionProject) -> dict:
     }
 
 
-def serialize_admin_model(model: ModelConfig) -> dict:
+def serialize_admin_model(model: ModelConfig, access: dict) -> dict:
     return serialize_model(model) | {
+        "access": access,
         "displayName": model.displayName,
         "api": model.resolvedApi,
         "apiOverride": model.apiOverride,

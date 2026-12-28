@@ -124,7 +124,7 @@ def _shared_material_context_is_authorized(
             or authorization.payload.get("id") != authorization.pk):
         return False
     try:
-        _validate_agent_run_binding(run)
+        _validate_agent_run_binding(run, for_execution=True)
         _verify_authorization_digest_signature(
             authorization.digest, settings.AGENT_RUN_AUTHORIZATION_SIGNING_KEY,
             authorization.signature, schema=authorization.payload["schema"],
@@ -184,7 +184,7 @@ def _model_dispatch(body, binding, lease_owner):
             raise ModelProviderError("model_dispatch_authority_denied")
         run = authorization.agent_run
         try:
-            _validate_agent_run_binding(run)
+            _validate_agent_run_binding(run, for_execution=True)
         except (RuntimeError, ValueError) as error:
             raise ModelProviderError("model_dispatch_authority_denied") from error
         if not current_execution_lease(run, authorization.digest, body.get("subagentJobId"), lease_owner):

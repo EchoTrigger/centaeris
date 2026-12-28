@@ -6,6 +6,7 @@ from django.db import IntegrityError, transaction
 from django.http import JsonResponse, HttpResponse
 from ninja import Router, Status
 from ninja.responses import codes_4xx
+from app_core.model_access_admin import AccessError, access_index, group_choices
 from app_core.models import Workspace, ModelProvider, ModelConfig, McpBearerCredential
 from app_core.workspace_resources import workspace_resource_admin, resource_scope
 from app_core.plugin_catalog import load_plugin_bearer_credential_refs
@@ -27,6 +28,7 @@ from .response_schema import (
     RunIdsErrorResponse,
     WorkspacePluginEnvelope,
 )
+from .model_access_schema import AccessGroup
 from .schema import ErrorResponse, StrictSchema
 from .serialization import serialize_model_provider, serialize_admin_model
 
@@ -60,6 +62,7 @@ class ScopedAdminModelEnvelope(StrictSchema):
 
 
 class ScopedAdminModelsEnvelope(StrictSchema):
+    groups: list[AccessGroup]
     models: list[ScopedAdminModelResponse]
 
 
@@ -141,10 +144,15 @@ def models(request, workspace_id: str):
             )
             .order_by("displayName", "id")
         )
+        try:
+            access = access_index(workspace_id, items)
+        except AccessError as error:
+            return JsonResponse({"error": error.code}, status=error.status)
         return JsonResponse(
             {
+                "groups": group_choices(workspace_id),
                 "models": [
-                    serialize_admin_model(x)
+                    serialize_admin_model(x, access[x.familyId])
                     | resource_scope(x.provider.workspace_id)
                     for x in items
                 ]
@@ -320,7 +328,7 @@ def instantiate_provider(
     request,
     workspace_id: str,
     template_id: str,
-    payload: mm.ProviderSecretRequest,
+    payload: mm.InstantiateProviderRequest,
 ):
     return model_action(
         request,

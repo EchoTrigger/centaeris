@@ -8,7 +8,7 @@ from django.utils import timezone
 
 from app_core.models import (
     AgentRun, AgentRunEnvironmentRelease, HostedOperationReceipt, Issue, IssueExecution, ModelConfig,
-    RunMaterialScope, Session, Workspace, WorkspaceMembership,
+    ModelProvider, RunMaterialScope, Session, Workspace, WorkspaceMembership, WorkspaceModelAccess,
 )
 from app_core.test_hosted_operations import PROFILE
 
@@ -73,6 +73,46 @@ class IssueExecutionTests(TestCase):
         self.assertEqual(AgentRun.objects.count(), 1)
         self.assertEqual(Session.objects.count(), 1)
         self.schedule_agent_run_lifecycle.assert_called_once()
+
+    def test_denied_model_cannot_create_an_issue_session_or_disclose_a_receipt(self):
+        provider = ModelProvider.objects.create(workspace=self.workspace, displayName="Provider",
+            api="openai-responses", apiBase="https://example.invalid/v1")
+        self.model = ModelConfig.objects.create(provider=provider)
+        access = WorkspaceModelAccess.objects.filter(workspace=self.workspace, family_id=self.model.familyId)
+        access.update(chat_all_members=False)
+        response = self.post()
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(response.json(), {"error": "model_not_found"})
+        self.request_execution_profile.assert_not_called()
+        self.assertFalse(Session.objects.exists())
+        access.update(chat_all_members=True)
+        receipt = self.accept()
+        access.update(chat_all_members=False)
+        for changes in ({}, {"instructions": "different"}):
+            replay = self.post(**changes)
+            self.assertEqual(replay.status_code, 404, replay.content)
+            self.assertEqual(replay.json(), {"error": "operation_not_found"})
+        access.update(chat_all_members=True)
+        self.assertEqual(self.accept(), receipt)
+        self.assertEqual(AgentRun.objects.count(), 1)
+        self.schedule_agent_run_lifecycle.assert_called_once()
+
+    def test_revocation_during_profile_lookup_rolls_back_issue_acceptance(self):
+        provider = ModelProvider.objects.create(workspace=self.workspace, displayName="Provider",
+            api="openai-responses", apiBase="https://example.invalid/v1")
+        self.model = ModelConfig.objects.create(provider=provider)
+
+        def revoke():
+            WorkspaceModelAccess.objects.filter(family_id=self.model.familyId).update(chat_all_members=False)
+            return PROFILE
+
+        self.request_execution_profile.side_effect = revoke
+        response = self.post()
+        self.assertEqual(response.status_code, 400, response.content)
+        self.assertEqual(response.json(), {"error": "model_not_found"})
+        self.assertFalse(Session.objects.exists())
+        self.assertFalse(HostedOperationReceipt.objects.exists())
+        self.schedule_agent_run_lifecycle.assert_not_called()
 
     def test_membership_revocation_and_cross_workspace_access(self):
         self.accept()

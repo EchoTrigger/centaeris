@@ -115,7 +115,9 @@ def create_issue_execution(request, workspace_id: str, issue_id: str, payload: I
             if receipt is not None:
                 return Status(202, serialize_operation(receipt))
         try:
-            workspaces.selected_session_model(workspace_id, payload.model_config_ref, payload.thinking_mode)
+            workspaces.selected_session_model(
+                workspace_id, payload.model_config_ref, payload.thinking_mode, user_id=request.user.pk,
+            )
         except workspaces.SessionModelSettingsError as error:
             return Status(400, {"error": str(error)})
         try:
