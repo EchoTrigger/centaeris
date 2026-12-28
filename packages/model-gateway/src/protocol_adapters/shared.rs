@@ -3,6 +3,7 @@ use super::*;
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub(super) struct OpenAiTokenDetails {
     pub(super) cached_tokens: Option<i64>,
+    pub(super) cache_write_tokens: Option<i64>,
     pub(super) reasoning_tokens: Option<i64>,
 }
 
@@ -11,6 +12,7 @@ impl OpenAiTokenDetails {
         if let Some(update) = update {
             let current = current.get_or_insert_default();
             current.cached_tokens = update.cached_tokens.or(current.cached_tokens);
+            current.cache_write_tokens = update.cache_write_tokens.or(current.cache_write_tokens);
             current.reasoning_tokens = update.reasoning_tokens.or(current.reasoning_tokens);
         }
     }
@@ -80,8 +82,23 @@ impl<'de> Deserialize<'de> for ErrorCounts {
                 self,
                 mut map: A,
             ) -> Result<Self::Value, A::Error> {
+                #[derive(Deserialize)]
+                #[serde(untagged)]
+                enum Details {
+                    Counts(ErrorCounts),
+                    Other(serde::de::IgnoredAny),
+                }
                 let mut fields = serde_json::Map::new();
-                while let Some((key, value)) = map.next_entry::<String, Value>()? {
+                while let Some(key) = map.next_key::<String>()? {
+                    let value = match key.as_str() {
+                        "input_tokens_details" | "prompt_tokens_details" => {
+                            match map.next_value::<Details>()? {
+                                Details::Counts(counts) => counts.0,
+                                Details::Other(_) => Value::Null,
+                            }
+                        }
+                        _ => map.next_value::<Value>()?,
+                    };
                     if let Some(prior) = fields.get_mut(&key) {
                         *prior = Value::Null;
                     } else {
@@ -258,6 +275,7 @@ pub(super) fn openai_usage(
     total: Option<i64>,
     cached: Option<i64>,
     miss: Option<i64>,
+    write: Option<i64>,
     reasoning: Option<i64>,
 ) -> TokenUsage {
     let input_tokens = token_count(input);
@@ -269,8 +287,9 @@ pub(super) fn openai_usage(
         prompt_cache_hit_tokens,
         prompt_cache_miss_tokens: token_count(miss)
             .or_else(|| input_tokens?.checked_sub(prompt_cache_hit_tokens?)),
+        // Writes are a subset of misses, already included in the input count.
+        cache_creation_input_tokens: token_count(write),
         reasoning_tokens: token_count(reasoning),
-        ..Default::default()
     }
 }
 

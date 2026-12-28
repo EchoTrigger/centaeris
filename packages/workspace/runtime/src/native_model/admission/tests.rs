@@ -132,6 +132,7 @@ fn dispatch(id: &str, estimate: u64) -> Dispatch {
             model_config_ref: "config".into(),
         }),
         estimated_tokens: estimate,
+        admitted_at: Arc::default(),
     }
 }
 

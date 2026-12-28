@@ -299,6 +299,9 @@ impl WireUsage for OpenAiResponsesUsage {
                 .and_then(|details| details.cached_tokens)
                 .or_else(|| self.prompt_tokens_details.as_ref()?.cached_tokens),
             None,
+            self.input_tokens_details
+                .as_ref()
+                .and_then(|details| details.cache_write_tokens),
             self.output_tokens_details
                 .as_ref()
                 .and_then(|details| details.reasoning_tokens),

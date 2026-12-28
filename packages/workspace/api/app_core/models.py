@@ -2855,6 +2855,14 @@ class ModelRunLog(models.Model):
     reasoningTokens = models.BigIntegerField(null=True, blank=True)
     error = models.TextField(blank=True, default="")
     createdAt = models.DateTimeField(auto_now_add=True)
+    # Historical receipts have no verified actor or admission time.
+    workspaceId = models.CharField(max_length=64, null=True, blank=True)
+    userId = models.BigIntegerField(null=True, blank=True)
+    admittedAt = models.DateTimeField(null=True, blank=True)
+    receiptDigest = models.CharField(max_length=64, null=True, blank=True)
+
+    class Meta:
+        indexes = [models.Index(fields=["agentRunId"], name="model_log_agent_run")]
 
 
 class IdentityProviderRegistration(models.Model):

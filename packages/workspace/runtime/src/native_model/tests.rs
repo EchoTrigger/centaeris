@@ -418,6 +418,7 @@ fn fixture_attempt(log: &tokio::sync::mpsc::UnboundedSender<AttemptOutcome>) -> 
             id: "model_run_fixture".into(),
             owner,
             estimated_tokens: 0,
+            admitted_at: Arc::default(),
         },
         None,
     )
@@ -521,6 +522,21 @@ async fn completions_and_messages_report_actual_provider_usage() {
         assert_eq!(log.usage.output_tokens, Some(2));
         assert_eq!(log.usage.total_tokens, Some(total));
     }
+}
+
+#[tokio::test]
+async fn reported_cache_writes_stay_with_the_original_responses_counts() {
+    let payload = r#"{"id":"resp_1","status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]}],"usage":{"input_tokens":8,"output_tokens":2,"total_tokens":12,"input_tokens_details":{"cached_tokens":3,"cache_write_tokens":2}}}"#;
+    let (response, log) = fixture_result(
+        Protocol::OpenaiResponses,
+        FixtureReply("https://provider.invalid/v1/responses", 200, payload),
+    )
+    .await;
+    assert_eq!(log.usage, response.unwrap().generate_result.usage);
+    assert_eq!(log.usage.cache_creation_input_tokens, Some(2));
+    assert_eq!(log.usage.prompt_cache_miss_tokens, Some(5));
+    assert_eq!(log.usage.input_tokens, Some(8));
+    assert_eq!(log.usage.total_tokens, Some(12));
 }
 
 #[tokio::test]
@@ -867,10 +883,14 @@ async fn hosted_responses_fixture() {
         );
         let conflict = Err("native_model_receipt_conflict");
         assert_eq!(host.record(&retry, &different), conflict);
-        let mut zero = fact.clone();
-        zero.usage.cache_creation_input_tokens = Some(0);
-        assert_eq!(fact.usage.cache_creation_input_tokens, None);
-        assert_eq!(host.record(&retry, &zero), conflict);
+        let mut changed_usage = fact.clone();
+        changed_usage.usage.cache_creation_input_tokens =
+            match fact.usage.cache_creation_input_tokens {
+                Some(0) => None,
+                None => Some(0),
+                Some(_) => panic!("fixture expects omitted or explicit zero cache creation"),
+            };
+        assert_eq!(host.record(&retry, &changed_usage), conflict);
         let mut failed = fact.clone();
         failed.status = "error";
         assert_eq!(host.record(&retry, &failed), conflict);

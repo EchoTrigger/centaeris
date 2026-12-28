@@ -487,6 +487,9 @@ impl WireUsage for OpenAiCompatibleUsage {
             self.prompt_cache_hit_tokens
                 .or_else(|| self.prompt_tokens_details.as_ref()?.cached_tokens),
             self.prompt_cache_miss_tokens,
+            self.prompt_tokens_details
+                .as_ref()
+                .and_then(|details| details.cache_write_tokens),
             self.completion_tokens_details
                 .as_ref()
                 .and_then(|details| details.reasoning_tokens),

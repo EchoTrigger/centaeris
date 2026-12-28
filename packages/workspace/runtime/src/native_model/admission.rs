@@ -10,7 +10,8 @@ use ring::rand::{SecureRandom, SystemRandom};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{hash_map::Entry as MapEntry, HashMap},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
+    time::SystemTime,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -27,6 +28,7 @@ pub(crate) struct Dispatch {
     pub(super) id: String,
     pub(super) owner: Arc<Owner>,
     pub(super) estimated_tokens: u64,
+    pub(super) admitted_at: Arc<OnceLock<SystemTime>>,
 }
 
 impl Dispatch {
@@ -64,6 +66,7 @@ impl Dispatch {
                 ordinal,
             ),
             owner,
+            admitted_at: Arc::default(),
             estimated_tokens: u64::from(request.context_token_estimate)
                 + u64::from(request.prepared_prompt.max_output_tokens),
         })
@@ -134,10 +137,14 @@ impl AttemptHost for Authority {
         Box::pin(async move {
             let authority = self.clone();
             let child = child.cloned();
-            tokio::task::spawn_blocking(move || authority.verify(child.as_ref()))
+            let admitted_at = tokio::task::spawn_blocking(move || authority.verify(child.as_ref()))
                 .await
                 .map_err(|_| "native_model_authority_unavailable")??;
-            self.admitted.insert(dispatch, fingerprint)
+            self.admitted.insert(dispatch, fingerprint)?;
+            dispatch
+                .admitted_at
+                .set(admitted_at)
+                .map_err(|_| "native_model_dispatch_duplicate".into())
         })
     }
 

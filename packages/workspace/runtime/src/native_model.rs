@@ -27,14 +27,19 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc, LazyLock, Mutex, OnceLock,
 };
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 use tokio::time::Instant;
 
 static AUTHORITY_SQL: LazyLock<String> = LazyLock::new(|| {
-    include_str!("../../api/app_core/native_model_authority.sql").replace(
-        "/* model_execution_authority */",
-        include_str!("../../api/app_core/model_execution_authority.sql"),
-    )
+    include_str!("../../api/app_core/native_model_authority.sql")
+        .replace(
+            "/* model_execution_authority */",
+            include_str!("../../api/app_core/model_execution_authority.sql"),
+        )
+        .replace(
+            "/* dispatch_columns */",
+            ", statement_timestamp() AS admitted_at",
+        )
 });
 const GRANT_REQUEST_SCHEMA: &str = "runtime.native_model_grant.request.v1";
 const GRANT_SCHEMA: &str = "workspace.native_model_grant.v1";
@@ -406,7 +411,7 @@ struct Authority {
 }
 
 impl Authority {
-    fn verify(&self, child: Option<&SubagentDispatch>) -> Result<(), String> {
+    fn verify(&self, child: Option<&SubagentDispatch>) -> Result<SystemTime, String> {
         self.store
             .with_execution_control_client(|client| {
                 let row = client
@@ -432,7 +437,7 @@ impl Authority {
                 if format!("sha256:{:x}", Sha256::digest(stamp.as_bytes())) != self.digest {
                     return Err("native_model_authority_denied".into());
                 }
-                Ok(())
+                Ok(row.get("admitted_at"))
             })
             .map_err(|reason| match reason.as_str() {
                 "native_model_authority_denied" => reason,
@@ -448,19 +453,29 @@ impl Authority {
         let cache_miss = log_token_count(log.usage.prompt_cache_miss_tokens)?;
         let cache_creation = log_token_count(log.usage.cache_creation_input_tokens)?;
         let reasoning = log_token_count(log.usage.reasoning_tokens)?;
+        let admitted_at = dispatch.admitted_at.get().ok_or(LOG_REJECTED)?;
+        // A session purge may erase the diagnostic. Compare its digest on replay.
+        let digest = format!(
+            "{:x}",
+            Sha256::digest(format!("{}\0{}", log.status, log.error))
+        );
         let matches = self.store.with_client(|client| {
             let values: &[&(dyn postgres::types::ToSql + Sync)] = &[
                 &dispatch.owner.agent_run_id, &dispatch.owner.model_config_ref, &log.status,
                 &input, &output, &total, &cache_hit, &cache_miss,
-                &cache_creation, &reasoning, &log.error, &dispatch.id,
+                &cache_creation, &reasoning, &digest, &dispatch.id,
+                &dispatch.owner.workspace_id, &dispatch.owner.user_id,
             ];
             let inserted = client.execute(
                 r#"INSERT INTO app_core_modelrunlog
                     (id,"agentRunId","modelConfig_id",status,"promptTokens","completionTokens",
                     "totalTokens","promptCacheHitTokens","promptCacheMissTokens",
-                    "cacheCreationInputTokens","reasoningTokens",error,"createdAt")
-                    VALUES ($12,$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,clock_timestamp()) ON CONFLICT (id) DO NOTHING"#,
-                values,
+                    "cacheCreationInputTokens","reasoningTokens","receiptDigest","workspaceId","userId",
+                    error,"admittedAt","createdAt")
+                    VALUES ($12,$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$13,$14::text::bigint,
+                            $15,$16,clock_timestamp())
+                    ON CONFLICT (id) DO NOTHING"#,
+                &[values, &[&log.error, admitted_at]].concat(),
             ).map_err(receipt_write_error)?;
             if inserted == 1 {
                 return Ok(true);
@@ -469,8 +484,8 @@ impl Authority {
             client.query_one(
                 r#"SELECT ROW("agentRunId","modelConfig_id",status,"promptTokens","completionTokens",
                               "totalTokens","promptCacheHitTokens","promptCacheMissTokens",
-                              "cacheCreationInputTokens","reasoningTokens",error)
-                          IS NOT DISTINCT FROM ROW($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
+                              "cacheCreationInputTokens","reasoningTokens","receiptDigest","workspaceId","userId")
+                          IS NOT DISTINCT FROM ROW($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$13,$14::text::bigint)
                    FROM app_core_modelrunlog WHERE id=$12"#,
                 values,
             ).map(|row| row.get::<_, bool>(0))

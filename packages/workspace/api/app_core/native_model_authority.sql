@@ -27,6 +27,7 @@ SELECT jsonb_build_object(
     SELECT binding.child_session_id FROM runtime.subagent_job_bindings binding
     WHERE binding.job_id = requested.child_job_id AND binding.parent_agent_run_id = run.id
 ) AS child_session_id
+/* dispatch_columns */
 FROM requested
 JOIN public.app_core_agentrun AS run ON run.id = requested.run_id
 JOIN public.app_core_agentrunauthorization AS grant_row

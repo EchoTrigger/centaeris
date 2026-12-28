@@ -35,7 +35,12 @@ without a durable ID get a local nonce. After validating the final request,
 the host checks current authority and admits its body digest once per grant.
 It rejects a second submission, including reuse with different bytes.
 
-The attempt ID keys the ModelRunLog row. Repeating the same receipt succeeds.
+The attempt ID keys the ModelRunLog row. Runtime records the initiating user,
+workspace and database time of the final authorization check. Older receipts
+keep those fields empty. Cache creation and reasoning counts are a breakdown
+of the provider's usage and never increase its reported total.
+
+Repeating the same receipt succeeds.
 A different run, model configuration, status, error or token count for that ID
 raises a receipt conflict and leaves the original row intact. A missing count
 differs from an explicit zero. The host retries a storage outage once, sending

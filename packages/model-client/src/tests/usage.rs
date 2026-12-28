@@ -46,27 +46,33 @@ async fn generate(
 
 #[tokio::test]
 async fn openai_preserves_independent_counts_and_details_on_success_and_truncation() {
-    for (output, total) in [
-        (Some(2), Some(12)),
-        (Some(0), Some(12)),
-        (None, Some(12)),
-        (Some(2), None),
+    for (output, total, written) in [
+        (Some(2), Some(12), None),
+        (Some(0), Some(12), None),
+        (None, Some(12), None),
+        (Some(2), None, None),
+        (Some(2), Some(12), Some(0)),
+        (Some(2), Some(12), Some(2)),
     ] {
+        let mut details = json!({"cached_tokens":3});
+        if let Some(count) = written {
+            details["cache_write_tokens"] = json!(count);
+        }
         let expected = ProviderTokenUsageV1 {
             input_tokens: Some(8),
             output_tokens: output,
             total_tokens: total,
             prompt_cache_hit_tokens: Some(3),
             prompt_cache_miss_tokens: Some(5),
+            cache_creation_input_tokens: written,
             reasoning_tokens: output.map(|n| n.min(1)),
-            ..Default::default()
         };
         for capped in [false, true] {
             let finish = if capped { "length" } else { "stop" };
             let status = if capped { "incomplete" } else { "completed" };
             let chat_usage = json!({
                 "prompt_tokens":8, "completion_tokens":output, "total_tokens":total,
-                "prompt_tokens_details":{"cached_tokens":3},
+                "prompt_tokens_details":details,
                 "completion_tokens_details":{"reasoning_tokens":expected.reasoning_tokens}
             });
             let responses = json!({
@@ -74,7 +80,7 @@ async fn openai_preserves_independent_counts_and_details_on_success_and_truncati
                 "incomplete_details":capped.then(||json!({"reason":"max_output_tokens"})),
                 "usage":{
                     "input_tokens":8, "output_tokens":output, "total_tokens":total,
-                    "input_tokens_details":{"cached_tokens":3},
+                    "input_tokens_details":details,
                     "output_tokens_details":{"reasoning_tokens":expected.reasoning_tokens}
                 }
             });
@@ -112,6 +118,42 @@ async fn openai_preserves_independent_counts_and_details_on_success_and_truncati
                     );
                 }
             }
+        }
+    }
+}
+
+#[tokio::test]
+async fn openai_writes_require_the_native_input_detail_and_block_rate_limit_replay() {
+    for (api, input, other) in [
+        (
+            WireApi::OpenAiChatCompletions,
+            "prompt_tokens_details",
+            "input_tokens_details",
+        ),
+        (
+            WireApi::OpenAiResponses,
+            "input_tokens_details",
+            "prompt_tokens_details",
+        ),
+    ] {
+        for (reported, expected) in [
+            (json!(2), Some(2)),
+            (json!(0), Some(0)),
+            (json!(-1), None),
+            (json!("bad"), None),
+            (Value::Null, None),
+        ] {
+            let body = json!({"error":{"code":"rate_limit_exceeded","usage":{
+                (input):{"cached_tokens":3,"cache_write_tokens":reported},
+                (other):{"cache_write_tokens":50},
+                "cache_creation_input_tokens":60
+            }}});
+            let err = generate(&api, Ok(http(429, body)), None).await.unwrap_err();
+            assert!(!err.can_retry_generation());
+            assert_eq!(err.provider_attempts, 1);
+            let usage = err.usage.unwrap();
+            assert_eq!(usage.cache_creation_input_tokens, expected);
+            assert_eq!(usage.prompt_cache_hit_tokens, Some(3));
         }
     }
 }
@@ -209,7 +251,7 @@ async fn http_rejection_and_disconnected_stream_keep_partial_usage() {
 async fn failed_responses_stream_keeps_sparse_usage_and_a_conflicting_total() {
     let frames = vec![
         json!({"type":"response.in_progress","response":{"id":"r","usage":{
-            "input_tokens":8,"input_tokens_details":{"cached_tokens":3}
+            "input_tokens":8,"input_tokens_details":{"cached_tokens":3,"cache_write_tokens":2}
         }}}),
         json!({"type":"response.failed","response":{"id":"r","error":{"code":"server_error"},"usage":{
             "input_tokens_details":{},"output_tokens":2,"total_tokens":6
@@ -233,6 +275,7 @@ async fn failed_responses_stream_keeps_sparse_usage_and_a_conflicting_total() {
             total_tokens: Some(6),
             prompt_cache_hit_tokens: Some(3),
             prompt_cache_miss_tokens: Some(5),
+            cache_creation_input_tokens: Some(2),
             ..Default::default()
         }
     );
@@ -242,7 +285,8 @@ async fn failed_responses_stream_keeps_sparse_usage_and_a_conflicting_total() {
 async fn chat_receipt_after_finish_replaces_a_complete_provisional_count() {
     let frames = vec![
         json!({"choices":[{"delta":{"content":"ok"}}],"usage":{
-            "prompt_tokens":8,"completion_tokens":1,"total_tokens":9
+            "prompt_tokens":8,"completion_tokens":1,"total_tokens":9,
+            "prompt_tokens_details":{"cache_write_tokens":2}
         }}),
         json!({"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{}}),
         json!({"choices":[],"usage":{"prompt_tokens":8,"completion_tokens":2,"total_tokens":12}}),
@@ -307,7 +351,9 @@ async fn responses_final_usage_does_not_inherit_a_provisional_output_count() {
     for source_id in ["a", "b"] {
         let frames = vec![
             json!({"type":"response.created","response":{"id":"a"}}),
-            json!({"type":"response.in_progress","response":{"id":source_id,"usage":{"output_tokens":999}}}),
+            json!({"type":"response.in_progress","response":{"id":source_id,"usage":{
+                "output_tokens":999,"input_tokens_details":{"cache_write_tokens":2}
+            }}}),
             json!({"type":"response.completed","response":{"id":"a","status":"completed","output_text":"ok",
                 "usage":{"input_tokens":8,"total_tokens":12}}}),
         ];
@@ -444,6 +490,24 @@ async fn repeated_counter_does_not_supply_a_fabricated_total() {
 }
 
 #[tokio::test]
+async fn conflicting_cache_writes_do_not_overwrite_independent_reads() {
+    for (api, details) in [
+        (WireApi::OpenAiResponses, "input_tokens_details"),
+        (WireApi::OpenAiChatCompletions, "prompt_tokens_details"),
+    ] {
+        let mut reply = http(429, Value::Null);
+        reply.body_json = format!(
+            r#"{{"usage":{{"{details}":{{"cached_tokens":3,"cache_write_tokens":0,"cache_write_tokens":5}}}}}}"#
+        );
+        let err = generate(&api, Ok(reply), None).await.unwrap_err();
+        assert!(!err.can_retry_generation());
+        let usage = err.usage.unwrap();
+        assert_eq!(usage.prompt_cache_hit_tokens, Some(3));
+        assert_eq!(usage.cache_creation_input_tokens, None);
+    }
+}
+
+#[tokio::test]
 async fn ambiguous_usage_cache_is_not_an_omitted_cache() {
     for cache in [
         r#""cache_read_input_tokens":3,"cache_read_input_tokens":5"#,
@@ -462,8 +526,10 @@ async fn ambiguous_usage_cache_is_not_an_omitted_cache() {
 
 #[tokio::test]
 async fn ambiguous_usage_in_one_error_has_no_update_order() {
-    let body = json!({"error":{"usage":{"input_tokens":8,"output_tokens":2,"input_tokens_details":{"cached_tokens":1}}},
-        "usage":{"output_tokens":4,"total_tokens":12,"input_tokens_details":{"cached_tokens":3}}});
+    let body = json!({"error":{"usage":{"input_tokens":8,"output_tokens":2,
+        "input_tokens_details":{"cached_tokens":1,"cache_write_tokens":2}}},
+        "usage":{"output_tokens":4,"total_tokens":12,
+        "input_tokens_details":{"cached_tokens":3,"cache_write_tokens":4}}});
     let err = generate(&WireApi::OpenAiResponses, Ok(http(429, body)), None)
         .await
         .unwrap_err();
@@ -473,4 +539,5 @@ async fn ambiguous_usage_in_one_error_has_no_update_order() {
         (Some(8), None, Some(12))
     );
     assert_eq!(u.prompt_cache_hit_tokens, None);
+    assert_eq!(u.cache_creation_input_tokens, None);
 }
