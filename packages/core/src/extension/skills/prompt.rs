@@ -1,4 +1,5 @@
 use super::catalog::SkillIndex;
+use crate::model::prompt::xml_escape;
 
 pub fn render_available_skills(
     index: &SkillIndex,
@@ -41,21 +42,6 @@ pub fn render_available_skills(
         ));
     }
     Ok(Some(output))
-}
-
-fn xml_escape(value: &str) -> String {
-    let mut escaped = String::with_capacity(value.len());
-    for character in value.chars() {
-        match character {
-            '&' => escaped.push_str("&amp;"),
-            '<' => escaped.push_str("&lt;"),
-            '>' => escaped.push_str("&gt;"),
-            '"' => escaped.push_str("&quot;"),
-            '\'' => escaped.push_str("&apos;"),
-            _ => escaped.push(character),
-        }
-    }
-    escaped
 }
 
 #[cfg(test)]
