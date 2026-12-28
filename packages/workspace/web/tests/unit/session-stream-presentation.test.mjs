@@ -1,3 +1,4 @@
+import { chatPreferencesFixture } from "../fixtures/chatPreferences.mjs";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
@@ -39,8 +40,10 @@ async function setup(context, tailPage = page("Retained authoritative answer"), 
   globalThis.document = { hidden: false, addEventListener() {}, removeEventListener() {} };
   const attempt = deferred();
   const session = { id: "session", workspaceId: "workspace", projectId: null, title: "Synthetic Session", origin: "user", status: "active", deletedAt: null, isPinned: false, isUnread: false, hasActiveAgentRun: true, updatedAt: "2026-10-05T00:00:00Z",  currentEnvironmentId: null, executionMode: "perRun", latestAttentionSequence: "0", readThroughSequence: "0", attentionRevision: "0", isManuallyUnread: false };
+  const preferences = chatPreferencesFixture();
   const env = environment({ location: { search: "", state: null },
-    request: async path => path === "/api/workspaces/workspace/sessions" && bootstrap ? bootstrap.promise
+    request: async (path, options) => path.endsWith("/chat-preferences") ? {json:async()=>preferences(options)}
+      : path === "/api/workspaces/workspace/sessions" && bootstrap ? bootstrap.promise
       : path === "/api/sessions/session" && metadata ? metadata.promise : ({ json: async () => path === "/api/models?workspaceId=workspace" ? { models: idle ? [{ id: "model", providerId: "provider", modelName: "synthetic", displayName: "Synthetic", thinkingModes: [] }] : [] }
       : path.includes("session-projects") ? { projects: [] }
       : path.endsWith("/assets") ? { assets: [] }

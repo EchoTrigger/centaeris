@@ -15,7 +15,7 @@ from .models import AgentRun, AgentRunApiCredential, AgentRunApiOperation, Sessi
 from .agent_run_api_conversations import message_session
 from .agent_run_api_credentials import authority_is_current, source_object_allowed
 from .runtime_client import request_execution_profile, schedule_agent_run_lifecycle
-from .session_model_settings import selected_session_model
+from .session_model_settings import session_selection
 from .workspace_access import shared_submission_membership_for
 
 
@@ -78,9 +78,11 @@ def accept_run(credential, operation_id, payload, *, message=False):
         replay = _replay(current, operation_id, digest)
         if replay is not None:
             return replay, None
-        model, thinking_mode = selected_session_model(
+        model, thinking_mode, locked_sources = session_selection(
             current.workspace_id, current.modelConfig_id, None, user_id=current.user_id,
         )
+        if locked_sources:
+            raise HostedOperationError(403, "shared_source_scope_forbidden")
         sources = list(SourceObject.objects.select_related("source").filter(id__in=refs))
         if len(sources) != len(refs) or any(not source_object_allowed(current, item) for item in sources):
             raise HostedOperationError(404, "source_object_not_found")

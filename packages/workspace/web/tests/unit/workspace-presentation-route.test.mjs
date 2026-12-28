@@ -1,3 +1,4 @@
+import { chatPreferencesFixture } from "../fixtures/chatPreferences.mjs";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
@@ -24,9 +25,11 @@ async function setup(t, draft=false, navigationRead=null, controls={}) {
   const stored=new Map();globalThis.sessionStorage={getItem:key=>stored.get(key)??null,setItem:(key,value)=>stored.set(key,value),removeItem:key=>stored.delete(key)};
   globalThis.window={location:{pathname:draft?"/w/workspace/app":"/w/workspace/sessions/session"},requestAnimationFrame(){},addEventListener(){},removeEventListener(){}};
   globalThis.document={hidden:false,addEventListener(){},removeEventListener(){}};
+  const preferences = chatPreferencesFixture();
   const calls=[]; let options; let serverRun=null;
   const env=environment({tail:page,activeRun:controls.activeRun || (async()=>({agentRun:serverRun,pendingSupplements:[]})),request:async(path,request)=>{
     calls.push([path,request]);
+    if(path.endsWith("/chat-preferences")) return {json:async()=>preferences(request)};
     const override = await controls.request?.(path,request);
     if (override !== undefined) return override;
     if(path==="/api/models?workspaceId=workspace") return {json:async()=>({models:controls.models ?? [{id:"model",providerId:"provider",modelName:"model",thinkingModes:[]}]})};

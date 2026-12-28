@@ -1,3 +1,4 @@
+import { chatPreferencesFixture } from "../fixtures/chatPreferences.mjs";
 import { createRoot } from "react-dom/client";
 import { createMemoryRouter, RouterProvider } from "react-router";
 import { FrontendProvider } from "@centaeris/ui/provider";
@@ -24,6 +25,7 @@ const failures: string[] = [];
 window.addEventListener("error", event => failures.push(event.message));
 window.addEventListener("unhandledrejection", event => failures.push(String(event.reason)));
 const notification = { id: "notification-evidence", workspaceId: workspace.id, issueId: issue.id, issueTitle: issue.title, kind: "assigned", event: { id: "assignment-evidence", issueId: issue.id, actor: { id: "other", name: "Alex" }, type: "updated", changes: { assigneeId: { before: null, after: user.id } }, createdAt: issue.createdAt }, readAt: null, archivedAt: null, createdAt: issue.createdAt, ...JSON.parse(localStorage.getItem("fixtureNotificationReceipt") || "{}") };
+const preferences = chatPreferencesFixture();
 window.fetch = async (input, options) => {
   const url = new URL(String(input), location.href);
   if (url.pathname === "/api/csrf") return Response.json({ csrfToken: "fixture" });
@@ -47,6 +49,7 @@ window.fetch = async (input, options) => {
   if (url.pathname.endsWith("/issues/issue-evidence/events")) return Response.json({ events: [{ id: "event-evidence", issueId: issue.id, actor: { id: user.id, name: "Alex" }, type: "created", changes: { title: { before: null, after: issue.title } }, createdAt: issue.createdAt }], total: 1 });
   if (url.pathname.endsWith("/issues/issue-evidence")) return Response.json({ issue });
   if (url.pathname.endsWith("/issues")) return Response.json({ issues: [issue], total: 1 });
+  if (url.pathname.endsWith("/chat-preferences")) return Response.json(preferences(options));
   if (url.pathname === "/api/models") return Response.json({ models: [] });
   if (url.pathname.endsWith("/session-projects")) return Response.json({ projects: [] });
   if (url.pathname.endsWith("/sessions")) return Response.json({ sessions: [] });
