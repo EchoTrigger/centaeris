@@ -2,6 +2,8 @@
 
 import argparse
 from collections import Counter
+import hashlib
+import json
 import os
 from pathlib import Path
 import sys
@@ -10,12 +12,28 @@ import unittest
 import uuid
 
 
-def test_ids(suite):
+def test_cases(suite):
     for test in suite:
         if isinstance(test, unittest.TestSuite):
-            yield from test_ids(test)
+            yield from test_cases(test)
         else:
-            yield test.id()
+            yield test
+
+
+def partition_api_suite(suite, part):
+    selected = unittest.TestSuite()
+    plan = {}
+    for case in test_cases(suite):
+        name = case.id()
+        if name in plan:
+            raise ValueError(f"Duplicate test identity discovered: {name}")
+        # Keep a class and its fixtures together, including in mixed modules.
+        owner = name.rpartition(".")[0].lower()
+        plan[name] = "migrations" if "migration" in owner else "regular"
+        if plan[name] == part:
+            selected.addTest(case)
+    digest = hashlib.sha256(json.dumps(plan, sort_keys=True).encode()).hexdigest()
+    return selected, digest
 
 
 class AuditedResult(unittest.TextTestResult):
@@ -37,7 +55,7 @@ class AuditedRunner(unittest.TextTestRunner):
     resultclass = AuditedResult
 
     def run(self, test):
-        expected = Counter(test_ids(test))
+        expected = Counter(case.id() for case in test_cases(test))
         result = super().run(test)
         if not expected:
             result.audit_errors.append("No tests discovered")
@@ -61,7 +79,10 @@ class AuditedRunner(unittest.TextTestRunner):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("package", choices=("api", "document_processor", "gate"))
+    parser.add_argument("--api-part", choices=("regular", "migrations"))
     args = parser.parse_args()
+    if args.api_part and args.package != "api":
+        parser.error("--api-part requires api")
     root = Path(__file__).resolve().parents[2]
     directory = {
         "api": root / "packages/workspace/api",
@@ -95,7 +116,18 @@ def main():
         class ApiRunner(DiscoverRunner):
             test_runner = AuditedRunner
 
+            def build_suite(self, *labels, **kwargs):
+                suite = super().build_suite(*labels, **kwargs)
+                if not args.api_part:
+                    return suite
+                selected, self.plan = partition_api_suite(suite, args.api_part)
+                self.log(f"Selected {selected.countTestCases()} tests for {args.api_part}.")
+                return selected
+
             def suite_result(self, suite, result, **kwargs):
+                if result.wasSuccessful() and args.api_part and "GITHUB_OUTPUT" in os.environ:
+                    with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+                        print(f"{args.api_part}={self.plan}", file=output)
                 return int(not result.wasSuccessful())
 
         return ApiRunner(verbosity=2, interactive=False).run_tests([str(directory)])

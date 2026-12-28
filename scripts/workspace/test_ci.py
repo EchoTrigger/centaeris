@@ -105,6 +105,19 @@ class PortableCITests(unittest.TestCase):
         self.assertEqual(backend, selected["All"] - selected["Rust"] - selected["Web"])
         self.assertEqual(sum(len(selected[stage]) for stage in ci.BACKEND_STAGES), len(backend))
 
+    def test_api_matrix_splits_django_and_runs_the_mcp_gate_once(self):
+        for part in (None, "regular", "migrations"):
+            with self.subTest(part=part), patch.object(ci, "run") as run:
+                ci.main(stage="ApiPostgres", api_part=part)
+                calls = [call.args[1] for call in run.call_args_list]
+                django = [cmd[cmd.index("scripts/workspace/python_test_gate.py") + 1:]
+                          for cmd in calls if "scripts/workspace/python_test_gate.py" in cmd]
+                self.assertEqual(django, [["api", "--api-part", part]] if part else [["api"]])
+                self.assertEqual(sum("scripts/workspace/platform-mcp-client-gate.py" in cmd for cmd in calls),
+                                 int(part != "migrations"))
+        with self.assertRaises(ValueError):
+            ci.main(stage="All", api_part="regular")
+
     def test_web_checks_shared_types_and_component_interactions(self):
         config = {"services": {"document-processor": {}, "workspace-general": {},
             "runtime": {"depends_on": {"workspace-general": {"condition": "service_completed_successfully"}}},

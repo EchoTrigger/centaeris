@@ -3,12 +3,34 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from python_test_gate import AuditedRunner
+from python_test_gate import AuditedRunner, partition_api_suite
 
 
 class PythonGateTests(unittest.TestCase):
     def run_gate(self, suite):
         return AuditedRunner(stream=io.StringIO()).run(suite)
+
+    def test_api_parts_cover_discovery_once_and_agree_on_the_plan(self):
+        class NewTests(unittest.TestCase):
+            def test_new(self):
+                pass
+
+        class MigrationTests(NewTests):
+            pass
+
+        class LegacyTests(NewTests):
+            __module__ = "app_core.test_legacy_migration"
+
+        cases = [cls("test_new") for cls in (NewTests, MigrationTests, LegacyTests)]
+        regular, plan = partition_api_suite(unittest.TestSuite(cases), "regular")
+        migrations, other = partition_api_suite(unittest.TestSuite(reversed(cases)), "migrations")
+        self.assertEqual(plan, other)
+        self.assertEqual(list(regular), cases[:1])
+        self.assertCountEqual(migrations, cases[1:])
+        self.assertNotEqual(plan, partition_api_suite(unittest.TestSuite(cases[:2]), "regular")[1])
+        with self.assertRaisesRegex(ValueError, "Duplicate"):
+            partition_api_suite(unittest.TestSuite([*cases, cases[1]]), "regular")
+        self.assertFalse(self.run_gate(partition_api_suite(unittest.TestSuite(cases[:1]), "migrations")[0]).wasSuccessful())
 
     def test_empty_suite_fails(self):
         self.assertFalse(self.run_gate(unittest.TestSuite()).wasSuccessful())
