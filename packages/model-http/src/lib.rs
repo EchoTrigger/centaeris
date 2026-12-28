@@ -84,6 +84,7 @@ impl JsonHttpTransport for ReqwestJsonHttpTransport {
 pub fn build_model_http_client() -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
         .user_agent(concat!("centaeris/", env!("CARGO_PKG_VERSION")))
         .build()
         .map_err(|error| format!("build reqwest client failed: {error}"))
@@ -582,8 +583,6 @@ mod tests {
                         .unwrap_or_default(),
                     timeout_ms: 5000,
                     sse_idle_timeout_ms: 5000,
-                    max_retries: 0,
-                    retry_backoff_ms: 0,
                     body_json: "{}".into(),
                 };
                 let client = ReqwestJsonHttpTransport::for_session(
@@ -698,8 +697,6 @@ mod tests {
                     headers: HashMap::new(),
                     timeout_ms: 5000,
                     sse_idle_timeout_ms: 5000,
-                    max_retries: 0,
-                    retry_backoff_ms: 0,
                     body_json: "{}".into(),
                 };
                 transport.execute_json(&request).await
@@ -905,8 +902,6 @@ mod tests {
             headers: HashMap::from([("content-type".to_string(), "application/json".to_string())]),
             timeout_ms: 5000,
             sse_idle_timeout_ms: 5000,
-            max_retries: 0,
-            retry_backoff_ms: 0,
             body_json: "{}".into(),
         };
         let mut events = Vec::new();

@@ -129,8 +129,6 @@ async fn send(
         headers,
         timeout_ms: 5000,
         sse_idle_timeout_ms: 5000,
-        max_retries: 0,
-        retry_backoff_ms: 0,
         body_json: "{}".into(),
     };
     if streaming {
@@ -543,8 +541,6 @@ async fn cancelled_or_failed_request_does_not_poison_shared_client() {
         headers: HashMap::new(),
         timeout_ms: 5000,
         sse_idle_timeout_ms: 5000,
-        max_retries: 0,
-        retry_backoff_ms: 0,
         body_json: "{}".into(),
     };
     assert!(transport.execute_json(&request).await.is_err());

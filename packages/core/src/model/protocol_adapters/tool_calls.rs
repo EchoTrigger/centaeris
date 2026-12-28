@@ -32,6 +32,7 @@ pub(super) fn truncated_tool_call(
 
 pub(super) fn invalid_provider_tool_call_identity(wire_api: &str) -> ModelClientError {
     ModelClientError {
+        delivery: ModelDelivery::Unknown,
         request_timings: None,
         retry_after: None,
         kind: ModelClientErrorKind::InvalidResponse,
@@ -63,16 +64,23 @@ pub fn validate_provider_tool_call_arguments(
     wire_api: &str,
     tool_calls: &[ToolCallEnvelope],
 ) -> Result<(), ModelClientError> {
+    let mut call_ids = std::collections::HashSet::new();
     for call in tool_calls {
-        if let Err(error) = serde_json::from_str::<Value>(call.args_json.as_str()) {
+        if !call_ids.insert(&call.id) {
+            return Err(invalid_provider_tool_call_identity(wire_api));
+        }
+        if let Err(error) =
+            serde_json::from_str::<serde_json::Map<String, Value>>(call.args_json.as_str())
+        {
             let mut digest = Sha256::new();
             digest.update(call.args_json.as_bytes());
             return Err(ModelClientError {
+                delivery: ModelDelivery::Unknown,
                 request_timings: None,
                 retry_after: None,
                 kind: ModelClientErrorKind::InvalidResponse,
                 message: format!(
-                    "{wire_api} response contained malformed tool arguments: callId={} toolName={} argsBytes={} argsSha256=sha256:{:x} errorLine={} errorColumn={} error={error}",
+                    "{wire_api} response contained malformed tool arguments: callId={} toolName={} argsBytes={} argsSha256=sha256:{:x} errorLine={} errorColumn={}",
                     call.id,
                     call.name,
                     call.args_json.len(),
@@ -92,40 +100,29 @@ pub fn validate_provider_tool_call_arguments(
     Ok(())
 }
 
-pub(super) fn normalize_tool_arguments_json(raw: String) -> String {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        "{}".to_string()
-    } else {
-        trimmed.to_string()
-    }
-}
-
 pub(super) fn normalize_tool_arguments_value(value: &Value) -> String {
     match value {
-        Value::String(raw) => normalize_tool_arguments_json(raw.clone()),
-        Value::Null => "{}".to_string(),
-        _ => serde_json::to_string(value).unwrap_or_else(|_| "{}".to_string()),
+        Value::String(raw) => raw.trim().to_string(),
+        _ => value.to_string(),
     }
 }
 
-pub(super) fn normalize_stream_tool_arguments(
-    accumulated: String,
-    item_arguments: Option<&Value>,
-) -> String {
-    let trimmed = accumulated.trim();
-    if !trimmed.is_empty() && serde_json::from_str::<Value>(trimmed).is_ok() {
-        return trimmed.to_string();
+pub(super) fn emit_stream_completion(
+    sink: &mut (dyn FnMut(ModelClientStreamEvent) + Send),
+    response: &ModelClientResponse,
+    mut item_ids: HashMap<String, String>,
+    finish_reason: Option<String>,
+) {
+    for call in &response.generate_result.tool_calls {
+        sink(ModelClientStreamEvent::ToolCallReady {
+            call_id: call.id.clone(),
+            provider_item_id: item_ids.remove(&call.id),
+            name: call.name.clone(),
+            args_preview: preview_tool_arguments_json(&call.args_json),
+            args_json: call.args_json.clone(),
+        });
     }
-    item_arguments
-        .map(normalize_tool_arguments_value)
-        .unwrap_or_else(|| {
-            if trimmed.is_empty() {
-                "{}".to_string()
-            } else {
-                trimmed.to_string()
-            }
-        })
+    sink(ModelClientStreamEvent::Done { finish_reason });
 }
 
 pub(super) fn preview_tool_arguments(raw: &str) -> String {

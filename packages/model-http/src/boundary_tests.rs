@@ -10,8 +10,6 @@ fn request(url: String) -> JsonHttpRequest {
         headers: HashMap::from([("x-api-key".into(), "fake-secret".into())]),
         timeout_ms: 5000,
         sse_idle_timeout_ms: 5000,
-        max_retries: 0,
-        retry_backoff_ms: 0,
         body_json: "private-test-body".into(),
     }
 }
@@ -62,6 +60,37 @@ async fn read_model_request(socket: &mut tokio::net::TcpStream) -> bool {
         wire.extend_from_slice(&chunk[..count]);
     }
     true
+}
+
+#[tokio::test]
+async fn a_received_post_is_not_resent_when_the_response_is_lost() {
+    for stream in [false, true] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            assert!(read_model_request(&mut socket).await);
+            drop(socket);
+            assert!(
+                tokio::time::timeout(Duration::from_millis(250), listener.accept())
+                    .await
+                    .is_err()
+            );
+        });
+        let transport =
+            ReqwestJsonHttpTransport::for_session("lost-response", "test", build_model_http_client)
+                .unwrap();
+        let req = request(format!("http://{address}/v1/chat/completions"));
+        let result = if stream {
+            transport
+                .execute_sse(&req, &mut |_| ControlFlow::Continue(()))
+                .await
+        } else {
+            transport.execute_json(&req).await
+        };
+        assert!(result.is_err());
+        server.await.unwrap();
+    }
 }
 
 #[tokio::test]

@@ -30,21 +30,20 @@ fn native_message_only_uses_structured_error_and_masks_the_grant() {
 }
 
 #[test]
-fn response_loss_uses_the_outer_retry_loop_but_authority_denial_does_not() {
-    for message in [
-        "model_provider_outcome_unknown",
-        "SSE stream ended before a terminal response event",
+fn response_loss_and_authority_denial_are_not_retried() {
+    for kind in [
+        ModelClientErrorKind::Network,
+        ModelClientErrorKind::ProviderResponseInterrupted,
     ] {
-        let mut error = ModelClientError::new(
-            ModelClientErrorKind::ProviderResponseInterrupted,
-            message,
-            true,
-        );
+        let mut error = ModelClientError::new(kind, "private diagnostic", true);
         assert_eq!(
             classify_attempt_failure(&mut error, None, None),
             "model_provider_outcome_unknown"
         );
-        assert!(error.retryable);
+        assert!(!error.retryable);
+        assert_eq!(error.delivery, ModelDelivery::Unknown);
+        assert_eq!(error.kind, kind);
+        assert!(!error.message.contains("private diagnostic"));
         assert_eq!(
             error.provider_code.as_deref(),
             Some("provider_stream_interrupted")
@@ -250,7 +249,10 @@ impl JsonHttpTransport for ThinkingReply {
                     "reasoning_effort",
                     r#"{"choices":[{"message":{"content":"ok"},"finish_reason":"stop"}]}"#,
                 ),
-                Protocol::OpenaiResponses => ("reasoning", r#"{"output_text":"ok"}"#),
+                Protocol::OpenaiResponses => (
+                    "reasoning",
+                    r#"{"id":"r","status":"completed","output_text":"ok"}"#,
+                ),
                 Protocol::AnthropicMessages => (
                     "output_config",
                     r#"{"content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn"}"#,
@@ -348,6 +350,7 @@ async fn anthropic_grant_normalizes_the_messages_path_once() {
         );
         let reply = FixtureReply(
             target,
+            200,
             r#"{"content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}"#,
         );
         let client = grant.api.client(Arc::new(registry), reply);
@@ -358,18 +361,17 @@ async fn anthropic_grant_normalizes_the_messages_path_once() {
     }
 }
 
-struct FixtureReply(&'static str, &'static str);
+struct FixtureReply(&'static str, u16, &'static str);
 
 impl JsonHttpTransport for FixtureReply {
     fn execute_json<'a>(&'a self, request: &'a JsonHttpRequest) -> JsonHttpFuture<'a> {
         Box::pin(async move {
             assert_eq!(request.url, self.0);
             assert_eq!(request.method, "POST");
-            assert_eq!(request.max_retries, 0);
             Ok(JsonHttpResponse {
-                status_code: 200,
+                status_code: self.1,
                 headers: Default::default(),
-                body_json: self.1.into(),
+                body_json: self.2.into(),
                 timings: None,
             })
         })
@@ -393,6 +395,33 @@ impl AttemptLog for tokio::sync::mpsc::UnboundedSender<AttemptOutcome> {
         tokio::spawn(async move {
             assert!(sender.send(outcome).is_ok());
         })
+    }
+}
+
+#[tokio::test]
+async fn a_native_timeout_records_an_attempt_only_after_transport_dispatch() {
+    for dispatched in [false, true] {
+        let (log, mut records) = tokio::sync::mpsc::unbounded_channel();
+        let attempt = Attempt::new(&log, None);
+        attempt.dispatched.store(dispatched, Ordering::Relaxed);
+        let error = attempt
+            .finish(Err(ModelClientError::new(
+                ModelClientErrorKind::Timeout,
+                "timed out",
+                false,
+            )))
+            .await
+            .unwrap_err();
+        drop(log);
+        assert!(!error.retryable);
+        assert_eq!(error.provider_code.as_deref(), Some("provider_timeout"));
+        if dispatched {
+            assert_eq!(error.delivery, ModelDelivery::Unknown);
+            assert_eq!(records.recv().await.unwrap().error, "provider_timeout");
+        } else {
+            assert_eq!(error.delivery, ModelDelivery::NotSent);
+        }
+        assert!(records.recv().await.is_none());
     }
 }
 
@@ -457,7 +486,7 @@ async fn completions_and_messages_report_actual_provider_usage() {
             10,
         ),
     ] {
-        let (response, log) = fixture_result(api, FixtureReply(url, reply)).await;
+        let (response, log) = fixture_result(api, FixtureReply(url, 200, reply)).await;
         let result = response.unwrap().generate_result;
         assert_eq!(result.content, "fixture-ok");
         assert_eq!(log.status, "success");
@@ -496,7 +525,7 @@ async fn an_answer_survives_absent_partial_and_zero_usage() {
     ] {
         let (response, log) = fixture_result(
             Protocol::OpenaiCompletions,
-            FixtureReply(COMPLETIONS, reply),
+            FixtureReply(COMPLETIONS, 200, reply),
         )
         .await;
         let result = response.unwrap().generate_result;
@@ -508,9 +537,31 @@ async fn an_answer_survives_absent_partial_and_zero_usage() {
 }
 
 #[tokio::test]
+async fn native_failure_preserves_the_protocol_retry_decision_for_429() {
+    for (body, temporary) in [
+        (r#"{"error":{"code":"rate_limit_exceeded"}}"#, true),
+        (r#"{"error":{"code":"insufficient_quota"}}"#, false),
+    ] {
+        let (result, log) = fixture_result(
+            Protocol::OpenaiCompletions,
+            FixtureReply(COMPLETIONS, 429, body),
+        )
+        .await;
+        let error = result.unwrap_err();
+        assert_eq!(error.kind, ModelClientErrorKind::ProviderBusyOrRateLimited);
+        assert_eq!(error.delivery, ModelDelivery::Rejected);
+        assert_eq!(error.can_retry_generation(), temporary);
+        assert_eq!(error.retryable, temporary);
+        assert_eq!(log.error, "provider_rate_limited");
+        assert_eq!(log.status, "error");
+    }
+}
+
+#[tokio::test]
 async fn failed_answer_keeps_usage_and_only_a_stable_reason_in_the_receipt() {
     let reply = FixtureReply(
         COMPLETIONS,
+        200,
         r#"{"choices":[{"message":{"content":"private answer"},"finish_reason":"length"}],"usage":{"prompt_tokens":8,"completion_tokens":2,"total_tokens":12}}"#,
     );
     let (result, log) = fixture_result(Protocol::OpenaiCompletions, reply).await;
@@ -608,6 +659,7 @@ async fn hosted_responses_fixture() {
     let certificate = std::fs::read(env("CENTAERIS_NATIVE_FIXTURE_CA")).expect("read fixture CA");
     let http = reqwest::Client::builder()
         .add_root_certificate(reqwest::Certificate::from_pem(&certificate).expect("fixture CA"))
+        .retry(reqwest::retry::never())
         .redirect(reqwest::redirect::Policy::none())
         .no_proxy()
         .timeout(Duration::from_secs(10))
@@ -713,6 +765,7 @@ async fn hosted_responses_fixture() {
             &mut |_| {},
             material_client.shared_material_authority(),
             None,
+            Instant::now() + Duration::from_secs(10),
         )
         .await
         .expect_err(

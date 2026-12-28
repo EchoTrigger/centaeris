@@ -193,20 +193,45 @@ def _classify_provider_error(error: Exception) -> ModelProviderError | None:
     retry_after = headers.get("retry-after") if headers is not None else None
     if isinstance(error, AuthenticationError):
         return ModelProviderError("provider_authentication_failed", getattr(error, "status_code", 401))
-    if isinstance(error, RateLimitError):
-        return ModelProviderError("provider_rate_limited", getattr(error, "status_code", 429), retry_after)
     if isinstance(error, (APITimeoutError, AnthropicAPITimeoutError)):
         return ModelProviderError("provider_timeout")
     if isinstance(error, (APIConnectionError, AnthropicAPIConnectionError)):
         return ModelProviderError("provider_unreachable")
-    status_code = getattr(error, "status_code", None)
+    status_code = getattr(error, "status_code", 429 if isinstance(error, RateLimitError) else None)
     body = getattr(error, "body", None)
+    outer = {}
+    if status_code == 429 and isinstance(error, APIStatusError):
+        # OpenAI unwraps error.body. Recover sibling usage and quota signals
+        # from the buffered response, keeping display text on the SDK path.
+        try:
+            payload = response.json()
+        except (ValueError, RecursionError, httpx.ResponseNotRead):
+            payload = None
+        if isinstance(payload, dict) and "error" in payload:
+            outer = payload
     details = body.get("error", body) if isinstance(body, dict) else {}
     if isinstance(details, dict) and details.get("code") == "context_length_exceeded":
         return ModelProviderError("context_length_exceeded", status_code)
     if status_code in {401, 403}:
         return ModelProviderError("provider_authentication_failed", status_code)
     if status_code == 429:
+        # The SDK uses the same HTTP status for transient throttling and exhausted quota.
+        envelope = body if isinstance(body, dict) else {}
+        reports = (outer.get("usage"), envelope.get("usage"),
+                   details.get("usage") if isinstance(details, dict) else None)
+        limit_codes = (None, "rate_limit_error", "rate_limit_exceeded")
+        signals = [outer.get("code"), envelope.get("code")]
+        if outer.get("type") != "error":
+            signals.append(outer.get("type"))
+        if isinstance(details, dict):
+            signals.extend((details.get("code"), details.get("type")))
+        if "error" in envelope and envelope.get("type") != "error":
+            signals.append(envelope.get("type"))
+        if ((body is not None and not isinstance(body, dict)) or not isinstance(details, dict)
+                or any(code not in limit_codes for code in signals)
+                or any(raw not in (None, {}) for raw in reports)):
+            return ModelProviderError("provider_request_rejected", status_code, retry_after,
+                                      usage=_failure_usage(*reports))
         return ModelProviderError("provider_rate_limited", status_code, retry_after)
     if status_code == 408:
         return ModelProviderError("provider_timeout", status_code, retry_after)
@@ -223,6 +248,20 @@ def _classify_provider_error(error: Exception) -> ModelProviderError | None:
             retry_after,
         )
     return None
+
+
+def _failure_usage(*reports) -> dict | None:
+    """Combine independent fields without adding repeated counts or choosing between conflicts."""
+    def count(key):
+        values = {raw[key] for raw in reports if isinstance(raw, dict)
+                  and type(raw.get(key)) is int and 0 <= raw[key] < 2**63}
+        return values.pop() if len(values) == 1 else None
+
+    usage = {key: count(key) for key in (
+        "prompt_tokens", "completion_tokens", "total_tokens",
+        "prompt_cache_hit_tokens", "prompt_cache_miss_tokens",
+    )}
+    return usage if any(value is not None for value in usage.values()) else None
 
 
 def validated_usage(raw_usage) -> dict:

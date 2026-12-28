@@ -1,10 +1,23 @@
 use std::collections::{HashMap, HashSet};
 
-use crate::model::protocol_adapters::replayed_reasoning_text_bytes;
-use crate::model::ModelSessionConfig;
+use crate::model::{ModelProviderKind, ModelSessionConfig};
 use crate::tool::ModelToolDefinition;
 
 use super::{ModelInputImageObservationV1, ModelMessageV1, PreparedPromptV1};
+
+fn replayed_reasoning_text_bytes(
+    config: Option<&ModelSessionConfig>,
+    reasoning: &str,
+) -> Result<usize, String> {
+    match config {
+        None => Ok(reasoning.len()),
+        Some(model) if model.provider_kind == ModelProviderKind::Gemini => Ok(0),
+        Some(model) => centaeris_model_catalog::continuation::replayed_text_bytes(
+            &model.provider_id,
+            reasoning,
+        ),
+    }
+}
 
 /// Codex's ordinary image estimate, converted with the same four-byte token heuristic.
 const IMAGE_VISIBLE_BYTES: usize = 7373;

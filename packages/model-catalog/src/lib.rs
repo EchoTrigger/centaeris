@@ -3,6 +3,8 @@ use std::sync::OnceLock;
 
 use serde::{Deserialize, Serialize};
 
+pub mod continuation;
+
 pub const MODEL_CATALOG_SCHEMA: &str = "centaeris.model_catalog.v1";
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]

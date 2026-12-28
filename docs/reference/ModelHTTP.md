@@ -1,8 +1,8 @@
 # Local model HTTP boundaries
 
-The Local Runtime uses reqwest for JSON and SSE model requests. Automatic HTTP
-redirects are disabled for both paths: provider API keys and session headers are
-bound to the configured endpoint, including redirects back to the same host.
+The Local Runtime uses reqwest for JSON and SSE model requests. The client disables
+redirects and automatic HTTP retries. Provider keys and session headers stay
+bound to the configured endpoint.
 Non-success SSE responses retain their status, headers and bounded body for the
 existing protocol adapters. Successful SSE responses must have the
 `text/event-stream` media type (parameters are accepted).
@@ -85,8 +85,12 @@ announced response ID, and output. Each item in an output array must have a
 nonblank type. The response must pass the adapter's terminal tool checks and
 carry no incomplete details or error. The transport stops at
 that frame, and normal HTTP status handling, final response validation, usage,
-and timing still apply. Chat Completions continues reading to EOF so usage sent
-after a finish reason is captured.
+and timing still apply. Chat Completions requires a finish reason in a stream.
+It waits up to one second after the finish reason for trailing usage. An earlier
+complete receipt or stream closure ends the wait. Keepalives cannot extend it.
+Anthropic Messages requires a valid stop reason and `message_stop`. A final
+tool batch is released once, after every call has a valid identity and complete
+arguments. Preview events alone cannot authorize a tool.
 
 The parser-only candidate `tokio_sse_codec` 0.0.2 was inspected against these
 contracts. Its field decoder searches for LF, accepts CRLF, but does not accept
@@ -113,13 +117,18 @@ The local client uses no model SDK. Request text is encoded once into
 zero-copy Bytes owner. No process-wide model slots or fair-admission queue remain.
 
 `TransportError` distinguishes timeout, connection, network, request-build, invalid
-response, response-too-large and interrupted-stream failures. Build, invalid-response
-and size-limit failures do not consume repeated attempts. Existing provider business
-classification and the configured finite retry budget remain in the protocol adapters.
+response, response-too-large and interrupted-stream failures. The protocol and
+transport each perform one attempt. The CLI owns the configured retry budget
+for generation. A failed connection before submission or a temporary HTTP 429
+rate limit can qualify for another attempt only when there is no reported usage.
+Quota denials and unrecognized error codes stop the generation.
+A timeout, lost response, partial stream or general server error leaves the
+provider outcome unknown. The CLI stops without resending.
 
-`RetryAfter` captures seconds or an HTTP date as a monotonic deadline. Only the
-rejected request waits; unrelated calls proceed, and dropping the waiting future
-cancels it. This is not an account-wide rate-limit or quota implementation.
+`RetryAfter` captures seconds or an HTTP date as a monotonic deadline. The host
+checks the remaining budget before waiting and checks cancellation before the
+next attempt. Dropping the future cancels the wait. Single-response mode allows
+one physical request, including when the provider has default retries.
 
 Completed HTTP exchanges expose optional `HttpTimings`: response-header wait,
 first complete SSE event, response-body duration and one HTTP attempt's total time.
