@@ -45,11 +45,14 @@ class SeedFixtureTests(unittest.TestCase):
             db=ModuleType('django.db')
             db.connection=SimpleNamespace()
             db.transaction=SimpleNamespace(atomic=nullcontext)
+            resources={'cpuMilli':1000,'memoryBytes':256*1024**2,'pidsLimit':128,
+                       'workspaceBytes':64*1024**2,'storageBytes':64*1024**2}
             credentials=ModuleType('app_core.credentials')
             credentials.encrypt_credential_secret=lambda value:'synthetic-encrypted-placeholder'
             modules={'django':ModuleType('django'),'django.conf':conf,
                 'django.contrib':ModuleType('django.contrib'),'django.contrib.auth':auth,
                 'django.db':db,'app_core':ModuleType('app_core'),
+                'app_core.environment_resources':SimpleNamespace(default_environment_resources=resources.copy),
                 'app_core.models':models,'app_core.credentials':credentials}
             script=Path(__file__).with_name('seed.py')
             stdout=io.StringIO()
@@ -63,6 +66,7 @@ class SeedFixtureTests(unittest.TestCase):
                 seed=json.loads(original)
                 self.assertTrue(set(seed)=={'email','password','workspaceId','modelConfigRef'})
                 self.assertEqual(seed['workspaceId'],managers['Workspace'].created[0].id)
+                self.assertEqual(managers['Workspace'].created[0].execution_resources,resources)
                 self.assertEqual(seed['modelConfigRef'],managers['ModelConfig'].created[0].id)
                 user=managers['User'].created[0]
                 self.assertTrue(seed['email']==user.email and seed['email'].endswith('@fixture.invalid'))

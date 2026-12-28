@@ -11,6 +11,8 @@ from unittest.mock import Mock,patch
 
 class SeedModeTests(unittest.TestCase):
  def execute(self,folder,mode,shared=True,recovery=False):
+  resources={'cpuMilli':1000,'memoryBytes':256*1024**2,'pidsLimit':512,
+    'workspaceBytes':64*1024**2,'storageBytes':64*1024**2}
   managers={name:Mock() for name in ('ModelConfig','ModelProvider','ProviderCredential','Workspace','WorkspaceMembership')}
   for name,manager in managers.items():manager.create.return_value=types.SimpleNamespace(id='fixture-'+name)
   managers['Workspace'].exists.return_value=False
@@ -19,6 +21,7 @@ class SeedModeTests(unittest.TestCase):
   modules={'django.conf':types.SimpleNamespace(settings=types.SimpleNamespace(DATABASES={'default':{'NAME':'retained_acceptance'}},MEDIA_ROOT=folder)),
     'django.contrib.auth':types.SimpleNamespace(get_user_model=lambda:user),
     'django.db':types.SimpleNamespace(connection=object(),transaction=types.SimpleNamespace(atomic=contextlib.nullcontext)),
+    'app_core.environment_resources':types.SimpleNamespace(default_environment_resources=resources.copy),
     'app_core.credentials':types.SimpleNamespace(encrypt_credential_secret=lambda value:'encrypted-synthetic'), 'app_core.models':models}
   environment={'AGENT_RUN_EXECUTION_MODE':mode,'CENTAERIS_ACCEPTANCE_SHARED_WORKLOAD':'1' if shared else '0',
     'CENTAERIS_ACCEPTANCE_WORKSPACE_RECOVERY':'1' if recovery else '0'}
@@ -26,6 +29,7 @@ class SeedModeTests(unittest.TestCase):
    exec(compile(Path(__file__).with_name('seed.py').read_text(),'seed.py','exec'),{})
   value=json.loads((Path(folder)/'acceptance-seed.json').read_text())
   self.assertNotIn(value['password'],str(printed.call_args_list))
+  self.assertEqual(managers['Workspace'].create.call_args.kwargs['execution_resources'],resources)
   self.model_name=managers['ModelConfig'].create.call_args.kwargs['modelName']
   return value
  def test_recovery_seed_selects_fixed_recovery_protocol_only_for_explicit_per_run_shared_fixture(self):

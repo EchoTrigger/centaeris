@@ -13,6 +13,8 @@ from unittest.mock import patch
 
 SCRIPT = Path(__file__).with_name('benchmark_seed.py')
 sys.path.insert(0, str(SCRIPT.resolve().parents[2] / 'harbor'))
+RESOURCES = {'cpuMilli': 1000, 'memoryBytes': 256 * 1024**2, 'pidsLimit': 4096,
+             'workspaceBytes': 64 * 1024**2, 'storageBytes': 64 * 1024**2}
 MODEL = {'apiBase': 'https://models.example.org/v1', 'credentialEnv': 'EXAMPLE_MODEL_KEY',
          'id': 'example/reasoner', 'thinking': 'low', 'contextTokens': 32768, 'outputTokens': 4096}
 
@@ -78,6 +80,7 @@ class BenchmarkSeedTests(unittest.TestCase):
         modules = {'django': ModuleType('django'), 'django.conf': conf,
             'django.contrib': ModuleType('django.contrib'), 'django.contrib.auth': auth,
             'django.db': db, 'app_core': ModuleType('app_core'), 'app_core.models': models,
+            'app_core.environment_resources': SimpleNamespace(default_environment_resources=RESOURCES.copy),
             'app_core.credentials': credentials}
         spec = importlib.util.spec_from_file_location('benchmark_seed', SCRIPT)
         module = importlib.util.module_from_spec(spec)
@@ -97,6 +100,7 @@ class BenchmarkSeedTests(unittest.TestCase):
                 output = Path(settings.MEDIA_ROOT) / 'benchmark-seed.json'
                 saved = json.loads(output.read_text())
                 self.assertEqual(encrypted, [secret])
+                self.assertEqual(managers['Workspace'].created[0].execution_resources, RESOURCES)
                 self.assertNotIn(secret, output.read_text())
                 self.assertNotIn(secret, stdout.getvalue())
                 self.assertNotIn(saved['password'], stdout.getvalue())
