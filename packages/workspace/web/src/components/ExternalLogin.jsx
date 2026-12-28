@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { useLocation } from "react-router";
 import { ApiError, apiJson, clearCsrfToken, jsonOptions } from "../api";
 import { useTranslation } from "../i18n";
+import { SettingsBack } from "./SettingsBack";
 import { startExternalSignIn } from "./externalSignIn";
 
 const redirectBrowser = url => window.location.assign(url);
@@ -69,7 +70,7 @@ export function SsoLoginOptions({ returnTo = "/", redirect = redirectBrowser }) 
   </div>;
 }
 
-export function ExternalIdentitySettings({ returnTo, redirect = redirectBrowser, onUnlinked }) {
+export function ExternalIdentitySettings({ returnTo, redirect = redirectBrowser, entry, onBack }) {
   const { t } = useTranslation();
   const location = useLocation();
   const [data, setData] = useState(null);
@@ -113,7 +114,7 @@ export function ExternalIdentitySettings({ returnTo, redirect = redirectBrowser,
         if (result.signedOut) {
           clearCsrfToken(); redirect("/login?ssoNotice=unlinked"); return;
         }
-        setNotice("sso.unlinkedNotice"); setRefresh(value => value + 1); onUnlinked?.();
+        setNotice("sso.unlinkedNotice"); setRefresh(value => value + 1);
       } else {
         const result = await apiJson(`/api/account/external-identities/${encodeURIComponent(confirmation.id)}/link`, jsonOptions("POST", { currentPassword: password, returnTo: returnTo || location.pathname }));
         setPassword(""); redirect(result.authorizationUrl);
@@ -125,18 +126,25 @@ export function ExternalIdentitySettings({ returnTo, redirect = redirectBrowser,
     }
   }
 
+  const navigation = !entry && onBack && <>
+    <SettingsBack label={t("settingsRoute.backToSecurity")} disabled={loading} onClick={() => {
+      close();
+      setNotice("");
+      onBack();
+    }} />
+    <header className="settingsPageHeading"><h1 ref={focusHeading} tabIndex={-1}>{t("sso.title")}</h1></header>
+  </>;
   if (!data && !loadError) return <p className="ssoLoading" role="status">{t("sso.loading")}</p>;
-  if (loadError) return <section className="settingsPanel externalIdentitySettings"><p className="error" role="alert">{t("sso.loadFailed")}</p><button type="button" onClick={() => setRefresh(value => value + 1)}>{t("sso.retry")}</button></section>;
-  if (!data.providers.length) return <section className="settingsPanel externalIdentitySettings" aria-labelledby="external-identities-heading">
-    <h2 id="external-identities-heading">{t("sso.title")}</h2>
-    <p className="ssoHint">{t("sso.notConfigured")}</p>
-  </section>;
-  return <section className="settingsPanel externalIdentitySettings" aria-labelledby="external-identities-heading">
-    <h2 id="external-identities-heading">{t("sso.title")}</h2>
-    <p className="ssoHint">{t("sso.hint")}</p>
-    <SsoFeedback search={notice || confirmation ? "" : location.search} />
+  if (loadError) return <>{navigation}<section className="settingsPanel externalIdentitySettings">
+    <p className="error" role="alert">{t("sso.loadFailed")}</p>
+    <button type="button" onClick={() => setRefresh(value => value + 1)}>{t("sso.retry")}</button>
+  </section></>;
+  if (entry) return data.providers.length ? entry : null;
+  if (!data.providers.length && !notice) return navigation || null;
+  return <>{navigation}<section className="settingsPanel externalIdentitySettings" aria-label={t("sso.title")}>
     {notice ? <p className="success" role="status">{t(notice)}</p> : null}
-    {!data.canVerifyPassword ? <p className="ssoHint">{t("sso.passwordRequired")}</p> : null}
+    {!!data.providers.length && <p className="ssoHint">{t("sso.hint")}</p>}
+    {data.providers.length && !data.canVerifyPassword ? <p className="ssoHint">{t("sso.passwordRequired")}</p> : null}
     {data.providers.map(provider => <div className="ssoProvider" key={provider.id}>
       <div className="ssoProviderRow">
         <div className="ssoProviderIdentity"><strong>{provider.displayName}</strong><span>{t(provider.identity ? "sso.linked" : "sso.notLinked")}</span>
@@ -152,5 +160,9 @@ export function ExternalIdentitySettings({ returnTo, redirect = redirectBrowser,
         <div className="ssoActions"><button type="button" disabled={loading} onClick={close}>{t("sso.cancel")}</button><button type="submit" className="primary" disabled={loading || !password}>{t(loading ? "sso.working" : provider.identity ? "sso.confirmUnlink" : "sso.continue")}</button></div>
       </form> : null}
     </div>)}
-  </section>;
+  </section></>;
+}
+
+function focusHeading(element) {
+  element?.focus();
 }

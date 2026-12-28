@@ -29,7 +29,7 @@ let csrfCount = 0;
 
 function Devices() {
   const [revision, setRevision] = useState(0);
-  return <LoginSessions key={revision} reload={() => setRevision(value => value + 1)} redirect={redirect} />;
+  return <LoginSessions key={revision} onBack={() => {}} reload={() => setRevision(value => value + 1)} redirect={redirect} />;
 }
 
 beforeEach(async () => {
@@ -87,9 +87,28 @@ test("invalid device data offers retry and never renders untrusted fields or amb
   expect(screen.queryByRole("list")).toBeNull();
   await user.click(screen.getByRole("button", { name: "Retry" }));
   expect(await screen.findByText("Unknown device (this device)")).toBeTruthy();
-  expect(screen.getByText("Password · Sign-in time unknown")).toBeTruthy();
-  expect(screen.getByText("No fixed expiry")).toBeTruthy();
+  expect(screen.getByText("Password")).toBeTruthy();
+  expect(screen.queryByText(/Sign-in time unknown|No fixed expiry/)).toBeNull();
+  expect(screen.queryByText(/Other sessions/)).toBeNull();
   expect(screen.queryByRole("button", { name: "Single sign-out" })).toBeNull();
+});
+
+test("the current device stays first and anonymous history can be expanded and revoked individually", async () => {
+  const user = userEvent.setup();
+  const legacy = { ...other, deviceName: null, id: "00000000-0000-4000-9000-000000000003" };
+  list.mockReturnValueOnce(Response.json({ sessions: [other, legacy, current] }));
+  post.mockReturnValueOnce(Response.json({ ok: true, signedOut: false }));
+  render(<Devices />);
+  const summary = await screen.findByText("Other sessions (1)");
+  expect(screen.getAllByRole("listitem")[0].textContent).toContain("Firefox (this device)");
+  expect(screen.queryByRole("button", { name: "Sign out of Unknown device" })).toBeNull();
+  await user.click(summary);
+  await user.click(await screen.findByRole("button", { name: "Sign out of Unknown device" }));
+  await waitFor(() => expect(screen.queryByText("Other sessions (1)")).toBeNull());
+  expect(post.mock.calls).toEqual([[`${base}/${legacy.id}/revoke`, {}, "csrf-1"]]);
+  expect(screen.getByText("Phone")).toBeTruthy();
+  expect(screen.getByText("Firefox (this device)")).toBeTruthy();
+  expect(redirect).not.toHaveBeenCalled();
 });
 
 test("a failed single revocation leaves the device available, then removes only that device and restores focus", async () => {
@@ -220,8 +239,57 @@ test.each([true, false])("password settings follow local verification capability
   const router = createRouter();
   try {
     render(<RouterProvider router={router} />);
-    await screen.findByRole("button", { name: "Sign out of Firefox (this device)" });
+    const user = userEvent.setup();
+    const manage = await screen.findByRole("button", { name: "Signed-in devices Manage" });
     expect(Boolean(screen.queryByRole("button", { name: "Update password" }))).toBe(canVerifyPassword);
+    expect(list).not.toHaveBeenCalled();
+    expect(screen.queryByText("External sign-in")).toBeNull();
+    manage.focus();
+    await user.keyboard("{Enter}");
+    await screen.findByRole("button", { name: "Sign out of Firefox (this device)" });
+    expect(list).toHaveBeenCalledTimes(1);
+    await user.click(screen.getByRole("button", { name: "Back to security" }));
+    expect(document.activeElement).toBe(screen.getByRole("button", { name: "Signed-in devices Manage" }));
+    expect(screen.queryByText("Phone")).toBeNull();
+  } finally {
+    router.dispose();
+  }
+});
+
+test("external sign-in opens on demand, keeps callback feedback and clears cancelled passwords", async () => {
+  const user = userEvent.setup();
+  vi.stubGlobal("ResizeObserver", class { observe() {} disconnect() {} });
+  vi.stubGlobal("fetch", async (url: string) => {
+    const path = new URL(url).pathname;
+    if (path === "/api/me") return Response.json({ user: {
+      id: "one", email: "one@example.test", displayName: "Lee", canVerifyPassword: true,
+      isStaff: false, isSuperuser: false, isExternalLogin: false,
+    } });
+    if (path === "/api/workspaces") return Response.json({ workspaces: [] });
+    if (path === "/api/account/external-identities") return Response.json({
+      providers: [{ id: "school", displayName: "University", enabled: true, identity: null }], canVerifyPassword: true,
+    });
+    throw new Error("Unexpected path " + path);
+  });
+  window.history.replaceState(null, "", "/settings/security?ssoNotice=linked");
+  const router = createRouter();
+  try {
+    render(<RouterProvider router={router} />);
+    const manage = await screen.findByRole("button", { name: "External sign-in Manage" });
+    expect(screen.getByText(/^Identity linked/)).toBeTruthy();
+    expect(screen.queryByText("University")).toBeNull();
+    await user.click(manage);
+    expect(screen.getByText("University")).toBeTruthy();
+    await user.click(screen.getByRole("button", { name: "Link account" }));
+    await user.type(screen.getByLabelText("Current password"), "cancelled password");
+    await user.click(screen.getByRole("button", { name: "Back to security" }));
+    const reopened = screen.getByRole("button", { name: "External sign-in Manage" });
+    expect(document.activeElement).toBe(reopened);
+    expect(screen.queryByText(/^Identity linked/)).toBeNull();
+    await user.click(reopened);
+    expect(screen.queryByLabelText("Current password")).toBeNull();
+    await user.click(screen.getByRole("button", { name: "Link account" }));
+    expect((screen.getByLabelText("Current password") as HTMLInputElement).value).toBe("");
   } finally {
     router.dispose();
   }

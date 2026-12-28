@@ -19,7 +19,7 @@ test("disabled external login adds no login controls", async () => {
   subject.unmount();
 });
 
-test("account security explains an unconfigured identity provider without offering binding", async () => {
+test("account security omits the entire external sign-in entry when no provider exists", async () => {
   const requests = [];
   const subject = renderer(ExternalIdentitySettings, {}, environment({ request: async url => {
     requests.push(url);
@@ -27,9 +27,7 @@ test("account security explains an unconfigured identity provider without offeri
   } }));
   try {
     await subject.settle();
-    const html = renderToStaticMarkup(subject.tree);
-    assert.ok(html.includes("sso.title"));
-    assert.ok(html.includes("sso.notConfigured"));
+    assert.equal(subject.tree, null);
     assert.equal(buttons(subject).length, 0);
     assert.deepEqual(requests, ["/api/account/external-identities"]);
   } finally { subject.unmount(); }
