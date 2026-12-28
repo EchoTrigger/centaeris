@@ -7,6 +7,7 @@ import { ApiError, apiJson, jsonOptions } from "../api";
 import { LanguageSelector } from "../components/LanguageSelector";
 import { ThemeSelector } from "../components/ThemeSelector";
 import { ExternalIdentitySettings } from "../components/ExternalLogin";
+import { LoginSessions } from "../components/LoginSessions";
 import { WorkspaceDialog } from "../components/WorkspaceDialog";
 import { useEnterStartsNewLine, writeEnterStartsNewLine } from "../preferences";
 import ModelSettings from "./ModelSettings";
@@ -75,6 +76,8 @@ function GeneralSettings() {
 function AccountSecurity() {
   const { t } = useTranslation();
   const [editing, setEditing] = useState(false);
+  const [sessionRevision, setSessionRevision] = useState(0);
+  const reloadSessions = () => setSessionRevision(revision => revision + 1);
   const [currentPassword, setCurrentPassword] = useState("");
   const [newPassword, setNewPassword] = useState("");
   const [confirmation, setConfirmation] = useState("");
@@ -111,6 +114,7 @@ function AccountSecurity() {
     try {
       await apiJson("/api/account/password", jsonOptions("PATCH", { currentPassword, newPassword }));
       closeEditor();
+      reloadSessions();
       setNotice(t("settingsRoute.passwordUpdatedThisDeviceStaysSignedInOtherSessions"));
     } catch (requestError) {
       const messages = {
@@ -133,7 +137,8 @@ function AccountSecurity() {
       </div>
       {notice ? <p className="settingsEditNotice" role="status">{notice}</p> : null}
     </div>
-    <ExternalIdentitySettings />
+    <ExternalIdentitySettings onUnlinked={reloadSessions} />
+    <LoginSessions key={sessionRevision} reload={reloadSessions} />
     {editing ? <WorkspaceDialog className="settingsEditDialog" title={t("passwordResetRoute.updatePassword")} error={error} busy={busy} onClose={closeEditor}>
       <form onSubmit={submit}>
         <label>{t("settingsRoute.currentPassword")}<input autoFocus autoComplete="current-password" type="password" value={currentPassword} onChange={update(setCurrentPassword)} required disabled={busy} /></label>
@@ -217,7 +222,7 @@ export default function SettingsPage() {
   }
 
   const body = section === "preferences" ? <Preferences userId={user.id} />
-    : section === "security" ? <AccountSecurity />
+    : section === "security" ? <AccountSecurity key={user.id} />
     : section === "workspace-profile" ? <WorkspaceProfileSettings key={workspace.id} workspace={workspace} />
     : section === "navigation" ? <WorkspaceNavigationSettings key={workspace.id} workspace={workspace} />
     : section === "plugins" ? <WorkspaceExtensions workspace={workspace} isSuperuser={user.isSuperuser} returnTo={closeTo} />

@@ -3,17 +3,25 @@ import { useTranslation } from "../i18n";
 import { useEffect, useState } from "react";
 import { createPortal } from "react-dom";
 import { Check } from "lucide-react";
-import { LoginForm } from "./LoginForm";
+import type { AuthenticatedUser } from "../router";
+import { safeReturnTo } from "../sessionExpiry";
+import { LoginBrand, LoginForm } from "./LoginForm";
 import { useModalDialog } from "./useModalDialog";
 
 type SessionExpiredDialogProps = {
   open: boolean;
-  user: { id: string; email: string } | undefined;
+  user: Pick<AuthenticatedUser, "id" | "email" | "isExternalLogin"> | undefined;
   onReauthenticated: () => void | Promise<void>;
   onContinue: () => void;
+  redirect?: (url: string) => void;
 };
 
-export function SessionExpiredDialog({ open, user, onReauthenticated, onContinue }: SessionExpiredDialogProps) {
+function externalLoginPath() {
+  const next = safeReturnTo(window.location.href);
+  return `/login?${new URLSearchParams({ next })}`;
+}
+
+export function SessionExpiredDialog({ open, user, onReauthenticated, onContinue, redirect = url => window.location.replace(url) }: SessionExpiredDialogProps) {
   const { t } = useTranslation();
   const [restored, setRestored] = useState(false);
   const dialogRef = useModalDialog({ open, onClose: () => {} });
@@ -31,6 +39,9 @@ export function SessionExpiredDialog({ open, user, onReauthenticated, onContinue
         <h1>{t("sessionExpiredDialog.youAreSignedInAgain")}</h1>
         <p>{t("sessionExpiredDialog.yourPageAndUnsavedChangesHaveBeenPreservedThe")}</p>
         <button autoFocus className="primary" type="button" onClick={onContinue}>{t("sessionExpiredDialog.continue")}</button>
+      </div> : user.isExternalLogin ? <div className="loginForm">
+        <LoginBrand heading={t("sessionExpiredDialog.sessionExpired")} description={t("sessionExpiredDialog.externalLoginWarning")} />
+        <button autoFocus className="primary" type="button" onClick={() => redirect(externalLoginPath())}>{t("sessionExpiredDialog.signInAgain")}</button>
       </div> : <LoginForm
         initialEmail={user.email}
         expectedUserId={user.id}

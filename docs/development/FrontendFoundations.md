@@ -135,6 +135,21 @@ failures remain on the member page. Only successful member-operation notices
 auto-dismiss. Submission keeps controls busy until its request settles; it never
 silently closes the dialog or discards a rejected draft.
 
+In **Security**, **Signed-in devices** shows each browser login, its sign-in
+method and its expiry. A row action ends that login. **Sign out of all devices**
+requires confirmation and includes the current browser. The sidebar signs out
+only the current browser. **Single sign-out** appears on the current row when
+the provider supports it. Centaeris ends the local login before opening the
+provider's sign-out page.
+
+When an external login reaches its seven-day limit, the server can direct
+the browser back to the original provider. A valid provider login returns
+the user to the requested page. The app keeps chat drafts in tab storage
+and does not replay failed requests. Other unsaved edits can be lost.
+Revocation and logout never start provider sign-in. If the provider is
+unavailable, the user can sign in manually. Password users can sign in
+again in the existing dialog without leaving the page.
+
 The first examples are account security, member administration and chat/tool
 reading. Desktop retains its existing host-specific layout and interactions;
 Web uses the same body, metadata and code type values without importing Desktop

@@ -4,8 +4,7 @@ import { useTranslation } from "../i18n";
 import { type FormEvent, type ReactNode, useState } from "react";
 import { Link } from "react-router";
 import { ApiError, apiJson, apiResponse, clearCsrfToken, jsonOptions } from "../api";
-
-type LoginIdentity = { id: string; email: string };
+import { requireLoginUser } from "../loginSessions";
 
 type LoginFormProps = {
   initialEmail?: string;
@@ -17,7 +16,7 @@ type LoginFormProps = {
   submitLabel?: string;
   notice?: string;
   externalOptions?: ReactNode;
-  onAuthenticated: (user: LoginIdentity) => void | Promise<void>;
+  onAuthenticated: (user: ReturnType<typeof requireLoginUser>) => void | Promise<void>;
 };
 
 export function LoginBrand({ heading, description }: { heading: string; description: string }) {
@@ -60,10 +59,10 @@ export function LoginForm({
     setBusy(true);
     setError("");
     try {
-      const result = await apiJson<{ user: LoginIdentity }>("/api/login", jsonOptions("POST", { email, password }));
+      const result = await apiJson("/api/login", jsonOptions("POST", { email, password }));
       clearCsrfToken();
-      if (!result.user?.id || !result.user.email) throw new Error("login_response_invalid");
-      if (expectedUserId && result.user.id !== expectedUserId) {
+      const user = requireLoginUser(result);
+      if (expectedUserId && user.id !== expectedUserId) {
         try {
           await apiResponse("/api/logout", { method: "POST" });
         } finally {
@@ -72,7 +71,7 @@ export function LoginForm({
         }
         return;
       }
-      await onAuthenticated(result.user);
+      await onAuthenticated(user);
     } catch (requestError) {
       setError(loginError(requestError, reauthenticating));
     } finally {

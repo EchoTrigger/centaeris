@@ -2810,6 +2810,7 @@ class SsoAuthorizationAttempt(models.Model):
     purpose = models.CharField(max_length=5)
     actor = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, on_delete=models.CASCADE)
     actor_auth_hash = models.CharField(max_length=64, blank=True)
+    resume_upstream_digest = models.CharField(max_length=64, blank=True)
     session_digest = models.CharField(max_length=64)
     return_to = models.CharField(max_length=2048)
     expires_at = models.DateTimeField(db_index=True)
@@ -2822,6 +2823,17 @@ class SsoAuthorizationAttempt(models.Model):
 class BrowserLoginSession(AbstractBaseSession):
     """Django login credentials; a null deadline persists until revocation."""
     expire_date = models.DateTimeField("expire date", null=True, blank=True, db_index=True)
+    # session_key authenticates requests. Only this independent ID may leave the server.
+    login_id = models.UUIDField(default=uuid.uuid4, unique=True, editable=False)
+    user_id = models.PositiveBigIntegerField(null=True, db_index=True)
+    device_name = models.CharField(max_length=64, blank=True)
+    authenticated_at = models.DateTimeField(null=True)
+    external_identity_id = models.CharField(max_length=64, blank=True, db_index=True)
+    absolute_expires_at = models.DateTimeField(null=True)
+    upstream_session_digest = models.CharField(max_length=64, blank=True, db_index=True)
+    reauthenticated_at = models.DateTimeField(null=True)
+    proof_digest = models.CharField(max_length=64, blank=True)
+    proof_expires_at = models.DateTimeField(null=True)
 
     class Meta:
         verbose_name = "browser login"

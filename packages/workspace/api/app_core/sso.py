@@ -12,10 +12,11 @@ from django.utils import timezone
 from django.utils.crypto import constant_time_compare, salted_hmac
 
 from .identity import (
-    RevokedLogin, associate_identity, audit_identity, check_registration, register_provider,
+    RevokedLogin, associate_identity, audit_identity, register_provider,
     require_installation, require_login_session,
 )
-from .identity_contract import SsoRejected
+from .identity_contract import SsoRejected, check_registration
+from .login_sessions import expired_login
 from .models import IdentityProviderRegistration, SsoAuthorizationAttempt
 from .oauth_adapter import OAuthAdapter
 from .sso_config import provider_for
@@ -39,7 +40,7 @@ def session_digest(request, *, create=True):
     return salted_hmac("sso.browser-session", request.session.session_key, algorithm="sha256").hexdigest()
 
 
-def begin_authorization(request, provider_id, *, purpose, return_to, current_password=""):
+def begin_authorization(request, provider_id, *, purpose, return_to, current_password="", resume=False):
     source = None
     actor_id = request.user.pk if request.user.is_authenticated else None
     try:
@@ -55,19 +56,30 @@ def begin_authorization(request, provider_id, *, purpose, return_to, current_pas
         elif actor_id is not None:
             raise SsoRejected("sso_already_authenticated", 409)
         register_provider(source)
-        now = timezone.now()
-        SsoAuthorizationAttempt.objects.filter(expires_at__lt=now).delete()
-        binding = session_digest(request)
-        if SsoAuthorizationAttempt.objects.filter(session_digest=binding, consumed_at__isnull=True).count() >= 5:
-            raise SsoRejected("sso_too_many_attempts", 429)
-        state = secrets.token_urlsafe(32)
-        authorization_url = OAuthAdapter(provider).authorize(request, state)
         with transaction.atomic():
+            resume_digest = ""
+            if resume:
+                # Serialize the handoff from expired login to pending attempt with logout notices.
+                registration = IdentityProviderRegistration.objects.select_for_update().filter(pk=provider_id).first()
+                check_registration(registration, source)
+                previous = expired_login(request, consume_for=provider_id)
+                if not previous:
+                    raise SsoRejected("sso_state_invalid")
+                identity, resume_digest = previous
+                actor = identity.user
+                request.session["resumeIdentityId"] = identity.pk
+            now = timezone.now()
+            SsoAuthorizationAttempt.objects.filter(expires_at__lt=now).delete()
+            binding = session_digest(request)
+            if SsoAuthorizationAttempt.objects.filter(session_digest=binding, consumed_at__isnull=True).count() >= 5:
+                raise SsoRejected("sso_too_many_attempts", 429)
+            state = secrets.token_urlsafe(32)
+            authorization_url = OAuthAdapter(provider).authorize(request, state)
             attempt = SsoAuthorizationAttempt.objects.create(
                 state_digest=hashlib.sha256(state.encode()).hexdigest(), provider_id=provider.provider_id,
                 provider_fingerprint=source.fingerprint, provider_revision=source.revision, purpose=purpose,
                 actor=actor, actor_auth_hash=actor.get_session_auth_hash() if actor else "", session_digest=binding,
-                return_to=return_to, expires_at=now + AUTHORIZATION_LIFETIME)
+                resume_upstream_digest=resume_digest, return_to=return_to, expires_at=now + AUTHORIZATION_LIFETIME)
             audit_identity(f"{purpose}_started", provider=source, attempt=attempt)
         return {"authorizationUrl": authorization_url}
     except SsoRejected as error:
