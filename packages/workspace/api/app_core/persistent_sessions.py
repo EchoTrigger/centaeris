@@ -18,7 +18,7 @@ from django.utils.cache import add_never_cache_headers, patch_vary_headers
 class BrowserSessionMiddleware(SessionMiddleware):
     def process_response(self, request, response):
         if request.path_info in {"/api/me", "/api/logout"} or request.path_info.startswith((
-            "/api/account/login-sessions", "/api/sso/",
+            "/api/account/login-sessions", "/api/sso/", "/api/admin/identity-providers",
         )):
             add_never_cache_headers(response)
         if hasattr(request, "session") and not request.session.modified and settings.SESSION_COOKIE_NAME in request.COOKIES:

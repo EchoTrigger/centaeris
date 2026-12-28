@@ -1265,6 +1265,33 @@ button.activityOperationSummary:hover { color: var(--on-surface); }
 .settingsPanel { padding: 16px; border-radius: 9px; background: var(--surface-variant); }
 .settingsPanel + .settingsPanel { margin-top: 16px; }
 .settingsPanel.settingsListPanel { padding-block: 0; }
+.identityProviders .settingsEditRow + .settingsEditRow { border-top: 1px solid var(--outline-variant); }
+.identityProviders .settingsEditRow > span { flex: 1; overflow-wrap: anywhere; }
+.providerHeading, .providerActions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.providerHeading { justify-content: space-between; }
+.providerActions { justify-content: flex-end; margin-top: 14px; }
+.providerForm { padding-block: 10px 16px; }
+.providerForm fieldset { padding: 0; margin: 0; min-width: 0; border: none; }
+.providerForm label, .providerForm summary, .providerForm legend { font-size: 14px; }
+.providerForm label { display: flex; align-items: center; gap: 8px; min-height: 36px; overflow-wrap: anywhere; }
+.providerForm label:has(> span) { padding-block: 6px; display: grid; grid-template-columns: minmax(110px, 1fr) minmax(0, 2fr); }
+.providerForm :is(input:not([type=checkbox]), select) {
+  width: 100%; min-width: 0; min-height: 34px; padding: 6px 10px; border: 1px solid var(--outline-variant);
+  background: var(--surface-color); color: var(--on-surface); border-radius: 6px; font: inherit; box-sizing: border-box;
+}
+.providerForm input:read-only:not([type=checkbox]) { color: var(--process-text); }
+.providerForm .providerWorkspaces { margin-block: 12px; }
+.providerForm .providerWorkspaces legend { padding: 0; font-weight: 500; }
+.providerForm summary { cursor: pointer; padding-block: 10px; }
+.providerForm :is(.providerShow, .providerWorkspaces label) { cursor: pointer; }
+.providerForm input[type=checkbox] { flex: none; margin: 0; accent-color: var(--on-surface); }
+.providerForm + .settingsEditRow { border-top: 1px solid var(--outline-variant); }
+@media (max-width: 640px) {
+  .providerForm label:has(> span) { grid-template-columns: minmax(0, 1fr); }
+  .providerActions { gap: 6px; }
+}
+.identityProviders .settingsEditButton { flex: none; }
+.identityProviders .settingsEditNotice { padding-block: 16px; }
 .loginSessions .settingsEditRow { flex-wrap: wrap; gap: 8px 12px; }
 .loginSessions ul { margin: 0; padding: 0; list-style: none; }
 .loginSessions li { border-top: 1px solid var(--outline-variant); }

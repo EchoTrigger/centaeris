@@ -1,12 +1,13 @@
 import { animate } from "@centaeris/ui/motion";
 import { useTranslation } from "../i18n";
 import { useLayoutEffect, useRef, useState } from "react";
-import { Archive, ArrowLeft, Building2, Cpu, List, Network, Server, Settings, ShieldCheck, SlidersHorizontal, Terminal, Users } from "lucide-react";
+import { Archive, ArrowLeft, Building2, Cpu, KeyRound, List, Network, Server, Settings, ShieldCheck, SlidersHorizontal, Terminal, Users } from "lucide-react";
 import { Link, Navigate, useLoaderData, useLocation, useNavigate, useOutletContext, useRouteLoaderData } from "react-router";
 import { ApiError, apiJson, jsonOptions } from "../api";
 import { LanguageSelector } from "../components/LanguageSelector";
 import { ThemeSelector } from "../components/ThemeSelector";
 import { ExternalIdentitySettings } from "../components/ExternalLogin";
+import { IdentityProviders } from "../components/IdentityProviders";
 import { LoginSessions } from "../components/LoginSessions";
 import { WorkspaceDialog } from "../components/WorkspaceDialog";
 import { useEnterStartsNewLine, writeEnterStartsNewLine } from "../preferences";
@@ -28,6 +29,7 @@ const SECTIONS = (t) => ({
   preferences: { label: t("settingsRoute.preferences"), title: t("settingsRoute.preferences"), icon: SlidersHorizontal, group: t("settingsRoute.personal"), account: true },
   general: { label: t("pluginSettings.general"), title: t("pluginSettings.general"), icon: Settings, group: t("settingsRoute.personal"), account: true },
   security: { label: t("settingsRoute.security"), title: t("settingsRoute.security"), icon: ShieldCheck, group: t("settingsRoute.personal"), account: true },
+  "identity-providers": { label: t("identityProviders.title"), title: t("identityProviders.title"), icon: KeyRound, group: t("settingsRoute.platform"), platform: true },
   "workspace-profile": { label: t("workspaceProfile.title"), title: t("workspaceProfile.title"), icon: Building2, group: t("settingsRoute.workspace") },
   navigation: { label: t("workspaceNavigation.title"), title: t("workspaceNavigation.title"), icon: List, group: t("settingsRoute.workspace") },
   plugins: {
@@ -201,7 +203,7 @@ export default function SettingsPage() {
   const sections = SECTIONS(t);
   const selected = sections[section];
   const allowedSections = Object.entries(sections).filter(([, item]) => (
-    item.account || (item.workspaceMember ? Boolean(workspace) : item.resourceManagement ? canManageResources : canManageWorkspace)
+    item.platform ? user.isSuperuser : item.account || (item.workspaceMember ? Boolean(workspace) : item.resourceManagement ? canManageResources : canManageWorkspace)
   ));
 
   if (!selected) {
@@ -209,19 +211,20 @@ export default function SettingsPage() {
   }
   if (!allowedSections.some(([key]) => key === section)) return <Navigate replace to={home} state={{ workspaceNotice: t("settingsRoute.youDoNotHaveAccessToWorkspaceSettings") }} />;
 
-  const groups = [t("settingsRoute.personal"), t("settingsRoute.workspace"), undefined].map((label) => ({
+  const groups = [t("settingsRoute.personal"), t("settingsRoute.workspace"), t("settingsRoute.platform"), undefined].map((label) => ({
     label,
     entries: allowedSections.filter(([, item]) => item.group === label && !item.hiddenInNav),
   })).filter(({ entries }) => entries.length);
 
   function sectionPath(key) {
-    if (!workspaceData && sections[key].account) {
+    if (!workspaceData && (sections[key].account || sections[key].platform)) {
       return `/settings/${key}${workspace ? `?${new URLSearchParams({ workspaceId: workspace.id })}` : ""}`;
     }
     return `/w/${encodeURIComponent(workspace.id)}/settings/${key}`;
   }
 
   const body = section === "preferences" ? <Preferences userId={user.id} />
+    : section === "identity-providers" ? <IdentityProviders key={user.id} />
     : section === "security" ? <AccountSecurity key={user.id} />
     : section === "workspace-profile" ? <WorkspaceProfileSettings key={workspace.id} workspace={workspace} />
     : section === "navigation" ? <WorkspaceNavigationSettings key={workspace.id} workspace={workspace} />

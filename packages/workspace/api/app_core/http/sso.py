@@ -1,10 +1,9 @@
 from ninja import Router, Status
 from pydantic import Field
 
-from app_core.identity import RevokedLogin, audit_identity, unlink_identity
+from app_core.identity import RevokedLogin, audit_identity, configured_sources, unlink_identity
 from app_core.identity_contract import SsoRejected
 from app_core.sso import begin_authorization, complete_authorization
-from app_core.sso_config import providers
 from .schema import ErrorResponse, StrictSchema
 from .security import require_public_csrf, session_auth
 
@@ -71,7 +70,8 @@ ERROR_RESPONSES = INSTALLATION_ERRORS | {
 
 @router.get("/sso/providers", auth=None, response={200: ProviderList} | INSTALLATION_ERRORS)
 def list_sso_providers(request):
-    return {"providers": [{"id": p.provider_id, "displayName": p.display_name} for p in providers()]}
+    return {"providers": [{"id": p.provider_id, "displayName": p.display_name} for p, _ in configured_sources()
+                          if p.show_login_button]}
 
 
 @router.get("/account/external-identities", auth=session_auth, response={
@@ -79,7 +79,7 @@ def list_sso_providers(request):
 } | INSTALLATION_ERRORS)
 def list_external_identities(request):
     identities = {item.provider_id: item for item in request.user.external_identities.all()}
-    configured = {p.provider_id: p for p in providers()}
+    configured = {p.provider_id: p for p, _ in configured_sources()}
     result = []
     for provider_id in dict.fromkeys([*configured, *identities]):
         provider = configured.get(provider_id)

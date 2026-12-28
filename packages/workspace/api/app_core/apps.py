@@ -25,6 +25,9 @@ def register_identity_sources(using, apps=None, **kwargs):
         return
     try:
         revision = apps.get_model("app_core", "IdentityProviderRevision")
+        registration = apps.get_model("app_core", "IdentityProviderRegistration")
+        if not hasattr(registration, "access_revision"):
+            return
     except LookupError:
         return
 
@@ -34,9 +37,9 @@ def register_identity_sources(using, apps=None, **kwargs):
 
     from .identity import audit_identity, register_provider
     from .identity_contract import SsoRejected
-    from .sso_config import providers
+    from .sso_config import deployment_providers
 
-    for provider in providers():
+    for provider in deployment_providers():
         try:
             register_provider(provider.source, using=using)
         except SsoRejected as error:

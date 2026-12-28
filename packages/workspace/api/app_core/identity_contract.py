@@ -14,6 +14,8 @@ class IdentitySource:
     allowed_attributes: frozenset[str] = frozenset()
     session_lifetime_seconds: int | None = None
     logout_url: str | None = field(default=None, repr=False)
+    workspace_ids: tuple[str, ...] | None = None
+    show_login_button: bool = True
 
 
 class SsoRejected(Exception):
@@ -44,8 +46,14 @@ class VerifiedLogout:
     subject: str | None = field(default=None, repr=False)
 
 
-def check_registration(registration, provider: IdentitySource):
+def check_namespace(registration, provider: IdentitySource):
     if (registration is None or registration.provider_id != provider.provider_id
             or registration.protocol != provider.protocol or registration.owner != provider.owner
             or registration.fingerprint != provider.fingerprint):
         raise SsoRejected("sso_provider_changed", 403)
+
+
+def check_registration(registration, provider: IdentitySource):
+    check_namespace(registration, provider)
+    if not registration.enabled:
+        raise SsoRejected("sso_provider_unavailable", 404)

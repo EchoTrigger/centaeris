@@ -15,14 +15,16 @@ from .identity import (
     RevokedLogin, associate_identity, audit_identity, register_provider,
     require_installation, require_login_session,
 )
-from .identity_contract import SsoRejected, check_registration
+from .identity_contract import SsoRejected, check_namespace, check_registration
 from .login_sessions import expired_login
 from .models import IdentityProviderRegistration, SsoAuthorizationAttempt
 from .oauth_adapter import OAuthAdapter
+from .provider_management import check_current, require_admin, revision_token
 from .sso_config import provider_for
 
 
 AUTHORIZATION_LIFETIME = timedelta(minutes=10)
+TEST_RETURN = "/settings/identity-providers"
 
 
 def safe_return_to(value):
@@ -40,7 +42,8 @@ def session_digest(request, *, create=True):
     return salted_hmac("sso.browser-session", request.session.session_key, algorithm="sha256").hexdigest()
 
 
-def begin_authorization(request, provider_id, *, purpose, return_to, current_password="", resume=False):
+def begin_authorization(request, provider_id, *, purpose, return_to, current_password="", resume=False,
+                        expected_revision=None):
     source = None
     actor_id = request.user.pk if request.user.is_authenticated else None
     try:
@@ -53,15 +56,25 @@ def begin_authorization(request, provider_id, *, purpose, return_to, current_pas
             actor = get_user_model().objects.filter(pk=actor_id, is_active=True).first()
             if not actor or not actor.check_password(current_password):
                 raise SsoRejected("account_current_password_invalid", 403)
+        elif purpose == "test":
+            actor = request.user
+            return_to = TEST_RETURN
         elif actor_id is not None:
             raise SsoRejected("sso_already_authenticated", 409)
         register_provider(source)
         with transaction.atomic():
+            # Serialize every new attempt with provider changes and upstream logout.
+            registration = IdentityProviderRegistration.objects.select_for_update().filter(pk=provider_id).first()
+            check_current(source)
+            if purpose == "test":
+                check_namespace(registration, source)
+                require_admin(request)
+                if expected_revision != revision_token(source.revision, registration):
+                    raise SsoRejected("identity_provider_changed", 409)
+            else:
+                check_registration(registration, source)
             resume_digest = ""
             if resume:
-                # Serialize the handoff from expired login to pending attempt with logout notices.
-                registration = IdentityProviderRegistration.objects.select_for_update().filter(pk=provider_id).first()
-                check_registration(registration, source)
                 previous = expired_login(request, consume_for=provider_id)
                 if not previous:
                     raise SsoRejected("sso_state_invalid")
@@ -98,7 +111,7 @@ def consume_attempt(request, provider_id):
                 or attempt.provider_id != provider_id
                 or not constant_time_compare(attempt.session_digest, session_digest(request, create=False))):
             raise SsoRejected("sso_state_invalid")
-        if attempt.purpose == "link":
+        if attempt.purpose in {"link", "test"}:
             if (not request.user.is_authenticated or request.user.pk != attempt.actor_id
                     or not constant_time_compare(request.user.get_session_auth_hash(), attempt.actor_auth_hash)):
                 raise SsoRejected("sso_state_invalid")
@@ -119,6 +132,18 @@ def return_response(path, **message):
     return response
 
 
+@transaction.atomic
+def check_test_login(request, source, attempt, *, completed=False):
+    registration = IdentityProviderRegistration.objects.select_for_update().filter(pk=source.provider_id).first()
+    check_namespace(registration, source)
+    check_current(source)
+    require_admin(request)
+    if not SsoAuthorizationAttempt.objects.filter(pk=attempt.pk, expires_at__gt=timezone.now()).exists():
+        raise SsoRejected("sso_state_invalid")
+    if completed:
+        audit_identity("test", provider=source, attempt=attempt)
+
+
 def complete_authorization(request, provider_id):
     source = attempt = None
     try:
@@ -128,14 +153,22 @@ def complete_authorization(request, provider_id):
         attempt = consume_attempt(request, provider_id)
         adapter = OAuthAdapter(provider)
         try:
-            check_registration(IdentityProviderRegistration.objects.filter(pk=provider_id).first(), source)
             if attempt.provider_revision != source.revision or attempt.provider_fingerprint != source.fingerprint:
                 raise SsoRejected("sso_provider_changed", 403)
+            if attempt.purpose == "test":
+                check_test_login(request, source, attempt)
+            else:
+                check_registration(IdentityProviderRegistration.objects.filter(pk=provider_id).first(), source)
             if attempt.purpose == "link":
                 require_login_session(request)
             principal = adapter.verify(request)
         finally:
             adapter.discard(request)
+        if attempt.purpose == "test":
+            if principal.provider_id != source.provider_id or provider_for(provider_id).revision != source.revision:
+                raise SsoRejected("sso_provider_changed", 403)
+            check_test_login(request, source, attempt, completed=True)
+            return return_response(TEST_RETURN, ssoNotice="verified")
         associate_identity(request, principal, attempt, provider_for(provider_id).source)
         return return_response(attempt.return_to, **({"ssoNotice": "linked"} if attempt.purpose == "link" else {}))
     except RevokedLogin as error:
@@ -150,5 +183,5 @@ def complete_authorization(request, provider_id):
     if attempt and attempt.purpose == "login" and request.user.is_authenticated:
         logout(request)
     audit_identity(attempt.purpose if attempt else "callback", provider=source, attempt=attempt, reason=code)
-    destination = attempt.return_to if attempt and attempt.purpose == "link" else "/login"
+    destination = attempt.return_to if attempt and attempt.purpose in {"link", "test"} else "/login"
     return return_response(destination, ssoError=code)

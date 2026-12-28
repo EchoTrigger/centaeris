@@ -15,6 +15,7 @@ import LibraryRoute from "./routes/LibraryRoute";
 import ExtensionsRoute from "./routes/ExtensionsRoute";
 import InstallRoute, { installLoader, loginLoader } from "./routes/InstallRoute";
 import LoginRoute from "./routes/LoginRoute";
+import { providerLoginLoader } from "./routes/providerLogin";
 import { ForgotPasswordRoute, ResetPasswordRoute } from "./routes/PasswordResetRoute";
 import InvitationActivationRoute from "./routes/InvitationActivationRoute";
 import SettingsRoute from "./routes/SettingsRoute";
@@ -205,6 +206,7 @@ export function createRouter() {
       children: [
         { path: "install", loader: installLoader, Component: InstallRoute },
         { path: "login", loader: loginLoader, Component: LoginRoute },
+        { path: "login/:providerId", loader: providerLoginLoader, Component: LoginRoute },
         { path: "forgot-password", Component: ForgotPasswordRoute },
         { path: "reset-password", Component: ResetPasswordRoute },
         { path: "activate", Component: InvitationActivationRoute },
@@ -219,7 +221,7 @@ export function createRouter() {
               Component: WorkspaceEntry,
             },
             { path: "workspaces", loader: workspacesLoader, Component: WorkspaceEntry },
-            ...["general", "preferences", "security"].map((section) => ({ path: `settings/${section}`, loader: accountSettingsLoader, Component: SettingsRoute })),
+            ...["general", "preferences", "security", "identity-providers"].map((section) => ({ path: `settings/${section}`, loader: accountSettingsLoader, Component: SettingsRoute })),
             {
               id: "workspace",
               path: "w/:workspaceId",
@@ -239,7 +241,7 @@ export function createRouter() {
                         { path: ":libraryObjectId", element: <LibraryObjectRoute embedded inline /> },
                       ] },
                     { path: "extensions", Component: ExtensionsRoute },
-                    ...["preferences", "security", "general", "workspace-profile", "navigation", "plugins", "members", "groups", "models", "environment", "developer", "archive"].map((section) => ({ path: `settings/${section}`, Component: SettingsRoute })),
+                    ...["preferences", "security", "identity-providers", "general", "workspace-profile", "navigation", "plugins", "members", "groups", "models", "environment", "developer", "archive"].map((section) => ({ path: `settings/${section}`, Component: SettingsRoute })),
                   ],
                 },
                 { path: "trash/sessions/:sessionId", Component: TrashSessionRoute },

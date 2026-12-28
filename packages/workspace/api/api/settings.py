@@ -171,7 +171,9 @@ CSRF_TRUSTED_ORIGINS = list(dict.fromkeys(_web_origins))
 SSO_ALLOW_INSECURE_HTTP = boolean_env("SSO_ALLOW_INSECURE_HTTP")
 if SSO_ALLOW_INSECURE_HTTP and not DEBUG:
     raise RuntimeError("SSO_ALLOW_INSECURE_HTTP requires DJANGO_DEBUG=1")
+from app_core.managed_oauth import parse_clients
 from app_core.sso_config import parse_providers
+SSO_CLIENT_SECRETS = parse_clients(os.environ.get("SSO_CLIENT_SECRETS_JSON", ""))
 SSO_PROVIDERS = parse_providers(
     os.environ.get("SSO_PROVIDERS_JSON", "[]"),
     allow_insecure_http=SSO_ALLOW_INSECURE_HTTP,
