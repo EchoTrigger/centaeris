@@ -966,3 +966,6 @@ fn failure_reason(error: &ModelClientError) -> &'static str {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod host_parity_tests;

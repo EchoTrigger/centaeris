@@ -222,7 +222,7 @@ enum LazyConnectionState {
     ContractMismatch(McpConnectError),
     RetryableFailure {
         error: McpConnectError,
-        retry_after: Instant,
+        retry_after: tokio::time::Instant,
     },
 }
 
@@ -247,7 +247,7 @@ impl LazyMcpDynamicToolProvider {
             LazyConnectionState::Connected(provider) => return Ok(provider.clone()),
             LazyConnectionState::ContractMismatch(error) => return Err(error.clone()),
             LazyConnectionState::RetryableFailure { error, retry_after }
-                if Instant::now() < *retry_after =>
+                if tokio::time::Instant::now() < *retry_after =>
             {
                 return Err(error.clone());
             }
@@ -275,7 +275,7 @@ impl LazyMcpDynamicToolProvider {
             Err(error) => {
                 *state = LazyConnectionState::RetryableFailure {
                     error: error.clone(),
-                    retry_after: Instant::now() + RETRYABLE_CONNECT_FAILURE_COOLDOWN,
+                    retry_after: tokio::time::Instant::now() + RETRYABLE_CONNECT_FAILURE_COOLDOWN,
                 };
                 Err(error)
             }
@@ -1563,6 +1563,7 @@ mod tests {
     fn concurrent_retryable_failure_is_shared_until_cooldown_expires() {
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
+            .start_paused(true)
             .build()
             .expect("runtime")
             .block_on(async {
@@ -1608,8 +1609,19 @@ mod tests {
                 assert_eq!(connector.connects.load(Ordering::SeqCst), 1);
                 assert_eq!(connector.discoveries.load(Ordering::SeqCst), 1);
 
-                tokio::time::sleep(RETRYABLE_CONNECT_FAILURE_COOLDOWN + Duration::from_millis(25))
-                    .await;
+                let tick = Duration::from_nanos(1);
+                tokio::time::advance(RETRYABLE_CONNECT_FAILURE_COOLDOWN - tick).await;
+                assert_eq!(
+                    binding
+                        .provider
+                        .execute(fake_request(&binding.contracts[0], 32))
+                        .await
+                        .expect_err("failure cached until cooldown expires"),
+                    "mcp_connection_failed: temporary"
+                );
+                assert_eq!(connector.connects.load(Ordering::SeqCst), 1);
+
+                tokio::time::advance(tick).await;
                 assert_eq!(
                     binding
                         .provider

@@ -21,4 +21,4 @@ tokio = { workspace = true, features = ["io-util", "process", "sync", "time"] }
 [dev-dependencies]
 axum = { workspace = true, features = ["http1", "tokio"] }
 rmcp = { workspace = true, features = ["macros", "server", "transport-streamable-http-server"] }
-tokio = { workspace = true, features = ["io-util", "macros", "net", "rt"] }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "test-util"] }

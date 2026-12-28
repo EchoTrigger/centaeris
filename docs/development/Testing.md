@@ -233,6 +233,22 @@ with `cargo check --locked -p centaeris-model-gateway --lib` to catch implicit
 feature dependencies. The Cargo metadata check in
 `scripts/check_core_dependencies.py` enforces the dependency direction.
 
+Run the same local HTTP cases through the CLI and Workspace chat clients with
+
+```sh
+cargo test --locked -p centaeris-cli-runtime -p runtime_server --lib --bin runtime_server -- host_parity_tests
+```
+
+Both hosts check streaming and non-streaming responses for all three protocols.
+A streaming Responses turn also checks that Core retains input 8, output 2 and
+total 12 independently. The CLI tests isolate credentials in child processes.
+Workspace uses an in-memory authority and checks the receipt for each attempt.
+A failed Responses stream with one malformed count must retain the remaining
+counts. A metered HTTP 429 must stop retries in both response formats. Neither
+failure may release tools or a successful terminal event.
+Run the separate ignored `hosted_responses_fixture` test only with dedicated
+Django, PostgreSQL and TLS provider fixtures.
+
 Hosted SDK tests exercise real SDK requests with synthetic HTTP
 responses: credentials work without an application quota binding, upstream
 429/503 metadata remains available, and subsequent requests are neither retried

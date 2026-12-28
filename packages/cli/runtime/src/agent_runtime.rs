@@ -6431,3 +6431,6 @@ mod tests {
         path
     }
 }
+
+#[cfg(test)]
+mod host_parity_tests;
