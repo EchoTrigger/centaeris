@@ -8,14 +8,13 @@ import WorkspaceChatLayout from "../../src/routes/WorkspaceHomeRoute";
 import LibraryObjectRoute from "../../src/routes/LibraryObjectRoute";
 import LibraryPage from "../../src/routes/LibraryRoute";
 import ExtensionsRoute from "../../src/routes/ExtensionsRoute";
-import WorkPrototypeRoute from "../../src/work/WorkPrototypeRoute";
 import { ScrollActivity } from "../../src/components/ScrollActivity";
 import "../../src/globals.css";
 
 configureApi({ apiBaseUrl: location.origin });
 document.documentElement.dataset.theme = new URLSearchParams(location.search).get("theme") || "light";
 await i18n.changeLanguage("en");
-const workspace = { id: "workspace", name: "Research workspace", role: "owner", avatarUrl: null };
+const workspace = { id: "workspace", name: "Research workspace", role: "owner", featureItems: null, avatarUrl: null };
 const user = { id: "user", email: "fixture@example.invalid" };
 const plugin = { name: "research", displayName: "Research tools", shortDescription: "Read source documents and assemble evidence.", version: "1.0.0", packageDigest: "digest", enabled: true, errors: [], capabilities: ["skills", "mcp"], mcpCredentialRefs: ["sources"], hooks: [], scope: "workspace", writable: true,
   mcpServers: [{ id: "Document service", transport: { type: "streamableHttp", endpoint: "https://example.invalid/mcp" }, auth: { type: "bearer", credentialRef: "sources", credentialConfigured: false }, tools: [] }, { id: "Search service", transport: { type: "streamableHttp", endpoint: "https://example.invalid/search" }, auth: { type: "bearer", credentialRef: "sources", credentialConfigured: false }, tools: [] }] };
@@ -69,7 +68,8 @@ window.fetch = async (input, options) => {
 };
 const router = createMemoryRouter([{ id: "authenticated", loader: () => ({ user }), children: [{ id: "workspace", path: "/w/:workspaceId", loader: () => ({ workspace, workspaces: [workspace], selectedSession: null }),
   Component: () => <WorkspaceChatLayout />, children: [
-    { path: "work/*", Component: WorkPrototypeRoute }, { path: "library", element: <LibraryPage embedded />, children: [{ path: ":libraryObjectId", element: <LibraryObjectRoute embedded inline /> }] }, { path: "extensions", Component: ExtensionsRoute },
+    { path: "work/*", lazy: async () => ({ Component: (await import("../../src/work/WorkPrototypeRoute")).default }) },
+    { path: "library", element: <LibraryPage embedded />, children: [{ path: ":libraryObjectId", element: <LibraryObjectRoute embedded inline /> }] }, { path: "extensions", Component: ExtensionsRoute },
   ],
 }] }], { initialEntries: [new URLSearchParams(location.search).get("route") || "/w/workspace/work/inbox"] });
 router.subscribe(state => { const url = new URL(location.href); url.searchParams.set("route", state.location.pathname + state.location.search); history.replaceState(null, "", url); });

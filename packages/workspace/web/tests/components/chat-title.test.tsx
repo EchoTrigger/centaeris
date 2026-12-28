@@ -54,7 +54,7 @@ test("copy reports failure in the menu and retries without writing partial conte
 });
 
 
-test("favoriting a chat saves its metadata and adds a working sidebar entry until unfavorited", async () => {
+test("favoriting a chat keeps its metadata without adding a sidebar entry", async () => {
   configureApi({ apiBaseUrl: window.location.origin });
   const user = userEvent.setup();
   let stored = { ...session, workspaceId: "demo", isUnread: false, isManuallyUnread: false, latestAttentionSequence: "0", readThroughSequence: "0", attentionRevision: "0" };
@@ -71,7 +71,7 @@ test("favoriting a chat saves its metadata and adds a working sidebar entry unti
   function Fixture() {
     const [sessions, setSessions] = useState([stored]);
     const actions = useSessionNavigationActions({ scopeKey: "demo", sessions, onChangeSessions: setSessions });
-    return <><ShellSidebar workspace={{ id: "demo", name: "Demo" }} sessionProps={{ sessions }} />
+    return <><ShellSidebar workspace={{ id: "demo", name: "Demo", featureItems: null }} sessionProps={{ sessions }} />
       <ChatTitle session={sessions[0]} actions={actions} titleControl={<button>{session.title}</button>} /></>;
   }
   function open() {
@@ -81,14 +81,15 @@ test("favoriting a chat saves its metadata and adds a working sidebar entry unti
   }
   open();
   await user.click(await screen.findByRole("button", { name: "Favorite chat" }));
-  expect(await screen.findByRole("link", { name: session.title })).toBeTruthy();
+  await screen.findByRole("button", { name: "Unfavorite chat" });
+  expect(screen.queryByRole("link", { name: session.title })).toBeNull();
   expect(screen.getByRole("button", { name: "Unfavorite chat" }).getAttribute("aria-pressed")).toBe("true");
   expect(writes).toEqual([{ isPinned: true }]);
   cleanup();
   const router = open();
-  await user.click(await screen.findByRole("link", { name: session.title }));
-  await waitFor(() => expect(router.state.location.pathname).toBe("/w/demo/sessions/s"));
+  await screen.findByRole("button", { name: "Unfavorite chat" });
+  expect(router.state.location.pathname).toBe("/w/demo/app");
   await user.click(screen.getByRole("button", { name: "Unfavorite chat" }));
-  await waitFor(() => expect(screen.queryByRole("link", { name: session.title })).toBeNull());
+  await waitFor(() => expect(screen.getByRole("button", { name: "Favorite chat" }).getAttribute("aria-pressed")).toBe("false"));
   expect(writes).toEqual([{ isPinned: true }, { isPinned: false }]);
 });

@@ -12,7 +12,7 @@ test("Inbox and catalogs keep navigation, acknowledged state and usable controls
   const server = await createServer({ root: fileURLToPath(new URL("../..", import.meta.url)), server: { port: 0, host: "127.0.0.1" } });
   try {
     await server.listen();
-    await runBrowser(`${server.resolvedUrls.local[0]}tests/browser/workspace-catalogs.html?theme=${process.env.CENTAERIS_CATALOG_THEME || "light"}`, { width: 1280, height: 900 }, profile, async ({ evaluate, send, frame, press }) => {
+    await runBrowser(`${server.resolvedUrls.local[0]}tests/browser/workspace-catalogs.html?route=/w/workspace/library&theme=${process.env.CENTAERIS_CATALOG_THEME || "light"}`, { width: 1280, height: 900 }, profile, async ({ evaluate, send, frame, press }) => {
       const text = value => evaluate(`document.body.textContent.includes(${JSON.stringify(value)})`);
       const click = value => evaluate(`([...document.querySelectorAll('button,a,[role=menuitem]')].find(element => element.textContent.trim() === ${JSON.stringify(value)})).click()`);
       async function capture(name) {
@@ -22,6 +22,55 @@ test("Inbox and catalogs keep navigation, acknowledged state and usable controls
         const { data } = await send("Page.captureScreenshot", { format: "png" });
         await writeFile(join(process.env.CENTAERIS_CATALOG_SCREENSHOT_DIR, `${name}.png`), Buffer.from(data, "base64"));
       }
+      // Exercise the catalog before any prototype route loads its own styles.
+      async function checkBreadcrumb() {
+        const trail = await evaluate(`(() => {
+          const items = [...document.querySelectorAll('nav[aria-label="Breadcrumb"] li')];
+          return items.map(item => ({
+            marker: getComputedStyle(item).listStyleType,
+            center: item.getBoundingClientRect().top + item.getBoundingClientRect().height / 2,
+          }));
+        })()`);
+        assert.ok(trail.length > 0);
+        for (const item of trail) {
+          assert.equal(item.marker, "none", "breadcrumb has no list numbers");
+          assert.ok(Math.abs(item.center - trail[0].center) < 1, "breadcrumb fits on one line");
+        }
+      }
+      await waitFor(() => text("Research brief.pdf"), "Space materials");
+      await checkBreadcrumb();
+      await capture("space");
+      await click("New");
+      await waitFor(() => evaluate("document.querySelectorAll('[role=menuitem]').length === 4"), "Space creation menu");
+      assert.ok(await evaluate("[...document.querySelectorAll('[role=menuitem]')].every((item, index, items) => index === 0 || item.getBoundingClientRect().top >= items[index-1].getBoundingClientRect().bottom)"), "menu actions occupy separate rows");
+      assert.ok(await evaluate("getComputedStyle(document.querySelector('[role=menu]')).boxShadow !== 'none'"), "menu floats above the directory");
+      await capture("space-create-menu");
+      await click("Upload files");
+      await waitFor(() => evaluate("Boolean(document.querySelector('[role=dialog]'))"), "upload dialog");
+      await click("Cancel");
+      await click("Review notes");
+      await waitFor(() => evaluate("Boolean(document.querySelector('.libraryFileView textarea'))"), "same-area note editor");
+      assert.equal(await evaluate("document.querySelector('.libraryFileView textarea').value"), "Review the evidence before publishing.");
+      assert.ok(await evaluate("Boolean(document.querySelector('.libraryRow'))"), "directory remains mounted while editing");
+      await checkBreadcrumb();
+      await capture("space-note");
+      await evaluate("document.querySelector('header.catalogHeader nav.spaceDetailBreadcrumb a').click()");
+      await waitFor(() => evaluate("!document.querySelector('.libraryFileView')"), "returned to materials");
+      await evaluate("[...document.querySelectorAll('nav[aria-label=\"Library sections\"] a')].find(link => link.textContent === 'Shared libraries').click()");
+      await waitFor(() => text("Research documents"), "authorized libraries");
+      await checkBreadcrumb();
+      await capture("shared-libraries");
+      await evaluate("[...document.querySelectorAll('button')].find(button => button.textContent.trim() === 'New library').focus()");
+      await press("Enter");
+      await waitFor(() => evaluate("document.activeElement?.matches('[role=dialog] input[required]')"), "new-library name has focus");
+      await capture("shared-library-create");
+      await press("Escape");
+      await waitFor(() => evaluate("!document.querySelector('[role=dialog]') && document.activeElement?.textContent === 'New library'"), "cancel restores focus to the library action");
+      await click("Research documents");
+      await waitFor(() => text("Research brief.pdf"), "source contents");
+      await evaluate("catalogFixture.back()");
+      await waitFor(() => text("Can view"), "source list history");
+      await evaluate("catalogFixture.navigate('work/inbox')");
       await waitFor(() => text("Alex assigned this issue to you."), "Inbox items");
       await evaluate("document.querySelector('.inboxItem').click()");
       await waitFor(() => evaluate("Boolean(document.querySelector('[aria-label=\"Mark as unread\"]:not(:disabled)'))"), "notification detail acknowledged");
@@ -42,36 +91,6 @@ test("Inbox and catalogs keep navigation, acknowledged state and usable controls
       await evaluate("document.querySelector('[aria-label=\"Restore to inbox\"]').click()");
       await waitFor(() => evaluate(`Boolean(document.querySelector('[aria-label="Archive notification"]:not(:disabled)')) && document.querySelector('[aria-label="Notifications"]')?.getAttribute("aria-busy") === "false" && !document.querySelector(".inboxItem")`), "server-acknowledged empty archive after restore");
       assert.ok(await evaluate(`[...document.querySelectorAll(".inboxTabs button")].some(button => button.textContent === "Archived" && button.getAttribute("aria-pressed") === "true")`), "archive filter retained");
-      await evaluate("catalogFixture.navigate('library')");
-      await waitFor(() => text("Research brief.pdf"), "Space materials");
-      await capture("space");
-      await click("New");
-      await waitFor(() => evaluate("document.querySelectorAll('[role=menuitem]').length === 4"), "Space creation menu");
-      assert.ok(await evaluate("[...document.querySelectorAll('[role=menuitem]')].every((item, index, items) => index === 0 || item.getBoundingClientRect().top >= items[index-1].getBoundingClientRect().bottom)"), "menu actions occupy separate rows");
-      await capture("space-create-menu");
-      await click("Upload files");
-      await waitFor(() => evaluate("Boolean(document.querySelector('[role=dialog]'))"), "upload dialog");
-      await click("Cancel");
-      await click("Review notes");
-      await waitFor(() => evaluate("Boolean(document.querySelector('.libraryFileView textarea'))"), "same-area note editor");
-      assert.equal(await evaluate("document.querySelector('.libraryFileView textarea').value"), "Review the evidence before publishing.");
-      assert.ok(await evaluate("Boolean(document.querySelector('.libraryRow'))"), "directory remains mounted while editing");
-      await capture("space-note");
-      await evaluate("document.querySelector('header.catalogHeader nav.spaceDetailBreadcrumb a').click()");
-      await waitFor(() => evaluate("!document.querySelector('.libraryFileView')"), "returned to materials");
-      await evaluate("[...document.querySelectorAll('nav[aria-label=\"Library sections\"] a')].find(link => link.textContent === 'Shared libraries').click()");
-      await waitFor(() => text("Research documents"), "authorized libraries");
-      await capture("shared-libraries");
-      await evaluate("[...document.querySelectorAll('button')].find(button => button.textContent.trim() === 'New library').focus()");
-      await press("Enter");
-      await waitFor(() => evaluate("document.activeElement?.matches('[role=dialog] input[required]')"), "new-library name has focus");
-      await capture("shared-library-create");
-      await press("Escape");
-      await waitFor(() => evaluate("!document.querySelector('[role=dialog]') && document.activeElement?.textContent === 'New library'"), "cancel restores focus to the library action");
-      await click("Research documents");
-      await waitFor(() => text("Research brief.pdf"), "source contents");
-      await evaluate("catalogFixture.back()");
-      await waitFor(() => text("Can view"), "source list history");
       await evaluate("catalogFixture.navigate('work/home')");
       await waitFor(() => text("Workspace resources"), "Home resources");
       await evaluate("window.catalogFixture = undefined");

@@ -663,6 +663,12 @@ class WorkspaceGroup(models.Model):
         return super().save(*args, **kwargs)
 
 
+class WorkspaceFeaturePolicy(models.Model):
+    group = models.OneToOneField(WorkspaceGroup, on_delete=models.CASCADE, primary_key=True)
+    items = models.JSONField(null=True)
+    revision = models.PositiveBigIntegerField(default=1)
+
+
 class WorkspaceModelAccess(models.Model):
     """An audience follows a model family across revisions within one workspace."""
 

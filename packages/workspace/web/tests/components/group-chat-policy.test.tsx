@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { cleanup, render, screen, waitFor, within } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { createMemoryRouter, RouterProvider } from "react-router";
 import { afterEach, expect, test, vi } from "vitest";
@@ -40,11 +40,12 @@ async function setup() {
     if (path === base + "/groups") return { groups: [all, group] };
     if (path === base + "/members") return { members: [member, { ...member, membershipId: "m2", userId: "user2", email: "", displayName: "Lee" }] };
     if (path === base + "/groups/all/members" || path === base + "/groups/east/members") return { members: [member] };
+    if (path.endsWith("/features")) return read(path, options.signal);
     if (path === chat("all") || path === chat("east")) return read(path, options.signal);
     throw new Error(path);
   });
   const user = userEvent.setup();
-  const workspace = { id: "w", name: "Team", role: "admin" };
+  const workspace = { id: "w", name: "Team", role: "admin", featureItems: null };
   const url = "/w/w/settings/groups";
   const router = createMemoryRouter([
     { path: url, id: "workspace", element: <WorkspaceGroupsRoute embedded />, loader: () => ({ workspace }) },
@@ -74,6 +75,24 @@ test("the same passwordless member appears by name in the roster and policy prev
   await user.selectOptions(who, "Lee");
   await waitFor(() => expect(write).toHaveBeenLastCalledWith(chat("all") + "/preview", "POST",
     expect.objectContaining({ membershipId: "m2" })));
+});
+
+test("out-of-range group priorities block both preview and save", async () => {
+  const { user, openChat, chooseGroup, write } = await setup();
+  await chooseGroup();
+  await openChat();
+  const field = screen.getByRole("spinbutton") as HTMLInputElement;
+  for (const value of ["101", "-1", "2.5"]) {
+    fireEvent.change(field, { target: { value } });
+    expect(field.checkValidity()).toBe(false);
+    await user.click(button("Preview"));
+    await user.click(button("Save"));
+    expect(write).not.toHaveBeenCalled();
+  }
+  for (const value of ["0", "100"]) {
+    fireEvent.change(field, { target: { value } });
+    expect(field.checkValidity()).toBe(true);
+  }
 });
 
 test("members open first, all members sets the workspace default, and a switch restores the group's own draft", async () => {
@@ -258,4 +277,49 @@ test("a late response from another group never populates the visible controls", 
   expect((await openChat()).value).toBe("");
   pending.resolve({ ...result, policy: { ...empty, modelConfigRef: "m" } });
   await waitFor(() => expect(box("Default model").value).toBe(""));
+});
+
+test("the first save activates the all members policy even when its menu is unchanged", async () => {
+  const { user, write, read } = await setup();
+  const items = ["agent", "library", "extensions"];
+  read.mockResolvedValue({ items, revision: 0 });
+  write.mockResolvedValue({ items, revision: 1 });
+  await user.click(tab("Permissions"));
+  const agent = await screen.findByRole<HTMLInputElement>("checkbox", { name: "Agent" });
+  expect(agent.checked && agent.disabled).toBe(true);
+  expect(screen.getAllByRole("checkbox")).toHaveLength(3);
+  expect(screen.getByRole<HTMLInputElement>("checkbox", { name: "Plugins" }).checked).toBe(true);
+  expect(button("Save").disabled).toBe(false);
+  await user.click(button("Save"));
+  expect(write).toHaveBeenCalledWith(base + "/groups/all/features", "PUT", { items, revision: 0 });
+  await waitFor(() => expect(button("Save").disabled).toBe(true));
+});
+
+test("a custom group inherits the baseline until edited and can return to inheritance", async () => {
+  const { user, write, read, chooseGroup } = await setup();
+  read.mockImplementation(async path => path === base + "/groups/all/features"
+    ? { items: ["agent", "library"], revision: 3 } : { items: null, revision: 0 });
+  await chooseGroup();
+  await user.click(tab("Permissions"));
+  const inherit = await screen.findByRole<HTMLInputElement>("checkbox", { name: "Inherit from all members" });
+  const library = screen.getByRole<HTMLInputElement>("checkbox", { name: "Library" });
+  expect(inherit.checked).toBe(true);
+  expect(library.disabled && library.checked).toBe(true);
+  await user.click(inherit);
+  library.focus();
+  await user.keyboard(" ");
+  expect(library.checked).toBe(false);
+  await user.click(tab("Members"));
+  await user.click(tab("Permissions"));
+  expect((await screen.findByRole<HTMLInputElement>("checkbox", { name: "Library" })).checked).toBe(false);
+  write.mockRejectedValueOnce(new ApiError("unavailable", 503))
+    .mockResolvedValueOnce({ items: ["agent"], revision: 1 }).mockResolvedValueOnce({ items: null, revision: 2 });
+  await user.click(button("Save"));
+  expect((await screen.findByRole("alert")).textContent).toContain("Could not save permissions.");
+  await user.click(button("Save"));
+  expect(write).toHaveBeenLastCalledWith(base + "/groups/east/features", "PUT", { items: ["agent"], revision: 0 });
+  await waitFor(() => expect(button("Save").disabled).toBe(true));
+  await user.click(screen.getByRole("checkbox", { name: "Inherit from all members" }));
+  await user.click(button("Save"));
+  expect(write).toHaveBeenLastCalledWith(base + "/groups/east/features", "PUT", { items: null, revision: 1 });
 });

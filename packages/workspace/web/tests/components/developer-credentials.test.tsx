@@ -25,7 +25,7 @@ async function openDeveloper(role: "owner" | "member", query = "") {
     children: [{
       id: "workspace",
       path: "w/:workspaceId",
-      loader: ({ params }) => ({ workspace: { id: params.workspaceId, role } }),
+      loader: ({ params }) => ({ workspace: { id: params.workspaceId, role, featureItems: null } }),
       children: [{ path: "settings/developer", Component: SettingsRoute }],
     }],
   }], { initialEntries: ["/w/research/settings/developer" + query] });

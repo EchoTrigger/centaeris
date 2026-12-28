@@ -64,7 +64,7 @@ const text = value => Array.isArray(value) ? value.map(text).join("") : typeof v
 export const button = (tree, label) => nodes(tree, node => node.type === "button" && (text(node.props.children) === label || node.props["aria-label"] === label))[0];
 export function environment(overrides = {}) {
   const state = {
-    workspace: { id: "workspace", name: "Synthetic workspace", role: "member", avatarUrl: null },
+    workspace: { id: "workspace", name: "Synthetic workspace", role: "member", featureItems: null, avatarUrl: null },
     user: { id: "user" },
     navigations: [], revalidationCount: 0, modal: null,
     blocker: { state: "unblocked", resets: 0, proceeds: 0, reset() { this.state = "unblocked"; this.resets++; }, proceed() { this.state = "proceeding"; this.proceeds++; } },

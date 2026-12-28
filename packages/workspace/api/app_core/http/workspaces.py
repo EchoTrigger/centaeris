@@ -15,6 +15,7 @@ from ninja.responses import codes_4xx
 from pydantic import Field, ValidationError, field_validator, model_validator
 
 from app_core.assets import captured_input_fields, DeferredInputResolutionError
+from app_core.feature_access import feature_allowed
 from app_core.supplement_inputs import capture_supplement_inputs, validate_attachment_only_images
 from app_core.app_delegations import require_delegated_session, require_request_delegation
 from app_core.hosted_operations import (
@@ -99,9 +100,6 @@ from .response_schema import (
     ActiveTranscriptAgentRunEnvelope,
     SessionsEnvelope,
     SessionSearchEnvelope,
-    WorkspaceEnvelope,
-    WorkspaceNavigationItem,
-    WorkspaceNavigationItems,
     WorkspacesEnvelope,
     WorkspacePluginEnvelope,
     WorkspacePluginResponse,
@@ -280,17 +278,6 @@ class SessionMetadataRequest(StrictSchema):
     is_unread: bool | None = Field(default=None)
 
 
-class WorkspaceNavigationRequest(StrictSchema):
-    navigation_items: WorkspaceNavigationItems
-
-    @field_validator("navigation_items")
-    @classmethod
-    def unique_navigation_items(cls, value: list[WorkspaceNavigationItem] | None) -> list[WorkspaceNavigationItem] | None:
-        if value is not None and len(value) != len(set(value)):
-            raise ValueError("duplicate_navigation_item")
-        return value
-
-
 class PluginEnablementRequest(StrictSchema):
     enabled: bool
 
@@ -302,28 +289,12 @@ class PluginEnablementRequest(StrictSchema):
 )
 def list_workspaces(request):
     workspaces = [
-        serialize_workspace(membership.workspace, membership.role)
+        serialize_workspace(membership)
         for membership in request.user.workspace_memberships.select_related(
             "workspace"
         ).filter(workspace__status="active")
     ]
     return {"workspaces": workspaces}
-
-
-@router.patch(
-    "/workspaces/{workspace_id}/navigation",
-    auth=session_auth,
-    response={200: WorkspaceEnvelope} | COMMON_ERROR_RESPONSES,
-)
-def update_workspace_navigation(request, workspace_id: str, payload: WorkspaceNavigationRequest):
-    with transaction.atomic():
-        membership = locked_workspace_membership_for(request.user, workspace_id, allowed_roles=WORKSPACE_ADMIN_ROLES)
-        if membership is None:
-            return Status(403, {"error": "workspace_navigation_forbidden"})
-        workspace = membership.workspace
-        workspace.navigation_items = payload.navigation_items
-        workspace.save(update_fields=["navigation_items", "updatedAt"])
-        return {"workspace": serialize_workspace(workspace, membership.role)}
 
 
 @router.get(
@@ -444,7 +415,7 @@ def set_workspace_plugin_enabled(
     response={200: WorkspaceSkillsEnvelope} | COMMON_ERROR_RESPONSES,
 )
 def list_workspace_skills(request, workspace_id: str):
-    workspace = _workspace_for_user(request.user, workspace_id)
+    workspace = _extension_workspace(request.user, workspace_id)
     if workspace is None:
         return Status(404, {"error": "workspace_not_found"})
     try:
@@ -460,7 +431,7 @@ def list_workspace_skills(request, workspace_id: str):
     response={200: WorkspaceSkillDetailEnvelope} | COMMON_ERROR_RESPONSES,
 )
 def get_workspace_skill(request, workspace_id: str, skill_id: str):
-    workspace = _workspace_for_user(request.user, workspace_id)
+    workspace = _extension_workspace(request.user, workspace_id)
     if workspace is None:
         return Status(404, {"error": "workspace_not_found"})
     try:
@@ -1917,7 +1888,12 @@ def _plugin_workspace_for_user(user, workspace_id, *, allowed_roles=None):
             return None
     if user.is_authenticated and user.is_superuser:
         return Workspace.objects.filter(pk=workspace_id, status="active").first()
-    return _workspace_for_user(user, workspace_id)
+    return _extension_workspace(user, workspace_id)
+
+
+def _extension_workspace(user, workspace_id):
+    membership = workspace_membership_for(user, workspace_id)
+    return membership.workspace if feature_allowed(membership, "extensions") else None
 
 
 def _workspace_for_user(

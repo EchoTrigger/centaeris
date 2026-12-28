@@ -4,7 +4,6 @@ import { FrontendProvider } from '@centaeris/ui/provider';
 import { configureApi } from '../../src/api';
 import { i18n } from '../../src/i18n';
 import WorkspaceChatLayout from '../../src/routes/WorkspaceHomeRoute';
-import WorkPrototypeRoute from '../../src/work/WorkPrototypeRoute';
 import SettingsRoute from '../../src/routes/SettingsRoute';
 import { rememberSentAttachmentRefs } from '../../src/shell/workspaceChatState';
 import type { TranscriptBlock } from '../../src/chat/transcriptContract';
@@ -47,7 +46,7 @@ document.documentElement.dataset.theme = fixtureParams.get('theme') ?? 'light';
 await i18n.changeLanguage(fixtureParams.get('language') ?? 'en');
 const workspace = {
   id: 'workspace', name: 'Navigation fixture', role: 'owner', avatarUrl: null,
-  navigationItems: ['inbox', 'myIssues', 'reviews', 'agent', 'library', 'extensions', 'favorites', 'teamHome', 'teamIssues', 'teamProjects', 'teamViews'],
+  featureItems: null, navigationItems: ['inbox', 'myIssues', 'reviews', 'agent', 'library', 'extensions', 'favorites', 'teamHome', 'teamIssues', 'teamProjects', 'teamViews'],
 };
 const rows = Array.from({ length: 48 }, (_, index) => ({ id: `session-${index}`, workspaceId: workspace.id,
   projectId: index < 4 ? 'project' : null, currentEnvironmentId: null, executionMode: null, title: index === 5 ? `Conversation 5 ${"long title ".repeat(20)}`.trim() : `Conversation ${index}`,
@@ -174,7 +173,7 @@ window.fetch = async (input, options) => {
 const router = createMemoryRouter([{ id: 'authenticated', loader: () => ({ user }), children: [{ id: 'workspace', path: '/w/:workspaceId',
   loader: ({ params }) => ({ workspace, workspaces: [workspace], selectedSession: rows.find(row => row.id === params.sessionId) ?? null }),
   shouldRevalidate: () => true, Component: () => <WorkspaceChatLayout />,
-  children: [{ path: 'work/*', element: <WorkPrototypeRoute /> }, { path: 'sessions/:sessionId', element: null }, { path: 'app', element: null },
+  children: [{ path: 'sessions/:sessionId', element: null }, { path: 'app', element: null },
     { path: 'library', element: <h1>Navigation library</h1> },
     { path: 'settings/preferences', Component: SettingsRoute }, { path: 'reports', element: <main data-report-page><input aria-label="Report filter" defaultValue="Keep this filter" /></main> },
     { path: 'settings/archive', Component: SettingsRoute }],
@@ -293,7 +292,6 @@ Object.assign(window, { sessionNavigationFixture: { requests, failures, mutation
   trash: () => router.navigate('/w/workspace/settings/archive?view=deleted'),
   library: () => router.navigate('/w/workspace/library'),
   pin: (id: string, pinned: boolean, streamId = chatSession) => { rows.find(row => row.id === id)!.isPinned = pinned; send(streamId, 'navigation', { snapshotId: `pin-${Date.now()}`, offset: 0, hasMore: false, sessions: rows }); },
-  task: () => router.navigate('/w/workspace/work/tasks/CW-12'),
   reports: () => router.navigate('/w/workspace/reports'),
   preferences: () => router.navigate('/w/workspace/settings/preferences'),
   back: () => router.navigate(-1), forward: () => router.navigate(1), search: () => router.state.location.search,

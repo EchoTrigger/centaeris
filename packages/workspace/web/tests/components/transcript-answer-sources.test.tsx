@@ -47,6 +47,15 @@ test("file previews and downloads keep the original attachment or citation ident
   expect(attachmentCanPreview(link)).toBe(true);
   expect(attachmentPreviewUrl(link)).toBe("https://example.test/api/library/file/preview?attachmentId=link%3A1");
   expect(attachmentDownloadUrl(link)).toBe("https://example.test/api/library/file/download?attachmentId=link%3A1");
+  const shared = { ...link, assetKind: "sourceObject" };
+  expect(attachmentDownloadUrl(shared)).toBe("https://example.test/api/source-objects/file/download?attachmentId=link%3A1");
+  for (const file of [link, shared]) {
+    for (const displayName of ["table.xlsx", "file.docx"]) {
+      expect(attachmentPreviewUrl({ ...file, displayName })).toBe(
+        `https://example.test/api/office-preview/${file.assetKind}/file?lang=en&attachmentId=link%3A1`,
+      );
+    }
+  }
   const row = reference("pinned");
   const signal = new AbortController().signal;
   vi.stubGlobal("fetch", vi.fn(async () => detailResponse(row, { startLine: 1, endLine: 2 })));

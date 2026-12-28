@@ -3,6 +3,7 @@ from typing import Literal
 
 from django.db import transaction
 from django.db.models import F
+from django.http import HttpResponse
 from django.utils import timezone
 from ninja import Router, Status
 from pydantic import Field, field_validator
@@ -14,6 +15,8 @@ from app_core.assets import (
     store_upload,
     tombstone_stored_resources,
 )
+from app_core.chat_policy import member_policy, member_sources
+from app_core.feature_access import feature_allowed
 from app_core.material_contract import KnowledgeError
 from app_core.models import (
     DerivedResource,
@@ -44,6 +47,7 @@ from app_core.workspace_access import (
     WORKSPACE_ADMIN_ROLES,
     locked_workspace_membership_for,
     readable_sources_for_memberships,
+    shared_submission_membership_for,
     source_access_is_at_least,
     source_access_map_for_workspace_member,
     workspace_membership_for,
@@ -156,12 +160,42 @@ def _serialize_source_grant(grant: SourceGrant) -> dict:
     }
 
 
+class ChatSource(StrictSchema):
+    id: str
+    name: str
+    status: Literal["ready"]
+
+
+class ChatSourceList(StrictSchema):
+    sources: list[ChatSource]
+
+
+@router.get("/workspaces/{workspace_id}/chat-sources", auth=session_auth,
+            response={200: ChatSourceList} | COMMON_ERROR_RESPONSES)
+@transaction.atomic
+def list_chat_sources(request, response: HttpResponse, workspace_id: str):
+    """Offer only names and IDs selectable in chat, independent of the library directory."""
+    response["Cache-Control"] = "private, no-store"
+    if request.GET:
+        return Status(400, {"error": "request_invalid"})
+    member = shared_submission_membership_for(request.user, workspace_id)
+    if member is None:
+        return Status(404, {"error": "workspace_not_found"})
+    policy = member_policy(workspace_id, member.user_id)
+    if policy and not policy.allow_source_switch:
+        return {"sources": []}
+    sources = member_sources(workspace_id, member.user_id).order_by("name", "id")
+    return {"sources": list(sources.values("id", "name", "status"))}
+
+
 @router.get(
     "/workspaces/{workspace_id}/sources",
     auth=session_auth,
     response={200: SourcesEnvelope} | COMMON_ERROR_RESPONSES,
 )
 def list_sources(request, workspace_id: str):
+    if not feature_allowed(workspace_membership_for(request.user, workspace_id), "library"):
+        return Status(404, {"error": "workspace_not_found"})
     access_by_source = source_access_map_for_workspace_member(
         request.user,
         workspace_id,
@@ -882,7 +916,7 @@ def _source_content_unavailable(source: Source):
 
 def _source_for_member(user, workspace_id: str, source_id: str):
     membership = workspace_membership_for(user, workspace_id)
-    if membership is None:
+    if not feature_allowed(membership, "library"):
         return None
     try:
         source = Source.objects.get(id=source_id, workspace_id=workspace_id)
@@ -917,7 +951,7 @@ def _locked_source_for_access(
     required_access: str,
 ):
     membership = locked_workspace_membership_for(user, workspace_id)
-    if membership is None:
+    if not feature_allowed(membership, "library"):
         return None
     source = Source.objects.select_for_update().filter(
         id=source_id,

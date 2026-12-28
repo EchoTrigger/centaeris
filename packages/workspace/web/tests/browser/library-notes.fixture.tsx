@@ -55,7 +55,7 @@ window.fetch = async (input, options = {}) => {
   return json(url.pathname.endsWith("/note") ? document : { object: document.object });
 };
 const router = createMemoryRouter([{ id: "authenticated", loader: () => ({ user: { id: "note-browser-owner", email: "fixture", displayName: "", canVerifyPassword: true, isStaff: false, isSuperuser: false, isExternalLogin: false } }), children: [
-  { id: "workspace", path: "/w/fixture", loader: () => ({ workspace: { id: "fixture", name: "Notes", role: "member", avatarUrl: null }, notes: [] }), children: [
+  { id: "workspace", path: "/w/fixture", loader: () => ({ workspace: { id: "fixture", name: "Notes", role: "member", featureItems: null, avatarUrl: null }, notes: [] }), children: [
     { path: "library/:libraryObjectId", Component: LibraryObjectRoute },
   ] },
 ] }], { initialEntries: ["/w/fixture/library/browser-note"] });

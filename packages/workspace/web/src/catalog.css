@@ -1,3 +1,29 @@
+/* Catalog pages and the work prototype share these controls. */
+.workHeader { min-height:52px; padding:8px 16px; display:flex; justify-content:space-between; align-items:center; gap:16px; }
+.workHeader h1 { display:flex; align-items:center; gap:10px; font-size:14px; letter-spacing:0; font-weight:500; }
+.workHeader h1 > svg { color:var(--process-text); }
+
+@media (max-width:760px) {
+  .workHeader { padding:8px 12px; flex-wrap:wrap; }
+}
+
+.workBreadcrumb { min-width:0; flex:1; color:var(--on-surface); font-size:14px; line-height:20px; }
+.workBreadcrumb ol { display:flex; align-items:center; min-width:0; margin:0; padding:0; list-style:none; }
+.workBreadcrumb li { display:flex; align-items:center; min-width:0; gap:9px; }
+.workBreadcrumb li + li { margin-left:9px; }
+.workBreadcrumb li:first-child { flex:none; }
+.workBreadcrumb a,.workHeader .workBreadcrumb h1 { font:inherit; font-weight:500; color:inherit; }
+.workBreadcrumb a { text-decoration:none; }
+.workBreadcrumb a:hover { text-decoration:none; color:var(--on-surface); }
+.workBreadcrumb a,.workBreadcrumb [aria-current="page"] { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.workBreadcrumbSeparator { flex:none; color:var(--process-text); }
+.workBreadcrumbCurrent { font-weight:400; }
+
+.workMenuPositioner { z-index:110; }
+.workMenu { min-width:200px; max-width:calc(100vw - 24px); max-height:var(--available-height); overflow:auto; padding:5px; border:0; border-radius:8px; background:var(--surface-raised); color:var(--on-surface); box-shadow:var(--workspace-floating-shadow); outline:none; font-size:13px; }
+.workMenuItem { display:flex; align-items:center; gap:8px; width:100%; min-height:var(--control-height-compact); padding:5px 8px; background:transparent; color:inherit; font:inherit; border:0; border-radius:5px; text-align:left; cursor:pointer; }
+.workMenu svg { width:16px; height:16px; flex-shrink:0; stroke-width:2; }
+
 /* Workspace catalogs use the same header, density and neutral surfaces as Issues. */
 .catalogPage, .extensionPage.catalogPage { box-sizing:border-box; width:100%; min-width:0; min-height:100%; margin:0; padding:0 8px 32px; color:var(--on-surface); font-size:14px; }
 .catalogPage *, .inboxLayout * { box-sizing:border-box; }

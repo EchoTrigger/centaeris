@@ -25,7 +25,7 @@ const fixture = vi.hoisted(() => ({
   subscriptions: [] as Subscription[],
   navigate: vi.fn(),
   selectedSession: null as SessionSummary | null,
-  user: { id: "user" }, workspace: { id: "workspace", name: "Synthetic workspace", avatarUrl: null as string | null },
+  user: { id: "user" }, workspace: { id: "workspace", name: "Synthetic workspace", featureItems: null, avatarUrl: null as string | null },
   activeRun: null as { agentRunId: string; status: string; streamCursor: string } | null,
   pendingSupplements: [] as { supplementId: string; message: string; attachmentRefs: string[] }[],
   activeRead: null as Promise<{ agentRun: { agentRunId: string; status: string; streamCursor: string } | null; pendingSupplements: { supplementId: string; message: string; attachmentRefs: string[] }[] }> | null,
@@ -165,7 +165,7 @@ async function chooseModel() {
 beforeEach(() => {
   configureApi({ apiBaseUrl: window.location.origin });
   sessionStorage.clear(); localStorage.clear(); fixture.activeRun = null; fixture.selectedSession = null; fixture.pendingSupplements = []; fixture.activeRead = null;
-  fixture.workspace = { id: "workspace", name: "Synthetic workspace", avatarUrl: null };
+  fixture.workspace = { id: "workspace", name: "Synthetic workspace", featureItems: null, avatarUrl: null };
   vi.stubGlobal("crypto", webcrypto);
   window.history.replaceState({}, "", "/w/workspace/sessions/session");
   const preferences = chatPreferencesFixture();
@@ -201,7 +201,7 @@ test.each([false, true])("a locked new chat sends with group defaults and no pic
   const initial = fixture.request.getMockImplementation()!;
   fixture.request.mockImplementation(async (path, options) => {
     if (path === preferencePath) return fixedSelection();
-    if (path.endsWith("/sources")) return { sources: [{ id: "guide", name: "Guide", status: "ready" }] };
+    if (path.endsWith("/chat-sources")) return { sources: [{ id: "guide", name: "Guide", status: "ready" }] };
     if (path.endsWith("/messages")) return receiptFor(options);
     return initial(path, options);
   });
@@ -230,7 +230,7 @@ test("removing the last default library stays empty after signing in on a fresh 
       }
       return state;
     }
-    if (path.endsWith("/sources")) return { sources: [{ id: "guide", name: "Guide", status: "ready" }] };
+    if (path.endsWith("/chat-sources")) return { sources: [{ id: "guide", name: "Guide", status: "ready" }] };
     if (path.endsWith("/messages")) return receiptFor(options);
     return initial(path, options);
   });
@@ -271,7 +271,7 @@ test.each([true, false])("fixed libraries keep file uploads available (switch mo
   await user.click(screen.getByRole("button", { name: "appRoute.add" }));
   await screen.findByRole("button", { name: "composerSources.uploadFiles" });
   expect(screen.queryByRole("button", { name: "composerSources.label" })).toBeNull();
-  expect(fixture.request.mock.calls.some(([path]) => path.endsWith("/sources"))).toBe(false);
+  expect(fixture.request.mock.calls.some(([path]) => path.endsWith("/chat-sources"))).toBe(false);
   await user.keyboard("{Escape}");
   await user.type(draft, "{Enter}");
   await waitFor(() => expect(callsFor("/messages")).toHaveLength(1));
@@ -290,7 +290,7 @@ test("a failed local library import cannot silently send against the new group d
       if (options?.method === "PATCH") throw new ApiError("chat_preferences_invalid", 409);
       return fixedSelection();
     }
-    if (path.endsWith("/sources")) return { sources: [{ id: "guide", name: "Guide", status: "ready" }] };
+    if (path.endsWith("/chat-sources")) return { sources: [{ id: "guide", name: "Guide", status: "ready" }] };
     return initial(path, options);
   });
   const user = userEvent.setup();
@@ -363,7 +363,7 @@ test("a new Run gets the selected sources and remembers them after acceptance", 
   const accepted = deferred<ReturnType<typeof receiptFor>>();
   const sessionDetails = deferred<{ session: typeof row }>();
   const dispatched = deferred<RequestInit | undefined>();
-  const composerCatalog = "/api/workspaces/workspace/sources";
+  const composerCatalog = "/api/workspaces/workspace/chat-sources";
   let receivedPost = false;
   fixture.request.mockImplementation(async (path, options) => {
     if (path === composerCatalog) return { sources: [
@@ -415,7 +415,7 @@ test("a saved workspace source that is no longer authorized stays removable and 
   const initial = fixture.request.getMockImplementation()!;
   let readable = true;
   fixture.request.mockImplementation(async (path, options) => {
-    if (path.endsWith("/sources")) return { sources: readable ? [{ id: "source", name: "Private notes", status: "ready" }] : [] };
+    if (path.endsWith("/chat-sources")) return { sources: readable ? [{ id: "source", name: "Private notes", status: "ready" }] : [] };
     if (path.endsWith("/source/objects/index")) return { objects: [], processingSpecDigest: "spec", nextCursor: null };
     if (path.endsWith("/messages")) return receiptFor(options);
     return initial(path, options);
@@ -452,7 +452,7 @@ test("the active legacy selection migrates and an explicit removal survives relo
   sessionStorage.setItem(legacyKey("other"), JSON.stringify(["other"]));
   const initial = fixture.request.getMockImplementation()!;
   fixture.request.mockImplementation(async (path, options) => {
-    if (path.endsWith("/sources")) return { sources: [
+    if (path.endsWith("/chat-sources")) return { sources: [
       { id: "active", name: "Active draft source", status: "ready" },
       { id: "other", name: "Other draft source", status: "ready" },
     ] };
@@ -487,7 +487,7 @@ test("a recovered Run leaves a newer source selection intact", async () => {
   let originalReceipt: ReturnType<typeof receiptFor> | undefined;
   let recoverable = false;
   fixture.request.mockImplementation(async (path, options) => {
-    if (path.endsWith("/sources")) return { sources: [
+    if (path.endsWith("/chat-sources")) return { sources: [
       { id: "original", name: "Original source", status: "ready" },
       { id: "next", name: "Next source", status: "ready" },
     ] };
@@ -530,7 +530,7 @@ test("an active Run receives text-only supplemental input with remembered source
   const user = userEvent.setup();
   const initial = fixture.request.getMockImplementation()!;
   fixture.request.mockImplementation(async (path, options) => {
-    if (path.endsWith("/sources")) return { sources: [{ id: "source", name: "Notes", status: "ready" }] };
+    if (path.endsWith("/chat-sources")) return { sources: [{ id: "source", name: "Notes", status: "ready" }] };
     if (path.endsWith("/supplements")) return {
       sessionId: "session", agentRunId: "original-run", disposition: "accepted", queuedCount: 1,
       supplementId: JSON.parse(String(options?.body)).supplementId,
@@ -655,7 +655,7 @@ function adjustableDefaults() {
       { id: "model", providerId: "provider", modelName: "model", displayName: "Synthetic model", thinkingModes: ["low", "high"] },
       { id: "alternate", providerId: "provider", modelName: "alternate", displayName: "Alternate model", thinkingModes: ["high"] },
     ] };
-    if (path.endsWith("/sources")) return { sources: [{ id: "guide", name: "Guide", status: "ready" }] };
+    if (path.endsWith("/chat-sources")) return { sources: [{ id: "guide", name: "Guide", status: "ready" }] };
     if (path.endsWith("/messages")) return { ...receiptFor(options), agentRunId: "next-run", turnId: "next-turn" };
     return initial(path, options);
   });
@@ -753,7 +753,7 @@ test.each([
         { id: "model", providerId: "provider", modelName: "model", displayName: "Synthetic model", thinkingModes: ["high"] },
         { id: "managed", providerId: "provider", modelName: "managed", displayName: "Managed", thinkingModes: ["low"] },
       ] };
-      if (path.endsWith("/sources")) return { sources: ["old", "guide"].map(id => ({ id, name: id, status: "ready" })) };
+      if (path.endsWith("/chat-sources")) return { sources: ["old", "guide"].map(id => ({ id, name: id, status: "ready" })) };
       if (path.endsWith("/messages")) {
         if (retry && callsFor("/messages").length === 1) throw new ApiError("chat_policy_locked", 400);
         return { ...receiptFor(options), agentRunId: "next-run", turnId: "next-turn" };

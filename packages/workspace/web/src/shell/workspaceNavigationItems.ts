@@ -15,39 +15,41 @@ export const EXTENSIONS_NAVIGATION_ITEM = {
 } as const;
 
 export const PRIMARY_NAVIGATION_ITEMS = [
-  { id: "inbox", label: "work.inbox", path: "/work/inbox" },
-  { id: "myIssues", label: "work.myIssues", path: "/work" },
-  { id: "reviews", label: "work.reviews", path: "/work/reviews" },
   { id: "agent", label: "shellSidebar.agent", path: "/app", activeBelow: "/sessions/" },
   { id: "library", label: "libraryObjectRoute.library", path: "/library", descendants: true },
   EXTENSIONS_NAVIGATION_ITEM,
 ] as const satisfies readonly NavigationLink[];
 
-export const FAVORITES_NAVIGATION_ITEM = { id: "favorites", label: "work.favorites" } as const;
+export type WorkspaceFeatureId = (typeof PRIMARY_NAVIGATION_ITEMS)[number]["id"];
 
-export const TEAM_NAVIGATION_ITEMS = [
-  { id: "teamHome", label: "work.home", path: "/work/home" },
-  { id: "teamIssues", label: "work.issues", path: "/work/tasks", descendants: true },
-  { id: "teamProjects", label: "work.projects", path: "/work/projects", descendants: true },
-  { id: "teamViews", label: "work.views", path: "/work/views" },
-  { id: "teamLoops", label: "work.loops", path: "/work/loops" },
-] as const satisfies readonly NavigationLink[];
-
-export const NAVIGATION_SETTINGS_GROUPS = [
-  { label: "shellSidebar.mainView", items: [...PRIMARY_NAVIGATION_ITEMS, FAVORITES_NAVIGATION_ITEM] },
-  { label: "work.yourTeams", items: TEAM_NAVIGATION_ITEMS },
-] as const;
-
-export type WorkspaceNavigationItemId = (typeof NAVIGATION_SETTINGS_GROUPS)[number]["items"][number]["id"];
-
-const navigationItemIds = new Set<unknown>(NAVIGATION_SETTINGS_GROUPS.flatMap(
-  ({ items }) => items.map(({ id }) => id),
-));
-
-export const DEFAULT_NAVIGATION_ITEMS: readonly WorkspaceNavigationItemId[] = ["agent", "library", "favorites"];
+// Persisted sidebar selections can contain former prototype entries.
+const legacyIds = ["inbox", "myIssues", "reviews", "favorites", "teamHome", "teamIssues", "teamProjects", "teamViews", "teamLoops"] as const;
+export type WorkspaceNavigationItemId = WorkspaceFeatureId | (typeof legacyIds)[number];
+const featureIds = new Set<unknown>(PRIMARY_NAVIGATION_ITEMS.map(item => item.id));
+const navigationIds = new Set<unknown>([...featureIds, ...legacyIds]);
+export const DEFAULT_NAVIGATION_ITEMS: readonly WorkspaceFeatureId[] = ["agent", "library"];
 
 export function isWorkspaceNavigationItems(value: unknown): value is WorkspaceNavigationItemId[] | null {
   return value === null || (Array.isArray(value)
-    && value.every((id) => navigationItemIds.has(id))
+    && value.every((id) => navigationIds.has(id))
     && new Set(value).size === value.length);
+}
+
+export function isWorkspaceFeatureItems(value: unknown): value is WorkspaceFeatureId[] | null {
+  return value === null || (isWorkspaceNavigationItems(value) && value !== null
+    && value.includes("agent") && value.every(id => featureIds.has(id)));
+}
+
+type FeatureScope = { featureItems: WorkspaceFeatureId[] | null };
+
+export function canUseFeature(workspace: FeatureScope, key: WorkspaceFeatureId) {
+  return workspace.featureItems === null || workspace.featureItems.includes(key);
+}
+
+export function dockDestination(workspace: FeatureScope, base: string, last: string | null) {
+  const pages = PRIMARY_NAVIGATION_ITEMS.filter(item => item.id !== "agent" && canUseFeature(workspace, item.id));
+  const pathname = last?.split(/[?#]/, 1)[0];
+  if (pages.some(({ path }) => pathname === base + path ||
+      (path === "/library" && pathname?.startsWith(base + path + "/")))) return last;
+  return pages.length ? base + pages[0].path : null;
 }

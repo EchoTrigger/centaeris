@@ -170,7 +170,7 @@ test("leaving during pagination cancels the request and Back restores usable res
 });
 
 
-test("authorized material and submitted-result body hits use the server's original-content links", async () => {
+test("authorized materials keep original links and unfinished work results stay hidden", async () => {
   const user = userEvent.setup();
   request.mockImplementation(async (path: string) => path.includes("sessions/search") ? { matches: [], nextCursor: null } : {
     matches: [
@@ -182,7 +182,7 @@ test("authorized material and submitted-result body hits use the server's origin
   await user.type(screen.getByRole("combobox"), "权限");
   const material = await screen.findByRole("option", { name: /Rules.pdf/ });
   expect(material.textContent).toContain("searchOverlay.match.material");
-  expect(screen.getByRole("option", { name: /Submitted report/ }).textContent).toContain("searchOverlay.match.deliverable");
+  expect(screen.queryByRole("option", { name: /Submitted report/ })).toBeNull();
   await user.click(material);
   await screen.findByText("Material page");
   expect(router.state.location.pathname).toBe("/w/research/library");
@@ -205,4 +205,16 @@ test("returning to search reauthorizes results before showing revoked content", 
   expect(screen.queryByRole("option", { name: /Restricted material/ })).toBeNull();
   await waitFor(() => expect(screen.queryByText("agentChat.loading")).toBeNull());
   expect(screen.queryByRole("option", { name: /Restricted material/ })).toBeNull();
+});
+
+test("a restored library filter does not query materials without library access", async () => {
+  request.mockResolvedValue({ matches: [hit("answer")], nextCursor: null });
+  const router = createMemoryRouter([
+    { path: "/", element: <WorkspaceSearch workspaceId="research" allowLibrary={false} onClose={() => {}} /> },
+  ], { initialEntries: ["/#search?q=answer&filter=library"] });
+  render(<RouterProvider router={router} />);
+  await screen.findByRole("option", { name: /Conversation answer/ });
+  expect(request.mock.calls.every(([path]) => path.includes("/sessions/search"))).toBe(true);
+  expect(screen.queryByRole("button", { name: "libraryObjectRoute.library" })).toBeNull();
+  router.dispose();
 });
