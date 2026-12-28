@@ -189,9 +189,61 @@ class ManagedProviderTests(ManagedProviderFlow, TestCase):
         entry, = self.read()["providers"]
         self.assertEqual((entry["id"], entry["owner"], entry["revision"]), ("campus", "database", saved["revision"]))
         self.assertTrue(entry["configuration"]["showLoginButton"])
+        self.assertEqual(entry["configuration"]["allowedAttributes"], [])
         self.assertNotIn(self.server.client_secret, str(IdentityProviderConfiguration.objects.get().configuration))
         self.assertEqual(self.post(LOGIN, {}, Client(enforce_csrf_checks=True)).status_code, 404)
         self.toggle(saved["revision"], True)
+        self.assertEqual(Client().get(PUBLIC).json(), {"providers": [{"id": "campus", "displayName": "Campus"}]})
+
+    def test_attribute_paths_match_the_request_schema_and_reject_invalid_input_before_probing(self):
+        body = self.schema["paths"][MANAGE + "/save"]["post"]["requestBody"]
+        spec = body["content"]["application/json"]["schema"]
+        request = Draft202012Validator({**spec, "components": self.schema["components"]})
+        payload = {"id": "campus", "revision": None, "configuration": self.settings_body}
+        request.validate(payload)
+        request.validate({**payload, "configuration": {**self.settings_body, "allowedAttributes": ["org.kind"]}})
+        for changes in (
+            {"allowed_attributes": ["org.kind"]}, {"allowedAttributes": None}, {"allowedAttributes": [1]},
+            {"allowedAttributes": ["org.*"]}, {"allowedAttributes": ["org", "org"]},
+            {"allowedAttributes": ["a" * 129]}, {"allowedAttributes": [f"x{i}" for i in range(33)]},
+        ):
+            with self.subTest(changes=changes):
+                self.assertFalse(request.is_valid({**payload, "configuration": {**self.settings_body, **changes}}))
+                self.assertEqual(self.edit(status=400, **changes), {"error": "identity_provider_request_invalid"})
+        self.assertEqual(self.server.probes, [])
+        self.assertFalse(IdentityProviderConfiguration.objects.exists())
+
+    def test_attribute_revision_invalidates_old_attempts_and_filters_verified_profile(self):
+        previous = self.edit()["provider"]["revision"]
+        self.assertEqual(self.edit(version=previous, allowedAttributes=[])["provider"]["revision"], previous)
+        pending = self.approve(self.trial(previous))
+        paths = ["org.kind", "groups", "bad"]
+        current = self.edit(version=previous, allowedAttributes=paths)["provider"]["revision"]
+        self.assertNotEqual(previous, current)
+        self.assertIn("ssoError=", self.admin.get(pending)["Location"])
+        self.assertEqual(self.read()["providers"][0]["configuration"]["allowedAttributes"], paths)
+        self.server.claims = {"org": {"kind": "private-kind", "other": "private-other"},
+                              "groups": [7, 8], "bad": [7, "private-bad"], "admin": True}
+        callback = self.approve(self.trial(current))
+        verify = OAuthAdapter.verify
+        principals = []
+
+        def observe(adapter, request):
+            principal = verify(adapter, request)
+            principals.append(principal)
+            return principal
+
+        with patch.object(OAuthAdapter, "verify", observe):
+            result = self.admin.get(callback)
+        self.assertEqual(result["Location"], ORIGIN + TRIAL + "?ssoNotice=verified")
+        principal, = principals
+        self.assertEqual(dict(principal.attributes), {"org.kind": "private-kind", "groups": (7, 8)})
+        self.assertEqual(principal.invalid_attributes, {"bad"})
+        events = str(list(IdentityAuditEvent.objects.values()))
+        recorded = events + str(self.read()) + str(dict(self.admin.session))
+        for private in ("private-kind", "private-other", "private-bad"):
+            self.assertNotIn(private, recorded)
+        self.toggle(current, True)
         self.assertEqual(Client().get(PUBLIC).json(), {"providers": [{"id": "campus", "displayName": "Campus"}]})
 
     def test_admin_auth_csrf_unknown_fields_and_installation_gate(self):

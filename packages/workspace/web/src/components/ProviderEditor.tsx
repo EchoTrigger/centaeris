@@ -2,7 +2,7 @@ import { useEffect, useRef, useState, type FormEvent } from "react";
 import { ApiError, apiJson, jsonOptions } from "../api";
 import { useTranslation } from "../i18n";
 import { authorizationUrl } from "./externalSignIn";
-import { type Catalog, type Configuration, endpoint, loadConfiguration } from "./providerConfiguration";
+import { type Catalog, type Configuration, endpoint, loadConfiguration, validAttributes } from "./providerConfiguration";
 
 type Target = { id: string; revision: string } | null;
 type EditorProps = {
@@ -104,10 +104,16 @@ function ProviderForm({ catalog, existing, target, cancel, redirect, saved }: Ed
         setError("targetRequired");
         return;
       }
+      const allowedAttributes = field("allowedAttributes").split(/[\s,，]+/).filter(Boolean);
+      if (!validAttributes(allowedAttributes)) {
+        setError("invalidAttributes");
+        return;
+      }
       const { name, ...binding } = client;
       body.configuration = {
         ...binding, clientSecretRef: name, displayName: field("displayName"), workspaceIds, provisioningMode, targetWorkspaceId,
         subjectField: field("subjectField"), displayNameField: field("displayNameField"),
+        allowedAttributes,
         scope: field("scope"), showLoginButton: form.has("showLoginButton"),
         tokenEndpointAuthMethod: field("tokenEndpointAuthMethod") === "client_secret_post"
           ? "client_secret_post" : "client_secret_basic",
@@ -215,6 +221,10 @@ function ProviderForm({ catalog, existing, target, cancel, redirect, saved }: Ed
           <summary>{t("identityProviders.advanced")}</summary>
           <label><span>{t("identityProviders.profileName")}</span>
             <input name="displayNameField" defaultValue={existing?.displayNameField ?? "name"} required />
+          </label>
+          <label><span>{t("identityProviders.allowedAttributes")}</span>
+            <input name="allowedAttributes" defaultValue={existing?.allowedAttributes.join(", ")}
+              placeholder="org.type, roles" autoCapitalize="none" spellCheck={false} />
           </label>
           <label><span>{t("identityProviders.scope")}</span>
             <input name="scope" defaultValue={existing?.scope} />

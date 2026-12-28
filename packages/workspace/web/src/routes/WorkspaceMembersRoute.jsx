@@ -14,6 +14,7 @@ import { redirectAfterWorkspaceNotFound } from "../workspaceAccess";
 const ADMIN_ROLES = new Set(["owner", "admin"]);
 
 const ERROR_MESSAGES = () => ({
+  workspace_identity_groups_unavailable: t("workspaceMembersRoute.identityGroupsUnavailable"),
   workspace_member_exists: t("workspaceMembersRoute.thisAccountIsAlreadyAMemberOfThisWorkspace"),
   workspace_member_role_unchanged: t("workspaceMembersRoute.theMemberSRoleHasNotChanged"),
   workspace_member_self_operation_forbidden: t("workspaceMembersRoute.youCannotPerformThisActionOnYourOwnMembership"),
@@ -133,10 +134,30 @@ export default function WorkspaceMembersRoute({ embedded = false } = {}) {
         jsonOptions("PATCH", { role }),
       );
       const updated = result.member;
-      setMembers((items) => items.map((item) => item.membershipId === updated.membershipId ? updated : item));
+      setMembers((items) => items.map((item) => item.membershipId === updated.membershipId ? { ...item, ...updated } : item));
       setNotice({ kind: "success", text: t("workspaceMembersRoute.valueIsNowValue", { value1: memberLabel(updated), value2: roleLabel(updated.role) }) });
     } catch (error) {
       await handleMutationError(error);
+    } finally {
+      setBusy(key, false);
+    }
+  }
+
+  async function updateIdentityGroups(member) {
+    const key = `member:${member.membershipId}`;
+    const identityGroupsPaused = !member.identityGroupsPaused;
+    setNotice(null);
+    setBusy(key, true);
+    try {
+      const result = await apiJson(
+        `/api/workspaces/${encodeURIComponent(workspace.id)}/members/${encodeURIComponent(member.membershipId)}/identity-groups`,
+        jsonOptions("PATCH", { identityGroupsPaused }),
+      );
+      if (result.identityGroupsPaused !== identityGroupsPaused) throw new Error();
+      setMembers((items) => items.map((item) => item.membershipId === member.membershipId ? { ...item, identityGroupsPaused } : item));
+    } catch (error) {
+      if (error instanceof ApiError && [403, 404, 409].includes(error.status)) await handleMutationError(error);
+      else setNotice({ kind: "error", text: t("workspaceMembersRoute.identityGroupsFailed") });
     } finally {
       setBusy(key, false);
     }
@@ -296,13 +317,16 @@ export default function WorkspaceMembersRoute({ embedded = false } = {}) {
               const memberBusy = busyKeys.has(`member:${member.membershipId}`);
               return <div className="shWorkspaceMemberRow" key={member.membershipId}>
                 <span className="shWorkspaceMemberAvatar" aria-hidden="true">{label.slice(0, 1).toUpperCase()}</span>
-                <span className="shWorkspaceMemberIdentity"><strong>{label}{isCurrent ? t("workspaceMembersRoute.you") : ""}</strong><small>{t("workspaceMembersRoute.joined")}{" "}{formatDate(member.createdAt)}</small></span>
+                <span className="shWorkspaceMemberIdentity"><strong>{label}{isCurrent ? t("workspaceMembersRoute.you") : ""}</strong><small>{t("workspaceMembersRoute.joined")}{" "}{formatDate(member.createdAt)}{member.identityGroupsPaused ? <> · {t("workspaceMembersRoute.identityGroupsPaused")}</> : null}</small></span>
                 {canMutate && actorRole === "owner" ? <select value={member.role} disabled={memberBusy} aria-label={t("workspaceMembersRoute.roleForValue", { value1: label })} onChange={(event) => void updateRole(member, event.target.value)}>
                   <option value="admin">{t("invitationActivationRoute.administrator")}</option><option value="member">{t("invitationActivationRoute.member")}</option>
                 </select> : <span className="shWorkspaceRoleLabel">{roleLabel(member.role)}</span>}
                 {canMutate && !memberBusy ? <details className="shWorkspaceRowMenu">
                   <summary role="button" aria-label={t("workspaceMembersRoute.memberActionsForValue", { value1: label })}><MoreHorizontal aria-hidden="true" /></summary>
                   <div>
+                    {typeof member.identityGroupsPaused === "boolean" ? <button type="button" onClick={() => void updateIdentityGroups(member)}>
+                      {member.identityGroupsPaused ? t("workspaceMembersRoute.resumeIdentityGroups") : t("workspaceMembersRoute.pauseIdentityGroups")}
+                    </button> : null}
                     {actorRole === "owner" ? <button type="button" onClick={(event) => { event.currentTarget.closest("details").removeAttribute("open"); setDialogError(""); setTransferPassword(""); setTransferTarget(member); }}>{t("workspaceMembersRoute.transferOwnership")}</button> : null}
                     <button className="isDanger" type="button" onClick={(event) => { event.currentTarget.closest("details").removeAttribute("open"); setDialogError(""); setRemoveTarget(member); }}>{t("workspaceMembersRoute.removeMember")}</button>
                   </div>

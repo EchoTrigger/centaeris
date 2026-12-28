@@ -1,11 +1,14 @@
 from collections.abc import Collection
 
 from django.db import connection
-from django.db.models import Exists, Q
+from django.db.models import Exists, OuterRef, Q
+
+from app_core.identity_groups import active_group_matches
 
 from app_core.models import (
     SOURCE_ACCESS_LEVELS,
     Source,
+    SourceAudience,
     SourceGrant,
     WORKSPACE_ROLES,
     Workspace,
@@ -102,12 +105,18 @@ def agent_run_membership_is_current(agent_run) -> bool:
 
 
 def _workspace_source_grants(workspace_id, membership_ids):
+    matches = active_group_matches(workspace_id).filter(verification__membership_id__in=membership_ids)
+    audience = SourceAudience.objects.filter(source_id=OuterRef("source_id"))
     return (
-        SourceGrant.objects.filter(workspace_id=workspace_id)
-        .filter(
-            Q(workspaceGroup__kind="all_members")
-            | Q(workspaceGroup__members__in=membership_ids)
+        SourceGrant.objects.filter(
+            workspace_id=workspace_id, source__workspace_id=workspace_id, workspaceGroup__workspace_id=workspace_id,
         )
+        .filter(
+            Q(workspaceGroup__identity_group__isnull=True, workspaceGroup__kind="all_members")
+            | Q(workspaceGroup__identity_group__isnull=True, workspaceGroup__members__in=membership_ids)
+            | Q(workspaceGroup_id__in=matches.values("rule__target_id"))
+        )
+        .filter(~Exists(audience) | Exists(audience.filter(group_id=OuterRef("workspaceGroup_id"))))
         .distinct()
     )
 

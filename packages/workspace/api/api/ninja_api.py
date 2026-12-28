@@ -24,6 +24,7 @@ from app_core.http.sources import router as sources_router
 from app_core.http.streaming import router as streaming_router
 from app_core.http.presentation import router as presentation_router
 from app_core.http.trash import router as trash_router
+from app_core.http.identity_groups import router as identity_groups_router
 from app_core.http.workspace_members import router as workspace_members_router
 from app_core.http.workspaces import router as workspaces_router
 from app_core.http.session_subagents import router as session_subagents_router
@@ -55,6 +56,7 @@ api.add_router("/api", session_subagents_router)
 api.add_router("/api", workspace_profile_router)
 api.add_router("/api", environment_settings_router)
 api.add_router("/api", workspace_members_router)
+api.add_router("/api", identity_groups_router)
 api.add_router("/api", citations_router)
 api.add_router("/api", sources_router)
 api.add_router("/api", library_router)

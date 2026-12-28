@@ -1,13 +1,31 @@
 """Data that can cross from a protocol adapter into the account service."""
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Literal
+from typing import Annotated, Literal
 
 from django.core.exceptions import ValidationError
 from django.core.validators import validate_email
+from pydantic import Field
 
 
 ProvisioningMode = Literal["linkOnly", "automatic", "approval"]
+AttributePath = Annotated[str, Field(
+    min_length=1, max_length=128, pattern=r"^[A-Za-z_][A-Za-z0-9_-]*(\.[A-Za-z_][A-Za-z0-9_-]*){0,7}$",
+)]
+IdentityAttributeValue = str | int | tuple[str, ...] | tuple[int, ...]
+
+
+def attribute_value(value: object) -> IdentityAttributeValue | None:
+    """Reject a whole attribute if any item is invalid or has a different type."""
+    if isinstance(value, str):
+        return value if value.strip() and "\x00" not in value else None
+    if type(value) is int:
+        return value
+    if isinstance(value, (list, tuple)) and value:
+        if (all(type(item) is int for item in value)
+                or all(isinstance(item, str) and item.strip() and "\x00" not in item for item in value)):
+            return tuple(value)
+    return None
 
 
 def subject_hint(subject):
@@ -37,7 +55,7 @@ class IdentitySource:
     owner: str
     fingerprint: str
     revision: str
-    allowed_attributes: frozenset[str] = frozenset()
+    allowed_attributes: frozenset[str] = field(default=frozenset(), repr=False)
     session_lifetime_seconds: int | None = None
     logout_url: str | None = field(default=None, repr=False)
     workspace_ids: tuple[str, ...] | None = None
@@ -58,13 +76,14 @@ class VerifiedIdentity:
     subject: str = field(repr=False)
     display_name: str = field(repr=False)
     capabilities: frozenset[str]
-    attributes: tuple[tuple[str, str], ...] = field(default=(), repr=False)
+    attributes: tuple[tuple[str, IdentityAttributeValue], ...] = field(default=(), repr=False)
     upstream_session_id: str | None = field(default=None, repr=False)
     authenticated_at: datetime | None = None
     expires_at: datetime | None = None
     eligible_until: datetime | None = None
     email_hint: str = field(default="", repr=False)
     login_name: str = field(default="", repr=False)
+    invalid_attributes: frozenset[str] = field(default=frozenset(), repr=False)
 
 
 @dataclass(frozen=True, slots=True)
