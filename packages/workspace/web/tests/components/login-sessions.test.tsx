@@ -240,7 +240,7 @@ test.each([true, false])("password settings follow local verification capability
   try {
     render(<RouterProvider router={router} />);
     const user = userEvent.setup();
-    const manage = await screen.findByRole("button", { name: "Signed-in devices Manage" });
+    const manage = await screen.findByRole("button", { name: /^Signed-in devices\s*Manage$/ });
     expect(Boolean(screen.queryByRole("button", { name: "Update password" }))).toBe(canVerifyPassword);
     expect(list).not.toHaveBeenCalled();
     expect(screen.queryByText("External sign-in")).toBeNull();
@@ -249,7 +249,7 @@ test.each([true, false])("password settings follow local verification capability
     await screen.findByRole("button", { name: "Sign out of Firefox (this device)" });
     expect(list).toHaveBeenCalledTimes(1);
     await user.click(screen.getByRole("button", { name: "Back to security" }));
-    expect(document.activeElement).toBe(screen.getByRole("button", { name: "Signed-in devices Manage" }));
+    expect(document.activeElement).toBe(screen.getByRole("button", { name: /^Signed-in devices\s*Manage$/ }));
     expect(screen.queryByText("Phone")).toBeNull();
   } finally {
     router.dispose();
@@ -275,7 +275,7 @@ test("external sign-in opens on demand, keeps callback feedback and clears cance
   const router = createRouter();
   try {
     render(<RouterProvider router={router} />);
-    const manage = await screen.findByRole("button", { name: "External sign-in Manage" });
+    const manage = await screen.findByRole("button", { name: /^External sign-in\s*Manage$/ });
     expect(screen.getByText(/^Identity linked/)).toBeTruthy();
     expect(screen.queryByText("University")).toBeNull();
     await user.click(manage);
@@ -283,7 +283,7 @@ test("external sign-in opens on demand, keeps callback feedback and clears cance
     await user.click(screen.getByRole("button", { name: "Link account" }));
     await user.type(screen.getByLabelText("Current password"), "cancelled password");
     await user.click(screen.getByRole("button", { name: "Back to security" }));
-    const reopened = screen.getByRole("button", { name: "External sign-in Manage" });
+    const reopened = screen.getByRole("button", { name: /^External sign-in\s*Manage$/ });
     expect(document.activeElement).toBe(reopened);
     expect(screen.queryByText(/^Identity linked/)).toBeNull();
     await user.click(reopened);
