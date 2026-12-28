@@ -4,23 +4,24 @@ import { Trash2 } from "lucide-react";
 import { ApiError, apiJson } from "../api";
 import { ConfirmDialog } from "../components/ConfirmDialog";
 import { useTranslation } from "../i18n";
+import { canUseFeature } from "../shell/workspaceNavigationItems";
 import { RecentlyDeleted } from "./RecentlyDeleted";
 
 export function SessionArchive({ workspace, returnTo }) {
   const [params] = useSearchParams();
-  return params.get("view") === "deleted"
+  return params.get("view") === "deleted" && canUseFeature(workspace, "library")
     ? <RecentlyDeleted workspace={workspace} returnTo={returnTo} Layout={ArchiveLayout} />
     : <ArchivedSessions workspace={workspace} returnTo={returnTo} />;
 }
 
-function ArchiveLayout({ returnTo, showDeleted = false, action, children }) {
+function ArchiveLayout({ returnTo, showTabs = true, showDeleted = false, action, children }) {
   const { t } = useTranslation();
   return <div className="preferenceSettings archiveSettings">
     <header className="settingsPageHeading"><h1>{t("archive.title")}</h1>{action}</header>
-    <nav className="extensionTabs archiveViews" aria-label={t("archive.title")}>
+    {showTabs && <nav className="extensionTabs archiveViews" aria-label={t("archive.title")}>
       <Link to={{ search: "" }} state={{ returnTo }} aria-current={!showDeleted ? "page" : undefined}>{t("archive.archivedConversations")}</Link>
       <Link to={{ search: "?view=deleted" }} state={{ returnTo }} aria-current={showDeleted ? "page" : undefined}>{t("settingsRoute.recentlyDeleted")}</Link>
-    </nav>
+    </nav>}
     {children}
   </div>;
 }
@@ -89,7 +90,7 @@ function ArchivedSessions({ workspace, returnTo }) {
   }
 
   const deleteErrorMessage = deleteTarget?.all ? "archive.bulkDeleteFailed" : "appRoute.unableToDeleteThisConversationPleaseTryAgain";
-  return <ArchiveLayout returnTo={returnTo} action={sessions?.length ? <button type="button"
+  return <ArchiveLayout showTabs={canUseFeature(workspace, "library")} returnTo={returnTo} action={sessions?.length ? <button type="button"
     className="settingsArchiveDeleteAll" disabled={Boolean(busy)} onClick={() => openDelete(sessions.map(item => item.id), true)}>
     <Trash2 aria-hidden="true" />{t("archive.deleteAll")}
   </button> : null}>

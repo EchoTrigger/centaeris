@@ -227,7 +227,7 @@ export function GroupChatPolicy({ workspaceId, group, groups, members, draft, on
         {switchControl("allowSourceSwitch", t("chatPolicy.sourceSwitch"))}
         {custom && <label className="modelSettingRow">
           <span>{t("chatPolicy.priority")}</span>
-          <input type="number" min={0} max={2147483647} required value={value.priority}
+          <input type="number" min={0} max={100} required value={value.priority}
             onChange={event => edit({ priority: Number(event.target.value) })} />
         </label>}
       </fieldset>
@@ -258,7 +258,9 @@ export function GroupChatPolicy({ workspaceId, group, groups, members, draft, on
         {stale && <button type="button" onClick={refresh}>{t("agentRunRow.reload")}</button>}
       </p>}
       <footer>
-        <button type="button" disabled={busy || stale} onClick={() => void submit(false)}>{t("chatPolicy.preview")}</button>
+        <button type="button" disabled={busy || stale} onClick={event => {
+          if (event.currentTarget.form?.reportValidity()) void submit(false);
+        }}>{t("chatPolicy.preview")}</button>
         <button type="submit" className="shPrimaryButton" disabled={!changed || busy || stale}>{t("modelSettings.save")}</button>
       </footer>
     </form>

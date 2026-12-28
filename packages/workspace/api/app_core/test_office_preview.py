@@ -4,17 +4,23 @@ from asgiref.sync import async_to_sync
 from django.contrib.auth.models import User
 from django.test import TestCase
 
+from .assets import captured_input_fields
 from .http import storage_stream
+from .testing import create_session
 from .material_identity import processing_spec_digest, representation_id
 from .models import (
     DerivedRepresentation,
     MaterialProcessingTask,
     MaterialProcessor,
     ProcessingSpecification,
+    SessionAssetLink,
     Source,
+    SourceGrant,
     SourceObject,
     UserLibraryObject,
     Workspace,
+    WorkspaceFeaturePolicy,
+    WorkspaceGroup,
     WorkspaceMembership,
 )
 
@@ -134,6 +140,65 @@ class OfficePreviewTests(TestCase):
             "specDigest": self.spec_digest,
             "sizeBytes": 4,
         })
+
+    @patch("app_core.note_content.default_storage.exists", return_value=True)
+    def test_agent_only_office_attachment_preserves_context_when_polling(self, _exists):
+        workspace = Workspace.objects.create(name="Office", createdBy=self.user)
+        member = WorkspaceMembership.objects.create(workspace=workspace, user=self.user, role="member")
+        group = WorkspaceGroup.objects.create(workspace=workspace, name="Agent users", createdBy=self.user)
+        group.members.add(member)
+        WorkspaceFeaturePolicy.objects.create(group=group, items=["agent"])
+        session = create_session(workspace=workspace, owner=self.user)
+        link = SessionAssetLink.objects.create(
+            workspace=workspace, session=session, attachedBy=self.user, userLibraryObject=self.item,
+            capturedDisplayName=self.item.displayName, capturedContentType=self.item.contentType,
+            **captured_input_fields(self.item),
+        )
+        for url in (self.url, f"/api/library/{self.item.pk}/preview", f"/api/library/{self.item.pk}/download"):
+            self.assertEqual(self.client.get(url).status_code, 404)
+        for query in ("attachmentId=", "attachment_id=missing", "attachmentId=a&attachmentId=b"):
+            self.assertEqual(self.client.get(f"{self.url}?{query}").status_code, 400)
+        self.assertEqual(self.client.get(self.url + "?attachmentId=missing").status_code, 404)
+        url = f"{self.url}?lang=en&attachmentId={link.pk}"
+        response = self.client.get(url)
+        self.assertEqual(response.status_code, 202)
+        self.assertEqual(response["Refresh"], "1;url=" + url)
+        UserLibraryObject.objects.filter(pk=self.item.pk).update(contentGeneration=2)
+        self.assertEqual(self.client.get(url).status_code, 404)
+
+    @patch("app_core.note_content.default_storage.exists", return_value=True)
+    def test_agent_only_shared_office_attachment_requires_live_grant_and_matching_link(self, _exists):
+        workspace = Workspace.objects.create(name="Shared", createdBy=self.user)
+        WorkspaceMembership.objects.create(workspace=workspace, user=self.user, role="member")
+        group = WorkspaceGroup.objects.create(workspace=workspace, name="All", kind="all_members", createdBy=self.user)
+        WorkspaceFeaturePolicy.objects.create(group=group, items=["agent"])
+        source = Source.objects.create(workspace=workspace, createdBy=self.user, sourceType="fileTree",
+                                       name="Files", status="ready")
+        grant = SourceGrant.objects.create(workspace=workspace, source=source, workspaceGroup=group,
+                                           accessLevel="read", createdBy=self.user)
+        item = SourceObject.objects.create(
+            workspace=workspace, source=source, objectType="file", displayName="report.xlsx",
+            displayPath="report.xlsx", storageKey="report.xlsx", sizeBytes=4, sha256="sha256:" + "a" * 64,
+            contentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            sourceVersion="v1", status="ready",
+        )
+        link = SessionAssetLink.objects.create(
+            workspace=workspace, session=create_session(workspace=workspace, owner=self.user),
+            attachedBy=self.user, sourceObject=item, capturedDisplayName=item.displayName,
+            capturedContentType=item.contentType, **captured_input_fields(item),
+        )
+        url = f"/api/spreadsheet-preview/sourceObject/{item.pk}"
+        download = f"/api/source-objects/{item.pk}/download"
+        for path in (url, download):
+            self.assertEqual(self.client.get(path).status_code, 404)
+            self.assertEqual(self.client.get(path + "?attachmentId=missing").status_code, 404)
+        params = f"?attachmentId={link.pk}"
+        response = self.client.get(url + params)
+        self.assertEqual(response.status_code, 202)
+        self.assertEqual(response["Refresh"], f"1;url={url}?lang=zh-CN&attachmentId={link.pk}")
+        grant.delete()
+        self.assertEqual(self.client.get(url + params).status_code, 404)
+        self.assertEqual(self.client.get(download + params).status_code, 404)
 
     def test_completed_preview_streams_only_the_derived_pdf_inline(self):
         self.publish_preview()

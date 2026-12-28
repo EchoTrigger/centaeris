@@ -18,7 +18,6 @@ VALIDATION_ERROR_CODES = {
     "preview_identity_groups": "identity_groups_invalid",
     "install_workspace": "installation_invalid",
     "update_workspace_profile": "workspace_profile_invalid",
-    "update_workspace_navigation": "workspace_navigation_invalid",
     "update_identity_provider": "identity_provider_request_invalid",
     "update_directory": "identity_provider_request_invalid",
     "validate_identity_provider": "identity_provider_request_invalid",
@@ -70,6 +69,7 @@ VALIDATION_ERROR_CODES = {
 # method on that path. Keep the HTTP-method disambiguation explicit so validation
 # errors retain the public protocol code owned by the selected operation.
 VALIDATION_ERROR_CODE_OVERRIDES = {
+    ("PUT", "read_workspace_features"): "feature_policy_invalid",
     ("PUT", "workspace_identity_groups"): "identity_groups_invalid",
     ("PUT", "source_audience"): "source_audience_invalid",
     ("POST", "list_registered_business_apps"): "business_app_request_invalid",

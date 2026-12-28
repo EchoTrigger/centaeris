@@ -2,6 +2,7 @@ import { t } from "../i18n";
 import { useTranslation } from "../i18n";
 import { useCallback, useEffect, useState } from "react";
 import { Tabs } from "@centaeris/ui/primitives/tabs";
+import { GroupFeatures } from "../components/GroupFeatures";
 import { GroupChatPolicy } from "../components/GroupChatPolicy";
 import { Plus, Trash2, UsersRound } from "lucide-react";
 import { Link, Navigate, useNavigate, useRouteLoaderData } from "react-router";
@@ -52,6 +53,7 @@ export default function WorkspaceGroupsRoute({ embedded = false, onModelsChanged
   const [busyKeys, setBusyKeys] = useState(() => new Set());
   const [deleteTarget, setDeleteTarget] = useState(null);
   const [editingPermissions, setEditingPermissions] = useState(false);
+  const [featureDrafts, setFeatureDrafts] = useState({});
   const [policyDrafts, setPolicyDrafts] = useState({});
   const [permissionRevision, setPermissionRevision] = useState(0);
   const [editingRules, setEditingRules] = useState(false);
@@ -66,8 +68,8 @@ export default function WorkspaceGroupsRoute({ embedded = false, onModelsChanged
   }
 
   const lostAccess = useCallback(async () => {
-    await redirectAfterWorkspaceNotFound(workspace, navigate);
-  }, [navigate, workspace]);
+    await redirectAfterWorkspaceNotFound({ id: workspace.id, name: workspace.name }, navigate);
+  }, [navigate, workspace.id, workspace.name]);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -266,6 +268,7 @@ export default function WorkspaceGroupsRoute({ embedded = false, onModelsChanged
               <Tabs.List className="groupSections" aria-label={selected.name}>
                 <Tabs.Tab value="members">{t("chatPolicy.members")}</Tabs.Tab>
                 <Tabs.Tab value="chat">{t("workspaceGroupsRoute.chatAccess")}</Tabs.Tab>
+                <Tabs.Tab value="features">{t("groupFeatures.title")}</Tabs.Tab>
               </Tabs.List>
               <Tabs.Panel value="members">
                 {rosterLoading ? <div className="shWorkspaceSettingsState">{t("workspaceGroupsRoute.loadingGroupMembers")}</div> : <div className="settingsPanel settingsListPanel shWorkspaceGroupMembers">
@@ -287,6 +290,14 @@ export default function WorkspaceGroupsRoute({ embedded = false, onModelsChanged
                     setNotice({ kind: "success", text: t("interface.saved") });
                     onModelsChanged?.();
                   }}
+                  onLostAccess={lostAccess} />
+              </Tabs.Panel>
+              <Tabs.Panel value="features">
+                <GroupFeatures workspaceId={workspace.id} groupId={selected.id}
+                  allMembersId={groups.find(group => group.kind === "all_members")?.id}
+                  draft={featureDrafts[selected.id]}
+                  onDraft={draft => setFeatureDrafts(current => ({ ...current, [selected.id]: draft }))}
+                  onSaved={() => setNotice({ kind: "success", text: t("interface.saved") })}
                   onLostAccess={lostAccess} />
               </Tabs.Panel>
             </Tabs.Root>

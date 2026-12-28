@@ -1341,7 +1341,7 @@ button.activityOperationSummary:hover { color: var(--on-surface); }
 .loginDevice [role="alert"], .loginSessions header button { color: var(--danger); }
 .loginDeviceActions { display: flex; flex-wrap: wrap; gap: 8px; }
 .loginSessions button:disabled { opacity: .5; }
-.workspaceNavigationDescription { margin: 6px 0 0; color: var(--process-text); font-size: 14px; }
+.groupFeatureInheritance { display: flex; gap: 8px; align-items: center; margin-bottom: 14px; }
 .workspaceNavigationOptions h2 { padding-block: 12px 4px; }
 .workspaceNavigationOptions .settingsEditRow { min-height: 42px; cursor: pointer; }
 .workspaceNavigationOptions .settingsEditRow + .settingsEditRow { border-top: 1px solid var(--outline-variant); }
@@ -1349,9 +1349,6 @@ button.activityOperationSummary:hover { color: var(--on-surface); }
 .workspaceNavigationOptions svg { width: var(--navigation-icon-size); height: var(--navigation-icon-size); color: var(--process-text); }
 .workspaceNavigationOptions input { width: 17px; height: 17px; flex: none; margin: 0; accent-color: var(--on-surface); cursor: inherit; }
 .workspaceNavigationOptions .settingsEditRow:has(input:disabled) { cursor: default; }
-.workspaceNavigationActions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; margin-top: 16px; }
-.workspaceNavigationFeedback { margin: 10px 0 0; color: var(--process-text); font-size: 13px; }
-.workspaceNavigationFeedback[role="alert"] { color: var(--danger); }
 .environmentSettings > p { margin: 8px 0 0; color: var(--process-text); font-size: 12px; }
 .environmentSettings > p[role="alert"] { color: var(--danger); }
 .environmentSettings > button { margin-top: 8px; }

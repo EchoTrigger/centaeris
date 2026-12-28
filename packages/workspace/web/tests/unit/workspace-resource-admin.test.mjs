@@ -235,7 +235,7 @@ const routeLoad = subjectLoader({ extraOverrides: [
 const { default: SettingsPage } = await import(await routeLoad(fileURLToPath(new URL("../../src/routes/SettingsRoute.jsx", import.meta.url))));
 test("workspace model settings allow owner and admin, reject member, and preserve platform role separation", () => {
   for (const role of ["owner", "admin", "member"]) {
-    const env = environment({ workspace: { id: "one", role }, location: { pathname: "/w/one/settings/models", state: null } });
+    const env = environment({ workspace: { id: "one", role, featureItems: null }, location: { pathname: "/w/one/settings/models", state: null } });
     const subject = renderer(SettingsPage, {}, env); subject.render();
     assert.equal(nodes(subject.tree, node => node.type.name === "ModelSettings").length, role === "member" ? 0 : 1);
     const platform = renderer(SettingsPage, {}, { ...env, location: { pathname: "/w/one/settings/platform-models", state: null } }); platform.render();

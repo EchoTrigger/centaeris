@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { apiJson } from "../api";
 
-const workspaceSourcesPath = (workspaceId) => `/api/workspaces/${encodeURIComponent(workspaceId)}/sources`;
+const workspaceSourcesPath = (workspaceId) => `/api/workspaces/${encodeURIComponent(workspaceId)}/chat-sources`;
 
 export function useComposerSources(workspaceId, scope, visible, hasSelection) {
   const [request, setRequest] = useState(null);

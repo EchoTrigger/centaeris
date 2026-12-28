@@ -12,6 +12,7 @@ from django.utils.dateparse import parse_datetime
 from ninja import Router, Status
 from pydantic import AwareDatetime, Field, field_validator
 
+from app_core.feature_access import feature_allowed
 from app_core.models import Source, SourceObject, UserLibraryObject
 from app_core.trash_retention import TRASH_RETENTION, trash_cutoff
 from app_core.workspace_access import (
@@ -205,7 +206,7 @@ def _filter_options(library) -> dict:
 )
 def list_trash(request, workspace_id: str):
     membership = workspace_membership_for(request.user, workspace_id)
-    if membership is None:
+    if not feature_allowed(membership, "library"):
         return Status(404, {"error": "workspace_not_found"})
     try:
         filters = _read_filters(request)
@@ -354,7 +355,7 @@ def _apply_item(request, workspace_id, item, *, purge):
 
 
 def _apply_batch(request, workspace_id, payload, *, purge):
-    if workspace_membership_for(request.user, workspace_id) is None:
+    if not feature_allowed(workspace_membership_for(request.user, workspace_id), "library"):
         return Status(404, {"error": "workspace_not_found"})
     if request.GET:
         return Status(400, {"error": "trash_query_invalid"})

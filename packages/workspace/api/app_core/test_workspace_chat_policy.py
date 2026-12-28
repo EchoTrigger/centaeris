@@ -200,6 +200,23 @@ class WorkspaceChatPolicyTests(PolicyFixture, TestCase):
         self.assertEqual(set(wire["required"]), set(EMPTY))
         self.assertFalse(wire["additionalProperties"])
 
+    def test_priority_limits_apply_to_previews_and_saves_without_clamping_existing_values(self):
+        path = self.path(self.team)
+        WorkspaceChatPolicy.objects.create(group=self.team, revision=1, priority=125)
+        self.assertEqual(self.manager.get(path).json()["policy"]["priority"], 125)
+        draft = EMPTY | {"revision": 1}
+        for priority in (-1, 0.5, 101):
+            with self.subTest(priority=priority):
+                data = draft | {"priority": priority}
+                self.assertEqual(self.manager.post(path + "/preview", data, content_type=JSON).status_code, 400)
+                self.assertEqual(self.manager.put(path, data, content_type=JSON).status_code, 400)
+        self.assertEqual(self.manager.get(path).json()["policy"]["priority"], 125)
+        for revision, priority in ((1, 100), (2, 0)):
+            data = draft | {"revision": revision, "priority": priority}
+            preview = self.manager.post(path + "/preview", data, content_type=JSON)
+            self.assertEqual(preview.json()["policy"]["priority"], priority)
+            self.assertEqual(self.save(self.team, **data)["policy"]["priority"], priority)
+
     def test_group_grants_not_admin_privileges_determine_choices(self):
         access = WorkspaceModelAccess.objects.get(family_id=self.a.familyId)
         access.chat_all_members = False

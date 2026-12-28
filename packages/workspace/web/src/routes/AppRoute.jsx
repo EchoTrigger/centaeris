@@ -1,3 +1,4 @@
+import { canUseFeature } from "../shell/workspaceNavigationItems";
 import { ConversationDockContext } from "../shell/ConversationDock";
 import { createChatDraft, createChatQueue, readSentAttachmentRefs, rememberSentAttachmentRefs } from "../shell/workspaceChatState";
 import { AttachmentPreviewHeader } from "../chat/AttachmentCard";
@@ -1668,10 +1669,10 @@ export function AppPageContent({ initialSession = null, dockContainer = null, do
           </button> : null}
           {!browsing || chatFloating ? activeSession ? <ChatTitle key={activeSession.id} session={activeSession} actions={sessionActions} running={hasActiveAgentRun} titleControl={chatTitleControl} /> : chatTitleControl : null}
           {compactLayout && !overlayOnly && !chatFloating ? <button className="workspacePanelToggle" ref={search.triggerRef} type="button" onClick={search.toggle}
-            aria-label={t("searchOverlay.searchConversationsAndNotes")} title={t("shellSidebar.searchCtrlK")}><Search aria-hidden="true" /></button> : null}
+            aria-label={t(canUseFeature(workspace, "library") ? "searchOverlay.searchConversationsAndNotes" : "searchOverlay.conversations")} title={t("shellSidebar.searchCtrlK")}><Search aria-hidden="true" /></button> : null}
         </div>
         <div className="conversationWindowActions">
-          {chatFloating ? <><button className="workspacePanelToggle" aria-label={t("work.conversation.minimize")} onClick={() => { keepChatTab(); onMinimizeChat(); }}><Minus /></button><button className="workspacePanelToggle" aria-label={t("work.conversation.expand")} onClick={onExpandChat}><Maximize2 /></button><button className="workspacePanelToggle" aria-label={t("work.conversation.close")} onClick={() => onCloseChatTab(activeSession?.id || "draft")}><X /></button></> : !browsing ? <button className="workspacePanelToggle" aria-label={t("work.conversation.dock")} onClick={() => { keepChatTab(); onDockChat(); }}><Minimize2 /></button> : null}
+          {chatFloating ? <><button className="workspacePanelToggle" aria-label={t("work.conversation.minimize")} onClick={() => { keepChatTab(); onMinimizeChat(); }}><Minus /></button><button className="workspacePanelToggle" aria-label={t("work.conversation.expand")} onClick={onExpandChat}><Maximize2 /></button><button className="workspacePanelToggle" aria-label={t("work.conversation.close")} onClick={() => onCloseChatTab(activeSession?.id || "draft")}><X /></button></> : !browsing && onDockChat ? <button className="workspacePanelToggle" aria-label={t("work.conversation.dock")} onClick={() => { keepChatTab(); onDockChat(); }}><Minimize2 /></button> : null}
           {infoAvailable ? <button type="button" className="workspacePanelToggle"
             aria-label={t("sessionInfo.title")} title={t("sessionInfo.title")}
             aria-expanded={infoOpen} aria-controls={infoOpen ? infoPanelId : undefined}
@@ -1799,7 +1800,7 @@ export function AppPageContent({ initialSession = null, dockContainer = null, do
         <ConversationDockContext.Provider value={{ container: dockContainer, chatFloating, openSession: openHistorySession, minimizeChat: () => { if (chatFloating) keepChatTab(); onMinimizeChat(); } }}>{catalogContent}</ConversationDockContext.Provider>
       </section> : null}
       {dockContainer ? createPortal(<ConversationTabs panelId={chatPanelId} sessions={dockedSessions} activeId={activeSession?.id || "draft"} expanded={chatFloating && !search.open} onSelect={openDockedSession} onMinimize={onMinimizeChat} onClose={onCloseChatTab} />, dockContainer) : null}
-      {search.open ? <WorkspaceSearch workspaceId={workspace.id} onClose={search.close} inputRef={search.inputRef} /> : null}
+      {search.open ? <WorkspaceSearch workspaceId={workspace.id} allowLibrary={canUseFeature(workspace, "library")} onClose={search.close} inputRef={search.inputRef} /> : null}
       {contextPanelAvailable ? <WorkspaceContextPanel
         id={previewPanelId}
         panel={contextPanel}

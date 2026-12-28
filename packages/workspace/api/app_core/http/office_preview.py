@@ -11,6 +11,7 @@ from django.db import transaction
 from django.http import HttpResponse, JsonResponse
 from ninja import Router
 
+from app_core.feature_checks import personal_library_allowed
 from app_core.material_contract import KnowledgeError
 from app_core.material_dispatch import dispatch_after_commit
 from app_core.material_identity import processing_spec_digest, representation_id
@@ -23,8 +24,10 @@ from app_core.models import (
     SourceObject,
     UserLibraryObject,
 )
-from app_core.workspace_access import source_access_is_at_least, workspace_membership_for
+from app_core.workspace_access import workspace_membership_for
 
+from .attachment_access import can_read_source_file, personal_attachment
+from .query import valid_query_fields
 from .security import session_auth
 from .storage_stream import stored_file_response
 
@@ -33,18 +36,27 @@ router = Router(tags=["office-preview"])
 FORMATS = {"docx", "xlsx", "pptx"}
 
 
-def _owner(user_id, kind, object_id):
+def _owner(user_id, kind, object_id, attachment_id):
     user = get_user_model().objects.filter(pk=user_id, is_active=True).first()
     if user is None:
         return None
     if kind == "userLibraryObject":
-        return UserLibraryObject.objects.filter(
+        item = UserLibraryObject.objects.filter(
             pk=object_id,
             owner=user,
             status="ready",
             deletedAt=None,
             objectKind__in=["file", "savedArtifact"],
         ).first()
+        if item is None:
+            return None
+        if attachment_id is None:
+            return item if personal_library_allowed(user_id) else None
+        link = personal_attachment(user, item, attachment_id)
+        if (not link or link.capturedContentGeneration != item.contentGeneration
+                or link.capturedSha256 != item.sha256 or link.capturedSizeBytes != item.sizeBytes):
+            return None
+        return item
     if kind == "artifact":
         item = Artifact.objects.filter(
             pk=object_id,
@@ -63,8 +75,7 @@ def _owner(user_id, kind, object_id):
             objectType="file",
             source__status="ready",
         ).first()
-        membership = workspace_membership_for(user, item.workspace_id) if item else None
-        return item if membership and source_access_is_at_least(membership, item.source, "read") else None
+        return item if item and can_read_source_file(user, item, attachment_id) else None
     return None
 
 
@@ -95,14 +106,28 @@ def _loading(display_name, lang, refresh_url):
     return response
 
 
-def _preview_selection(user_id, owner_kind, object_id, lang, *, expected_identity=None, refresh_url=None):
+def _valid_preview_query(request, owner_kind, attachment_id):
+    if not valid_query_fields(request.GET, {"lang", "attachmentId"}):
+        return False
+    return attachment_id is None or (
+        owner_kind in {"userLibraryObject", "sourceObject"}
+        and 0 < len(attachment_id) <= 64 and "\0" not in attachment_id
+    )
+
+
+def _preview_url(route, owner_kind, object_id, lang, attachment_id):
+    url = f"/api/{route}/{quote(owner_kind, safe='')}/{quote(object_id, safe='')}?lang={lang}"
+    if attachment_id is not None:
+        url += f"&attachmentId={quote(attachment_id, safe='')}"
+    return url
+
+
+def _preview_selection(user_id, owner_kind, object_id, lang, attachment_id):
     if lang not in {"zh-CN", "en"}:
         return _error("office_preview_language_invalid", 400)
-    item = _owner(user_id, owner_kind, object_id)
+    item = _owner(user_id, owner_kind, object_id, attachment_id)
     if item is None:
         return _error("office_preview_not_found", 404)
-    if expected_identity is not None and (item.contentGeneration != expected_identity['generation'] or item.sha256 != expected_identity['sha256']):
-        return _error("office_preview_version_changed", 409)
     extension = PurePosixPath(item.displayName).suffix.lower().lstrip(".")
     if extension not in FORMATS:
         return _error("office_preview_unsupported", 415)
@@ -172,10 +197,7 @@ def _preview_selection(user_id, owner_kind, object_id, lang, *, expected_identit
             return _error("office_preview_task_invalid", 503)
         if created:
             dispatch_after_commit(task)
-    refresh_url = refresh_url or (
-        f"/api/office-preview/{quote(owner_kind, safe='')}/"
-        f"{quote(object_id, safe='')}?lang={lang}"
-    )
+    refresh_url = _preview_url("office-preview", owner_kind, object_id, lang, attachment_id)
     return _loading(item.displayName, lang, refresh_url)
 
 
@@ -184,12 +206,13 @@ def _preview_selection(user_id, owner_kind, object_id, lang, *, expected_identit
     auth=session_auth,
     response=None,
 )
-async def office_preview(request, owner_kind: str, object_id: str, lang: str = "zh-CN"):
+async def office_preview(
+    request, owner_kind: str, object_id: str, lang: str = "zh-CN", attachmentId: str | None = None,
+):
+    if not _valid_preview_query(request, owner_kind, attachmentId):
+        return _error("office_preview_query_invalid", 400)
     selected = await sync_to_async(_preview_selection, thread_sensitive=True)(
-        request.user.id,
-        owner_kind,
-        object_id,
-        lang,
+        request.user.id, owner_kind, object_id, lang, attachmentId,
     )
     if not isinstance(selected, tuple):
         return selected
@@ -205,19 +228,16 @@ async def office_preview(request, owner_kind: str, object_id: str, lang: str = "
     return response
 
 
-def _spreadsheet_selection(user_id, owner_kind, object_id, lang):
-    item = _owner(user_id, owner_kind, object_id)
+def _spreadsheet_selection(user_id, owner_kind, object_id, lang, attachment_id):
+    item = _owner(user_id, owner_kind, object_id, attachment_id)
     if item is None:
         return _error("spreadsheet_preview_not_found", 404)
     if PurePosixPath(item.displayName).suffix.lower() != ".xlsx":
         return _error("spreadsheet_preview_unsupported", 415)
-    selected = _preview_selection(user_id, owner_kind, object_id, lang)
+    selected = _preview_selection(user_id, owner_kind, object_id, lang, attachment_id)
     if not isinstance(selected, tuple):
         if getattr(selected, "status_code", None) == 202:
-            refresh_url = (
-                f"/api/spreadsheet-preview/{quote(owner_kind, safe='')}/"
-                f"{quote(object_id, safe='')}?lang={lang}"
-            )
+            refresh_url = _preview_url("spreadsheet-preview", owner_kind, object_id, lang, attachment_id)
             return _loading(item.displayName, lang, refresh_url)
         return selected
     representation = DerivedRepresentation.objects.filter(previewPdfKey=selected[0]).first()
@@ -235,12 +255,13 @@ def _spreadsheet_selection(user_id, owner_kind, object_id, lang):
     auth=session_auth,
     response=None,
 )
-async def spreadsheet_preview(request, owner_kind: str, object_id: str, lang: str = "zh-CN"):
+async def spreadsheet_preview(
+    request, owner_kind: str, object_id: str, lang: str = "zh-CN", attachmentId: str | None = None,
+):
+    if not _valid_preview_query(request, owner_kind, attachmentId):
+        return _error("office_preview_query_invalid", 400)
     selected = await sync_to_async(_spreadsheet_selection, thread_sensitive=True)(
-        request.user.id,
-        owner_kind,
-        object_id,
-        lang,
+        request.user.id, owner_kind, object_id, lang, attachmentId,
     )
     if not isinstance(selected, tuple):
         return selected
