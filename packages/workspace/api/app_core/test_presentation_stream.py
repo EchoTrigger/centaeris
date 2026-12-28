@@ -1164,6 +1164,68 @@ class PresentationHttpTests(OperationFixture, TransactionTestCase):
         self.assertEqual(state["agentRun"]["status"], "queued")
         self.assertEqual(AgentRun.objects.get(pk=run.pk).status, "completed")
 
+    def test_checkpoint_restarts_snapshot_after_concurrent_terminal_projection(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from django.db import DatabaseError, connections, transaction
+        from django.utils import timezone
+        from .models import AgentRun, SessionEvent
+        from .session_event import project_committed_agent_run
+
+        run, loader = self.activity_fixture()
+        self.activity_event(run, 1, "agent_run_started")
+        self.activity_event(run, 2, "agent_run_completed")
+        conflicts = []
+
+        def finish_run():
+            try:
+                with transaction.atomic():
+                    AgentRun.objects.filter(pk=run.pk).update(status="completed", completedAt=timezone.now())
+                    # Advance session water without changing the run's terminal event.
+                    SessionEvent.objects.create(eventId="racing-closure", workspace=self.workspace,
+                        session_id=self.session_id, agent_run=run, sequence=3, agent_run_sequence=None,
+                        session_level=True, projects_to_agent_run_stream=False, createdAtMs=3,
+                        payload={"type": "tool_call_closure", "turnId": run.turn_id, "payload": {}})
+            finally:
+                connections.close_all()
+
+        def race_projection(candidate, terminal):
+            # Let another connection commit between the snapshot read and FOR UPDATE.
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                pool.submit(finish_run).result(timeout=5)
+            try:
+                return project_committed_agent_run(candidate, terminal)
+            except DatabaseError as error:
+                conflicts.append(error.__cause__.sqlstate)
+                raise
+
+        with patch("app_core.http.presentation.project_committed_agent_run", side_effect=race_projection):
+            state = async_to_sync(loader.state)()
+        self.assertEqual(conflicts, ["40001"])
+        self.assertEqual(state["sourceHighWater"], "3")
+        self.assertEqual(state["agentRun"]["status"], "completed")
+        self.assertEqual(state["activity"], "preserving")
+
+    def test_checkpoint_only_retries_serialization_failure_once(self):
+        from django.db import DatabaseError
+        from psycopg.errors import LockNotAvailable, SerializationFailure
+
+        from .http.presentation import READ_TIMEOUT_SECONDS
+
+        _, loader = self.activity_fixture()
+        for failure, elapsed, attempts in ((SerializationFailure, 0, 2),
+                                           (SerializationFailure, READ_TIMEOUT_SECONDS, 1),
+                                           (LockNotAvailable, 0, 1)):
+            with self.subTest(failure=failure, elapsed=elapsed), patch("app_core.http.presentation.monotonic", return_value=0) as clock:
+                def conflict(run):
+                    clock.return_value = elapsed
+                    raise DatabaseError("snapshot conflict") from failure()
+
+                with patch("app_core.http.presentation.presentation_question", side_effect=conflict) as question:
+                    with self.assertRaises(DatabaseError) as raised:
+                        async_to_sync(loader.state)()
+                self.assertIsInstance(raised.exception.__cause__, failure)
+                self.assertEqual(question.call_count, attempts)
+
     def activity_fixture(self):
         from django.db import connection
         from django.test import RequestFactory

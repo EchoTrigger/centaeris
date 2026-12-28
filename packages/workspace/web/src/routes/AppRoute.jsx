@@ -916,6 +916,8 @@ export function AppPageContent({ initialSession = null, dockContainer = null, do
       setRunControlAttempt(value => value + 1);
       return;
     }
+    // A definite rejection clears the control's stop flag before sendMessage catches it.
+    if (currentControl === submissionControl && messageRequestRef.current) messageRequestRef.current.stopRequested = true;
     try { await currentControl.stop(); }
     catch { setRunControlAttempt(value => value + 1); }
   }
@@ -974,6 +976,9 @@ export function AppPageContent({ initialSession = null, dockContainer = null, do
       if (isCurrent()) setSending(false);
     }
   }
+
+  const queueHead = queuedMessages[0];
+  const queuePredecessor = queueHead?.waitForRunId && terminalFactsRef.current.get(JSON.stringify([sessionId, queueHead.waitForRunId]));
 
   async function sendMessage(event, { queued = null, retryBlockId = null } = {}) {
     event?.preventDefault();
@@ -1045,7 +1050,7 @@ export function AppPageContent({ initialSession = null, dockContainer = null, do
     let attemptId;
     try { attemptId = submissionControl.begin(); }
     catch { return; }
-    const requestToken = { attemptId, scopeKey: requestScopeKey, scope: requestScope };
+    const requestToken = { attemptId, scopeKey: requestScopeKey, scope: requestScope, stopRequested: false };
     messageRequestRef.current = requestToken;
     ownedSubmission = requestToken;
     submissionOriginRef.current = requestToken;
@@ -1120,9 +1125,12 @@ export function AppPageContent({ initialSession = null, dockContainer = null, do
         operations.complete(messageData.operationId);
       }
     } catch (errorValue) {
+      let retryScheduled = false;
       if (queued && !accepted && !operations.pending()) updateQueuedMessage(queued.id, item => {
-        if (errorValue?.message === "session_workspace_preservation_pending" && (item.retries ?? 0) < 4
-          && submissionControl.getSnapshot().stopRequested === false) {
+        if (isWorkspacePreservationPending(errorValue) && errorValue.message === "session_workspace_preservation_pending"
+          && queuePredecessor?.status === "completed" && (item.retries ?? 0) < 4
+          && !requestToken.stopRequested && submissionControl.getSnapshot().stopRequested === false) {
+          retryScheduled = true;
           const retries = (item.retries ?? 0) + 1;
           return { ...item, state: "queued", retries, retryAt: Date.now() + 400 * 2 ** (retries - 1) };
         }
@@ -1141,6 +1149,8 @@ export function AppPageContent({ initialSession = null, dockContainer = null, do
         if (fromComposer) setDraft(value => value || submittedDraft);
         setPendingUserMessage(value => value === pendingMessage ? null : value);
         setWorkTime(null);
+        // A queued follow-up is still waiting for its predecessor's workspace.
+        if (retryScheduled) return;
         if (rejected) setSubmissionRejected(true);
         if (isWorkspacePreservationPending(errorValue)) {
           setComposerError(t(errorValue.message === "session_workspace_preservation_blocked"
@@ -1183,8 +1193,6 @@ export function AppPageContent({ initialSession = null, dockContainer = null, do
     const item = queueStore.getSnapshot()[0];
     if (item?.id === id && item.state === "queued") void sendMessage(null, { queued: item });
   });
-  const queueHead = queuedMessages[0];
-  const queuePredecessor = queueHead?.waitForRunId && terminalFactsRef.current.get(JSON.stringify([sessionId, queueHead.waitForRunId]));
   useEffect(() => {
     if (!presentationAllowed || !chat.ready || !(visible || chatFloating) || searchEventId || loadingHistory || hasActiveAgentRun || sending || controlPending
       || queueHead?.state !== "queued" || queuePredecessor?.status !== "completed" || operations.pending()) return;

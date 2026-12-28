@@ -4,10 +4,11 @@ import copy
 import hashlib
 import json
 from contextlib import aclosing, contextmanager
+from time import monotonic
 
 import redis
 from django.contrib.auth import get_user_model
-from django.db import connection, transaction
+from django.db import DatabaseError, connection, transaction
 from django.db.models import Exists, OuterRef, QuerySet
 from django.http import JsonResponse, QueryDict
 from ninja import Router
@@ -36,12 +37,17 @@ READ_TIMEOUT_SECONDS = 5.0
 
 
 @contextmanager
-def _database_deadline(*, consistent=False):
+def _database_deadline(*, snapshot_deadline=None):
     with transaction.atomic():
         with connection.cursor() as cursor:
-            if consistent:
+            if snapshot_deadline is not None:
                 cursor.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
-            cursor.execute("SET LOCAL statement_timeout = '5s'")
+                remaining_ms = int((snapshot_deadline - monotonic()) * 1000)
+                if remaining_ms <= 0:
+                    raise TimeoutError("presentation snapshot deadline exceeded")
+                cursor.execute("SELECT set_config('statement_timeout', %s, true)", [str(remaining_ms)])
+            else:
+                cursor.execute("SET LOCAL statement_timeout = '5s'")
         yield
 
 
@@ -86,9 +92,20 @@ class PresentationLoader:
 
     @stream_database_call
     def state(self):
+        deadline = monotonic() + READ_TIMEOUT_SECONDS
+        try:
+            return self._state_snapshot(deadline)
+        except DatabaseError as error:
+            # A concurrent terminal projection can invalidate the row lock. Retry
+            # the entire snapshot once, after rollback, within the same read budget.
+            if getattr(error.__cause__, "sqlstate", None) != "40001" or monotonic() >= deadline:
+                raise
+        return self._state_snapshot(deadline)
+
+    def _state_snapshot(self, deadline):
         # Run status and source water describe one PostgreSQL snapshot. A later
         # terminal observation must not be attached to an older delivered H.
-        with _database_deadline(consistent=True):
+        with _database_deadline(snapshot_deadline=deadline):
             water = SessionEvent.objects.filter(session_id=self.scope.session_id).order_by("-sequence").values_list("sequence", flat=True).first() or 0
             run = AgentRun.objects.select_related("authorization", "session").filter(session_id=self.scope.session_id, user_id=self.user_id).order_by("-createdAt", "-id").first()
             if run is not None and run.status in {"queued", "running"}:

@@ -819,9 +819,13 @@ test.each([false, true])("preservation retries the same queued command without a
   const user = userEvent.setup();
   const initial = fixture.request.getMockImplementation()!;
   let attempts = 0;
+  const firstResponse = deferred<void>();
   fixture.request.mockImplementation(async (path, options) => {
     if (path.endsWith("/messages")) {
-      if (++attempts === 1) throw new ApiError("session_workspace_preservation_pending", 409);
+      if (++attempts === 1) {
+        await firstResponse.promise;
+        throw new ApiError("session_workspace_preservation_pending", 409);
+      }
       return { ...receiptFor(options), agentRunId: "next-run", turnId: "next-turn" };
     }
     return initial(path, options);
@@ -834,6 +838,12 @@ test.each([false, true])("preservation retries the same queued command without a
   await queueDraft(user, "Keep the handoff intact");
   fixture.activeRun = null;
   await sendCheckpoint("completed");
+  await waitFor(() => expect(callsFor("/messages")).toHaveLength(1));
+  await act(async () => firstResponse.resolve());
+  expect(screen.getByText("chatQueue.queued")).toBeTruthy();
+  expect(screen.queryByText("appRoute.messageNotSent")).toBeNull();
+  expect(screen.queryByText("appRoute.workspacePreservationPending")).toBeNull();
+  expect(screen.getAllByText("Keep the handoff intact")).toHaveLength(1);
   await waitFor(() => expect(callsFor("/messages")).toHaveLength(2), { timeout: 2500 });
   expect(callsFor("/messages")[0][1]?.body).toBe(callsFor("/messages")[1][1]?.body);
   const body = JSON.parse(String(callsFor("/messages")[0][1]?.body));
@@ -843,6 +853,58 @@ test.each([false, true])("preservation retries the same queued command without a
   } else expect(body.modelConfigRef).toBe("model");
   expect(callsFor("/supplements")).toHaveLength(0);
   expect(screen.getAllByText("Keep the handoff intact")).toHaveLength(1);
+});
+
+test("Stop during a queued POST prevents retry after a pending workspace response", async () => {
+  const user = userEvent.setup();
+  const initial = fixture.request.getMockImplementation()!;
+  const firstResponse = deferred<void>();
+  fixture.request.mockImplementation(async (path, options) => {
+    if (path.endsWith("/messages")) {
+      await firstResponse.promise;
+      throw new ApiError("session_workspace_preservation_pending", 409);
+    }
+    return initial(path, options);
+  });
+  fixture.activeRun = { agentRunId: "original-run", status: "running", streamCursor: "0" };
+  await mountConversation();
+  await queueDraft(user, "Pause this follow-up");
+  fixture.activeRun = null;
+  await sendCheckpoint("completed");
+  await waitFor(() => expect(callsFor("/messages")).toHaveLength(1));
+  await user.click(screen.getByRole("button", { name: "appRoute.stop" }));
+  vi.useFakeTimers();
+  try {
+    await act(async () => firstResponse.resolve());
+    await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
+    expect(callsFor("/messages")).toHaveLength(1);
+    expect(screen.getByText("chatQueue.paused")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "chatQueue.continue" })).toBeTruthy();
+    expect(screen.getAllByText("Pause this follow-up")).toHaveLength(1);
+    expect(screen.getByText("appRoute.messageNotSent")).toBeTruthy();
+    expect(screen.getByText("appRoute.workspacePreservationPending")).toBeTruthy();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test("a blocked handoff pauses the queued message and shows the rejection", async () => {
+  const user = userEvent.setup();
+  const initial = fixture.request.getMockImplementation()!;
+  fixture.request.mockImplementation(async (path, options) => {
+    if (path.endsWith("/messages")) throw new ApiError("session_workspace_preservation_blocked", 409);
+    return initial(path, options);
+  });
+  fixture.activeRun = { agentRunId: "original-run", status: "running", streamCursor: "0" };
+  await mountConversation();
+  await queueDraft(user, "Keep until resumed");
+  fixture.activeRun = null;
+  await sendCheckpoint("completed");
+  expect(await screen.findByText("appRoute.workspacePreservationBlocked")).toBeTruthy();
+  expect(screen.getByText("appRoute.messageNotSent")).toBeTruthy();
+  expect(screen.getByText("chatQueue.paused")).toBeTruthy();
+  expect(screen.getAllByText("Keep until resumed")).toHaveLength(1);
+  expect(callsFor("/messages")).toHaveLength(1);
 });
 
 const uploadBatch = () => {
