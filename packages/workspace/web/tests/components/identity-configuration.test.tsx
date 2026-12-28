@@ -25,7 +25,7 @@ const catalog = {
   workspaces: [{ id: "one", name: "First" }, { id: "two", name: "Second" }],
   secretRefs: [{ name: "directory", ...binding }], callbackBaseUrl: "https://workspace.example/api/sso/",
 };
-const post = vi.fn<(path: string, body: unknown) => Response>();
+const post = vi.fn<(path: string, body: unknown) => Response | Promise<Response>>();
 const redirect = vi.fn();
 const read = vi.fn<(path: string) => Response>();
 
@@ -80,6 +80,28 @@ async function startAdding() {
   await user.click(screen.getByLabelText("First"));
   return { protocol, user };
 }
+
+test("back leaves an unsaved sign-in method and restores the list and keyboard focus", async () => {
+  const user = userEvent.setup();
+  render(<IdentityProviders redirect={redirect} />);
+  await user.click(await screen.findByRole("button", { name: "添加登录方式" }));
+  const name = await screen.findByLabelText("登录方式名称");
+  expect(document.activeElement).toBe(screen.getByRole("heading", { name: "添加登录方式" }));
+  expect(screen.queryByRole("button", { name: "设置 Portal" })).toBeNull();
+  expect(screen.queryByRole("button", { name: "启用 Portal" })).toBeNull();
+  await user.type(name, "Example");
+  await user.click(button("返回统一认证"));
+  expect(document.activeElement).toBe(button("添加登录方式"));
+  expect(screen.queryByLabelText("登录方式名称")).toBeNull();
+  await user.click(button("设置 Portal"));
+  await screen.findByLabelText("认证协议");
+  expect(document.activeElement).toBe(screen.getByRole("heading", { name: "Portal" }));
+  await user.tab({ shift: true });
+  expect(document.activeElement).toBe(button("返回统一认证"));
+  await user.keyboard("{Enter}");
+  expect(document.activeElement).toBe(button("设置 Portal"));
+  expect(post).not.toHaveBeenCalled();
+});
 
 test.each([
   { ref: "tenant", label: "OIDC 客户端", config: { ...oidc, scope: "openid profile", tokenEndpointAuthMethod: "client_secret_basic" } },
@@ -383,6 +405,25 @@ async function openDirectory(data: unknown, protocol = "oidc", enabled = true) {
   return user;
 }
 
+test("a directory update blocks both exits until its result is known", async () => {
+  const user = await openDirectory(directory);
+  const update = Promise.withResolvers<Response>();
+  post.mockReturnValueOnce(update.promise);
+  await user.click(await screen.findByRole("button", { name: "生成令牌" }));
+  await waitFor(() => expect(post).toHaveBeenCalledTimes(1));
+  const back = button("返回统一认证") as HTMLButtonElement;
+  expect(back.disabled).toBe(true);
+  await user.click(back);
+  await user.click(button("取消"));
+  expect(screen.queryByRole("button", { name: "设置 Portal" })).toBeNull();
+  update.resolve(Response.json({ error: "directory_changed" }, { status: 409 }));
+  await screen.findByRole("alert");
+  expect(back.disabled).toBe(false);
+  await user.click(back);
+  expect(document.activeElement).toBe(button("设置 Portal"));
+  expect(post).toHaveBeenCalledTimes(1);
+});
+
 test("directory credentials are scoped to the saved method and disappear on collapse", async () => {
   const user = await openDirectory(directory);
   const url = await screen.findByLabelText<HTMLInputElement>("SCIM 地址");
@@ -408,7 +449,7 @@ test("directory credentials are scoped to the saved method and disappear on coll
   expect(post).toHaveBeenCalledTimes(1);
 });
 
-test("a sign-in method that changed before its settings loaded refreshes the list on cancel", async () => {
+test.each(["返回统一认证", "取消"])("leaving a stale configuration with %s reloads and focuses its updated row", async action => {
   const user = userEvent.setup();
   const latest = { ...provider, displayName: "Updated", revision: "c".repeat(64) };
   read.mockReturnValueOnce(Response.json({ providers: [provider] }))
@@ -417,8 +458,9 @@ test("a sign-in method that changed before its settings loaded refreshes the lis
   render(<IdentityProviders redirect={redirect} />);
   await user.click(await screen.findByRole("button", { name: "设置 Portal" }));
   expect((await screen.findByRole("alert")).textContent).toContain("登录方式已变更");
-  await user.click(button("取消"));
-  await screen.findByRole("button", { name: "设置 Updated" });
+  await user.click(button(action));
+  const updated = await screen.findByRole("button", { name: "设置 Updated" });
+  expect(document.activeElement).toBe(updated);
   expect(post).not.toHaveBeenCalled();
 });
 

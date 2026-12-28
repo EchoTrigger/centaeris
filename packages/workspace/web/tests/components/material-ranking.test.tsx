@@ -21,7 +21,7 @@ const base = "/api/workspaces/workspace";
 const button = (name: string | RegExp) => screen.getByRole("button", { name }) as HTMLButtonElement;
 const field = (name: string) => screen.getByRole("combobox", { name }) as HTMLSelectElement;
 
-async function setup(ranking = { ...empty } as typeof empty | typeof active, language = "en") {
+async function setup(ranking = { ...empty } as typeof empty | typeof active, language = "en", withProvider = false) {
   await i18n.changeLanguage(language);
   const getRanking = vi.fn().mockResolvedValue({ ranking, bm25Enabled: true });
   const testRoute = vi.fn().mockResolvedValue({ ok: true });
@@ -29,8 +29,12 @@ async function setup(ranking = { ...empty } as typeof empty | typeof active, lan
   const loadModels = vi.fn().mockResolvedValue({ models: [direct, unconnected, goat] });
   vi.mocked(apiJson).mockImplementation(async (path, options = {}) => {
     if (path === base + "/model-defaults") return { defaults: { titleModelConfigRef: null, titleThinkingMode: "low" } };
-    if (path === base + "/model-providers") return { providers: [] };
-    if (path === base + "/models") return { groups: [], models: [] };
+    if (path === base + "/model-providers") return { providers: withProvider ? [
+      { id: "example", displayName: "Sample provider", api: "openai", apiBase: "https://example.org" },
+    ] : [] };
+    if (path === base + "/models") return { groups: [], models: withProvider ? [
+      { id: "example-chat", providerId: "example", displayName: "Sample chat", modelName: "sample-chat", enabled: true },
+    ] : [] };
     if (path === base + "/model-provider-templates") return { templates: [] };
     if (path === base + "/decision-models") return loadModels();
     if (path === base + "/material-ranking/test" && options.method === "POST") return testRoute(JSON.parse(String(options.body)), options.signal);
@@ -46,6 +50,20 @@ async function setup(ranking = { ...empty } as typeof empty | typeof active, lan
   return { show, open, user, getRanking, testRoute, save, loadModels };
 }
 
+test("model navigation displays the destination of each back button", async () => {
+  const { show, user } = await setup(empty, "en", true);
+  show();
+  await screen.findByRole("button", { name: "Sample provider" });
+  await user.click(button("Add provider"));
+  await user.click(screen.getByText("Back to models"));
+  await user.click(button("Sample provider"));
+  await user.click(button(/Sample chat/));
+  await user.click(screen.getByText("Back to Sample provider"));
+  expect(screen.getByRole("heading", { level: 1 }).textContent).toBe("Sample provider");
+  await user.click(screen.getByText("Back to models"));
+  expect(screen.getByRole("heading", { level: 1 }).textContent).toBe("Models");
+});
+
 test("open from the keyboard, use a linked key, test separately and save without modifying the title model", async () => {
   const { show, user, testRoute, save, getRanking, loadModels } = await setup();
   show();
@@ -55,6 +73,7 @@ test("open from the keyboard, use a linked key, test separately and save without
   trigger.focus();
   await user.keyboard("{Enter}");
   expect(document.activeElement).toBe(button("Back to models"));
+  expect(button("Back to models").textContent).toBe("Back to models");
   expect(screen.getByRole("heading", { level: 1 }).textContent).toBe("Retrieval enhancement");
   expect(loadModels).toHaveBeenCalledTimes(1);
   await user.tab();

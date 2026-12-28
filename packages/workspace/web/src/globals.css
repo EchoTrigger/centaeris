@@ -1232,7 +1232,17 @@ button.activityOperationSummary:hover { color: var(--on-surface); }
 .workspaceSettingsScroll > .capabilitySettings, .workspaceSettingsScroll > .workspaceModelsLayout { height: 100%; }
 .workspaceSettingsScroll > .workspaceModelsLayout { width: var(--settings-page-width); margin-inline: auto; }
 .workspaceModelsHeading { display: flex; flex-direction: column; align-items: flex-start; padding-bottom: 24px; }
-.workspaceModelsHeading .managementBack { margin-top: max(0px, calc(var(--settings-page-top) - 40px)); margin-bottom: 8px; }
+.preferenceSettings:has(> .settingsBack) { padding-top: 0; }
+.settingsBack.catalogBack { display: flex; width: fit-content; max-width: 100%; margin-top: max(8px, calc(var(--settings-page-top) - 40px)); padding: 0; border: 0; background: transparent; font-weight: 400; text-align: start; }
+.settingsBack > span { overflow-wrap: anywhere; }
+.settingsBack > svg, .settingsDisclosure > summary > svg { flex: none; width: 14px; height: 14px; }
+.settingsDisclosure > summary { display: flex; align-items: center; gap: 6px; list-style: none; cursor: pointer; }
+.settingsDisclosure > summary::-webkit-details-marker { display: none; }
+.settingsDisclosure > summary > svg { color: var(--process-text); }
+.settingsDisclosure[open] > summary > svg { transform: rotate(90deg); }
+@media (prefers-reduced-motion: no-preference) {
+  .settingsDisclosure > summary > svg { transition: transform 150ms ease; }
+}
 .workspaceModelsHeading h1:first-child { padding-top: max(40px, var(--settings-page-top)); }
 :is(.settingsPageHeading, .workspaceModelsHeading) h1 { margin: 0; color: var(--on-surface); font-size: 22px; font-weight: 500; line-height: 1.4; overflow-wrap: anywhere; }
 .workspaceSettingsPlaceholder { width: min(760px, calc(100% - 80px)); margin: 0 auto; padding: 70px 0; }
@@ -1241,6 +1251,8 @@ button.activityOperationSummary:hover { color: var(--on-surface); }
 .preferenceSettings { width: min(var(--settings-form-width), var(--settings-page-width)); margin: 0 auto; padding: var(--settings-page-top) 0 64px; }
 .settingsEditRow { display: flex; min-height: 54px; align-items: center; justify-content: space-between; gap: 12px; padding-block: 8px; }
 .settingsEditRow > span { color: var(--on-surface); font-size: 14px; font-weight: 500; }
+.settingsEditRow > .managementRowEnd { color: var(--process-text); font-size: 13px; font-weight: 400; }
+.settingsEditRow:hover > .managementRowEnd { color: var(--on-surface); }
 .settingsEditValue { display: flex; min-width: 0; align-items: center; gap: 6px; color: var(--process-text); font-size: 13px; }
 .settingsEditValue > span { min-width: 0; overflow-wrap: anywhere; text-align: end; }
 .settingsEditIcon { display: grid; width: var(--control-height-compact); height: var(--control-height-compact); flex: none; place-items: center; padding: 0; border: 0; border-radius: var(--control-radius); background: transparent; color: var(--process-text); }
@@ -1285,7 +1297,6 @@ button.activityOperationSummary:hover { color: var(--on-surface); }
 .providerForm summary { cursor: pointer; padding-block: 10px; }
 .providerForm :is(.providerShow, .providerWorkspaces label) { cursor: pointer; }
 .providerForm input[type=checkbox] { flex: none; margin: 0; accent-color: var(--on-surface); }
-.providerForm + .settingsEditRow { border-top: 1px solid var(--outline-variant); }
 .directorySettings { display: grid; gap: 8px; font-size: 14px; }
 .directorySettings p { margin: 0; }
 .directoryRow { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
@@ -1322,7 +1333,9 @@ button.activityOperationSummary:hover { color: var(--on-surface); }
 }
 .loginSessions .settingsEditRow { flex-wrap: wrap; gap: 8px 12px; }
 .loginSessions ul { margin: 0; padding: 0; list-style: none; }
-.loginSessions li { border-top: 1px solid var(--outline-variant); }
+.loginSessions li + li, .loginSessions .settingsDisclosure, .loginSessions .settingsDisclosure ul { border-top: 1px solid var(--outline-variant); }
+.loginSessions .settingsDisclosure > summary { min-height: 46px; font-size: 13px; color: var(--process-text); }
+.loginSessions .settingsDisclosure > summary:hover { color: var(--on-surface); }
 .loginDevice { display: grid; flex: 1 1 240px; gap: 4px; min-width: 0; padding-block: 4px; overflow-wrap: anywhere; color: var(--process-text); font-size: 12px; line-height: 1.5; }
 .loginDevice strong { color: var(--on-surface); font-size: 13px; font-weight: 550; }
 .loginDevice [role="alert"], .loginSessions header button { color: var(--danger); }
@@ -1391,7 +1404,7 @@ button.activityOperationSummary:hover { color: var(--on-surface); }
 .pluginSettings { min-width: 0; padding: 7px 0 40px; container-type: inline-size; }
 .managementRow { display: flex; min-width: 0; min-height: 68px; align-items: center; gap: 12px; padding: 12px 10px; border-radius: 7px; }
 .managementRowButton { width: 100%; border: 0; background: transparent; color: var(--on-surface); text-align: left; font: inherit; }
-.managementRowButton:focus-visible, .managementBack:focus-visible { outline: 1px solid var(--outline); outline-offset: -2px; }
+.managementRowButton:focus-visible, .settingsBack:focus-visible, .settingsDisclosure > summary:focus-visible { outline: 1px solid var(--outline); outline-offset: -2px; }
 .managementRowIcon { display: grid; flex: 0 0 34px; height: 34px; place-items: center; border-radius: 7px; background: var(--surface-variant); color: var(--process-text); }
 .workspaceModelsLayout .managementRowButton:hover .managementRowEnd svg { color: var(--on-surface); }
 .settingsPanel .managementRowIcon { background: var(--surface-container); }
@@ -1401,12 +1414,11 @@ button.activityOperationSummary:hover { color: var(--on-surface); }
 .managementRowCopy strong { font-weight: 500; }
 .managementRowCopy small, .managementRowEnd { color: var(--process-text); font-size: 12px; line-height: 1.5; }
 .managementRowEnd { display: flex; flex: none; align-items: center; gap: 8px; }
-.managementRowEnd svg, .managementBack svg { width: 15px; height: 15px; flex: none; }
+.managementRowEnd svg { width: 15px; height: 15px; flex: none; }
 .managementAttention { color: var(--warning); }
 .managementToolbar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 10px; color: var(--process-text); font-size: 12px; }
 .managementToolbar :is(h2, h3) { margin: 0; color: var(--on-surface); font-size: 13px; font-weight: 550; }
 .managementToolbar small { margin-inline-start: 4px; color: var(--process-text); font-size: 12px; font-weight: 400; }
-.managementBack { display: inline-flex; align-items: center; gap: 6px; min-height: 32px; padding: 0 6px; border: 0; border-radius: 5px; background: transparent; color: var(--process-text); font: inherit; font-size: 12px; text-decoration: none; }
 .managementModelList { margin-top: 16px; }
 .managementSearch { width: 100%; margin-bottom: 8px; }
 .managementModelRow { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 8px; }

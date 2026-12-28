@@ -1,14 +1,17 @@
+import { ChevronRight } from "lucide-react";
 import { Fragment, useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import { ApiError, apiJson, jsonOptions } from "../api";
 import { useTranslation } from "../i18n";
 import { authorizationUrl } from "./externalSignIn";
 import { ProviderDirectory } from "./ProviderDirectory";
+import { SettingsBack } from "./SettingsBack";
 import {
   type Catalog, type Configuration, type Protocol, endpoint, isProtocol, loadConfiguration, protocols, validAttributes,
 } from "./providerConfiguration";
 
 type Target = { id: string; revision: string; protocol: Protocol; enabled: boolean } | null;
 type EditorProps = {
+  title: string;
   target: Target;
   cancel: (stale: boolean) => void;
   saved: (result: unknown, id: string) => void;
@@ -35,7 +38,12 @@ export function ProviderEditor(props: EditorProps) {
   const { t } = useTranslation();
   const [catalog, setCatalog] = useState<Catalog>();
   const [failure, setFailure] = useState(false);
-  const { redirect, target, cancel } = props;
+  const [busy, setBusy] = useState(false);
+  const [stale, setStale] = useState(false);
+  const markStale = useCallback(() => setStale(true), []);
+  const heading = useRef<HTMLHeadingElement>(null);
+  const { redirect, target, cancel, title } = props;
+  useEffect(() => { heading.current?.focus(); }, []);
   useEffect(() => {
     const controller = new AbortController();
     loadConfiguration(controller.signal).then(data => {
@@ -48,20 +56,32 @@ export function ProviderEditor(props: EditorProps) {
     return () => controller.abort();
   }, [redirect]);
   const entry = catalog?.providers.find(item => item.id === target?.id);
-  if (failure || (catalog && target && (entry?.revision !== target.revision
-      || (entry?.configuration && (entry.configuration.protocol ?? "oauth2") !== target.protocol)))) {
-    return <div className="settingsEditRow">
-      <p className="error" role="alert">{t(failure ? "identityProviders.loadFailed" : "identityProviders.changed")}</p>
-      <button type="button" className="secondary settingsEditButton" onClick={() => cancel(!failure)}>{t("agentRunRow.cancel")}</button>
-    </div>;
-  }
-  if (!catalog) return <p role="status">{t("agentChat.loading")}</p>;
-  return <ProviderForm {...props} catalog={catalog} existing={entry?.configuration} />;
+  const changed = !!catalog && !!target && (entry?.revision !== target.revision
+    || (!!entry?.configuration && (entry.configuration.protocol ?? "oauth2") !== target.protocol));
+  const close = () => cancel(changed || stale);
+  return <div className="preferenceSettings">
+    <SettingsBack label={t("identityProviders.back")} onClick={close} disabled={busy} />
+    <header className="settingsPageHeading"><h1 ref={heading} tabIndex={-1}>{title}</h1></header>
+    <div className="settingsPanel settingsListPanel identityProviders">
+      {failure || changed ? <div className="settingsEditRow">
+        <p className="error" role="alert">{t(failure ? "identityProviders.loadFailed" : "identityProviders.changed")}</p>
+        <button type="button" className="secondary settingsEditButton" onClick={close}>{t("agentRunRow.cancel")}</button>
+      </div> : !catalog ? <p role="status">{t("agentChat.loading")}</p>
+        : <ProviderForm catalog={catalog} existing={entry?.configuration} target={target} redirect={redirect}
+          saved={props.saved} close={close} busy={busy} setBusy={setBusy} stale={stale} markStale={markStale} />}
+    </div>
+  </div>;
 }
 
-function ProviderForm({ catalog, existing, target, cancel, redirect, saved }: EditorProps & {
+function ProviderForm({ catalog, existing, target, close, redirect, saved, busy, setBusy, stale, markStale }:
+  Pick<EditorProps, "target" | "redirect" | "saved"> & {
   catalog: Catalog;
   existing?: Configuration | null;
+  close: () => void;
+  busy: boolean;
+  setBusy: (value: boolean) => void;
+  stale: boolean;
+  markStale: () => void;
 }) {
   const { t } = useTranslation();
   const [id, setId] = useState(target?.id ?? "");
@@ -76,10 +96,7 @@ function ProviderForm({ catalog, existing, target, cancel, redirect, saved }: Ed
   const targetWorkspaceId = provisioningMode === "linkOnly" ? null : targetId;
   const [status, setStatus] = useState<string>();
   const [error, setError] = useState<string>();
-  const [busy, setBusy] = useState(false);
   const [dirty, setDirty] = useState(false);
-  const [stale, setStale] = useState(false);
-  const markStale = useCallback(() => setStale(true), []);
   const problem = stale ? "changed" : error;
   const pending = useRef<AbortController | null>(null);
   useEffect(() => () => pending.current?.abort(), []);
@@ -270,8 +287,8 @@ function ProviderForm({ catalog, existing, target, cancel, redirect, saved }: Ed
         <label className="providerShow"><input type="checkbox" name="showLoginButton" defaultChecked={existing?.showLoginButton ?? true} />
           {t("identityProviders.show")}
         </label>
-        <details>
-          <summary>{t("identityProviders.advanced")}</summary>
+        <details className="settingsDisclosure">
+          <summary>{t("identityProviders.advanced")}<ChevronRight aria-hidden="true" /></summary>
           <label><span>{t("identityProviders.profileName")}</span>
             <input name="displayNameField" defaultValue={existing?.displayNameField ?? "name"} required />
           </label>
@@ -301,7 +318,7 @@ function ProviderForm({ catalog, existing, target, cancel, redirect, saved }: Ed
       {problem && <p role="alert" className="error">{t("identityProviders." + problem)}</p>}
       {!stale && status && <p role="status">{t("identityProviders." + status)}</p>}
       <div className="providerActions">
-        <button type="button" className="secondary settingsEditButton" onClick={() => cancel(stale)}>{t("agentRunRow.cancel")}</button>
+        <button type="button" className="secondary settingsEditButton" onClick={close}>{t("agentRunRow.cancel")}</button>
         {!deployment && <button type="button" onClick={event => {
           const form = event.currentTarget.form;
           if (form?.reportValidity()) void submit(form, "test-connection");

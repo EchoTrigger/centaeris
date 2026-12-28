@@ -74,8 +74,12 @@ test("password editing keeps validation in the dialog and clears a cancelled dra
     children: [{ path: "settings/security", Component: SettingsRoute }],
   }], { initialEntries: ["/settings/security"] });
   render(<RouterProvider router={router} />);
-  const edit = await screen.findByRole("button", { name: "passwordResetRoute.updatePassword" });
+  const openDevices = () => user.click(screen.getByRole("button", { name: /loginSessions.title/ }));
+  await screen.findByRole("button", { name: "passwordResetRoute.updatePassword" });
+  await openDevices();
   expect(await screen.findByText("Phone")).toBeTruthy();
+  await user.click(screen.getByRole("button", { name: "settingsRoute.backToSecurity" }));
+  const edit = screen.getByRole("button", { name: "passwordResetRoute.updatePassword" });
   expect(screen.queryByLabelText("settingsRoute.currentPassword")).toBeNull();
   await user.click(edit);
   let dialog = within(screen.getByRole("dialog", { name: "passwordResetRoute.updatePassword" }));
@@ -99,6 +103,7 @@ test("password editing keeps validation in the dialog and clears a cancelled dra
   expect(await screen.findByText("settingsRoute.passwordUpdatedThisDeviceStaysSignedInOtherSessions")).toBeTruthy();
   expect(screen.queryByRole("dialog")).toBeNull();
   expect(writes).toEqual([{ currentPassword: "current password", newPassword: "new test password" }]);
+  await openDevices();
   await screen.findByText("loginSessions.current");
   expect(screen.queryByText("Phone")).toBeNull();
 });
