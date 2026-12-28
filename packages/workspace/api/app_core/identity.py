@@ -8,6 +8,7 @@ from django.db import IntegrityError, transaction
 from django.utils import timezone
 from django.utils.crypto import constant_time_compare
 
+from .directory_identity import bind_directory_user, detach_directory_user, directory_sign_in
 from .identity_contract import (
     IdentitySource, SsoRejected, VerifiedIdentity, attribute_value, check_namespace, check_registration,
 )
@@ -181,8 +182,10 @@ def associate_identity(request, principal: VerifiedIdentity, attempt):
     # Disabling and restoring a source during the exchange must not revive its old callback.
     if not SsoAuthorizationAttempt.objects.filter(pk=attempt.pk, expires_at__gt=timezone.now()).exists():
         raise SsoRejected("sso_state_invalid")
+    directory_user = directory_sign_in(registration, principal, attempt)
     if attempt.purpose == "link":
         identity = link_identity(request, principal, attempt, provider.display_name)
+        bind_directory_user(directory_user, identity)
         if provider.provisioning_mode == "approval":
             IdentityApplication.objects.filter(**application_key(principal)).delete()
         audit_identity("link", identity=identity, attempt=attempt)
@@ -222,7 +225,8 @@ def associate_identity(request, principal: VerifiedIdentity, attempt):
         if not principal.authenticated_at or principal.authenticated_at > confirmed_at:
             raise SsoRejected("sso_session_expired", 401)
         login_principal = replace(principal, authenticated_at=confirmed_at)
-    reconcile_identity_groups(identity, provider, registration, login_principal, attempt)
+    bind_directory_user(directory_user, identity)
+    reconcile_identity_groups(identity, provider, registration, login_principal, attempt, directory_user=directory_user)
     identity.last_login_at = confirmed_at
     identity.display_name = principal.display_name
     identity.save(update_fields=["last_login_at", "display_name"])
@@ -249,6 +253,7 @@ def unlink_identity(request, identity_id, password):
         raise SsoRejected("sso_identity_not_found", 404)
     signed_out = request.session.get("externalIdentityId") == identity.pk
     revoke_identity_matches(identity, user.pk)
+    detach_directory_user(identity)
     audit_identity("unlink", identity=identity, actor_id=user.pk)
     identity.delete()
     if signed_out:

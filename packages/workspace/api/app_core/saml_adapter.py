@@ -109,17 +109,24 @@ def _check_algorithms(root):
 
 
 def _profile(provider, assertion, subject):
+    from .directory_identity import DIRECTORY_ATTRIBUTES, directory_identifier
+
     # SAML attribute names are literal, including dots. Only project exact requested
     # names into the shared profile shape. Never substitute an attribute for NameID.
     allowed = provider.source.allowed_attributes | {provider.display_name_field, "email", "preferred_username"}
     profile = {"nameId": subject}
+    directory = {}
     for attribute in assertion.findall("saml:AttributeStatement/saml:Attribute", NS):
         name = attribute.attrib["Name"]
         if name == "nameId":
             raise ValueError
-        if name not in allowed:
+        if name not in allowed and name not in DIRECTORY_ATTRIBUTES:
             continue
         values = [v.text if len(v) == 0 else None for v in attribute.findall("saml:AttributeValue", NS)]
+        if name in DIRECTORY_ATTRIBUTES:
+            directory[name] = values[0] if len(values) == 1 and name not in directory else None
+        if name not in allowed:
+            continue
         target = profile
         *path, leaf = name.split(".")
         for part in path:
@@ -129,7 +136,7 @@ def _profile(provider, assertion, subject):
         if leaf in target:
             raise ValueError
         target[leaf] = values[0] if len(values) == 1 else values
-    return verified_profile(provider, profile)
+    return replace(verified_profile(provider, profile), directory_id=directory_identifier(provider, directory))
 
 
 class SamlAdapter:

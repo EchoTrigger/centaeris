@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { ApiError, apiJson, jsonOptions } from "../api";
 import { ConfirmDialog } from "../components/ConfirmDialog";
 import { useTranslation } from "../i18n";
-import { CopyButton } from "./DeveloperExample";
+import { CopyButton } from "../components/CopyButton";
 
 const MAX_SCOPE_ITEMS = 64;
 const RESET_POLICIES = ["never", "onReopen", "after10Minutes", "after15Minutes", "after30Minutes", "after60Minutes"];

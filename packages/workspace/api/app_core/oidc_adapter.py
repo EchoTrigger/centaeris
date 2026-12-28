@@ -141,6 +141,8 @@ class OidcAdapter:
             return response["Location"]
 
     def verify(self, request) -> VerifiedIdentity:
+        from .directory_identity import directory_identifier
+
         query = request.GET
         if "error" in query:
             code = "sso_cancelled" if query.getlist("error") == ["access_denied"] else "sso_authorization_failed"
@@ -174,6 +176,7 @@ class OidcAdapter:
                 profile = {**userinfo, **claims}
             identity = verified_profile(self.provider, profile)
             return replace(identity, upstream_session_id=claims.get("sid"),
+                           directory_id=directory_identifier(self.provider, claims),
                            authenticated_at=datetime.fromtimestamp(claims.get("auth_time", claims["iat"]), UTC))
 
     def discard(self, request):

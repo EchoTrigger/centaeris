@@ -1,5 +1,5 @@
-import { useState } from "react";
 import { apiUrl } from "../api";
+import { CopyButton } from "../components/CopyButton";
 import { useTranslation } from "../i18n";
 import { nodeRequestExample, nodeStatusExample } from "./nodeExamples";
 import reference from "./agentRunApiReference.json";
@@ -73,25 +73,6 @@ export function statusExample() {
     '    "${endpoint%/*}/operations/$operation_id"',
     ")",
   ].join("\n");
-}
-
-export function CopyButton({ value, label, accessibleLabel }) {
-  const { t } = useTranslation();
-  const [status, setStatus] = useState("");
-
-  async function copy() {
-    try {
-      await navigator.clipboard.writeText(value);
-      setStatus("developer.copied");
-    } catch {
-      setStatus("developer.copyFailed");
-    }
-  }
-
-  return <span className="developerCopy">
-    <button type="button" className="secondary" aria-label={accessibleLabel} onClick={() => void copy()}>{label}</button>
-    <span role="status">{status ? t(status) : ""}</span>
-  </span>;
 }
 
 export function DeveloperExample({ saveRequest = false, language, onLanguageChange }) {

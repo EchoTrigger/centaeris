@@ -3,7 +3,8 @@ import { Link } from "react-router";
 import { apiUrl } from "../api";
 import { DeveloperCredentials } from "../developer/DeveloperCredentials";
 import { DeveloperDocumentation } from "../developer/DeveloperDocumentation";
-import { CopyButton, DeveloperExample, messagePath, runPath } from "../developer/DeveloperExample";
+import { CopyButton } from "../components/CopyButton";
+import { DeveloperExample, messagePath, runPath } from "../developer/DeveloperExample";
 import { useTranslation } from "../i18n";
 
 export const DEVELOPER_DOC_GROUPS = [

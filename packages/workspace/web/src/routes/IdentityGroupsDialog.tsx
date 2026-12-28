@@ -69,9 +69,25 @@ function RuleEditor({ rule, config, sets, change, remove }: {
 }) {
   const { t } = useTranslation();
   const provider = config.providers.find(p => p.id === rule.providerId);
-  const conditions = rule.conditions;
+  const list = useId();
+  const directory = "directoryGroupId" in rule;
+  const groups = provider?.directoryGroups ?? [];
+  const selected = directory ? groups.find(group => group.id === rule.directoryGroupId) : undefined;
+  const attributes = provider?.attributes ?? [];
+
+  function selectSource(providerId: string, useDirectory?: boolean) {
+    const source = config.providers.find(p => p.id === providerId);
+    const target = { groupId: rule.groupId, exclusiveSet: rule.exclusiveSet, providerId };
+    if (useDirectory ?? (source && source.directoryGroups.length && (directory || !source.attributes.length))) {
+      change({ ...target, directoryGroupId: "" });
+    } else if (directory) {
+      change({ ...target, match: "all", conditions: [blankField()] });
+    } else {
+      change({ ...rule, providerId, conditions: rule.conditions.map(c => ({ ...c, attribute: "" })) });
+    }
+  }
   function setCondition(index: number, field: Field | null) {
-    change({ ...rule, conditions: replace(conditions, index, field) });
+    if (!directory) change({ ...rule, conditions: replace(rule.conditions, index, field) });
   }
   return <section className="identityGroupRule">
     <div className="identityGroupTarget">
@@ -82,12 +98,10 @@ function RuleEditor({ rule, config, sets, change, remove }: {
         </select>
       </label>
       <label>{t("identityGroups.source")}
-        <select required value={rule.providerId} onChange={e => change({
-          ...rule, providerId: e.target.value, conditions: conditions.map(c => ({ ...c, attribute: "" })),
-        })}>
+        <select required value={rule.providerId} onChange={e => selectSource(e.target.value)}>
           <option value="">{t("identityGroups.select")}</option>
           {rule.providerId && !provider && <option disabled value={rule.providerId}>{rule.providerId} · {t("identityGroups.unavailable")}</option>}
-          {config.providers.map(p => <option key={p.id} value={p.id} disabled={!p.attributes.length}>{p.displayName}</option>)}
+          {config.providers.map(p => <option key={p.id} value={p.id} disabled={!p.attributes.length && !p.directoryGroups.length}>{p.displayName}</option>)}
         </select>
       </label>
       <label>{t("identityGroups.exclusive")}
@@ -95,16 +109,33 @@ function RuleEditor({ rule, config, sets, change, remove }: {
           onChange={e => change({ ...rule, exclusiveSet: e.target.value })} />
       </label>
     </div>
-    {conditions.map((field, index) => <Condition key={index} field={field} attributes={provider?.attributes ?? []}
-      update={next => setCondition(index, next)} remove={conditions.length === 1 ? undefined : () => setCondition(index, null)} />)}
+    {(directory ? attributes.length > 0 : groups.length > 0) &&
+      <label>{t("identityGroups.basis")}
+        <select value={directory ? "directory" : "profile"}
+          onChange={e => selectSource(rule.providerId, e.target.value === "directory")}>
+          <option value="profile" disabled={!attributes.length}>{t("identityGroups.profile")}</option>
+          <option value="directory" disabled={!groups.length}>{t("identityGroups.directory")}</option>
+        </select>
+      </label>}
+    {directory ? <label>{t("identityGroups.directory")}
+      <input list={list} value={rule.search ?? selected?.name ?? ""} required={!rule.directoryGroupId}
+        autoComplete="off" placeholder={t(rule.directoryGroupId && !selected ? "identityGroups.unavailable" : "identityGroups.search")}
+        onChange={e => {
+          const search = e.target.value;
+          const group = groups.find(g => g.name === search);
+          change({ ...rule, search, directoryGroupId: group?.id ?? "" });
+        }} />
+      <datalist id={list}>{groups.map(group => <option key={group.id} value={group.name} />)}</datalist>
+    </label> : rule.conditions.map((field, index) => <Condition key={index} field={field} attributes={attributes}
+      update={next => setCondition(index, next)} remove={rule.conditions.length === 1 ? undefined : () => setCondition(index, null)} />)}
     <div className="identityGroupTools">
-      {conditions.length > 1 && <select aria-label={t("identityGroups.match")} value={rule.match}
-        onChange={e => change({ ...rule, match: e.target.value as Draft["match"] })}>
+      {!directory && rule.conditions.length > 1 && <select aria-label={t("identityGroups.match")} value={rule.match}
+        onChange={e => change({ ...rule, match: e.target.value === "any" ? "any" : "all" })}>
         <option value="all">{t("identityGroups.all")}</option>
         <option value="any">{t("identityGroups.any")}</option>
       </select>}
-      <button type="button" disabled={conditions.length >= 16}
-        onClick={() => change({ ...rule, conditions: [...conditions, blankField()] })}>{t("identityGroups.addCondition")}</button>
+      {!directory && <button type="button" disabled={rule.conditions.length >= 16}
+        onClick={() => change({ ...rule, conditions: [...rule.conditions, blankField()] })}>{t("identityGroups.addCondition")}</button>}
       <button type="button" onClick={remove}>{t("identityGroups.removeRule")}</button>
     </div>
   </section>;
@@ -199,7 +230,7 @@ export function IdentityGroupsDialog({ workspaceId, onClose, onSaved, onLostAcce
   }
 
   const blocker = config && (!config.groups.length ? "identityGroups.noGroups"
-    : !config.providers.some(p => p.attributes.length) ? "identityGroups.noSources" : "");
+    : !config.providers.some(p => p.attributes.length || p.directoryGroups.length) ? "identityGroups.noSources" : "");
   const groupName = (id: string) => config?.groups.find(g => g.id === id)?.name;
   return <WorkspaceDialog wide title={t("identityGroups.title")} description="" className="identityGroupsDialog"
     onClose={onClose} busy={busy}>
