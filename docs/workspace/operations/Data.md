@@ -153,8 +153,14 @@ that has used these capabilities to an older application/schema.
 and atomically transfers existing `django_session` keys, signed data and original
 deadlines into it. It then removes the legacy copies so logout and credential
 deletion have one authority. No Agent, Session, history, memory or business grant
-is recreated. Unexpired old credentials adopt permanent validity on their next
-authenticated request; expired credentials retain their rejection behavior.
+is recreated.
+
+`0103_browser_session_retention` assigns local logins without a deadline
+30 days from migration. It preserves finite deadlines and leaves activity
+timestamps unknown until the next successful authenticated request.
+Unowned and incomplete external records without deadlines expire immediately.
+Expired credentials stay expired. See [Browser login sessions](../reference/Configuration.md#browser-login-sessions)
+for renewal and cleanup rules.
 
 Stop or drain old API writers before applying this migration and start only the
 new version afterward. The PostgreSQL transfer locks the legacy table while

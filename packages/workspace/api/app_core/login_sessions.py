@@ -4,7 +4,7 @@ from datetime import timedelta
 from django.conf import settings
 from django.contrib.auth import HASH_SESSION_KEY, SESSION_KEY, get_user_model, login
 from django.db import transaction
-from django.db.models import Q
+from django.db.models import F
 from django.utils import timezone
 from django.utils.crypto import constant_time_compare, salted_hmac
 
@@ -13,6 +13,7 @@ from .models import (
     BrowserLoginSession, ExternalIdentity, IdentityAuditEvent, IdentityProviderRegistration, SsoAuthorizationAttempt,
     UpstreamLogoutWindow,
 )
+from .persistent_sessions import RESUME_WINDOW
 from .sso_config import provider_for
 
 
@@ -78,7 +79,8 @@ def establish_login(request, user, *, identity=None, provider=None, principal=No
     if not current or not constant_time_compare(current.get_session_auth_hash(), user.get_session_auth_hash()):
         raise SsoRejected("sso_account_unavailable", 403)
     now = timezone.now()
-    values = {"authenticated_at": now, "device_name": device_name(request.headers.get("User-Agent", ""))}
+    values = {"authenticated_at": now, "last_seen_at": now,
+              "device_name": device_name(request.headers.get("User-Agent", ""))}
     if identity:
         authenticated = principal.authenticated_at or now
         deadline = absolute_deadline(provider, authenticated, principal.expires_at, principal.eligible_until)
@@ -89,6 +91,8 @@ def establish_login(request, user, *, identity=None, provider=None, principal=No
         if principal.upstream_session_id:
             values["upstream_session_digest"] = digest("upstream-session", principal.upstream_session_id)
     login(request, current, backend=settings.AUTHENTICATION_BACKENDS[0])
+    if not identity:
+        values["expire_date"] = request.session.local_deadline(now)
     request.session.save()
     rows = BrowserLoginSession.objects.filter(pk=request.session.session_key, user_id=current.pk)
     if not rows.update(**values):
@@ -101,8 +105,8 @@ def establish_login(request, user, *, identity=None, provider=None, principal=No
 def active_logins(request):
     now = timezone.now()
     rows = BrowserLoginSession.objects.filter(
-        Q(expire_date__isnull=True) | Q(expire_date__gt=now), user_id=request.user.pk,
-    ).order_by("-authenticated_at", "login_id")
+        expire_date__gt=now, user_id=request.user.pk,
+    ).order_by(F("last_seen_at").desc(nulls_last=True), F("authenticated_at").desc(nulls_last=True), "login_id")
     identities = {i.pk: i for i in request.user.external_identities.all()}
     auth_hash = request.user.get_session_auth_hash()
     for row in rows:
@@ -141,8 +145,9 @@ def expired_login(request, *, consume_for=None):
     key = request.COOKIES.get(settings.SESSION_COOKIE_NAME)
     if not key or request.user.is_authenticated:
         return None
+    now = timezone.now()
     rows = BrowserLoginSession.objects.filter(
-        pk=key, expire_date__lte=timezone.now(), authenticated_at__isnull=False,
+        pk=key, expire_date__gt=now - RESUME_WINDOW, expire_date__lte=now, authenticated_at__isnull=False,
         absolute_expires_at__isnull=False,
     ).exclude(external_identity_id="")
     if consume_for:

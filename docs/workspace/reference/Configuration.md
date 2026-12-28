@@ -26,21 +26,16 @@ layers, browser responses, Session logs, Plugin packages, or test artifacts.
 
 ## Browser login
 
-Browser authentication uses Django's database session lifecycle with a persistent,
-HTTP-only, SameSite=Lax cookie. Authenticated server credentials have no time-based
-expiry. Explicit logout, credential deletion, disabled accounts and the existing
-password-change/reset rules invalidate authentication. An unchanged authenticated
-request renews the cookie without rewriting the server record. The cookie is
-reissued with a 400-day lifetime on requests; browser retention policies, clearing
-site data and losing a browser profile can remove the local cookie independently.
-Closing the browser does not itself expire a credential.
+Workspace uses Django database sessions and a persistent, HTTP-only,
+SameSite=Lax cookie. The browser can retain the cookie for up to 400 days
+after renewal. Closing the browser does not end the session. Clearing site
+data or losing the browser profile can remove the cookie earlier.
 
-The forward browser-session migration preserves old signed bytes, keys and finite
-deadlines. An unexpired old credential adopts permanent server validity on its next
-authenticated request; an already expired credential is not revived. Explicit
-session-specific expiry and anonymous sessions remain finite. Browser sessions do
-not determine business application grant expiry or the lifetime of Agents and
-accepted work.
+[Browser login sessions](#browser-login-sessions) have separate server
+deadlines for password and external sign-in. Logout, credential deletion,
+account deactivation and password changes or resets can end access earlier.
+Browser sessions do not determine business application grant expiry or the
+lifetime of Agents and accepted work.
 
 Migration `0102_retire_login_proofs` removes three unused proof columns.
 Stop the previous API and workers before migrating. Start all processes
@@ -370,24 +365,40 @@ is blocked to preserve revocations.
 
 ### Browser login sessions
 
+Local password sessions expire after 30 days of inactivity. Set
+`LOCAL_LOGIN_IDLE_DAYS` to a positive number of days to change the interval.
+Successful authenticated browser requests, including background requests,
+refresh the deadline. Workspace records activity at one-minute intervals.
+Public endpoints and failed requests do not renew the session.
+
+On upgrade, local logins without a deadline get 30 days from migration.
+Existing deadlines stay in place until the next successful authenticated
+request. Explicit shorter session limits still apply.
+
 External sessions expire seven days after sign-in by default. Activity never
 extends the deadline. A verified upstream or eligibility deadline can shorten
 it. Increasing the provider lifetime applies to new sessions. Workspace also
-checks shorter limits when it validates an existing session. Local password
-sessions keep their existing lifetime.
+checks shorter limits when it validates an existing session.
 
-The browser cookie can outlast server authorization. If the browser still
-presents a naturally expired session, `GET /api/me` returns 401. Its
-`X-Centaeris-Expired-Provider` header identifies the original provider only
+The browser cookie can outlast server authorization. For 30 days after
+natural expiry of an external session, `GET /api/me` returns 401 and can
+direct the browser back to the original provider. The response includes
+the `X-Centaeris-Expired-Provider` header only
 while the signed session, account, identity, and provider remain available.
 The web client can start normal authorization once with `resume: true` and a
 relative `returnTo` on `POST /api/sso/{providerId}/login`. The callback must
 resolve to the same account and external identity. If the cookie or record
-is gone, the user signs in manually. Revocation and explicit logout do not
-start another sign-in.
+is gone, or the 30 days have elapsed, the user signs in manually.
+Revocation and explicit logout do not start another sign-in.
 
-`GET /api/account/login-sessions` lists the caller's active devices. Device
-labels use recognized browser and platform names. The public session ID is
+The GC service runs `python manage.py clearsessions` daily. It deletes
+expired local sessions and external sessions past the 30-day window.
+Workspace enforces deadlines even if the cleanup job has not run yet.
+
+`GET /api/account/login-sessions` lists the caller's active sessions with
+the current browser first, then others by recent activity. There is no
+limit on concurrent logins. Device labels use recognized browser and
+platform names. The public session ID is
 independent of the cookie. All browser mutations require CSRF protection.
 
 | POST path | JSON body | Effect |

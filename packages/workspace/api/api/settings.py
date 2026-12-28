@@ -152,6 +152,7 @@ SESSION_COOKIE_SECURE = not DEBUG
 SESSION_ENGINE = "app_core.persistent_sessions"
 # Cookie retention is a browser transport policy, not a server login deadline.
 SESSION_COOKIE_AGE = 400 * 24 * 60 * 60
+LOCAL_LOGIN_IDLE_DAYS = positive_capacity_env("LOCAL_LOGIN_IDLE_DAYS", 30)
 SESSION_EXPIRE_AT_BROWSER_CLOSE = False
 SESSION_SAVE_EVERY_REQUEST = True
 CSRF_COOKIE_HTTPONLY = False

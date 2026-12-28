@@ -3193,8 +3193,8 @@ class SsoAuthorizationAttempt(models.Model):
 
 
 class BrowserLoginSession(AbstractBaseSession):
-    """Django login credentials; a null deadline persists until revocation."""
-    expire_date = models.DateTimeField("expire date", null=True, blank=True, db_index=True)
+    """Browser credentials with a sliding local or fixed external deadline."""
+    last_seen_at = models.DateTimeField(null=True)
     # session_key authenticates requests. Only this independent ID may leave the server.
     login_id = models.UUIDField(default=uuid.uuid4, unique=True, editable=False)
     user_id = models.PositiveBigIntegerField(null=True, db_index=True)

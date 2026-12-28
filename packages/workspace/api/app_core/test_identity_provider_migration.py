@@ -128,16 +128,21 @@ class IdentityProviderMigrationTests(TransactionTestCase):
             # Now upgrade to the current runtime before exercising the browser.
             migrate_current(db)
             migrate_current(db)
-            from .models import IdentityProviderRegistration
+            from .models import BrowserLoginSession, IdentityProviderRegistration
             kept = IdentityProviderRegistration.objects.get(pk=registration.pk)
             self.assertEqual((kept.enabled, kept.access_revision, kept.fingerprint), (True, 0, FINGERPRINT))
+            db_login = BrowserLoginSession.objects.using(db.alias).get(pk=local.session.session_key)
+            self.assertIsNone(db_login.last_seen_at)
+            self.assertGreater(db_login.expire_date, timezone.now() + timedelta(days=29))
             self.assertEqual(local.get("/api/me").json()["user"]["id"], str(owner.pk))
+            db_login.refresh_from_db(using=db.alias)
+            self.assertIsNotNone(db_login.last_seen_at)
             self.assertEqual(external.get("/api/me").status_code, 401)
             rows = local.get("/api/account/login-sessions").json()["sessions"]
             self.assertEqual(len(rows), 1)
             self.assertTrue(rows[0]["isCurrent"])
             self.assertIsNone(rows[0]["authenticatedAt"])
-            self.assertIsNone(rows[0]["expiresAt"])
+            self.assertEqual(rows[0]["expiresAt"], db_login.expire_date.isoformat())
             self.assertIsNone(rows[0]["deviceName"])
             with self.settings(SSO_PROVIDERS=[{**PROVIDER, "clientId": "new-client"}]):
                 self.assertEqual(external.get("/api/me").status_code, 401)
