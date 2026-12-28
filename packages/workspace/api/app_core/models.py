@@ -5,6 +5,7 @@ from urllib.parse import urlsplit
 
 from django.conf import settings
 from django.contrib.sessions.base_session import AbstractBaseSession
+from django.contrib.postgres.fields import ArrayField
 from django.contrib.postgres.indexes import GinIndex, OpClass
 from django.core.exceptions import ValidationError
 from django.core.validators import validate_email
@@ -62,6 +63,10 @@ def new_workspace_invitation_id() -> str:
 
 def new_model_id() -> str:
     return new_id("model")
+
+
+def new_model_quota_id() -> str:
+    return new_id("quota")
 
 
 def new_provider_id() -> str:
@@ -833,6 +838,67 @@ class ModelProvider(models.Model):
         if self.archivedAt is not None and self.enabled:
             raise ValueError("archived ModelProvider must be disabled")
         return super().save(*args, **kwargs)
+
+
+class ModelQuota(models.Model):
+    """One token limit. Shared usage keeps this ID when the limit changes."""
+
+    id = models.CharField(primary_key=True, max_length=64, default=new_model_quota_id)
+    workspace = models.ForeignKey(Workspace, on_delete=models.CASCADE)
+    group = models.ForeignKey(WorkspaceGroup, on_delete=models.CASCADE, null=True, blank=True)
+    user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, null=True, blank=True)
+    scope = models.CharField(max_length=8)
+    familyId = models.CharField(max_length=64, null=True, blank=True)
+    limit = models.PositiveBigIntegerField()
+    windowKind = models.CharField(max_length=8)
+    durationSeconds = models.PositiveIntegerField(null=True, blank=True)
+    anchorAt = models.DateTimeField(null=True, blank=True)
+    timeZone = models.CharField(max_length=64, default="UTC")
+    resetDay = models.PositiveSmallIntegerField(default=1)
+    resetMinute = models.PositiveSmallIntegerField(default=0)
+    validFrom = models.DateTimeField(null=True, blank=True)
+    validUntil = models.DateTimeField(null=True, blank=True)
+    temporaryLimit = models.PositiveBigIntegerField(null=True, blank=True)
+    temporaryFrom = models.DateTimeField(null=True, blank=True)
+    temporaryUntil = models.DateTimeField(null=True, blank=True)
+    enabled = models.BooleanField(default=True)
+
+    class Meta:
+        constraints = [
+            models.CheckConstraint(
+                condition=(
+                    models.Q(group__isnull=False, user__isnull=True, scope__in=("member", "shared"))
+                    | models.Q(group__isnull=True, user__isnull=False, scope="member")
+                ),
+                name="model_quota_target_valid",
+            ),
+            models.CheckConstraint(
+                condition=(
+                    models.Q(durationSeconds__isnull=False, durationSeconds__gt=0, resetDay=1, resetMinute=0,
+                             timeZone="UTC")
+                    & (models.Q(windowKind="rolling", anchorAt__isnull=True)
+                       | models.Q(windowKind="fixed", anchorAt__isnull=False))
+                    | models.Q(durationSeconds__isnull=True, anchorAt__isnull=True, resetMinute__lt=1440)
+                    & (models.Q(windowKind="day", resetDay=1)
+                       | models.Q(windowKind="week", resetDay__range=(1, 7))
+                       | models.Q(windowKind="month", resetDay__range=(1, 31)))
+                ),
+                name="model_quota_window_valid",
+            ),
+            models.CheckConstraint(
+                condition=models.Q(validFrom__isnull=True) | models.Q(validUntil__isnull=True)
+                | models.Q(validUntil__gt=models.F("validFrom")),
+                name="model_quota_interval_valid",
+            ),
+            models.CheckConstraint(
+                condition=(
+                    models.Q(temporaryLimit__isnull=True, temporaryFrom__isnull=True, temporaryUntil__isnull=True)
+                    | models.Q(temporaryLimit__isnull=False, temporaryFrom__isnull=False,
+                               temporaryUntil__isnull=False, temporaryUntil__gt=models.F("temporaryFrom"))
+                ),
+                name="model_quota_temporary_valid",
+            ),
+        ]
 
 
 class ModelConfig(models.Model):
@@ -2860,9 +2926,21 @@ class ModelRunLog(models.Model):
     userId = models.BigIntegerField(null=True, blank=True)
     admittedAt = models.DateTimeField(null=True, blank=True)
     receiptDigest = models.CharField(max_length=64, null=True, blank=True)
+    sharedQuotaIds = ArrayField(models.TextField(), null=True, blank=True)
+    estimatedTokens = models.BigIntegerField(null=True, blank=True)
+    requestFingerprint = models.CharField(max_length=64, null=True, blank=True)
+    quotaCleanupAt = models.DateTimeField(null=True, blank=True)
 
     class Meta:
-        indexes = [models.Index(fields=["agentRunId"], name="model_log_agent_run")]
+        indexes = [
+            models.Index(fields=["agentRunId"], name="model_log_agent_run"),
+            models.Index(fields=["workspaceId", "userId", "admittedAt"], name="model_log_member_window"),
+            models.Index(fields=["workspaceId", "admittedAt"], name="model_log_workspace_window"),
+            GinIndex(fields=["sharedQuotaIds"], condition=models.Q(sharedQuotaIds__gt=[]),
+                     name="model_log_shared_quotas"),
+            models.Index(fields=["quotaCleanupAt", "id"], condition=models.Q(quotaCleanupAt__isnull=False),
+                         name="model_log_quota_cleanup"),
+        ]
 
 
 class IdentityProviderRegistration(models.Model):

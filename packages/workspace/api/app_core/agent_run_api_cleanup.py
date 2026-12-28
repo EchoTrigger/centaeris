@@ -3,14 +3,16 @@
 from dataclasses import dataclass
 from datetime import timedelta
 import logging
+from pathlib import Path
 import urllib.error
 
 import redis
 from django.apps import apps
 from django.conf import settings
 from django.db import connection, transaction
-from django.db.models import OuterRef, Q, Subquery
-from django.db.models.functions import Coalesce
+from django.db.models import Exists, OuterRef, Q, Subquery
+from django.db.models.expressions import RawSQL
+from django.db.models.functions import Coalesce, Now
 from django.utils import timezone
 
 from . import models
@@ -139,6 +141,53 @@ def _shared_local_storage_key(key, session, artifact_ids):
     ).exclude(state="cleaned").exists()
 
 
+# A member can join another group while a window is open. Keep all
+# potentially applicable per-member windows, including disabled rules.
+# Only the fixed validFrom can rule out an entire window. A disabled rule
+# can be re-enabled and validUntil can be extended. Shared pools count
+# only attempts admitted to that pool.
+_QUOTA_WINDOW = Path(__file__).with_name("model_quota_window.sql").read_text(encoding="utf-8")
+_QUOTA_RETENTION = f"""
+    SELECT max(deadline.expires)
+    FROM public.app_core_modelquota r
+    CROSS JOIN LATERAL (SELECT app_core_modelrunlog."admittedAt" AS at, true AS expiry) quota_time
+    CROSS JOIN LATERAL (SELECT {_QUOTA_WINDOW} AS expires) deadline
+    WHERE r.workspace_id = app_core_modelrunlog."workspaceId"
+      AND (r."validFrom" IS NULL OR r."validFrom" < deadline.expires)
+      AND app_core_modelrunlog.status <> 'not_sent'
+      AND ((r.scope = 'member' AND (r.user_id IS NULL OR r.user_id = app_core_modelrunlog."userId"))
+           OR (r.scope = 'shared' AND r.id::text = ANY(app_core_modelrunlog."sharedQuotaIds")))
+      AND (r."familyId" IS NULL OR EXISTS (
+          SELECT 1 FROM public.app_core_modelconfig used
+          WHERE used.id = app_core_modelrunlog."modelConfig_id" AND used."familyId" = r."familyId"
+      ))
+"""
+
+
+def _purge_model_logs(logs):
+    # Serialize retention with rule edits. Run the update in a new statement
+    # so it sees any newly committed windows after waiting for the locks.
+    workspaces = list(logs.exclude(workspaceId=None).values_list("workspaceId", flat=True).distinct())
+    if workspaces:
+        with connection.cursor() as cursor:
+            cursor.execute("SELECT id FROM public.app_core_workspace WHERE id = ANY(%s) ORDER BY id FOR SHARE",
+                           [workspaces])
+    logs.update(error="", requestFingerprint=None, quotaCleanupAt=RawSQL(_QUOTA_RETENTION, []))
+    logs.filter(Q(quotaCleanupAt__isnull=True) | Q(quotaCleanupAt__lte=Now())).delete()
+
+
+@transaction.atomic
+def _collect_expired_model_logs(limit):
+    # A longer allowance may have been configured since the Run was purged.
+    # Re-evaluate only due rows and never remove a live Run's attempt.
+    owner = models.AgentRun.objects.filter(pk=OuterRef("agentRunId"))
+    due = models.ModelRunLog.objects.filter(~Exists(owner), quotaCleanupAt__lte=Now())
+    ids = list(due.select_for_update(skip_locked=True).order_by("quotaCleanupAt", "id")
+               .values_list("pk", flat=True)[:limit])
+    if ids:
+        _purge_model_logs(models.ModelRunLog.objects.filter(pk__in=ids))
+
+
 def _purge_payloads(operations, session):
     doomed = _owned_rows(session)
     artifact_ids = doomed.get(models.Artifact, set())
@@ -163,7 +212,7 @@ def _purge_payloads(operations, session):
     models.KnowledgeSegment.objects.filter(representation__in=representations).delete()
     representations.delete()
     models.DerivedResource.objects.filter(ownerKind="artifact", ownerId__in=artifact_ids).delete()
-    models.ModelRunLog.objects.filter(agentRunId__in=[item.agentRunId for item in operations]).delete()
+    _purge_model_logs(models.ModelRunLog.objects.filter(agentRunId__in=[item.agentRunId for item in operations]))
     # These two guards need the signed Run and Session while evaluating deletes.
     first = (models.SessionEnvironment, models.AgentRunEnvironmentRelease)
     last = (models.AgentRunAuthorization, models.AgentRun, models.Session)
@@ -283,6 +332,7 @@ def collect_agent_run_api_cleanup(dry_run=False, *, limit=64):
             report.failures.append(operation.agentRunId)
             logger.exception("Agent Run API cleanup failed", extra={"agentRunId": operation.agentRunId, "exceptionType": type(error).__name__})
     if not dry_run:
+        _collect_expired_model_logs(limit)
         models.AgentRunApiOperation.objects.filter(cleanupStatus="completed").filter(
             Q(credential__isnull=True) | Q(expiresAt__lte=timezone.now()),
         ).delete()

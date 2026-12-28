@@ -418,7 +418,7 @@ fn fixture_attempt(log: &tokio::sync::mpsc::UnboundedSender<AttemptOutcome>) -> 
             id: "model_run_fixture".into(),
             owner,
             estimated_tokens: 0,
-            admitted_at: Arc::default(),
+            has_request_id: true,
         },
         None,
     )
@@ -515,7 +515,7 @@ async fn completions_and_messages_report_actual_provider_usage() {
         let (response, log) = fixture_result(api, FixtureReply(url, 200, reply)).await;
         let result = response.unwrap().generate_result;
         assert_eq!(result.content, "fixture-ok");
-        assert_eq!(log.status, "success");
+        assert_eq!(log.status, AttemptStatus::Success);
         assert_eq!(log.error, "");
         assert_eq!(log.usage, result.usage);
         assert_eq!(log.usage.input_tokens, Some(8));
@@ -525,7 +525,7 @@ async fn completions_and_messages_report_actual_provider_usage() {
 }
 
 #[tokio::test]
-async fn reported_cache_writes_stay_with_the_original_responses_counts() {
+async fn responses_preserve_cache_writes_without_adding_them_to_the_reported_total() {
     let payload = r#"{"id":"resp_1","status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]}],"usage":{"input_tokens":8,"output_tokens":2,"total_tokens":12,"input_tokens_details":{"cached_tokens":3,"cache_write_tokens":2}}}"#;
     let (response, log) = fixture_result(
         Protocol::OpenaiResponses,
@@ -535,7 +535,9 @@ async fn reported_cache_writes_stay_with_the_original_responses_counts() {
     assert_eq!(log.usage, response.unwrap().generate_result.usage);
     assert_eq!(log.usage.cache_creation_input_tokens, Some(2));
     assert_eq!(log.usage.prompt_cache_miss_tokens, Some(5));
+    assert_eq!(log.usage.prompt_cache_hit_tokens, Some(3));
     assert_eq!(log.usage.input_tokens, Some(8));
+    assert_eq!(log.usage.output_tokens, Some(2));
     assert_eq!(log.usage.total_tokens, Some(12));
 }
 
@@ -572,7 +574,7 @@ async fn an_answer_survives_absent_partial_and_zero_usage() {
         let result = response.unwrap().generate_result;
         assert_eq!(result.content, "fixture-ok");
         assert_eq!(result.usage, expected);
-        assert_eq!(log.status, "success");
+        assert_eq!(log.status, AttemptStatus::Success);
         assert_eq!(log.usage, expected);
     }
 }
@@ -582,6 +584,14 @@ async fn native_failure_preserves_the_protocol_retry_decision_for_429() {
     for (body, temporary) in [
         (r#"{"error":{"code":"rate_limit_exceeded"}}"#, true),
         (r#"{"error":{"code":"insufficient_quota"}}"#, false),
+        (
+            r#"{"error":{"code":"rate_limit_exceeded"},"usage":{"total_tokens":12}}"#,
+            false,
+        ),
+        (
+            r#"{"error":{"code":"rate_limit_exceeded"},"usage":{"total_tokens":"unknown"}}"#,
+            false,
+        ),
     ] {
         let (result, log) = fixture_result(
             Protocol::OpenaiCompletions,
@@ -594,7 +604,14 @@ async fn native_failure_preserves_the_protocol_retry_decision_for_429() {
         assert_eq!(error.can_retry_generation(), temporary);
         assert_eq!(error.retryable, temporary);
         assert_eq!(log.error, "provider_rate_limited");
-        assert_eq!(log.status, "error");
+        assert_eq!(
+            log.status,
+            if temporary {
+                AttemptStatus::UnmeteredRejection
+            } else {
+                AttemptStatus::Error
+            }
+        );
     }
 }
 
@@ -608,7 +625,7 @@ async fn failed_answer_keeps_usage_and_only_a_stable_reason_in_the_receipt() {
     let (result, log) = fixture_result(Protocol::OpenaiCompletions, reply).await;
     let error = result.unwrap_err();
     assert!(error.kind.is_output_token_limit());
-    assert_eq!(log.status, "error");
+    assert_eq!(log.status, AttemptStatus::Error);
     assert_eq!(Some(log.error), error.terminal_response_reason());
     assert_eq!(error.usage.as_deref(), Some(&log.usage));
     assert_eq!(log.usage.input_tokens, Some(8));
@@ -667,7 +684,7 @@ async fn cancelling_after_dispatch_records_the_latest_usage_once() {
     assert!(pending.now_or_never().is_none());
     drop(log);
     let outcome = records.recv().await.expect("cancelled attempt receipt");
-    assert_eq!(outcome.status, "error");
+    assert_eq!(outcome.status, AttemptStatus::Error);
     assert_eq!(outcome.error, "provider_stream_cancelled");
     assert_eq!(outcome.usage.input_tokens, Some(8));
     assert_eq!(outcome.usage.output_tokens, Some(300));
@@ -841,9 +858,9 @@ async fn hosted_responses_fixture() {
     );
     assert_eq!(dispatch.estimated_tokens, 72);
     let fact = AttemptOutcome {
-        status: "success",
+        status: AttemptStatus::Success,
         error: "",
-        not_sent: false,
+
         usage: result.generate_result.usage.clone(),
     };
     let diagnostic = format!("{dispatch:?} {fact:?}");
@@ -892,7 +909,7 @@ async fn hosted_responses_fixture() {
             };
         assert_eq!(host.record(&retry, &changed_usage), conflict);
         let mut failed = fact.clone();
-        failed.status = "error";
+        failed.status = AttemptStatus::Error;
         assert_eq!(host.record(&retry, &failed), conflict);
         failed.status = fact.status;
         failed.error = "provider_stream_cancelled";
@@ -939,6 +956,43 @@ async fn hosted_responses_fixture() {
         );
         assert_eq!(duplicate.delivery, ModelDelivery::NotSent);
         assert!(!duplicate.retryable);
+    }
+    // The first call reported 12 tokens before this limit existed. Its native
+    // total must block the next dispatch, even though input plus output is 10.
+    store
+        .with_client(|db| {
+            db.execute(
+                r#"INSERT INTO public.app_core_modelquota
+                 (id,workspace_id,user_id,scope,"limit","windowKind",
+                  "durationSeconds","timeZone","resetDay","resetMinute",enabled)
+               VALUES ('quota_fixture',$1,$2::text::bigint,'member',12,
+                       'rolling',18000,'UTC',1,0,true)"#,
+                &[&dispatch.owner.workspace_id, &dispatch.owner.user_id],
+            )
+            .map_err(|err| err.to_string())
+        })
+        .expect("activate a member token limit");
+    for (has_id, reason) in [
+        (false, "model_quota_unavailable"),
+        (true, "model_quota_exhausted"),
+    ] {
+        let mut probe = dispatch.clone();
+        probe.id.push_str("-quota");
+        probe.has_request_id = has_id;
+        let refused = native
+            .generate_stream(
+                &request,
+                &mut |_| panic!("quota rejection emitted output"),
+                probe,
+                None,
+                None,
+                Instant::now() + Duration::from_secs(10),
+            )
+            .await
+            .expect_err("member limit must prevent dispatch");
+        assert_eq!(refused.provider_code.as_deref(), Some(reason));
+        assert_eq!(refused.delivery, ModelDelivery::NotSent);
+        assert!(!refused.retryable);
     }
     let unselected_context = serde_json::from_value(serde_json::json!({"sources": [{
         "sourceId": "src_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "name": "Unselected source name",

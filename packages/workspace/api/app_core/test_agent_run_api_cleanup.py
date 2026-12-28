@@ -121,6 +121,40 @@ class AgentRunApiCleanupTests(TransactionTestCase):
         expected = f"workspace-agent:agent-run:{{{self.run.pk}}}"
         self.redis.return_value.delete.assert_called_once_with(f"{expected}:signals", f"{expected}:live:text", f"{expected}:live:meta", f"{expected}:live:reasoning")
 
+    def test_quota_usage_survives_api_purge_without_diagnostics(self):
+        quota = models.ModelQuota.objects.create(
+            workspace_id=self.run.workspace_id, scope="member", user_id=self.run.user_id,
+            limit=200_000, windowKind="rolling", durationSeconds=18_000,
+        )
+        now = timezone.now()
+        logs = models.ModelRunLog.objects
+        base = {"agentRunId": self.run.pk, "modelConfig_id": self.run.modelConfig_id}
+        logs.create(**base, status="success", error="legacy")
+        admission = dict(base, workspaceId=self.run.workspace_id, userId=self.run.user_id, admittedAt=now)
+        logs.create(**admission, status="not_sent")
+        pending = logs.create(
+            **admission, status="pending", estimatedTokens=15_000, quotaCleanupAt=now,
+            requestFingerprint="c" * 64,
+        )
+        collect_agent_run_api_cleanup()
+        pending.refresh_from_db()
+        self.assertEqual(pending.quotaCleanupAt, now)
+        failed = logs.create(
+            **admission, status="error", error="provider detail", totalTokens=8_000,
+            requestFingerprint="a" * 64, receiptDigest="b" * 64,
+        )
+        self.settle()
+        self.assertEqual(collect_agent_run_api_cleanup().cleaned, [self.run.pk])
+        self.assertFalse(models.AgentRun.objects.filter(pk=self.run.pk).exists())
+        self.assertCountEqual(logs.values_list("pk", flat=True), [pending.pk, failed.pk])
+        pending.refresh_from_db()
+        failed.refresh_from_db()
+        self.assertEqual((pending.estimatedTokens, failed.totalTokens), (15_000, 8_000))
+        self.assertEqual(failed.receiptDigest, "b" * 64)
+        for fact in (pending, failed):
+            self.assertEqual((fact.error, fact.requestFingerprint), ("", None))
+            self.assertEqual(fact.quotaCleanupAt, now + timedelta(seconds=quota.durationSeconds))
+
     def test_deleted_credential_leaves_no_receipt_after_cleanup(self):
         self.operation.credential.delete()
         self.operation.refresh_from_db()

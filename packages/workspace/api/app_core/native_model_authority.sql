@@ -71,6 +71,7 @@ JOIN public.app_core_providercredential AS credential ON credential.provider_id 
 JOIN LATERAL (
     /* model_execution_authority */
 ) job ON job.lease_owner = requested.lease_owner
+/* dispatch_quotas */
 WHERE model."resolvedApi" IN ('openai-responses', 'openai-completions', 'anthropic-messages')
   AND (
       (session.purpose = 'interactive' AND grant_row.payload->>'schema' = 'workspace.agent_run_authorization.v2')

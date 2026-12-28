@@ -127,12 +127,13 @@ def main():
             raise RuntimeError(f"Message admission failed: {response.status_code} {response.content[:300]!r}")
         run = AgentRun.objects.get(pk=response.json()["agentRunId"])
         print(json.dumps({"stage": "admitted", "runId": run.id}), flush=True)
+        completed_calls = ModelRunLog.objects.filter(agentRunId=run.id, status__in=("success", "error"))
         deadline = time.monotonic() + 180
         while time.monotonic() < deadline:
             run.refresh_from_db()
             if run.status in {"completed", "failed", "cancelled", "interrupted"}:
                 break
-            if ModelRunLog.objects.filter(agentRunId=run.id).count() >= 6:
+            if completed_calls.count() >= 6:
                 raise RuntimeError("Model request budget reached")
             time.sleep(1)
         events = list(SessionEvent.objects.filter(agent_run=run).order_by("agent_run_sequence").values_list("payload", flat=True))
@@ -161,7 +162,7 @@ def main():
         checks["previewMatches"] = bool(previews) and all(previews)
         print(json.dumps({"stage": "result", "status": run.status, "checks": checks,
             "events": [{"type": e.get("type"), "tool": e.get("payload", {}).get("toolName")} for e in events],
-            "usage": list(ModelRunLog.objects.filter(agentRunId=run.id).values("status", "promptTokens", "completionTokens", "error"))}), flush=True)
+            "usage": list(completed_calls.values("status", "promptTokens", "completionTokens", "error"))}), flush=True)
         if not all(checks.values()):
             raise RuntimeError("Live material acceptance failed")
     finally:

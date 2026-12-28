@@ -179,6 +179,8 @@ fn is_dispatch_denial(reason: &str) -> bool {
             | "native_model_authority_unavailable"
             | "native_model_dispatch_conflict"
             | "native_model_dispatch_duplicate"
+            | "model_quota_exhausted"
+            | "model_quota_unavailable"
     )
 }
 

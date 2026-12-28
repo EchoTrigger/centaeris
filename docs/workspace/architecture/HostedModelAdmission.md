@@ -31,33 +31,136 @@ routes. The native adapter has no additional retry budget.
 The hosted retry loop binds the signed organization, workspace, user, Run
 and model configuration to each attempt. A durable Core request and the
 attempt ordinal identify a dispatch within its Run and child job. Calls
-without a durable ID get a local nonce. After validating the final request,
-the host checks current authority and admits its body digest once per grant.
-It rejects a second submission, including reuse with different bytes.
+without a durable ID can use a local nonce only when no quota applies.
+PostgreSQL stores the ID and body fingerprint at admission. A second process
+cannot dispatch the same attempt or reuse its ID with different bytes.
 
 The attempt ID keys the ModelRunLog row. Runtime records the initiating user,
-workspace and database time of the final authorization check. Older receipts
-keep those fields empty. Cache creation and reasoning counts are a breakdown
-of the provider's usage and never increase its reported total.
-
+workspace and admission time. Older receipts keep those fields empty. Cache
+creation and reasoning counts never increase the provider's reported total.
 Repeating the same receipt succeeds.
-A different run, model configuration, status, error or token count for that ID
-raises a receipt conflict and leaves the original row intact. A missing count
-differs from an explicit zero. The host retries a storage outage once, sending
-only the receipt. Conflicts and counter overflow stop delivery immediately.
-Missing usage stays unknown. A failed or cancelled stream retains observed
-usage. Log delivery remains best effort. A fresh grant or another process
-does not share the in-memory admission set. Only the test receiver applies
-member limits and replaces estimated tokens with reported usage.
+A different Run, model, user, status, diagnostic or known counter causes a
+conflict. A missing count differs from zero. A later receipt may fill missing
+counts if it preserves all known values and supplies a missing total.
+The host retries a storage outage once, delivering only the receipt.
+An unacknowledged receipt can leave the original reservation in place.
 
 A rejected grant stops dispatch. Runtime never retries that request through
 Django. Provider diagnostics and session title generation use separate
 application operations and keep their SDK clients.
 
+## Member and shared quotas
+
+An owner or administrator can configure a limit for one user, each member
+of a group, or a group as a whole. Use the existing IAM group ID for a
+managed group, manual group or the all-members group. The member view
+deduplicates manual and synchronized membership. Access to the model remains
+a separate requirement. Local CLI requests do not consult Workspace quotas.
+
+Run the following in the Workspace API environment. The command reads one
+UTF-8 JSON object and returns the rule's `quotaId`.
+
+```sh
+python manage.py configure_model_quota --workspace-id "$WORKSPACE_ID" --actor-id "$USER_ID" < quota.json
+```
+
+This rule gives each group member 1,000,000 tokens over the preceding five hours.
+
+```json
+{
+  "groupId": "group_example",
+  "scope": "member",
+  "limit": 1000000,
+  "windowKind": "rolling",
+  "durationSeconds": 18000
+}
+```
+
+Use `"scope": "shared"` with a group for one common budget. To set an
+individual override, use `"scope": "member"` and provide the numeric
+`userId` in place of `groupId`. An optional `familyId` restricts the rule to
+one Workspace model family across revisions. Limits are nonnegative integers
+in provider tokens. A zero limit stops new calls.
+
+| Window | Fields and reset behavior |
+| --- | --- |
+| `rolling` | `durationSeconds` looks back from each admission and excludes the exact left boundary. |
+| `fixed` | `durationSeconds` and `anchorAt` define consecutive periods starting at the anchor or an integral offset from it. |
+| `day`, `week`, `month` | `timeZone` defaults to UTC. `resetMinute` counts minutes since local midnight. Weekly `resetDay` runs from Monday (1) to Sunday (7). A monthly day beyond month end uses the last day of that month. |
+
+For the same family selection and window, a user's rule takes
+priority over a group rule, then the all-members default. The strictest of
+equally specific rules applies. A group restored during an older Run cannot
+raise its allowance through restored access. Every other window, matching
+family scope and shared pool must also permit the call. A user's earlier
+attempts in the window count toward a newly selected personal rule. Shared
+pools only count attempts that named that pool at dispatch.
+
+### Adjusting a limit
+
+Send the existing ID and the fields to change. This example raises the limit
+temporarily. At the end instant the current base limit applies automatically,
+with the same consumption history.
+
+```json
+{
+  "id": "quota_example",
+  "temporaryLimit": 1500000,
+  "temporaryFrom": "2027-01-04T09:00:00+08:00",
+  "temporaryUntil": "2027-01-04T18:00:00+08:00"
+}
+```
+
+Send all three temporary fields as null to cancel the adjustment. You can
+change `limit`, `enabled` and `validUntil` independently. Set `validFrom` on
+creation. Each interval includes its start and excludes its end. Timestamps
+require an offset. Changing a rule's target or window requires a
+different rule. Repeating a create for an existing combination fails.
+
+### Admission and settlement
+
+Runtime locks the Workspace against quota edits, then locks the initiating
+membership and matching shared rules in ID order. It rechecks authorization
+and current limits after waiting. On success the transaction inserts one
+`pending` attempt and releases the locks before contacting the provider.
+A retry that reaches the provider has its own attempt under the same user.
+
+The check compares usage and outstanding reservations against each limit
+before adding the new attempt. If any budget is already exhausted, the
+provider receives no request. An admitted call can cross the threshold.
+For example, when 900,000 tokens are reserved against a 1,000,000 token
+limit, a call estimated at 150,000 tokens can still start. Further calls
+stop until settlement or window expiry frees enough capacity.
+
+Runtime reserves the estimated context plus the configured output allowance.
+A complete token total replaces the estimate, including an explicit zero
+or a total from a failed attempt. For OpenAI protocols the gateway keeps
+the reported input, output and total even when the first two do not add
+up to the third. For Anthropic Messages it sums the protocol's disjoint
+ordinary input, cache creation, cache read and output counts once.
+
+When the gateway cannot determine a total, the reservation stands until
+a consistent receipt supplies one or the window expires. A confirmed
+non-send or unmetered rejection releases the reservation. When an applicable receipt has neither a total nor an
+estimate, Runtime stops new calls with `model_quota_unavailable`.
+An exhausted limit returns `model_quota_exhausted`. Neither denial
+triggers an automatic retry.
+
+Deleting an API Run removes its diagnostics and request fingerprint. Its
+numeric receipt survives through the remaining applicable windows. Cleanup
+rechecks due rows in batches. Window expiry stops counting a receipt even
+if physical cleanup runs later.
+
+Apply `0111_workspace_model_quotas` before switching Runtime. It follows the
+usage attribution migration on the IAM baseline. Existing attributed receipts
+count toward personal limits.
+Earlier shared membership cannot be reconstructed from today's IAM state.
+
+## Supplier limits and retries
+
 Supplier-account concurrency, request/token quotas and shared cooldown belong
-to the model gateway or upstream operator. Django does not maintain account
-slots, quota advisory locks, shared cooldown records or a polling queue for
-provider admission. Gateways must count streaming attempts until their streams
+to the model gateway or upstream operator. Django does not maintain supplier-account
+slots, shared cooldown records or a polling queue for provider admission. Gateways must count streaming attempts until their streams
 close; an RPM limit alone is not a concurrent-request limit. Direct-provider
 deployments must supply their own upstream quota policy.
 
@@ -106,9 +209,8 @@ The local Rust transport has no model concurrency admission. Local and hosted
 endpoints remain independently configured; a common gateway is not required.
 
 Retained transcript failures keep their original diagnostic codes. Retired
-quota reasons use the generic failure label rather than instructing operators
-to configure the removed quota domain. Runtime no longer gives those reasons a
-quota-specific classification; they retain the nonretryable unknown-error path.
+supplier-account quota errors use the generic failure label and retain the
+nonretryable unknown-error path.
 
 Migration `0013_remove_model_quota_domain` removes the credential binding and
 obsolete quota table, preserving credentials (including encrypted secrets and
@@ -125,8 +227,8 @@ failure metadata, no local retry/cooldown and pre-dispatch cancellation.
 a one-connection ordinary pool. The migration test upgrades populated legacy
 credentials and verifies retained models and upload occupancy.
 
-The existing Python SDKs remain the hosted protocol implementation, with SDK
-retries disabled. Runtime bounds SSE API response-header waiting using the model
+The remaining Python SDK paths disable SDK retries. Runtime bounds SSE API
+response-header waiting using the model
 request timeout and SSE reads use the existing stream-idle budget. The API/SDK
 continues to own the upstream call timeout. Runtime does not impose a shorter
 independent total deadline on synchronous JSON proxy calls. Cancellation retains stream ownership

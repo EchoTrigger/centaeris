@@ -1,18 +1,14 @@
 //! A dispatch and its receipt share the trusted owner and the same attempt ID.
 //! Neither the request payload nor the credentials enter the receipt.
 use super::{
-    AttemptOutcome, Authority, ModelClientError, ModelClientErrorKind, ModelClientRequest,
-    ModelDelivery, SubagentDispatch,
+    AttemptOutcome, AttemptStatus, Authority, ModelClientError, ModelClientErrorKind,
+    ModelClientRequest, ModelDelivery, SubagentDispatch,
 };
 use centaeris_core::model::ModelDispatchWitness;
 use futures::future::BoxFuture;
 use ring::rand::{SecureRandom, SystemRandom};
 use sha2::{Digest, Sha256};
-use std::{
-    collections::{hash_map::Entry as MapEntry, HashMap},
-    sync::{Arc, Mutex, OnceLock},
-    time::SystemTime,
-};
+use std::sync::Arc;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Owner {
@@ -28,7 +24,7 @@ pub(crate) struct Dispatch {
     pub(super) id: String,
     pub(super) owner: Arc<Owner>,
     pub(super) estimated_tokens: u64,
-    pub(super) admitted_at: Arc<OnceLock<SystemTime>>,
+    pub(super) has_request_id: bool,
 }
 
 impl Dispatch {
@@ -40,6 +36,7 @@ impl Dispatch {
         ordinal: u32,
     ) -> Result<Self, ModelClientError> {
         let receipt = witness.and_then(ModelDispatchWitness::request_id);
+        let has_request_id = receipt.as_ref().is_some_and(|id| !id.is_empty());
         let logical_id = match receipt {
             Some(id) if !id.is_empty() => id,
             _ => {
@@ -66,7 +63,7 @@ impl Dispatch {
                 ordinal,
             ),
             owner,
-            admitted_at: Arc::default(),
+            has_request_id,
             estimated_tokens: u64::from(request.context_token_estimate)
                 + u64::from(request.prepared_prompt.max_output_tokens),
         })
@@ -105,28 +102,6 @@ pub(super) trait AttemptHost: Send + Sync {
     fn record(&self, dispatch: &Dispatch, outcome: &AttemptOutcome) -> Result<(), &'static str>;
 }
 
-// Scoped to the live grant. No cross-process reservation or quota is implied.
-#[derive(Default)]
-pub(super) struct Admitted(Mutex<HashMap<String, [u8; 32]>>);
-impl Admitted {
-    pub(super) fn insert(&self, dispatch: &Dispatch, fingerprint: [u8; 32]) -> Result<(), String> {
-        let mut seen = self
-            .0
-            .lock()
-            .map_err(|_| "native_model_authority_unavailable")?;
-        match seen.entry(dispatch.id.clone()) {
-            MapEntry::Vacant(slot) => {
-                slot.insert(fingerprint);
-                Ok(())
-            }
-            MapEntry::Occupied(slot) if slot.get() == &fingerprint => {
-                Err("native_model_dispatch_duplicate".into())
-            }
-            MapEntry::Occupied(_) => Err("native_model_dispatch_conflict".into()),
-        }
-    }
-}
-
 impl AttemptHost for Authority {
     fn admit<'a>(
         &'a self,
@@ -137,22 +112,46 @@ impl AttemptHost for Authority {
         Box::pin(async move {
             let authority = self.clone();
             let child = child.cloned();
-            let admitted_at = tokio::task::spawn_blocking(move || authority.verify(child.as_ref()))
-                .await
-                .map_err(|_| "native_model_authority_unavailable")??;
-            self.admitted.insert(dispatch, fingerprint)?;
-            dispatch
-                .admitted_at
-                .set(admitted_at)
-                .map_err(|_| "native_model_dispatch_duplicate".into())
+            let dispatch = dispatch.clone();
+            let reservation = tokio::task::spawn_blocking(move || {
+                authority.reserve(&dispatch, fingerprint, child.as_ref())?;
+                Ok::<_, String>(Unclaimed(Some((authority, dispatch))))
+            })
+            .await
+            .map_err(|_| "native_model_authority_unavailable")??;
+            reservation.claim();
+            Ok(())
         })
     }
 
     fn record(&self, dispatch: &Dispatch, outcome: &AttemptOutcome) -> Result<(), &'static str> {
-        if outcome.not_sent && !outcome.usage.has_values() {
-            return Ok(());
+        self.settle(dispatch, outcome)
+    }
+}
+
+// A cancellation while the blocking admission is queued can outlive the caller.
+// Only an unclaimed admission is known never to have reached the HTTP transport.
+struct Unclaimed(Option<(Authority, Dispatch)>);
+
+impl Unclaimed {
+    fn claim(mut self) {
+        self.0.take();
+    }
+}
+
+impl Drop for Unclaimed {
+    fn drop(&mut self) {
+        if let Some((authority, dispatch)) = self.0.take() {
+            let _delivery = deliver(
+                Arc::new(authority),
+                dispatch,
+                AttemptOutcome {
+                    status: AttemptStatus::NotSent,
+                    error: "provider_cancelled_before_dispatch",
+                    usage: Default::default(),
+                },
+            );
         }
-        self.write_log(dispatch, outcome)
     }
 }
 
@@ -176,4 +175,4 @@ pub(super) fn deliver(
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

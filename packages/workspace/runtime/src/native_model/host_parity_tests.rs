@@ -2,6 +2,7 @@
 #[path = "../../../../model-client/tests/support/host_parity.rs"]
 mod host_parity;
 
+use super::admission::tests::Admitted;
 use super::*;
 use crate::api_model_client::{ApiModelClient, ApiModelClientConfig};
 use centaeris_core::model::ModelSessionConfigStore;
@@ -97,7 +98,10 @@ async fn main_client_records_each_provider_result_once() {
         assert_eq!(records.len(), 1);
         let (dispatch, receipt) = &records[0];
         assert_eq!(dispatch.owner.agent_run_id, "probe-run");
-        assert_eq!(receipt.status, if success { "success" } else { "error" });
+        assert_eq!(
+            receipt.status.label(),
+            if success { "success" } else { "error" }
+        );
         assert_eq!(receipt.usage, usage);
         assert!(!format!("{receipt:?}").contains(KEY));
     }

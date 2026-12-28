@@ -1,11 +1,13 @@
 mod admission;
+mod quota;
+mod settlement;
 use crate::api_model_client::{
     set_native_failure, shared_material_context_denied, SharedMaterialCheck, SubagentDispatch,
     SHARED_MATERIAL_CONTEXT_AUTHORITY_DENIED,
 };
 use crate::contract::AgentRunStart;
 use crate::postgres_store::PostgresRuntimeStore;
-use admission::{deliver, Admitted, AttemptHost, Dispatch, Owner};
+use admission::{deliver, AttemptHost, Dispatch, Owner};
 use base64::Engine as _;
 use centaeris_core::model::{
     AuthSpec, ModelClient, ModelClientError, ModelClientErrorKind, ModelClientRequest,
@@ -27,20 +29,9 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc, LazyLock, Mutex, OnceLock,
 };
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 use tokio::time::Instant;
 
-static AUTHORITY_SQL: LazyLock<String> = LazyLock::new(|| {
-    include_str!("../../api/app_core/native_model_authority.sql")
-        .replace(
-            "/* model_execution_authority */",
-            include_str!("../../api/app_core/model_execution_authority.sql"),
-        )
-        .replace(
-            "/* dispatch_columns */",
-            ", statement_timestamp() AS admitted_at",
-        )
-});
 const GRANT_REQUEST_SCHEMA: &str = "runtime.native_model_grant.request.v1";
 const GRANT_SCHEMA: &str = "workspace.native_model_grant.v1";
 const SEALED_GRANT_SCHEMA: &str = "workspace.native_model_grant.sealed.v1";
@@ -385,7 +376,6 @@ impl NativeModelGateway {
                 model_config_ref: start.authorization.model_config_ref.clone(),
             }),
             host: Arc::new(Authority {
-                admitted: Arc::default(),
                 store,
                 agent_run_id: start.agent_run_id.clone(),
                 authorization_ref: start.authorization.id.clone(),
@@ -407,98 +397,6 @@ struct Authority {
     lease_owner: String,
     provider_id: String,
     digest: String,
-    admitted: Arc<Admitted>,
-}
-
-impl Authority {
-    fn verify(&self, child: Option<&SubagentDispatch>) -> Result<SystemTime, String> {
-        self.store
-            .with_execution_control_client(|client| {
-                let row = client
-                    .query_opt(
-                        AUTHORITY_SQL.as_str(),
-                        &[
-                            &self.agent_run_id,
-                            &self.authorization_ref,
-                            &self.authorization_digest,
-                            &self.lease_owner,
-                            &self.provider_id,
-                            &child.map(|child| child.job_id.as_str()),
-                            &child.map(|child| child.lease_owner.as_str()),
-                        ],
-                    )
-                    .map_err(|_| "native_model_authority_unavailable")?;
-                let row = row.ok_or("native_model_authority_denied")?;
-                let session: Option<String> = row.get(1);
-                if child.map(|dispatch| dispatch.session_id.as_str()) != session.as_deref() {
-                    return Err("native_model_authority_denied".into());
-                }
-                let stamp: String = row.get(0);
-                if format!("sha256:{:x}", Sha256::digest(stamp.as_bytes())) != self.digest {
-                    return Err("native_model_authority_denied".into());
-                }
-                Ok(row.get("admitted_at"))
-            })
-            .map_err(|reason| match reason.as_str() {
-                "native_model_authority_denied" => reason,
-                _ => "native_model_authority_unavailable".to_owned(),
-            })
-    }
-
-    fn write_log(&self, dispatch: &Dispatch, log: &AttemptOutcome) -> Result<(), &'static str> {
-        let input = log_token_count(log.usage.input_tokens)?;
-        let output = log_token_count(log.usage.output_tokens)?;
-        let total = log_token_count(log.usage.total_tokens)?;
-        let cache_hit = log_token_count(log.usage.prompt_cache_hit_tokens)?;
-        let cache_miss = log_token_count(log.usage.prompt_cache_miss_tokens)?;
-        let cache_creation = log_token_count(log.usage.cache_creation_input_tokens)?;
-        let reasoning = log_token_count(log.usage.reasoning_tokens)?;
-        let admitted_at = dispatch.admitted_at.get().ok_or(LOG_REJECTED)?;
-        // A session purge may erase the diagnostic. Compare its digest on replay.
-        let digest = format!(
-            "{:x}",
-            Sha256::digest(format!("{}\0{}", log.status, log.error))
-        );
-        let matches = self.store.with_client(|client| {
-            let values: &[&(dyn postgres::types::ToSql + Sync)] = &[
-                &dispatch.owner.agent_run_id, &dispatch.owner.model_config_ref, &log.status,
-                &input, &output, &total, &cache_hit, &cache_miss,
-                &cache_creation, &reasoning, &digest, &dispatch.id,
-                &dispatch.owner.workspace_id, &dispatch.owner.user_id,
-            ];
-            let inserted = client.execute(
-                r#"INSERT INTO app_core_modelrunlog
-                    (id,"agentRunId","modelConfig_id",status,"promptTokens","completionTokens",
-                    "totalTokens","promptCacheHitTokens","promptCacheMissTokens",
-                    "cacheCreationInputTokens","reasoningTokens","receiptDigest","workspaceId","userId",
-                    error,"admittedAt","createdAt")
-                    VALUES ($12,$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$13,$14::text::bigint,
-                            $15,$16,clock_timestamp())
-                    ON CONFLICT (id) DO NOTHING"#,
-                &[values, &[&log.error, admitted_at]].concat(),
-            ).map_err(receipt_write_error)?;
-            if inserted == 1 {
-                return Ok(true);
-            }
-            // A separate statement sees a concurrent insert that won the unique-key race.
-            client.query_one(
-                r#"SELECT ROW("agentRunId","modelConfig_id",status,"promptTokens","completionTokens",
-                              "totalTokens","promptCacheHitTokens","promptCacheMissTokens",
-                              "cacheCreationInputTokens","reasoningTokens","receiptDigest","workspaceId","userId")
-                          IS NOT DISTINCT FROM ROW($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$13,$14::text::bigint)
-                   FROM app_core_modelrunlog WHERE id=$12"#,
-                values,
-            ).map(|row| row.get::<_, bool>(0))
-                .map_err(receipt_write_error)
-        }).map_err(|reason| match reason.as_str() {
-            LOG_REJECTED => LOG_REJECTED,
-            _ => "native_model_log_unavailable",
-        })?;
-        if !matches {
-            return Err(admission::RECEIPT_CONFLICT);
-        }
-        Ok(())
-    }
 }
 
 const LOG_REJECTED: &str = "native_model_log_rejected";
@@ -747,10 +645,9 @@ impl FencedTransport<'_> {
                 self.attempt.host.clone(),
                 self.attempt.dispatch.clone(),
                 AttemptOutcome {
-                    status: "error",
+                    status: AttemptStatus::NotSent,
                     error: "provider_timeout",
                     usage: ProviderTokenUsageV1::default(),
-                    not_sent: true,
                 },
             );
             return Err(TransportError::Timeout(
@@ -866,8 +763,8 @@ impl<'a> Attempt<'a> {
         }
         let outcome = match &mut result {
             Ok(response) => AttemptOutcome {
-                status: "success",
-                not_sent: false,
+                status: AttemptStatus::Success,
+
                 error: "",
                 usage: response.generate_result.usage.clone(),
             },
@@ -888,9 +785,14 @@ impl<'a> Attempt<'a> {
                 let reason =
                     classify_attempt_failure(error, status, self.provider_message.get().cloned());
                 AttemptOutcome {
-                    status: "error",
+                    status: match error.delivery {
+                        ModelDelivery::NotSent if error.usage.is_none() => AttemptStatus::NotSent,
+                        ModelDelivery::Rejected if error.can_retry_generation() => {
+                            AttemptStatus::UnmeteredRejection
+                        }
+                        _ => AttemptStatus::Error,
+                    },
                     error: reason,
-                    not_sent: error.delivery == ModelDelivery::NotSent,
                     usage: error.usage.as_deref().cloned().unwrap_or_default(),
                 }
             }
@@ -914,8 +816,7 @@ impl Drop for Attempt<'_> {
                 self.host.clone(),
                 self.dispatch.clone(),
                 AttemptOutcome {
-                    not_sent: false,
-                    status: "error",
+                    status: AttemptStatus::Error,
                     error: "provider_stream_cancelled",
                     usage,
                 },
@@ -924,10 +825,27 @@ impl Drop for Attempt<'_> {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AttemptStatus {
+    Success,
+    Error,
+    NotSent,
+    UnmeteredRejection,
+}
+
+impl AttemptStatus {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Success => "success",
+            Self::Error | Self::UnmeteredRejection => "error",
+            Self::NotSent => "not_sent",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct AttemptOutcome {
-    not_sent: bool,
-    status: &'static str,
+    status: AttemptStatus,
     error: &'static str,
     usage: ProviderTokenUsageV1,
 }
@@ -953,6 +871,8 @@ fn failure_reason(error: &ModelClientError) -> &'static str {
         return reason;
     }
     match error.message.as_str() {
+        "model_quota_exhausted" => return "model_quota_exhausted",
+        "model_quota_unavailable" => return "model_quota_unavailable",
         "native_model_authority_denied" => return "native_model_authority_denied",
         "native_model_dispatch_duplicate" => return "native_model_dispatch_duplicate",
         "native_model_dispatch_conflict" => return "native_model_dispatch_conflict",

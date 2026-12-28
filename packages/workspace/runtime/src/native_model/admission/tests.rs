@@ -1,4 +1,5 @@
 use super::*;
+use std::collections::{hash_map::Entry as MapEntry, HashMap};
 
 use crate::api_model_client::SubagentDispatch;
 use centaeris_core::runtime::contracts::ProviderTokenUsageV1;
@@ -110,7 +111,10 @@ impl AttemptHost for Receiver {
         }
         if let Some(total) = outcome.usage.total_tokens {
             entry.tokens = total;
-        } else if outcome.not_sent {
+        } else if matches!(
+            outcome.status,
+            AttemptStatus::NotSent | AttemptStatus::UnmeteredRejection
+        ) {
             entry.tokens = 0;
         }
         entry.receipts.push(outcome.clone());
@@ -132,19 +136,18 @@ fn dispatch(id: &str, estimate: u64) -> Dispatch {
             model_config_ref: "config".into(),
         }),
         estimated_tokens: estimate,
-        admitted_at: Arc::default(),
+        has_request_id: true,
     }
 }
 
 fn outcome(total_tokens: Option<u64>) -> AttemptOutcome {
     AttemptOutcome {
-        status: "success",
+        status: AttemptStatus::Success,
         error: "",
         usage: ProviderTokenUsageV1 {
             total_tokens,
             ..Default::default()
         },
-        not_sent: false,
     }
 }
 
@@ -179,10 +182,9 @@ async fn one_crossing_attempt_reserves_once_and_a_lost_ack_replays_only_usage() 
         let receipts = &entries[1].receipts;
         assert_eq!(receipts.len(), 2);
         for receipt in receipts {
-            assert_eq!(receipt.status, "success");
+            assert_eq!(receipt.status, AttemptStatus::Success);
             assert_eq!(receipt.error, "");
             assert_eq!(receipt.usage, outcome(Some(8_000)).usage);
-            assert!(!receipt.not_sent);
         }
     }
     host.reserve(&next, 2).await.unwrap();
@@ -204,7 +206,7 @@ async fn uncertain_usage_keeps_the_reservation_and_late_evidence_replaces_it() {
     let attempt = dispatch("uncertain", 15_000);
     host.reserve(&attempt, 1).await.unwrap();
     let mut failure = AttemptOutcome {
-        status: "error",
+        status: AttemptStatus::Error,
         error: "provider_stream_interrupted",
         ..outcome(None)
     };
@@ -233,8 +235,7 @@ async fn uncertain_usage_keeps_the_reservation_and_late_evidence_replaces_it() {
     host.record(
         &unsent,
         &AttemptOutcome {
-            not_sent: true,
-            status: "error",
+            status: AttemptStatus::NotSent,
             error: "provider_unreachable",
             ..outcome(None)
         },
@@ -275,6 +276,32 @@ async fn missing_policy_differs_from_unavailable_policy_and_windows_are_per_memb
     limited.record(&first, &outcome(Some(201_000))).unwrap();
     limited.reserve(&second, 2).await.unwrap();
     limited.check(&first, 3, 15_000);
+}
+
+// The host-parity fixture uses local storage instead of PostgreSQL.
+#[derive(Default)]
+pub(in crate::native_model) struct Admitted(Mutex<HashMap<String, [u8; 32]>>);
+impl Admitted {
+    pub(in crate::native_model) fn insert(
+        &self,
+        dispatch: &Dispatch,
+        fingerprint: [u8; 32],
+    ) -> Result<(), String> {
+        let mut seen = self
+            .0
+            .lock()
+            .map_err(|_| "native_model_authority_unavailable")?;
+        match seen.entry(dispatch.id.clone()) {
+            MapEntry::Vacant(slot) => {
+                slot.insert(fingerprint);
+                Ok(())
+            }
+            MapEntry::Occupied(slot) if slot.get() == &fingerprint => {
+                Err("native_model_dispatch_duplicate".into())
+            }
+            MapEntry::Occupied(_) => Err("native_model_dispatch_conflict".into()),
+        }
+    }
 }
 
 #[test]
