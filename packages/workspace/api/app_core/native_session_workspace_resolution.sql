@@ -22,7 +22,7 @@ WITH requested AS (
     CROSS JOIN requested
     WHERE session.status = 'active' AND session."purgedAt" IS NULL
       AND session.current_environment_id = requested.environment_id
-      AND current_run.job_status = 'running'
+      AND current_run.job_status = 'running' AND current_run.actor_active
     FOR SHARE OF session NOWAIT
 )
 SELECT CASE

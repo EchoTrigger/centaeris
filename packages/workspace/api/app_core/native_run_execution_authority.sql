@@ -1,6 +1,7 @@
 current_run AS (
     SELECT run.id, session.id AS session_id, run.user_id, run.workspace_id,
            session.status AS session_status, grant_row.payload AS authorization_payload,
+           actor.is_active AS actor_active,
            run.acting_app_id, run.app_delegation_id, job.status AS job_status
     FROM requested
     JOIN public.app_core_agentrun AS run ON run.id = requested.run_id
@@ -14,6 +15,9 @@ current_run AS (
     JOIN public.app_core_workspacemembership AS membership
       ON membership.id = run.membership_ref AND membership.workspace_id = workspace.id
      AND membership.user_id = run.user_id AND membership.role IN ('owner', 'admin', 'member')
+     AND membership.suspended_at IS NULL
+     AND (membership.revoked_at IS NULL OR run."createdAt" > membership.revoked_at)
+    JOIN public.auth_user AS actor ON actor.id = run.user_id
     JOIN public.app_core_session AS session
       ON session.id = run.session_id AND session.workspace_id = workspace.id
      AND session.owner_id = run.user_id AND session.purpose = 'interactive'

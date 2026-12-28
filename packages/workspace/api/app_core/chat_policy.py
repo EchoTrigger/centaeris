@@ -3,18 +3,17 @@ from dataclasses import dataclass, field
 
 from django.db.models import OuterRef, Q, Subquery
 
+from .effective_groups import active_members, effective_group_ids
 from .model_access import selectable_models
-from .models import ModelConfig, WorkspaceChatPolicy, WorkspaceMembership, WORKSPACE_ROLES
+from .models import ModelConfig, WorkspaceChatPolicy
 from .workspace_access import readable_sources_for_memberships
 
 
 def policy_rows(workspace_id, *, user_id=None):
     rows = WorkspaceChatPolicy.objects.filter(group__workspace_id=workspace_id)
     if user_id is not None:
-        rows = rows.filter(
-            Q(group__kind="all_members")
-            | Q(group__members__workspace_id=workspace_id, group__members__user_id=user_id)
-        )
+        members = active_members(workspace_id).filter(user_id=user_id)
+        rows = rows.filter(Q(group__kind="all_members") | Q(group_id__in=effective_group_ids(workspace_id, members)))
     # Follow the saved family across provider edits. Retain a retired ID for
     # repair instead of mistaking a missing target for an inherited value.
     current = ModelConfig.objects.filter(
@@ -179,10 +178,7 @@ def member_choices(workspace_id, user_id):
 
 
 def member_sources(workspace_id, user_id):
-    members = WorkspaceMembership.objects.filter(
-        workspace_id=workspace_id, workspace__status="active", user_id=user_id,
-        user__is_active=True, role__in=WORKSPACE_ROLES,
-    )
+    members = active_members(workspace_id).filter(user_id=user_id)
     return readable_sources_for_memberships(workspace_id, members).filter(status="ready")
 
 

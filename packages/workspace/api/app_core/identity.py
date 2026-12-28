@@ -11,7 +11,7 @@ from django.utils.crypto import constant_time_compare
 from .identity_contract import (
     IdentitySource, SsoRejected, VerifiedIdentity, attribute_value, check_namespace, check_registration,
 )
-from .identity_groups import reconcile_identity_groups
+from .identity_groups import reconcile_identity_groups, revoke_identity_matches
 from .identity_provisioning import application_key, provision_identity
 from .installation import installation_state
 from .login_sessions import check_logout_window, establish_login, external_source
@@ -54,6 +54,7 @@ def register_provider(provider: IdentitySource, *, using=None):
         registration, _ = IdentityProviderRegistration.objects.using(using).get_or_create(
             provider_id=provider.provider_id, defaults={
                 "protocol": provider.protocol, "owner": provider.owner, "fingerprint": provider.fingerprint,
+                "active_revision": provider.revision,
             })
         check_namespace(registration, provider)
         revision, created = IdentityProviderRevision.objects.using(using).get_or_create(
@@ -149,6 +150,16 @@ def link_identity(request, principal, attempt, provider_name):
         raise SsoRejected("sso_identity_conflict", 409) from None
 
 
+def check_subject_status(principal, attempt):
+    from .models import IdentitySubjectState
+
+    status = IdentitySubjectState.objects.filter(**application_key(principal)).first()
+    if status and not status.enabled:
+        raise SsoRejected("sso_account_unavailable", 403)
+    if status and status.changed_at and attempt.started_at <= status.changed_at:
+        raise SsoRejected("sso_state_invalid")
+
+
 @transaction.atomic
 def associate_identity(request, principal: VerifiedIdentity, attempt):
     registration = IdentityProviderRegistration.objects.select_for_update().filter(pk=attempt.provider_id).first()
@@ -166,6 +177,7 @@ def associate_identity(request, principal: VerifiedIdentity, attempt):
         raise SsoRejected("sso_provider_changed", 403)
     check_registration(registration, provider)
     check_logout_window(principal, attempt)
+    check_subject_status(principal, attempt)
     # Disabling and restoring a source during the exchange must not revive its old callback.
     if not SsoAuthorizationAttempt.objects.filter(pk=attempt.pk, expires_at__gt=timezone.now()).exists():
         raise SsoRejected("sso_state_invalid")
@@ -220,6 +232,12 @@ def associate_identity(request, principal: VerifiedIdentity, attempt):
 
 @transaction.atomic
 def unlink_identity(request, identity_id, password):
+    # Use the same provider-first lock order as login and personnel updates.
+    provider_id = ExternalIdentity.objects.filter(
+        pk=identity_id, user_id=request.user.pk,
+    ).values_list("provider_id", flat=True).first()
+    if provider_id:
+        IdentityProviderRegistration.objects.select_for_update().get(pk=provider_id)
     user = get_user_model().objects.select_for_update().filter(pk=request.user.pk, is_active=True).first()
     if not user or not user.has_usable_password():
         raise SsoRejected("sso_local_login_required", 409)
@@ -230,6 +248,7 @@ def unlink_identity(request, identity_id, password):
     if not identity:
         raise SsoRejected("sso_identity_not_found", 404)
     signed_out = request.session.get("externalIdentityId") == identity.pk
+    revoke_identity_matches(identity, user.pk)
     audit_identity("unlink", identity=identity, actor_id=user.pk)
     identity.delete()
     if signed_out:

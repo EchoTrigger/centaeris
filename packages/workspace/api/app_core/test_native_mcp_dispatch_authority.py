@@ -133,6 +133,22 @@ class NativeMcpDispatchAuthorityTests(TransactionTestCase):
         self.assertEqual(stale.json(), {"error": "mcp_connector_binding_changed"})
         self.assertNotEqual(self.assert_bound(self.authorize("connect"), "rotated-bearer", 2), digest)
 
+    def test_actor_and_membership_must_remain_active_for_dispatch(self):
+        digest = self.assert_bound(self.authorize("connect"), "fixture-bearer", 1)
+        self.user.is_active = False
+        self.user.save(update_fields=["is_active"])
+        self.assertEqual(self.authorize("dispatch", digest).status_code, 403)
+        self.assertEqual(self.native(), [])
+        self.user.is_active = True
+        self.user.save(update_fields=["is_active"])
+        membership = WorkspaceMembership.all_objects.filter(pk=self.run.membership_ref)
+        membership.update(suspended_at=self.run.createdAt, revoked_at=self.run.createdAt)
+        self.assertEqual(self.authorize("dispatch", digest).status_code, 403)
+        self.assertEqual(self.native(), [])
+        membership.update(suspended_at=None)
+        self.assertEqual(self.authorize("dispatch", digest).status_code, 403)
+        self.assertEqual(self.native(), [])
+
     def test_disable_and_membership_revoke_fresh_dispatch(self):
         digest = self.assert_bound(self.authorize("connect"), "fixture-bearer", 1)
         self.enablement.delete()

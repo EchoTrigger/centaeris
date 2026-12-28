@@ -42,6 +42,10 @@ session-specific expiry and anonymous sessions remain finite. Browser sessions d
 not determine business application grant expiry or the lifetime of Agents and
 accepted work.
 
+Migration `0102_retire_login_proofs` removes three unused proof columns.
+Stop the previous API and workers before migrating. Start all processes
+on the same revision. Existing login IDs and session deadlines are preserved.
+
 ## Workspace Sessions and Runs
 
 Each interactive Session belongs to one user and one Workspace. A project groups
@@ -292,6 +296,71 @@ account links. Existing links and password sessions remain intact. When
 `isCurrentLogin` is true, disabling the provider also signs out the caller.
 Restoring its deployment entry keeps the disabled state. Enabling it again
 allows new sign-ins. Upgraded registrations start enabled.
+
+### Personnel changes
+
+Sign-in verifies the person who signs in. It does not fetch a roster.
+Use the Django management command `sync_identity_people` when your identity
+provider supplies a separate roster or change feed. An operator or a scheduled
+job must verify the source and the completeness of the export before submitting
+it. Run the command in the Workspace API environment with the same settings and
+database as the service. It reads one UTF-8 JSON object from standard input.
+
+```sh
+python manage.py sync_identity_people < roster.json
+python manage.py sync_identity_people --apply --confirm "$confirmation" < roster.json
+python manage.py sync_identity_people --apply < changes.json
+```
+
+The first command previews the batch without changing records. Review the
+counts, then set the shell variable `confirmation` to the value returned in
+`confirmation` and submit the same file. If the provider revision or affected
+identities change, preview again. The last command applies a delta or partial
+feed directly. A scheduler can run it when a trusted update arrives.
+
+| Field | Meaning |
+| --- | --- |
+| `requestId` | UUID for this batch. Reuse it only when retrying the same batch. |
+| `providerId` | ID of an enabled, registered sign-in provider. |
+| `observedAt` | Source observation time as an ISO 8601 timestamp with a time zone. |
+| `kind` | `snapshot`, `delta` or `partial`. |
+| `people` | Array of records with a unique string `subject`, a boolean `enabled` and optional `attributes` for enabled people. Use the same stable subject as sign-in. Attribute keys must match configured names. |
+
+A `snapshot` represents the entire provider roster. **An empty snapshot can
+suspend every linked identity observed by the cutoff.** Submit a snapshot
+only after collecting every page. A `delta` updates the people listed.
+Use `partial` for an incomplete feed. It applies only explicit suspensions.
+Older observations cannot replace newer ones. At equal times, an explicit
+suspension takes precedence. A newer enable is required to undo it.
+
+Standard output is a JSON receipt with `requestId`, `status` and counts for
+`suspend`, `restore`, `refresh` and `ignored`. A preview includes the confirmation
+value. Retrying a completed batch returns the saved receipt. A rejected batch
+exits with a nonzero status. Protect the input files as personnel data.
+
+The personnel reconciliation service uses the registered provider and
+its stable subject identifier. It never creates accounts or matches by email.
+A complete profile replaces the previous mapping result for that identity.
+An empty profile clears its matches. A status update without attributes
+does not renew group membership or extend a browser session.
+
+An explicit suspension ends browser sessions for that identity and suspends
+the workspace membership created through that identity. It preserves separate
+invitations and grants from other sources. For an invited member, the affected
+identity stops granting access to managed groups. Restoring the identity
+requires a newer observation. A new profile or sign-in must establish group
+eligibility again. Jobs and API credentials issued before suspension cannot
+reuse that restored grant. Independent permissions continue to apply.
+
+Workspace rechecks eligibility before the next model dispatch and when
+opening protected material. Revocation cannot recall a request already sent
+to a provider. A partial roster can report explicit suspensions. Missing rows
+in a partial roster never suspend people or extend eligibility.
+
+Run `migrate` after changing deployment-managed providers and before starting
+workers. The database records the active provider revision for dispatch.
+Once synchronization history exists, downgrading past the personnel migration
+is blocked to preserve revocations.
 
 ### Browser login sessions
 

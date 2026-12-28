@@ -12,13 +12,14 @@ from app_core.models import (
     ModelConfig,
     Session,
     Source,
+    SourceGrant,
     UserLibraryObject,
     Workspace,
     WorkspaceGroup,
     WorkspaceInvitation,
     WorkspaceMembership,
 )
-from app_core.workspace_access import agent_run_membership_is_current
+from app_core.workspace_access import agent_run_membership_is_current, source_access_level_for_membership
 from app_core.testing import create_session
 
 
@@ -168,6 +169,44 @@ class WorkspaceMemberLifecycleTests(TestCase):
             invalid.json()["error"],
             "workspace_member_role_invalid",
         )
+
+    def test_invitation_cannot_replace_a_suspended_membership(self):
+        token = "previously-issued-invitation"
+        WorkspaceInvitation.objects.create(
+            workspace=self.workspace, email=self.member.email, role="member", invited_by=self.owner,
+            token_digest="sha256:" + hashlib.sha256(token.encode()).hexdigest(),
+            expires_at=timezone.now() + timedelta(hours=1),
+        )
+        WorkspaceMembership.objects.filter(pk=self.member_membership.pk).update(suspended_at=timezone.now())
+        self.client.force_login(self.owner)
+        issue = self.client.post(
+            f"/api/workspaces/{self.workspace.id}/invitations",
+            data=json.dumps({"email": self.member.email, "role": "member"}),
+            content_type="application/json",
+        )
+        self.client.force_login(self.member)
+        accept = self.client.post(
+            "/api/invitations/accept", data=json.dumps({"token": token}), content_type="application/json",
+        )
+        for response in (issue, accept):
+            self.assertEqual(response.status_code, 409, response.content)
+            self.assertEqual(response.json()["error"], "workspace_member_exists")
+        self.assertFalse(WorkspaceMembership.objects.filter(pk=self.member_membership.pk).exists())
+
+    def test_cached_membership_cannot_read_after_suspension(self):
+        group = WorkspaceGroup.objects.create(
+            workspace=self.workspace, name="Everyone", kind="all_members", createdBy=self.owner,
+        )
+        source = Source.objects.create(
+            workspace=self.workspace, sourceType="fileTree", name="Shared", status="ready", createdBy=self.owner,
+        )
+        SourceGrant.objects.create(
+            workspace=self.workspace, source=source, workspaceGroup=group, accessLevel="read", createdBy=self.owner,
+        )
+        for member, level in ((self.admin_membership, "control"), (self.member_membership, "read")):
+            self.assertEqual(source_access_level_for_membership(member, source), level)
+            WorkspaceMembership.objects.filter(pk=member.pk).update(suspended_at=timezone.now())
+            self.assertIsNone(source_access_level_for_membership(member, source))
 
     def test_removal_preserves_history_resources_and_pending_invitations(self):
         custom_group = WorkspaceGroup.objects.create(

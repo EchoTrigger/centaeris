@@ -14,7 +14,7 @@ from .runtime_contract import (
     _verify_authorization_digest_signature,
     agent_run_binding_matches,
 )
-from .workspace_access import agent_run_membership_is_current
+from .workspace_access import agent_run_actor_active
 
 
 class DeferredInputBindingError(RuntimeError):
@@ -48,7 +48,8 @@ def input_storage_batch(agent_run, expected_authorization_digest: str, *, author
 
 
 def verify_input_run(agent_run, expected_authorization_digest: str, verified=None):
-    if not agent_run_membership_is_current(agent_run):
+    actor_active = agent_run_actor_active(agent_run)
+    if actor_active is None:
         raise DeferredInputBindingError("AgentRun WorkspaceMembership is no longer current")
     authorization = agent_run.authorization
     # Cache only signed immutable facts, never membership or resource access.
@@ -72,6 +73,8 @@ def verify_input_run(agent_run, expected_authorization_digest: str, verified=Non
             verified[:] = [deepcopy(candidate)]
     if not agent_run_binding_matches(authorization.payload, agent_run):
         raise DeferredInputBindingError("AgentRun authorization binding mismatch")
+    if not actor_active:
+        raise DeferredInputResolutionError("access_revoked")
     return authorization
 
 

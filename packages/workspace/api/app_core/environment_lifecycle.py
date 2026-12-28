@@ -55,8 +55,9 @@ def _locked_binding(run_id, lease_owner, *, acquiring, lease_purpose=None, prote
         raise Workspace.DoesNotExist("controller Workspace missing")
     member = next(iter(WorkspaceMembership.objects.raw(
         "SELECT * FROM app_core_workspacemembership WHERE id=%s AND workspace_id=%s "
-        "AND user_id=%s AND role IN ('owner','admin','member') FOR SHARE NOWAIT",
-        [initial.membership_ref, initial.workspace_id, initial.user_id])), None)
+        "AND user_id=%s AND role IN ('owner','admin','member') AND suspended_at IS NULL "
+        "AND EXISTS (SELECT 1 FROM auth_user WHERE id=%s AND is_active) FOR SHARE NOWAIT",
+        [initial.membership_ref, initial.workspace_id, initial.user_id, initial.user_id])), None)
     session = Session.objects.select_for_update(of=("self",), nowait=True).get(pk=initial.session_id)
     environment = SessionEnvironment.objects.select_for_update(nowait=True).get(pk=initial.environment_id)
     run = AgentRun.objects.select_for_update(of=("self",), nowait=True).select_related("session").get(pk=run_id)
@@ -65,6 +66,7 @@ def _locked_binding(run_id, lease_owner, *, acquiring, lease_purpose=None, prote
             or environment.session_id != session.pk or run.workspace_id != workspace.pk):
         raise ValueError("environment_controller_binding_invalid")
     current_member = (member is not None and workspace.status == "active"
+                      and (member.revoked_at is None or run.createdAt > member.revoked_at)
                       and session.current_environment_id == environment.pk and session.deletedAt is None)
     if acquiring and not current_member:
         raise ValueError("environment_controller_membership_invalid")

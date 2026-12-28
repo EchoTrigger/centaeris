@@ -115,6 +115,29 @@ class DelegatedModelDispatchTests(OperationFixture, TransactionTestCase):
             self.assertEqual(response.json()["reasonType"], "model_dispatch_authority_denied")
             provider.assert_not_called()
 
+    def test_suspension_after_admission_blocks_child_even_after_reinstatement(self):
+        validate = internal_model._validate_model_run
+        run = self.run_record
+        membership = WorkspaceMembership.all_objects.filter(pk=run.membership_ref)
+
+        async def admit_then_suspend(payload):
+            model = await validate(payload)
+            self.assertEqual(model, run.modelConfig_id)
+            await membership.aupdate(suspended_at=run.createdAt, revoked_at=run.createdAt)
+            return model
+
+        with patch("app_core.model_adapter.fake_model_response") as provider:
+            with patch.object(internal_model, "_validate_model_run", admit_then_suspend):
+                response = self.send(self.child)
+            self.assertEqual(response.status_code, 502, response.content)
+            self.assertEqual(response.json()["reasonType"], "model_dispatch_authority_denied")
+            membership.update(suspended_at=None)
+            for payload in (self.child, self.body):
+                response = self.send(payload)
+                self.assertEqual(response.status_code, 404, response.content)
+                self.assertEqual(response.json(), {"error": "agent_run_authorization_not_found"})
+            provider.assert_not_called()
+
     def test_revalidate_lease_before_sync_and_streaming_provider_requests(self):
         validate = internal_model._validate_model_run
 

@@ -6,10 +6,11 @@ from unittest.mock import patch
 
 from django.db.migrations.executor import MigrationExecutor
 from django.test import TransactionTestCase, override_settings
+from django.utils import timezone
 
 from .credentials import decrypt_credential_secret
 from .material_rerank import enabled
-from .migration_testing import isolated_migration_database
+from .migration_testing import isolated_migration_database, migrate_current
 
 
 @override_settings(MATERIAL_BM25_ENABLED=True)
@@ -134,8 +135,9 @@ class WorkspaceGlobalRankingMigrationTests(TransactionTestCase):
             self.assertEqual((policy.revision, policy.chat_all_members, policy.title_all_members), (4, False, False))
             self.assertEqual(list(policy.chat_groups.values_list("id", flat=True)), [readers.pk])
             self.assertEqual(list(policy.title_groups.values_list("id", flat=True)), [editors.pk])
+            migrate_current(database)
             run = SimpleNamespace(workspace_id=space.pk, user_id=user.pk, membership_ref=member.pk,
-                                  modelConfig_id=model.pk)
+                                  modelConfig_id=model.pk, createdAt=timezone.now())
             self.assertTrue(enabled(run))
             readers.members.remove(member)
             self.assertFalse(enabled(run))

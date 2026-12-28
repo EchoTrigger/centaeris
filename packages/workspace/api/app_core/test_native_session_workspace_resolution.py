@@ -129,6 +129,17 @@ class NativeSessionWorkspaceResolutionTests(TransactionTestCase):
         self.assertEqual(self.native(), [])
         self.assertEqual(self.legacy().json(), {"error": "session_workspace_agent_run_not_found"})
 
+    def test_reactivated_membership_does_not_restore_a_stale_workspace_grant(self):
+        self.activate()
+        self.assert_resolution("empty")
+        membership = WorkspaceMembership.all_objects.filter(pk=self.run.membership_ref)
+        membership.update(suspended_at=self.run.createdAt, revoked_at=self.run.createdAt)
+        self.assertEqual(self.native(), [])
+        self.assertEqual(self.legacy().json(), {"error": "session_workspace_agent_run_not_found"})
+        membership.update(suspended_at=None)
+        self.assertEqual(self.native(), [])
+        self.assertEqual(self.legacy().json(), {"error": "session_workspace_agent_run_not_found"})
+
     def test_no_native_grant_for_purged_session(self):
         self.activate()
         deleted = timezone.now()

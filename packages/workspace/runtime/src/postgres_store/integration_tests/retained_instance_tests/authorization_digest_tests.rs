@@ -38,6 +38,9 @@ fn postgres_retained_authority_rechecks_current_state_and_preserves_digest_bytes
     for (change, restore, expected) in [
         ("UPDATE public.app_core_sessionenvironment SET environment_profile=jsonb_set(environment_profile,'{user}','\"1:1\"'::jsonb)", "UPDATE public.app_core_sessionenvironment SET environment_profile=(SELECT payload->'environmentProfile' FROM public.app_core_agentrunauthorization WHERE agent_run_id='digest-authority')", "environment_profile_binding_rejected"),
         ("UPDATE public.app_core_sessionenvironment SET environment_profile_digest='sha256:'||repeat('0',64)", "UPDATE public.app_core_sessionenvironment SET environment_profile_digest=(SELECT payload->>'environmentProfileDigest' FROM public.app_core_agentrunauthorization WHERE agent_run_id='digest-authority')", "environment_profile_binding_rejected"),
+        ("UPDATE public.auth_user SET is_active=false", "UPDATE public.auth_user SET is_active=true", "retained membership rejected"),
+        ("UPDATE public.app_core_workspacemembership SET suspended_at=now()", "UPDATE public.app_core_workspacemembership SET suspended_at=NULL", "retained membership rejected"),
+        (r#"UPDATE public.app_core_workspacemembership SET revoked_at=(SELECT "createdAt" FROM public.app_core_agentrun WHERE id='digest-authority')"#, "UPDATE public.app_core_workspacemembership SET revoked_at=NULL", "retained membership rejected"),
         ("UPDATE public.app_core_workspacemembership SET role='revoked'", "UPDATE public.app_core_workspacemembership SET role='member'", "retained membership rejected"),
         ("UPDATE public.app_core_sessionenvironment SET controller_epoch=2", "UPDATE public.app_core_sessionenvironment SET controller_epoch=1", "retained controller fence rejected"),
         ("UPDATE runtime.runtime_jobs SET lease_owner='reclaimed'", "UPDATE runtime.runtime_jobs SET lease_owner='owner-digest-authority'", "retained job fence rejected"),
