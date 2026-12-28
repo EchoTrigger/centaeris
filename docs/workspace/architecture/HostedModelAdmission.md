@@ -28,6 +28,23 @@ If the connection drops before a result, the log records
 `model_provider_outcome_unknown`. The outer Runtime loop owns retries for both
 routes. The native adapter has no additional retry budget.
 
+The hosted retry loop binds the signed organization, workspace, user, Run
+and model configuration to each attempt. A durable Core request and the
+attempt ordinal identify a dispatch within its Run and child job. Calls
+without a durable ID get a local nonce. After validating the final request,
+the host checks current authority and admits its body digest once per grant.
+It rejects a second submission, including reuse with different bytes.
+
+The attempt ID keys the ModelRunLog row. Repeating the same receipt succeeds.
+A different run, model configuration, status, error or token count for that ID
+raises a receipt conflict and leaves the original row intact. A missing count
+differs from an explicit zero. The host retries a storage outage once, sending
+only the receipt. Conflicts and counter overflow stop delivery immediately.
+Missing usage stays unknown. A failed or cancelled stream retains observed
+usage. Log delivery remains best effort. A fresh grant or another process
+does not share the in-memory admission set. Only the test receiver applies
+member limits and replaces estimated tokens with reported usage.
+
 A rejected grant stops dispatch. Runtime never retries that request through
 Django. Provider diagnostics and session title generation use separate
 application operations and keep their SDK clients.

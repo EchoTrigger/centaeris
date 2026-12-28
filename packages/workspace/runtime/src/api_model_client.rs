@@ -177,6 +177,8 @@ fn is_dispatch_denial(reason: &str) -> bool {
             | "model_dispatch_authority_denied"
             | "native_model_authority_denied"
             | "native_model_authority_unavailable"
+            | "native_model_dispatch_conflict"
+            | "native_model_dispatch_duplicate"
     )
 }
 
@@ -526,6 +528,15 @@ impl ApiModelClient {
         for retry in 0..=max_retries {
             self.require_current_receipt(witness, retry)?;
             let attempt = retry.saturating_add(1);
+            let native = self
+                .native
+                .as_ref()
+                .map(|client| {
+                    client
+                        .dispatch(request, witness, self.subagent.as_ref(), attempt)
+                        .map(|fact| (client, fact))
+                })
+                .transpose()?;
             let mut observed_usage = None;
             let mut has_output = false;
             let result = if let Some(sink) = sink.as_deref_mut() {
@@ -548,12 +559,13 @@ impl ApiModelClient {
                     }
                     sink(event);
                 };
-                match &self.native {
-                    Some(client) => {
+                match native {
+                    Some((client, fact)) => {
                         client
                             .generate_stream(
                                 request,
                                 &mut attempt_sink,
+                                fact,
                                 dispatch,
                                 self.subagent.as_ref(),
                                 deadline,
@@ -573,10 +585,10 @@ impl ApiModelClient {
                     }
                 }
             } else {
-                match &self.native {
-                    Some(client) => {
+                match native {
+                    Some((client, fact)) => {
                         client
-                            .generate(request, dispatch, self.subagent.as_ref(), deadline)
+                            .generate(request, fact, dispatch, self.subagent.as_ref(), deadline)
                             .await
                     }
                     None => {

@@ -1,9 +1,11 @@
+mod admission;
 use crate::api_model_client::{
     set_native_failure, shared_material_context_denied, SharedMaterialCheck, SubagentDispatch,
     SHARED_MATERIAL_CONTEXT_AUTHORITY_DENIED,
 };
 use crate::contract::AgentRunStart;
 use crate::postgres_store::PostgresRuntimeStore;
+use admission::{deliver, Admitted, AttemptHost, Dispatch, Owner};
 use base64::Engine as _;
 use centaeris_core::model::{
     AuthSpec, ModelClient, ModelClientError, ModelClientErrorKind, ModelClientRequest,
@@ -370,7 +372,15 @@ impl NativeModelGateway {
             session_id: grant.session_id,
             bearer,
             url,
-            authority: Authority {
+            owner: Arc::new(Owner {
+                organization_id: start.authorization.organization_id.clone(),
+                workspace_id: start.authorization.workspace_id.clone(),
+                user_id: start.authorization.user_id.clone(),
+                agent_run_id: start.agent_run_id.clone(),
+                model_config_ref: start.authorization.model_config_ref.clone(),
+            }),
+            host: Arc::new(Authority {
+                admitted: Arc::default(),
                 store,
                 agent_run_id: start.agent_run_id.clone(),
                 authorization_ref: start.authorization.id.clone(),
@@ -378,8 +388,7 @@ impl NativeModelGateway {
                 lease_owner: lease_owner.to_owned(),
                 provider_id,
                 digest: grant.authority_digest,
-                model_config_ref: start.authorization.model_config_ref.clone(),
-            },
+            }),
         }))))
     }
 }
@@ -393,7 +402,7 @@ struct Authority {
     lease_owner: String,
     provider_id: String,
     digest: String,
-    model_config_ref: String,
+    admitted: Arc<Admitted>,
 }
 
 impl Authority {
@@ -431,7 +440,7 @@ impl Authority {
             })
     }
 
-    fn write_log(&self, log: AttemptOutcome) -> Result<(), &'static str> {
+    fn write_log(&self, dispatch: &Dispatch, log: &AttemptOutcome) -> Result<(), &'static str> {
         let input = log_token_count(log.usage.input_tokens)?;
         let output = log_token_count(log.usage.output_tokens)?;
         let total = log_token_count(log.usage.total_tokens)?;
@@ -439,22 +448,68 @@ impl Authority {
         let cache_miss = log_token_count(log.usage.prompt_cache_miss_tokens)?;
         let cache_creation = log_token_count(log.usage.cache_creation_input_tokens)?;
         let reasoning = log_token_count(log.usage.reasoning_tokens)?;
-        self.store.with_client(|client| {
-            client.execute(
+        let matches = self.store.with_client(|client| {
+            let values: &[&(dyn postgres::types::ToSql + Sync)] = &[
+                &dispatch.owner.agent_run_id, &dispatch.owner.model_config_ref, &log.status,
+                &input, &output, &total, &cache_hit, &cache_miss,
+                &cache_creation, &reasoning, &log.error, &dispatch.id,
+            ];
+            let inserted = client.execute(
                 r#"INSERT INTO app_core_modelrunlog
                     (id,"agentRunId","modelConfig_id",status,"promptTokens","completionTokens",
                     "totalTokens","promptCacheHitTokens","promptCacheMissTokens",
                     "cacheCreationInputTokens","reasoningTokens",error,"createdAt")
-                    VALUES ('model_run_' || replace(gen_random_uuid()::text,'-',''),$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,clock_timestamp())"#,
-                &[
-                    &self.agent_run_id, &self.model_config_ref, &log.status,
-                    &input, &output, &total, &cache_hit, &cache_miss,
-                    &cache_creation, &reasoning, &log.error,
-                ],
-            ).map_err(|_| "native_model_log_unavailable".to_owned())?;
-            Ok(())
-        }).map_err(|_| "native_model_log_unavailable")
+                    VALUES ($12,$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,clock_timestamp()) ON CONFLICT (id) DO NOTHING"#,
+                values,
+            ).map_err(receipt_write_error)?;
+            if inserted == 1 {
+                return Ok(true);
+            }
+            // A separate statement sees a concurrent insert that won the unique-key race.
+            client.query_one(
+                r#"SELECT ROW("agentRunId","modelConfig_id",status,"promptTokens","completionTokens",
+                              "totalTokens","promptCacheHitTokens","promptCacheMissTokens",
+                              "cacheCreationInputTokens","reasoningTokens",error)
+                          IS NOT DISTINCT FROM ROW($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
+                   FROM app_core_modelrunlog WHERE id=$12"#,
+                values,
+            ).map(|row| row.get::<_, bool>(0))
+                .map_err(receipt_write_error)
+        }).map_err(|reason| match reason.as_str() {
+            LOG_REJECTED => LOG_REJECTED,
+            _ => "native_model_log_unavailable",
+        })?;
+        if !matches {
+            return Err(admission::RECEIPT_CONFLICT);
+        }
+        Ok(())
     }
+}
+
+const LOG_REJECTED: &str = "native_model_log_rejected";
+
+fn receipt_write_error(error: postgres::Error) -> String {
+    use postgres::error::SqlState;
+    // Retry a broken connection (including a lost acknowledgement) or transient SQL failures.
+    let transient = error.is_closed()
+        || error.code().is_some_and(|code| {
+            code.code().starts_with("08")
+                || matches!(
+                    *code,
+                    SqlState::T_R_SERIALIZATION_FAILURE
+                        | SqlState::T_R_DEADLOCK_DETECTED
+                        | SqlState::LOCK_NOT_AVAILABLE
+                        | SqlState::ADMIN_SHUTDOWN
+                        | SqlState::CRASH_SHUTDOWN
+                        | SqlState::CANNOT_CONNECT_NOW
+                )
+        });
+    if transient {
+        "native_model_log_unavailable"
+    } else {
+        LOG_REJECTED
+    }
+    .to_owned()
 }
 
 fn log_token_count(value: Option<u64>) -> Result<Option<i64>, &'static str> {
@@ -476,7 +531,8 @@ struct NativeRun {
     session_id: String,
     bearer: String,
     url: String,
-    authority: Authority,
+    owner: Arc<Owner>,
+    host: Arc<dyn AttemptHost>,
 }
 
 impl NativeModelClient {
@@ -484,9 +540,20 @@ impl NativeModelClient {
         &self.0.config
     }
 
+    pub(crate) fn dispatch(
+        &self,
+        request: &ModelClientRequest,
+        witness: Option<&centaeris_core::model::ModelDispatchWitness>,
+        child: Option<&SubagentDispatch>,
+        ordinal: u32,
+    ) -> Result<Dispatch, ModelClientError> {
+        Dispatch::new(self.0.owner.clone(), request, witness, child, ordinal)
+    }
+
     fn validate_request(
         &self,
         request: &ModelClientRequest,
+        dispatch: &Dispatch,
         child: Option<&SubagentDispatch>,
     ) -> Result<(), ModelClientError> {
         let session = child.map_or(self.0.session_id.as_str(), |child| {
@@ -495,7 +562,8 @@ impl NativeModelClient {
         let requested = &request.session_config;
         let granted = &self.0.config;
         // Compaction can lower the token budget and adjust its timeout.
-        if request.session_id != session
+        if !Arc::ptr_eq(&dispatch.owner, &self.0.owner)
+            || request.session_id != session
             || requested.provider_id != granted.provider_id
             || requested.provider_kind != granted.provider_kind
             || requested.api_base != granted.api_base
@@ -515,12 +583,13 @@ impl NativeModelClient {
     pub(crate) async fn generate(
         &self,
         request: &ModelClientRequest,
+        dispatch: Dispatch,
         shared_material: Option<SharedMaterialCheck<'_>>,
         child: Option<&SubagentDispatch>,
         deadline: Instant,
     ) -> Result<ModelClientResponse, ModelClientError> {
-        self.validate_request(request, child)?;
-        let attempt = Attempt::new(&self.0.authority, shared_material);
+        self.validate_request(request, &dispatch, child)?;
+        let attempt = Attempt::new(self.0.host.clone(), dispatch, shared_material);
         let result = self
             .client(&attempt, child, deadline)
             .generate(request)
@@ -532,12 +601,13 @@ impl NativeModelClient {
         &self,
         request: &ModelClientRequest,
         sink: &mut (dyn FnMut(ModelClientStreamEvent) + Send),
+        dispatch: Dispatch,
         shared_material: Option<SharedMaterialCheck<'_>>,
         child: Option<&SubagentDispatch>,
         deadline: Instant,
     ) -> Result<ModelClientResponse, ModelClientError> {
-        self.validate_request(request, child)?;
-        let attempt = Attempt::new(&self.0.authority, shared_material);
+        self.validate_request(request, &dispatch, child)?;
+        let attempt = Attempt::new(self.0.host.clone(), dispatch, shared_material);
         let mut completion = Vec::new();
         let result = self
             .client(&attempt, child, deadline)
@@ -650,14 +720,24 @@ impl FencedTransport<'_> {
                 ));
             }
         }
-        let authority = self.run.authority.clone();
-        let child = self.child.cloned();
-        tokio::task::spawn_blocking(move || authority.verify(child.as_ref()))
+        let fingerprint = Sha256::digest(request.body_json.as_bytes()).into();
+        self.attempt
+            .host
+            .admit(&self.attempt.dispatch, fingerprint, self.child)
             .await
-            .map_err(|_| TransportError::Build("native_model_authority_unavailable".into()))?
             .map_err(TransportError::Build)?;
         let remaining = self.deadline.saturating_duration_since(Instant::now());
         if remaining.as_millis() == 0 {
+            let _delivery = deliver(
+                self.attempt.host.clone(),
+                self.attempt.dispatch.clone(),
+                AttemptOutcome {
+                    status: "error",
+                    error: "provider_timeout",
+                    usage: ProviderTokenUsageV1::default(),
+                    not_sent: true,
+                },
+            );
             return Err(TransportError::Timeout(
                 "native_model_dispatch_timeout".into(),
             ));
@@ -712,7 +792,8 @@ impl JsonHttpTransport for FencedTransport<'_> {
 }
 
 struct Attempt<'a> {
-    log: &'a dyn AttemptLog,
+    host: Arc<dyn AttemptHost>,
+    dispatch: Dispatch,
     dispatched: AtomicBool,
     shared_material: Option<SharedMaterialCheck<'a>>,
     shared_material_denied: AtomicBool,
@@ -722,9 +803,14 @@ struct Attempt<'a> {
 }
 
 impl<'a> Attempt<'a> {
-    fn new(log: &'a dyn AttemptLog, shared_material: Option<SharedMaterialCheck<'a>>) -> Self {
+    fn new(
+        host: Arc<dyn AttemptHost>,
+        dispatch: Dispatch,
+        shared_material: Option<SharedMaterialCheck<'a>>,
+    ) -> Self {
         Self {
-            log,
+            host,
+            dispatch,
             dispatched: AtomicBool::new(false),
             shared_material,
             shared_material_denied: AtomicBool::new(false),
@@ -766,6 +852,7 @@ impl<'a> Attempt<'a> {
         let outcome = match &mut result {
             Ok(response) => AttemptOutcome {
                 status: "success",
+                not_sent: false,
                 error: "",
                 usage: response.generate_result.usage.clone(),
             },
@@ -788,12 +875,13 @@ impl<'a> Attempt<'a> {
                 AttemptOutcome {
                     status: "error",
                     error: reason,
+                    not_sent: error.delivery == ModelDelivery::NotSent,
                     usage: error.usage.as_deref().cloned().unwrap_or_default(),
                 }
             }
         };
         if self.dispatched.swap(false, Ordering::Relaxed) {
-            let _ = self.log.record(outcome).await;
+            let _ = deliver(self.host.clone(), self.dispatch.clone(), outcome).await;
         }
         result
     }
@@ -807,34 +895,26 @@ impl Drop for Attempt<'_> {
                     .get_mut()
                     .unwrap_or_else(|err| err.into_inner()),
             );
-            self.log.record(AttemptOutcome {
-                status: "error",
-                error: "provider_stream_cancelled",
-                usage,
-            });
+            let _delivery = deliver(
+                self.host.clone(),
+                self.dispatch.clone(),
+                AttemptOutcome {
+                    not_sent: false,
+                    status: "error",
+                    error: "provider_stream_cancelled",
+                    usage,
+                },
+            );
         }
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct AttemptOutcome {
+    not_sent: bool,
     status: &'static str,
     error: &'static str,
     usage: ProviderTokenUsageV1,
-}
-
-trait AttemptLog: Sync {
-    fn record(&self, outcome: AttemptOutcome) -> tokio::task::JoinHandle<()>;
-}
-
-impl AttemptLog for Authority {
-    fn record(&self, outcome: AttemptOutcome) -> tokio::task::JoinHandle<()> {
-        let authority = self.clone();
-        tokio::task::spawn_blocking(move || {
-            if let Err(reason) = authority.write_log(outcome) {
-                eprintln!("Native model attempt log unavailable; transitionReason={reason}");
-            }
-        })
-    }
 }
 
 fn classify_attempt_failure(
@@ -859,6 +939,8 @@ fn failure_reason(error: &ModelClientError) -> &'static str {
     }
     match error.message.as_str() {
         "native_model_authority_denied" => return "native_model_authority_denied",
+        "native_model_dispatch_duplicate" => return "native_model_dispatch_duplicate",
+        "native_model_dispatch_conflict" => return "native_model_dispatch_conflict",
         "native_model_authority_unavailable" => return "native_model_authority_unavailable",
         _ => {}
     }

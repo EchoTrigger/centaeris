@@ -389,20 +389,45 @@ fn native_receipt_preserves_nullable_bigints_and_rejects_overflow() {
     );
 }
 
-impl AttemptLog for tokio::sync::mpsc::UnboundedSender<AttemptOutcome> {
-    fn record(&self, outcome: AttemptOutcome) -> tokio::task::JoinHandle<()> {
-        let sender = self.clone();
-        tokio::spawn(async move {
-            assert!(sender.send(outcome).is_ok());
-        })
+impl AttemptHost for tokio::sync::mpsc::UnboundedSender<AttemptOutcome> {
+    fn admit<'a>(
+        &'a self,
+        _: &'a Dispatch,
+        _: [u8; 32],
+        _: Option<&'a SubagentDispatch>,
+    ) -> futures::future::BoxFuture<'a, Result<(), String>> {
+        Box::pin(async { Ok(()) })
     }
+    fn record(&self, _: &Dispatch, outcome: &AttemptOutcome) -> Result<(), &'static str> {
+        self.send(outcome.clone())
+            .map_err(|_| "fixture disconnected")
+    }
+}
+
+fn fixture_attempt(log: &tokio::sync::mpsc::UnboundedSender<AttemptOutcome>) -> Attempt<'static> {
+    let owner = Arc::new(Owner {
+        organization_id: "org".into(),
+        workspace_id: "workspace".into(),
+        user_id: "user".into(),
+        agent_run_id: "run".into(),
+        model_config_ref: "config".into(),
+    });
+    Attempt::new(
+        Arc::new(log.clone()),
+        Dispatch {
+            id: "model_run_fixture".into(),
+            owner,
+            estimated_tokens: 0,
+        },
+        None,
+    )
 }
 
 #[tokio::test]
 async fn a_native_timeout_records_an_attempt_only_after_transport_dispatch() {
     for dispatched in [false, true] {
         let (log, mut records) = tokio::sync::mpsc::unbounded_channel();
-        let attempt = Attempt::new(&log, None);
+        let attempt = fixture_attempt(&log);
         attempt.dispatched.store(dispatched, Ordering::Relaxed);
         let error = attempt
             .finish(Err(ModelClientError::new(
@@ -459,7 +484,7 @@ async fn fixture_result(
     AttemptOutcome,
 ) {
     let (log, mut records) = tokio::sync::mpsc::unbounded_channel();
-    let attempt = Attempt::new(&log, None);
+    let attempt = fixture_attempt(&log);
     let (client, request) = fixture_client(api, reply, &attempt);
     let result = attempt.finish(client.generate(&request).await).await;
     drop(log);
@@ -605,10 +630,10 @@ async fn cancelling_after_dispatch_records_the_latest_usage_once() {
     use futures::FutureExt;
 
     let (log, mut records) = tokio::sync::mpsc::unbounded_channel();
-    drop(Attempt::new(&log, None));
+    drop(fixture_attempt(&log));
     let mut forwarded = None;
     let pending = async {
-        let attempt = Attempt::new(&log, None);
+        let attempt = fixture_attempt(&log);
         let (client, request) =
             fixture_client(Protocol::OpenaiCompletions, PendingUsageStream, &attempt);
         let mut completion = Vec::new();
@@ -708,7 +733,44 @@ async fn hosted_responses_fixture() {
         })
         .with_native(Some(native))
     };
-    let client = make_client(authorize().await);
+    struct Captured {
+        host: Arc<dyn AttemptHost>,
+        accepted: OnceLock<Dispatch>,
+        writes: std::sync::atomic::AtomicUsize,
+    }
+    impl AttemptHost for Captured {
+        fn admit<'a>(
+            &'a self,
+            dispatch: &'a Dispatch,
+            fingerprint: [u8; 32],
+            child: Option<&'a SubagentDispatch>,
+        ) -> futures::future::BoxFuture<'a, Result<(), String>> {
+            Box::pin(async move {
+                self.host.admit(dispatch, fingerprint, child).await?;
+                self.accepted
+                    .set(dispatch.clone())
+                    .expect("one admitted request");
+                Ok(())
+            })
+        }
+        fn record(
+            &self,
+            dispatch: &Dispatch,
+            outcome: &AttemptOutcome,
+        ) -> Result<(), &'static str> {
+            assert_eq!(self.accepted.get(), Some(dispatch));
+            self.writes.fetch_add(1, Ordering::Relaxed);
+            self.host.record(dispatch, outcome)
+        }
+    }
+    let mut native = authorize().await;
+    let captured = Arc::new(Captured {
+        host: native.0.host.clone(),
+        accepted: OnceLock::new(),
+        writes: Default::default(),
+    });
+    Arc::get_mut(&mut native.0).unwrap().host = captured.clone();
+    let client = make_client(native.clone());
     let session_id = &start.authorization.session_id;
     let request = fixture_request(
         session_id,
@@ -735,6 +797,129 @@ async fn hosted_responses_fixture() {
             .count(),
         1,
     );
+    // Reuse the recorded ID as if the acknowledgement was lost. No prompt or
+    // credential is needed to deliver a receipt a second time.
+    let id = store
+        .with_client(|db| {
+            db.query_one(
+                r#"SELECT id FROM public.app_core_modelrunlog WHERE "agentRunId"=$1"#,
+                &[&start.agent_run_id],
+            )
+            .map(|row| row.get::<_, String>(0))
+            .map_err(|err| err.to_string())
+        })
+        .expect("one provider attempt");
+    let dispatch = captured
+        .accepted
+        .get()
+        .expect("admission received the final request");
+    assert_eq!(dispatch.id, id);
+    assert_eq!(dispatch.owner.user_id, start.authorization.user_id);
+    assert_eq!(
+        dispatch.owner.workspace_id,
+        start.authorization.workspace_id
+    );
+    assert_eq!(
+        dispatch.owner.model_config_ref,
+        start.authorization.model_config_ref
+    );
+    assert_eq!(dispatch.estimated_tokens, 72);
+    let fact = AttemptOutcome {
+        status: "success",
+        error: "",
+        not_sent: false,
+        usage: result.generate_result.usage.clone(),
+    };
+    let diagnostic = format!("{dispatch:?} {fact:?}");
+    for secret in [
+        "Reply with fixture-ok.",
+        "fixture-ok",
+        native.0.bearer.trim_start_matches("Bearer "),
+    ] {
+        assert!(!diagnostic.contains(secret));
+    }
+    let host = captured.host.clone();
+    let retry = dispatch.clone();
+    let mut different = fact.clone();
+    different.usage.total_tokens = Some(13);
+    let writes = captured.writes.load(Ordering::Relaxed);
+    deliver(captured.clone(), retry.clone(), different.clone())
+        .await
+        .unwrap();
+    assert_eq!(captured.writes.load(Ordering::Relaxed), writes + 1);
+    let mut overflow = fact.clone();
+    overflow.usage.total_tokens = Some(u64::MAX);
+    deliver(captured.clone(), retry.clone(), overflow)
+        .await
+        .unwrap();
+    assert_eq!(captured.writes.load(Ordering::Relaxed), writes + 2);
+    // A NUL in a text parameter is rejected permanently by PostgreSQL.
+    let mut invalid = fact.clone();
+    invalid.error = "invalid\0receipt";
+    deliver(captured.clone(), retry.clone(), invalid.clone())
+        .await
+        .unwrap();
+    assert_eq!(captured.writes.load(Ordering::Relaxed), writes + 3);
+    tokio::task::spawn_blocking(move || {
+        assert_eq!(
+            host.record(&retry, &invalid),
+            Err("native_model_log_rejected")
+        );
+        let conflict = Err("native_model_receipt_conflict");
+        assert_eq!(host.record(&retry, &different), conflict);
+        let mut zero = fact.clone();
+        zero.usage.cache_creation_input_tokens = Some(0);
+        assert_eq!(fact.usage.cache_creation_input_tokens, None);
+        assert_eq!(host.record(&retry, &zero), conflict);
+        let mut failed = fact.clone();
+        failed.status = "error";
+        assert_eq!(host.record(&retry, &failed), conflict);
+        failed.status = fact.status;
+        failed.error = "provider_stream_cancelled";
+        assert_eq!(host.record(&retry, &failed), conflict);
+        let mut other_model = retry.clone();
+        Arc::make_mut(&mut other_model.owner)
+            .model_config_ref
+            .push_str("-other");
+        assert_eq!(host.record(&other_model, &fact), conflict);
+        let mut other_run = retry.clone();
+        Arc::make_mut(&mut other_run.owner)
+            .agent_run_id
+            .push_str("-other");
+        assert_eq!(host.record(&other_run, &fact), conflict);
+        host.record(&retry, &fact).expect("unchanged receipt");
+    })
+    .await
+    .unwrap();
+    for changed in [false, true] {
+        let mut redelivery = request.clone();
+        if changed {
+            redelivery.prepared_prompt.messages[0]
+                .content
+                .push_str("changed");
+        }
+        let duplicate = native
+            .generate_stream(
+                &redelivery,
+                &mut |_| panic!("refused replay emitted output"),
+                dispatch.clone(),
+                None,
+                None,
+                Instant::now() + Duration::from_secs(10),
+            )
+            .await
+            .expect_err("the same dispatch must not reach the provider twice");
+        assert_eq!(
+            duplicate.provider_code.as_deref(),
+            Some(if changed {
+                "native_model_dispatch_conflict"
+            } else {
+                "native_model_dispatch_duplicate"
+            })
+        );
+        assert_eq!(duplicate.delivery, ModelDelivery::NotSent);
+        assert!(!duplicate.retryable);
+    }
     let unselected_context = serde_json::from_value(serde_json::json!({"sources": [{
         "sourceId": "src_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "name": "Unselected source name",
     }]}))
@@ -758,11 +943,14 @@ async fn hosted_responses_fixture() {
         Some(SHARED_MATERIAL_CONTEXT_AUTHORITY_DENIED)
     );
     assert_eq!(denied.provider_attempts, 0);
-    let revoked = authorize()
-        .await
+    let authorized = authorize().await;
+    let revoked = authorized
         .generate_stream(
             &material_request,
             &mut |_| {},
+            authorized
+                .dispatch(&material_request, None, None, 1)
+                .unwrap(),
             material_client.shared_material_authority(),
             None,
             Instant::now() + Duration::from_secs(10),
