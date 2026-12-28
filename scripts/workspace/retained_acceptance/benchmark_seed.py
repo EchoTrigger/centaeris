@@ -50,6 +50,7 @@ def seed(identity_path, input_stream):
     from django.contrib.auth import get_user_model
     from django.db import connection, transaction
     from app_core.credentials import encrypt_credential_secret
+    from app_core.environment_resources import default_environment_resources
     from app_core.models import (AgentRun, ModelConfig, ModelProvider, ProviderCredential,
                                  Session, Workspace, WorkspaceMembership)
 
@@ -92,7 +93,8 @@ def seed(identity_path, input_stream):
                 ModelConfig, ProviderCredential, Session, AgentRun)):
             raise ValueError('benchmark_seed_database_not_empty')
         user = user_model.objects.create_user(username=email, email=email, password=password)
-        workspace = Workspace.objects.create(name='Workspace benchmark', createdBy=user)
+        workspace = Workspace.objects.create(name='Workspace benchmark', createdBy=user,
+            execution_resources=default_environment_resources())
         WorkspaceMembership.objects.create(workspace=workspace, user=user, role='owner')
         provider = ModelProvider.objects.create(displayName='Benchmark model provider',
             api='openai-completions', apiBase=model_descriptor['apiBase'])

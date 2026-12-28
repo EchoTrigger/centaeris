@@ -12,6 +12,7 @@ from django.conf import settings
 from django.contrib.auth import get_user_model
 from django.db import connection, transaction
 from app_core.credentials import encrypt_credential_secret
+from app_core.environment_resources import default_environment_resources
 from app_core.models import (ModelConfig, ModelProvider, ProviderCredential,
                              Workspace, WorkspaceMembership)
 
@@ -24,7 +25,8 @@ email = 'retained-' + secrets.token_hex(8) + '@fixture.invalid'
 password = secrets.token_urlsafe(40)
 with transaction.atomic():
     user = get_user_model().objects.create_user(username=email, email=email, password=password)
-    workspace = Workspace.objects.create(name='Retained isolated acceptance', createdBy=user)
+    workspace = Workspace.objects.create(name='Retained isolated acceptance', createdBy=user,
+        execution_resources=default_environment_resources())
     WorkspaceMembership.objects.create(workspace=workspace, user=user, role='owner')
     provider = ModelProvider.objects.create(displayName='Owned deterministic fixture',
         api='openai-completions', apiBase='https://model:8080/v1')

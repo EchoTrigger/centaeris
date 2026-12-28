@@ -972,9 +972,12 @@ fn postgres_declared_resident_budget_allows_progress_after_confirmed_release() {
     // Declared-accounting mode conservatively charges the profile. These
     // current defaults size this fixture; measured resource admission determines
     // concurrency in shared-accounting mode, which requires valid observations.
-    let capacity = ResidentCapacity::default()
+    let mut capacity = ResidentCapacity::default()
         .bound_to_host(64 * 1024 * 1024 * 1024, 16, 8 * 1024 * 1024 * 1024, 1600)
         .unwrap();
+    // This fixture needs two active declarations and one waiting tenant peer.
+    capacity.tenant.memory_bytes = shipped.memory_bytes * 2;
+    capacity.tenant.workspace_bytes = shipped.workspace_bytes * 2;
     let parent = sandbox_with_resources(&store, &url, "default-parent", "default-tenant", shipped);
     let peer = sandbox_with_resources(&store, &url, "default-peer", "default-tenant", shipped);
     let child = sandbox_with_resources(&store, &url, "default-child", "default-tenant", shipped);

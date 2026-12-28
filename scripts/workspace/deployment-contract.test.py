@@ -421,7 +421,8 @@ sys.stdout.write(re.sub(pattern,replace,text))
                 with self.subTest(service=service, overrides=overrides):
                     environment = services[service]["environment"]
                     self.assertEqual(environment["SANDBOX_CPU_MILLI"], "2000")
-                    self.assertEqual(environment["SANDBOX_MEMORY_BYTES"], "4294967296")
+                    self.assertEqual(environment["SANDBOX_MEMORY_BYTES"], "8589934592")
+                    self.assertEqual(environment["SANDBOX_WORKSPACE_BYTES"], "10737418240")
 
 
     def test_runtime_postgres_connection_budgets_reach_runtime(self):
