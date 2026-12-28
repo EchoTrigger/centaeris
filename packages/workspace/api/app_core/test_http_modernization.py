@@ -20,7 +20,7 @@ from app_core.http.schema import ModelResponse
 from app_core.http.stream_response import OwnedAsyncStreamingHttpResponse
 from app_core.http.internal_model import model_runs
 from app_core.model_adapter import stream_model_async
-from app_core.runtime_client import request_execution_profile, request_model_catalog
+from app_core.runtime_client import request_execution_profile, request_model_catalog, request_sandbox_status
 from app_core.models import (
     Session,
     ModelConfig,
@@ -96,6 +96,21 @@ class ModelCatalogRuntimeClientTests(SimpleTestCase):
                 response.read.return_value = json.dumps(result).encode()
                 with self.assertRaisesRegex(RuntimeError, "workspace_model_catalog_response_invalid"):
                     request_model_catalog()
+
+    @patch("app_core.runtime_client.urllib.request.urlopen")
+    def test_sandbox_status_uses_authenticated_get_and_maps_unconfirmed_responses_to_unknown(self, urlopen):
+        response = urlopen.return_value.__enter__.return_value
+        response.read.return_value = b'{"schema":"runtime.sandbox.status.v1","status":"available"}'
+        self.assertEqual(request_sandbox_status(), "available")
+        request = urlopen.call_args.args[0]
+        self.assertEqual(request.method, "GET")
+        self.assertEqual(request.full_url, f"{settings.RUNTIME_URL}/internal/sandbox-status")
+        self.assertEqual(request.get_header("X-internal-token"), settings.INTERNAL_API_TOKEN)
+        self.assertEqual(urlopen.call_args.kwargs["timeout"], 2)
+        response.read.return_value = b"unreadable response"
+        self.assertEqual(request_sandbox_status(), "unknown")
+        urlopen.side_effect = ConnectionError("private diagnostic")
+        self.assertEqual(request_sandbox_status(), "unknown")
 
     @patch("app_core.runtime_client.urllib.request.urlopen")
     def test_execution_profile_requires_exact_runtime_v1_envelope(self, urlopen):

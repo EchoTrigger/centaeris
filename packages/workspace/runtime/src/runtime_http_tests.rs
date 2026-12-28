@@ -366,7 +366,7 @@ fn runtime_http_router_contract() {
                 )
             })
             .collect();
-        assert_eq!(routes.len(), 33);
+        assert_eq!(routes.len(), 34);
         for (method, path) in routes {
             let jobs =
                 path.starts_with("/internal/jobs") || path.starts_with("/internal/job-outbox");

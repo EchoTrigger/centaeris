@@ -117,9 +117,9 @@ For retained shared mode, required evidence includes all of the following:
 After correctness passes, repeat the same fixed work at increasing concurrent
 environment counts. Record host CPU/RAM/swap, throughput, P50/P95/P99 latency,
 CPU/memory pressure and backpressure reasons. Larger matrices must explicitly
-raise all relevant count/Worker/execution/running limits. Twenty default
-4-GiB disk declarations require at least 80 GiB of disk budget when unmeasured;
-CPU caps remain shared. A WSL result identifies WSL and is not a VMware measurement.
+raise all relevant count/Worker/execution/running limits. When disk use is unknown, twenty
+4-GiB fixture environments require at least 80 GiB of disk budget. Twenty
+10-GiB product environments require at least 200 GiB. CPU caps remain shared. A WSL result identifies WSL and is not a VMware measurement.
 
 ## Eight-environment capacity model
 

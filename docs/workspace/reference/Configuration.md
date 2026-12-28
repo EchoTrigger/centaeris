@@ -598,11 +598,17 @@ override; it does not change this 12-GiB deployment default.
 
 ### Sandbox execution profile
 
-`SANDBOX_MEMORY_BYTES`, `SANDBOX_CPU_MILLI`, `SANDBOX_PIDS_LIMIT`, and
-`SANDBOX_WORKSPACE_BYTES` initialize resource defaults for a Workspace. Owners
-and administrators can change CPU, memory and per-environment disk defaults in
-Settings → Environment without restarting the API or Runtime. PID limits retain
-their deployment default.
+New Workspace environments have ceilings of 2 CPU cores (2000 milli-cores),
+8 GiB of memory and 10 GiB of storage. `SANDBOX_PIDS_LIMIT` sets the process
+limit for a new Workspace. In Settings → Environment, owners and administrators
+can change internet access and read the current sandbox host status.
+
+Migration `0104_managed_environment_defaults` sets these CPU, memory and disk
+limits for future environments in existing Workspaces. It advances the revision
+once for each changed Workspace and preserves network and process limits.
+The older `SANDBOX_MEMORY_BYTES`, `SANDBOX_CPU_MILLI` and
+`SANDBOX_WORKSPACE_BYTES` settings supply historical migration and isolated
+test fixtures. They cannot override the managed limits on new Workspaces.
 
 The saved defaults and their revision are snapshotted when a SessionEnvironment
 is created. Its first Run freezes those resources into the existing signed
@@ -613,20 +619,17 @@ creates a new SessionEnvironment uses the latest settings. An explicitly bound
 maintenance profile retains its independently authorized resource values.
 
 `workspaceBytes` remains the workspace data budget for admission, inputs and
-expanded snapshots. The settings page's environment disk value also sets
-`storageBytes` in an ordinary profile. Docker enforces `storageBytes` as the
+expanded snapshots. Ordinary profiles set both `workspaceBytes` and
+`storageBytes` to 10 GiB. Docker enforces `storageBytes` as the
 hard limit of each environment's writable container layer, shared by workspace
 files, disk-backed temporary files, caches and installed dependencies. Read-only
 image layers and plugin mounts are outside that limit; system memory filesystems
 remain subject to the environment's memory limit. The shared host disk must have
 capacity for all environments, images and platform data; it is not the per-sandbox
 limit. CPU, memory and resource admission retain their existing contracts.
-The deployment example sets new environments to 4 GiB of memory and 2000 CPU
-milli (two cores). These are upper bounds. Existing signed environment profiles
-keep their original resource limits.
 
-The forward resource-settings migration initializes Workspace values from the
-deployment defaults. For historical environments it preserves resources from
+Migration `0056_workspace_environment_resources` initializes Workspace values
+from the deployment defaults. For historical environments it preserves resources from
 an already bound profile, or uses the deployment defaults for an unused
 environment. Historical rows have no resource-settings revision because none
 was recorded. Profiles, their digests and existing authorizations are unchanged.

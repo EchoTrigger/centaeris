@@ -137,6 +137,7 @@ it does not itself install a plugin or execute its tools.
 | POST | `/internal/material-rerank` | Score one authorized Jev batch within the remaining search deadline | 200 |
 | GET | `/internal/model-catalog` | Return the Rust-owned model catalog envelope | 200 |
 | GET | `/internal/execution-profile` | Return the configured immutable execution image identity and capability | 200 |
+| GET | `/internal/sandbox-status` | Read the sandbox host status without starting an environment | 200 |
 | POST | `/skills/catalog` | Build the skill catalog for the supplied activation snapshot | 200 |
 | POST | `/skills/detail` | Return one skill's metadata and content from that snapshot | 200 |
 | POST | `/mcp/catalog` | Build the MCP catalog for the supplied activation snapshot | 200 |
@@ -163,6 +164,17 @@ The host-input request uses `HostEventInputRequest` in `contract.rs`.
 | POST | `/internal/transcript/patches` | Read committed patches within the requested generation and waterline range | 200 |
 | POST | `/internal/transcript/content` | Read a validated, session-scoped event content range | 200 |
 | POST | `/internal/host-event-input` | Validate and construct a canonical Core host input; this endpoint does not append it or execute a Run | 200 |
+
+## Sandbox status
+
+`GET /internal/sandbox-status` returns
+`{"schema":"runtime.sandbox.status.v1","status":"available"}` when Docker
+reports the required storage and OCI runtime and the host supervisor returns
+a fresh, matching host observation. The probe requests no container targets.
+A confirmed missing runtime, incompatible storage or unavailable host socket
+returns `unavailable`. Missing evidence and transport failures yield `unknown`.
+Django uses a two-second request timeout and treats an invalid response as
+`unknown`. The response contains no host identifiers or diagnostics.
 
 ## Behavior to preserve
 

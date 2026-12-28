@@ -1161,18 +1161,19 @@ payload schema `session.stream.cursor.v1`; `0-0` is the only initial sentinel.
 AgentRun authorization uses `workspace.agent_run_authorization.v2` and signature
 domain `workspace:agent-run-authorization:v2`, signing `environmentProfile` and
 `environmentProfileDigest`, including its network policy. Historical signed
-records are preserved by explicit migrations. Administrators configure defaults through
-`GET/PATCH /api/workspaces/{workspaceId}/environment-settings`; see
-[environment network policy](../architecture/EnvironmentNetwork.md).
-GET returns, for example,
-`{"network":"disabled","cpuMilli":2000,"memoryBytes":4294967296,"workspaceBytes":10737418240,"revision":2}`.
-PATCH accepts any nonempty subset of the four policy fields; `revision` is not
-writable. CPU uses positive integer milli-cores through `4294967295`. Memory
-and workspace space use positive integer bytes through `9007199254740991`.
-Nulls, booleans, fractional values and unknown fields are rejected. Only an
-actual policy change advances the revision. Workspace space is a data budget,
-not a live filesystem quota. Existing environment and authorization snapshots
-remain unchanged.
+records are preserved by explicit migrations. Workspace owners and administrators
+manage [environment network policy](../architecture/EnvironmentNetwork.md) at
+`/api/workspaces/{workspaceId}/environment-settings`. GET and a successful
+PATCH return the same shape, for example
+`{"network":"disabled","sandboxStatus":"available","revision":2}`.
+PATCH requires exactly one field, `network`, with value `disabled` or
+`publicInternet`. The API rejects attempts to write resource limits, status,
+revision or any other field with HTTP 400. Only a network change advances the
+revision. Existing environments and signed grants retain their settings.
+
+`sandboxStatus` reports `available`, `unavailable` or `unknown`. A failed or
+inconclusive probe does not undo a saved network change.
+
 Knowledge processing
 specifications use the immutable Centaeris processor version `1.0.0`.
 

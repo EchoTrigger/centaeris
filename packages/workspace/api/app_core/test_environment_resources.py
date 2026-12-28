@@ -31,12 +31,15 @@ class EnvironmentResourceDefaultsTests(TestCase):
             self.assertEqual(environment.resource_defaults_revision, 2)
             self.assertEqual(environment.network, "publicInternet")
         self.session.current_environment.refresh_from_db()
-        self.assertEqual(self.session.current_environment.resource_defaults["cpuMilli"], 1000)
+        self.assertEqual(self.session.current_environment.resource_defaults, {
+            "cpuMilli": 2000, "memoryBytes": 8 * 1024**3, "pidsLimit": 512,
+            "workspaceBytes": 10 * 1024**3, "storageBytes": 10 * 1024**3,
+        })
         self.assertEqual(self.session.current_environment.resource_defaults_revision, 1)
 
     def test_model_and_direct_database_updates_cannot_replace_the_snapshot(self):
         environment = self.session.current_environment
-        replacements = {"resource_defaults": environment.resource_defaults | {"cpuMilli": 2000},
+        replacements = {"resource_defaults": environment.resource_defaults | {"cpuMilli": 3000},
             "resource_defaults_revision": 2}
         for field, value in replacements.items():
             with self.subTest(field=field):

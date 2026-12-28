@@ -1,3 +1,4 @@
+import http.client
 import json
 import time
 import urllib.error
@@ -34,6 +35,24 @@ WORKSPACE_MODEL_CATALOG_RESULT_SCHEMA = "workspace.model_catalog.result.v1"
 WORKSPACE_PLUGIN_INSPECT_SCHEMA = "workspace.plugin.inspect.v1"
 WORKSPACE_PLUGIN_INSPECT_RESULT_SCHEMA = "workspace.plugin.inspect.result.v1"
 RUNTIME_EXECUTION_PROFILE_SCHEMA = "runtime.execution_profile.v1"
+
+
+def request_sandbox_status() -> str:
+    try:
+        result = request_json("/internal/sandbox-status", timeout=2)
+    except urllib.error.HTTPError as error:
+        error.close()
+        return "unknown"
+    except (OSError, ValueError, http.client.HTTPException):
+        return "unknown"
+    if (
+        not isinstance(result, dict)
+        or set(result) != {"schema", "status"}
+        or result["schema"] != "runtime.sandbox.status.v1"
+        or result["status"] not in ("available", "unavailable", "unknown")
+    ):
+        return "unknown"
+    return result["status"]
 
 
 def request_execution_profile() -> dict:

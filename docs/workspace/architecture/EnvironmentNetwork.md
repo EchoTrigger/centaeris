@@ -1,22 +1,23 @@
 # Execution environment network policy
 
-Workspace owners and administrators set the default in Settings → Execution
-environment. The authenticated, CSRF-protected GET/PATCH endpoint is
-`/api/workspaces/{workspaceId}/environment-settings`. GET returns `network`,
-`cpuMilli`, `memoryBytes`, `workspaceBytes` and the saved `revision`. PATCH accepts
-one or more of the four policy values, such as `{"network":"publicInternet"}`;
-the revision is read-only. Other members
-cannot read or change this administrative setting.
+Workspace owners and administrators set internet access in Settings → Environment.
+GET `/api/workspaces/{workspaceId}/environment-settings` returns `network`,
+`sandboxStatus` and the saved `revision`. PATCH requires a CSRF token and accepts
+only `network`, either `disabled` or `publicInternet`. Other members cannot read
+or change these settings.
 
-The default is disabled. Each new Session snapshots the workspace default.
-Updating the setting affects new Sessions; existing environments and signed
-grants retain their snapshot. A maintenance-authorized profile binding may set
+The read-only status reports whether Runtime can verify the configured sandbox
+host. This check does not start an environment or reserve capacity. An unknown
+status does not prevent an administrator from saving the network policy.
+
+Internet access defaults to disabled. Each new Session snapshots the workspace default.
+Existing environments and signed grants retain their snapshot after an update. A maintenance-authorized profile binding may set
 the same network field before that environment has been used. Once the complete
 profile is bound, PostgreSQL protects it against model, bulk and raw updates.
 CPU, memory and environment-disk defaults use the same environment-creation
 boundary and revision. See [sandbox execution profile](../reference/Configuration.md#sandbox-execution-profile)
-for resource units. The disk setting populates the workspace data budget and
-the per-sandbox writable-layer quota; the host's shared XFS capacity is separate.
+for resource units. The 10 GiB limit applies to both the workspace data budget and
+the writable layer of each sandbox. The host has a separate shared XFS capacity.
 
 The current `workspace.agent_run_authorization.v2` signs the network value inside
 `environmentProfile` and binds the complete `environmentProfileDigest`. Ordinary

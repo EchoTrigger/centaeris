@@ -23,9 +23,9 @@ Use the local system Docker daemon with an explicit exec-root. Check the actual 
 
 使用本机系统级 Docker，显式设置 exec-root。确认实际存储驱动为经典 `overlay2`。若显示 `overlayfs`，宿主检查将失败。用绝对路径注册 `runsc`，仅指定一次 `--overlay2=none`，确保只有 root 能修改整套运行时。安装器不会格式化磁盘、迁移 Docker 数据、修改守护进程配置或接管已有部署。
 
-Allow space for PostgreSQL, Redis, versioned RustFS objects, documents, images and concurrent tasks. Each sandbox defaults to 4 GiB RAM, two CPUs and 4 GiB of writable storage. Allow additional host memory beyond the 12 GiB global budget.
+Allow space for PostgreSQL, Redis, versioned RustFS objects, documents, images and concurrent tasks. Each new sandbox has limits of 8 GiB RAM, two CPUs and 10 GiB of writable storage. Allow additional host memory beyond the 12 GiB global budget.
 
-为 PostgreSQL、Redis、RustFS 对象及历史版本、文档、镜像和并发任务预留空间。每个沙箱默认分配 4 GiB 内存、两个 CPU 和 4 GiB 可写空间。除全局 12 GiB 内存预算外，还需为宿主系统预留内存。
+为 PostgreSQL、Redis、RustFS 对象及历史版本、文档、镜像和并发任务预留空间。新建沙箱的资源上限为 8 GiB 内存、两个 CPU 和 10 GiB 可写空间。除全局 12 GiB 内存预算外，还需为宿主系统预留内存。
 
 ## Verify the package · 获取并验证安装包
 

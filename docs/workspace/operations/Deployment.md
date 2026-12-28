@@ -36,8 +36,9 @@ The deployment template uses `perRun`, Docker/runsc and measured shared admissio
 (`RUNTIME_NATIVE_SHARED_ADMISSION=1`). Run dispatch and HTTP handlers have no
 local concurrency quota, including HostSupervisor RPC dispatch. Global, Workspace
 and host environment count quotas are unset by default; memory budgets are 12 GiB, and
-workspace byte budgets are 32 GiB. Each environment retains its 2-CPU/4-GiB
-ceiling. Host-derived memory headroom and conservative unknown-allocation charges
+workspace byte budgets are 32 GiB. New environments have ceilings of 2 CPU cores,
+8 GiB of memory and 10 GiB of storage. When storage use is unknown, three new
+environments consume 30 GiB of the 32 GiB budget. Host-derived memory headroom and conservative unknown-allocation charges
 remain active, so concurrency follows available resources rather than a fixed count.
 `DOCKER_CREATE_CONCURRENCY=4` bounds create calls per Runtime process.
 
@@ -110,8 +111,8 @@ driver or filesystem needs a separately planned storage transition: drain work,
 stop data writers, transfer images through Docker's supported save/load or
 registry interfaces, and migrate persistent volumes with ownership and permissions
 preserved. Do not copy an incompatible image store into the new data root.
-Size the shared XFS disk for images, platform data and concurrent environments;
-the adjustable environment disk setting limits each sandbox independently.
+Size the shared XFS disk for images, platform data and concurrent environments.
+Each new sandbox has a separate 10 GiB writable-layer limit.
 Keep compilation and build caches outside the target deployment filesystem.
 Explicit runc deployments must disable
 shared admission with `RUNTIME_NATIVE_SHARED_ADMISSION=0` and explicitly clear

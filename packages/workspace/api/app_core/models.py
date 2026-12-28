@@ -13,7 +13,7 @@ from django.db.models.expressions import RawSQL
 from django.db.models.functions import Lower
 from django.utils import timezone
 from .session_payload import SessionPayloadField
-from .environment_resources import default_environment_resources, validate_environment_resources
+from .environment_resources import managed_environment_resources, validate_environment_resources
 
 from .agent_identity import (
     normalize_agent_description,
@@ -332,7 +332,7 @@ class Workspace(models.Model):
     navigation_items = models.JSONField(null=True, blank=True)
     execution_network = models.CharField(max_length=14, default="disabled",
         choices=[("disabled", "Disabled"), ("publicInternet", "Internet")])
-    execution_resources = models.JSONField(default=default_environment_resources)
+    execution_resources = models.JSONField(default=managed_environment_resources)
     execution_settings_revision = models.PositiveBigIntegerField(default=1, editable=False)
     status = models.CharField(max_length=32, default="active")
     createdBy = models.ForeignKey(
@@ -1349,7 +1349,7 @@ class SessionEnvironment(models.Model):
     created_at = models.DateTimeField(auto_now_add=True)
     network = models.CharField(max_length=14, default="disabled", editable=False,
         choices=[("disabled", "Disabled"), ("publicInternet", "Internet")])
-    resource_defaults = models.JSONField(default=default_environment_resources, editable=False)
+    resource_defaults = models.JSONField(default=managed_environment_resources, editable=False)
     resource_defaults_revision = models.PositiveBigIntegerField(null=True, default=None, editable=False)
     environment_profile = models.JSONField(null=True, default=None, blank=True, editable=False)
     environment_profile_digest = models.CharField(max_length=71, default="", blank=True, editable=False)

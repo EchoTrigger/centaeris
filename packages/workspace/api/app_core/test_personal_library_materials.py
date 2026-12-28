@@ -33,10 +33,14 @@ from .migration_testing import isolated_migration_database
 
 
 class PersonalLibraryMaterialFixture:
+    resource_overrides = {}
+
     def setUp(self):
         self.user = User.objects.create_user(username="personal-material-owner")
         self.other = User.objects.create_user(username="personal-material-other")
-        self.workspace = Workspace.objects.create(name="Materials", createdBy=self.user)
+        self.workspace = Workspace(name="Materials", createdBy=self.user)
+        self.workspace.execution_resources.update(self.resource_overrides)
+        self.workspace.save()
         WorkspaceMembership.objects.create(workspace=self.workspace, user=self.user, role="owner")
         self.session = create_session(workspace=self.workspace, owner=self.user)
         self.model = ModelConfig.objects.create(displayName="Material model")
@@ -392,8 +396,8 @@ class PersonalLibraryMaterialTests(PersonalLibraryMaterialFixture, TestCase):
 
 
 
-@override_settings(SANDBOX_WORKSPACE_BYTES=131072)
 class MaterialAdmissionConcurrencyTests(PersonalLibraryMaterialFixture, TransactionTestCase):
+    resource_overrides = {"workspaceBytes": 131072, "storageBytes": 131072}
     serialized_rollback = True
 
     def test_concurrent_prepares_cannot_both_spend_the_same_session_budget(self):

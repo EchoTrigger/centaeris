@@ -150,7 +150,7 @@ Model request concurrency and rate limits belong to the configured upstream
 gateway or provider. Docker environments retain their explicit CPU, memory and
 workspace budgets and the host's physical resource admission.
 
-The example deployment gives each environment 2 CPU cores and 4 GiB of memory.
+New environments have limits of 2 CPU cores, 8 GiB of memory and 10 GiB of storage.
 Existing signed environment profiles retain their original resource declarations.
 For comparisons, hold the source revision, workload, replica count, physical
 resource budgets and historical-data baseline fixed. Measure completion,
