@@ -121,10 +121,12 @@ class ScopeTests(unittest.TestCase):
         self.assertTrue(result["web"] and result["docker"])
         self.assertFalse(result["coreRust"] or result["localNode"] or result["workspaceRust"])
 
-    def test_model_http_checks_both_rust_consumers_and_hosted_integration(self):
-        selected = select_products(["packages/model-http/src/lib.rs"])
-        self.assertEqual({key for key, value in selected.items() if value},
-                         {"coreRust", "workspaceRust", "workspacePython", "docker"})
+    def test_shared_model_packages_check_both_rust_consumers_and_hosted_integration(self):
+        for package in ("model-http", "model-gateway", "model-client"):
+            with self.subTest(package=package):
+                selected = select_products([f"packages/{package}/src/lib.rs"])
+                self.assertEqual({key for key, value in selected.items() if value},
+                                 {"coreRust", "workspaceRust", "workspacePython", "docker"})
 
     def test_api_test_only_changes_use_the_python_gate(self):
         for path in ("packages/workspace/api/app_core/test_native_model_grant.py", "packages/workspace/api/app_core/tests.py"):

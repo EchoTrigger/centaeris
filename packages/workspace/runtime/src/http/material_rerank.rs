@@ -7,8 +7,8 @@ use super::{
 use crate::postgres_store::RequestDeadline;
 use authority::Authority;
 use base64::{engine::general_purpose::URL_SAFE, Engine as _};
-use centaeris_core::model::typed::{TypedAnswer, TypedModelRequest, TypedQuestion};
 use centaeris_model_catalog::{model_catalog, DecisionApi};
+use centaeris_model_gateway::typed::{TypedAnswer, TypedModelRequest, TypedQuestion};
 use hmac::{Hmac, Mac};
 use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM};
 use ring::rand::SecureRandom;

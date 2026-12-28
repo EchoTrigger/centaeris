@@ -30,7 +30,6 @@ pub fn prompt_compaction_max_output_tokens(
 ) -> u32 {
     model_max_output_tokens.min(summary_max_tokens)
 }
-pub const MODEL_PROVIDER_WAITING_STREAM_EVENT_TYPE: &str = "provider_waiting";
 pub const CUSTOM_OPENAI_COMPATIBLE_PROVIDER_ID: &str = "custom.openai_compatible";
 pub const OPENAI_PROVIDER_ID: &str = "openai.default";
 pub const ANTHROPIC_PROVIDER_ID: &str = "anthropic.default";
@@ -89,22 +88,7 @@ pub fn built_in_model_profile(provider_id: &str, model: &str) -> Option<BuiltInM
         .find(|profile| profile.provider_id == provider_id && profile.model == model)
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum ModelProviderKind {
-    OpenAi,
-    Anthropic,
-    Gemini,
-    Kimi,
-    DeepSeek,
-    Zai,
-    Xai,
-    Mistral,
-    CommandCode,
-    OpenRouter,
-    Local,
-    Custom,
-}
+pub use centaeris_model_catalog::ModelProviderKind;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -290,7 +274,7 @@ impl ModelProviderRegistry {
         self
     }
 
-    pub(super) fn authorized_thinking_mode(&self, config: &ModelSessionConfig) -> Option<&str> {
+    pub fn authorized_thinking_mode(&self, config: &ModelSessionConfig) -> Option<&str> {
         let bound = self.host_thinking_mode.as_ref()?;
         (bound.provider_id == config.provider_id
             && bound.model == config.model
@@ -604,13 +588,6 @@ impl ModelClientError {
         }
     }
 
-    /// A structured provider rejection of the request's context.
-    pub(super) fn context_overflow(message: impl Into<String>) -> Self {
-        let mut error = Self::new(ModelClientErrorKind::ContextOverflow, message, false);
-        error.provider_code = Some("context_length_exceeded".into());
-        error
-    }
-
     /// An early length stop is evidence of context exhaustion only when metered
     /// input plus output consumed the configured context window.
     pub(crate) fn classify_context_pressure(
@@ -646,19 +623,6 @@ impl ModelClientError {
             )
     }
 
-    pub(super) fn with_http_response(
-        mut self,
-        status: u16,
-        headers: &HashMap<String, String>,
-    ) -> Self {
-        if status == 429 && self.kind == ModelClientErrorKind::ProviderBusyOrRateLimited {
-            self.delivery = ModelDelivery::Rejected;
-            self.retry_after = super::RetryAfter::from_headers(headers);
-        }
-        self.retryable = self.can_retry_generation();
-        self
-    }
-
     pub fn with_request_timings(mut self, timings: super::ModelRequestTimings) -> Self {
         self.request_timings = Some(Box::new(timings));
         self
@@ -666,16 +630,6 @@ impl ModelClientError {
 
     pub fn with_provider_attempts(mut self, provider_attempts: u32) -> Self {
         self.provider_attempts = provider_attempts;
-        self
-    }
-
-    pub(super) fn with_usage(
-        mut self,
-        usage: crate::runtime::contracts::ProviderTokenUsageV1,
-    ) -> Self {
-        if usage.has_values() {
-            self.usage = Some(Box::new(usage));
-        }
         self
     }
 
@@ -921,5 +875,37 @@ pub(crate) fn terminal_response_reason(code: &str) -> Option<&'static str> {
         | "malformed_tool_call_arguments"
         | "invalid_tool_call_identity" => Some("provider_response_invalid"),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runtime::contracts::ProviderTokenUsageV1;
+    use ModelClientErrorKind::{ContextOverflow, LengthStop, OutputTokenLimit};
+
+    #[test]
+    fn only_metered_window_pressure_reclassifies_a_length_stop() {
+        for window in [16_384_u32, 131_072] {
+            let limit = 4_096;
+            for (kind, input, output, expected) in [
+                (LengthStop, window - 32, 32, ContextOverflow),
+                (LengthStop, window - 32, 31, LengthStop),
+                (LengthStop, 2_048, 32, LengthStop),
+                (LengthStop, window - limit, limit, LengthStop),
+                (OutputTokenLimit, window - 32, 32, OutputTokenLimit),
+            ] {
+                let mut error = ModelClientError::new(kind, "early stop", false);
+                error.usage = Some(Box::new(ProviderTokenUsageV1 {
+                    input_tokens: Some(u64::from(input)),
+                    output_tokens: Some(u64::from(output)),
+                    total_tokens: Some(u64::from(input + output)),
+                    ..Default::default()
+                }));
+                error.classify_context_pressure(window, limit);
+                assert_eq!(error.kind, expected, "{window} {kind:?} {input} {output}");
+                assert_eq!(error.usage.unwrap().output_tokens, Some(u64::from(output)));
+            }
+        }
     }
 }

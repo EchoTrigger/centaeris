@@ -6,8 +6,8 @@ use std::io;
 use std::io::Write;
 use std::path::Path;
 
-use centaeris_core::model::typed::{TypedModelRequest, TypedModelResponse, TypedQuestion};
-use centaeris_core::model::{JsonHttpResponse, JsonHttpTransport};
+use centaeris_model_gateway::typed::{TypedModelRequest, TypedModelResponse, TypedQuestion};
+use centaeris_model_gateway::{JsonHttpResponse, JsonHttpTransport};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};

@@ -6,13 +6,16 @@ use crate::contract::AgentRunStart;
 use crate::postgres_store::PostgresRuntimeStore;
 use base64::Engine as _;
 use centaeris_core::model::{
-    AnthropicMessagesModelClient, AuthSpec, JsonHttpFuture, JsonHttpRequest, JsonHttpResponse,
-    JsonHttpTransport, ModelClient, ModelClientError, ModelClientErrorKind, ModelClientRequest,
+    AuthSpec, ModelClient, ModelClientError, ModelClientErrorKind, ModelClientRequest,
     ModelClientResponse, ModelClientStreamEvent, ModelDelivery, ModelProviderKind,
-    ModelProviderRegistry, ModelSessionConfig, OpenAiCompatibleModelClient,
-    OpenAiResponsesModelClient, RetryAfter, TransportError, CUSTOM_OPENAI_COMPATIBLE_PROVIDER_ID,
+    ModelProviderRegistry, ModelSessionConfig, RetryAfter, WireApi,
+    CUSTOM_OPENAI_COMPATIBLE_PROVIDER_ID,
 };
 use centaeris_core::runtime::contracts::ProviderTokenUsageV1;
+use centaeris_model_client::GatewayModelClient;
+use centaeris_model_gateway::{
+    JsonHttpFuture, JsonHttpRequest, JsonHttpResponse, JsonHttpTransport, TransportError,
+};
 use centaeris_model_http::{build_model_http_client, ReqwestJsonHttpTransport};
 use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
@@ -143,15 +146,21 @@ impl Protocol {
         transport: T,
     ) -> Box<dyn ModelClient + 'a> {
         match self {
-            Self::OpenaiResponses => Box::new(OpenAiResponsesModelClient::with_shared_registry(
-                registry, transport,
+            Self::OpenaiResponses => Box::new(GatewayModelClient::new(
+                WireApi::OpenAiResponses,
+                registry,
+                transport,
             )),
-            Self::OpenaiCompletions => Box::new(OpenAiCompatibleModelClient::with_shared_registry(
-                registry, transport,
+            Self::OpenaiCompletions => Box::new(GatewayModelClient::new(
+                WireApi::OpenAiChatCompletions,
+                registry,
+                transport,
             )),
-            Self::AnthropicMessages => Box::new(
-                AnthropicMessagesModelClient::with_shared_registry(registry, transport),
-            ),
+            Self::AnthropicMessages => Box::new(GatewayModelClient::new(
+                WireApi::AnthropicMessages,
+                registry,
+                transport,
+            )),
         }
     }
 

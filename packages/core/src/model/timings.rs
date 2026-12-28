@@ -1,4 +1,6 @@
-use super::*;
+use std::collections::HashMap;
+
+use super::ModelClientErrorKind;
 
 /// Local transport observations for one completed HTTP attempt. All values are elapsed milliseconds.
 /// First event means a complete SSE data/comment event, not a semantic model token.
@@ -54,5 +56,22 @@ impl RetryAfter {
     /// A valid delay beyond the clock range cannot fit a finite retry budget.
     pub fn deadline(self) -> Option<tokio::time::Instant> {
         self.0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[tokio::test(start_paused = true)]
+    async fn retry_after_uses_the_original_deadline() {
+        let advice = RetryAfter::parse("5").unwrap();
+        tokio::time::advance(std::time::Duration::from_secs(3)).await;
+        let started = tokio::time::Instant::now();
+        tokio::time::sleep_until(advice.deadline().unwrap()).await;
+        assert!(RetryAfter::parse("18446744073709551616")
+            .unwrap()
+            .deadline()
+            .is_none());
+        assert_eq!(started.elapsed(), std::time::Duration::from_secs(2));
     }
 }

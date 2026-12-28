@@ -5,6 +5,8 @@ import subprocess
 import sys
 import unittest
 
+from products import rust_packages
+
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -25,6 +27,11 @@ class ProductEntryTests(unittest.TestCase):
         self.assertEqual(self.plan("tui"), [
             ["cargo", "build", "--locked", "-p", "centaeris-tui"],
         ])
+
+    def test_shared_model_libraries_are_local_default_members(self):
+        shared = {"centaeris-model-client", "centaeris-model-gateway", "centaeris-model-http"}
+        self.assertTrue(shared.issubset(rust_packages()))
+        self.assertTrue(shared.isdisjoint(rust_packages(hosted=True)))
 
     def test_hosted_rust_binaries_are_selected_independently(self):
         for product, package in (("runtime-server", "runtime_server"), ("hosted-execution", "hosted_execution")):

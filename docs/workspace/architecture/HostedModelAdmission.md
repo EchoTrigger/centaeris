@@ -1,8 +1,9 @@
 # Hosted model gateway boundary
 
 Hosted Runtime resolves the provider bound to the Run's model configuration.
-For OpenAI Responses, Chat Completions and Anthropic Messages, Core builds
-the request and Runtime sends it to the provider. Django controls admission,
+For OpenAI Responses, Chat Completions and Anthropic Messages, the shared Rust
+model gateway builds the request. Runtime checks the grant and sends it to
+the provider. Django controls admission,
 credential selection and revocation. Only the local model fixture uses
 the Django model execution endpoint.
 
@@ -21,8 +22,7 @@ PostgreSQL authority witness immediately before each provider dispatch, includin
 retries. A stale grant or lease rejects the selected route. The provider must use
 HTTPS with a certificate trusted by Runtime. Redirects are disabled.
 
-The direct route reuses Core's protocol adapters and the bounded Rust HTTP
-transport. It writes sanitized per-attempt ModelRunLog outcomes, including token
+The direct route uses the shared model client and bounded HTTP transport. It writes sanitized per-attempt ModelRunLog outcomes, including token
 usage and cancellation, without calling the Django model execution endpoint.
 If the connection drops before a result, the log records
 `model_provider_outcome_unknown`. The outer Runtime loop owns retries for both

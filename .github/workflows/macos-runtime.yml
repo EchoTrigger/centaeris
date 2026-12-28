@@ -10,6 +10,8 @@ on:
       - 'packages/sqlite/**'
       - 'packages/mcp/**'
       - 'packages/model-catalog/**'
+      - 'packages/model-client/**'
+      - 'packages/model-gateway/**'
       - 'packages/model-http/**'
       - 'Cargo.toml'
       - 'Cargo.lock'
@@ -40,11 +42,11 @@ jobs:
       - name: Check Runtime and Core
         if: ${{ matrix.runner == 'macos-15-intel' || github.event_name == 'workflow_dispatch' }}
         run: |
-          cargo clippy --locked -p centaeris-agent -p centaeris-cli-runtime -p centaeris-tui --all-targets -- -D warnings
+          cargo clippy --locked -p centaeris-model-gateway -p centaeris-model-client -p centaeris-agent -p centaeris-cli-runtime -p centaeris-tui --all-targets -- -D warnings
           cargo test --locked -p centaeris-core query_loop
           cargo test --locked -p centaeris-runtime-sqlite --test core_runtime
       - name: Verify public-network DNS through macOS services
         run: cargo test --locked -p centaeris-tui --test local_execution_sandbox macos_public_network_resolves_dns -- --ignored --exact --nocapture
       - name: Run Runtime regressions
         if: ${{ matrix.runner == 'macos-15-intel' || github.event_name == 'workflow_dispatch' }}
-        run: cargo test --locked -p centaeris-agent -p centaeris-cli-runtime -p centaeris-tui
+        run: cargo test --locked -p centaeris-model-gateway -p centaeris-model-client -p centaeris-agent -p centaeris-cli-runtime -p centaeris-tui

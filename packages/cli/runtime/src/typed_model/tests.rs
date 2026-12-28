@@ -273,7 +273,7 @@ async fn typed_model_rejects_invalid_answers_and_never_redispatches_incomplete_o
 
 #[tokio::test]
 async fn typed_model_admits_one_dispatch_and_exposes_complete_in_flight_state() {
-    use centaeris_core::model::{JsonHttpFuture, JsonHttpRequest};
+    use centaeris_model_gateway::{JsonHttpFuture, JsonHttpRequest};
     use std::time::Duration;
     use tokio::sync::Notify;
 

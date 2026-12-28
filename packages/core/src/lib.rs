@@ -4,7 +4,7 @@ pub mod model;
 pub mod runtime;
 pub mod session;
 pub mod source;
-mod strict_json;
+use centaeris_model_catalog::strict_json;
 pub mod tool;
 
 #[cfg(test)]

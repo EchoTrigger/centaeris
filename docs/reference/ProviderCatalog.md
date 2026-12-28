@@ -10,7 +10,7 @@ Credentials determine availability. Each model's selected reasoning mode is
 persisted independently. Saved selections and preferences are read as stored;
 model availability and supported modes are checked when selected or used.
 
-Core protocol adapters own provider request and response semantics. Anthropic
+The Rust model gateway owns provider request and response semantics. Anthropic
 continuations preserve content blocks and thinking signatures. Gemini's
 OpenAI-compatible adapter preserves opaque tool-call thought signatures.
 Provider-specific cache parameters are emitted only for supported endpoints.

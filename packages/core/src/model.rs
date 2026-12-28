@@ -1,15 +1,4 @@
-use std::collections::HashMap;
-use std::future::Future;
-use std::pin::Pin;
-
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
-
-use crate::model::prepared_prompt::{ModelMessageRoleV1, ModelMessageV1};
-use crate::runtime::contracts::RuntimeProcessState;
-use crate::tool::ModelToolChoice;
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ToolCallEnvelope {
@@ -32,28 +21,13 @@ pub struct GenerateResult {
 
 pub mod prepared_prompt;
 pub mod prompt;
-mod protocol_adapters;
 pub mod provider_polling;
 mod provider_registry;
 mod settings;
 mod store;
 mod timings;
-mod transport;
-pub mod typed;
 
-pub use protocol_adapters::{
-    validate_provider_tool_call_arguments, AnthropicMessagesModelClient,
-    OpenAiCompatibleModelClient, OpenAiResponsesModelClient,
-};
 pub use provider_registry::*;
 pub use settings::*;
 pub use store::EmptyModelSessionConfigStore;
-pub use transport::{
-    EncodedJsonBody, JsonHttpFuture, JsonHttpRequest, JsonHttpResponse, JsonHttpTransport,
-    TransportError,
-};
-
 pub use timings::{HttpAttemptTimings, HttpTimings, ModelRequestTimings, RetryAfter};
-use transport::{
-    execute_json_model_response_once, execute_sse_once, preparation_failure, SseAttemptProgress,
-};

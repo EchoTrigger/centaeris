@@ -2,19 +2,25 @@ use super::*;
 
 #[test]
 fn responses_requests_summary_when_reasoning_is_enabled() {
-    let high =
-        serde_json::to_value(build_openai_responses_reasoning(Some("high")).unwrap()).unwrap();
-    assert_eq!(high, json!({"effort":"high", "summary":"auto"}));
-    let none =
-        serde_json::to_value(build_openai_responses_reasoning(Some("none")).unwrap()).unwrap();
-    assert_eq!(none, json!({"effort":"none"}));
-    assert!(build_openai_responses_reasoning(None).unwrap().is_none());
+    let mut request = build_model_request("openai.default");
+    request.session_config.thinking_mode = Some("high".into());
+    let high = request_body(&request, false).unwrap();
+    assert_eq!(
+        high["reasoning"],
+        json!({"effort":"high", "summary":"auto"})
+    );
+    request.session_config.thinking_mode = Some("none".into());
+    let none = request_body(&request, false).unwrap();
+    assert_eq!(none["reasoning"], json!({"effort":"none"}));
+    request.session_config.thinking_mode = None;
+    let absent = request_body(&request, false).unwrap();
+    assert!(absent.get("reasoning").is_none());
 }
 
 #[tokio::test]
 async fn provider_reasoning_completion_corpus() {
     let cases: Vec<Value> = serde_json::from_str(include_str!(
-        "../../../../tests/fixtures/model_reasoning.json"
+        "../../../core/tests/fixtures/model_reasoning.json"
     ))
     .unwrap();
     for case in cases {
@@ -44,38 +50,14 @@ async fn provider_reasoning_completion_corpus() {
             } else {
                 MockJsonHttpTransport::with_response(Ok(response))
             };
-            let (client, provider): (Box<dyn ModelClient>, &str) =
-                match case["protocol"].as_str().unwrap() {
-                    "anthropic" => {
-                        std::env::set_var("ANTHROPIC_API_KEY", "test-key");
-                        (
-                            Box::new(AnthropicMessagesModelClient::new(
-                                ModelProviderRegistry::new(),
-                                transport,
-                            )),
-                            "anthropic.default",
-                        )
-                    }
-                    "responses" => {
-                        std::env::set_var("OPENAI_API_KEY", "test-key");
-                        (
-                            Box::new(OpenAiResponsesModelClient::new(
-                                ModelProviderRegistry::new(),
-                                transport,
-                            )),
-                            "openai.default",
-                        )
-                    }
-                    "compatible" => (
-                        Box::new(OpenAiCompatibleModelClient::new(
-                            ModelProviderRegistry::new(),
-                            transport,
-                        )),
-                        "custom.openai_compatible",
-                    ),
-                    _ => panic!("unknown corpus protocol"),
-                };
+            let provider = match case["protocol"].as_str().unwrap() {
+                "anthropic" => "anthropic.default",
+                "responses" => "openai.default",
+                "compatible" => "custom.openai_compatible",
+                _ => panic!("unknown corpus protocol"),
+            };
             let mut request = build_model_request(provider);
+            let client = test_client(&request, transport);
             request.session_config.max_retries = 1;
             request.session_config.retry_backoff_ms = 1;
             let mut events = Vec::new();
@@ -178,7 +160,11 @@ async fn go_compatible_models_send_each_explicit_reasoning_effort() {
                 headers: HashMap::new(),
                 body_json: json!({"choices":[{"message":{"content":"ok"}}]}).to_string(),
             }));
-            let client = OpenAiCompatibleModelClient::new(ModelProviderRegistry::new(), transport);
+            let client = GatewayModelClient::new(
+                WireApi::OpenAiChatCompletions,
+                ModelProviderRegistry::new(),
+                transport,
+            );
             let mut request = build_model_request("custom.openai_compatible");
             request.session_config.model = model.into();
             request.session_config.thinking_mode = Some(effort.into());

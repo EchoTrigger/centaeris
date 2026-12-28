@@ -1,5 +1,12 @@
 # Local model HTTP boundaries
 
+The CLI and Workspace each supply a transport to `centaeris-model-client`.
+The client converts a validated Core prompt into one borrowed gateway request.
+`centaeris-model-gateway` encodes the request and validates the provider's
+terminal response. The gateway stream contains previews and usage observations.
+Only a successful return lets the client emit the ordered `ToolCallReady`
+events and a single `Done`. Core owns the turn and its dispatch witness.
+
 The Local Runtime uses reqwest for JSON and SSE model requests. The client disables
 redirects and automatic HTTP retries. Provider keys and session headers stay
 bound to the configured endpoint.

@@ -1,6 +1,8 @@
 import importlib.util
 import json
+import os
 from pathlib import Path
+import subprocess
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
@@ -40,13 +42,33 @@ class WorkingSetEvidenceTests(unittest.TestCase):
         sample["compactions"] = [True]
         self.assertIn("compaction_count_or_outcome_mismatch", EVAL.validate_sample(sample))
 
-    def test_percentile_uses_samples_and_compile_wrapper_preserves_source_roots(self):
+    def test_nearest_rank_percentile(self):
         self.assertEqual(EVAL.percentile(list(range(1, 101)), .95), 95)
-        root = Path("baseline").resolve()
-        harness = Path("candidate/example.rs").resolve()
-        manifest = EVAL.manifest(root, harness)
-        self.assertIn(str(root / "packages/core").replace("\\", "/"), manifest)
-        self.assertIn(str(harness).replace("\\", "/"), manifest)
+
+    def test_offline_build_uses_the_sqlite_manifest_from_each_revision(self):
+        with TemporaryDirectory(prefix="working set build ") as folder:
+            root = Path(folder)
+            args = SimpleNamespace(baseline=root / "baseline", candidate=root / "candidate",
+                                   target=root / "target", output=root / "out")
+            versions = {"baseline": "0.1.0", "candidate": "0.2.0"}
+            for label, version in versions.items():
+                package = root / label / "packages/sqlite"
+                (package / "examples").mkdir(parents=True)
+                (root / label / "Cargo.toml").write_text(
+                    '[workspace]\nmembers = ["packages/sqlite"]\nresolver = "2"\n', encoding="utf-8",
+                )
+                (package / "Cargo.toml").write_text(
+                    f'[package]\nname = "centaeris-runtime-sqlite"\nversion = "{version}"\nedition = "2021"\n',
+                    encoding="utf-8",
+                )
+                (package / "examples/runtime_working_set.rs").write_text(
+                    'fn main() { println!("{}", env!("CARGO_PKG_VERSION")); }\n', encoding="utf-8",
+                )
+                subprocess.run(["cargo", "generate-lockfile", "--offline"], cwd=package, check=True)
+            EVAL.build(args)
+            for label, version in versions.items():
+                path = args.output / (label + (".exe" if os.name == "nt" else ""))
+                self.assertEqual(subprocess.check_output([path], text=True).strip(), version)
 
     def test_evaluator_receipt_uses_utf8_and_retains_rejected_bytes(self):
         receipt = {"schema": EVAL.SCHEMA, "samples": [{"reply": "路径 — 原始值"}]}

@@ -4,6 +4,24 @@ use std::sync::OnceLock;
 use serde::{Deserialize, Serialize};
 
 pub mod continuation;
+pub mod strict_json;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelProviderKind {
+    OpenAi,
+    Anthropic,
+    Gemini,
+    Kimi,
+    DeepSeek,
+    Zai,
+    Xai,
+    Mistral,
+    CommandCode,
+    OpenRouter,
+    Local,
+    Custom,
+}
 
 pub const MODEL_CATALOG_SCHEMA: &str = "centaeris.model_catalog.v1";
 
@@ -97,9 +115,11 @@ pub struct ModelDefinition {
 pub fn model_catalog() -> &'static ModelCatalog {
     static CATALOG: OnceLock<ModelCatalog> = OnceLock::new();
     CATALOG.get_or_init(|| {
-        let mut catalog: ModelCatalog =
-            serde_json::from_str(include_str!("../centaeris_model_catalog/catalog.json"))
-                .expect("embedded model catalog must be valid JSON");
+        let mut catalog: ModelCatalog = serde_json::from_value(
+            strict_json::parse(include_str!("../centaeris_model_catalog/catalog.json"))
+                .expect("catalog keys must be unique"),
+        )
+        .expect("embedded model catalog must be valid JSON");
         assert_eq!(catalog.schema, MODEL_CATALOG_SCHEMA, "model catalog schema");
         for provider in &mut catalog.providers {
             provider.logo_svg = Some(

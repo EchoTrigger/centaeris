@@ -1,5 +1,5 @@
 //! Bounded synthetic loopback measurements of the actual runtime HTTP transport.
-use centaeris_core::model::{JsonHttpRequest, JsonHttpTransport};
+use centaeris_model_gateway::{JsonHttpRequest, JsonHttpTransport};
 use centaeris_model_http::ReqwestJsonHttpTransport;
 use serde_json::json;
 use std::collections::HashMap;

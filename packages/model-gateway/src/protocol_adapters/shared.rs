@@ -1,5 +1,4 @@
 use super::*;
-pub(super) use crate::runtime::contracts::ProviderTokenUsageV1;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub(super) struct OpenAiTokenDetails {
@@ -21,12 +20,12 @@ pub(super) fn parse_sse_json_frame(
     wire_api: &str,
     frame: &str,
     attempt: u32,
-) -> Result<Value, ModelClientError> {
-    serde_json::from_str(frame).map_err(|error| ModelClientError {
-        delivery: ModelDelivery::Unknown,
+) -> Result<Value, Failure> {
+    serde_json::from_str(frame).map_err(|error| Failure {
+        delivery: Delivery::Unknown,
         request_timings: None,
         retry_after: None,
-        kind: ModelClientErrorKind::InvalidResponse,
+        kind: FailureKind::InvalidResponse,
         message: format!(
             "malformed_sse_frame: wireApi={wire_api} frameBytes={} frameSha256=sha256:{:x} jsonLine={} jsonColumn={} attempt={attempt}",
             frame.len(),
@@ -41,25 +40,6 @@ pub(super) fn parse_sse_json_frame(
         truncated_tool_calls: Box::default(),
         partial_content: Box::default(),
     })
-}
-
-pub(super) fn prepared_prompt_max_output_tokens(
-    request: &ModelClientRequest,
-    session_config: &ModelSessionConfig,
-) -> Result<Option<u32>, ModelClientError> {
-    request
-        .prepared_prompt
-        .validate()
-        .map_err(invalid_openai_compatible_request)?;
-    if let Some(configured_max_output_tokens) = session_config.max_output_tokens {
-        if request.prepared_prompt.max_output_tokens > configured_max_output_tokens {
-            return Err(invalid_openai_compatible_request(format!(
-                "prepared_prompt_max_output_tokens_exceeded: prepared={} model={configured_max_output_tokens}",
-                request.prepared_prompt.max_output_tokens
-            )));
-        }
-    }
-    Ok(Some(request.prepared_prompt.max_output_tokens))
 }
 
 pub(super) fn valid_response_id(id: &str) -> bool {
@@ -141,14 +121,14 @@ pub(super) enum UsageFrame {
 /// An update may omit unchanged fields, including cache reads and writes.
 pub(super) trait WireUsage: serde::de::DeserializeOwned + Default {
     fn merge(&mut self, update: Self);
-    fn snapshot(&self) -> ProviderTokenUsageV1;
+    fn snapshot(&self) -> TokenUsage;
 
     /// Returns whether this frame itself carried complete counts.
     fn observe(
         &mut self,
         value: Option<&Value>,
         frame: UsageFrame,
-        sink: &mut (dyn FnMut(ModelClientStreamEvent) + Send),
+        sink: &mut (dyn FnMut(StreamEvent) + Send),
     ) -> bool {
         let Some(update) = value.and_then(Self::decode_counts) else {
             return false;
@@ -162,7 +142,7 @@ pub(super) trait WireUsage: serde::de::DeserializeOwned + Default {
             UsageFrame::Snapshot => *self = update,
             UsageFrame::Cumulative => self.merge(update),
         }
-        sink(ModelClientStreamEvent::Usage {
+        sink(StreamEvent::Usage {
             usage: self.snapshot(),
         });
         complete
@@ -192,7 +172,7 @@ pub(super) trait WireUsage: serde::de::DeserializeOwned + Default {
         Self::deserialize(Value::Object(fields)).ok()
     }
 
-    fn from_error_body(body: &str) -> ProviderTokenUsageV1 {
+    fn from_error_body(body: &str) -> TokenUsage {
         #[derive(Deserialize)]
         struct Envelope {
             usage: Option<ErrorCounts>,
@@ -279,10 +259,10 @@ pub(super) fn openai_usage(
     cached: Option<i64>,
     miss: Option<i64>,
     reasoning: Option<i64>,
-) -> ProviderTokenUsageV1 {
+) -> TokenUsage {
     let input_tokens = token_count(input);
     let prompt_cache_hit_tokens = token_count(cached);
-    ProviderTokenUsageV1 {
+    TokenUsage {
         input_tokens,
         output_tokens: token_count(output),
         total_tokens: token_count(total),
@@ -292,4 +272,8 @@ pub(super) fn openai_usage(
         reasoning_tokens: token_count(reasoning),
         ..Default::default()
     }
+}
+
+pub(super) fn invalid_request(message: String) -> Failure {
+    Failure::new(FailureKind::InvalidRequest, message, false)
 }

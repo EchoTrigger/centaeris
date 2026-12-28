@@ -16,11 +16,10 @@ use centaeris_core::execution::{
 use centaeris_core::extension::skills::SkillCatalogLoadConfig;
 use centaeris_core::model::prompt::PromptCompactionScopeV1;
 use centaeris_core::model::{
-    built_in_model_profile, AnthropicMessagesModelClient, AuthSpec, GenerateResult, ModelClient,
-    ModelClientError, ModelClientErrorKind, ModelClientFuture, ModelClientRequest,
-    ModelClientResponse, ModelProviderKind, ModelProviderRegistry, ModelSessionConfig,
-    ModelSessionConfigStore, ModelWireApi, OpenAiCompatibleModelClient, OpenAiResponsesModelClient,
-    ToolCallEnvelope, WireApi,
+    built_in_model_profile, AuthSpec, GenerateResult, ModelClient, ModelClientError,
+    ModelClientErrorKind, ModelClientFuture, ModelClientRequest, ModelClientResponse,
+    ModelProviderKind, ModelProviderRegistry, ModelSessionConfig, ModelSessionConfigStore,
+    ModelWireApi, ToolCallEnvelope, WireApi,
 };
 use centaeris_core::runtime::contracts::{JsonMap, RuntimeAgentRunIdentityV1};
 use centaeris_core::runtime::{
@@ -32,6 +31,7 @@ use centaeris_core::session::state::{
     ChatMessage, MessageRole, ModelMessageSemanticsV1, SessionStateSnapshot,
 };
 use centaeris_core::tool::layer::ToolLayer;
+use centaeris_model_client::GatewayModelClient;
 use centaeris_model_http::{build_model_http_client, ReqwestJsonHttpTransport};
 use centaeris_runtime_sqlite::SqliteRuntimeStore;
 use serde_json::{json, Value};
@@ -627,17 +627,14 @@ fn live_client(session_id: &str, selection: &RealModel) -> Result<Box<dyn ModelC
         &selection.config.0.provider_id,
         build_model_http_client,
     )?;
-    let registry = selection.registry.clone();
     match selection.wire {
-        WireApi::OpenAiChatCompletions => Ok(Box::new(OpenAiCompatibleModelClient::new(
-            registry, transport,
-        ))),
-        WireApi::OpenAiResponses => Ok(Box::new(OpenAiResponsesModelClient::new(
-            registry, transport,
-        ))),
-        WireApi::AnthropicMessages => Ok(Box::new(AnthropicMessagesModelClient::new(
-            registry, transport,
-        ))),
+        WireApi::AnthropicMessages | WireApi::OpenAiResponses | WireApi::OpenAiChatCompletions => {
+            Ok(Box::new(GatewayModelClient::new(
+                selection.wire.clone(),
+                selection.registry.clone(),
+                transport,
+            )))
+        }
         _ => Err("evaluation provider wire API is unsupported".into()),
     }
 }

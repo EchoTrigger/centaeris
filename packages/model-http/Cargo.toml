@@ -12,7 +12,7 @@ workspace = true
 
 [dependencies]
 bytes.workspace = true
-centaeris-core.workspace = true
+centaeris-model-gateway.workspace = true
 futures.workspace = true
 reqwest = { workspace = true, features = ["rustls-tls", "socks"] }
 serde_json.workspace = true

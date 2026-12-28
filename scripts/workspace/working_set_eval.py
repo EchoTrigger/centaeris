@@ -1,7 +1,7 @@
 """Bounded A/B execution of the shared production-runtime acceptance example.
 
-The external Cargo manifest is disposable compilation glue. The baseline source
-tree is never changed, and both binaries compile the exact same example source.
+Each revision builds its own SQLite example against its frozen workspace.
+The coordinator sends both executables the same workload.
 No model requests run unless quality --execute --real is explicitly selected.
 """
 from __future__ import annotations
@@ -14,8 +14,6 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
-import sys
-import tempfile
 from urllib.parse import urlsplit
 
 CASES = (
@@ -98,43 +96,21 @@ def validate_sample(sample):
     return errors
 
 
-def manifest(root, harness):
-    def path(value):
-        return json.dumps(str(value.resolve()).replace("\\", "/"))
-    return f'''[package]
-name = "centaeris-working-set-eval"
-version = "0.0.0"
-edition = "2021"
-[workspace]
-[[bin]]
-name = "runtime-working-set-eval"
-path = {path(harness)}
-[dependencies]
-centaeris-core = {{ path = {path(root / "packages/core")} }}
-centaeris-runtime-sqlite = {{ path = {path(root / "packages/sqlite")} }}
-centaeris-model-http = {{ path = {path(root / "packages/model-http")} }}
-serde_json = "=1.0.150"
-tokio = {{ version = "=1.52.3", features = ["macros", "rt", "time", "net"] }}
-'''
-
-
 def build(args):
-    candidate = args.candidate.resolve()
     args.output.mkdir(parents=True, exist_ok=True)
     target = args.target.resolve()
+    env = dict(os.environ, CARGO_TARGET_DIR=str(target))
+    suffix = ".exe" if os.name == "nt" else ""
     results = {}
-    for label, root in (("baseline", args.baseline), ("candidate", candidate)):
-        harness = root / "packages/sqlite/examples/runtime_working_set.rs"
-        with tempfile.TemporaryDirectory(prefix="centaeris-working-set-build-") as folder:
-            wrapper = Path(folder)
-            (wrapper / "Cargo.toml").write_text(manifest(root, harness), encoding="utf-8")
-            shutil.copyfile(root / "Cargo.lock", wrapper / "Cargo.lock")
-            env = dict(os.environ, CARGO_TARGET_DIR=str(target))
-            subprocess.run(["cargo", "build", "--offline", "--release", "--manifest-path", str(wrapper / "Cargo.toml")], env=env, check=True)
-            filename = "runtime-working-set-eval" + (".exe" if os.name == "nt" else "")
-            destination = args.output / (label + (".exe" if os.name == "nt" else ""))
-            shutil.copyfile(target / "release" / filename, destination)
-            results[label] = str(destination.resolve())
+    for label, root in (("baseline", args.baseline), ("candidate", args.candidate)):
+        subprocess.run(
+            ["cargo", "build", "--frozen", "--release", "--manifest-path",
+             "packages/sqlite/Cargo.toml", "--example", "runtime_working_set"],
+            cwd=root, env=env, check=True,
+        )
+        destination = args.output / (label + suffix)
+        shutil.copy(target / "release/examples" / ("runtime_working_set" + suffix), destination)
+        results[label] = str(destination.resolve())
     print(json.dumps({"schema": "runtime.working_set.binaries.v1", "binaries": results}))
 
 

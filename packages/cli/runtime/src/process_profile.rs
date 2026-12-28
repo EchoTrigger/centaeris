@@ -1,9 +1,7 @@
 //! Native process policy for an isolated, single-response Session.
-use centaeris_core::model::{
-    JsonHttpFuture, JsonHttpRequest, JsonHttpTransport, ModelProviderRegistry, ModelSessionConfig,
-    TransportError,
-};
+use centaeris_core::model::{ModelProviderRegistry, ModelSessionConfig};
 use centaeris_core::runtime::AgentRuntimeConfig;
+use centaeris_model_gateway::{JsonHttpFuture, JsonHttpRequest, JsonHttpTransport, TransportError};
 use std::ffi::OsStr;
 use std::future::Future;
 use std::num::NonZeroU64;

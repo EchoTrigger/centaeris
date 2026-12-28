@@ -17,7 +17,8 @@ def select_products(paths):
               "rust-toolchain.toml", ".node-version", ".python-version", ".gitignore", ".dockerignore", "biome.json"}
     rules = [
         (("packages/core/", "packages/model-catalog/", "packages/mcp/", "packages/sqlite/"), PRODUCTS),
-        (("packages/model-http/",), ("coreRust", "workspaceRust", "workspacePython", "docker")),
+        (("packages/model-client/", "packages/model-gateway/", "packages/model-http/"),
+         ("coreRust", "workspaceRust", "workspacePython", "docker")),
         (("scripts/harbor/workspace", "scripts/harbor/test_workspace", "scripts/harbor/benchmark-transport.json",
           "scripts/harbor/full-tasks.json"), ("coreRust", "localNode", "workspacePython")),
         (("system-skills/inline-visualizations/",), ("coreRust", "localNode", "docker")),

@@ -373,7 +373,7 @@ async fn join_result(parent: &str, row: &RuntimeJobRecord) {
         crate::http_transport::build_model_http_client,
     )
     .unwrap();
-    let client = OpenAiCompatibleModelClient::new(registry, transport);
+    let client = GatewayModelClient::new(WireApi::OpenAiChatCompletions, registry, transport);
     let result = runtime
         .process_turn_loop_online_with_model_client_stream_cancellable_and_tool_safe_point_async(
             centaeris_core::runtime::AgentRunRequest {

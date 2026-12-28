@@ -22,6 +22,8 @@ tempfile = "=3.27.0"
 futures.workspace = true
 centaeris-core.workspace = true
 centaeris-model-catalog.workspace = true
+centaeris-model-client.workspace = true
+centaeris-model-gateway.workspace = true
 centaeris-model-http.workspace = true
 centaeris-mcp.workspace = true
 hosted_execution = { path = "../executor" }

@@ -6,9 +6,7 @@ use crate::message_log;
 use crate::runtime_config;
 use crate::runtime_rpc_transport::{EventWriter, RuntimeServerClientHub, SessionWritePermit};
 use crate::sessions;
-use centaeris_core::model::{
-    AnthropicMessagesModelClient, OpenAiCompatibleModelClient, OpenAiResponsesModelClient, WireApi,
-};
+use centaeris_core::model::WireApi;
 use centaeris_core::runtime::contracts::current_timestamp_ms;
 use centaeris_core::runtime::subagent::{
     load_subagent_work_packet_async, run_due_subagent_jobs_with_worker_pool_async,
@@ -26,6 +24,7 @@ use centaeris_core::session::reliability::{
     RuntimeJobFailureDisposition, RuntimeJobRecord, RuntimeJobStatus,
 };
 use centaeris_core::session::store::{job::JobStoreError, AsyncJobStorePort, RuntimeStoreActor};
+use centaeris_model_client::GatewayModelClient;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -1014,33 +1013,11 @@ impl ElectronSubagentRunner {
             }) as ToolSafePointCommitPort
         };
         let outcome = match wire_api {
-            WireApi::AnthropicMessages => {
+            WireApi::AnthropicMessages
+            | WireApi::OpenAiResponses
+            | WireApi::OpenAiChatCompletions => {
                 let client = crate::model_client::LocalModelClient::new(
-                    AnthropicMessagesModelClient::new(registry, transport),
-                    &settings,
-                    None,
-                );
-                let runner =
-                    ModelClientSubagentRunner::new(&runtime, &client, &config_store, runner_config)
-                        .with_stream_sink(stream_sink)
-                        .with_tool_safe_point(tool_safe_point);
-                runner.run_async(req).await
-            }
-            WireApi::OpenAiResponses => {
-                let client = crate::model_client::LocalModelClient::new(
-                    OpenAiResponsesModelClient::new(registry, transport),
-                    &settings,
-                    None,
-                );
-                let runner =
-                    ModelClientSubagentRunner::new(&runtime, &client, &config_store, runner_config)
-                        .with_stream_sink(stream_sink)
-                        .with_tool_safe_point(tool_safe_point);
-                runner.run_async(req).await
-            }
-            WireApi::OpenAiChatCompletions => {
-                let client = crate::model_client::LocalModelClient::new(
-                    OpenAiCompatibleModelClient::new(registry, transport),
+                    GatewayModelClient::new(wire_api, registry, transport),
                     &settings,
                     None,
                 );

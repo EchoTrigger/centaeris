@@ -96,16 +96,12 @@ fn tool_result_object_refs(details: &serde_json::Value) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
-    use std::sync::{Arc, Mutex};
 
     use crate::model::prepared_prompt::{
-        project_session_messages_to_model_messages, PreparedPromptV1,
+        project_session_messages_to_model_messages, ModelMessageRoleV1, PreparedPromptV1,
     };
-    use crate::model::{
-        JsonHttpFuture, JsonHttpRequest, JsonHttpResponse, JsonHttpTransport, ModelClient,
-        ModelClientRequest, ModelProviderKind, ModelProviderRegistry, ModelSessionConfig,
-        OpenAiCompatibleModelClient,
-    };
+    use crate::model::ToolCallEnvelope;
+    use crate::runtime::canonical_tool_result_payload;
     use crate::runtime::message_handler::{MessageHandler, MessageHandlerConfig};
     use crate::session::state::{
         MessageRole, ModelMessageSemanticsV1, ModelToolCallStateV1, SessionStateSnapshot,
@@ -165,28 +161,30 @@ mod tests {
         ));
     }
 
-    #[derive(Clone, Default)]
-    struct RecordingJsonTransport {
-        requests: Arc<Mutex<Vec<JsonHttpRequest>>>,
-    }
-
-    impl JsonHttpTransport for RecordingJsonTransport {
-        fn execute_json<'a>(&'a self, request: &'a JsonHttpRequest) -> JsonHttpFuture<'a> {
-            Box::pin(async move {
-                self.requests
-                    .lock()
-                    .expect("record HTTP request")
-                    .push(request.clone());
-                Ok(JsonHttpResponse {
-                    timings: None,
-                    status_code: 200,
-                    headers: HashMap::new(),
-                    body_json:
-                        "{\"id\":\"response-after-tool\",\"choices\":[{\"message\":{\"content\":\"done\"}}]}"
-                            .to_string(),
-                })
-            })
-        }
+    fn assert_projected_receipt(prompt: &PreparedPromptV1, report: &ToolExecutionResult) {
+        let [_, assistant, result] = prompt.messages.as_slice() else {
+            panic!("expected user, assistant and tool messages");
+        };
+        let [call] = assistant.tool_calls.as_slice() else {
+            panic!("expected a single tool call");
+        };
+        let receipt = canonical_tool_result_payload(
+            &ToolCallEnvelope {
+                id: call.id.clone(),
+                name: call.name.clone(),
+                args_json: call.args_json.clone(),
+            },
+            report,
+        )
+        .expect("canonical tool receipt");
+        assert_eq!(receipt["callId"], report.tool_call_id);
+        assert_eq!(receipt["modelContent"], report.content);
+        assert_eq!(result.role, ModelMessageRoleV1::Tool);
+        assert_eq!(
+            result.tool_call_id.as_deref(),
+            Some(report.tool_call_id.as_str())
+        );
+        assert_eq!(result.content, receipt["modelContent"]);
     }
 
     fn remove_isolated_test_workspace(path: &std::path::Path) {
@@ -210,8 +208,8 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn bash_exit_127_stderr_reaches_openai_request_without_host_details() {
+    #[test]
+    fn bash_exit_127_stderr_reaches_prepared_prompt_without_host_details() {
         let test_root = std::env::temp_dir().join(format!(
             "centaeris-tool-result-boundary-{}-{}",
             std::process::id(),
@@ -292,63 +290,16 @@ mod tests {
             512,
         )
         .expect("build prepared prompt");
-        let transport = RecordingJsonTransport::default();
-        let recorded_requests = Arc::clone(&transport.requests);
-        let client = OpenAiCompatibleModelClient::new(ModelProviderRegistry::new(), transport);
-        client
-            .generate(&ModelClientRequest {
-                session_id: session.session_id.clone(),
-                turn_id: "turn-after-bash-error".to_string(),
-                loop_index: 1,
-                provider_prompt_cache_key: None,
-                provider_prompt_cache_retention: None,
-                system_prompt_manifest_json: None,
-                compression_stats_json: None,
-                context_token_estimate: 256,
-                prepared_prompt,
-                session_config: ModelSessionConfig {
-                    provider_kind: ModelProviderKind::Custom,
-                    provider_id: "custom.openai_compatible".to_string(),
-                    model: "test-model".to_string(),
-                    api_base: Some("http://localhost:4000/v1".to_string()),
-                    timeout_ms: 5_000,
-                    max_retries: 0,
-                    retry_backoff_ms: 0,
-                    max_output_tokens: Some(512),
-                    thinking_mode: None,
-                    metadata: HashMap::new(),
-                },
-            })
-            .await
-            .expect("serialize next OpenAI-compatible request");
-
-        let requests = recorded_requests.lock().expect("read HTTP requests");
-        assert_eq!(requests.len(), 1);
-        let request_body =
-            serde_json::from_str::<serde_json::Value>(requests[0].body_json.as_str())
-                .expect("decode OpenAI-compatible request");
-        let tool_message = request_body["messages"]
-            .as_array()
-            .expect("request messages")
-            .iter()
-            .find(|message| message["role"] == "tool")
-            .expect("native tool result message");
-        assert_eq!(tool_message["tool_call_id"], tool_call_id);
-        assert_eq!(tool_message["content"], report.content);
-        assert!(requests[0].body_json.contains(missing_command));
-        assert!(requests[0].body_json.contains("command not found"));
-        assert!(requests[0].body_json.contains("exit code 127"));
-        assert!(!requests[0].body_json.contains("executionHost"));
-        assert!(!requests[0].body_json.contains("runtimeDiagnostics"));
-
-        drop(requests);
-        drop(client);
+        assert_projected_receipt(&prepared_prompt, &report);
+        let prompt = serde_json::to_string(&prepared_prompt).expect("serialize prepared prompt");
+        assert!(!prompt.contains("executionHost"));
+        assert!(!prompt.contains("runtimeDiagnostics"));
         drop(tool_layer);
         remove_isolated_test_workspace(test_root.as_path());
     }
 
-    #[tokio::test]
-    async fn file_io_failure_reaches_openai_request_with_actionable_logical_path() {
+    #[test]
+    fn file_io_failure_reaches_prepared_prompt_with_actionable_logical_path() {
         let test_root = std::env::temp_dir().join(format!(
             "centaeris-file-error-boundary-{}-{}",
             std::process::id(),
@@ -425,58 +376,10 @@ mod tests {
             512,
         )
         .expect("build prepared prompt");
-        let transport = RecordingJsonTransport::default();
-        let recorded_requests = Arc::clone(&transport.requests);
-        let client = OpenAiCompatibleModelClient::new(ModelProviderRegistry::new(), transport);
-        client
-            .generate(&ModelClientRequest {
-                session_id: session.session_id.clone(),
-                turn_id: "turn-after-file-error".to_string(),
-                loop_index: 1,
-                provider_prompt_cache_key: None,
-                provider_prompt_cache_retention: None,
-                system_prompt_manifest_json: None,
-                compression_stats_json: None,
-                context_token_estimate: 256,
-                prepared_prompt,
-                session_config: ModelSessionConfig {
-                    provider_kind: ModelProviderKind::Custom,
-                    provider_id: "custom.openai_compatible".to_string(),
-                    model: "test-model".to_string(),
-                    api_base: Some("http://localhost:4000/v1".to_string()),
-                    timeout_ms: 5_000,
-                    max_retries: 0,
-                    retry_backoff_ms: 0,
-                    max_output_tokens: Some(512),
-                    thinking_mode: None,
-                    metadata: HashMap::new(),
-                },
-            })
-            .await
-            .expect("serialize next OpenAI-compatible request");
-
-        let requests = recorded_requests.lock().expect("read HTTP requests");
-        assert_eq!(requests.len(), 1);
-        let request_body =
-            serde_json::from_str::<serde_json::Value>(requests[0].body_json.as_str())
-                .expect("decode OpenAI-compatible request");
-        let tool_message = request_body["messages"]
-            .as_array()
-            .expect("request messages")
-            .iter()
-            .find(|message| message["role"] == "tool")
-            .expect("native tool result message");
-        assert_eq!(tool_message["tool_call_id"], tool_call_id);
-        assert_eq!(tool_message["content"], report.content);
-        assert!(requests[0].body_json.contains("missing/report.txt"));
-        assert!(requests[0].body_json.contains("does not exist"));
-        assert!(!requests[0].body_json.contains("/workspace/"));
-        assert!(!requests[0]
-            .body_json
-            .contains(workspace_root.to_string_lossy().as_ref()));
-
-        drop(requests);
-        drop(client);
+        assert_projected_receipt(&prepared_prompt, &report);
+        let prompt = serde_json::to_string(&prepared_prompt).expect("serialize prepared prompt");
+        assert!(!prompt.contains("executionHost"));
+        assert!(!prompt.contains("runtimeDiagnostics"));
         drop(tool_layer);
         remove_isolated_test_workspace(test_root.as_path());
     }

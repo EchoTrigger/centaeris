@@ -1,0 +1,23 @@
+[package]
+name = "centaeris-model-gateway"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Single-attempt Rust model protocols and transport boundary"
+
+[lints]
+workspace = true
+
+[dependencies]
+centaeris-model-catalog.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+url.workspace = true
+thiserror = "=2.0.18"
+tokio = { workspace = true, features = ["macros", "sync", "time"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt", "test-util"] }

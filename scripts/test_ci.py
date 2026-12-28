@@ -39,6 +39,7 @@ class PortableGateTests(unittest.TestCase):
             ci.run_gate("Rust", lambda args, **kw: calls.append(args) or "", platform=platform)
             self.assertIn([ci.sys.executable, "-B", "scripts/check_core_dependencies.py"], calls)
             self.assertIn([ci.sys.executable, "-B", "scripts/test_core_dependencies.py"], calls)
+            self.assertIn(["cargo", "check", "--locked", "-p", "centaeris-model-gateway", "--lib"], calls)
             self.assertIn(["cargo", "test", "--locked", "-p", "centaeris-core", "query_loop"], calls)
             self.assertIn([ci.sys.executable, "-B", "-m", "unittest", "discover", "-s",
                            "scripts/harbor", "-p", "test_runner.py"], calls)

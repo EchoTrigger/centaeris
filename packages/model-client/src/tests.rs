@@ -1,22 +1,33 @@
-use super::openai_responses::build_openai_responses_reasoning;
 mod reasoning;
 mod terminal;
 mod usage;
-use super::{
-    built_in_model_profile, built_in_model_profiles, built_in_model_providers,
-    is_bounded_canonical_tool_name, AnthropicMessagesModelClient, AuthSpec, JsonHttpFuture,
-    JsonHttpRequest, JsonHttpResponse, JsonHttpTransport, ModelClient, ModelProviderInfo,
-    ModelProviderKind, ModelProviderRegistry, ModelSessionConfig, OpenAiCompatibleModelClient,
-    OpenAiResponsesModelClient, WireApi,
-};
+
 use std::collections::{HashMap, VecDeque};
 use std::ops::ControlFlow;
 use std::sync::Mutex;
 
-use crate::model::prepared_prompt::{
+use centaeris_core::model::prepared_prompt::{
     project_session_messages_to_model_messages, ModelInputImageV1, ModelMessageRoleV1,
     ModelMessageV1, ModelToolCallV1, PreparedPromptV1,
 };
+use centaeris_core::model::{
+    built_in_model_profile, built_in_model_profiles, built_in_model_providers, AuthSpec,
+    ModelClient, ModelClientError, ModelClientErrorKind, ModelClientRequest, ModelClientResponse,
+    ModelClientStreamEvent, ModelDelivery, ModelProviderInfo, ModelProviderKind,
+    ModelProviderRegistry, ModelSessionConfig, WireApi, DEFAULT_MODEL_MAX_RETRIES,
+};
+use centaeris_core::runtime::contracts::RuntimeProcessState;
+use centaeris_core::session::state::{
+    ChatMessage, MessageRole, ModelMessageSemanticsV1, ModelToolCallStateV1, SessionStateSnapshot,
+};
+use centaeris_core::tool::{ModelToolChoice, ModelToolDefinition};
+use centaeris_model_gateway::{
+    JsonHttpFuture, JsonHttpRequest, JsonHttpResponse, JsonHttpTransport, TransportError,
+    MODEL_PROVIDER_WAITING_STREAM_EVENT_TYPE,
+};
+use serde_json::{json, Value};
+
+use crate::GatewayModelClient;
 
 #[test]
 fn provider_adapters_preserve_inline_image_order() {
@@ -32,9 +43,9 @@ fn provider_adapters_preserve_inline_image_order() {
         }])
         .expect("inline image prompt");
 
-    let openai = super::build_openai_compatible_messages(&request).expect("openai messages");
+    let openai = request_body(&request, false).expect("openai messages");
     assert_eq!(
-        openai[1].content,
+        openai["messages"][1]["content"],
         json!([
             {"type": "text", "text": "before "},
             {"type": "image_url", "image_url": {"url": "data:image/png;base64,aW1hZ2U="}},
@@ -42,9 +53,11 @@ fn provider_adapters_preserve_inline_image_order() {
         ])
     );
 
-    let responses = super::build_openai_responses_input(&request).expect("responses input");
+    let mut responses_request = build_model_request("openai.default");
+    responses_request.prepared_prompt = request.prepared_prompt.clone();
+    let responses = request_body(&responses_request, false).expect("responses input");
     assert_eq!(
-        serde_json::to_value(&responses).expect("responses json")[0]["content"],
+        responses["input"][0]["content"],
         json!([
             {"type": "input_text", "text": "before "},
             {"type": "input_image", "image_url": "data:image/png;base64,aW1hZ2U="},
@@ -52,10 +65,11 @@ fn provider_adapters_preserve_inline_image_order() {
         ])
     );
 
-    let (_, anthropic) =
-        super::anthropic_messages::build_anthropic_messages(&request).expect("anthropic input");
+    let mut anthropic_request = build_model_request("anthropic.default");
+    anthropic_request.prepared_prompt = request.prepared_prompt;
+    let anthropic = request_body(&anthropic_request, false).expect("anthropic input");
     assert_eq!(
-        serde_json::to_value(&anthropic).expect("anthropic json")[0]["content"],
+        anthropic["messages"][0]["content"],
         json!([
             {"type": "text", "text": "before "},
             {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "aW1hZ2U="}},
@@ -63,23 +77,39 @@ fn provider_adapters_preserve_inline_image_order() {
         ])
     );
 }
-use crate::model::{
-    ModelClientError, ModelClientErrorKind, ModelClientRequest, ModelClientStreamEvent,
-    ModelDelivery, DEFAULT_MODEL_MAX_RETRIES, MODEL_PROVIDER_WAITING_STREAM_EVENT_TYPE,
-};
-use crate::runtime::contracts::RuntimeProcessState;
-use crate::session::state::{
-    ChatMessage, MessageRole, ModelMessageSemanticsV1, ModelToolCallStateV1, SessionStateSnapshot,
-};
-use crate::tool::{ModelToolChoice, ModelToolDefinition};
-use serde_json::{json, Value};
 
-#[test]
-fn preparing_tool_name_requires_bounded_lower_snake_case() {
-    assert!(is_bounded_canonical_tool_name("web_search"));
-    assert!(!is_bounded_canonical_tool_name(" read "));
-    assert!(!is_bounded_canonical_tool_name("write__file"));
-    assert!(!is_bounded_canonical_tool_name(&"a".repeat(129)));
+#[tokio::test]
+async fn preparing_tool_name_requires_bounded_lower_snake_case() {
+    for name in ["web_search", " read ", "write__file", &"a".repeat(129)] {
+        let frames = [
+            json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call","function":{"name":name,"arguments":"{}"}}]}}]}),
+            json!({"choices":[{"finish_reason":"tool_calls","delta":{}}]}),
+        ];
+        let (result, events) = attempt(
+            &WireApi::OpenAiChatCompletions,
+            200,
+            &Value::Null,
+            Some(&frames),
+        )
+        .await;
+        let preparing: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                ModelClientStreamEvent::ToolCallPreparing { name } => Some(name.as_str()),
+                _ => None,
+            })
+            .collect();
+        if name == "web_search" {
+            assert_eq!(preparing, [name]);
+            assert_eq!(result.unwrap().generate_result.tool_calls[0].name, name);
+        } else {
+            assert!(preparing.is_empty(), "{name}");
+            assert_eq!(
+                result.unwrap_err().provider_code.as_deref(),
+                Some("invalid_tool_call_identity")
+            );
+        }
+    }
 }
 
 #[tokio::test]
@@ -244,12 +274,12 @@ async fn resolve_session_config_uses_provider_defaults_when_session_is_zeroed() 
 #[derive(Debug)]
 struct MockJsonHttpTransport {
     requests: Mutex<Vec<JsonHttpRequest>>,
-    next_responses: Mutex<VecDeque<Result<JsonHttpResponse, crate::model::TransportError>>>,
+    next_responses: Mutex<VecDeque<Result<JsonHttpResponse, TransportError>>>,
     sse_chunks: Mutex<VecDeque<Vec<String>>>,
 }
 
 impl MockJsonHttpTransport {
-    fn with_response(response: Result<JsonHttpResponse, crate::model::TransportError>) -> Self {
+    fn with_response(response: Result<JsonHttpResponse, TransportError>) -> Self {
         Self {
             requests: Mutex::new(vec![]),
             next_responses: Mutex::new(VecDeque::from([response])),
@@ -257,9 +287,7 @@ impl MockJsonHttpTransport {
         }
     }
 
-    fn with_responses(
-        responses: Vec<Result<JsonHttpResponse, crate::model::TransportError>>,
-    ) -> Self {
+    fn with_responses(responses: Vec<Result<JsonHttpResponse, TransportError>>) -> Self {
         Self {
             requests: Mutex::new(vec![]),
             next_responses: Mutex::new(VecDeque::from(responses)),
@@ -267,10 +295,7 @@ impl MockJsonHttpTransport {
         }
     }
 
-    fn with_sse(
-        response: Result<JsonHttpResponse, crate::model::TransportError>,
-        chunks: Vec<&str>,
-    ) -> Self {
+    fn with_sse(response: Result<JsonHttpResponse, TransportError>, chunks: Vec<&str>) -> Self {
         Self {
             requests: Mutex::new(vec![]),
             next_responses: Mutex::new(VecDeque::from([response])),
@@ -282,7 +307,7 @@ impl MockJsonHttpTransport {
     }
 
     fn with_sse_response_chunks(
-        responses: Vec<Result<JsonHttpResponse, crate::model::TransportError>>,
+        responses: Vec<Result<JsonHttpResponse, TransportError>>,
         chunks_by_response: Vec<Vec<String>>,
     ) -> Self {
         Self {
@@ -426,34 +451,81 @@ fn build_model_request(provider_id: &str) -> ModelClientRequest {
     }
 }
 
-fn client_for_protocol<'a>(
+fn client_for_protocol<T: JsonHttpTransport>(
     api: &WireApi,
-    transport: impl JsonHttpTransport + 'a,
-) -> (Box<dyn ModelClient + 'a>, ModelClientRequest) {
+    transport: T,
+) -> (GatewayModelClient<T>, ModelClientRequest) {
     let request = match api {
         WireApi::OpenAiChatCompletions => build_model_request("custom.openai_compatible"),
         WireApi::OpenAiResponses => build_model_request("openai.default"),
         WireApi::AnthropicMessages => build_anthropic_request(),
         _ => unreachable!(),
     };
+    let client = test_client(&request, transport);
+    (client, request)
+}
+
+fn test_client<T: JsonHttpTransport>(
+    request: &ModelClientRequest,
+    transport: T,
+) -> GatewayModelClient<T> {
     let mut registry = anthropic_test_registry();
     let mut provider = registry
         .get(&request.session_config.provider_id)
         .unwrap()
         .clone();
     provider.auth = AuthSpec::None;
+    let api = provider.wire_api.clone();
     registry.insert_user_defined(provider);
-    let client: Box<dyn ModelClient + 'a> = match api {
-        WireApi::OpenAiChatCompletions => {
-            Box::new(OpenAiCompatibleModelClient::new(registry, transport))
-        }
-        WireApi::OpenAiResponses => Box::new(OpenAiResponsesModelClient::new(registry, transport)),
-        WireApi::AnthropicMessages => {
-            Box::new(AnthropicMessagesModelClient::new(registry, transport))
-        }
-        _ => unreachable!(),
+    GatewayModelClient::new(api, registry, transport)
+}
+
+fn request_body(request: &ModelClientRequest, stream: bool) -> Result<Value, ModelClientError> {
+    let client = test_client(request, MockJsonHttpTransport::with_responses(Vec::new()));
+    let http = client.build_http_request(request, stream)?;
+    Ok(serde_json::from_str(http.body_json.as_str()).expect("serialized model request"))
+}
+
+async fn attempt(
+    api: &WireApi,
+    status: u16,
+    body: &Value,
+    frames: Option<&[Value]>,
+) -> (
+    Result<ModelClientResponse, ModelClientError>,
+    Vec<ModelClientStreamEvent>,
+) {
+    let transport = MockJsonHttpTransport::with_sse_response_chunks(
+        vec![Ok(JsonHttpResponse {
+            timings: None,
+            status_code: status,
+            headers: HashMap::new(),
+            body_json: body.to_string(),
+        })],
+        vec![frames
+            .unwrap_or_default()
+            .iter()
+            .map(Value::to_string)
+            .collect()],
+    );
+    let (client, request) = client_for_protocol(api, &transport);
+    let mut events = Vec::new();
+    let result = if frames.is_some() {
+        client
+            .generate_stream(&request, &mut |event| events.push(event))
+            .await
+    } else {
+        client.generate(&request).await
     };
-    (client, request)
+    assert_eq!(transport.take_requests().len(), 1);
+    if let Err(error) = &result {
+        assert_eq!(error.provider_attempts, 1);
+        assert!(!events.iter().any(|event| matches!(
+            event,
+            ModelClientStreamEvent::ToolCallReady { .. } | ModelClientStreamEvent::Done { .. }
+        )));
+    }
+    (result, events)
 }
 
 fn assert_single_unknown_attempt(
@@ -648,18 +720,21 @@ async fn provider_clients_preserve_unknown_or_overflowed_token_usage() {
                 body_json: body.to_string(),
             }))
         };
-        let chat = OpenAiCompatibleModelClient::new(
+        let chat = GatewayModelClient::new(
+            WireApi::OpenAiChatCompletions,
             ModelProviderRegistry::new(),
             response(json!({
                 "choices": [{"message": {"content": "ok"}}],
                 "usage": usage
             })),
         );
-        let responses = OpenAiResponsesModelClient::new(
+        let responses = GatewayModelClient::new(
+            WireApi::OpenAiResponses,
             ModelProviderRegistry::new(),
             response(json!({"id":"r","status":"completed","output_text": "ok", "usage": usage})),
         );
-        let anthropic = AnthropicMessagesModelClient::new(
+        let anthropic = GatewayModelClient::new(
+            WireApi::AnthropicMessages,
             anthropic_test_registry(),
             response(json!({
                 "content": [{"type": "text", "text": "ok"}],
@@ -725,7 +800,11 @@ async fn anthropic_messages_projects_request_and_parses_tool_result() {
         })
         .to_string(),
     }));
-    let client = AnthropicMessagesModelClient::new(anthropic_test_registry(), &transport);
+    let client = GatewayModelClient::new(
+        WireApi::AnthropicMessages,
+        anthropic_test_registry(),
+        &transport,
+    );
 
     let response = client
         .generate(&build_anthropic_request())
@@ -777,10 +856,14 @@ async fn anthropic_messages_projects_request_and_parses_tool_result() {
 
 #[tokio::test]
 async fn anthropic_messages_rejects_unknown_effort_before_transport() {
-    let transport = MockJsonHttpTransport::with_response(Err(
-        crate::model::TransportError::Network("must not send".to_string()),
-    ));
-    let client = AnthropicMessagesModelClient::new(anthropic_test_registry(), &transport);
+    let transport = MockJsonHttpTransport::with_response(Err(TransportError::Network(
+        "must not send".to_string(),
+    )));
+    let client = GatewayModelClient::new(
+        WireApi::AnthropicMessages,
+        anthropic_test_registry(),
+        &transport,
+    );
     let mut request = build_anthropic_request();
     request.session_config.thinking_mode = Some("banana".to_string());
 
@@ -811,7 +894,11 @@ async fn anthropic_output_limit_preserves_only_tool_identity_and_argument_diagno
         })
         .to_string(),
     }));
-    let client = AnthropicMessagesModelClient::new(anthropic_test_registry(), &transport);
+    let client = GatewayModelClient::new(
+        WireApi::AnthropicMessages,
+        anthropic_test_registry(),
+        &transport,
+    );
 
     let error = client
         .generate(&build_anthropic_request())
@@ -882,7 +969,11 @@ async fn anthropic_terminal_classification_preserves_metered_usage_in_both_modes
             } else {
                 MockJsonHttpTransport::with_response(Ok(response))
             };
-            let client = AnthropicMessagesModelClient::new(anthropic_test_registry(), &transport);
+            let client = GatewayModelClient::new(
+                WireApi::AnthropicMessages,
+                anthropic_test_registry(),
+                &transport,
+            );
             let mut events = Vec::new();
             let request = build_anthropic_request();
             let result = if streaming {
@@ -925,7 +1016,11 @@ async fn chat_non_object_delta_is_malformed_even_when_stop_claims_completion() {
             }),
             vec![frame.as_str()],
         );
-        let client = OpenAiCompatibleModelClient::new(ModelProviderRegistry::new(), transport);
+        let client = GatewayModelClient::new(
+            WireApi::OpenAiChatCompletions,
+            ModelProviderRegistry::new(),
+            transport,
+        );
         let error = client
             .generate_stream(
                 &build_model_request("custom.openai_compatible"),
@@ -970,7 +1065,7 @@ async fn responses_failed_event_preserves_error_kind_without_allowing_replay() {
             }),
             vec![frame.as_str()],
         );
-        let client = OpenAiResponsesModelClient::new(registry.clone(), transport);
+        let client = GatewayModelClient::new(WireApi::OpenAiResponses, registry.clone(), transport);
         let mut request = build_model_request("openai.default");
         request.session_config.max_retries = 0;
         let error = client
@@ -1007,7 +1102,11 @@ async fn anthropic_non_stream_output_limit_preserves_complete_tool_identity() {
         })
         .to_string(),
     }));
-    let client = AnthropicMessagesModelClient::new(anthropic_test_registry(), &transport);
+    let client = GatewayModelClient::new(
+        WireApi::AnthropicMessages,
+        anthropic_test_registry(),
+        &transport,
+    );
 
     let error = client
         .generate(&build_anthropic_request())
@@ -1032,7 +1131,7 @@ async fn anthropic_stream_cap_before_message_stop_settles_usage_and_partial_outp
             headers: HashMap::new(),
             body_json: String::new(),
         }),
-        Err(crate::model::TransportError::StreamInterrupted(
+        Err(TransportError::StreamInterrupted(
             "disconnected before message_stop".into(),
         )),
     ] {
@@ -1043,7 +1142,11 @@ async fn anthropic_stream_cap_before_message_stop_settles_usage_and_partial_outp
             r#"{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{"}}"#.into(),
             r#"{"type":"message_delta","delta":{"stop_reason":"max_tokens"},"usage":{"output_tokens":9}}"#.into(),
         ]]);
-        let client = AnthropicMessagesModelClient::new(anthropic_test_registry(), &transport);
+        let client = GatewayModelClient::new(
+            WireApi::AnthropicMessages,
+            anthropic_test_registry(),
+            &transport,
+        );
         let mut request = build_anthropic_request();
         request.session_config.max_retries = 2;
         let mut events = Vec::new();
@@ -1106,7 +1209,11 @@ async fn anthropic_malformed_text_and_arguments_keep_known_usage() {
             } else {
                 MockJsonHttpTransport::with_response(Ok(response))
             };
-            let client = AnthropicMessagesModelClient::new(anthropic_test_registry(), &transport);
+            let client = GatewayModelClient::new(
+                WireApi::AnthropicMessages,
+                anthropic_test_registry(),
+                &transport,
+            );
             let mut events = Vec::new();
             let request = build_anthropic_request();
             let result = if streaming {
@@ -1147,7 +1254,11 @@ async fn anthropic_stream_output_limit_preserves_complete_tool_identity_without_
             r#"{"type":"message_stop"}"#,
         ],
     );
-    let client = AnthropicMessagesModelClient::new(anthropic_test_registry(), &transport);
+    let client = GatewayModelClient::new(
+        WireApi::AnthropicMessages,
+        anthropic_test_registry(),
+        &transport,
+    );
     let mut events = Vec::new();
 
     let error = client
@@ -1180,7 +1291,11 @@ async fn anthropic_stream_output_limit_does_not_synthesize_tool_identity() {
             r#"{"type":"message_stop"}"#,
         ],
     );
-    let client = AnthropicMessagesModelClient::new(anthropic_test_registry(), &transport);
+    let client = GatewayModelClient::new(
+        WireApi::AnthropicMessages,
+        anthropic_test_registry(),
+        &transport,
+    );
     let mut events = Vec::new();
 
     let error = client
@@ -1215,7 +1330,11 @@ async fn anthropic_messages_stream_accumulates_tool_json_before_completion() {
             r#"{"type":"message_stop"}"#,
         ],
     );
-    let client = AnthropicMessagesModelClient::new(anthropic_test_registry(), &transport);
+    let client = GatewayModelClient::new(
+        WireApi::AnthropicMessages,
+        anthropic_test_registry(),
+        &transport,
+    );
     let mut events = Vec::new();
 
     let response = client
@@ -1316,7 +1435,11 @@ async fn minimax_stream_replays_complete_thinking_and_tool_blocks() {
             r#"{"type":"message_stop"}"#,
         ],
     );
-    let client = AnthropicMessagesModelClient::new(ModelProviderRegistry::new(), &transport);
+    let client = GatewayModelClient::new(
+        WireApi::AnthropicMessages,
+        ModelProviderRegistry::new(),
+        &transport,
+    );
     let mut request = build_model_request("minimax.default");
     request.session_config.model = "MiniMax-M2.7".to_string();
     let result = client
@@ -1360,12 +1483,8 @@ async fn minimax_stream_replays_complete_thinking_and_tool_blocks() {
             metadata: tool_result_semantics_metadata("call-read", "read", "ok"),
         },
     ]);
-    let (_, messages) =
-        super::anthropic_messages::build_anthropic_messages(&request).expect("replay");
-    assert_eq!(
-        serde_json::to_value(&messages).unwrap()[1]["content"],
-        saved_blocks
-    );
+    let replay = request_body(&request, false).expect("replay");
+    assert_eq!(replay["messages"][1]["content"], saved_blocks);
 }
 
 fn test_hash_json(value: &Value) -> String {
@@ -1377,20 +1496,14 @@ fn test_hash_json(value: &Value) -> String {
     format!("{hash:016x}")
 }
 
-fn common_openai_message_prefix_len(
-    left: &[super::OpenAiCompatibleChatMessage],
-    right: &[super::OpenAiCompatibleChatMessage],
-) -> usize {
+fn common_openai_message_prefix_len(left: &[Value], right: &[Value]) -> usize {
     left.iter()
         .zip(right.iter())
         .take_while(|(left, right)| left == right)
         .count()
 }
 
-fn hash_openai_message_prefix(
-    messages: &[super::OpenAiCompatibleChatMessage],
-    prefix_len: usize,
-) -> String {
+fn hash_openai_message_prefix(messages: &[Value], prefix_len: usize) -> String {
     test_hash_json(
         &serde_json::to_value(messages.iter().take(prefix_len).collect::<Vec<_>>())
             .expect("serialize message prefix"),
@@ -1442,12 +1555,12 @@ fn tool_result_semantics_metadata(
     metadata
 }
 
-fn openai_provider_params_hash(request: &ModelClientRequest, stream: bool) -> String {
+fn openai_provider_params_hash(request: &ModelClientRequest, body: &Value) -> String {
     test_hash_json(&serde_json::json!({
-        "model": request.session_config.model,
-        "stream": stream,
-        "maxTokens": request.session_config.max_output_tokens,
-        "toolChoice": super::build_openai_chat_tool_choice(request),
+        "model": body["model"],
+        "stream": body["stream"],
+        "maxTokens": body["max_tokens"],
+        "toolChoice": body["tool_choice"],
         "providerKind": request.session_config.provider_kind,
         "providerId": request.session_config.provider_id,
         "thinkingMode": request.session_config.thinking_mode,
@@ -1464,7 +1577,11 @@ async fn openai_responses_prompt_cache_key_is_model_scoped_and_serialized() {
             "{\"id\":\"resp_cache_key\",\"status\":\"completed\",\"output_text\":\"done\",\"usage\":{\"input_tokens\":12,\"output_tokens\":1,\"total_tokens\":13}}"
                 .to_string(),
     }));
-    let client = OpenAiResponsesModelClient::new(ModelProviderRegistry::new(), transport);
+    let client = GatewayModelClient::new(
+        WireApi::OpenAiResponses,
+        ModelProviderRegistry::new(),
+        transport,
+    );
     std::env::set_var("OPENAI_API_KEY", "test-openai-key");
 
     let mut request = build_model_request("openai.default");
@@ -1497,7 +1614,8 @@ async fn openai_responses_prompt_cache_key_is_model_scoped_and_serialized() {
 #[tokio::test]
 async fn xai_responses_keeps_cache_routing_without_openai_retention_extension() {
     std::env::set_var("XAI_API_KEY", "test-xai-key");
-    let client = OpenAiResponsesModelClient::new(
+    let client = GatewayModelClient::new(
+        WireApi::OpenAiResponses,
         ModelProviderRegistry::new(),
         MockJsonHttpTransport::with_response(Ok(JsonHttpResponse {
             timings: None,
@@ -1528,7 +1646,11 @@ async fn openai_compatible_chat_completions_does_not_send_responses_prompt_cache
         headers: HashMap::new(),
         body_json: "{\"id\":\"chat_cache_key\",\"choices\":[{\"message\":{\"content\":\"ok\"}}],\"usage\":{\"prompt_tokens\":8,\"total_tokens\":9}}".to_string(),
     }));
-    let client = OpenAiCompatibleModelClient::new(ModelProviderRegistry::new(), transport);
+    let client = GatewayModelClient::new(
+        WireApi::OpenAiChatCompletions,
+        ModelProviderRegistry::new(),
+        transport,
+    );
     let mut request = build_model_request("custom.openai_compatible");
     request.provider_prompt_cache_key =
         Some("centaeris-provider-pcache-seed-v1:testseed".to_string());
@@ -1567,17 +1689,17 @@ fn openai_compatible_chat_messages_merge_leading_system_messages() {
         },
     ]);
 
-    let messages =
-        super::build_openai_compatible_messages(&request).expect("build merged messages");
+    let body = request_body(&request, false).expect("build merged messages");
+    let messages = body["messages"].as_array().unwrap();
 
     assert_eq!(messages.len(), 2);
-    assert_eq!(messages[0].role, "system");
+    assert_eq!(messages[0]["role"], "system");
     assert_eq!(
-        messages[0].content,
+        messages[0]["content"],
         "# Harness\n\n# Summary\n\nContinue from the compacted context."
     );
-    assert_eq!(messages[1].role, "user");
-    assert_eq!(messages[1].content, "Continue.");
+    assert_eq!(messages[1]["role"], "user");
+    assert_eq!(messages[1]["content"], "Continue.");
 }
 
 #[test]
@@ -1600,8 +1722,8 @@ fn openai_compatible_chat_messages_reject_system_after_conversation() {
         },
     ]);
 
-    let error = super::build_openai_compatible_messages(&request)
-        .expect_err("system content after conversation must fail");
+    let error =
+        request_body(&request, false).expect_err("system content after conversation must fail");
 
     assert_eq!(error.kind, ModelClientErrorKind::InvalidRequest);
     assert!(error
@@ -1660,12 +1782,13 @@ fn provider_adapters_accept_anchored_lifecycle_user_context_before_tool_continua
         },
     ]);
 
-    let openai = super::build_openai_compatible_messages(&request)
-        .expect("OpenAI-compatible continuation projection");
+    let openai = request_body(&request, false).expect("OpenAI-compatible continuation projection");
     assert_eq!(
-        openai
+        openai["messages"]
+            .as_array()
+            .unwrap()
             .iter()
-            .map(|message| message.role.as_str())
+            .map(|message| message["role"].as_str().unwrap())
             .collect::<Vec<_>>(),
         vec![
             "system",
@@ -1677,8 +1800,9 @@ fn provider_adapters_accept_anchored_lifecycle_user_context_before_tool_continua
             "tool"
         ]
     );
-    super::anthropic_messages::build_anthropic_messages(&request)
-        .expect("Anthropic continuation projection");
+    let mut anthropic_request = build_anthropic_request();
+    anthropic_request.prepared_prompt = request.prepared_prompt;
+    request_body(&anthropic_request, false).expect("Anthropic continuation projection");
 }
 
 #[tokio::test]
@@ -1698,8 +1822,8 @@ async fn deepseek_chat_messages_reuse_previous_turn_prefix() {
         metadata: HashMap::new(),
     }]);
 
-    let round1_messages =
-        super::build_openai_compatible_messages(&round1_request).expect("round1 messages");
+    let round1_body = request_body(&round1_request, false).expect("round1 messages");
+    let round1_messages = round1_body["messages"].as_array().unwrap();
 
     let mut round2_request = build_model_request("custom.openai_compatible");
     round2_request.prepared_prompt.system_prompt = Some(stable_system_prompt.to_string());
@@ -1727,8 +1851,8 @@ async fn deepseek_chat_messages_reuse_previous_turn_prefix() {
         },
     ]);
 
-    let round2_messages =
-        super::build_openai_compatible_messages(&round2_request).expect("round2 messages");
+    let round2_body = request_body(&round2_request, false).expect("round2 messages");
+    let round2_messages = round2_body["messages"].as_array().unwrap();
 
     assert_eq!(
         &round2_messages[..round1_messages.len()],
@@ -1740,21 +1864,22 @@ async fn deepseek_chat_messages_reuse_previous_turn_prefix() {
         serde_json::to_vec(round1_messages.as_slice()).expect("serialize round1 prefix"),
         "unchanged DeepSeek message prefixes must remain byte-identical"
     );
-    assert_eq!(round1_messages[0].role, "system");
-    assert_eq!(round1_messages[0].content, stable_system_prompt);
-    assert_eq!(round1_messages[1].role, "user");
-    assert_eq!(round1_messages[1].content, first_user);
-    assert_eq!(round2_messages[2].role, "assistant");
-    assert_eq!(round2_messages[2].content, first_assistant);
-    assert_eq!(round2_messages[3].role, "user");
-    assert_eq!(round2_messages[3].content, second_user);
+    assert_eq!(round1_messages[0]["role"], "system");
+    assert_eq!(round1_messages[0]["content"], stable_system_prompt);
+    assert_eq!(round1_messages[1]["role"], "user");
+    assert_eq!(round1_messages[1]["content"], first_user);
+    assert_eq!(round2_messages[2]["role"], "assistant");
+    assert_eq!(round2_messages[2]["content"], first_assistant);
+    assert_eq!(round2_messages[3]["role"], "user");
+    assert_eq!(round2_messages[3]["content"], second_user);
 }
 
 #[test]
 fn deepseek_thinking_request_uses_native_protocol_and_auto_tool_default() {
-    let client = OpenAiCompatibleModelClient::new(
+    let client = GatewayModelClient::new(
+        WireApi::OpenAiChatCompletions,
         deepseek_test_registry(),
-        MockJsonHttpTransport::with_response(Err(crate::model::TransportError::Network(
+        MockJsonHttpTransport::with_response(Err(TransportError::Network(
             "unused transport".to_string(),
         ))),
     );
@@ -1793,9 +1918,10 @@ fn deepseek_thinking_request_uses_native_protocol_and_auto_tool_default() {
 
 #[test]
 fn deepseek_ten_tool_rounds_preserve_reasoning_content() {
-    let client = OpenAiCompatibleModelClient::new(
+    let client = GatewayModelClient::new(
+        WireApi::OpenAiChatCompletions,
         deepseek_test_registry(),
-        MockJsonHttpTransport::with_response(Err(crate::model::TransportError::Network(
+        MockJsonHttpTransport::with_response(Err(TransportError::Network(
             "unused transport".to_string(),
         ))),
     );
@@ -1859,9 +1985,10 @@ fn deepseek_ten_tool_rounds_preserve_reasoning_content() {
 
 #[test]
 fn deepseek_thinking_request_rejects_forced_tool_choice() {
-    let client = OpenAiCompatibleModelClient::new(
+    let client = GatewayModelClient::new(
+        WireApi::OpenAiChatCompletions,
         deepseek_test_registry(),
-        MockJsonHttpTransport::with_response(Err(crate::model::TransportError::Network(
+        MockJsonHttpTransport::with_response(Err(TransportError::Network(
             "unused transport".to_string(),
         ))),
     );
@@ -1879,9 +2006,10 @@ fn deepseek_thinking_request_rejects_forced_tool_choice() {
 
 #[test]
 fn deepseek_thinking_request_rejects_unknown_mode() {
-    let client = OpenAiCompatibleModelClient::new(
+    let client = GatewayModelClient::new(
+        WireApi::OpenAiChatCompletions,
         deepseek_test_registry(),
-        MockJsonHttpTransport::with_response(Err(crate::model::TransportError::Network(
+        MockJsonHttpTransport::with_response(Err(TransportError::Network(
             "unused transport".to_string(),
         ))),
     );
@@ -1897,9 +2025,10 @@ fn deepseek_thinking_request_rejects_unknown_mode() {
 
 #[test]
 fn kimi_models_use_their_native_output_and_thinking_fields() {
-    let client = OpenAiCompatibleModelClient::new(
+    let client = GatewayModelClient::new(
+        WireApi::OpenAiChatCompletions,
         kimi_test_registry(),
-        MockJsonHttpTransport::with_response(Err(crate::model::TransportError::Network(
+        MockJsonHttpTransport::with_response(Err(TransportError::Network(
             "unused transport".to_string(),
         ))),
     );
@@ -1947,9 +2076,10 @@ fn kimi_models_use_their_native_output_and_thinking_fields() {
 
 #[test]
 fn kimi_coding_model_rejects_forced_tool_choice() {
-    let client = OpenAiCompatibleModelClient::new(
+    let client = GatewayModelClient::new(
+        WireApi::OpenAiChatCompletions,
         kimi_test_registry(),
-        MockJsonHttpTransport::with_response(Err(crate::model::TransportError::Network(
+        MockJsonHttpTransport::with_response(Err(TransportError::Network(
             "unused transport".to_string(),
         ))),
     );
@@ -2028,60 +2158,19 @@ async fn openai_compatible_chat_messages_keep_dynamic_context_after_reusable_pre
         },
     ]);
 
-    let messages = super::build_openai_compatible_messages(&request).expect("messages");
-    let reusable_prefix = vec![
-        super::OpenAiCompatibleChatMessage {
-            role: "system".to_string(),
-            content: Value::String(stable_system_prompt.to_string()),
-            tool_calls: None,
-            reasoning_content: None,
-            tool_call_id: None,
-        },
-        super::OpenAiCompatibleChatMessage {
-            role: "user".to_string(),
-            content: Value::String(first_user.to_string()),
-            tool_calls: None,
-            reasoning_content: None,
-            tool_call_id: None,
-        },
-        super::OpenAiCompatibleChatMessage {
-            role: "assistant".to_string(),
-            content: Value::String(first_assistant.to_string()),
-            tool_calls: Some(vec![super::OpenAiCompatibleRequestToolCall {
-                extra_content: None,
-                id: "call-read-1".to_string(),
-                tool_type: "function".to_string(),
-                function: super::OpenAiCompatibleToolFunction {
-                    name: "read".to_string(),
-                    arguments: r#"{"path":"core/src/runtime.rs"}"#.to_string(),
-                },
-            }]),
-            reasoning_content: Some("Inspect the manifest before acting.".to_string()),
-            tool_call_id: None,
-        },
-        super::OpenAiCompatibleChatMessage {
-            role: "tool".to_string(),
-            content: Value::String(tool_result.to_string()),
-            tool_calls: None,
-            reasoning_content: None,
-            tool_call_id: Some("call-read-1".to_string()),
-        },
-        super::OpenAiCompatibleChatMessage {
-            role: "assistant".to_string(),
-            content: Value::String(second_assistant.to_string()),
-            tool_calls: None,
-            reasoning_content: None,
-            tool_call_id: None,
-        },
-    ];
+    let body = request_body(&request, false).expect("messages");
+    let messages = body["messages"].as_array().unwrap();
+    request.prepared_prompt.messages.truncate(4);
+    let previous = request_body(&request, false).expect("reusable prefix");
+    let reusable_prefix = previous["messages"].as_array().unwrap();
+    assert_eq!(reusable_prefix.len(), 5);
     assert_eq!(
         &messages[..reusable_prefix.len()],
         reusable_prefix.as_slice()
     );
 
-    let snapshot = serde_json::to_value(&messages).expect("serialize messages snapshot");
     assert_eq!(
-        snapshot,
+        body["messages"],
         serde_json::json!([
             {"role": "system", "content": stable_system_prompt},
             {"role": "user", "content": first_user},
@@ -2149,19 +2238,17 @@ async fn openai_compatible_two_round_cache_audit_hashes_final_messages_and_provi
         },
     ]);
 
-    let round1_messages =
-        super::build_openai_compatible_messages(&round1).expect("round1 messages");
-    let round2_messages =
-        super::build_openai_compatible_messages(&round2).expect("round2 messages");
-    let prefix_len = common_openai_message_prefix_len(&round1_messages, &round2_messages);
-    let round1_prefix_hash = hash_openai_message_prefix(&round1_messages, prefix_len);
-    let round2_prefix_hash = hash_openai_message_prefix(&round2_messages, prefix_len);
-    let round1_tools_hash =
-        test_hash_json(&serde_json::to_value(super::build_openai_chat_tools(&round1)).unwrap());
-    let round2_tools_hash =
-        test_hash_json(&serde_json::to_value(super::build_openai_chat_tools(&round2)).unwrap());
-    let round1_provider_params_hash = openai_provider_params_hash(&round1, true);
-    let round2_provider_params_hash = openai_provider_params_hash(&round2, true);
+    let body1 = request_body(&round1, true).expect("round1 request");
+    let body2 = request_body(&round2, true).expect("round2 request");
+    let round1_messages = body1["messages"].as_array().unwrap();
+    let round2_messages = body2["messages"].as_array().unwrap();
+    let prefix_len = common_openai_message_prefix_len(round1_messages, round2_messages);
+    let round1_prefix_hash = hash_openai_message_prefix(round1_messages, prefix_len);
+    let round2_prefix_hash = hash_openai_message_prefix(round2_messages, prefix_len);
+    let round1_tools_hash = test_hash_json(body1.get("tools").expect("round1 tools"));
+    let round2_tools_hash = test_hash_json(body2.get("tools").expect("round2 tools"));
+    let round1_provider_params_hash = openai_provider_params_hash(&round1, &body1);
+    let round2_provider_params_hash = openai_provider_params_hash(&round2, &body2);
 
     assert_eq!(
         prefix_len,
@@ -2251,7 +2338,11 @@ async fn openai_compatible_client_builds_chat_completions_request() {
             "{\"id\":\"resp_1\",\"choices\":[{\"message\":{\"content\":\"ok\"}}],\"usage\":{\"prompt_tokens\":10,\"total_tokens\":20}}"
                 .to_string(),
     }));
-    let client = OpenAiCompatibleModelClient::new(ModelProviderRegistry::new(), transport);
+    let client = GatewayModelClient::new(
+        WireApi::OpenAiChatCompletions,
+        ModelProviderRegistry::new(),
+        transport,
+    );
 
     std::env::set_var("OPENAI_API_KEY", "test-openai-key");
     let request = build_model_request("custom.openai_compatible");
@@ -2299,7 +2390,11 @@ async fn gemini_chat_tool_signature_survives_the_next_request() {
         })
         .to_string(),
     }));
-    let client = OpenAiCompatibleModelClient::new(ModelProviderRegistry::new(), transport);
+    let client = GatewayModelClient::new(
+        WireApi::OpenAiChatCompletions,
+        ModelProviderRegistry::new(),
+        transport,
+    );
     let mut request = build_model_request("google.default");
     request.session_config.provider_kind = ModelProviderKind::Gemini;
     request.session_config.model = "gemini-3.8-flash".to_string();
@@ -2360,7 +2455,11 @@ async fn gemini_stream_keeps_the_tool_signature_after_tool_arguments() {
             r#"{"id":"gemini-stream","choices":[{"delta":{},"finish_reason":"stop"}]}"#,
         ],
     );
-    let client = OpenAiCompatibleModelClient::new(ModelProviderRegistry::new(), transport);
+    let client = GatewayModelClient::new(
+        WireApi::OpenAiChatCompletions,
+        ModelProviderRegistry::new(),
+        transport,
+    );
     let mut request = build_model_request("google.default");
     request.session_config.provider_kind = ModelProviderKind::Gemini;
     request.session_config.model = "gemini-3.8-flash".to_string();
@@ -2385,9 +2484,10 @@ async fn gemini_stream_keeps_the_tool_signature_after_tool_arguments() {
 #[tokio::test]
 async fn gemini_accepts_tool_history_imported_from_another_model() {
     std::env::set_var("GEMINI_API_KEY", "test-gemini-key");
-    let client = OpenAiCompatibleModelClient::new(
+    let client = GatewayModelClient::new(
+        WireApi::OpenAiChatCompletions,
         ModelProviderRegistry::new(),
-        MockJsonHttpTransport::with_response(Err(crate::model::TransportError::Network(
+        MockJsonHttpTransport::with_response(Err(TransportError::Network(
             "must not send".to_string(),
         ))),
     );
@@ -2439,7 +2539,11 @@ async fn prepared_prompt_output_limit_may_be_below_model_capability() {
             "{\"id\":\"resp_output_limit\",\"choices\":[{\"message\":{\"content\":\"ok\"}}]}"
                 .to_string(),
     }));
-    let client = OpenAiCompatibleModelClient::new(ModelProviderRegistry::new(), transport);
+    let client = GatewayModelClient::new(
+        WireApi::OpenAiChatCompletions,
+        ModelProviderRegistry::new(),
+        transport,
+    );
     let mut request = build_model_request("custom.openai_compatible");
     request.prepared_prompt.max_output_tokens = 128;
 
@@ -2456,9 +2560,10 @@ async fn prepared_prompt_output_limit_may_be_below_model_capability() {
 
 #[tokio::test]
 async fn prepared_prompt_output_limit_above_model_capability_fails() {
-    let client = OpenAiCompatibleModelClient::new(
+    let client = GatewayModelClient::new(
+        WireApi::OpenAiChatCompletions,
         ModelProviderRegistry::new(),
-        MockJsonHttpTransport::with_response(Err(crate::model::TransportError::Network(
+        MockJsonHttpTransport::with_response(Err(TransportError::Network(
             "must not send".to_string(),
         ))),
     );
@@ -2480,7 +2585,7 @@ async fn prepared_prompt_output_limit_above_model_capability_fails() {
 #[tokio::test]
 async fn openai_compatible_client_does_not_repeat_a_timed_out_request() {
     let transport = MockJsonHttpTransport::with_responses(vec![
-        Err(crate::model::TransportError::Timeout("network timeout".to_string())),
+        Err(TransportError::Timeout("network timeout".to_string())),
         Ok(JsonHttpResponse {
             timings: None,
             status_code: 200,
@@ -2488,7 +2593,11 @@ async fn openai_compatible_client_does_not_repeat_a_timed_out_request() {
             body_json: "{\"id\":\"resp_retry\",\"choices\":[{\"message\":{\"content\":\"ok after retry\"}}]}".to_string(),
         }),
     ]);
-    let client = OpenAiCompatibleModelClient::new(ModelProviderRegistry::new(), transport);
+    let client = GatewayModelClient::new(
+        WireApi::OpenAiChatCompletions,
+        ModelProviderRegistry::new(),
+        transport,
+    );
     let mut request = build_model_request("custom.openai_compatible");
     request.session_config.max_retries = 1;
     request.session_config.retry_backoff_ms = 0;
@@ -2536,7 +2645,11 @@ async fn openai_compatible_client_terminates_reasoning_only_empty_final_response
             .to_string(),
         }),
     ]);
-    let client = OpenAiCompatibleModelClient::new(ModelProviderRegistry::new(), transport);
+    let client = GatewayModelClient::new(
+        WireApi::OpenAiChatCompletions,
+        ModelProviderRegistry::new(),
+        transport,
+    );
     let mut request = build_model_request("custom.openai_compatible");
     request.session_config.max_retries = 1;
     request.session_config.retry_backoff_ms = 0;
@@ -2556,7 +2669,7 @@ async fn openai_compatible_client_terminates_reasoning_only_empty_final_response
 async fn openai_compatible_stream_preserves_preview_without_replaying_on_timeout() {
     let transport = MockJsonHttpTransport::with_sse_response_chunks(
         vec![
-            Err(crate::model::TransportError::Timeout("stream timeout".to_string())),
+            Err(TransportError::Timeout("stream timeout".to_string())),
             Ok(JsonHttpResponse {
                 timings: None,
                 status_code: 200,
@@ -2575,7 +2688,11 @@ async fn openai_compatible_stream_preserves_preview_without_replaying_on_timeout
             ],
         ],
     );
-    let client = OpenAiCompatibleModelClient::new(ModelProviderRegistry::new(), transport);
+    let client = GatewayModelClient::new(
+        WireApi::OpenAiChatCompletions,
+        ModelProviderRegistry::new(),
+        transport,
+    );
     let mut request = build_model_request("custom.openai_compatible");
     request.session_config.max_retries = 1;
     request.session_config.retry_backoff_ms = 0;
@@ -2605,7 +2722,11 @@ async fn openai_compatible_client_serializes_tool_context_as_native_tool_message
         body_json: "{\"id\":\"resp_tool_ctx\",\"choices\":[{\"message\":{\"content\":\"ok\"}}]}"
             .to_string(),
     }));
-    let client = OpenAiCompatibleModelClient::new(ModelProviderRegistry::new(), transport);
+    let client = GatewayModelClient::new(
+        WireApi::OpenAiChatCompletions,
+        ModelProviderRegistry::new(),
+        transport,
+    );
     std::env::set_var("OPENAI_API_KEY", "test-openai-key");
     let mut request = build_model_request("custom.openai_compatible");
     request.prepared_prompt.messages = test_model_messages(vec![
@@ -2689,12 +2810,16 @@ async fn openai_compatible_client_fails_tool_context_without_call_identity() {
         body_json: "{\"id\":\"resp_tool_ctx\",\"choices\":[{\"message\":{\"content\":\"ok\"}}]}"
             .to_string(),
     }));
-    let client = OpenAiCompatibleModelClient::new(ModelProviderRegistry::new(), transport);
+    let client = GatewayModelClient::new(
+        WireApi::OpenAiChatCompletions,
+        ModelProviderRegistry::new(),
+        transport,
+    );
     std::env::set_var("OPENAI_API_KEY", "test-openai-key");
     let mut request = build_model_request("custom.openai_compatible");
     request.prepared_prompt.messages.push(ModelMessageV1 {
         message_id: "msg-tool-1".to_string(),
-        role: crate::model::prepared_prompt::ModelMessageRoleV1::Tool,
+        role: ModelMessageRoleV1::Tool,
         content: "{\"stdout\":\"tool output\"}".to_string(),
         tool_calls: vec![],
         tool_call_id: None,
@@ -2721,7 +2846,11 @@ async fn openai_compatible_client_fails_assistant_tool_call_without_tool_result(
         body_json: "{\"id\":\"resp_tool_ctx\",\"choices\":[{\"message\":{\"content\":\"ok\"}}]}"
             .to_string(),
     }));
-    let client = OpenAiCompatibleModelClient::new(ModelProviderRegistry::new(), transport);
+    let client = GatewayModelClient::new(
+        WireApi::OpenAiChatCompletions,
+        ModelProviderRegistry::new(),
+        transport,
+    );
     std::env::set_var("OPENAI_API_KEY", "test-openai-key");
     let mut request = build_model_request("custom.openai_compatible");
     request.prepared_prompt.messages = test_model_messages(vec![
@@ -2764,7 +2893,11 @@ async fn openai_compatible_client_fails_mismatched_tool_call_id() {
         body_json: "{\"id\":\"resp_tool_ctx\",\"choices\":[{\"message\":{\"content\":\"ok\"}}]}"
             .to_string(),
     }));
-    let client = OpenAiCompatibleModelClient::new(ModelProviderRegistry::new(), transport);
+    let client = GatewayModelClient::new(
+        WireApi::OpenAiChatCompletions,
+        ModelProviderRegistry::new(),
+        transport,
+    );
     std::env::set_var("OPENAI_API_KEY", "test-openai-key");
     let mut request = build_model_request("custom.openai_compatible");
     request.prepared_prompt.messages = test_model_messages(vec![
@@ -2805,29 +2938,29 @@ async fn openai_compatible_client_fails_mismatched_tool_call_id() {
         .contains("prepared_prompt_tool_pairing_invalid: messageId=msg-tool-1 toolCallId=call_2 expected=call_1"));
 }
 
-#[test]
-fn model_client_rejects_invalid_tool_call_identity() {
-    for call_id in [None, Some(""), Some("  ")] {
-        let error = super::required_provider_tool_call_identity(
-            "openai-compatible",
-            call_id,
-            Some("file_read"),
-        )
-        .expect_err("invalid call id must loud-fail");
-        assert_eq!(
-            error.provider_code.as_deref(),
-            Some("invalid_tool_call_identity")
-        );
+#[tokio::test]
+async fn model_client_rejects_invalid_tool_call_identity() {
+    for call_id in [None, Some(""), Some("  "), Some("call_ok")] {
+        let mut call = json!({"function":{"name":"file_read","arguments":"{}"}});
+        if let Some(id) = call_id {
+            call["id"] = json!(id);
+        }
+        let body =
+            json!({"choices":[{"finish_reason":"tool_calls","message":{"tool_calls":[call]}}]});
+        let (result, _) = attempt(&WireApi::OpenAiChatCompletions, 200, &body, None).await;
+        if call_id == Some("call_ok") {
+            let calls = result.expect("exact identity").generate_result.tool_calls;
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0].id, "call_ok");
+            assert_eq!(calls[0].name, "file_read");
+        } else {
+            let error = result.expect_err("invalid call id must loud-fail");
+            assert_eq!(
+                error.provider_code.as_deref(),
+                Some("invalid_tool_call_identity")
+            );
+        }
     }
-    assert_eq!(
-        super::required_provider_tool_call_identity(
-            "openai-compatible",
-            Some("call_ok"),
-            Some("file_read"),
-        )
-        .expect("exact identity"),
-        ("call_ok".to_string(), "file_read".to_string())
-    );
 }
 
 #[tokio::test]
@@ -2838,7 +2971,11 @@ async fn openai_compatible_client_parses_tool_calls() {
         headers: HashMap::new(),
         body_json: "{\"id\":\"resp_2\",\"choices\":[{\"finish_reason\":\"tool_calls\",\"message\":{\"content\":\"\",\"reasoning_content\":\"\",\"tool_calls\":[{\"id\":\"call_1\",\"function\":{\"name\":\"file_read\",\"arguments\":\"{\\\"path\\\":\\\"README.md\\\"}\"}}]}}],\"usage\":{\"prompt_tokens\":11,\"total_tokens\":25,\"prompt_cache_hit_tokens\":7,\"prompt_cache_miss_tokens\":4}}".to_string(),
     }));
-    let client = OpenAiCompatibleModelClient::new(ModelProviderRegistry::new(), transport);
+    let client = GatewayModelClient::new(
+        WireApi::OpenAiChatCompletions,
+        ModelProviderRegistry::new(),
+        transport,
+    );
     let request = build_model_request("custom.openai_compatible");
 
     let response = client
@@ -2890,7 +3027,11 @@ async fn openai_compatible_output_limit_does_not_synthesize_tool_identity() {
         })
         .to_string(),
     }));
-    let client = OpenAiCompatibleModelClient::new(ModelProviderRegistry::new(), transport);
+    let client = GatewayModelClient::new(
+        WireApi::OpenAiChatCompletions,
+        ModelProviderRegistry::new(),
+        transport,
+    );
 
     let error = client
         .generate(&build_model_request("custom.openai_compatible"))
@@ -2919,7 +3060,11 @@ async fn chat_structured_context_overflow_preserves_usage_from_its_error_frame()
             "usage":{"prompt_tokens":16384,"completion_tokens":0,"total_tokens":16384}}"#,
         ],
     );
-    let client = OpenAiCompatibleModelClient::new(ModelProviderRegistry::new(), transport);
+    let client = GatewayModelClient::new(
+        WireApi::OpenAiChatCompletions,
+        ModelProviderRegistry::new(),
+        transport,
+    );
     let error = client
         .generate_stream(
             &build_model_request("custom.openai_compatible"),
@@ -2937,32 +3082,12 @@ async fn chat_structured_context_overflow_preserves_usage_from_its_error_frame()
 async fn chat_length_requires_metered_context_pressure_to_reclassify_an_early_stop() {
     for context_window in [16_384_u32, 131_072] {
         let output_limit = 4_096;
-        for (finish_reason, input, output, expected) in [
-            (
-                "length",
-                context_window - 32,
-                32,
-                ModelClientErrorKind::ContextOverflow,
-            ),
-            (
-                "length",
-                context_window - 32,
-                31,
-                ModelClientErrorKind::LengthStop,
-            ),
-            ("length", 2_048, 32, ModelClientErrorKind::LengthStop),
-            (
-                "length",
-                context_window - output_limit,
-                output_limit,
-                ModelClientErrorKind::LengthStop,
-            ),
-            (
-                "max_tokens",
-                context_window - 32,
-                32,
-                ModelClientErrorKind::OutputTokenLimit,
-            ),
+        for (finish_reason, input, output) in [
+            ("length", context_window - 32, 32),
+            ("length", context_window - 32, 31),
+            ("length", 2_048, 32),
+            ("length", context_window - output_limit, output_limit),
+            ("max_tokens", context_window - 32, 32),
         ] {
             let prefix = json!({"choices":[{"delta":{"content":"\nvisible prefix  \n","tool_calls":[{
                 "index":0,"id":"unfinished-tool","function":{"name":"read","arguments":"{\"path\":"}
@@ -2982,22 +3107,34 @@ async fn chat_length_requires_metered_context_pressure_to_reclassify_an_early_st
                 }),
                 vec![prefix.as_str(), terminal.as_str(), usage.as_str()],
             );
-            let client = OpenAiCompatibleModelClient::new(ModelProviderRegistry::new(), transport);
+            let client = GatewayModelClient::new(
+                WireApi::OpenAiChatCompletions,
+                ModelProviderRegistry::new(),
+                transport,
+            );
             let mut request = build_model_request("custom.openai_compatible");
             request.prepared_prompt.max_output_tokens = output_limit;
             request.session_config.max_output_tokens = Some(output_limit);
             request.session_config.max_retries = 2;
             let mut events = Vec::new();
-            let mut error = client
+            let error = client
                 .generate_stream(&request, &mut |event| events.push(event))
                 .await
                 .expect_err("length or explicit cap stops this provider attempt");
-            error.classify_context_pressure(context_window, output_limit);
+            // Core uses these metered counts to distinguish context pressure from a length stop.
+            let expected = if finish_reason == "length" {
+                ModelClientErrorKind::LengthStop
+            } else {
+                ModelClientErrorKind::OutputTokenLimit
+            };
             assert_eq!(
                 error.kind, expected,
                 "{context_window} {finish_reason} {input} {output}"
             );
-            assert_eq!(error.usage.unwrap().output_tokens, Some(u64::from(output)));
+            let usage = error.usage.unwrap();
+            assert_eq!(usage.input_tokens, Some(u64::from(input)));
+            assert_eq!(usage.output_tokens, Some(u64::from(output)));
+            assert_eq!(usage.total_tokens, Some(u64::from(input + output)));
             assert_eq!(error.provider_attempts, 1);
             assert_eq!(client.transport.take_requests().len(), 1);
             assert!(events.iter().any(|event| matches!(event,
@@ -3032,7 +3169,11 @@ async fn openai_compatible_non_stream_output_limit_preserves_complete_tool_ident
         })
         .to_string(),
     }));
-    let client = OpenAiCompatibleModelClient::new(ModelProviderRegistry::new(), transport);
+    let client = GatewayModelClient::new(
+        WireApi::OpenAiChatCompletions,
+        ModelProviderRegistry::new(),
+        transport,
+    );
 
     let error = client
         .generate(&build_model_request("custom.openai_compatible"))
@@ -3061,7 +3202,11 @@ async fn openai_compatible_stream_output_limit_preserves_complete_tool_identity_
             r#"{"id":"chatcmpl-capped","choices":[],"usage":{"prompt_tokens":30,"completion_tokens":512,"total_tokens":542}}"#,
         ],
     );
-    let client = OpenAiCompatibleModelClient::new(ModelProviderRegistry::new(), transport);
+    let client = GatewayModelClient::new(
+        WireApi::OpenAiChatCompletions,
+        ModelProviderRegistry::new(),
+        transport,
+    );
     let mut events = Vec::new();
 
     let error = client
@@ -3096,7 +3241,11 @@ async fn openai_compatible_stream_output_limit_does_not_synthesize_tool_identity
             r#"{"id":"chatcmpl-capped","choices":[{"delta":{},"finish_reason":"max_tokens"}]}"#,
         ],
     );
-    let client = OpenAiCompatibleModelClient::new(ModelProviderRegistry::new(), transport);
+    let client = GatewayModelClient::new(
+        WireApi::OpenAiChatCompletions,
+        ModelProviderRegistry::new(),
+        transport,
+    );
     let mut events = Vec::new();
 
     let error = client
@@ -3131,7 +3280,11 @@ async fn openai_compatible_client_normalizes_vllm_reasoning() {
         })
         .to_string(),
     }));
-    let client = OpenAiCompatibleModelClient::new(ModelProviderRegistry::new(), transport);
+    let client = GatewayModelClient::new(
+        WireApi::OpenAiChatCompletions,
+        ModelProviderRegistry::new(),
+        transport,
+    );
 
     let response = client
         .generate(&build_model_request("custom.openai_compatible"))
@@ -3162,7 +3315,11 @@ async fn openai_compatible_client_rejects_conflicting_reasoning_fields() {
         })
         .to_string(),
     }));
-    let client = OpenAiCompatibleModelClient::new(ModelProviderRegistry::new(), transport);
+    let client = GatewayModelClient::new(
+        WireApi::OpenAiChatCompletions,
+        ModelProviderRegistry::new(),
+        transport,
+    );
 
     let error = client
         .generate(&build_model_request("custom.openai_compatible"))
@@ -3203,7 +3360,11 @@ async fn openai_compatible_client_rejects_malformed_tool_arguments() {
         Ok(malformed_response.clone()),
         Ok(malformed_response),
     ]);
-    let client = OpenAiCompatibleModelClient::new(ModelProviderRegistry::new(), transport);
+    let client = GatewayModelClient::new(
+        WireApi::OpenAiChatCompletions,
+        ModelProviderRegistry::new(),
+        transport,
+    );
     let request = build_model_request("custom.openai_compatible");
 
     let error = client
@@ -3270,7 +3431,11 @@ async fn openai_compatible_client_rejects_malformed_tool_arguments_even_if_a_lat
         .to_string(),
     };
     let transport = MockJsonHttpTransport::with_responses(vec![Ok(malformed), Ok(valid)]);
-    let client = OpenAiCompatibleModelClient::new(ModelProviderRegistry::new(), transport);
+    let client = GatewayModelClient::new(
+        WireApi::OpenAiChatCompletions,
+        ModelProviderRegistry::new(),
+        transport,
+    );
     let request = build_model_request("custom.openai_compatible");
 
     let error = client
@@ -3317,7 +3482,11 @@ async fn openai_compatible_client_preserves_multiple_tool_calls_in_one_response(
         })
         .to_string(),
     }));
-    let client = OpenAiCompatibleModelClient::new(ModelProviderRegistry::new(), transport);
+    let client = GatewayModelClient::new(
+        WireApi::OpenAiChatCompletions,
+        ModelProviderRegistry::new(),
+        transport,
+    );
     let request = build_model_request("custom.openai_compatible");
 
     let response = client
@@ -3344,7 +3513,11 @@ async fn openai_compatible_client_derives_input_tokens_from_deepseek_cache_usage
         headers: HashMap::new(),
         body_json: "{\"id\":\"resp_cache\",\"choices\":[{\"message\":{\"content\":\"ok\"}}],\"usage\":{\"completion_tokens\":6,\"prompt_cache_hit_tokens\":21,\"prompt_cache_miss_tokens\":3}}".to_string(),
     }));
-    let client = OpenAiCompatibleModelClient::new(ModelProviderRegistry::new(), transport);
+    let client = GatewayModelClient::new(
+        WireApi::OpenAiChatCompletions,
+        ModelProviderRegistry::new(),
+        transport,
+    );
     let request = build_model_request("custom.openai_compatible");
 
     let response = client
@@ -3374,7 +3547,11 @@ async fn openai_compatible_client_parses_standard_cached_tokens() {
         headers: HashMap::new(),
         body_json: "{\"id\":\"chatcmpl_cache\",\"choices\":[{\"message\":{\"content\":\"ok\"}}],\"usage\":{\"prompt_tokens\":42,\"completion_tokens\":8,\"prompt_tokens_details\":{\"cached_tokens\":32}}}".to_string(),
     }));
-    let client = OpenAiCompatibleModelClient::new(ModelProviderRegistry::new(), transport);
+    let client = GatewayModelClient::new(
+        WireApi::OpenAiChatCompletions,
+        ModelProviderRegistry::new(),
+        transport,
+    );
     let request = build_model_request("custom.openai_compatible");
 
     let response = client
@@ -3412,7 +3589,11 @@ async fn openai_compatible_client_projects_completed_tool_call_only() {
             "{\"id\":\"chatcmpl_1\",\"choices\":[],\"usage\":{\"prompt_tokens\":42,\"total_tokens\":50,\"prompt_cache_hit_tokens\":40,\"prompt_cache_miss_tokens\":2}}",
         ],
     );
-    let client = OpenAiCompatibleModelClient::new(ModelProviderRegistry::new(), transport);
+    let client = GatewayModelClient::new(
+        WireApi::OpenAiChatCompletions,
+        ModelProviderRegistry::new(),
+        transport,
+    );
     let request = build_model_request("custom.openai_compatible");
     let mut events = vec![];
 
@@ -3484,7 +3665,11 @@ async fn openai_compatible_stream_projects_reasoning_as_one_thinking_status() {
             r#"{"choices":[{"delta":{},"finish_reason":"stop"}]}"#,
         ],
     );
-    let client = OpenAiCompatibleModelClient::new(ModelProviderRegistry::new(), transport);
+    let client = GatewayModelClient::new(
+        WireApi::OpenAiChatCompletions,
+        ModelProviderRegistry::new(),
+        transport,
+    );
     let mut events = vec![];
 
     let response = client
@@ -3531,7 +3716,11 @@ async fn openai_compatible_stream_rejects_reasoning_field_switch() {
             r#"{"choices":[{"delta":{},"finish_reason":"stop"}]}"#,
         ],
     );
-    let client = OpenAiCompatibleModelClient::new(ModelProviderRegistry::new(), transport);
+    let client = GatewayModelClient::new(
+        WireApi::OpenAiChatCompletions,
+        ModelProviderRegistry::new(),
+        transport,
+    );
 
     let error = client
         .generate_stream(
@@ -3559,7 +3748,11 @@ async fn openai_compatible_stream_rejects_noncanonical_tool_identity_before_exec
             r#"{"id":"chatcmpl_exact","choices":[{"delta":{},"finish_reason":"tool_calls"}]}"#,
         ],
     );
-    let client = OpenAiCompatibleModelClient::new(ModelProviderRegistry::new(), transport);
+    let client = GatewayModelClient::new(
+        WireApi::OpenAiChatCompletions,
+        ModelProviderRegistry::new(),
+        transport,
+    );
     let request = build_model_request("custom.openai_compatible");
     let mut events = Vec::new();
     let error = client
@@ -3621,7 +3814,11 @@ async fn openai_compatible_malformed_tool_arguments_do_not_commit_completion_eve
         ],
         vec![malformed_chunks.clone(), malformed_chunks],
     );
-    let client = OpenAiCompatibleModelClient::new(ModelProviderRegistry::new(), transport);
+    let client = GatewayModelClient::new(
+        WireApi::OpenAiChatCompletions,
+        ModelProviderRegistry::new(),
+        transport,
+    );
     let request = build_model_request("custom.openai_compatible");
     let mut events = vec![];
 
@@ -3698,7 +3895,11 @@ async fn openai_compatible_stream_keeps_partial_tools_out_of_the_next_request() 
         vec![response(), response()],
         vec![interrupted_chunks, valid_chunks],
     );
-    let client = OpenAiCompatibleModelClient::new(ModelProviderRegistry::new(), transport);
+    let client = GatewayModelClient::new(
+        WireApi::OpenAiChatCompletions,
+        ModelProviderRegistry::new(),
+        transport,
+    );
     let request = build_model_request("custom.openai_compatible");
     let mut events = Vec::new();
 
@@ -3794,7 +3995,11 @@ async fn openai_compatible_fragmented_tool_arguments_emit_bounded_events() {
         })],
         vec![chunks],
     );
-    let client = OpenAiCompatibleModelClient::new(ModelProviderRegistry::new(), transport);
+    let client = GatewayModelClient::new(
+        WireApi::OpenAiChatCompletions,
+        ModelProviderRegistry::new(),
+        transport,
+    );
     let request = build_model_request("custom.openai_compatible");
     let mut events = vec![];
 
@@ -3837,7 +4042,11 @@ async fn openai_compatible_stream_projects_provider_waiting_status() {
             "{\"id\":\"chatcmpl_1\",\"choices\":[{\"delta\":{\"content\":\"done\"},\"finish_reason\":\"stop\"}]}",
         ],
     );
-    let client = OpenAiCompatibleModelClient::new(ModelProviderRegistry::new(), transport);
+    let client = GatewayModelClient::new(
+        WireApi::OpenAiChatCompletions,
+        ModelProviderRegistry::new(),
+        transport,
+    );
     let request = build_model_request("custom.openai_compatible");
     let mut events = vec![];
 
@@ -3866,7 +4075,7 @@ async fn openai_compatible_stream_does_not_repeat_after_only_a_heartbeat() {
     .to_string();
     let transport = MockJsonHttpTransport::with_sse_response_chunks(
         vec![
-            Err(crate::model::TransportError::Timeout("stream timeout after provider keep-alive".to_string())),
+            Err(TransportError::Timeout("stream timeout after provider keep-alive".to_string())),
             Ok(JsonHttpResponse {
                 timings: None,
                 status_code: 200,
@@ -3882,7 +4091,11 @@ async fn openai_compatible_stream_does_not_repeat_after_only_a_heartbeat() {
             ],
         ],
     );
-    let client = OpenAiCompatibleModelClient::new(ModelProviderRegistry::new(), transport);
+    let client = GatewayModelClient::new(
+        WireApi::OpenAiChatCompletions,
+        ModelProviderRegistry::new(),
+        transport,
+    );
     let mut request = build_model_request("custom.openai_compatible");
     request.session_config.max_retries = 1;
     request.session_config.retry_backoff_ms = 0;
@@ -3944,7 +4157,7 @@ async fn openai_compatible_stream_never_delivers_tentative_tools_on_connection_l
     ];
     let transport = MockJsonHttpTransport::with_sse_response_chunks(
         vec![
-            Err(crate::model::TransportError::Network(
+            Err(TransportError::Network(
                 "socket connection was closed".to_string(),
             )),
             Ok(JsonHttpResponse {
@@ -3956,7 +4169,11 @@ async fn openai_compatible_stream_never_delivers_tentative_tools_on_connection_l
         ],
         vec![first_attempt_chunks, second_attempt_chunks],
     );
-    let client = OpenAiCompatibleModelClient::new(ModelProviderRegistry::new(), transport);
+    let client = GatewayModelClient::new(
+        WireApi::OpenAiChatCompletions,
+        ModelProviderRegistry::new(),
+        transport,
+    );
     let mut request = build_model_request("custom.openai_compatible");
     request.session_config.max_retries = 1;
     request.session_config.retry_backoff_ms = 0;
@@ -4018,7 +4235,11 @@ async fn openai_compatible_stream_rejects_clean_early_end_without_replay() {
             .to_string()],
         ],
     );
-    let client = OpenAiCompatibleModelClient::new(ModelProviderRegistry::new(), transport);
+    let client = GatewayModelClient::new(
+        WireApi::OpenAiChatCompletions,
+        ModelProviderRegistry::new(),
+        transport,
+    );
     let mut request = build_model_request("custom.openai_compatible");
     request.session_config.max_retries = 1;
     request.session_config.retry_backoff_ms = 0;
@@ -4068,12 +4289,16 @@ async fn openai_compatible_stream_preserves_terminal_outcome_and_trailing_usage(
                 );
             }
             let transport = MockJsonHttpTransport::with_sse_response_chunks(
-                vec![Err(crate::model::TransportError::StreamInterrupted(
+                vec![Err(TransportError::StreamInterrupted(
                     "tail disconnected".into(),
                 ))],
                 vec![chunks],
             );
-            let client = OpenAiCompatibleModelClient::new(ModelProviderRegistry::new(), transport);
+            let client = GatewayModelClient::new(
+                WireApi::OpenAiChatCompletions,
+                ModelProviderRegistry::new(),
+                transport,
+            );
             let mut request = build_model_request("custom.openai_compatible");
             request.session_config.max_retries = 1;
             let mut events = Vec::new();
@@ -4124,7 +4349,11 @@ async fn openai_compatible_client_maps_provider_queue_error() {
         Ok(rate_limit_response()),
         Ok(rate_limit_response()),
     ]);
-    let client = OpenAiCompatibleModelClient::new(ModelProviderRegistry::new(), transport);
+    let client = GatewayModelClient::new(
+        WireApi::OpenAiChatCompletions,
+        ModelProviderRegistry::new(),
+        transport,
+    );
     let mut request = build_model_request("custom.openai_compatible");
     request.session_config.max_retries = 1;
     request.session_config.retry_backoff_ms = 0;
@@ -4141,19 +4370,29 @@ async fn openai_compatible_client_maps_provider_queue_error() {
 
 #[tokio::test]
 async fn openai_compatible_client_maps_auth_and_provider_failures() {
-    let auth_error = super::map_openai_compatible_http_error(
+    let auth_error = attempt(
+        &WireApi::OpenAiChatCompletions,
         401,
-        "{\"error\":{\"message\":\"invalid api key\",\"code\":\"invalid_api_key\"}}",
-    );
+        &json!({"error":{"message":"invalid api key","code":"invalid_api_key"}}),
+        None,
+    )
+    .await
+    .0
+    .expect_err("provider rejection");
     assert_eq!(auth_error.kind, ModelClientErrorKind::AuthFailed);
     assert_eq!(auth_error.kind.as_str(), "auth_failed");
     assert!(!auth_error.retryable);
     assert_eq!(auth_error.provider_code.as_deref(), Some("invalid_api_key"));
 
-    let provider_error = super::map_openai_compatible_http_error(
+    let provider_error = attempt(
+        &WireApi::OpenAiChatCompletions,
         500,
-        "{\"error\":{\"message\":\"provider overloaded\",\"code\":\"server_error\"}}",
-    );
+        &json!({"error":{"message":"provider overloaded","code":"server_error"}}),
+        None,
+    )
+    .await
+    .0
+    .expect_err("provider rejection");
     assert_eq!(
         provider_error.kind,
         ModelClientErrorKind::ProviderUnavailable
@@ -4180,7 +4419,11 @@ async fn deepseek_insufficient_system_resource_finish_stops_after_one_attempt() 
         })
     };
     let transport = MockJsonHttpTransport::with_responses(vec![response(), response()]);
-    let client = OpenAiCompatibleModelClient::new(deepseek_test_registry(), transport);
+    let client = GatewayModelClient::new(
+        WireApi::OpenAiChatCompletions,
+        deepseek_test_registry(),
+        transport,
+    );
     let request = build_deepseek_request(Some("high"));
 
     let error = client
@@ -4218,7 +4461,11 @@ async fn deepseek_stream_insufficient_system_resource_finish_stops_after_one_att
         vec![response(), response()],
         vec![vec![resource_chunk.clone()], vec![resource_chunk]],
     );
-    let client = OpenAiCompatibleModelClient::new(deepseek_test_registry(), transport);
+    let client = GatewayModelClient::new(
+        WireApi::OpenAiChatCompletions,
+        deepseek_test_registry(),
+        transport,
+    );
     let request = build_deepseek_request(Some("max"));
     let mut events = Vec::new();
 
@@ -4242,12 +4489,14 @@ async fn deepseek_stream_insufficient_system_resource_finish_stops_after_one_att
     assert!(events.is_empty());
 }
 
-#[test]
-fn deepseek_http_resource_code_overrides_status_classification() {
-    let error = super::map_openai_compatible_http_error(
+#[tokio::test]
+async fn deepseek_http_resource_code_overrides_status_classification() {
+    let error = attempt(
+        &WireApi::OpenAiChatCompletions,
         400,
-        r#"{"error":{"message":"inference resources exhausted","code":"insufficient_system_resource"}}"#,
-    );
+        &json!({"error":{"message":"inference resources exhausted","code":"insufficient_system_resource"}}),
+        None,
+    ).await.0.expect_err("provider rejection");
 
     assert_eq!(error.kind, ModelClientErrorKind::ProviderUnavailable);
     assert!(!error.retryable);
@@ -4259,10 +4508,15 @@ fn deepseek_http_resource_code_overrides_status_classification() {
 
 #[tokio::test]
 async fn openai_responses_client_maps_provider_queue_error() {
-    let error = super::map_openai_responses_http_error(
+    let error = attempt(
+        &WireApi::OpenAiResponses,
         429,
-        "{\"error\":{\"message\":\"too many requests\",\"type\":\"rate_limit_exceeded\"}}",
-    );
+        &json!({"error":{"message":"too many requests","type":"rate_limit_exceeded"}}),
+        None,
+    )
+    .await
+    .0
+    .expect_err("provider rejection");
 
     assert_eq!(error.kind, ModelClientErrorKind::ProviderBusyOrRateLimited);
     assert_eq!(error.kind.as_str(), "provider_busy_or_rate_limited");
@@ -4273,14 +4527,18 @@ async fn openai_responses_client_maps_provider_queue_error() {
 #[tokio::test]
 async fn openai_compatible_client_maps_response_body_interrupt() {
     let transport = MockJsonHttpTransport::with_responses(vec![
-        Err(crate::model::TransportError::StreamInterrupted(
+        Err(TransportError::StreamInterrupted(
             "read http body failed: error decoding response body".to_string(),
         )),
-        Err(crate::model::TransportError::StreamInterrupted(
+        Err(TransportError::StreamInterrupted(
             "read http body failed: error decoding response body".to_string(),
         )),
     ]);
-    let client = OpenAiCompatibleModelClient::new(ModelProviderRegistry::new(), transport);
+    let client = GatewayModelClient::new(
+        WireApi::OpenAiChatCompletions,
+        ModelProviderRegistry::new(),
+        transport,
+    );
     let request = build_model_request("custom.openai_compatible");
 
     let error = client
@@ -4319,7 +4577,11 @@ async fn openai_compatible_client_returns_a_rejection_to_the_host_without_replay
                     .to_string(),
         }),
     ]);
-    let client = OpenAiCompatibleModelClient::new(ModelProviderRegistry::new(), transport);
+    let client = GatewayModelClient::new(
+        WireApi::OpenAiChatCompletions,
+        ModelProviderRegistry::new(),
+        transport,
+    );
     let mut request = build_model_request("custom.openai_compatible");
     request.session_config.max_retries = 1;
     request.session_config.retry_backoff_ms = 0;
@@ -4340,7 +4602,11 @@ async fn openai_responses_client_builds_responses_request() {
         headers: HashMap::new(),
         body_json: "{\"id\":\"resp_3\",\"status\":\"completed\",\"output_text\":\"done\",\"usage\":{\"input_tokens\":12,\"output_tokens\":6,\"total_tokens\":18}}".to_string(),
     }));
-    let client = OpenAiResponsesModelClient::new(ModelProviderRegistry::new(), transport);
+    let client = GatewayModelClient::new(
+        WireApi::OpenAiResponses,
+        ModelProviderRegistry::new(),
+        transport,
+    );
     std::env::set_var("OPENAI_API_KEY", "test-openai-key");
 
     let mut request = build_model_request("openai.default");
@@ -4365,8 +4631,9 @@ async fn openai_responses_client_builds_responses_request() {
 
 #[test]
 fn openai_responses_rejects_unknown_effort() {
-    let error =
-        build_openai_responses_reasoning(Some("banana")).expect_err("unknown effort must fail");
+    let mut request = build_model_request("openai.default");
+    request.session_config.thinking_mode = Some("banana".into());
+    let error = request_body(&request, false).expect_err("unknown effort must fail");
     assert_eq!(error.kind, ModelClientErrorKind::InvalidRequest);
 }
 
@@ -4380,14 +4647,18 @@ async fn openai_responses_client_serializes_tool_context_as_function_output() {
             "{\"id\":\"resp_tool_ctx\",\"status\":\"completed\",\"output_text\":\"done\",\"usage\":{\"input_tokens\":4,\"output_tokens\":1,\"total_tokens\":5}}"
                 .to_string(),
     }));
-    let client = OpenAiResponsesModelClient::new(ModelProviderRegistry::new(), transport);
+    let client = GatewayModelClient::new(
+        WireApi::OpenAiResponses,
+        ModelProviderRegistry::new(),
+        transport,
+    );
     std::env::set_var("OPENAI_API_KEY", "test-openai-key");
     let mut request = build_model_request("openai.default");
     request.prepared_prompt.messages.push(ModelMessageV1 {
         message_id: "msg-assistant-1".to_string(),
-        role: crate::model::prepared_prompt::ModelMessageRoleV1::Assistant,
+        role: ModelMessageRoleV1::Assistant,
         content: String::new(),
-        tool_calls: vec![crate::model::prepared_prompt::ModelToolCallV1 {
+        tool_calls: vec![ModelToolCallV1 {
             id: "call_1".to_string(),
             name: "bash".to_string(),
             args_json: "{\"command\":\"pwd\"}".to_string(),
@@ -4397,7 +4668,7 @@ async fn openai_responses_client_serializes_tool_context_as_function_output() {
     });
     request.prepared_prompt.messages.push(ModelMessageV1 {
         message_id: "msg-tool-1".to_string(),
-        role: crate::model::prepared_prompt::ModelMessageRoleV1::Tool,
+        role: ModelMessageRoleV1::Tool,
         content: "{\"stdout\":\"tool output\"}".to_string(),
         tool_calls: vec![],
         tool_call_id: Some("call_1".to_string()),
@@ -4439,7 +4710,11 @@ async fn openai_responses_client_parses_message_and_tool_calls() {
         headers: HashMap::from([("x-request-id".to_string(), "req_123".to_string())]),
         body_json: "{\"id\":\"resp-tool\",\"status\":\"completed\",\"output\":[{\"type\":\"reasoning\",\"summary\":[{\"type\":\"summary_text\",\"text\":\"Need to inspect the file first.\"}]},{\"type\":\"function_call\",\"call_id\":\"call_7\",\"name\":\"file_read\",\"arguments\":\"{\\\"path\\\":\\\"README.md\\\"}\"},{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"I will inspect the file.\"}]}],\"usage\":{\"input_tokens\":14,\"output_tokens\":9,\"input_tokens_details\":{\"cached_tokens\":6}}}".to_string(),
     }));
-    let client = OpenAiResponsesModelClient::new(ModelProviderRegistry::new(), transport);
+    let client = GatewayModelClient::new(
+        WireApi::OpenAiResponses,
+        ModelProviderRegistry::new(),
+        transport,
+    );
     std::env::set_var("OPENAI_API_KEY", "test-openai-key");
     let request = build_model_request("openai.default");
 
@@ -4496,7 +4771,11 @@ async fn openai_responses_client_rejects_malformed_tool_arguments() {
         Ok(malformed_response.clone()),
         Ok(malformed_response),
     ]);
-    let client = OpenAiResponsesModelClient::new(ModelProviderRegistry::new(), transport);
+    let client = GatewayModelClient::new(
+        WireApi::OpenAiResponses,
+        ModelProviderRegistry::new(),
+        transport,
+    );
     std::env::set_var("OPENAI_API_KEY", "test-openai-key");
     let request = build_model_request("openai.default");
 
@@ -4530,7 +4809,11 @@ async fn openai_responses_client_streams_text_deltas() {
             "{\"type\":\"response.completed\",\"response\":{\"id\":\"resp_stream_1\",\"status\":\"completed\",\"output_text\":\"Hello world\",\"usage\":{\"input_tokens\":9,\"output_tokens\":2,\"total_tokens\":11,\"input_tokens_details\":{\"cached_tokens\":6}}}}",
         ],
     );
-    let client = OpenAiResponsesModelClient::new(ModelProviderRegistry::new(), transport);
+    let client = GatewayModelClient::new(
+        WireApi::OpenAiResponses,
+        ModelProviderRegistry::new(),
+        transport,
+    );
     std::env::set_var("OPENAI_API_KEY", "test-openai-key");
     let request = build_model_request("openai.default");
     let mut events = vec![];
@@ -4599,7 +4882,11 @@ async fn openai_responses_rejects_invalid_completion_even_if_another_follows() {
                 r#"{"type":"response.completed","response":{"id":"expected","status":"completed","output_text":"ignored"}}"#,
             ],
         );
-        let client = OpenAiResponsesModelClient::new(ModelProviderRegistry::new(), &transport);
+        let client = GatewayModelClient::new(
+            WireApi::OpenAiResponses,
+            ModelProviderRegistry::new(),
+            &transport,
+        );
         let mut events = Vec::new();
         let error = client
             .generate_stream(&build_model_request("openai.default"), &mut |event| {
@@ -4631,7 +4918,11 @@ async fn openai_responses_requires_authoritative_completion_to_stop_the_stream()
             r#"{"malformed":"#,
         ],
     );
-    let client = OpenAiResponsesModelClient::new(ModelProviderRegistry::new(), transport);
+    let client = GatewayModelClient::new(
+        WireApi::OpenAiResponses,
+        ModelProviderRegistry::new(),
+        transport,
+    );
     std::env::set_var("OPENAI_API_KEY", "test-openai-key");
 
     let error = client
@@ -4669,7 +4960,11 @@ async fn openai_responses_non_stream_output_limit_preserves_complete_tool_identi
         })
         .to_string(),
     }));
-    let client = OpenAiResponsesModelClient::new(ModelProviderRegistry::new(), transport);
+    let client = GatewayModelClient::new(
+        WireApi::OpenAiResponses,
+        ModelProviderRegistry::new(),
+        transport,
+    );
     std::env::set_var("OPENAI_API_KEY", "test-openai-key");
 
     let error = client
@@ -4700,7 +4995,11 @@ async fn openai_responses_non_stream_output_limit_does_not_synthesize_tool_ident
         })
         .to_string(),
     }));
-    let client = OpenAiResponsesModelClient::new(ModelProviderRegistry::new(), transport);
+    let client = GatewayModelClient::new(
+        WireApi::OpenAiResponses,
+        ModelProviderRegistry::new(),
+        transport,
+    );
     std::env::set_var("OPENAI_API_KEY", "test-openai-key");
 
     let error = client
@@ -4726,7 +5025,11 @@ async fn openai_responses_output_limit_preserves_partial_stream_for_runtime_reco
             r#"{"type":"response.incomplete","response":{"id":"resp_incomplete","status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"output_text":"\n部分  \n","usage":{"input_tokens":10,"output_tokens":25,"total_tokens":35}}}"#,
         ],
     );
-    let client = OpenAiResponsesModelClient::new(ModelProviderRegistry::new(), transport);
+    let client = GatewayModelClient::new(
+        WireApi::OpenAiResponses,
+        ModelProviderRegistry::new(),
+        transport,
+    );
     std::env::set_var("OPENAI_API_KEY", "test-openai-key");
     let request = build_model_request("openai.default");
     let mut events = vec![];
@@ -4773,7 +5076,11 @@ async fn openai_responses_output_limit_does_not_synthesize_tool_identity() {
             r#"{"type":"response.incomplete","response":{"id":"resp_incomplete_tool","status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"output":[{"type":"function_call","name":"bash","arguments":"{\"command\":\"unfinished"}]}}"#,
         ],
     );
-    let client = OpenAiResponsesModelClient::new(ModelProviderRegistry::new(), transport);
+    let client = GatewayModelClient::new(
+        WireApi::OpenAiResponses,
+        ModelProviderRegistry::new(),
+        transport,
+    );
     std::env::set_var("OPENAI_API_KEY", "test-openai-key");
     let mut events = vec![];
 
@@ -4812,7 +5119,11 @@ async fn openai_responses_stream_output_limit_preserves_complete_tool_identity_w
             r#"{"type":"response.incomplete","response":{"id":"resp-capped","status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"output":[{"type":"function_call","call_id":"call-capped","name":"read","arguments":"{\"path\":\"unfinished"}]}}"#,
         ],
     );
-    let client = OpenAiResponsesModelClient::new(ModelProviderRegistry::new(), transport);
+    let client = GatewayModelClient::new(
+        WireApi::OpenAiResponses,
+        ModelProviderRegistry::new(),
+        transport,
+    );
     std::env::set_var("OPENAI_API_KEY", "test-openai-key");
     let mut events = Vec::new();
 
@@ -4851,7 +5162,8 @@ async fn openai_responses_content_filter_rejects_complete_looking_tools() {
         headers: HashMap::new(),
         body_json: payload.to_string(),
     };
-    let client = OpenAiResponsesModelClient::new(
+    let client = GatewayModelClient::new(
+        WireApi::OpenAiResponses,
         ModelProviderRegistry::new(),
         MockJsonHttpTransport::with_response(Ok(response())),
     );
@@ -4863,7 +5175,8 @@ async fn openai_responses_content_filter_rejects_complete_looking_tools() {
     assert!(!error.retryable);
 
     let terminal = json!({"type": "response.incomplete", "response": payload}).to_string();
-    let client = OpenAiResponsesModelClient::new(
+    let client = GatewayModelClient::new(
+        WireApi::OpenAiResponses,
         ModelProviderRegistry::new(),
         MockJsonHttpTransport::with_sse(Ok(response()), vec![terminal.as_str()]),
     );
@@ -4898,7 +5211,11 @@ async fn openai_responses_client_projects_completed_tool_call_only() {
             "{\"type\":\"response.completed\",\"response\":{\"id\":\"resp_stream_tool\",\"status\":\"completed\",\"output\":[{\"type\":\"function_call\",\"call_id\":\"call_1\",\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"rg --files -g README.md\\\"}\"}],\"usage\":{\"input_tokens\":9,\"output_tokens\":2,\"total_tokens\":11}}}",
         ],
     );
-    let client = OpenAiResponsesModelClient::new(ModelProviderRegistry::new(), transport);
+    let client = GatewayModelClient::new(
+        WireApi::OpenAiResponses,
+        ModelProviderRegistry::new(),
+        transport,
+    );
     std::env::set_var("OPENAI_API_KEY", "test-openai-key");
     let request = build_model_request("openai.default");
     let mut events = vec![];
@@ -4951,7 +5268,11 @@ async fn openai_compatible_malformed_sse_frame_terminates_without_retry() {
             vec![r#"{"id":"good-attempt","choices":[{"delta":{"content":"recovered"},"finish_reason":"stop"}]}"#.to_string()],
         ],
     );
-    let client = OpenAiCompatibleModelClient::new(ModelProviderRegistry::new(), transport);
+    let client = GatewayModelClient::new(
+        WireApi::OpenAiChatCompletions,
+        ModelProviderRegistry::new(),
+        transport,
+    );
     let mut request = build_model_request("custom.openai_compatible");
     request.session_config.retry_backoff_ms = 0;
     let mut events = Vec::new();
@@ -4993,7 +5314,11 @@ async fn openai_responses_malformed_sse_frame_loud_fails_without_terminal_commit
         vec![response(), response()],
         vec![bad_attempt(), bad_attempt()],
     );
-    let client = OpenAiResponsesModelClient::new(ModelProviderRegistry::new(), transport);
+    let client = GatewayModelClient::new(
+        WireApi::OpenAiResponses,
+        ModelProviderRegistry::new(),
+        transport,
+    );
     std::env::set_var("OPENAI_API_KEY", "test-openai-key");
     let mut request = build_model_request("openai.default");
     request.session_config.retry_backoff_ms = 0;
@@ -5048,7 +5373,11 @@ async fn anthropic_malformed_sse_frame_terminates_without_retry() {
             ],
         ],
     );
-    let client = AnthropicMessagesModelClient::new(anthropic_test_registry(), &transport);
+    let client = GatewayModelClient::new(
+        WireApi::AnthropicMessages,
+        anthropic_test_registry(),
+        &transport,
+    );
     let mut request = build_anthropic_request();
     request.session_config.retry_backoff_ms = 0;
     let mut events = Vec::new();

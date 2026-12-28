@@ -4,14 +4,14 @@ use crate::shared_material_context::{
 };
 use centaeris_core::model::prepared_prompt::{ModelMessageV1, PreparedPromptV1};
 use centaeris_core::model::TruncatedToolCall;
-use centaeris_core::model::{
-    validate_provider_tool_call_arguments, ModelClient, ModelClientError, ModelClientErrorKind,
-    ModelClientFuture, ModelClientRequest, ModelClientResponse, ModelClientStreamEvent,
-    ModelDelivery, ModelDispatchWitness, RetryAfter,
-};
 use centaeris_core::model::{GenerateResult, ToolCallEnvelope};
+use centaeris_core::model::{
+    ModelClient, ModelClientError, ModelClientErrorKind, ModelClientFuture, ModelClientRequest,
+    ModelClientResponse, ModelClientStreamEvent, ModelDelivery, ModelDispatchWitness, RetryAfter,
+};
 use centaeris_core::runtime::contracts::{ProviderTokenUsageV1, RuntimeProcessState};
 use centaeris_core::runtime::ModelRequestPurposeV1;
+use centaeris_model_client::validate_provider_tool_call_arguments;
 use serde::{Deserialize, Serialize};
 use tokio::time::Instant;
 

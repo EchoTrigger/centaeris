@@ -11,11 +11,11 @@ fn request() -> JsonHttpRequest {
         body_json: "{}".into(),
     }
 }
-struct Failure {
+struct FailedTransport {
     error: TransportError,
     calls: AtomicUsize,
 }
-impl JsonHttpTransport for Failure {
+impl JsonHttpTransport for FailedTransport {
     fn execute_json<'a>(&'a self, _: &'a JsonHttpRequest) -> JsonHttpFuture<'a> {
         Box::pin(async move {
             self.calls.fetch_add(1, Ordering::SeqCst);
@@ -35,7 +35,7 @@ async fn failed_generation_attempts_never_resend_json_or_sse() {
         TransportError::StreamInterrupted("closed".into()),
     ] {
         for streaming in [false, true] {
-            let transport = Failure {
+            let transport = FailedTransport {
                 error: error.clone(),
                 calls: AtomicUsize::new(0),
             };
@@ -56,7 +56,7 @@ async fn failed_generation_attempts_never_resend_json_or_sse() {
             };
             assert_eq!(failure.provider_attempts, 1);
             assert_eq!(
-                failure.can_retry_generation(),
+                failure.retryable,
                 matches!(error, TransportError::Connection(_))
             );
             assert_eq!(transport.calls.load(Ordering::SeqCst), 1);
@@ -74,18 +74,6 @@ fn encoded_body_clones_share_large_request_storage_and_preserve_bytes() {
             assert_eq!(body.as_ref(), cloned.as_ref());
         }
     }
-}
-#[tokio::test(start_paused = true)]
-async fn retry_after_uses_the_original_deadline() {
-    let advice = RetryAfter::parse("5").unwrap();
-    tokio::time::advance(std::time::Duration::from_secs(3)).await;
-    let started = tokio::time::Instant::now();
-    tokio::time::sleep_until(advice.deadline().unwrap()).await;
-    assert!(RetryAfter::parse("18446744073709551616")
-        .unwrap()
-        .deadline()
-        .is_none());
-    assert_eq!(started.elapsed(), std::time::Duration::from_secs(2));
 }
 #[tokio::test(start_paused = true)]
 async fn retry_advice_is_returned_to_the_host_without_sleeping_or_replaying() {
@@ -106,31 +94,19 @@ async fn retry_advice_is_returned_to_the_host_without_sleeping_or_replaying() {
     let transport = Busy(AtomicUsize::new(0));
     let started = tokio::time::Instant::now();
     let failure = execute_json_model_response_once(&transport, &request(), started, |_| {
-        Err(ModelClientError::new(
-            ModelClientErrorKind::ProviderBusyOrRateLimited,
+        Err(Failure::new(
+            FailureKind::ProviderBusyOrRateLimited,
             "busy",
             true,
         ))
     })
     .await
     .unwrap_err();
-    assert!(failure.can_retry_generation());
-    assert_eq!(failure.delivery, ModelDelivery::Rejected);
-    assert_eq!(
-        failure.retry_after.unwrap().deadline().unwrap(),
-        started + std::time::Duration::from_secs(10)
-    );
+    assert!(failure.retryable);
+    assert_eq!(failure.delivery, Delivery::Rejected);
+    assert_eq!(failure.retry_after.as_deref(), Some("10"));
     assert_eq!(started.elapsed(), std::time::Duration::ZERO);
     assert_eq!(transport.0.load(Ordering::SeqCst), 1);
-    let mut metered = failure;
-    metered.usage = Some(Box::default());
-    assert!(!metered.can_retry_generation());
-    let unknown = ModelClientError::new(
-        ModelClientErrorKind::ProviderUnavailable,
-        "unavailable",
-        true,
-    );
-    assert!(!unknown.can_retry_generation());
 }
 
 #[tokio::test(start_paused = true)]
@@ -196,9 +172,11 @@ async fn attempt_timings_measure_preparation_and_one_transport_result() {
                 }
             } else {
                 match execute_json_model_response_once(&transport, &request, started, |_| {
-                    Ok(ModelClientResponse {
+                    Ok(Response {
+                        finish_reason: None,
+                        provider_item_ids: HashMap::new(),
                         request_timings: None,
-                        generate_result: GenerateResult {
+                        generate_result: Generation {
                             content: "ok".into(),
                             tool_calls: vec![],
                             reasoning_content: None,
@@ -218,14 +196,12 @@ async fn attempt_timings_measure_preparation_and_one_transport_result() {
             };
             assert_eq!(timings.prepare_ms, 7);
             assert_eq!(transport.calls.load(Ordering::SeqCst), 1);
-            assert_eq!(timings.retry_wait_ms, 0);
             assert_eq!(timings.total_ms, 27);
-            assert_eq!(timings.attempts.len(), 1);
-            let attempt = &timings.attempts[0];
+            let attempt = timings.http.unwrap();
             assert_eq!(attempt.elapsed_ms, 20);
             assert_eq!(
                 attempt.error_kind,
-                always_fail.then_some(ModelClientErrorKind::Network)
+                always_fail.then_some(FailureKind::Network)
             );
             assert_eq!(attempt.transport.is_none(), always_fail);
             assert_eq!(attempt.status_code, (!always_fail).then_some(200));
@@ -283,5 +259,24 @@ async fn trailing_usage_has_a_fixed_deadline_even_with_keepalives() {
         assert_eq!(completions, 1);
         assert_eq!(response.attempts, 1);
         assert_eq!(started.elapsed(), FINAL_USAGE_GRACE);
+    }
+}
+
+#[test]
+fn transport_debug_omits_credentials_urls_and_bodies() {
+    let mut outbound = request();
+    outbound
+        .headers
+        .insert("authorization".into(), "Bearer test-private-key".into());
+    outbound.url.push_str("/test-private-url");
+    outbound.body_json = "test-private-prompt".into();
+    let inbound = JsonHttpResponse {
+        status_code: 200,
+        timings: None,
+        headers: HashMap::from([("set-cookie".into(), "test-private-session".into())]),
+        body_json: "test-private-answer".into(),
+    };
+    for diagnostic in [format!("{outbound:?}"), format!("{inbound:?}")] {
+        assert!(!diagnostic.contains("test-private"));
     }
 }

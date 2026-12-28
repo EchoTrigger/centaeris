@@ -58,7 +58,7 @@ impl<'de> Deserialize<'de> for Unique {
     }
 }
 
-pub(super) fn parse(source: &str) -> Result<Value, String> {
+pub fn parse(source: &str) -> Result<Value, String> {
     serde_json::from_str::<Unique>(source)
         .map(|unique| unique.0)
         .map_err(|error| error.to_string())

@@ -1,6 +1,6 @@
 //! Bounded HTTP transport for the shared model protocol adapters.
 
-use centaeris_core::model::{
+use centaeris_model_gateway::{
     HttpTimings, JsonHttpFuture, JsonHttpRequest, JsonHttpResponse, JsonHttpTransport,
     TransportError, MODEL_PROVIDER_WAITING_STREAM_EVENT_TYPE,
 };

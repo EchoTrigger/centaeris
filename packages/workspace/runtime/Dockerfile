@@ -9,6 +9,8 @@ COPY packages/cli/runtime/Cargo.toml packages/cli/runtime/Cargo.toml
 COPY packages/cli/runtime/src/lib.rs packages/cli/runtime/src/lib.rs
 COPY packages/core packages/core
 COPY packages/model-catalog packages/model-catalog
+COPY packages/model-client packages/model-client
+COPY packages/model-gateway packages/model-gateway
 COPY packages/model-http packages/model-http
 COPY packages/mcp packages/mcp
 COPY packages/sqlite packages/sqlite

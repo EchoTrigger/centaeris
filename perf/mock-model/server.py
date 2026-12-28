@@ -1,6 +1,6 @@
 """确定性 OpenAI Responses 方言 mock。
 
-方言依据：packages/core/src/model/protocol_adapters/openai_responses.rs
+方言依据：packages/model-gateway/src/protocol_adapters/openai_responses.rs
   请求  POST {base}/responses
   事件集（适配器只认这 8 种，其余不发）：
     response.created / response.output_item.added /

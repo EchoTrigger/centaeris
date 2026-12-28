@@ -1,47 +1,4 @@
 use super::*;
-use crate::model::ModelClientResponse;
-
-async fn attempt(
-    api: &WireApi,
-    status: u16,
-    body: &Value,
-    frames: Option<&[Value]>,
-) -> (
-    Result<ModelClientResponse, ModelClientError>,
-    Vec<ModelClientStreamEvent>,
-) {
-    let transport = MockJsonHttpTransport::with_sse_response_chunks(
-        vec![Ok(JsonHttpResponse {
-            timings: None,
-            status_code: status,
-            headers: HashMap::new(),
-            body_json: body.to_string(),
-        })],
-        vec![frames
-            .unwrap_or_default()
-            .iter()
-            .map(Value::to_string)
-            .collect()],
-    );
-    let (client, request) = client_for_protocol(api, &transport);
-    let mut events = Vec::new();
-    let result = if frames.is_some() {
-        client
-            .generate_stream(&request, &mut |event| events.push(event))
-            .await
-    } else {
-        client.generate(&request).await
-    };
-    assert_eq!(transport.take_requests().len(), 1);
-    if let Err(error) = &result {
-        assert_eq!(error.provider_attempts, 1);
-        assert!(!events.iter().any(|event| matches!(
-            event,
-            ModelClientStreamEvent::ToolCallReady { .. } | ModelClientStreamEvent::Done { .. }
-        )));
-    }
-    (result, events)
-}
 
 #[tokio::test]
 async fn both_modes_deliver_one_ordered_batch_or_reject_the_entire_batch() {

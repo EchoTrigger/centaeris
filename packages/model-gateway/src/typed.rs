@@ -159,9 +159,10 @@ impl TypedModelRequest {
     /// Rejects extra/missing answers, unsupported fields, and out-of-domain values.
     pub fn decode_response(&self, body: &str) -> Result<TypedModelResponse, TypedModelError> {
         self.validate()?;
-        let response: TypedModelResponse =
-            serde_json::from_value(crate::strict_json::parse(body).map_err(invalid)?)
-                .map_err(|e| invalid(e.to_string()))?;
+        let response: TypedModelResponse = serde_json::from_value(
+            centaeris_model_catalog::strict_json::parse(body).map_err(invalid)?,
+        )
+        .map_err(|e| invalid(e.to_string()))?;
         if response.model != self.model || response.answers.len() != self.questions.len() {
             return Err(invalid(
                 "response model or answer set does not match request",

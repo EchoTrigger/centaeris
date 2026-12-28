@@ -40,6 +40,7 @@ def run_gate(stage, run=run_command, platform=sys.platform, format_checked=False
         if not format_checked:
             run(["cargo", "fmt", "--all", "--", "--check"])
         for args in (
+            ["check", "--locked", "-p", "centaeris-model-gateway", "--lib"],
             ["check", "--locked", *package_flags()],
             ["clippy", "--all-targets", "--locked", *package_flags(), "--", "-D", "warnings"],
             ["run", "--locked", "-p", "centaeris-cli-runtime", "--bin", "centaeris-runtime-protocol-docs", "--", "--check"],

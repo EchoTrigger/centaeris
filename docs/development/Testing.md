@@ -224,7 +224,16 @@ proxy transports; do not change machine-wide proxy settings to run these tests.
 Keep domain effects under their existing real store/provider tests; add only the
 smallest observation seam needed for controlled blocking or write detection.
 
-Hosted model gateway tests exercise real SDK requests with synthetic HTTP
+Run `cargo test --locked -p centaeris-model-gateway -p centaeris-model-client
+-p centaeris-model-http` for model protocol or transport changes. The client
+tests pass prepared prompts through the three protocols and check the final
+Core result, usage, tool order and cancellation. Gateway transport tests count
+attempts. HTTP boundary tests use loopback servers. Build the gateway alone
+with `cargo check --locked -p centaeris-model-gateway --lib` to catch implicit
+feature dependencies. The Cargo metadata check in
+`scripts/check_core_dependencies.py` enforces the dependency direction.
+
+Hosted SDK tests exercise real SDK requests with synthetic HTTP
 responses: credentials work without an application quota binding, upstream
 429/503 metadata remains available, and subsequent requests are neither retried
 nor delayed by application-wide provider cooldown. The migration test preserves

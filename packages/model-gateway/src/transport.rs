@@ -1,5 +1,7 @@
 use super::*;
+use std::future::Future;
 use std::ops::ControlFlow;
+use std::pin::Pin;
 use std::sync::Arc;
 
 /// A JSON document encoded once; clones share the same owned text allocation.
@@ -59,36 +61,36 @@ pub enum TransportError {
     StreamInterrupted(String),
 }
 impl TransportError {
-    fn model_kind(&self) -> ModelClientErrorKind {
+    fn model_kind(&self) -> FailureKind {
         match self {
-            Self::Timeout(_) => ModelClientErrorKind::Timeout,
-            Self::Build(_) => ModelClientErrorKind::InvalidRequest,
+            Self::Timeout(_) => FailureKind::Timeout,
+            Self::Build(_) => FailureKind::InvalidRequest,
             Self::InvalidResponse(_) | Self::ResponseTooLarge { .. } => {
-                ModelClientErrorKind::InvalidResponse
+                FailureKind::InvalidResponse
             }
-            Self::StreamInterrupted(_) => ModelClientErrorKind::ProviderResponseInterrupted,
-            Self::Connection(_) | Self::Network(_) => ModelClientErrorKind::Network,
+            Self::StreamInterrupted(_) => FailureKind::ProviderResponseInterrupted,
+            Self::Connection(_) | Self::Network(_) => FailureKind::Network,
         }
     }
 
-    pub(super) fn into_model_error(self) -> ModelClientError {
-        if self.model_kind() == ModelClientErrorKind::InvalidResponse {
-            return ModelClientError::invalid_response(self.to_string());
+    pub(super) fn into_model_error(self) -> Failure {
+        if self.model_kind() == FailureKind::InvalidResponse {
+            return Failure::invalid_response(self.to_string());
         }
         let not_sent = matches!(self, Self::Build(_) | Self::Connection(_));
-        let mut error = ModelClientError::new(
+        let mut error = Failure::new(
             self.model_kind(),
             self.to_string(),
             matches!(self, Self::Connection(_)),
         );
         if not_sent {
-            error.delivery = ModelDelivery::NotSent;
+            error.delivery = Delivery::NotSent;
         }
         error
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct JsonHttpRequest {
     pub method: String,
     pub url: String,
@@ -100,15 +102,33 @@ pub struct JsonHttpRequest {
     pub body_json: EncodedJsonBody,
 }
 
+impl std::fmt::Debug for JsonHttpRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("JsonHttpRequest")
+            .field("body_bytes", &self.body_json.len())
+            .field("timeout_ms", &self.timeout_ms)
+            .finish_non_exhaustive()
+    }
+}
+
+impl std::fmt::Debug for JsonHttpResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("JsonHttpResponse")
+            .field("status_code", &self.status_code)
+            .field("body_bytes", &self.body_json.len())
+            .finish_non_exhaustive()
+    }
+}
+
 struct RequestTimings {
     started: tokio::time::Instant,
-    data: ModelRequestTimings,
+    data: AttemptTimings,
 }
 impl RequestTimings {
     fn new(started: tokio::time::Instant) -> Self {
         Self {
             started,
-            data: ModelRequestTimings {
+            data: AttemptTimings {
                 prepare_ms: elapsed_ms(started),
                 ..Default::default()
             },
@@ -123,15 +143,15 @@ impl RequestTimings {
             Ok(response) => (Some(response.status_code), None, response.timings),
             Err(error) => (None, Some(error.model_kind()), None),
         };
-        self.data.attempts.push(HttpAttemptTimings {
+        self.data.http = Some(HttpAttemptTimings {
             elapsed_ms: elapsed_ms(started),
             status_code,
             error_kind,
             transport,
         });
     }
-    fn snapshot(&self) -> ModelRequestTimings {
-        ModelRequestTimings {
+    fn snapshot(&self) -> AttemptTimings {
+        AttemptTimings {
             total_ms: elapsed_ms(self.started),
             ..self.data.clone()
         }
@@ -140,13 +160,10 @@ impl RequestTimings {
 fn elapsed_ms(started: tokio::time::Instant) -> u64 {
     started.elapsed().as_millis() as u64
 }
-pub(super) fn preparation_failure(
-    mut error: ModelClientError,
-    started: tokio::time::Instant,
-) -> ModelClientError {
+pub(super) fn preparation_failure(mut error: Failure, started: tokio::time::Instant) -> Failure {
     let elapsed = elapsed_ms(started);
-    error.delivery = ModelDelivery::NotSent;
-    error.request_timings = Some(Box::new(ModelRequestTimings {
+    error.delivery = Delivery::NotSent;
+    error.request_timings = Some(Box::new(AttemptTimings {
         prepare_ms: elapsed,
         total_ms: elapsed,
         ..Default::default()
@@ -154,7 +171,7 @@ pub(super) fn preparation_failure(
     error
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct JsonHttpResponse {
     pub timings: Option<HttpTimings>,
     pub status_code: u16,
@@ -184,10 +201,10 @@ pub(super) async fn execute_json_model_response_once<T, F>(
     request: &JsonHttpRequest,
     started: tokio::time::Instant,
     parse_response: F,
-) -> Result<ModelClientResponse, ModelClientError>
+) -> Result<Response, Failure>
 where
     T: JsonHttpTransport,
-    F: FnOnce(JsonHttpResponse) -> Result<ModelClientResponse, ModelClientError>,
+    F: FnOnce(JsonHttpResponse) -> Result<Response, Failure>,
 {
     let mut clock = RequestTimings::new(started);
     let attempt_started = tokio::time::Instant::now();
@@ -220,13 +237,13 @@ where
 pub(super) struct AttemptedHttpResponse {
     pub(super) response: JsonHttpResponse,
     pub(super) attempts: u32,
-    pub(super) request_timings: ModelRequestTimings,
+    pub(super) request_timings: AttemptTimings,
 }
 
 #[derive(Debug, Clone, Default)]
 pub(super) struct SseAttemptProgress {
     pub(super) terminal: bool,
-    pub(super) terminal_error: Option<ModelClientError>,
+    pub(super) terminal_error: Option<Failure>,
     pub(super) stop_after_frame: bool,
     pub(super) await_terminal_usage: bool,
 }
@@ -240,7 +257,7 @@ pub(super) async fn execute_sse_once<T: JsonHttpTransport>(
     request: &JsonHttpRequest,
     started: tokio::time::Instant,
     on_data: &mut (dyn FnMut(String) -> SseAttemptProgress + Send),
-) -> Result<AttemptedHttpResponse, ModelClientError> {
+) -> Result<AttemptedHttpResponse, Failure> {
     let mut clock = RequestTimings::new(started);
     let mut terminal = false;
     let mut terminal_error = None;
@@ -287,7 +304,7 @@ pub(super) async fn execute_sse_once<T: JsonHttpTransport>(
         }
     };
     clock.record(attempt_started, &result);
-    let fail = |error: ModelClientError| {
+    let fail = |error: Failure| {
         error
             .with_provider_attempts(1)
             .with_request_timings(clock.snapshot())

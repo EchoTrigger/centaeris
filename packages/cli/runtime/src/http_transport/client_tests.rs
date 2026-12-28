@@ -1,6 +1,6 @@
 use super::*;
 use crate::runtime_rpc_transport::RuntimeServerClientHub;
-use centaeris_core::model::{JsonHttpRequest, JsonHttpTransport};
+use centaeris_model_gateway::{JsonHttpRequest, JsonHttpTransport};
 use std::collections::HashMap;
 use std::ops::ControlFlow;
 use std::time::Duration;

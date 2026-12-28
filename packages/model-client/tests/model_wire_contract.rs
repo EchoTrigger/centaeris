@@ -6,11 +6,14 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use centaeris_core::model::prepared_prompt::PreparedPromptV1;
 use centaeris_core::model::{
-    AnthropicMessagesModelClient, AuthSpec, JsonHttpFuture, JsonHttpRequest, JsonHttpResponse,
-    JsonHttpTransport, ModelClient, ModelClientErrorKind, ModelClientRequest,
+    AuthSpec, ModelClient, ModelClientErrorKind, ModelClientRequest,
     ModelClientStreamEvent as Event, ModelProviderKind, ModelProviderRegistry, ModelSessionConfig,
-    ModelWireApi, OpenAiCompatibleModelClient, OpenAiResponsesModelClient, ANTHROPIC_PROVIDER_ID,
-    CUSTOM_OPENAI_COMPATIBLE_PROVIDER_ID, OPENAI_PROVIDER_ID,
+    ModelWireApi, WireApi, ANTHROPIC_PROVIDER_ID, CUSTOM_OPENAI_COMPATIBLE_PROVIDER_ID,
+    OPENAI_PROVIDER_ID,
+};
+use centaeris_model_client::GatewayModelClient;
+use centaeris_model_gateway::{
+    JsonHttpFuture, JsonHttpRequest, JsonHttpResponse, JsonHttpTransport,
 };
 use serde::Deserialize;
 use serde_json::{Map, Value};
@@ -123,15 +126,22 @@ impl JsonHttpTransport for Provider<'_> {
 async fn check_protocol(api: ModelWireApi, stream: bool) {
     let fixture: Fixture = serde_json::from_str(include_str!("fixtures/model-client-parity.json"))
         .expect("model client parity fixture");
-    let (script, provider_id) = match api {
+    let (script, provider_id, wire_api) = match api {
         ModelWireApi::OpenAiCompletions => (
             &fixture.protocols.openai_completions,
             CUSTOM_OPENAI_COMPATIBLE_PROVIDER_ID,
+            WireApi::OpenAiChatCompletions,
         ),
-        ModelWireApi::OpenAiResponses => (&fixture.protocols.openai_responses, OPENAI_PROVIDER_ID),
-        ModelWireApi::AnthropicMessages => {
-            (&fixture.protocols.anthropic_messages, ANTHROPIC_PROVIDER_ID)
-        }
+        ModelWireApi::OpenAiResponses => (
+            &fixture.protocols.openai_responses,
+            OPENAI_PROVIDER_ID,
+            WireApi::OpenAiResponses,
+        ),
+        ModelWireApi::AnthropicMessages => (
+            &fixture.protocols.anthropic_messages,
+            ANTHROPIC_PROVIDER_ID,
+            WireApi::AnthropicMessages,
+        ),
     };
     let request = ModelClientRequest {
         session_id: "session".into(),
@@ -171,17 +181,7 @@ async fn check_protocol(api: ModelWireApi, stream: bool) {
             rejection,
             arrivals: &arrivals,
         };
-        let client: Box<dyn ModelClient + '_> = match api {
-            ModelWireApi::OpenAiCompletions => {
-                Box::new(OpenAiCompatibleModelClient::new(registry, provider))
-            }
-            ModelWireApi::OpenAiResponses => {
-                Box::new(OpenAiResponsesModelClient::new(registry, provider))
-            }
-            ModelWireApi::AnthropicMessages => {
-                Box::new(AnthropicMessagesModelClient::new(registry, provider))
-            }
-        };
+        let client = GatewayModelClient::new(wire_api.clone(), registry, provider);
         let mut preview = String::new();
         let mut usage = None;
         let mut done = None;

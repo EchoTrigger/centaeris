@@ -20,6 +20,9 @@ Hosts and adapters translate external systems into Core contracts:
 | `packages/ui` | Shared frontend primitives and theme foundations |
 | `packages/visuals` | Shared inline visualization rendering |
 | `packages/sdk` | Typed TypeScript Session RPC client |
+| `packages/model-catalog` | Shared provider identities, model capabilities and configuration |
+| `packages/model-client` | Implements Core's `ModelClient` using the gateway and a host-supplied transport |
+| `packages/model-gateway` | Encodes a provider request, processes previews and validates one final result |
 | `packages/model-http` | Shared bounded model HTTP and SSE transport |
 | `packages/workspace/api` | Hosted identity, authorization, admission, and product facts |
 | `packages/workspace/runtime` | Hosted Core composition, durable Job dispatch, lease fencing, and execution adapters |

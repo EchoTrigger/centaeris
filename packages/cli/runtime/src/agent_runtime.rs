@@ -23,11 +23,10 @@ use centaeris_core::model::prepared_prompt::{
 };
 use centaeris_core::model::prompt::PromptCompactionScopeV1;
 use centaeris_core::model::{
-    AnthropicMessagesModelClient, AuthSpec, CapabilityProfile, JsonHttpFuture, JsonHttpRequest,
-    JsonHttpResponse, JsonHttpTransport, ModelClient, ModelClientError, ModelProviderInfo,
-    ModelProviderKind, ModelProviderRegistry, ModelSessionConfig, OpenAiCompatibleModelClient,
-    OpenAiResponsesModelClient, WireApi, DEFAULT_MODEL_MAX_RETRIES,
-    DEFAULT_MODEL_RESPONSE_HEADERS_TIMEOUT_MS, DEFAULT_MODEL_RETRY_BACKOFF_MS,
+    AuthSpec, CapabilityProfile, ModelClient, ModelClientError, ModelProviderInfo,
+    ModelProviderKind, ModelProviderRegistry, ModelSessionConfig, WireApi,
+    DEFAULT_MODEL_MAX_RETRIES, DEFAULT_MODEL_RESPONSE_HEADERS_TIMEOUT_MS,
+    DEFAULT_MODEL_RETRY_BACKOFF_MS,
 };
 use centaeris_core::runtime::contracts::{
     current_timestamp_ms, new_turn_id, AgentRunInterventionV1, RuntimeAgentRunIdentityV1,
@@ -55,6 +54,10 @@ use centaeris_core::session::reliability::ParentRunSubagentScope;
 use centaeris_core::session::store::RuntimeStoreActor;
 use centaeris_core::tool::layer::{FileMutationCommitPort, FileMutationCommitRequest, ToolLayer};
 use centaeris_core::tool::{DynamicToolRegistry, ModelToolChoice};
+use centaeris_model_client::GatewayModelClient;
+use centaeris_model_gateway::{
+    JsonHttpFuture, JsonHttpRequest, JsonHttpResponse, JsonHttpTransport, TransportError,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -1785,7 +1788,7 @@ async fn run_agent_query_loop(
     match model_config_wire_api(&registry, &model_config)? {
         WireApi::AnthropicMessages => {
             let client = crate::model_client::LocalModelClient::new(
-                AnthropicMessagesModelClient::new(registry, transport),
+                GatewayModelClient::new(WireApi::AnthropicMessages, registry, transport),
                 &settings,
                 Some(cancellation_probe),
             );
@@ -1803,7 +1806,7 @@ async fn run_agent_query_loop(
         }
         WireApi::OpenAiResponses => {
             let client = crate::model_client::LocalModelClient::new(
-                OpenAiResponsesModelClient::new(registry, transport),
+                GatewayModelClient::new(WireApi::OpenAiResponses, registry, transport),
                 &settings,
                 Some(cancellation_probe),
             );
@@ -1822,7 +1825,7 @@ async fn run_agent_query_loop(
         }
         WireApi::OpenAiChatCompletions => {
             let client = crate::model_client::LocalModelClient::new(
-                OpenAiCompatibleModelClient::new(registry, transport),
+                GatewayModelClient::new(WireApi::OpenAiChatCompletions, registry, transport),
                 &settings,
                 Some(cancellation_probe),
             );
@@ -1866,43 +1869,11 @@ async fn run_manual_context_compaction(
         })?;
     let settings = registry.resolve_session_config(&model_config)?;
     match model_config_wire_api(&registry, &model_config)? {
-        WireApi::AnthropicMessages => {
+        wire_api @ (WireApi::AnthropicMessages
+        | WireApi::OpenAiResponses
+        | WireApi::OpenAiChatCompletions) => {
             let client = crate::model_client::LocalModelClient::new(
-                AnthropicMessagesModelClient::new(registry, transport),
-                &settings,
-                None,
-            );
-            runtime
-                .compact_session_online_with_model_client_and_event_sink_async(
-                    session_id,
-                    turn_id,
-                    &client,
-                    &config_store,
-                    tool_safe_point,
-                    event_sink,
-                )
-                .await
-        }
-        WireApi::OpenAiResponses => {
-            let client = crate::model_client::LocalModelClient::new(
-                OpenAiResponsesModelClient::new(registry, transport),
-                &settings,
-                None,
-            );
-            runtime
-                .compact_session_online_with_model_client_and_event_sink_async(
-                    session_id,
-                    turn_id,
-                    &client,
-                    &config_store,
-                    tool_safe_point,
-                    event_sink,
-                )
-                .await
-        }
-        WireApi::OpenAiChatCompletions => {
-            let client = crate::model_client::LocalModelClient::new(
-                OpenAiCompatibleModelClient::new(registry, transport),
+                GatewayModelClient::new(wire_api, registry, transport),
                 &settings,
                 None,
             );
@@ -3779,18 +3750,10 @@ pub(crate) async fn test_model(
     )?);
     let http_status = transport.http_status.clone();
     let result = match model_config_wire_api(&registry, &config)? {
-        WireApi::AnthropicMessages => {
-            AnthropicMessagesModelClient::new(registry, transport)
-                .generate(&request)
-                .await
-        }
-        WireApi::OpenAiResponses => {
-            OpenAiResponsesModelClient::new(registry, transport)
-                .generate(&request)
-                .await
-        }
-        WireApi::OpenAiChatCompletions => {
-            OpenAiCompatibleModelClient::new(registry, transport)
+        wire_api @ (WireApi::AnthropicMessages
+        | WireApi::OpenAiResponses
+        | WireApi::OpenAiChatCompletions) => {
+            GatewayModelClient::new(wire_api, registry, transport)
                 .generate(&request)
                 .await
         }
@@ -3832,7 +3795,7 @@ impl ModelTestTransport {
         }
     }
 
-    fn record(&self, response: &Result<JsonHttpResponse, centaeris_core::model::TransportError>) {
+    fn record(&self, response: &Result<JsonHttpResponse, TransportError>) {
         if let Ok(response) = response {
             if let Ok(mut status) = self.http_status.lock() {
                 *status = Some(response.status_code);

@@ -4,7 +4,7 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from check_core_dependencies import check_core_direct_dependencies
+from check_core_dependencies import check_core_direct_dependencies, check_model_dependencies
 
 
 class CoreDirectDependencyTests(unittest.TestCase):
@@ -52,6 +52,21 @@ class CoreDirectDependencyTests(unittest.TestCase):
                     '[dependencies."libc"]\npackage="shared"\npath="shared"\n'
                 )
                 check_core_direct_dependencies(self.manifest)
+
+
+class ModelDependencyTests(unittest.TestCase):
+    def test_transport_rejects_a_core_edge_even_for_another_target(self):
+        packages = check_core_direct_dependencies()
+        check_model_dependencies(packages)
+        by_name = {package["name"]: package for package in packages}
+        client = by_name["centaeris-model-client"]
+        core = next(dep for dep in client["dependencies"] if dep["name"] == "centaeris-core")
+        edge = dict(core, rename="shared", target='cfg(target_os = "none")', kind="dev")
+        by_name["centaeris-model-http"]["dependencies"].append(edge)
+        check_model_dependencies(packages)
+        edge["kind"] = None
+        with self.assertRaisesRegex(RuntimeError, "centaeris-model-http.*centaeris-core"):
+            check_model_dependencies(packages)
 
 
 if __name__ == "__main__":

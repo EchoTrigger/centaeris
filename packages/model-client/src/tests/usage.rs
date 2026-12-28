@@ -1,6 +1,5 @@
 use super::*;
-use crate::model::ModelClientResponse;
-use crate::runtime::contracts::ProviderTokenUsageV1;
+use centaeris_core::runtime::contracts::ProviderTokenUsageV1;
 
 fn http(status_code: u16, body: Value) -> JsonHttpResponse {
     JsonHttpResponse {
@@ -13,7 +12,7 @@ fn http(status_code: u16, body: Value) -> JsonHttpResponse {
 
 async fn generate(
     api: &WireApi,
-    response: Result<JsonHttpResponse, crate::model::TransportError>,
+    response: Result<JsonHttpResponse, TransportError>,
     frames: Option<Vec<Value>>,
 ) -> Result<ModelClientResponse, ModelClientError> {
     let streaming = frames.is_some();
@@ -198,7 +197,7 @@ async fn http_rejection_and_disconnected_stream_keep_partial_usage() {
         let error = generate(&api, Ok(rejected), None).await.unwrap_err();
         assert_eq!(error.kind, ModelClientErrorKind::InvalidRequest);
         assert_eq!(error.usage.as_deref(), Some(&expected), "{api:?}");
-        let interrupted = crate::model::TransportError::StreamInterrupted("disconnected".into());
+        let interrupted = TransportError::StreamInterrupted("disconnected".into());
         let error = generate(&api, Err(interrupted), Some(vec![frame]))
             .await
             .unwrap_err();
@@ -295,7 +294,7 @@ async fn foreign_and_unrelated_stream_frames_cannot_supply_usage() {
             ],
         ),
     ] {
-        let interrupted = crate::model::TransportError::StreamInterrupted("disconnected".into());
+        let interrupted = TransportError::StreamInterrupted("disconnected".into());
         let error = generate(&api, Err(interrupted), Some(frames))
             .await
             .unwrap_err();
