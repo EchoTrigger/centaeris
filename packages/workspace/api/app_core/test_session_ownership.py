@@ -48,11 +48,11 @@ class SessionOwnershipTests(TestCase):
         self.assertEqual(result.status_code, 400)
         ModelConfig.objects.create(id="explicit-model")
         with self.assertRaises(SessionModelSettingsError):
-            selected_session_model(self.workspace.pk, "", None)
-        model, mode = selected_session_model(self.workspace.pk, "explicit-model", None)
+            selected_session_model(self.workspace.pk, "", None, user_id=self.user.pk)
+        model, mode = selected_session_model(self.workspace.pk, "explicit-model", None, user_id=self.user.pk)
         self.assertEqual(model.pk, "explicit-model")
         with self.assertRaisesRegex(SessionModelSettingsError, "model_thinking_mode_unsupported"):
-            selected_session_model(self.workspace.pk, "explicit-model", "")
+            selected_session_model(self.workspace.pk, "explicit-model", "", user_id=self.user.pk)
 
     def test_retired_storage_queue_protects_shared_library_and_reclaims_unreferenced_key(self):
         import hashlib

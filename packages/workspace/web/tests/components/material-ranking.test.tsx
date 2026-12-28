@@ -30,7 +30,7 @@ async function setup(ranking = { ...empty } as typeof empty | typeof active, lan
   vi.mocked(apiJson).mockImplementation(async (path, options = {}) => {
     if (path === base + "/model-defaults") return { defaults: { titleModelConfigRef: null, titleThinkingMode: "low" } };
     if (path === base + "/model-providers") return { providers: [] };
-    if (path === base + "/models") return { models: [] };
+    if (path === base + "/models") return { groups: [], models: [] };
     if (path === base + "/model-provider-templates") return { templates: [] };
     if (path === base + "/decision-models") return loadModels();
     if (path === base + "/material-ranking/test" && options.method === "POST") return testRoute(JSON.parse(String(options.body)), options.signal);

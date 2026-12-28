@@ -474,7 +474,6 @@
 
 .shWorkspaceSettingsPage { width: min(var(--workspace-content-width), calc(100% - 64px)); margin: 0 auto; padding: 50px 0 80px; }
 .shWorkspaceSettingsPage.isEmbedded { width: var(--settings-page-width); padding: var(--settings-page-top) 0 64px; }
-.shWorkspaceSettingsPage.isEmbedded .shWorkspaceSettingsTabs { display: none; }
 .shWorkspaceSettingsHeader { display: flex; align-items: flex-end; justify-content: space-between; gap: 20px; padding-bottom: 18px; }
 .shWorkspaceSettingsHeader > div > span { color: var(--process-text); font-size: 11px; }
 .shWorkspaceSettingsHeader h1 { margin: 5px 0 0; color: var(--on-surface); font-size: 30px; letter-spacing: -.025em; }
@@ -538,6 +537,18 @@
 @media (pointer: coarse) {
   .shWorkspaceDialog form input, .shWorkspaceDialog form select, .shWorkspaceMemberRow > select { font-size: 16px; }
 }
+.shWorkspaceSettingsHeader.modelPermissionsHeader { flex-direction: row; flex-wrap: wrap; align-items: center; gap: 12px; }
+.modelPermissionsHeader > div { min-width: 0; overflow-wrap: anywhere; }
+.modelPermissionsHeader > .shPrimaryButton { flex: none; }
+.modelPermissionsDialog form { margin-top: 12px; }
+.modelPermissionsDialog form :is(select, label) { min-width: 0; max-width: 100%; }
+.modelPermissionsDialog .modelAudience { min-inline-size: 0; margin: 0; border: 0; padding: 0; }
+.modelPermissionsDialog .modelAudience legend { padding: 0; font-size: 13px; font-weight: 500; }
+.modelPermissionsDialog .modelAudience > div { display: flex; flex-wrap: wrap; column-gap: 18px; margin-top: 4px; }
+.modelPermissionsDialog .modelAudience label { display: flex; align-items: center; min-height: var(--control-height-compact); gap: 7px; overflow-wrap: anywhere; font-weight: 400; cursor: pointer; }
+.modelPermissionsDialog .modelAudience input { flex: none; width: 15px; height: 15px; margin: 0; padding: 0; accent-color: var(--solid-surface); }
+.modelPermissionsDialog .modelAudience:disabled label { cursor: default; }
+
 .shWorkspaceGroupLayout { display: grid; grid-template-columns: 230px minmax(0, 1fr); min-height: 440px;  }
 .shWorkspaceGroupLayout > aside { padding: 16px 15px 0 0;  }
 .shWorkspaceGroupLayout > aside > header { display: flex; justify-content: flex-end; padding: 0 5px 10px; }

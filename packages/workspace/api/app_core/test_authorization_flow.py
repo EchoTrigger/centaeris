@@ -93,7 +93,8 @@ class AuthorizationFlowTests(SimpleTestCase):
         authority = {"environmentId": self.run.environment_id, "controllerId": self.run.id,
             "controllerEpoch": 1, "controllerLeaseDigest": "sha256:" + "a" * 64,
             "controllerPurpose": "execute"}
-        with patch("app_core.shared_source_scope.shared_source_ids_for_run", return_value=()):
+        with patch("app_core.shared_source_scope.shared_source_ids_for_run", return_value=()), \
+                patch("app_core.model_access.run_model_allowed", return_value=True):
             start = build_agent_run_start(self.run, controller_authority=authority, execution_mode="retained")
         self.assertEqual(start["environmentAuthorization"]["payload"]["executionMode"], "perRun")
         self.assertNotIn("sharedMaterialContext", start)

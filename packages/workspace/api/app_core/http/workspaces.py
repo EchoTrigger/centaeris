@@ -1383,7 +1383,9 @@ def _accept_session_message(request, workspace, session, payload, prompt, attach
                             shared_source_ids: tuple[str, ...] = ()):
     """Accept a message in the caller's transaction after authority/session locks."""
     try:
-        model, thinking_mode = selected_session_model(workspace.id, payload.model_config_ref, payload.thinking_mode)
+        model, thinking_mode = selected_session_model(
+            workspace.id, payload.model_config_ref, payload.thinking_mode, user_id=request.user.pk,
+        )
     except SessionModelSettingsError as error:
         raise AgentSessionCreationError(400, str(error)) from error
     agent_run = AgentRun.objects.create(
@@ -1544,7 +1546,9 @@ def create_session_message(
         if selected_session.purgeRequestedAt is not None:
             return Status(409, {"error": "session_delete_pending"})
     try:
-        selected_session_model(workspace.id, payload.model_config_ref, payload.thinking_mode)
+        selected_session_model(
+            workspace.id, payload.model_config_ref, payload.thinking_mode, user_id=request.user.pk,
+        )
     except SessionModelSettingsError as error:
         return Status(400, {"error": str(error)})
     try:

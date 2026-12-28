@@ -1,15 +1,15 @@
 """Explicit Workspace catalog selection for a Session Run."""
 from .models import ModelConfig, validate_thinking_mode
 from .runtime_contract import require_opaque_ref
-from .workspace_resources import models_for_workspace
+from .model_access import selectable_models
 
 class SessionModelSettingsError(ValueError):
     pass
 
-def selected_session_model(workspace_id, model_config_ref, thinking_mode):
+def selected_session_model(workspace_id, model_config_ref, thinking_mode, *, user_id):
     try:
         require_opaque_ref("modelConfigRef", model_config_ref)
-        model = models_for_workspace(workspace_id).get(pk=model_config_ref, enabled=True, isCurrent=True)
+        model = selectable_models(workspace_id, user_id).get(pk=model_config_ref)
     except (ValueError, ModelConfig.DoesNotExist) as error:
         raise SessionModelSettingsError("model_not_found") from error
     mode = model.thinkingMode

@@ -117,7 +117,7 @@ def has_execution_lease(run, digest, *, reject_cancelled=False):
         return cursor.fetchone() is not None
 
 
-def _validate_agent_run_binding(agent_run, *, require_current_authority=True):
+def _validate_agent_run_binding(agent_run, *, require_current_authority=True, for_execution=False):
     if require_current_authority and not agent_run_membership_is_current(agent_run):
         raise RuntimeError("AgentRun WorkspaceMembership is no longer current")
     authorization = agent_run.authorization
@@ -128,6 +128,10 @@ def _validate_agent_run_binding(agent_run, *, require_current_authority=True):
         or authorization.payload["thinkingMode"] != (agent_run.thinkingMode or None)
     ):
         raise RuntimeError("AgentRun authorization binding mismatch")
+    if for_execution:
+        from .model_access import run_model_allowed
+        if not run_model_allowed(agent_run):
+            raise RuntimeError("AgentRun model access is no longer current")
     return authorization
 
 
@@ -135,7 +139,7 @@ def build_agent_run_start(agent_run, *, controller_authority, execution_mode="pe
     from .environment_authorization import build_environment_authorization
     if not isinstance(controller_authority, dict) or controller_authority.get("controllerPurpose") != "execute":
         raise ValueError("agent_run_start_controller_purpose_invalid")
-    authorization = _validate_agent_run_binding(agent_run)
+    authorization = _validate_agent_run_binding(agent_run, for_execution=True)
     if authorization.payload.get("executionPolicy", {}).get("purpose") == "agentRunApi":
         execution_mode = "perRun"
     start = {

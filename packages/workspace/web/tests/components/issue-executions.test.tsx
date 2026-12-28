@@ -1,13 +1,14 @@
 // @vitest-environment jsdom
 import { webcrypto } from "node:crypto";
-import { cleanup, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { createMemoryRouter, RouterProvider } from "react-router";
+import { createMemoryRouter, MemoryRouter, RouterProvider } from "react-router";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { ApiError, apiJson } from "../../src/api";
 import { IssueExecutions } from "../../src/work/IssueExecutions";
 import { IssueConversationLink } from "../../src/work/IssueConversationLink";
 import { i18n } from "../../src/i18n";
+import { writePreferredModelIdentity } from "../../src/preferences";
 import { ConversationDockContext } from "../../src/shell/ConversationDock";
 
 vi.mock("../../src/api", async original => ({ ...await original<typeof import("../../src/api")>(), apiJson: vi.fn() }));
@@ -24,7 +25,7 @@ test("Issue starts a real operation and opens its accepted conversation in the e
   const openSession = vi.fn();
   vi.mocked(apiJson).mockImplementation(async (path, options = {}) => {
     if (path.includes("/executions?")) return submitted ? { executions: [{ id: "execution", sessionId: "session", title: session.title, status: "running" }], total: 1 } : { executions: [], total: 0 };
-    if (path.endsWith("/models")) return { models: [{ id: "model", modelName: "Fast", providerId: "provider", enabled: true, thinkingMode: "low", thinkingModes: ["low", "high"] }] };
+    if (path === "/api/models?workspaceId=one") return { models: [{ id: "model", modelName: "Fast", providerId: "provider", thinkingMode: "low", thinkingModes: ["low", "high"] }] };
     if (options.method === "POST") { submitted = JSON.parse(String(options.body)); return { operationId: submitted!.operationId, command: "submitMessage", status: "accepted", sessionId: "session", agentRunId: "run", turnId: "turn" }; }
     if (path === "/api/sessions/session") return { session };
     throw new Error(path);
@@ -54,6 +55,109 @@ test("Issue starts a real operation and opens its accepted conversation in the e
   expect(screen.queryByRole("textbox", { name: "Instructions (optional)" })).toBeNull();
   expect(vi.mocked(apiJson).mock.calls.filter(([, options]) => options?.method === "POST")).toHaveLength(1);
 });
+const memberModel = { id: "allowed", modelName: "Member model", providerId: "provider", thinkingModes: ["low", "high"] };
+const progress = { executions: [{ id: "execution", sessionId: "one", title: "Current task", status: "running" }], total: 1 };
+
+test("catalog refresh clears revoked choices, keeps valid effort and retries without submitting", async () => {
+  const refresh = Promise.withResolvers<{ models: typeof memberModel[] }>();
+  const directory = vi.fn().mockResolvedValueOnce({ models: [memberModel] }).mockResolvedValueOnce({ models: [memberModel] })
+    .mockReturnValueOnce(refresh.promise).mockRejectedValueOnce(new Error("sensitive detail")).mockResolvedValue({ models: [memberModel] });
+  vi.mocked(apiJson).mockImplementation(async path => {
+    if (path.includes("/executions?")) return progress;
+    if (path === "/api/models?workspaceId=one") return directory();
+    throw new Error(path);
+  });
+  writePreferredModelIdentity("user", "one", memberModel);
+  mount();
+  const user = userEvent.setup();
+  await user.click(await screen.findByRole("button", { name: "New Agent conversation" }));
+  const model = screen.getByRole<HTMLSelectElement>("combobox", { name: "Model" });
+  const start = screen.getByRole<HTMLButtonElement>("button", { name: "Start" });
+  const reload = screen.getByRole("button", { name: "Refresh progress" });
+  await waitFor(() => expect(model.value).toBe("allowed"));
+  await user.selectOptions(screen.getByRole("combobox", { name: "Reasoning" }), "low");
+  await user.click(reload);
+  await waitFor(() => expect(screen.getByRole<HTMLSelectElement>("combobox", { name: "Reasoning" }).value).toBe("low"));
+  await user.click(reload);
+  expect(model.disabled).toBe(true);
+  expect(start.disabled).toBe(true);
+  expect(screen.queryByRole("option", { name: "Member model" })).toBeNull();
+  expect(screen.queryByRole("combobox", { name: "Reasoning" })).toBeNull();
+  refresh.resolve({ models: [] });
+  await waitFor(() => expect(model.disabled).toBe(false));
+  expect(model.value).toBe("");
+  expect(start.disabled).toBe(true);
+  await user.click(reload);
+  expect((await screen.findByRole("alert")).textContent).toContain("Unable to refresh models");
+  expect(screen.queryByText(/sensitive detail/)).toBeNull();
+  await user.click(screen.getByRole("button", { name: "Retry" }));
+  await screen.findByRole("option", { name: "Member model" });
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(vi.mocked(apiJson).mock.calls.every(([, options]) => !options?.method)).toBe(true);
+});
+
+test("a rejected model selection refreshes the member directory without resubmitting or discarding instructions", async () => {
+  const directory = vi.fn().mockResolvedValueOnce({ models: [memberModel] })
+    .mockResolvedValue({ models: [{ ...memberModel, id: "second", modelName: "Another model" }] });
+  vi.mocked(apiJson).mockImplementation(async (path, options = {}) => {
+    if (path.includes("/executions?")) return { executions: [], total: 0 };
+    if (path === "/api/models?workspaceId=one") return directory();
+    if (options.method === "POST") throw new ApiError("model_not_found", 400);
+    throw new Error(path);
+  });
+  mount();
+  const user = userEvent.setup();
+  await user.click(screen.getByRole("button", { name: "Delegate to Agent" }));
+  const instructions = screen.getByRole<HTMLTextAreaElement>("textbox", { name: "Instructions (optional)" });
+  await user.type(instructions, "Review the material");
+  const select = screen.getByRole<HTMLSelectElement>("combobox", { name: "Model" });
+  await user.selectOptions(select, "allowed");
+  const start = screen.getByRole<HTMLButtonElement>("button", { name: "Start" });
+  await user.click(start);
+  await screen.findByRole("option", { name: "Another model" });
+  expect(screen.getByRole("alert").textContent).toContain("This model is no longer available");
+  expect(instructions.value).toBe("Review the material");
+  expect(screen.queryByRole("option", { name: "Member model" })).toBeNull();
+  expect(select.value).toBe("");
+  expect(start.disabled).toBe(true);
+  await user.selectOptions(select, "second");
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(start.disabled).toBe(false);
+  expect(vi.mocked(apiJson).mock.calls.filter(([, options]) => options?.method === "POST")).toHaveLength(1);
+});
+
+test("switching workspaces discards the previous catalog, including late responses", async () => {
+  const late = Promise.withResolvers<{ models: typeof memberModel[] }>();
+  const signals: AbortSignal[] = [];
+  const directory = vi.fn().mockResolvedValueOnce({ models: [memberModel] }).mockReturnValueOnce(late.promise);
+  vi.mocked(apiJson).mockImplementation(async (path, options = {}) => {
+    if (path.includes("/executions?")) return progress;
+    if (path === "/api/models?workspaceId=one") {
+      if (options.signal) signals.push(options.signal);
+      return directory();
+    }
+    if (path === "/api/models?workspaceId=two%2Fthree") return { models: [{ ...memberModel, id: "next", modelName: "Workspace model" }] };
+    throw new Error(path);
+  });
+  const page = (workspaceId: string) => <MemoryRouter>
+    <IssueExecutions workspaceId={workspaceId} userId="user" issue={issue} />
+  </MemoryRouter>;
+  const { rerender } = render(page("one"));
+  const user = userEvent.setup();
+  await user.click(await screen.findByRole("button", { name: "New Agent conversation" }));
+  const select = screen.getByRole<HTMLSelectElement>("combobox", { name: "Model" });
+  await user.selectOptions(select, "allowed");
+  await user.click(screen.getByRole("button", { name: "Refresh progress" }));
+  rerender(page("two/three"));
+  await screen.findByRole("option", { name: "Workspace model" });
+  expect(signals[1].aborted).toBe(true);
+  expect(select.value).toBe("");
+  expect(screen.getByRole<HTMLButtonElement>("button", { name: "Start" }).disabled).toBe(true);
+  await act(async () => { late.resolve({ models: [memberModel] }); await late.promise; });
+  expect(screen.queryByRole("option", { name: "Member model" })).toBeNull();
+  expect(screen.getByRole("option", { name: "Workspace model" })).toBeTruthy();
+});
+
 test("existing execution links open the same persisted conversation", async () => {
   vi.mocked(apiJson).mockResolvedValue({ executions: [{ id: "execution", sessionId: "existing", agentRunId: "run", title: "审核资料", status: "completed", createdAt: "2026-11-13T01:00:00Z" }], total: 1 });
   const router = mount(); const user = userEvent.setup();

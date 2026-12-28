@@ -50,6 +50,21 @@ JOIN public.app_core_modelconfig AS model ON model.id = run."modelConfig_id"
 JOIN public.app_core_modelprovider AS provider
   ON provider.id = model.provider_id AND provider.id = requested.provider_id
  AND provider.workspace_id = workspace.id AND provider.enabled AND provider."archivedAt" IS NULL
+JOIN public.auth_user AS current_user_row ON current_user_row.id = member.user_id AND current_user_row.is_active
+JOIN public.app_core_workspacemodelaccess AS access
+  ON access.workspace_id = workspace.id AND access.family_id = model."familyId"
+ AND model.enabled AND model."isCurrent"
+ AND (
+     access.chat_all_members OR EXISTS (
+         SELECT 1
+         FROM public.app_core_workspacemodelaccess_chat_groups AS permitted
+         JOIN public.app_core_workspacegroup AS team
+           ON team.id = permitted.workspacegroup_id AND team.workspace_id = workspace.id AND team.kind = 'custom'
+         JOIN public.app_core_workspacegroup_members AS belonging
+           ON belonging.workspacegroup_id = team.id AND belonging.workspacemembership_id = member.id
+         WHERE permitted.workspacemodelaccess_id = access.id
+     )
+ )
 JOIN public.app_core_providercredential AS credential ON credential.provider_id = provider.id
 JOIN LATERAL (
     /* model_execution_authority */
@@ -62,7 +77,7 @@ WHERE model."resolvedApi" IN ('openai-responses', 'openai-completions', 'anthrop
           AND grant_row.payload#>>'{executionPolicy,purpose}' = 'agentRunApi'
           AND (grant_row.payload#>>'{executionPolicy,deadlineAtMs}')::bigint
               > (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::bigint
-          AND member.role IN ('owner', 'admin') AND model.enabled AND model."isCurrent"
+          AND member.role IN ('owner', 'admin')
           AND EXISTS (
               SELECT 1 FROM public.app_core_agentrunapioperation operation
               JOIN public.app_core_agentrunapicredential sponsor ON sponsor.id = operation.credential_id

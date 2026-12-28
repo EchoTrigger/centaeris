@@ -8,6 +8,8 @@ from django.conf import settings
 from django.db import transaction
 from django.utils import timezone
 
+from .model_access import run_model_allowed, title_model_allowed
+from .model_adapter.common import model_database_call
 from .models import AgentRun, Session, SessionTitleJob, WorkspaceModelDefaults
 from .workspace_access import agent_run_membership_is_current, locked_workspace_membership_for
 from .workspace_resources import models_for_workspace
@@ -83,6 +85,9 @@ def enqueue_session_title(session, first_run):
     anchor = defaults.titleModelConfig if defaults else None
     if anchor is None or session.titleRevision != 0:
         return None
+    anchor = current_title_model(session.workspace_id, anchor)
+    if not title_model_allowed(first_run, anchor) or not run_model_allowed(first_run):
+        return None
     first_id = AgentRun.objects.filter(session=session).order_by("createdAt", "id").values_list("id", flat=True).first()
     if first_id != first_run.pk:
         return None
@@ -110,7 +115,7 @@ def _publish(job_id):
             pass  # A post-commit broker/receipt failure cannot fail accepted chat.
 
 
-def _eligible(job):
+def _eligible(job, model):
     run, session = job.firstRun, job.session
     configured = WorkspaceModelDefaults.objects.filter(workspace_id=session.workspace_id,
         titleModelConfig__familyId=job.modelConfig.familyId,
@@ -124,11 +129,25 @@ def _eligible(job):
         and run.transitionReason != "agent_run_cancel_requested"
         and run.preAdmissionCancelledAt is None and run.user.is_active
         and agent_run_membership_is_current(run)
+        and run_model_allowed(run, receipt=True)
+        and title_model_allowed(run, model)
+        and model.resolvedApi == job.modelConfig.resolvedApi
+        and model.resolvedApiBase == job.modelConfig.resolvedApiBase
     )
 
 
 def _remaining(job):
     return settings.SESSION_TITLE_TIMEOUT_SECONDS - (timezone.now() - job.createdAt).total_seconds()
+
+
+class TitleAccessLost(Exception):
+    pass
+
+
+def _load_job(job_id):
+    return SessionTitleJob.objects.select_related(
+        "session", "firstRun__user", "firstRun__session", "modelConfig",
+    ).get(pk=job_id)
 
 
 def process_session_title(job_id):
@@ -142,16 +161,24 @@ def process_session_title(job_id):
         _log_outcome(job_id, status, reason, started, queue_ms=queue_ms, error=error)
 
     try:
-        job = SessionTitleJob.objects.select_related(
-            "session", "firstRun__user", "firstRun__session", "modelConfig",
-        ).get(pk=job_id)
+        job = _load_job(job_id)
         queue_ms = max(0, round((timezone.now() - job.createdAt).total_seconds() * 1000))
         model = current_title_model(job.session.workspace_id, job.modelConfig)
         remaining = _remaining(job)
-        if not _eligible(job) or model is None or not title_mode_supported(model, job.thinkingMode) or remaining <= 0:
+        if model is None or not _eligible(job, model) or not title_mode_supported(model, job.thinkingMode) or remaining <= 0:
             finish("skipped", "deadline_expired" if remaining <= 0 else "generation_not_eligible")
             return
-        title = asyncio.run(generate_title(model, job.firstRun.prompt, job.thinkingMode, remaining, job.session_id))
+        @model_database_call
+        def authorize():
+            # Client construction can wait on credentials. Check again after
+            # entering the SDK context and immediately before sending the prompt.
+            current = _load_job(job_id)
+            if current.status != "running" or _remaining(current) <= 0 or not _eligible(current, model):
+                raise TitleAccessLost
+
+        title = asyncio.run(generate_title(
+            model, job.firstRun.prompt, job.thinkingMode, remaining, job.session_id, authorize,
+        ))
         if not isinstance(title, str) or not title.strip() or len(title.strip()) > 200 or "\n" in title.strip():
             finish("failed", "title_invalid")
             return
@@ -162,13 +189,15 @@ def process_session_title(job_id):
             job.session = session
             job.firstRun = AgentRun.objects.get(pk=job.firstRun_id)
             current = current_title_model(session.workspace_id, job.modelConfig)
-            if (member is None or member.pk != job.firstRun.membership_ref or not _eligible(job)
+            if (member is None or member.pk != job.firstRun.membership_ref or not _eligible(job, model)
                     or current is None or current.pk != model.pk or _remaining(job) <= 0):
                 finish("skipped", "deadline_expired" if _remaining(job) <= 0 else "publication_not_eligible")
                 return
             Session.objects.filter(pk=session.pk, titleRevision=job.titleRevision).update(title=title.strip())
             _finish(job_id, "complete")
         _log_outcome(job_id, "complete", "published", started, queue_ms=queue_ms)
+    except TitleAccessLost:
+        finish("skipped", "generation_not_eligible")
     except Exception as error:
         finish("failed", _failure_reason(error), error)
 
@@ -177,7 +206,7 @@ def _finish(job_id, status):
     SessionTitleJob.objects.filter(pk=job_id).update(status=status)
 
 
-async def generate_title(model, prompt, thinking_mode, timeout, session_id):
+async def generate_title(model, prompt, thinking_mode, timeout, session_id, authorize):
     """One cancellable SDK request, zero retries, sharing catalog adapter contracts."""
     from .model_adapter import openai_completions, openai_responses, anthropic_messages
     body = {"thinkingMode": thinking_mode or None, "preparedPrompt": {
@@ -193,6 +222,7 @@ async def generate_title(model, prompt, thinking_mode, timeout, session_id):
             client = await openai_completions.async_open_ai_completions_client(model, body, title_session_id=session_id)
             payload = openai_completions.build_open_ai_completions_request(model, body)
             async with client:
+                await authorize()
                 result = await client.chat.completions.create(**payload, timeout=timeout)
                 if result.choices[0].finish_reason != "stop":
                     raise ValueError("title_incomplete")
@@ -201,6 +231,7 @@ async def generate_title(model, prompt, thinking_mode, timeout, session_id):
             client = await openai_responses.async_open_ai_responses_client(model, body, title_session_id=session_id)
             payload = openai_responses.build_open_ai_responses_request(model, body)
             async with client:
+                await authorize()
                 result = await client.responses.create(**payload, timeout=timeout)
                 if result.status != "completed":
                     raise ValueError("title_incomplete")
@@ -209,6 +240,7 @@ async def generate_title(model, prompt, thinking_mode, timeout, session_id):
             client = await anthropic_messages.async_anthropic_messages_client(model, body, title_session_id=session_id)
             payload = anthropic_messages.build_anthropic_messages_request(model, body)
             async with client:
+                await authorize()
                 result = await client.messages.create(**payload, timeout=timeout)
                 if result.stop_reason != "end_turn":
                     raise ValueError("title_incomplete")

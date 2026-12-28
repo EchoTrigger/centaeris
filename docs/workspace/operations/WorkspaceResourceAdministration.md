@@ -43,6 +43,24 @@ Workspace model selection checks current membership before listing the workspace
 models. Providers, installed Plugins, and connector credentials belong to one
 workspace.
 
+In workspace settings, open **Members and permissions**, then select
+**Groups → Model permissions**.
+Select a model and choose who can use it for chat and title generation.
+New models allow all members for both purposes. Select one or more groups
+to limit access, or clear all checkboxes to disable that use. Save the
+selection. Removing a member from their last authorized group blocks
+their next request to that model.
+
+To turn reranking on or off for the entire workspace, open **Models →
+Retrieval enhancement**. Each search can use only material the member
+can read. See the [model access API](../reference/API.md#workspace-model-access)
+for chat and title permissions.
+
+Changing a provider, protocol or service address keeps the existing
+permissions. New turns use the current configuration. A turn already
+accepted keeps its original model. If that version becomes unavailable,
+further calls for the turn stop.
+
 To change a custom provider's HTTPS host or port, send the new `apiBase` and
 a write-only `secret` in one `PATCH /api/workspaces/{workspaceId}/model-providers/{providerId}`.
 The API saves both changes together. A path-only change can keep the current key.

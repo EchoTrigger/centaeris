@@ -49,7 +49,7 @@ class ProviderSessionHeaderTests(SimpleTestCase):
                 self.assertEqual(probe.call_args.kwargs["default_headers"], {"CommandCode-Session-Id": "model-test:model"})
                 create.side_effect = TimeoutError
                 with self.assertRaises(TimeoutError):
-                    await generate_title(model, "test", "", 3, "session-title")
+                    await generate_title(model, "test", "", 3, "session-title", AsyncMock())
                 self.assertEqual(create.call_args.kwargs["default_headers"], {"CommandCode-Session-Id": "session-title"})
                 self.assertEqual(lookup.call_count, 4)
 
