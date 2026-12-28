@@ -52,7 +52,8 @@ def authorize_connector(authorization, body):
     run = authorization.agent_run
     with transaction.atomic():
         membership = locked_workspace_membership_for(run.user, run.workspace_id)
-        if membership is None or membership.id != run.membership_ref:
+        if (membership is None or membership.id != run.membership_ref
+                or (membership.revoked_at is not None and run.createdAt <= membership.revoked_at)):
             raise ConnectorRejected("mcp_connector_membership_revoked", 403)
         if run.session.purpose == "agentRunApi":
             from .agent_run_api_credentials import authority_is_current, credential_for_run

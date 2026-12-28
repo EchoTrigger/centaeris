@@ -130,6 +130,22 @@ class AgentRunApiCredentialAuthorityTests(TransactionTestCase):
         with self.assertRaisesRegex(CredentialRejected, "api_credential_invalid"):
             authenticate_credential(token + "invalid")
 
+    def test_old_credential_is_not_reactivated_with_the_membership(self):
+        credential, token = self.credential()
+        run = self.create_run(credential)
+        membership = WorkspaceMembership.all_objects.filter(pk=self.membership.pk)
+        membership.update(suspended_at=credential.createdAt, revoked_at=credential.createdAt)
+        self.assertFalse(agent_run_membership_is_current(run))
+        with self.assertRaisesRegex(CredentialRejected, "api_credential_revoked"):
+            authenticate_credential(token)
+        membership.update(suspended_at=None)
+        self.assertFalse(authority_is_current(credential))
+        self.assertFalse(agent_run_membership_is_current(run))
+        with self.assertRaisesRegex(CredentialRejected, "api_credential_revoked"):
+            authenticate_credential(token)
+        fresh, fresh_token = self.credential()
+        self.assertEqual(authenticate_credential(fresh_token), fresh)
+
     def test_previously_issued_long_key_still_authenticates(self):
         credential, _ = self.credential()
         token = f"{credential.pk}.{'a' * 43}"

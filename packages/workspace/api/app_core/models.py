@@ -372,7 +372,19 @@ class Workspace(models.Model):
         return super().save(*args, **kwargs)
 
 
+class CurrentMemberships(models.Manager):
+    def get_queryset(self):
+        return super().get_queryset().filter(suspended_at__isnull=True)
+
+
 class WorkspaceMembership(models.Model):
+    objects = CurrentMemberships()
+    all_objects = models.Manager()
+    # Preserve the provenance of the original admission without transferring it
+    # to a later invitation for the same person.
+    provisioned_by = models.CharField(max_length=64, blank=True)
+    suspended_at = models.DateTimeField(null=True)
+    revoked_at = models.DateTimeField(null=True)
     id = models.CharField(
         primary_key=True,
         max_length=64,
@@ -2846,6 +2858,35 @@ class IdentityProviderRegistration(models.Model):
     registered_at = models.DateTimeField(auto_now_add=True)
     enabled = models.BooleanField(default=True)
     access_revision = models.PositiveBigIntegerField(default=0)
+    active_revision = models.CharField(max_length=64, blank=True)
+
+
+class IdentitySubjectState(models.Model):
+    """A per-source status survives unlinking and prevents stale notifications from restoring access."""
+    provider = models.ForeignKey(IdentityProviderRegistration, on_delete=models.CASCADE)
+    subject_digest = models.CharField(max_length=64)
+    observed_at = models.DateTimeField()
+    enabled = models.BooleanField()
+    changed_at = models.DateTimeField(null=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=["provider", "subject_digest"], name="identity_subject_state_unique"),
+        ]
+
+
+class IdentitySyncReceipt(models.Model):
+    request_id = models.UUIDField(primary_key=True)
+    provider = models.ForeignKey(IdentityProviderRegistration, on_delete=models.PROTECT)
+    revision = models.CharField(max_length=64)
+    observed_at = models.DateTimeField()
+    completed_at = models.DateTimeField(auto_now_add=True)
+    kind = models.CharField(max_length=16)
+    payload_digest = models.CharField(max_length=64)
+    counts = models.JSONField()
+
+    class Meta:
+        indexes = [models.Index(fields=["provider", "kind", "observed_at"], name="identity_snapshot_time")]
 
 
 class IdentityProviderRevision(models.Model):
@@ -2941,6 +2982,65 @@ class ExternalIdentity(models.Model):
         ]
 
 
+class DirectoryConnection(models.Model):
+    """One incoming directory per registered sign-in namespace."""
+    provider = models.OneToOneField(IdentityProviderRegistration, primary_key=True, on_delete=models.PROTECT)
+    token_digest = models.CharField(max_length=64, unique=True, null=True)
+    managed = models.BooleanField(default=False)
+    managed_at = models.DateTimeField(null=True)
+    last_sync_at = models.DateTimeField(null=True)
+    control_generation = models.PositiveBigIntegerField(default=0)
+    generation = models.PositiveBigIntegerField(default=0)
+
+
+class DirectoryResource(models.Model):
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    connection = models.ForeignKey(DirectoryConnection, on_delete=models.PROTECT)
+    external_id = models.CharField(max_length=255, blank=True)
+    version = models.PositiveBigIntegerField(default=1)
+    created_at = models.DateTimeField(auto_now_add=True)
+    modified_at = models.DateTimeField(auto_now=True)
+    deleted_at = models.DateTimeField(null=True)
+
+    class Meta:
+        abstract = True
+
+
+class DirectoryUser(DirectoryResource):
+    """The directory identifier, login subject and local account have independent lifetimes."""
+    user_name = models.CharField(max_length=255)
+    profile = models.JSONField(default=dict)
+    active = models.BooleanField(default=True)
+    status_changed_at = models.DateTimeField(default=timezone.now)
+    subject_digest = models.CharField(max_length=64, null=True)
+    identity = models.OneToOneField(ExternalIdentity, null=True, on_delete=models.SET_NULL, related_name="directory_user")
+    linked_user_id = models.PositiveBigIntegerField(null=True)
+    previous_identity_id = models.CharField(max_length=64, blank=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(Lower("user_name"), "connection", condition=models.Q(deleted_at__isnull=True),
+                                    name="directory_user_name"),
+            models.UniqueConstraint(fields=["connection", "external_id"], condition=models.Q(deleted_at__isnull=True),
+                                    name="directory_user_external"),
+            models.UniqueConstraint(fields=["connection", "subject_digest"], name="directory_user_subject"),
+        ]
+
+
+class DirectoryGroup(DirectoryResource):
+    display_name = models.CharField(max_length=255)
+    members = models.ManyToManyField(DirectoryUser, related_name="directory_groups")
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(Lower("display_name"), "connection", condition=models.Q(deleted_at__isnull=True),
+                                    name="directory_group_name"),
+            models.UniqueConstraint(fields=["connection", "external_id"],
+                                    condition=models.Q(deleted_at__isnull=True) & ~models.Q(external_id=""),
+                                    name="directory_group_external"),
+        ]
+
+
 class IdentityGroup(models.Model):
     """Ordinary workspace groups whose membership comes only from identity rules."""
     group = models.OneToOneField(
@@ -2966,6 +3066,7 @@ class IdentityGroupRule(models.Model):
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     target = models.ForeignKey(IdentityGroup, on_delete=models.CASCADE, related_name="rules")
     provider = models.ForeignKey(IdentityProviderRegistration, on_delete=models.PROTECT)
+    directory_group = models.ForeignKey("DirectoryGroup", null=True, on_delete=models.PROTECT)
     conditions = models.JSONField()
 
     def save(self, *args, **kwargs):
@@ -2978,6 +3079,10 @@ class IdentityGroupRule(models.Model):
         base_manager_name = "objects"
         constraints = [
             models.UniqueConstraint(fields=["target", "provider"], name="unique_identity_group_provider"),
+            models.CheckConstraint(
+                condition=models.Q(directory_group__isnull=True) | models.Q(conditions={}),
+                name="identity_rule_single_source",
+            ),
         ]
 
 
@@ -2987,9 +3092,11 @@ class IdentityGroupVerification(models.Model):
     identity = models.ForeignKey(ExternalIdentity, on_delete=models.CASCADE)
     revision = models.ForeignKey(IdentityProviderRevision, on_delete=models.PROTECT)
     access_revision = models.PositiveBigIntegerField()
+    directory_verified = models.BooleanField(default=False)
     started_at = models.DateTimeField()
     verified_at = models.DateTimeField()
     expires_at = models.DateTimeField()
+    revoked_at = models.DateTimeField(null=True)
 
     class Meta:
         constraints = [
@@ -3004,6 +3111,19 @@ class IdentityGroupMatch(models.Model):
     class Meta:
         constraints = [
             models.UniqueConstraint(fields=["verification", "rule"], name="unique_identity_group_match"),
+        ]
+
+
+class IdentityGroupRevocation(models.Model):
+    """Keep a rule's cutoff across deletion, reassignment, and identity relinking."""
+    membership = models.ForeignKey(WorkspaceMembership, on_delete=models.CASCADE)
+    provider = models.ForeignKey(IdentityProviderRegistration, on_delete=models.CASCADE)
+    group = models.ForeignKey(WorkspaceGroup, on_delete=models.CASCADE)
+    revoked_at = models.DateTimeField()
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=["membership", "provider", "group"], name="identity_group_cutoff"),
         ]
 
 
@@ -3077,9 +3197,6 @@ class BrowserLoginSession(AbstractBaseSession):
     external_identity_id = models.CharField(max_length=64, blank=True, db_index=True)
     absolute_expires_at = models.DateTimeField(null=True)
     upstream_session_digest = models.CharField(max_length=64, blank=True, db_index=True)
-    reauthenticated_at = models.DateTimeField(null=True)
-    proof_digest = models.CharField(max_length=64, blank=True)
-    proof_expires_at = models.DateTimeField(null=True)
 
     class Meta:
         verbose_name = "browser login"

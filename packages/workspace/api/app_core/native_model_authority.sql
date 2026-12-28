@@ -38,6 +38,7 @@ JOIN public.app_core_workspace AS workspace
 JOIN public.app_core_workspacemembership AS member
   ON member.id = run.membership_ref AND member.workspace_id = workspace.id
  AND member.user_id = run.user_id AND member.role IN ('owner', 'admin', 'member')
+ AND member.suspended_at IS NULL AND (member.revoked_at IS NULL OR run."createdAt" > member.revoked_at)
 JOIN public.app_core_session AS session
   ON session.id = run.session_id AND session.workspace_id = workspace.id
  AND session.owner_id = run.user_id
@@ -58,10 +59,10 @@ JOIN public.app_core_workspacemodelaccess AS access
      access.chat_all_members OR EXISTS (
          SELECT 1
          FROM public.app_core_workspacemodelaccess_chat_groups AS permitted
-         JOIN public.app_core_workspacegroup AS team
-           ON team.id = permitted.workspacegroup_id AND team.workspace_id = workspace.id AND team.kind = 'custom'
-         JOIN public.app_core_workspacegroup_members AS belonging
-           ON belonging.workspacegroup_id = team.id AND belonging.workspacemembership_id = member.id
+         JOIN public.app_core_effective_group_membership AS belonging
+           ON belonging.group_id = permitted.workspacegroup_id AND belonging.workspace_id = workspace.id
+          AND belonging.membership_id = member.id
+          AND (belonging.revoked_at IS NULL OR run."createdAt" > belonging.revoked_at)
          WHERE permitted.workspacemodelaccess_id = access.id
      )
  )
@@ -85,6 +86,7 @@ WHERE model."resolvedApi" IN ('openai-responses', 'openai-completions', 'anthrop
               WHERE operation."agentRunId" = run.id AND operation."sessionId" = session.id
                 AND sponsor.workspace_id = workspace.id AND sponsor.user_id = run.user_id
                 AND sponsor.membership_ref = member.id AND sponsor."modelConfig_id" = model.id
+                AND (member.revoked_at IS NULL OR sponsor."createdAt" > member.revoked_at)
           )
       )
   )

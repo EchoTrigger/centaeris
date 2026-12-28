@@ -19,10 +19,14 @@ from .models import (
 APPLICATION_LIFETIME = timedelta(days=7)
 
 
+def subject_digest(provider_id, subject):
+    return digest("identity-application." + provider_id, subject)
+
+
 def application_key(principal):
     return {
         "provider_id": principal.provider_id,
-        "subject_digest": digest("identity-application." + principal.provider_id, principal.subject),
+        "subject_digest": subject_digest(principal.provider_id, principal.subject),
     }
 
 
@@ -104,7 +108,7 @@ def provision_identity(principal, provider, attempt):
                 provider_fingerprint=provider.fingerprint, subject=principal.subject, display_name=principal.display_name,
                 approved_at=approved_at,
             )
-            WorkspaceMembership.objects.create(user=user, workspace_id=target, role="member")
+            WorkspaceMembership.objects.create(user=user, workspace_id=target, role="member", provisioned_by=identity.pk)
     except IntegrityError:
         # Discard the tentative account before reading the winner of a subject uniqueness race.
         winner = ExternalIdentity.objects.select_for_update().select_related("user").filter(

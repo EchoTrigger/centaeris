@@ -33,6 +33,12 @@ def _fixture_routing(alias, route_current_models):
         router.routers = previous
 
 
+def migrate_current(database):
+    """Bring historical fixtures to the running schema before using the live ORM."""
+    executor = MigrationExecutor(database)
+    return executor.migrate(executor.loader.graph.leaf_nodes("app_core")).apps
+
+
 @contextmanager
 def isolated_migration_database(targets, *, route_current_models=False):
     """Never migrate or replace the shared test runner's default database.

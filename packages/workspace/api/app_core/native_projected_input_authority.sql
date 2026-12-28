@@ -17,7 +17,7 @@ SELECT input.descriptor->>'inputRef' AS input_ref,
                WHERE conrelid = 'public.app_core_librarynoterevision'::pg_catalog.regclass
                  AND conname = 'note_revision_body_identity' AND contype = 'c' AND convalidated
            ) THEN 'legacy'
-           WHEN NOT (current_run.session_status = 'active' AND owner.is_active)
+           WHEN NOT (current_run.session_status = 'active' AND current_run.actor_active)
              OR (declared.descriptor IS NULL AND NOT COALESCE(material_scope.personal_library, false)) THEN 'access_revoked'
            WHEN note.status = 'deleted' THEN 'asset_removed'
            WHEN note.status <> 'ready' THEN 'access_revoked'
@@ -45,7 +45,6 @@ SELECT input.descriptor->>'inputRef' AS input_ref,
            ELSE 'active'
        END AS state
 FROM current_run
-JOIN public.auth_user AS owner ON owner.id = current_run.user_id
 LEFT JOIN public.app_core_runmaterialscope AS material_scope ON material_scope.agent_run_id = current_run.id
 CROSS JOIN requested
 CROSS JOIN LATERAL jsonb_array_elements(requested.inputs) WITH ORDINALITY AS input(descriptor, ordinal)

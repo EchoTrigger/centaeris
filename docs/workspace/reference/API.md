@@ -52,7 +52,7 @@ An unsuccessful SAML browser response with a known outstanding request
 returns through the same callback to the original sign-in or settings page.
 A valid browser response for a known but expired request redirects to
 `/login?ssoError=sso_state_invalid` with HTTP 303 and grants no session.
-Malformed or unrelated posts return 400. Logout notices apply only to
+Malformed forms and unknown request states return 400. Logout notices apply only to
 matching sessions and block matching in-flight logins. Unsigned CAS
 logout requests are rejected.
 

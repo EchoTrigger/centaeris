@@ -375,6 +375,8 @@ fn postgres_completed_parent_allows_only_current_child_on_original_sandbox() {
         ("UPDATE runtime.runtime_jobs SET lease_owner='new' WHERE job_kind='subagent.run'", "UPDATE runtime.runtime_jobs SET lease_owner='owner-subagent.run:accepted' WHERE job_kind='subagent.run'"),
         ("UPDATE runtime.runtime_jobs SET lease_expires_at_ms=1 WHERE job_kind='subagent.run'", "UPDATE runtime.runtime_jobs SET lease_expires_at_ms=4000000000000 WHERE job_kind='subagent.run'"),
         ("UPDATE runtime.runtime_jobs SET status='cancelled' WHERE job_kind='subagent.run'", "UPDATE runtime.runtime_jobs SET status='running' WHERE job_kind='subagent.run'"),
+        ("UPDATE public.app_core_workspacemembership SET suspended_at=now()", "UPDATE public.app_core_workspacemembership SET suspended_at=NULL"),
+        ("UPDATE public.app_core_workspacemembership SET revoked_at=now()", "UPDATE public.app_core_workspacemembership SET revoked_at=NULL"),
         ("UPDATE public.app_core_workspacemembership SET role='revoked'", "UPDATE public.app_core_workspacemembership SET role='member'"),
         (r#"UPDATE public.app_core_sessionevent SET payload='{"type":"agent_run_interrupted"}'"#,r#"UPDATE public.app_core_sessionevent SET payload='{"type":"agent_run_completed"}'"#),
         ("DELETE FROM public.app_core_sessionevent",r#"INSERT INTO public.app_core_sessionevent VALUES('ws_1','sess_1','parent',false,'{"type":"agent_run_completed"}')"#),

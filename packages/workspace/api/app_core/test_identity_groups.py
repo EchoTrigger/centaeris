@@ -2,6 +2,7 @@ from datetime import timedelta
 import json
 from unittest.mock import patch
 
+from django.contrib.auth import get_user_model
 from django.test import Client, TestCase, override_settings
 from django.utils import timezone
 
@@ -15,8 +16,8 @@ from .models import (
 from .shared_source_scope import can_select_shared_sources
 from .sso_config import provider_for
 from .test_identity_provisioning import PENDING, ProvisioningFlow
-from .test_managed_identity_providers import ORIGIN
-from .workspace_access import source_access_level_for_membership
+from .test_managed_identity_providers import LINK, ORIGIN
+from .workspace_access import readable_sources_for_memberships, source_access_level_for_membership
 
 
 @override_settings(WEB_ORIGIN=ORIGIN)
@@ -94,6 +95,37 @@ class IdentityGroupLoginTests(ProvisioningFlow, TestCase):
         self.assertEqual(IdentityGroupMatch.objects.count(), 1)
         self.assertEqual(IdentityAuditEvent.objects.filter(action="identity_group_unmatched").count(), 1)
         self.assertIn("student", self.visible(self.browser))
+
+    def test_relinking_a_local_account_preserves_manual_grants_but_requires_fresh_profile_authority(self):
+        user = get_user_model().objects.create_user(username="local@example.test", password=self.password)
+        member = WorkspaceMembership.objects.create(workspace=self.workspace, user=user)
+        members = WorkspaceMembership.objects.filter(pk=member.pk)
+        project = self.group("project")
+        project.members.add(member)
+        self.source("project", project)
+        local = Client(enforce_csrf_checks=True)
+        local.force_login(user)
+        proof = {"currentPassword": self.password}
+
+        def link_and_sign_in():
+            callback = self.approve(self.post(LINK, proof, local))
+            self.assertIn("ssoNotice=linked", local.get(callback)["Location"])
+            self.sign_in()
+
+        def libraries(issued):
+            sources = readable_sources_for_memberships(self.workspace.pk, members, issued_at=issued)
+            return set(sources.values_list("name", flat=True))
+
+        link_and_sign_in()
+        issued = timezone.now()
+        self.assertEqual(libraries(issued), {"student", "project"})
+        identity = ExternalIdentity.objects.get(user=user)
+        unlink = f"/api/account/external-identities/{identity.pk}/unlink"
+        self.assertEqual(self.post(unlink, proof, local).status_code, 200)
+        self.assertEqual(libraries(issued), {"project"})
+        link_and_sign_in()
+        self.assertEqual(libraries(issued), {"project"})
+        self.assertEqual(libraries(timezone.now()), {"student", "project"})
 
     def test_old_browser_loses_file_listing_and_download_when_the_user_changes_groups(self):
         from .tests import streaming_response_bytes

@@ -5,9 +5,8 @@ from copy import copy
 from django.db.models import Q
 
 from .chat_policy import member_choices, resolve_policy
-from .models import (
-    ModelConfig, Source, SourceGrant, WorkspaceChatPolicyEvent, WorkspaceModelAccess, WORKSPACE_ROLES,
-)
+from .effective_groups import active_members, group_assignments
+from .models import ModelConfig, Source, SourceGrant, WorkspaceChatPolicyEvent, WorkspaceModelAccess
 
 
 def _group_choices(group):
@@ -33,13 +32,14 @@ def _affected_sets(group, custom):
     # Read only active overlaps, without fetching names, addresses or profiles.
     if len(custom) < 2:
         return {(pk,) for pk in custom} if group.kind == "all_members" else set()
-    members = group.workspace.memberships.filter(user__is_active=True, role__in=WORKSPACE_ROLES)
-    if group.kind == "custom":
-        members = members.filter(workspace_groups=group)
+    members = active_members(group.workspace_id)
     by_member = defaultdict(set)
-    for member_id, group_id in members.filter(workspace_groups__in=custom).values_list("pk", "workspace_groups"):
+    for member_id, group_id in group_assignments(group.workspace_id, members, custom):
         by_member[member_id].add(group_id)
-    overlaps = {tuple(sorted(ids)) for ids in by_member.values() if len(ids) > 1}
+    overlaps = {
+        tuple(sorted(ids)) for ids in by_member.values()
+        if len(ids) > 1 and (group.kind == "all_members" or group.pk in ids)
+    }
     if group.kind == "all_members":
         overlaps.update((pk,) for pk in custom)
     return overlaps
@@ -84,8 +84,9 @@ def inspect_policy(rows, group, member):
             issues.update(combined.issues)
 
     if member:
-        ids = member.workspace_groups.filter(pk__in=custom).order_by("pk").values_list("pk", flat=True)
-        audience = baseline + [custom[pk] for pk in ids]
+        members = active_members(group.workspace_id).filter(pk=member.pk)
+        assignments = group_assignments(group.workspace_id, members, custom)
+        audience = baseline + [custom[pk] for _, pk in sorted(assignments)]
         options, readable = member_choices(group.workspace_id, member.user_id)
         sources = readable.in_bulk({pk for row in audience for pk in row.source_ids or ()})
         member_models = options.in_bulk()

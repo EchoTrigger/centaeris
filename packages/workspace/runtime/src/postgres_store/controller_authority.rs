@@ -85,7 +85,18 @@ pub(super) fn verify_operation_authority(
         )
         .map_err(|e| e.to_string())?
         .ok_or("retained workspace missing")?;
-    let membership=tx.query_opt("SELECT 1 FROM public.app_core_workspacemembership WHERE id=$1 AND workspace_id=$2 AND user_id::text=$3 AND role IN('owner','admin','member') FOR SHARE", &[&member,&tenant,&user]).map_err(|e|e.to_string())?;
+    let membership = tx
+        .query_opt(
+            r#"SELECT 1 FROM public.app_core_workspacemembership AS member
+               JOIN public.auth_user AS actor ON actor.id = member.user_id AND actor.is_active
+               JOIN public.app_core_agentrun AS run ON run.id = $4 AND run.membership_ref = member.id
+               WHERE member.id = $1 AND member.workspace_id = $2 AND member.user_id::text = $3
+                 AND member.role IN ('owner', 'admin', 'member') AND member.suspended_at IS NULL
+                 AND (member.revoked_at IS NULL OR run."createdAt" > member.revoked_at)
+               FOR SHARE OF member, actor"#,
+            &[&member, &tenant, &user, &b.agent_run_id],
+        )
+        .map_err(|e| e.to_string())?;
     if r.purpose == ControllerPurpose::Execute
         && (workspace.get::<_, String>(0) != "active" || membership.is_none())
     {

@@ -9,9 +9,11 @@ from ninja import Router, Status
 from pydantic import Field
 
 from app_core.identity import configured_sources, register_provider
+from app_core.identity_groups import revoke_rule_matches
 from app_core.identity_mapping import GroupConditions
 from app_core.models import (
-    IdentityAuditEvent, IdentityGroup, IdentityGroupRule, Source, SourceAudience, WorkspaceGroup,
+    IdentityAuditEvent, IdentityGroup, IdentityGroupRule, IdentityProviderRegistration,
+    Source, SourceAudience, WorkspaceGroup,
 )
 from app_core.workspace_access import WORKSPACE_ADMIN_ROLES, locked_workspace_membership_for, workspace_membership_for
 
@@ -157,8 +159,17 @@ def _diff(payload, current, groups, sources):
 
 
 def _edit(request, workspace_id, payload, *, save):
-    if not _admin(request, workspace_id, lock=save):
+    if not _admin(request, workspace_id):
         return Status(404, {"error": "workspace_not_found"})
+    if save:
+        # Lock providers before the workspace, in the same order as login and personnel updates.
+        provider_ids = set(IdentityGroupRule.objects.filter(
+            target__group__workspace_id=workspace_id,
+        ).values_list("provider_id", flat=True))
+        provider_ids.update(rule.provider_id for rule in payload.rules)
+        list(IdentityProviderRegistration.objects.select_for_update().filter(pk__in=provider_ids).order_by("pk"))
+        if not _admin(request, workspace_id, lock=True):
+            return Status(404, {"error": "workspace_not_found"})
     config, current, sources = _catalog(workspace_id)
     if payload.revision != config["revision"]:
         return Status(409, {"error": "identity_groups_changed"})
@@ -174,7 +185,9 @@ def _edit(request, workspace_id, payload, *, save):
         return config
     for key in sorted({pid for gid, pid in changes if (gid, pid) in desired}):
         register_provider(sources[key])
-    IdentityGroupRule.objects.filter(pk__in=[current[k].pk for k in changes if k in current]).delete()
+    replaced = [current[k].pk for k in changes if k in current]
+    revoke_rule_matches(replaced, request.user.pk)
+    IdentityGroupRule.objects.filter(pk__in=replaced).delete()
     IdentityGroup.objects.filter(pk__in=removed).delete()
     for gid in preview["affectedGroupIds"]:
         if gid in targets:

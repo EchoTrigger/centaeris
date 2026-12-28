@@ -254,6 +254,20 @@ class NativeProjectedInputAuthorityTests(PersonalLibraryMaterialFixture, Transac
             captured.assert_called_once()
             transaction.set_rollback(True)
 
+    def test_restored_membership_cannot_resolve_old_grants(self):
+        run = self.new_run()
+        self.activate(run)
+        descriptor, call_id = self.prepared(run)
+        self.confirm(run, descriptor, call_id)
+        self.assert_state(descriptor, "active")
+        membership = WorkspaceMembership.all_objects.filter(pk=run.membership_ref)
+        membership.update(suspended_at=run.createdAt, revoked_at=run.createdAt)
+        self.assertEqual(self.legacy([descriptor]).status_code, 400)
+        self.assertEqual(self.native([descriptor]), [])
+        membership.update(suspended_at=None)
+        self.assertEqual(self.legacy([descriptor]).status_code, 400)
+        self.assertEqual(self.native([descriptor]), [])
+
     def test_live_run_proof_and_membership_are_required(self):
         run = self.new_run()
         self.activate(run)

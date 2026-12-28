@@ -122,7 +122,8 @@ def save_configuration(request, provider, revision):
         revision_id=source.revision, provider=row,
         defaults={"configuration": provider.configuration.revision_data(), "active": True})
     row.access_revision += 1
-    row.save(update_fields=["access_revision"])
+    row.active_revision = source.revision
+    row.save(update_fields=["access_revision", "active_revision"])
     SsoAuthorizationAttempt.objects.filter(provider_id=row.pk).update(expires_at=timezone.now())
     audit_identity("provider_configured", provider=source, actor_id=request.user.pk)
     return row
