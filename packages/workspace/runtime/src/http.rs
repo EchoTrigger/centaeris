@@ -106,6 +106,10 @@ pub(super) fn router(state: HttpServerState) -> Router {
             on_blocking(MethodFilter::GET, catalogs::execution_profile),
         )
         .route(
+            "/internal/sandbox-status",
+            on_blocking(MethodFilter::GET, catalogs::sandbox_status),
+        )
+        .route(
             "/internal/host-event-input",
             on_blocking(MethodFilter::POST, catalogs::host_event_input),
         )

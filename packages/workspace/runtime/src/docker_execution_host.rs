@@ -918,16 +918,8 @@ impl DockerExecutionHostRunner {
     pub fn validate_host() -> Result<(), String> {
         docker_volume_name_from_environment(PLUGIN_VOLUME_NAME_ENV)?;
         docker_volume_name_from_environment(AGENT_MEMORY_VOLUME_NAME_ENV)?;
-        let oci_runtime = OciRuntime::from_environment()?;
-        let runtime_name = oci_runtime.docker_runtime_name();
-        let info = crate::docker_engine::sandbox_info()?;
-        let runtimes = &info["Runtimes"];
-        if runtimes.get(runtime_name).is_none() {
-            return Err(format!(
-                "configured OCI runtime is unavailable: {runtime_name}"
-            ));
-        }
-        crate::docker_storage::require_workspace_backing(runtime_name, &runtimes[runtime_name])?;
+        let runtime = OciRuntime::from_environment()?;
+        validate_sandbox_runtime(&crate::docker_engine::sandbox_info()?, runtime)?;
         #[cfg(target_os = "linux")]
         directory_workspace::validate_startup()?;
         #[cfg(not(target_os = "linux"))]
@@ -3062,6 +3054,54 @@ fn container_name(execution_id: &str) -> String {
 
 fn container_ids_for_agent_run(agent_run_id: &str) -> Result<Vec<String>, String> {
     crate::docker_engine::list_owned(agent_run_id)
+}
+
+fn validate_sandbox_runtime(info: &serde_json::Value, runtime: OciRuntime) -> Result<(), String> {
+    let runtime_name = runtime.docker_runtime_name();
+    let runtimes = &info["Runtimes"];
+    if runtimes.get(runtime_name).is_none() {
+        return Err(format!(
+            "configured OCI runtime is unavailable: {runtime_name}"
+        ));
+    }
+    crate::docker_storage::require_workspace_backing(runtime_name, &runtimes[runtime_name])?;
+    Ok(())
+}
+
+// Check the configured execution host without allocating or waking a sandbox.
+pub(crate) fn sandbox_status() -> &'static str {
+    let Ok(info) = crate::docker_engine::info() else {
+        return "unknown";
+    };
+    let Ok(runtime) = OciRuntime::from_environment() else {
+        return "unavailable";
+    };
+    check_sandbox_status(&info, runtime, |host| {
+        use hosted_execution::host_supervisor::resources::ObservationClock;
+        let observation = crate::environment_supervisor::observe_resources(host, &[])?;
+        let clock = ObservationClock::from_host_kernel(5_000)?;
+        observation.validate_for(host, &[], &clock)
+    })
+}
+
+fn check_sandbox_status(
+    info: &serde_json::Value,
+    runtime: OciRuntime,
+    observe: impl FnOnce(&str) -> Result<(), String>,
+) -> &'static str {
+    let Some(host) = info["ID"].as_str().filter(|id| !id.trim().is_empty()) else {
+        return "unknown";
+    };
+    if crate::docker_storage::require_quota_backing(info).is_err()
+        || validate_sandbox_runtime(info, runtime).is_err()
+    {
+        return "unavailable";
+    }
+    match observe(host) {
+        Ok(()) => "available",
+        Err(reason) if reason == "environment_host_unavailable" => "unavailable",
+        Err(_) => "unknown",
+    }
 }
 
 fn resident_host_id() -> Result<String, String> {
@@ -5704,6 +5744,36 @@ mod tests {
             assert_eq!(host["PidsLimit"], expected.resources.pids_limit);
             assert_eq!(host["NetworkMode"], "none");
         }
+    }
+
+    #[test]
+    fn sandbox_status_requires_the_configured_runtime_and_live_host_evidence() {
+        let info = serde_json::json!({
+            "ID": "host-a",
+            "Runtimes": {"runc": {}},
+            "Driver": "overlay2",
+            "DriverStatus": [["Backing Filesystem", "xfs"], ["Supports d_type", "true"]]
+        });
+        let status = |reply| {
+            check_sandbox_status(&info, OciRuntime::Runc, |host| {
+                assert_eq!(host, "host-a");
+                reply
+            })
+        };
+        assert_eq!(status(Ok(())), "available");
+        assert_eq!(
+            status(Err("environment_host_unavailable".into())),
+            "unavailable"
+        );
+        assert_eq!(
+            status(Err("environment_host_transport_unavailable".into())),
+            "unknown"
+        );
+        assert_eq!(status(Err("private diagnostics".into())), "unknown");
+        assert_eq!(
+            check_sandbox_status(&info, OciRuntime::Runsc, |_| unreachable!()),
+            "unavailable"
+        );
     }
 
     #[test]

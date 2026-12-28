@@ -177,3 +177,15 @@ pub(super) fn execution_profile(
         .map_err(|error| format!("encode Runtime execution profile failed: {error}"))?;
     Ok(http_response(200, "application/json", response))
 }
+
+pub(super) fn sandbox_status(
+    _state: HttpServerState,
+    _request: Request<Bytes>,
+) -> Result<Response<Body>, String> {
+    let response = serde_json::to_vec(&json!({
+        "schema": "runtime.sandbox.status.v1",
+        "status": crate::docker_execution_host::sandbox_status(),
+    }))
+    .map_err(|error| format!("encode sandbox status failed: {error}"))?;
+    Ok(http_response(200, "application/json", response))
+}
