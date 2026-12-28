@@ -1,3 +1,4 @@
+from app_core.feature_access import feature_allowed
 from app_core.issue_access import visible_issues
 """Attach existing Space objects without granting access to their contents."""
 from typing import Literal
@@ -45,7 +46,7 @@ class IssueMaterialsEnvelope(StrictSchema):
 
 
 def _locked_issue(request, workspace_id, issue_id, version):
-    if locked_workspace_membership_for(request.user, workspace_id) is None:
+    if not feature_allowed(locked_workspace_membership_for(request.user, workspace_id), "issues"):
         raise HostedOperationError(404, "workspace_not_found")
     issue = visible_issues(request.user, workspace_id, Issue.objects.select_for_update()).filter(id=issue_id).first()
     if issue is None:
@@ -69,7 +70,7 @@ def _record_change(issue, user, before, after):
 @router.get("/workspaces/{workspace_id}/issues/{issue_id}/materials", auth=session_auth,
             response={200: IssueMaterialsEnvelope} | COMMON_ERROR_RESPONSES)
 def list_issue_materials(request, workspace_id: str, issue_id: str):
-    if workspace_membership_for(request.user, workspace_id) is None:
+    if not feature_allowed(workspace_membership_for(request.user, workspace_id), "issues"):
         return Status(404, {"error": "workspace_not_found"})
     issue = visible_issues(request.user, workspace_id).filter(id=issue_id).first()
     if issue is None:

@@ -31,7 +31,7 @@ function checkbox(purpose: string, name: string) {
 
 async function setup(role = "admin", language = "en") {
   await i18n.changeLanguage(language);
-  const workspace = { id: "one", name: "Research space", role, avatarUrl: null, navigationItems: null };
+  const workspace = { id: "one", name: "Research space", role, avatarUrl: null, featureItems: null, navigationItems: null };
   const models = vi.fn().mockResolvedValue({ groups, models: [model, preset] });
   const write = vi.fn();
   const changed = vi.fn();

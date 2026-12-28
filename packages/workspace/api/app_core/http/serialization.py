@@ -1,3 +1,4 @@
+from app_core.feature_access import workspace_features
 from app_core.models import (
     Artifact,
     Session,
@@ -7,11 +8,12 @@ from app_core.models import (
     Source,
     SourceObject,
     UserLibraryObject,
-    Workspace,
+    WorkspaceMembership,
 )
 
 
-def serialize_workspace(workspace: Workspace, role: str) -> dict:
+def serialize_workspace(membership: WorkspaceMembership) -> dict:
+    workspace = membership.workspace
     return {
         "id": workspace.id,
         "name": workspace.name,
@@ -19,8 +21,8 @@ def serialize_workspace(workspace: Workspace, role: str) -> dict:
                       if workspace.avatar_digest else None),
         "description": workspace.description,
         "status": workspace.status,
-        "role": role,
-        "navigationItems": workspace.navigation_items,
+        "role": membership.role,
+        **workspace_features(membership),
     }
 
 

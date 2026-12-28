@@ -156,6 +156,7 @@ export type WorkspaceSummary = {
   status?: string;
   avatarUrl: string | null;
   navigationItems: WorkspaceNavigationItemId[] | null;
+  featureItems: WorkspaceNavigationItemId[] | null;
 };
 
 export function requireWorkspaces(value: unknown): WorkspaceSummary[] {
@@ -169,6 +170,8 @@ export function requireWorkspaces(value: unknown): WorkspaceSummary[] {
       || !workspace.avatarUrl.startsWith(`/api/workspaces/${encodeURIComponent(workspace.id)}/avatar/`)
       || !/^[a-f0-9]{64}$/.test(workspace.avatarUrl.slice(`/api/workspaces/${encodeURIComponent(workspace.id)}/avatar/`.length))))
     || !isWorkspaceNavigationItems(workspace.navigationItems)
+    || !isWorkspaceNavigationItems(workspace.featureItems)
+    || (workspace.featureItems !== null && !workspace.featureItems.includes("agent"))
     || typeof workspace.role !== "string"
     || !["owner", "admin", "member"].includes(workspace.role)
   ))) throw new Error("workspaces_invalid");

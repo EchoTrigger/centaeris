@@ -1,7 +1,7 @@
 import { animate } from "@centaeris/ui/motion";
 import { useTranslation } from "../i18n";
 import { useLayoutEffect, useRef, useState } from "react";
-import { Archive, ArrowLeft, Building2, ChevronRight, Cpu, KeyRound, List, Network, Server, Settings, ShieldCheck, SlidersHorizontal, Terminal, Users } from "lucide-react";
+import { Archive, ArrowLeft, Building2, ChevronRight, Cpu, KeyRound, Network, Server, Settings, ShieldCheck, SlidersHorizontal, Terminal, Users } from "lucide-react";
 import { Link, Navigate, useLoaderData, useLocation, useNavigate, useOutletContext, useRouteLoaderData } from "react-router";
 import { ApiError, apiJson, jsonOptions } from "../api";
 import { LanguageSelector } from "../components/LanguageSelector";
@@ -17,11 +17,10 @@ import WorkspaceGroupsRoute from "./WorkspaceGroupsRoute";
 import WorkspaceMembersRoute from "./WorkspaceMembersRoute";
 import EnvironmentSettings from "./EnvironmentSettings";
 import WorkspaceProfileSettings from "./WorkspaceProfileSettings";
-import WorkspaceNavigationSettings from "./WorkspaceNavigationSettings";
 import { SessionArchive } from "./SessionArchive";
 import { DEVELOPER_DOC_GROUPS, developerDocSearch, developerTopic, DeveloperSettings } from "./DeveloperSettings";
 import { useNavigationScroll, useWorkspaceNavigation } from "../shell/workspaceNavigationState";
-import { EXTENSIONS_NAVIGATION_ITEM, workspaceAgentPath } from "../shell/workspaceNavigationItems";
+import { canUseFeature, EXTENSIONS_NAVIGATION_ITEM, workspaceAgentPath } from "../shell/workspaceNavigationItems";
 import { WORKSPACE_NAVIGATION_ICONS } from "../shell/workspaceNavigationIcons";
 
 const ADMIN_ROLES = new Set(["owner", "admin"]);
@@ -31,10 +30,9 @@ const SECTIONS = (t) => ({
   security: { label: t("settingsRoute.security"), title: t("settingsRoute.security"), icon: ShieldCheck, group: t("settingsRoute.personal"), account: true },
   "identity-providers": { label: t("identityProviders.title"), title: t("identityProviders.title"), icon: KeyRound, group: t("settingsRoute.platform"), platform: true },
   "workspace-profile": { label: t("workspaceProfile.title"), title: t("workspaceProfile.title"), icon: Building2, group: t("settingsRoute.workspace") },
-  navigation: { label: t("workspaceNavigation.title"), title: t("workspaceNavigation.title"), icon: List, group: t("settingsRoute.workspace") },
   plugins: {
     label: t(EXTENSIONS_NAVIGATION_ITEM.label), title: t(EXTENSIONS_NAVIGATION_ITEM.label), icon: WORKSPACE_NAVIGATION_ICONS[EXTENSIONS_NAVIGATION_ITEM.id],
-    group: t("settingsRoute.workspace"), workspaceMember: true,
+    group: t("settingsRoute.workspace"), feature: "extensions",
   },
   members: { label: t("invitationActivationRoute.member"), title: t("settingsRoute.membersAndPermissions"), icon: Users, group: t("settingsRoute.workspace") },
   environment: { label: t("environmentSettings.title"), title: t("environmentSettings.title"), icon: Server, group: t("settingsRoute.workspace") },
@@ -230,7 +228,9 @@ export default function SettingsPage() {
   const sections = SECTIONS(t);
   const selected = sections[section];
   const allowedSections = Object.entries(sections).filter(([, item]) => (
-    item.platform ? user.isSuperuser : item.account || (item.workspaceMember ? Boolean(workspace) : item.resourceManagement ? canManageResources : canManageWorkspace)
+    item.platform ? user.isSuperuser
+      : item.feature ? workspace && canUseFeature(workspace, item.feature)
+      : item.account || (item.workspaceMember ? Boolean(workspace) : item.resourceManagement ? canManageResources : canManageWorkspace)
   ));
 
   if (!selected) {
@@ -254,7 +254,6 @@ export default function SettingsPage() {
     : section === "identity-providers" ? <IdentityProviders key={user.id} />
     : section === "security" ? <AccountSecurity key={JSON.stringify([user.id, location.search])} canVerifyPassword={user.canVerifyPassword} />
     : section === "workspace-profile" ? <WorkspaceProfileSettings key={workspace.id} workspace={workspace} />
-    : section === "navigation" ? <WorkspaceNavigationSettings key={workspace.id} workspace={workspace} />
     : section === "plugins" ? <WorkspaceExtensions workspace={workspace} isSuperuser={user.isSuperuser} returnTo={closeTo} />
     : section === "members" ? <WorkspaceMembersRoute embedded />
     : section === "archive" ? <SessionArchive key={workspace.id} workspace={workspace} returnTo={closeTo} />

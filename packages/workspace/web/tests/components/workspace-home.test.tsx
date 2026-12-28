@@ -110,7 +110,7 @@ test("password editing keeps validation in the dialog and clears a cancelled dra
 
 test("the sidebar signs out only this browser without a device or provider request", async () => {
   const user = userEvent.setup();
-  const workspace = { id: "research", name: "Research", role: "member" };
+  const workspace = { id: "research", name: "Research", role: "member", featureItems: null };
   const requests: string[] = [];
   vi.stubGlobal("fetch", async (url: string, options: RequestInit) => {
     const path = new URL(url).pathname;
@@ -134,7 +134,7 @@ test("the sidebar signs out only this browser without a device or provider reque
 
 test("archive deletion confirms its scope and retries only conversations that failed", async () => {
   const user = userEvent.setup();
-  const workspace = { id: "research", role: "owner" };
+  const workspace = { id: "research", role: "owner", featureItems: null };
   const removed: string[] = [];
   let failOnce = true;
   vi.stubGlobal("fetch", async (url: string, options: RequestInit) => {
@@ -218,7 +218,7 @@ test("workspace search reports a failed source and can retry the same query", as
 
 test("workspace settings replace the work navigation and return to the same draft", async () => {
   const user = userEvent.setup();
-  const workspace = { id: "research", name: "Research", role: "owner", avatarUrl: null, navigationItems: ["myIssues", "agent", "library", "extensions"] };
+  const workspace = { id: "research", name: "Research", role: "owner", avatarUrl: null, featureItems: null, navigationItems: ["myIssues", "agent", "library", "extensions"] };
   const anotherWorkspace = { ...workspace, id: "design", name: "Design" };
   vi.stubGlobal("fetch", async (url: string) => {
     if (url.endsWith("/archived-sessions")) return Response.json({ sessions: [{ id: "archived", title: "Archived conversation" }] });
@@ -345,7 +345,7 @@ test("workspace settings replace the work navigation and return to the same draf
 
 test("a conversation keeps its draft while floating above work, minimizing and expanding", async () => {
   const user = userEvent.setup();
-  const workspace = { id: "dock", name: "Dock", navigationItems: ["agent", "myIssues"] };
+  const workspace = { id: "dock", name: "Dock", featureItems: null, navigationItems: ["agent", "myIssues"] };
   const router = createMemoryRouter([{ id: "authenticated", loader: () => ({ user: { id: "dock-user" } }), HydrateFallback: () => null, children: [{ id: "workspace", path: "/w/dock", loader: () => ({ workspace, selectedSession: null }), Component: WorkspaceHomeRoute, children: [{ path: "app", element: <></> }, { path: "work", element: <h1>工作列表</h1> }] }] }], { initialEntries: ["/w/dock/app"] });
   render(<RouterProvider router={router} />);
   await user.type(await screen.findByRole("textbox", { name: "Session draft" }), "保留这段草稿");
@@ -369,7 +369,7 @@ test("a conversation keeps its draft while floating above work, minimizing and e
 
 test("Agent returns to the floating conversation while explicit new conversation still opens a draft", async () => {
   const user = userEvent.setup();
-  const workspace = { id: "bound", name: "Bound", navigationItems: ["agent", "library", "teamHome"] };
+  const workspace = { id: "bound", name: "Bound", featureItems: null, navigationItems: ["agent", "library", "teamHome"] };
   const session = { id: "kept-session", title: "Retained conversation" };
   const router = createMemoryRouter([{
     id: "authenticated", loader: () => ({ user: { id: "bound-user" } }), HydrateFallback: () => null,

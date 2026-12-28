@@ -10,12 +10,12 @@ from app_core.artifact_storage import ArtifactLocator
 from app_core.assets import DeferredInputResolutionError
 from app_core.citation_text import NATIVE_TEXT_TYPES, native_text_body_lines
 from app_core.deferred_input import DeferredInputBindingError
+from app_core.feature_checks import personal_library_allowed
 from app_core.material_block_index import indexed_representations
 from app_core.shared_materials import is_shared_citation, resolve_shared_input, visible_citations
 from app_core.models import (
     Artifact,
     DerivedRepresentation,
-    SessionAssetLink,
     SessionCitationProjection,
     SourceObject,
     UserLibraryObject,
@@ -25,6 +25,7 @@ from app_core.workspace_access import (
     workspace_membership_for,
 )
 
+from .attachment_access import can_read_source_file, personal_attachment
 from .security import usage_auth
 from .storage_stream import stored_file_response
 
@@ -97,11 +98,10 @@ async def artifact_download(request, artifact_id: str):
     auth=usage_auth("artifacts:read"),
     response=None,
 )
-async def source_object_download(request, source_object_id: str):
-    selected = await _select_source_object_download(
-        request.user.id,
-        source_object_id,
-    )
+async def source_object_download(request, source_object_id: str, attachmentId: str | None = None):
+    if not _valid_attachment_query(request, attachmentId):
+        return JsonResponse({"error": "library_attachment_query_invalid"}, status=400)
+    selected = await _select_source_object_download(request.user.id, source_object_id, attachmentId)
     return await _stream_selected(selected)
 
 
@@ -196,20 +196,13 @@ def _select_artifact_download(user_id: int, artifact_id: str):
 
 
 @sync_to_async(thread_sensitive=True)
-def _select_source_object_download(user_id: int, source_object_id: str):
+def _select_source_object_download(user_id: int, source_object_id: str, attachment_id=None):
     user = _user_for_id(user_id)
     try:
         item = SourceObject.objects.select_related("source").get(
             id=source_object_id,
         )
-        membership = workspace_membership_for(user, item.workspace_id)
-        if membership is None:
-            raise SourceObject.DoesNotExist
-        if not source_access_is_at_least(
-            membership,
-            item.source,
-            "read",
-        ):
+        if not can_read_source_file(user, item, attachment_id):
             raise SourceObject.DoesNotExist
     except SourceObject.DoesNotExist:
         return JsonResponse({"error": "source_object_not_found"}, status=404)
@@ -223,7 +216,7 @@ def _select_source_object_download(user_id: int, source_object_id: str):
 def _valid_attachment_query(request, attachment_id):
     return not request.GET or (
         set(request.GET) == {"attachmentId"}
-        and bool(attachment_id)
+        and bool(attachment_id) and len(attachment_id) <= 64 and "\0" not in attachment_id
         and request.GET.getlist("attachmentId") == [attachment_id]
     )
 
@@ -269,18 +262,15 @@ def _select_library_object(user_id: int, library_object_id: str, *, preview: boo
         return JsonResponse({"error": "library_object_not_found"}, status=404)
     filename = item.displayName
     if attachment_id is not None:
-        link = SessionAssetLink.objects.filter(
-            pk=attachment_id, userLibraryObject=item, attachedBy_id=user_id,
-            capturedOwnerKind="userLibraryObject", capturedOwnerId=item.id,
-            session__owner_id=user_id, session__purpose="interactive",
-        ).select_related("session").first()
-        if (not link or link.workspace_id != link.session.workspace_id
-                or workspace_membership_for(_user_for_id(user_id), link.workspace_id) is None):
+        link = personal_attachment(_user_for_id(user_id), item, attachment_id)
+        if link is None:
             return JsonResponse({"error": "library_object_not_found"}, status=404)
         item = _library_version(item, link.capturedContentGeneration, link.capturedSha256)
         if not item or item.sizeBytes != link.capturedSizeBytes:
             return JsonResponse({"error": "attachment_source_stale"}, status=409)
         filename = link.capturedDisplayName
+    elif not personal_library_allowed(user_id):
+        return JsonResponse({"error": "library_object_not_found"}, status=404)
     content_type = item.contentType
     if preview and _is_code_preview(filename, content_type):
         content_type = "text/plain"

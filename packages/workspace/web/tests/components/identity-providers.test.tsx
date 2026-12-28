@@ -60,7 +60,7 @@ afterEach(() => {
 });
 
 function openSettings(isSuperuser: boolean, section: string) {
-  const workspace = { id: "team", name: "Team", role: "owner" };
+  const workspace = { id: "team", name: "Team", role: "owner", featureItems: null };
   const user = { id: "me", isSuperuser };
   const router = createMemoryRouter([{
     id: "authenticated", loader: () => ({ user }), children: [

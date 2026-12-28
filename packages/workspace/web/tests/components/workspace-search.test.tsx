@@ -206,3 +206,15 @@ test("returning to search reauthorizes results before showing revoked content", 
   await waitFor(() => expect(screen.queryByText("agentChat.loading")).toBeNull());
   expect(screen.queryByRole("option", { name: /Restricted material/ })).toBeNull();
 });
+
+test("a restored library filter does not query materials without library access", async () => {
+  request.mockResolvedValue({ matches: [hit("answer")], nextCursor: null });
+  const router = createMemoryRouter([
+    { path: "/", element: <WorkspaceSearch workspaceId="research" allowLibrary={false} onClose={() => {}} /> },
+  ], { initialEntries: ["/#search?q=answer&filter=library"] });
+  render(<RouterProvider router={router} />);
+  await screen.findByRole("option", { name: /Conversation answer/ });
+  expect(request.mock.calls.every(([path]) => path.includes("/sessions/search"))).toBe(true);
+  expect(screen.queryByRole("button", { name: "libraryObjectRoute.library" })).toBeNull();
+  router.dispose();
+});

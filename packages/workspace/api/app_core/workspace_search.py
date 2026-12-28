@@ -6,6 +6,7 @@ from django.db.models import F, OuterRef, Q, Subquery, Value
 from django.db.models.functions import Greatest, Lower, StrIndex, Substr
 
 from .assets import source_object_is_granted
+from .feature_access import feature_allowed
 from .material_contract import KnowledgeError, MAX_READ_BYTES
 from .material_storage import read_stored
 from .models import DerivedRepresentation, KnowledgeSegment, SourceObject, UserLibraryObject
@@ -17,8 +18,11 @@ READ_LINES = 200
 
 
 def _scope(user, workspace_id):
-    if workspace_membership_for(user, workspace_id) is None:
+    membership = workspace_membership_for(user, workspace_id)
+    if membership is None:
         raise KnowledgeError("workspace_not_found", 404)
+    if not feature_allowed(membership, "library"):
+        return UserLibraryObject.objects.none(), SourceObject.objects.none()
     library = UserLibraryObject.objects.filter(owner=user, status="ready", deletedAt__isnull=True).exclude(objectKind="folder")
     granted = source_access_map_for_workspace_member(user, workspace_id)
     if granted is None:
@@ -97,6 +101,8 @@ def search_workspace(user, workspace_id, *, query, limit=20, cursor=None):
         _folded=Lower("summary")).filter(_folded__contains=query.lower()).annotate(
         _start=Greatest(StrIndex("_folded", Value(query.lower())) - Value(70), Value(1)),
     ).annotate(_snippet=Substr("summary", F("_start"), max(SNIPPET_LENGTH, len(query) + 140)))
+    if not feature_allowed(workspace_membership_for(user, workspace_id), "issues"):
+        deliveries = deliveries.none()
     for row in _after(deliveries, "deliverable:", after).order_by("pk").values(
         "id", "issue_id", "issue__title", "revision", "_snippet")[:limit + 1]:
         matches.append({"id": "deliverable:" + str(row["id"]), "kind": "deliverable", "title": row["issue__title"],

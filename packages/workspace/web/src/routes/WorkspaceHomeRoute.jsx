@@ -3,6 +3,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { Outlet, matchPath, useLocation, useNavigate, useRouteLoaderData } from "react-router";
 import { useTranslation } from "../i18n";
 import { AppPageContent } from "./AppRoute";
+import { dockDestination } from "../shell/workspaceNavigationItems";
 import { isWorkspaceCatalogPath } from "../shell/sessionNavigation.mjs";
 import { readChatLayout, writeChatLayout } from "../shell/workspaceChatState";
 
@@ -27,6 +28,7 @@ export default function WorkspaceChatLayout() {
   const isChatRoute = Boolean(matchPath(`${base}/app`, location.pathname) || matchPath(`${base}/sessions/:sessionId`, location.pathname));
   const isCatalogRoute = isWorkspaceCatalogPath(base, location.pathname);
   const overlayOnly = !isChatRoute && !isCatalogRoute;
+  const dockPath = dockDestination(workspace, base, lastCatalog.current);
   const currentCatalog = isCatalogRoute ? location.pathname + location.search : lastCatalog.current;
   lastCatalog.current = currentCatalog;
   const [chatLocation, setChatLocation] = useState(() => isChatRoute ? location : restored.activeSessionId ? {
@@ -94,7 +96,7 @@ export default function WorkspaceChatLayout() {
   return <div className="workspaceChatLayout">
     {chatLocation || isCatalogRoute ? <div hidden={overlayOnly && !floating}>
       <AppPageContent
-        dockContainer={dockContainer}
+        dockContainer={dockPath ? dockContainer : null}
         dockedSessionIds={dockedSessionIds}
         onKeepChatTab={keepChatTab}
         onCloseChatTab={closeChatTab}
@@ -109,15 +111,15 @@ export default function WorkspaceChatLayout() {
           setFloating(true);
         }}
         onMinimizeChat={() => setFloating(false)}
-        onDockChat={() => { setFloating(true); navigate(lastCatalog.current || `${base}/work`); }}
+        onDockChat={dockPath ? () => { setFloating(true); navigate(dockPath); } : null}
         onExpandChat={() => { closeChatTab(chatSession?.id || "draft"); setFloating(false); navigate(chatLocation ? chatLocation.pathname + chatLocation.search : `${base}/app`); }}
         onOpenFloatingSession={session => {
           if (!isChatRoute) {
             setChatSession(session);
             setChatLocation({ pathname: session?.id ? `${base}/sessions/${encodeURIComponent(session.id)}` : `${base}/app`, search: "", state: null });
-          } else {
+          } else if (dockPath) {
             pendingFloatingSession.current = session;
-            navigate(lastCatalog.current || `${base}/work`);
+            navigate(dockPath);
           }
           setFloating(true);
         }}

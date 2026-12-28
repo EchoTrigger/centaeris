@@ -19,7 +19,7 @@ const shared = { kind: "sourceObject", id: "guide", title: "docs/draft.pdf", sou
 
 function archive() {
   const catalog = "/w/research/library?view=knowledge";
-  const router = createMemoryRouter([{ path, element: <SessionArchive workspace={{ id: "research" }} returnTo={catalog} /> }], {
+  const router = createMemoryRouter([{ path, element: <SessionArchive workspace={{ id: "research", featureItems: null }} returnTo={catalog} /> }], {
     initialEntries: [{ pathname: path, search: "?view=deleted", state: { returnTo: catalog } }],
   });
   render(<RouterProvider router={router} />);

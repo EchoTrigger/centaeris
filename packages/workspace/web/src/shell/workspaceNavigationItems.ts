@@ -51,3 +51,33 @@ export function isWorkspaceNavigationItems(value: unknown): value is WorkspaceNa
     && value.every((id) => navigationItemIds.has(id))
     && new Set(value).size === value.length);
 }
+
+/** Feature access is resolved by the server. A legacy menu only affects the sidebar. */
+type FeatureScope = { featureItems: WorkspaceNavigationItemId[] | null };
+
+export function canUseFeature(workspace: FeatureScope, key: WorkspaceNavigationItemId) {
+  return workspace.featureItems === null || workspace.featureItems.includes(key);
+}
+
+export function catalogAllowed(workspace: FeatureScope, path: string) {
+  if (workspace.featureItems === null) return true;
+  const [area, page, detail] = path.split(/[?#]/, 1)[0].split("/").filter(Boolean);
+  if (area === "library" || area === "extensions") return canUseFeature(workspace, area);
+  if (area !== "work") return false;
+  if ((page === "tasks" || page === "mine") && detail) {
+    return canUseFeature(workspace, "myIssues") || canUseFeature(workspace, "teamIssues");
+  }
+  const route = page && page !== "mine" ? `/work/${page}` : "/work";
+  return [...PRIMARY_NAVIGATION_ITEMS, ...TEAM_NAVIGATION_ITEMS].some(
+    item => item.path === route && canUseFeature(workspace, item.id),
+  );
+}
+
+export function dockDestination(workspace: FeatureScope, base: string, last: string | null) {
+  if (last?.startsWith(base + "/") && catalogAllowed(workspace, last.slice(base.length))) return last;
+  if (canUseFeature(workspace, "myIssues")) return base + "/work";
+  const page = [...PRIMARY_NAVIGATION_ITEMS, ...TEAM_NAVIGATION_ITEMS].find(
+    item => item.id !== "agent" && canUseFeature(workspace, item.id),
+  );
+  return page ? base + page.path : null;
+}

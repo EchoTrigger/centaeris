@@ -7,6 +7,7 @@ from .hosted_operations import HostedOperationError
 from .issue_access import issue_visible_to
 from .models import (Artifact, Issue, IssueDeliverable, IssueDeliverableResponse, IssueEvent,
                      IssueExecution, IssueNotification, WorkspaceMembership, WORKSPACE_ROLES)
+from .feature_access import feature_allowed
 from .workspace_access import locked_workspace_membership_for, workspace_membership_for
 
 
@@ -16,7 +17,7 @@ def visible_deliverables(user, workspace_id):
 
 def get_issue(user, workspace_id, issue_id, *, version=None):
     membership = (locked_workspace_membership_for if version is not None else workspace_membership_for)(user, workspace_id)
-    if membership is None:
+    if not feature_allowed(membership, "issues"):
         raise HostedOperationError(404, "workspace_not_found")
     query = Issue.objects.select_for_update() if version is not None else Issue.objects
     issue = query.filter(pk=issue_id, workspace_id=workspace_id).first()

@@ -1,11 +1,11 @@
 import { useWorkspaceDocumentIdentity } from "./shell/useWorkspaceDocumentIdentity";
 import { clearWorkspaceIdentityCache } from "./shell/workspaceIdentityCache";
 import { WorkspaceSearchHistory } from "./shell/workspaceSearchState";
-import { workspaceAgentPath } from "./shell/workspaceNavigationItems";
+import { catalogAllowed, workspaceAgentPath } from "./shell/workspaceNavigationItems";
 
 import { useTranslation } from "./i18n";
 import { useEffect, useState } from "react";
-import { Navigate, Outlet, createBrowserRouter, redirect, redirectDocument, useLoaderData, useLocation, useRevalidator, useRouteLoaderData } from "react-router";
+import { Navigate, Outlet, useParams, createBrowserRouter, redirect, redirectDocument, useLoaderData, useLocation, useRevalidator, useRouteLoaderData } from "react-router";
 import { ApiError, apiJson, hasAuthenticationRequiredHandler, isAuthenticationRequired, requireWorkspaces, type WorkspaceSummary } from "./api";
 import { SessionExpiredDialog } from "./components/SessionExpiredDialog";
 import { requireLoginUser } from "./loginSessions";
@@ -70,6 +70,17 @@ function WorkspaceEntry() {
     />;
   }
   return <WorkspaceChooserRoute />;
+}
+
+function CatalogAccess({ area }: { area: "work" | "library" | "extensions" }) {
+  const { workspace } = useRouteLoaderData("workspace") as WorkspaceLoaderData;
+  const params = useParams();
+  if (!catalogAllowed(workspace, area + "/" + (params["*"] ?? ""))) {
+    return <Navigate replace to={workspaceAgentPath(workspace.id)} />;
+  }
+  if (area === "work") return <WorkPrototypeRoute />;
+  if (area === "library") return <LibraryRoute embedded />;
+  return <ExtensionsRoute />;
 }
 
 function WorkspaceLayout() {
@@ -234,14 +245,15 @@ export function createRouter() {
                   Component: WorkspaceHomeRoute,
                   children: [
                     { path: "app", element: <></> },
-                    { path: "work/*", Component: WorkPrototypeRoute },
+                    { path: "work/*", element: <CatalogAccess area="work" /> },
                     { path: "sessions/:sessionId", element: <></> },
                     { path: "library", loader: ({ request, params }) => new URL(request.url).searchParams.get("view") === "skills"
-                      ? redirect(`/w/${encodeURIComponent(params.workspaceId || "")}/extensions?view=skills`) : null, element: <LibraryRoute embedded />, children: [
+                      ? redirect(`/w/${encodeURIComponent(params.workspaceId || "")}/extensions?view=skills`) : null, element: <CatalogAccess area="library" />, children: [
                         { path: ":libraryObjectId", element: <LibraryObjectRoute embedded inline /> },
                       ] },
-                    { path: "extensions", Component: ExtensionsRoute },
-                    ...["preferences", "security", "identity-providers", "general", "workspace-profile", "navigation", "plugins", "members", "groups", "models", "environment", "developer", "archive"].map((section) => ({ path: `settings/${section}`, Component: SettingsRoute })),
+                    { path: "extensions", element: <CatalogAccess area="extensions" /> },
+                    { path: "settings/navigation", loader: ({ params }) => redirect(workspaceAgentPath(params.workspaceId || "")) },
+                    ...["preferences", "security", "identity-providers", "general", "workspace-profile", "plugins", "members", "groups", "models", "environment", "developer", "archive"].map((section) => ({ path: `settings/${section}`, Component: SettingsRoute })),
                   ],
                 },
                 { path: "trash/sessions/:sessionId", Component: TrashSessionRoute },

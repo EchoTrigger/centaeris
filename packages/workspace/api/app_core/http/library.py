@@ -6,6 +6,10 @@ from django.conf import settings
 from django.core.files.storage import default_storage
 from django.db import transaction
 from django.utils import timezone
+from functools import wraps
+
+from app_core.feature_access import feature_allowed
+from app_core.feature_checks import personal_library_allowed
 from app_core.note_content import content_source
 from ninja import Router, Status
 from pydantic import Field
@@ -122,6 +126,15 @@ class LibraryNameConflict(ValueError):
     pass
 
 
+def _personal_library(view):
+    @wraps(view)
+    def checked(request, *args, **kwargs):
+        if not personal_library_allowed(request.user.pk):
+            return Status(404, {"error": "library_object_not_found"})
+        return view(request, *args, **kwargs)
+    return checked
+
+
 @router.get("/upload-limits", auth=session_auth, response={200: UploadLimitsResponse} | COMMON_ERROR_RESPONSES)
 def upload_limits(request):
     if request.GET:
@@ -134,6 +147,7 @@ def upload_limits(request):
     auth=session_auth,
     response={200: LibraryObjectsEnvelope} | COMMON_ERROR_RESPONSES,
 )
+@_personal_library
 def list_library(request):
     try:
         parent_folder = _library_parent(
@@ -158,6 +172,7 @@ def list_library(request):
     auth=session_auth,
     response={201: LibraryObjectsEnvelope} | COMMON_ERROR_RESPONSES,
 )
+@_personal_library
 def upload_library_objects(request):
     stored = []
     try:
@@ -196,6 +211,7 @@ def upload_library_objects(request):
     auth=session_auth,
     response={201: LibraryObjectEnvelope} | COMMON_ERROR_RESPONSES,
 )
+@_personal_library
 def create_library_folder(request, payload: CreateLibraryFolderRequest):
     try:
         display_name = _require_library_display_name(payload.display_name)
@@ -230,6 +246,7 @@ def create_library_folder(request, payload: CreateLibraryFolderRequest):
     auth=session_auth,
     response={201: LibraryNoteSaveEnvelope} | COMMON_ERROR_RESPONSES,
 )
+@_personal_library
 def create_library_note(request, payload: CreateLibraryNoteRequest):
     from app_core.library_notes import NoteSaveError, create_note
     try:
@@ -249,6 +266,7 @@ def create_library_note(request, payload: CreateLibraryNoteRequest):
     auth=session_auth,
     response={200: LibraryObjectEnvelope} | COMMON_ERROR_RESPONSES,
 )
+@_personal_library
 def get_library_object(request, library_object_id: str):
     try:
         item = _library_object(request.user, library_object_id)
@@ -264,6 +282,7 @@ def get_library_object(request, library_object_id: str):
     auth=session_auth,
     response={200: LibraryObjectEnvelope} | COMMON_ERROR_RESPONSES,
 )
+@_personal_library
 def update_library_object(
     request,
     library_object_id: str,
@@ -338,6 +357,7 @@ def update_library_object(
     auth=session_auth,
     response={200: DeletedResponse} | COMMON_ERROR_RESPONSES,
 )
+@_personal_library
 def delete_library_object(request, library_object_id: str):
     try:
         with transaction.atomic():
@@ -365,6 +385,7 @@ def delete_library_object(request, library_object_id: str):
     auth=session_auth,
     response={200: LibraryObjectEnvelope} | COMMON_ERROR_RESPONSES,
 )
+@_personal_library
 def restore_library_object(request, library_object_id: str):
     return _restore_library_object(request, library_object_id)
 
@@ -431,6 +452,7 @@ def _restore_library_object(request, library_object_id: str, *, expected_deleted
     auth=session_auth,
     response={200: DeletedResponse} | COMMON_ERROR_RESPONSES,
 )
+@_personal_library
 def permanently_delete_library_object(request, library_object_id: str):
     return _permanently_delete_library_object(request, library_object_id)
 
@@ -473,6 +495,7 @@ def _permanently_delete_library_object(request, library_object_id: str, *, expec
     auth=session_auth,
     response={200: LibraryTextEnvelope, 415: ErrorResponse} | COMMON_ERROR_RESPONSES,
 )
+@_personal_library
 def get_library_text(request, library_object_id: str):
     from app_core.library_notes import NoteSaveError
     from app_core.library_text import read_text
@@ -488,6 +511,7 @@ def get_library_text(request, library_object_id: str):
     auth=session_auth,
     response={200: LibraryNoteSaveEnvelope, 413: ErrorResponse, 415: ErrorResponse} | COMMON_ERROR_RESPONSES,
 )
+@_personal_library
 def update_library_text(request, library_object_id: str, payload: UpdateLibraryTextRequest):
     from app_core.library_notes import NoteSaveError
     from app_core.library_text import save_text
@@ -503,6 +527,7 @@ def update_library_text(request, library_object_id: str, payload: UpdateLibraryT
     auth=session_auth,
     response={200: LibraryNoteEnvelope} | COMMON_ERROR_RESPONSES,
 )
+@_personal_library
 def get_library_note(request, library_object_id: str):
     try:
         item = _library_object(request.user, library_object_id, with_note_head=True)
@@ -525,6 +550,7 @@ def get_library_note(request, library_object_id: str):
     auth=session_auth,
     response={200: LibraryNoteSaveEnvelope} | COMMON_ERROR_RESPONSES,
 )
+@_personal_library
 def update_library_note(request, library_object_id: str, payload: UpdateLibraryNoteRequest):
     from app_core.library_notes import NoteSaveError, save_note
     try:
@@ -539,6 +565,7 @@ def update_library_note(request, library_object_id: str, payload: UpdateLibraryN
 
 @router.get("/library/{library_object_id}/note/revisions", auth=session_auth,
             response={200: LibraryNoteHistoryEnvelope} | COMMON_ERROR_RESPONSES)
+@_personal_library
 def list_note_revisions(request, library_object_id: str):
     try:
         note = UserLibraryObject.objects.get(pk=library_object_id, owner=request.user, objectKind="note", status="ready")
@@ -553,6 +580,7 @@ def list_note_revisions(request, library_object_id: str):
 
 @router.post("/library/{library_object_id}/note/restore", auth=session_auth,
              response={200: LibraryNoteSaveEnvelope} | COMMON_ERROR_RESPONSES)
+@_personal_library
 def restore_note_revision(request, library_object_id: str, payload: RestoreNoteRevisionRequest):
     from app_core.note_history import restore_revision
     from app_core.library_notes import NoteSaveError
@@ -570,6 +598,7 @@ def restore_note_revision(request, library_object_id: str, payload: RestoreNoteR
 
 @router.patch("/library/{library_object_id}/note/protection", auth=session_auth,
               response={200: LibraryNoteHistoryEnvelope} | COMMON_ERROR_RESPONSES)
+@_personal_library
 def protect_note_revision(request, library_object_id: str, payload: ProtectNoteRevisionRequest):
     from app_core.note_history import protect_revision
     from app_core.library_notes import NoteSaveError
@@ -679,6 +708,10 @@ def attach_session_asset(
         return Status(404, {"error": "session_not_found"})
     try:
         asset_kind = payload.asset_kind
+        if asset_kind in {"userLibraryObject", "sourceObject"} and not feature_allowed(
+            workspace_membership_for(request.user, session.workspace_id), "library",
+        ):
+            return Status(403, {"error": "asset_not_accessible"})
         asset_id = payload.asset_id.strip()
         field, asset = _resolve_linkable_asset(
             request.user,

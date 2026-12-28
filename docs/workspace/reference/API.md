@@ -1588,6 +1588,33 @@ turns retain their original model ID and thinking mode. Before dispatch,
 the runtime checks that the model, credentials and permissions are still
 valid. Replaying a submission returns the original receipt if authorized.
 
+## Group feature access
+
+Workspace owners and administrators read and replace the selection at
+`/api/workspaces/{workspaceId}/groups/{groupId}/features`. GET and PUT return
+`{items, revision}`. PUT requires both fields and a CSRF token. A stale
+revision returns 409. Reload the group before saving again.
+
+The all-members group starts at revision zero with the existing sidebar
+selection plus `agent`. Upgrading keeps existing access until an administrator
+saves a selection. The group editor replaces the workspace navigation editor.
+Each explicit selection contains distinct navigation IDs including `agent`.
+A custom group can send `items: null` to inherit. Explicit groups replace the
+baseline. Members of several explicit groups get their intersection.
+
+Workspace summaries expose `navigationItems` for display and `featureItems`
+for access. Null feature items leave existing resource permissions in force.
+Owners and administrators retain management access. The two issue entries
+share one issue capability. Favorites only controls the sidebar list.
+
+Library browsing and chat retrieval have separate entry points. The account
+library remains available if another active workspace permits it. Search
+uses the current workspace. Session uploads still work without the library.
+`GET /api/workspaces/{workspaceId}/chat-sources` returns `sources` with
+`id`, `name` and `status` for readable, ready sources when the member can
+switch sources. A fixed selection returns an empty list. Source audiences and
+chat policies still govern retrieval.
+
 ## Workspace chat policy
 
 The following paths start with `/api/workspaces/{workspaceId}`. All use the

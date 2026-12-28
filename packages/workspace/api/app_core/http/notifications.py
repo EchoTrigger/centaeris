@@ -1,3 +1,4 @@
+from app_core.feature_access import feature_allowed
 from app_core.issue_access import visible_issues
 """Recipient-only issue inbox and receipt mutations."""
 from typing import Literal
@@ -51,6 +52,8 @@ class NotificationPatch(StrictSchema):
 
 
 def _notifications(user, workspace_id):
+    if not feature_allowed(workspace_membership_for(user, workspace_id), "issues"):
+        return IssueNotification.objects.none()
     return IssueNotification.objects.filter(recipient=user, event__issue__in=visible_issues(user, workspace_id))
 
 
@@ -68,7 +71,7 @@ def _serialize(notification):
 @router.get("/workspaces/{workspace_id}/notifications", auth=session_auth,
     response={200: NotificationsEnvelope} | COMMON_ERROR_RESPONSES)
 def list_notifications(request, workspace_id: str):
-    if workspace_membership_for(request.user, workspace_id) is None:
+    if not feature_allowed(workspace_membership_for(request.user, workspace_id), "inbox"):
         return Status(404, {"error": "workspace_not_found"})
     page = _pagination(request, ("view",))
     view = request.GET.get("view", "inbox")
@@ -88,7 +91,7 @@ def list_notifications(request, workspace_id: str):
 @router.get("/workspaces/{workspace_id}/notifications/{notification_id}", auth=session_auth,
     response={200: NotificationEnvelope} | COMMON_ERROR_RESPONSES)
 def get_notification(request, workspace_id: str, notification_id: str):
-    if workspace_membership_for(request.user, workspace_id) is None:
+    if not feature_allowed(workspace_membership_for(request.user, workspace_id), "inbox"):
         return Status(404, {"error": "workspace_not_found"})
     notification = _notifications(request.user, workspace_id).select_related("event__issue", "event__actor").filter(id=notification_id).first()
     return {"notification": _serialize(notification)} if notification else Status(404, {"error": "notification_not_found"})
@@ -98,7 +101,7 @@ def get_notification(request, workspace_id: str, notification_id: str):
     response={200: NotificationEnvelope} | COMMON_ERROR_RESPONSES)
 def update_notification(request, workspace_id: str, notification_id: str, payload: NotificationPatch):
     with transaction.atomic():
-        if locked_workspace_membership_for(request.user, workspace_id) is None:
+        if not feature_allowed(locked_workspace_membership_for(request.user, workspace_id), "inbox"):
             return Status(404, {"error": "workspace_not_found"})
         notification = _notifications(request.user, workspace_id).select_for_update().filter(id=notification_id).first()
         if notification is None:

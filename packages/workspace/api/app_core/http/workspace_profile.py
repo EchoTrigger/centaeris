@@ -85,7 +85,7 @@ def update_workspace_profile(request, workspace_id: str, payload: UpdateWorkspac
             workspace.avatar_digest = hashlib.sha256(image).hexdigest() if image is not None else ""
         workspace.name = payload.name
         workspace.save(update_fields=["name", "avatar_image", "avatar_digest", "updatedAt"])
-        return {"workspace": serialize_workspace(workspace, membership.role)}
+        return {"workspace": serialize_workspace(membership)}
 
 
 @router.get("/workspaces/{workspace_id}/avatar/{digest}", auth=session_auth,

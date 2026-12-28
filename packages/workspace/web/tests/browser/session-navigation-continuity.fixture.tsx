@@ -47,7 +47,7 @@ document.documentElement.dataset.theme = fixtureParams.get('theme') ?? 'light';
 await i18n.changeLanguage(fixtureParams.get('language') ?? 'en');
 const workspace = {
   id: 'workspace', name: 'Navigation fixture', role: 'owner', avatarUrl: null,
-  navigationItems: ['inbox', 'myIssues', 'reviews', 'agent', 'library', 'extensions', 'favorites', 'teamHome', 'teamIssues', 'teamProjects', 'teamViews'],
+  featureItems: null, navigationItems: ['inbox', 'myIssues', 'reviews', 'agent', 'library', 'extensions', 'favorites', 'teamHome', 'teamIssues', 'teamProjects', 'teamViews'],
 };
 const rows = Array.from({ length: 48 }, (_, index) => ({ id: `session-${index}`, workspaceId: workspace.id,
   projectId: index < 4 ? 'project' : null, currentEnvironmentId: null, executionMode: null, title: index === 5 ? `Conversation 5 ${"long title ".repeat(20)}`.trim() : `Conversation ${index}`,

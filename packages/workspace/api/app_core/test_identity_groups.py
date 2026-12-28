@@ -11,7 +11,7 @@ from .identity import register_provider
 from .models import (
     ExternalIdentity, IdentityAuditEvent, IdentityGroup, IdentityGroupMatch, IdentityGroupPause,
     IdentityGroupRule, IdentityGroupVerification, Source, SourceAudience, SourceGrant, SourceObject,
-    Workspace, WorkspaceGroup, WorkspaceMembership,
+    Workspace, WorkspaceFeaturePolicy, WorkspaceGroup, WorkspaceMembership,
 )
 from .shared_source_scope import can_select_shared_sources
 from .sso_config import provider_for
@@ -74,6 +74,22 @@ class IdentityGroupLoginTests(ProvisioningFlow, TestCase):
         self.sign_in()
         self.assertEqual(self.visible(browser), {"staff"})
         self.assertEqual(events.filter(action="identity_group_unmatched").count(), 1)
+
+    def test_live_automatic_group_assignment_changes_the_existing_browsers_features(self):
+        WorkspaceFeaturePolicy.objects.create(group=self.student, items=["agent"])
+        WorkspaceFeaturePolicy.objects.create(group=self.staff, items=["agent", "library"])
+        browser = self.sign_in()
+
+        def features():
+            data = browser.get("/api/workspaces").json()["workspaces"]
+            return next(row["featureItems"] for row in data if row["id"] == self.workspace.pk)
+
+        self.assertEqual(features(), ["agent"])
+        self.assertTrue(can_select_shared_sources(self.member(), (self.student_source.pk,)))
+        self.server.claims = {"org": {"types": ["staff"]}}
+        self.sign_in()
+        self.assertEqual(features(), ["agent", "library"])
+        self.assertFalse(can_select_shared_sources(self.member(), (self.student_source.pk,)))
 
     def test_first_login_and_role_change_recheck_an_open_session_and_its_selection(self):
         browser = self.sign_in()

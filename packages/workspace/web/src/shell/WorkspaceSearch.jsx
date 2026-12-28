@@ -123,7 +123,7 @@ function useAuthorizedSearch({ endpoint, query, enabled, revision, restored }) {
   return { result, loadMore, pages };
 }
 
-export function WorkspaceSearch({ workspaceId, onClose, inputRef }) {
+export function WorkspaceSearch({ workspaceId, allowLibrary = true, onClose, inputRef }) {
   const { t } = useTranslation();
   const navigate = useNavigate();
   const location = useLocation();
@@ -131,7 +131,7 @@ export function WorkspaceSearch({ workspaceId, onClose, inputRef }) {
   const restored = useRef(history?.get(location.key));
   const params = new URLSearchParams(location.hash.startsWith("#search?") ? location.hash.slice(8) : "");
   const query = params.get("q") || "";
-  const filter = ["conversations", "library"].includes(params.get("filter")) ? params.get("filter") : "all";
+  const filter = !allowLibrary ? "conversations" : ["conversations", "library"].includes(params.get("filter")) ? params.get("filter") : "all";
   function updateQuery(value, nextFilter = filter) {
     const next = new URLSearchParams({ q: value, filter: nextFilter });
     navigate({ ...location, hash: `#search?${next}` }, { replace: true, state: location.state });
@@ -198,11 +198,11 @@ export function WorkspaceSearch({ workspaceId, onClose, inputRef }) {
       <input ref={inputRef} autoFocus role="combobox" aria-expanded={Boolean(results.length)} aria-controls={listId}
         aria-autocomplete="list" aria-activedescendant={activeIndex >= 0 ? optionId(activeIndex) : undefined}
         value={query} maxLength={256} onChange={event => { updateQuery(event.target.value); setSelectedIndex(0); }}
-        onKeyDown={handleKeyDown} placeholder={t("searchOverlay.searchWorkspace")} aria-label={t("searchOverlay.searchConversationsAndNotes")} />
+        onKeyDown={handleKeyDown} placeholder={t("searchOverlay.searchWorkspace")} aria-label={t(allowLibrary ? "searchOverlay.searchConversationsAndNotes" : "searchOverlay.conversations")} />
       <button className="workspacePanelToggle" type="button" aria-label={t("workspaceContextPanel.close")} onClick={onClose}><X aria-hidden="true" /></button>
     </header>
     <div className="shSearchFilters" role="group" aria-label={t("searchOverlay.searchResults")}>
-      {[["all", t("libraryRoute.all")], ["conversations", t("searchOverlay.conversations")], ["library", t("libraryObjectRoute.library")]].map(([key, label]) => (
+      {allowLibrary && [["all", t("libraryRoute.all")], ["conversations", t("searchOverlay.conversations")], ["library", t("libraryObjectRoute.library")]].map(([key, label]) => (
         <button type="button" aria-pressed={key === filter} key={key} onClick={() => { updateQuery(query, key); setSelectedIndex(0); }}>{label}</button>
       ))}
       {text && !results.length && !failed && !loading ? <small role="status">{t("common.resultCount", { count: results.length })}</small> : null}

@@ -1,3 +1,4 @@
+import { canUseFeature } from "../shell/workspaceNavigationItems";
 import { Navigate, useLocation, useRouteLoaderData } from "react-router";
 import { useTranslation } from "../i18n";
 import { WorkBreadcrumb } from "./WorkBreadcrumb";
@@ -19,7 +20,7 @@ export default function WorkPrototypeRoute() {
   return <div className="workPrototype">
     {page === "inbox" ? <WorkspaceInbox key={`${user.id}:${workspace.id}`} userId={user.id} workspaceId={workspace.id} />
       : page === "home" ? <WorkHome key={`${user.id}:${workspace.id}`} workspace={workspace} />
-      : ["tasks", "mine"].includes(page) ? <Issues key={`${workspace.id}:${page}:${detail || "list"}`} workspaceId={workspace.id} userId={user.id} mine={page === "mine"} issueId={detail} />
+      : ["tasks", "mine"].includes(page) ? <Issues key={`${workspace.id}:${page}:${detail || "list"}`} workspaceId={workspace.id} userId={user.id} mine={page === "mine"} issueId={detail} canBrowseLibrary={canUseFeature(workspace, "library")} />
       : <header className="workHeader"><WorkBreadcrumb current={t(labels[page] || "work.myIssues")} /></header>}
   </div>;
 }

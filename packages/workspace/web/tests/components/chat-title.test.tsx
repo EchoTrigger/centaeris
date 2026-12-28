@@ -71,7 +71,7 @@ test("favoriting a chat saves its metadata and adds a working sidebar entry unti
   function Fixture() {
     const [sessions, setSessions] = useState([stored]);
     const actions = useSessionNavigationActions({ scopeKey: "demo", sessions, onChangeSessions: setSessions });
-    return <><ShellSidebar workspace={{ id: "demo", name: "Demo" }} sessionProps={{ sessions }} />
+    return <><ShellSidebar workspace={{ id: "demo", name: "Demo", featureItems: null }} sessionProps={{ sessions }} />
       <ChatTitle session={sessions[0]} actions={actions} titleControl={<button>{session.title}</button>} /></>;
   }
   function open() {

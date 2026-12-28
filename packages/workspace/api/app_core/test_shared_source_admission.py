@@ -27,6 +27,8 @@ from .models import (
     SourceGrant,
     SourceObject,
     Workspace,
+    WorkspaceChatPolicy,
+    WorkspaceFeaturePolicy,
     WorkspaceGroup,
     WorkspaceMembership,
     new_source_id,
@@ -278,6 +280,47 @@ class SharedSourceAdmissionTests(OperationFixture, TestCase):
             workspace=self.workspace, source=source, objectType=object_type, displayPath=path,
             displayName=path, sourceVersion="fixture", status=status, deletedAt=deleted_at,
         )
+
+    def test_agent_only_member_can_pick_then_use_fixed_sources_without_browsing(self):
+        WorkspaceFeaturePolicy.objects.create(group=self.all_members, items=["agent"])
+        allowed = self.source()
+        grant = self.grant(allowed, access="control")
+        self.grant(self.source(status="processing"))
+        self.source()  # ready but not granted
+        base = f"/api/workspaces/{self.workspace.pk}"
+        browser = f"{base}/sources/{allowed.pk}"
+        picker = f"{base}/chat-sources"
+        for url in (f"{base}/sources", browser + "/objects", browser + "/objects/index", browser + "/grants"):
+            with self.subTest(url=url):
+                self.assertEqual(self.client.get(url).status_code, 404)
+        self.assertEqual(self.client.patch(browser, json.dumps({"name": "Rename"}),
+                                           content_type="application/json").status_code, 404)
+        invalid = self.client.get(picker + "?extra=1")
+        self.assertEqual(invalid.status_code, 400)
+        self.assertEqual(Client().get(picker).status_code, 401)
+        choices = self.client.get(picker)
+        self.assertEqual(choices.status_code, 200)
+        self.assertEqual(choices.json(), {
+            "sources": [{"id": allowed.pk, "name": allowed.name, "status": "ready"}],
+        })
+        schema = api.get_openapi_schema()
+        operation = schema["paths"]["/api/workspaces/{workspace_id}/chat-sources"]["get"]
+        for response in (choices, invalid):
+            declared = operation["responses"][response.status_code]["content"]["application/json"]["schema"]
+            Draft202012Validator({**declared, "components": schema["components"]}).validate(response.json())
+
+        WorkspaceChatPolicy.objects.create(group=self.all_members, revision=1,
+                                           allow_source_switch=False, source_ids=[allowed.pk])
+        self.assertEqual(self.client.get(picker).json(), {"sources": []})
+        accepted = self.post()
+        self.assertEqual(accepted.status_code, 202, accepted.content)
+        run = AgentRun.objects.get(pk=accepted.json()["agentRunId"])
+        self.assertEqual(shared_source_ids_for_run(run), (allowed.pk,))
+        self.assertEqual(list(authorized_shared_sources(run)), [allowed])
+        grant.delete()
+        self.assertFalse(authorized_shared_sources(run).exists())
+        self.membership.delete()
+        self.assertEqual(self.client.get(picker).status_code, 404)
 
     def test_create_and_submit_freeze_sources_and_replay_by_set(self):
         first, second, unselected = self.source(), self.source(), self.source()

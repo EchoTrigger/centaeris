@@ -10,7 +10,7 @@ import { useCollapsedNavigation, useNavigationScroll, useWorkspaceNavigation } f
 import { sessionChatPath } from "./sessionNavigation.mjs";
 import { clearWorkspaceIdentityCache } from "./workspaceIdentityCache";
 import {
-  DEFAULT_NAVIGATION_ITEMS, FAVORITES_NAVIGATION_ITEM, PRIMARY_NAVIGATION_ITEMS, TEAM_NAVIGATION_ITEMS, workspaceAgentPath,
+  canUseFeature, DEFAULT_NAVIGATION_ITEMS, FAVORITES_NAVIGATION_ITEM, PRIMARY_NAVIGATION_ITEMS, TEAM_NAVIGATION_ITEMS, workspaceAgentPath,
 } from "./workspaceNavigationItems";
 import { WORKSPACE_NAVIGATION_ICONS } from "./workspaceNavigationIcons";
 
@@ -59,7 +59,7 @@ function WorkspaceHeader({ onNewConversation, workspace, workspaces, logoutBusy,
         </Menu.Portal>
       </Menu.Root>
       {search ? <button className="shSearchButton" type="button" ref={search.triggerRef} aria-pressed={search.open}
-        aria-label={t("searchOverlay.searchConversationsAndNotes")} title={t("shellSidebar.searchCtrlK")} onClick={search.toggle}><Search aria-hidden="true" /></button> : null}
+        aria-label={t(canUseFeature(workspace, "library") ? "searchOverlay.searchConversationsAndNotes" : "searchOverlay.conversations")} title={t("shellSidebar.searchCtrlK")} onClick={search.toggle}><Search aria-hidden="true" /></button> : null}
       <button className="shSearchButton" type="button" aria-label={t("shellSidebar.newConversation")} title={t("shellSidebar.newConversation")} onClick={onNewConversation}><SquarePen aria-hidden="true" /></button>
       {onCollapse ? <button className="shSidebarCollapse shAvatarToggle" type="button" aria-label={t("shellSidebar.hideSidebar")} title={t("shellSidebar.hideSidebar")} onClick={onCollapse}><PanelLeft aria-hidden="true" /></button> : null}
     </div>
