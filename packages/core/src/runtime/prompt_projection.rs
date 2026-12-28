@@ -4,6 +4,7 @@ use crate::model::prepared_prompt::{ModelMessageRoleV1, ModelMessageV1};
 use crate::model::prompt::system::{
     render_prompt_sections, render_system_prompt, SystemPromptRenderResult,
 };
+use crate::model::prompt::xml_escape;
 use std::path::Path;
 
 const RELEASED_HARNESS_ONLY_DIGESTS: [&str; 2] = [
@@ -269,21 +270,6 @@ fn model_path_text(path: &Path) -> String {
             .unwrap_or_else(|| raw.into_owned())
     };
     without_verbatim_prefix.replace('\\', "/")
-}
-
-fn xml_escape(value: &str) -> String {
-    let mut escaped = String::with_capacity(value.len());
-    for character in value.chars() {
-        match character {
-            '&' => escaped.push_str("&amp;"),
-            '<' => escaped.push_str("&lt;"),
-            '>' => escaped.push_str("&gt;"),
-            '"' => escaped.push_str("&quot;"),
-            '\'' => escaped.push_str("&apos;"),
-            _ => escaped.push(character),
-        }
-    }
-    escaped
 }
 
 /// Returns the persisted identity of the user request staged for a driver turn.

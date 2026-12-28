@@ -114,6 +114,14 @@ Other shared files return an opaque, version-bound `inputRef` usable by
 and `canFetchOriginal: false`. The Host original-file installation remains
 available through an authorized attachment.
 
+For the main model request, Workspace lists the selected, readable Source names
+in a `<shared_sources>` element with one escaped `<source>` per name. This
+message omits Source IDs and document text. The directory identifies available search
+sources. The model should use them only for relevant requests and omit them
+from greetings. A connection alone does not indicate a file upload. Before dispatch, the runtime verifies the
+rendered message and the API rechecks access and the context digest. When
+the API forwards the model request, it also verifies the rendered message.
+
 Library notes retain their original titles, including titles without a filename
 extension. The document processor accepts exact `text/markdown` and `text/plain`
 content types through its strict UTF-8 text reader. Other supported document
