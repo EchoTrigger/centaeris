@@ -7,6 +7,7 @@ from app_core.http.auth import router as auth_router
 from app_core.http.identity_providers import router as identity_providers_router
 from app_core.http.login_sessions import router as login_sessions_router
 from app_core.http.installation import router as installation_router
+from app_core.http.federation import router as federation_router
 from app_core.http.sso import router as sso_router
 from app_core.http.assistant_connectors import internal_router as internal_assistant_connectors_router
 from app_core.http.artifacts import router as artifacts_router
@@ -49,6 +50,7 @@ api.add_router("/api", login_sessions_router)
 api.add_router("/api", installation_router)
 api.add_router("/api", business_apps_router)
 api.add_router("/api", sso_router)
+api.add_router("/api", federation_router)
 api.add_router("/api", jobs_router)
 api.add_router("/api", plugin_upload_router)
 api.add_router("/api", workspaces_router)

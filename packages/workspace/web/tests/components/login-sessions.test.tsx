@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { act, cleanup, render, screen, waitFor, within } from "@testing-library/react";
+import { cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { useState } from "react";
 import { RouterProvider } from "react-router";
@@ -246,7 +246,7 @@ test("revocation while changing settings keeps the external sign-in action avail
     render(<RouterProvider router={router} />);
     await screen.findByRole("main", { name: "General" });
     expired = true;
-    await act(async () => { await router.navigate("/settings/security"); });
+    await userEvent.setup().click(screen.getByRole("link", { name: "Security" }));
     challenge.resolve(Response.json({ error: "authentication_required" }, { status: 401 }));
     expect(await screen.findByRole("button", { name: "Sign in again" })).toBeTruthy();
     expect(screen.queryByLabelText("Password")).toBeNull();

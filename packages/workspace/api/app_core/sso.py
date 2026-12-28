@@ -1,5 +1,4 @@
 """Browser-bound authorization attempts and local session revalidation."""
-from datetime import timedelta
 import hashlib
 import secrets
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
@@ -16,14 +15,14 @@ from .identity import (
     require_installation, require_login_session,
 )
 from .identity_contract import SsoRejected, check_namespace, check_registration
-from .login_sessions import expired_login
+from .login_sessions import AUTHORIZATION_LIFETIME, expired_login
 from .models import IdentityProviderRegistration, SsoAuthorizationAttempt
 from .oauth_adapter import OAuthAdapter
 from .provider_management import check_current, require_admin, revision_token
+from .saml_bridge import redeem_saml, start_saml
 from .sso_config import provider_for
 
 
-AUTHORIZATION_LIFETIME = timedelta(minutes=10)
 TEST_RETURN = "/settings/identity-providers"
 
 
@@ -40,6 +39,21 @@ def session_digest(request, *, create=True):
     if not request.session.session_key:
         return ""
     return salted_hmac("sso.browser-session", request.session.session_key, algorithm="sha256").hexdigest()
+
+
+def browser_adapter(provider):
+    protocol = provider.source.protocol
+    if protocol == "oidc":
+        from .oidc_adapter import OidcAdapter
+        return OidcAdapter(provider)
+    if protocol == "cas":
+        from .cas_adapter import CasAdapter
+        return CasAdapter(provider)
+    if protocol == "saml":
+        return None  # POST binding uses a separate, sessionless ACS.
+    if protocol == "oauth2":
+        return OAuthAdapter(provider)
+    raise SsoRejected("sso_provider_unavailable", 404)
 
 
 def begin_authorization(request, provider_id, *, purpose, return_to, current_password="", resume=False,
@@ -62,6 +76,11 @@ def begin_authorization(request, provider_id, *, purpose, return_to, current_pas
         elif actor_id is not None:
             raise SsoRejected("sso_already_authenticated", 409)
         register_provider(source)
+        adapter = browser_adapter(provider)
+        if source.protocol == "oidc":
+            if purpose != "test":
+                check_registration(IdentityProviderRegistration.objects.filter(pk=provider_id).first(), source)
+            adapter.prepare()
         with transaction.atomic():
             # Serialize every new attempt with provider changes and upstream logout.
             registration = IdentityProviderRegistration.objects.select_for_update().filter(pk=provider_id).first()
@@ -87,12 +106,13 @@ def begin_authorization(request, provider_id, *, purpose, return_to, current_pas
             if SsoAuthorizationAttempt.objects.filter(session_digest=binding, consumed_at__isnull=True).count() >= 5:
                 raise SsoRejected("sso_too_many_attempts", 429)
             state = secrets.token_urlsafe(32)
-            authorization_url = OAuthAdapter(provider).authorize(request, state)
             attempt = SsoAuthorizationAttempt.objects.create(
                 state_digest=hashlib.sha256(state.encode()).hexdigest(), provider_id=provider.provider_id,
                 provider_fingerprint=source.fingerprint, provider_revision=source.revision, purpose=purpose,
                 actor=actor, actor_auth_hash=actor.get_session_auth_hash() if actor else "", session_digest=binding,
                 resume_upstream_digest=resume_digest, return_to=return_to, expires_at=now + AUTHORIZATION_LIFETIME)
+            authorization_url = (adapter.authorize(request, state) if adapter is not None
+                                 else start_saml(provider, state, attempt))
             audit_identity(f"{purpose}_started", provider=source, attempt=attempt)
         return {"authorizationUrl": authorization_url}
     except SsoRejected as error:
@@ -151,7 +171,7 @@ def complete_authorization(request, provider_id):
         require_installation()
         source = provider.source
         attempt = consume_attempt(request, provider_id)
-        adapter = OAuthAdapter(provider)
+        adapter = browser_adapter(provider)
         try:
             if attempt.provider_revision != source.revision or attempt.provider_fingerprint != source.fingerprint:
                 raise SsoRejected("sso_provider_changed", 403)
@@ -161,9 +181,10 @@ def complete_authorization(request, provider_id):
                 check_registration(IdentityProviderRegistration.objects.filter(pk=provider_id).first(), source)
             if attempt.purpose == "link":
                 require_login_session(request)
-            principal = adapter.verify(request)
+            principal = adapter.verify(request) if adapter is not None else redeem_saml(request, attempt)
         finally:
-            adapter.discard(request)
+            if adapter is not None:
+                adapter.discard(request)
         if attempt.purpose == "test":
             if principal.provider_id != source.provider_id or provider_for(provider_id).revision != source.revision:
                 raise SsoRejected("sso_provider_changed", 403)

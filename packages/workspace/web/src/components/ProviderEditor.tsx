@@ -1,10 +1,12 @@
-import { useEffect, useRef, useState, type FormEvent } from "react";
+import { Fragment, useEffect, useRef, useState, type FormEvent } from "react";
 import { ApiError, apiJson, jsonOptions } from "../api";
 import { useTranslation } from "../i18n";
 import { authorizationUrl } from "./externalSignIn";
-import { type Catalog, type Configuration, endpoint, loadConfiguration, validAttributes } from "./providerConfiguration";
+import {
+  type Catalog, type Configuration, type Protocol, endpoint, isProtocol, loadConfiguration, protocols, validAttributes,
+} from "./providerConfiguration";
 
-type Target = { id: string; revision: string } | null;
+type Target = { id: string; revision: string; protocol: Protocol } | null;
 type EditorProps = {
   target: Target;
   cancel: () => void;
@@ -45,7 +47,8 @@ export function ProviderEditor(props: EditorProps) {
     return () => controller.abort();
   }, [redirect]);
   const entry = catalog?.providers.find(item => item.id === target?.id);
-  if (failure || (catalog && target && entry?.revision !== target.revision)) {
+  if (failure || (catalog && target && (entry?.revision !== target.revision
+      || (entry?.configuration && (entry.configuration.protocol ?? "oauth2") !== target.protocol)))) {
     return <div className="settingsEditRow">
       <p className="error" role="alert">{t(failure ? "identityProviders.loadFailed" : "identityProviders.changed")}</p>
       <button type="button" className="secondary settingsEditButton" onClick={cancel}>{t("agentRunRow.cancel")}</button>
@@ -61,6 +64,7 @@ function ProviderForm({ catalog, existing, target, cancel, redirect, saved }: Ed
 }) {
   const { t } = useTranslation();
   const [id, setId] = useState(target?.id ?? "");
+  const [protocol, setProtocol] = useState<Protocol>(target?.protocol ?? "oidc");
   const [reference, setReference] = useState(existing?.clientSecretRef ?? "");
   const [provisioningMode, setProvisioningMode] = useState<Configuration["provisioningMode"]>(
     existing?.provisioningMode ?? "linkOnly");
@@ -76,9 +80,11 @@ function ProviderForm({ catalog, existing, target, cancel, redirect, saved }: Ed
   const pending = useRef<AbortController | null>(null);
   useEffect(() => () => pending.current?.abort(), []);
   const deployment = existing === null;
-  const client = catalog.secretRefs.find(c => c.name === reference);
+  const clients = catalog.secretRefs.filter(c => (c.protocol ?? "oauth2") === protocol);
+  const client = clients.find(c => c.name === reference);
+  const tokens = existing && "scope" in existing ? existing : undefined;
   const validId = /^[a-z][a-z0-9_-]{0,63}$/.test(id);
-  const available = !deployment && catalog.secretRefs.length > 0 && catalog.workspaces.length > 0;
+  const available = !deployment && clients.length > 0 && catalog.workspaces.length > 0;
 
   function selectWorkspace(id: string, checked: boolean) {
     const next = checked ? [...workspaceIds, id] : workspaceIds.filter(value => value !== id);
@@ -110,15 +116,35 @@ function ProviderForm({ catalog, existing, target, cancel, redirect, saved }: Ed
         return;
       }
       const { name, ...binding } = client;
-      body.configuration = {
-        ...binding, clientSecretRef: name, displayName: field("displayName"), workspaceIds, provisioningMode, targetWorkspaceId,
-        subjectField: field("subjectField"), displayNameField: field("displayNameField"),
-        allowedAttributes,
-        scope: field("scope"), showLoginButton: form.has("showLoginButton"),
-        tokenEndpointAuthMethod: field("tokenEndpointAuthMethod") === "client_secret_post"
-          ? "client_secret_post" : "client_secret_basic",
+      const common = {
+        clientSecretRef: name, displayName: field("displayName"), workspaceIds, provisioningMode, targetWorkspaceId,
+        displayNameField: field("displayNameField"), allowedAttributes, showLoginButton: form.has("showLoginButton"),
         sessionLifetimeSeconds: field("lifetime") ? Number(field("lifetime")) : null,
-      } satisfies Configuration;
+      };
+      let configuration: Configuration;
+      if (binding.protocol === "cas") {
+        if ([common.displayNameField, ...allowedAttributes].some(path => path.includes("."))) {
+          setError("flatAttributes");
+          return;
+        }
+        const casVersion = field("casVersion");
+        if (casVersion !== "2.0" && casVersion !== "3.0") {
+          setError("invalid");
+          return;
+        }
+        configuration = { ...common, ...binding, casVersion } as const;
+      } else if (binding.protocol === "saml") {
+        configuration = { ...common, ...binding };
+      } else {
+        const options = {
+          ...common, scope: field("scope"),
+          tokenEndpointAuthMethod: field("tokenEndpointAuthMethod") === "client_secret_post"
+            ? "client_secret_post" : "client_secret_basic",
+        } as const;
+        configuration = binding.protocol === "oidc" ? { ...binding, ...options }
+          : { ...binding, ...options, subjectField: field("subjectField") };
+      }
+      body.configuration = configuration;
     }
     const controller = new AbortController();
     pending.current = controller;
@@ -156,6 +182,22 @@ function ProviderForm({ catalog, existing, target, cancel, redirect, saved }: Ed
     onChange={() => { setDirty(true); setError(undefined); setStatus(undefined); }}>
     <fieldset disabled={busy}>
       {deployment ? <p className="settingsEditNotice">{t("identityProviders.managed")}</p> : <>
+        <label><span>{t("identityProviders.protocol")}</span>
+          <select value={protocol} disabled={!!target} onChange={event => {
+            const next = event.target.value;
+            if (!isProtocol(next)) return;
+            setProtocol(next);
+            setReference("");
+          }}>
+            {Object.entries(protocols).map(([key, label]) => <option key={key} value={key}>{label}</option>)}
+          </select>
+        </label>
+        {protocol === "cas" && <label><span>{t("identityProviders.casVersion")}</span>
+          <select name="casVersion" defaultValue={existing?.protocol === "cas" ? existing.casVersion : "3.0"}>
+            <option value="3.0">3.0</option>
+            <option value="2.0">2.0</option>
+          </select>
+        </label>}
         <label><span>{t("identityProviders.name")}</span>
           <input name="displayName" defaultValue={existing?.displayName} maxLength={160} required />
         </label>
@@ -172,20 +214,23 @@ function ProviderForm({ catalog, existing, target, cancel, redirect, saved }: Ed
         <label><span>{t("identityProviders.callback")}</span>
           <input readOnly value={catalog.callbackBaseUrl + id + "/callback"} onFocus={e => e.currentTarget.select()} />
         </label>
+        {protocol === "saml" && <label><span>{t("identityProviders.metadata")}</span>
+          <input readOnly value={catalog.callbackBaseUrl + id + "/metadata"} onFocus={e => e.currentTarget.select()} />
+        </label>}
       </>}
       {!deployment && <>
-        <label><span>{t("identityProviders.client")}</span>
+        <label><span>{t("identityProviders.client." + protocol)}</span>
           <select value={reference} onChange={e => setReference(e.target.value)} required>
             <option value="" disabled>{t("identityProviders.chooseClient")}</option>
             {reference && !client && <option disabled value={reference}>{reference}</option>}
-            {catalog.secretRefs.map(c => <option key={c.name} value={c.name}>{c.name}</option>)}
+            {clients.map(c => <option key={c.name} value={c.name}>{c.name}</option>)}
           </select>
         </label>
-        {(!catalog.secretRefs.length || (reference && !client)) &&
-          <p className="settingsEditNotice">{t(!catalog.secretRefs.length ? "identityProviders.noClients" : "identityProviders.unavailableClient")}</p>}
-        <label><span>{t("identityProviders.subject")}</span>
-          <input name="subjectField" defaultValue={existing?.subjectField} required />
-        </label>
+        {(!clients.length || (reference && !client)) &&
+          <p className="settingsEditNotice">{t(!clients.length ? "identityProviders.noClients" : "identityProviders.unavailableClient")}</p>}
+        {protocol === "oauth2" && <label><span>{t("identityProviders.subject")}</span>
+          <input name="subjectField" defaultValue={existing && "subjectField" in existing ? existing.subjectField : ""} required />
+        </label>}
         <fieldset className="providerWorkspaces">
           <legend>{t("identityProviders.workspaces")}</legend>
           {catalog.workspaces.map(w => <label key={w.id}>
@@ -224,17 +269,19 @@ function ProviderForm({ catalog, existing, target, cancel, redirect, saved }: Ed
           </label>
           <label><span>{t("identityProviders.allowedAttributes")}</span>
             <input name="allowedAttributes" defaultValue={existing?.allowedAttributes.join(", ")}
-              placeholder="org.type, roles" autoCapitalize="none" spellCheck={false} />
+              placeholder={protocol === "cas" ? "department, roles" : "org.type, roles"} autoCapitalize="none" spellCheck={false} />
           </label>
-          <label><span>{t("identityProviders.scope")}</span>
-            <input name="scope" defaultValue={existing?.scope} />
-          </label>
-          <label><span>{t("identityProviders.authMethod")}</span>
-            <select name="tokenEndpointAuthMethod" defaultValue={existing?.tokenEndpointAuthMethod ?? "client_secret_basic"}>
-              <option value="client_secret_basic">client_secret_basic</option>
-              <option value="client_secret_post">client_secret_post</option>
-            </select>
-          </label>
+          {(protocol === "oidc" || protocol === "oauth2") && <Fragment key={protocol}>
+            <label><span>{t("identityProviders.scope")}</span>
+              <input name="scope" defaultValue={tokens?.scope ?? (protocol === "oidc" ? "openid profile" : "")} />
+            </label>
+            <label><span>{t("identityProviders.authMethod")}</span>
+              <select name="tokenEndpointAuthMethod" defaultValue={tokens?.tokenEndpointAuthMethod ?? "client_secret_basic"}>
+                <option value="client_secret_basic">client_secret_basic</option>
+                <option value="client_secret_post">client_secret_post</option>
+              </select>
+            </label>
+          </Fragment>}
           <label><span>{t("identityProviders.lifetime")}</span>
             <input name="lifetime" type="number" min="1" max="2147483647" defaultValue={existing?.sessionLifetimeSeconds ?? ""} />
           </label>

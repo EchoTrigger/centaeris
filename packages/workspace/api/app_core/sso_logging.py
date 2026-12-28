@@ -26,7 +26,7 @@ class OAuthCallbackFilter(logging.Filter):
     def filter(self, record):
         if isinstance(record.args, tuple) and len(record.args) == 5:
             address, method, target, version, status = record.args
-            if isinstance(target, str) and re.match(r"^/api/sso/[^/]+/callback(?:\?|$)", target):
+            if isinstance(target, str) and re.match(r"^/api/sso/[^/]+/(?:callback|logout)(?:\?|$)", target):
                 record.args = (address, method, target.split("?", 1)[0], version, status)
         return True
 

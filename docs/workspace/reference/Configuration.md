@@ -81,12 +81,71 @@ prompt continues with that recorded system prompt and its saved instructions.
 Runs that have yet to send a model request use the current assembly. Existing
 Run snapshots and request records require no database rewrite.
 
-## External OAuth sign-in
+## External sign-in
 
 Use `SSO_PROVIDERS_JSON` for providers defined by the deployment. The default
 empty array adds no providers. Platform administrators can enable or disable
 these providers. Edit their settings in the deployment configuration.
-Each provider requires `providerId`, `displayName`, `clientId`, `clientSecret`,
+
+### Choose the sign-in protocol
+
+Use one sign-in method per identity namespace. In **Settings → Platform →
+Single sign-on**, select **Add sign-in method**, choose the protocol and
+select the matching deployment reference. Register the displayed callback
+with the provider. Keep password sign-in available while testing.
+
+| Protocol | Fields in a named deployment reference | Additional settings on the form |
+| --- | --- | --- |
+| OpenID Connect | `protocol: "oidc"`, `issuer`, `clientId`, `clientSecret`, optional `trustedOrigins` | Include `openid` in the scope. The default is `openid profile`. The subject is `sub`. |
+| SAML 2.0 | `protocol: "saml"`, `idpEntityId`, `ssoUrl`, `idpCertificates`, optional `sloUrl` and SP key pair | Register the displayed metadata URL as the SP entity ID. Use a persistent NameID. |
+| OAuth 2.0 | `clientId`, `clientSecret`, `authorizeUrl`, `tokenUrl`, `userinfoUrl` | Set the stable subject field and the scopes required by this provider. |
+| CAS | `protocol: "cas"`, `serverUrl` | Choose `casVersion` (`2.0` or `3.0`). The CAS user identifier is the subject. |
+
+Each reference can include a fixed `logoutUrl` for user-initiated sign-out.
+For deployment-managed methods in `SSO_PROVIDERS_JSON`, combine the reference
+fields with the method settings, `providerId` and `displayName`. The OAuth
+form below remains valid with no protocol discriminator.
+
+### Provider examples
+
+- [Okta](https://developer.okta.com/docs/concepts/auth-servers/). Choose OIDC.
+  Use the exact issuer for the authorization server, such as
+  `https://{yourOktaDomain}` or `https://{yourOktaDomain}/oauth2/{authorizationServerId}`.
+- [Microsoft Entra ID](https://learn.microsoft.com/en-us/entra/identity-platform/v2-protocols-oidc).
+  Choose OIDC. Use the tenant GUID in
+  `https://login.microsoftonline.com/{tenantId}/v2.0`. For the public cloud,
+  set `trustedOrigins` to `["https://graph.microsoft.com"]` to allow its
+  UserInfo endpoint. A shared `common` issuer cannot identify a single tenant.
+- [GitHub OAuth Apps](https://docs.github.com/en/apps/oauth-apps/building-oauth-apps/authorizing-oauth-apps).
+  Use `https://github.com/login/oauth/authorize`,
+  `https://github.com/login/oauth/access_token` and `https://api.github.com/user`
+  for authorization, token exchange and profile retrieval. Set the token
+  authentication method to `client_secret_post`, subject to `id` and display
+  name to `login`. A GitHub account alone does not establish organization
+  membership. Use approval or linked accounts for restricted workspaces.
+
+OIDC requires authorization code flow with PKCE S256. Discovery must match
+the issuer. Keep extra trusted HTTPS origins limited to the endpoints
+required by that issuer. The client verifies the ID token and requires
+any UserInfo response to identify the same subject.
+
+For SAML, provide one or two current RSA signing certificates in PEM format
+in `idpCertificates`. Overlap certificates when rotating keys. For signed SP
+requests and logout responses, configure `spCertificate` and `spPrivateKey`
+together. Use HTTP-Redirect for the login request and HTTP-POST for the
+response. The assertion must be signed and unencrypted. Configure the IdP
+to send short attribute names for group matching.
+
+For CAS, set `serverUrl` to the server root including its context path.
+Register the callback path with a variable `state` query parameter. The
+client sends the identical service URL when redeeming the ticket at
+`serviceValidate` (2.0) or `p3/serviceValidate` (3.0). Use a standard CAS
+XML response with a single user and optional flat, repeated attributes.
+Keep callback and logout query strings out of reverse proxy logs.
+
+### OAuth 2.0 settings
+
+Each OAuth provider requires `providerId`, `displayName`, `clientId`, `clientSecret`,
 `authorizeUrl`, `tokenUrl`, `userinfoUrl` and `subjectField`.
 
 | Optional field | Default | Meaning |
@@ -115,17 +174,17 @@ Register the exact callback `${WEB_ORIGIN}/api/sso/<providerId>/callback` with t
 provider. This integration uses Authlib's authorization code flow with state and
 PKCE S256. The provider must support PKCE and return JSON user information using
 a bearer token. OAuth does not define a universal userinfo endpoint or field map;
-configure those from the provider's documentation. OIDC discovery and ID-token
-validation are not implemented; `openid` scope is rejected.
+configure those from the provider's documentation. Choose OIDC for the
+`openid` scope.
 
 Keep provider secrets in deployment configuration outside Git and image layers.
 Providers and `WEB_ORIGIN` require HTTPS. `SSO_ALLOW_INSECURE_HTTP=1` is permitted
 only with `DJANGO_DEBUG=1` for an isolated local test deployment.
 
-### OAuth clients for platform settings
+### Clients for platform settings
 
 To let platform administrators configure sign-in, set `SSO_CLIENT_SECRETS_JSON`
-to a JSON object in the API environment. Each key names one client. Its value
+to a JSON object in the API environment. Each key names one client. For OAuth 2.0 the value
 contains `clientId`, `clientSecret`, `authorizeUrl`, `tokenUrl`, `userinfoUrl`
 and optionally `logoutUrl`. Use HTTPS endpoints without credentials, query
 strings or fragments. Use an HTTPS `WEB_ORIGIN` for the callback.
@@ -137,7 +196,7 @@ The secret stays on the server.
 
 Managed clients use the default Requests CA bundle for connection tests and
 sign-in. They ignore environment proxies and `.netrc` credentials. Existing
-deployment-defined providers retain their environment proxy and CA settings.
+deployment-defined OAuth providers retain their environment proxy and CA settings.
 For both types, supply the final token and userinfo URLs. The API rejects
 redirects from these endpoints.
 
@@ -159,8 +218,7 @@ Disable the method to sign out existing sessions.
 
 ### First sign-in
 
-Deployment-defined methods and existing configurations keep the
-**Linked accounts only** policy. For a managed method, choose how to
+The default policy is **Linked accounts only**. For a managed method, choose how to
 handle a verified identity that has no linked account.
 
 - **Linked accounts only** requires the user to link an existing account first.
@@ -182,14 +240,16 @@ and workspace membership are used on subsequent external sign-ins.
 Unlinking requires a usable local password and invalidates sessions using
 that identity. Local sessions remain available.
 
-Each `providerId` permanently identifies one OAuth registration. Workspace
+Each `providerId` permanently identifies one registration. Workspace
 registers configured providers during `migrate` and checks the registration
 before starting authorization. Removing a provider or unlinking its last
 account keeps the registration reserved. Secret rotation and display name
 changes preserve existing links and sessions.
 
-Changing `clientId`, any of the three endpoint URLs, or `subjectField` changes
-the identity namespace. Workspace rejects sign-in and linking with
+For OAuth, the identity namespace includes the client ID, the three endpoints
+and the subject field. For OIDC it includes the issuer and client ID. SAML
+uses the IdP entity ID and CAS uses the server URL. If the namespace changes,
+Workspace rejects sign-in and linking with
 `sso_provider_changed` and invalidates external sessions for that provider
 on their next authenticated request. Restore the original settings to keep
 using the registration. To switch namespaces, choose a new `providerId`,

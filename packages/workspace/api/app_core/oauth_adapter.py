@@ -75,6 +75,10 @@ def probe_provider(provider):
                         continue
                     if field == "authorize_url" and status == 302:
                         continue
+                    # GitHub's token endpoint only serves POST. Its public HEAD returns
+                    # 404 even for a valid registration. Never send a grant during a probe.
+                    if field == "token_url" and status == 404 and url == "https://github.com/login/oauth/access_token":
+                        continue
         except (requests.RequestException, OSError):
             pass
         raise SsoRejected("identity_provider_connection_failed", 502)

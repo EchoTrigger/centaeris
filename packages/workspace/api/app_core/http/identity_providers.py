@@ -14,9 +14,10 @@ from pydantic import Field
 from app_core.identity import audit_identity, configured_sources, register_provider
 from app_core.identity_contract import SsoRejected, check_namespace
 from app_core.login_sessions import revoke_provider_sessions
-from app_core.managed_oauth import ProviderConfiguration, saved_configurations
+from app_core.managed_oauth import Configuration, saved_configurations
 from app_core.models import IdentityApplication, IdentityProviderRegistration, SsoAuthorizationAttempt, Workspace
 from app_core.oauth_adapter import probe_provider
+from app_core.protocol_config import CasEndpoints, OidcEndpoints, SamlEndpoints
 from app_core.provider_management import (
     check_current, check_workspaces, decide_application, require_admin, revision_token, save_configuration,
     validate_configuration,
@@ -63,7 +64,7 @@ EDIT_ERRORS = ERRORS | {404: ErrorResponse, 409: ErrorResponse}
 class ProviderEdit(StrictSchema):
     id: ProviderId
     revision: Revision | None
-    configuration: ProviderConfiguration
+    configuration: Configuration
 
 
 class TestLogin(StrictSchema):
@@ -75,7 +76,7 @@ class ConfigurationEntry(StrictSchema):
     id: str
     owner: Literal["deployment", "database"]
     revision: Revision
-    configuration: ProviderConfiguration | None
+    configuration: Configuration | None
 
 
 class WorkspaceOption(StrictSchema):
@@ -87,10 +88,22 @@ class ClientReference(OAuthEndpoints):
     name: str
 
 
+class OidcReference(OidcEndpoints):
+    name: str
+
+
+class CasReference(CasEndpoints):
+    name: str
+
+
+class SamlReference(SamlEndpoints):
+    name: str
+
+
 class ConfigurationOptions(StrictSchema):
     providers: list[ConfigurationEntry]
     workspaces: list[WorkspaceOption]
-    secret_refs: list[ClientReference]
+    secret_refs: list[ClientReference | OidcReference | CasReference | SamlReference]
     callback_base_url: str
 
 
@@ -194,13 +207,30 @@ def decide_identity_application(request, applicationId: str, payload: Applicatio
         return Status(error.status, {"error": error.code})
 
 
+def probe_connection(provider):
+    match provider.source.protocol:
+        case "oauth2":
+            probe_provider(provider)
+        case "oidc":
+            from app_core.oidc_adapter import probe_oidc
+            probe_oidc(provider)
+        case "saml":
+            from app_core.saml_adapter import probe_saml
+            probe_saml(provider)
+        case "cas":
+            from app_core.cas_adapter import probe_cas
+            probe_cas(provider)
+        case _:
+            raise SsoRejected("identity_provider_configuration_invalid")
+
+
 def edit_provider(request, payload, *, probe=False, save=False):
     if request.GET:
         return Status(400, {"error": "identity_provider_request_invalid"})
     try:
         provider = validate_configuration(request, payload.id, payload.revision, payload.configuration)
         if probe:
-            probe_provider(provider)
+            probe_connection(provider)
         if save:
             row = save_configuration(request, provider, payload.revision)
             return {"provider": describe(request, provider.source, row), "signedOut": False}

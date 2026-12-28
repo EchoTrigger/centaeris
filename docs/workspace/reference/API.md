@@ -17,7 +17,7 @@ A completed installation returns `409` on repeat submission. After a lost
 response, check the installation status before retrying. A `429` requires
 waiting, and a `503` indicates unavailable installation state.
 
-## OAuth identity providers
+## External identity providers
 
 `GET /api/sso/providers` returns `providers` with public `id` and `displayName`
 fields. It lists enabled sign-in buttons. A hidden button does not disable
@@ -32,6 +32,36 @@ belongs to at least one active workspace in `workspaceIds`. Otherwise the
 callback reports `sso_workspace_not_allowed`. A linked user keeps the same
 account and roles. Login never restores a removed membership.
 
+### Protocol endpoints
+
+The relative paths below start at `/api/sso/{providerId}`. Keep the public
+origin and callback path identical to the registered values.
+
+| Method and path | Binding and result |
+| --- | --- |
+| `GET /callback` | Completes a browser-bound sign-in, link or test. Redirects with HTTP 302. |
+| `GET /metadata` | Returns SAML SP metadata as `application/samlmetadata+xml`. Other protocols return 404. |
+| `POST /callback` | SAML form containing `RelayState` and `SAMLResponse`. On success a 303 redirects the initiating browser to the GET callback. |
+| `POST /logout` | OIDC back-channel form containing a signed `logout_token`. Returns 200 on acceptance. |
+| `GET /logout` | Signed SAML HTTP-Redirect LogoutRequest. Redirects to the configured IdP with a LogoutResponse. |
+
+POST forms use `application/x-www-form-urlencoded`. The SAML POST verifies
+the request ID and the assertion before issuing a single-use handoff lasting
+at most 60 seconds. The original browser session is required to redeem it.
+An unsuccessful SAML browser response with a known outstanding request
+returns through the same callback to the original sign-in or settings page.
+A valid browser response for a known but expired request redirects to
+`/login?ssoError=sso_state_invalid` with HTTP 303 and grants no session.
+Malformed or unrelated posts return 400. Logout notices apply only to
+matching sessions and block matching in-flight logins. Unsigned CAS
+logout requests are rejected.
+
+A fresh OIDC or SAML confirmation starts a new fixed local session, even
+when the original upstream authentication is older. The OIDC ID token
+must be valid at verification. Its `exp` does not set the local deadline.
+SAML `SessionNotOnOrAfter` and earlier eligibility deadlines still apply.
+See [Browser login sessions](Configuration.md#browser-login-sessions).
+
 ### First login
 
 The provider ID and verified subject identify the account. Deployment
@@ -40,7 +70,7 @@ An unlinked login returns `sso_identity_unlinked` in this mode.
 
 For `automatic`, the first successful sign-in creates a passwordless
 account and one `member` membership in `targetWorkspaceId`. Every subject
-accepted by this OAuth client qualifies. Use this mode only when the
+accepted by this sign-in method qualifies. Use this mode only when the
 upstream service already restricts access to the intended users.
 
 For `approval`, the first sign-in submits an application and returns
@@ -85,9 +115,9 @@ superuser. Writes require a CSRF token. The base path is
 | `PATCH /{providerId}` | Accepts `enabled` and the current `revision`. Returns `provider` and `signedOut`. Disabling a provider revokes its sessions and pending authorizations. |
 | `GET /manage/configuration` | Returns `providers`, active `workspaces`, `secretRefs` and `callbackBaseUrl`. Append the provider ID and `/callback` to form the registered callback URL. |
 | `POST /manage/validate` | Checks configuration, ownership, client reference, workspace IDs and revision locally. Returns `{"ok": true}`. |
-| `POST /manage/test-connection` | Also checks the three HTTPS endpoints without credentials. Returns `{"ok": true}` on reachability. |
+| `POST /manage/test-connection` | Runs the protocol-specific checks below. Returns `{"ok": true}` on success. |
 | `POST /manage/save` | Repeats validation and connection checks, then saves a revision. Returns `provider` and `signedOut`. New providers start disabled. |
-| `POST /manage/test-login` | Accepts a saved `id` and `revision`. Returns `authorizationUrl` for a real OAuth exchange, including for disabled providers. |
+| `POST /manage/test-login` | Accepts a saved `id` and `revision`. Returns `authorizationUrl` for a sign-in test, including for disabled providers. |
 | `GET /manage/applications` | Returns pending `applications` in submission order. Each entry contains `id`, `providerId`, `providerName`, `workspaceId`, `workspaceName`, `displayName`, `loginName`, masked `subjectHint`, `createdAt` and `expiresAt`. |
 | `POST /manage/applications/{applicationId}/decision` | Accepts `decision` with value `approve` or `reject`. Returns `{"ok": true}`. An expired or decided request returns `409 identity_application_unavailable`. A missing request returns `404 identity_application_not_found`. |
 
@@ -95,7 +125,7 @@ Each configuration entry includes `id`, `owner`, `revision` and
 `configuration`. Deployment-owned sources have owner `deployment` and a
 null configuration. Administrators can change availability but cannot
 edit those settings. For owner `database`, the configuration contains a
-reference to a [named OAuth client](Configuration.md#oauth-clients-for-platform-settings).
+reference to a [named client](Configuration.md#clients-for-platform-settings).
 The server never returns the client secret.
 
 Validation, connection testing and saving accept `id`, `revision` and
@@ -103,24 +133,35 @@ Validation, connection testing and saving accept `id`, `revision` and
 the current opaque revision. The ID starts with a lowercase letter and
 contains up to 64 lowercase letters, digits, hyphens or underscores.
 
+Copy the protocol's public fields from the selected reference. OAuth 2.0
+keeps its original shape with no `protocol` field. OIDC uses `protocol: "oidc"`
+with `issuer` and `clientId`. SAML uses `protocol: "saml"` with `idpEntityId`,
+`ssoUrl` and nullable `sloUrl`. CAS uses `protocol: "cas"` with `serverUrl`
+and adds `casVersion` (`2.0` or `3.0`). All four accept `logoutUrl`.
+
 | Configuration field | Value |
 |---|---|
 | `displayName` | Required sign-in label, up to 160 characters. |
 | `clientSecretRef` | Required `name` from `secretRefs`. |
-| `clientId`, `authorizeUrl`, `tokenUrl`, `userinfoUrl`, `logoutUrl` | Copy these fields from the same reference. The optional logout URL defaults to null. |
-| `subjectField` | Required field path for a stable upstream subject. |
+| `clientId`, `authorizeUrl`, `tokenUrl`, `userinfoUrl`, `logoutUrl` | OAuth 2.0. Copy these fields from the same reference. The optional logout URL defaults to null. |
+| `subjectField` | OAuth 2.0 only. Required field path for a stable upstream subject. |
 | `allowedAttributes` | Up to 32 distinct [profile field paths](Configuration.md) available to group rules. Defaults to `[]`. |
 | `workspaceIds` | A nonempty list of distinct active workspace IDs. |
 | `provisioningMode` | Defaults to `linkOnly`. Also accepts `automatic` and `approval`. |
 | `targetWorkspaceId` | Null or omitted for `linkOnly`. Other modes require one active ID from `workspaceIds`. |
-| `scope`, `displayNameField` | Default to an empty string and `name`, respectively. |
-| `tokenEndpointAuthMethod` | Defaults to `client_secret_basic`. Also accepts `client_secret_post`. |
+| `scope`, `displayNameField` | Scope defaults to empty for OAuth and `openid profile` for OIDC. Omit scope for SAML and CAS. Display name defaults to `name`. |
+| `tokenEndpointAuthMethod` | OAuth and OIDC only. Defaults to `client_secret_basic`. Also accepts `client_secret_post`. |
 | `sessionLifetimeSeconds` | A positive integer up to 2147483647 or null for the default. |
 | `showLoginButton` | Defaults to true. |
 
-Connection checks send separate `HEAD` requests. HTTP 2xx, 400, 401, 403
-and 405 establish reachability. The authorization endpoint may also
-return 302. The server never follows a redirect. Token and user info
+OIDC checks discovery and signing keys. SAML validates the generated SP
+metadata locally and sends a `HEAD` request to the sign-in endpoint.
+CAS checks login and ticket validation endpoints. OAuth sends separate
+`HEAD` requests to the authorization, token and user info endpoints
+without credentials. HTTP 2xx, 400, 401, 403 and 405 establish reachability
+for `HEAD` checks. The OAuth authorization and SAML sign-in endpoints can
+also return 302. GitHub's fixed public token endpoint also returns 404 on `HEAD`.
+The check never sends a grant or follows a redirect. Token and user info
 exchanges reject redirects. A failed certificate or connection check
 returns `502 identity_provider_connection_failed`. A failed save leaves
 the current revision in effect.
