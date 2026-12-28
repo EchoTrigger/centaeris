@@ -3,14 +3,19 @@ import requests
 from authlib.integrations.django_client import OAuth
 from django.conf import settings
 
-from .identity_contract import SsoRejected, VerifiedIdentity, public_identity_label
+from .identity_contract import SsoRejected, VerifiedIdentity, attribute_value, public_identity_label
 from .sso_logging import private_oauth_transport
+
+
+_MISSING = object()
 
 
 def profile_value(profile, field):
     for part in field.split("."):
-        if not isinstance(profile, dict) or part not in profile:
+        if not isinstance(profile, dict):
             return None
+        if part not in profile:
+            return _MISSING
         profile = profile[part]
     return profile
 
@@ -25,14 +30,27 @@ def verified_profile(provider, profile):
     if not subject.strip() or len(subject) > 255 or "\x00" in subject or "\x00" in name:
         raise SsoRejected("sso_profile_invalid")
     # Contact and display hints never identify an account or establish an email address.
-    mode = provider.source.provisioning_mode
+    source = provider.source
+    mode = source.provisioning_mode
     email = profile_value(profile, "email")
     email = email if isinstance(email, str) else ""
     login_name = profile_value(profile, "preferred_username") if mode == "approval" else None
     login_name = login_name if isinstance(login_name, str) and "\x00" not in login_name else ""
+    attributes = []
+    invalid = set()
+    for path in sorted(source.allowed_attributes):
+        raw = profile_value(profile, path)
+        if raw is _MISSING:
+            continue
+        value = attribute_value(raw)
+        if value is None:
+            invalid.add(path)
+        else:
+            attributes.append((path, value))
     return VerifiedIdentity(
         provider_id=provider.provider_id, subject=subject, display_name=public_identity_label(name, subject, email),
         capabilities=frozenset({"login", "link"}),
+        attributes=tuple(attributes), invalid_attributes=frozenset(invalid),
         email_hint=email if mode != "linkOnly" else "",
         login_name=public_identity_label(login_name, subject, email),
     )

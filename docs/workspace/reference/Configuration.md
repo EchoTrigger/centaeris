@@ -93,12 +93,23 @@ Each provider requires `providerId`, `displayName`, `clientId`, `clientSecret`,
 | --- | --- | --- |
 | `scope` | Empty | Requested OAuth scopes |
 | `displayNameField` | `name` | Profile field for the display name |
+| `allowedAttributes` | `[]` | User info fields available to group rules, for example `["org.type", "roles"]`. |
 | `tokenEndpointAuthMethod` | `client_secret_basic` | Client authentication method. Also accepts `client_secret_post`. |
 | `sessionLifetimeSeconds` | `604800` | Fixed external session lifetime in seconds. Accepts integers from 1 through 2147483647. |
 | `logoutUrl` | Unset | Registered HTTPS logout endpoint. Omit credentials, query strings, and fragments. |
 
 Profile field paths may use dots for nested JSON objects. The subject must be the
 provider's stable user identifier; email does not automatically link accounts.
+
+List up to 32 distinct, case-sensitive paths in `allowedAttributes`. A path can
+contain up to 128 characters and eight dot-separated segments. Start each
+segment with an ASCII letter or underscore. Subsequent characters may also
+include digits and hyphens.
+
+Group rules distinguish integers from strings. A field may contain either
+type or a nonempty list of values of the same type. A mixed list, a blank
+string or an unsupported type invalidates the field. The service records
+which rules matched without storing the returned attribute values.
 
 Register the exact callback `${WEB_ORIGIN}/api/sso/<providerId>/callback` with the
 provider. This integration uses Authlib's authorization code flow with state and

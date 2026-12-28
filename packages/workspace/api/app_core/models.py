@@ -2845,6 +2845,92 @@ class ExternalIdentity(models.Model):
         ]
 
 
+class IdentityGroup(models.Model):
+    """Ordinary workspace groups whose membership comes only from identity rules."""
+    group = models.OneToOneField(
+        WorkspaceGroup, primary_key=True, on_delete=models.CASCADE, related_name="identity_group",
+    )
+    exclusive_set = models.CharField(max_length=64, blank=True)
+
+
+class IdentityGroupRuleQuerySet(models.QuerySet):
+    def update(self, **kwargs):
+        raise ValueError("identity_group_rule_immutable")
+
+    def bulk_create(self, objs, batch_size=None, ignore_conflicts=False, update_conflicts=False,
+                    update_fields=None, unique_fields=None):
+        if update_conflicts:
+            raise ValueError("identity_group_rule_immutable")
+        return super().bulk_create(objs, batch_size, ignore_conflicts, update_conflicts, update_fields, unique_fields)
+
+
+class IdentityGroupRule(models.Model):
+    # Replace a changed rule so CASCADE discards the previous sign-in matches.
+    objects = IdentityGroupRuleQuerySet.as_manager()
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    target = models.ForeignKey(IdentityGroup, on_delete=models.CASCADE, related_name="rules")
+    provider = models.ForeignKey(IdentityProviderRegistration, on_delete=models.PROTECT)
+    conditions = models.JSONField()
+
+    def save(self, *args, **kwargs):
+        if not self._state.adding:
+            raise ValueError("identity_group_rule_immutable")
+        kwargs["force_insert"] = True
+        return super().save(*args, **kwargs)
+
+    class Meta:
+        base_manager_name = "objects"
+        constraints = [
+            models.UniqueConstraint(fields=["target", "provider"], name="unique_identity_group_provider"),
+        ]
+
+
+class IdentityGroupVerification(models.Model):
+    """The last verified result, including an empty result, orders concurrent callbacks."""
+    membership = models.ForeignKey(WorkspaceMembership, on_delete=models.CASCADE)
+    identity = models.ForeignKey(ExternalIdentity, on_delete=models.CASCADE)
+    revision = models.ForeignKey(IdentityProviderRevision, on_delete=models.PROTECT)
+    access_revision = models.PositiveBigIntegerField()
+    started_at = models.DateTimeField()
+    verified_at = models.DateTimeField()
+    expires_at = models.DateTimeField()
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=["membership", "identity"], name="unique_identity_group_verification"),
+        ]
+
+
+class IdentityGroupMatch(models.Model):
+    verification = models.ForeignKey(IdentityGroupVerification, on_delete=models.CASCADE, related_name="matches")
+    rule = models.ForeignKey(IdentityGroupRule, on_delete=models.CASCADE, related_name="matches")
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=["verification", "rule"], name="unique_identity_group_match"),
+        ]
+
+
+class IdentityGroupPause(models.Model):
+    workspace = models.ForeignKey(Workspace, on_delete=models.CASCADE)
+    user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=["workspace", "user"], name="unique_identity_group_pause"),
+        ]
+
+
+class SourceAudience(models.Model):
+    source = models.ForeignKey(Source, on_delete=models.CASCADE, related_name="audience")
+    group = models.ForeignKey(IdentityGroup, on_delete=models.RESTRICT, related_name="audiences")
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=["source", "group"], name="unique_source_audience_group"),
+        ]
+
+
 class SsoAuthorizationAttempt(models.Model):
     request_id = models.UUIDField(default=uuid.uuid4)
     started_at = models.DateTimeField(default=timezone.now)

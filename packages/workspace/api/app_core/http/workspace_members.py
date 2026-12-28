@@ -10,13 +10,18 @@ from django.contrib.auth import get_user_model
 from django.contrib.auth.password_validation import validate_password
 from django.core.exceptions import ValidationError
 from django.db import IntegrityError, transaction
+from django.db.models import Exists, OuterRef
 from django.utils import timezone
 from ninja import Router, Status
 from pydantic import Field, field_validator
 
 from app_core.identity import login_session_valid
+from app_core.identity_groups import active_group_matches
 from app_core.login_sessions import establish_login
 from app_core.models import (
+    IdentityAuditEvent,
+    IdentityGroup,
+    IdentityGroupPause,
     SourceGrant,
     Workspace,
     WorkspaceGroup,
@@ -76,6 +81,10 @@ class UpdateWorkspaceMemberRoleRequest(StrictSchema):
     role: Literal["admin", "member"]
 
 
+class WorkspaceMemberIdentityGroups(StrictSchema):
+    identity_groups_paused: bool
+
+
 class WorkspaceGroupNameRequest(StrictSchema):
     name: str = Field(min_length=1, max_length=160)
 
@@ -125,6 +134,7 @@ def _serialize_group(group: WorkspaceGroup) -> dict:
         "id": group.id,
         "name": group.name,
         "kind": group.kind,
+        "identityManaged": hasattr(group, "identity_group"),
         "createdAt": group.createdAt.isoformat(),
     }
 
@@ -155,6 +165,7 @@ def _can_manage_role(actor_role: str, target_role: str) -> bool:
     "/workspaces/{workspace_id}/members",
     auth=session_auth,
     response={200: WorkspaceMembersEnvelope} | COMMON_ERROR_RESPONSES,
+    exclude_none=True,
 )
 def list_workspace_members(request, workspace_id: str):
     membership = workspace_membership_for(
@@ -167,7 +178,52 @@ def list_workspace_members(request, workspace_id: str):
     members = membership.workspace.memberships.select_related("user").order_by(
         "created_at", "id"
     )
+    if IdentityGroup.objects.filter(group__workspace_id=workspace_id).exists():
+        pauses = IdentityGroupPause.objects.filter(workspace_id=workspace_id, user_id=OuterRef("user_id"))
+        members = members.annotate(groups_paused=Exists(pauses))
+        return {"members": [
+            {**_serialize_member(item), "identityGroupsPaused": item.groups_paused} for item in members
+        ]}
     return {"members": [_serialize_member(item) for item in members]}
+
+
+@router.patch(
+    "/workspaces/{workspace_id}/members/{membership_id}/identity-groups",
+    auth=session_auth,
+    response={200: WorkspaceMemberIdentityGroups} | COMMON_ERROR_RESPONSES,
+)
+def update_workspace_member_identity_groups(
+    request,
+    workspace_id: str,
+    membership_id: str,
+    payload: WorkspaceMemberIdentityGroups,
+):
+    with transaction.atomic():
+        locked = _locked_workspace_and_actor_membership(request.user, workspace_id)
+        if locked is None:
+            return Status(404, {"error": "workspace_not_found"})
+        workspace, actor = locked
+        target = WorkspaceMembership.objects.select_for_update().filter(pk=membership_id, workspace=workspace).first()
+        if target is None:
+            return Status(404, {"error": "workspace_member_not_found"})
+        if target.pk == actor.pk:
+            return Status(409, {"error": "workspace_member_self_operation_forbidden"})
+        if not _can_manage_role(actor.role, target.role):
+            return Status(403, {"error": "workspace_member_management_forbidden"})
+        if not IdentityGroup.objects.filter(group__workspace=workspace).exists():
+            return Status(409, {"error": "workspace_identity_groups_unavailable"})
+
+        if payload.identity_groups_paused:
+            _, changed = IdentityGroupPause.objects.get_or_create(workspace=workspace, user_id=target.user_id)
+        else:
+            changed, _ = IdentityGroupPause.objects.filter(workspace=workspace, user_id=target.user_id).delete()
+        if changed:
+            IdentityAuditEvent.objects.create(
+                action="identity_groups_paused" if payload.identity_groups_paused else "identity_groups_resumed",
+                outcome="success", actor_id=actor.user_id, user_id=target.user_id, workspace_id=workspace_id,
+                resource_type="workspace_membership", resource_id=target.pk,
+            )
+    return {"identityGroupsPaused": payload.identity_groups_paused}
 
 
 @router.get(
@@ -179,7 +235,7 @@ def list_workspace_groups(request, workspace_id: str):
     membership = workspace_membership_for(request.user, workspace_id)
     if membership is None:
         return Status(404, {"error": "workspace_not_found"})
-    groups = membership.workspace.groups.order_by("kind", "createdAt", "id")
+    groups = membership.workspace.groups.select_related("identity_group").order_by("kind", "createdAt", "id")
     return {"groups": [_serialize_group(group) for group in groups]}
 
 
@@ -265,7 +321,7 @@ def delete_workspace_group(request, workspace_id: str, group_id: str):
         ).first()
         if group is None:
             return Status(404, {"error": "workspace_group_not_found"})
-        if group.kind == "all_members":
+        if group.kind == "all_members" or hasattr(group, "identity_group"):
             return Status(409, {"error": "workspace_system_group_immutable"})
         SourceGrant.objects.filter(workspaceGroup=group).delete()
         group.delete()
@@ -291,11 +347,14 @@ def list_workspace_group_members(request, workspace_id: str, group_id: str):
     ).first()
     if group is None:
         return Status(404, {"error": "workspace_group_not_found"})
-    members = (
-        membership.workspace.memberships
-        if group.kind == "all_members"
-        else group.members
-    ).select_related("user").order_by("created_at", "id")
+    if group.kind == "all_members":
+        members = membership.workspace.memberships
+    elif hasattr(group, "identity_group"):
+        matches = active_group_matches(workspace_id).filter(rule__target_id=group.pk)
+        members = membership.workspace.memberships.filter(pk__in=matches.values("verification__membership_id"))
+    else:
+        members = group.members
+    members = members.select_related("user").order_by("created_at", "id")
     return {"members": [_serialize_member(item) for item in members]}
 
 
@@ -318,7 +377,7 @@ def _change_workspace_group_member(
         ).first()
         if group is None:
             return Status(404, {"error": "workspace_group_not_found"})
-        if group.kind == "all_members":
+        if group.kind == "all_members" or hasattr(group, "identity_group"):
             return Status(409, {"error": "workspace_system_group_immutable"})
         target = WorkspaceMembership.objects.select_for_update().filter(
             id=membership_id,

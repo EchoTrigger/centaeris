@@ -344,6 +344,7 @@ def _permanently_delete_source(request, workspace_id: str, source_id: str, *, ex
                 return Status(409, {"error": "source_changed"})
             if not trash_is_restorable(source.deletedAt, source.purgedAt):
                 return Status(410, {"error": "source_expired"})
+        source.audience.all().delete()
         source.purgedAt = timezone.now()
         source.save(update_fields=["purgedAt", "updatedAt"])
     return {"ok": True}
@@ -779,7 +780,9 @@ def create_source_grant(
             id=workspace_group_id,
             workspace_id=membership.workspace_id,
         ).first()
-        if workspace_group is None:
+        if workspace_group is None or (
+            source.audience.exists() and not source.audience.filter(group_id=workspace_group_id).exists()
+        ):
             return Status(400, {"error": "invalid_source_grant"})
         if SourceGrant.objects.filter(
             source=source,

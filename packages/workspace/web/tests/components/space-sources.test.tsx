@@ -54,6 +54,7 @@ function openFiles(state: { accessLevel: string; objects: typeof wordObject[] },
       nextCursor: null, processingSpecDigest: "spec",
     };
     if (path === `${sourceUrl}/grants`) return { grants: [] };
+    if (path === `${sourceUrl}/audience`) return { revision: "a".repeat(64), groups: [], groupIds: [] };
     if (path === "/api/workspaces/one/groups") return { groups: [] };
     if (path === `${sourceUrl}/objects/trash` && options?.method === "POST" && trash) return trash(JSON.parse(String(options.body)).objects);
     throw new Error(`Unexpected request ${path}`);
@@ -196,6 +197,7 @@ test("an owner creates an uploaded source and opens it without granting access a
     if (path === `${sourceUrl}/objects`) return { objects: [] };
     if (path === `${sourceUrl}/objects/index`) return { objects: [], nextCursor: null, processingSpecDigest: "spec" };
     if (path === `${sourceUrl}/grants`) return { grants: [] };
+    if (path === `${sourceUrl}/audience`) return { revision: "a".repeat(64), groups: [], groupIds: [] };
     if (path === "/api/workspaces/one/groups") return { groups: [] };
     throw new Error(`Unexpected request ${path}`);
   });
@@ -259,6 +261,7 @@ test.each([false, true])("creates and uploads mixed document formats to one libr
     if (path === `${sourceUrl}/objects`) return { objects: accepted ? files : [] };
     if (path === `${sourceUrl}/objects/index`) return { objects: accepted ? index : [], nextCursor: null, processingSpecDigest: "spec" };
     if (path === `${sourceUrl}/grants`) return { grants: [] };
+    if (path === `${sourceUrl}/audience`) return { revision: "a".repeat(64), groups: [], groupIds: [] };
     if (path === "/api/workspaces/one/groups") return { groups: [] };
     throw new Error(`Unexpected request ${path}`);
   });
@@ -402,6 +405,7 @@ test("grants one group access, retains a rejected Word selection, and reads the 
       return { grant: { id: "grant1", ...grant } };
     }
     if (path === grantsUrl) return { grants: [] };
+    if (path === `${sourceUrl}/audience`) return { revision: "a".repeat(64), groups: [], groupIds: [] };
     if (path === importUrl) {
       expect(options?.method).toBe("POST");
       expect(options?.body).toBeInstanceOf(FormData);
@@ -558,6 +562,7 @@ test("renames a library and moves it to Recently deleted only after confirmation
     if (path === `${sourceUrl}/objects`) return { objects: [] };
     if (path === `${sourceUrl}/objects/index`) return { objects: [], nextCursor: null, processingSpecDigest: "spec" };
     if (path === `${sourceUrl}/grants`) return { grants: [] };
+    if (path === `${sourceUrl}/audience`) return { revision: "a".repeat(64), groups: [], groupIds: [] };
     if (path === "/api/workspaces/one/groups") return { groups: [] };
     throw new Error(`Unexpected request ${path}`);
   });
@@ -596,6 +601,92 @@ test("renames a library and moves it to Recently deleted only after confirmation
   await screen.findByText("No shared libraries yet.");
 });
 
+function openAccess(role: string, grantEveryone = false, initialGroups = [{ id: "staff", name: "Staff" }, { id: "students", name: "Students" }]) {
+  const groups = initialGroups;
+  let revision = "a".repeat(64);
+  let groupIds: string[] = [];
+  const writes: unknown[] = [];
+  let stale = false;
+  request.mockImplementation(async (path, options) => {
+    if (path === endpoint) return { sources: [{ ...source, status: "ready" }] };
+    if (path === `${sourceUrl}/objects`) return { objects: [] };
+    if (path === `${sourceUrl}/objects/index`) return { objects: [], nextCursor: null, processingSpecDigest: "spec" };
+    if (path === "/api/workspaces/one/groups") return { groups: [{ id: "all", name: "Everyone" }, ...groups] };
+    if (path === `${sourceUrl}/grants`) return {
+      grants: grantEveryone ? [{ id: "g1", workspaceGroupId: "all", accessLevel: "read" }] : [],
+    };
+    if (path === `${sourceUrl}/grants/g1` && options?.method === "DELETE") {
+      grantEveryone = false;
+      revision = "b".repeat(64);
+      return { ok: true };
+    }
+    if (path === `${sourceUrl}/audience`) {
+      if (options?.method === "PUT") {
+        const body = JSON.parse(String(options.body));
+        writes.push(body);
+        if (stale || body.revision !== revision) throw new ApiError("source_audience_changed", 409);
+        groupIds = body.groupIds;
+        revision = "c".repeat(64);
+      }
+      return { revision, groups, groupIds };
+    }
+    throw new Error(`Unexpected request ${path}`);
+  });
+  openCatalog("&source=policies", role);
+  return { writes, change: () => { stale = true; groupIds = ["staff"]; } };
+}
+
+test("restrictions require an automatic group and cannot be saved with no choices", async () => {
+  const user = userEvent.setup();
+  const { writes } = openAccess("owner", false, []);
+  await user.click(await screen.findByRole("checkbox", { name: "Restrict access" }));
+  await screen.findByText(/Set up automatic groups/);
+  expect(screen.queryByRole("button", { name: "Save changes" })).toBeNull();
+  await user.click(screen.getByRole("checkbox", { name: "Restrict access" }));
+  expect(writes).toHaveLength(0);
+});
+
+test("owner limits access to multiple groups only after explicitly resolving existing grants", async () => {
+  const user = userEvent.setup();
+  const { writes } = openAccess("owner", true);
+  const enable = await screen.findByRole("checkbox", { name: "Restrict access", checked: false });
+  enable.focus();
+  await user.keyboard("[Space]");
+  expect(screen.getByRole<HTMLButtonElement>("button", { name: "Save changes" }).disabled).toBe(true);
+  await user.click(screen.getByRole("checkbox", { name: "Students" }));
+  await user.click(screen.getByRole("checkbox", { name: "Staff" }));
+  expect(screen.getByRole("alert").textContent).toContain("Everyone");
+  const save = () => screen.getByRole<HTMLButtonElement>("button", { name: "Save changes" });
+  expect(save().disabled).toBe(true);
+  expect(request.mock.calls.some(([, options]) => options?.method)).toBe(false);
+  await user.click(screen.getByRole("button", { name: "Revoke access for Everyone" }));
+  await user.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Confirm" }));
+  await waitFor(() => expect(save().disabled).toBe(false));
+  await user.click(save());
+  await screen.findByText("Access restrictions saved.");
+  expect(writes).toEqual([{ revision: "b".repeat(64), groupIds: ["students", "staff"] }]);
+  expect(screen.queryByRole("option", { name: "Everyone" })).toBeNull();
+  await user.click(screen.getByRole("checkbox", { name: "Restrict access" }));
+  expect(screen.queryByRole("option", { name: "Everyone" })).toBeNull();
+  await user.click(save());
+  await screen.findByRole("option", { name: "Everyone" });
+  expect(writes[1]).toEqual({ revision: "c".repeat(64), groupIds: [] });
+});
+
+test("admins can reload a conflicting change without retrying a stale draft", async () => {
+  const user = userEvent.setup();
+  const { writes, change } = openAccess("admin");
+  await user.click(await screen.findByRole("checkbox", { name: "Restrict access" }));
+  await user.click(screen.getByRole("checkbox", { name: "Students" }));
+  change();
+  await user.click(screen.getByRole("button", { name: "Save changes" }));
+  expect((await screen.findByRole("alert")).textContent).toContain("Access settings have changed");
+  await user.click(screen.getByRole("button", { name: "Reload" }));
+  await screen.findByRole("checkbox", { name: "Staff", checked: true });
+  expect(screen.getByRole("checkbox", { name: "Students", checked: false })).toBeTruthy();
+  expect(writes).toHaveLength(1);
+});
+
 test("a controller changes and revokes a workspace group grant", async () => {
   const user = userEvent.setup();
   const grant = { id: "grant1", workspaceGroupId: "editors", accessLevel: "read" };
@@ -620,6 +711,8 @@ test("a controller changes and revokes a workspace group grant", async () => {
 
   openCatalog("&source=policies", "member");
   await user.click(await screen.findByRole("button", { name: "Edit access for Editors" }));
+  expect(screen.queryByRole("checkbox", { name: "Restrict access" })).toBeNull();
+  expect(request.mock.calls.some(([path]) => path.endsWith("/audience"))).toBe(false);
   const edit = screen.getByRole("dialog", { name: "Edit access for Editors" });
   await user.selectOptions(within(edit).getByLabelText("Access"), "write");
   await user.click(within(edit).getByRole("button", { name: "Save changes" }));

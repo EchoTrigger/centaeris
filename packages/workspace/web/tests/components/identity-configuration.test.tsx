@@ -18,7 +18,7 @@ const binding = {
 const configuration = {
   ...binding, clientSecretRef: "directory", displayName: "Portal", subjectField: "id", displayNameField: "name",
   scope: "", tokenEndpointAuthMethod: "client_secret_basic", sessionLifetimeSeconds: null,
-  workspaceIds: ["one"], showLoginButton: false, provisioningMode: "linkOnly", targetWorkspaceId: null,
+  allowedAttributes: [], workspaceIds: ["one"], showLoginButton: false, provisioningMode: "linkOnly", targetWorkspaceId: null,
 };
 const catalog = {
   providers: [{ id: provider.id, revision: provider.revision, owner: "database", configuration }],
@@ -88,6 +88,46 @@ test("adding a source defaults to visible and only sends the selected reference 
   await screen.findByRole("button", { name: "启用 Portal" });
   expect(post).toHaveBeenLastCalledWith(root + "/manage/save", data);
   expect(post).toHaveBeenCalledTimes(2);
+});
+
+test("editing a login button retains provider-approved attributes", async () => {
+  const user = userEvent.setup();
+  const configured = { ...configuration, allowedAttributes: ["profile.category", "units"] };
+  read.mockReturnValueOnce(Response.json({ providers: [provider] })).mockReturnValueOnce(Response.json({
+    ...catalog, providers: [{ ...catalog.providers[0], configuration: configured }],
+  }));
+  render(<IdentityProviders redirect={redirect} />);
+  await user.click(await screen.findByRole("button", { name: "设置 Portal" }));
+  await user.click(await screen.findByLabelText("在登录页显示"));
+  post.mockReturnValueOnce(Response.json({ provider, signedOut: false }));
+  await user.click(button("保存"));
+  await screen.findByRole("button", { name: "启用 Portal" });
+  expect(post).toHaveBeenCalledExactlyOnceWith(root + "/manage/save", {
+    id: provider.id, revision: provider.revision, configuration: { ...configured, showLoginButton: true },
+  });
+});
+
+test("advanced settings validate and save only explicitly selected grouping fields", async () => {
+  const user = userEvent.setup();
+  render(<IdentityProviders redirect={redirect} />);
+  await user.click(await screen.findByRole("button", { name: "设置 Portal" }));
+  await user.click(await screen.findByText("高级设置"));
+  const input = screen.getByLabelText("可用于分组的字段");
+  for (const value of ["org.type, org.type", "roles..type", Array.from({ length: 33 }, (_, i) => "a" + i).join(",")]) {
+    await user.clear(input);
+    await user.type(input, value);
+    await user.click(button("保存"));
+    expect((await screen.findByRole("alert")).textContent).toContain("32");
+    expect(post).not.toHaveBeenCalled();
+  }
+  await user.clear(input);
+  await user.type(input, "org.type， roles");
+  post.mockReturnValueOnce(Response.json({ provider, signedOut: false }));
+  await user.click(button("保存"));
+  await screen.findByRole("button", { name: "启用 Portal" });
+  expect(post).toHaveBeenCalledExactlyOnceWith(root + "/manage/save", {
+    id: provider.id, revision: provider.revision, configuration: { ...configuration, allowedAttributes: ["org.type", "roles"] },
+  });
 });
 
 test("edits retain a failed draft, never start a trial on unsaved settings, and can be cancelled", async () => {
@@ -178,6 +218,9 @@ test.each([
   { provisioningMode: "automatic", targetWorkspaceId: null },
   { provisioningMode: "linkOnly", targetWorkspaceId: "one" },
   { provisioningMode: "unknown", targetWorkspaceId: null },
+  { allowedAttributes: ["name", "name"] },
+  { allowedAttributes: ["profile..name"] },
+  { allowedAttributes: [false] },
 ])("invalid joining settings are rejected before editing %o", async invalid => {
   const user = userEvent.setup();
   read.mockReturnValueOnce(Response.json({ providers: [provider] })).mockReturnValueOnce(Response.json({

@@ -70,8 +70,10 @@ class ProviderConfiguration(OAuthOptions):
     target_workspace_id: WorkspaceId | None = None
 
     def revision_data(self):
-        # Link-only revisions predate provisioning. Preserve their canonical bytes.
+        # Keep the canonical bytes of revisions that predate optional settings.
         exclude = {"provisioning_mode", "target_workspace_id"} if self.provisioning_mode == "linkOnly" else set()
+        if not self.allowed_attributes:
+            exclude.add("allowed_attributes")
         return self.model_dump(by_alias=True, exclude=exclude)
 
     def source(self, provider_id):
@@ -80,6 +82,7 @@ class ProviderConfiguration(OAuthOptions):
         return IdentitySource(
             provider_id=provider_id, display_name=self.display_name, protocol="oauth2", owner="database",
             fingerprint=self.fingerprint, revision=revision, workspace_ids=tuple(self.workspace_ids),
+            allowed_attributes=frozenset(self.allowed_attributes),
             show_login_button=self.show_login_button, session_lifetime_seconds=self.session_lifetime_seconds,
             logout_url=self.logout_url, provisioning_mode=self.provisioning_mode,
             target_workspace_id=self.target_workspace_id,
