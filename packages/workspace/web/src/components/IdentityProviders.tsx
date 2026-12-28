@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { ApiError, apiJson, clearCsrfToken, jsonOptions } from "../api";
 import { useTranslation } from "../i18n";
 import { clearWorkspaceIdentityCache } from "../shell/workspaceIdentityCache";
@@ -39,6 +39,7 @@ export function IdentityProviders({ redirect = leaveSettings }: { redirect?: (ur
   const [error, setError] = useState<"loadFailed" | "changed" | "updateFailed" | "unavailableClient" | null>(null);
   const [reload, setReload] = useState(0);
   const [editor, setEditor] = useState<Provider | "new" | null>(null);
+  const openerId = useRef<string | null>(null);
   const [notice, setNotice] = useState(() => {
     const query = new URLSearchParams(window.location.search);
     if (query.has("ssoError")) return "trialFailed";
@@ -56,7 +57,16 @@ export function IdentityProviders({ redirect = leaveSettings }: { redirect?: (ur
   function edit(item: Provider | "new") {
     setError(null);
     setNotice("");
+    openerId.current = item === "new" ? "" : item.id;
     setEditor(item);
+  }
+
+  function restoreFocus(button: HTMLButtonElement | null, id = "") {
+    if (!button || openerId.current === null) return;
+    if (openerId.current === id || (!id && !providers?.some(item => item.id === openerId.current))) {
+      openerId.current = null;
+      button.focus();
+    }
   }
 
   function reloadProviders() {
@@ -153,11 +163,14 @@ export function IdentityProviders({ redirect = leaveSettings }: { redirect?: (ur
     return repeated ? name + " (" + item.id + ")" : name;
   }
 
+  if (editor) return <ProviderEditor title={editor === "new" ? t("identityProviders.add") : providerName(editor)}
+    target={editor === "new" ? null : editor} redirect={redirect} cancel={cancelEditor} saved={saved} />;
+
   const problem = error && t("identityProviders." + error);
   return <div className="preferenceSettings">
     <header className="settingsPageHeading providerHeading">
       <h1>{t("identityProviders.title")}</h1>
-      {providers && !editor && <button type="button" className="shPrimaryButton" disabled={saving}
+      {providers && <button ref={restoreFocus} type="button" className="shPrimaryButton" disabled={saving}
         onClick={() => edit("new")}>{t("identityProviders.add")}</button>}
     </header>
     {notice && <p className={notice === "trialFailed" ? "error" : "success"}
@@ -166,31 +179,27 @@ export function IdentityProviders({ redirect = leaveSettings }: { redirect?: (ur
     </p>}
     <div className="settingsPanel settingsListPanel identityProviders" aria-busy={saving}>
       {!providers && !error && <p className="settingsEditNotice" role="status">{t("agentChat.loading")}</p>}
-      {editor === "new" && <ProviderEditor target={null} redirect={redirect} cancel={cancelEditor} saved={saved} />}
-      {!editor && providers?.length === 0 && <p className="settingsEditNotice">{t("identityProviders.empty")}</p>}
-      {providers?.map(item => <Fragment key={item.id}><div className="settingsEditRow">
+      {providers?.length === 0 && <p className="settingsEditNotice">{t("identityProviders.empty")}</p>}
+      {providers?.map(item => <div key={item.id} className="settingsEditRow">
         <span>{providerName(item)}</span>
-        <button type="button" className="secondary settingsEditButton" disabled={saving || !!editor}
+        <button ref={button => restoreFocus(button, item.id)} type="button" className="secondary settingsEditButton" disabled={saving}
           aria-label={t("identityProviders.configure") + " " + providerName(item)}
-          aria-expanded={editor === item}
           onClick={() => edit(item)}>{t("identityProviders.configure")}</button>
-        <button type="button" className="secondary settingsEditButton" disabled={saving || !!editor}
+        <button type="button" className="secondary settingsEditButton" disabled={saving}
           aria-label={t(item.enabled ? "pluginSettings.disable" : "pluginSettings.enable") + " " + providerName(item)}
           onClick={() => {
             setError(null);
             if (item.enabled) setTarget(item);
             else void change(item);
           }}>{t(item.enabled ? "pluginSettings.disable" : "pluginSettings.enable")}</button>
-      </div>
-        {editor === item && <ProviderEditor target={item} redirect={redirect} cancel={cancelEditor} saved={saved} />}
-      </Fragment>)}
+      </div>)}
       {!target && problem && <div className="settingsEditRow">
         <p className="error" role="alert">{problem}</p>
         {!providers && <button className="secondary settingsEditButton" type="button" onClick={reloadProviders}>
           {t(error === "changed" ? "agentRunRow.reload" : "sso.retry")}</button>}
       </div>}
     </div>
-    {!editor && providers && <ProviderApplications key={providers.map(p => p.revision).join(":")}
+    {providers && <ProviderApplications key={providers.map(p => p.revision).join(":")}
       providers={providers} redirect={redirect} />}
     <ConfirmDialog open={!!target} title={t("identityProviders.confirm", { name: target && providerName(target) })}
       message={t(target?.isCurrentLogin ? "identityProviders.currentEffect" : "identityProviders.effect")}

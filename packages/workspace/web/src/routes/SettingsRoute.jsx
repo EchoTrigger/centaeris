@@ -1,12 +1,12 @@
 import { animate } from "@centaeris/ui/motion";
 import { useTranslation } from "../i18n";
 import { useLayoutEffect, useRef, useState } from "react";
-import { Archive, ArrowLeft, Building2, Cpu, KeyRound, List, Network, Server, Settings, ShieldCheck, SlidersHorizontal, Terminal, Users } from "lucide-react";
+import { Archive, ArrowLeft, Building2, ChevronRight, Cpu, KeyRound, List, Network, Server, Settings, ShieldCheck, SlidersHorizontal, Terminal, Users } from "lucide-react";
 import { Link, Navigate, useLoaderData, useLocation, useNavigate, useOutletContext, useRouteLoaderData } from "react-router";
 import { ApiError, apiJson, jsonOptions } from "../api";
 import { LanguageSelector } from "../components/LanguageSelector";
 import { ThemeSelector } from "../components/ThemeSelector";
-import { ExternalIdentitySettings } from "../components/ExternalLogin";
+import { ExternalIdentitySettings, SsoFeedback } from "../components/ExternalLogin";
 import { IdentityProviders } from "../components/IdentityProviders";
 import { LoginSessions } from "../components/LoginSessions";
 import { WorkspaceDialog } from "../components/WorkspaceDialog";
@@ -77,6 +77,10 @@ function GeneralSettings() {
 
 function AccountSecurity({ canVerifyPassword }) {
   const { t } = useTranslation();
+  const location = useLocation();
+  const [page, setPage] = useState("security");
+  const [feedback, setFeedback] = useState(location.search);
+  const returning = useRef(null);
   const [editing, setEditing] = useState(false);
   const [sessionRevision, setSessionRevision] = useState(0);
   const reloadSessions = () => setSessionRevision(revision => revision + 1);
@@ -116,7 +120,6 @@ function AccountSecurity({ canVerifyPassword }) {
     try {
       await apiJson("/api/account/password", jsonOptions("PATCH", { currentPassword, newPassword }));
       closeEditor();
-      reloadSessions();
       setNotice(t("settingsRoute.passwordUpdatedThisDeviceStaysSignedInOtherSessions"));
     } catch (requestError) {
       const messages = {
@@ -130,17 +133,41 @@ function AccountSecurity({ canVerifyPassword }) {
     }
   }
 
+  function back() {
+    returning.current = page;
+    setPage("security");
+  }
+
+  function entry(target, title) {
+    return <div className="settingsPanel settingsListPanel">
+      <button type="button" className="managementRowButton settingsEditRow"
+        ref={element => {
+          if (element && returning.current === target) {
+            returning.current = null;
+            element.focus();
+          }
+        }}
+        onClick={() => { setFeedback(""); setNotice(""); setPage(target); }}>
+        <span>{title}</span>
+        <span className="managementRowEnd">{t("settingsRoute.manage")}<ChevronRight aria-hidden="true" /></span>
+      </button>
+    </div>;
+  }
+
+  if (page === "devices") return <LoginSessions key={sessionRevision} reload={reloadSessions} onBack={back} />;
+  const overview = page === "security";
   return <div className="preferenceSettings">
-    <header className="settingsPageHeading"><h1>{t("settingsRoute.security")}</h1></header>
-    {canVerifyPassword && <div className="settingsPanel settingsListPanel">
+    {overview && <header className="settingsPageHeading"><h1>{t("settingsRoute.security")}</h1></header>}
+    {overview && <SsoFeedback search={feedback} />}
+    {overview && canVerifyPassword && <div className="settingsPanel settingsListPanel">
       <div className="settingsEditRow">
         <span>{t("loginForm.password")}</span>
         <button className="secondary settingsEditButton" type="button" onClick={() => { setNotice(""); setEditing(true); }}>{t("passwordResetRoute.updatePassword")}</button>
       </div>
       {notice ? <p className="settingsEditNotice" role="status">{notice}</p> : null}
     </div>}
-    <ExternalIdentitySettings onUnlinked={reloadSessions} />
-    <LoginSessions key={sessionRevision} reload={reloadSessions} />
+    <ExternalIdentitySettings onBack={back} entry={overview ? entry("external", t("sso.title")) : null} />
+    {overview && entry("devices", t("loginSessions.title"))}
     {canVerifyPassword && editing ? <WorkspaceDialog className="settingsEditDialog" title={t("passwordResetRoute.updatePassword")} error={error} busy={busy} onClose={closeEditor}>
       <form onSubmit={submit}>
         <label>{t("settingsRoute.currentPassword")}<input autoFocus autoComplete="current-password" type="password" value={currentPassword} onChange={update(setCurrentPassword)} required disabled={busy} /></label>
@@ -225,7 +252,7 @@ export default function SettingsPage() {
 
   const body = section === "preferences" ? <Preferences userId={user.id} />
     : section === "identity-providers" ? <IdentityProviders key={user.id} />
-    : section === "security" ? <AccountSecurity key={user.id} canVerifyPassword={user.canVerifyPassword} />
+    : section === "security" ? <AccountSecurity key={JSON.stringify([user.id, location.search])} canVerifyPassword={user.canVerifyPassword} />
     : section === "workspace-profile" ? <WorkspaceProfileSettings key={workspace.id} workspace={workspace} />
     : section === "navigation" ? <WorkspaceNavigationSettings key={workspace.id} workspace={workspace} />
     : section === "plugins" ? <WorkspaceExtensions workspace={workspace} isSuperuser={user.isSuperuser} returnTo={closeTo} />

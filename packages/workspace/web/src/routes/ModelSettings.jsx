@@ -2,7 +2,8 @@
 import { useTranslation } from "../i18n";
 import { recommendedEffort } from "../modelEffort.js";
 import { useEffect, useMemo, useState } from "react";
-import { ArrowLeft, ChevronRight, KeyRound, Plus } from "lucide-react";
+import { SettingsBack } from "../components/SettingsBack";
+import { ChevronRight, KeyRound, Plus } from "lucide-react";
 import { ApiError, apiJson as api } from "../api";
 import { ConfirmDialog } from "../components/ConfirmDialog";
 import { ProviderLogo } from "../components/ProviderLogo";
@@ -106,6 +107,7 @@ export default function ModelSettings({ workspace, onModelsChanged }) {
     ? allModels.find((model) => model.id === selection.modelId) || null
     : null;
   const selectedProviderForm = selectedProvider ? providerForms[selectedProvider.id] : null;
+  const providerTitle = selectedProviderForm?.displayName || selectedProvider?.displayName;
   const providerKeyInputId = selectedProvider ? `model-provider-key-${selectedProvider.id}` : undefined;
   const selectedModelForm = selectedModel ? modelForms[selectedModel.id] : null;
   const selectedTest = modelTest?.modelId === selectedModel?.id ? modelTest : null;
@@ -424,7 +426,10 @@ export default function ModelSettings({ workspace, onModelsChanged }) {
     <section className="workspaceModelsEditor">
       {selection.kind === "ranking" ? <MaterialRankingEditor apiBase={apiBase} config={selection.config}
         onBack={() => setSelection({ kind: "empty", focusRanking: true })} /> : pickerOpen ? <section className="workspaceModelsPicker" aria-label={t("interface.addProvider")}>
-        <header className="workspaceModelsHeading"><button className="managementBack" type="button" aria-label={t("interface.backToModels")} onClick={() => setPickerOpen(false)}><ArrowLeft aria-hidden="true" /></button><h1>{t("interface.addProvider")}</h1></header>
+        <header className="workspaceModelsHeading">
+          <SettingsBack label={t("interface.backToModels")} onClick={() => setPickerOpen(false)} />
+          <h1>{t("interface.addProvider")}</h1>
+        </header>
         <div className="workspaceModelsPickerContent"><section><div>{t("interface.custom")}</div><button type="button" className="workspaceModelsCustomCard" onClick={addCustomProvider}><span><strong>{t("interface.custom")}</strong><small>OpenAI / Anthropic</small></span><Plus aria-hidden="true" /></button></section>{PROVIDER_TIERS.map((tier) => {
           const tierTemplates = availableTemplates.filter((template) => template.tier === tier.id);
           return tierTemplates.length ? <section key={tier.id}><div>{tier.label}</div><div className="workspaceModelsPickerGrid">{tierTemplates.map((template) => <button type="button" key={template.id} onClick={() => addTemplateProvider(template)}><span className="workspaceModelsProviderIdentity"><ProviderLogo svg={template.logoSvg} name={template.displayName} /><strong>{template.displayName}</strong></span><span>{t("models.count", { count: template.models.length })}</span></button>)}</div></section> : null;
@@ -432,8 +437,11 @@ export default function ModelSettings({ workspace, onModelsChanged }) {
       </section> : <>
       <header className="workspaceModelsHeading">
         {selection.kind === "empty" ? <h1>{t("appRoute.models")}</h1> : <>
-          <button type="button" className="managementBack" onClick={back} disabled={Boolean(busyAction)} aria-label={t(selection.kind === "model" ? "interface.backToModels" : "interface.modelProviders")}><ArrowLeft aria-hidden="true" /></button>
-          <h1>{selection.kind === "model" ? selectedModelForm?.displayName || selectedModelForm?.modelName || t("interface.newModel") : selectedProviderForm?.displayName || selectedProvider?.displayName}</h1>
+          <SettingsBack onClick={back} disabled={Boolean(busyAction)}
+            label={selection.kind === "model" && providerTitle
+              ? t("interface.backToProvider", { name: providerTitle })
+              : t("interface.backToModels")} />
+          <h1>{selection.kind === "model" ? selectedModelForm?.displayName || selectedModelForm?.modelName || t("interface.newModel") : providerTitle}</h1>
         </>}
       </header>
       <div className="workspaceModelsEditorScroll">

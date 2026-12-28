@@ -1,3 +1,4 @@
+import { ChevronRight } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { ApiError, apiJson, jsonOptions } from "../api";
 import { useTranslation } from "../i18n";
@@ -60,8 +61,10 @@ export function ProviderDirectory(props: Props) {
   const { t } = useTranslation();
   const [open, setOpen] = useState(false);
   const [version, setVersion] = useState(0);
-  return <details onToggle={e => setOpen(e.currentTarget.open)}>
-    <summary onClick={e => { if (props.busy) e.preventDefault(); }}>{t("directory.title")}</summary>
+  return <details className="settingsDisclosure" onToggle={e => setOpen(e.currentTarget.open)}>
+    <summary onClick={e => { if (props.busy) e.preventDefault(); }}>
+      {t("directory.title")}<ChevronRight aria-hidden="true" />
+    </summary>
     {open && <DirectorySettings key={version} {...props} refresh={() => setVersion(v => v + 1)} />}
   </details>;
 }

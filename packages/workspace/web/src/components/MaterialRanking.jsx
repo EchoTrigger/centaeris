@@ -1,4 +1,5 @@
-import { ArrowLeft, ChevronRight, KeyRound } from "lucide-react";
+import { SettingsBack } from "./SettingsBack";
+import { ChevronRight, KeyRound } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { apiJson, jsonOptions } from "../api";
 import { useTranslation } from "../i18n";
@@ -109,8 +110,7 @@ export function MaterialRankingEditor({ apiBase, config, onBack }) {
 
   return <>
     <header className="workspaceModelsHeading">
-      <button type="button" ref={back} className="managementBack" onClick={onBack}
-        disabled={pending === "save"} aria-label={t("interface.backToModels")}><ArrowLeft aria-hidden="true" /></button>
+      <SettingsBack ref={back} onClick={onBack} disabled={pending === "save"} label={t("interface.backToModels")} />
       <h1>{t("ranking.title")}</h1>
     </header>
     <div className="workspaceModelsEditorScroll">
