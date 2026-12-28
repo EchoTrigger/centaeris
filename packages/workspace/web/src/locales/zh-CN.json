@@ -727,7 +727,7 @@
   "chatPolicy.unset": "未指定",
   "chatPolicy.modelDefault": "模型默认值",
   "chatPolicy.effort": "思考强度",
-  "chatPolicy.priority": "组优先级（数值越大越优先）",
+  "chatPolicy.priority": "组优先级（0–100，数值越大越优先）",
   "chatPolicy.sourceSwitch": "允许成员切换资料库",
   "chatPolicy.source_switch_conflict": "相同优先级的组对资料库切换的设置不同。",
   "chatPolicy.source_lock_conflict": "固定资料库的设置冲突。",

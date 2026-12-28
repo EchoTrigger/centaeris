@@ -50,9 +50,14 @@ class ChatPreferences(StrictSchema):
 
 
 class ChatPolicy(ChatPreferences):
-    priority: int = Field(ge=0, le=2147483647)
+    priority: int = Field(ge=0, le=100)
     allow_model_switch: bool | None
     allow_source_switch: bool | None
+
+
+class SavedChatPolicy(ChatPolicy):
+    # Let administrators read and edit earlier selections without changing their order.
+    priority: int = Field(ge=0, le=2147483647)
 
 
 class ChatPolicyPreview(ChatPolicy):
@@ -85,7 +90,7 @@ class EffectiveChatPolicy(StrictSchema):
 
 
 class ChatPolicyEnvelope(StrictSchema):
-    policy: ChatPolicy
+    policy: SavedChatPolicy
     inherited_model_config_ref: str | None
     effective: EffectiveChatPolicy
     models: list[PolicyModel]

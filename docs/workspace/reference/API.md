@@ -1649,7 +1649,7 @@ Send all seven fields in a draft or a replacement policy.
 | Field | Value |
 | --- | --- |
 | `revision` | Current revision, initially 0 |
-| `priority` | Integer from 0 through 2147483647. Use 0 for the all-members group. |
+| `priority` | Use an integer from 0 through 100 for previews and saves. Higher values take precedence. The all-members group uses 0. Older values above 100 remain readable until edited. |
 | `modelConfigRef` | Current model ID authorized for chat for the whole group, or null |
 | `allowModelSwitch` | Boolean or null. False locks both the model and thinking mode. |
 | `thinkingMode` | One of the selected model's supported modes, or null |

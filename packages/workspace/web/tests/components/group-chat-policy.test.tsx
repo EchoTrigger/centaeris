@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { cleanup, render, screen, waitFor, within } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { createMemoryRouter, RouterProvider } from "react-router";
 import { afterEach, expect, test, vi } from "vitest";
@@ -75,6 +75,24 @@ test("the same passwordless member appears by name in the roster and policy prev
   await user.selectOptions(who, "Lee");
   await waitFor(() => expect(write).toHaveBeenLastCalledWith(chat("all") + "/preview", "POST",
     expect.objectContaining({ membershipId: "m2" })));
+});
+
+test("out-of-range group priorities block both preview and save", async () => {
+  const { user, openChat, chooseGroup, write } = await setup();
+  await chooseGroup();
+  await openChat();
+  const field = screen.getByRole("spinbutton") as HTMLInputElement;
+  for (const value of ["101", "-1", "2.5"]) {
+    fireEvent.change(field, { target: { value } });
+    expect(field.checkValidity()).toBe(false);
+    await user.click(button("Preview"));
+    await user.click(button("Save"));
+    expect(write).not.toHaveBeenCalled();
+  }
+  for (const value of ["0", "100"]) {
+    fireEvent.change(field, { target: { value } });
+    expect(field.checkValidity()).toBe(true);
+  }
 });
 
 test("members open first, all members sets the workspace default, and a switch restores the group's own draft", async () => {

@@ -727,7 +727,7 @@
   "chatPolicy.unset": "Not set",
   "chatPolicy.modelDefault": "Model default",
   "chatPolicy.effort": "Thinking effort",
-  "chatPolicy.priority": "Group priority (higher wins)",
+  "chatPolicy.priority": "Group priority (0–100, higher values take precedence)",
   "chatPolicy.sourceSwitch": "Allow members to switch libraries",
   "chatPolicy.source_switch_conflict": "Groups with equal priority disagree on library switching.",
   "chatPolicy.source_lock_conflict": "Fixed library settings conflict.",
