@@ -537,9 +537,9 @@
 @media (pointer: coarse) {
   .shWorkspaceDialog form input, .shWorkspaceDialog form select, .shWorkspaceMemberRow > select { font-size: 16px; }
 }
-.shWorkspaceSettingsHeader.modelPermissionsHeader { flex-direction: row; flex-wrap: wrap; align-items: center; gap: 12px; }
-.modelPermissionsHeader > div { min-width: 0; overflow-wrap: anywhere; }
-.modelPermissionsHeader > .shPrimaryButton { flex: none; }
+.shWorkspaceSettingsHeader.modelPermissionsHeader { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 0 12px; overflow-wrap: anywhere; }
+.modelPermissionsHeader > div { grid-column: 1 / -1; }
+.modelPermissionsHeader > .shPrimaryButton { justify-content: center; text-align: center; }
 .modelPermissionsDialog form { margin-top: 12px; }
 .modelPermissionsDialog form :is(select, label) { min-width: 0; max-width: 100%; }
 .modelPermissionsDialog .modelAudience { min-inline-size: 0; margin: 0; border: 0; padding: 0; }
@@ -559,12 +559,16 @@
 .shWorkspaceGroupLayout > aside > form span, .shWorkspaceGroupDetail form { display: flex; gap: 5px; }
 .shWorkspaceGroupLayout > aside > form span { justify-content: flex-end; }
 .shWorkspaceGroupLayout button { border: 0; background: transparent; }
-.shWorkspaceGroupLayout > aside > nav { display: grid; gap: 2px; }
-.shWorkspaceGroupLayout > aside > nav > button { display: flex; min-height: 38px; align-items: center; justify-content: space-between; gap: 8px; border-radius: 7px; color: var(--on-surface); padding: 0 8px; text-align: left; }
-.shWorkspaceGroupLayout > aside > nav > button.isActive { font-weight: var(--navigation-selected-weight); }
-.shWorkspaceGroupLayout > aside > nav span { display: flex; min-width: 0; align-items: center; gap: 7px; overflow: hidden; font-size: 12px; text-overflow: ellipsis; white-space: nowrap; }
-.shWorkspaceGroupLayout > aside > nav svg { width: 14px; flex: none; color: var(--process-text); }
-.shWorkspaceGroupLayout > aside > nav small { color: var(--process-text); font-size: 10px; }
+.shWorkspaceGroupLayout > aside > nav { display: grid; grid-template-columns: minmax(0, 1fr); gap: 2px; }
+.shWorkspaceGroupLayout > aside > nav > button {
+  --navigation-fill-base: var(--workspace-rail);
+  display: flex; min-height: var(--navigation-row-height); align-items: center; justify-content: space-between;
+  gap: 8px; border-radius: 6px; color: var(--on-surface); padding: 0 8px; text-align: left;
+  font-size: var(--navigation-font-size); font-weight: var(--navigation-font-weight);
+}
+.shWorkspaceGroupLayout > aside > nav span { display: flex; min-width: 0; align-items: center; gap: 8px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.shWorkspaceGroupLayout > aside > nav svg { width: var(--navigation-icon-size); height: var(--navigation-icon-size); stroke-width: var(--navigation-icon-stroke); flex: none; color: var(--process-text); }
+.shWorkspaceGroupLayout > aside > nav small { flex: none; color: var(--process-text); font-size: 10px; }
 .shWorkspaceGroupDetail { padding: 20px 0 0 24px; }
 .shWorkspaceGroupDetail > header { display: flex; min-height: 52px; align-items: flex-start; justify-content: space-between; gap: 12px; }
 .shWorkspaceGroupDetail h2 { margin: 0; font-size: 18px; }
@@ -573,6 +577,33 @@
 .shWorkspaceGroupDetail header button { min-height: 30px; border-radius: 6px; color: var(--process-text); padding: 0 8px; }
 .shWorkspaceGroupDetail header button.isDanger { display: inline-flex; align-items: center; gap: 4px; color: var(--danger); }
 .shWorkspaceGroupDetail header button svg { width: 13px; }
+.shWorkspaceGroupDetail > header > div { min-width: 0; overflow-wrap: anywhere; }
+.shWorkspaceGroupDetail > header > span { flex: none; }
+.groupSections { display: inline-flex; gap: 2px; margin-block: 8px 2px; }
+.groupSections > button { min-height: var(--control-height-compact); padding-inline: 11px; border-radius: var(--control-radius); color: var(--process-text); font-size: 13px; }
+.groupSections > button:hover { color: var(--on-surface); }
+.groupSections > button[aria-selected="true"] { background: var(--surface-variant); color: var(--on-surface); font-weight: 500; }
+.groupChatPolicy { margin-top: 12px; font-size: 13px; }
+.groupChatPolicy form { display: block; }
+.groupChatPolicy fieldset { min-inline-size: 0; margin: 0; border: 0; }
+.groupChatPolicy .modelSettingRow { min-height: 46px; }
+.groupChatPolicy .modelSettingRow + .modelSettingRow { border-top: 1px solid var(--outline-variant); }
+.groupChatPolicy .modelSettingRow > select { width: min(212px, 100%); overflow: hidden; text-overflow: ellipsis; }
+.groupChatPolicy .modelSettingRow > input { width: 82px; color: inherit; background: var(--surface-color); font: inherit; }
+.chatPolicySources legend { float: left; width: 100%; padding: 0 0 8px; font-weight: 500; }
+.chatPolicySources > :nth-child(2) { clear: both; }
+.chatPolicySources > div { max-height: 192px; overflow: auto; }
+.chatPolicySources label { display: flex; align-items: center; gap: 8px; min-height: var(--control-height-compact); overflow-wrap: anywhere; cursor: pointer; }
+.groupChatPolicy .chatPolicySources input { flex: none; margin: 0; width: 15px; height: 15px; accent-color: var(--solid-surface); }
+.chatPolicySources small, .chatPolicySources > span { display: block; color: var(--process-text); }
+.groupChatPolicy footer { display: flex; justify-content: flex-end; gap: 8px; margin: 14px 0; }
+.groupChatPolicy footer button { min-height: var(--control-height-compact); padding: 0 13px; font-size: inherit; color: inherit; }
+.groupChatPolicy footer .shPrimaryButton { color: var(--solid-text); background: var(--solid-surface); }
+.chatPolicyError { color: var(--danger); margin-top: 10px; font-size: 13px; overflow-wrap: anywhere; }
+.chatPolicyError button { color: var(--on-surface); text-decoration: underline; }
+.chatPolicyPreview { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.2fr); gap: 12px; overflow-wrap: anywhere; margin-bottom: 0; }
+.chatPolicyPreview dt { color: var(--process-text); }
+.chatPolicyPreview dd { margin: 0; }
 .shWorkspaceGroupMembers { margin-top: 12px; }
 .shWorkspaceGroupMembers > label { display: grid; min-height: 56px; grid-template-columns: 18px 32px minmax(0, 1fr); align-items: center; gap: 10px; cursor: pointer; }
 .shWorkspaceGroupMembers > label > span:last-child { display: grid; gap: 2px; }
@@ -731,7 +762,8 @@
   .shWorkspaceInvitationRow { grid-template-columns: minmax(0, 1fr) auto; }
   .shWorkspaceInvitationRow > :nth-child(2), .shWorkspaceInvitationRow > :nth-child(3) { grid-column: 1; }
   .shWorkspaceInvitationActions { grid-column: 2; grid-row: 1 / span 3; flex-direction: column; }
-  .shWorkspaceGroupLayout { grid-template-columns: 1fr; }
+  .shWorkspaceGroupLayout { grid-template-columns: minmax(0, 1fr); }
+  .shWorkspaceGroupLayout > aside > nav > button { min-height: 38px; }
   .shWorkspaceGroupLayout > aside { padding-right: 0; padding-bottom: 14px; border-right: 0;  }
   .shWorkspaceGroupDetail { padding-left: 0; }
   .shAgentBanner { justify-content: flex-start; overflow-x: auto; }

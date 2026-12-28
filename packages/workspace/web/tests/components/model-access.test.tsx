@@ -38,7 +38,9 @@ async function setup(role = "admin", language = "en") {
   vi.mocked(apiJson).mockImplementation(async (path, options = {}) => {
     if (options.method) return write(path, options.method, JSON.parse(String(options.body)));
     if (path === base + "/groups") return { groups: groups.map(group => ({ ...group, kind: "custom" })) };
-    if (path === base + "/members" || path === base + "/groups/editors/members") return { members: [] };
+    if (path === base + "/members" || groups.some(group => path === base + "/groups/" + group.id + "/members")) {
+      return { members: [] };
+    }
     if (path === base + "/models") return models(options.signal);
     if (path === "/api/workspaces") return { workspaces: [{ ...workspace, role: "member" }] };
     throw new Error(path);
@@ -204,6 +206,25 @@ test("invalid audiences and failed reads offer a reload, never a permissive fall
   }
   await screen.findByRole("combobox");
   expect(checkbox("Chat", "Editors").checked).toBe(true);
+  expect(write).not.toHaveBeenCalled();
+});
+
+test("the current group follows the detail pane on click and keyboard selection", async () => {
+  const { user, write } = await setup();
+  const editors = await screen.findByRole("button", { name: /^Editors/, current: true });
+  const research = screen.getByRole("button", { name: /^Research/ });
+  const current = () => screen.getByRole("button", { current: true });
+  expect(screen.getByRole("heading", { name: "Editors" })).toBeTruthy();
+
+  await user.click(research);
+  expect(current()).toBe(research);
+  expect(screen.getByRole("heading", { name: "Research" })).toBeTruthy();
+
+  editors.focus();
+  expect(current()).toBe(research);
+  await user.keyboard("{Enter}");
+  expect(current()).toBe(editors);
+  expect(screen.getByRole("heading", { name: "Editors" })).toBeTruthy();
   expect(write).not.toHaveBeenCalled();
 });
 

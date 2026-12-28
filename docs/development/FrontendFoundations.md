@@ -75,6 +75,16 @@ state copy; active searches report a compact result count beside the query.
 Loading, errors and actionable configuration or authorization blockers remain
 separate feedback. Guide actions do not generate sample business records.
 
+Selecting a group under **Groups** opens **Members**. The **Chat** tab lets
+administrators choose a model, thinking effort, switching policy and shared
+libraries. **All members** supplies the workspace defaults. Custom groups can
+inherit them or choose their own. Selecting a library never grants read access.
+
+Preview resolves the unsaved settings for the group or one of its members.
+It does not publish settings. Conflicts identify the affected groups. Edits
+remain local to the selected group when switching tabs or groups. Reloading
+after a revision conflict discards that draft.
+
 The **Title generation** selector in **Models** is optional. Clearing
 it disables asynchronous session titles; selecting it uses low reasoning when
 supported, independently of conversation model preferences. Issue execution opens
@@ -118,8 +128,10 @@ Web's settings and member-administration surfaces use these control roles:
 The page heading stays left aligned and entry actions share its header. Personal
 settings forms use a 720px maximum content column; member lists retain the wider
 Web content column. Narrow layouts reflow the existing content and actions.
-Web hover, current and selected states do not add a background fill. Use text
-weight, a check or the existing icon state to distinguish the current entry.
+Workspace navigation, settings and the user group list use a neutral row
+fill on hover and a stronger fill for the current entry. Keep the label
+weight steady. Other Web controls use text weight, a check or the existing
+icon state to distinguish the current entry.
 Keyboard focus uses a thin neutral outline in both themes, without an accent
 glow. Catalogs in Plugins and Home use permanently visible bordered cards with
 gaps; Inbox uses the same treatment in a single column. Card collections do not

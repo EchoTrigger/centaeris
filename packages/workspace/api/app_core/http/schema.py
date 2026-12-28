@@ -1,6 +1,11 @@
+from typing import Annotated
+
 from ninja import Schema
-from pydantic import ConfigDict
+from pydantic import ConfigDict, Field
 from pydantic.alias_generators import to_camel
+
+
+SourceId = Annotated[str, Field(min_length=36, max_length=36, pattern=r"^src_[0-9a-f]{32}$")]
 
 
 class StrictSchema(Schema):
