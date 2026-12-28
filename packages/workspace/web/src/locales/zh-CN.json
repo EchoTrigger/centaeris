@@ -1082,7 +1082,7 @@
   "sso.identityConflict": "该外部身份已关联其他账号，或当前账号已关联此身份源的其他身份。",
   "sso.identityUnlinked": "该外部身份尚未关联账号。请先用本地账号登录，在账号安全中完成关联。",
   "sso.expired": "此次授权已失效，请从登录页或账号安全中重新发起。",
-  "sso.providerChanged": "身份源配置已变更，请用本地账号登录后重新关联。",
+  "sso.providerChanged": "身份源配置已变更，请联系管理员。",
   "sso.providerUnavailable": "此登录方式暂不可用，请使用本地账号登录。",
   "sso.accountUnavailable": "账号不可用，请联系部署管理员。",
   "sso.failed": "暂时无法完成授权，请重试或使用本地账号登录。",

@@ -14,6 +14,7 @@ from django.utils import timezone
 from ninja import Router, Status
 from pydantic import Field, field_validator
 
+from app_core.identity import login_session_valid
 from app_core.models import (
     SourceGrant,
     Workspace,
@@ -683,7 +684,7 @@ def accept_workspace_invitation(
             username__iexact=invitation.email
         ).first()
         if accepted_user is not None:
-            if not request.user.is_authenticated:
+            if not request.user.is_authenticated or not login_session_valid(request, lock=True):
                 return Status(401, {"error": "invitation_login_required"})
             if request.user.pk != accepted_user.pk:
                 return Status(403, {"error": "invitation_account_mismatch"})

@@ -223,12 +223,40 @@ class NinjaContractTests(TestCase):
         )
         operation = api.get_openapi_schema()["paths"]["/api/sso/{provider_id}/callback"]["get"]
         responses = {str(code): definition for code, definition in operation["responses"].items()}
-        self.assertEqual(set(responses), {str(response.status_code)})
+        self.assertEqual(set(responses), {"302", "403", "503"})
         self.assertNotIn("content", responses["302"])
         self.assertEqual(
             responses["302"]["headers"]["Location"]["schema"],
             {"type": "string", "format": "uri"},
         )
+
+    @override_settings(INSTALL_MODE="web")
+    def test_external_auth_declares_installation_errors_before_session_or_csrf_checks(self):
+        from app_core.models import Installation
+
+        paths = (
+            ("get", "/api/sso/providers"),
+            ("get", "/api/account/external-identities"),
+            ("post", "/api/sso/{provider_id}/login"),
+            ("post", "/api/account/external-identities/{provider_id}/link"),
+            ("get", "/api/sso/{provider_id}/callback"),
+            ("post", "/api/account/external-identities/{identity_id}/unlink"),
+        )
+        schema = api.get_openapi_schema()
+        browser = Client(enforce_csrf_checks=True)
+        for state, status, error in (("pending", 403, "installation_required"),
+                                     ("blocked", 503, "installation_unavailable")):
+            Installation.objects.update(status=state, admin_id=None, workspace_id="")
+            for method, path in paths:
+                with self.subTest(path=path, state=state):
+                    url = path.format(provider_id="test-oauth", identity_id="missing")
+                    response = getattr(browser, method)(url)
+                    self.assertEqual((response.status_code, response.json()), (status, {"error": error}))
+                    operation = schema["paths"][path][method]
+                    responses = {str(code): value for code, value in operation["responses"].items()}
+                    self.assertIn(str(status), responses)
+                    body = responses[str(status)]["content"]["application/json"]["schema"]
+                    Draft202012Validator({**body, "components": schema["components"]}).validate(response.json())
 
     def test_workspace_avatar_publishes_png_bytes_and_json_errors(self):
         operation = api.get_openapi_schema()["paths"]["/api/workspaces/{workspace_id}/avatar/{digest}"]["get"]
