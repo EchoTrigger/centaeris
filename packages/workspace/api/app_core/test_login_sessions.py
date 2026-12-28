@@ -7,6 +7,7 @@ from urllib.parse import parse_qs, urlsplit
 
 from django.contrib.auth import get_user_model
 from django.contrib.sessions.backends.base import UpdateError
+from django.core.management import call_command
 from django.test import Client, TestCase, override_settings
 from django.utils import timezone
 from jsonschema import Draft202012Validator
@@ -57,7 +58,9 @@ class LoginDeviceTests(BrowserFlow, TestCase):
         self.assertFalse(second["isCurrent"])
         self.assertIsNone(second["providerId"])
         self.assertIsNotNone(second["authenticatedAt"])
-        self.assertIsNone(second["expiresAt"])
+        other_row = BrowserLoginSession.objects.get(pk=other.session.session_key)
+        self.assertEqual(second["expiresAt"], other_row.expire_date.isoformat())
+        self.assertGreater(other_row.expire_date, timezone.now() + timedelta(days=29))
         self.assertIn("Firefox", second["deviceName"])
         for private in ("PrivateString", self.browser.session.session_key, other.session.session_key, self.user.email):
             self.assertNotIn(private, str(body))
@@ -166,6 +169,36 @@ class FederatedSessionTests(BrowserFlow, TestCase):
             self.assertNotIn(HINT, sibling.get("/api/me"))
             self.assertEqual(browser.get(self.approve(started))["Location"], "http://testserver/settings/security")
             self.assertEqual(browser.get("/api/me").json()["user"]["id"], str(self.user.pk))
+
+    def test_cleanup_retains_only_the_natural_expiry_resume_window(self):
+        browser = self.external()
+        row = BrowserLoginSession.objects.get(pk=browser.session.session_key)
+        end = row.expire_date + timedelta(days=30)
+        with patch("django.utils.timezone.now", return_value=end - timedelta(seconds=1)):
+            call_command("clearsessions")
+            expired = browser.get("/api/me")
+            self.assertEqual(expired.status_code, 401)
+            self.assertEqual(expired[HINT], "test-oauth")
+            self.assertTrue(BrowserLoginSession.objects.filter(pk=row.pk).exists())
+        with patch("django.utils.timezone.now", return_value=end):
+            expired = browser.get("/api/me")
+            self.assertEqual(expired.status_code, 401)
+            self.assertNotIn(HINT, expired)
+            self.assertEqual(self.post(LOGIN, {"resume": True}, browser).status_code, 400)
+            call_command("clearsessions")
+            self.assertFalse(BrowserLoginSession.objects.filter(pk=row.pk).exists())
+
+    def test_password_login_replaces_external_settings_and_uses_local_idle_time(self):
+        browser = self.external()
+        old = browser.session.session_key
+        credentials = {"email": self.user.username, "password": self.password}
+        self.assertEqual(self.post("/api/login", credentials, browser).status_code, 200)
+        row = BrowserLoginSession.objects.get(pk=browser.session.session_key)
+        self.assertFalse(BrowserLoginSession.objects.filter(pk=old).exists())
+        self.assertEqual(row.user_id, self.user.pk)
+        self.assertEqual(row.external_identity_id, "")
+        self.assertIsNone(row.absolute_expires_at)
+        self.assertGreater(row.expire_date, timezone.now() + timedelta(days=29))
 
     def test_autologin_never_substitutes_another_account(self):
         self.link(get_user_model().objects.create_user(username="bob"), "bob")

@@ -32,5 +32,8 @@ while true; do
   if ! run_child python manage.py gc_deleted_resources; then
     printf '%s\n' 'GC failed; waiting until the next scheduled attempt' >&2
   fi
+  if ! run_child python manage.py clearsessions; then
+    printf '%s\n' 'Session cleanup failed; waiting until the next scheduled attempt' >&2
+  fi
   run_child sleep 86400
 done

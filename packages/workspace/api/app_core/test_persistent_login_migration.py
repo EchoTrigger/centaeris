@@ -38,7 +38,7 @@ class PersistentBrowserLoginMigrationTests(TransactionTestCase):
             self.assertEqual(list(moved.order_by("session_key").values()),
                              sorted(rows, key=lambda row: row["session_key"]))
             self.assertFalse(current.get_model("sessions", "Session").objects.using(alias).exists())
-            MigrationExecutor(isolated).migrate([("app_core", "0091_federated_sessions")])
+            migrate_current(isolated)
             store = import_module("app_core.persistent_sessions").SessionStore
             loaded = store("valid-browser")._get_session_from_db()
             self.assertIsNotNone(loaded)
@@ -94,7 +94,7 @@ class PersistentBrowserLoginMigrationTests(TransactionTestCase):
                 self.assertEqual(browser.get("/api/me").status_code, 200)
                 self.assertEqual(expired_browser.get("/api/me").status_code, 401)
                 self.assertEqual(browser.session.session_key, key)
-                self.assertIsNone(login.get(pk=key).expire_date)
+                self.assertEqual(login.get(pk=key).expire_date, now + timedelta(hours=7, days=30))
                 csrf = browser.get("/api/csrf").json()["csrfToken"]
                 with transaction.atomic(using=alias):
                     self.assertEqual(browser.post("/api/logout", HTTP_X_CSRFTOKEN=csrf).status_code, 200)
@@ -102,3 +102,31 @@ class PersistentBrowserLoginMigrationTests(TransactionTestCase):
             self.assertFalse(old.filter(pk=key).exists())
             browser.cookies["sessionid"] = key
             self.assertEqual(browser.get("/api/me").status_code, 401)
+
+    def test_only_unbounded_password_sessions_get_a_transition_deadline(self):
+        previous = [("app_core", "0091_federated_sessions")]
+        target = [("app_core", "0103_browser_session_retention")]
+        with isolated_migration_database(previous) as isolated:
+            executor = MigrationExecutor(isolated)
+            before = executor.loader.project_state(previous).apps
+            sessions = before.get_model("app_core", "BrowserLoginSession").objects.using(isolated.alias)
+            now = timezone.now()
+            local = sessions.create(session_key="active-local", session_data="signed", user_id=1)
+            expired = sessions.create(session_key="expired-local", user_id=1, expire_date=now - timedelta(hours=1))
+            bounded = sessions.create(session_key="short-local", user_id=1, expire_date=now + timedelta(minutes=5))
+            external = sessions.create(session_key="external", external_identity_id="provider", user_id=1,
+                                       expire_date=now + timedelta(days=1))
+            incomplete = sessions.create(session_key="incomplete", external_identity_id="provider", user_id=1)
+            with patch("django.utils.timezone.now", return_value=now):
+                executor.migrate(target)
+            MigrationExecutor(isolated).migrate(target)
+            after = executor.loader.project_state(target).apps
+            logins = after.get_model("app_core", "BrowserLoginSession").objects.using(isolated.alias)
+            upgraded = logins.get(pk=local.pk)
+            self.assertEqual(upgraded.expire_date, now + timedelta(days=30))
+            self.assertEqual((upgraded.login_id, upgraded.session_data), (local.login_id, local.session_data))
+            self.assertIsNone(upgraded.last_seen_at)
+            self.assertIsNone(upgraded.authenticated_at)
+            self.assertEqual(logins.get(pk=incomplete.pk).expire_date, now)
+            for row in (expired, bounded, external):
+                self.assertEqual(logins.get(pk=row.pk).expire_date, row.expire_date)

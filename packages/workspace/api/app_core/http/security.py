@@ -46,6 +46,7 @@ class ProductSessionAuth(SessionAuth):
                     _ = request.body
                 if check_csrf(request) is not None:
                     raise PublicCsrfRejected("csrf_failed")
+            request.session.authenticated_activity = True
             authenticate_request(request)
             return request.user
         raise PublicAuthenticationRequired("authentication_required")

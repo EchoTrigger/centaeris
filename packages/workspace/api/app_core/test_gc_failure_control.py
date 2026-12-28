@@ -184,13 +184,14 @@ os.kill(os.getppid(), signal.SIGTERM)
 time.sleep(4)
 sys.exit(42)
 """
-        for phase in ("collect", "sleep"):
+        phases = ["gc_deleted_resources", "clearsessions", "sleep"]
+        for index, phase in enumerate(phases):
             with self.subTest(phase=phase):
                 result = subprocess.run(
                     [
                         "/bin/sh", "-c",
                         'phase=$2; interpreter=$3; fixture=$4; '
-                        'python() { echo collect; if [ "$phase" = collect ]; then '
+                        'python() { echo "$2"; if [ "$phase" = "$2" ]; then '
                         'exec "$interpreter" -c "$fixture"; fi; }; '
                         'sleep() { echo sleep; exec "$interpreter" -c "$fixture"; }; . "$1"',
                         "gc-fixture", str(script), phase, sys.executable, child,
@@ -199,8 +200,7 @@ sys.exit(42)
                 )
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(result.stderr, "")
-                self.assertEqual(result.stdout.splitlines(),
-                                 ["collect"] + (["sleep"] if phase == "sleep" else []) + ["child stopped"])
+                self.assertEqual(result.stdout.splitlines(), phases[:index + 1] + ["child stopped"])
 
     def test_failed_command_reaches_wait_before_another_attempt(self):
         shell = shutil.which("sh")
@@ -210,17 +210,20 @@ sys.exit(42)
         if shell is None:
             self.skipTest("A POSIX shell is required to execute the container entrypoint")
         script = Path(__file__).resolve().parents[1] / "gc-entrypoint.sh"
-        result = subprocess.run(
-            [
-                shell, "-c",
-                'python() { printf "attempt\\n"; return 1; }; '
-                'sleep() { printf "waiting:%s\\n" "$1"; exit 23; }; . "$1"',
-                "gc-fixture", script.as_posix(),
-            ],
-            capture_output=True, text=True, timeout=10,
-        )
-        self.assertEqual(result.returncode, 23, result.stderr)
-        self.assertEqual(result.stdout.splitlines(), ["attempt", "waiting:86400"])
+        for failed, message in (("gc_deleted_resources", "GC failed"), ("clearsessions", "Session cleanup failed")):
+            with self.subTest(failed=failed):
+                result = subprocess.run(
+                    [
+                        shell, "-c",
+                        'failed=$2; python() { echo "$2"; [ "$2" != "$failed" ]; }; '
+                        'sleep() { printf "waiting:%s\\n" "$1"; exit 23; }; . "$1"',
+                        "gc-fixture", script.as_posix(), failed,
+                    ],
+                    capture_output=True, text=True, timeout=10,
+                )
+                self.assertEqual(result.returncode, 23, result.stderr)
+                self.assertEqual(result.stdout.splitlines(), ["gc_deleted_resources", "clearsessions", "waiting:86400"])
+                self.assertIn(message, result.stderr)
 
 
 @override_settings(GC_MAX_CLEANUP_ATTEMPTS=3, GC_RETRY_BASE_SECONDS=60, GC_RETRY_MAX_SECONDS=120)
