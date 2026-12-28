@@ -2,23 +2,37 @@ import { apiJson } from "../api";
 
 export const endpoint = "/api/admin/identity-providers";
 
-type Client = {
-  name: string;
-  clientId: string;
-  authorizeUrl: string;
-  tokenUrl: string;
-  userinfoUrl: string;
-  logoutUrl: string | null;
-};
+export const protocols = { oidc: "OIDC", saml: "SAML 2.0", oauth2: "OAuth 2.0", cas: "CAS" };
+export type Protocol = keyof typeof protocols;
 
-export type Configuration = Omit<Client, "name"> & {
-  clientSecretRef: string;
-  displayName: string;
-  subjectField: string;
-  displayNameField: string;
-  allowedAttributes: string[];
+export function isProtocol(value: unknown): value is Protocol {
+  return typeof value === "string" && Object.hasOwn(protocols, value);
+}
+
+// OAuth clients already have a distinct wire shape without a protocol field.
+type OAuth = { protocol?: undefined; clientId: string; authorizeUrl: string; tokenUrl: string; userinfoUrl: string };
+type Oidc = { protocol: "oidc"; issuer: string; clientId: string };
+type Saml = { protocol: "saml"; idpEntityId: string; ssoUrl: string; sloUrl: string | null };
+type Cas = { protocol: "cas"; serverUrl: string };
+type Binding = (OAuth | Oidc | Saml | Cas) & { logoutUrl: string | null };
+type Client = Binding & { name: string };
+
+type TokenOptions = {
   scope: string;
   tokenEndpointAuthMethod: "client_secret_basic" | "client_secret_post";
+};
+
+export type Configuration = (
+  | (OAuth & TokenOptions & { subjectField: string })
+  | (Oidc & TokenOptions)
+  | Saml
+  | (Cas & { casVersion: "2.0" | "3.0" })
+) & {
+  logoutUrl: string | null;
+  clientSecretRef: string;
+  displayName: string;
+  displayNameField: string;
+  allowedAttributes: string[];
   sessionLifetimeSeconds: number | null;
   workspaceIds: string[];
   showLoginButton: boolean;
@@ -45,10 +59,28 @@ function exact(obj: unknown, fields: string[]) {
     fields.every(key => Object.hasOwn(obj, key));
 }
 
-const endpoints = ["clientId", "authorizeUrl", "tokenUrl", "userinfoUrl", "logoutUrl"];
-function validClient(item: Omit<Client, "name">) {
-  return [item.clientId, item.authorizeUrl, item.tokenUrl, item.userinfoUrl].every(v => typeof v === "string" && v)
-    && (item.logoutUrl === null || typeof item.logoutUrl === "string");
+function nonempty(value: unknown) {
+  return typeof value === "string" && !!value.trim();
+}
+
+function validBinding(value: Binding, fields: string[]) {
+  if (!value || (value.logoutUrl !== null && !nonempty(value.logoutUrl))) return false;
+  const common = [...fields, "logoutUrl"];
+  switch (value.protocol) {
+    case undefined:
+      return exact(value, [...common, "clientId", "authorizeUrl", "tokenUrl", "userinfoUrl"])
+        && [value.clientId, value.authorizeUrl, value.tokenUrl, value.userinfoUrl].every(nonempty);
+    case "oidc":
+      return exact(value, [...common, "protocol", "issuer", "clientId"])
+        && nonempty(value.issuer) && nonempty(value.clientId);
+    case "saml":
+      return exact(value, [...common, "protocol", "idpEntityId", "ssoUrl", "sloUrl"])
+        && nonempty(value.idpEntityId) && nonempty(value.ssoUrl) && (value.sloUrl === null || nonempty(value.sloUrl));
+    case "cas":
+      return exact(value, [...common, "protocol", "serverUrl"]) && nonempty(value.serverUrl);
+    default:
+      return false;
+  }
 }
 
 export function validAttributes(fields: unknown): fields is string[] {
@@ -59,14 +91,25 @@ export function validAttributes(fields: unknown): fields is string[] {
 }
 
 function validConfiguration(value: Configuration | null) {
-  return value !== null && exact(value, [...endpoints, "clientSecretRef", "displayName", "subjectField",
-    "displayNameField", "allowedAttributes", "scope", "tokenEndpointAuthMethod", "sessionLifetimeSeconds", "workspaceIds", "showLoginButton",
-    "provisioningMode", "targetWorkspaceId"])
-    && validClient(value)
+  if (!value) return false;
+  const fields = ["clientSecretRef", "displayName", "displayNameField", "allowedAttributes",
+    "sessionLifetimeSeconds", "workspaceIds", "showLoginButton", "provisioningMode", "targetWorkspaceId"];
+  if (value.protocol === "cas") {
+    if (value.casVersion !== "2.0" && value.casVersion !== "3.0") return false;
+    fields.push("casVersion");
+  }
+  if (value.protocol === undefined) {
+    if (!nonempty(value.subjectField)) return false;
+    fields.push("subjectField");
+  }
+  if (value.protocol === undefined || value.protocol === "oidc") {
+    if (typeof value.scope !== "string" || (value.tokenEndpointAuthMethod !== "client_secret_basic"
+      && value.tokenEndpointAuthMethod !== "client_secret_post")) return false;
+    fields.push("scope", "tokenEndpointAuthMethod");
+  }
+  return validBinding(value, fields)
     && validAttributes(value.allowedAttributes)
-    && [value.displayName, value.subjectField, value.displayNameField, value.scope, value.clientSecretRef]
-      .every(v => typeof v === "string")
-    && (value.tokenEndpointAuthMethod === "client_secret_basic" || value.tokenEndpointAuthMethod === "client_secret_post")
+    && [value.displayName, value.displayNameField, value.clientSecretRef].every(nonempty)
     && (value.sessionLifetimeSeconds === null || (Number.isInteger(value.sessionLifetimeSeconds) && value.sessionLifetimeSeconds > 0))
     && Array.isArray(value.workspaceIds) && value.workspaceIds.every(id => typeof id === "string" && id.length > 0)
     && typeof value.showLoginButton === "boolean"
@@ -81,8 +124,8 @@ export async function loadConfiguration(signal: AbortSignal) {
       typeof data.callbackBaseUrl !== "string" || !URL.canParse(data.callbackBaseUrl)
       || !Array.isArray(data.workspaces) || !data.workspaces.every(w => exact(w, ["id", "name"])
         && typeof w.id === "string" && typeof w.name === "string")
-      || !Array.isArray(data.secretRefs) || !data.secretRefs.every(item => exact(item, ["name", ...endpoints])
-        && typeof item.name === "string" && !!item.name && validClient(item))
+      || !Array.isArray(data.secretRefs) || !data.secretRefs.every(item => validBinding(item, ["name"]) && nonempty(item.name))
+      || new Set(data.secretRefs.map(item => item.name)).size !== data.secretRefs.length
       || !Array.isArray(data.providers) || !data.providers.every(item =>
         exact(item, ["id", "owner", "revision", "configuration"]) && typeof item.id === "string"
         && typeof item.revision === "string" && /^[a-f0-9]{64}$/.test(item.revision)

@@ -11,10 +11,12 @@ from django.utils.crypto import constant_time_compare, salted_hmac
 from .identity_contract import IdentitySource, SsoRejected, VerifiedLogout, check_registration
 from .models import (
     BrowserLoginSession, ExternalIdentity, IdentityAuditEvent, IdentityProviderRegistration, SsoAuthorizationAttempt,
+    UpstreamLogoutWindow,
 )
 from .sso_config import provider_for
 
 
+AUTHORIZATION_LIFETIME = timedelta(minutes=10)
 DEFAULT_EXTERNAL_LIFETIME = timedelta(days=7)
 
 
@@ -194,11 +196,23 @@ def revoke_provider_sessions(provider_id, *, actor_id):
     return count
 
 
+def check_logout_window(principal, attempt):
+    # The provider lock serializes this check with incoming logout notices.
+    if UpstreamLogoutWindow.objects.filter(
+        provider_id=attempt.provider_id, received_at__gte=attempt.started_at,
+        subject_digest__in=["", digest("logout-subject", principal.subject)],
+        session_digest__in=["", digest("upstream-session", principal.upstream_session_id or "")],
+    ).exists():
+        raise SsoRejected("sso_state_invalid")
+
+
 @transaction.atomic
 def apply_verified_logout(provider: IdentitySource, notice: VerifiedLogout):
     """The protocol adapter verifies the issuer and signature before calling this hook."""
     registration = IdentityProviderRegistration.objects.select_for_update().filter(pk=provider.provider_id).first()
     check_registration(registration, provider)
+    if provider_for(provider.provider_id).revision != provider.revision:
+        raise SsoRejected("sso_provider_changed", 403)
     if (notice.provider_id != provider.provider_id or not notice.notification_id
             or not (notice.subject or notice.upstream_session_id)):
         raise SsoRejected("sso_logout_invalid")
@@ -210,6 +224,13 @@ def apply_verified_logout(provider: IdentitySource, notice: VerifiedLogout):
     )
     if not first:
         return 0
+    # On a first login there may be no identity or browser session to revoke yet.
+    UpstreamLogoutWindow.objects.filter(received_at__lt=timezone.now() - AUTHORIZATION_LIFETIME).delete()
+    UpstreamLogoutWindow.objects.create(
+        provider_id=provider.provider_id,
+        subject_digest=digest("logout-subject", notice.subject) if notice.subject else "",
+        session_digest=digest("upstream-session", notice.upstream_session_id) if notice.upstream_session_id else "",
+    )
     identities = ExternalIdentity.objects.filter(provider_id=provider.provider_id,
                                                  provider_fingerprint=provider.fingerprint)
     if notice.subject:

@@ -2931,6 +2931,25 @@ class SourceAudience(models.Model):
         ]
 
 
+class SamlExchange(models.Model):
+    # Independent from the browser session since the IdP POST omits Lax cookies.
+    state_digest = models.CharField(primary_key=True, max_length=64)
+    authn_request_id = models.CharField(max_length=255)
+    encrypted_result = models.BinaryField(null=True)
+    expires_at = models.DateTimeField(db_index=True)
+
+
+class UpstreamLogoutWindow(models.Model):
+    """Block callbacks initiated before a verified upstream logout, including first login."""
+    provider_id = models.CharField(max_length=64)
+    subject_digest = models.CharField(max_length=64, blank=True)
+    session_digest = models.CharField(max_length=64, blank=True)
+    received_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        indexes = [models.Index(fields=["provider_id", "received_at"], name="upstream_logout_provider_time")]
+
+
 class SsoAuthorizationAttempt(models.Model):
     request_id = models.UUIDField(default=uuid.uuid4)
     started_at = models.DateTimeField(default=timezone.now)

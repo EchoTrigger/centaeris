@@ -1,5 +1,7 @@
 """Verified external principals, provider registrations and explicit local associations."""
 
+from dataclasses import replace
+
 from django.contrib.auth import get_user_model, logout
 from django.core.management.base import CommandError
 from django.db import IntegrityError, transaction
@@ -12,7 +14,7 @@ from .identity_contract import (
 from .identity_groups import reconcile_identity_groups
 from .identity_provisioning import application_key, provision_identity
 from .installation import installation_state
-from .login_sessions import establish_login, external_source
+from .login_sessions import check_logout_window, establish_login, external_source
 from .models import (
     BrowserLoginSession, ExternalIdentity, IdentityApplication, IdentityAuditEvent,
     IdentityProviderRegistration, IdentityProviderRevision, SsoAuthorizationAttempt, WorkspaceMembership,
@@ -163,6 +165,7 @@ def associate_identity(request, principal: VerifiedIdentity, attempt):
             or provider.fingerprint != attempt.provider_fingerprint or provider.revision != attempt.provider_revision):
         raise SsoRejected("sso_provider_changed", 403)
     check_registration(registration, provider)
+    check_logout_window(principal, attempt)
     # Disabling and restoring a source during the exchange must not revive its old callback.
     if not SsoAuthorizationAttempt.objects.filter(pk=attempt.pk, expires_at__gt=timezone.now()).exists():
         raise SsoRejected("sso_state_invalid")
@@ -200,12 +203,19 @@ def associate_identity(request, principal: VerifiedIdentity, attempt):
         user_id=identity.user_id, workspace_id__in=provider.workspace_ids, workspace__status="active",
     ).exists():
         raise SsoRejected("sso_workspace_not_allowed", 403)
-    reconcile_identity_groups(identity, provider, registration, principal, attempt)
-    identity.last_login_at = timezone.now()
+    confirmed_at = timezone.now()
+    login_principal = principal
+    if provider.protocol in {"oidc", "saml"}:
+        # A fresh signed response can confirm an older upstream authentication.
+        if not principal.authenticated_at or principal.authenticated_at > confirmed_at:
+            raise SsoRejected("sso_session_expired", 401)
+        login_principal = replace(principal, authenticated_at=confirmed_at)
+    reconcile_identity_groups(identity, provider, registration, login_principal, attempt)
+    identity.last_login_at = confirmed_at
     identity.display_name = principal.display_name
     identity.save(update_fields=["last_login_at", "display_name"])
     audit_identity("login", identity=identity, attempt=attempt)
-    establish_login(request, identity.user, identity=identity, provider=provider, principal=principal)
+    establish_login(request, identity.user, identity=identity, provider=provider, principal=login_principal)
 
 
 @transaction.atomic

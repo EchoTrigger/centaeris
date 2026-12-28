@@ -39,7 +39,11 @@ def approval_time(principal, provider, attempt, now):
     if not (principal.display_name or principal.login_name):
         raise SsoRejected("sso_profile_invalid")
     IdentityApplication.objects.filter(provider_id=provider.provider_id, expires_at__lte=now).delete()
-    application, created = IdentityApplication.objects.get_or_create(**application_key(principal), defaults={
+    # A deployment edit has no admin save transaction to retire the previous
+    # revision's applications. A new verified login must start a fresh review.
+    key = application_key(principal)
+    IdentityApplication.objects.filter(**key).exclude(revision_id=provider.revision).delete()
+    application, created = IdentityApplication.objects.get_or_create(**key, defaults={
         "revision_id": provider.revision, "workspace_id": provider.target_workspace_id,
         "display_name": principal.display_name, "login_name": principal.login_name,
         "subject_hint": subject_hint(principal.subject),
