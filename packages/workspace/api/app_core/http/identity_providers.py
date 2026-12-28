@@ -1,10 +1,12 @@
 """Platform administrators control availability without exposing provider credentials."""
 
 from typing import Annotated, Literal
+from uuid import UUID
 
 from django.conf import settings
 from django.contrib.auth import logout
 from django.db import transaction
+from django.db.models import F
 from django.utils import timezone
 from ninja import Router, Status
 from pydantic import Field
@@ -13,12 +15,11 @@ from app_core.identity import audit_identity, configured_sources, register_provi
 from app_core.identity_contract import SsoRejected, check_namespace
 from app_core.login_sessions import revoke_provider_sessions
 from app_core.managed_oauth import ProviderConfiguration, saved_configurations
-from app_core.models import (
-    IdentityProviderRegistration, SsoAuthorizationAttempt, Workspace,
-)
+from app_core.models import IdentityApplication, IdentityProviderRegistration, SsoAuthorizationAttempt, Workspace
 from app_core.oauth_adapter import probe_provider
 from app_core.provider_management import (
-    check_current, check_workspaces, require_admin, revision_token, save_configuration, validate_configuration,
+    check_current, check_workspaces, decide_application, require_admin, revision_token, save_configuration,
+    validate_configuration,
 )
 from app_core.sso import TEST_RETURN, begin_authorization
 from app_core.sso_config import OAuthEndpoints, administrative_sources, deployment_providers
@@ -93,6 +94,27 @@ class ConfigurationOptions(StrictSchema):
     callback_base_url: str
 
 
+class PendingApplication(StrictSchema):
+    id: str
+    provider_id: str
+    provider_name: str
+    workspace_id: str
+    workspace_name: str
+    display_name: str
+    login_name: str
+    subject_hint: str
+    created_at: str
+    expires_at: str
+
+
+class PendingApplications(StrictSchema):
+    applications: list[PendingApplication]
+
+
+class ApplicationDecision(StrictSchema):
+    decision: Literal["approve", "reject"]
+
+
 def describe(request, source, registration):
     current = getattr(request, "login_source", None)
     enabled = registration is None or registration.enabled
@@ -134,6 +156,42 @@ def identity_provider_configuration(request):
         "secretRefs": [{"name": name, **client.endpoints()} for name, client in settings.SSO_CLIENT_SECRETS.items()],
         "callbackBaseUrl": settings.WEB_ORIGIN + "/api/sso/",
     }
+
+
+@router.get(MANAGE + "/applications", auth=superuser_auth, response={200: PendingApplications} | ERRORS)
+def list_identity_applications(request):
+    if request.GET:
+        return Status(400, {"error": "identity_provider_request_invalid"})
+    provider_names = {
+        source.revision: source.display_name for source, _ in configured_sources()
+        if source.provisioning_mode == "approval"
+    }
+    pending = IdentityApplication.objects.filter(
+        revision_id__in=provider_names.keys(), provider__enabled=True, workspace__status="active",
+        status="pending", expires_at__gt=timezone.now(),
+    ).annotate(workspace_name=F("workspace__name")).order_by("created_at", "id")
+    return {"applications": [{
+        "id": str(row.pk), "providerId": row.provider_id, "providerName": provider_names[row.revision_id],
+        "workspaceId": row.workspace_id, "workspaceName": row.workspace_name,
+        "displayName": row.display_name, "loginName": row.login_name, "subjectHint": row.subject_hint,
+        "createdAt": row.created_at.isoformat(), "expiresAt": row.expires_at.isoformat(),
+    } for row in pending]}
+
+
+@router.post(MANAGE + "/applications/{applicationId}/decision", auth=superuser_auth,
+             response={200: OkResponse} | EDIT_ERRORS)
+def decide_identity_application(request, applicationId: str, payload: ApplicationDecision):
+    try:
+        if request.GET or str(UUID(applicationId)) != applicationId:
+            raise ValueError
+    except ValueError:
+        return Status(400, {"error": "identity_provider_request_invalid"})
+    try:
+        decide_application(request, applicationId, payload.decision)
+        return {"ok": True}
+    except SsoRejected as error:
+        audit_identity("application_decision", actor_id=request.user.pk, reason=error.code)
+        return Status(error.status, {"error": error.code})
 
 
 def edit_provider(request, payload, *, probe=False, save=False):
@@ -220,6 +278,7 @@ def change_access(request, source, payload):
         if row.enabled:
             SsoAuthorizationAttempt.objects.filter(provider_id=row.pk, purpose="test").update(expires_at=timezone.now())
         else:
+            IdentityApplication.objects.filter(provider=row).delete()
             revoke_provider_sessions(row.pk, actor_id=actor_id)
             current = getattr(request, "login_source", None)
             if current and current.provider_id == row.pk:

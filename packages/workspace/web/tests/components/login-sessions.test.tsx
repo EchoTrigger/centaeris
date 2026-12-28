@@ -58,11 +58,16 @@ afterEach(() => {
 });
 
 test("login and current-user responses must identify the authentication method", () => {
-  const user = { id: "one", email: "one@example.test", isStaff: false, isSuperuser: false };
+  const user = { id: "one", email: "one@example.test", displayName: "", canVerifyPassword: true, isStaff: false, isSuperuser: false };
   expect(() => requireLoginUser({ user })).toThrow("login_response_invalid");
   expect(() => requireLoginUser({ user: { ...user, is_external_login: true } })).toThrow("login_response_invalid");
   expect(() => requireLoginUser({ user: { ...user, isExternalLogin: true, extra: true } })).toThrow("login_response_invalid");
   expect(requireLoginUser({ user: { ...user, isExternalLogin: true } }).isExternalLogin).toBe(true);
+  const external = { ...user, email: "", displayName: "Lin", canVerifyPassword: false, isExternalLogin: true };
+  expect(requireLoginUser({ user: external })).toEqual(external);
+  for (const invalid of [{ email: null }, { displayName: 42 }, { canVerifyPassword: "false" }]) {
+    expect(() => requireLoginUser({ user: { ...external, ...invalid } })).toThrow("login_response_invalid");
+  }
 });
 
 test("invalid device data offers retry and never renders untrusted fields or ambiguous current devices", async () => {
@@ -198,6 +203,30 @@ test("an invalid logout destination returns to login after local sign-out", asyn
   expect(sessionStorage.getItem(WORKSPACE_IDENTITY_CACHE_KEY)).toBeNull();
 });
 
+test.each([true, false])("password settings follow local verification capability (%s)", async canVerifyPassword => {
+  vi.stubGlobal("ResizeObserver", class { observe() {} disconnect() {} });
+  vi.stubGlobal("fetch", async (url: string) => {
+    const path = new URL(url).pathname;
+    if (path === "/api/me") return Response.json({ user: {
+      id: "one", email: canVerifyPassword ? "one@example.test" : "", displayName: "Lee",
+      canVerifyPassword, isStaff: false, isSuperuser: false, isExternalLogin: true,
+    } });
+    if (path === "/api/workspaces") return Response.json({ workspaces: [] });
+    if (path === "/api/account/external-identities") return Response.json({ providers: [], canVerifyPassword });
+    if (path === base) return list();
+    throw new Error("Unexpected path " + path);
+  });
+  window.history.replaceState(null, "", "/settings/security");
+  const router = createRouter();
+  try {
+    render(<RouterProvider router={router} />);
+    await screen.findByRole("button", { name: "Sign out of Firefox (this device)" });
+    expect(Boolean(screen.queryByRole("button", { name: "Update password" }))).toBe(canVerifyPassword);
+  } finally {
+    router.dispose();
+  }
+});
+
 test("revocation while changing settings keeps the external sign-in action available", async () => {
   vi.stubGlobal("ResizeObserver", class { observe() {} disconnect() {} });
   let expired = false;
@@ -206,7 +235,7 @@ test("revocation while changing settings keeps the external sign-in action avail
     const path = new URL(url).pathname;
     if (path === "/api/me") {
       if (expired) return challenge.promise;
-      return Response.json({ user: { id: "one", email: "one@example.test", isStaff: false, isSuperuser: false, isExternalLogin: true } });
+      return Response.json({ user: { id: "one", email: "one@example.test", displayName: "", canVerifyPassword: true, isStaff: false, isSuperuser: false, isExternalLogin: true } });
     }
     if (path === "/api/workspaces" && !expired) return Response.json({ workspaces: [] });
     return Response.json({ error: "authentication_required" }, { status: 401 });
@@ -240,7 +269,7 @@ test("expired external logins restart only on explicit action and preserve the l
   view.rerender(<SessionExpiredDialog {...props} user={{ ...props.user, isExternalLogin: false }} />);
   expect(screen.getByLabelText("Password")).toBeTruthy();
   expect(screen.getByText(/unsaved changes are still here/)).toBeTruthy();
-  post.mockReturnValueOnce(Response.json({ user: { ...props.user, isStaff: false, isSuperuser: false, isExternalLogin: false } }));
+  post.mockReturnValueOnce(Response.json({ user: { ...props.user, displayName: "", canVerifyPassword: true, isStaff: false, isSuperuser: false, isExternalLogin: false } }));
   await user.type(screen.getByLabelText("Password"), "test-password");
   await user.click(screen.getByRole("button", { name: "Sign in again" }));
   await screen.findByRole("heading", { name: "You are signed in again" });

@@ -169,7 +169,9 @@ def complete_authorization(request, provider_id):
                 raise SsoRejected("sso_provider_changed", 403)
             check_test_login(request, source, attempt, completed=True)
             return return_response(TEST_RETURN, ssoNotice="verified")
-        associate_identity(request, principal, attempt, provider_for(provider_id).source)
+        pending = associate_identity(request, principal, attempt)
+        if pending:
+            return return_response("/login", ssoError=pending)
         return return_response(attempt.return_to, **({"ssoNotice": "linked"} if attempt.purpose == "link" else {}))
     except RevokedLogin as error:
         # Save the logout after any failed association transaction has rolled back.

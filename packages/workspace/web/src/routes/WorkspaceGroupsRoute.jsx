@@ -4,6 +4,7 @@ import { useCallback, useEffect, useState } from "react";
 import { Plus, ShieldCheck, Trash2, UsersRound } from "lucide-react";
 import { Link, Navigate, useNavigate, useRouteLoaderData } from "react-router";
 import { ApiError, apiJson, jsonOptions } from "../api";
+import { memberLabel } from "../memberLabel";
 import { ConfirmDialog } from "../components/ConfirmDialog";
 import { ShellPage } from "../shell/ShellPage";
 import { redirectAfterWorkspaceNotFound } from "../workspaceAccess";
@@ -238,9 +239,10 @@ export default function WorkspaceGroupsRoute({ embedded = false } = {}) {
             </header>
             {rosterLoading ? <div className="shWorkspaceSettingsState">{t("workspaceGroupsRoute.loadingGroupMembers")}</div> : <div className="settingsPanel settingsListPanel shWorkspaceGroupMembers">
               {members.map((member) => {
+                const label = memberLabel(member);
                 const checked = selected.kind === "all_members" || groupMemberIds.has(member.membershipId);
                 const rowBusy = busyKeys.has(`member:${member.membershipId}`);
-                return <label key={member.membershipId}><input type="checkbox" checked={checked} disabled={selected.kind === "all_members" || rowBusy} onChange={() => void toggleMember(member)} /><span className="shWorkspaceMemberAvatar" aria-hidden="true">{member.email.slice(0, 1).toUpperCase()}</span><span><strong>{member.email}</strong><small>{roleLabel(member.role)}</small></span></label>;
+                return <label key={member.membershipId}><input type="checkbox" checked={checked} disabled={selected.kind === "all_members" || rowBusy} onChange={() => void toggleMember(member)} /><span className="shWorkspaceMemberAvatar" aria-hidden="true">{label.slice(0, 1).toUpperCase()}</span><span><strong>{label}</strong><small>{roleLabel(member.role)}</small></span></label>;
               })}
             </div>}
           </> : null}

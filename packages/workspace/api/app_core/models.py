@@ -11,6 +11,7 @@ from django.core.validators import validate_email
 from django.db import IntegrityError, models, router, transaction
 from django.db.models.expressions import RawSQL
 from django.db.models.functions import Lower
+from django.utils import timezone
 from .session_payload import SessionPayloadField
 from .environment_resources import default_environment_resources, validate_environment_resources
 
@@ -2771,6 +2772,32 @@ class IdentityProviderConfiguration(models.Model):
         ]
 
 
+class IdentityApplication(models.Model):
+    """One time-limited first-login decision per provider and verified subject."""
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    provider = models.ForeignKey(IdentityProviderRegistration, on_delete=models.CASCADE)
+    revision = models.ForeignKey(IdentityProviderRevision, on_delete=models.PROTECT)
+    workspace = models.ForeignKey(Workspace, on_delete=models.CASCADE)
+    subject_digest = models.CharField(max_length=64)
+    subject_hint = models.CharField(max_length=8)
+    display_name = models.CharField(max_length=150, blank=True)
+    login_name = models.CharField(max_length=150, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    expires_at = models.DateTimeField(db_index=True)
+    status = models.CharField(max_length=8, default="pending")
+    decided_at = models.DateTimeField(null=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=["provider", "subject_digest"], name="unique_identity_application"),
+            models.CheckConstraint(
+                condition=models.Q(status="pending", decided_at__isnull=True)
+                | models.Q(status__in=["approved", "rejected"], decided_at__isnull=False),
+                name="identity_application_decision",
+            ),
+        ]
+
+
 class IdentityAuditEvent(models.Model):
     """Only server-issued references and fixed result codes survive unlinking."""
     event_id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
@@ -2806,6 +2833,7 @@ class ExternalIdentity(models.Model):
     provider_fingerprint = models.CharField(max_length=64)
     subject = models.CharField(max_length=255)
     display_name = models.CharField(max_length=150, blank=True)
+    approved_at = models.DateTimeField(null=True)
     created_at = models.DateTimeField(auto_now_add=True)
     last_login_at = models.DateTimeField(null=True, blank=True)
 
@@ -2819,6 +2847,7 @@ class ExternalIdentity(models.Model):
 
 class SsoAuthorizationAttempt(models.Model):
     request_id = models.UUIDField(default=uuid.uuid4)
+    started_at = models.DateTimeField(default=timezone.now)
     provider_revision = models.CharField(max_length=64, blank=True)
     state_digest = models.CharField(primary_key=True, max_length=64)
     provider_id = models.CharField(max_length=64)

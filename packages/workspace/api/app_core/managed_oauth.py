@@ -9,7 +9,7 @@ from urllib.parse import urlsplit
 from django.conf import settings
 from pydantic import Field, SecretStr
 
-from .identity_contract import IdentitySource, SsoRejected
+from .identity_contract import IdentitySource, ProvisioningMode, SsoRejected
 from .sso_config import OAuthEndpoints, OAuthOptions, OAuthProvider, validate_providers
 
 
@@ -66,15 +66,23 @@ class ProviderConfiguration(OAuthOptions):
     client_secret_ref: ReferenceName
     workspace_ids: list[WorkspaceId] = Field(min_length=1)
     show_login_button: bool = True
+    provisioning_mode: ProvisioningMode = "linkOnly"
+    target_workspace_id: WorkspaceId | None = None
+
+    def revision_data(self):
+        # Link-only revisions predate provisioning. Preserve their canonical bytes.
+        exclude = {"provisioning_mode", "target_workspace_id"} if self.provisioning_mode == "linkOnly" else set()
+        return self.model_dump(by_alias=True, exclude=exclude)
 
     def source(self, provider_id):
-        payload = [provider_id, self.model_dump(by_alias=True)]
+        payload = [provider_id, self.revision_data()]
         revision = hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
         return IdentitySource(
             provider_id=provider_id, display_name=self.display_name, protocol="oauth2", owner="database",
             fingerprint=self.fingerprint, revision=revision, workspace_ids=tuple(self.workspace_ids),
             show_login_button=self.show_login_button, session_lifetime_seconds=self.session_lifetime_seconds,
-            logout_url=self.logout_url,
+            logout_url=self.logout_url, provisioning_mode=self.provisioning_mode,
+            target_workspace_id=self.target_workspace_id,
         )
 
     def resolve(self, provider_id):
@@ -89,7 +97,18 @@ class ProviderConfiguration(OAuthOptions):
                 or any("\x00" in value for value in (self.display_name, self.scope, self.subject_field,
                                                      self.display_name_field, *self.workspace_ids))):
             raise SsoRejected("identity_provider_configuration_invalid")
-        values = self.model_dump(by_alias=True, exclude={"client_secret_ref", "workspace_ids", "show_login_button"})
+        if self.provisioning_mode == "linkOnly":
+            if self.target_workspace_id is not None:
+                raise SsoRejected("identity_provider_workspace_invalid")
+        else:
+            if self.target_workspace_id not in self.workspace_ids:
+                raise SsoRejected("identity_provider_workspace_invalid")
+            if (self.subject_field == self.display_name_field
+                    or self.subject_field.split(".")[-1].casefold() in {
+                        "email", "mail", "name", "login", "username", "preferred_username",
+                    }):
+                raise SsoRejected("identity_provider_configuration_invalid")
+        values = self.model_dump(by_alias=True, include=set(OAuthOptions.model_fields))
         try:
             original, = validate_providers([{**values, "providerId": provider_id, "clientSecret": client.client_secret}])
         except RuntimeError:

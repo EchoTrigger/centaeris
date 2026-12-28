@@ -20,15 +20,16 @@ function hasFields(value: unknown, ...keys: string[]): value is Record<string, u
 }
 
 export function requireLoginUser(value: unknown) {
-  if (!hasFields(value, "user") || !hasFields(value.user, "id", "email", "isStaff", "isSuperuser", "isExternalLogin")) {
+  if (!hasFields(value, "user") || !hasFields(value.user, "id", "email", "displayName", "canVerifyPassword", "isStaff", "isSuperuser", "isExternalLogin")) {
     throw new Error("login_response_invalid");
   }
-  const { id, email, isStaff, isSuperuser, isExternalLogin } = value.user;
-  if (typeof id !== "string" || !id || typeof email !== "string" || !email
+  const { id, email, displayName, canVerifyPassword, isStaff, isSuperuser, isExternalLogin } = value.user;
+  if (typeof id !== "string" || !id || typeof email !== "string" || typeof displayName !== "string"
+    || typeof canVerifyPassword !== "boolean"
     || typeof isStaff !== "boolean" || typeof isSuperuser !== "boolean" || typeof isExternalLogin !== "boolean") {
     throw new Error("login_response_invalid");
   }
-  return { id, email, isStaff, isSuperuser, isExternalLogin };
+  return { id, email, displayName, canVerifyPassword, isStaff, isSuperuser, isExternalLogin };
 }
 
 const nullableText = (value: unknown) => value === null || (typeof value === "string" && value.trim() !== "");

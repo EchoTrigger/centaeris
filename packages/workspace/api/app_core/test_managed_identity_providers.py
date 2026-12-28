@@ -58,7 +58,9 @@ def tls_provider():
                                                serialization.NoEncryption()))
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         context.load_cert_chain(ca, private)
-        with oauth_server("campus", tls_context=context) as server:
+        with oauth_server("campus", userinfo=lambda profile: {**profile, **server.claims},
+                          tls_context=context) as server:
+            server.claims = {}
             server.redirect_uri = ORIGIN + "/api/sso/campus/callback"
 
             class Handler(server.RequestHandlerClass):
@@ -109,8 +111,7 @@ class NamedClientTests(SimpleTestCase):
         self.assertNotIn(data["clientSecret"], str(parse_clients(json.dumps({"campus": data}))))
 
 
-@override_settings(WEB_ORIGIN=ORIGIN)
-class ManagedProviderTests(BrowserFlow, TestCase):
+class ManagedProviderFlow(BrowserFlow):
     @classmethod
     def setUpClass(cls):
         super().setUpClass()
@@ -120,6 +121,7 @@ class ManagedProviderTests(BrowserFlow, TestCase):
 
     def setUp(self):
         super().setUp()
+        self.server.claims = {}
         self.server.probes = []
         self.server.status = {"/authorize": 302, "/token": 405, "/userinfo": 401}
         self.server.redirect = None
@@ -139,7 +141,7 @@ class ManagedProviderTests(BrowserFlow, TestCase):
         self.assertEqual(response.status_code, status, response.content)
         self.assertIn("no-store", response["Cache-Control"])
         self.assertNotIn(self.server.client_secret.encode(), response.content)
-        method = "get" if operation == "configuration" else "post"
+        method = "get" if operation in {"configuration", "applications"} else "post"
         responses = self.schema["paths"][MANAGE + "/" + operation][method]["responses"]
         spec = next(value for key, value in responses.items() if str(key) == str(status))
         schema = spec["content"]["application/json"]["schema"]
@@ -165,6 +167,9 @@ class ManagedProviderTests(BrowserFlow, TestCase):
         self.contract(response, "test-login", status)
         return response
 
+
+@override_settings(WEB_ORIGIN=ORIGIN)
+class ManagedProviderTests(ManagedProviderFlow, TestCase):
     def test_configuration_separates_admin_metadata_from_public_discovery(self):
         data = self.read()
         self.assertEqual(data["secretRefs"], [{"name": "school", **self.endpoints}])

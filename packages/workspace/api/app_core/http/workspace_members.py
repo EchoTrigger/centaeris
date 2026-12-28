@@ -45,6 +45,7 @@ from .response_schema import (
 )
 from .schema import ErrorResponse, OkResponse, StrictSchema
 from .security import require_public_csrf, session_auth
+from .serialization import user_contact
 
 
 router = Router(tags=["workspace-members"], by_alias=True)
@@ -113,7 +114,7 @@ def _serialize_member(membership: WorkspaceMembership) -> dict:
     return {
         "membershipId": membership.id,
         "userId": str(membership.user_id),
-        "email": membership.user.email or membership.user.username,
+        **user_contact(membership.user),
         "role": membership.role,
         "createdAt": membership.created_at.isoformat(),
     }
@@ -480,6 +481,8 @@ def transfer_workspace_ownership(
             return Status(409, {"error": "workspace_owner_transfer_target_invalid"})
         if not target.user.is_active:
             return Status(409, {"error": "workspace_owner_transfer_target_inactive"})
+        if not target.user.has_usable_password():
+            return Status(409, {"error": "workspace_owner_transfer_target_unverifiable"})
 
         owner_membership.role = "admin"
         owner_membership.save(update_fields=["role", "updated_at"])
