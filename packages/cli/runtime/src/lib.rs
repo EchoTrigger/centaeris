@@ -64,6 +64,7 @@ pub use atomic_file::write_file_atomically;
 pub use local_host::LocalAgentHost;
 pub use rpc_stream::RpcConnection;
 pub use runtime_command_registry::{RuntimeOperationKind, RuntimeRetryPolicy};
+pub use runtime_config::discovery::{DiscoveredModel, ModelAdditions, ModelDiscovery};
 pub use runtime_rpc::encode_jsonl_value;
 pub use session_catalog::paging::cwd_key as session_catalog_workspace_key;
 pub use user_data_layout::{ensure_runtime_directory, profile_identity_for, profile_root};

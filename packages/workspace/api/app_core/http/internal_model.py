@@ -1,14 +1,11 @@
-from base64 import urlsafe_b64encode
 import hashlib
 import hmac
 import json
 from pathlib import Path
 import re
-import secrets
 import threading
 
 from asgiref.sync import sync_to_async
-from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from django.conf import settings
 from django.http import HttpResponse, JsonResponse
 from django.db import connection
@@ -36,6 +33,7 @@ from app_core.models import (
 )
 from app_core.model_adapter.common import PREPARED_PROMPT_FIELDS
 from app_core.model_adapter.common import model_database_call, model_database_operation
+from app_core.runtime_http import seal_model_payload
 from app_core.session_payload import decode_session_payload
 from app_core.runtime_contract import (
     MODEL_RUN_SCHEMA,
@@ -380,20 +378,12 @@ def _resolve_native_model_grant(values, proof):
 
 
 def _seal_native_model_grant(grant, proof):
-    aad = proof.encode("utf-8")
-    key = hmac.digest(
-        settings.AGENT_RUN_AUTHORIZATION_SIGNING_KEY.encode("utf-8"),
-        b"workspace:native-model-grant:reply:v1\0" + aad,
-        "sha256",
-    )
-    nonce = secrets.token_bytes(12)
-    plaintext = json.dumps(grant, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-    ciphertext = AESGCM(key).encrypt(nonce, plaintext, aad)
-    return JsonResponse({
-        "schema": "workspace.native_model_grant.sealed.v1",
-        "nonce": urlsafe_b64encode(nonce).rstrip(b"=").decode("ascii"),
-        "ciphertext": urlsafe_b64encode(ciphertext).rstrip(b"=").decode("ascii"),
-    })
+    return JsonResponse(seal_model_payload(
+        grant,
+        schema="workspace.native_model_grant.sealed.v1",
+        domain=b"workspace:native-model-grant:reply:v1\0",
+        aad=proof.encode("utf-8"),
+    ))
 
 
 def _model_failure_usage(error):

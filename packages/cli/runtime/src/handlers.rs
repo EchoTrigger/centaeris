@@ -185,6 +185,10 @@ pub(crate) fn handle_request(
             "async_handler_required",
             "_centaeris/model/evaluate_typed",
         )),
+        RuntimeHostCommand::AgentRuntimeModelDiscover => Err(RuntimeHostError::new(
+            "async_handler_required",
+            "agent_runtime_model_discover",
+        )),
         RuntimeHostCommand::AgentRuntimeModelTest => Err(RuntimeHostError::new(
             "model_test_requires_async_handler",
             "agent_runtime_model_test",
@@ -712,6 +716,17 @@ pub(crate) async fn handle_request_async(
         RuntimeHostCommand::ModelEvaluateTyped => {
             let payload = crate::typed_model::parse_request(request.payload)?;
             let response = crate::typed_model::evaluate(payload).await?;
+            serde_json::to_value(response).map_err(|error| {
+                RuntimeHostError::new("serialize_response_failed", error.to_string())
+            })
+        }
+        RuntimeHostCommand::AgentRuntimeModelDiscover => {
+            let payload = serde_json::from_value(request.payload).map_err(|_| {
+                RuntimeHostError::invalid_request("Expected a request containing only providerId")
+            })?;
+            let response = runtime_config::discovery::discover(payload)
+                .await
+                .map_err(|code| RuntimeHostError::new(code, code))?;
             serde_json::to_value(response).map_err(|error| {
                 RuntimeHostError::new("serialize_response_failed", error.to_string())
             })

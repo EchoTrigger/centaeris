@@ -6,9 +6,9 @@ use crate::api_model_client::{
     SHARED_MATERIAL_CONTEXT_AUTHORITY_DENIED,
 };
 use crate::contract::AgentRunStart;
+use crate::model_envelope::SealedModelPayload;
 use crate::postgres_store::PostgresRuntimeStore;
 use admission::{deliver, AttemptHost, Dispatch, Owner};
-use base64::Engine as _;
 use centaeris_core::model::{
     AuthSpec, ModelClient, ModelClientError, ModelClientErrorKind, ModelClientRequest,
     ModelClientResponse, ModelClientStreamEvent, ModelDelivery, ModelProviderKind,
@@ -82,42 +82,6 @@ impl GrantRequest<'_> {
         }
         self.proof = format!("hmac-sha256:{:x}", mac.finalize().into_bytes());
         Ok(())
-    }
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct SealedGrant {
-    schema: String,
-    nonce: String,
-    ciphertext: String,
-}
-
-impl SealedGrant {
-    fn open(self, key: &[u8], proof: &str) -> Result<Grant, String> {
-        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-        use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM};
-
-        let invalid = || "native model grant response invalid".to_owned();
-        if self.schema != SEALED_GRANT_SCHEMA {
-            return Err(invalid());
-        }
-        let nonce = URL_SAFE_NO_PAD.decode(self.nonce).map_err(|_| invalid())?;
-        let nonce = Nonce::try_assume_unique_for_key(&nonce).map_err(|_| invalid())?;
-        let mut body = URL_SAFE_NO_PAD
-            .decode(self.ciphertext)
-            .map_err(|_| invalid())?;
-        let mut mac = Hmac::<Sha256>::new_from_slice(key).map_err(|_| invalid())?;
-        mac.update(REPLY_DOMAIN);
-        mac.update(proof.as_bytes());
-        let key = LessSafeKey::new(
-            UnboundKey::new(&AES_256_GCM, mac.finalize().into_bytes().as_slice())
-                .map_err(|_| invalid())?,
-        );
-        let plaintext = key
-            .open_in_place(nonce, Aad::from(proof.as_bytes()), &mut body)
-            .map_err(|_| invalid())?;
-        serde_json::from_slice(plaintext).map_err(|_| invalid())
     }
 }
 
@@ -324,9 +288,16 @@ impl NativeModelGateway {
             }
             body.extend_from_slice(&bytes);
         }
-        let sealed: SealedGrant =
-            serde_json::from_slice(&body).map_err(|_| "native model grant response invalid")?;
-        let grant = sealed.open(key.as_bytes(), &request.proof)?;
+        let grant: Grant = SealedModelPayload::parse(&body)
+            .and_then(|sealed| {
+                sealed.open(
+                    key.as_bytes(),
+                    SEALED_GRANT_SCHEMA,
+                    REPLY_DOMAIN,
+                    request.proof.as_bytes(),
+                )
+            })
+            .ok_or("native model grant response invalid")?;
         let endpoint = reqwest::Url::parse(&grant.api_base)
             .map_err(|_| "native model grant endpoint invalid")?;
         let digest = grant.authority_digest.strip_prefix("sha256:").unwrap_or("");

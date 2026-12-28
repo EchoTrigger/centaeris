@@ -29,7 +29,7 @@ An `/internal` prefix alone does not identify which service owns an endpoint.
 
 The service uses axum with Hyper HTTP/1. Its Router registers each operation
 explicitly. Supported operations and fallback share admission, bounded body
-reading. Synchronous operations run on `spawn_blocking`. The rerank routes use async HTTP. The original
+reading. Synchronous operations run on `spawn_blocking`. Reranking and model discovery use async HTTP. The original
 method, URI and `HeaderMap` are retained, and bounded body bytes are moved into
 the request without a second body copy. Header text and duplicate checks still
 precede dispatch. Responses use axum's `Response` and `IntoResponse` directly.
@@ -39,7 +39,7 @@ this inventory does not duplicate their field lists.
 
 ## Endpoint inventory
 
-There are 33 method/path entries, including the parameterized job read. All
+There are 34 method/path entries, including the parameterized job read. All
 require `X-Internal-Token` when reaching a supported operation. Admission and
 body/header validation occur before that token check. Successful responses are
 JSON; the status column below describes success, not every failure outcome.
@@ -136,12 +136,22 @@ it does not itself install a plugin or execute its tools.
 | POST | `/internal/material-rerank/prepare` | Validate a credential-free batch and issue a single-use challenge | 200 |
 | POST | `/internal/material-rerank` | Score one authorized Jev batch within the remaining search deadline | 200 |
 | GET | `/internal/model-catalog` | Return the Rust-owned model catalog envelope | 200 |
+| POST | `/internal/model-discovery` | List chat models on a saved Workspace provider connection | 200 |
 | GET | `/internal/execution-profile` | Return the configured immutable execution image identity and capability | 200 |
 | POST | `/skills/catalog` | Build the skill catalog for the supplied activation snapshot | 200 |
 | POST | `/skills/detail` | Return one skill's metadata and content from that snapshot | 200 |
 | POST | `/mcp/catalog` | Build the MCP catalog for the supplied activation snapshot | 200 |
 | POST | `/hooks/catalog` | Build the lifecycle-hook catalog for the supplied activation snapshot | 200 |
 | POST | `/internal/plugins/inspect` | Inspect a validated upload staging path and return the parsed plugin package | 200 |
+
+Model discovery requires a nonempty internal token and a sealed
+`workspace.model_discovery.sealed.v1` request from the API. Its payload
+binds the saved provider's protocol, HTTPS endpoint, credential, nullable
+catalog ID and issue time. Runtime returns
+`{schema: "runtime.model_discovery.result.v1", models: [...]}`. Invalid
+connections return 400. Upstream failures return 502 with a public error
+code. The route never starts a Session or passes provider response bodies
+through to the API.
 
 The material rerank routes share the same eight-second search deadline.
 The prepare request carries the sealed batch without credentials. Runtime

@@ -700,7 +700,6 @@ mod tests {
     };
     use serde_json::json;
     use std::fs;
-    use std::time::{SystemTime, UNIX_EPOCH};
 
     fn test_identity() -> McpConnectorIdentity {
         McpConnectorIdentity {
@@ -855,7 +854,7 @@ mod tests {
         )
         .unwrap();
         resolver.client = reqwest::Client::builder().no_proxy().build().unwrap();
-        let mut prepared = prepare_mcp_servers_at(activation, resolver, &root).unwrap();
+        let mut prepared = prepare_mcp_servers_at(activation, resolver, root.path()).unwrap();
         let (identity, mut server) = prepared.servers.pop().unwrap();
         if let Some(transport) = transport {
             server.transport = transport;
@@ -882,7 +881,7 @@ mod tests {
         )
         .unwrap()
         .provider;
-        fs::remove_dir_all(root).unwrap();
+        root.close().unwrap();
         GuardFixture {
             provider: inner,
             authorization,
@@ -999,9 +998,9 @@ mod tests {
         )
         .unwrap();
         resolver.client = reqwest::Client::builder().no_proxy().build().unwrap();
-        let mut prepared = prepare_mcp_servers_at(activation, resolver, &root).unwrap();
+        let mut prepared = prepare_mcp_servers_at(activation, resolver, root.path()).unwrap();
         let (identity, server) = prepared.servers.pop().unwrap();
-        fs::remove_dir_all(root).unwrap();
+        root.close().unwrap();
         let authorization = Arc::new(McpDispatchAuthorization {
             identity,
             resolver: prepared.credential_resolver,
@@ -1553,17 +1552,11 @@ mod tests {
         task.abort();
     }
 
-    fn banana_package() -> (PathBuf, PluginActivationSnapshotV1) {
+    fn banana_package() -> (tempfile::TempDir, PluginActivationSnapshotV1) {
         use centaeris_core::extension::build_plugin_activation_snapshot;
 
-        let catalog_root = std::env::temp_dir().join(format!(
-            "centaeris-banana-mcp-{}",
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        let package_root = catalog_root.join("banana");
+        let catalog_root = tempfile::tempdir().unwrap();
+        let package_root = catalog_root.path().join("banana");
         fs::create_dir_all(package_root.join(".centaeris-plugin")).unwrap();
         fs::create_dir_all(package_root.join("mcp")).unwrap();
         fs::write(
@@ -1612,7 +1605,7 @@ mod tests {
     fn workspace_catalog_reuses_frozen_package_and_core_declaration() {
         let (catalog_root, activation) = banana_package();
 
-        let catalog = workspace_mcp_catalog_at(&activation, catalog_root.as_path())
+        let catalog = workspace_mcp_catalog_at(&activation, catalog_root.path())
             .expect("Workspace MCP catalog");
 
         assert_eq!(catalog.plugins.len(), 1);
@@ -1675,7 +1668,7 @@ mod tests {
     #[test]
     fn preparation_rejects_aggregate_declarations_before_connections() {
         let (catalog_root, _) = banana_package();
-        let package_root = catalog_root.join("banana");
+        let package_root = catalog_root.path().join("banana");
         let base = load_mcp_servers_file(&package_root.join("mcp/banana.json")).unwrap();
         let mut paths = Vec::new();
         for index in 0..2 {
@@ -1724,14 +1717,14 @@ mod tests {
             "sha256:banana".to_string(),
         )
         .unwrap();
-        assert!(workspace_mcp_catalog_at(&activation, &catalog_root)
+        assert!(workspace_mcp_catalog_at(&activation, catalog_root.path())
             .unwrap_err()
             .contains("4194304 bytes"));
-        let error = prepare_mcp_servers_at(activation, resolver, &catalog_root)
+        let error = prepare_mcp_servers_at(activation, resolver, catalog_root.path())
             .err()
             .expect("aggregate declarations must fail");
         assert!(error.contains("4194304 bytes"));
-        fs::remove_dir_all(catalog_root).unwrap();
+        catalog_root.close().unwrap();
     }
 
     #[test]
@@ -1742,10 +1735,11 @@ mod tests {
             .strip_prefix("sha256:")
             .unwrap();
         let installed_root = catalog_root
+            .path()
             .join(".packages")
             .join(package_digest)
             .join("banana");
-        let global_root = catalog_root.join("banana");
+        let global_root = catalog_root.path().join("banana");
         fs::create_dir_all(installed_root.parent().unwrap()).unwrap();
         fs::rename(&global_root, &installed_root).unwrap();
         let declaration_path = installed_root.join("mcp/banana.json");
@@ -1770,7 +1764,7 @@ mod tests {
                 "sha256:banana".to_string(),
             )
             .expect("credential resolver"),
-            catalog_root.as_path(),
+            catalog_root.path(),
         )
         .expect("static preparation");
         assert_eq!(prepared.servers.len(), 1);
@@ -1802,6 +1796,6 @@ mod tests {
         bytes.push(b'\n');
         fs::write(declaration_path, bytes).unwrap();
         assert!(verify().unwrap_err().contains("resource digest mismatch"));
-        fs::remove_dir_all(catalog_root).unwrap();
+        catalog_root.close().unwrap();
     }
 }

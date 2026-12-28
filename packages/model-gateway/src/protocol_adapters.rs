@@ -82,6 +82,10 @@ fn image_data_url(content_type: &str, data_base64: &str) -> String {
     format!("data:{content_type};base64,{data_base64}")
 }
 
+pub(super) fn accepts_chat_thinking(kind: &ModelProviderKind, model: &str, level: &str) -> bool {
+    openai_completions::build_openai_compatible_thinking(kind, model, Some(level)).is_ok()
+}
+
 /// Encode a single request without sending it.
 pub fn encode(request: &Request<'_>, stream: bool) -> Result<JsonHttpRequest, Failure> {
     match request.api {

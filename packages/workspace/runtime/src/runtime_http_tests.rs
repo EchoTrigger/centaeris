@@ -308,6 +308,36 @@ async fn router_request(router: &Router, request: Request<Body>) -> (u16, serde_
     )
 }
 
+/// The cross-language fixture supplies an ephemeral CA, mock HTTPS provider
+/// and Django test credentials. Serve one loopback request with the real
+/// router, without starting any job workers or requiring a sandbox.
+#[test]
+#[ignore = "requires the isolated Django model discovery fixture"]
+fn hosted_discovery_fixture() {
+    assert_eq!(env::var("CENTAERIS_DISCOVERY_FIXTURE").as_deref(), Ok("1"));
+    let runtime = Arc::new(tokio::runtime::Runtime::new().unwrap());
+    runtime.block_on(async {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut state = http_state(runtime.clone());
+        state.request_policy = request_policy::RequestPolicy::from_env().unwrap();
+        let service = TowerToHyperService::new(http_router(state));
+        println!(
+            "discovery-fixture=http://{}",
+            listener.local_addr().unwrap()
+        );
+        std::io::Write::flush(&mut std::io::stdout()).unwrap();
+        tokio::time::timeout(Duration::from_secs(30), async {
+            let (stream, _) = listener.accept().await.unwrap();
+            runtime_http1_builder(HTTP_HEADER_TIMEOUT)
+                .serve_connection(TokioIo::new(stream), service)
+                .await
+                .unwrap();
+        })
+        .await
+        .unwrap();
+    });
+}
+
 #[test]
 fn runtime_http_router_contract() {
     let mode = match env::var("CENTAERIS_HTTP_CONTRACT_CHILD") {
@@ -366,7 +396,7 @@ fn runtime_http_router_contract() {
                 )
             })
             .collect();
-        assert_eq!(routes.len(), 33);
+        assert_eq!(routes.len(), 34);
         for (method, path) in routes {
             let jobs =
                 path.starts_with("/internal/jobs") || path.starts_with("/internal/job-outbox");
@@ -386,7 +416,10 @@ fn runtime_http_router_contract() {
                 let (status, record) =
                     router_request(&router, request.body(Body::from("{")).unwrap()).await;
                 let expected = if mode == "missing"
-                    || ((jobs || path.starts_with("/internal/material-rerank")) && mode == "empty")
+                    || ((jobs
+                        || path.starts_with("/internal/material-rerank")
+                        || path == "/internal/model-discovery")
+                        && mode == "empty")
                 {
                     500
                 } else if token

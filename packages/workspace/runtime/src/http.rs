@@ -11,6 +11,7 @@ pub(crate) mod environment_maintenance;
 mod environment_provision;
 mod environment_retirement;
 mod material_rerank;
+mod model_discovery;
 mod session_subagents;
 mod sessions;
 
@@ -96,6 +97,10 @@ pub(super) fn router(state: HttpServerState) -> Router {
         .route(
             "/internal/material-rerank",
             any(fallback).on(MethodFilter::POST, material_rerank::dispatch),
+        )
+        .route(
+            "/internal/model-discovery",
+            any(fallback).on(MethodFilter::POST, model_discovery::discover),
         )
         .route(
             "/internal/model-catalog",

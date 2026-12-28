@@ -1,4 +1,5 @@
 use super::*;
+use centaeris_model_gateway::{discovery::list_models, ModelApi};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const BODY_LIMIT_BYTES: usize = 16 * 1024 * 1024;
@@ -60,6 +61,50 @@ async fn read_model_request(socket: &mut tokio::net::TcpStream) -> bool {
         wire.extend_from_slice(&chunk[..count]);
     }
     true
+}
+
+#[tokio::test]
+async fn discovery_sends_a_sessionless_get_and_does_not_forward_credentials() {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    let source = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}/v1", source.local_addr().unwrap());
+    let redirect = target.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (socket, _) = source.accept().await.unwrap();
+        let mut reader = BufReader::new(socket);
+        let mut headers = String::new();
+        while !headers.ends_with("\r\n\r\n") {
+            assert!(reader.read_line(&mut headers).await.unwrap() > 0);
+        }
+        assert!(headers.starts_with("GET /v1/models HTTP/1.1\r\n"));
+        let headers = headers.to_ascii_lowercase();
+        assert!(headers.contains("authorization: bearer test-secret\r\n"));
+        assert!(!headers.contains("session"));
+        let response = format!(
+            "HTTP/1.1 307 Temporary Redirect\r\nLocation: http://{redirect}/other\r\nContent-Length: 0\r\n\r\n"
+        );
+        reader
+            .get_mut()
+            .write_all(response.as_bytes())
+            .await
+            .unwrap();
+    });
+    let transport = ReqwestJsonHttpTransport::for_discovery().unwrap();
+    let discovery = list_models(
+        &transport,
+        None,
+        ModelApi::OpenAiCompletions,
+        &base,
+        Some("test-secret"),
+    );
+    tokio::select! {
+        biased;
+        _ = target.accept() => panic!("discovery followed redirect"),
+        result = discovery => assert_eq!(result, Err("model_discovery_unavailable")),
+    }
+    server.await.unwrap();
 }
 
 #[tokio::test]

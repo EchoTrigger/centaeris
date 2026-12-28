@@ -1417,6 +1417,25 @@ button.activityOperationSummary:hover { color: var(--on-surface); }
 .managementToolbar :is(h2, h3) { margin: 0; color: var(--on-surface); font-size: 13px; font-weight: 550; }
 .managementToolbar small { margin-inline-start: 4px; color: var(--process-text); font-size: 12px; font-weight: 400; }
 .managementModelList { margin-top: 16px; }
+.modelProviderActions { display: flex; flex-wrap: wrap; gap: 8px; }
+.modelProviderActions button { min-height: var(--control-height-compact); }
+.modelProviderActions button:disabled { opacity: .5; }
+.modelDiscoveryDialog { scroll-padding-bottom: 74px; }
+.modelDiscoveryDialog form { grid-template-columns: minmax(0, 1fr); }
+.modelDiscoveryDialog form small { overflow-wrap: anywhere; }
+.modelDiscoveryDialog .discoverySearch { display: flex; align-items: center; gap: 12px; }
+.modelDiscoveryDialog .discoverySearch input { min-width: 0; }
+.modelDiscoveryDialog .discoverySearch small { flex: none; }
+.discoveryModels { max-height: min(360px, 39dvh); overflow: auto; margin: 0; padding: 0 4px; list-style: none; }
+.modelDiscoveryDialog form .discoveryChoice { display: flex; align-items: center; gap: 10px; min-height: var(--control-height-compact); padding: 5px 0; cursor: pointer; }
+.modelDiscoveryDialog form .discoveryChoice input { flex: none; width: 15px; height: 15px; margin: 0; padding: 0; accent-color: var(--solid-surface); }
+.discoveryChoice span { flex: 1; overflow-wrap: anywhere; }
+.discoveryChoice small { display: block; }
+.modelDiscoveryDialog form .discoveryChoice:has(:disabled) { cursor: default; color: var(--process-text); }
+.discoveryModels fieldset { min-inline-size: 0; padding: 4px 0 12px 25px; margin: 0; border: 0; }
+.modelDiscoveryDialog .discoveryModels input[readonly] { color: var(--process-text); }
+.modelDiscoveryDialog form footer { position: sticky; bottom: -20px; align-items: center; padding: 10px 0 20px; margin-block: -2px -20px; background: var(--surface-raised); }
+.modelDiscoveryDialog footer small { margin-inline-end: auto; }
 .managementSearch { width: 100%; margin-bottom: 8px; }
 .managementModelRow { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 8px; }
 .managementModelRow .managementRow { min-height: 48px; }

@@ -13,7 +13,7 @@ use std::time::Duration;
 const MODEL_BODY_MAX_BYTES: usize = 16 * 1024 * 1024;
 const SSE_LINE_MAX_BYTES: usize = 16 * 1024 * 1024;
 const SSE_EVENT_MAX_BYTES: usize = 16 * 1024 * 1024;
-/// Sends model requests through a reusable client with per-session headers.
+/// Sends model requests through a reusable client with optional session headers.
 pub struct ReqwestJsonHttpTransport {
     inner: ReqwestHttpClient,
 }
@@ -24,6 +24,21 @@ enum SessionHeader {
 }
 
 impl ReqwestJsonHttpTransport {
+    /// Lists models without binding a conversation or following redirects.
+    ///
+    /// # Errors
+    /// Returns a public error code if the client cannot be built.
+    pub fn for_discovery() -> Result<Self, String> {
+        let client =
+            build_model_http_client().map_err(|_| "model_discovery_unavailable".to_owned())?;
+        Ok(Self {
+            inner: ReqwestHttpClient {
+                client,
+                session_header: None,
+            },
+        })
+    }
+
     /// Binds the transport to the selected provider and conversation.
     ///
     /// # Errors

@@ -89,7 +89,7 @@ impl EmbeddedRuntime {
         method: &str,
         payload: Value,
         response: ResponseSender,
-    ) -> Result<(), String> {
+    ) -> Result<tokio::task::JoinHandle<()>, String> {
         let (executor, host) = self
             .owner
             .as_ref()
@@ -100,14 +100,13 @@ impl EmbeddedRuntime {
             command: method.to_owned(),
             payload,
         };
-        executor.spawn(async move {
+        Ok(executor.spawn(async move {
             let result = app
                 .request(writer, request)
                 .await
                 .map_err(|error| RuntimeRequestError::domain(error.code(), error.message()));
             let _ = response.send(result);
-        });
-        Ok(())
+        }))
     }
 
     pub(super) fn claim_session_writer(&self, session_id: &str) -> Result<bool, String> {

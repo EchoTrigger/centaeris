@@ -112,6 +112,7 @@ class ProviderSecretRequest(StrictSchema):
 
 class InstantiateProviderRequest(ProviderSecretRequest):
     access: InitialModelAccess = Field(default=None)
+    import_models: bool = True
 
 
 class RotateProviderCredentialRequest(ProviderSecretRequest):
@@ -175,6 +176,8 @@ def instantiate_model_provider_template(
                 api_base=template["apiBase"],
                 secret=secret,
             )
+            if not payload.import_models:
+                return Status(201, {"provider": serialize_model_provider(provider)})
             for values in template["models"]:
                 model = _new_model_config(
                     provider=provider,

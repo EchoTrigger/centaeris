@@ -10,6 +10,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 mod attempt;
+pub mod discovery;
 mod protocol_adapters;
 mod request;
 mod transport;

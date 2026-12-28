@@ -1588,6 +1588,29 @@ turns retain their original model ID and thinking mode. Before dispatch,
 the runtime checks that the model, credentials and permissions are still
 valid. Replaying a submission returns the original receipt if authorized.
 
+### Discover and import chat models
+
+An owner or administrator can save a template connection without importing
+its bundled models by sending `importModels: false` on instantiation.
+The following operations use the saved connection under
+`/api/workspaces/{workspaceId}/model-providers/{providerId}`.
+
+1. Send `POST /discover` with `{}`. The response contains `models`.
+   Each candidate has a `modelName`, `displayName`, `contextTokens`,
+   `maxOutputTokens`, `thinkingMode`, `thinkingModes`, `configured` flag
+   and a signed `snapshot`. A missing token limit is null. An existing
+   model stays configured even when disabled.
+2. Send `POST /import` with a `models` array of 1 to 500 selections.
+   Copy each selected `modelName` and `snapshot`. Supply only the missing
+   token limits. The output limit must be smaller than the context window.
+   An optional top-level `access` sets both audiences for the new models.
+   Omitting it gives nobody access to those models.
+3. The import commits the batch together and returns model names in
+   `added` and `existing`. Existing models keep their settings and audiences.
+   A snapshot expires after 15 minutes. Fetch the list again on
+   `409 model_discovery_stale`, including after a connection or credential
+   change. A failed lookup or a model missing from the list changes nothing.
+
 ## Group feature access
 
 Workspace owners and administrators read and replace the selection at

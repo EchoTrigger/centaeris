@@ -197,6 +197,13 @@
       "scope": "sharedRuntime"
     },
     {
+      "name": "agent_runtime_model_discover",
+      "operationKind": "read",
+      "reconcileMethod": null,
+      "retryPolicy": "safeRetry",
+      "scope": "sharedRuntime"
+    },
+    {
       "name": "agent_runtime_model_test",
       "operationKind": "oneShotAction",
       "reconcileMethod": null,

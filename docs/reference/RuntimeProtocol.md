@@ -327,6 +327,7 @@ authorization grant.
 | `agent_runtime_config_set` | `desiredStateWrite` | `noAutomaticRetry` | `agent_runtime_config_get` |
 | `_centaeris/model/typed_operation` | `read` | `safeRetry` | — |
 | `_centaeris/model/evaluate_typed` | `oneShotAction` | `sameOperationId` | `_centaeris/model/evaluate_typed` |
+| `agent_runtime_model_discover` | `read` | `safeRetry` | — |
 | `agent_runtime_model_test` | `oneShotAction` | `noAutomaticRetry` | — |
 | `mcp/catalog` | `read` | `safeRetry` | — |
 | `mcp/configure` | `desiredStateWrite` | `noAutomaticRetry` | `mcp/catalog` |

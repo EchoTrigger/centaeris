@@ -119,8 +119,9 @@ pub struct RuntimeClient {
 
 pub struct RuntimeResponse {
     response_rx: mpsc::Receiver<Result<Value, RuntimeRequestError>>,
-    method: String,
+    method: Box<str>,
     started_at: Instant,
+    _discovery: Option<tokio_util::task::AbortOnDropHandle<()>>,
 }
 
 pub type RetainedImageResponse = mpsc::Receiver<Result<Option<Vec<u8>>, String>>;
@@ -314,27 +315,35 @@ impl RuntimeClient {
             return Err(RUNTIME_CLOSED.to_string());
         }
         let (tx, response_rx) = mpsc::channel();
-        match &self.runtime {
-            Runtime::Embedded(runtime) => runtime.request(method, params, tx)?,
+        let discovery = match &self.runtime {
+            Runtime::Embedded(runtime) => {
+                let task = runtime.request(method, params, tx)?;
+                (method == "agent_runtime_model_discover")
+                    .then(|| tokio_util::task::AbortOnDropHandle::new(task))
+            }
             #[cfg(any(test, feature = "test-support"))]
             Runtime::Test {
                 requests: Some(request_tx),
                 ..
-            } => request_tx
-                .send((
-                    serde_json::json!({ "method": method, "params": params }),
-                    tx,
-                ))
-                .map_err(|error| error.to_string())?,
+            } => {
+                request_tx
+                    .send((
+                        serde_json::json!({ "method": method, "params": params }),
+                        tx,
+                    ))
+                    .map_err(|error| error.to_string())?;
+                None
+            }
             #[cfg(any(test, feature = "test-support"))]
             Runtime::Test { requests: None, .. } => {
                 return Err("test client has no request handler".to_string())
             }
-        }
+        };
         Ok(RuntimeResponse {
             response_rx,
-            method: method.to_owned(),
+            method: method.into(),
             started_at: Instant::now(),
+            _discovery: discovery,
         })
     }
 
@@ -441,8 +450,9 @@ impl RuntimeResponse {
     ) -> Self {
         Self {
             response_rx,
-            method: "test".to_string(),
+            method: "test".into(),
             started_at: Instant::now(),
+            _discovery: None,
         }
     }
 }

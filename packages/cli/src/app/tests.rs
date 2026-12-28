@@ -8914,6 +8914,8 @@ fn clipboard_failure_keeps_the_draft_and_reports_the_error() {
     );
 }
 
+mod model_discovery_flow;
+
 fn model_picker_config() -> Value {
     let models = json!([
         {"model":"model-a","displayName":"Alpha","modelThinkingMode":"medium","modelThinkingModes":["low","medium","high"],"preferredThinkingMode":"low"},

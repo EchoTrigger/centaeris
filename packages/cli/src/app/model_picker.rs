@@ -1,10 +1,11 @@
 use super::*;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub(super) enum Stage {
     Models,
     ModelEffort(usize),
     CurrentEffort(usize),
+    Discovery(Box<model_discovery::Picker>),
 }
 
 pub(super) struct Row {
@@ -85,7 +86,8 @@ pub(super) fn rows(app: &App) -> Vec<Row> {
     let Some(provider) = panel.providers.get(panel.selected_provider) else {
         return Vec::new();
     };
-    let rows = match panel.stage {
+    let rows = match &panel.stage {
+        Stage::Discovery(picker) => return picker.rows(&panel.query),
         Stage::Models if !provider.configured => vec![Row {
             index: 0,
             label: format!("Set up {}", provider.name),
@@ -109,6 +111,11 @@ pub(super) fn rows(app: &App) -> Vec<Row> {
                     description: model.model.clone(),
                 }
             })
+            .chain(std::iter::once(Row {
+                index: provider.models.len(),
+                label: "Fetch models".into(),
+                description: String::new(),
+            }))
             .collect(),
         Stage::ModelEffort(_) | Stage::CurrentEffort(_) => selected_model(app)
             .map_or_else(Vec::new, |model| {
@@ -127,9 +134,10 @@ pub(super) fn rows(app: &App) -> Vec<Row> {
 pub(super) fn selection(app: &App) -> usize {
     app.model_panel
         .as_ref()
-        .map_or(0, |panel| match panel.stage {
+        .map_or(0, |panel| match &panel.stage {
             Stage::Models => panel.selected_model,
-            Stage::ModelEffort(index) | Stage::CurrentEffort(index) => index,
+            Stage::ModelEffort(index) | Stage::CurrentEffort(index) => *index,
+            Stage::Discovery(picker) => picker.selected,
         })
 }
 
@@ -141,6 +149,7 @@ pub(super) fn select(app: &mut App, index: usize) {
         match &mut panel.stage {
             Stage::Models => panel.selected_model = index,
             Stage::ModelEffort(selected) | Stage::CurrentEffort(selected) => *selected = index,
+            Stage::Discovery(picker) => picker.selected = index,
         }
     }
 }
@@ -161,6 +170,12 @@ pub(super) fn move_selection(app: &mut App, delta: isize) {
 
 pub(super) fn filter(app: &mut App, ch: Option<char>) {
     if let Some(panel) = app.model_panel.as_mut() {
+        if let Stage::Discovery(picker) = &mut panel.stage {
+            if picker.edit(ch) {
+                app.session.message = None;
+                return;
+            }
+        }
         if let Some(ch) = ch {
             panel.query.push(ch);
         } else {
@@ -169,7 +184,15 @@ pub(super) fn filter(app: &mut App, ch: Option<char>) {
                 .truncate(editing::previous(&panel.query, panel.query.len()));
         }
     }
-    if let Some(row) = rows(app).first() {
+    let rows = rows(app);
+    let filtering_discovery = app
+        .model_panel
+        .as_ref()
+        .is_some_and(|panel| matches!(panel.stage, Stage::Discovery(_)));
+    if let Some(row) = rows
+        .get(usize::from(filtering_discovery))
+        .or_else(|| rows.first())
+    {
         select(app, row.index);
     }
     app.session.message = None;
@@ -183,31 +206,40 @@ pub(super) fn activate(app: &mut App) -> Result<(), String> {
     if !rows(app).iter().any(|row| row.index == selection(app)) {
         return Ok(());
     }
-    let provider = selected_model_provider(app)
-        .cloned()
-        .ok_or("No model providers are available")?;
-    if !provider.configured {
-        begin_model_credential(app, provider.provider_id, provider.name);
-        return Ok(());
-    }
-    let model = selected_model(app).cloned().ok_or("No selectable model")?;
-    match panel.stage {
-        Stage::Models if !model.thinking_modes.is_empty() => {
-            let index = initial_effort(app, &provider.provider_id, &model);
+    let provider = selected_model_provider(app).ok_or("No model providers are available")?;
+    let provider_id = provider.provider_id.clone();
+    match &panel.stage {
+        Stage::Discovery(_) => model_discovery::activate(app),
+        Stage::Models if !provider.configured => {
+            let name = provider.name.clone();
+            begin_model_credential(app, provider_id, name);
+            Ok(())
+        }
+        Stage::Models if panel.selected_model == provider.models.len() => {
+            model_discovery::fetch(app, &provider_id)
+        }
+        Stage::Models => {
+            let model = selected_model(app).ok_or("No selectable model")?;
+            if model.thinking_modes.is_empty() {
+                let id = model.model.clone();
+                return request_model_selection(app, provider_id, id, None);
+            }
+            let index = initial_effort(app, &provider_id, model);
             let panel = app.model_panel.as_mut().expect("open picker");
             panel.stage = Stage::ModelEffort(index);
             panel.query.clear();
             app.session.message = None;
             Ok(())
         }
-        Stage::Models => request_model_selection(app, provider.provider_id, model.model, None),
         Stage::ModelEffort(index) | Stage::CurrentEffort(index) => {
+            let model = selected_model(app).ok_or("No selectable model")?;
             let mode = model
                 .thinking_modes
-                .get(index)
+                .get(*index)
                 .cloned()
                 .ok_or("No selectable reasoning level")?;
-            request_model_selection(app, provider.provider_id, model.model, Some(mode))
+            let id = model.model.clone();
+            request_model_selection(app, provider_id, id, Some(mode))
         }
     }
 }
@@ -217,7 +249,13 @@ pub(super) fn back(app: &mut App) {
         return;
     }
     if let Some(panel) = app.model_panel.as_mut() {
-        if matches!(panel.stage, Stage::ModelEffort(_)) {
+        if let Stage::Discovery(picker) = &mut panel.stage {
+            if picker.cancel_edit() {
+                app.session.message = None;
+                return;
+            }
+        }
+        if matches!(panel.stage, Stage::ModelEffort(_) | Stage::Discovery(_)) {
             panel.stage = Stage::Models;
             panel.query.clear();
             app.session.message = None;

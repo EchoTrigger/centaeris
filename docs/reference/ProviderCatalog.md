@@ -15,9 +15,35 @@ continuations preserve content blocks and thinking signatures. Gemini's
 OpenAI-compatible adapter preserves opaque tool-call thought signatures.
 Provider-specific cache parameters are emitted only for supported endpoints.
 
-The CLI and Workspace Runtime embed the same catalog. Workspace imports chat
-models when an administrator connects a provider template. Updating the catalog
-does not change model revisions or credentials in an existing workspace.
+The CLI and Workspace Runtime embed the same catalog. Updating the catalog
+leaves existing Workspace model revisions and credentials intact.
+
+## Fetch models from a provider
+
+In the CLI, open `/model`, choose a configured provider and select **Fetch
+models**. Press Enter on each model to include it, fill in any missing token
+limits, then choose **Save**. Escape leaves the selection without adding models.
+Choose the active model separately.
+
+In Workspace model settings, choose **Fetch models** on a saved connection.
+For a new template, **Save connection and fetch models** creates just the
+connection. The ordinary template save still imports the bundled models.
+Choose the models, set chat and title access, then save. Both audiences start
+empty. Cancelling the selection keeps the connection.
+
+Both hosts request the list only on demand. They preserve the provider's
+model ID and use reviewed capabilities only for the exact template, API,
+endpoint and ID. A smaller reported limit takes precedence. A custom route
+uses its own reported capabilities. Confirm missing limits before saving.
+An empty list, a failed page or a missing model leaves saved entries and
+defaults intact. Discovery performs no inference and consumes no model quota.
+
+The gateway reads the provider's `data` array and follows `has_more` with
+`last_id` using `after` for OpenAI or `after_id` for Anthropic. It stops
+on incomplete pagination, conflicting duplicates, redirects or failure to
+finish within 15 seconds. One lookup allows 32 pages, 10,000 entries and
+16 MiB of response bodies in total. Providers with different list protocols
+can still use the existing configuration paths.
 
 Catalog data changes use catalog validation and directly affected checks.
 Adapter changes also run their focused protocol tests. Tests cover model identity

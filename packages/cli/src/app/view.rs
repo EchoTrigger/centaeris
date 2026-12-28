@@ -1731,17 +1731,35 @@ fn render_question_panel(frame: &mut Frame, area: Rect, app: &mut App) {
 pub(super) fn render_model_panel(frame: &mut Frame, area: Rect, app: &mut App) {
     let content = picker_view::content(frame, area);
     app.panel_area = Some(area);
-    let is_effort = app
-        .model_panel
-        .as_ref()
-        .is_some_and(|panel| panel.stage != model_picker::Stage::Models);
-    let title = if is_effort {
-        format!(
-            "Pick reasoning effort · {}",
-            model_picker::selected_model(app).map_or("", |model| model.display_name.as_str())
-        )
-    } else {
-        "Models".into()
+    let panel = app.model_panel.as_ref().expect("model panel was checked");
+    let (title, prompt, help) = match &panel.stage {
+        model_picker::Stage::Models => (
+            "Models".into(),
+            None,
+            "Type to filter · Tab provider · ↑↓ select · Enter next · Esc back",
+        ),
+        model_picker::Stage::Discovery(picker) => {
+            let prompt = picker.prompt();
+            let help = if prompt.is_some() {
+                "Enter confirm · Esc cancel"
+            } else {
+                "Type to filter · ↑↓ select · Enter toggle or save · Esc back"
+            };
+            ("Fetch models".into(), prompt, help)
+        }
+        _ => (
+            format!(
+                "Pick reasoning effort · {}",
+                model_picker::selected_model(app).map_or("", |model| model.display_name.as_str())
+            ),
+            None,
+            "Type to filter · ↑↓ select · Enter apply · Esc back",
+        ),
+    };
+    let help = match &app.pending_model_request {
+        Some(PendingModelRequest::Fetching { .. }) => "Fetching models… · Esc cancel",
+        Some(_) => "Applying…",
+        None => help,
     };
     let notice_rows = u16::from(app.session.message.is_some());
     let chunks = Layout::default()
@@ -1761,7 +1779,6 @@ pub(super) fn render_model_panel(frame: &mut Frame, area: Rect, app: &mut App) {
         title,
     );
 
-    let panel = app.model_panel.as_ref().expect("model panel was checked");
     let current = match (
         panel.active_provider_id.as_deref(),
         panel.active_model.as_deref(),
@@ -1798,14 +1815,14 @@ pub(super) fn render_model_panel(frame: &mut Frame, area: Rect, app: &mut App) {
     );
 
     frame.render_widget(
-        Paragraph::new(format!("Filter: {}", panel.query))
+        Paragraph::new(prompt.unwrap_or_else(|| format!("Filter: {}", panel.query)))
             .style(Style::default().fg(theme().muted)),
         Rect::new(chunks[0].x, chunks[0].y + 2, chunks[0].width, 1),
     );
     let selected_provider = panel
         .selected_provider
         .min(panel.providers.len().saturating_sub(1));
-    let tab_labels = if is_effort {
+    let tab_labels = if panel.stage != model_picker::Stage::Models {
         Vec::new()
     } else {
         panel
@@ -1882,14 +1899,7 @@ pub(super) fn render_model_panel(frame: &mut Frame, area: Rect, app: &mut App) {
             chunks[2],
         );
         frame.render_widget(
-            Paragraph::new(if app.pending_model_request.is_some() {
-                "Applying…"
-            } else if is_effort {
-                "Type to filter · ↑↓ select · Enter apply · Esc back"
-            } else {
-                "Type to filter · Tab provider · ↑↓ select · Enter next · Esc back"
-            })
-            .style(Style::default().fg(theme().muted)),
+            Paragraph::new(help).style(Style::default().fg(theme().muted)),
             chunks[4],
         );
         return;
@@ -1943,14 +1953,7 @@ pub(super) fn render_model_panel(frame: &mut Frame, area: Rect, app: &mut App) {
         frame.render_widget(Paragraph::new(message).style(style), chunks[3]);
     }
     frame.render_widget(
-        Paragraph::new(if app.pending_model_request.is_some() {
-            "Applying…"
-        } else if is_effort {
-            "Type to filter · ↑↓ select · Enter apply · Esc back"
-        } else {
-            "Type to filter · Tab provider · ↑↓ select · Enter next · Esc back"
-        })
-        .style(Style::default().fg(theme().muted)),
+        Paragraph::new(help).style(Style::default().fg(theme().muted)),
         chunks[4],
     );
 }

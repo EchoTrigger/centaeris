@@ -48,6 +48,8 @@ VALIDATION_ERROR_CODES = {
     "create_model": "model_config_invalid",
     "update_model": "model_config_invalid",
     "test_model": "invalid_json",
+    "discover_provider_models": "model_discovery_invalid_provider",
+    "import_provider_models": "model_discovery_invalid_selection",
     "create_library_folder": "library_folder_request_invalid",
     "create_library_note": "library_note_request_invalid",
     "move_library_object": "library_move_request_invalid",

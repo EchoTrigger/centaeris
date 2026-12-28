@@ -3560,7 +3560,6 @@ pub(crate) fn model_session_config_and_registry_for(
     if provider_id.is_empty() || model.is_empty() {
         return Err("providerId and model are required".to_string());
     }
-    let model_api_key = runtime_config::model_api_key_for_provider(provider_id.as_str())?;
     let mut registry = ModelProviderRegistry::new();
     let selected_catalog_item = runtime_config
         .model_providers
@@ -3575,7 +3574,9 @@ pub(crate) fn model_session_config_and_registry_for(
     if let Some(diagnostic) = selected_catalog_item.diagnostic.as_deref() {
         return Err(diagnostic.to_string());
     }
-    let mut provider = if selected_catalog_item.built_in {
+    let model_api_key = runtime_config::model_api_key_for_provider(selected_catalog_item)?;
+    let template = runtime_config::discovery::template(&provider_id).is_some();
+    let mut provider = if template {
         registry
             .get(provider_id.as_str())
             .cloned()
@@ -3591,7 +3592,8 @@ pub(crate) fn model_session_config_and_registry_for(
             selected_catalog_item.supports_vision,
         )
     };
-    if selected_catalog_item.built_in {
+    if template {
+        provider.capability_profile.supports_vision = selected_catalog_item.supports_vision;
         if let Some(api) = selected_catalog_item.model_api {
             provider.wire_api = model_wire_api_to_wire_api(api);
         }
@@ -3602,12 +3604,12 @@ pub(crate) fn model_session_config_and_registry_for(
             provider_id
         ));
     }
-    if model_api_key.is_some() && selected_catalog_item.built_in {
+    if model_api_key.is_some() && template {
         let mut provider_override = provider.clone();
         provider_override.auth =
             auth_spec_with_model_api_key(&provider.auth, model_api_key.clone().expect("checked"));
         registry.insert_user_defined(provider_override);
-    } else if !selected_catalog_item.built_in {
+    } else if !template {
         registry.insert_user_defined(provider.clone());
     }
     let max_output_tokens = selected_catalog_item

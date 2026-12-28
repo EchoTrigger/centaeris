@@ -71,6 +71,7 @@ macro_rules! runtime_commands {
             AgentRuntimeConfigSet, "agent_runtime_config_set", SharedRuntime, DesiredStateWrite, NoAutomaticRetry, Some("agent_runtime_config_get");
             ModelTypedOperation, "_centaeris/model/typed_operation", SharedRuntime, Read, SafeRetry, None;
             ModelEvaluateTyped, "_centaeris/model/evaluate_typed", SharedRuntime, OneShotAction, SameOperationId, Some("_centaeris/model/evaluate_typed");
+            AgentRuntimeModelDiscover, "agent_runtime_model_discover", SharedRuntime, Read, SafeRetry, None;
             AgentRuntimeModelTest, "agent_runtime_model_test", SharedRuntime, OneShotAction, NoAutomaticRetry, None;
             McpCatalog, "mcp/catalog", SharedRuntime, Read, SafeRetry, None;
             McpConfigure, "mcp/configure", SharedRuntime, DesiredStateWrite, NoAutomaticRetry, Some("mcp/catalog");

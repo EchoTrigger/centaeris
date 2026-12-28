@@ -9,10 +9,12 @@ use centaeris_core::runtime::contracts::current_timestamp_ms;
 use centaeris_core::runtime::{normalize_tool_parallelism, DEFAULT_TOOL_PARALLELISM};
 use centaeris_model_catalog::{model_catalog as embedded_model_catalog, ModelProviderTier};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+
+pub(crate) mod discovery;
 
 const RUNTIME_CONFIG_UNSUPPORTED: &str = "runtime_config_unsupported";
 const RUNTIME_SECRET_UNSUPPORTED: &str = "runtime_secret_unsupported";
@@ -29,7 +31,7 @@ pub(crate) type CustomModelProviderApi = ModelWireApi;
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct AgentRuntimeConfigGetRequest {}
 
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct AgentRuntimeConfigSetRequest {
     pub(crate) bash_path: Option<String>,
@@ -41,6 +43,7 @@ pub(crate) struct AgentRuntimeConfigSetRequest {
     pub(crate) model_api_key: Option<String>,
     pub(crate) clear_model_api_key: Option<bool>,
     pub(crate) custom_model_providers: Option<Vec<CustomModelProviderDraft>>,
+    pub(crate) model_additions: Option<discovery::ModelAdditions>,
     pub(crate) tool_parallelism: Option<usize>,
     #[serde(rename = "agentPolicyMode")]
     pub(crate) removed_agent_policy_mode: Option<serde_json::Value>,
@@ -91,6 +94,8 @@ struct CustomModelRecord {
     model_context_tokens: String,
     model_max_output_tokens: String,
     model_thinking_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    model_thinking_modes: Option<Vec<String>>,
     #[serde(default)]
     model_api: Option<CustomModelProviderApi>,
     supports_vision: bool,
@@ -333,10 +338,21 @@ fn quarantine_runtime_config(config_path: &Path) -> Result<Option<PathBuf>, Stri
 }
 
 fn set_unlocked(
-    request: AgentRuntimeConfigSetRequest,
+    mut request: AgentRuntimeConfigSetRequest,
 ) -> Result<AgentRuntimeConfigResponse, String> {
     let mut state = load_state()?;
     let mut secrets = load_secret_state(&state)?;
+    if let Some(additions) = request.model_additions.take() {
+        if request != AgentRuntimeConfigSetRequest::default() {
+            return Err("modelAdditions must be saved separately".into());
+        }
+        let changed = discovery::append(&mut state, &secrets, additions)?;
+        let record = normalize_record(default_record(&state), &state)?;
+        if changed {
+            persist_state(&state)?;
+        }
+        return Ok(into_response(record, &state, &secrets));
+    }
     if request
         .model_api_key
         .as_deref()
@@ -363,6 +379,19 @@ fn set_unlocked(
     let requested_model_provider_id =
         normalize_optional_string(request.model_provider_id.as_deref());
     let requested_bash_path = request.bash_path.is_some();
+    if let Some(providers) = &request.custom_model_providers {
+        for provider in providers {
+            let id = provider.provider_id.trim();
+            if secret_model_api_key_for(&secrets, id).is_some()
+                && state.custom_model_providers.iter().any(|previous| {
+                    previous.provider_id == id
+                        && (previous.base_url != provider.base_url || previous.api != provider.api)
+                })
+            {
+                return Err("Clear the provider API key before changing its URL or API".into());
+            }
+        }
+    }
     let removed_custom_provider_ids = apply_custom_model_providers_request(
         &mut state,
         request.custom_model_providers.as_deref(),
@@ -468,13 +497,12 @@ fn apply_model_thinking_mode_request(
     let normalized = raw.trim().to_ascii_lowercase();
     let active = state
         .active_model
-        .as_mut()
+        .as_ref()
         .ok_or_else(|| "modelThinkingMode requires an active model".to_string())?;
-    let profile = built_in_model_profile(active.provider_id.as_str(), active.model.as_str());
+    let record = resolve_model_record(state, &active.provider_id, &active.model)
+        .ok_or("Active model is unavailable")?;
     let mode = match normalized.as_str() {
-        "default" => profile
-            .as_ref()
-            .and_then(|profile| profile.thinking_mode.as_deref())
+        "default" => record.model_thinking_mode.as_deref()
             .ok_or_else(|| "modelThinkingMode=default is unsupported for this model".to_string())?,
         mode @ ("none" | "low" | "medium" | "high" | "xhigh" | "max") => mode,
         other => {
@@ -483,27 +511,29 @@ fn apply_model_thinking_mode_request(
             ))
         }
     };
-    if let Some(profile) = profile.as_ref() {
-        let valid = if profile.thinking_modes.is_empty() {
-            profile.thinking_mode.as_deref() == Some(mode)
+    if let Some(modes) = &record.model_thinking_modes {
+        let valid = if modes.is_empty() {
+            record.model_thinking_mode.as_deref() == Some(mode)
         } else {
-            profile.thinking_modes.iter().any(|item| item == mode)
+            modes.iter().any(|item| item == mode)
         };
         if !valid {
-            let expected = if profile.thinking_modes.is_empty() {
-                profile
-                    .thinking_mode
+            let expected = if modes.is_empty() {
+                record
+                    .model_thinking_mode
                     .clone()
                     .unwrap_or_else(|| "provider default".to_string())
             } else {
-                profile.thinking_modes.join(", ")
+                modes.join(", ")
             };
             return Err(format!(
                 "unsupported {} thinkingMode={mode}; expected {}",
-                profile.display_name, expected
+                record.display_name.as_deref().unwrap_or(&record.model),
+                expected
             ));
         }
     }
+    let active = state.active_model.as_mut().expect("checked active model");
     active.model_thinking_mode = Some(mode.to_string());
     save_model_thinking_preference(
         &mut state.thinking_mode_preferences,
@@ -551,17 +581,41 @@ fn apply_custom_model_providers_request(
     let mut provider_ids = Vec::with_capacity(request.len());
     let mut providers = Vec::with_capacity(request.len());
     let mut models = Vec::new();
+    let mut previous = HashMap::new();
+    for record in &state.models {
+        if discovery::template(&record.provider_id).is_some() {
+            models.push(record.clone());
+        } else {
+            previous.insert((record.provider_id.as_str(), record.model.as_str()), record);
+        }
+    }
     for requested_provider in request {
         let provider_id =
             canonical_custom_model_provider_id(requested_provider.provider_id.as_str())?;
         provider_ids.push(provider_id.clone());
-        providers.push(CustomModelProviderRecord {
+        let provider = CustomModelProviderRecord {
             provider_id: provider_id.clone(),
             name: requested_provider.name.clone(),
             base_url: requested_provider.base_url.clone(),
             api: requested_provider.api,
-        });
+        };
         for requested_model in &requested_provider.models {
+            let api = requested_model
+                .api_override
+                .unwrap_or(requested_provider.api);
+            let previous_model = previous
+                .get(&(provider_id.as_str(), requested_model.model.as_str()))
+                .copied()
+                .filter(|record| {
+                    record.model_api_base.as_ref() == Some(&provider.base_url)
+                        && record.model_api == Some(api)
+                });
+            if let Some(record) = previous_model
+                .filter(|record| custom_model_draft(&provider, record) == *requested_model)
+            {
+                models.push(record.clone());
+                continue;
+            }
             models.push(CustomModelRecord {
                 provider_id: provider_id.clone(),
                 model: requested_model.model.clone(),
@@ -572,14 +626,16 @@ fn apply_custom_model_providers_request(
                 model_retry_backoff_ms: Some(DEFAULT_MODEL_RETRY_BACKOFF_MS),
                 model_context_tokens: requested_model.context_tokens.clone(),
                 model_max_output_tokens: requested_model.max_output_tokens.clone(),
-                model_thinking_mode: None,
-                model_api: requested_model
-                    .api_override
-                    .or(Some(requested_provider.api)),
+                model_thinking_mode: previous_model
+                    .and_then(|record| record.model_thinking_mode.clone()),
+                model_thinking_modes: previous_model
+                    .and_then(|record| record.model_thinking_modes.clone()),
+                model_api: Some(api),
                 supports_vision: requested_model.supports_vision,
                 updated_at: now,
             });
         }
+        providers.push(provider);
     }
     state.custom_model_providers = providers;
     state.models = models;
@@ -778,16 +834,23 @@ fn model_provider_credential_source(
 }
 
 fn model_catalog(state: &PersistedRuntimeConfigState) -> Vec<ModelCatalogItemResponse> {
+    let registry = ModelProviderRegistry::new();
     let mut catalog = built_in_model_profiles()
         .into_iter()
-        .map(model_catalog_item_from_profile)
+        .map(|profile| model_catalog_item_from_profile(profile, &registry))
         .collect::<Vec<_>>();
     catalog.extend(state.models.iter().filter_map(|configured| {
-        let provider = state
+        let Some(provider) = state
             .custom_model_providers
             .iter()
-            .find(|provider| provider.provider_id == configured.provider_id)?;
-        let provider_draft = custom_model_provider_draft(state, provider);
+            .find(|provider| provider.provider_id == configured.provider_id)
+        else {
+            let profile = discovery::template_profile(configured).ok()?;
+            let mut item = model_catalog_item_from_profile(profile, &registry);
+            item.built_in = false;
+            return Some(item);
+        };
+        let provider_draft = custom_model_provider_draft(provider, &[]);
         let model_draft = custom_model_draft(provider, configured);
         let resolved = resolve_custom_model_settings(&provider_draft, &model_draft);
         let diagnostic = resolved.as_ref().err().cloned();
@@ -809,7 +872,7 @@ fn model_catalog(state: &PersistedRuntimeConfigState) -> Vec<ModelCatalogItemRes
             model_context_tokens: resolved.as_ref().ok().map(|item| item.context_tokens),
             model_max_output_tokens: resolved.as_ref().ok().map(|item| item.max_output_tokens),
             model_thinking_mode: configured.model_thinking_mode.clone(),
-            model_thinking_modes: Vec::new(),
+            model_thinking_modes: configured.model_thinking_modes.clone().unwrap_or_default(),
             preferred_thinking_mode: None,
             supports_vision: configured.supports_vision,
             built_in: false,
@@ -832,8 +895,10 @@ fn model_catalog(state: &PersistedRuntimeConfigState) -> Vec<ModelCatalogItemRes
     catalog
 }
 
-fn model_catalog_item_from_profile(profile: BuiltInModelProfile) -> ModelCatalogItemResponse {
-    let registry = ModelProviderRegistry::new();
+fn model_catalog_item_from_profile(
+    profile: BuiltInModelProfile,
+    registry: &ModelProviderRegistry,
+) -> ModelCatalogItemResponse {
     let provider = registry.get(profile.provider_id.as_str());
     ModelCatalogItemResponse {
         provider_id: profile.provider_id.clone(),
@@ -864,21 +929,20 @@ fn custom_model_provider_drafts(
     state
         .custom_model_providers
         .iter()
-        .map(|provider| custom_model_provider_draft(state, provider))
+        .map(|provider| custom_model_provider_draft(provider, &state.models))
         .collect()
 }
 
 fn custom_model_provider_draft(
-    state: &PersistedRuntimeConfigState,
     provider: &CustomModelProviderRecord,
+    models: &[CustomModelRecord],
 ) -> CustomModelProviderDraft {
     CustomModelProviderDraft {
         provider_id: provider.provider_id.clone(),
         name: provider.name.clone(),
         base_url: provider.base_url.clone(),
         api: provider.api,
-        models: state
-            .models
+        models: models
             .iter()
             .filter(|model| model.provider_id == provider.provider_id)
             .map(|model| custom_model_draft(provider, model))
@@ -909,10 +973,20 @@ fn model_provider_api_key_configured(
         .is_some()
 }
 
-pub(crate) fn model_api_key_for_provider(provider_id: &str) -> Result<Option<String>, String> {
+pub(crate) fn model_api_key_for_provider(
+    item: &ModelCatalogItemResponse,
+) -> Result<Option<String>, String> {
     let _guard = runtime_config_store_guard()?;
-    let provider_id = normalize_model_provider_id(provider_id);
+    let provider_id = &item.provider_id;
     let state = load_state()?;
+    if discovery::template(provider_id).is_none()
+        && !state.custom_model_providers.iter().any(|p| {
+            p.provider_id == *provider_id
+                && Some(p.base_url.trim().trim_end_matches('/')) == item.model_api_base.as_deref()
+        })
+    {
+        return Err("Model provider changed. Load its settings again.".into());
+    }
     let secrets = load_secret_state(&state)?;
     Ok(secret_model_api_key_for(&secrets, provider_id.as_str())
         .or_else(|| env_model_api_key_for_provider(provider_id.as_str())))
@@ -1037,6 +1111,7 @@ fn resolve_model_record(
             model_context_tokens: profile.context_tokens.to_string(),
             model_max_output_tokens: profile.max_output_tokens.to_string(),
             model_thinking_mode: profile.thinking_mode,
+            model_thinking_modes: Some(profile.thinking_modes),
             model_api: profile.api_override,
             supports_vision: profile.supports_vision,
             updated_at: 0,
@@ -1057,13 +1132,6 @@ fn validate_model_ready(
     if built_in_model_profile(provider_id, model).is_some() {
         return Ok(());
     }
-    let provider_record = state
-        .custom_model_providers
-        .iter()
-        .find(|item| item.provider_id == provider_id)
-        .ok_or_else(|| {
-            format!("catalog model does not exist: providerId={provider_id} model={model}")
-        })?;
     let configured = state
         .models
         .iter()
@@ -1071,7 +1139,14 @@ fn validate_model_ready(
         .ok_or_else(|| {
             format!("catalog model does not exist: providerId={provider_id} model={model}")
         })?;
-    let provider = custom_model_provider_draft(state, provider_record);
+    let Some(provider_record) = state
+        .custom_model_providers
+        .iter()
+        .find(|item| item.provider_id == provider_id)
+    else {
+        return discovery::template_profile(configured).map(|_| ());
+    };
+    let provider = custom_model_provider_draft(provider_record, &[]);
     let model = custom_model_draft(provider_record, configured);
     resolve_custom_model_settings(&provider, &model).map(|_| ())
 }
@@ -1184,12 +1259,23 @@ pub(crate) fn validate_persisted_model_state(
                 model.provider_id, model.model
             ));
         }
-        let canonical_provider_id = canonical_custom_model_provider_id(model.provider_id.as_str())?;
-        if canonical_provider_id != model.provider_id {
-            return Err(format!(
-                "persisted model providerId is non-canonical: {:?}",
-                model.provider_id
-            ));
+        if !custom_provider_ids.contains(&model.provider_id) {
+            discovery::template_profile(model)?;
+        }
+        if let Some(modes) = &model.model_thinking_modes {
+            let mut unique = HashSet::new();
+            if modes.iter().any(|mode| {
+                !matches!(
+                    mode.as_str(),
+                    "none" | "low" | "medium" | "high" | "xhigh" | "max"
+                ) || !unique.insert(mode)
+            }) || model
+                .model_thinking_mode
+                .as_ref()
+                .is_some_and(|mode| !modes.contains(mode))
+            {
+                return Err("Invalid model thinking modes".into());
+            }
         }
         if !model_ids.insert((model.provider_id.clone(), model.model.clone())) {
             return Err(format!(
@@ -1218,17 +1304,6 @@ pub(crate) fn validate_persisted_model_state(
                 ));
             }
         }
-    }
-    if let Some(model) = state.models.iter().find(|model| {
-        !state
-            .custom_model_providers
-            .iter()
-            .any(|provider| provider.provider_id == model.provider_id)
-    }) {
-        return Err(format!(
-            "custom model records require configured provider: providerId={} model={}",
-            model.provider_id, model.model
-        ));
     }
 
     Ok(())
@@ -1728,6 +1803,7 @@ mod tests {
             model_api_key: None,
             clear_model_api_key: None,
             custom_model_providers: None,
+            model_additions: None,
             tool_parallelism: None,
             removed_agent_policy_mode: Some(serde_json::json!("ralphExperimental")),
         };
@@ -1996,7 +2072,7 @@ mod tests {
 
         let error = validate_persisted_model_state(&state)
             .expect_err("persisted built-in duplicate must fail");
-        assert!(error.contains("custom providerId") || error.contains("active model"));
+        assert!(error.contains("duplicates a built-in model"));
     }
 
     #[test]

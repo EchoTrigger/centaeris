@@ -27,6 +27,7 @@ mod lifecycle_executor;
 mod lifecycle_hooks;
 mod material_execution;
 mod mcp;
+mod model_envelope;
 mod native_model;
 mod native_run_execution_authority;
 mod observations;

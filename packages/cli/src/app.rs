@@ -51,6 +51,7 @@ mod inline_images;
 mod input_events;
 mod markdown_table;
 mod media;
+mod model_discovery;
 mod model_picker;
 mod mouse;
 mod output_preview;
@@ -323,6 +324,10 @@ struct ModelCredentialPrompt {
 
 enum ModelMutation {
     Selection,
+    Additions {
+        provider_id: String,
+        models: Vec<String>,
+    },
     Credential {
         provider_id: String,
         provider_name: String,
@@ -333,6 +338,9 @@ enum ModelMutation {
 }
 
 enum PendingModelRequest {
+    Fetching {
+        response: RuntimeResponse,
+    },
     LoadingConfig {
         response: RuntimeResponse,
         command: ModelCommand,
@@ -2708,6 +2716,15 @@ fn activate_selected_model(app: &mut App) -> Result<(), String> {
 
 fn handle_model_panel_key(key: KeyEvent, app: &mut App) -> bool {
     if app.pending_model_request.is_some() {
+        if matches!(
+            app.pending_model_request,
+            Some(PendingModelRequest::Fetching { .. })
+        ) && (key.code == KeyCode::Esc
+            || (key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL)))
+        {
+            app.pending_model_request = None;
+            app.session.message = None;
+        }
         return false;
     }
     match key.code {
@@ -3080,6 +3097,18 @@ fn drain_model_request(app: &mut App) -> bool {
         return false;
     };
     match pending {
+        PendingModelRequest::Fetching { response } => match response.try_recv() {
+            Ok(Some(result)) => {
+                if let Err(error) = model_discovery::open(app, result) {
+                    show_message(app, error);
+                }
+            }
+            Ok(None) => {
+                app.pending_model_request = Some(PendingModelRequest::Fetching { response });
+                return false;
+            }
+            Err(error) => show_message(app, model_discovery::error_message(error.code())),
+        },
         PendingModelRequest::LoadingConfig { response, command } => match response.try_recv() {
             Ok(Some(config)) => {
                 let open_picker = !matches!(command, ModelCommand::SettingsList)
@@ -3183,6 +3212,7 @@ fn drain_model_request(app: &mut App) -> bool {
         },
         PendingModelRequest::Setting { response, mutation } => match response.try_recv() {
             Ok(Some(_)) => {
+                app.runtime_config_refresh_pending = false;
                 let result = app
                     .runtime
                     .as_mut()
@@ -3217,6 +3247,16 @@ fn drain_model_request(app: &mut App) -> bool {
                     }
                     apply_model_display(app, &config);
                     match mutation {
+                        ModelMutation::Additions {
+                            provider_id,
+                            models,
+                        } => {
+                            if let Err(error) =
+                                model_discovery::confirm(app, &config, &provider_id, &models)
+                            {
+                                show_message(app, error);
+                            }
+                        }
                         ModelMutation::Selection => {
                             app.model_panel = None;
                             let current =

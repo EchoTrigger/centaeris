@@ -3,7 +3,7 @@ import { ApiError, apiJson, jsonOptions } from "../api";
 import { useTranslation } from "../i18n";
 import { WorkspaceDialog } from "./WorkspaceDialog";
 
-function validGroups(groups) {
+export function validGroups(groups) {
   return Array.isArray(groups) && groups.every(group => group && Object.keys(group).length === 2
     && typeof group.id === "string" && group.id && typeof group.name === "string")
     && new Set(groups.map(group => group.id)).size === groups.length;
@@ -46,7 +46,7 @@ function savedAccess(result, target, draft) {
     && saved.revision === draft.revision + 1 && sameAccess(draft, saved);
 }
 
-function ModelAudience({ label, groups, value, onChange, disabled }) {
+export function ModelAudience({ label, groups, value, onChange, disabled }) {
   const { t } = useTranslation();
   const selected = new Set(value.groupIds);
   const allMembers = t("workspaceGroupsRoute.allMembers");
