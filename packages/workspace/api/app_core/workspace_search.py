@@ -101,8 +101,6 @@ def search_workspace(user, workspace_id, *, query, limit=20, cursor=None):
         _folded=Lower("summary")).filter(_folded__contains=query.lower()).annotate(
         _start=Greatest(StrIndex("_folded", Value(query.lower())) - Value(70), Value(1)),
     ).annotate(_snippet=Substr("summary", F("_start"), max(SNIPPET_LENGTH, len(query) + 140)))
-    if not feature_allowed(workspace_membership_for(user, workspace_id), "issues"):
-        deliveries = deliveries.none()
     for row in _after(deliveries, "deliverable:", after).order_by("pk").values(
         "id", "issue_id", "issue__title", "revision", "_snippet")[:limit + 1]:
         matches.append({"id": "deliverable:" + str(row["id"]), "kind": "deliverable", "title": row["issue__title"],

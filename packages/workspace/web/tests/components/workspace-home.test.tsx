@@ -216,7 +216,7 @@ test("workspace search reports a failed source and can retry the same query", as
   expect((input as HTMLInputElement).value).toBe("field");
 });
 
-test("workspace settings replace the work navigation and return to the same draft", async () => {
+test("workspace settings replace the catalog navigation and return to the same draft", async () => {
   const user = userEvent.setup();
   const workspace = { id: "research", name: "Research", role: "owner", avatarUrl: null, featureItems: null, navigationItems: ["myIssues", "agent", "library", "extensions"] };
   const anotherWorkspace = { ...workspace, id: "design", name: "Design" };
@@ -242,7 +242,6 @@ test("workspace settings replace the work navigation and return to the same draf
       Component: WorkspaceHomeRoute,
       children: [
         { path: "app", element: <></> },
-        { path: "work/*", element: <h1>Work prototype</h1> },
         { path: "library", element: <h1>Library contents</h1> },
         { path: "extensions", element: <h1>Extension catalog</h1> },
         { path: "settings/preferences", Component: SettingsRoute },
@@ -255,8 +254,8 @@ test("workspace settings replace the work navigation and return to the same draf
   render(<RouterProvider router={router} />);
 
   await user.type(await screen.findByRole("textbox", { name: "Session draft" }), "Keep this draft");
-  await user.click(screen.getByRole("link", { name: "work.myIssues" }));
-  expect(await screen.findByRole("heading", { name: "Work prototype" })).toBeTruthy();
+  await user.click(screen.getByRole("link", { name: "libraryObjectRoute.library" }));
+  expect(await screen.findByRole("heading", { name: "Library contents" })).toBeTruthy();
   await router.navigate(-1);
   expect((await screen.findByRole("textbox", { name: "Session draft" }) as HTMLTextAreaElement).value).toBe("Keep this draft");
   await user.click(screen.getByRole("button", { name: "shellSidebar.newConversation" }));
@@ -345,16 +344,16 @@ test("workspace settings replace the work navigation and return to the same draf
 
 test("a conversation keeps its draft while floating above work, minimizing and expanding", async () => {
   const user = userEvent.setup();
-  const workspace = { id: "dock", name: "Dock", featureItems: null, navigationItems: ["agent", "myIssues"] };
-  const router = createMemoryRouter([{ id: "authenticated", loader: () => ({ user: { id: "dock-user" } }), HydrateFallback: () => null, children: [{ id: "workspace", path: "/w/dock", loader: () => ({ workspace, selectedSession: null }), Component: WorkspaceHomeRoute, children: [{ path: "app", element: <></> }, { path: "work", element: <h1>工作列表</h1> }] }] }], { initialEntries: ["/w/dock/app"] });
+  const workspace = { id: "dock", name: "Dock", featureItems: null, navigationItems: ["agent", "library"] };
+  const router = createMemoryRouter([{ id: "authenticated", loader: () => ({ user: { id: "dock-user" } }), HydrateFallback: () => null, children: [{ id: "workspace", path: "/w/dock", loader: () => ({ workspace, selectedSession: null }), Component: WorkspaceHomeRoute, children: [{ path: "app", element: <></> }, { path: "library", element: <h1>资料空间</h1> }] }] }], { initialEntries: ["/w/dock/app"] });
   render(<RouterProvider router={router} />);
   await user.type(await screen.findByRole("textbox", { name: "Session draft" }), "保留这段草稿");
-  await user.click(screen.getByRole("link", { name: "work.myIssues" }));
-  await screen.findByRole("heading", { name: "工作列表" });
+  await user.click(screen.getByRole("link", { name: "libraryObjectRoute.library" }));
+  await screen.findByRole("heading", { name: "资料空间" });
   await user.click(screen.getByRole("button", { name: "打开浮窗" }));
   expect(screen.getByText("浮窗已打开")).toBeTruthy();
   expect((screen.getByRole("textbox", { name: "Session draft" }) as HTMLTextAreaElement).value).toBe("保留这段草稿");
-  expect(router.state.location.pathname).toBe("/w/dock/work");
+  expect(router.state.location.pathname).toBe("/w/dock/library");
   await user.click(screen.getByRole("button", { name: "最小化会话" }));
   expect(screen.queryByRole("textbox", { name: "Session draft" })).toBeNull();
   await user.click(screen.getByRole("button", { name: "打开浮窗" }));
@@ -362,14 +361,14 @@ test("a conversation keeps its draft while floating above work, minimizing and e
   await waitFor(() => expect(router.state.location.pathname).toBe("/w/dock/app"));
   expect((await screen.findByRole("textbox", { name: "Session draft" }) as HTMLTextAreaElement).value).toBe("保留这段草稿");
   await user.click(screen.getByRole("button", { name: "收起到工具栏" }));
-  await screen.findByRole("heading", { name: "工作列表" });
+  await screen.findByRole("heading", { name: "资料空间" });
   expect(screen.getByText("浮窗已打开")).toBeTruthy();
   expect((screen.getByRole("textbox", { name: "Session draft" }) as HTMLTextAreaElement).value).toBe("保留这段草稿");
 });
 
 test("Agent returns to the floating conversation while explicit new conversation still opens a draft", async () => {
   const user = userEvent.setup();
-  const workspace = { id: "bound", name: "Bound", featureItems: null, navigationItems: ["agent", "library", "teamHome"] };
+  const workspace = { id: "bound", name: "Bound", featureItems: null, navigationItems: ["agent", "library", "extensions"] };
   const session = { id: "kept-session", title: "Retained conversation" };
   const router = createMemoryRouter([{
     id: "authenticated", loader: () => ({ user: { id: "bound-user" } }), HydrateFallback: () => null,
@@ -380,8 +379,7 @@ test("Agent returns to the floating conversation while explicit new conversation
       children: [
         { path: "app", element: <></> },
         { path: "sessions/:sessionId", element: <></> },
-        { path: "work", element: <h1>工作列表</h1> },
-        { path: "work/home", element: <h1>团队主页</h1> },
+        { path: "extensions", element: <h1>插件</h1> },
         { path: "library", element: <h1>资料空间</h1> },
       ],
     }],
@@ -389,9 +387,9 @@ test("Agent returns to the floating conversation while explicit new conversation
   render(<RouterProvider router={router} />);
   expect((await screen.findByLabelText("Conversation session")).textContent).toBe(session.id);
   await user.click(screen.getByRole("button", { name: "收起到工具栏" }));
-  await screen.findByRole("heading", { name: "工作列表" });
+  await screen.findByRole("heading", { name: "资料空间" });
 
-  for (const [destination, heading] of [["work.home", "团队主页"], ["libraryObjectRoute.library", "资料空间"]]) {
+  for (const [destination, heading] of [["extensions.title", "插件"], ["libraryObjectRoute.library", "资料空间"]]) {
     await user.click(screen.getByRole("link", { name: "shellSidebar.agent" }));
     await waitFor(() => {
       expect(router.state.location.pathname).toBe("/w/bound/sessions/kept-session");

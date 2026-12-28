@@ -263,12 +263,14 @@ test("a late response from another group never populates the visible controls", 
 
 test("the first save activates the all members policy even when its menu is unchanged", async () => {
   const { user, write, read } = await setup();
-  const items = ["agent", "library", "favorites"];
+  const items = ["agent", "library", "extensions"];
   read.mockResolvedValue({ items, revision: 0 });
   write.mockResolvedValue({ items, revision: 1 });
   await user.click(tab("Permissions"));
   const agent = await screen.findByRole<HTMLInputElement>("checkbox", { name: "Agent" });
   expect(agent.checked && agent.disabled).toBe(true);
+  expect(screen.getAllByRole("checkbox")).toHaveLength(3);
+  expect(screen.getByRole<HTMLInputElement>("checkbox", { name: "Plugins" }).checked).toBe(true);
   expect(button("Save").disabled).toBe(false);
   await user.click(button("Save"));
   expect(write).toHaveBeenCalledWith(base + "/groups/all/features", "PUT", { items, revision: 0 });

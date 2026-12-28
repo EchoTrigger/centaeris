@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { useSyncExternalStore } from "react";
 import { FrontendProvider } from "@centaeris/ui/provider";
@@ -33,7 +33,6 @@ vi.mock("../../src/chat/TranscriptBlockList", () => ({
     })}</section>;
   },
 }));
-vi.mock("../../src/work/WorkPrototypeRoute", () => ({ default: () => <h1>Work page</h1> }));
 const plugin = {
   name: "research", displayName: "Research tools", version: "1", packageDigest: "fixture", scope: "workspace", writable: true,
   enabled: true, errors: [], capabilities: ["skills"], hooks: [], mcpCredentialRefs: [], mcpServers: [{ id: "Search", transport: { type: "stdio" }, auth: { type: "none" }, tools: [] }],
@@ -90,36 +89,29 @@ async function hydrate(sessionId: string | null) {
     } } });
   });
 }
-test("favorites open the selected chat content from work and another chat", async () => {
-  window.history.replaceState(null, "", "/w/demo/work");
+test("legacy placeholder links cannot open work pages for owners or reappear when a chat is pinned", async () => {
+  fixture.workspace = { ...fixture.workspace, navigationItems: ["myIssues", "favorites", "teamHome", "library", "extensions"] };
+  window.history.replaceState(null, "", "/w/demo/work/tasks/issue");
   const router = createRouter();
   const user = userEvent.setup();
   render(<FrontendProvider><RouterProvider router={router} /></FrontendProvider>);
   await hydrate(null);
-  await user.click(await screen.findByRole("link", { name: "first favorite" }));
-  await hydrate("first");
-  expect(await screen.findByText("Content of first")).toBeTruthy();
-  expect(router.state.location.pathname).toBe("/w/demo/work");
-  await user.click(screen.getByRole("link", { name: "second favorite" }));
-  await hydrate("second");
-  expect(await screen.findByText("Content of second")).toBeTruthy();
+  expect(router.state.location.pathname).toBe("/w/demo/app");
+  const rail = within(screen.getByRole("navigation", { name: "Main view" }));
+  expect(rail.getAllByRole("link").map(link => link.textContent)).toEqual(["Agent", "Library", "Plugins"]);
+  for (const id of ["first", "second"]) {
+    await act(async () => { await router.navigate("/w/demo/sessions/" + id); });
+    await hydrate(id);
+    expect(await screen.findByText("Content of " + id)).toBeTruthy();
+    expect(rail.queryByRole("link", { name: id + " favorite" })).toBeNull();
+  }
   expect(screen.queryByText("Content of first")).toBeNull();
-  expect(router.state.location.pathname).toBe("/w/demo/work");
-  const first = screen.getByRole("link", { name: "first favorite" });
-  expect(first.getAttribute("href")).toBe("/w/demo/sessions/first");
-  let intercepted: boolean | undefined;
-  const inspect = (event: MouseEvent) => { intercepted = event.defaultPrevented; event.preventDefault(); };
-  document.addEventListener("click", inspect, { once: true });
-  fireEvent.click(first, { ctrlKey: true });
-  expect(intercepted).toBe(false);
-  expect(screen.getByText("Content of second")).toBeTruthy();
   await user.click(screen.getByRole("button", { name: "Unfavorite chat" }));
-  await waitFor(() => expect(screen.queryByRole("link", { name: "second favorite" })).toBeNull());
-  expect(fixture.writes).toEqual([{ isPinned: false }]);
+  await waitFor(() => expect(fixture.writes).toEqual([{ isPinned: false }]));
   router.dispose();
 });
 
-test("an unconfigured workspace keeps the default sidebar and favorites", async () => {
+test("an unconfigured workspace keeps the default sidebar even after pinned sessions arrive", async () => {
   fixture.bootstrapSessions = [];
   window.history.replaceState(null, "", "/");
   const router = createRouter();
@@ -131,7 +123,7 @@ test("an unconfigured workspace keeps the default sidebar and favorites", async 
   expect(railLinks()).toEqual(["Agent", "Library"]);
   expect(within(rail()).queryByRole("button", { name: "Favorites" })).toBeNull();
   await hydrate(null);
-  expect(railLinks()).toEqual(["Agent", "Library", "first favorite", "second favorite"]);
+  expect(railLinks()).toEqual(["Agent", "Library"]);
 
   router.dispose();
 });
@@ -158,12 +150,12 @@ test("an Agent-only member cannot enter disabled catalogs from a saved URL or se
 
 test("members can open Plugins inside Settings without showing Plugins in the main sidebar", async () => {
   fixture.workspace = { ...fixture.workspace, role: "member", navigationItems: ["agent"] };
-  window.history.replaceState(null, "", "/w/demo/work?filter=open");
+  window.history.replaceState(null, "", "/w/demo/app?filter=open");
   const router = createRouter();
   const user = userEvent.setup();
   render(<FrontendProvider><RouterProvider router={router} /></FrontendProvider>);
   const mainNav = () => screen.getByRole("navigation", { name: "Main view" });
-  await screen.findByRole("heading", { name: "Work page" });
+  await screen.findByRole("navigation", { name: "Main view" });
   expect(within(mainNav()).queryByRole("link", { name: "Plugins" })).toBeNull();
   const menu = screen.getByRole("button", { name: "Demo workspace menu" });
   menu.focus();
@@ -200,8 +192,8 @@ test("members can open Plugins inside Settings without showing Plugins in the ma
   await open(/Research tools/, "?plugin=research");
   await open("Back to plugins", "");
   await user.click(screen.getByRole("link", { name: "Back to app" }));
-  await screen.findByRole("heading", { name: "Work page" });
-  expect(router.state.location.pathname + router.state.location.search).toBe("/w/demo/work?filter=open");
+  await screen.findByRole("navigation", { name: "Main view" });
+  expect(router.state.location.pathname + router.state.location.search).toBe("/w/demo/app?filter=open");
   expect(within(mainNav()).queryByRole("link", { name: "Plugins" })).toBeNull();
   await act(async () => { await router.navigate("/w/demo/settings/navigation"); });
   expect(router.state.location.pathname).toBe("/w/demo/app");
@@ -229,7 +221,7 @@ test("the enabled main sidebar opens the independent Plugins catalog", async () 
 test("workspace bootstrap distinguishes defaults from an explicitly empty list", () => {
   expect(requireWorkspaces([fixture.workspace])[0].navigationItems).toBeNull();
   expect(requireWorkspaces([{ ...fixture.workspace, navigationItems: [] }])[0].navigationItems).toEqual([]);
-  for (const featureItems of [undefined, [], ["library"], ["agent", "unknown"], ["agent", "agent"], "agent"]) {
+  for (const featureItems of [undefined, [], ["library"], ["agent", "unknown"], ["agent", "favorites"], ["agent", "agent"], "agent"]) {
     expect(() => requireWorkspaces([{ ...fixture.workspace, featureItems }])).toThrow("workspaces_invalid");
   }
   for (const navigationItems of [undefined, ["unknown"], ["agent", "agent"], "agent"]) {

@@ -40,7 +40,7 @@ beforeEach(async () => {
 });
 afterEach(() => { cleanup(); vi.clearAllMocks(); });
 function mount(route = "/w/one/work/mine") {
-  function Route() { const { id } = useParams(); return <Issues canBrowseLibrary key={id || "list"} workspaceId="one" userId="user" mine issueId={id} />; }
+  function Route() { const { id } = useParams(); return <Issues key={id || "list"} workspaceId="one" userId="user" mine issueId={id} />; }
   const router = createMemoryRouter([{ path: "/w/one/work/mine/:id?", element: <Route /> }], { initialEntries: [route] });
   render(<RouterProvider router={router} />);
   return router;

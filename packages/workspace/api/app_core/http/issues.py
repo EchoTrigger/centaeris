@@ -8,7 +8,6 @@ from django.utils import timezone
 from ninja import Router, Status
 from pydantic import Field, field_validator
 
-from app_core.feature_access import feature_allowed
 from app_core.models import Issue, IssueEvent, IssueDeliverable, WorkspaceMembership
 from app_core.issue_access import visible_issues
 from app_core.issue_templates import prepare_template, validate_definition, validate_properties
@@ -151,7 +150,7 @@ def _assignee_valid(workspace_id, assignee_id):
 @router.get("/workspaces/{workspace_id}/issues", auth=session_auth,
     response={200: IssuesEnvelope} | COMMON_ERROR_RESPONSES)
 def list_issues(request, workspace_id: str):
-    if not feature_allowed(workspace_membership_for(request.user, workspace_id), "issues"):
+    if workspace_membership_for(request.user, workspace_id) is None:
         return Status(404, {"error": "workspace_not_found"})
     page = _pagination(request, ("mine", "archived"))
     if page is None or any(request.GET.get(key, "false") not in {"true", "false"} for key in ("mine", "archived")):
@@ -167,7 +166,7 @@ def list_issues(request, workspace_id: str):
     response={201: IssueEnvelope} | COMMON_ERROR_RESPONSES)
 def create_issue(request, workspace_id: str, payload: IssueFields):
     with transaction.atomic():
-        if not feature_allowed(locked_workspace_membership_for(request.user, workspace_id), "issues"):
+        if locked_workspace_membership_for(request.user, workspace_id) is None:
             return Status(404, {"error": "workspace_not_found"})
         if not _assignee_valid(workspace_id, payload.assignee_id):
             return Status(400, {"error": "issue_assignee_invalid"})
@@ -188,7 +187,7 @@ def create_issue(request, workspace_id: str, payload: IssueFields):
 @router.get("/workspaces/{workspace_id}/issues/assignees", auth=session_auth,
     response={200: AssigneesEnvelope} | COMMON_ERROR_RESPONSES)
 def list_assignees(request, workspace_id: str):
-    if not feature_allowed(workspace_membership_for(request.user, workspace_id), "issues"):
+    if workspace_membership_for(request.user, workspace_id) is None:
         return Status(404, {"error": "workspace_not_found"})
     return {"assignees": [_actor(member.user) for member in WorkspaceMembership.objects.filter(
         workspace_id=workspace_id).select_related("user").order_by("user_id")]}
@@ -197,7 +196,7 @@ def list_assignees(request, workspace_id: str):
 @router.get("/workspaces/{workspace_id}/issues/{issue_id}", auth=session_auth,
     response={200: IssueEnvelope} | COMMON_ERROR_RESPONSES)
 def get_issue(request, workspace_id: str, issue_id: str):
-    if not feature_allowed(workspace_membership_for(request.user, workspace_id), "issues"):
+    if workspace_membership_for(request.user, workspace_id) is None:
         return Status(404, {"error": "workspace_not_found"})
     issue = visible_issues(request.user, workspace_id).filter(id=issue_id).first()
     return {"issue": _serialize(issue)} if issue else Status(404, {"error": "issue_not_found"})
@@ -207,7 +206,7 @@ def get_issue(request, workspace_id: str, issue_id: str):
     response={200: IssueEnvelope} | COMMON_ERROR_RESPONSES)
 def update_issue(request, workspace_id: str, issue_id: str, payload: IssuePatch):
     with transaction.atomic():
-        if not feature_allowed(locked_workspace_membership_for(request.user, workspace_id), "issues"):
+        if locked_workspace_membership_for(request.user, workspace_id) is None:
             return Status(404, {"error": "workspace_not_found"})
         issue = visible_issues(request.user, workspace_id, Issue.objects.select_for_update()).filter(id=issue_id).first()
         if issue is None:
@@ -250,7 +249,7 @@ def update_issue(request, workspace_id: str, issue_id: str, payload: IssuePatch)
 @router.get("/workspaces/{workspace_id}/issues/{issue_id}/events", auth=session_auth,
     response={200: EventsEnvelope} | COMMON_ERROR_RESPONSES)
 def list_events(request, workspace_id: str, issue_id: str):
-    if not feature_allowed(workspace_membership_for(request.user, workspace_id), "issues"):
+    if workspace_membership_for(request.user, workspace_id) is None:
         return Status(404, {"error": "workspace_not_found"})
     issue = visible_issues(request.user, workspace_id).filter(id=issue_id).first()
     if issue is None:

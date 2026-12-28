@@ -2,7 +2,6 @@ from django.db import transaction
 from ninja import Router, Status
 from pydantic import Field
 
-from app_core.feature_access import feature_allowed
 from app_core.hosted_operations import HostedOperationError
 from app_core.issue_templates import validate_definition
 from app_core.models import WorkspaceIssueTemplate
@@ -34,7 +33,7 @@ class TemplateRequest(StrictSchema):
 @router.get("/workspaces/{workspace_id}/issue-templates", auth=session_auth,
             response={200: TemplatesEnvelope} | COMMON_ERROR_RESPONSES)
 def list_templates(request, workspace_id: str):
-    if not feature_allowed(workspace_membership_for(request.user, workspace_id), "issues"):
+    if workspace_membership_for(request.user, workspace_id) is None:
         return Status(404, {"error": "workspace_not_found"})
     return {"templates": [{"key": t.key, "name": t.name, "revision": t.revision, "definition": t.definition}
                           for t in WorkspaceIssueTemplate.objects.filter(workspace_id=workspace_id, enabled=True).order_by("name", "key")]}

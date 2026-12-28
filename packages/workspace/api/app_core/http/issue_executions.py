@@ -4,7 +4,6 @@ from django.db.models import OuterRef, Subquery
 from ninja import Router, Status
 from pydantic import Field, field_validator
 
-from app_core.feature_access import feature_allowed
 from app_core.hosted_operations import (
     OPERATION_ID_PATTERN, HostedOperationError, lock_operation_identity,
     replay_operation, request_digest, serialize_operation,
@@ -68,11 +67,8 @@ class IssueSessionOriginEnvelope(StrictSchema):
 def session_issue_origin(request, workspace_id: str, session_id: str):
     if request.GET:
         return Status(400, {"error": "request_invalid"})
-    membership = workspace_membership_for(request.user, workspace_id)
-    if membership is None:
+    if workspace_membership_for(request.user, workspace_id) is None:
         return Status(404, {"error": "workspace_not_found"})
-    if not feature_allowed(membership, "issues"):
-        return {"origin": None}
     session = Session.objects.filter(id=session_id, workspace_id=workspace_id, owner=request.user,
         status="active", purpose="interactive", archivedAt__isnull=True,
         purgeRequestedAt__isnull=True, purgedAt__isnull=True).first()
@@ -87,7 +83,7 @@ def session_issue_origin(request, workspace_id: str, session_id: str):
 def _execution_context(request, workspace_id, issue_id, payload, digest):
     # Same lock order as normal submission: authority, operation identity, resources.
     membership = shared_submission_membership_for(request.user, workspace_id)
-    if not feature_allowed(membership, "issues"):
+    if membership is None:
         raise HostedOperationError(404, "workspace_not_found")
     lock_operation_identity(request.user, workspace_id, "submitMessage", payload.operation_id)
     issue = visible_issues(request.user, workspace_id, Issue.objects.select_for_update()).filter(id=issue_id).first()
@@ -157,7 +153,7 @@ def create_issue_execution(request, workspace_id: str, issue_id: str, payload: I
 @router.get("/workspaces/{workspace_id}/issues/{issue_id}/executions", auth=session_auth,
     response={200: IssueExecutionsEnvelope} | COMMON_ERROR_RESPONSES)
 def list_issue_executions(request, workspace_id: str, issue_id: str):
-    if not feature_allowed(workspace_membership_for(request.user, workspace_id), "issues"):
+    if workspace_membership_for(request.user, workspace_id) is None:
         return Status(404, {"error": "workspace_not_found"})
     if not visible_issues(request.user, workspace_id).filter(id=issue_id).exists():
         return Status(404, {"error": "issue_not_found"})

@@ -1,11 +1,11 @@
 import { useWorkspaceDocumentIdentity } from "./shell/useWorkspaceDocumentIdentity";
 import { clearWorkspaceIdentityCache } from "./shell/workspaceIdentityCache";
 import { WorkspaceSearchHistory } from "./shell/workspaceSearchState";
-import { catalogAllowed, workspaceAgentPath } from "./shell/workspaceNavigationItems";
+import { canUseFeature, workspaceAgentPath } from "./shell/workspaceNavigationItems";
 
 import { useTranslation } from "./i18n";
 import { useEffect, useState } from "react";
-import { Navigate, Outlet, useParams, createBrowserRouter, redirect, redirectDocument, useLoaderData, useLocation, useRevalidator, useRouteLoaderData } from "react-router";
+import { Navigate, Outlet, createBrowserRouter, redirect, redirectDocument, useLoaderData, useLocation, useRevalidator, useRouteLoaderData } from "react-router";
 import { ApiError, apiJson, hasAuthenticationRequiredHandler, isAuthenticationRequired, requireWorkspaces, type WorkspaceSummary } from "./api";
 import { SessionExpiredDialog } from "./components/SessionExpiredDialog";
 import { requireLoginUser } from "./loginSessions";
@@ -22,7 +22,6 @@ import SettingsRoute from "./routes/SettingsRoute";
 import WorkspaceChooserRoute from "./routes/WorkspaceChooserRoute";
 import WorkspaceHomeRoute from "./routes/WorkspaceHomeRoute";
 import TrashSessionRoute from "./routes/TrashSessionRoute";
-import WorkPrototypeRoute from "./work/WorkPrototypeRoute";
 
 export type AuthenticatedUser = ReturnType<typeof requireLoginUser>;
 
@@ -72,13 +71,11 @@ function WorkspaceEntry() {
   return <WorkspaceChooserRoute />;
 }
 
-function CatalogAccess({ area }: { area: "work" | "library" | "extensions" }) {
+function CatalogAccess({ area }: { area: "library" | "extensions" }) {
   const { workspace } = useRouteLoaderData("workspace") as WorkspaceLoaderData;
-  const params = useParams();
-  if (!catalogAllowed(workspace, area + "/" + (params["*"] ?? ""))) {
+  if (!canUseFeature(workspace, area)) {
     return <Navigate replace to={workspaceAgentPath(workspace.id)} />;
   }
-  if (area === "work") return <WorkPrototypeRoute />;
   if (area === "library") return <LibraryRoute embedded />;
   return <ExtensionsRoute />;
 }
@@ -245,7 +242,7 @@ export function createRouter() {
                   Component: WorkspaceHomeRoute,
                   children: [
                     { path: "app", element: <></> },
-                    { path: "work/*", element: <CatalogAccess area="work" /> },
+                    { path: "work/*", loader: ({ params }) => redirect(workspaceAgentPath(params.workspaceId || "")) },
                     { path: "sessions/:sessionId", element: <></> },
                     { path: "library", loader: ({ request, params }) => new URL(request.url).searchParams.get("view") === "skills"
                       ? redirect(`/w/${encodeURIComponent(params.workspaceId || "")}/extensions?view=skills`) : null, element: <CatalogAccess area="library" />, children: [

@@ -1,4 +1,4 @@
-import { FileCheck2, FileText, MessageSquare, X } from "lucide-react";
+import { FileText, MessageSquare, X } from "lucide-react";
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useLocation, useNavigate } from "react-router";
 import { useSearchHistory } from "./workspaceSearchState";
@@ -159,8 +159,6 @@ export function WorkspaceSearch({ workspaceId, allowLibrary = true, onClose, inp
   const groups = [
     { type: "library", label: t("searchOverlay.notesAndMaterials"), icon: FileText,
       results: (resources?.matches || []).filter(item => item.kind === "material") },
-    { type: "library", label: t("searchOverlay.deliverables"), icon: FileCheck2,
-      results: (resources?.matches || []).filter(item => item.kind === "deliverable") },
     { type: "conversations", label: t("searchOverlay.conversations"), icon: MessageSquare,
       results: (conversations?.matches || []).map(session => ({ title: session.title || t("searchOverlay.untitledConversation"),
         snippet: session.match.snippet, kind: session.match.kind, href: sessionChatPath(workspaceId, session.sessionId)

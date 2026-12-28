@@ -4,7 +4,6 @@ from uuid import UUID
 
 from ninja import Router, Status
 
-from app_core.feature_access import feature_allowed
 from app_core.answer_citations import plain_answer
 from app_core.issue_access import visible_issues
 from app_core.models import AgentRun, Artifact, Issue, IssueExecution, SessionEvent
@@ -50,7 +49,7 @@ class ExecutionRunsEnvelope(StrictSchema):
 @router.get("/workspaces/{workspace_id}/issues/{issue_id}/executions/{execution_id}",
     auth=session_auth, response={200: ExecutionRunsEnvelope} | COMMON_ERROR_RESPONSES)
 def read_issue_execution(request, workspace_id: str, issue_id: str, execution_id: UUID):
-    if not feature_allowed(workspace_membership_for(request.user, workspace_id), "issues"):
+    if workspace_membership_for(request.user, workspace_id) is None:
         return Status(404, {"error": "workspace_not_found"})
     if not visible_issues(request.user, workspace_id).filter(id=issue_id).exists():
         return Status(404, {"error": "issue_not_found"})

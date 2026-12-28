@@ -170,7 +170,7 @@ test("leaving during pagination cancels the request and Back restores usable res
 });
 
 
-test("authorized material and submitted-result body hits use the server's original-content links", async () => {
+test("authorized materials keep original links and unfinished work results stay hidden", async () => {
   const user = userEvent.setup();
   request.mockImplementation(async (path: string) => path.includes("sessions/search") ? { matches: [], nextCursor: null } : {
     matches: [
@@ -182,7 +182,7 @@ test("authorized material and submitted-result body hits use the server's origin
   await user.type(screen.getByRole("combobox"), "权限");
   const material = await screen.findByRole("option", { name: /Rules.pdf/ });
   expect(material.textContent).toContain("searchOverlay.match.material");
-  expect(screen.getByRole("option", { name: /Submitted report/ }).textContent).toContain("searchOverlay.match.deliverable");
+  expect(screen.queryByRole("option", { name: /Submitted report/ })).toBeNull();
   await user.click(material);
   await screen.findByText("Material page");
   expect(router.state.location.pathname).toBe("/w/research/library");

@@ -1596,7 +1596,7 @@ Workspace owners and administrators read and replace the selection at
 revision returns 409. Reload the group before saving again.
 
 The all-members group starts at revision zero with the existing sidebar
-selection plus `agent`. Upgrading keeps existing access until an administrator
+selection of supported features plus `agent`. Upgrading keeps existing access until an administrator
 saves a selection. The group editor replaces the workspace navigation editor.
 Each explicit selection contains distinct navigation IDs including `agent`.
 A custom group can send `items: null` to inherit. Explicit groups replace the
@@ -1604,8 +1604,8 @@ baseline. Members of several explicit groups get their intersection.
 
 Workspace summaries expose `navigationItems` for display and `featureItems`
 for access. Null feature items leave existing resource permissions in force.
-Owners and administrators retain management access. The two issue entries
-share one issue capability. Favorites only controls the sidebar list.
+Owners and administrators retain management access. The available IDs are
+`agent`, `library` and `extensions`. Older placeholder entries are ignored.
 
 Library browsing and chat retrieval have separate entry points. The account
 library remains available if another active workspace permits it. Search

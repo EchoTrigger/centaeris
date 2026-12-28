@@ -15,7 +15,7 @@ import { IssueDeliverables } from "./IssueDeliverables";
 import "./issues.css";
 
 const pageSize = 50;
-export function Issues({ workspaceId, userId, mine, issueId, canBrowseLibrary }) {
+export function Issues({ workspaceId, userId, mine, issueId }) {
   const { t, i18n } = useTranslation();
   const navigate = useNavigate();
   const [templates, setTemplates] = useState([]);
@@ -113,7 +113,7 @@ export function Issues({ workspaceId, userId, mine, issueId, canBrowseLibrary })
         <div className="issueDetailBody">
           {issue.description ? <p className="issueDescription">{issue.description}</p> : null}
           {issue.templateKey ? <IssueTemplateValues definition={issue.templateSnapshot.definition} values={issue.properties} placement="content" /> : null}
-          <IssueMaterials canBrowseLibrary={canBrowseLibrary} workspaceId={workspaceId} issue={issue} onChanged={() => setRevision(value => value + 1)} />
+          <IssueMaterials workspaceId={workspaceId} issue={issue} onChanged={() => setRevision(value => value + 1)} />
           <IssueExecutions key={issue.id} workspaceId={workspaceId} userId={userId} issue={issue} onChanged={() => setRevision(value => value + 1)} />
           <IssueDeliverables workspaceId={workspaceId} userId={userId} issue={issue} onChanged={() => setRevision(value => value + 1)} />
         </div>

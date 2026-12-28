@@ -29,10 +29,7 @@ class WorkspaceNavigationSchemaTests(SimpleTestCase):
         variants = policy["properties"]["items"]["anyOf"]
         items = next(item for item in variants if item["type"] == "array")
         self.assertTrue(items["uniqueItems"])
-        self.assertCountEqual(items["items"]["enum"], [
-            "inbox", "myIssues", "reviews", "agent", "library", "extensions", "favorites",
-            "teamHome", "teamIssues", "teamProjects", "teamViews", "teamLoops",
-        ])
+        self.assertCountEqual(items["items"]["enum"], ["agent", "library", "extensions"])
         self.assertIn({"type": "null"}, variants)
         workspace = components["WorkspaceResponse"]
         for field in ("navigationItems", "featureItems"):
@@ -78,15 +75,17 @@ class WorkspaceNavigationTests(TestCase):
     def test_untouched_sidebar_is_not_an_access_policy(self):
         self.client.force_login(self.owner)
         self.assertEqual(self.client.get(self.path(self.everyone)).json(), {
-            "items": ["agent", "library", "favorites"], "revision": 0,
+            "items": ["agent", "library"], "revision": 0,
         })
         self.assertEqual(self.client.get(self.path(self.a)).json(), {"items": None, "revision": 0})
         browser = Client()
         browser.force_login(self.member)
-        for menu in (None, [], ["library"]):
+        for menu, expected in (
+            (None, None), ([], ["agent"]), (["inbox", "teamIssues", "favorites", "library"], ["agent", "library"]),
+        ):
             Workspace.objects.filter(pk=self.workspace.pk).update(navigation_items=menu)
             summary = self.summary(browser)
-            self.assertEqual(summary["navigationItems"], menu)
+            self.assertEqual(summary["navigationItems"], expected)
             self.assertIsNone(summary["featureItems"])
             self.assertTrue(feature_allowed(self.membership, "extensions"))
         self.assertEqual(self.client.get(self.path(self.everyone)).json(),
@@ -100,24 +99,24 @@ class WorkspaceNavigationTests(TestCase):
         browser.force_login(self.member)
         self.a.members.add(self.membership)
         self.b.members.add(self.membership)
-        self.assertEqual(self.save(self.everyone, ["agent", "inbox"]).status_code, 200)
-        self.assertEqual(self.summary(browser)["featureItems"], ["agent", "inbox"])
-        self.assertEqual(self.save(self.a, ["agent", "library", "myIssues"]).status_code, 200)
-        self.assertFalse(feature_allowed(self.membership, "inbox"))
+        defaults = ["agent", "library", "extensions"]
+        self.assertEqual(self.save(self.everyone, defaults).status_code, 200)
+        self.assertEqual(self.summary(browser)["featureItems"], defaults)
+        self.assertEqual(self.save(self.a, ["agent", "library"]).status_code, 200)
+        self.assertFalse(feature_allowed(self.membership, "extensions"))
         self.assertTrue(feature_allowed(self.membership, "library"))
-        self.assertTrue(feature_allowed(self.membership, "issues"))
-        self.assertEqual(self.save(self.b, ["agent", "teamIssues"]).status_code, 200)
+        self.assertEqual(self.save(self.b, ["agent", "extensions"]).status_code, 200)
         summary = self.summary(browser)
         self.assertEqual(summary["navigationItems"], ["agent"])
         self.assertEqual(summary["featureItems"], ["agent"])
-        self.assertFalse(feature_allowed(self.membership, "issues"))
+        self.assertFalse(feature_allowed(self.membership, "extensions"))
         self.assertFalse(feature_allowed(self.membership, "library"))
         self.a.members.remove(self.membership)
-        self.assertTrue(feature_allowed(self.membership, "issues"))
-        self.assertEqual(self.summary(browser)["featureItems"], ["agent", "teamIssues"])
+        self.assertTrue(feature_allowed(self.membership, "extensions"))
+        self.assertEqual(self.summary(browser)["featureItems"], ["agent", "extensions"])
         self.assertEqual(self.save(self.b, None, 1).json(), {"revision": 2, "items": None})
-        self.assertEqual(self.summary(browser)["featureItems"], ["agent", "inbox"])
-        self.assertTrue(feature_allowed(self.membership, "inbox"))
+        self.assertEqual(self.summary(browser)["featureItems"], defaults)
+        self.assertTrue(feature_allowed(self.membership, "library"))
         stale = self.save(self.b, ["agent"])
         self.assertEqual(stale.status_code, 409)
         self.assertEqual(stale.json(), {"error": "feature_policy_changed"})
@@ -149,7 +148,7 @@ class WorkspaceNavigationTests(TestCase):
     def test_invalid_payloads_leave_the_previous_selection_intact(self):
         self.client.force_login(self.owner)
         self.assertEqual(self.save(self.everyone, ["agent"]).status_code, 200)
-        for invalid in (None, [], [None], [True], "agent", ["library"], ["agent", "settings"], ["agent", "agent"]):
+        for invalid in (None, [], [None], [True], "agent", ["library"], ["agent", "inbox"], ["agent", "settings"], ["agent", "agent"]):
             with self.subTest(items=invalid):
                 self.assertEqual(self.save(self.everyone, invalid, 1).status_code, 400)
         for payload in ({}, {"items": ["agent"]}, {"navigationItems": ["agent"], "revision": 1},

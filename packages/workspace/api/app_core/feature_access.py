@@ -8,17 +8,16 @@ from .models import WorkspaceFeaturePolicy, WorkspaceMembership
 from .workspace_access import WORKSPACE_ADMIN_ROLES
 
 
-WorkspaceNavigationItem = Literal[
-    "inbox", "myIssues", "reviews", "agent", "library", "extensions", "favorites",
-    "teamHome", "teamIssues", "teamProjects", "teamViews", "teamLoops",
-]
+WorkspaceNavigationItem = Literal["agent", "library", "extensions"]
 ITEMS = get_args(WorkspaceNavigationItem)
-DEFAULT_NAVIGATION = ("agent", "library", "favorites")
+DEFAULT_NAVIGATION = ("agent", "library")
 
 
 def initial_items(workspace):
     menu = workspace.navigation_items
-    return list(DEFAULT_NAVIGATION) if menu is None else list(dict.fromkeys(["agent", *menu]))
+    if menu is None:
+        return list(DEFAULT_NAVIGATION)
+    return [key for key in ITEMS if key == "agent" or key in menu]
 
 
 def _effective_items(membership: WorkspaceMembership) -> list[str] | None:
@@ -49,21 +48,20 @@ def _effective_items(membership: WorkspaceMembership) -> list[str] | None:
 def workspace_features(membership: WorkspaceMembership):
     items = _effective_items(membership)
     # Menu visibility on its own never grants access or limits administrators.
+    navigation = items
+    if navigation is None and membership.workspace.navigation_items is not None:
+        navigation = initial_items(membership.workspace)
     return {
-        "navigationItems": membership.workspace.navigation_items if items is None else items,
+        "navigationItems": navigation,
         "featureItems": None if membership.role in WORKSPACE_ADMIN_ROLES else items,
     }
 
 
 def feature_allowed(membership: WorkspaceMembership | None, key: str) -> bool:
     """Call with a freshly authorized membership, including on writes."""
-    if membership is None or membership.suspended_at is not None or key not in (*ITEMS, "issues"):
+    if membership is None or membership.suspended_at is not None or key not in ITEMS:
         return False
     if membership.role in WORKSPACE_ADMIN_ROLES:
         return True
     items = _effective_items(membership)
-    if items is None:
-        return True
-    if key == "issues":
-        return "myIssues" in items or "teamIssues" in items
-    return key in items
+    return items is None or key in items

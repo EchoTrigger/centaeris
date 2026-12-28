@@ -4,12 +4,11 @@ import { FileText, Plus } from "lucide-react";
 import { apiJson, jsonOptions } from "../api";
 import { useTranslation } from "../i18n";
 
-export function IssueMaterials({ workspaceId, issue, canBrowseLibrary, onChanged }) {
+export function IssueMaterials({ workspaceId, issue, onChanged }) {
   const { t } = useTranslation();
   const endpoint = `/api/workspaces/${encodeURIComponent(workspaceId)}/issues/${encodeURIComponent(issue.id)}/materials`;
   const [data, setData] = useState(null);
-  const [chooserOpen, setChoosing] = useState(false);
-  const choosing = canBrowseLibrary && chooserOpen;
+  const [choosing, setChoosing] = useState(false);
   const [folderPath, setFolderPath] = useState([]);
   const folderId = folderPath.at(-1)?.id || "";
   const [sourceId, setSourceId] = useState("");
@@ -62,7 +61,7 @@ export function IssueMaterials({ workspaceId, issue, canBrowseLibrary, onChanged
     finally { setPending(false); if (changed) onChanged(); }
   }
   return <section className="issueMaterials" aria-busy={pending}>
-    <header><h2>{t("issues.materials")}</h2>{canBrowseLibrary && !issue.archivedAt ? <Button variant="ghost" disabled={!data || pending} onClick={() => setChoosing(value => !value)} aria-expanded={choosing}><Plus aria-hidden="true" />{t("issues.addMaterials")}</Button> : null}</header>
+    <header><h2>{t("issues.materials")}</h2>{!issue.archivedAt ? <Button variant="ghost" disabled={!data || pending} onClick={() => setChoosing(value => !value)} aria-expanded={choosing}><Plus aria-hidden="true" />{t("issues.addMaterials")}</Button> : null}</header>
     {error ? <div role="alert" className="issueExecutionError">{error}<Button variant="ghost" disabled={pending} onClick={() => { setError(""); setRevision(value => value + 1); onChanged(); }}>{t("issues.reload")}</Button></div> : null}
     {data ? data.materials.length ? <ul className="issueMaterialList">{data.materials.map(material => <li key={material.id}><FileText aria-hidden="true" /><span>{material.available ? material.displayName : t("issues.materialUnavailable")}</span>{!issue.archivedAt ? <Button variant="ghost" disabled={pending} aria-label={t("issues.removeMaterial", { name: material.available ? material.displayName : t("issues.materialUnavailable") })} onClick={() => void mutate(`${endpoint}/${encodeURIComponent(material.id)}`, "DELETE", {})}>{t("issues.remove")}</Button> : null}</li>)}</ul> : <p className="issueMaterialsEmpty">{t("issues.noMaterials")}</p> : null}
     {choosing && !issue.archivedAt ? <div className="issueMaterialChooser">

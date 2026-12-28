@@ -1,5 +1,5 @@
 import type { RuntimeConfig } from "./config";
-import { isWorkspaceNavigationItems, type WorkspaceNavigationItemId } from "./shell/workspaceNavigationItems.ts";
+import { isWorkspaceFeatureItems, isWorkspaceNavigationItems, type WorkspaceFeatureId, type WorkspaceNavigationItemId } from "./shell/workspaceNavigationItems.ts";
 
 export class ApiError extends Error {
   readonly status: number;
@@ -156,7 +156,7 @@ export type WorkspaceSummary = {
   status?: string;
   avatarUrl: string | null;
   navigationItems: WorkspaceNavigationItemId[] | null;
-  featureItems: WorkspaceNavigationItemId[] | null;
+  featureItems: WorkspaceFeatureId[] | null;
 };
 
 export function requireWorkspaces(value: unknown): WorkspaceSummary[] {
@@ -170,8 +170,7 @@ export function requireWorkspaces(value: unknown): WorkspaceSummary[] {
       || !workspace.avatarUrl.startsWith(`/api/workspaces/${encodeURIComponent(workspace.id)}/avatar/`)
       || !/^[a-f0-9]{64}$/.test(workspace.avatarUrl.slice(`/api/workspaces/${encodeURIComponent(workspace.id)}/avatar/`.length))))
     || !isWorkspaceNavigationItems(workspace.navigationItems)
-    || !isWorkspaceNavigationItems(workspace.featureItems)
-    || (workspace.featureItems !== null && !workspace.featureItems.includes("agent"))
+    || !isWorkspaceFeatureItems(workspace.featureItems)
     || typeof workspace.role !== "string"
     || !["owner", "admin", "member"].includes(workspace.role)
   ))) throw new Error("workspaces_invalid");
