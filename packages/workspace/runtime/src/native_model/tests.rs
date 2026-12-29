@@ -7,7 +7,8 @@
 //! The fixture seeds a Run at POST /__native_fixture/seed after Runtime schema
 //! initialization, rotates its credential at POST /__native_fixture/rotate, and
 //! reports provider and legacy gateway call counts at GET /__native_fixture/counts.
-//! The TLS provider returns fixture-ok and explicit 8/2/12 usage.
+//! The TLS provider returns fixture-ok with 8/2/12 usage, then response.failed
+//! with 2147483648/0/2147483648 usage.
 
 use super::*;
 use crate::api_model_client::{ApiModelClient, ApiModelClientConfig};
@@ -423,6 +424,26 @@ async fn completions_and_messages_report_actual_provider_usage() {
     }
 }
 
+#[tokio::test]
+async fn successful_usage_exceeds_postgres_integer_range_without_losing_output() {
+    let grant: Grant = serde_json::from_value(completions_grant()).unwrap();
+    let (registry, config) = grant.model_session("workspace-provider").unwrap();
+    let reply = FixtureReply(
+        "https://provider.invalid/v1/chat/completions",
+        r#"{"choices":[{"message":{"content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":2147483648,"completion_tokens":2,"total_tokens":2147483652}}"#,
+    );
+    let output = Arc::new(OnceLock::new());
+    let client = grant.api.client(Arc::new(registry), reply, output.clone());
+    let response = client
+        .generate(&fixture_request("root", "turn", config))
+        .await
+        .unwrap();
+    let log = AttemptOutcome::success(&response, output.get().copied()).expect("usage receipt");
+    assert_eq!(log.input, Some(2_147_483_648));
+    assert_eq!(log.output, Some(2));
+    assert_eq!(log.total, Some(2_147_483_652));
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Seed {
@@ -496,7 +517,8 @@ async fn hosted_responses_fixture() {
         })
         .with_native(Some(native))
     };
-    let client = make_client(authorize().await);
+    let native = authorize().await;
+    let client = make_client(native.clone());
     let session_id = &start.authorization.session_id;
     let request = fixture_request(
         session_id,
@@ -522,6 +544,11 @@ async fn hosted_responses_fixture() {
             .count(),
         1,
     );
+    let failed = native
+        .generate_stream(&request, &mut |_| {}, None, None)
+        .await
+        .expect_err("fixture sends a failed response with reported usage");
+    assert_eq!(failed.kind, ModelClientErrorKind::ProviderUnavailable);
     let unselected_context = serde_json::from_value(serde_json::json!({"sources": [{
         "sourceId": "src_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "name": "Unselected source name",
     }]}))
@@ -631,27 +658,35 @@ async fn hosted_responses_fixture() {
     assert_eq!(
         counts,
         Counts {
-            provider_requests: 1,
+            provider_requests: 2,
             legacy_requests: 0
         }
     );
-    let usage = store
+    let rows = store
         .with_client(|db| {
-            db.query_one(
-                r#"SELECT status,"promptTokens","completionTokens","totalTokens"
-                   FROM public.app_core_modelrunlog WHERE "agentRunId"=$1"#,
+            db.query(
+                r#"SELECT status,"promptTokens","completionTokens","totalTokens",
+                          "promptCacheHitTokens","promptCacheMissTokens"
+                   FROM public.app_core_modelrunlog WHERE "agentRunId"=$1
+                   ORDER BY status DESC"#,
                 &[&start.agent_run_id],
             )
-            .map(|row| {
-                (
-                    row.get::<_, String>(0),
-                    row.get::<_, i32>(1),
-                    row.get::<_, i32>(2),
-                    row.get::<_, i32>(3),
-                )
-            })
             .map_err(|error| error.to_string())
         })
         .expect("read durable fixture usage");
-    assert_eq!(usage, ("success".to_owned(), 8, 2, 12));
+    let large = Some(i64::from(i32::MAX) + 1);
+    let usage: Vec<_> = rows
+        .iter()
+        .map(|row| {
+            let counts: [Option<i64>; 5] = std::array::from_fn(|i| row.get(i + 1));
+            (row.get::<_, &str>(0), counts)
+        })
+        .collect();
+    assert_eq!(
+        usage,
+        [
+            ("success", [Some(8), Some(2), Some(12), Some(3), Some(5)]),
+            ("error", [large, Some(0), large, None, None]),
+        ]
+    );
 }
