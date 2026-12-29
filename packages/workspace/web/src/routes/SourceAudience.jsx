@@ -93,7 +93,7 @@ export function SourceAudience({ audience, busy, groupName, reload }) {
   if (!data && !audience.failed) return <p role="status">{t("agentChat.loading")}</p>;
   if (audience.failed || stale) return <div className="spaceSourceActions">
     <p role="alert" className="spaceSourceError">{t(stale ? "space.audienceChanged" : "space.grantLoadFailed")}</p>
-    <button type="button" className="workspacePageSecondaryButton" disabled={busy} onClick={reload}>{t("issues.reload")}</button>
+    <button type="button" className="workspacePageSecondaryButton" disabled={busy} onClick={reload}>{t("space.reload")}</button>
   </div>;
 
   function select(id, checked) {

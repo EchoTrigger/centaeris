@@ -46,7 +46,7 @@ document.documentElement.dataset.theme = fixtureParams.get('theme') ?? 'light';
 await i18n.changeLanguage(fixtureParams.get('language') ?? 'en');
 const workspace = {
   id: 'workspace', name: 'Navigation fixture', role: 'owner', avatarUrl: null,
-  featureItems: null, navigationItems: ['inbox', 'myIssues', 'reviews', 'agent', 'library', 'extensions', 'favorites', 'teamHome', 'teamIssues', 'teamProjects', 'teamViews'],
+  featureItems: null, navigationItems: ['agent', 'library', 'extensions'],
 };
 const rows = Array.from({ length: 48 }, (_, index) => ({ id: `session-${index}`, workspaceId: workspace.id,
   projectId: index < 4 ? 'project' : null, currentEnvironmentId: null, executionMode: null, title: index === 5 ? `Conversation 5 ${"long title ".repeat(20)}`.trim() : `Conversation ${index}`,
@@ -119,18 +119,6 @@ window.fetch = async (input, options) => {
       ? Response.json({ supplementId: body.supplementId, sessionId: chatSession, agentRunId: 'run', disposition: 'accepted', queuedCount: 1 }, { status: 202 })
       : Response.json({ operationId: body.operationId, command: 'submitMessage', status: 'accepted', sessionId: chatSession, agentRunId: 'next-run', turnId: 'next-turn' }, { status: 202 });
   }
-  if (url.pathname.endsWith('/issues/CW-12')) return Response.json({ issue: {
-    id: 'CW-12', workspaceId: workspace.id, title: 'Review notes', description: 'Review the existing conversation.',
-    status: 'inProgress', assigneeId: user.id, creatorId: user.id, version: 1, archivedAt: null,
-    createdAt: '2026-11-12T01:00:00Z', updatedAt: '2026-11-12T01:00:00Z',
-  } });
-  if (url.pathname.endsWith('/issues/assignees')) return Response.json({ assignees: [{ id: user.id, name: 'Alex' }] });
-  if (url.pathname.endsWith('/issues/CW-12/events')) return Response.json({ events: [], total: 0 });
-  if (url.pathname.endsWith('/issues/CW-12/materials')) return Response.json({ materials: [], version: 1 });
-  if (url.pathname.endsWith('/issues/CW-12/deliverables')) return Response.json({ deliverables: [] });
-  if (url.pathname.endsWith('/issues/CW-12/executions')) return Response.json({ executions: [
-    { id: 'execution', sessionId: 'session-6', title: 'Review notes', status: 'completed', createdAt: '2026-11-12T01:00:00Z' },
-  ], total: 1 });
   if (url.pathname.endsWith("/chat-preferences")) return Response.json(preferences(options));
   if (url.pathname === '/api/models') return Response.json({ models: chat ? [{
     id: 'preview-model', providerId: 'preview', modelName: 'preview', displayName: 'Preview model', thinkingModes: ['low', 'high'],
@@ -138,7 +126,6 @@ window.fetch = async (input, options) => {
   if (url.pathname.endsWith('/session-projects')) return Response.json({ projects: [{ id: 'project', name: 'Persistent group' }] });
   if (url.pathname === '/api/workspaces/workspace/sessions') return Response.json({ sessions: rows });
   if (url.pathname.endsWith('/assets')) return Response.json({ assets: chat ? chatAssets : [] });
-  if (url.pathname.endsWith('/issue-origin')) return Response.json({ origin: null });
   if (chat && url.pathname.endsWith('/citations')) return Response.json({ sessionId: chatSession, bindings: [] });
   if (chat && url.pathname.endsWith('/subagents')) return Response.json({ schema: 'workspace.session.subagents.v1', sessionId: chatSession, agents: fixtureParams.has('child') ? childJobs : [] });
   if (chat && fixtureParams.has('child') && url.pathname.endsWith('/subagents/followup')) {

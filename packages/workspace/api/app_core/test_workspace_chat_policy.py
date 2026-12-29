@@ -15,7 +15,7 @@ from .agent_run_api_credentials import create_credential
 from .credentials import encrypt_credential_secret
 from .migration_testing import isolated_migration_database
 from .models import (
-    AgentRun, Issue, ModelConfig, ModelProvider, ProviderCredential, Session, Source, SourceGrant,
+    AgentRun, ModelConfig, ModelProvider, ProviderCredential, Session, Source, SourceGrant,
     Workspace, WorkspaceChatPolicy, WorkspaceChatPolicyEvent, WorkspaceGroup, WorkspaceMembership,
     WorkspaceModelAccess, new_source_id,
 )
@@ -483,14 +483,9 @@ class WorkspaceChatSubmissionTests(PolicyFixture, TransactionTestCase):
             validator.validate(candidate)
             self.assertFalse(validator.is_valid(candidate | {"sourceIds": [source.pk]}))
 
-    def test_issue_and_credential_submissions_cannot_choose_another_model(self):
+    def test_credential_submissions_cannot_choose_another_model(self):
         _, token = create_credential(self.admin, self.workspace.pk, self.b.pk, name="client")
         self.save(self.everyone, modelConfigRef=self.a.pk, allowModelSwitch=False)
-        issue = Issue.objects.create(workspace=self.workspace, creator=self.user, title="Issue", description="Brief")
-        result = self.client.post(f"{self.base}/issues/{issue.pk}/executions", {
-            "operationId": "issue", "version": 1, "modelConfigRef": self.b.pk,
-        }, content_type=JSON)
-        self.assertEqual(result.json(), {"error": "chat_policy_locked"})
         with patch("app_core.agent_run_api_runs.request_execution_profile", return_value=PROFILE):
             response = Client().post("/api/v1/agent/execute", {"prompt": "Run"}, content_type=JSON,
                 HTTP_AUTHORIZATION=f"Bearer {token}", HTTP_IDEMPOTENCY_KEY=f"{int(time.time())}.{uuid.uuid4()}")
@@ -557,26 +552,16 @@ class WorkspaceChatSubmissionTests(PolicyFixture, TransactionTestCase):
         self.assertEqual(shared_source_ids_for_run(run), (item.pk,))
         self.assertEqual(run.session.assetLinks.count(), 1)
 
-    def test_an_unavailable_chat_library_does_not_block_an_issue_or_relax_its_model_lock(self):
+    def test_an_unavailable_locked_library_blocks_chat_even_with_the_required_model(self):
         item = self.source(self.everyone)
         self.save(self.everyone, modelConfigRef=self.a.pk, allowModelSwitch=False,
                   allowSourceSwitch=False, sourceIds=[item.pk])
         Source.objects.filter(pk=item.pk).update(status="deleted", deletedFromStatus="ready", deletedAt=timezone.now())
         self.assertEqual(self.submit("chat", modelConfigRef=self.a.pk).json(), {"error": "chat_policy_unavailable"})
-        issue = Issue.objects.create(workspace=self.workspace, creator=self.user, title="Issue", description="Brief")
-        path = f"{self.base}/issues/{issue.pk}/executions"
-        denied = self.client.post(path, {
-            "operationId": "denied", "version": 1, "modelConfigRef": self.b.pk,
-        }, content_type=JSON)
-        self.assertEqual((denied.status_code, denied.json()), (400, {"error": "chat_policy_locked"}))
-        accepted = self.client.post(path, {
-            "operationId": "accepted", "version": 1, "modelConfigRef": self.a.pk,
-        }, content_type=JSON)
-        self.assertEqual(accepted.status_code, 202, accepted.content)
-        run = AgentRun.objects.get()
-        self.assertEqual((run.modelConfig_id, shared_source_ids_for_run(run)), (self.a.pk, ()))
+        self.assertFalse(AgentRun.objects.exists())
+        self.assertFalse(Session.objects.exists())
 
-    def test_issue_keeps_its_own_context_and_credentials_cannot_inherit_locked_chat_sources(self):
+    def test_credentials_cannot_inherit_locked_chat_sources(self):
         _, token = create_credential(self.admin, self.workspace.pk, self.a.pk, name="client")
         item = self.source(self.everyone)
         self.save(self.everyone, modelConfigRef=self.a.pk, allowSourceSwitch=False, sourceIds=[item.pk])
@@ -585,16 +570,6 @@ class WorkspaceChatSubmissionTests(PolicyFixture, TransactionTestCase):
                 HTTP_AUTHORIZATION=f"Bearer {token}", HTTP_IDEMPOTENCY_KEY=f"{int(time.time())}.{uuid.uuid4()}")
         self.assertEqual((response.status_code, response.json()), (403, {"error": "shared_source_scope_forbidden"}))
         self.assertFalse(Session.objects.exists())
-        issue = Issue.objects.create(workspace=self.workspace, creator=self.user, title="Issue", description="Brief")
-        result = self.client.post(f"{self.base}/issues/{issue.pk}/executions", {
-            "operationId": "issue", "version": 1, "modelConfigRef": self.a.pk,
-        }, content_type=JSON)
-        self.assertEqual(result.status_code, 202, result.content)
-        run = AgentRun.objects.get()
-        self.assertEqual(shared_source_ids_for_run(run), ())
-        self.assertEqual(run.modelConfig_id, self.a.pk)
-        self.assertIn("Brief", run.prompt)
-        self.assertEqual(run.session.title, issue.title)
 
 
 class WorkspaceChatPolicyMigrationTests(TransactionTestCase):

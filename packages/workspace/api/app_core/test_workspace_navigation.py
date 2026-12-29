@@ -87,6 +87,8 @@ class WorkspaceNavigationTests(TestCase):
             summary = self.summary(browser)
             self.assertEqual(summary["navigationItems"], expected)
             self.assertIsNone(summary["featureItems"])
+            group = self.client.get(self.path(self.everyone)).json()
+            self.assertEqual(group["items"], ["agent", "library"] if menu is None else expected)
             self.assertTrue(feature_allowed(self.membership, "extensions"))
         self.assertEqual(self.client.get(self.path(self.everyone)).json(),
                          {"items": ["agent", "library"], "revision": 0})

@@ -66,8 +66,6 @@ class IdentityProviderMigrationTests(TransactionTestCase):
             managed = IdentityProviderRegistration.objects.using(db.alias).filter(pk="example")
             managed.update(enabled=False, access_revision=1)
             migrate()
-            with self.assertRaisesRegex(RuntimeError, "Cannot discard disabled identity providers"):
-                MigrationExecutor(db).migrate([("app_core", "0091_federated_sessions")])
             self.assertFalse(managed.values_list("enabled", flat=True).get())
 
     @override_settings(SSO_PROVIDERS=[PROVIDER], WEB_ORIGIN="https://app.example.test")
@@ -124,6 +122,18 @@ class IdentityProviderMigrationTests(TransactionTestCase):
             self.assertEqual((registration.pk, registration.fingerprint), ("example", FINGERPRINT))
             imported = current.get_model("app_core", "IdentityAuditEvent").objects.get()
             self.assertEqual((imported.action, imported.provider_id), ("provider_imported", "example"))
+            # Exercise each rollback guard before crossing irreversible migrations.
+            with self.assertRaisesRegex(RuntimeError, "Cannot discard"):
+                MigrationExecutor(db).migrate(self.previous)
+            self.assertIn(self.target[0], MigrationExecutor(db).loader.applied_migrations)
+            access = MigrationExecutor(db).migrate([("app_core", "0092_identity_provider_access")]).apps
+            managed = access.get_model("app_core", "IdentityProviderRegistration").objects.filter(pk=registration.pk)
+            managed.update(enabled=False)
+            with self.assertRaisesRegex(RuntimeError, "Cannot discard disabled identity providers"):
+                MigrationExecutor(db).migrate([("app_core", "0091_federated_sessions")])
+            self.assertFalse(managed.get().enabled)
+            managed.update(enabled=True)
+
             # Both original signed credentials survived registration byte for byte.
             # Now upgrade to the current runtime before exercising the browser.
             migrate_current(db)
@@ -147,9 +157,6 @@ class IdentityProviderMigrationTests(TransactionTestCase):
             with self.settings(SSO_PROVIDERS=[{**PROVIDER, "clientId": "new-client"}]):
                 self.assertEqual(external.get("/api/me").status_code, 401)
                 self.assertEqual(local.get("/api/me").status_code, 200)
-            with self.assertRaisesRegex(RuntimeError, "Cannot discard"):
-                MigrationExecutor(db).migrate(self.previous)
-            self.assertIn(self.target[0], MigrationExecutor(db).loader.applied_migrations)
 
     def test_conflicts_and_malformed_fingerprints_abort_without_exposing_identity_data(self):
         with isolated_migration_database(self.previous) as db:

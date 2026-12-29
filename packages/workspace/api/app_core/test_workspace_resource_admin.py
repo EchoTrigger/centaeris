@@ -390,7 +390,7 @@ class WorkspacePluginScopeTests(TestCase):
     def test_model_selection_rejects_other_workspace_configuration(self):
         from app_core.models import ModelConfig
         from app_core.session_model_settings import (
-            selected_session_model,
+            session_selection,
             SessionModelSettingsError,
         )
 
@@ -402,11 +402,11 @@ class WorkspacePluginScopeTests(TestCase):
         )
         model = ModelConfig.objects.create(provider=own, modelName="demo")
         self.assertEqual(
-            selected_session_model(self.workspace.id, model.id, None, user_id=self.admin.pk)[0].id,
+            session_selection(self.workspace.id, model.id, None, user_id=self.admin.pk)[0].id,
             model.id,
         )
         with self.assertRaises(SessionModelSettingsError):
-            selected_session_model(self.foreign.id, model.id, None, user_id=self.other.pk)
+            session_selection(self.foreign.id, model.id, None, user_id=self.other.pk)
 
 
 from django.test import SimpleTestCase

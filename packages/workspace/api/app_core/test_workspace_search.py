@@ -2,7 +2,6 @@
 from tempfile import TemporaryDirectory
 from urllib.parse import parse_qs, urlparse
 
-from django.contrib.auth import get_user_model
 from django.core.files.base import ContentFile
 from django.core.files.storage import default_storage
 from django.test import TestCase, override_settings
@@ -11,9 +10,8 @@ from django.utils import timezone
 from .material_contract import sha256_bytes
 from .material_identity import processing_spec_digest, representation_id
 from .material_search_index import store_search_segments
-from .models import (DerivedRepresentation, Issue, IssueDeliverable, IssueExecution,
-                     ProcessingSpecification, Source, SourceGrant, SourceObject, UserLibraryObject,
-                     WorkspaceGroup, WorkspaceMembership)
+from .models import (DerivedRepresentation, ProcessingSpecification, Source, SourceGrant,
+                     SourceObject, UserLibraryObject, Workspace, WorkspaceGroup, WorkspaceMembership)
 from .session_record_test_fixtures import SessionRecordFixture
 from .test_platform_mcp import processing_specification
 
@@ -130,24 +128,27 @@ class WorkspaceSearchTests(SessionRecordFixture, TestCase):
         WorkspaceMembership.objects.filter(workspace=self.workspace, user=self.other).delete()
         self.assertEqual(self.search("权限").status_code, 404)
 
-    def test_submitted_summary_requires_recipient_or_author_and_current_issue_visibility(self):
-        issue = Issue.objects.create(workspace=self.workspace, creator=self.user, assignee=self.other,
-                                     title="Travel claim", visibility="participants")
-        run = self.message_run(self.session)
-        execution = IssueExecution.objects.create(issue=issue, issuer=self.user, session=self.session, agent_run=run,
-            issueVersion=1, issueTitle=issue.title, issueDescription="")
-        delivery = IssueDeliverable.objects.create(issue=issue, execution=execution, agent_run=run,
-            author=self.user, recipient=self.other, revision=1, summary="差旅核验结论", artifacts=[])
-        self.assertEqual(self.search("核验结论").json()["matches"][0]["id"], "deliverable:" + str(delivery.pk))
-        self.client.force_login(self.other)
-        self.assertEqual(len(self.search("核验结论").json()["matches"]), 1)
-        third = get_user_model().objects.create_user(username="unrelated-searcher")
-        WorkspaceMembership.objects.create(workspace=self.workspace, user=third, role="member")
-        self.client.force_login(third)
-        self.assertEqual(self.search("核验结论").json()["matches"], [])
-        self.client.force_login(self.other)
-        Issue.objects.filter(pk=issue.pk).update(assignee=None)
-        self.assertEqual(self.search("核验结论").json()["matches"], [])
+    def test_results_link_only_to_authorized_materials_in_the_current_workspace(self):
+        own = self.library("report.txt")
+        self.index(self.source_object, "report", "sourceObject")
+        self.session.title = "report"
+        self.session.save(update_fields=["title"])
+        rows = self.search("report").json()["matches"]
+        self.assertCountEqual([row["id"] for row in rows], [
+            "userLibraryObject:" + own.pk, "sourceObject:" + self.source_object.pk,
+        ])
+        for row in rows:
+            self.assertEqual(row["kind"], "material")
+            self.assertIn(urlparse(row["href"]).path, [
+                f"/w/{self.workspace.pk}/library", f"/w/{self.workspace.pk}/library/{own.pk}",
+            ])
+
+        foreign = Workspace.objects.create(name="Foreign", createdBy=self.other)
+        url = f"/api/workspaces/{foreign.pk}/search"
+        self.assertEqual(self.client.get(url, {"query": "report"}).status_code, 404)
+        self.assertEqual(self.client.get(f"{url}/materials/sourceObject/{self.source_object.pk}").status_code, 404)
+        WorkspaceMembership.objects.create(workspace=foreign, user=self.user, role="member")
+        self.assertEqual(self.client.get(f"{url}/materials/sourceObject/{self.source_object.pk}").status_code, 404)
 
     def test_queries_are_strict_and_original_content_is_integrity_checked(self):
         for query in ("query=", "query=x&query=y", "query=x&unknown=1", "query=x&limit=0", "query=x&cursor=bad"):

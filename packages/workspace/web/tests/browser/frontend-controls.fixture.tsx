@@ -18,7 +18,6 @@ const longTitle = "Review the complete release materials and permissions across 
 const choices: string[] = [], failures: string[] = [];
 configureApi({ apiBaseUrl: location.origin });
 window.fetch = async input => {
-  if (String(input) === `${location.origin}/api/workspaces/synthetic/sessions/test/issue-origin`) return Response.json({ origin: null });
   throw new Error(`Unexpected frontend controls request: ${String(input)}`);
 };
 window.addEventListener("error", event => failures.push(event.message));

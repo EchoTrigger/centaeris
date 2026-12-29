@@ -182,12 +182,8 @@ def member_sources(workspace_id, user_id):
     return readable_sources_for_memberships(workspace_id, members).filter(status="ready")
 
 
-def member_policy(workspace_id, user_id, *, include_sources=True):
+def member_policy(workspace_id, user_id):
     rows = list(policy_rows(workspace_id, user_id=user_id).values())
-    if not include_sources:
-        # Issue attachments are independent of chat defaults, including unavailable libraries.
-        for row in rows:
-            row.source_ids = row.allow_source_switch = None
     if not has_overrides(rows):
         return None
     models, sources = member_choices(workspace_id, user_id)

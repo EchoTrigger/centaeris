@@ -380,7 +380,7 @@ export default function PluginSettings({ workspace, isSuperuser, filter = "", ca
   return (
     <div className="pluginSettings">
       {catalog ? <>
-        <header className="workHeader catalogHeader"><h1>{t("extensions.title")}</h1>
+        <header className="catalogHeader"><h1>{t("extensions.title")}</h1>
           {catalog.view === "plugins" && uploadControl ? <div className="globalPluginUpload extensionUpload">{uploadControl}</div> : null}
         </header>
         {catalog.navigation}

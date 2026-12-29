@@ -10,7 +10,7 @@ from django.db import DatabaseError, IntegrityError, transaction
 from django.test import Client, TestCase, override_settings
 
 from .models import (
-    AgentRun, Issue, McpBearerCredential, ModelConfig, ModelProvider, ProviderCredential,
+    AgentRun, McpBearerCredential, ModelConfig, ModelProvider, ProviderCredential,
     Source, SourceGrant, SourceObject, UserLibraryObject, UserWorkspaceGuideState,
     Workspace, WorkspaceGroup, WorkspaceMembership, WorkspacePluginEnablement,
     WorkspacePluginInstallation,
@@ -69,13 +69,13 @@ class WorkspaceGuideTests(TestCase):
             UserWorkspaceGuideState.objects.create(user=self.user, workspace=self.workspace)
 
     def test_roles_and_active_membership_required_even_for_superuser(self):
-        self.assertEqual(list(self.steps()), ["models", "materials", "plugins", "connections", "conversation", "issue"])
+        self.assertEqual(list(self.steps()), ["models", "materials", "plugins", "connections", "conversation"])
         self.member.role = "admin"
         self.member.save()
-        self.assertEqual(len(self.steps()), 6)
+        self.assertEqual(len(self.steps()), 5)
         self.member.role = "member"
         self.member.save()
-        self.assertEqual(list(self.steps()), ["materials", "conversation", "issue"])
+        self.assertEqual(list(self.steps()), ["materials", "conversation"])
         # QuerySet update isolates the membership lookup from workspace lifecycle writers.
         Workspace.objects.filter(pk=self.workspace.pk).update(status="suspended")
         self.assertEqual(self.client.get(self.url).status_code, 404)
@@ -113,28 +113,30 @@ class WorkspaceGuideTests(TestCase):
         self.assertIn("manualSteps", schema["components"]["schemas"]["GuidePatch"]["properties"])
 
     def test_manual_steps_override_real_data_and_survive_restore_and_new_client(self):
-        Issue.objects.create(workspace=self.workspace, creator=self.user, title="Existing")
-        self.assertTrue(self.steps()["issue"])
-        response = self.update({"manualSteps": {"issue": False, "materials": True}})
-        self.assertEqual(response.status_code, 200, response.content)
-        self.assertFalse(self.steps()["issue"])
+        source = Source.objects.create(workspace=self.workspace, sourceType="fileTree", name="Shared",
+                                      status="ready", createdBy=self.user)
+        material = SourceObject.objects.create(workspace=self.workspace, source=source, objectType="file",
+            displayPath="guide.txt", displayName="guide.txt", sourceVersion="1", status="ready")
         self.assertTrue(self.steps()["materials"])
-        Issue.objects.create(workspace=self.workspace, creator=self.user, title="Another")
+        response = self.update({"manualSteps": {"materials": False, "conversation": True}})
+        self.assertEqual(response.status_code, 200, response.content)
+        self.assertFalse(self.steps()["materials"])
+        self.assertTrue(self.steps()["conversation"])
         self.update({"dismissed": True})
-        self.update({"manualSteps": {"conversation": True}})
+        self.update({"manualSteps": {"models": True}})
         self.assertTrue(self.guide()["dismissed"])
         self.update({"dismissed": False})
         fresh = Client()
         fresh.force_login(self.user)
         steps = {step["id"]: step["completed"] for step in fresh.get(self.url).json()["guide"]["steps"]}
-        self.assertFalse(steps["issue"])
-        self.assertTrue(steps["materials"])
+        self.assertFalse(steps["materials"])
+        self.assertTrue(steps["models"])
         self.assertTrue(steps["conversation"])
-        self.assertEqual(self.update({"manualSteps": {"issue": True}}).status_code, 200)
-        self.assertTrue(self.steps()["issue"])
-        self.assertEqual(Issue.objects.filter(workspace=self.workspace).count(), 2)
-        self.assertFalse(AgentRun.objects.exists())
+        self.assertEqual(self.update({"manualSteps": {"materials": True}}).status_code, 200)
+        self.assertTrue(self.steps()["materials"])
+        self.assertEqual(SourceObject.objects.get().pk, material.pk)
         self.assertFalse(UserLibraryObject.objects.exists())
+        self.assertFalse(AgentRun.objects.exists())
         self.client.force_login(self.other)
         self.assertFalse(self.steps()["materials"])
         self.client.force_login(self.user)
@@ -143,9 +145,10 @@ class WorkspaceGuideTests(TestCase):
 
     def test_manual_step_schema_and_admin_authority(self):
         for payload in ({"manualSteps": {}}, {"manualSteps": None}, {"manualSteps": []},
-                        {"manualSteps": {"unknown": True}}, {"manualSteps": {"issue": 1}},
-                        {"manualSteps": {"issue": "false"}}, {"manualSteps": {"issue": None}},
-                        {"manual_steps": {"issue": True}}):
+                        {"manualSteps": {"unknown": True}}, {"manualSteps": {"issue": True}},
+                        {"manualSteps": {"conversation": 1}},
+                        {"manualSteps": {"conversation": "false"}}, {"manualSteps": {"conversation": None}},
+                        {"manual_steps": {"conversation": True}}):
             self.assertEqual(self.update(payload).status_code, 400, payload)
         self.assertFalse(UserWorkspaceGuideState.objects.exists())
         self.assertEqual(self.update({"manualSteps": {"models": True}}).status_code, 200)
@@ -153,11 +156,11 @@ class WorkspaceGuideTests(TestCase):
         self.member.save()
         self.assertNotIn("models", self.steps())
         for step in ("models", "plugins", "connections"):
-            self.assertEqual(self.update({"dismissed": True, "manualSteps": {step: False, "issue": True}}).status_code, 403)
+            self.assertEqual(self.update({"dismissed": True, "manualSteps": {step: False, "conversation": True}}).status_code, 403)
         state = UserWorkspaceGuideState.objects.get(user=self.user, workspace=self.workspace)
         self.assertEqual(state.manualSteps, {"models": True})
         self.assertIsNone(state.dismissedAt)
-        self.assertEqual(self.update({"manualSteps": {"issue": True}}).status_code, 200)
+        self.assertEqual(self.update({"manualSteps": {"conversation": True}}).status_code, 200)
 
     def test_models_require_real_enabled_current_workspace_provider_and_credential(self):
         ModelConfig.objects.create()
@@ -208,17 +211,14 @@ class WorkspaceGuideTests(TestCase):
         own.delete()
         self.assertFalse(self.steps()["materials"])
 
-    def test_conversation_requires_user_interactive_run_and_issue_requires_creator(self):
+    def test_conversation_requires_user_interactive_run(self):
         session = create_session(workspace=self.workspace, owner=self.user)
         self.assertFalse(self.steps()["conversation"])
         model = ModelConfig.objects.create()
         AgentRun.objects.create(workspace=self.workspace, session=session, user=self.user, modelConfig=model, prompt="Hello")
-        Issue.objects.create(workspace=self.workspace, creator=self.user, title="Actual issue")
         self.assertTrue(self.steps()["conversation"])
-        self.assertTrue(self.steps()["issue"])
         self.client.force_login(self.other)
         self.assertFalse(self.steps()["conversation"])
-        self.assertFalse(self.steps()["issue"])
         other_session = create_session(workspace=self.workspace, owner=self.other, purpose="agentRunApi")
         AgentRun.objects.create(workspace=self.workspace, session=other_session, user=self.other, modelConfig=model, prompt="API")
         self.assertFalse(self.steps()["conversation"])
@@ -258,7 +258,7 @@ class WorkspaceGuideTests(TestCase):
         self.assertEqual(self.update({"dismissed": True}).status_code, 503)
         self.assertFalse(UserWorkspaceGuideState.objects.exists())
         self.client.force_login(self.other)
-        self.assertEqual(list(self.steps()), ["materials", "conversation", "issue"])
+        self.assertEqual(list(self.steps()), ["materials", "conversation"])
 
     def test_no_auth_service_is_configured_without_credentials(self):
         self.install(credential=False)

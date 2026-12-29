@@ -47,7 +47,7 @@ from app_core.plugin_catalog import (
     plugin_activation_for_workspace,
 )
 from app_core.agent_run_authorization_factory import create_agent_run_authorization
-from app_core.session_model_settings import selected_session_model, session_selection, SessionModelSettingsError
+from app_core.session_model_settings import session_selection, SessionModelSettingsError
 from app_core.session_outputs import published_artifact_fields, published_artifacts, session_output_page
 from app_core.shared_source_scope import can_select_shared_sources
 from app_core.session_deletion import purge_session_runtime, record_session_purge_intent
@@ -1353,13 +1353,12 @@ def _canonical_waterline(value: str) -> bool:
     )
 
 
-def _message_selection(request, workspace, payload, grant, *, include_sources=True):
+def _message_selection(request, workspace, payload, grant):
     try:
         model, mode, sources = session_selection(
             workspace.id, payload.model_config_ref, payload.thinking_mode, user_id=request.user.pk,
             source_ids=payload.source_ids if "source_ids" in payload.model_fields_set else None,
             use_default_sources=payload.use_default_sources, allow_sole_model=grant is None,
-            include_sources=include_sources,
         )
     except SessionModelSettingsError as error:
         raise AgentSessionCreationError(400, str(error)) from error
@@ -1369,12 +1368,10 @@ def _message_selection(request, workspace, payload, grant, *, include_sources=Tr
 
 
 def _accept_session_message(request, membership, session, payload, prompt, attachment_refs,
-                            execution_profile, digest, *, grant=None, issue=None):
+                            execution_profile, digest, *, grant):
     """Accept a message in the caller's transaction after authority/session locks."""
     workspace = membership.workspace
-    model, thinking_mode, shared_source_ids = _message_selection(
-        request, workspace, payload, grant, include_sources=issue is None,
-    )
+    model, thinking_mode, shared_source_ids = _message_selection(request, workspace, payload, grant)
     if not can_select_shared_sources(membership, shared_source_ids):
         raise AgentSessionCreationError(404, "source_not_found")
     agent_run = AgentRun.objects.create(
@@ -1409,9 +1406,7 @@ def _accept_session_message(request, membership, session, payload, prompt, attac
         check_original_budget(agent_run)
     except KnowledgeError as error:
         raise AgentSessionCreationError(error.status, error.code) from error
-    if issue is not None:
-        session.title = issue.title[:200]
-    elif prompt and session.title == "New chat" and session.titleRevision == 0:
+    if prompt and session.title == "New chat" and session.titleRevision == 0:
         session.title = prompt[:80]
     session.updatedAt = timezone.now()
     session.save(update_fields=["title", "updatedAt"])

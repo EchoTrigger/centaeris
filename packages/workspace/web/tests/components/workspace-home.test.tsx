@@ -218,7 +218,7 @@ test("workspace search reports a failed source and can retry the same query", as
 
 test("workspace settings replace the catalog navigation and return to the same draft", async () => {
   const user = userEvent.setup();
-  const workspace = { id: "research", name: "Research", role: "owner", avatarUrl: null, featureItems: null, navigationItems: ["myIssues", "agent", "library", "extensions"] };
+  const workspace = { id: "research", name: "Research", role: "owner", avatarUrl: null, featureItems: null, navigationItems: ["agent", "library", "extensions"] };
   const anotherWorkspace = { ...workspace, id: "design", name: "Design" };
   vi.stubGlobal("fetch", async (url: string) => {
     if (url.endsWith("/archived-sessions")) return Response.json({ sessions: [{ id: "archived", title: "Archived conversation" }] });

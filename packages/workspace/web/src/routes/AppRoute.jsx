@@ -1612,7 +1612,7 @@ export function AppPageContent({ initialSession = null, dockContainer = null, do
     return <TranscriptAttachments attachments={links} files={fileBatch} onPreview={setAttachmentPreview} />;
   }
 
-  const dockedSessions = dockedSessionIds.flatMap(id => id === "draft" ? [{ id: "draft", title: t("work.conversation.untitled") }] : sessions.filter(session => session.id === id));
+  const dockedSessions = dockedSessionIds.flatMap(id => id === "draft" ? [{ id: "draft", title: t("conversation.untitled") }] : sessions.filter(session => session.id === id));
   function keepChatTab() {
     const id = activeSession?.id || "draft";
     onKeepChatTab(id);
@@ -1627,7 +1627,7 @@ export function AppPageContent({ initialSession = null, dockContainer = null, do
     else navigate(sessionChatPath(workspace.id, target.id));
   }
   const historyProps = { workspaceId: workspace.id, currentSessionId: activeSession?.id, sessionProps: sidebarSessions, recentNavigation: navigationError ? { error: true } : { loading: !navigationLoaded }, onStartNewChat: startNavigationChat, onOpenSession: openHistorySession };
-  const chatTitleControl = <ConversationHistory {...historyProps} label={t("work.conversation.switch")} className="conversationSwitcher" side="bottom"><span title={activeSession?.title}>{activeSession?.title || t("work.conversation.untitled")}</span><ChevronDown /></ConversationHistory>;
+  const chatTitleControl = <ConversationHistory {...historyProps} label={t("conversation.switch")} className="conversationSwitcher" side="bottom"><span title={activeSession?.title}>{activeSession?.title || t("conversation.untitled")}</span><ChevronDown /></ConversationHistory>;
 
   return (
     <main
@@ -1680,7 +1680,7 @@ export function AppPageContent({ initialSession = null, dockContainer = null, do
             aria-label={t(canUseFeature(workspace, "library") ? "searchOverlay.searchConversationsAndNotes" : "searchOverlay.conversations")} title={t("shellSidebar.searchCtrlK")}><Search aria-hidden="true" /></button> : null}
         </div>
         <div className="conversationWindowActions">
-          {chatFloating ? <><button className="workspacePanelToggle" aria-label={t("work.conversation.minimize")} onClick={() => { keepChatTab(); onMinimizeChat(); }}><Minus /></button><button className="workspacePanelToggle" aria-label={t("work.conversation.expand")} onClick={onExpandChat}><Maximize2 /></button><button className="workspacePanelToggle" aria-label={t("work.conversation.close")} onClick={() => onCloseChatTab(activeSession?.id || "draft")}><X /></button></> : !browsing && onDockChat ? <button className="workspacePanelToggle" aria-label={t("work.conversation.dock")} onClick={() => { keepChatTab(); onDockChat(); }}><Minimize2 /></button> : null}
+          {chatFloating ? <><button className="workspacePanelToggle" aria-label={t("conversation.minimize")} onClick={() => { keepChatTab(); onMinimizeChat(); }}><Minus /></button><button className="workspacePanelToggle" aria-label={t("conversation.expand")} onClick={onExpandChat}><Maximize2 /></button><button className="workspacePanelToggle" aria-label={t("conversation.close")} onClick={() => onCloseChatTab(activeSession?.id || "draft")}><X /></button></> : !browsing && onDockChat ? <button className="workspacePanelToggle" aria-label={t("conversation.dock")} onClick={() => { keepChatTab(); onDockChat(); }}><Minimize2 /></button> : null}
           {infoAvailable ? <button type="button" className="workspacePanelToggle"
             aria-label={t("sessionInfo.title")} title={t("sessionInfo.title")}
             aria-expanded={infoOpen} aria-controls={infoOpen ? infoPanelId : undefined}
@@ -1694,7 +1694,7 @@ export function AppPageContent({ initialSession = null, dockContainer = null, do
         /> : null}
       </header>
 
-      <section className="workspaceChatColumn" id={chatPanelId} role={dockedSessions.length ? "tabpanel" : undefined} aria-label={dockedSessions.length ? activeSession?.title || t("work.conversation.untitled") : undefined} inert={search.open || Boolean(browsing && !chatFloating)}>
+      <section className="workspaceChatColumn" id={chatPanelId} role={dockedSessions.length ? "tabpanel" : undefined} aria-label={dockedSessions.length ? activeSession?.title || t("conversation.untitled") : undefined} inert={search.open || Boolean(browsing && !chatFloating)}>
         <div className={`workspaceConversationPlane ${isHome ? "isEmpty" : ""}`}>
           {searchEventId && focusedTranscript.error ? <div className="workspaceToolOutputStatus" role="alert">
             <span>{t("searchOverlay.targetUnavailable")}</span>

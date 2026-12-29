@@ -17,7 +17,7 @@ import { CatalogDetailView } from "../components/CatalogDetailView";
 import { Menu } from "@centaeris/ui/primitives/menu";
 import { SpaceSources } from "./SpaceSources";
 import { libraryFolderUrl, loadLibraryFolderPath } from "./spaceLibraryPaths";
-import { WorkBreadcrumb } from "../work/WorkBreadcrumb";
+import { LibraryBreadcrumb } from "./LibraryBreadcrumb";
 import "../catalog.css";
 import { libraryUploadMatches } from "../upload";
 import { MAX_UPLOAD_SELECTION_FILES, uploadInBatches } from "../uploadBatches";
@@ -513,8 +513,8 @@ function LibraryPageContent({ embedded = false } = {}) {
     <>
       <div className="libraryWorkspace spaceWorkspace">
         <section className="libraryMain shEmbeddedLibrary catalogPage" aria-label={t("libraryObjectRoute.library")}>
-          <header className="libraryHeader workHeader catalogHeader">
-            {showingDetail ? <div className="spaceBreadcrumbTarget" ref={setBreadcrumbTarget} /> : <WorkBreadcrumb
+          <header className="libraryHeader catalogHeader">
+            {showingDetail ? <div className="spaceBreadcrumbTarget" ref={setBreadcrumbTarget} /> : <LibraryBreadcrumb
               parents={!showingSources && folderPath.length ? [{ label: t("libraryObjectRoute.library"), to: materialsUrl }, ...folderPath.slice(0, -1).map(folder => ({ label: folder.displayName, to: libraryUrl(folder.id) }))] : []}
               current={showingSources ? t("libraryObjectRoute.library") : folderPath.at(-1)?.displayName || t("libraryObjectRoute.library")}
             />}
@@ -527,11 +527,11 @@ function LibraryPageContent({ embedded = false } = {}) {
               ) :
               <Menu.Root open={newMenuOpen} onOpenChange={setNewMenuOpen}>
                 <Menu.Trigger className="workspacePagePrimaryButton">{t("libraryRoute.new")}<ChevronDown aria-hidden="true" /></Menu.Trigger>
-                <Menu.Portal><Menu.Positioner className="workMenuPositioner" side="bottom" align="end" sideOffset={6}><Menu.Popup className="workMenu libraryCreateMenu">
-                  <Menu.Item className="workMenuItem" disabled={uploading} onClick={openUploadDialog}><Upload aria-hidden="true" />{t("libraryRoute.uploadFiles")}</Menu.Item>
-                  <Menu.Item className="workMenuItem" onClick={() => { setNewMenuOpen(false); setDialogTitle(""); setError(""); setDialog("folder"); }}><Folder aria-hidden="true" />{t("libraryRoute.folder")}</Menu.Item>
-                  <Menu.Item className="workMenuItem" onClick={() => createNote()}><FileText aria-hidden="true" />{t("libraryRoute.note")}</Menu.Item>
-                  <Menu.Item className="workMenuItem" onClick={() => { setNewMenuOpen(false); setTemplatesOpen(true); }}><BookOpen aria-hidden="true" />{t("shellSidebar.templates")}</Menu.Item>
+                <Menu.Portal><Menu.Positioner className="catalogMenuPositioner" side="bottom" align="end" sideOffset={6}><Menu.Popup className="catalogMenu libraryCreateMenu">
+                  <Menu.Item className="catalogMenuItem" disabled={uploading} onClick={openUploadDialog}><Upload aria-hidden="true" />{t("libraryRoute.uploadFiles")}</Menu.Item>
+                  <Menu.Item className="catalogMenuItem" onClick={() => { setNewMenuOpen(false); setDialogTitle(""); setError(""); setDialog("folder"); }}><Folder aria-hidden="true" />{t("libraryRoute.folder")}</Menu.Item>
+                  <Menu.Item className="catalogMenuItem" onClick={() => createNote()}><FileText aria-hidden="true" />{t("libraryRoute.note")}</Menu.Item>
+                  <Menu.Item className="catalogMenuItem" onClick={() => { setNewMenuOpen(false); setTemplatesOpen(true); }}><BookOpen aria-hidden="true" />{t("shellSidebar.templates")}</Menu.Item>
                 </Menu.Popup></Menu.Positioner></Menu.Portal>
               </Menu.Root>}
             </div>

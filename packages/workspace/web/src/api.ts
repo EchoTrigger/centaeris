@@ -1,5 +1,5 @@
 import type { RuntimeConfig } from "./config";
-import { isWorkspaceFeatureItems, isWorkspaceNavigationItems, type WorkspaceFeatureId, type WorkspaceNavigationItemId } from "./shell/workspaceNavigationItems.ts";
+import { isWorkspaceFeatureItems, isWorkspaceNavigationItems, type WorkspaceFeatureId } from "./shell/workspaceNavigationItems.ts";
 
 export class ApiError extends Error {
   readonly status: number;
@@ -155,7 +155,7 @@ export type WorkspaceSummary = {
   role: WorkspaceRole;
   status?: string;
   avatarUrl: string | null;
-  navigationItems: WorkspaceNavigationItemId[] | null;
+  navigationItems: WorkspaceFeatureId[] | null;
   featureItems: WorkspaceFeatureId[] | null;
 };
 

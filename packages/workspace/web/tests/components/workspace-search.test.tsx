@@ -170,7 +170,7 @@ test("leaving during pagination cancels the request and Back restores usable res
 });
 
 
-test("authorized materials keep original links and unfinished work results stay hidden", async () => {
+test("authorized materials keep original links and retired issue results stay hidden", async () => {
   const user = userEvent.setup();
   request.mockImplementation(async (path: string) => path.includes("sessions/search") ? { matches: [], nextCursor: null } : {
     matches: [

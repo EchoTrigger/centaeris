@@ -52,10 +52,10 @@ export function SpaceSourceManagement({ source, endpoint, onRenamed, onDeleted }
   return <>
     <Menu.Root>
       <Menu.Trigger ref={trigger} className="workspacePageSecondaryButton spaceSourceMore" aria-label={t("space.sourceActions")}><Ellipsis aria-hidden="true" /></Menu.Trigger>
-      <Menu.Portal><Menu.Positioner className="workMenuPositioner" side="bottom" align="end" sideOffset={6}>
-        <Menu.Popup className="workMenu libraryCreateMenu">
-          <Menu.Item className="workMenuItem" onClick={() => open("rename")}><Pencil aria-hidden="true" />{title}</Menu.Item>
-          <Menu.Item className="workMenuItem" onClick={() => open("delete")}><Trash2 aria-hidden="true" />{t("space.sourceMoveToTrash")}</Menu.Item>
+      <Menu.Portal><Menu.Positioner className="catalogMenuPositioner" side="bottom" align="end" sideOffset={6}>
+        <Menu.Popup className="catalogMenu libraryCreateMenu">
+          <Menu.Item className="catalogMenuItem" onClick={() => open("rename")}><Pencil aria-hidden="true" />{title}</Menu.Item>
+          <Menu.Item className="catalogMenuItem" onClick={() => open("delete")}><Trash2 aria-hidden="true" />{t("space.sourceMoveToTrash")}</Menu.Item>
         </Menu.Popup>
       </Menu.Positioner></Menu.Portal>
     </Menu.Root>

@@ -65,7 +65,7 @@ function ExtensionCatalog({ workspace, base, view, isSuperuser, detailId, onSele
     {!skills ? <PluginSettings workspace={workspace} isSuperuser={isSuperuser}
       catalog={{ selectedName: detailId, onSelect: onSelectPlugin, navigation, base, view, navigationState }} />
       : <>
-        <header className="workHeader catalogHeader"><h1>{t("extensions.title")}</h1></header>
+        <header className="catalogHeader"><h1>{t("extensions.title")}</h1></header>
         {navigation}
         <div className={`catalogWorkspace${detailId ? " hasDetail" : ""}`}>
         <div className="catalogDirectory" hidden={Boolean(detailId)}>
