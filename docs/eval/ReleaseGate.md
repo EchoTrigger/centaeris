@@ -71,4 +71,4 @@ The repository must also pass these structural checks:
 
 The gate's Core/storage boundary checks protect dependency direction rather than preserving a migration blacklist: Core owns contracts and private semantics, while `runtime_sqlite` owns its implementation and the public Core-plus-SQLite integration coverage.
 
-Hosted components additionally follow [their release gate](../workspace/eval/ReleaseGate.md). The shared CI returns the Required gates result for every run; product jobs are selected by scripts/ci_scope.py. A clean checkout must build local and hosted products independently. See [source unification](../development/SourceUnification.md).
+Hosted components additionally follow [their release gate](../workspace/eval/ReleaseGate.md). `scripts/ci_scope.py` selects product jobs and validates their results. A cancelled run cannot substitute for a passing [`Required gates` check](../development/Testing.md#stacked-pull-requests). A clean checkout must build local and hosted products independently. See [source unification](../development/SourceUnification.md).

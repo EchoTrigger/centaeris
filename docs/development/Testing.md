@@ -381,9 +381,16 @@ expected evidence, diagnostics, and fixture cleanup.
 
 ## Stacked pull requests
 
-The CI workflow groups runs by PR number. Different layers can run in
-parallel. A new run for the same PR cancels its previous run. Each layer
-reports its own `Required gates` result.
+CI and macOS Runtime each group runs by PR number. A new run cancels
+the previous run for that PR in the same workflow. Different layers run
+independently. Manual macOS Runtime runs have their own groups.
+
+GitHub accepts a skipped required check. When a cancelled run has a
+cancelled dependency and no failed dependencies, the skipped job is named
+`Interrupted CI`. It cannot satisfy `Required gates`. A failed dependency
+still runs the required check, even alongside a cancellation. A cancellation
+during validation fails the check. If you cancel a run without a replacement,
+rerun CI before merging.
 
 For a [linked stack](https://docs.github.com/en/pull-requests/how-tos/merge-and-close-pull-requests/optimizing-ci-for-stacked-pull-requests),
 `scripts/ci_scope.py` compares the stack base SHA with the checked-out
