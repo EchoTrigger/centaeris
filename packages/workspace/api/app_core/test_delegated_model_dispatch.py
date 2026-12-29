@@ -9,10 +9,14 @@ from django.test import TransactionTestCase
 
 from .http import internal_model
 from .model_adapter.common import zero_usage
-from .models import AgentRun, SessionEvent, WorkspaceMembership
+from .models import AgentRun, ModelRunLog, Session, SessionEvent, WorkspaceMembership
 from .test_hosted_operations import OperationFixture
 from .testing import leased_model_execution_fixture, leased_subagent_job_fixture
 from .tests import prepared_prompt_for_test
+
+
+async def drain(response):
+    return b"".join([frame async for frame in response.streaming_content])
 
 
 class DelegatedModelDispatchTests(OperationFixture, TransactionTestCase):
@@ -56,6 +60,9 @@ class DelegatedModelDispatchTests(OperationFixture, TransactionTestCase):
             self.assertEqual(response.status_code, 200, response.content)
             self.assertEqual(response.json()["text"], "done")
             self.assertNotIn("subagentLeaseOwner", provider.call_args.args[1])
+            provider.assert_called_once()
+        receipt = ModelRunLog.objects.get(agentRunId=self.run_record.pk)
+        self.assertEqual((receipt.userId, receipt.workspaceId), (self.user.pk, self.workspace.pk))
         self.assertEqual(self.send(self.body).status_code, 409)
 
     def test_child_binding_is_required_without_selected_materials(self):
@@ -138,6 +145,31 @@ class DelegatedModelDispatchTests(OperationFixture, TransactionTestCase):
                 self.assertEqual(response.json(), {"error": "agent_run_authorization_not_found"})
             provider.assert_not_called()
 
+    def test_deleted_session_after_validation_denies_dispatch_without_a_receipt(self):
+        validate = internal_model._validate_model_run
+        session = Session.objects.filter(pk=self.run_record.session_id)
+        original_status = self.run_record.session.status
+
+        async def admit_then_delete(payload):
+            model = await validate(payload)
+            self.assertEqual(model, self.run_record.modelConfig_id)
+            await session.aupdate(status="deleted", deletedAt=self.run_record.createdAt)
+            return model
+
+        with (
+            patch.object(internal_model, "_validate_model_run", admit_then_delete),
+            patch("app_core.model_adapter.fake_model_response") as provider,
+        ):
+            response = self.send(self.child)
+            self.assertEqual(response.status_code, 502, response.content)
+            self.assertEqual(response.json()["reasonType"], "model_dispatch_authority_denied")
+            session.update(status=original_status, deletedAt=None)
+            stream = self.send(self.child, "text/event-stream")
+            self.assertEqual(stream.status_code, 200)
+            self.assertIn(b"model_dispatch_authority_denied", async_to_sync(drain)(stream))
+            provider.assert_not_called()
+        self.assertFalse(ModelRunLog.objects.filter(agentRunId=self.run_record.pk).exists())
+
     def test_revalidate_lease_before_sync_and_streaming_provider_requests(self):
         validate = internal_model._validate_model_run
 
@@ -150,9 +182,6 @@ class DelegatedModelDispatchTests(OperationFixture, TransactionTestCase):
             self.assertEqual(model, self.run_record.modelConfig_id)
             await sync_to_async(rotate)("new-child-execution-owner")
             return model
-
-        async def drain(response):
-            return b"".join([frame async for frame in response.streaming_content])
 
         with (
             patch.object(internal_model, "_validate_model_run", admit_then_rotate),

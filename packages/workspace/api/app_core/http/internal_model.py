@@ -97,7 +97,7 @@ def validate_shared_material_context(request):
     except ValueError:
         return JsonResponse({"error": "shared_material_context_request_invalid"}, status=400)
 
-    if not _shared_material_context_is_authorized(
+    if not _authorized_shared_material_run(
         body["agentRunId"], body["authorizationRef"], body["authorizationDigest"],
         body["leaseOwner"], body["contextDigest"],
     ):
@@ -105,7 +105,7 @@ def validate_shared_material_context(request):
     return HttpResponse(status=204, headers={"Cache-Control": "no-store"})
 
 
-def _shared_material_context_is_authorized(
+def _authorized_shared_material_run(
     agent_run_id, authorization_ref, authorization_digest, lease_owner, context_digest, *, messages=None,
 ):
     authorization = AgentRunAuthorization.objects.select_related(
@@ -113,7 +113,7 @@ def _shared_material_context_is_authorized(
     ).filter(id=authorization_ref, agent_run_id=agent_run_id,
              digest=authorization_digest).first()
     if authorization is None:
-        return False
+        return None
     run = authorization.agent_run
     environment = run.environment
     if (run.session.purpose != "interactive" or run.app_delegation_id
@@ -122,7 +122,7 @@ def _shared_material_context_is_authorized(
             or environment.controller_run_id != run.pk or environment.controller_purpose != "execute"
             or environment.controller_released or environment.controller_lease_owner != lease_owner
             or authorization.payload.get("id") != authorization.pk):
-        return False
+        return None
     try:
         _validate_agent_run_binding(run, for_execution=True)
         _verify_authorization_digest_signature(
@@ -130,10 +130,10 @@ def _shared_material_context_is_authorized(
             authorization.signature, schema=authorization.payload["schema"],
         )
     except (RuntimeError, ValueError):
-        return False
+        return None
     context = shared_material_context(run)
     if context is None or shared_material_context_digest(context) != context_digest:
-        return False
+        return None
     if messages is not None:
         expected = {
             "messageId": _stable_session_event_id("workspace-material-message", [run.session_id, run.pk]),
@@ -141,8 +141,8 @@ def _shared_material_context_is_authorized(
             "content": render_shared_material_message(context),
         }
         if expected not in messages:
-            return False
-    return current_execution_lease(run, authorization.digest) == lease_owner
+            return None
+    return run if current_execution_lease(run, authorization.digest) == lease_owner else None
 
 
 def _stable_session_event_id(kind, components):
@@ -169,13 +169,14 @@ def _model_dispatch(body, binding, lease_owner):
     @model_database_operation
     def authorize():
         if binding:
-            if not _shared_material_context_is_authorized(
+            run = _authorized_shared_material_run(
                 body["agentRunId"], body["authorizationRef"], body["authorizationDigest"],
                 binding["leaseOwner"], binding["contextDigest"],
                 messages=body["preparedPrompt"]["messages"],
-            ):
+            )
+            if run is None:
                 raise ModelProviderError(SHARED_MATERIAL_CONTEXT_AUTHORITY_DENIED)
-            return
+            return run
         authorization = AgentRunAuthorization.objects.select_related(
             "agent_run__session", "agent_run__environment",
         ).filter(id=body["authorizationRef"], agent_run_id=body["agentRunId"],
@@ -189,6 +190,7 @@ def _model_dispatch(body, binding, lease_owner):
             raise ModelProviderError("model_dispatch_authority_denied") from error
         if not current_execution_lease(run, authorization.digest, body.get("subagentJobId"), lease_owner):
             raise ModelProviderError("model_dispatch_authority_denied")
+        return run
     return authorize
 
 

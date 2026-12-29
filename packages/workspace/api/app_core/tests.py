@@ -5182,8 +5182,15 @@ class ModelAdminAcceptanceTests(ModelAdminFixture, TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(ModelRunLog.objects.get(agentRunId=agent_run.id).status, "success")
 
+    def create_stream_run(self, model, run_id):
+        return AgentRun.objects.create(
+            id=run_id, workspace=self.workspace, user=self.member, modelConfig=model,
+            session=create_session(workspace=self.workspace, owner=self.member), prompt="hello",
+        )
+
     def test_open_ai_compatible_stream_preserves_delta_tool_calls_and_usage(self):
         model = self.create_model()
+        self.create_stream_run(model, "agent_run_stream")
         chunks = [
             {
                 "choices": [
@@ -5264,6 +5271,9 @@ class ModelAdminAcceptanceTests(ModelAdminFixture, TestCase):
             {"include_usage": True},
         )
         log = ModelRunLog.objects.get(agentRunId="agent_run_stream")
+        self.assertEqual((log.userId, log.workspaceId), (self.member.pk, self.workspace.pk))
+        self.assertIsNotNone(log.admittedAt)
+        self.assertIsNotNone(log.receiptDigest)
         self.assertEqual(
             (log.promptTokens, log.completionTokens, log.totalTokens), (4, 2, 6)
         )
@@ -5301,6 +5311,7 @@ class ModelAdminAcceptanceTests(ModelAdminFixture, TestCase):
         for index, (error, reasonType) in enumerate(expected):
             with self.subTest(reasonType=reasonType):
                 agentRunId = f"agent_run_{index}"
+                self.create_stream_run(model, agentRunId)
                 client = Mock()
                 client.chat.completions.create = AsyncMock(side_effect=error)
                 client.close = AsyncMock()
@@ -5320,6 +5331,7 @@ class ModelAdminAcceptanceTests(ModelAdminFixture, TestCase):
                 self.assertEqual(log.error, reasonType)
                 self.assertNotIn("provider secret response body", log.error)
 
+        self.create_stream_run(model, "agent_run_partial")
         partial = [
             {"choices": [{"delta": {"content": "partial"}, "finish_reason": None}]}
         ]

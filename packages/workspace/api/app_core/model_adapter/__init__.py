@@ -7,7 +7,8 @@ from asgiref.sync import sync_to_async
 from django.conf import settings
 
 from ..credentials import encrypt_credential_secret
-from ..models import ModelConfig, ModelRunLog
+from ..model_usage import model_attempt, record_usage
+from ..models import AgentRun, ModelConfig
 from . import anthropic_messages, openai_completions, openai_responses
 from .anthropic_messages import call_anthropic_messages, stream_anthropic_messages
 from .common import (
@@ -44,16 +45,33 @@ logger = logging.getLogger(__name__)
 
 
 @model_database_operation
-def _load_model_config(model_config_ref, *, diagnostic_only):
+def _load_model_attempt(agent_run_id, model_config_ref, *, diagnostic_only, before_dispatch):
     # The diagnostic endpoint must never load a provider if the route changed after admission.
     if diagnostic_only:
-        return ModelConfig.objects.get(id=model_config_ref, provider__isnull=True)
-    return ModelConfig.objects.get(id=model_config_ref)
+        model = ModelConfig.objects.get(id=model_config_ref, provider__isnull=True)
+    else:
+        model = ModelConfig.objects.get(id=model_config_ref)
+    if model.provider_id is None and before_dispatch is not None:
+        # The final diagnostic check already loads the authorized Run. SDK calls check at send time.
+        run = before_dispatch()
+    else:
+        run = AgentRun.objects.only("workspace_id", "user_id", "modelConfig_id").filter(
+            pk=agent_run_id, session__deletedAt__isnull=True,
+        ).first()
+    if run is None or run.pk != agent_run_id or run.modelConfig_id != model.pk:
+        raise ModelProviderError("model_dispatch_authority_denied")
+    return model, model_attempt(run)
 
 
-@model_database_operation
-def _record_model_log(**fields):
-    return ModelRunLog.objects.create(**fields)
+_record_model_log = model_database_operation(record_usage)
+
+
+def _report_log_failure(agent_run_id, log_error):
+    logger.error("Model failure log could not be recorded", extra={
+        "agentRunId": agent_run_id,
+        "transitionReason": "model_failure_log_unavailable",
+        "exceptionType": type(log_error).__name__,
+    })
 
 
 def encode_model_stream_event(event_type: str, payload: dict) -> bytes:
@@ -82,22 +100,16 @@ def call_model(model: ModelConfig, request_body: dict, cancel_event=None, *, bef
 
 def run_model(agent_run_id: str, model_config_ref: str, request_body: dict, cancel_event=None, *,
               before_dispatch=None, diagnostic_only=False) -> dict:
-    model = _load_model_config(model_config_ref, diagnostic_only=diagnostic_only)
+    model, attempt = _load_model_attempt(
+        agent_run_id, model_config_ref, diagnostic_only=diagnostic_only, before_dispatch=before_dispatch,
+    )
     try:
-        dispatch = {'before_dispatch': before_dispatch} if before_dispatch is not None else {}
+        dispatch = {}
+        if model.provider_id is not None and before_dispatch is not None:
+            dispatch["before_dispatch"] = before_dispatch
         result = call_model(model, request_body, cancel_event, **dispatch)
         usage = validated_usage(result.get("usage"))
-        _record_model_log(
-            agentRunId=agent_run_id,
-            modelConfig=model,
-            status="success",
-            promptTokens=usage.get("prompt_tokens"),
-            completionTokens=usage.get("completion_tokens"),
-            totalTokens=usage.get("total_tokens"),
-            promptCacheHitTokens=usage.get("prompt_cache_hit_tokens"),
-            promptCacheMissTokens=usage.get("prompt_cache_miss_tokens"),
-        )
-        return {
+        response = {
             "text": result["text"],
             "reasoningContent": result.get("reasoningContent"),
             "continuationReasoningContent": result.get("continuationReasoningContent"),
@@ -106,32 +118,29 @@ def run_model(agent_run_id: str, model_config_ref: str, request_body: dict, canc
         }
     except Exception as error:
         report_model_failure(agent_run_id, model_config_ref, "generate", error)
-        usage = (error.usage or {}) if isinstance(error, ModelProviderError) else {}
-        _record_model_log(
-            agentRunId=agent_run_id,
-            modelConfig=model,
-            status="error",
-            error=safe_model_error_reason(error),
-            promptTokens=usage.get("prompt_tokens"),
-            completionTokens=usage.get("completion_tokens"),
-            totalTokens=usage.get("total_tokens"),
-            promptCacheHitTokens=usage.get("prompt_cache_hit_tokens"),
-            promptCacheMissTokens=usage.get("prompt_cache_miss_tokens"),
-        )
+        try:
+            _record_model_log(
+                attempt, status="error", error=safe_model_error_reason(error),
+                usage=error.usage if isinstance(error, ModelProviderError) else None,
+            )
+        except Exception as log_error:
+            _report_log_failure(agent_run_id, log_error)
         raise
+
+    _record_model_log(attempt, status="success", usage=usage)
+    return response
 
 
 async def stream_model_async(agent_run_id: str, model_config_ref: str, request_body: dict, *,
                              before_dispatch=None, diagnostic_only=False):
-    model = await sync_to_async(_load_model_config, thread_sensitive=True)(
-        model_config_ref, diagnostic_only=diagnostic_only,
+    model, attempt = await sync_to_async(_load_model_attempt, thread_sensitive=True)(
+        agent_run_id, model_config_ref, diagnostic_only=diagnostic_only, before_dispatch=before_dispatch,
     )
+    usage = None
     terminal_delivered = False
     provider_stream = None
     try:
         if model.provider_id is None:
-            if before_dispatch is not None:
-                await sync_to_async(before_dispatch, thread_sensitive=True)()
             result = await sync_to_async(fake_model_response, thread_sensitive=True)(model, request_body)
             text = result["text"]
             for index in range(0, len(text), 4):
@@ -170,15 +179,12 @@ async def stream_model_async(agent_run_id: str, model_config_ref: str, request_b
             },
         )
         terminal_delivered = True
-        await record_model_run_cancellation_safe(agent_run_id=agent_run_id, model=model, status="success", usage=usage)
+        await record_model_run_cancellation_safe(attempt=attempt, status="success", usage=usage)
     except (asyncio.CancelledError, GeneratorExit):
         if not terminal_delivered:
             try:
                 await record_model_run_cancellation_safe(
-                    agent_run_id=agent_run_id,
-                    model=model,
-                    status="error",
-                    error="provider_stream_cancelled",
+                    attempt=attempt, status="error", usage=usage, error="provider_stream_cancelled",
                 )
             except (asyncio.CancelledError, GeneratorExit):
                 pass
@@ -195,18 +201,13 @@ async def stream_model_async(agent_run_id: str, model_config_ref: str, request_b
         report_model_failure(agent_run_id, model_config_ref, "stream", error)
         try:
             await record_model_run(
-                agent_run_id=agent_run_id,
-                model=model,
+                attempt=attempt,
                 status="error",
                 error=safe_model_error_reason(error),
                 usage=error.usage if isinstance(error, ModelProviderError) else None,
             )
         except Exception as log_error:
-            logger.error("Model failure log could not be recorded", extra={
-                "agentRunId": agent_run_id,
-                "transitionReason": "model_failure_log_unavailable",
-                "exceptionType": type(log_error).__name__,
-            })
+            _report_log_failure(agent_run_id, log_error)
         raise
     finally:
         if provider_stream is not None:
