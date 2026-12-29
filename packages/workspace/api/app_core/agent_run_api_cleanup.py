@@ -16,6 +16,7 @@ from django.utils import timezone
 from . import models
 from .artifact_storage import ArtifactLocator, ArtifactWriteUnresolved, reconcile_artifact_write
 from .assets import delete_stored_object_for_gc
+from .model_quota_retention import retire_model_usage
 from .runtime_client import build_agent_run_control
 from .runtime_http import request_json
 from .workspace_snapshot_gc import (
@@ -163,7 +164,7 @@ def _purge_payloads(operations, session):
     models.KnowledgeSegment.objects.filter(representation__in=representations).delete()
     representations.delete()
     models.DerivedResource.objects.filter(ownerKind="artifact", ownerId__in=artifact_ids).delete()
-    models.ModelRunLog.objects.filter(agentRunId__in=[item.agentRunId for item in operations]).delete()
+    retire_model_usage(models.ModelRunLog.objects.filter(agentRunId__in=[item.agentRunId for item in operations]))
     # These two guards need the signed Run and Session while evaluating deletes.
     first = (models.SessionEnvironment, models.AgentRunEnvironmentRelease)
     last = (models.AgentRunAuthorization, models.AgentRun, models.Session)

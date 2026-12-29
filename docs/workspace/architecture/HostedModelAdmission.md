@@ -120,3 +120,56 @@ validates the received text, payload and tool calls without resending the reques
 When the latest Run ends with a transient model failure, Web offers a retry
 button. It submits a new message (`继续`) in the same session and leaves the
 composer draft and pending attachments untouched.
+
+## Workspace token quotas
+
+Django checks these limits when a caller uses `reserve_model_attempt`.
+The current Runtime sends requests without this step. Saving a rule alone
+does not limit live traffic or grant model access.
+
+A Workspace owner or administrator can supply one UTF-8 JSON object to
+the management command. The command returns the rule's `quotaId`.
+
+```sh
+python manage.py configure_model_quota --workspace-id "$WORKSPACE_ID" --actor-id "$USER_ID" < quota.json
+```
+
+For a group to share one million provider tokens over the preceding five
+hours, replace `group_example` with its IAM group ID in `quota.json`.
+
+```json
+{
+  "groupId": "group_example",
+  "scope": "shared",
+  "limit": 1000000,
+  "windowKind": "rolling",
+  "durationSeconds": 18000
+}
+```
+
+Use `"scope": "member"` for separate limits per group member. For one user,
+replace `groupId` with a numeric `userId` and use `member`. The optional
+`familyId` selects a model family across revisions.
+
+| Window | Boundaries |
+| --- | --- |
+| `rolling` | Look back `durationSeconds` from admission. Exclude the exact left boundary. |
+| `fixed` | Use consecutive periods of `durationSeconds` aligned to `anchorAt`. |
+| `day`, `week`, `month` | Reset at `resetMinute` minutes past midnight in `timeZone`, default UTC. Weekly `resetDay` runs from Monday (1) to Sunday (7). Monthly resets use the last day if the selected day exceeds the month length. |
+
+For the same window and model scope, a user rule takes priority over group
+rules. Group rules take priority over the all-members default. The lowest
+limit wins a tie. Every other window, applicable model scope, and shared
+pool must also allow the request.
+
+To adjust a rule, pass its `quotaId` as `id` with the new `limit`. To change
+it temporarily, send `id`, `temporaryLimit`, `temporaryFrom`, and
+`temporaryUntil` together. Use timestamps with explicit offsets. The base
+limit resumes at `temporaryUntil`. Neither change resets usage.
+
+Admission reserves the estimate in `ModelRunLog` before the caller can send.
+One request can cross the limit. Further requests stop while the balance is
+exhausted. A reported total, including zero, replaces the estimate. A
+confirmed unsent request releases it. An unknown total keeps the estimate
+in each applicable window until settlement or expiry. A group change or
+session deletion leaves the original shared charges in place.

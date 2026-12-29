@@ -26,6 +26,9 @@ from .http.agent_run_api import CreateRunRequest
 from .agent_run_api_cleanup import collect_agent_run_api_cleanup
 from .agent_run_api_credentials import create_credential
 from .agent_run_api_runs import accept_run
+from .model_quota_dispatch import settle_model_attempt
+from .model_quota_retention import collect_due_quota_receipts
+from .model_usage import model_attempt
 
 
 class AgentRunApiCleanupTests(TransactionTestCase):
@@ -120,6 +123,51 @@ class AgentRunApiCleanupTests(TransactionTestCase):
         self.runtime.assert_called_once()
         expected = f"workspace-agent:agent-run:{{{self.run.pk}}}"
         self.redis.return_value.delete.assert_called_once_with(f"{expected}:signals", f"{expected}:live:text", f"{expected}:live:meta", f"{expected}:live:reasoning")
+
+    def test_quota_usage_survives_api_purge_without_diagnostics(self):
+        quota = models.ModelQuota.objects.create(
+            workspace_id=self.run.workspace_id, scope="member", user_id=self.run.user_id,
+            limit=200_000, windowKind="rolling", durationSeconds=18_000,
+        )
+        attempt = model_attempt(self.run)
+        now = attempt.admitted_at
+        logs = models.ModelRunLog.objects
+        base = {"agentRunId": self.run.pk, "modelConfig_id": self.run.modelConfig_id}
+        logs.create(**base, status="success", error="legacy")
+        admission = dict(base, workspaceId=self.run.workspace_id, userId=self.run.user_id, admittedAt=now)
+        logs.create(**admission, status="not_sent")
+        pending = logs.create(
+            **admission, id=attempt.id, status="pending", estimatedTokens=15_000, quotaCleanupAt=now,
+            requestFingerprint="c" * 64,
+        )
+        self.assertEqual(collect_due_quota_receipts(), 0)
+        pending.refresh_from_db()
+        self.assertEqual(pending.quotaCleanupAt, now)
+        failed = logs.create(
+            **admission, status="error", error="provider detail", totalTokens=8_000,
+            requestFingerprint="a" * 64, receiptDigest="b" * 64,
+        )
+        self.settle()
+        self.assertEqual(collect_agent_run_api_cleanup().cleaned, [self.run.pk])
+        self.assertFalse(models.AgentRun.objects.filter(pk=self.run.pk).exists())
+        self.assertCountEqual(logs.values_list("pk", flat=True), [pending.pk, failed.pk])
+        pending.refresh_from_db()
+        failed.refresh_from_db()
+        self.assertEqual((pending.estimatedTokens, failed.totalTokens), (15_000, 8_000))
+        self.assertEqual(failed.receiptDigest, "b" * 64)
+        for fact in (pending, failed):
+            self.assertEqual((fact.error, fact.requestFingerprint), ("", None))
+            self.assertEqual(fact.quotaCleanupAt, now + timedelta(seconds=quota.durationSeconds))
+
+        for _ in range(2):
+            settle_model_attempt(
+                attempt, status="error", usage={"total_tokens": 12_345}, error="provider_unavailable",
+            )
+        pending.refresh_from_db()
+        self.assertEqual(pending.totalTokens, 12_345)
+        self.assertEqual((pending.error, pending.requestFingerprint), ("", None))
+        self.assertEqual(pending.quotaCleanupAt, now + timedelta(seconds=quota.durationSeconds))
+        self.assertEqual(logs.count(), 2)
 
     def test_deleted_credential_leaves_no_receipt_after_cleanup(self):
         self.operation.credential.delete()
