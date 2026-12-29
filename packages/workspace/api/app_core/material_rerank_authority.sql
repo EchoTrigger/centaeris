@@ -80,25 +80,8 @@ SELECT EXISTS (
                               AND origin.job_id = requested.child_job_id
                         ))
                     )
-                    AND (
-                        (session.purpose = 'interactive' AND grant_row.payload->>'schema' = 'workspace.agent_run_authorization.v2')
-                        OR (
-                            session.purpose = 'agentRunApi' AND member.role IN ('owner', 'admin')
-                            AND EXISTS (
-                                SELECT 1
-                                FROM public.app_core_agentrunapioperation AS operation
-                                JOIN public.app_core_agentrunapicredential AS sponsor ON sponsor.id = operation.credential_id
-                                WHERE operation."agentRunId" = run.id AND operation."sessionId" = session.id
-                                  AND sponsor.workspace_id = workspace.id AND sponsor.user_id = actor.id
-                                  AND sponsor.membership_ref = member.id AND sponsor."modelConfig_id" = model.id
-                                  AND (member.revoked_at IS NULL OR sponsor."createdAt" > member.revoked_at)
-                                  AND grant_row.payload->>'schema' = 'workspace.agent_run_authorization.v3'
-                                  AND grant_row.payload#>>'{executionPolicy,purpose}' = 'agentRunApi'
-                                  AND (grant_row.payload#>>'{executionPolicy,deadlineAtMs}')::bigint
-                                      > (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::bigint
-                            )
-                        )
-                    )
+                    AND session.purpose = 'interactive'
+                    AND grant_row.payload->>'schema' = 'workspace.agent_run_authorization.v2'
                     AND (
                         model.provider_id IS NULL
                         OR (provider.id IS NOT NULL AND model.enabled AND model."isCurrent"

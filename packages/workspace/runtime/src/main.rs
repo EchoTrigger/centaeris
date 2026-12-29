@@ -1782,11 +1782,8 @@ fn terminalize_agent_run_failure(
 
 fn hosted_agent_runtime_config(start: &AgentRunStart) -> AgentRuntimeConfig {
     AgentRuntimeConfig {
-        question_input: if start.authorization.execution_policy.is_some() {
-            centaeris_core::runtime::question::QuestionInputCapability::Disabled
-        } else {
-            centaeris_core::runtime::question::QuestionInputCapability::PersistentResponses
-        },
+        question_input:
+            centaeris_core::runtime::question::QuestionInputCapability::PersistentResponses,
         tool_parallelism: centaeris_core::runtime::MAX_TOOL_PARALLELISM,
         agent_instructions: start.session_instructions.clone(),
         model_context_tokens: start.model_context_tokens,
@@ -1925,9 +1922,6 @@ fn execute_agent_run(
     }
     let cancellation_job_store = job_store.clone();
     let cancellation_agent_run_id = agent_run_start.agent_run_id.clone();
-    let cancellation_session_id = agent_run_start.authorization.session_id.clone();
-    let cancellation_authorization_digest = agent_run_start.authorization_digest.clone();
-    let execution_deadline_at_ms = agent_run_start.authorization.deadline_at_ms();
     let cancellation_lifecycle_job_id = lifecycle_job_id.clone();
     let cancellation_lifecycle_lease_owner = lifecycle_lease_owner.clone();
     let cancellation_probe_cache = Arc::new(Mutex::new(None));
@@ -1948,18 +1942,6 @@ fn execute_agent_run(
                             now,
                         )
                         .map_err(|error| format!("run_execution_control_probe_failed:{error}"))?;
-                    if state.lifecycle_lease_current
-                        && !state.cancellation_requested
-                        && execution_deadline_at_ms.is_some_and(|deadline| now >= deadline)
-                    {
-                        cancellation_job_store.request_agent_run_cancellation(
-                            &cancellation_agent_run_id,
-                            &cancellation_session_id,
-                            &cancellation_authorization_digest,
-                            now,
-                        )?;
-                        return Ok(Some("agent_run_cancel_requested".to_string()));
-                    }
                     Ok(agent_run_execution_control_reason(state))
                 })
             },
@@ -1991,7 +1973,6 @@ fn execute_agent_run(
             .payload
             .execution_mode
             == "perRun"
-        && agent_run_start.authorization.execution_policy.is_none()
         && sequence_guard(&session_record_sequence)?.has_model_request_without_recovery_checkpoint()
         && SessionManager::new(store.as_ref().clone())
             .load_session(&agent_run_start.authorization.session_id)?
@@ -2553,9 +2534,6 @@ fn execute_agent_run(
         };
         let late_uploads_only =
             agent_run_start.authorization.asset_refs.is_empty() && !personal_library;
-        if late_uploads_only && agent_run_start.authorization.execution_policy.is_some() {
-            return Ok(None);
-        }
         platform_materials::PlatformMaterialsProvider::connect_current(
             api_url.clone(),
             token.clone(),
@@ -3230,8 +3208,7 @@ fn execute_agent_run(
         }))
         .map_err(|error| error.to_string())?,
     );
-    let mut first_model_request =
-        !has_started_fact && agent_run_start.authorization.execution_policy.is_none();
+    let mut first_model_request = !has_started_fact;
     let mut first_checkpoint_pending = false;
     let mut commit_tool_safe_point = |safe_point: ToolSafePoint| {
         if matches!(&safe_point, ToolSafePoint::ModelOutputReady) && !first_checkpoint_pending {
@@ -7709,20 +7686,12 @@ mod tests {
     }
 
     #[test]
-    fn agent_run_api_runtime_disables_persistent_questions() {
+    fn hosted_runtime_enables_persistent_questions() {
         use centaeris_core::runtime::question::QuestionInputCapability;
-        let mut start = agent_run_start();
+        let start = agent_run_start();
         assert_eq!(
             hosted_agent_runtime_config(&start).question_input,
             QuestionInputCapability::PersistentResponses
-        );
-        start.authorization.schema =
-            agent_run_authorization::AGENT_RUN_API_AUTHORIZATION_SCHEMA.into();
-        start.authorization.execution_policy =
-            Some(agent_run_authorization::ExecutionPolicy::AgentRunApi { deadline_at_ms: 1 });
-        assert_eq!(
-            hosted_agent_runtime_config(&start).question_input,
-            QuestionInputCapability::Disabled
         );
     }
 

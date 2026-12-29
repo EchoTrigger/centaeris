@@ -77,6 +77,7 @@ def new_credential_id() -> str:
     return new_id("credential")
 
 
+# Historical field defaults imported by migrations 0044, 0049 and 0050.
 def new_agent_run_api_credential_id() -> str:
     return new_id("api_credential")
 
@@ -1259,7 +1260,7 @@ class Session(models.Model):
         indexes = [GinIndex(OpClass(Lower("title"), name="gin_bigm_ops"), name="session_title_bigm")]
         constraints = [
             models.CheckConstraint(
-                condition=models.Q(purpose__in=("interactive", "agentRunApi")),
+                condition=models.Q(purpose__in=("interactive", "retired")),
                 name="session_purpose_valid",
             ),
             models.CheckConstraint(
@@ -1731,68 +1732,6 @@ class AgentRun(models.Model):
         if stored_snapshot[3:5] != (self.session_id, self.environment_id):
             raise ValueError("agent_run_environment_binding_immutable")
         return super().save(*args, **kwargs)
-
-
-class ConversationResetPolicy(models.TextChoices):
-    NEVER = "never"
-    ON_REOPEN = "onReopen"
-    AFTER_10_MINUTES = "after10Minutes"
-    AFTER_15_MINUTES = "after15Minutes"
-    AFTER_30_MINUTES = "after30Minutes"
-    AFTER_60_MINUTES = "after60Minutes"
-
-
-class AgentRunApiCredential(models.Model):
-    id = models.CharField(primary_key=True, max_length=64, default=new_agent_run_api_credential_id)
-    workspace = models.ForeignKey(Workspace, on_delete=models.PROTECT)
-    user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT)
-    membership_ref = models.CharField(max_length=64)
-    name = models.CharField(max_length=120)
-    modelConfig = models.ForeignKey(ModelConfig, on_delete=models.PROTECT)
-    pluginNames = models.JSONField(default=list)
-    sourceObjectRefs = models.JSONField(default=list)
-    secretDigest = models.CharField(max_length=64, unique=True)
-    encryptedSecret = models.TextField(blank=True, default="")
-    resetPolicy = models.CharField(max_length=16, choices=ConversationResetPolicy, default=ConversationResetPolicy.NEVER)
-    createdAt = models.DateTimeField(auto_now_add=True)
-
-
-class AgentRunApiConversation(models.Model):
-    id = models.CharField(primary_key=True, max_length=64, default=new_agent_run_api_conversation_id)
-    credential = models.ForeignKey(AgentRunApiCredential, on_delete=models.SET_NULL, null=True)
-    sessionId = models.CharField(max_length=64, unique=True)
-    closedAt = models.DateTimeField(null=True, blank=True)
-    supersededById = models.CharField(max_length=64, blank=True, default="")
-    purgedAt = models.DateTimeField(null=True, blank=True)
-
-
-class AgentRunApiOperation(models.Model):
-    credential = models.ForeignKey(AgentRunApiCredential, on_delete=models.SET_NULL, null=True)
-    operationId = models.CharField(max_length=128)
-    requestDigest = models.CharField(max_length=64)
-    # Keep acceptance independent of temporary execution records and their erasure.
-    agentRunId = models.CharField(max_length=64, unique=True)
-    sessionId = models.CharField(max_length=64, db_index=True)
-    conversationId = models.CharField(max_length=64, blank=True, default="")
-    acceptedAt = models.DateTimeField(auto_now_add=True)
-    deadlineAt = models.DateTimeField()
-    expiresAt = models.DateTimeField()
-    runStatus = models.CharField(max_length=16, default="queued")
-    cleanupStatus = models.CharField(max_length=16, default="pending")
-    nextCleanupAt = models.DateTimeField(null=True, blank=True)
-    reasonCode = models.CharField(max_length=160, blank=True, default="")
-    deliveryLeaseUntil = models.DateTimeField(null=True, blank=True)
-    deliveryClosedAt = models.DateTimeField(null=True, blank=True)
-
-    class Meta:
-        constraints = [
-            models.UniqueConstraint(fields=["credential", "operationId"], name="agent_run_api_operation_unique"),
-            models.CheckConstraint(condition=models.Q(runStatus__in=("queued", "running", "completed", "failed", "cancelled")),
-                                   name="agent_run_api_run_status_valid"),
-            models.CheckConstraint(condition=models.Q(cleanupStatus__in=("pending", "cleaning", "completed", "failed", "retained")),
-                                   name="agent_run_api_cleanup_status_valid"),
-        ]
-        indexes = [models.Index(fields=["cleanupStatus", "acceptedAt"], name="agent_run_api_cleanup_due")]
 
 
 class HostedOperationReceipt(models.Model):

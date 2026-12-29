@@ -1,13 +1,11 @@
 """Run the Runtime's dispatch query against the migrated Workspace schema."""
 
-from datetime import timedelta
 from pathlib import Path
 import re
 
 from django.contrib.auth import get_user_model
 from django.db import connection, transaction
 from django.test import TestCase
-from django.utils import timezone
 
 from .agent_run_authorization_factory import create_agent_run_authorization
 from .credentials import encrypt_credential_secret
@@ -15,7 +13,7 @@ from .decision_models import decision_routes, dispatch_authority
 from .delegated_execution import EXECUTION_AUTHORITY, parse_child
 from .material_access import MaterialAccess
 from .models import (
-    AgentRun, AgentRunApiCredential, AgentRunApiOperation, ModelConfig, ModelProvider,
+    AgentRun, ModelConfig, ModelProvider,
     ProviderCredential, SessionEvent, SubagentMaterialCall, Workspace, WorkspaceGroup,
     WorkspaceMaterialRanking, WorkspaceMembership, WorkspaceModelAccess,
 )
@@ -70,8 +68,8 @@ class MaterialRerankAuthorityTests(TestCase):
             credentialApiBase=BASE, **NO_EXECUTION,
         )
 
-    def start(self, run, policy=None):
-        grant = create_agent_run_authorization(run, image_digest="sha256:" + "0" * 64, execution_policy=policy)
+    def start(self, run):
+        grant = create_agent_run_authorization(run, image_digest="sha256:" + "0" * 64)
         owner = leased_model_execution_fixture(self, run)
         call = SessionEvent.objects.create(
             eventId="search", workspace=self.workspace, session=run.session, agent_run=run,
@@ -189,41 +187,6 @@ class MaterialRerankAuthorityTests(TestCase):
         other = ModelConfig.objects.create(provider=self.chat, modelName="writer-next")
         # AgentRun.save forbids this change. Simulate a storage mismatch directly.
         AgentRun.objects.filter(pk=self.agent_run.pk).update(modelConfig=other)
-        self.assertFalse(self.allowed())
-
-    def test_api_run_requires_current_admin_and_live_execution_authority(self):
-        self.member.role = "admin"
-        self.member.save(update_fields=["role"])
-        run = AgentRun.objects.create(
-            workspace=self.workspace, user=self.actor, modelConfig=self.model, prompt="fixture", status="running",
-            session=create_session(workspace=self.workspace, owner=self.actor, purpose="agentRunApi"),
-        )
-        sponsor = AgentRunApiCredential.objects.create(
-            workspace=self.workspace, user=self.actor, membership_ref=self.member.pk,
-            name="Ranking API fixture", modelConfig=self.model, secretDigest="1" * 64,
-        )
-        deadline = timezone.now() + timedelta(minutes=10)
-        operation = AgentRunApiOperation.objects.create(
-            credential=sponsor, operationId="fixture", requestDigest="2" * 64,
-            agentRunId=run.pk, sessionId=run.session_id, deadlineAt=deadline, expiresAt=deadline + timedelta(hours=1),
-        )
-        policy = {"purpose": "agentRunApi", "deadlineAtMs": int(deadline.timestamp() * 1000)}
-        grant = self.start(run, policy)
-        self.assertFalse(self.allowed(authorizationDigest=None))
-        self.assertTrue(self.allowed())
-        for row, values in (
-            (self.member, {"role": "member"}),
-            (sponsor, {"membership_ref": "another-member"}),
-            (operation, {"sessionId": "another-session"}),
-            (grant, {"payload": grant.payload | {"executionPolicy": policy | {"deadlineAtMs": 1}}}),
-        ):
-            with self.subTest(model=row._meta.label), transaction.atomic():
-                type(row).objects.filter(pk=row.pk).update(**values)
-                self.assertFalse(self.allowed())
-                transaction.set_rollback(True)
-        sponsor.delete()
-        operation.refresh_from_db()
-        self.assertIsNone(operation.credential_id)
         self.assertFalse(self.allowed())
 
     def test_workspace_reranking_is_independent_of_unrelated_groups(self):

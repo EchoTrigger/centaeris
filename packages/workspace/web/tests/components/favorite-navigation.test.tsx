@@ -114,6 +114,22 @@ test("legacy placeholder links cannot open work pages for owners or reappear whe
   router.dispose();
 });
 
+test("retired developer settings and documentation return to Agent without requesting credentials", async () => {
+  window.history.replaceState(null, "", "/w/demo/settings/developer?view=docs&topic=quickstart");
+  const router = createRouter();
+  render(<FrontendProvider><RouterProvider router={router} /></FrontendProvider>);
+  await hydrate(null);
+  expect(router.state.location.pathname + router.state.location.search).toBe("/w/demo/app");
+  await act(async () => { await router.navigate("/w/demo/settings/preferences"); });
+  const settings = within(await screen.findByRole("navigation", { name: "Settings" }));
+  expect(settings.queryByRole("link", { name: "Developer" })).toBeNull();
+  expect(screen.queryByRole("option", { name: "Developer", hidden: true })).toBeNull();
+  await act(async () => { await router.navigate("/w/demo/settings/developer"); });
+  expect(router.state.location.pathname).toBe("/w/demo/app");
+  expect(fixture.requests.filter(path => path.includes("/api-credentials") || path.startsWith("/api/v1/agent/"))).toEqual([]);
+  router.dispose();
+});
+
 test("an unconfigured workspace keeps the default sidebar even after pinned sessions arrive", async () => {
   fixture.bootstrapSessions = [];
   window.history.replaceState(null, "", "/");
@@ -150,7 +166,7 @@ test("an Agent-only member cannot enter disabled catalogs from a saved URL or se
   await waitFor(() => expect(router.state.location.pathname).toBe("/w/demo/app"));
   expect(rail.getAllByRole("link").map(link => link.textContent)).toEqual(["Agent"]);
   expect(rail.queryByRole("button", { name: "Favorites" })).toBeNull();
-  for (const path of ["library/file", "extensions", "work", "work/tasks/id", "settings/plugins"]) {
+  for (const path of ["library/file", "extensions", "work", "work/tasks/id", "settings/plugins", "settings/developer"]) {
     await act(async () => { await router.navigate("/w/demo/" + path); });
     await waitFor(() => expect(router.state.location.pathname).toBe("/w/demo/app"));
   }

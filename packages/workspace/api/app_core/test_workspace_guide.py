@@ -8,6 +8,7 @@ from unittest.mock import patch
 from django.contrib.auth import get_user_model
 from django.db import DatabaseError, IntegrityError, transaction
 from django.test import Client, TestCase, override_settings
+from django.utils import timezone
 
 from .models import (
     AgentRun, McpBearerCredential, ModelConfig, ModelProvider, ProviderCredential,
@@ -219,8 +220,12 @@ class WorkspaceGuideTests(TestCase):
         self.assertTrue(self.steps()["conversation"])
         self.client.force_login(self.other)
         self.assertFalse(self.steps()["conversation"])
-        other_session = create_session(workspace=self.workspace, owner=self.other, purpose="agentRunApi")
-        AgentRun.objects.create(workspace=self.workspace, session=other_session, user=self.other, modelConfig=model, prompt="API")
+        other_session = create_session(workspace=self.workspace, owner=self.other)
+        AgentRun.objects.create(workspace=self.workspace, session=other_session, user=self.other, modelConfig=model, prompt="Hello")
+        self.assertTrue(self.steps()["conversation"])
+        other_session.status = "deleted"
+        other_session.deletedAt = timezone.now()
+        other_session.save(update_fields=["status", "deletedAt"])
         self.assertFalse(self.steps()["conversation"])
 
     def install(self, *, credential=True):

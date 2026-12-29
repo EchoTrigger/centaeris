@@ -1167,66 +1167,8 @@ button.activityOperationSummary:hover { color: var(--on-surface); }
 .workspaceSettingsContent { display: flex; min-width: 0; min-height: 0; flex: 1; flex-direction: column; overflow: hidden; border: 0; border-radius: var(--workspace-frame-radius); background: var(--surface-color); }
 .workspaceSettingsContent:focus { outline: none; }
 .workspaceSettingsScroll { min-height: 0; flex: 1; overflow: auto; }
-.workspaceSettingsScroll:has(.developerSettings) { scrollbar-gutter: stable; }
-.developerSettings { color: var(--on-surface); }
-.developerSettings p { margin: 0; line-height: 1.65; overflow-wrap: anywhere; }
-.developerSettings .settingsPageHeading p { margin-top: 6px; color: var(--process-text); }
-.developerSection { display: grid; min-width: 0; gap: 12px; }
-.developerSection p { color: var(--process-text); font-size: 13px; }
-.developerSection p[role="alert"] { color: var(--error); }
-.developerSectionHead, .developerActions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; }
-.developerSectionHead { justify-content: space-between; }
-.developerSectionHead p { margin-top: 4px; }
-.developerExampleLanguages { display: flex; gap: 2px; padding: 3px; border-radius: 8px; background: var(--surface-color); }
-.developerExampleLanguages button { min-height: 28px; padding: 0 9px; border: 0; border-radius: 6px; background: transparent; color: var(--process-text); font: inherit; font-size: 12px; }
-.developerExampleLanguages button:hover, .developerExampleLanguages button[aria-pressed="true"] { color: var(--on-surface); }
-.developerExampleLanguages button[aria-pressed="true"] { font-weight: 600; }
-.developerActions { justify-content: flex-end; }
-.developerSettings :is(.primary, .secondary) { min-height: 34px; border-radius: 7px; padding: 5px 12px; font-size: 12px; }
-.developerCopy { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 8px; }
-.developerCopy > span { color: var(--process-text); font-size: 12px; }
-.themeConfirmDialog.developerCredentialConfirm { border: 0; }
-.developerEndpoint { display: flex; align-items: baseline; gap: 10px; padding: 12px; border-radius: 7px; background: var(--surface-color); overflow-wrap: anywhere; }
-.developerMethod { color: var(--primary-color); font-weight: 700; }
-.developerArticle pre, .developerSection pre { margin: 0; padding: 13px; border-radius: 7px; overflow-x: auto; background: var(--surface-variant); line-height: 1.6; }
-.developerSection pre { background: var(--surface-color); }
-.developerCredentialForm, .developerIssued { display: grid; gap: 10px; padding: 14px; border-radius: 7px; background: var(--surface-color); }
-.developerIssued h3 { margin: 0; font-size: 14px; }
-.developerSettings fieldset { display: grid; min-inline-size: 0; gap: 12px; margin: 0; padding: 0; border: 0; }
-.developerSettings legend { margin-bottom: 8px; padding: 0; font-weight: 600; }
-.developerSettings .field { min-width: 0; font-size: 13px; }
-.developerSettings .field :is(input, select) { background: var(--surface-color); color: var(--on-surface); }
-.developerOptionalScopes { padding: 8px 0; }
-.developerOptionalScopes > summary, .developerEvent > summary { cursor: pointer; }
-.developerOptionalScopes > fieldset { margin-top: 14px; }
-.developerScopeOptions { display: grid; gap: 5px; max-height: 190px; overflow-y: auto; }
-.developerScopeOptions label { display: flex; align-items: baseline; gap: 8px; overflow-wrap: anywhere; }
-.developerScopeOptions input { flex: none; }
-.developerCredentialList { margin: 0; padding: 0; list-style: none; }
-.developerCredentialList > li { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 10px; padding: 11px 0; border-top: 1px solid var(--outline-variant); overflow-wrap: anywhere; }
-.developerCredentialList > li > div { min-width: 0; }
-.developerCredentialList > li > .developerActions { margin-inline-start: auto; }
-.developerCredentialList > li:last-child { padding-bottom: 0; }
-.developerCredentialList > li > span { color: var(--process-text); font-size: 12px; }
-.developerScopeDetails { margin-top: 5px; font-size: 12px; }
-.developerScopeDetails summary { cursor: pointer; }
-.developerArticle { font-size: 14px; line-height: 1.65; }
-.developerProse .markdownContent { color: inherit; font-size: inherit; line-height: inherit; }
-.developerProse .markdownContent > p:not(:last-child) { margin-bottom: 12px; }
-.developerArticle :is(h2, h3, h4) { line-height: 1.4; }
-.developerProse h2, .developerReference h2 { margin-bottom: 9px; font-size: 17px; font-weight: 600; }
-.developerProse h3, .developerReference h3 { margin-bottom: 6px; font-size: 14px; font-weight: 600; }
-.developerArticle > :is(.developerReference, .developerSection) { margin-top: 22px; }
-.developerReferenceOperation, .developerEvent { padding: 12px 0; border-top: 1px solid var(--outline-variant); }
-.developerReferenceOperation :is(h3, h4) { margin-top: 0; }
-.developerReferenceOperation h4 { margin: 14px 0 6px; font-size: 13px; }
-.developerReferenceOperation ul { margin: 9px 0 0; padding-inline-start: 20px; }
-.developerTable { max-width: 100%; overflow-x: auto; }
-.developerTable table { width: 100%; border-collapse: collapse; text-align: start; font-size: 12px; }
-.developerTable :is(th, td) { padding: 7px 8px; border-bottom: 1px solid var(--outline-variant); text-align: start; vertical-align: top; }
-.developerTable thead { background: var(--surface-variant); }
-.developerTable code { overflow-wrap: anywhere; }
-.developerEvent > .developerTable { margin-top: 8px; }
+.copyControl { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.copyControl > span { color: var(--process-text); font-size: 12px; }
 .workspaceSettingsScroll > .capabilitySettings, .workspaceSettingsScroll > .workspaceModelsLayout { height: 100%; }
 .workspaceSettingsScroll > .workspaceModelsLayout { width: var(--settings-page-width); margin-inline: auto; }
 .workspaceModelsHeading { display: flex; flex-direction: column; align-items: flex-start; padding-bottom: 24px; }
@@ -1298,9 +1240,9 @@ button.activityOperationSummary:hover { color: var(--on-surface); }
 .directorySettings { display: grid; gap: 8px; font-size: 14px; }
 .directorySettings p { margin: 0; }
 .directoryRow { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
-.directoryRow > label, .directoryRow > span:not(.developerCopy) { flex: 1 1 250px; min-width: 0; overflow-wrap: anywhere; }
-.directoryRow .developerCopy { max-width: 100%; }
-.directoryRow .developerCopy > button { flex: none; }
+.directoryRow > label, .directoryRow > span:not(.copyControl) { flex: 1 1 250px; min-width: 0; overflow-wrap: anywhere; }
+.directoryRow .copyControl { max-width: 100%; }
+.directoryRow .copyControl > button { flex: none; }
 @media (max-width: 640px) {
   .providerForm label:has(> span) { grid-template-columns: minmax(0, 1fr); }
   .providerActions { gap: 6px; }

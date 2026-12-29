@@ -11,8 +11,6 @@ use unicode_normalization::UnicodeNormalization;
 
 pub const AGENT_RUN_AUTHORIZATION_SCHEMA: &str = "workspace.agent_run_authorization.v2";
 const AGENT_RUN_AUTHORIZATION_SIGNATURE_DOMAIN: &str = "workspace:agent-run-authorization:v2\0";
-pub const AGENT_RUN_API_AUTHORIZATION_SCHEMA: &str = "workspace.agent_run_authorization.v3";
-const AGENT_RUN_API_AUTHORIZATION_SIGNATURE_DOMAIN: &str = "workspace:agent-run-authorization:v3\0";
 pub(crate) const MAX_DECLARED_INPUTS: usize = 64;
 
 mod environment_profile;
@@ -52,27 +50,6 @@ pub struct WorkspaceAgentRunAuthorization {
     pub plugin_activation: PluginActivationSnapshotV1,
     pub environment_profile: EnvironmentProfile,
     pub environment_profile_digest: String,
-    #[serde(
-        default,
-        deserialize_with = "deserialize_execution_policy",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub execution_policy: Option<ExecutionPolicy>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(tag = "purpose", rename_all = "camelCase", deny_unknown_fields)]
-pub enum ExecutionPolicy {
-    AgentRunApi {
-        #[serde(rename = "deadlineAtMs")]
-        deadline_at_ms: i64,
-    },
-}
-
-fn deserialize_execution_policy<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> Result<Option<ExecutionPolicy>, D::Error> {
-    ExecutionPolicy::deserialize(deserializer).map(Some)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -96,13 +73,8 @@ pub struct SandboxResources {
 
 impl WorkspaceAgentRunAuthorization {
     pub fn validate(&self) -> Result<(), String> {
-        match (&*self.schema, &self.execution_policy) {
-            (AGENT_RUN_AUTHORIZATION_SCHEMA, None) => {}
-            (
-                AGENT_RUN_API_AUTHORIZATION_SCHEMA,
-                Some(ExecutionPolicy::AgentRunApi { deadline_at_ms }),
-            ) if *deadline_at_ms > 0 => {}
-            _ => return Err("workspace_agent_run_authorization_schema_mismatch".into()),
+        if self.schema != AGENT_RUN_AUTHORIZATION_SCHEMA {
+            return Err("workspace_agent_run_authorization_schema_mismatch".into());
         }
         for (name, value) in [
             ("id", self.id.as_str()),
@@ -179,12 +151,6 @@ impl WorkspaceAgentRunAuthorization {
         Ok(self.environment_profile.network)
     }
 
-    pub fn deadline_at_ms(&self) -> Option<i64> {
-        self.execution_policy
-            .as_ref()
-            .map(|ExecutionPolicy::AgentRunApi { deadline_at_ms }| *deadline_at_ms)
-    }
-
     pub fn validate_agent_run_binding(&self, agent_run_id: &str) -> Result<(), String> {
         self.validate()?;
         if self.agent_run_id != agent_run_id {
@@ -217,7 +183,7 @@ impl WorkspaceAgentRunAuthorization {
         let digest = self.digest()?;
         let mut mac = Hmac::<Sha256>::new_from_slice(signing_key)
             .map_err(|_| "invalid workspace AgentRun authorization signing key".to_string())?;
-        mac.update(self.signature_domain()?.as_bytes());
+        mac.update(AGENT_RUN_AUTHORIZATION_SIGNATURE_DOMAIN.as_bytes());
         mac.update(digest.as_bytes());
         let bytes = mac.finalize().into_bytes();
         Ok(format!(
@@ -233,26 +199,17 @@ impl WorkspaceAgentRunAuthorization {
     pub fn verify_signature(&self, signing_key: &[u8], signature: &str) -> Result<(), String> {
         let bytes = decode_signature(signature)?;
         let digest = self.digest()?;
-        Self::verify_digest_signature(signing_key, &bytes, &digest, self.signature_domain()?)
-    }
-
-    fn signature_domain(&self) -> Result<&'static str, String> {
-        match self.schema.as_str() {
-            AGENT_RUN_AUTHORIZATION_SCHEMA => Ok(AGENT_RUN_AUTHORIZATION_SIGNATURE_DOMAIN),
-            AGENT_RUN_API_AUTHORIZATION_SCHEMA => Ok(AGENT_RUN_API_AUTHORIZATION_SIGNATURE_DOMAIN),
-            _ => Err("workspace_agent_run_authorization_schema_mismatch".into()),
-        }
+        Self::verify_digest_signature(signing_key, &bytes, &digest)
     }
 
     fn verify_digest_signature(
         signing_key: &[u8],
         bytes: &[u8],
         digest: &str,
-        domain: &str,
     ) -> Result<(), String> {
         let mut mac = Hmac::<Sha256>::new_from_slice(signing_key)
             .map_err(|_| "invalid workspace AgentRun authorization signing key".to_string())?;
-        mac.update(domain.as_bytes());
+        mac.update(AGENT_RUN_AUTHORIZATION_SIGNATURE_DOMAIN.as_bytes());
         mac.update(digest.as_bytes());
         mac.verify_slice(bytes)
             .map_err(|_| "workspace AgentRun authorization signature mismatch".to_string())
@@ -302,12 +259,7 @@ impl ValidatedAuthorization<'_> {
     ) -> Result<(), String> {
         self.verify_digest_binding(expected_digest)?;
         let bytes = decode_signature(signature)?;
-        WorkspaceAgentRunAuthorization::verify_digest_signature(
-            key,
-            &bytes,
-            expected_digest,
-            self.0.signature_domain()?,
-        )
+        WorkspaceAgentRunAuthorization::verify_digest_signature(key, &bytes, expected_digest)
     }
 }
 
@@ -422,27 +374,25 @@ mod tests {
     }
 
     #[test]
-    fn agent_run_api_policy_is_required_signed_and_schema_specific() {
+    fn authorization_rejects_retired_api_grants_and_policy_fields() {
         let mut grant = authorization();
-        grant.schema = AGENT_RUN_API_AUTHORIZATION_SCHEMA.into();
-        assert!(grant.validate().is_err());
-        grant.execution_policy = Some(ExecutionPolicy::AgentRunApi {
-            deadline_at_ms: 1_800_000_000_000,
+        grant.schema = "workspace.agent_run_authorization.v3".into();
+        assert_eq!(
+            grant.validate().unwrap_err(),
+            "workspace_agent_run_authorization_schema_mismatch"
+        );
+        let policy = serde_json::json!({
+            "purpose": "agentRunApi",
+            "deadlineAtMs": 1_800_000_000_000_i64,
         });
-        grant.validate().unwrap();
-        let signature = grant.signature(b"test-key").unwrap();
-        grant.verify_signature(b"test-key", &signature).unwrap();
-        grant.execution_policy = Some(ExecutionPolicy::AgentRunApi {
-            deadline_at_ms: 1_800_000_000_001,
-        });
-        assert!(grant.verify_signature(b"test-key", &signature).is_err());
-        grant.execution_policy = Some(ExecutionPolicy::AgentRunApi { deadline_at_ms: 0 });
-        assert!(grant.validate().is_err());
-        grant.schema = AGENT_RUN_AUTHORIZATION_SCHEMA.into();
-        assert!(grant.validate().is_err());
-        let mut wire = serde_json::to_value(authorization()).unwrap();
-        wire["executionPolicy"] = Value::Null;
-        assert!(serde_json::from_value::<WorkspaceAgentRunAuthorization>(wire).is_err());
+        for schema in [AGENT_RUN_AUTHORIZATION_SCHEMA, grant.schema.as_str()] {
+            for value in [policy.clone(), Value::Null] {
+                let mut wire = serde_json::to_value(authorization()).unwrap();
+                wire["schema"] = schema.into();
+                wire["executionPolicy"] = value;
+                assert!(serde_json::from_value::<WorkspaceAgentRunAuthorization>(wire).is_err());
+            }
+        }
     }
 
     #[test]

@@ -116,11 +116,8 @@ def _current_input(
     if declared is None:
         from .supplement_inputs import admitted_supplement_input
         declared = admitted_supplement_input(agent_run, input_ref, expected_authorization_digest)
-    if agent_run.session.purpose == "agentRunApi":
-        from .agent_run_api_credentials import credential_for_run
-        credential = credential_for_run(agent_run)
-        if credential is None or link.sourceObject_id not in credential.sourceObjectRefs:
-            raise DeferredInputResolutionError("access_revoked")
+    if agent_run.session.purpose != "interactive":
+        raise DeferredInputResolutionError("access_revoked")
     virtual_path = allocated_virtual_paths(agent_run).get(input_ref)
     if virtual_path is None:
         from .assets import _virtual_filename

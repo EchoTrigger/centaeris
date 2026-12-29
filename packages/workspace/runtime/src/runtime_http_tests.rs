@@ -442,6 +442,7 @@ fn runtime_http_router_contract() {
         }
         for (method, path) in [
             ("GET", "/banana"),
+            ("POST", "/internal/agent-runs/api-run-purge"),
             ("POST", "/internal/jobsXYZ"),
             ("POST", "/internal/job-outboxXYZ"),
             ("GET", "/internal/jobs/"),

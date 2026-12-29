@@ -1,10 +1,13 @@
 """Upgrade real historical tables in disposable PostgreSQL databases."""
 from datetime import timedelta
+from hashlib import sha256
+from uuid import uuid4
 
+from asgiref.sync import async_to_sync
 from django.contrib.auth import get_user_model
-from django.db import connection, transaction
+from django.db import IntegrityError, connection, transaction
 from django.db.migrations.executor import MigrationExecutor
-from django.test import TransactionTestCase
+from django.test import Client, TransactionTestCase
 from django.utils import timezone
 
 from .migration_authorization_fixtures import historical_digest, historical_signature
@@ -155,5 +158,105 @@ class EntryRetirementMigrationTests(TransactionTestCase):
                 {"version": 1, "modelConfigRef": run.modelConfig_id, "operationId": "accepted"},
                 content_type="application/json")
             self.assertEqual(response.status_code, 404)
+            self.assertEqual(self.snapshot(), before)
+        self.assert_cleaned()
+
+    def test_retired_private_history_never_becomes_interactive(self):
+        target = [("app_core", "0113_retire_agent_run_api")]
+        with isolated_migration_database(PREVIOUS, route_current_models=True) as self.db:
+            run = self.seed_run("agentRunApi")
+            source = self.rows("Source").create(workspace=self.workspace, createdBy=self.user,
+                name="Shared", sourceType="upload", status="ready")
+            asset = self.rows("SourceObject").create(workspace=self.workspace, source=source,
+                objectType="file", displayName="original.txt", displayPath="/original.txt", status="ready",
+                sizeBytes=4, sha256="sha256:" + "e" * 64, storageKey="shared-file", sourceVersion="version-1")
+            token = "app-" + "x" * 24
+            credential = self.rows("AgentRunApiCredential").create(workspace=self.workspace, user=self.user,
+                membership_ref=run.membership_ref, modelConfig=run.modelConfig, name="Former key",
+                sourceObjectRefs=[asset.pk], secretDigest=sha256(token.encode()).hexdigest(), encryptedSecret="fixture")
+            conversation = self.rows("AgentRunApiConversation").create(credential=credential, sessionId=run.session_id)
+            operation = self.rows("AgentRunApiOperation").create(credential=credential, sessionId=run.session_id,
+                agentRunId=run.pk, conversationId=conversation.pk, operationId=f"{int(run.completedAt.timestamp())}.{uuid4()}",
+                requestDigest="e" * 64,
+                deadlineAt=run.completedAt, expiresAt=run.completedAt + timedelta(days=1),
+                deliveryLeaseUntil=run.completedAt + timedelta(hours=1), runStatus="completed", cleanupStatus="retained")
+            self.rows("AgentRunApiOperation").create(credential=None, sessionId="already-purged",
+                agentRunId="purged-run", operationId="cleaned", requestDigest="a" * 64,
+                deadlineAt=run.completedAt, expiresAt=run.completedAt + timedelta(days=1),
+                deliveryClosedAt=run.completedAt, runStatus="completed", cleanupStatus="completed")
+            with transaction.atomic(using=self.db.alias):
+                visible = self.rows("Session").create(workspace=self.workspace, owner=self.user, title="Visible")
+                env = self.rows("SessionEnvironment").create(session=visible)
+                self.rows("Session").filter(pk=visible.pk).update(current_environment=env)
+
+            self.apps = MigrationExecutor(self.db).migrate(WORK).apps
+            with self.assertRaisesRegex(RuntimeError, "execution_not_drained"):
+                MigrationExecutor(self.db).migrate(target)
+            receipt = self.rows("AgentRunApiOperation").filter(pk=operation.pk)
+            receipt.update(deliveryLeaseUntil=None, deliveryClosedAt=run.completedAt, sessionId=visible.pk)
+            with self.assertRaisesRegex(RuntimeError, "operation_not_settled_or_invalid"):
+                MigrationExecutor(self.db).migrate(target)
+            receipt.update(sessionId=run.session_id, runStatus="failed")
+            with self.assertRaisesRegex(RuntimeError, "operation_not_settled_or_invalid"):
+                MigrationExecutor(self.db).migrate(target)
+            # The client disconnected before it could observe the completed Run.
+            receipt.update(runStatus="running")
+            private = self.rows("Session").filter(pk=run.session_id)
+            private.update(purpose="interactive")
+            with self.assertRaisesRegex(RuntimeError, "operation_not_settled_or_invalid"):
+                MigrationExecutor(self.db).migrate(target)
+            private.update(purpose="agentRunApi")
+            self.assertTrue(self.rows("AgentRunApiCredential").filter(pk=credential.pk).exists())
+            self.assertEqual(self.rows("Session").get(pk=run.session_id).purpose, "agentRunApi")
+
+            before = self.snapshot()
+            sessions = {row["id"]: row for row in self.rows("Session").values()}
+            sessions[run.session_id]["purpose"] = "retired"
+            self.apps = MigrationExecutor(self.db).migrate(target).apps
+            self.assertEqual(self.snapshot(), before)
+            self.assertEqual({row["id"]: row for row in self.rows("Session").values()}, sessions)
+            self.assertFalse(any("agentrunapi" in table for table in self.db.introspection.table_names()))
+            with self.db.cursor() as cursor:
+                cursor.execute("SELECT proname FROM pg_proc WHERE proname LIKE 'agent_run_api_session_%'")
+                self.assertEqual(cursor.fetchall(), [])
+            with self.assertRaises(IntegrityError):
+                self.rows("Session").filter(pk=run.session_id).update(purpose="interactive")
+            with self.assertRaises(IntegrityError):
+                self.rows("AgentRunEnvironmentRelease").filter(agent_run_id=run.pk).delete()
+
+            self.client.force_login(get_user_model().objects.get(pk=self.user.pk))
+            workspace_path = f"/api/workspaces/{self.workspace.pk}"
+            sessions = self.client.get(f"{workspace_path}/sessions").json()["sessions"]
+            self.assertEqual([row["id"] for row in sessions], [visible.pk])
+            for query, expected in (("Historical session", []), ("Visible", [visible.pk])):
+                response = self.client.get(f"{workspace_path}/sessions/search", {"query": query})
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual([hit["sessionId"] for hit in response.json()["matches"]], expected)
+            steps = self.client.get(f"{workspace_path}/guide").json()["guide"]["steps"]
+            self.assertFalse(next(step["completed"] for step in steps if step["id"] == "conversation"))
+            response = self.client.get(f"/api/sessions/{visible.pk}/outputs")
+            self.assertEqual(response.status_code, 200)
+            response = self.client.get(f"/api/sessions/{run.session_id}/outputs")
+            self.assertEqual(response.status_code, 404)
+            self.assertEqual(response.json(), {"error": "session_not_found"})
+            response = self.client.get(f"{workspace_path}/presentation/events", {"sessionId": visible.pk})
+            self.assertEqual(response.status_code, 200)
+            async_to_sync(response.aclose)()
+            response = self.client.get(f"{workspace_path}/presentation/events", {"sessionId": run.session_id})
+            self.assertEqual(response.status_code, 404)
+            self.assertEqual(response.json(), {"error": "presentation_scope_not_found"})
+
+            external = Client(headers={"Authorization": f"Bearer {token}", "Idempotency-Key": operation.operationId})
+            prefix = "/api/v1/agent"
+            for path, body in (
+                ("execute", {"prompt": "Historical input"}),
+                ("messages", {"prompt": "Another message", "conversationId": conversation.pk}),
+                (f"conversations/{conversation.pk}/close", {}),
+                (f"executions/{run.pk}/cancel", {}),
+            ):
+                response = external.post(f"{prefix}/{path}", body, content_type="application/json")
+                self.assertEqual(response.status_code, 404, path)
+            self.assertEqual(external.get(f"{prefix}/operations/{operation.operationId}").status_code, 404)
+            self.assertEqual(self.client.get(f"{workspace_path}/api-credentials").status_code, 404)
             self.assertEqual(self.snapshot(), before)
         self.assert_cleaned()

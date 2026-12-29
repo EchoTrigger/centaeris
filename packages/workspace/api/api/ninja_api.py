@@ -86,9 +86,6 @@ api.add_router("/internal", internal_assistant_connectors_router)
 from app_core.http.workspace_resources import router as workspace_resources_router
 api.add_router("/api", workspace_resources_router)
 
-from app_core.http.agent_run_api import router as agent_run_api_router
-api.add_router("/api", agent_run_api_router)
-
 from app_core.http.workspace_guide import router as workspace_guide_router
 api.add_router("/api", workspace_guide_router)
 

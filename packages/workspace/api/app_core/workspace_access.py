@@ -95,7 +95,9 @@ def shared_submission_membership_for(user, workspace_id: str) -> WorkspaceMember
 
 def agent_run_actor_active(agent_run) -> bool | None:
     """None means the original grant is gone. An inactive actor still owns the input history."""
-    active = WorkspaceMembership.objects.filter(
+    if agent_run.session.purpose != "interactive":
+        return None
+    return WorkspaceMembership.objects.filter(
         Q(revoked_at__isnull=True) | Q(revoked_at__lt=agent_run.createdAt),
         id=agent_run.membership_ref,
         workspace_id=agent_run.workspace_id,
@@ -103,11 +105,6 @@ def agent_run_actor_active(agent_run) -> bool | None:
         user_id=agent_run.user_id,
         role__in=WORKSPACE_ROLES,
     ).values_list("user__is_active", flat=True).first()
-    if active is None or agent_run.session.purpose != "agentRunApi":
-        return active
-    from .agent_run_api_credentials import authority_is_current, credential_for_run
-    credential = credential_for_run(agent_run)
-    return active if credential and authority_is_current(credential) else None
 
 
 def agent_run_membership_is_current(agent_run) -> bool:

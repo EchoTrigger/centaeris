@@ -72,7 +72,7 @@ function Preview({ data }: { data: Settings }) {
   const model = models.find(item => item.id === effective.modelConfigRef);
   const names = effective.sourceIds?.map(id => sources.find(item => item.id === id)?.name ?? t("chatPolicy.source_unavailable"));
   return <dl className="chatPolicyPreview">
-    <dt>{t("developer.model")}</dt>
+    <dt>{t("models.model")}</dt>
     <dd>{model?.displayName || (effective.modelConfigRef ? t("modelSettings.unavailableDefault") : t("chatPolicy.unset"))}</dd>
     {effective.thinkingMode && <><dt>{t("chatPolicy.effort")}</dt><dd>{effective.thinkingMode}</dd></>}
     <dt>{t("chatPolicy.switch")}</dt>

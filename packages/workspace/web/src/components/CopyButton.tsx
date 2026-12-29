@@ -8,13 +8,13 @@ export function CopyButton({ value, label }: { value: string; label: string }) {
   async function copy() {
     try {
       await navigator.clipboard.writeText(value);
-      setStatus("developer.copied");
+      setStatus("common.copied");
     } catch {
-      setStatus("developer.copyFailed");
+      setStatus("common.copyFailed");
     }
   }
 
-  return <span className="developerCopy">
+  return <span className="copyControl">
     <button type="button" className="secondary" onClick={() => void copy()}>{label}</button>
     <span role="status">{status ? t(status) : ""}</span>
   </span>;

@@ -1,7 +1,4 @@
 """Exercise the API, conflict checks and immutable per-turn chat bindings."""
-import time
-import uuid
-from unittest.mock import patch
 
 from django.contrib.auth.models import User
 from django.core.files.uploadedfile import SimpleUploadedFile
@@ -11,7 +8,6 @@ from django.utils import timezone
 from jsonschema import Draft202012Validator
 
 from api.ninja_api import api
-from .agent_run_api_credentials import create_credential
 from .credentials import encrypt_credential_secret
 from .migration_testing import isolated_migration_database
 from .models import (
@@ -483,16 +479,6 @@ class WorkspaceChatSubmissionTests(PolicyFixture, TransactionTestCase):
             validator.validate(candidate)
             self.assertFalse(validator.is_valid(candidate | {"sourceIds": [source.pk]}))
 
-    def test_credential_submissions_cannot_choose_another_model(self):
-        _, token = create_credential(self.admin, self.workspace.pk, self.b.pk, name="client")
-        self.save(self.everyone, modelConfigRef=self.a.pk, allowModelSwitch=False)
-        with patch("app_core.agent_run_api_runs.request_execution_profile", return_value=PROFILE):
-            response = Client().post("/api/v1/agent/execute", {"prompt": "Run"}, content_type=JSON,
-                HTTP_AUTHORIZATION=f"Bearer {token}", HTTP_IDEMPOTENCY_KEY=f"{int(time.time())}.{uuid.uuid4()}")
-        self.assertEqual((response.status_code, response.json()), (400, {"error": "chat_policy_locked"}))
-        self.assertFalse(Session.objects.exists())
-
-
     def test_locked_sources_are_bound_on_every_turn_and_explicit_overrides_are_rejected(self):
         first, second = self.source(self.team), self.source(self.everyone)
         ids = sorted([first.pk, second.pk])
@@ -559,16 +545,6 @@ class WorkspaceChatSubmissionTests(PolicyFixture, TransactionTestCase):
         Source.objects.filter(pk=item.pk).update(status="deleted", deletedFromStatus="ready", deletedAt=timezone.now())
         self.assertEqual(self.submit("chat", modelConfigRef=self.a.pk).json(), {"error": "chat_policy_unavailable"})
         self.assertFalse(AgentRun.objects.exists())
-        self.assertFalse(Session.objects.exists())
-
-    def test_credentials_cannot_inherit_locked_chat_sources(self):
-        _, token = create_credential(self.admin, self.workspace.pk, self.a.pk, name="client")
-        item = self.source(self.everyone)
-        self.save(self.everyone, modelConfigRef=self.a.pk, allowSourceSwitch=False, sourceIds=[item.pk])
-        with patch("app_core.agent_run_api_runs.request_execution_profile", return_value=PROFILE):
-            response = Client().post("/api/v1/agent/execute", {"prompt": "Run"}, content_type=JSON,
-                HTTP_AUTHORIZATION=f"Bearer {token}", HTTP_IDEMPOTENCY_KEY=f"{int(time.time())}.{uuid.uuid4()}")
-        self.assertEqual((response.status_code, response.json()), (403, {"error": "shared_source_scope_forbidden"}))
         self.assertFalse(Session.objects.exists())
 
 

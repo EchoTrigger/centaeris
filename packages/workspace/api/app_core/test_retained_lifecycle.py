@@ -149,16 +149,14 @@ class RetainedLifecycleTests(ExecutionPublicationFixture, TransactionTestCase):
             "terminalState": "completed", "releaseReceiptId": receipt["releaseReceiptId"],
         })
 
-    def test_finalize_keeps_existing_expiry_and_revocation_reasons(self):
+    def test_finalize_keeps_existing_queue_expiry_reason(self):
         self.terminal()
-        for reason in ("execution_queue_expired", "agent_run_api_deadline_expired", "agent_run_api_authority_revoked"):
-            with self.subTest(reason=reason):
-                AgentRun.objects.filter(pk=self.run.pk).update(transitionReason=reason)
-                response = self.finalize("cancelled")
-                self.assertEqual(response.status_code, 200, response.content)
-                self.run.refresh_from_db()
-                self.assertEqual(self.run.status, "cancelled")
-                self.assertEqual(self.run.transitionReason, reason)
+        AgentRun.objects.filter(pk=self.run.pk).update(transitionReason="execution_queue_expired")
+        response = self.finalize("cancelled")
+        self.assertEqual(response.status_code, 200, response.content)
+        self.run.refresh_from_db()
+        self.assertEqual(self.run.status, "cancelled")
+        self.assertEqual(self.run.transitionReason, "execution_queue_expired")
 
     def test_final_committed_during_acquire_resolves_cleanup_instead_of_execute(self):
         from .environment_lifecycle import acquire_environment_controller

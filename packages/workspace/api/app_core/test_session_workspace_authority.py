@@ -17,7 +17,7 @@ class SessionWorkspaceAuthorityContractTests(SimpleTestCase):
         from .test_agent_run_authorization import fixture
         wire = fixture()
         run = SimpleNamespace(
-            session=SimpleNamespace(workspaceBaselineKnown=False,
+            session=SimpleNamespace(purpose="interactive", workspaceBaselineKnown=False,
                 workspaceGeneration=0, workspaceSnapshotSha256="", workspaceSnapshotSizeBytes=0,
                 workspaceExpandedSizeBytes=0, workspaceFileCount=0),
             workspace_id=wire["workspaceId"], user_id=wire["userId"], session_id=wire["sessionId"],

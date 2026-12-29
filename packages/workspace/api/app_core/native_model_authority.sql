@@ -71,25 +71,8 @@ JOIN LATERAL (
     /* model_execution_authority */
 ) job ON job.lease_owner = requested.lease_owner
 WHERE model."resolvedApi" IN ('openai-responses', 'openai-completions', 'anthropic-messages')
-  AND (
-      (session.purpose = 'interactive' AND grant_row.payload->>'schema' = 'workspace.agent_run_authorization.v2')
-      OR (
-          session.purpose = 'agentRunApi' AND grant_row.payload->>'schema' = 'workspace.agent_run_authorization.v3'
-          AND grant_row.payload#>>'{executionPolicy,purpose}' = 'agentRunApi'
-          AND (grant_row.payload#>>'{executionPolicy,deadlineAtMs}')::bigint
-              > (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::bigint
-          AND member.role IN ('owner', 'admin')
-          AND EXISTS (
-              SELECT 1 FROM public.app_core_agentrunapioperation operation
-              JOIN public.app_core_agentrunapicredential sponsor ON sponsor.id = operation.credential_id
-              JOIN public.auth_user actor ON actor.id = sponsor.user_id AND actor.is_active
-              WHERE operation."agentRunId" = run.id AND operation."sessionId" = session.id
-                AND sponsor.workspace_id = workspace.id AND sponsor.user_id = run.user_id
-                AND sponsor.membership_ref = member.id AND sponsor."modelConfig_id" = model.id
-                AND (member.revoked_at IS NULL OR sponsor."createdAt" > member.revoked_at)
-          )
-      )
-  )
+  AND session.purpose = 'interactive'
+  AND grant_row.payload->>'schema' = 'workspace.agent_run_authorization.v2'
   AND grant_row.payload->>'id' = grant_row.id
   AND grant_row.payload->>'agentRunId' = run.id
   AND grant_row.payload->>'sessionId' = session.id

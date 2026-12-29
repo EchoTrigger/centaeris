@@ -162,6 +162,39 @@ class _FailingCloseHandle(_RecordingHandle):
         raise OSError("close failed")
 
 
+class RetiredRouteTests(SimpleTestCase):
+    def test_work_routes_and_openapi_are_retired(self):
+        paths = api.get_openapi_schema()["paths"]
+        self.assertIn("/api/workspaces/{workspace_id}/sessions", paths)
+        retired = {"issues", "issue-origin", "issue-templates", "notifications"}
+        for path in paths:
+            self.assertFalse(retired.intersection(path.split("/")), path)
+        for suffix in (
+            "issues", "issues/assignees", "issues/id", "issues/id/events",
+            "issues/id/executions", "issues/id/executions/id",
+            "issues/id/materials", "issues/id/materials/id",
+            "issues/id/deliverables", "issues/id/deliverables/id/responses",
+            "issues/id/deliverables/id/artifacts/id", "issue-templates",
+            "notifications", "notifications/id", "sessions/id/issue-origin",
+        ):
+            with self.subTest(suffix=suffix), self.assertRaises(Resolver404):
+                resolve(f"/api/workspaces/workspace/{suffix}")
+
+    def test_developer_routes_and_openapi_are_retired(self):
+        paths = api.get_openapi_schema()["paths"]
+        for path in paths:
+            self.assertFalse(path.startswith("/api/v1/agent/"), path)
+            self.assertNotIn("api-credentials", path.split("/"), path)
+        for suffix in (
+            "workspaces/workspace/api-credentials", "workspaces/workspace/api-credentials/id",
+            "workspaces/workspace/api-credentials/id/secret", "v1/agent/execute",
+            "v1/agent/messages", "v1/agent/conversations/id/close",
+            "v1/agent/operations/id", "v1/agent/executions/id/cancel",
+        ):
+            with self.subTest(suffix=suffix), self.assertRaises(Resolver404):
+                resolve("/api/" + suffix)
+
+
 class NinjaContractTests(TestCase):
     def test_schema_accepts_only_camel_case_wire_names(self):
         model = ModelResponse.model_validate(
@@ -325,23 +358,6 @@ class NinjaContractTests(TestCase):
                 if status.startswith("3"):
                     self.assertEqual(success["headers"]["Location"]["schema"], {"type": "string", "format": "uri"})
 
-    def test_work_routes_and_openapi_are_retired(self):
-        paths = api.get_openapi_schema()["paths"]
-        self.assertIn("/api/workspaces/{workspace_id}/sessions", paths)
-        retired = {"issues", "issue-origin", "issue-templates", "notifications"}
-        for path in paths:
-            self.assertFalse(retired.intersection(path.split("/")), path)
-        for suffix in (
-            "issues", "issues/assignees", "issues/id", "issues/id/events",
-            "issues/id/executions", "issues/id/executions/id",
-            "issues/id/materials", "issues/id/materials/id",
-            "issues/id/deliverables", "issues/id/deliverables/id/responses",
-            "issues/id/deliverables/id/artifacts/id", "issue-templates",
-            "notifications", "notifications/id", "sessions/id/issue-origin",
-        ):
-            with self.subTest(suffix=suffix), self.assertRaises(Resolver404):
-                resolve(f"/api/workspaces/workspace/{suffix}")
-
     def test_retired_issue_execution_has_no_run_or_model_charge(self):
         user = get_user_model().objects.create_user(username="former-executor")
         workspace = Workspace.objects.create(name="Workspace", createdBy=user)
@@ -360,6 +376,30 @@ class NinjaContractTests(TestCase):
         self.assertFalse(HostedOperationReceipt.objects.exists())
         self.assertFalse(AgentRun.objects.exists())
         # Each model admission, token reservation and final charge uses a ModelRunLog row.
+        self.assertFalse(ModelRunLog.objects.exists())
+
+    def test_retired_credentials_cannot_be_listed_created_or_changed(self):
+        user = get_user_model().objects.create_user(username="former-credential-owner")
+        workspace = Workspace.objects.create(name="Workspace", createdBy=user)
+        workspace.members.add(user)
+        browser = Client(enforce_csrf_checks=True)
+        browser.force_login(user)
+        token = browser.get("/api/csrf").json()["csrfToken"]
+        base = f"/api/workspaces/{workspace.pk}"
+        self.assertEqual(browser.get(base + "/sessions").status_code, 200)
+        path = base + "/api-credentials"
+        for method, suffix in (
+            ("GET", ""), ("POST", ""), ("GET", "/former/secret"),
+            ("PATCH", "/former"), ("DELETE", "/former"),
+        ):
+            with self.subTest(method=method, suffix=suffix):
+                response = browser.generic(
+                    method, path + suffix, data=b"" if method == "GET" else b"{}",
+                    content_type="application/json", HTTP_X_CSRFTOKEN=token,
+                )
+                self.assertEqual(response.status_code, 404)
+        self.assertFalse(HostedOperationReceipt.objects.exists())
+        self.assertFalse(AgentRun.objects.exists())
         self.assertFalse(ModelRunLog.objects.exists())
 
     def test_ordinary_public_json_operations_publish_success_schemas(self):

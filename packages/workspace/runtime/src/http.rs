@@ -74,10 +74,6 @@ pub(super) fn router(state: HttpServerState) -> Router {
             on_blocking(MethodFilter::POST, agent_runs::cleanup_receipt),
         )
         .route(
-            "/internal/agent-runs/api-run-purge",
-            on_blocking(MethodFilter::POST, agent_runs::agent_run_api_purge),
-        )
-        .route(
             "/internal/sessions/purge",
             on_blocking(MethodFilter::POST, sessions::purge),
         )
