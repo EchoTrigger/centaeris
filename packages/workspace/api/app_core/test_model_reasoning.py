@@ -138,10 +138,14 @@ class ModelReasoningTests(SimpleTestCase):
                 agent_run_stream._live_state({**meta, "reasoning": json.dumps(invalid)}, "answer", reasoning["text"])
 
     def test_api_result_keeps_display_and_continuation_separate(self):
-        with patch.object(model_adapter.ModelConfig.objects, "get", return_value=Mock()), patch.object(model_adapter.ModelRunLog.objects, "create"), patch.object(model_adapter, "call_model", return_value={
-            "text": "done", "reasoningContent": "display", "continuationReasoningContent": "continuation",
-            "toolCalls": [], "usage": {"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5},
-        }):
+        with (
+            patch.object(model_adapter, "_load_model_attempt", return_value=(Mock(), Mock())),
+            patch.object(model_adapter, "_record_model_log"),
+            patch.object(model_adapter, "call_model", return_value={
+                "text": "done", "reasoningContent": "display", "continuationReasoningContent": "continuation",
+                "toolCalls": [], "usage": {"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5},
+            }),
+        ):
             result = model_adapter.run_model("run", "model", {})
         self.assertEqual(result["reasoningContent"], "display")
         self.assertEqual(result["continuationReasoningContent"], "continuation")

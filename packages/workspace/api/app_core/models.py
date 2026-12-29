@@ -2846,13 +2846,23 @@ class ModelRunLog(models.Model):
     agentRunId = models.CharField(max_length=64)
     modelConfig = models.ForeignKey(ModelConfig, on_delete=models.PROTECT)
     status = models.CharField(max_length=32)
-    promptTokens = models.IntegerField(null=True, blank=True)
-    completionTokens = models.IntegerField(null=True, blank=True)
-    totalTokens = models.IntegerField(null=True, blank=True)
-    promptCacheHitTokens = models.IntegerField(null=True, blank=True)
-    promptCacheMissTokens = models.IntegerField(null=True, blank=True)
+    promptTokens = models.BigIntegerField(null=True, blank=True)
+    completionTokens = models.BigIntegerField(null=True, blank=True)
+    totalTokens = models.BigIntegerField(null=True, blank=True)
+    promptCacheHitTokens = models.BigIntegerField(null=True, blank=True)
+    promptCacheMissTokens = models.BigIntegerField(null=True, blank=True)
+    cacheCreationInputTokens = models.BigIntegerField(null=True, blank=True)
+    reasoningTokens = models.BigIntegerField(null=True, blank=True)
     error = models.TextField(blank=True, default="")
     createdAt = models.DateTimeField(auto_now_add=True)
+    # Historical receipts have no verified actor or admission time.
+    workspaceId = models.CharField(max_length=64, null=True, blank=True)
+    userId = models.BigIntegerField(null=True, blank=True)
+    admittedAt = models.DateTimeField(null=True, blank=True)
+    receiptDigest = models.CharField(max_length=64, null=True, blank=True)
+
+    class Meta:
+        indexes = [models.Index(fields=["agentRunId"], name="model_log_agent_run")]
 
 
 class IdentityProviderRegistration(models.Model):

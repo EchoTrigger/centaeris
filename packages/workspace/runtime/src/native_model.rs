@@ -791,11 +791,11 @@ fn record(authority: Authority, log: AttemptOutcome) {
 struct AttemptOutcome {
     status: &'static str,
     error: &'static str,
-    input: Option<i32>,
-    output: Option<i32>,
-    total: Option<i32>,
-    cache_hit: Option<i32>,
-    cache_miss: Option<i32>,
+    input: Option<i64>,
+    output: Option<i64>,
+    total: Option<i64>,
+    cache_hit: Option<i64>,
+    cache_miss: Option<i64>,
 }
 
 impl AttemptOutcome {
@@ -816,7 +816,7 @@ impl AttemptOutcome {
         usage: Option<&centaeris_core::runtime::contracts::ProviderTokenUsageV1>,
     ) -> Self {
         if let Some(usage) = usage {
-            let count = |value: Option<u64>| value.and_then(|count| i32::try_from(count).ok());
+            let count = |value: Option<u64>| value.and_then(|count| i64::try_from(count).ok());
             self.input = count(usage.input_tokens);
             self.output = count(usage.output_tokens);
             self.total = count(usage.total_tokens);
@@ -827,8 +827,8 @@ impl AttemptOutcome {
     }
 
     fn success(response: &ModelClientResponse, output_tokens: Option<i64>) -> Option<Self> {
-        fn count(tokens: i64) -> Option<i32> {
-            i32::try_from(tokens).ok().filter(|value| *value >= 0)
+        fn count(tokens: i64) -> Option<i64> {
+            (tokens >= 0).then_some(tokens)
         }
         let result = &response.generate_result;
         let input = count(result.input_tokens?)?;

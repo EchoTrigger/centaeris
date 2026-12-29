@@ -21,6 +21,7 @@ from .models import (
     AgentRun,
     AgentRunAuthorization,
     HostedOperationReceipt,
+    ModelRunLog,
     RunMaterialScope,
     Session,
     SessionEvent,
@@ -244,6 +245,16 @@ class SharedMaterialDispatchTests(OperationFixture, TransactionTestCase):
         self.assertEqual((rejected.status_code, rejected.json()),
                          (400, {"error": "shared_material_context_binding_invalid"}))
 
+        request = body | {"requestId": main_id, "sharedMaterialContext": binding}
+        accepted = send(request)
+        self.assertEqual(accepted.status_code, 200, accepted.content)
+        receipts = ModelRunLog.objects.filter(agentRunId=run.pk)
+        logged = receipts.get()
+        self.assertEqual(
+            (logged.userId, logged.workspaceId, logged.modelConfig_id, logged.status),
+            (self.user.pk, self.workspace.pk, run.modelConfig_id, "success"),
+        )
+
         async def admit_then_rename(payload):
             model_ref = await authorized(payload)
             self.assertEqual(model_ref, run.modelConfig_id)
@@ -257,7 +268,6 @@ class SharedMaterialDispatchTests(OperationFixture, TransactionTestCase):
             patch.object(internal_model, "_validate_model_run", admit_then_rename),
             patch("app_core.model_adapter.fake_model_response") as fake,
         ):
-            request = body | {"requestId": main_id, "sharedMaterialContext": binding}
             result = send(request)
             self.assertEqual(result.status_code, 502, result.content)
             self.assertEqual(result.json()["reasonType"], "shared_material_context_authority_denied")
@@ -276,6 +286,7 @@ class SharedMaterialDispatchTests(OperationFixture, TransactionTestCase):
             self.assertEqual(stale_receipt.status_code, 502, stale_receipt.content)
             self.assertEqual(stale_receipt.json()["reasonType"], "shared_material_context_authority_denied")
             fake.assert_not_called()
+        self.assertEqual(receipts.get().pk, logged.pk)
 
 
 class SharedSourceAdmissionTests(OperationFixture, TestCase):

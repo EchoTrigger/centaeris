@@ -1262,6 +1262,15 @@ class ModelRunQueueCancellationTests(SimpleTestCase):
 
 
 class AsyncProviderStreamTests(TestCase):
+    def create_run(self, model, run_id):
+        user = get_user_model().objects.create_user(username="stream-owner")
+        workspace = Workspace.objects.create(name="Stream test", createdBy=user)
+        workspace.members.add(user)
+        return AgentRun.objects.create(
+            id=run_id, user=user, workspace=workspace, modelConfig=model,
+            session=create_session(workspace=workspace, owner=user), prompt="hello",
+        )
+
     def test_disconnect_closes_without_success_audit(self):
         model = ModelConfig.objects.create(
             displayName="Streaming fake",
@@ -1281,6 +1290,8 @@ class AsyncProviderStreamTests(TestCase):
             "maxOutputTokens": model.maxOutputTokens,
         }
 
+        self.create_run(model, "agent_run_cancelled")
+
         async def disconnect():
             stream = stream_model_async(
                 "agent_run_cancelled",
@@ -1295,6 +1306,7 @@ class AsyncProviderStreamTests(TestCase):
         audit = ModelRunLog.objects.get(agentRunId="agent_run_cancelled")
         self.assertEqual(audit.status, "error")
         self.assertEqual(audit.error, "provider_stream_cancelled")
+        self.assertIsNone(audit.totalTokens)
 
     def test_terminal_send_cancellation_records_one_error_outcome(self):
         model = ModelConfig.objects.create(
@@ -1314,6 +1326,8 @@ class AsyncProviderStreamTests(TestCase):
             "toolChoice": {"type": "none"},
             "maxOutputTokens": model.maxOutputTokens,
         }
+
+        self.create_run(model, "agent_run_terminal_cancelled")
 
         async def cancel_terminal_send():
             response = OwnedAsyncStreamingHttpResponse(
@@ -1343,6 +1357,7 @@ class AsyncProviderStreamTests(TestCase):
         self.assertEqual(len(audits), 1)
         self.assertEqual(audits[0].status, "error")
         self.assertEqual(audits[0].error, "provider_stream_cancelled")
+        self.assertEqual((audits[0].promptTokens, audits[0].completionTokens, audits[0].totalTokens), (0, 0, 0))
 
     def test_provider_disconnect_closes_sdk_client_exactly_once(self):
         admin = get_user_model().objects.create_superuser(
@@ -1413,6 +1428,8 @@ class AsyncProviderStreamTests(TestCase):
             close=AsyncMock(),
         )
 
+        self.create_run(model, "agent_run_provider_cancelled")
+
         async def cancel_provider_send():
             response = OwnedAsyncStreamingHttpResponse(
                 stream_model_async(
@@ -1445,3 +1462,4 @@ class AsyncProviderStreamTests(TestCase):
         audit = ModelRunLog.objects.get(agentRunId="agent_run_provider_cancelled")
         self.assertEqual(audit.status, "error")
         self.assertEqual(audit.error, "provider_stream_cancelled")
+        self.assertIsNone(audit.totalTokens)

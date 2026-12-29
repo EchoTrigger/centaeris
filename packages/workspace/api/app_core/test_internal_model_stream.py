@@ -34,7 +34,7 @@ class InternalModelStreamTests(SimpleTestCase):
             raise ValueError("private-provider-body-and-credential")
 
         with (
-            patch.object(model_adapter.ModelConfig.objects, "get", return_value=Mock(provider_id="provider")),
+            patch.object(model_adapter, "_load_model_attempt", return_value=(Mock(provider_id="provider"), Mock())),
             patch.object(model_adapter, "resolve_model_route", return_value=("openai-completions", "https://provider.example")),
             patch.object(model_adapter, "stream_open_ai_completions", provider_stream),
             patch.object(model_adapter, "record_model_run", new=AsyncMock()),
@@ -82,7 +82,7 @@ class InternalModelStreamTests(SimpleTestCase):
                 record = AsyncMock(side_effect=RuntimeError("log unavailable"))
                 chunks = []
                 with (
-                    patch.object(model_adapter.ModelConfig.objects, "get", return_value=Mock(provider_id="provider")),
+                    patch.object(model_adapter, "_load_model_attempt", return_value=(Mock(provider_id="provider"), Mock())),
                     patch.object(model_adapter, "resolve_model_route", return_value=("openai-completions", "https://provider.example")),
                     patch.object(model_adapter, "stream_open_ai_completions", provider_stream),
                     patch.object(model_adapter, "record_model_run_cancellation_safe", new=record),
@@ -97,7 +97,7 @@ class InternalModelStreamTests(SimpleTestCase):
     async def test_log_failure_cannot_replace_the_original_provider_configuration_failure(self):
 
         with (
-            patch.object(model_adapter.ModelConfig.objects, "get", return_value=Mock(provider_id="provider")),
+            patch.object(model_adapter, "_load_model_attempt", return_value=(Mock(provider_id="provider"), Mock())),
             patch.object(model_adapter, "resolve_model_route", side_effect=ModelProviderError("provider_configuration_invalid")),
             patch.object(model_adapter, "record_model_run", new=AsyncMock(side_effect=RuntimeError("log unavailable"))),
         ):

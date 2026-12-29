@@ -24,6 +24,7 @@ from openai import (
 )
 
 from ..credentials import CredentialDecryptionError, decrypt_credential_secret
+from ..model_usage import record_usage
 from ..models import (
     AgentRun,
     MODEL_API_IDS,
@@ -619,27 +620,7 @@ def fake_tool_call(call_id: str, name: str, arguments: dict) -> dict:
     return {"text": "", "toolCalls": [{"id": call_id, "name": name, "argsJson": json.dumps(arguments)}], "usage": zero_usage()}
 
 
-@model_database_call
-def record_model_run(
-    *,
-    agent_run_id: str,
-    model: ModelConfig,
-    status: str,
-    usage: dict | None = None,
-    error: str = "",
-) -> None:
-    usage = usage or {}
-    ModelRunLog.objects.create(
-        agentRunId=agent_run_id,
-        modelConfig=model,
-        status=status,
-        promptTokens=usage.get("prompt_tokens"),
-        completionTokens=usage.get("completion_tokens"),
-        totalTokens=usage.get("total_tokens"),
-        promptCacheHitTokens=usage.get("prompt_cache_hit_tokens"),
-        promptCacheMissTokens=usage.get("prompt_cache_miss_tokens"),
-        error=error,
-    )
+record_model_run = model_database_call(record_usage)
 
 
 async def record_model_run_cancellation_safe(**kwargs) -> None:
