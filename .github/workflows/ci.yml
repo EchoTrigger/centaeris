@@ -303,8 +303,14 @@ jobs:
         run: ./scripts/workspace/docker-release-gate.sh
 
   required:
-    name: Required gates
-    if: ${{ always() }}
+    # GitHub accepts skipped checks. Only skip a cancelled run under a different
+    # name, and keep a real failure visible even if another dependency was cancelled.
+    name: >-
+      ${{ contains(needs.*.result, 'cancelled') && !contains(needs.*.result, 'failure')
+          && 'Interrupted CI' || 'Required gates' }}
+    if: >-
+      ${{ !cancelled() || contains(needs.*.result, 'failure') ||
+          !contains(needs.*.result, 'cancelled') }}
     needs: [scope, rust-format, core-rust, local-node, workspace-rust, workspace-python, web, docker-fresh-start]
     runs-on: ubuntu-24.04
     steps:
@@ -318,3 +324,6 @@ jobs:
         env:
           CI_JOB_RESULTS: ${{ toJSON(needs) }}
         run: python scripts/ci_scope.py --check-results
+      - name: Reject cancellation during validation
+        if: ${{ cancelled() }}
+        run: exit 1

@@ -10,6 +10,7 @@ from app_core.deleted_resource_gc import (
     expire_trash,
 )
 from app_core.presentation_changes import drain_pending_changes
+from app_core.model_quota_retention import collect_due_quota_receipts
 from app_core.models import PresentationChangeOutbox
 from app_core.superseded_index_gc import collect_superseded_indexes
 from app_core.trash_retention import trash_cutoff
@@ -39,6 +40,7 @@ class Command(BaseCommand):
         cutoff = timezone.now() - timedelta(seconds=older_than_seconds)
         collectors = [
             ("Agent Run API execution cleanup", lambda: self.agent_run_api(dry_run)),
+            ("Quota receipt expiry", lambda: self.quota_receipts(dry_run)),
             ("Trash expiration", lambda: self.expire(dry_run)),
             ("Note history GC", lambda: self.note_history(dry_run)),
             ("Retired Session storage GC", lambda: self.retired(dry_run)),
@@ -75,6 +77,12 @@ class Command(BaseCommand):
             f"{len(report.cleaned)} cleaned, {len(report.blocked)} waiting, {len(report.failures)} failed"
         )
         return len(report.failures)
+
+    def quota_receipts(self, dry_run):
+        count = collect_due_quota_receipts(dry_run)
+        action = "Would recheck" if dry_run else "Rechecked"
+        self.stdout.write(f"{action} {count} quota receipts")
+        return 0
 
     def presentation(self, dry_run):
         # This existing low-frequency maintenance path also works without any

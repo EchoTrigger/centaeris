@@ -1,4 +1,4 @@
-"""Route affected products and validate the always-running aggregate CI check."""
+"""Route affected products and validate the required CI results."""
 import argparse
 import json
 import os
