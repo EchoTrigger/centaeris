@@ -5,7 +5,7 @@ from django.db import connection, transaction
 from django.db.models import Q
 
 from .models import AgentRunAuthorization, Session, SessionWorkspacePreservation, WorkspaceSnapshotMigration, WorkspaceSnapshotObject, WorkspaceSnapshotUpload
-from .runtime_contract import validate_session_workspace
+from .runtime_contract import WORKSPACE_ADMISSION_SCHEMA, validate_session_workspace
 from .storage_gc_retry import claim_storage_key, clean_storage_key
 from .workspace_snapshot_publication import collect_key, live_upload_keys, pin_job_ownership, unregistered_key_has_live_owner, require_collected_incarnation, retire_upload_metadata
 from .workspace_snapshot_roots import WorkspaceRootsUnavailable, request_workspace_snapshot_roots, require_current_roots
@@ -26,7 +26,10 @@ def _api_roots(session, manifest, key):
     ids = manifest["protectedAgentRunIds"]
     grants = AgentRunAuthorization.objects.filter(agent_run__session=session, agent_run_id__in=ids)
     for grant in grants:
-        frozen_key = _descriptor_key(session, grant.payload["sessionWorkspace"])
+        descriptor = grant.payload["sessionWorkspace"]
+        if descriptor is None and grant.payload["schema"] == WORKSPACE_ADMISSION_SCHEMA:
+            raise WorkspaceRootsUnavailable("workspace_snapshot_baseline_unknown")
+        frozen_key = _descriptor_key(session, descriptor)
         if frozen_key:
             roots.add(frozen_key)
     receipts = SessionWorkspacePreservation.objects.filter(session=session).exclude(storage_key="")

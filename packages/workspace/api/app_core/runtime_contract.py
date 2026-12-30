@@ -80,6 +80,8 @@ def build_agent_run_authorization_payload(
     image_digest: str,
     declared_inputs: list[dict] | None = None,
 ) -> dict:
+    if not agent_run.session.workspaceBaselineKnown:
+        raise ValueError("session_workspace_baseline_unavailable")
     payload = _authorization_claims(agent_run, authorization_id, message_asset_refs, declared_inputs)
     payload.update(
         schema=AGENT_RUN_AUTHORIZATION_SCHEMA,
@@ -95,8 +97,6 @@ def _authorization_claims(agent_run, authorization_id, message_asset_refs, decla
 
     if agent_run.session.purpose != "interactive":
         raise ValueError("agent_run_session_invalid")
-    if not agent_run.session.workspaceBaselineKnown:
-        raise ValueError("session_workspace_baseline_unavailable")
     asset_refs = deferred_input_refs(agent_run) if declared_inputs is None else declared_inputs
     available_input_refs = {item["inputRef"] for item in asset_refs}
     normalized_message_asset_refs = sorted(set(message_asset_refs or []))
@@ -114,7 +114,7 @@ def _authorization_claims(agent_run, authorization_id, message_asset_refs, decla
         "userId": str(agent_run.user_id),
         "sessionId": agent_run.session_id,
         "agentRunId": agent_run.id,
-        "sessionWorkspace": session_workspace_for_session(agent_run.session),
+        "sessionWorkspace": _workspace_baseline(agent_run.session),
         "modelConfigRef": agent_run.modelConfig_id,
         "thinkingMode": agent_run.thinkingMode or None,
         "artifactScopeRef": f"artifact_scope_{agent_run.id}",
@@ -124,13 +124,18 @@ def _authorization_claims(agent_run, authorization_id, message_asset_refs, decla
     }
 
 
+def _workspace_baseline(session):
+    # A chat admission cannot certify the contents of an unknown directory.
+    return session_workspace_for_session(session) if session.workspaceBaselineKnown else None
+
+
 def _workspace_bindings(run, scope):
     from .session_environments import agent_run_environment_matches
     session = run.session
     if (
         run.allocation_state != "neverAllocated"
         or run.app_delegation_id or run.acting_app_id
-        or session.purpose != "interactive" or not session.workspaceBaselineKnown
+        or session.purpose != "interactive"
         or session.owner_id != run.user_id or session.workspace_id != run.workspace_id
         or session.current_environment_id != run.environment_id
         or not agent_run_environment_matches(run)
@@ -207,7 +212,7 @@ def validate_workspace_admission(run, *, authorization=None):
         "workspaceId": run.workspace_id,
         "sessionId": run.session_id,
         "userId": str(run.user_id),
-        "sessionWorkspace": session_workspace_for_session(run.session),
+        "sessionWorkspace": _workspace_baseline(run.session),
         "modelConfigRef": run.modelConfig_id,
         "thinkingMode": run.thinkingMode or None,
         "artifactScopeRef": f"artifact_scope_{run.pk}",
@@ -320,7 +325,8 @@ def _validate_authorization_contents(payload, resources):
         require_opaque_ref(name, payload[name])
     if payload["thinkingMode"] is not None:
         validate_thinking_mode(payload["thinkingMode"])
-    validate_session_workspace(payload["sessionWorkspace"])
+    if payload["schema"] != WORKSPACE_ADMISSION_SCHEMA or payload["sessionWorkspace"] is not None:
+        validate_session_workspace(payload["sessionWorkspace"])
     asset_refs = payload["assetRefs"]
     if not isinstance(asset_refs, list):
         raise ValueError("assetRefs must be a list")

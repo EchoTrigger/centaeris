@@ -7,14 +7,14 @@ from django.db.models import Exists, OuterRef, Q
 from .material_receipts import CITABLE_TOOLS
 from .models import SessionEvent
 from .runtime_client import TranscriptRuntimeError, WORKSPACE_TRANSCRIPT_STREAM_ID
-from .workspace_chat import partial_answer
+from .workspace_chat import MESSAGE_FIELDS, partial_answer, sealed_chat_history
 
 
 # A page stays inside the Web contract even when every body needs escaping.
 _PAGE_SIZE = 16
 _INLINE_BYTES = 4096
 _DELTA = "assistant_text_delta"
-_TEXT = ("user_message", _DELTA, "assistant_message")
+_TEXT = (*MESSAGE_FIELDS, _DELTA)
 
 
 def _invalid():
@@ -27,9 +27,7 @@ def worker_generation(session_id):
 
 def _identity(body):
     session_id = body["sessionId"]
-    if settings.WORKSPACE_EXECUTOR != "worker" or SessionEvent.objects.filter(
-        session_id=session_id,
-    ).exclude(agent_run__allocation_state="neverAllocated").exists():
+    if settings.WORKSPACE_EXECUTOR != "worker" or not sealed_chat_history(session_id):
         return None
     generation = worker_generation(session_id)
     if body["projectionGeneration"] not in (None, generation):
@@ -45,9 +43,9 @@ def _visible(session_id, water):
     newer = events.filter(agent_run_id=OuterRef("agent_run_id"), sequence__gt=OuterRef("sequence"),
                           payload__type__in=(_DELTA, "assistant_message"))
     return events.filter(
-        Q(payload__type__in=("user_message", "tool_result", "assistant_message",
+        Q(payload__type__in=(*MESSAGE_FIELDS, "tool_result",
                              "agent_run_failed", "agent_run_interrupted"))
-        | (Q(payload__type=_DELTA) & ~Exists(newer))
+        | (Q(payload__type=_DELTA, agent_run__allocation_state="neverAllocated") & ~Exists(newer))
     )
 
 
@@ -66,8 +64,7 @@ def _text(event):
         return partial_answer(SessionEvent.objects.filter(
             agent_run_id=event.agent_run_id, sequence__lte=event.sequence,
         ))
-    key = "text" if event.payload["type"] == "user_message" else "modelMarkdown"
-    return event.payload["payload"][key]
+    return event.payload["payload"][MESSAGE_FIELDS[event.payload["type"]]]
 
 
 def _content(event):
@@ -88,9 +85,13 @@ def _block(event):
         "agentRunId": event.agent_run_id, "sourceType": kind, "observedAtMs": event.createdAtMs,
         "displayTarget": None, "durationMs": None, "operation": None,
     }
-    if kind == "user_message":
+    if kind in ("user_message", "turn_supplement"):
         key = data["messageId"]
         body = {"kind": "userText", "content": _content(event)}
+        if kind == "turn_supplement":
+            body.update(kind="notice", noticeType=kind, status="completed")
+        if data.get("attachments"):
+            body["attachmentRefs"] = [item["inputRef"] for item in data["attachments"]]
     elif kind == _DELTA:
         key = _draft_id(event)
         source = SessionEvent.objects.filter(
@@ -103,6 +104,12 @@ def _block(event):
         body = {"kind": "assistantText", "status": status, "content": _content(event)}
     elif kind == "tool_result":
         key = "tool:" + data["callId"]
+        if data["toolName"] == "update_plan" and data["resultState"] == "successWithOutput":
+            # Web requires the checklist, but the rest of the operation can include private previews.
+            operations = data.get("operations")
+            if not operations or not isinstance(operations[0].get("taskPlan"), dict):
+                _invalid()
+            presentation["operation"] = {"taskPlan": operations[0]["taskPlan"]}
         body = {
             "kind": "tool", "status": "failed" if data["resultState"] in ("failed", "denied") else "completed",
             "callId": data["callId"], "toolName": data["toolName"],
@@ -110,7 +117,8 @@ def _block(event):
             "summaryRef": None,
             # Material text is opened via individually authorized citations.
             "outputRef": None if (
-                data["toolName"] in CITABLE_TOOLS or data["callId"].startswith("workspace:")
+                not data["outputByteLength"] or data["toolName"] in CITABLE_TOOLS
+                or data["callId"].startswith("workspace:")
             ) else {
                 "refId": "tool-output:" + data["callId"], "revision": "2",
                 "byteLength": str(data["outputByteLength"]),
@@ -184,7 +192,7 @@ def read_transcript_patches(body, read_history):
 def _reference_bytes(session_id, reference):
     event = SessionEvent.objects.filter(
         session_id=session_id, eventId=reference["refId"].removeprefix("session-event:"),
-        agent_run__allocation_state="neverAllocated", payload__type__in=_TEXT,
+        payload__type__in=_TEXT,
     ).first()
     if event is None or str(event.sequence) != reference["revision"]:
         _invalid()
@@ -220,6 +228,8 @@ async def stream_worker_content(session_id, version, generation, references, cap
     from .transcript_content_relay import MAX_CONTENT_RANGE_BYTES
 
     binding = {"sessionId": session_id, "projectionVersion": version, "projectionGeneration": generation}
+    if await stream_database_call(_identity)(binding) is None:
+        _invalid()
     for reference in references:
         data = await stream_database_call(_reference_bytes)(session_id, reference)
         offset = 0
