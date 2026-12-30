@@ -74,7 +74,8 @@ createInterface({ input: child.stdout }).on('line', line => {
   else if (op === 'text') {
     r.text.push(msg.text);
     if (r.cancel) send({ id, op: 'abort' });
-  } else if (op === 'tool') r.tools.push(msg);
+  } else if (op === 'beginTool') r.begun.push(msg);
+  else if (op === 'tool') r.tools.push(msg);
   else assert.fail('Unexpected event: ' + op);
   const ok = !(r.rejectSettlement && op === 'settle') && !(op === 'reserve' && r.revoke && r.reserves.length === 2);
   send({ id, op: 'reply', ok, apiKey: ok && op === 'reserve' ? 'local-only' : undefined });
@@ -89,9 +90,9 @@ after(async () => {
 
 async function run(id, frames, settings = {}) {
   const { promise, resolve } = Promise.withResolvers();
-  const r = { id, frames, received: [], reserves: [], receipts: [], tools: [], text: [], done: resolve, ...settings };
+  const r = { id, frames, received: [], reserves: [], receipts: [], begun: [], tools: [], text: [], done: resolve, ...settings };
   runs.set(id, r);
-  send({ id, op: 'run', baseUrl, model: id, instructions: 'Answer.', tools: true,
+  send({ id, op: 'run', baseUrl, api: 'openai-completions', thinkingMode: '', headers: {}, replay: [], model: id, instructions: 'Answer.', tools: true,
     maxOutputTokens: 512, messages: [{ role: 'user', content: 'count' }] });
   r.ok = await promise;
   assert.equal(r.receipts.length, r.cancelBeforeSend ? 1 : r.received.length);

@@ -136,7 +136,11 @@ def claim_workspace_run(run_id: str | None = None) -> WorkspaceRunLease | None:
         try:
             with transaction.atomic():
                 run = _locked(candidate_id, claiming=True)
-                if run is None or not run_model_allowed(run):
+                if run is None:
+                    continue
+                if not run_model_allowed(run):
+                    if _eligible().filter(pk=run.pk).exists():
+                        _cancel_locked(run)
                     continue
                 if _eligible().filter(pk=run.pk).update(
                     status="running", transitionReason="workspace_run_claimed",
@@ -156,12 +160,16 @@ def _owned(lease):
     )
 
 
-@transaction.atomic
 def renew_workspace_run(lease: WorkspaceRunLease) -> WorkspaceRunLease:
-    run = _locked(lease.run_id)
-    if not run_model_allowed(run) or not _owned(lease).update(lease_expires_at=Now() + _LEASE_DURATION):
-        raise WorkspaceLeaseLost("workspace_lease_lost")
-    return _lease(run)
+    with transaction.atomic():
+        run = _locked(lease.run_id)
+        if run_model_allowed(run):
+            if _owned(lease).update(lease_expires_at=Now() + _LEASE_DURATION):
+                return _lease(run)
+        elif _owned(lease).exists():
+            # Commit revocation before reporting lease loss to the old worker.
+            _cancel_locked(run)
+    raise WorkspaceLeaseLost("workspace_lease_lost")
 
 
 @contextmanager

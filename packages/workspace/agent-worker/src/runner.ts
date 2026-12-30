@@ -1,13 +1,16 @@
 import { createHash } from 'node:crypto';
 import { setTimeout as sleep } from 'node:timers/promises';
 import {
-  Agent, assistant, type Model, OpenAIChatCompletionsModel, Runner,
+  Agent, assistant, type Model, OpenAIChatCompletionsModel, OpenAIResponsesModel, protocol, Runner,
   setTracingDisabled, tool, user,
 } from '@openai/agents';
-import OpenAI from 'openai';
+import type OpenAI from 'openai';
 import { z } from 'zod';
-import { ChatClient, Completion, ProviderFailure } from './completion.js';
-import { countArgs, type Exchange, type RunInput, type Status } from './protocol.js';
+import { openaiClient, thinkingOptions } from './clients.js';
+import { messages } from './messages.js';
+import { Responses } from './responses.js';
+import { Completion, ProviderFailure, validateTurn } from './completion.js';
+import { countArgs, type Exchange, type RunInput, type Status, type Turn } from './protocol.js';
 
 setTracingDisabled(true);
 
@@ -27,6 +30,8 @@ const unmetered = z.strictObject({
     type: z.string().nullish(),
     param: z.string().nullish(),
   }),
+  type: z.literal('error').optional(),
+  request_id: z.string().optional(),
 });
 
 function connectionRefused(error: unknown) {
@@ -37,21 +42,36 @@ function connectionRefused(error: unknown) {
 
 class Attempt {
   private pending = false;
-  readonly completion = new Completion();
+  readonly completion: Completion;
 
-  constructor(private exchange: Exchange, private signal: AbortSignal) {}
-
-  async settle(status: Status) {
-    if (!this.pending) return;
-    this.pending = false;
-    await this.exchange({ op: 'settle', status, error: errors[status], usage: this.completion.usage });
+  constructor(private input: RunInput, private exchange: Exchange, private signal: AbortSignal) {
+    this.completion = new Completion(input.api);
   }
 
-  async send(input: RunInput, url: string, init?: RequestInit): Promise<Response> {
-    if (init?.method !== 'POST' || typeof init.body !== 'string' ||
-        url !== input.baseUrl.replace(/\/$/, '') + '/chat/completions' ||
-        JSON.parse(init.body).model !== input.model) throw Error('Unexpected request');
-    const fingerprint = createHash('sha256').update(init.body).digest('hex');
+  async settle(status: Status, response?: Turn) {
+    if (!this.pending) return;
+    this.pending = false;
+    await this.exchange({ op: 'settle', status, error: errors[status], usage: this.completion.usage, response });
+  }
+
+  async send(url: string, init: RequestInit | undefined, reasoning: Map<string, string>): Promise<Response> {
+    const input = this.input;
+    const base = input.baseUrl.replace(/\/$/, '');
+    const endpoint = input.api === 'anthropic-messages' ? base.replace(/\/v1$/, '') + '/v1/messages'
+      : base + (input.api === 'openai-responses' ? '/responses' : '/chat/completions');
+    if (this.pending || init?.method !== 'POST' || typeof init.body !== 'string' || url !== endpoint) {
+      throw Error('Unexpected request');
+    }
+    const payload = JSON.parse(init.body);
+    if (payload.model !== input.model || !payload.stream) throw Error('Unexpected model');
+    if (reasoning.size) {
+      for (const message of payload.messages) {
+        const content = reasoning.get(message.tool_calls?.[0]?.id);
+        if (content) message.reasoning_content = content;
+      }
+    }
+    const body = reasoning.size ? JSON.stringify(payload) : init.body;
+    const fingerprint = createHash('sha256').update(body).digest('hex');
     const headers = new Headers(init.headers);
     const signal = AbortSignal.any([this.signal, ...(init.signal ? [init.signal] : [])]);
     for (let round = 0; ; round++) {
@@ -63,10 +83,11 @@ class Attempt {
         await this.settle('not_sent');
         throw Error('Dispatch stopped');
       }
-      headers.set('authorization', 'Bearer ' + apiKey);
+      if (input.api === 'anthropic-messages') headers.set('x-api-key', apiKey);
+      else headers.set('authorization', 'Bearer ' + apiKey);
       let response;
       try {
-        response = await fetch(url, { ...init, headers, signal, redirect: 'error' });
+        response = await fetch(url, { ...init, body, headers, signal, redirect: 'error' });
       } catch (error) {
         if (connectionRefused(error) && !signal.aborted) {
           await this.settle('not_sent');
@@ -75,10 +96,10 @@ class Attempt {
         throw error;
       }
       if (response.ok) return response;
-      const body = await response.json();
-      this.completion.observeUsage(body?.usage);
-      this.completion.observeUsage(body?.error?.usage);
-      if (response.status === 429 && unmetered.safeParse(body).success) {
+      const rejection = await response.json();
+      this.completion.observeUsage(rejection?.usage);
+      this.completion.observeUsage(rejection?.error?.usage);
+      if (response.status === 429 && unmetered.safeParse(rejection).success) {
         await this.settle('unmetered_rejection');
         if (!round && !response.headers.has('retry-after')) continue;
       }
@@ -87,37 +108,82 @@ class Attempt {
   }
 }
 
-function chat(input: RunInput, exchange: Exchange, signal: AbortSignal): Model {
+function provider(input: RunInput, exchange: Exchange, signal: AbortSignal): Model {
+  let turn = 0;
+  const reasoning = new Map<string, string>();
+  function remember(response: Turn) {
+    const first = response.output.find(i => i.type === 'function_call');
+    const content = response.providerData?.reasoningContent;
+    if (input.api === 'openai-completions' && first && content) reasoning.set(first.callId, content);
+  }
+
   return {
     async getResponse() { throw Error('Streaming required'); },
     async *getStreamedResponse(request) {
-      const attempt = new Attempt(exchange, signal);
-      const client = new ChatClient({
-        apiKey: 'pending', baseURL: input.baseUrl, maxRetries: 0, logLevel: 'off',
-        fetch: (url, init) => attempt.send(input, String(url), init),
-      });
-      const model = new OpenAIChatCompletionsModel(client, input.model);
-      let buffer = '';
+      signal.throwIfAborted();
+      const replay = input.replay[turn++];
+      if (replay) {
+        const response = protocol.StreamEventResponseCompleted.shape.response.parse(replay.response);
+        validateTurn(response, input.tools);
+        remember(response);
+        yield { type: 'response_done', response };
+        return;
+      }
+
+      const attempt = new Attempt(input, exchange, signal);
+      const route = {
+        ...input, apiKey: 'pending',
+        fetch: (url: Parameters<typeof fetch>[0], init?: RequestInit) => attempt.send(String(url), init, reasoning),
+      };
+      let stream;
+      const responses = new Responses();
+      if (input.api === 'anthropic-messages') {
+        stream = messages(route, request, attempt.completion);
+      } else {
+        const client = openaiClient(route);
+        if (input.api === 'openai-responses') {
+          client.observe = frame => responses.observe(frame as OpenAI.Responses.ResponseStreamEvent, attempt.completion);
+          stream = new OpenAIResponsesModel(client, input.model).getStreamedResponse(request);
+        } else {
+          client.observe = frame => attempt.completion.observe(frame as OpenAI.Chat.Completions.ChatCompletionChunk);
+          stream = new OpenAIChatCompletionsModel(client, input.model).getStreamedResponse(request);
+        }
+      }
+      let response: Turn | undefined;
+      let text = '';
+      let sent = 0;
       let nextFlush = 0;
+      async function flush() {
+        if (sent === text.length) return;
+        await exchange({ op: 'text', text: text.slice(sent) });
+        sent = text.length;
+        nextFlush = performance.now() + 100;
+      }
       try {
-        for await (const event of model.getStreamedResponse(request)) {
-          if (event.type === 'model') {
-            attempt.completion.observe(event.event as OpenAI.Chat.Completions.ChatCompletionChunk);
-          } else if (event.type === 'output_text_delta') {
-            buffer += event.delta;
+        for await (const event of stream) {
+          if (event.type === 'output_text_delta') {
+            text += event.delta;
+            if (performance.now() >= nextFlush) await flush();
           } else if (event.type === 'response_done') {
-            attempt.completion.validate(event.response.output.filter(i => i.type === 'function_call'), input.tools);
-            signal.throwIfAborted();
-            await attempt.settle('success');
-          }
-          if (buffer && (event.type === 'response_done' || performance.now() >= nextFlush)) {
-            await exchange({ op: 'text', text: buffer });
-            buffer = '';
-            nextFlush = performance.now() + 100;
+            if (response) throw Error('Multiple responses');
+            // Drop request metadata (instructions, tools, etc.) from the replay.
+            response = { id: event.response.id, output: event.response.output, usage: event.response.usage };
+            continue;
           }
           signal.throwIfAborted();
           yield event;
         }
+        if (!response || input.api === 'openai-responses' && !responses.complete) throw Error('Missing response');
+        if (input.api === 'openai-completions') attempt.completion.validateChat(response);
+        const final = validateTurn(response, input.tools);
+        if (!final.startsWith(text)) throw Error('Inconsistent output');
+        text = final;
+        await flush();
+        signal.throwIfAborted();
+        await attempt.settle('success', response);
+        signal.throwIfAborted();
+        remember(response);
+        yield { type: 'response_done', response };
       } catch (error) {
         if (error instanceof ProviderFailure) attempt.completion.observeFailure(error.frame);
         throw error;
@@ -135,18 +201,32 @@ export async function execute(input: RunInput, exchange: Exchange, signal: Abort
     async execute(args, _ctx, details) {
       signal.throwIfAborted();
       if (!details?.toolCall) throw Error('Missing call');
+      const intent = { name: 'count_words' as const, arguments: args, callId: details.toolCall.callId };
+      const prior = await exchange({ op: 'beginTool', ...intent });
+      signal.throwIfAborted();
+      if (prior.result !== undefined) return prior.result;
       const result = String(args.text.match(/\S+/gu)?.length ?? 0);
-      await exchange({ op: 'tool', name: 'count_words', arguments: args, callId: details.toolCall.callId, result });
+      await exchange({ op: 'tool', ...intent, result });
       return result;
     },
   });
   const agent = new Agent({
-    name: 'Workspace', instructions: input.instructions, model: chat(input, exchange, signal),
+    name: 'Workspace', instructions: input.instructions, model: provider(input, exchange, signal),
     tools: input.tools ? [countWords] : [],
-    modelSettings: { maxTokens: input.maxOutputTokens, store: false, retry: { maxRetries: 0 } },
+    modelSettings: {
+      maxTokens: input.maxOutputTokens, store: false, retry: { maxRetries: 0 },
+      providerData: {
+        ...thinkingOptions(input.api, input.thinkingMode),
+        ...(input.api === 'openai-responses' && { include: ['reasoning.encrypted_content'] }),
+      },
+    },
   });
   const runner = new Runner({ tracingDisabled: true, traceIncludeSensitiveData: false });
-  const messages = input.messages.map(m => m.role === 'user' ? user(m.content) : assistant(m.content));
+  const messages = input.messages.map(m => m.role === 'assistant' ? assistant(m.content)
+    : !m.images?.length ? user(m.content) : user([
+      { type: 'input_text', text: m.content },
+      ...m.images.map(image => ({ type: 'input_image' as const, image })),
+    ]));
   const stream = await runner.run(agent, messages, { stream: true, signal, maxTurns: 8 });
   const results = await Promise.allSettled([
     (async () => { for await (const _ of stream) { /* drain SDK events */ } })(),

@@ -9,7 +9,7 @@ const { execute } = await import('./runner.js');
 const command = z.discriminatedUnion('op', [
   runInput,
   z.strictObject({ op: z.literal('abort'), id: z.string() }),
-  z.strictObject({ op: z.literal('reply'), id: z.string(), ok: z.boolean(), apiKey: z.string().optional() }),
+  z.strictObject({ op: z.literal('reply'), id: z.string(), ok: z.boolean(), apiKey: z.string().optional(), result: z.string().optional() }),
 ]);
 type Reply = Extract<z.infer<typeof command>, { op: 'reply' }>;
 
