@@ -1,7 +1,7 @@
 import OpenAI from 'openai';
 import { Stream } from 'openai/core/streaming';
 import { z } from 'zod';
-import { countArgs, type RunInput, type Turn, type Usage } from './protocol.js';
+import { isToolName, toolArgs, type RunInput, type Turn, type Usage } from './protocol.js';
 
 type Chunk = OpenAI.Chat.Completions.ChatCompletionChunk;
 
@@ -94,12 +94,11 @@ export function validateTurn(turn: Turn, tools: boolean) {
         if (part.type !== 'output_text' || typeof part.text !== 'string') throw Error('Invalid text');
         text += part.text;
       }
-    } else if (tools && item.type === 'function_call' && item.name === 'count_words' &&
+    } else if (tools && item.type === 'function_call' && isToolName(item.name) &&
         !item.namespace && (!item.status || item.status === 'completed') &&
         validId(item.callId) && !ids.has(item.callId)) {
       ids.add(item.callId);
-      const args = countArgs.parse(JSON.parse(item.arguments));
-      if (/[\0\p{Cs}]/u.test(args.text)) throw Error('Invalid tool input');
+      toolArgs[item.name].parse(JSON.parse(item.arguments));
     } else throw Error('Invalid output');
   }
   if (!text.trim() && !ids.size) throw Error('Empty response');
@@ -114,6 +113,7 @@ export class Completion {
   private finish?: string;
   private invalid = false;
   private calls = new Map<number, string>();
+  private names = new Map<number, string>();
   private hasText = false;
 
   private native: z.infer<typeof nativeCounts> = {};
@@ -186,9 +186,18 @@ export class Completion {
     if (delta.content?.trim()) this.hasText = true;
     const seen = new Set<number>();
     for (const call of delta.tool_calls ?? []) {
-      if (!Number.isSafeInteger(call.index) || call.index < 0 || seen.has(call.index)
-          || (call.type != null && call.type !== 'function')
-          || (call.function?.name && call.function.name !== 'count_words')) this.invalid = true;
+      // Some relays coalesce several argument fragments for the same call
+      // into one delta. Only the SDK assembles them. A repeated declaration
+      // is still ambiguous, even when both declarations use the same ID.
+      const continuation = call.id == null && call.type == null && call.function?.name == null
+        && typeof call.function?.arguments === 'string';
+      if (!Number.isSafeInteger(call.index) || call.index < 0 || (seen.has(call.index) && !continuation)
+          || (call.type != null && call.type !== 'function')) this.invalid = true;
+      const name = call.function?.name;
+      if (name) {
+        if (!isToolName(name) || this.names.has(call.index) && this.names.get(call.index) !== name) this.invalid = true;
+        this.names.set(call.index, name);
+      }
       seen.add(call.index);
       if (call.id != null) {
         if (!validId(call.id)) this.invalid = true;
@@ -202,7 +211,7 @@ export class Completion {
     const calls = turn.output.filter(i => i.type === 'function_call');
     if (this.invalid || this.finish !== (calls.length ? 'tool_calls' : 'stop')
         || this.calls.size !== calls.length || (!calls.length && !this.hasText)
-        || calls.some((call, index) => this.calls.get(index) !== call.callId)) {
+        || calls.some((call, index) => this.calls.get(index) !== call.callId || this.names.get(index) !== call.name)) {
       throw Error('Invalid completion');
     }
     if (calls.length && this.reasoning) {

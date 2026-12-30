@@ -8,7 +8,7 @@ let respond;
 const server = await upstream((...args) => respond(...args));
 after(() => server.close());
 
-async function run(api, send, { gateway, replay = [], abort, fail, cached } = {}) {
+async function run(api, send, { gateway, replay = [], abort, fail, cached, tools = true } = {}) {
   const forwarded = server.forwarded;
   const log = [], requests = [];
   const events = op => log.filter(item => item.op === op);
@@ -45,7 +45,7 @@ async function run(api, send, { gateway, replay = [], abort, fail, cached } = {}
   const input = {
     id: 'test', op: 'run', api, model: 'fixture', thinkingMode: 'high', instructions: 'Be helpful.',
     baseUrl: (gateway ? server.gateway : server.direct) + (gateway && api === messages ? '' : '/v1'),
-    headers: { 'CommandCode-Session-Id': 'synthetic' }, tools: true, maxOutputTokens: 512, replay,
+    headers: { 'CommandCode-Session-Id': 'synthetic' }, tools, maxOutputTokens: 512, replay,
     messages: [{ role: 'user', content: 'first' }, { role: 'assistant', content: 'prior' },
       { role: 'user', content: 'count', images: ['data:image/png;base64,YQ=='] }],
   };
@@ -94,6 +94,33 @@ for (const api of [chat, responses, messages]) {
       }
     });
   }
+
+  test(api + ' retrieves documents through the supervisor and reauthorizes replay', async () => {
+    const calls = [
+      { id: 'search', name: 'search_materials', arguments: '{"query":"travel","scope":"shared"}' },
+      { id: 'read', name: 'read_material', arguments: '{"input_ref":"source","start_line":3}' },
+    ];
+    const cached = { search: '{"hits":[]}', read: '{"numberedContent":"[S501] Allowance"}' };
+    const original = await run(api, (res, n) => sse(res, frames(api, n === 1 ? calls : false)), { cached });
+    const { tools } = original.requests[0];
+    const declarations = tools.map(t => t.function ?? t);
+    assert.deepEqual(declarations.map(t => t.name), ['count_words', 'search_materials', 'read_material']);
+    const params = t => t.parameters ?? t.input_schema;
+    assert.ok(params(declarations[1]).properties.processing_cursor);
+    assert.ok(!Object.hasOwn(params(declarations[2]).properties, 'delivery'));
+    assert.match(JSON.stringify(original.requests[0]), /\[\[cite:S201\]\]/);
+    assert.deepEqual(original.events('beginTool'), calls.map(c => ({
+      op: 'beginTool', callId: c.id, name: c.name, arguments: JSON.parse(c.arguments),
+    })));
+    assert.deepEqual(original.events('tool'), []);
+    assert.match(JSON.stringify(original.requests[1]), /\[S501\] Allowance/);
+    const replay = [{ response: original.events('settle')[0].response }];
+    const resumed = await run(api, res => sse(res, frames(api)), { replay, cached });
+    assert.deepEqual(resumed.events('beginTool'), original.events('beginTool'));
+    assert.deepEqual(resumed.requests, original.requests.slice(1));
+    const denied = await run(api, assert.fail, { replay, fail: true });
+    assert.equal(denied.requests.length, 0);
+  });
 
   test(api + ' replay continues only missing work', async () => {
     const original = await run(api, turns);
@@ -176,6 +203,51 @@ for (const api of [chat, responses, messages]) {
     assert.equal(first.fingerprint, second.fingerprint);
   });
 }
+
+test('cursor-only calls keep their original fields and cannot run when tools are disabled', async () => {
+  const calls = [
+    { id: 'search', name: 'search_materials', arguments: '{"processing_cursor":"pending"}' },
+    { id: 'read', name: 'read_material', arguments: '{"cursor":"next"}' },
+  ];
+  const send = (res, n) => sse(res, frames(chat, n === 1 ? calls : false));
+  const result = await run(chat, send, { cached: { search: '{"hits":[]}', read: '{"items":[]}' } });
+  assert.deepEqual(result.events('beginTool').map(call => call.arguments), [{ processing_cursor: 'pending' }, { cursor: 'next' }]);
+  const denied = await run(chat, send, { tools: false, fail: true });
+  assert.deepEqual(denied.events('beginTool'), []);
+  assert.ok(!JSON.stringify(denied.requests).includes('search_materials'));
+});
+
+test('invalid material arguments prevent even the first tool in a batch from running', async () => {
+  for (const [name, args] of [
+    ['search_materials', { query: 'Q', scope: 'all', input_refs: ['id'] }],
+    ['search_materials', { query: 'Q', workspace_id: 'other' }],
+    ['search_materials', { query: 'Q', limit: null }],
+    ['search_materials', { query: 'Q', cursor: 'x' }],
+    ['search_materials', { query: 'Q', input_refs: ['A', 'A'] }],
+    ['read_material', { input_ref: 'id', delivery: 'execution_file' }],
+    ['read_material', { inputRef: 'id' }],
+    ['read_material', { input_ref: 'id', cursor: 'x' }],
+    ['read_material', { input_ref: 'id', max_lines: 2001 }],
+  ]) {
+    const calls = [
+      { id: 'valid', name: 'search_materials', arguments: '{"query":"test"}' },
+      { id: 'invalid', name, arguments: JSON.stringify(args) },
+    ];
+    const result = await run(chat, res => sse(res, frames(chat, calls)), { fail: true });
+    assert.deepEqual(result.events('beginTool'), []);
+    assert.equal(result.events('settle')[0].usage.total_tokens, 12);
+  }
+});
+
+test('Responses cannot switch between authorized tool names in the final snapshot', async () => {
+  const events = frames(responses, true);
+  events.at(-1).response.output[0] = {
+    ...events.at(-1).response.output[0], name: 'search_materials', arguments: '{"query":"travel"}',
+  };
+  const r = await run(responses, res => sse(res, events), { fail: true });
+  assert.deepEqual(r.events('beginTool'), []);
+  assert.equal(r.events('settle')[0].usage.total_tokens, 12);
+});
 
 test('failed and incomplete Responses retain their native counters', async () => {
   for (const status of ['failed', 'incomplete']) {

@@ -30,16 +30,45 @@ export const runInput = z.strictObject({
   tools: z.boolean(),
 });
 
-export const countArgs = z.strictObject({ text: z.string() });
+const text = z.string().refine(value => !/[\0\p{Cs}]/u.test(value));
+const inputRef = text.min(1).max(1024);
+const cursor = text.min(1).max(32768).optional();
+
+export const toolArgs = {
+  count_words: z.strictObject({ text }),
+  search_materials: z.strictObject({
+    query: text.min(1).max(2048).refine(s => s.trim() && Buffer.byteLength(s) <= 2048).optional(),
+    scope: z.enum(['all', 'library', 'attached', 'shared']).optional(),
+    input_refs: z.array(inputRef).max(128).refine(refs => new Set(refs).size === refs.length).optional(),
+    ranking: z.enum(['relevance', 'recent']).optional(),
+    limit: z.int().min(1).max(20).optional(),
+    cursor, processing_cursor: cursor,
+  }).refine(args => args.cursor || args.processing_cursor
+    ? Object.keys(args).length === 1
+    : args.query !== undefined && !(args.scope && args.input_refs)),
+  read_material: z.strictObject({
+    input_ref: inputRef.optional(),
+    representation_id: z.string().regex(/^representation:sha256:[0-9a-f]{64}$/).optional(),
+    start_line: z.int().positive().optional(),
+    max_lines: z.int().min(1).max(2000).optional(),
+    cursor,
+  }).refine(args => args.cursor ? Object.keys(args).length === 1 : args.input_ref !== undefined),
+};
+
+export function isToolName(name: string): name is keyof typeof toolArgs {
+  return typeof name === 'string' && Object.hasOwn(toolArgs, name);
+}
 export type RunInput = z.infer<typeof runInput>;
 export type Usage = Record<string, number> | null;
 export type Status = 'success' | 'not_sent' | 'unmetered_rejection' | 'error' | 'cancelled';
 export type Turn = protocol.StreamEventResponseCompleted['response'];
-type Tool = { name: 'count_words'; callId: string; arguments: z.infer<typeof countArgs> };
+type CountCall = { name: 'count_words'; callId: string; arguments: z.infer<typeof toolArgs.count_words> };
+export type MaterialTool = Exclude<keyof typeof toolArgs, 'count_words'>;
+type MaterialCall = { name: MaterialTool; callId: string; arguments: z.infer<(typeof toolArgs)[MaterialTool]> };
 export type Request =
   | { op: 'reserve'; fingerprint: string }
   | { op: 'settle'; status: Status; usage: Usage; error: string; response?: Turn }
   | { op: 'text'; text: string }
-  | (Tool & { op: 'beginTool' })
-  | (Tool & { op: 'tool'; result: string });
+  | ((CountCall | MaterialCall) & { op: 'beginTool' })
+  | (CountCall & { op: 'tool'; result: string });
 export type Exchange = (request: Request) => Promise<{ apiKey?: string; result?: string }>;
