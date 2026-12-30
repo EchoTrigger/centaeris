@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { setTimeout as sleep } from 'node:timers/promises';
 import {
-  Agent, assistant, type FunctionTool, type Model, OpenAIChatCompletionsModel, OpenAIResponsesModel, protocol, Runner, Usage,
+  Agent, assistant, type Model, OpenAIChatCompletionsModel, OpenAIResponsesModel, protocol, Runner, Usage,
   setTracingDisabled, tool, user,
 } from '@openai/agents';
 import type OpenAI from 'openai';
@@ -236,27 +236,29 @@ const countWords = tool<typeof toolArgs.count_words, Context>({
   },
 });
 
-// OpenAI strict mode makes every property required and inserts nulls. Preserve
-// the sparse arguments that identify the authorized call in the Session.
-function materialTool(name: MaterialTool, description: string): FunctionTool<Context> {
+// Preserve omitted fields in the Session. Use the same schema for the
+// SDK's non-strict JSON parameters and strict validation before dispatch.
+function materialTool(name: MaterialTool, description: string) {
   const schema = toolArgs[name];
-  const { properties } = z.toJSONSchema(schema);
-  return {
-    type: 'function', name, description, strict: false, errorFunction: null,
-    parameters: { type: 'object', properties, required: [], additionalProperties: false },
-    isEnabled: async () => true, needsApproval: async () => false,
-    async invoke(ctx, raw, details) {
-      if (!details?.toolCall) throw Error('Missing call');
+  const json = z.toJSONSchema(schema, { io: 'input' });
+  const parameters = {
+    type: 'object' as const, properties: json.properties ?? {},
+    required: json.required ?? [], additionalProperties: true as const,
+  };
+  return tool<typeof parameters, Context>({
+    name, description, parameters, strict: false, errorFunction: null,
+    async execute(input, ctx, details) {
+      if (!ctx || !details?.toolCall) throw Error('Missing call');
       const { signal, exchange } = ctx.context;
       signal.throwIfAborted();
       const { result } = await exchange({
-        op: 'beginTool', name, callId: details.toolCall.callId, arguments: schema.parse(JSON.parse(raw)),
+        op: 'beginTool', name, callId: details.toolCall.callId, arguments: schema.parse(input),
       });
       signal.throwIfAborted();
       if (!result) throw Error('Missing material result');
       return result;
     },
-  };
+  });
 }
 
 const workspaceTools = [
