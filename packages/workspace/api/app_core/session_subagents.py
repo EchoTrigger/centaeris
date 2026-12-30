@@ -59,7 +59,41 @@ class _Subagent(_Receipt):
     messages: list[_Message]
 
 
+def _worker_children(session, job_id):
+    from .models import ChatChild
+
+    rows = ChatChild.objects.select_related("parent").filter(
+        parent__session=session, parent__workspace_id=session.workspace_id, parent__user_id=session.owner_id,
+    ).order_by("created_at", "pk")
+
+    def agent(item):
+        return {
+            "runtimeJobId": item.pk, "callId": item.call_id, "childSessionId": item.agent_id,
+            "parentAgentRunId": item.parent_id, "parentTurnId": item.parent.turn_id,
+            "description": item.description, "prompt": item.prompt, "status": item.status,
+            "createdAtMs": int(item.created_at.timestamp() * 1000),
+            "updatedAtMs": int(item.updated_at.timestamp() * 1000),
+        }
+
+    if job_id is None:
+        return {"schema": "workspace.session.subagents.v1", "sessionId": session.pk,
+                "agents": [agent(item) for item in rows]}
+    task = rows.filter(pk=job_id).first()
+    if task is None:
+        raise LookupError("session_subagent_not_found")
+    messages = []
+    for role, content, at in (("user", task.prompt, task.created_at), ("assistant", task.result, task.updated_at)):
+        if content:
+            messages.append({"messageId": f"{task.pk}:{role}", "role": role, "content": content,
+                             "createdAtMs": int(at.timestamp() * 1000), "reasoningContent": None,
+                             "toolCalls": [], "toolCallId": None, "toolName": None, "resultState": None})
+    return {"schema": "workspace.session.subagent.v1", "sessionId": session.pk,
+            "agent": agent(task), "messages": messages}
+
+
 def read_session_subagents(session, runtime_job_id: str | None = None) -> dict:
+    if settings.WORKSPACE_EXECUTOR == "worker":
+        return _worker_children(session, runtime_job_id)
     detail = runtime_job_id is not None
     body = {
         "schema": "runtime.session.subagent.read.v1" if detail else "runtime.session.subagents.read.v1",

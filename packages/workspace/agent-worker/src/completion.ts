@@ -1,7 +1,7 @@
 import OpenAI from 'openai';
 import { Stream } from 'openai/core/streaming';
 import { z } from 'zod';
-import { isToolName, toolArgs, type RunInput, type Turn, type Usage } from './protocol.js';
+import type { RunInput, Turn, Usage } from './protocol.js';
 
 type Chunk = OpenAI.Chat.Completions.ChatCompletionChunk;
 
@@ -76,14 +76,12 @@ function usage(raw: unknown): Usage {
   return result;
 }
 
-function validId(id: string) {
-  return typeof id === 'string' && id.trim() && Buffer.byteLength(id) <= 192 &&
-    !/[^\p{L}\p{M}\p{N}\p{P}\p{S} ]/u.test(id);
-}
+const callId = z.string().regex(/^[\p{L}\p{M}\p{N}\p{P}\p{S} ]+$/u)
+  .refine(id => id.trim().length > 0 && Buffer.byteLength(id) <= 192);
 
 // Runner may execute several calls concurrently. Reject the entire batch
 // before publishing the first intent, including on a recovered turn.
-export function validateTurn(turn: Turn, tools: boolean) {
+export function validateTurn(turn: Turn, schemas: ReadonlyMap<string, z.ZodType>) {
   if (!turn.id || typeof turn.id !== 'string') throw Error('Invalid response ID');
   const ids = new Set<string>();
   let text = '';
@@ -94,11 +92,13 @@ export function validateTurn(turn: Turn, tools: boolean) {
         if (part.type !== 'output_text' || typeof part.text !== 'string') throw Error('Invalid text');
         text += part.text;
       }
-    } else if (tools && item.type === 'function_call' && isToolName(item.name) &&
+    } else if (item.type === 'function_call' &&
         !item.namespace && (!item.status || item.status === 'completed') &&
-        validId(item.callId) && !ids.has(item.callId)) {
+        callId.safeParse(item.callId).success && !ids.has(item.callId)) {
       ids.add(item.callId);
-      toolArgs[item.name].parse(JSON.parse(item.arguments));
+      const schema = schemas.get(item.name);
+      if (!schema) throw Error('Unknown tool');
+      schema.parse(JSON.parse(item.arguments));
     } else throw Error('Invalid output');
   }
   if (!text.trim() && !ids.size) throw Error('Empty response');
@@ -195,12 +195,12 @@ export class Completion {
           || (call.type != null && call.type !== 'function')) this.invalid = true;
       const name = call.function?.name;
       if (name) {
-        if (!isToolName(name) || this.names.has(call.index) && this.names.get(call.index) !== name) this.invalid = true;
+        if (this.names.has(call.index) && this.names.get(call.index) !== name) this.invalid = true;
         this.names.set(call.index, name);
       }
       seen.add(call.index);
       if (call.id != null) {
-        if (!validId(call.id)) this.invalid = true;
+        if (!callId.safeParse(call.id).success) this.invalid = true;
         if (this.calls.has(call.index) && this.calls.get(call.index) !== call.id) this.invalid = true;
         this.calls.set(call.index, call.id);
       }

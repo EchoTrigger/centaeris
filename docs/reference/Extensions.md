@@ -143,6 +143,28 @@ The Host still checks mutable authority at dispatch, rejects stale calls and
 never remaps arguments or replays business calls. Upstream tool annotations do
 not grant permissions. See [MCP declarations](SkillPackageSpec.md#mcp-declarations).
 
+### Web worker and optional operation lookup
+
+The Web worker connects only to an enabled plugin's verified Streamable HTTP
+endpoint over HTTPS. It discovers tools under the package's naming and scope
+rules. Workspace administrators control access through plugin enablement and
+credentials. Authorized tools run directly, without an end-user approval step.
+Before sending a call, the worker checks the live tool contract,
+the run lease, plugin activation and workspace credential version again.
+Settings reads the installed declarations without contacting the remote service.
+
+A server can support lost-response recovery with this optional Centaeris convention.
+The worker sends a 64-character lowercase hexadecimal operation ID in
+`tools/call` metadata under `_meta["centaeris.dev/operationId"]`. The server stores
+the result under that ID and advertises `centaeris://operations/{operationId}`
+in `resources/templates/list`. On recovery the worker uses `resources/read` for
+that exact URI and accepts one text entry with the same URI. The service must
+check that the caller is allowed to read that operation. Without a matching
+receipt, the worker records an unknown outcome. It blocks the same tool and
+arguments within that run even if the model changes the call ID. The agent
+can continue independent work after a refusal, failure or unknown result.
+Losing the run lease or access to its source material still stops dispatch.
+
 ## Strictness and change policy
 
 Unknown manifest fields, path escape, links, duplicate identities, missing

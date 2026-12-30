@@ -125,7 +125,7 @@ def load_plugin_interfaces(catalog: dict, root: Path | None = None) -> dict[str,
 
 
 def _verified_mcp_documents(package: dict) -> list[tuple[dict, dict]]:
-    """Read management-only credential identities, not executable tool contracts."""
+    """Read integrity-checked declarations. Consumers validate executable tool contracts."""
     root = Path(settings.PLUGIN_CATALOG_ROOT).resolve(strict=True)
     package_root = plugin_package_root(package, root)
     documents = []

@@ -21,6 +21,8 @@ async function fixture(t) {
       response.writeHead(307, { location: '/v1/models' }).end();
     } else if (request.url.startsWith('/bad/')) {
       response.end('{"data":[],"has_more":true}');
+    } else if (request.url.startsWith('/timeout/')) {
+      response.writeHead(408).end('{}');
     } else if (request.url.startsWith('/busy/')) {
       response.writeHead(429).end('{}');
     } else if (request.method === 'GET') {
@@ -107,4 +109,16 @@ test('model listing rejects redirects and malformed pages without retry or raw e
     assert.deepEqual(result, { error: 'model_discovery_' + error });
   }
   assert.equal(calls.length, 4);
+});
+test('diagnostics map SDK failures without retry or raw errors', async t => {
+  const { send, calls, origin } = await fixture(t);
+  for (const api of ['openai-completions', 'anthropic-messages']) {
+    for (const [path, status, error] of [['denied', 401, 'provider_authentication_failed'],
+      ['timeout', 408, 'provider_timeout'], ['busy', 429, 'provider_rate_limited']]) {
+      const result = await send({ api, operation: 'diagnostic', headers: {}, model: 'model-a',
+        maxOutputTokens: 32, baseUrl: origin + '/' + path });
+      assert.deepEqual(result, { error, status });
+    }
+  }
+  assert.equal(calls.length, 6);
 });

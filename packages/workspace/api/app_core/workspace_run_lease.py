@@ -186,6 +186,23 @@ def guard_workspace_run(lease: WorkspaceRunLease):
             raise WorkspaceLeaseLost("workspace_lease_lost")
 
 
+def lock_active_input(run_id):
+    try:
+        run = _locked(run_id)
+    except WorkspaceLeaseLost as error:
+        raise ValueError("agent_run_not_active") from error
+    if run.status not in ("queued", "running") or not run_model_allowed(run):
+        raise ValueError("agent_run_not_active")
+    return run
+
+
+def park_workspace_run(lease):
+    # Called in the same transaction as the question, after the guard
+    # rechecked ownership. Only an answer can make this run eligible again.
+    if not _owned(lease).update(lease_token=None, lease_expires_at=None, transitionReason="workspace_waiting_input"):
+        raise WorkspaceLeaseLost("workspace_lease_lost")
+
+
 @transaction.atomic
 def cancel_workspace_run(run: AgentRun) -> AgentRun:
     """Revoke the lease and project the cancellation receipt in the same commit."""

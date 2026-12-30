@@ -51,8 +51,14 @@ def _visible(session_id, water):
     )
 
 
+def _segment_start(event):
+    return SessionEvent.objects.filter(
+        agent_run_id=event.agent_run_id, payload__type="workspace_continue", sequence__lt=event.sequence,
+    ).order_by("-sequence").values_list("sequence", flat=True).first() or 0
+
+
 def _draft_id(event):
-    return f"draft:{event.agent_run_id}"
+    return f"draft:{event.agent_run_id}:{_segment_start(event)}"
 
 
 def _text(event):
@@ -88,7 +94,7 @@ def _block(event):
     elif kind == _DELTA:
         key = _draft_id(event)
         source = SessionEvent.objects.filter(
-            agent_run_id=event.agent_run_id, payload__type=_DELTA,
+            agent_run_id=event.agent_run_id, payload__type=_DELTA, sequence__gt=_segment_start(event),
         ).order_by("sequence").values_list("sequence", flat=True).first()
         body = {"kind": "assistantText", "status": "running", "content": _content(event)}
     elif kind == "assistant_message":
@@ -98,10 +104,14 @@ def _block(event):
     elif kind == "tool_result":
         key = "tool:" + data["callId"]
         body = {
-            "kind": "tool", "status": "completed", "callId": data["callId"],
-            "toolName": data["toolName"], "summary": data["summary"], "summaryRef": None,
+            "kind": "tool", "status": "failed" if data["resultState"] in ("failed", "denied") else "completed",
+            "callId": data["callId"], "toolName": data["toolName"],
+            "summary": data["toolName"] if data["callId"].startswith("workspace:") else data["summary"],
+            "summaryRef": None,
             # Material text is opened via individually authorized citations.
-            "outputRef": None if data["toolName"] in CITABLE_TOOLS else {
+            "outputRef": None if (
+                data["toolName"] in CITABLE_TOOLS or data["callId"].startswith("workspace:")
+            ) else {
                 "refId": "tool-output:" + data["callId"], "revision": "2",
                 "byteLength": str(data["outputByteLength"]),
             },

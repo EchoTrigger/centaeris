@@ -55,7 +55,7 @@ def _client():
     ), True
 
 
-def _call(operation, timeout, prepare):
+def _call(operation, timeout, prepare, *, before_dispatch=None):
     deadline = monotonic() + timeout
     child, started = _client()
     alarm = Timer(max(0, deadline - monotonic()), child.kill)
@@ -68,16 +68,27 @@ def _call(operation, timeout, prepare):
         if remaining <= 0:
             raise TimeoutError
         payload = dict(body, operation=operation, timeout=remaining)
+
+        def exchange(data):
+            try:
+                child.stdin.write(data + b"\n")
+                child.stdin.flush()
+                raw = child.stdout.readline(16 * 1024 * 1024)
+                if not raw.endswith(b"\n"):
+                    raise ValueError
+                return raw
+            except (OSError, ValueError):
+                if monotonic() >= deadline:
+                    raise TimeoutError from None
+                raise ModelProviderError("provider_unavailable") from None
+
+        raw = exchange(json.dumps(payload).encode())
+        if raw == b"dispatch\n" and before_dispatch is not None:
+            before_dispatch()
+            raw = exchange(b"authorized")
         try:
-            child.stdin.write(json.dumps(payload).encode() + b"\n")
-            child.stdin.flush()
-            raw = child.stdout.readline(16 * 1024 * 1024)
-            if not raw.endswith(b"\n"):
-                raise ValueError
             result = json.loads(raw)
-        except (OSError, ValueError):
-            if monotonic() >= deadline:
-                raise TimeoutError from None
+        except ValueError:
             raise ModelProviderError("provider_unavailable") from None
         alarm.cancel()
         alarm.join()

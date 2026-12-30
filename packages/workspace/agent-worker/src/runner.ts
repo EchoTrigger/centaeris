@@ -11,11 +11,13 @@ import { messages } from './messages.js';
 import { Responses } from './responses.js';
 import { Completion, ProviderFailure, validateTurn } from './completion.js';
 import {
-  FrameTooLarge, toolArgs, type Exchange, type MaterialTool, type RunInput, type Status, type Turn,
+  FrameTooLarge, interactiveArgs, maxTurns, remoteArgs, toolArgs, toolSchemas,
+  type Exchange, type MaterialTool, type RemoteTool, type RunInput, type Status, type Turn,
 } from './protocol.js';
 
 setTracingDisabled(true);
 
+const responseSchema = protocol.StreamEventResponseCompleted.shape.response;
 const errors = {
   success: '',
   not_sent: 'provider_unavailable',
@@ -119,6 +121,7 @@ class Attempt {
 
 function provider(input: RunInput, exchange: Exchange, signal: AbortSignal): Model {
   let turn = 0;
+  const schemas = toolSchemas(input);
   // Reuse the SDK client within this run. Every turn still needs its own
   // reservation, credential and usage observer, including tool continuations.
   let active: Attempt | undefined;
@@ -144,10 +147,12 @@ function provider(input: RunInput, exchange: Exchange, signal: AbortSignal): Mod
     async *getStreamedResponse() { throw Error('Session owns streaming'); },
     async getResponse(request) {
       signal.throwIfAborted();
+      // A supplement starts a new SDK run, but keeps the same Workspace turn budget.
+      if (turn >= maxTurns) throw Error('Run turn limit reached');
       const replay = input.replay[turn++];
       if (replay) {
-        const response = protocol.StreamEventResponseCompleted.shape.response.parse(replay.response);
-        validateTurn(response, input.tools);
+        const response = responseSchema.parse(replay.response);
+        validateTurn(response, schemas);
         return completed(response);
       }
 
@@ -189,12 +194,13 @@ function provider(input: RunInput, exchange: Exchange, signal: AbortSignal): Mod
           } else if (event.type === 'response_done') {
             if (response) throw Error('Multiple responses');
             // Drop request metadata (instructions, tools, etc.) from the replay.
-            response = { id: event.response.id, output: event.response.output, usage: event.response.usage };
+            const { id, output, usage } = event.response;
+            response = responseSchema.parse({ id, output, usage });
           }
         }
         if (!response || responses && !responses.complete) throw Error('Missing response');
         if (input.api === 'openai-completions') attempt.completion.validateChat(response);
-        const final = validateTurn(response, input.tools);
+        const final = validateTurn(response, schemas);
         if (!final.startsWith(text)) throw Error('Inconsistent output');
         text = final;
         await flush();
@@ -215,8 +221,7 @@ function provider(input: RunInput, exchange: Exchange, signal: AbortSignal): Mod
   };
 }
 
-// The tool schema and runner configuration are constant. The model, signal
-// and pipe reply channel belong to a single run, even for identical call IDs.
+// The model, tool bindings and pipe reply channel belong to a single run.
 type Context = { exchange: Exchange; signal: AbortSignal };
 const runner = new Runner({ tracingDisabled: true, traceIncludeSensitiveData: false });
 const countWords = tool<typeof toolArgs.count_words, Context>({
@@ -236,6 +241,17 @@ const countWords = tool<typeof toolArgs.count_words, Context>({
   },
 });
 
+async function dispatch(ctx: Context | undefined, call: protocol.FunctionCallItem | undefined, args: Record<string, unknown>) {
+  if (!ctx || !call) throw Error('Missing call');
+  ctx.signal.throwIfAborted();
+  const { result, waiting } = await ctx.exchange({
+    op: 'beginTool', name: call.name, callId: call.callId, arguments: args,
+  });
+  ctx.signal.throwIfAborted();
+  if (waiting || result === undefined) throw Error('Tool result unavailable');
+  return result;
+}
+
 // Preserve omitted fields in the Session. Use the same schema for the
 // SDK's non-strict JSON parameters and strict validation before dispatch.
 function materialTool(name: MaterialTool, description: string) {
@@ -247,19 +263,36 @@ function materialTool(name: MaterialTool, description: string) {
   };
   return tool<typeof parameters, Context>({
     name, description, parameters, strict: false, errorFunction: null,
-    async execute(input, ctx, details) {
-      if (!ctx || !details?.toolCall) throw Error('Missing call');
-      const { signal, exchange } = ctx.context;
-      signal.throwIfAborted();
-      const { result } = await exchange({
-        op: 'beginTool', name, callId: details.toolCall.callId, arguments: schema.parse(input),
-      });
-      signal.throwIfAborted();
-      if (!result) throw Error('Missing material result');
-      return result;
-    },
+    execute: (args, ctx, details) => dispatch(ctx?.context, details?.toolCall, schema.parse(args)),
   });
 }
+
+const descriptions = {
+  request_user_input: 'Ask a question when you need the user to decide. Use an empty options list for free text.',
+  spawn_agent: 'Start an independent reasoning task. Supply all context it needs. Wait for its task ID before finishing.',
+  followup_task: 'Send a follow-up to a previous agent, identified by its agent ID.',
+  wait_agent: 'Wait for a task by task ID and return its result.',
+  interrupt_agent: 'Cancel one running task by task ID.',
+  list_agents: 'List delegated tasks with their agent IDs and task IDs.',
+} satisfies Record<keyof typeof interactiveArgs, string>;
+
+function interactiveTool(name: keyof typeof interactiveArgs) {
+  const parameters = interactiveArgs[name];
+  return tool<typeof parameters, Context>({
+    name, parameters, description: descriptions[name], errorFunction: null,
+    execute: (args, ctx, details) => dispatch(ctx?.context, details?.toolCall, args),
+  });
+}
+
+function remoteTool({ name, description, inputSchema }: RemoteTool) {
+  const parameters = { ...inputSchema, additionalProperties: true as const };
+  return tool<typeof parameters, Context>({
+    name, description, parameters, strict: false, errorFunction: null,
+    execute: (args, ctx, details) => dispatch(ctx?.context, details?.toolCall, remoteArgs.parse(args)),
+  });
+}
+
+const interactiveTools = (Object.keys(interactiveArgs) as (keyof typeof interactiveArgs)[]).map(interactiveTool);
 
 const workspaceTools = [
   countWords,
@@ -284,7 +317,8 @@ export async function execute(input: RunInput, exchange: Exchange, signal: Abort
   const agent = new Agent<Context>({
     name: 'Workspace', model: provider(input, exchange, signal),
     instructions: input.tools ? [input.instructions, citationInstructions].filter(Boolean).join('\n\n') : input.instructions,
-    tools: input.tools ? workspaceTools : [],
+    tools: !input.tools ? [] : input.workspaceTools
+      ? [...workspaceTools, ...interactiveTools, ...input.workspaceTools.map(remoteTool)] : workspaceTools,
     modelSettings: {
       maxTokens: input.maxOutputTokens, store: false, retry: { maxRetries: 0 },
       providerData: {
@@ -293,14 +327,22 @@ export async function execute(input: RunInput, exchange: Exchange, signal: Abort
       },
     },
   });
-  const messages = input.messages.map(m => m.role === 'assistant' ? assistant(m.content)
+  const options = { signal, maxTurns, context: { exchange, signal } };
+  let result = await runner.run(agent, input.messages.map(messageItem), options);
+  for (;;) {
+    signal.throwIfAborted();
+    if (!result.finalOutput) throw Error('Incomplete response');
+    if (!input.workspaceTools) return;
+    const { messages } = await exchange({ op: 'continue' });
+    if (!messages) return;
+    result = await runner.run(agent, [...result.history, ...messages.map(messageItem)], options);
+  }
+}
+
+function messageItem(m: RunInput['messages'][number]) {
+  return m.role === 'assistant' ? assistant(m.content)
     : !m.images?.length ? user(m.content) : user([
       { type: 'input_text', text: m.content },
       ...m.images.map(image => ({ type: 'input_image' as const, image })),
-    ]));
-  const result = await runner.run(agent, messages, {
-    signal, maxTurns: 8, context: { exchange, signal },
-  });
-  signal.throwIfAborted();
-  if (!result.finalOutput) throw Error('Incomplete response');
+    ]);
 }

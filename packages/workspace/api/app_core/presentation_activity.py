@@ -17,8 +17,12 @@ QUESTION_FIELDS = {
 
 def pending_agent_run_supplements(run):
     """Project accepted inputs without claiming or acknowledging Runtime's queue."""
-    if run is None or run.allocation_state == "neverAllocated":
+    if run is None:
         return []
+    if run.allocation_state == "neverAllocated":
+        from .chat_inputs import queued
+        return [{"supplementId": item["supplementId"], "message": item["message"],
+                 "attachmentRefs": [a["inputRef"] for a in item["attachments"]]} for item in queued(run)]
     with connection.cursor() as cursor:
         cursor.execute(
             "SELECT entries_json FROM runtime.runtime_turn_supplement_queues "
@@ -51,8 +55,11 @@ def pending_agent_run_supplements(run):
 
 
 def presentation_question(run):
-    if run is None or run.status != "running" or run.allocation_state == "neverAllocated":
+    if run is None or run.status != "running":
         return None, False
+    if run.allocation_state == "neverAllocated":
+        from .chat_inputs import pending_question
+        return pending_question(run)
     # Scope by owner before decoding. Even valid Core text may contain escaped
     # nulls, which PostgreSQL cannot represent in jsonb.
     with connection.cursor() as cursor:
