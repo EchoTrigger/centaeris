@@ -1060,6 +1060,14 @@ def material_processor_specification(request):
         return JsonResponse({"error": "material_processor_unavailable"}, status=503)
 
 
+def _locked_runtime_input_run(run_id):
+    """Workspace admission alone never grants the Runtime access to inputs."""
+    from app_core.runtime_contract import AGENT_RUN_AUTHORIZATION_SCHEMA
+    return (
+        AgentRun.objects.select_for_update(of=("self",))
+        .select_related("authorization", "environment")
+        .get(pk=run_id, allocation_state="legacy", authorization__payload__schema=AGENT_RUN_AUTHORIZATION_SCHEMA)
+    )
 
 
 @_internal_post("/agent-runs/resolve-input")
@@ -1080,11 +1088,7 @@ def resolve_deferred_input(request):
         if not agent_run_id or not digest or not input_ref:
             raise ValueError("deferred_input_request_invalid")
         with transaction.atomic():
-            agent_run = (
-                AgentRun.objects.select_for_update(of=("self",))
-                .select_related("authorization", "environment")
-                .get(id=agent_run_id)
-            )
+            agent_run = _locked_runtime_input_run(agent_run_id)
             resolved_input = resolve_deferred_input_operation(agent_run, input_ref, digest)
     except AgentRun.DoesNotExist:
         return JsonResponse({"error": "asset_unavailable"}, status=409)
@@ -1174,11 +1178,7 @@ def _prepare_deferred_input_read(request):
         ):
             raise ValueError("deferred_input_read_invalid")
         with transaction.atomic():
-            agent_run = (
-                AgentRun.objects.select_for_update(of=("self",))
-                .select_related("authorization", "environment")
-                .get(id=str(body["agentRunId"]))
-            )
+            agent_run = _locked_runtime_input_run(str(body["agentRunId"]))
             if child:
                 authorized_child_input(agent_run, body["authorizationDigest"], child, body.get("callId"), body["inputRef"])
             resolved_input, storage_key = resolved_input_storage(
@@ -1247,11 +1247,7 @@ def validate_projected_inputs(request):
         if input_refs != sorted(set(input_refs)):
             raise ValueError("projected_input_validation_invalid")
         with transaction.atomic():
-            agent_run = (
-                AgentRun.objects.select_for_update(of=("self",))
-                .select_related("authorization", "environment")
-                .get(id=str(body["agentRunId"]))
-            )
+            agent_run = _locked_runtime_input_run(str(body["agentRunId"]))
             states = []
             resolve_storage = input_storage_batch(agent_run, str(body["authorizationDigest"]), authority_only=True)
             for expected in body["inputs"]:
@@ -1382,7 +1378,7 @@ def _retained_run_projection(run_id, digest):
 
 
 def _project_run_terminal_locked(run, digest, expected_terminal=None):
-    if run.authorization.digest != digest:
+    if run.allocation_state != "legacy" or run.authorization.digest != digest:
         raise ValueError("agent_run_lifecycle_binding_mismatch")
     terminal = committed_session_terminal_state(run)
     if terminal is None:
@@ -1564,13 +1560,13 @@ def reconcile_agent_run_lifecycle(request):
     terminalized = 0
     pending = 0
     active_agent_runs, active_next = _lifecycle_scan_page(
-        AgentRun.objects.filter(status__in={"queued", "running"})
+        AgentRun.objects.filter(status__in={"queued", "running"}, allocation_state="legacy")
         .select_related("authorization", "modelConfig", "session", "environment"),
         active_after, limit,
     )
     dead_letter_agent_runs, dead_letter_next = _lifecycle_scan_page(
         AgentRun.objects.filter(
-            status="failed",
+            status="failed", allocation_state="legacy",
             transitionReason=AGENT_RUN_LIFECYCLE_DEAD_LETTER_REASON,
             events__payload__type__in={
                 "agent_run_completed",
@@ -1656,7 +1652,7 @@ def reconcile_agent_run_cleanup(request):
     # Both lifecycle policies retain their controller until cleanup has a durable
     # receipt. Report terminal cleanup without recreating an execution job.
     runs, next_cursor = _lifecycle_scan_page(AgentRun.objects.filter(
-        status__in={"completed", "failed", "cancelled"}, environment_release__isnull=True,
+        status__in={"completed", "failed", "cancelled"}, environment_release__isnull=True, allocation_state="legacy",
         environment__controller_run_id=F("id"), environment__controller_purpose__in={"execute", "cleanup"},
         environment__controller_released=False).select_related("authorization"), after, body["limit"])
     pending = []
@@ -1736,6 +1732,8 @@ def transition_agent_run(request):
             if state != "running":
                 lock_projection_session(agent_run_id)
             agent_run = AgentRun.objects.select_for_update().get(id=agent_run_id)
+            if agent_run.allocation_state != "legacy":
+                return JsonResponse({"error": "agent_run_transition_conflict"}, status=409)
             if state == "running" and agent_run.status == "queued":
                 try:
                     _expire_queued_run_locked(agent_run)

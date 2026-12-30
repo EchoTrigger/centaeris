@@ -158,6 +158,10 @@ SESSION_SAVE_EVERY_REQUEST = True
 CSRF_COOKIE_HTTPONLY = False
 CSRF_COOKIE_SECURE = not DEBUG
 SECURE_PROXY_SSL_HEADER = ("HTTP_X_FORWARDED_PROTO", "https")
+WORKSPACE_EXECUTOR = os.environ.get("WORKSPACE_EXECUTOR", "runtime")
+if WORKSPACE_EXECUTOR not in {"runtime", "worker"}:
+    raise RuntimeError("WORKSPACE_EXECUTOR must be runtime or worker")
+
 RUNTIME_URL = required_env("RUNTIME_URL")
 WEB_ORIGIN = required_env("WEB_ORIGIN")
 _extra_web_origins = os.environ.get("WEB_EXTRA_ORIGINS", "")

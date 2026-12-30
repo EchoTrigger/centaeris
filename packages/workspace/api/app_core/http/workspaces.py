@@ -6,7 +6,7 @@ from typing import Annotated, Literal
 
 from django.conf import settings
 from django.core import signing
-from django.db import transaction
+from django.db import DatabaseError, transaction
 from django.http import HttpResponse, JsonResponse
 from django.db.models import Max
 from django.utils import timezone
@@ -47,6 +47,8 @@ from app_core.plugin_catalog import (
     plugin_activation_for_workspace,
 )
 from app_core.agent_run_authorization_factory import create_agent_run_authorization
+from app_core.workspace_run_lease import cancel_workspace_run
+from app_core.workspace_transcript import read_transcript_page, read_transcript_patches
 from app_core.session_model_settings import session_selection, SessionModelSettingsError
 from app_core.session_outputs import published_artifact_fields, published_artifacts, session_output_page
 from app_core.shared_source_scope import can_select_shared_sources
@@ -757,8 +759,11 @@ def delete_session(request, session_id: str):
         )
         for agent_run in active_agent_runs:
             try:
+                if agent_run.allocation_state == "neverAllocated":
+                    cancel_workspace_run(agent_run)
+                    continue
                 cancellation = request_agent_run_cancellation(agent_run)
-            except RuntimeError:
+            except (RuntimeError, DatabaseError):
                 logger.exception(
                     "Session deletion could not stop AgentRun",
                     extra={"agentRunId": agent_run.id, "sessionId": session.id},
@@ -941,7 +946,7 @@ def session_transcript(request, session_id: str):
             return _transcript_json_response({"error": "transcript_page_cursor_invalid"}, status=400)
         body["anchorSequence"] = str(anchor_event["sequence"])
     try:
-        page = request_transcript_page(body)
+        page = read_transcript_page(body, request_transcript_page)
     except TranscriptRuntimeError as error:
         return _transcript_json_response(error.payload, status=409)
     except RuntimeError:
@@ -998,7 +1003,7 @@ def session_transcript_patches(request, session_id: str):
         "throughSourceHighWater": through,
     }
     try:
-        result = request_transcript_patches(body)
+        result = read_transcript_patches(body, request_transcript_patches)
     except TranscriptRuntimeError as error:
         return _transcript_json_response(error.payload, status=409)
     except RuntimeError:
@@ -1374,7 +1379,9 @@ def _accept_session_message(request, membership, session, payload, prompt, attac
     model, thinking_mode, shared_source_ids = _message_selection(request, workspace, payload, grant)
     if not can_select_shared_sources(membership, shared_source_ids):
         raise AgentSessionCreationError(404, "source_not_found")
+    local_admission = settings.WORKSPACE_EXECUTOR == "worker"
     agent_run = AgentRun.objects.create(
+        allocation_state="neverAllocated" if local_admission else "legacy",
         workspace=workspace,
         session=session,
         user=request.user,
@@ -1391,7 +1398,7 @@ def _accept_session_message(request, membership, session, payload, prompt, attac
     create_agent_run_authorization(
         agent_run,
         message_asset_refs=attachment_refs,
-        image_digest=execution_profile["imageDigest"],
+        image_digest=None if local_admission else execution_profile["imageDigest"],
         personal_library=True,
         shared_source_ids=shared_source_ids,
     )
@@ -1412,7 +1419,7 @@ def _accept_session_message(request, membership, session, payload, prompt, attac
     session.save(update_fields=["title", "updatedAt"])
     receipt = accept_operation(request.user, workspace, "submitMessage", payload.operation_id,
                                digest, session, agent_run, app_delegation=grant)
-    if grant is None:
+    if grant is None and not local_admission:
         from app_core.session_titles import enqueue_session_title
         enqueue_session_title(session, agent_run)
     return agent_run, receipt
@@ -1543,11 +1550,15 @@ def create_session_message(
         _message_selection(request, workspace, payload, grant)
     except AgentSessionCreationError as error:
         return Status(error.status, {"error": error.code})
-    try:
-        execution_profile = request_execution_profile()
-    except RuntimeError:
-        logger.exception("Runtime execution profile is unavailable")
-        return Status(503, {"error": "runtime_execution_profile_unavailable"})
+    execution_profile = None
+    if settings.WORKSPACE_EXECUTOR == "runtime":
+        try:
+            execution_profile = request_execution_profile()
+        except RuntimeError:
+            logger.exception("Runtime execution profile is unavailable")
+            return Status(503, {"error": "runtime_execution_profile_unavailable"})
+    elif grant is not None:
+        return Status(403, {"error": "delegation_scope_forbidden"})
     stored = []
     if uploads:
         try:
@@ -1617,6 +1628,12 @@ def create_session_message(
                     return Status(404, {"error": "session_not_found"})
                 if session.purgeRequestedAt is not None:
                     return Status(409, {"error": "session_delete_pending"})
+                if settings.WORKSPACE_EXECUTOR == "worker":
+                    from app_core.workspace_run_lease import cancel_revoked_workspace_runs
+                    try:
+                        cancel_revoked_workspace_runs(session)
+                    except (RuntimeError, DatabaseError) as error:
+                        raise AgentSessionCreationError(503, "agent_run_cancel_unavailable") from error
                 if session.agent_runs.filter(status__in={"queued", "running"}).exists():
                     return Status(409, {"error": "session_has_active_agent_run"})
                 # Cleanup publishes the final workspace under this same Session
@@ -1625,7 +1642,7 @@ def create_session_message(
                     environment_id=session.current_environment_id,
                     status__in={"completed", "failed", "cancelled"},
                     environment_release__isnull=True,
-                )
+                ).exclude(allocation_state="neverAllocated")
                 if pending_preservation.filter(transitionReason="workspace_preservation_blocked").exists():
                     return Status(409, {"error": "session_workspace_preservation_blocked"})
                 if pending_preservation.exists():
@@ -1661,7 +1678,8 @@ def create_session_message(
         except RuntimeError as cleanup_error:
             raise cleanup_error from database_error
         raise
-    _schedule_accepted_agent_run(agent_run)
+    if agent_run.allocation_state == "legacy":
+        _schedule_accepted_agent_run(agent_run)
     return Status(
         202,
         serialize_operation(receipt),
@@ -1844,10 +1862,13 @@ def cancel_agent_run(request, session_id: str, agent_run_id: str):
     if not agent_run_membership_is_current(agent_run):
         return Status(404, {"error": "agent_run_not_found"})
     require_request_delegation(request, "runs:cancel", session_id=session_id)
-    # Runtime also consumes any remaining continuation for a terminal owner.
     try:
+        if agent_run.allocation_state == "neverAllocated":
+            cancelled = cancel_workspace_run(agent_run)
+            return {"agentRunId": cancelled.id, "status": cancelled.status, "disposition": "terminal"}
+        # Runtime also consumes any remaining continuation for a terminal owner.
         cancellation = request_agent_run_cancellation(agent_run)
-    except RuntimeError:
+    except (RuntimeError, DatabaseError):
         logger.exception(
             "Workspace AgentRun cancellation request failed", extra={"agentRunId": agent_run.id}
         )
