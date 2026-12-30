@@ -242,15 +242,12 @@ export function createRouter() {
                   Component: WorkspaceHomeRoute,
                   children: [
                     { path: "app", element: <></> },
-                    { path: "work/*", loader: ({ params }) => redirect(workspaceAgentPath(params.workspaceId || "")) },
                     { path: "sessions/:sessionId", element: <></> },
                     { path: "library", loader: ({ request, params }) => new URL(request.url).searchParams.get("view") === "skills"
                       ? redirect(`/w/${encodeURIComponent(params.workspaceId || "")}/extensions?view=skills`) : null, element: <CatalogAccess area="library" />, children: [
                         { path: ":libraryObjectId", element: <LibraryObjectRoute embedded inline /> },
                       ] },
                     { path: "extensions", element: <CatalogAccess area="extensions" /> },
-                    { path: "settings/developer/*", loader: ({ params }) => redirect(workspaceAgentPath(params.workspaceId || "")) },
-                    { path: "settings/navigation", loader: ({ params }) => redirect(workspaceAgentPath(params.workspaceId || "")) },
                     ...["preferences", "security", "identity-providers", "general", "workspace-profile", "plugins", "members", "groups", "models", "environment", "archive"].map((section) => ({ path: `settings/${section}`, Component: SettingsRoute })),
                   ],
                 },

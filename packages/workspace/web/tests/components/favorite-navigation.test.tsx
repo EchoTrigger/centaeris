@@ -91,9 +91,9 @@ async function hydrate(sessionId: string | null) {
     } } });
   });
 }
-test("legacy placeholder links cannot open work pages for owners or reappear when a chat is pinned", async () => {
+test("the workspace root opens Agent and pinned chats stay out of the main sidebar", async () => {
   fixture.workspace = { ...fixture.workspace, navigationItems: ["library", "extensions"] };
-  window.history.replaceState(null, "", "/w/demo/work/tasks/issue");
+  window.history.replaceState(null, "", "/w/demo");
   const router = createRouter();
   const user = userEvent.setup();
   render(<FrontendProvider><RouterProvider router={router} /></FrontendProvider>);
@@ -114,18 +114,40 @@ test("legacy placeholder links cannot open work pages for owners or reappear whe
   router.dispose();
 });
 
-test("retired developer settings and documentation return to Agent without requesting credentials", async () => {
-  window.history.replaceState(null, "", "/w/demo/settings/developer?view=docs&topic=quickstart");
+async function expectMissingPage(router: ReturnType<typeof createRouter>, url: string) {
+  const alert = within(await screen.findByRole("alert"));
+  expect(alert.getByRole("link").getAttribute("href")).toBe("/workspaces");
+  expect(Object.values(router.state.errors ?? {})).toMatchObject([{ status: 404 }]);
+  expect(window.location.pathname + window.location.search + window.location.hash).toBe(url);
+  expect(screen.queryByRole("navigation", { name: "Main view" })).toBeNull();
+}
+
+test.each([
+  "/w/demo/unknown",
+  "/w/demo/work",
+  "/w/demo/work/tasks/issue",
+  "/w/demo/settings/developer?view=docs&topic=quickstart#example",
+  "/w/demo/settings/developer/docs",
+  "/w/demo/settings/navigation",
+])("unknown and retired URLs use the same missing page without opening a workspace: %s", async url => {
+  window.history.replaceState(null, "", url);
   const router = createRouter();
   render(<FrontendProvider><RouterProvider router={router} /></FrontendProvider>);
-  await hydrate(null);
-  expect(router.state.location.pathname + router.state.location.search).toBe("/w/demo/app");
-  await act(async () => { await router.navigate("/w/demo/settings/preferences"); });
+  await expectMissingPage(router, url);
+  expect(fixture.requests).toEqual([]);
+  expect(fixture.subscriptions).toEqual([]);
+  router.dispose();
+});
+
+test("settings omit Developer and opening the retired page never requests credentials", async () => {
+  window.history.replaceState(null, "", "/w/demo/settings/preferences");
+  const router = createRouter();
+  render(<FrontendProvider><RouterProvider router={router} /></FrontendProvider>);
   const settings = within(await screen.findByRole("navigation", { name: "Settings" }));
   expect(settings.queryByRole("link", { name: "Developer" })).toBeNull();
   expect(screen.queryByRole("option", { name: "Developer", hidden: true })).toBeNull();
   await act(async () => { await router.navigate("/w/demo/settings/developer"); });
-  expect(router.state.location.pathname).toBe("/w/demo/app");
+  await expectMissingPage(router, "/w/demo/settings/developer");
   expect(fixture.requests.filter(path => path.includes("/api-credentials") || path.startsWith("/api/v1/agent/"))).toEqual([]);
   router.dispose();
 });
@@ -166,7 +188,7 @@ test("an Agent-only member cannot enter disabled catalogs from a saved URL or se
   await waitFor(() => expect(router.state.location.pathname).toBe("/w/demo/app"));
   expect(rail.getAllByRole("link").map(link => link.textContent)).toEqual(["Agent"]);
   expect(rail.queryByRole("button", { name: "Favorites" })).toBeNull();
-  for (const path of ["library/file", "extensions", "work", "work/tasks/id", "settings/plugins", "settings/developer"]) {
+  for (const path of ["library/file", "extensions", "settings/plugins"]) {
     await act(async () => { await router.navigate("/w/demo/" + path); });
     await waitFor(() => expect(router.state.location.pathname).toBe("/w/demo/app"));
   }
@@ -174,6 +196,11 @@ test("an Agent-only member cannot enter disabled catalogs from a saved URL or se
   const settings = within(await screen.findByRole("navigation", { name: "Settings" }));
   expect(settings.queryByRole("link", { name: "Plugins" })).toBeNull();
   expect(settings.getByRole("link", { name: "Security" })).toBeTruthy();
+  for (const path of ["work", "work/tasks/id", "settings/developer"]) {
+    const url = "/w/demo/" + path;
+    await act(async () => { await router.navigate(url); });
+    await expectMissingPage(router, url);
+  }
   router.dispose();
 });
 
@@ -225,7 +252,7 @@ test("members can open Plugins inside Settings without showing Plugins in the ma
   expect(router.state.location.pathname + router.state.location.search).toBe("/w/demo/app?filter=open");
   expect(within(mainNav()).queryByRole("link", { name: "Plugins" })).toBeNull();
   await act(async () => { await router.navigate("/w/demo/settings/navigation"); });
-  expect(router.state.location.pathname).toBe("/w/demo/app");
+  await expectMissingPage(router, "/w/demo/settings/navigation");
   expect(screen.queryByRole("checkbox", { name: "Agent" })).toBeNull();
   router.dispose();
 });
