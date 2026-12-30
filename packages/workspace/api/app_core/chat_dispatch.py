@@ -1,5 +1,4 @@
 """Bind each provider request to one Web lease and one durable reservation."""
-import base64
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
 from hashlib import sha256
@@ -8,21 +7,18 @@ import json
 from django.db import transaction
 
 from .chat_children import child_attempts
-from .chat_inputs import accept_supplements, queued, supplement_messages
+from .chat_inputs import accept_supplements, initial_message, input_messages, queued, recheck_inputs
 from .chat_materials import ChatMaterials
 from .chat_mcp import load_mcp_tools
 from .chat_tools import execute_tool, validate_tool
 from .credentials import decrypt_credential_secret
-from .deferred_input import input_storage_batch
 from .material_receipts import CITABLE_TOOLS
 from .material_tool_catalog import VALIDATORS
 from .model_adapter.common import credential_for_model, provider_client_options, resolve_model_route
-from .model_adapter.images import MODEL_INPUT_IMAGE_MAX_BYTES, validate_image_bytes
 from .model_quota_dispatch import model_reservation, model_settlement, settle_model_attempt
 from .model_usage import ModelAttempt, model_attempt
 from .models import ModelRunLog
 from .shared_source_scope import render_shared_material_message
-from .supplement_inputs import verified_copy
 from .workspace_chat import append_text, begin_chat_locked, begin_tool, deliver_response, finish_chat, record_tool
 from .workspace_run_lease import WorkspaceLeaseLost, WorkspaceRunLease, guard_workspace_run
 
@@ -62,28 +58,6 @@ def _route(run, *, lock=False):
         model.pk, model.modelName, base_url, model.contextTokens, model.maxOutputTokens,
         credential.pk, credential.version, api, run.thinkingMode or "", options.get("default_headers", {}),
     ), credential
-
-
-def _images(run, *, check_only=False):
-    grant = run.authorization
-    refs = grant.payload["messageAssetRefs"]
-    if not refs:
-        return []
-    resolve = input_storage_batch(run, grant.digest, authority_only=check_only)
-    declared = {item["inputRef"]: item for item in grant.payload["assetRefs"]}
-    images = []
-    for ref in refs:
-        item = declared[ref]
-        mime = item["contentType"]
-        if not mime.startswith("image/") or item["sizeBytes"] > MODEL_INPUT_IMAGE_MAX_BYTES:
-            raise ValueError("chat_input_unsupported")
-        _, source = resolve(ref)
-        if not check_only:
-            with verified_copy(source, item["sizeBytes"], item["inputIdentity"]["sha256"]) as verified:
-                data = verified.read()
-            validate_image_bytes(data, mime)
-            images.append(f"data:{mime};base64," + base64.b64encode(data).decode("ascii"))
-    return images
 
 
 def _batch(response, remote=None):
@@ -170,7 +144,7 @@ class ChatDispatch:
                 if not self.final:
                     raise ValueError("chat_response_conflict")
                 items = [supplements[key] for key in continuations[attempt_id]]
-                self.replay_inputs.append(supplement_messages(run, items))
+                self.replay_inputs.append(input_messages(run, items))
                 self.delivered_inputs.extend(items)
                 self.final = False
         return replay
@@ -207,8 +181,8 @@ class ChatDispatch:
             messages = begin_chat_locked(run, history_after=self.materials.history_after)
             if tools and self.materials.sources:
                 messages.insert(-1, {"role": "user", "content": render_shared_material_message(self.materials.sources)})
-        if images := _images(run):
-            messages[-1]["images"] = images
+        if run.authorization.payload["messageAssetRefs"]:
+            messages[-1] = input_messages(run, [initial_message(run)])[0]
         self.route = route
         return {
             "op": "run", "model": self.route.model, "baseUrl": self.route.base_url,
@@ -223,9 +197,7 @@ class ChatDispatch:
 
     def _recheck(self, run):
         self.materials.recheck(run)
-        _images(run, check_only=True)
-        if self.delivered_inputs:
-            supplement_messages(run, self.delivered_inputs, check_only=True)
+        recheck_inputs(run, self.delivered_inputs)
 
     @transaction.atomic
     def _continue(self):
@@ -239,7 +211,7 @@ class ChatDispatch:
             self._recheck(run)
             items = queued(run)
             if items:
-                messages = supplement_messages(run, items)
+                messages = input_messages(run, items)
                 accept_supplements(run, items)
                 self.delivered_inputs.extend(items)
                 self.final = False

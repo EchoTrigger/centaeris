@@ -42,6 +42,18 @@ async function run(api, { calls = [], replay = [], additions = [], controls = {}
 }
 
 for (const api of [chat, responses, messages]) {
+  test(api + ' delivers a selected attachment by reference, never a path or replacement bytes', async () => {
+    const call = { name: 'publish_artifact', id: 'file_copy', arguments: '{"input_ref":"selected"}' };
+    const { events } = await run(api, { calls: [[call]] });
+    assert.deepEqual(events('beginTool'), [
+      { op: 'beginTool', name: call.name, callId: call.id, arguments: { input_ref: 'selected' } },
+    ]);
+    const invalid = await run(api, {
+      calls: [[{ ...call, arguments: '{"input_ref":"selected","path":"elsewhere"}' }]], failed: true,
+    });
+    assert.equal(invalid.events('beginTool').length, 0);
+  });
+
   test(api + ' sends remote calls straight to Workspace and reuses their identity on replay', async () => {
     const original = await run(api, { calls: [[save]] });
     const intent = { op: 'beginTool', callId: save.id, name: save.name, arguments: { title: 'draft' } };

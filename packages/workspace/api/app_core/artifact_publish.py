@@ -4,7 +4,7 @@ import logging
 import mimetypes
 import os
 import unicodedata
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager, nullcontext
 from tempfile import TemporaryFile
 
 from django.conf import settings
@@ -21,13 +21,15 @@ from .artifact_storage import (
     ArtifactObjectMissing,
     ArtifactStorageError,
     ArtifactStorageIntegrityError,
+    ArtifactStorageUnavailable,
     ArtifactWriteRejected,
     ArtifactWriteUnavailable,
     bind_verified_version,
     rustfs_store,
     verify_artifact_bytes,
 )
-from .assets import delete_stored_object, safe_filename
+from .assets import DeferredInputResolutionError, delete_stored_object, safe_filename
+from .deferred_input import DeferredInputBindingError, resolved_input_storage
 from .delegated_execution import CHILD_FIELDS, parse_child
 from .models import (
     Artifact,
@@ -42,7 +44,9 @@ from .models import (
 )
 from .resource_commit import require_durable_commit
 from .runtime_contract import authorization_digest
+from .supplement_inputs import verified_copy
 from .workspace_access import agent_run_membership_is_current, shared_submission_membership_for
+from .workspace_run_lease import guard_workspace_run
 
 
 logger = logging.getLogger(__name__)
@@ -76,61 +80,89 @@ class ArtifactPublishError(Exception):
         self.status = status
 
 
-def _ingest_artifact_library_copy(artifact: Artifact, agent_run, metadata, *, verified_source) -> None:
-    """Copy published artifact bytes into the user library as a durable savedArtifact.
-
-    Idempotent on (sourceKind=artifact, sourceRefId=artifact.id): if a provenance
-    link already exists the copy is left untouched, so replays never duplicate
-    bytes nor resurrect a previously deleted library object. Caller must hold the
-    artifact row lock in the same transaction; any failure raises so the caller
-    transaction aborts and the publication stays staging.
-    """
-    user = agent_run.user
-    existing_link = (
-        UserLibraryLink.objects.select_related("libraryObject")
-        .filter(
-            sourceKind="artifact",
-            sourceRefId=artifact.id,
-            libraryObject__owner=user,
-        )
-        .first()
-    )
-    if existing_link is not None:
+@contextmanager
+def _staged_library_copy(artifact, verified_source):
+    """Keep storage I/O outside the lease fence and discard a losing candidate."""
+    if artifact.status != "staging":
+        yield None
         return
     library_id = new_library_object_id()
-    storage_key = f"users/{user.id}/library/{library_id}/{artifact.safeFilename}"
-    stored_key = default_storage.save(
-        storage_key,
-        File(verified_source, name=artifact.safeFilename),
-    )
-    if stored_key != storage_key:
-        delete_stored_object(stored_key)
-        raise ArtifactPublishError("library_storage_key_conflict", 409)
-    # The source was verified on upload (or staging recovery). A successful
-    # storage save is the copy boundary; do not reopen both objects to hash them.
+    key = f"users/{artifact.createdBy_id}/library/{library_id}/{artifact.safeFilename}"
+    stored = default_storage.save(key, File(verified_source, name=artifact.safeFilename))
+    if stored != key:
+        delete_stored_object(stored)
+        raise ArtifactPublishError("library_storage_key_conflict")
     try:
-        item = UserLibraryObject.objects.create(
-            id=library_id,
-            owner=user,
-            displayName=artifact.displayName,
-            objectKind="savedArtifact",
-            contentType=artifact.contentType,
-            sizeBytes=artifact.sizeBytes,
-            sha256=artifact.sha256,
-            storageKey=storage_key,
-            status="ready",
-            contentGeneration=1,
+        yield UserLibraryObject(
+            id=library_id, owner_id=artifact.createdBy_id, displayName=artifact.displayName,
+            objectKind="savedArtifact", contentType=artifact.contentType, sizeBytes=artifact.sizeBytes,
+            sha256=artifact.sha256, storageKey=key, status="ready", contentGeneration=1,
         )
-        UserLibraryLink.objects.create(
-            libraryObject=item,
-            sourceKind="artifact",
-            sourceRefId=artifact.id,
-        )
-        # Library storage can outlive the lease checked before dispatch.
-        _require_child_execution(agent_run, metadata)
-    except Exception:
-        delete_stored_object(storage_key)
-        raise
+    finally:
+        # A lost commit acknowledgement must not erase a successfully saved copy.
+        if not UserLibraryObject.objects.filter(pk=library_id).exists():
+            delete_stored_object(key)
+
+
+def _ingest_artifact_library_copy(artifact, item):
+    # The Artifact lock serializes provenance, including replays after a library deletion.
+    if UserLibraryLink.objects.filter(
+        sourceKind="artifact", sourceRefId=artifact.pk, libraryObject__owner_id=artifact.createdBy_id,
+    ).exists():
+        return
+    item.save(force_insert=True)
+    UserLibraryLink.objects.create(libraryObject=item, sourceKind="artifact", sourceRefId=artifact.pk)
+
+
+def publish_input_artifact(lease, call_id, input_ref, recheck) -> dict:
+    """Publish the selected attachment under a committed Web tool call."""
+    from .chat_inputs import admitted_attachment
+
+    with guard_workspace_run(lease) as run:
+        recheck(run)
+        sequence = run.events.filter(
+            payload__type="tool_call", payload__payload__callId=call_id,
+            payload__payload__toolName="publish_artifact", payload__payload__providerId="workspace",
+            payload__payload__normalizedInput={"input_ref": input_ref},
+        ).values_list("sequence", flat=True).first()
+        if sequence is None:
+            raise ArtifactPublishError("artifact_scope_mismatch", 403)
+        declared = admitted_attachment(run, input_ref, before_sequence=sequence)
+        # Publication creates an enduring personal copy. A shared source read
+        # grant cannot authorize a copy that would survive its revocation.
+        if not declared or declared["inputIdentity"]["ownerKind"] not in {"userLibraryObject", "artifact"}:
+            raise ArtifactPublishError("artifact_scope_mismatch", 403)
+        metadata = _validate_publication_metadata({
+            "schema": ARTIFACT_PUBLICATION_SCHEMA,
+            "publicationId": _publication_id([run.pk, call_id]),
+            "agentRunId": run.pk, "authorizationDigest": run.authorization.digest,
+            "toolCallId": call_id, "filename": declared["displayName"],
+            "sizeBytes": declared["sizeBytes"], "sha256": declared["inputIdentity"]["sha256"],
+        })
+        _, artifact = _prepare_publication(run, metadata)
+
+    @contextmanager
+    def guard():
+        with guard_workspace_run(lease) as current:
+            recheck(current)
+            if (current.authorization.digest != metadata["authorizationDigest"]
+                    or admitted_attachment(current, input_ref, before_sequence=sequence) != declared):
+                raise ArtifactPublishError("artifact_scope_mismatch", 403)
+            yield
+
+    def open_source():
+        try:
+            _, source = resolved_input_storage(run, input_ref, metadata["authorizationDigest"])
+            return verified_copy(source, metadata["sizeBytes"], metadata["sha256"])
+        except (DeferredInputBindingError, DeferredInputResolutionError, FileNotFoundError) as error:
+            raise ArtifactPublishError("artifact_input_unavailable", 403) from error
+        except ArtifactStorageError as error:
+            raise _publication_storage_error(error) from error
+
+    publication, artifact = _store_and_publish_artifact(
+        run, metadata, artifact, open_source=open_source, guard=guard, recover_lost_put=True,
+    )
+    return publication_response(publication, artifact)
 
 
 def publish_artifact(request) -> tuple[ArtifactPublication, Artifact]:
@@ -141,7 +173,15 @@ def publish_artifact(request) -> tuple[ArtifactPublication, Artifact]:
         _verify_publication_artifact(artifact)
         return publication, artifact
 
-    return _store_and_publish_artifact(request, agent_run, metadata, artifact)
+    @contextmanager
+    def open_source():
+        os.makedirs(settings.MEDIA_ROOT, exist_ok=True)
+        with TemporaryFile(dir=settings.MEDIA_ROOT) as source:
+            _write_verified_upload(request, artifact, source)
+            source.seek(0)
+            yield source
+
+    return _store_and_publish_artifact(agent_run, metadata, artifact, open_source=open_source)
 
 
 def _lock_publication(agent_run, metadata, expected):
@@ -188,11 +228,11 @@ def _lock_publication(agent_run, metadata, expected):
     return publication, artifact
 
 
-def _finish_publication(publication, artifact, agent_run, metadata, *, verified_source):
+def _finish_publication(publication, artifact, item):
     if publication.status == "published":
         return publication, artifact
     if artifact.status == "staging":
-        _ingest_artifact_library_copy(artifact, agent_run, metadata, verified_source=verified_source)
+        _ingest_artifact_library_copy(artifact, item)
         artifact.status = "published"
         artifact.publishedAt = timezone.now()
         artifact.failureReason = ""
@@ -203,7 +243,9 @@ def _finish_publication(publication, artifact, agent_run, metadata, *, verified_
     return publication, artifact
 
 
-def _store_and_publish_artifact(request, agent_run, metadata, artifact):
+def _store_and_publish_artifact(
+    agent_run, metadata, artifact, *, open_source, guard=nullcontext, recover_lost_put=False,
+):
     try:
         store = rustfs_store()
     except ArtifactStorageError as error:
@@ -215,11 +257,8 @@ def _store_and_publish_artifact(request, agent_run, metadata, artifact):
         source = None
         dispatch = False
         if not artifact.storageWriteStarted:
-            os.makedirs(settings.MEDIA_ROOT, exist_ok=True)
-            source = files.enter_context(TemporaryFile(dir=settings.MEDIA_ROOT))
-            _write_verified_upload(request, artifact, source)
-            source.seek(0)
-            with transaction.atomic(durable=True):
+            source = files.enter_context(open_source())
+            with transaction.atomic(durable=True), guard():
                 _, artifact = _lock_publication(agent_run, metadata, artifact)
                 if not artifact.storageWriteStarted:
                     require_durable_commit(connection, ArtifactPublishError("artifact_storage_durability_required"))
@@ -228,7 +267,13 @@ def _store_and_publish_artifact(request, agent_run, metadata, artifact):
                     dispatch = True
         try:
             if dispatch:
-                locator = store.put(artifact, source)
+                try:
+                    locator = store.put(artifact, source)
+                except ArtifactStorageUnavailable:
+                    if not recover_lost_put:
+                        raise
+                    # A lost Web PUT reply can be resolved only by its persisted marker.
+                    locator = store.find_version(artifact)
                 source.seek(0)
             elif artifact.storageVersionId is not None:
                 locator = ArtifactLocator.from_artifact(artifact)
@@ -258,11 +303,17 @@ def _store_and_publish_artifact(request, agent_run, metadata, artifact):
 
         if artifact.storageVersionId is None and not bind_verified_version(artifact, locator):
             raise ArtifactPublishError("artifact_publication_state_conflict")
-        with transaction.atomic():
+        if artifact.status == "staging":
+            # A staged version is recoverable even when authority expired during PUT.
+            # Do not start the personal copy until this dispatch is authorized too.
+            with transaction.atomic(), guard():
+                _, artifact = _lock_publication(agent_run, metadata, artifact)
+        item = files.enter_context(_staged_library_copy(artifact, source or recovered_copy))
+        with transaction.atomic(), guard():
             publication, locked = _lock_publication(agent_run, metadata, artifact)
             if locked.storageVersionId != locator.version_id:
                 raise ArtifactPublishError("artifact_publication_state_conflict")
-            return _finish_publication(publication, locked, agent_run, metadata, verified_source=source or recovered_copy)
+            return _finish_publication(publication, locked, item)
 
 
 def _write_verified_upload(request, artifact, destination):
@@ -413,14 +464,17 @@ def _validate_identity_fields(body: dict) -> None:
     identity = [body["agentRunId"], body["toolCallId"]]
     if child:
         identity.insert(1, child.job_id)
-    expected_publication_id = "pub_" + hashlib.sha256(
+    if body["publicationId"] != _publication_id(identity):
+        raise ArtifactPublishError("artifact_publication_identity_mismatch", 409)
+
+
+def _publication_id(identity):
+    return "pub_" + hashlib.sha256(
         json.dumps(
             identity, ensure_ascii=False,
             separators=(",", ":"),
         ).encode("utf-8")
     ).hexdigest()
-    if body["publicationId"] != expected_publication_id:
-        raise ArtifactPublishError("artifact_publication_identity_mismatch", 409)
 
 
 def _require_hash(value, prefix: str, code: str) -> None:
