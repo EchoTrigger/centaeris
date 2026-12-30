@@ -81,7 +81,6 @@ export default function ModelSettings({ workspace, onModelsChanged }) {
   const [providers, setProviders] = useState([]);
   const [models, setModels] = useState([]);
   const [templates, setTemplates] = useState([]);
-  const [draftProviders, setDraftProviders] = useState([]);
   const [draftModels, setDraftModels] = useState([]);
   const [providerForms, setProviderForms] = useState({});
   const [modelForms, setModelForms] = useState({});
@@ -93,20 +92,17 @@ export default function ModelSettings({ workspace, onModelsChanged }) {
   const [modelTest, setModelTest] = useState(null);
   const [confirmAction, setConfirmAction] = useState("");
 
-  const allProviders = useMemo(
-    () => [...providers, ...draftProviders],
-    [providers, draftProviders],
-  );
   const allModels = useMemo(() => [...models, ...draftModels], [models, draftModels]);
   const selectedProviderId = selection.providerId || "";
-  const selectedProvider = allProviders.find((provider) => provider.id === selectedProviderId) || null;
+  const selectedProvider = selection.draftProvider || providers.find((provider) => provider.id === selectedProviderId) || null;
   const availableTemplates = templates.filter(
-    (template) => !allProviders.some((provider) => provider.templateId === template.id),
+    (template) => !providers.some((provider) => provider.templateId === template.id),
   );
   const selectedModel = selection.kind === "model"
     ? allModels.find((model) => model.id === selection.modelId) || null
     : null;
   const selectedProviderForm = selectedProvider ? providerForms[selectedProvider.id] : null;
+  const canSaveProvider = writable(selectedProvider) && (!selectedProvider.isDraft || Boolean(selectedProviderForm?.secret.trim()));
   const providerTitle = selectedProviderForm?.displayName || selectedProvider?.displayName;
   const providerKeyInputId = selectedProvider ? `model-provider-key-${selectedProvider.id}` : undefined;
   const selectedModelForm = selectedModel ? modelForms[selectedModel.id] : null;
@@ -121,10 +117,7 @@ export default function ModelSettings({ workspace, onModelsChanged }) {
     setProviders(providersResult.providers);
     setModels(modelsResult.models);
     setTemplates(templatesResult.templates);
-    setProviderForms((current) => ({
-      ...Object.fromEntries(providersResult.providers.map((provider) => [provider.id, providerValues(provider)])),
-      ...Object.fromEntries(draftProviders.map((provider) => [provider.id, current[provider.id]]).filter(([, value]) => value)),
-    }));
+    setProviderForms(Object.fromEntries(providersResult.providers.map(provider => [provider.id, providerValues(provider)])));
     setModelForms((current) => ({
       ...Object.fromEntries(modelsResult.models.map((model) => [model.id, modelValues(model)])),
       ...Object.fromEntries(draftModels.map((model) => [model.id, current[model.id]]).filter(([, value]) => value)),
@@ -167,31 +160,36 @@ export default function ModelSettings({ workspace, onModelsChanged }) {
     setError("");
   }
 
+  function discardProviderDraft() {
+    setProviderForms(current => {
+      const { [selectedProviderId]: removed, ...rest } = current;
+      return rest;
+    });
+  }
+
   function back() {
+    if (selection.draftProvider) discardProviderDraft();
     if (selection.kind === "model") setSelection({ kind: "provider", providerId: selectedProviderId });
     else setSelection({ kind: "empty" });
     setError("");
     setMessage("");
   }
 
-  function addCustomProvider() {
+  function startProviderDraft(values) {
     const id = draftId("draft_provider");
-    const provider = { id, displayName: "new-provider", api: "openai-completions", apiBase: "", credentialVersion: 0, isDraft: true };
-    setDraftProviders((current) => [...current, provider]);
-    setProviderForms((current) => ({ ...current, [id]: providerValues(provider) }));
-    setSelection({ kind: "provider", providerId: id });
+    const draftProvider = { ...values, id, credentialVersion: 0, isDraft: true };
+    setProviderForms(current => ({ ...current, [id]: providerValues(draftProvider) }));
+    setSelection({ kind: "provider", providerId: id, draftProvider });
     setPickerOpen(false);
     setMessage("");
   }
 
+  function addCustomProvider() {
+    startProviderDraft({ displayName: "new-provider", api: "openai-completions", apiBase: "" });
+  }
+
   function addTemplateProvider(template) {
-    const id = draftId("draft_provider");
-    const provider = { ...template, id, credentialVersion: 0, isDraft: true, templateId: template.id };
-    setDraftProviders((current) => [...current, provider]);
-    setProviderForms((current) => ({ ...current, [id]: providerValues(provider) }));
-    setSelection({ kind: "provider", providerId: id });
-    setPickerOpen(false);
-    setMessage("");
+    startProviderDraft({ ...template, templateId: template.id });
   }
 
   async function renameProvider() {
@@ -204,7 +202,7 @@ export default function ModelSettings({ workspace, onModelsChanged }) {
     if (selectedProvider.isDraft) {
       updateProviderForm(selectedProvider.id, { displayName: name, nameInput: name });
       setError("");
-      setMessage(t("interface.saved"));
+      setMessage("");
       return;
     }
     if (name === selectedProvider.displayName) {
@@ -231,7 +229,7 @@ export default function ModelSettings({ workspace, onModelsChanged }) {
   }
 
   function addModel(providerId) {
-    if (!writable(allProviders.find(provider => provider.id === providerId))) return;
+    if (!writable(providers.find(provider => provider.id === providerId))) return;
     const id = draftId("draft_model");
     const model = {
       id,
@@ -276,8 +274,6 @@ export default function ModelSettings({ workspace, onModelsChanged }) {
               secret: form.secret.trim(),
             }),
           })).provider;
-        setDraftProviders((current) => current.filter((provider) => provider.id !== selectedProvider.id));
-        setDraftModels((current) => current.map((model) => model.providerId === selectedProvider.id ? { ...model, providerId: saved.id } : model));
         setProviderForms((current) => {
           const { [selectedProvider.id]: removed, ...rest } = current;
           return { ...rest, [saved.id]: providerValues(saved) };
@@ -368,8 +364,7 @@ export default function ModelSettings({ workspace, onModelsChanged }) {
     setMessage("");
     try {
       if (selectedProvider.isDraft) {
-        setDraftProviders((current) => current.filter((provider) => provider.id !== selectedProvider.id));
-        setDraftModels((current) => current.filter((model) => model.providerId !== selectedProvider.id));
+        discardProviderDraft();
       } else {
         await api(`${apiBase}/model-providers/${selectedProvider.id}`, { method: "DELETE" });
         await load();
@@ -452,7 +447,7 @@ export default function ModelSettings({ workspace, onModelsChanged }) {
           <div className="managementToolbar workspaceModelsListToolbar"><button type="button" className="workspaceModelsAddProvider" disabled={Boolean(busyAction)} onClick={openPicker}><Plus aria-hidden="true" />{t("interface.addProvider")}</button></div>
           {busyAction === "load" ? <p role="status">{t("agentChat.loading")}</p> : null}
           {error ? <div className="workspaceModelsEmpty" role="alert">{error}</div> : null}
-          {allProviders.length ? <div className="settingsPanel settingsListPanel managementProviderList">{allProviders.map(provider => {
+          {providers.length ? <div className="settingsPanel settingsListPanel managementProviderList">{providers.map(provider => {
             const name = providerForms[provider.id]?.displayName || provider.displayName;
             return <div key={provider.id}>
               <button type="button" className="managementRow managementRowButton" aria-label={name} onClick={() => showProvider(provider.id)}>
@@ -522,7 +517,7 @@ export default function ModelSettings({ workspace, onModelsChanged }) {
       </div>
       {selection.kind !== "empty" && !(selectedProvider?.templateId && selection.kind === "provider") ? <footer className="workspaceModelsActions">
         {!confirmAction && error ? <small className="error" role="alert">{error}</small> : message ? <small role="status">{message}</small> : null}
-        <button type="button" onClick={back} disabled={Boolean(busyAction)}>{t("agentRunRow.cancel")}</button><button type="button" className="is-primary" disabled={Boolean(busyAction) || !writable(selection.kind === "provider" ? selectedProvider : selectedModel)} onClick={() => void (selection.kind === "provider" ? saveProvider() : saveModel())}>{busyAction.startsWith("save") ? t("modelSettings.saving") : t("modelSettings.save")}</button></footer> : null}
+        <button type="button" onClick={back} disabled={Boolean(busyAction)}>{t("agentRunRow.cancel")}</button><button type="button" className="is-primary" disabled={Boolean(busyAction) || !(selection.kind === "provider" ? canSaveProvider : writable(selectedModel))} onClick={() => void (selection.kind === "provider" ? saveProvider() : saveModel())}>{busyAction.startsWith("save") ? t("modelSettings.saving") : t("modelSettings.save")}</button></footer> : null}
       </>}
     </section>
     <ConfirmDialog
