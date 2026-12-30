@@ -1,6 +1,10 @@
 import type { protocol } from '@openai/agents';
 import { z } from 'zod';
 
+// Matches the byte limit of the supervisor's shared stdout reader.
+export const maxFrameBytes = 4 * 1024 * 1024;
+export class FrameTooLarge extends Error {}
+
 export const runInput = z.strictObject({
   op: z.literal('run'),
   id: z.string().min(1),

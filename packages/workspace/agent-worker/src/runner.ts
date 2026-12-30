@@ -10,7 +10,7 @@ import { openaiClient, thinkingOptions } from './clients.js';
 import { messages } from './messages.js';
 import { Responses } from './responses.js';
 import { Completion, ProviderFailure, validateTurn } from './completion.js';
-import { countArgs, type Exchange, type RunInput, type Status, type Turn } from './protocol.js';
+import { countArgs, FrameTooLarge, type Exchange, type RunInput, type Status, type Turn } from './protocol.js';
 
 setTracingDisabled(true);
 
@@ -51,7 +51,14 @@ class Attempt {
   async settle(status: Status, response?: Turn) {
     if (!this.pending) return;
     this.pending = false;
-    await this.exchange({ op: 'settle', status, error: errors[status], usage: this.completion.usage, response });
+    try {
+      await this.exchange({ op: 'settle', status, error: errors[status], usage: this.completion.usage, response });
+    } catch (error) {
+      // Only a local frame rejection proves no bytes were sent. The finally
+      // block can then settle an error with usage but without the response.
+      if (error instanceof FrameTooLarge && response) this.pending = true;
+      throw error;
+    }
   }
 
   async send(url: string, init: RequestInit | undefined, reasoning: Map<string, string>): Promise<Response> {
@@ -153,9 +160,17 @@ function provider(input: RunInput, exchange: Exchange, signal: AbortSignal): Mod
       let text = '';
       let sent = 0;
       let nextFlush = 0;
+      let oversized = false;
       async function flush() {
-        if (sent === text.length) return;
-        await exchange({ op: 'text', text: text.slice(sent) });
+        if (oversized || sent === text.length) return;
+        try {
+          await exchange({ op: 'text', text: text.slice(sent) });
+        } catch (error) {
+          if (!(error instanceof FrameTooLarge)) throw error;
+          // Drain the stream for final counters, without publishing more text.
+          oversized = true;
+          return;
+        }
         sent = text.length;
         nextFlush = performance.now() + 100;
       }
@@ -179,6 +194,7 @@ function provider(input: RunInput, exchange: Exchange, signal: AbortSignal): Mod
         if (!final.startsWith(text)) throw Error('Inconsistent output');
         text = final;
         await flush();
+        if (oversized) throw new FrameTooLarge();
         signal.throwIfAborted();
         await attempt.settle('success', response);
         signal.throwIfAborted();

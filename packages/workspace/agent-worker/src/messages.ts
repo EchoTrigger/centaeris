@@ -96,7 +96,12 @@ export async function* messages(
         const { role, id, usage } = event.message;
         if (started || role !== 'assistant' || !id || typeof id !== 'string') throw Error('Invalid message');
         started = true;
-        completion.observeUsage(usage);
+        // message_start output is provisional. Only carry the known input
+        // components forward until a final or failed report supplies output.
+        if (usage) {
+          const { input_tokens, cache_read_input_tokens, cache_creation_input_tokens } = usage;
+          completion.observeUsage({ input_tokens, cache_read_input_tokens, cache_creation_input_tokens });
+        }
         yield { type: 'response_started' };
       } else if (event.type === 'message_delta') {
         completion.observeUsage(event.usage);

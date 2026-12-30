@@ -205,3 +205,22 @@ test('Responses preserves native usage even if the SDK rejects malformed content
   const r = await run(responses, res => sse(res, events), { fail: true });
   assert.equal(r.events('settle')[0].usage.total_tokens, 12);
 });
+
+test('Messages partial and cancelled streams retain input without settling provisional output', async () => {
+  const input = { prompt_tokens: 8, prompt_cache_hit_tokens: 3, prompt_cache_miss_tokens: 5,
+    cache_creation_input_tokens: 1 };
+  const partial = frames(messages).slice(0, -2);
+  const truncated = await run(messages, res => sse(res, partial), { fail: true });
+  const cancelled = await run(messages, res => sse(res, partial, true), { abort: 'text' });
+  const missing = frames(messages);
+  missing.at(-2).usage = {};
+  const noOutputCount = await run(messages, res => sse(res, missing));
+  for (const run of [truncated, cancelled, noOutputCount]) {
+    assert.deepEqual(run.events('settle').map(item => item.usage), [input]);
+  }
+  assert.equal(cancelled.events('settle')[0].status, 'cancelled');
+  const failed = await run(messages, res => sse(res, [...partial,
+    { type: 'error', error: { message: 'stop', usage: { output_tokens: 0 } } },
+  ]), { fail: true });
+  assert.deepEqual(failed.events('settle')[0].usage, { ...input, completion_tokens: 0, total_tokens: 8 });
+});

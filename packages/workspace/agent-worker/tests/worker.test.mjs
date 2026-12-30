@@ -57,6 +57,7 @@ let diagnostics = '';
 child.stderr.setEncoding('utf8').on('data', data => diagnostics += data);
 const send = message => child.stdin.write(JSON.stringify(message) + '\n');
 createInterface({ input: child.stdout }).on('line', line => {
+  assert.ok(Buffer.byteLength(line) + 1 <= 4 * 1024 * 1024, 'Frame exceeds the supervisor pipe limit');
   assert.ok(!line.includes('local-only'));
   const msg = JSON.parse(line);
   const { id, op } = msg;
@@ -270,5 +271,24 @@ test('ambiguous 429 bodies are never replayed', async () => {
     assert.equal(r.received.length, 1);
     assert.equal(r.receipts[0].status, 'error');
     if (body.usage) assert.deepEqual(r.receipts[0].usage, usage);
+  }
+});
+
+test('oversized tool settlement and text fail locally without disrupting a concurrent run', async () => {
+  // The serialized frame exceeds 4 MiB in UTF-8 but not in JS code units.
+  const large = '字'.repeat(1_400_000);
+  const batch = tools({ ...call, function: { ...call.function, arguments: JSON.stringify({ text: large }) } });
+  const [oversized, ordinary] = await Promise.all([
+    run('large-batch', [batch, finish, tail]),
+    run('unrelated', [text('normal', usage)]),
+  ]);
+  assert.equal(ordinary.ok, true);
+  assert.deepEqual(ordinary.text, ['normal']);
+  const giantText = await run('large-text', [text(large), tail]);
+  for (const r of [oversized, giantText]) {
+    assert.equal(r.ok, false);
+    assert.equal(r.begun.length, 0);
+    assert.equal(r.text.length, 0);
+    assert.deepEqual(r.receipts, [{ id: r.id, op: 'settle', status: 'error', usage, error: 'provider_response_invalid' }]);
   }
 });
