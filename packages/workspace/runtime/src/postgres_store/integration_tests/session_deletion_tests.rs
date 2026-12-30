@@ -52,9 +52,10 @@ fn postgres_session_purge_erases_descendants_atomically_and_preserves_receipts()
         UPDATE public.auth_user SET id='1';
         UPDATE public.app_core_workspacemembership SET user_id='1';
         ALTER TABLE public.app_core_session ADD COLUMN status text DEFAULT 'active',ADD COLUMN purpose text DEFAULT 'interactive',ADD COLUMN title text DEFAULT 'private title',ADD COLUMN "archivedAt" timestamptz,ADD COLUMN "deletedBy_id" text,ADD COLUMN "purgedAt" timestamptz,ADD COLUMN "purgeRequestedAt" timestamptz,ADD COLUMN "updatedAt" timestamptz;
-        ALTER TABLE public.app_core_agentrun ADD COLUMN IF NOT EXISTS prompt text DEFAULT 'private prompt',ADD COLUMN IF NOT EXISTS agent_instructions text DEFAULT 'private instructions';
+        ALTER TABLE public.app_core_agentrun ADD COLUMN IF NOT EXISTS allocation_state text NOT NULL DEFAULT 'legacy',ADD COLUMN IF NOT EXISTS prompt text DEFAULT 'private prompt',ADD COLUMN IF NOT EXISTS agent_instructions text DEFAULT 'private instructions';
         ALTER TABLE public.app_core_sessionevent ADD COLUMN "eventId" text PRIMARY KEY,ADD COLUMN projects_to_agent_run_stream boolean;
-        DROP TABLE IF EXISTS public.app_core_transcriptoutputchunk,public.app_core_transcriptoutputcapture,public.app_core_materialresultsnapshot,public.app_core_materialevidencereceipt,public.app_core_runmaterialadmission,public.app_core_sessioncitationprojection,public.app_core_modelrunlog,public.app_core_agentrunenvironmentrelease CASCADE;
+        DROP TABLE IF EXISTS public.app_core_chatchild,public.app_core_transcriptoutputchunk,public.app_core_transcriptoutputcapture,public.app_core_materialresultsnapshot,public.app_core_materialevidencereceipt,public.app_core_runmaterialadmission,public.app_core_sessioncitationprojection,public.app_core_modelrunlog,public.app_core_agentrunenvironmentrelease CASCADE;
+        CREATE TABLE public.app_core_chatchild(parent_id text,prompt text,description text,result text);
         CREATE TABLE public.app_core_transcriptoutputcapture(event_id text PRIMARY KEY REFERENCES public.app_core_sessionevent("eventId"),"executionId" text,sha256 text,"byteLength" bigint,"chunkSize" integer,"purgedAt" timestamptz);
         CREATE TABLE public.app_core_transcriptoutputchunk(capture_id text REFERENCES public.app_core_transcriptoutputcapture(event_id),data bytea);
         CREATE TABLE public.app_core_materialresultsnapshot(call_id text REFERENCES public.app_core_sessionevent("eventId"));
@@ -303,6 +304,21 @@ fn postgres_session_purge_erases_descendants_atomically_and_preserves_receipts()
             .unwrap_err()
             .contains("scope_rejected"));
     }
+    db.batch_execute(r#"
+        INSERT INTO public.app_core_agentrun(id,session_id,environment_id,workspace_id,user_id,membership_ref,status,allocation_state,"modelConfig_id","thinkingMode")
+        VALUES('web-followup','sess_1','environment','ws_1','1','member','completed','neverAllocated','model_1','high');
+        INSERT INTO public.app_core_chatchild VALUES('web-followup','prompt','description','result');
+        INSERT INTO public.app_core_sessionevent(workspace_id,session_id,agent_run_id,session_level,payload,"eventId",projects_to_agent_run_stream)
+        VALUES('ws_1','sess_1','web-followup',false,'{"type":"tool_result","payload":{"modelContent":"private"}}','web-tool',false);
+    "#).unwrap();
+    assert!(store
+        .preflight_interactive_session_purge(&request)
+        .unwrap_err()
+        .contains("liabilities_pending"));
+    db.batch_execute(r#"
+        INSERT INTO public.app_core_agentrunauthorization VALUES('web-followup','web-digest',
+            '{"schema":"workspace.run_admission.v1","agentRunId":"web-followup","sessionId":"sess_1","workspaceId":"ws_1","environmentId":"environment"}','web-signature');
+    "#).unwrap();
     let retirements = store.preflight_interactive_session_purge(&request).unwrap();
     assert_eq!(retirements.len(), 1);
     assert_eq!(
@@ -433,6 +449,22 @@ fn postgres_session_purge_erases_descendants_atomically_and_preserves_receipts()
         .unwrap()
         .get::<_, i64>(0),
         0
+    );
+    assert!(db
+        .query_opt(
+            r#"SELECT 1 FROM public.app_core_sessionevent WHERE "eventId"='web-tool'"#,
+            &[],
+        )
+        .unwrap()
+        .is_none());
+    assert_eq!(
+        db.query_one(
+            "SELECT prompt||description||result FROM public.app_core_chatchild WHERE parent_id='web-followup'",
+            &[],
+        )
+        .unwrap()
+        .get::<_, String>(0),
+        ""
     );
     let capture = db.query_one("SELECT c.\"purgedAt\" IS NOT NULL,e.payload::text,c.sha256,c.\"byteLength\" FROM public.app_core_transcriptoutputcapture c JOIN public.app_core_sessionevent e ON e.\"eventId\"=c.event_id",&[]).unwrap();
     assert!(capture.get::<_, bool>(0));
