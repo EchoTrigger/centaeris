@@ -4798,7 +4798,7 @@ class ModelAdminAcceptanceTests(ModelAdminFixture, TestCase):
         self.assertEqual(model.json()["model"]["providerId"], provider_id)
 
     @patch("app_core.http.model_management.request_model_catalog")
-    def test_runtime_catalog_templates_create_frozen_provider_models(
+    def test_catalog_templates_create_only_explicitly_selected_frozen_models(
         self, request_model_catalog
     ):
         request_model_catalog.return_value = {
@@ -4879,6 +4879,16 @@ class ModelAdminAcceptanceTests(ModelAdminFixture, TestCase):
         self.assertEqual(created.status_code, 201)
         self.assertEqual(created.json()["provider"]["templateId"], "banana")
         provider_id = created.json()["provider"]["id"]
+        self.assertFalse(ModelConfig.objects.filter(provider_id=provider_id).exists())
+        path = f"{self.resource_base}/model-providers/{provider_id}"
+        preview = self.client.post(f"{path}/discover", {"source": "catalog"}, content_type="application/json")
+        self.assertEqual(preview.status_code, 200, preview.content)
+        selections = [
+            {"modelName": item["modelName"], "snapshot": item["snapshot"]}
+            for item in preview.json()["models"]
+        ]
+        imported = self.client.post(f"{path}/import", {"models": selections}, content_type="application/json")
+        self.assertEqual(imported.status_code, 200, imported.content)
         self.assertEqual(
             list(
                 ModelConfig.objects.filter(provider_id=provider_id, isCurrent=True)

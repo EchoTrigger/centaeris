@@ -1268,9 +1268,27 @@ An audience that combines `allMembers: true` with group IDs, repeats a group
 or refers to an unknown group returns `400 model_access_invalid`. Deleting
 the last selected group leaves an empty audience.
 
-Under `/api/workspaces/{workspaceId}`, `POST /models` and
-`POST /model-provider-templates/{templateId}/instantiate` accept an optional
-`access` with both audiences. If you omit `access`, both default to
+Under `/api/workspaces/{workspaceId}`, administrators can save a connection
+with `POST /model-provider-templates/{templateId}/instantiate`. The request
+takes only `secret` and creates no models.
+
+For a saved connection, use `/model-providers/{providerId}` under the same
+workspace. Both requests require an administrator session and a CSRF token.
+
+| Request | Body | Result |
+|---|---|---|
+| `POST /discover` | `{"source":"upstream"}` by default, or `{"source":"catalog"}` for a template | A read-only preview of `models` with a `configured` flag and signed `snapshot` for each model. |
+| `POST /import` | `models` with 1 to 500 selections | `added` and `existing` list model names. Existing models and their permissions stay unchanged. |
+
+Send each selected `modelName` and its `snapshot`. Supply `contextTokens`
+or `maxOutputTokens` only when the preview returns `null` for that limit.
+The output limit must be lower than the context limit. Snapshots expire
+after 15 minutes. On `409 model_discovery_stale`, request another preview
+and confirm the selection again.
+
+Imported models start with both audiences empty. For manual creation,
+`POST /models` accepts an optional `access` with both audiences.
+If you omit `access` on that request, both default to
 all members. To edit either audience, send both in `PATCH /models/{modelId}`
 with the current `access.revision`. Reload on `409 model_access_changed`.
 An access-only update keeps the model ID. Omitting `access` on an ordinary

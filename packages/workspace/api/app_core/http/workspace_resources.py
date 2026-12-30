@@ -17,6 +17,7 @@ from app_core.credentials import (
     validate_lower_kebab,
 )
 from .security import session_auth
+from . import model_discovery as discovery
 from . import model_management as mm
 from . import mcp_credentials as mc
 from .response_schema import (
@@ -328,7 +329,7 @@ def instantiate_provider(
     request,
     workspace_id: str,
     template_id: str,
-    payload: mm.InstantiateProviderRequest,
+    payload: mm.ProviderSecretRequest,
 ):
     return model_action(
         request,
@@ -394,6 +395,24 @@ def rotate_provider(
         provider_id=provider_id,
         payload=payload,
     )
+
+
+@router.post(
+    "/workspaces/{workspace_id}/model-providers/{provider_id}/discover",
+    auth=session_auth, response={200: discovery.DiscoveryResponse} | COMMON_ERROR_RESPONSES,
+)
+def discover_provider_models(request, workspace_id: str, provider_id: str, payload: discovery.DiscoveryRequest):
+    return discovery.handle(request, workspace_id, provider_id, payload)
+
+
+@router.post(
+    "/workspaces/{workspace_id}/model-providers/{provider_id}/import",
+    auth=session_auth, response={200: discovery.ImportModelsResponse} | COMMON_ERROR_RESPONSES,
+)
+def import_provider_models(
+    request, workspace_id: str, provider_id: str, payload: discovery.ImportModelsRequest,
+):
+    return discovery.handle(request, workspace_id, provider_id, payload)
 
 
 @router.post("/workspaces/{workspace_id}/models", auth=session_auth, response={201: ScopedAdminModelEnvelope} | COMMON_ERROR_RESPONSES)

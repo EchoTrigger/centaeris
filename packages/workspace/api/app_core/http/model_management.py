@@ -111,10 +111,6 @@ class ProviderSecretRequest(StrictSchema):
     secret: str = Field(repr=False, json_schema_extra={"writeOnly": True})
 
 
-class InstantiateProviderRequest(ProviderSecretRequest):
-    access: InitialModelAccess = Field(default=None)
-
-
 class RotateProviderCredentialRequest(ProviderSecretRequest):
     expected_api_base: str = Field(default=None)
 
@@ -159,9 +155,9 @@ def list_model_provider_templates(request):
 def instantiate_model_provider_template(
     request,
     template_id: str,
-    payload: InstantiateProviderRequest,
+    payload: ProviderSecretRequest,
 ):
-    templates, route_overrides = _catalog_templates()
+    templates, _ = _catalog_templates()
     template = templates.get(template_id)
     if template is None:
         return Status(404, {"error": "model_provider_template_not_found"})
@@ -176,23 +172,6 @@ def instantiate_model_provider_template(
                 api_base=template["apiBase"],
                 secret=secret,
             )
-            for values in template["models"]:
-                model = _new_model_config(
-                    provider=provider,
-                    display_name=values["displayName"],
-                    model_name=values["modelName"],
-                    api_override=values.get("apiOverride"),
-                    resolved_api_base=route_overrides.get(
-                        (template_id, values["modelName"])
-                    ),
-                    context_tokens=values["contextTokens"],
-                    max_output_tokens=values["maxOutputTokens"],
-                    thinking_mode=values.get("thinkingMode"),
-                    thinking_modes=values.get("thinkingModes", []),
-                    enabled=True,
-                )
-                model.save()
-                save_model_access(model, request.user, payload.access, initial=True)
     except IntegrityError:
         return Status(409, {"error": "model_provider_conflict"})
     except ModelEndpointValidationError as error:
