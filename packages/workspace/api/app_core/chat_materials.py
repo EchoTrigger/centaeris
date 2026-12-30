@@ -113,7 +113,7 @@ class ChatMaterials:
                 raise ValueError("chat_tool_outcome_unknown")
             projection = replay_receipt(access, call)
             if projection is None:
-                projection = persist_receipt(access, call, name, result)
+                projection = persist_receipt(access, call, name, result, include_ids=False)
             # jsonb need not preserve the original key order across a worker restart.
             text = canonical_json(projection).decode()
             previous = existing.filter(payload__type="tool_result").first()

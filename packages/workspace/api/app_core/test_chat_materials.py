@@ -79,7 +79,10 @@ class ChatMaterialTests(ChatMaterialFixture, TransactionTestCase):
         intent = self.intent(call_id="x" * 192)
         result = self.dispatch.receive(intent)
         self.assertNotIn("restricted", result["result"])
-        hit, = json.loads(result["result"])["hits"]
+        output = json.loads(result["result"])
+        self.assertNotIn("receiptId", output)
+        self.assertNotIn("citationIds", output)
+        hit, = output["hits"]
         with patch("app_core.chat_materials.dispatch_material", side_effect=AssertionError("duplicate")):
             self.assertEqual(self.dispatch.receive(intent), result)
         read = self.dispatch.receive(self.intent("read_material", "read", **hit["readMaterial"]))
