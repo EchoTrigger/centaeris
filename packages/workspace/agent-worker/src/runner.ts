@@ -6,7 +6,7 @@ import {
 } from '@openai/agents';
 import OpenAI from 'openai';
 import { z } from 'zod';
-import { ChatClient, Completion } from './completion.js';
+import { ChatClient, Completion, ProviderFailure } from './completion.js';
 import { countArgs, type Exchange, type RunInput, type Status } from './protocol.js';
 
 setTracingDisabled(true);
@@ -119,9 +119,7 @@ function chat(input: RunInput, exchange: Exchange, signal: AbortSignal): Model {
           yield event;
         }
       } catch (error) {
-        if (error instanceof OpenAI.APIError && error.error && 'usage' in error.error) {
-          attempt.completion.observeUsage(error.error.usage);
-        }
+        if (error instanceof ProviderFailure) attempt.completion.observeFailure(error.frame);
         throw error;
       } finally {
         await attempt.settle(signal.aborted ? 'cancelled' : 'error');

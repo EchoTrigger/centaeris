@@ -5,13 +5,26 @@ import { countArgs, type Usage } from './protocol.js';
 
 type Chunk = OpenAI.Chat.Completions.ChatCompletionChunk;
 
+type ErrorFrame = { id?: string; usage?: unknown; error?: { usage?: unknown } };
+
+export class ProviderFailure extends Error {
+  constructor(readonly frame: ErrorFrame) {
+    super('Provider stream failed');
+  }
+}
+
 // Agents selects index 0 before yielding its raw model event. Normalize a
 // single implicit choice in the OpenAI stream, before the converter sees it.
 class SingleChoiceStream<Item> extends Stream<Item> {
   static override fromSSEResponse<T>(...args: Parameters<typeof Stream.fromSSEResponse>) {
-    const stream = Stream.fromSSEResponse<T>(...args);
+    // The default error conversion drops counters next to the error object.
+    const stream = Stream.fromSSEResponse<{ event: string | null; data: T }>(
+      args[0], args[1], args[2], true, 'events',
+    );
     return new Stream<T>(async function* () {
-      for await (const chunk of stream) {
+      for await (const { event, data: chunk } of stream) {
+        const frame = chunk as ErrorFrame;
+        if (event === 'error' || frame.error != null) throw new ProviderFailure(frame);
         const choices = (chunk as Chunk).choices;
         if (choices?.length === 1 && choices[0].index === undefined) choices[0].index = 0;
         yield chunk;
@@ -70,7 +83,13 @@ export class Completion {
       this.usage = null;
       throw Error('Conflicting usage');
     }
-    this.usage = incoming;
+    this.usage = { ...this.usage, ...incoming };
+  }
+
+  observeFailure(frame: ErrorFrame) {
+    if (frame.id != null && (typeof frame.id !== 'string' || !frame.id || (this.id && frame.id !== this.id))) return;
+    this.observeUsage(frame.usage);
+    this.observeUsage(frame.error?.usage);
   }
 
   observe(chunk: Chunk): void {
@@ -99,7 +118,8 @@ export class Completion {
           || (call.function?.name && call.function.name !== 'count_words')) this.invalid = true;
       seen.add(call.index);
       if (call.id != null) {
-        if (typeof call.id !== 'string' || !call.id.trim()) this.invalid = true;
+        if (typeof call.id !== 'string' || !call.id.trim() || Buffer.byteLength(call.id) > 192
+            || /[^\p{L}\p{M}\p{N}\p{P}\p{S} ]/u.test(call.id)) this.invalid = true;
         if (this.calls.has(call.index) && this.calls.get(call.index) !== call.id) this.invalid = true;
         this.calls.set(call.index, call.id);
       }
@@ -112,7 +132,8 @@ export class Completion {
         || (calls.length ? !tools : !this.hasText)) throw Error('Invalid completion');
     for (const [index, call] of calls.entries()) {
       if (this.calls.get(index) !== call.callId || call.name !== 'count_words') throw Error('Invalid call');
-      countArgs.parse(JSON.parse(call.arguments));
+      const { text } = countArgs.parse(JSON.parse(call.arguments));
+      if (/[\0\p{Cs}]/u.test(text)) throw Error('Invalid tool input');
     }
   }
 }

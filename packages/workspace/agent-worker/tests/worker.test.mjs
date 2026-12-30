@@ -131,6 +131,10 @@ for (const [name, frames] of Object.entries({
   afterFinish: [text('first'), chunk({ content: 'second' })],
   badBatch: [tools(call, { ...call, id: 'b', index: 1, function: { ...call.function, arguments: '{' } }), finish],
   invalidSchema: [tools(call, { ...call, id: 'b', index: 1, function: { ...call.function, arguments: '{}' } }), finish],
+  longId: [tools(call, { ...call, index: 1, id: '字'.repeat(65) }), finish],
+  controlId: [tools(call, { ...call, index: 1, id: 'bad\nid' }), finish],
+  nulArgument: [tools(call, { ...call, index: 1, id: 'b',
+    function: { ...call.function, arguments: JSON.stringify({ text: 'a\0b' }) } }), finish],
   duplicateIndex: [tools(call, { index: 0, id: call.id }), finish],
   duplicateId: [tools(call, { ...call, index: 1 }), finish],
   changedResponse: [first, { ...finish, id: 'different' }],
@@ -140,6 +144,8 @@ for (const [name, frames] of Object.entries({
   length: [first, chunk({}, 'length')],
   duplicateFinish: [first, finish, finish],
   conflictingUsage: [first, finish, tail, { ...tail, usage: { total_tokens: 11 } }],
+  conflictingPartialUsage: [first, finish, { ...tail, usage: { total_tokens: 12 } },
+    { ...tail, usage: { completion_tokens: 2 } }, { ...tail, usage: { total_tokens: 2 } }],
 })) {
   test(name, async () => {
     const r = await run(name, frames);
@@ -151,11 +157,22 @@ for (const [name, frames] of Object.entries({
   });
 }
 
+test('usage from a failed SSE stream stays bound to the response', async () => {
+  const error = { message: 'provider failed' };
+  for (const id of ['r', 'other']) {
+    const r = await run('error-' + id, [chunk({ content: 'partial' }), { id, error, usage }]);
+    assert.equal(r.ok, false);
+    assert.equal(r.received.length, 1);
+    assert.equal(r.receipts[0].status, 'error');
+    assert.deepEqual(r.receipts[0].usage, id === 'r' ? usage : null);
+  }
+});
+
 test('failedUsage', async () => {
   const r = await run('failed', [missingId, chunk({}, 'tool_calls', { prompt_tokens: 8 }),
     { choices: [], usage: { total_tokens: 12 } }]);
   assert.equal(r.ok, false);
-  assert.deepEqual(r.receipts[0].usage, { total_tokens: 12 });
+  assert.deepEqual(r.receipts[0].usage, { prompt_tokens: 8, total_tokens: 12 });
   assert.equal(r.tools.length, 0);
 });
 
