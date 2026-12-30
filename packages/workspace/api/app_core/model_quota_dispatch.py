@@ -190,6 +190,13 @@ def settle_model_attempt(
     attempt: ModelAttempt, *, status: str, usage: dict | None = None, error: str = "",
 ) -> ModelRunLog:
     """Settle an admitted request even if its initiator has since lost access."""
+    with model_settlement(attempt, status=status, usage=usage, error=error) as receipt:
+        return receipt
+
+
+@contextmanager
+def model_settlement(attempt: ModelAttempt, *, status: str, usage: dict | None = None, error: str = ""):
+    """A worker can commit Session delivery and the provider receipt in one transaction."""
     release = status in ("not_sent", "unmetered_rejection")
     counts = receipt_counts("error" if release else status, usage, error)
     if release and any(value is not None for value in counts.values()):
@@ -205,7 +212,8 @@ def settle_model_attempt(
             raise ValueError("model_receipt_conflict")
         outcome = {"status": status, "receiptDigest": digest}
         if receipt.status != "pending":
-            return reconcile_receipt(receipt, outcome, counts)
+            yield reconcile_receipt(receipt, outcome, counts)
+            return
 
         # After a purge only the counters and digest may be completed.
         if error and receipt.requestFingerprint and AgentRun.objects.filter(
@@ -218,4 +226,4 @@ def settle_model_attempt(
         for key, value in fields.items():
             setattr(receipt, key, value)
         receipt.save(update_fields=fields)
-        return receipt
+        yield receipt

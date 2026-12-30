@@ -76,6 +76,34 @@ class SessionTitleTests(TestCase):
     def job(self):
         return enqueue_session_title(self.session, self.run)
 
+    @override_settings(WORKSPACE_EXECUTOR="worker")
+    def test_worker_title_rechecks_authority_and_credential_before_publication(self):
+        from .credentials import encrypt_credential_secret
+        from .models import ProviderCredential, ModelRunLog
+
+        credential = ProviderCredential.objects.create(provider=self.provider, displayName="Titles",
+            encryptedSecret=encrypt_credential_secret("fixture"), createdBy=self.user, updatedBy=self.user)
+        job = self.job()
+
+        def rotate(operation, timeout, prepare):
+            self.assertEqual(operation, "title")
+            body = prepare()
+            self.assertEqual(body["prompt"], self.run.prompt)
+            self.assertEqual(body["api"], "openai-responses")
+            credential.version += 1
+            credential.save()
+            return {"title": "Ignored"}
+
+        with patch("app_core.model_background._call", side_effect=rotate) as call:
+            process_session_title(job.pk)
+            process_session_title(job.pk)
+            call.assert_called_once()
+        job.refresh_from_db()
+        self.session.refresh_from_db()
+        self.assertEqual(job.status, "skipped")
+        self.assertEqual(self.session.title, "初始标题")
+        self.assertFalse(ModelRunLog.objects.exists())
+
     def test_same_source_enqueued_once_after_commit(self):
         with patch("app_core.session_titles._publish") as publish, self.captureOnCommitCallbacks(execute=True):
             job = self.job()

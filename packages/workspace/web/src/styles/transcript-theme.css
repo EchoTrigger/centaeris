@@ -27,7 +27,7 @@
 }
 :root[data-theme] :is(.agent-operation-summary-toggle,button.workspaceActivityGroup):hover { background:transparent; color:var(--on-surface); }
 :root[data-theme] .markdownTable :is(th,td) { white-space:normal; overflow-wrap:anywhere; }
-:root[data-theme] :is(.agent-tool-bash-output,.agent-tool-output-block).is-error,
+
 :root[data-theme] .activityOperationOutput.isError { color:var(--error); }
 :root[data-theme] :is(.summaryCodePreviewDiffAdded,.activityDiffLine.isAdded) { background:var(--diff-add-bg); }
 :root[data-theme] :is(.summaryCodePreviewDiffRemoved,.activityDiffLine.isRemoved) { background:var(--diff-remove-bg); }

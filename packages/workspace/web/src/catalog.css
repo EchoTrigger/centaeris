@@ -152,7 +152,7 @@
 /* Detail headings receive reading focus on navigation, not control focus. */
 :root .catalogDetailView[tabindex="-1"]:focus, :root .catalogDetailView > h2[tabindex="-1"]:focus { outline:none; }
 
-.spaceMaterialError { display:flex; align-items:center; gap:8px; color:var(--error); }
+.spaceMaterialError { display:flex; align-items:center; gap:8px; color:var(--on-surface); }
 .spaceMaterialText { white-space:pre-wrap; overflow-wrap:anywhere; font:inherit; line-height:1.7; margin:20px 0; }
 button.spaceMaterialMore { display:flex; align-items:center; gap:4px; width:fit-content; min-height:28px; margin-inline:auto; padding:4px 10px; border-radius:8px; background:transparent; color:var(--process-text); font-size:13px; }
 .spaceMaterialMore svg { width:14px; height:14px; }
@@ -177,7 +177,7 @@ button.spaceMaterialMore { display:flex; align-items:center; gap:4px; width:fit-
 .spaceSourceSectionHeading h3 { margin:0; font-size:14px; font-weight:500; }
 .spaceSourceSection .catalogDescription { margin:0 0 8px; }
 .spaceSourceError, .spaceSourceFeedback { margin:8px 0 0; font-size:12px; line-height:1.5; }
-.spaceSourceError { color:var(--error); }
+.spaceSourceError { color:var(--on-surface); }
 .spaceSourceFeedback { color:var(--on-surface); }
 .spaceSourceGrants, .spaceSourceImportPaths ul { margin:0 0 12px; padding:0; list-style:none; }
 .spaceSourceGrants li, .spaceSourceImportPaths li { display:flex; flex-wrap:wrap; gap:4px 16px; padding:6px 0; overflow-wrap:anywhere; }
@@ -199,10 +199,10 @@ button.spaceMaterialMore { display:flex; align-items:center; gap:4px; width:fit-
   border-radius:5px; color:var(--on-surface); overflow-wrap:anywhere;
 }
 .spaceSourceState[data-state="indexed"] { background:var(--surface-container); }
-.spaceSourceState[data-state="failed"] { color:var(--error); }
+
 .spaceSourceState[data-state="checking"], .spaceSourceState[data-state="unavailable"] { color:var(--process-text); }
 .spaceSourceFileStatus { display:grid; justify-items:start; gap:5px; }
-.spaceSourceFileStatus .spaceSourceError { color:var(--error); }
+
 @media(pointer:coarse) {
   :root .spaceSources button:is(.workspacePagePrimaryButton,.workspacePageSecondaryButton) { min-height:var(--control-height-compact); }
 }

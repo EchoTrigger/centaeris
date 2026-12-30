@@ -1,6 +1,6 @@
 import { createInterface } from 'node:readline';
 import { z } from 'zod';
-import { runInput, type Request } from './protocol.js';
+import { FrameTooLarge, maxFrameBytes, runInput, type Request } from './protocol.js';
 
 process.env.OPENAI_AGENTS_DONT_LOG_MODEL_DATA = '1';
 process.env.OPENAI_AGENTS_DONT_LOG_TOOL_DATA = '1';
@@ -9,12 +9,14 @@ const { execute } = await import('./runner.js');
 const command = z.discriminatedUnion('op', [
   runInput,
   z.strictObject({ op: z.literal('abort'), id: z.string() }),
-  z.strictObject({ op: z.literal('reply'), id: z.string(), ok: z.boolean(), apiKey: z.string().optional() }),
+  z.strictObject({ op: z.literal('reply'), id: z.string(), ok: z.boolean(), apiKey: z.string().optional(), result: z.string().optional() }),
 ]);
 type Reply = Extract<z.infer<typeof command>, { op: 'reply' }>;
 
 function send(message: object) {
-  process.stdout.write(JSON.stringify(message) + '\n');
+  const frame = JSON.stringify(message) + '\n';
+  if (Buffer.byteLength(frame) > maxFrameBytes) throw new FrameTooLarge();
+  process.stdout.write(frame);
 }
 
 class Run {
@@ -28,12 +30,12 @@ class Run {
         reject(Error('Cancelled'));
         return;
       }
+      send({ id, ...request });
       this.reply = reply => {
         this.reply = undefined;
         if (reply.ok) resolve(reply);
         else reject(Error('Request denied'));
       };
-      send({ id, ...request });
     }));
     this.tail = result.then(() => {}, () => {});
     return result;

@@ -165,7 +165,7 @@ export default function TrashSessionRoute() {
           <small>{remainingDays ? t("trash.remaining", { count: remainingDays }) : t("trash.inTrash")}</small>
           {!purgeOpen && actionError ? <small className="error" role="alert">{actionError}</small> : null}
           <button type="button" className="pluginEnableButton" disabled={restoring} onClick={restore}>{restoring ? <LoaderCircle className="statusIcon" aria-hidden="true" /> : <RotateCcw aria-hidden="true" />}{t("trashSessionRoute.restoreConversation")}</button>
-          <button type="button" className="pluginEnableButton" disabled={purging} onClick={() => { setActionError(""); setPurgeOpen(true); }}><Trash2 aria-hidden="true" />{t("trashSessionRoute.deletePermanently")}</button>
+          <button type="button" className="pluginEnableButton isPermanentDelete" disabled={purging} onClick={() => { setActionError(""); setPurgeOpen(true); }}><Trash2 aria-hidden="true" />{t("trashSessionRoute.deletePermanently")}</button>
         </div> : null}
       </div>
       <section className="shTrashHistory" aria-label={t("trashSessionRoute.readOnlyConversationHistory")}>
@@ -179,7 +179,7 @@ export default function TrashSessionRoute() {
           emptyState={readError ? <p className="libraryCatalogEmpty" role="alert">{readError}</p> : null}
         />
       </section>
-      <ConfirmDialog open={purgeOpen} title={t("appRoute.deleteThisConversation")} message={actionError} busy={purging} onCancel={() => { setActionError(""); setPurgeOpen(false); }} onConfirm={() => void purge()} />
+      <ConfirmDialog permanentDelete open={purgeOpen} title={t("appRoute.deleteThisConversation")} message={actionError} busy={purging} onCancel={() => { setActionError(""); setPurgeOpen(false); }} onConfirm={() => void purge()} />
     </ShellPage>
   );
 }

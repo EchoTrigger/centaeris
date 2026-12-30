@@ -30,7 +30,6 @@ WORKSPACE_MCP_CATALOG_SCHEMA = "workspace.mcp.catalog.v1"
 WORKSPACE_MCP_CATALOG_RESULT_SCHEMA = "workspace.mcp.catalog.result.v1"
 WORKSPACE_HOOK_CATALOG_SCHEMA = "workspace.hook.catalog.v1"
 WORKSPACE_HOOK_CATALOG_RESULT_SCHEMA = "workspace.hook.catalog.result.v1"
-WORKSPACE_MODEL_CATALOG_RESULT_SCHEMA = "workspace.model_catalog.result.v1"
 WORKSPACE_PLUGIN_INSPECT_SCHEMA = "workspace.plugin.inspect.v1"
 WORKSPACE_PLUGIN_INSPECT_RESULT_SCHEMA = "workspace.plugin.inspect.result.v1"
 RUNTIME_EXECUTION_PROFILE_SCHEMA = "runtime.execution_profile.v1"
@@ -57,30 +56,6 @@ def request_execution_profile() -> dict:
     ):
         raise RuntimeError("runtime_execution_profile_response_invalid")
     return result
-
-
-def request_model_catalog(*, timeout: float | None = None) -> dict:
-    try:
-        result = request_json(
-            '/internal/model-catalog',
-            timeout=timeout if timeout is not None else settings.RUNTIME_START_TIMEOUT_SECONDS,
-        )
-    except (urllib.error.HTTPError, urllib.error.URLError, json.JSONDecodeError) as error:
-        raise RuntimeError("workspace_model_catalog_request_failed") from error
-    if (
-        not isinstance(result, dict)
-        or set(result) != {"schema", "catalog"}
-        or result["schema"] != WORKSPACE_MODEL_CATALOG_RESULT_SCHEMA
-    ):
-        raise RuntimeError("workspace_model_catalog_response_invalid")
-    catalog = result["catalog"]
-    if (
-        not isinstance(catalog, dict)
-        or catalog.get("schema") != "centaeris.model_catalog.v1"
-        or not isinstance(catalog.get("providers"), list)
-    ):
-        raise RuntimeError("workspace_model_catalog_response_invalid")
-    return catalog
 
 
 def agent_run_lifecycle_job_id(agent_run_id: str) -> str:

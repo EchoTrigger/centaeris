@@ -310,7 +310,7 @@ export default function PluginSettings({ workspace, isSuperuser, filter = "", ca
                   >{busyPlugin === plugin.name ? t("libraryObjectRoute.saving") : plugin.enabled ? t("pluginSettings.enabled") : t("pluginSettings.enable")}</button> : null}
                 </div> : null}
                 {plugin.errors.length ? <p className="capabilitySettingsError" role="alert">{pluginErrors(plugin)}{" "}{t("pluginSettings.otherPluginsAreUnaffectedYouCanStillDisableThis")}</p> : null}
-                {!connectionsView && canManage && plugin.scope === "workspace" && plugin.writable !== false ? <div className="pluginSettingsActions"><button className="pluginEnableButton is-danger" type="button" disabled={Boolean(busyPlugin)} onClick={() => setRemovePlugin(plugin)}>{t("globalPluginSettings.remove")}</button></div> : null}
+                {!connectionsView && canManage && plugin.scope === "workspace" && plugin.writable !== false ? <div className="pluginSettingsActions"><button className="pluginEnableButton" type="button" disabled={Boolean(busyPlugin)} onClick={() => setRemovePlugin(plugin)}>{t("globalPluginSettings.remove")}</button></div> : null}
 
                 {!connectionsView ? <section className="settingsPanel pluginSettingsSection" aria-labelledby={`${detailId}-general-heading`}>
                   <h3 id={`${detailId}-general-heading`}>{t("pluginSettings.general")}</h3>
@@ -340,7 +340,7 @@ export default function PluginSettings({ workspace, isSuperuser, filter = "", ca
                         <div><strong>{credentialRef}</strong>{existing?.scope === "platform" ? <small>{t("workspaceResources.sharedReadOnly")}</small> : null}<small>{existing ? t("pluginSettings.configuredVValue", { value1: existing.version }) : t("modelSettings.notConfiguredYet")}</small></div>
                         <input aria-label={`${credentialRef} Bearer Token`} type="password" autoComplete="new-password" placeholder={existing ? t("pluginSettings.newTokenOrBearer") : t("pluginSettings.tokenOrBearer")} value={draft.secret || ""} onChange={(event) => updateCredentialDraft(key, { secret: event.target.value })} />
                         <button type="submit" disabled={credentials === null || busyCredential === key || !draft.secret}>{busyCredential === key ? t("libraryObjectRoute.saving") : existing && existing.scope !== "platform" && existing.writable !== false ? t("pluginSettings.rotate") : t("modelSettings.save")}</button>
-                        {existing && existing.scope !== "platform" && existing.writable !== false ? <button type="button" className="is-danger" disabled={busyCredential === key} onClick={() => setDeleteCredential(existing)}>{t("appRoute.delete")}</button> : null}
+                        {existing && existing.scope !== "platform" && existing.writable !== false ? <button type="button" disabled={busyCredential === key} onClick={() => setDeleteCredential(existing)}>{t("appRoute.delete")}</button> : null}
                       </form>;
                     })}
                   </div> : null}

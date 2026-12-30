@@ -1820,6 +1820,7 @@ export function AppPageContent({ initialSession = null, dockContainer = null, do
         onClose={closeFilePreview}
       /> : null}
       <ConfirmDialog
+        permanentDelete
         open={(visible || Boolean(catalogContent)) && Boolean(deleteConfirmationSessionId)}
         title={t("appRoute.deleteThisConversation")}
         message={sessionActions.actionError?.sessionId === deleteConfirmationSessionId ? sessionActions.actionError.message : undefined}

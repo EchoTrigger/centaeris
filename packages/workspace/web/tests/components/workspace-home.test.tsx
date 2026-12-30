@@ -184,9 +184,9 @@ test("archive deletion confirms its scope and retries only conversations that fa
   expect(removed).toEqual(["/api/sessions/a", "/api/sessions/b", "/api/sessions/c", "/api/sessions/c"]);
 });
 
-test("the welcome area shows the product mark and a time-of-day greeting", () => {
+test("the welcome area shows the time-of-day greeting without the product mark", () => {
   const { container } = render(<HomePlane />);
-  expect(container.querySelector("img")?.getAttribute("src")).toBe("/centaeris-mark.png");
+  expect(container.querySelector("img")).toBeNull();
   expect(screen.getByRole("heading", { level: 1 }).textContent).toMatch(/^homePlane\.greeting\.(morning|afternoon|evening)$/);
 });
 

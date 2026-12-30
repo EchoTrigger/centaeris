@@ -56,7 +56,7 @@ class Supervisor:
     async def execute(self, lease, inbox, started):
         job = str(lease.token)
         dispatch = ChatDispatch(lease)
-        success = False
+        success = None
         aborted = False
         try:
             await self.send(job, **await database(dispatch.start, self.tools))
@@ -88,13 +88,18 @@ class Supervisor:
                     await self.send(job, op="reply", ok=False)
                 else:
                     await self.send(job, op="reply", ok=True, **reply)
+        except (BrokenPipeError, ConnectionResetError):
+            # Leave the lease to expire. A replacement can resume a committed turn.
+            raise
         except Exception as exc:
             LOGGER.warning("Chat worker interrupted (%s)", type(exc).__name__)
+            success = False
         finally:
             started.set()
             self.inboxes.pop(job)
             try:
-                await database(dispatch.finish, success)
+                if success is not None:
+                    await database(dispatch.finish, success)
             except WorkspaceLeaseLost:
                 pass
 

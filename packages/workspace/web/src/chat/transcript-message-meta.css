@@ -8,6 +8,6 @@
 .transcriptMessageMeta button:focus-visible { outline: 1px solid var(--outline); outline-offset: 2px; }
 .transcriptMessageMeta button[aria-disabled="true"] { cursor: progress; }
 .transcriptMessageCopyStatus { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
-.transcriptMessageCopyError { color: var(--danger); }
+.transcriptMessageCopyError { color: var(--on-surface); }
 @media (hover: none) { .transcriptMessageMeta { opacity: 1; pointer-events: auto; } }
 @media (prefers-reduced-motion: reduce) { .transcriptMessageMeta { transition: none; } }

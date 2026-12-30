@@ -20,7 +20,7 @@ class WorkspaceWebAdmissionTests(OperationFixture, TestCase):
             f"/api/sessions/{receipt['sessionId']}/agent-runs/{receipt['agentRunId']}/cancel"
         )
 
-    @patch("app_core.session_titles.enqueue_session_title")
+    @patch("app_core.session_titles._publish")
     @patch("app_core.http.workspaces.request_agent_run_cancellation")
     def test_retry_claim_cancel_and_submit_again_without_compute(self, runtime_cancel, title):
         response = self.post()

@@ -328,7 +328,7 @@ export default function WorkspaceMembersRoute({ embedded = false } = {}) {
                       {member.identityGroupsPaused ? t("workspaceMembersRoute.resumeIdentityGroups") : t("workspaceMembersRoute.pauseIdentityGroups")}
                     </button> : null}
                     {actorRole === "owner" ? <button type="button" onClick={(event) => { event.currentTarget.closest("details").removeAttribute("open"); setDialogError(""); setTransferPassword(""); setTransferTarget(member); }}>{t("workspaceMembersRoute.transferOwnership")}</button> : null}
-                    <button className="isDanger" type="button" onClick={(event) => { event.currentTarget.closest("details").removeAttribute("open"); setDialogError(""); setRemoveTarget(member); }}>{t("workspaceMembersRoute.removeMember")}</button>
+                    <button type="button" onClick={(event) => { event.currentTarget.closest("details").removeAttribute("open"); setDialogError(""); setRemoveTarget(member); }}>{t("workspaceMembersRoute.removeMember")}</button>
                   </div>
                 </details> : <span />}
               </div>;
@@ -377,7 +377,7 @@ export default function WorkspaceMembersRoute({ embedded = false } = {}) {
     {transferTarget ? <WorkspaceDialog title={t("workspaceMembersRoute.transferWorkspaceOwnership")} description={t("workspaceMembersRoute.transferValueToValueYouWillBecomeAnAdministrator", { value1: workspace.name, value2: memberLabel(transferTarget) })} error={dialogError} busy={transferBusy} onClose={() => { setTransferTarget(null); setTransferPassword(""); }}>
       <form onSubmit={transferOwnership}>
         <label>{t("settingsRoute.currentPassword")}<input autoFocus type="password" autoComplete="current-password" required disabled={transferBusy} value={transferPassword} onChange={(event) => { setDialogError(""); setTransferPassword(event.target.value); }} /></label>
-        <footer><button type="button" disabled={transferBusy} onClick={() => { setTransferTarget(null); setTransferPassword(""); }}>{t("agentRunRow.cancel")}</button><button className="isDanger" type="submit" disabled={transferBusy || !transferPassword}>{transferBusy ? t("workspaceMembersRoute.transferring") : t("workspaceMembersRoute.confirmTransfer")}</button></footer>
+        <footer><button type="button" disabled={transferBusy} onClick={() => { setTransferTarget(null); setTransferPassword(""); }}>{t("agentRunRow.cancel")}</button><button className="isPrimary" type="submit" disabled={transferBusy || !transferPassword}>{transferBusy ? t("workspaceMembersRoute.transferring") : t("workspaceMembersRoute.confirmTransfer")}</button></footer>
       </form>
     </WorkspaceDialog> : null}
 

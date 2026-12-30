@@ -146,7 +146,7 @@ function TrashItemRow({ item, busy, error, onRestore, onPurge, selecting, checke
     </small>{error ? <small role="alert">{error}</small> : null}</span></div>
     {!selecting && <span className="shTrashActions">
       <button type="button" disabled={busy} aria-label={t("trashPopover.restoreValue", { value1: item.title })} title={t("trashPopover.restore")} onClick={() => onRestore(item)}><RotateCcw aria-hidden="true" /></button>
-      {canPurge(item) && <button type="button" disabled={busy} aria-label={t("trashPopover.permanentlyDeleteValue", { value1: item.title })} title={t("trashSessionRoute.deletePermanently")} onClick={() => onPurge(item)}><Trash2 aria-hidden="true" /></button>}
+      {canPurge(item) && <button type="button" className="isPermanentDelete" disabled={busy} aria-label={t("trashPopover.permanentlyDeleteValue", { value1: item.title })} title={t("trashSessionRoute.deletePermanently")} onClick={() => onPurge(item)}><Trash2 aria-hidden="true" /></button>}
     </span>}
   </div>;
 }
@@ -311,7 +311,7 @@ export function RecentlyDeleted({ workspace, returnTo, Layout }) {
   const empty = trash.status === "loaded" && !trash.items.length && !trash.hasMore;
   const sourcePurge = purgeTarget?.kind === "source";
   const deleteAll = !selecting && (trash.items.some(canPurge) || trash.hasMore) &&
-    <button type="button" className="shTrashDeleteAll" disabled={disabled} onClick={() => void collectAll(true)}>
+    <button type="button" className="shTrashDeleteAll isPermanentDelete" disabled={disabled} onClick={() => void collectAll(true)}>
       <Trash2 aria-hidden="true" />{t("archive.deleteAll")}
     </button>;
   return <Layout returnTo={returnTo} showDeleted action={deleteAll}>
@@ -347,7 +347,7 @@ export function RecentlyDeleted({ workspace, returnTo, Layout }) {
             <button type="button" disabled={disabled} onClick={() => void applyBatch(selected, false)}>
               <RotateCcw aria-hidden="true" /><span>{t("trashPopover.restore")}</span>
             </button>
-            {selected.every(canPurge) && <button type="button" disabled={disabled} onClick={() => setPurgeItems(selected)}>
+            {selected.every(canPurge) && <button type="button" className="isPermanentDelete" disabled={disabled} onClick={() => setPurgeItems(selected)}>
               <Trash2 aria-hidden="true" /><span>{t("trashSessionRoute.deletePermanently")}</span>
             </button>}
             <button type="button" disabled={disabled} aria-label={t("libraryRoute.deselectAll")} onClick={() => select(new Set())}>
@@ -363,11 +363,11 @@ export function RecentlyDeleted({ workspace, returnTo, Layout }) {
       </div></section> : null}
     </div>
     <footer>{t("trashPopover.itemsStayInTrashFor30DaysBeforeBeing")}</footer>
-    <ConfirmDialog open={Boolean(purgeTarget)} popupClassName="settingsArchiveConfirm shTrashConfirm" busy={busy}
+    <ConfirmDialog permanentDelete open={Boolean(purgeTarget)} popupClassName="settingsArchiveConfirm shTrashConfirm" busy={busy}
       title={sourcePurge ? t("space.trashPurgeTitle", { name: purgeTarget.title }) : t("trashPopover.deleteThisMaterial")}
       message={sourcePurge ? t("space.trashPurgeMessage") : undefined} error={actionError?.message}
       onCancel={() => setPurgeTarget(null)} onConfirm={() => void mutate(purgeTarget, true)} />
-    <ConfirmDialog open={Boolean(purgeItems)} popupClassName="settingsArchiveConfirm shTrashConfirm" busy={batchBusy}
+    <ConfirmDialog permanentDelete open={Boolean(purgeItems)} popupClassName="settingsArchiveConfirm shTrashConfirm" busy={batchBusy}
       title={t("trash.confirmPurge", { count: purgeItems?.length || 0 })}
       message={purgeItems?.some(item => item.kind === "source") ? t("trash.purgeLibraries") : undefined}
       onCancel={() => setPurgeItems(null)} onConfirm={() => void applyBatch(purgeItems, true)} />

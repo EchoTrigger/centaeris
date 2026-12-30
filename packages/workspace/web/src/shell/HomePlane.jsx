@@ -39,7 +39,6 @@ export function HomePlane() {
 
   return (
     <div className="shHome">
-      <img className="shHomeMark" src="/centaeris-mark.png" alt="" width="48" height="48" />
       <h1>{t(`homePlane.greeting.${period}`)}</h1>
     </div>
   );

@@ -57,6 +57,7 @@ let diagnostics = '';
 child.stderr.setEncoding('utf8').on('data', data => diagnostics += data);
 const send = message => child.stdin.write(JSON.stringify(message) + '\n');
 createInterface({ input: child.stdout }).on('line', line => {
+  assert.ok(Buffer.byteLength(line) + 1 <= 4 * 1024 * 1024, 'Frame exceeds the supervisor pipe limit');
   assert.ok(!line.includes('local-only'));
   const msg = JSON.parse(line);
   const { id, op } = msg;
@@ -74,7 +75,8 @@ createInterface({ input: child.stdout }).on('line', line => {
   else if (op === 'text') {
     r.text.push(msg.text);
     if (r.cancel) send({ id, op: 'abort' });
-  } else if (op === 'tool') r.tools.push(msg);
+  } else if (op === 'beginTool') r.begun.push(msg);
+  else if (op === 'tool') r.tools.push(msg);
   else assert.fail('Unexpected event: ' + op);
   const ok = !(r.rejectSettlement && op === 'settle') && !(op === 'reserve' && r.revoke && r.reserves.length === 2);
   send({ id, op: 'reply', ok, apiKey: ok && op === 'reserve' ? 'local-only' : undefined });
@@ -89,9 +91,9 @@ after(async () => {
 
 async function run(id, frames, settings = {}) {
   const { promise, resolve } = Promise.withResolvers();
-  const r = { id, frames, received: [], reserves: [], receipts: [], tools: [], text: [], done: resolve, ...settings };
+  const r = { id, frames, received: [], reserves: [], receipts: [], begun: [], tools: [], text: [], done: resolve, ...settings };
   runs.set(id, r);
-  send({ id, op: 'run', baseUrl, model: id, instructions: 'Answer.', tools: true,
+  send({ id, op: 'run', baseUrl, api: 'openai-completions', thinkingMode: '', headers: {}, replay: [], model: id, instructions: 'Answer.', tools: true,
     maxOutputTokens: 512, messages: [{ role: 'user', content: 'count' }] });
   r.ok = await promise;
   assert.equal(r.receipts.length, r.cancelBeforeSend ? 1 : r.received.length);
@@ -270,4 +272,34 @@ test('ambiguous 429 bodies are never replayed', async () => {
     assert.equal(r.receipts[0].status, 'error');
     if (body.usage) assert.deepEqual(r.receipts[0].usage, usage);
   }
+});
+
+test('oversized tool settlement and text fail locally without disrupting a concurrent run', async () => {
+  // The serialized frame exceeds 4 MiB in UTF-8 but not in JS code units.
+  const large = '字'.repeat(1_400_000);
+  const batch = tools({ ...call, function: { ...call.function, arguments: JSON.stringify({ text: large }) } });
+  const [oversized, ordinary] = await Promise.all([
+    run('large-batch', [batch, finish, tail]),
+    run('unrelated', [text('normal', usage)]),
+  ]);
+  assert.equal(ordinary.ok, true);
+  assert.deepEqual(ordinary.text, ['normal']);
+  const giantText = await run('large-text', [text(large), tail]);
+  for (const r of [oversized, giantText]) {
+    assert.equal(r.ok, false);
+    assert.equal(r.begun.length, 0);
+    assert.equal(r.text.length, 0);
+    assert.deepEqual(r.receipts, [{ id: r.id, op: 'settle', status: 'error', usage, error: 'provider_response_invalid' }]);
+  }
+});
+
+test('concurrent runs with the same tool ID use their own reply channels', async () => {
+  const second = tools({ ...call, function: { ...call.function, arguments: '{"text":"only"}' } });
+  const [a, b] = await Promise.all([
+    run('first-parallel', [first, finish, tail]),
+    run('second-parallel', [second, finish, tail]),
+  ]);
+  assert.ok(a.ok && b.ok);
+  assert.deepEqual(a.tools.map(item => [item.callId, item.result]), [['call_a', '2']]);
+  assert.deepEqual(b.tools.map(item => [item.callId, item.result]), [['call_a', '1']]);
 });

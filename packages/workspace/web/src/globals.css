@@ -80,10 +80,12 @@ svg { width: 16px; height: 16px; stroke-width: 1.9; }
 .themeConfirmDialog { width: min(390px, 100%); padding: 18px; border: 1px solid var(--outline); border-radius: 10px; background:var(--surface-raised); box-shadow:var(--workspace-floating-shadow); }
 .themeConfirmDialog h2 { margin: 0; overflow-wrap: anywhere; color: var(--text); font-size: 16px; font-weight: 500; line-height: 24px; }
 .themeConfirmDialog p { margin: 8px 0 20px; color: var(--muted); font-size: 13px; line-height: 20px; }
-.themeConfirmDialog p.dialogError { color: var(--error); overflow-wrap: anywhere; }
+.themeConfirmDialog p.dialogError { color: var(--on-surface); overflow-wrap: anywhere; }
 .themeConfirmDialog footer { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; }
 .themeConfirmDialog button { min-height: var(--control-height-compact); padding: 0 12px; border: 0; border-radius: var(--control-radius); background: transparent; color: var(--text); font-size: 13px; line-height: 20px; }
-.themeConfirmDialog button.isDanger { background: var(--danger-button-fill); color: var(--danger); }
+.themeConfirmDialog button.isPrimary { background: var(--solid-surface); color: var(--solid-text); }
+:root button.isPermanentDelete { background: var(--danger-button-fill); color: var(--danger); }
+:root button.isPermanentDelete:hover:not(:disabled) { background: var(--danger-button-hover); }
 
 .primary, .secondary, .iconButton { border-radius: 8px; transition: background-color 140ms var(--motion-standard), color 140ms var(--motion-standard); }
 .primary { border: 0; background: var(--solid-surface); color: var(--solid-text); padding: 9px 13px; text-decoration: none; }
@@ -173,7 +175,6 @@ svg { width: 16px; height: 16px; stroke-width: 1.9; }
 .workspaceSessionActionButton svg { width: 13px; height: 13px; }
 .workspaceSessionMenu { position: absolute; z-index: 3; top: calc(100% + 4px); right: 0; display: grid; min-width: 118px; gap: 1px; padding: 4px; border: 1px solid var(--outline-variant); border-radius: 6px; background:var(--surface-raised); box-shadow:var(--workspace-floating-shadow); }
 .workspaceSessionMenu button { display: flex; min-height: 25px; align-items: center; gap: 6px; border: 0; border-radius: 4px; background: transparent; color: var(--on-surface); padding: 0 6px; font-size: 11px; text-align: left; }
-.workspaceSessionMenu button.isDanger { color: var(--danger); }
 .workspaceSessionMenu button:disabled { opacity: .45; }
 .workspaceSessionMenu svg { width: 12px; height: 12px; }
 .workspaceSessionEdit { display: flex; align-items: center; padding: 0 8px; border-radius: 6px; background: transparent; }
@@ -236,7 +237,7 @@ svg { width: 16px; height: 16px; stroke-width: 1.9; }
 .libraryName svg { grid-row: span 2; width: 34px; height: 34px; padding: 8px; border: 1px solid var(--outline-variant); border-radius: 9px; color: var(--primary-color); }
 .libraryThumbnail { grid-row: span 2; width: 34px; height: 34px; border: 1px solid var(--outline-variant); border-radius: 9px; object-fit: cover; }
 .libraryName span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 15px; }
-.libraryName small { grid-column: 2; color: var(--danger); font-size: 11px; }
+.libraryName small { grid-column: 2; color: var(--process-text); font-size: 11px; }
 .librarySelect { display: grid; width: 24px; height: 24px; place-items: center; opacity: 0; transition: opacity 140ms var(--motion-standard); }
 .libraryList:hover .librarySelect, .libraryList:focus-within .librarySelect, .libraryList.hasSelection .librarySelect, .libraryRow.selected .librarySelect { opacity: 1; }
 .librarySelect input { width: 18px; height: 18px; margin: 0; accent-color: var(--on-surface); }
@@ -248,7 +249,6 @@ svg { width: 16px; height: 16px; stroke-width: 1.9; }
 .librarySelectionBar > span { margin-right: auto; color: var(--muted); font-size: 13px; }
 .librarySelectionBar button, .librarySelectionBar a { display: inline-flex; min-height: 36px; align-items: center; gap: 7px; border: 0; border-radius: 7px; background: var(--surface-container); color: var(--text); padding: 0 13px; font-size: 13px; text-decoration: none; }
 .librarySelectionBar .primary, .libraryDialogActions .primary { background: var(--solid-surface); color: var(--solid-text); }
-.librarySelectionBar .danger { background: var(--danger-button-fill); color: var(--danger); }
 .librarySelectionBar .disabled, .librarySelectionBar button:disabled { cursor: default; opacity: .45; }
 .librarySelectionBar svg { width: 15px; height: 15px; }
 .libraryDialogBackdrop { position: fixed; z-index: 50; inset: 0; display: grid; place-items: center; padding: 18px; background: var(--scrim); }
@@ -283,7 +283,7 @@ svg { width: 16px; height: 16px; stroke-width: 1.9; }
 .libraryUploadQueueItem button { display: grid; width: 28px; height: 28px; place-items: center; border: 0; border-radius: 8px; background: transparent; color: var(--muted); }
 .libraryUploadQueueItem button:hover:not(:disabled) { color: var(--text); }
 .libraryUploadQueueItem button svg { width: 15px; height: 15px; }
-.libraryUploadError { border-radius: 9px; background: var(--surface-variant); color: var(--danger); padding: 9px 11px; font-size: 12px; }
+.libraryUploadError { border-radius: 9px; background: var(--surface-variant); color: var(--on-surface); padding: 9px 11px; font-size: 12px; }
 .libraryUploadActions { padding-top: 2px; }
 .libraryUploadActions button { display: inline-flex; align-items: center; justify-content: center; gap: 7px; }
 .libraryUploadActions .primary { min-width: 132px; background: var(--solid-surface); color: var(--solid-text); }
@@ -561,7 +561,7 @@ button.workspaceActivityGroup:hover { color: var(--on-surface); }
 .workspaceToolOutput { display: grid; min-width: 0; }
 .workspaceToolOutputScroll { max-height: 184px; overflow: auto; background: transparent; color: var(--text); padding: 9px 11px; font-family: var(--font-mono); scrollbar-gutter: stable; }
 .workspaceToolOutputScroll pre { margin: 0; font: inherit; white-space: pre; }
-.workspaceToolOutputScroll.isError { color: var(--error); }
+.workspaceToolOutputScroll.isError { color: var(--on-surface); }
 .workspaceToolFilePreview { display: grid; grid-template-columns: minmax(0, 1fr); min-width: 0; gap: 9px; padding: 7px 11px 2px; }
 .workspaceToolFilePath { overflow-wrap: anywhere; font-size: var(--chat-meta-size); color: var(--on-surface); }
 .workspaceToolFilePreview .workspaceToolOutputScroll, .agent-tool-command-viewport {
@@ -572,7 +572,7 @@ button.workspaceActivityGroup:hover { color: var(--on-surface); }
 .toolLargeExcerpt > pre[aria-hidden] { color: var(--process-text); text-align: end; user-select: none; }
 .workspaceToolOutputScroll .toolRawDiff { padding-inline: 12px; white-space: pre-wrap; overflow-wrap: anywhere; }
 .workspaceToolOutputScroll > :is([role="status"], [role="alert"]) { padding-inline: 12px; color: var(--process-text); }
-.workspaceToolOutputScroll > [role="alert"] { color: var(--error); }
+.workspaceToolOutputScroll > [role="alert"] { color: var(--on-surface); }
 .workspaceToolExcerpt.markdownCode { background: transparent; padding: 0; border: 0; border-radius: 0; overflow: visible; }
 .toolCodeLine { position: relative; display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 14px; padding: 0 10px 0 14px; }
 .toolCodeLine > span { min-width: 4ch; color: var(--process-text); text-align: right; user-select: none; }
@@ -586,7 +586,7 @@ button.workspaceActivityGroup:hover { color: var(--on-surface); }
 .workspaceToolExcerpt .tok-heading, .workspaceToolExcerpt .tok-link { color: var(--md-keyword); }
 .workspaceToolExcerpt .tok-url, .workspaceToolExcerpt .tok-monospace { color: var(--md-string); }
 .workspaceToolOutputStatus { display: inline-flex; align-items: center; gap: 6px; color: var(--process-text); padding: 4px 11px 8px; font-size: 12px; }
-.workspaceToolOutputStatus.isError { color: var(--error); }
+.workspaceToolOutputStatus.isError { color: var(--on-surface); }
 .workspaceToolOutputStatus button { border: 0; background: transparent; color: var(--primary-color); cursor: pointer; padding: 0; font: inherit; }
 .agent-tool-node-list { display: grid; grid-template-columns: minmax(0, 1fr); min-width: 0; overflow: hidden; container-type: inline-size; border: 1px solid var(--outline-variant); border-radius: 12px; }
 .agent-tool-node { min-width: 0; border-bottom: 1px solid var(--outline-variant); }
@@ -629,7 +629,7 @@ button.agent-operation-summary:focus-visible { outline: 1px solid var(--outline)
 .agent-tool-detail-section .workspaceToolOutputScroll pre { white-space: pre-wrap; overflow-wrap: anywhere; }
 .agent-tool-detail-section .workspaceToolOutputStatus { padding: 4px 12px 8px; }
 :is(.agent-tool-command-viewport, .agent-tool-output-block, .workspaceToolOutputScroll):focus-visible { outline: 1px solid var(--outline); outline-offset: -1px; }
-.agent-tool-output-block.is-error { color: var(--error); }
+.agent-tool-output-block.is-error { color: var(--on-surface); }
 .workspaceAgentTags { display: flex; flex-wrap: wrap; gap: 7px; margin-top: 4px; }
 .workspaceAgentTag { display: inline-flex; min-width: 0; max-width: 100%; align-items: center; gap: 7px; border: 1px solid var(--outline-variant); border-radius: 9px; background: color-mix(in srgb, var(--surface) 88%, var(--outline-variant) 12%); color: var(--text); padding: 7px 11px; font-size: 12px; }
 .workspaceAgentTag > span:last-child { min-width: 0; overflow: hidden; color: var(--muted); text-overflow: ellipsis; white-space: nowrap; }
@@ -1024,7 +1024,7 @@ button.activityOperationSummary:hover { color: var(--on-surface); }
 .filePreviewActions a, .filePreviewActions button { display: inline-flex; width: 30px; height: 30px; align-items: center; justify-content: center; border: 0; border-radius: 7px; background: transparent; color: var(--text); }
 .filePreviewActions svg { width: 17px; height: 17px; }
 .filePreviewState { display: grid; place-items: center; align-content: center; padding: 32px; color: var(--muted); font-size: 13px; text-align: center; }
-.filePreviewState.isError { color: var(--danger); }
+.filePreviewState.isError { color: var(--on-surface); }
 .filePreviewLayout { display: grid; min-height: 0; grid-template-rows: minmax(0, 1fr); }
 .filePreviewLayout:has(.filePreviewLocations) { grid-template-rows: auto minmax(0, 1fr); }
 .filePreviewLocations {
@@ -1133,10 +1133,10 @@ button.activityOperationSummary:hover { color: var(--on-surface); }
 .activationLoginHeading span { color: var(--muted); font-size: 12px; line-height: 1.55; }
 .activationState { display: flex; align-items: center; justify-content: center; gap: 8px; min-height: 140px; color: var(--muted); }
 .activationState svg { width: 17px; animation: spin 1s linear infinite; }
-.activationError { color: var(--danger); font-size: 13px; }
+.activationError { color: var(--on-surface); font-size: 13px; }
 .field { display: grid; gap: 6px; }
 .field input, .field select { width: 100%; border:1px solid transparent; border-radius: 8px; padding: 9px 10px; background:var(--surface-input); color: var(--text); }
-.error { color: var(--danger); }
+.error { color: var(--on-surface); }
 .sessionExpiredBackdrop { position: fixed; z-index: 400; inset: 0; display: grid; place-items: center; padding: 20px; background: var(--scrim); }
 .sessionExpiredDialog { width: min(390px, 100%); outline: none; }
 .sessionExpiredDialog .loginForm { width: 100%; }
@@ -1209,7 +1209,7 @@ button.activityOperationSummary:hover { color: var(--on-surface); }
 .settingsEditDialog form button { font-size: 13px; font-weight: 500; }
 .settingsEditDialog form button.secondary { background: transparent; }
 .settingsEditDialog form button:disabled { opacity: .45; }
-.settingsEditDialog .settingsEditError { margin: 0; color: var(--error); font-size: 13px; }
+.settingsEditDialog .settingsEditError { margin: 0; color: var(--on-surface); font-size: 13px; }
 .workspaceProfileAvatar.shWsAvatar { width: 30px; height: 30px; font-size: 14px; border-radius: 6px; }
 .workspaceProfileAvatarActions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .workspaceProfileAvatarActions .workspaceProfileAvatar { width: 44px; height: 44px; font-size: 20px; border-radius: 8px; }
@@ -1278,7 +1278,7 @@ button.activityOperationSummary:hover { color: var(--on-surface); }
 .loginSessions .settingsDisclosure > summary:hover { color: var(--on-surface); }
 .loginDevice { display: grid; flex: 1 1 240px; gap: 4px; min-width: 0; padding-block: 4px; overflow-wrap: anywhere; color: var(--process-text); font-size: 12px; line-height: 1.5; }
 .loginDevice strong { color: var(--on-surface); font-size: 13px; font-weight: 550; }
-.loginDevice [role="alert"], .loginSessions header button { color: var(--danger); }
+.loginDevice [role="alert"] { color: var(--on-surface); }
 .loginDeviceActions { display: flex; flex-wrap: wrap; gap: 8px; }
 .loginSessions button:disabled { opacity: .5; }
 .groupFeatureInheritance { display: flex; gap: 8px; align-items: center; margin-bottom: 14px; }
@@ -1290,7 +1290,7 @@ button.activityOperationSummary:hover { color: var(--on-surface); }
 .workspaceNavigationOptions input { width: 17px; height: 17px; flex: none; margin: 0; accent-color: var(--on-surface); cursor: inherit; }
 .workspaceNavigationOptions .settingsEditRow:has(input:disabled) { cursor: default; }
 .environmentSettings > p { margin: 8px 0 0; color: var(--process-text); font-size: 12px; }
-.environmentSettings > p[role="alert"] { color: var(--danger); }
+.environmentSettings > p[role="alert"] { color: var(--on-surface); }
 .environmentSettings > button { margin-top: 8px; }
 .settingsPanel h2 { margin: 0; color: var(--on-surface); font-size: 13px; font-weight: 550; line-height: 1.5; }
 .settingsPanel .languageSelector { min-height: var(--control-height-compact); }
@@ -1336,7 +1336,7 @@ button.activityOperationSummary:hover { color: var(--on-surface); }
 @container (max-width: 560px) {
   .operatorResourceControls > label { max-width: none; flex-basis: 100%; }
 }
-.capabilitySettingsError { margin: 10px 0; color: var(--danger); font-size: 11px; line-height: 1.5; overflow-wrap: anywhere; }
+.capabilitySettingsError { margin: 10px 0; color: var(--on-surface); font-size: 11px; line-height: 1.5; overflow-wrap: anywhere; }
 .capabilitySettingsEmpty { display: grid; min-height: 120px; place-items: center; align-content: center; color: var(--process-text); padding: 24px; font-size: 12px; text-align: center; }
 .pluginSettings { min-width: 0; padding: 7px 0 40px; container-type: inline-size; }
 .managementRow { display: flex; min-width: 0; min-height: 68px; align-items: center; gap: 12px; padding: 12px 10px; border-radius: 7px; }
@@ -1357,6 +1357,40 @@ button.activityOperationSummary:hover { color: var(--on-surface); }
 .managementToolbar :is(h2, h3) { margin: 0; color: var(--on-surface); font-size: 13px; font-weight: 550; }
 .managementToolbar small { margin-inline-start: 4px; color: var(--process-text); font-size: 12px; font-weight: 400; }
 .managementModelList { margin-top: 16px; }
+.modelProviderActions, .discoverySearch { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.modelProviderActions { margin-inline-start: auto; justify-content: flex-end; }
+.modelProviderActions button:disabled { opacity: .5; }
+.discoverySearch { padding: 2px; }
+.discoverySearch .workspaceModelsField { flex: 1 1 180px; margin: 0; }
+.discoverySearch small, .discoveryChoice small, .discoveryActions small { color: var(--process-text); font-size: 12px; }
+.workspaceModelsEditorScroll:has(> .discoveryPanel) { margin-top: 8px; padding-top: 0; scroll-padding-top: 44px; }
+.discoveryPanel { container-type: inline-size; padding-block: 4px; }
+.discoveryModels { width: 100%; table-layout: fixed; border-spacing: 0; font-size: 14px; }
+.discoveryModels th { padding: 0; font-weight: 400; text-align: start; }
+.discoveryModels thead th { position: sticky; top: 0; z-index: 1; background: var(--surface-variant); color: var(--process-text); font-size: 12px; height: 38px; }
+.discoveryModels thead th:first-child { padding-inline-start: 28px; }
+.discoveryModels thead th + th { width: 156px; padding-inline-end: 11px; text-align: end; }
+.discoveryModels tbody :is(th, td) { border-top: 1px solid var(--outline-variant); }
+.discoveryModels td { padding: 0 0 0 12px; text-align: end; font-variant-numeric: tabular-nums; }
+.discoveryModels td span { padding-inline-end: 11px; }
+.discoveryModels td input { width: 100%; min-width: 0; height: 36px; padding: 0 10px; border: 1px solid var(--outline); border-radius: 6px; background: var(--surface-color); color: inherit; text-align: end; font: inherit; }
+.discoveryChoice { display: flex; align-items: center; gap: 12px; min-height: 48px; padding-block: 8px; font-size: 14px; cursor: pointer; }
+.discoveryChoice input { flex: none; width: 16px; height: 16px; margin: 0; accent-color: var(--solid-surface); }
+.discoveryChoice span { flex: 1; overflow-wrap: anywhere; }
+.discoveryChoice small { display: block; }
+.discoveryChoice:has(:disabled) { cursor: default; color: var(--process-text); }
+@container (max-width: 560px) {
+  .discoveryModels, .discoveryModels tbody { display: block; }
+  .discoveryModels thead { display: none; }
+  .discoveryModels tr { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0 12px; padding-bottom: 10px; }
+  .discoveryModels tr + tr { border-top: 1px solid var(--outline-variant); }
+  .discoveryModels tbody :is(th, td) { border: 0; }
+  .discoveryModels th { grid-column: 1 / -1; }
+  .discoveryModels td { display: grid; grid-template-rows: auto 36px; align-items: center; padding: 0; }
+  .discoveryModels td::before { content: attr(data-label); font-size: 12px; color: var(--process-text); padding-inline-end: 11px; }
+}
+.workspaceModelsActions.discoveryActions { flex-wrap: wrap; padding-inline: 0; }
+.discoveryActions small { margin-inline-end: auto; overflow-wrap: anywhere; }
 .managementSearch { width: 100%; margin-bottom: 8px; }
 .managementModelRow { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 8px; }
 .managementModelRow .managementRow { min-height: 48px; }
@@ -1388,7 +1422,7 @@ button.activityOperationSummary:hover { color: var(--on-surface); }
 .modelRankingForm :where(.modelSettingRow) > select { width: min(180px, 100%); }
 .modelRankingForm > :last-child:not(.modelSettingRow) { margin-bottom: 16px; }
 .modelRankingForm p, .modelRankingForm .workspaceModelsTest { margin: 14px 0 0; font-size: 12px; color: var(--process-text); }
-.modelRankingForm p[role="alert"], .modelRankingRow [role="alert"] { color: var(--error); }
+.modelRankingForm p[role="alert"], .modelRankingRow [role="alert"] { color: var(--on-surface); }
 .modelRankingForm option, .modelSettingRow option { background: var(--surface-color); color: var(--on-surface); }
 .modelRankingForm option:disabled { color: var(--process-text); }
 @media (max-width: 540px) {
@@ -1401,9 +1435,8 @@ button.activityOperationSummary:hover { color: var(--on-surface); }
 .settingsArchiveRow .managementRowCopy > strong { display: block; overflow: hidden; white-space: nowrap; text-overflow: clip; mask-image: linear-gradient(to right, #000 calc(100% - 28px), transparent); }
 .settingsArchiveDelete { display: inline-grid; width: 28px; height: 28px; flex: none; place-items: center; padding: 0; border: 0; border-radius: 6px; background: transparent; color: var(--process-text); }
 .settingsArchiveDelete svg { width: 15px; height: 15px; }
-.settingsArchiveDelete:hover:not(:disabled) { color: var(--danger); }
 .settingsArchiveDelete:disabled { opacity: .45; }
-.settingsArchiveDeleteAll { display: inline-flex; min-height: 32px; flex: none; align-items: center; gap: 6px; padding: 0 10px; border: 0; border-radius: 8px; background: var(--danger-button-fill); color: var(--danger); }
+.settingsArchiveDeleteAll { display: inline-flex; min-height: 32px; flex: none; align-items: center; gap: 6px; padding: 0 10px; border: 0; border-radius: 8px; }
 .settingsArchiveDeleteAll svg { width: 15px; height: 15px; }
 .themeConfirmDialog.settingsArchiveConfirm { border: 0; }
 .pluginSettingsRows, .extensionList { display: grid; row-gap: var(--workspace-list-row-gap); }
@@ -1464,7 +1497,6 @@ button.activityOperationSummary:hover { color: var(--on-surface); }
 .pluginCredentialForm input { min-width: 0; height: 32px; border:1px solid transparent; border-radius: 6px; background:var(--surface-input); color: var(--on-surface); padding: 0 9px; font: inherit; font-size: 14px; }
 .pluginCredentialForm button, .pluginEnableButton { min-height: 32px; border: 0; border-radius: 6px; background: var(--surface-container); color: var(--on-surface); padding: 0 10px; font: inherit; font-size: 12px; }
 .pluginCredentialForm button:disabled, .pluginEnableButton:disabled { cursor: wait; opacity: .5; }
-.pluginCredentialForm button.is-danger, .pluginEnableButton.is-danger { color: var(--danger); }
 .pluginEnableButton.is-enabled { color: var(--process-text); }
 @container (max-width: 560px) {
   .pluginCredentialForm { grid-template-columns: minmax(0, 1fr) auto auto; }
@@ -1522,7 +1554,7 @@ button.activityOperationSummary:hover { color: var(--on-surface); }
 .workspaceModelsEditor { min-width: 0; min-height: 0; display: flex; flex: 1; flex-direction: column; }
 .workspaceModelsEditorScroll { min-height: 0; flex: 1; padding: 8px 0 24px; overflow: auto; }
 .workspaceModelsTestResult { margin: 0 0 14px; padding: 8px 10px; border: 1px solid var(--outline-variant); border-radius: 6px; background: var(--surface-variant); color: var(--success); font-size: 11px; }
-.workspaceModelsTestResult.is-error { border-color: var(--error); background: var(--surface-color); color: var(--error); }
+.workspaceModelsTestResult.is-error { background: var(--surface-color); color: var(--on-surface); }
 .workspaceModelsEmpty { display: grid; place-content: center; justify-items: center; gap: 10px; padding: 40px 12px; color: var(--process-text); font-size: 12px; text-align: center; }
 .workspaceModelsEmpty strong { color: var(--on-surface); font-size: 14px; }
 .workspaceModelsEmpty button, .workspaceModelsRename, .workspaceModelsTest, .workspaceModelsActions button { min-height: 34px; padding: 0 12px; border: 0; border-radius: 6px; background: var(--surface-container); color: var(--process-text); }
@@ -1551,12 +1583,12 @@ button.activityOperationSummary:hover { color: var(--on-surface); }
 .workspaceModelsInlineSave { min-width: 58px; height: 38px; border: 0; border-radius: 6px; background: var(--primary-color); color: var(--solid-text); padding: 0 13px; font-size: 11px; font-weight: 600; }
 .workspaceModelsInlineSave:disabled { background: var(--surface-variant); color: var(--process-text); }
 .workspaceModelsFormGrid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
-.workspaceModelsDanger { min-height: 32px; padding: 0 11px; border: 0; border-radius: 6px; background: var(--danger-button-fill); color: var(--error); }
+.workspaceModelsRemove { min-height: 32px; padding: 0 11px; border: 0; border-radius: 6px; background: var(--surface-container); color: var(--on-surface); }
 .workspaceModelsTest { color: var(--process-text); }
 .workspaceModelsTestResult.is-ok { color: var(--success); }
 .workspaceModelsActions { min-height: 58px; display: flex; align-items: center; justify-content: flex-end; gap: 8px; padding: 10px 18px; border-top: 1px solid var(--outline-variant); background: var(--surface-color); }
 .workspaceModelsActions .is-primary { background: var(--primary-color); color: var(--solid-text); }
-.workspaceModelsActions button:disabled, .workspaceModelsDanger:disabled { opacity: .6; }
+.workspaceModelsActions button:disabled, .workspaceModelsRemove:disabled { opacity: .6; }
 .workspaceModelsPicker { min-height: 0; flex: 1; display: flex; flex-direction: column; background: var(--surface-color); }
 .workspaceModelsPickerContent { min-height: 0; flex: 1; padding: 8px 0 36px; overflow: auto; }
 .workspaceModelsPickerContent section + section { margin-top: 24px; }
@@ -1781,7 +1813,7 @@ button.activityOperationSummary:hover { color: var(--on-surface); }
 .sessionQuestionActions .sessionQuestionSend { background: var(--on-surface); color: var(--surface-color); }
 .sessionQuestion button:disabled { cursor: default; opacity: .5; }
 .sessionQuestion button:focus-visible, .sessionQuestion textarea:focus-visible, .sessionQuestionCollapsed button:focus-visible { outline: 1px solid var(--outline); outline-offset: 2px; }
-.sessionQuestionError { margin: 8px 7px 0; color: var(--error); font-size: 13px; }
+.sessionQuestionError { margin: 8px 7px 0; color: var(--on-surface); font-size: 13px; }
 .sessionQuestionCollapsed { justify-content: space-between; padding: 10px 14px; border-radius: 14px; font-size: 13px; }
 .sessionQuestionCollapsed button { border: 0; border-radius: 5px; background: var(--surface-container); color: inherit; padding: 4px 8px; cursor: pointer; font: inherit; }
 .sessionQuestionCollapsed button:hover { background: var(--surface-active); }

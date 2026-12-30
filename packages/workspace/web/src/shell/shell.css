@@ -49,7 +49,7 @@
 .shWsMenuWorkspace > span:nth-child(2) { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .shWsMenuWorkspace .shWsAvatar { width: 20px; height: 20px; }
 .shWsMenuDivider { height: 1px; margin: 5px 3px; background: color-mix(in srgb, var(--on-surface) 7%, transparent); }
-.shWsMenuError { margin: 5px 9px 3px; color: var(--danger); font-size: 11px; }
+.shWsMenuError { margin: 5px 9px 3px; color: var(--on-surface); font-size: 11px; }
 .shAvatarToggle { display: grid; width: var(--workspace-toggle-target); height: var(--workspace-toggle-target); place-items: center; padding: 0; border: 0; background: transparent; color: var(--process-text); }
 .shAvatarToggle::before { content: ""; grid-area: 1 / 1; width: var(--workspace-avatar-size); height: var(--workspace-avatar-size); border-radius: var(--workspace-avatar-radius); }
 .shAvatarToggle:is(:hover, :focus-visible):not(:disabled) { color: var(--on-surface); }
@@ -235,8 +235,7 @@
 .shPrivateTemplatePreview > i > em { border-radius: 4px; background: var(--template-tint); color: var(--process-text); padding: 1px 4px; font-size: 7px; font-style: normal; }
 .shPrivateTemplateGrid > p { grid-column: 1 / -1; padding: 64px 0; color: var(--process-text); text-align: center; }
 
-.shHome { display: grid; justify-items: center; gap: 12px; padding: 12px 16px 20px; }
-.shHomeMark { display: block; flex: none; border-radius: 12px; }
+.shHome { display: grid; justify-items: center; padding: 12px 16px 20px; }
 .shHome h1 { margin: 0; color: var(--on-surface); font-size: clamp(22px, 2.3vw, 28px); font-weight: 600; line-height: 1.2; text-align: center; }
 .shAgentPageIcon {
   display: inline-grid;
@@ -405,7 +404,6 @@
 .shAgentDiscardPrompt > span { display: grid; min-width: 0; gap: 2px; margin-right: auto; }
 .shAgentDiscardPrompt strong { color: var(--on-surface); font-size: 12px; }
 .shAgentDiscardPrompt small { color: var(--process-text); font-size: 10px; }
-.shAgentCreate .shAgentDiscardPrompt .isDanger { border-radius: 6px; background: var(--error); color: var(--solid-text); padding: 7px 10px; }
 .shSoulDocumentPage { position: fixed; z-index: 80; inset: 0 0 0 270px; overflow-y: auto; overscroll-behavior: contain; background: var(--surface-color); color: var(--on-surface); }
 .shShellPage.isSidebarClosed .shSoulDocumentPage { left: 0; }
 .libraryPreviewHeader .shSoulDocumentDone { background: var(--solid-surface); color: var(--solid-text); }
@@ -451,8 +449,6 @@
 .shAgentMark img { display: block; width: 100%; height: 100%; object-fit: cover; }
 .shAgentTopbar > a { margin-left: auto; color: var(--primary-color); text-decoration: none; }
 .shAgentSettingsActions { display: flex; gap: 8px; }
-.shQuietButton.isDanger { background: var(--danger-button-fill); color: var(--danger); }
-.shQuietButton.isDanger:hover:not(:disabled) { background: var(--danger-button-hover); }
 
 .shWorkspaceChooser { display: grid; min-height: 100vh; place-items: center; padding: 16px; background: var(--surface-variant); }
 .shWorkspaceChooser > section { width: min(340px, 100%); padding: 18px; border:0; border-radius: 10px; background:var(--surface-raised); box-shadow:var(--workspace-floating-shadow); }
@@ -499,17 +495,16 @@
 .shWorkspaceRowMenu > div { position: absolute; z-index: 10; top: calc(var(--control-height-compact) + 2px); right: 0; width: 150px; padding: 5px; border:0; border-radius: 8px; background:var(--surface-raised); box-shadow:var(--workspace-floating-shadow); }
 .shWorkspaceRowMenu button { display: block; width: 100%; min-height: var(--control-height-compact); border: 0; border-radius: 5px; background: transparent; color: var(--on-surface); padding: 0 8px; font-size: 13px; text-align: left; }
 .shWorkspaceRowMenu button:hover:not(:disabled) { background: var(--web-menu-hover); }
-.shWorkspaceRowMenu button.isDanger { color: var(--danger); }
 .shWorkspaceInvitationRow { display: grid; min-height: 62px; grid-template-columns: minmax(0, 1fr) 86px 132px auto; align-items: center; gap: 12px; padding: 8px 0; color: var(--process-text); font-size: 12px; }
 .shWorkspaceInvitationRow > small { color: var(--process-text); }
 .shWorkspaceInvitationActions { display: flex; justify-content: flex-end; gap: 4px; }
 .shWorkspaceInvitationActions button { min-height: var(--control-height-compact); border: 0; border-radius: var(--control-radius); background: transparent; color: var(--process-text); padding: 0 7px; }
 .shWorkspaceInvitationActions button:hover { color: var(--on-surface); }
 .shWorkspaceSettingsEmpty, .shWorkspaceSettingsState { padding: 32px 4px; color: var(--process-text); font-size: 13px; text-align: center; }
-.shWorkspaceSettingsState.isError { color: var(--danger); }
+.shWorkspaceSettingsState.isError { color: var(--on-surface); }
 .shWorkspaceSettingsState button { display: block; margin: 9px auto 0; border: 0; background: transparent; color: var(--primary-color); }
 .shWorkspaceToast { position: fixed; z-index: 220; right: 24px; bottom: 24px; max-width: min(420px, calc(100vw - 48px)); padding: 10px 13px; border: 1px solid var(--outline-variant); border-radius: 8px; background: var(--solid-surface); color: var(--solid-text); box-shadow:var(--workspace-floating-shadow); font-size: 12px; }
-.shWorkspaceNotice { margin: 0 0 18px; color: var(--error); font-size: 13px; line-height: 20px; overflow-wrap: anywhere; }
+.shWorkspaceNotice { margin: 0 0 18px; color: var(--on-surface); font-size: 13px; line-height: 20px; overflow-wrap: anywhere; }
 
 .themeConfirmDialog.shWorkspaceDialog { width: min(440px, 100%); }
 .themeConfirmDialog.shWorkspaceDialog.isWide { width: min(720px, 100%); }
@@ -521,7 +516,6 @@
 .shWorkspaceDialog form :is(label, .selectField) { display: grid; gap: 6px; color: var(--on-surface); font-size: 13px; line-height: 20px; }
 .shWorkspaceDialog form input, .shWorkspaceDialog form select { width: 100%; height: var(--control-height); border:1px solid transparent; border-radius: var(--control-radius); background:var(--surface-input); color: var(--on-surface); padding: 0 10px; font-size: 13px; }
 .shWorkspaceDialog form footer, .shWorkspaceInviteResult footer { display: flex; justify-content: flex-end; gap: 8px; margin-top: 8px; }
-.shWorkspaceDialog button.isPrimary { background: var(--solid-surface); color: var(--solid-text); }
 .shWorkspaceInviteResult { display: grid; gap: 11px; }
 .shWorkspaceInviteResult > strong { font-size: 13px; }
 .shWorkspaceInviteResult code { padding: 11px; border-radius: var(--control-radius); background: var(--surface-variant); color: var(--on-surface); font: var(--chat-code-size)/var(--chat-code-leading) var(--font-mono); overflow-wrap: anywhere; }
@@ -567,7 +561,7 @@
 .shWorkspaceGroupDetail header p { margin: 5px 0 0; color: var(--process-text); font-size: 11px; }
 .shWorkspaceGroupDetail header > span { display: flex; gap: 5px; }
 .shWorkspaceGroupDetail header button { min-height: 30px; border-radius: 6px; color: var(--process-text); padding: 0 8px; }
-.shWorkspaceGroupDetail header button.isDanger { display: inline-flex; align-items: center; gap: 4px; color: var(--danger); }
+.shWorkspaceGroupDetail header button.groupDelete { display: inline-flex; align-items: center; gap: 4px; }
 .shWorkspaceGroupDetail header button svg { width: 13px; }
 .shWorkspaceGroupDetail > header > div { min-width: 0; overflow-wrap: anywhere; }
 .shWorkspaceGroupDetail > header > span { flex: none; }
@@ -591,7 +585,7 @@
 .groupChatPolicy footer { display: flex; justify-content: flex-end; gap: 8px; margin: 14px 0; }
 .groupChatPolicy footer button { min-height: var(--control-height-compact); padding: 0 13px; font-size: inherit; color: inherit; }
 .groupChatPolicy footer .shPrimaryButton { color: var(--solid-text); background: var(--solid-surface); }
-.chatPolicyError { color: var(--danger); margin-top: 10px; font-size: 13px; overflow-wrap: anywhere; }
+.chatPolicyError { color: var(--on-surface); margin-top: 10px; font-size: 13px; overflow-wrap: anywhere; }
 .chatPolicyError button { color: var(--on-surface); text-decoration: underline; }
 .chatPolicyPreview { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.2fr); gap: 12px; overflow-wrap: anywhere; margin-bottom: 0; }
 .chatPolicyPreview dt { color: var(--process-text); }
@@ -618,8 +612,7 @@
 .shTrashDeleteAll svg { width: 15px; height: 15px; }
 .shTrashDeleteAll:disabled { opacity: .45; }
 .shTrashFeedback, .themeConfirmDialog.shTrashConfirm p.dialogError { color: var(--process-text); font-size: 13px; }
-.themeConfirmDialog.shTrashConfirm button.isDanger { background: var(--surface-container); color: var(--on-surface); }
-.shTrashDeleteAll:hover:not(:disabled), .shTrashSelection button:hover:not(:disabled), .themeConfirmDialog.shTrashConfirm button.isDanger:hover:not(:disabled) { background: var(--surface-hover); }
+.shTrashSelection button:hover:not(:disabled) { background: var(--surface-hover); }
 .shTrashPage .librarySelect { opacity: 1; flex: none; cursor: pointer; }
 .shTrashPage .librarySelect input { cursor: inherit; }
 .shTrashPage .librarySelect input:focus-visible { outline: 2px solid var(--outline); outline-offset: 2px; }
@@ -658,7 +651,7 @@
 .shTrashActions { display: flex; flex: none; padding-right: 5px; opacity: .6; }
 .shTrashRow:hover .shTrashActions, .shTrashActions:focus-within { opacity: 1; }
 .shTrashActions button, .shTrashChild > button { display: grid; width: 27px; height: 27px; place-items: center; border: 0; border-radius: 5px; background: transparent; color: var(--process-text); }
-.shTrashActions button:hover, .shTrashChild > button:hover { color: var(--on-surface); }
+.shTrashActions button:not(.isPermanentDelete):hover, .shTrashChild > button:hover { color: var(--on-surface); }
 .shTrashActions svg, .shTrashChild > button svg { width: 13px; }
 .shTrashFolderToggle > svg:first-child { width: 14px; }
 .shTrashChildren { display: grid; margin-left: 28px; padding: 0 0 4px 15px; border-left: 1px solid var(--outline-variant); }

@@ -437,9 +437,14 @@ reverse proxy. Do not expose internal service tokens or database ports through i
 ## Web execution ownership
 
 The bundled Compose deployment and standalone API default to `WORKSPACE_EXECUTOR=runtime`.
-For an isolated Chat Completions deployment, apply migrations and set
+For an isolated Workspace worker deployment, apply migrations and set
 `WORKSPACE_EXECUTOR=worker` on every API and worker process. Drain pending runs
-before switching executors. Keep automatic titles disabled for this test.
+before switching executors. The API reads the bundled model catalog directly.
+Build the Node worker for the API and title queue as well. Model discovery
+uses the saved provider connection. Worker diagnostics and automatic titles
+share its SDK clients without starting an Agent or reserving chat tokens.
+To enable automatic titles, configure the existing title queue and select an
+authorized title model. The API can still accept messages if the queue is down.
 
 From the repository root, install the pinned dependencies with `pnpm install
 --frozen-lockfile`, then run `pnpm --filter @centaeris/agent-worker run build`.
@@ -457,7 +462,7 @@ is responding. Workspace token quotas still apply to every request.
 
 Use `--no-tools` for text-only testing. Otherwise the only available
 tool is `count_words`, which counts whitespace-separated words in memory.
-Start a new Session with an enabled Workspace Chat Completions model and a
+Start a new Session with an enabled Chat Completions, Responses or Anthropic Messages model and a
 configured HTTPS provider. Use plain text. Legacy history still needs its
 projection service. The worker cannot execute attachments or edit earlier turns.
 
@@ -465,8 +470,8 @@ Each provider request, including a continuation after a tool, reserves the
 configured context limit as a conservative upper bound. A reported total
 replaces that hold. Unknown consumption retains the hold until its quota
 window expires. Cancellation ends publication rights immediately. Late usage
-can still settle the original request. A worker that takes over a started turn
-fails it without replaying the request.
+can still settle the original request. A replacement worker resumes from recorded responses and
+tool results. It stops if it cannot determine whether an operation ran.
 
 ## Storage and concurrency
 

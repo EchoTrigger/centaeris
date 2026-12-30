@@ -91,7 +91,7 @@ function ArchivedSessions({ workspace, returnTo }) {
 
   const deleteErrorMessage = deleteTarget?.all ? "archive.bulkDeleteFailed" : "appRoute.unableToDeleteThisConversationPleaseTryAgain";
   return <ArchiveLayout showTabs={canUseFeature(workspace, "library")} returnTo={returnTo} action={sessions?.length ? <button type="button"
-    className="settingsArchiveDeleteAll" disabled={Boolean(busy)} onClick={() => openDelete(sessions.map(item => item.id), true)}>
+    className="settingsArchiveDeleteAll isPermanentDelete" disabled={Boolean(busy)} onClick={() => openDelete(sessions.map(item => item.id), true)}>
     <Trash2 aria-hidden="true" />{t("archive.deleteAll")}
   </button> : null}>
     {sessions === null ? error
@@ -100,13 +100,13 @@ function ArchivedSessions({ workspace, returnTo }) {
       : sessions.length ? <ul className="settingsPanel settingsListPanel settingsArchiveList">
         {sessions.map(session => <li className="settingsArchiveRow" key={session.id}>
           <span className="managementRowCopy"><strong>{session.title}</strong>{restoreErrorId === session.id ? <small className="error" role="alert">{t("archive.restoreFailed")}</small> : null}</span>
-          <button type="button" className="settingsArchiveDelete" disabled={Boolean(busy)} aria-label={t("archive.deleteTitle", { title: session.title })}
+          <button type="button" className="settingsArchiveDelete isPermanentDelete" disabled={Boolean(busy)} aria-label={t("archive.deleteTitle", { title: session.title })}
             onClick={() => openDelete([session.id])}><Trash2 aria-hidden="true" /></button>
           <button type="button" className="pluginEnableButton" disabled={Boolean(busy)} aria-label={t("archive.restoreTitle", { title: session.title })}
             onClick={() => void restore(session)}>{t("archive.restore")}</button>
         </li>)}
       </ul> : null}
-    <ConfirmDialog open={Boolean(deleteTarget)} title={t(deleteTarget?.all ? "archive.confirmDeleteAll" : "appRoute.deleteThisConversation")}
+    <ConfirmDialog permanentDelete open={Boolean(deleteTarget)} title={t(deleteTarget?.all ? "archive.confirmDeleteAll" : "appRoute.deleteThisConversation")}
       message={t(deleteFailed ? deleteErrorMessage : "archive.deleteConfirmDescription")}
       popupClassName="settingsArchiveConfirm" busy={Boolean(busy)}
       onCancel={() => setDeleteTarget(null)} onConfirm={() => void deleteSessions()} />

@@ -1419,7 +1419,7 @@ def _accept_session_message(request, membership, session, payload, prompt, attac
     session.save(update_fields=["title", "updatedAt"])
     receipt = accept_operation(request.user, workspace, "submitMessage", payload.operation_id,
                                digest, session, agent_run, app_delegation=grant)
-    if grant is None and not local_admission:
+    if grant is None:
         from app_core.session_titles import enqueue_session_title
         enqueue_session_title(session, agent_run)
     return agent_run, receipt

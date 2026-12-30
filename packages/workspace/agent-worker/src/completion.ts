@@ -1,11 +1,11 @@
 import OpenAI from 'openai';
 import { Stream } from 'openai/core/streaming';
 import { z } from 'zod';
-import { countArgs, type Usage } from './protocol.js';
+import { countArgs, type RunInput, type Turn, type Usage } from './protocol.js';
 
 type Chunk = OpenAI.Chat.Completions.ChatCompletionChunk;
 
-type ErrorFrame = { id?: string; usage?: unknown; error?: { usage?: unknown } };
+export type ErrorFrame = { id?: string; usage?: unknown; error?: { usage?: unknown } };
 
 export class ProviderFailure extends Error {
   constructor(readonly frame: ErrorFrame) {
@@ -13,30 +13,34 @@ export class ProviderFailure extends Error {
   }
 }
 
-// Agents selects index 0 before yielding its raw model event. Normalize a
-// single implicit choice in the OpenAI stream, before the converter sees it.
-class SingleChoiceStream<Item> extends Stream<Item> {
+// Observe the SDK's parsed SSE frames before Agents can reject or normalize
+// an invalid output. Even a malformed terminal response may report usage.
+class ObservedStream<Item> extends Stream<Item> {
   static override fromSSEResponse<T>(...args: Parameters<typeof Stream.fromSSEResponse>) {
     // The default error conversion drops counters next to the error object.
     const stream = Stream.fromSSEResponse<{ event: string | null; data: T }>(
       args[0], args[1], args[2], true, 'events',
     );
+    const observe = args[2] instanceof OpenAIClient ? args[2].observe : undefined;
     return new Stream<T>(async function* () {
       for await (const { event, data: chunk } of stream) {
         const frame = chunk as ErrorFrame;
         if (event === 'error' || frame.error != null) throw new ProviderFailure(frame);
         const choices = (chunk as Chunk).choices;
         if (choices?.length === 1 && choices[0].index === undefined) choices[0].index = 0;
+        observe?.(chunk);
         yield chunk;
       }
     }, stream.controller);
   }
 }
 
-export class ChatClient extends OpenAI {
+export class OpenAIClient extends OpenAI {
+  observe?: (frame: unknown) => void;
+
   protected override async prepareOptions(options: Parameters<OpenAI['buildRequest']>[0]) {
     await super.prepareOptions(options);
-    options.__streamClass = SingleChoiceStream;
+    options.__streamClass = ObservedStream;
   }
 }
 
@@ -53,6 +57,13 @@ const counts = z.object({
   completion_tokens_details: z.object({ reasoning_tokens: count }).nullish(),
 });
 
+const nativeCounts = z.object({
+  input_tokens: count, output_tokens: count, total_tokens: count,
+  cache_creation_input_tokens: count, cache_read_input_tokens: count,
+  input_tokens_details: z.object({ cached_tokens: count }).nullish(),
+  output_tokens_details: z.object({ reasoning_tokens: count }).nullish(),
+});
+
 function usage(raw: unknown): Usage {
   if (raw == null) return null;
   const { prompt_tokens_details, completion_tokens_details, ...fields } = counts.parse(raw);
@@ -65,6 +76,36 @@ function usage(raw: unknown): Usage {
   return result;
 }
 
+function validId(id: string) {
+  return typeof id === 'string' && id.trim() && Buffer.byteLength(id) <= 192 &&
+    !/[^\p{L}\p{M}\p{N}\p{P}\p{S} ]/u.test(id);
+}
+
+// Runner may execute several calls concurrently. Reject the entire batch
+// before publishing the first intent, including on a recovered turn.
+export function validateTurn(turn: Turn, tools: boolean) {
+  if (!turn.id || typeof turn.id !== 'string') throw Error('Invalid response ID');
+  const ids = new Set<string>();
+  let text = '';
+  for (const item of turn.output) {
+    if (item.type === 'reasoning') continue;
+    if (item.type === 'message' && item.role === 'assistant' && item.status === 'completed') {
+      for (const part of item.content) {
+        if (part.type !== 'output_text' || typeof part.text !== 'string') throw Error('Invalid text');
+        text += part.text;
+      }
+    } else if (tools && item.type === 'function_call' && item.name === 'count_words' &&
+        !item.namespace && (!item.status || item.status === 'completed') &&
+        validId(item.callId) && !ids.has(item.callId)) {
+      ids.add(item.callId);
+      const args = countArgs.parse(JSON.parse(item.arguments));
+      if (/[\0\p{Cs}]/u.test(args.text)) throw Error('Invalid tool input');
+    } else throw Error('Invalid output');
+  }
+  if (!text.trim() && !ids.size) throw Error('Empty response');
+  return text;
+}
+
 // Keep reading a malformed tool batch for the provider's final usage. Never
 // expose a response_done to Runner until every call in the batch is valid.
 export class Completion {
@@ -75,7 +116,36 @@ export class Completion {
   private calls = new Map<number, string>();
   private hasText = false;
 
+  private native: z.infer<typeof nativeCounts> = {};
+  reasoning = '';
+
+  constructor(private api: RunInput['api']) {}
+
   observeUsage(raw: unknown) {
+    if (raw == null) return;
+    if (this.api === 'anthropic-messages') {
+      // Messages reports cumulative output, and reports input and cache
+      // separately. Never fill a missing count with the SDK's default zero.
+      this.native = { ...this.native, ...nativeCounts.parse(raw) };
+      const { input_tokens: input, output_tokens: output, cache_read_input_tokens: hit,
+        cache_creation_input_tokens: write, total_tokens: total } = this.native;
+      const prompt = input == null ? null : input + (write ?? 0) + (hit ?? 0);
+      this.usage = usage({
+        prompt_tokens: prompt, completion_tokens: output,
+        total_tokens: total ?? (prompt != null && output != null ? prompt + output : null),
+        prompt_cache_hit_tokens: hit, cache_creation_input_tokens: write,
+        prompt_cache_miss_tokens: input != null && (hit != null || write != null) ? input + (write ?? 0) : null,
+      });
+      return;
+    }
+    if (this.api === 'openai-responses') {
+      const fields = nativeCounts.parse(raw);
+      raw = {
+        prompt_tokens: fields.input_tokens, completion_tokens: fields.output_tokens,
+        total_tokens: fields.total_tokens, prompt_tokens_details: fields.input_tokens_details,
+        completion_tokens_details: fields.output_tokens_details,
+      };
+    }
     const incoming = usage(raw);
     if (!incoming) return;
     if (this.usage && Object.entries(incoming).some(([field, n]) =>
@@ -108,6 +178,9 @@ export class Completion {
     }
     const { delta, finish_reason } = chunk.choices[0];
     this.finish = finish_reason ?? undefined;
+    if ('reasoning_content' in delta && typeof delta.reasoning_content === 'string') {
+      this.reasoning += delta.reasoning_content;
+    }
     if (delta.role != null && delta.role !== 'assistant') this.invalid = true;
     if (delta.content != null && typeof delta.content !== 'string') this.invalid = true;
     if (delta.content?.trim()) this.hasText = true;
@@ -118,22 +191,22 @@ export class Completion {
           || (call.function?.name && call.function.name !== 'count_words')) this.invalid = true;
       seen.add(call.index);
       if (call.id != null) {
-        if (typeof call.id !== 'string' || !call.id.trim() || Buffer.byteLength(call.id) > 192
-            || /[^\p{L}\p{M}\p{N}\p{P}\p{S} ]/u.test(call.id)) this.invalid = true;
+        if (!validId(call.id)) this.invalid = true;
         if (this.calls.has(call.index) && this.calls.get(call.index) !== call.id) this.invalid = true;
         this.calls.set(call.index, call.id);
       }
     }
   }
 
-  validate(calls: { callId: string; name: string; arguments: string }[], tools: boolean) {
+  validateChat(turn: Turn) {
+    const calls = turn.output.filter(i => i.type === 'function_call');
     if (this.invalid || this.finish !== (calls.length ? 'tool_calls' : 'stop')
-        || this.calls.size !== calls.length || new Set(this.calls.values()).size !== calls.length
-        || (calls.length ? !tools : !this.hasText)) throw Error('Invalid completion');
-    for (const [index, call] of calls.entries()) {
-      if (this.calls.get(index) !== call.callId || call.name !== 'count_words') throw Error('Invalid call');
-      const { text } = countArgs.parse(JSON.parse(call.arguments));
-      if (/[\0\p{Cs}]/u.test(text)) throw Error('Invalid tool input');
+        || this.calls.size !== calls.length || (!calls.length && !this.hasText)
+        || calls.some((call, index) => this.calls.get(index) !== call.callId)) {
+      throw Error('Invalid completion');
+    }
+    if (calls.length && this.reasoning) {
+      turn.providerData = { reasoningContent: this.reasoning };
     }
   }
 }

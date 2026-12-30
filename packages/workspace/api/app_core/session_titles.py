@@ -10,7 +10,7 @@ from django.utils import timezone
 
 from .model_access import run_model_allowed, title_model_allowed
 from .model_adapter.common import model_database_call
-from .models import AgentRun, Session, SessionTitleJob, WorkspaceModelDefaults
+from .models import AgentRun, ProviderCredential, Session, SessionTitleJob, WorkspaceModelDefaults
 from .workspace_access import agent_run_membership_is_current, locked_workspace_membership_for
 from .workspace_resources import models_for_workspace
 
@@ -165,10 +165,11 @@ def process_session_title(job_id):
         queue_ms = max(0, round((timezone.now() - job.createdAt).total_seconds() * 1000))
         model = current_title_model(job.session.workspace_id, job.modelConfig)
         remaining = _remaining(job)
-        if model is None or not _eligible(job, model) or not title_mode_supported(model, job.thinkingMode) or remaining <= 0:
+        worker = settings.WORKSPACE_EXECUTOR == "worker"
+        if (model is None or remaining <= 0 or not title_mode_supported(model, job.thinkingMode)
+                or (not worker and not _eligible(job, model))):
             finish("skipped", "deadline_expired" if remaining <= 0 else "generation_not_eligible")
             return
-        @model_database_call
         def authorize():
             # Client construction can wait on credentials. Check again after
             # entering the SDK context and immediately before sending the prompt.
@@ -176,9 +177,26 @@ def process_session_title(job_id):
             if current.status != "running" or _remaining(current) <= 0 or not _eligible(current, model):
                 raise TitleAccessLost
 
-        title = asyncio.run(generate_title(
-            model, job.firstRun.prompt, job.thinkingMode, remaining, job.session_id, authorize,
-        ))
+        if worker:
+            from .model_adapter.common import credential_for_model
+            from .model_background import title_request
+            credential = credential_for_model(model)
+
+            def same_credential():
+                return ProviderCredential.objects.filter(
+                    pk=credential.pk, provider_id=model.provider_id, version=credential.version,
+                ).exists()
+
+            def check_dispatch():
+                authorize()
+                if not same_credential():
+                    raise TitleAccessLost
+
+            title = title_request(job, model, TITLE_INSTRUCTIONS, remaining, check_dispatch)
+        else:
+            title = asyncio.run(generate_title(
+                model, job.firstRun.prompt, job.thinkingMode, remaining, job.session_id, model_database_call(authorize),
+            ))
         if not isinstance(title, str) or not title.strip() or len(title.strip()) > 200 or "\n" in title.strip():
             finish("failed", "title_invalid")
             return
@@ -190,7 +208,8 @@ def process_session_title(job_id):
             job.firstRun = AgentRun.objects.get(pk=job.firstRun_id)
             current = current_title_model(session.workspace_id, job.modelConfig)
             if (member is None or member.pk != job.firstRun.membership_ref or not _eligible(job, model)
-                    or current is None or current.pk != model.pk or _remaining(job) <= 0):
+                    or current is None or current.pk != model.pk or _remaining(job) <= 0
+                    or (worker and not same_credential())):
                 finish("skipped", "deadline_expired" if _remaining(job) <= 0 else "publication_not_eligible")
                 return
             Session.objects.filter(pk=session.pk, titleRevision=job.titleRevision).update(title=title.strip())

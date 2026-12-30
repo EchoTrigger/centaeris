@@ -13,8 +13,13 @@ from .test_hosted_operations import OperationFixture
 from .transcript_contract import valid_transcript_structure
 from .presentation_stream import PresentationScope, parse_cursor
 from .runtime_client import _valid_transcript_page_content, _valid_transcript_patch_content
-from .workspace_chat import append_text, begin_chat, finish_chat, record_tool
-from .workspace_run_lease import WorkspaceLeaseLost, claim_workspace_run
+from .workspace_chat import append_text, begin_chat_locked, begin_tool, finish_chat, record_tool
+from .workspace_run_lease import WorkspaceLeaseLost, claim_workspace_run, guard_workspace_run
+
+
+def begin_chat(lease):
+    with guard_workspace_run(lease) as run:
+        return begin_chat_locked(run)
 
 
 @override_settings(WORKSPACE_EXECUTOR="worker")
@@ -92,6 +97,7 @@ class WorkspaceRunPresentationTests(OperationFixture, TransactionTestCase):
                 {"role": "user", "content": "hello"}, {"role": "assistant", "content": "你好"},
                 {"role": "user", "content": "count"},
             ])
+            self.assertIsNone(begin_tool(other, "op", "count_words", {"text": "one two"}))
             record_tool(other, "op", "count_words", {"text": "one two"}, "2")
             with self.assertRaises(ValueError):
                 record_tool(other, "op", "count_words", {"text": "one two"}, "2")
@@ -140,8 +146,7 @@ class WorkspaceRunPresentationTests(OperationFixture, TransactionTestCase):
         self.assertEqual(begin_chat(live), [{"role": "user", "content": "hello"}])
         AgentRun.objects.filter(pk=live.run_id).update(lease_expires_at=timezone.now())
         replacement = claim_workspace_run(live.run_id)
-        with self.assertRaisesRegex(ValueError, "chat_already_started"):
-            begin_chat(replacement)
+        self.assertEqual(begin_chat(replacement), [{"role": "user", "content": "hello"}])
         with self.assertRaises(WorkspaceLeaseLost):
             append_text(live, "late")
         finish_chat(replacement, False)
