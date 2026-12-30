@@ -519,7 +519,6 @@ def _new_model_config(
     thinking_mode: str | None,
     thinking_modes: list[str],
     enabled: bool,
-    resolved_api_base: str | None = None,
     family_id: str | None = None,
     revision: int = 1,
 ) -> ModelConfig:
@@ -532,7 +531,7 @@ def _new_model_config(
         "modelName": model_name.strip(),
         "apiOverride": api_override,
         "resolvedApi": api_override or provider.api,
-        "resolvedApiBase": resolved_api_base or provider.apiBase,
+        "resolvedApiBase": provider.apiBase,
         "contextTokens": context_tokens,
         "maxOutputTokens": max_output_tokens,
         "thinkingMode": thinking_mode or "",

@@ -92,6 +92,15 @@ Generated titles preserve the first prompt's language, never
 replace manual names, and do not change navigation order. Archive titles stay on
 one line and fade at the end while their action buttons remain visible.
 
+Saved template connections offer a single action to fetch models from the
+provider. Place it at the right edge of the toolbar, opposite the model count.
+Custom connections also support manual model entry.
+
+In model discovery, each row shows the model name, context window and maximum
+output. Show known limits as read-only token counts. Use a dash for each missing
+limit until the user selects the model. Then show an input for that limit only.
+Keep labels visible on narrow screens and keep selections across searches.
+
 This document defines the intended roles and host boundaries. Shared color defaults
 come from `packages/ui/src/theme.css`. Web overrides surface roles in its own
 `styles/theme.css`: rail, reading canvas, static cards, and raised/input surfaces

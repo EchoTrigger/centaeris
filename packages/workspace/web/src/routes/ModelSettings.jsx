@@ -109,7 +109,6 @@ export default function ModelSettings({ workspace, onModelsChanged }) {
   const unsaved = selectedProviderForm && (selectedProviderForm.api !== selectedProvider.api
     || selectedProviderForm.apiBase.trim() !== selectedProvider.apiBase || Boolean(selectedProviderForm.secret.trim()));
   const fetchButton = useRef(null);
-  const catalogButton = useRef(null);
   const providerTitle = selectedProviderForm?.displayName || selectedProvider?.displayName;
   const providerKeyInputId = selectedProvider ? `model-provider-key-${selectedProvider.id}` : undefined;
   const canEditModel = writable(selectedModel) && !selectedProvider?.templateId;
@@ -168,16 +167,15 @@ export default function ModelSettings({ workspace, onModelsChanged }) {
     setError("");
   }
 
-  function openDiscovery(source) {
-    setSelection({ kind: "discovery", source, providerId: selectedProviderId });
+  function openDiscovery() {
+    setSelection({ kind: "discovery", providerId: selectedProviderId });
     setMessage("");
     setError("");
   }
 
   function closeDiscovery() {
-    const trigger = selection.source === "catalog" ? catalogButton : fetchButton;
     setSelection({ kind: "provider", providerId: selectedProviderId });
-    requestAnimationFrame(() => trigger.current?.focus({ preventScroll: true }));
+    requestAnimationFrame(() => fetchButton.current?.focus({ preventScroll: true }));
   }
 
   async function modelsImported({ added, existing }) {
@@ -457,7 +455,7 @@ export default function ModelSettings({ workspace, onModelsChanged }) {
   return <div className="workspaceModelsLayout">
     <section className="workspaceModelsEditor">
       {selection.kind === "discovery" && canDiscover ? <ModelDiscoveryList key={selectedProvider.id}
-        apiBase={apiBase} provider={selectedProvider} source={selection.source}
+        apiBase={apiBase} provider={selectedProvider}
         onClose={closeDiscovery} onSaved={modelsImported} /> : selection.kind === "ranking" ? <MaterialRankingEditor apiBase={apiBase} config={selection.config}
         onBack={() => setSelection({ kind: "empty", focusRanking: true })} /> : pickerOpen ? <section className="workspaceModelsPicker" aria-label={t("interface.addProvider")}>
         <header className="workspaceModelsHeading">
@@ -525,9 +523,7 @@ export default function ModelSettings({ workspace, onModelsChanged }) {
           <div className="managementToolbar"><h3>{t("appRoute.models")} <small>{providerModels.length}</small></h3>
             {writable(selectedProvider) && <div className="modelProviderActions">
               {canDiscover && <button type="button" ref={fetchButton} className="workspaceModelsAddProvider"
-                disabled={Boolean(busyAction) || unsaved} onClick={() => openDiscovery("upstream")}>{t("modelDiscovery.fetch")}</button>}
-              {canDiscover && selectedProvider.templateId && <button type="button" ref={catalogButton} className="workspaceModelsAddProvider"
-                disabled={Boolean(busyAction) || unsaved} onClick={() => openDiscovery("catalog")}>{t("modelDiscovery.builtIn")}</button>}
+                disabled={Boolean(busyAction) || unsaved} onClick={openDiscovery}>{t("modelDiscovery.fetch")}</button>}
               {!selectedProvider.templateId && <button type="button" className="workspaceModelsAddProvider"
                 disabled={Boolean(busyAction) || selectedProvider.isDraft} onClick={() => addModel(selectedProvider.id)}>
                 <Plus aria-hidden="true" />{t("models.addModel")}</button>}

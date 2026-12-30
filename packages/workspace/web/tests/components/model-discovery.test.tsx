@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { cleanup, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, expect, test, vi } from "vitest";
 import { ApiError, apiJson } from "../../src/api";
@@ -23,7 +23,6 @@ const disabled = { ...existing, id: "old", providerId: "direct", enabled: false,
 const button = (name: string | RegExp) => screen.getByRole<HTMLButtonElement>("button", { name });
 const choice = (name: RegExp) => screen.getByRole<HTMLInputElement>("checkbox", { name });
 const save = () => button(/Import selected/);
-const catalog = "Choose from built-in catalog";
 
 async function setup(language = "en", current = provider) {
   await i18n.changeLanguage(language);
@@ -84,7 +83,8 @@ test("search stays local, keeps selected models and imports once after explicit 
   expect(commit).not.toHaveBeenCalled();
   expect(list.queryByRole("checkbox", { name: /Atlas/ })).toBeNull();
   await user.click(choice(/Orbit/));
-  expect(list.getByRole<HTMLInputElement>("textbox", { name: "Context window (tokens)" }).readOnly).toBe(true);
+  expect(list.getByRole("cell", { name: "8,192" })).toBeTruthy();
+  expect(list.queryByRole("textbox", { name: "Context window (tokens)" })).toBeNull();
   const output = list.getByRole("textbox", { name: "Max output tokens" });
   expect(save().disabled).toBe(true);
   await user.type(output, "512{Enter}");
@@ -101,7 +101,7 @@ test("search stays local, keeps selected models and imports once after explicit 
   await user.keyboard("{Escape}");
   expect(button("Cancel").disabled).toBe(true);
   expect(writes).toEqual([
-    [path + "/discover", "POST", { source: "upstream" }],
+    [path + "/discover", "POST", {}],
     [path + "/import", "POST", { models: [
       { modelName: "atlas", snapshot: "atlas-snapshot" },
       { modelName: "orbit", snapshot: "orbit-snapshot", maxOutputTokens: 512 },
@@ -114,6 +114,29 @@ test("search stays local, keeps selected models and imports once after explicit 
   expect(button(/Older/)).toBeTruthy();
   expect(changed).toHaveBeenCalledTimes(1);
   await waitFor(() => expect(document.activeElement).toBe(button("Fetch models")));
+});
+
+test("the list shows reported limits and only asks for missing values on selected models", async () => {
+  const { user, open, discover } = await setup();
+  discover.mockResolvedValueOnce({ models: [model, { ...model, modelName: "nova", displayName: "Nova", contextTokens: null }] });
+  const list = await open();
+  await list.findByRole("columnheader", { name: "Context window (tokens)" });
+  expect(list.getByRole("columnheader", { name: "Max output tokens" })).toBeTruthy();
+  expect(list.getByRole("row", { name: /Atlas.*8,192.*1,024/ })).toBeTruthy();
+  expect(list.getByRole("row", { name: /Nova.*—.*1,024/ })).toBeTruthy();
+  expect(list.queryByRole("textbox")).toBeNull();
+  const nova = choice(/Nova/);
+  await user.click(nova);
+  await user.tab();
+  const context = list.getByRole("textbox", { name: "Context window (tokens)" });
+  expect(document.activeElement).toBe(context);
+  expect(list.queryByRole("textbox", { name: "Max output tokens" })).toBeNull();
+  expect(save().disabled).toBe(true);
+  await user.type(context, "4096");
+  expect(save().disabled).toBe(false);
+  await user.click(nova);
+  expect(list.queryByRole("textbox")).toBeNull();
+  expect(list.getByRole("row", { name: /Nova.*—.*1,024/ })).toBeTruthy();
 });
 
 test("a late response after Escape cannot replace a new result and Cancel never saves", async () => {
@@ -131,7 +154,7 @@ test("a late response after Escape cannot replace a new result and Cancel never 
   await user.click(choice(/Atlas/));
   await user.click(screen.getByRole("button", { name: "Cancel" }));
   expect(screen.queryByRole("searchbox")).toBeNull();
-  expect(writes).toEqual([[path + "/discover", "POST", { source: "upstream" }], [path + "/discover", "POST", { source: "upstream" }]]);
+  expect(writes).toEqual([[path + "/discover", "POST", {}], [path + "/discover", "POST", {}]]);
   expect(changed).not.toHaveBeenCalled();
 });
 
@@ -182,22 +205,24 @@ test("revoked permission clears preview and selection", async () => {
   expect(changed).not.toHaveBeenCalled();
 });
 
-test("template save only creates the connection, built-in models require a separate selection", async () => {
+test("a saved preset offers Fetch models as its only model action and restores focus on return", async () => {
   const { user, writes, commit } = await setup();
   await user.click(button("Add provider"));
   await user.click(button(/Preset/));
-  expect(screen.queryByRole("button", { name: catalog })).toBeNull();
+  expect(screen.queryByRole("button", { name: "Fetch models" })).toBeNull();
   await user.type(screen.getByLabelText("API Key"), "fixture");
   await user.click(button("Save"));
-  await screen.findByRole("button", { name: catalog });
+  const fetch = await screen.findByRole("button", { name: "Fetch models" });
+  const models = within(screen.getByRole("region", { name: "Models" }));
+  expect(models.getAllByRole("button")).toEqual([fetch]);
   expect(writes).toEqual([[base + "/model-provider-templates/preset/instantiate", "POST", { secret: "fixture" }]]);
-  await user.click(button(catalog));
+  await user.click(fetch);
   await user.click(await screen.findByRole("checkbox", { name: /Atlas/ }));
   await user.click(button("Clear selection"));
   expect(save().disabled).toBe(true);
   await user.click(button("Back to Preset"));
-  await waitFor(() => expect(document.activeElement).toBe(button(catalog)));
-  expect(writes[1]).toEqual([base + "/model-providers/connected/discover", "POST", { source: "catalog" }]);
+  await waitFor(() => expect(document.activeElement).toBe(button("Fetch models")));
+  expect(writes[1]).toEqual([base + "/model-providers/connected/discover", "POST", {}]);
   expect(commit).not.toHaveBeenCalled();
 });
 
@@ -217,7 +242,7 @@ test("template imports leave permissions separate and configuration read-only", 
   expect(button("Save").disabled).toBe(true);
   expect(button("Test").matches(":disabled")).toBe(false);
   expect(writes).toEqual([
-    [path + "/discover", "POST", { source: "upstream" }],
+    [path + "/discover", "POST", {}],
     [path + "/import", "POST", { models: [{ modelName: "atlas", snapshot: "atlas-snapshot" }] }],
   ]);
 });

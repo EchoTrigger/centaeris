@@ -401,7 +401,7 @@ def rotate_provider(
     "/workspaces/{workspace_id}/model-providers/{provider_id}/discover",
     auth=session_auth, response={200: discovery.DiscoveryResponse} | COMMON_ERROR_RESPONSES,
 )
-def discover_provider_models(request, workspace_id: str, provider_id: str, payload: discovery.DiscoveryRequest):
+def discover_provider_models(request, workspace_id: str, provider_id: str, payload: mm.EmptyRequest):
     return discovery.handle(request, workspace_id, provider_id, payload)
 
 

@@ -4798,8 +4798,9 @@ class ModelAdminAcceptanceTests(ModelAdminFixture, TestCase):
         self.assertEqual(model.json()["model"]["providerId"], provider_id)
 
     @patch("app_core.http.model_management.request_model_catalog")
-    def test_catalog_templates_create_only_explicitly_selected_frozen_models(
-        self, request_model_catalog
+    @patch("app_core.http.model_discovery.discover_models")
+    def test_template_import_freezes_only_reported_models(
+        self, discover_models, request_model_catalog
     ):
         request_model_catalog.return_value = {
             "schema": "centaeris.model_catalog.v1",
@@ -4881,8 +4882,11 @@ class ModelAdminAcceptanceTests(ModelAdminFixture, TestCase):
         provider_id = created.json()["provider"]["id"]
         self.assertFalse(ModelConfig.objects.filter(provider_id=provider_id).exists())
         path = f"{self.resource_base}/model-providers/{provider_id}"
-        preview = self.client.post(f"{path}/discover", {"source": "catalog"}, content_type="application/json")
+        discover_models.return_value = [{"modelName": "banana-chat"}]
+        preview = self.client.post(f"{path}/discover", {}, content_type="application/json")
         self.assertEqual(preview.status_code, 200, preview.content)
+        discover_models.assert_called_once()
+        self.assertEqual([model["modelName"] for model in preview.json()["models"]], ["banana-chat"])
         selections = [
             {"modelName": item["modelName"], "snapshot": item["snapshot"]}
             for item in preview.json()["models"]
@@ -4895,7 +4899,7 @@ class ModelAdminAcceptanceTests(ModelAdminFixture, TestCase):
                 .order_by("modelName")
                 .values_list("modelName", flat=True)
             ),
-            ["banana-chat", "banana-code"],
+            ["banana-chat"],
         )
         self.assertNotIn("test-provider-secret", json.dumps(created.json()))
         preset_update = self.client.patch(
@@ -4910,7 +4914,7 @@ class ModelAdminAcceptanceTests(ModelAdminFixture, TestCase):
         )
         preset_model = ModelConfig.objects.get(
             provider_id=provider_id,
-            modelName="banana-code",
+            modelName="banana-chat",
             isCurrent=True,
         )
         self.assertEqual(resolve_model_secret(preset_model), "test-provider-secret")
@@ -4934,17 +4938,10 @@ class ModelAdminAcceptanceTests(ModelAdminFixture, TestCase):
                     "openai-completions",
                     "https://api.example.test/v1",
                 ),
-                "banana-code": (
-                    "anthropic-messages",
-                    "https://code.example.test",
-                ),
             },
         )
-        self.assertEqual(preset_model.thinkingMode, "max")
-        self.assertEqual(
-            preset_model.thinkingModes,
-            ["high", "max"],
-        )
+        self.assertEqual(preset_model.thinkingMode, "high")
+        self.assertEqual(preset_model.thinkingModes, ["none", "high"])
 
     def test_model_display_name_is_optional_and_public_dto_falls_back_to_model_name(self):
         self.client.force_login(self.admin)

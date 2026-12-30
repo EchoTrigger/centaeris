@@ -6,32 +6,32 @@ import { SettingsBack } from "./SettingsBack";
 
 const PAGE_SIZE = 100;
 
-function ModelChoice({ model, limits, disabled, onChange }) {
+const LIMITS = [
+  ["contextTokens", "interface.contextWindowTokens"],
+  ["maxOutputTokens", "interface.maxOutputTokens"],
+];
+
+function ModelChoice({ model, limits, disabled, onChange, formatTokens }) {
   const { t } = useTranslation();
-  const incomplete = model.contextTokens === null || model.maxOutputTokens === null;
-  function limit(key, label) {
-    return <label className="workspaceModelsField"><span>{t(label)}</span>
-      <input inputMode="numeric" required disabled={disabled} readOnly={model[key] !== null}
-        value={model[key] ?? limits[key] ?? ""}
-        onChange={event => onChange({ ...limits, [key]: event.target.value })} />
-    </label>;
-  }
-  return <li>
-    <label className="discoveryChoice">
+  return <tr>
+    <th scope="row"><label className="discoveryChoice">
       <input type="checkbox" checked={Boolean(limits)} disabled={disabled || model.configured}
         onChange={event => onChange(event.target.checked ? {} : null)} />
       <span>{model.displayName}{model.displayName !== model.modelName && <small>{model.modelName}</small>}</span>
       {model.configured && <small>{t("modelSettings.configured")}</small>}
-    </label>
-    {limits && incomplete && <fieldset className="workspaceModelsFormGrid" aria-label={model.modelName}>
-      {limit("contextTokens", "interface.contextWindowTokens")}
-      {limit("maxOutputTokens", "interface.maxOutputTokens")}
-    </fieldset>}
-  </li>;
+    </label></th>
+    {LIMITS.map(([key, label]) => <td key={key} data-label={t(label)}>
+      {model[key] === null && limits
+        ? <input aria-label={t(label)} inputMode="numeric" required disabled={disabled} value={limits[key] ?? ""}
+          onChange={event => onChange({ ...limits, [key]: event.target.value })} />
+        : <span>{model[key] === null ? "—" : formatTokens(model[key])}</span>}
+    </td>)}
+  </tr>;
 }
 
-export function ModelDiscoveryList({ apiBase, provider, source, onClose, onSaved }) {
-  const { t } = useTranslation();
+export function ModelDiscoveryList({ apiBase, provider, onClose, onSaved }) {
+  const { t, i18n } = useTranslation();
+  const formatTokens = new Intl.NumberFormat(i18n.resolvedLanguage).format;
   const base = apiBase + "/model-providers/" + encodeURIComponent(provider.id);
   const pending = useRef(null);
   const retry = useRef(null);
@@ -56,7 +56,7 @@ export function ModelDiscoveryList({ apiBase, provider, source, onClose, onSaved
     setVisible(PAGE_SIZE);
     setSelectedOnly(false);
     try {
-      const result = await apiJson(base + "/discover", { ...jsonOptions("POST", { source }), signal });
+      const result = await apiJson(base + "/discover", { ...jsonOptions("POST", {}), signal });
       if (!signal.aborted) setCatalog(discoveredModels(result));
     } catch (reason) {
       if (signal.aborted) return;
@@ -65,7 +65,7 @@ export function ModelDiscoveryList({ apiBase, provider, source, onClose, onSaved
     } finally {
       if (pending.current === controller) pending.current = null;
     }
-  }, [base, source]);
+  }, [base]);
 
   useEffect(() => {
     void discover();
@@ -140,7 +140,7 @@ export function ModelDiscoveryList({ apiBase, provider, source, onClose, onSaved
     <header className="workspaceModelsHeading">
       <SettingsBack ref={back} label={t("interface.backToProvider", { name: provider.displayName })}
         disabled={saving} onClick={onClose} />
-      <h1>{t(source === "catalog" ? "modelDiscovery.builtIn" : "modelDiscovery.title", { name: provider.displayName })}</h1>
+      <h1>{t("modelDiscovery.title", { name: provider.displayName })}</h1>
     </header>
     {catalog?.length > 0 && <div className="discoverySearch">
       <div className="workspaceModelsField">
@@ -156,17 +156,24 @@ export function ModelDiscoveryList({ apiBase, provider, source, onClose, onSaved
       </>}
     </div>}
     <div className="workspaceModelsEditorScroll" key={JSON.stringify([query, selectedOnly])}>
-      {error && <p className="error" role="alert">{t(error)}</p>}
+      {error && <p role="alert">{t(error)}</p>}
       {!catalog && !error && <p role="status">{t("agentChat.loading")}</p>}
       {catalog?.length === 0 && <p role="status">{t("modelDiscovery.empty")}</p>}
       {catalog?.length > 0 && !matches.length && <p role="status">{t("models.noSearchMatches")}</p>}
-      {matches.length > 0 && <ul className="settingsPanel discoveryModels">
-        {matches.slice(0, visible).map(model => <ModelChoice key={model.modelName} model={model}
-          limits={selected.get(model.modelName)?.limits} disabled={saving || (selected.size === SELECTION_MAX && !selected.has(model.modelName))}
-          onChange={limits => select(model, limits)} />)}
-        {matches.length > visible && <li><button type="button" className="workspaceModelsAddProvider" disabled={saving}
-          onClick={() => setVisible(visible + PAGE_SIZE)}>{t("space.showMore")}</button></li>}
-      </ul>}
+      {matches.length > 0 && <div className="settingsPanel discoveryPanel">
+        <table className="discoveryModels">
+          <thead><tr>
+            <th scope="col">{t("models.model")}</th>
+            {LIMITS.map(([key, label]) => <th scope="col" key={key}>{t(label)}</th>)}
+          </tr></thead>
+          <tbody>{matches.slice(0, visible).map(model => <ModelChoice key={model.modelName} model={model}
+            formatTokens={formatTokens} limits={selected.get(model.modelName)?.limits}
+            disabled={saving || (selected.size === SELECTION_MAX && !selected.has(model.modelName))}
+            onChange={limits => select(model, limits)} />)}</tbody>
+        </table>
+        {matches.length > visible && <button type="button" className="workspaceModelsAddProvider" disabled={saving}
+          onClick={() => setVisible(visible + PAGE_SIZE)}>{t("space.showMore")}</button>}
+      </div>}
     </div>
     <footer className="workspaceModelsActions discoveryActions">
       {catalog && selected.size === SELECTION_MAX && <small role="status">{t("modelDiscovery.maximum", { count: SELECTION_MAX })}</small>}

@@ -1277,8 +1277,12 @@ workspace. Both requests require an administrator session and a CSRF token.
 
 | Request | Body | Result |
 |---|---|---|
-| `POST /discover` | `{"source":"upstream"}` by default, or `{"source":"catalog"}` for a template | A read-only preview of `models` with a `configured` flag and signed `snapshot` for each model. |
+| `POST /discover` | `{}` | A read-only preview of upstream `models` with a `configured` flag and signed `snapshot` for each model. |
 | `POST /import` | `models` with 1 to 500 selections | `added` and `existing` list model names. Existing models and their permissions stay unchanged. |
+
+Discovery lists only models returned by the upstream service. The local catalog
+can supply capabilities for an exact endpoint, protocol and model ID match.
+If discovery fails, the workspace keeps the existing models and permissions.
 
 Send each selected `modelName` and its `snapshot`. Supply `contextTokens`
 or `maxOutputTokens` only when the preview returns `null` for that limit.

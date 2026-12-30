@@ -139,8 +139,18 @@ class ModelDiscoveryTests(DiscoveryFixture, TestCase):
         self.assertFalse(selectable_models(self.space.pk, self.owner.pk).filter(pk=chat.pk).exists())
         self.url = original
         self.post("import", {"models": [choice]}, 409)
-        self.post("discover", {"source": "catalog"}, 400)
         self.upstream.assert_called_once()
+
+    def test_template_only_previews_models_reported_by_the_upstream(self):
+        self.provider.template_id = self.template["catalogId"]
+        self.provider.save()
+        for source in ("catalog", "upstream"):
+            self.post("discover", {"source": source}, 400)
+        self.upstream.assert_not_called()
+        self.upstream.return_value = []
+        self.assertEqual(self.preview(), [])
+        self.upstream.assert_called_once()
+        self.assertFalse(self.provider.models.exists())
 
     def test_endpoint_protocol_and_name_must_all_match(self):
         for changes in (
@@ -261,6 +271,10 @@ class ModelDiscoveryTests(DiscoveryFixture, TestCase):
             operation = spec["paths"][base + action]["post"]
             self.assertTrue({"200", "400", "401", "403", "404", "409", "502"} <= set(map(str, operation["responses"])))
         schemas = spec["components"]["schemas"]
+        discover = spec["paths"][base + "discover"]["post"]["requestBody"]
+        schema = schemas[discover["content"][JSON]["schema"]["$ref"].split("/")[-1]]
+        self.assertEqual(schema["properties"], {})
+        self.assertFalse(schema["additionalProperties"])
         self.assertEqual(set(schemas["ProviderSecretRequest"]["properties"]), {"secret"})
         self.assertEqual(set(schemas["ModelSelection"]["properties"]),
                          {"modelName", "snapshot", "contextTokens", "maxOutputTokens"})

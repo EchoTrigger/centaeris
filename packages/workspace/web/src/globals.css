@@ -1358,19 +1358,37 @@ button.activityOperationSummary:hover { color: var(--on-surface); }
 .managementToolbar small { margin-inline-start: 4px; color: var(--process-text); font-size: 12px; font-weight: 400; }
 .managementModelList { margin-top: 16px; }
 .modelProviderActions, .discoverySearch { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.modelProviderActions { margin-inline-start: auto; justify-content: flex-end; }
 .modelProviderActions button:disabled { opacity: .5; }
 .discoverySearch { padding: 2px; }
 .discoverySearch .workspaceModelsField { flex: 1 1 180px; margin: 0; }
 .discoverySearch small, .discoveryChoice small, .discoveryActions small { color: var(--process-text); font-size: 12px; }
-.discoveryModels { list-style: none; margin: 0; padding-block: 4px; }
-.discoveryModels li + li { border-top: 1px solid var(--outline-variant); }
+.workspaceModelsEditorScroll:has(> .discoveryPanel) { margin-top: 8px; padding-top: 0; scroll-padding-top: 44px; }
+.discoveryPanel { container-type: inline-size; padding-block: 4px; }
+.discoveryModels { width: 100%; table-layout: fixed; border-spacing: 0; font-size: 14px; }
+.discoveryModels th { padding: 0; font-weight: 400; text-align: start; }
+.discoveryModels thead th { position: sticky; top: 0; z-index: 1; background: var(--surface-variant); color: var(--process-text); font-size: 12px; height: 38px; }
+.discoveryModels thead th:first-child { padding-inline-start: 28px; }
+.discoveryModels thead th + th { width: 156px; padding-inline-end: 11px; text-align: end; }
+.discoveryModels tbody :is(th, td) { border-top: 1px solid var(--outline-variant); }
+.discoveryModels td { padding: 0 0 0 12px; text-align: end; font-variant-numeric: tabular-nums; }
+.discoveryModels td span { padding-inline-end: 11px; }
+.discoveryModels td input { width: 100%; min-width: 0; height: 36px; padding: 0 10px; border: 1px solid var(--outline); border-radius: 6px; background: var(--surface-color); color: inherit; text-align: end; font: inherit; }
 .discoveryChoice { display: flex; align-items: center; gap: 12px; min-height: 48px; padding-block: 8px; font-size: 14px; cursor: pointer; }
 .discoveryChoice input { flex: none; width: 16px; height: 16px; margin: 0; accent-color: var(--solid-surface); }
 .discoveryChoice span { flex: 1; overflow-wrap: anywhere; }
 .discoveryChoice small { display: block; }
 .discoveryChoice:has(:disabled) { cursor: default; color: var(--process-text); }
-.discoveryModels fieldset { min-inline-size: 0; padding: 0 0 16px 28px; margin: 0; border: 0; }
-.discoveryModels input[readonly] { color: var(--process-text); }
+@container (max-width: 560px) {
+  .discoveryModels, .discoveryModels tbody { display: block; }
+  .discoveryModels thead { display: none; }
+  .discoveryModels tr { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0 12px; padding-bottom: 10px; }
+  .discoveryModels tr + tr { border-top: 1px solid var(--outline-variant); }
+  .discoveryModels tbody :is(th, td) { border: 0; }
+  .discoveryModels th { grid-column: 1 / -1; }
+  .discoveryModels td { display: grid; grid-template-rows: auto 36px; align-items: center; padding: 0; }
+  .discoveryModels td::before { content: attr(data-label); font-size: 12px; color: var(--process-text); padding-inline-end: 11px; }
+}
 .workspaceModelsActions.discoveryActions { flex-wrap: wrap; padding-inline: 0; }
 .discoveryActions small { margin-inline-end: auto; overflow-wrap: anywhere; }
 .managementSearch { width: 100%; margin-bottom: 8px; }

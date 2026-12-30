@@ -383,7 +383,6 @@
   "modelDiscovery.saveConnection": "Save connection changes before fetching models.",
   "modelDiscovery.title": "Models from {{name}}",
   "modelDiscovery.empty": "The provider returned no models.",
-  "modelDiscovery.builtIn": "Choose from built-in catalog",
   "modelDiscovery.selected": "Show selected ({{count}})",
   "modelDiscovery.all": "Show all",
   "modelDiscovery.clear": "Clear selection",

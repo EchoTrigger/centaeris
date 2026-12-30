@@ -383,7 +383,6 @@
   "modelDiscovery.saveConnection": "请先保存连接更改，再获取模型。",
   "modelDiscovery.title": "来自「{{name}}」的模型",
   "modelDiscovery.empty": "供应商未返回任何模型。",
-  "modelDiscovery.builtIn": "从内置目录选择",
   "modelDiscovery.selected": "查看已选（{{count}}）",
   "modelDiscovery.all": "查看全部",
   "modelDiscovery.clear": "清空选择",
