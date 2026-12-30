@@ -237,7 +237,7 @@ def handle(request, workspace_id, provider_id, payload):
             if isinstance(payload, ImportModelsRequest):
                 return _import(provider, request.user, salt, payload)
 
-        @transaction.atomic
+        @transaction.atomic(savepoint=False)
         def authorize():
             _, current, latest = _connection(request, workspace_id, provider_id)
             if latest != salt:

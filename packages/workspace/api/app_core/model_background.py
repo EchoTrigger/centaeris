@@ -10,6 +10,7 @@ from threading import Timer
 from time import monotonic
 
 from django.conf import settings
+from django.db import connection
 
 from .credentials import CredentialDecryptionError, decrypt_credential_secret
 from .model_adapter.common import (
@@ -108,7 +109,10 @@ def discover_models(provider, *, authorize):
     def page():
         # The caller locks and revalidates the actor, route and credential on every page.
         credential = authorize()
-        release_model_connection()
+        # Return a pooled connection between pages. For an unpooled HTTP
+        # request, reuse Django's request-scoped connection outside any lock.
+        if connection.settings_dict["OPTIONS"].get("pool"):
+            release_model_connection()
         return dict(api=provider.api, baseUrl=provider.apiBase, apiKey=_key(credential), cursor=cursor)
 
     while True:
