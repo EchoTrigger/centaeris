@@ -194,6 +194,8 @@ class _Observation:
         for attempt in range(5):
             try:
                 cursor = await self.loader.live_signal_tail(run)
+                if cursor is None:
+                    return
                 async with self.condition:
                     self.live_revision += 1
                     self.condition.notify_all()

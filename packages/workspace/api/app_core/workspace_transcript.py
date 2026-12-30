@@ -1,47 +1,217 @@
-"""Project the empty Session log before the first committed transcript event."""
+"""Project the worker's ordered Session log for Web snapshots, patches and content."""
+import json
 
 from django.conf import settings
+from django.db.models import Exists, OuterRef, Q
 
 from .models import SessionEvent
-from .runtime_client import TranscriptRuntimeError
+from .runtime_client import TranscriptRuntimeError, WORKSPACE_TRANSCRIPT_STREAM_ID
+from .workspace_chat import partial_answer
 
 
-def _empty_projection(body, water):
-    if settings.WORKSPACE_EXECUTOR != "worker" or water != "0":
+# A page stays inside the Web contract even when every body needs escaping.
+_PAGE_SIZE = 16
+_INLINE_BYTES = 4096
+_DELTA = "assistant_text_delta"
+_TEXT = ("user_message", _DELTA, "assistant_message")
+
+
+def _invalid():
+    raise TranscriptRuntimeError({"error": "transcript_view_invalidated"})
+
+
+def worker_generation(session_id):
+    return "worker-" + session_id
+
+
+def _identity(body):
+    session_id = body["sessionId"]
+    if settings.WORKSPACE_EXECUTOR != "worker" or SessionEvent.objects.filter(
+        session_id=session_id,
+    ).exclude(agent_run__allocation_state="neverAllocated").exists():
         return None
-    # A zero cursor is also a valid request for an old view of a nonempty
-    # session. Never replace that session's real projection with a blank one.
-    if SessionEvent.objects.filter(session_id=body["sessionId"]).exists():
-        return None
-    generation = "empty-" + body["sessionId"]
+    generation = worker_generation(session_id)
     if body["projectionGeneration"] not in (None, generation):
-        raise TranscriptRuntimeError({"error": "transcript_view_invalidated"})
+        _invalid()
+    return {"sessionId": session_id, "projectionVersion": body["projectionVersion"],
+            "projectionGeneration": generation}
+
+
+def _visible(session_id, water):
+    events = SessionEvent.objects.filter(session_id=session_id, sequence__lte=int(water))
+    # Upsert just the last progress batch at this waterline. Once the sealed
+    # message is visible it replaces the draft, including on historic reads.
+    newer = events.filter(agent_run_id=OuterRef("agent_run_id"), sequence__gt=OuterRef("sequence"),
+                          payload__type__in=(_DELTA, "assistant_message"))
+    return events.filter(
+        Q(payload__type__in=("user_message", "tool_result", "assistant_message",
+                             "agent_run_failed", "agent_run_interrupted"))
+        | (Q(payload__type=_DELTA) & ~Exists(newer))
+    )
+
+
+def _draft_id(event):
+    return f"draft:{event.agent_run_id}"
+
+
+def _text(event):
+    if event.payload["type"] == _DELTA:
+        return partial_answer(SessionEvent.objects.filter(
+            agent_run_id=event.agent_run_id, sequence__lte=event.sequence,
+        ))
+    key = "text" if event.payload["type"] == "user_message" else "modelMarkdown"
+    return event.payload["payload"][key]
+
+
+def _content(event):
+    text = _text(event)
+    if len(json.dumps(text)) <= _INLINE_BYTES:
+        return {"inlineContent": text, "sourceRef": None}
+    return {"inlineContent": None, "sourceRef": {
+        "refId": f"session-event:{event.eventId}", "revision": str(event.sequence),
+        "byteLength": str(len(text.encode())),
+    }}
+
+
+def _block(event):
+    kind = event.payload["type"]
+    data = event.payload["payload"]
+    source = event.sequence
+    presentation = {
+        "agentRunId": event.agent_run_id, "sourceType": kind, "observedAtMs": event.createdAtMs,
+        "displayTarget": None, "durationMs": None, "operation": None,
+    }
+    if kind == "user_message":
+        key = data["messageId"]
+        body = {"kind": "userText", "content": _content(event)}
+    elif kind == _DELTA:
+        key = _draft_id(event)
+        source = SessionEvent.objects.filter(
+            agent_run_id=event.agent_run_id, payload__type=_DELTA,
+        ).order_by("sequence").values_list("sequence", flat=True).first()
+        body = {"kind": "assistantText", "status": "running", "content": _content(event)}
+    elif kind == "assistant_message":
+        key = data["messageId"]
+        status = "completed" if data["status"] == "done" else "failed"
+        body = {"kind": "assistantText", "status": status, "content": _content(event)}
+    elif kind == "tool_result":
+        key = "tool:" + data["callId"]
+        body = {
+            "kind": "tool", "status": "completed", "callId": data["callId"],
+            "toolName": data["toolName"], "summary": data["summary"], "summaryRef": None,
+            "outputRef": {"refId": "tool-output:" + data["callId"], "revision": "2",
+                          "byteLength": str(data["outputByteLength"])},
+        }
+    else:
+        key = "run-boundary:" + event.eventId
+        presentation["reasonType"] = data["reasonType"]
+        body = {"kind": "notice", "noticeType": "run_boundary", "status": "completed",
+                "content": {"inlineContent": "" if kind == "agent_run_interrupted" else data["message"],
+                            "sourceRef": None}}
     return {
-        "sessionId": body["sessionId"],
-        "projectionVersion": body["projectionVersion"],
-        "projectionGeneration": generation,
+        "blockId": key, "blockRevision": str(event.sequence), "presentation": presentation, "body": body,
+        "orderKey": {"sourceSequence": str(source), "ordinal": 0},
     }
 
 
 def read_transcript_page(body, read_history):
-    identity = _empty_projection(body, body["sourceHighWater"])
+    identity = _identity(body)
     if identity is None:
         return read_history(body)
-    if body["olderCursor"] is not None or "anchorSequence" in body:
-        raise TranscriptRuntimeError({"error": "transcript_view_invalidated"})
+    water = body["sourceHighWater"]
+    events = _visible(body["sessionId"], water)
+    cursor = body["olderCursor"]
+    if cursor is not None:
+        if (not cursor.isascii() or not cursor.isdecimal() or len(cursor) > 10
+                or not 0 < int(cursor) <= int(water) or not events.filter(sequence=int(cursor)).exists()):
+            _invalid()
+        events = events.filter(sequence__lt=int(cursor))
+    if "anchorSequence" in body:
+        events = events.filter(sequence__lte=int(body["anchorSequence"]))
+    visible = list(events.order_by("-sequence")[:_PAGE_SIZE + 1])
+    older = len(visible) > _PAGE_SIZE
+    blocks = [_block(event) for event in visible[:_PAGE_SIZE]]
+    blocks.sort(key=lambda block: int(block["orderKey"]["sourceSequence"]))
     return {
-        **identity, "schema": "transcript.page.v1", "sourceHighWater": "0",
-        "blocks": [], "hasOlder": False, "olderCursor": None, "resumeCursors": [],
+        **identity, "schema": "transcript.page.v1", "sourceHighWater": water, "blocks": blocks,
+        "hasOlder": older, "olderCursor": str(visible[_PAGE_SIZE - 1].sequence) if older else None,
+        "resumeCursors": [] if water == "0" else [{"streamId": WORKSPACE_TRANSCRIPT_STREAM_ID, "cursor": water}],
     }
 
 
 def read_transcript_patches(body, read_history):
-    identity = _empty_projection(body, body["throughSourceHighWater"])
+    identity = _identity(body)
     if identity is None:
         return read_history(body)
-    if body["afterSourceHighWater"] != "0" or body["projectionGeneration"] is None:
-        raise TranscriptRuntimeError({"error": "transcript_view_invalidated"})
+    if body["projectionGeneration"] is None:
+        _invalid()
+    through = body["throughSourceHighWater"]
+    after = body["afterSourceHighWater"]
+    events = _visible(body["sessionId"], through).filter(sequence__gt=int(after))
+    rows = list(events.order_by("sequence")[:_PAGE_SIZE + 1])
+    more = len(rows) > _PAGE_SIZE
+    visible = rows[:_PAGE_SIZE]
+    water = str(visible[-1].sequence) if more else through
+    patches = []
+    if after != through:
+        patches.append({
+            **identity, "schema": "transcript.patch.v1", "sourceHighWater": water,
+            "streamId": WORKSPACE_TRANSCRIPT_STREAM_ID, "appliedCursor": water,
+            "upserts": [_block(event) for event in visible],
+            "removals": [{"blockId": _draft_id(event), "blockRevision": str(event.sequence)}
+                         for event in visible if event.payload["type"] == "assistant_message"],
+        })
     return {
-        **identity, "schema": "transcript.patch.page.v1", "throughSourceHighWater": "0",
-        "patches": [], "nextSourceHighWater": "0", "hasMore": False,
+        **identity, "schema": "transcript.patch.page.v1", "throughSourceHighWater": through,
+        "patches": patches, "nextSourceHighWater": water, "hasMore": more,
     }
+
+
+def _reference_bytes(session_id, reference):
+    event = SessionEvent.objects.filter(
+        session_id=session_id, eventId=reference["refId"].removeprefix("session-event:"),
+        agent_run__allocation_state="neverAllocated", payload__type__in=_TEXT,
+    ).first()
+    if event is None or str(event.sequence) != reference["revision"]:
+        _invalid()
+    data = _text(event).encode()
+    if str(len(data)) != reference["byteLength"]:
+        _invalid()
+    return data
+
+
+def _range(binding, data, offset, limit):
+    chunk = data[offset:offset + limit]
+    if offset < len(data) and data[offset] & 0xc0 == 0x80:
+        _invalid()
+    text = chunk.decode(errors="ignore")  # The slice may end inside a UTF-8 code point.
+    end = offset + len(text.encode())
+    return {
+        **binding, "schema": "transcript.content.range.v1", "startOffset": str(offset),
+        "endOffset": str(end), "content": text, "hasMore": end < len(data),
+    }
+
+
+def read_transcript_content(body, read_history):
+    identity = _identity(body)
+    if identity is None:
+        return read_history(body)
+    reference = {field: body[field] for field in ("refId", "revision", "byteLength")}
+    data = _reference_bytes(body["sessionId"], reference)
+    return _range(identity | reference, data, int(body["offset"]), body["maxBytes"])
+
+
+async def stream_worker_content(session_id, version, generation, references, cap):
+    from .http.stream_response import stream_database_call
+    from .transcript_content_relay import MAX_CONTENT_RANGE_BYTES
+
+    binding = {"sessionId": session_id, "projectionVersion": version, "projectionGeneration": generation}
+    for reference in references:
+        data = await stream_database_call(_reference_bytes)(session_id, reference)
+        offset = 0
+        while offset < min(len(data), cap):
+            item = _range(binding | reference, data, offset, min(MAX_CONTENT_RANGE_BYTES, cap - offset))
+            if item["endOffset"] == str(offset):
+                break
+            yield item
+            offset = int(item["endOffset"])

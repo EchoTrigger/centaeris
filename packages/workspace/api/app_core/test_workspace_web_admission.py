@@ -3,7 +3,7 @@ from unittest.mock import patch
 
 from django.test import TestCase, override_settings
 
-from .models import AgentRun, HostedOperationReceipt
+from .models import AgentRun, AgentRunEnvironmentRelease, HostedOperationReceipt, SessionEvent
 from .test_hosted_operations import OperationFixture
 from .workspace_run_lease import claim_workspace_run
 
@@ -86,6 +86,35 @@ class WorkspaceWebAdmissionTests(OperationFixture, TestCase):
         self.assertEqual(transition.status_code, 409, transition.content)
         self.assertEqual(AgentRun.objects.get(pk=run_id).status, "queued")
         self.assertEqual(claim_workspace_run().run_id, run_id)
+
+    def test_worker_refuses_to_mix_old_history_or_apply_an_unsupported_rewrite(self):
+        with override_settings(WORKSPACE_EXECUTOR="runtime"):
+            self.profile.side_effect = None
+            self.schedule.side_effect = None
+            accepted = self.post().json()
+        run = AgentRun.objects.get(pk=accepted["agentRunId"])
+        AgentRun.objects.filter(pk=run.pk).update(status="completed")
+        AgentRunEnvironmentRelease.objects.create(
+            agent_run=run, environment=run.environment, controller_epoch=1,
+            controller_lease_digest="sha256:" + "0" * 64, authorization_digest=run.authorization.digest,
+        )
+        SessionEvent.objects.create(
+            eventId="original", workspace=self.workspace, session=run.session, agent_run=run,
+            sequence=1, agent_run_sequence=1, projects_to_agent_run_stream=True, createdAtMs=1,
+            payload={"type": "user_message", "payload": {"text": "old"}},
+        )
+        self.assertEqual(self.post().json(), accepted)
+        old = self.post(f"{self.create_url}/{run.session_id}/messages", operationId="mixed")
+        self.assertEqual(old.status_code, 409)
+        self.assertEqual(old.json(), {"error": "chat_history_unsupported"})
+        fresh = self.create().json()["sessionId"]
+        rewrite = self.post(f"{self.create_url}/{fresh}/messages", operationId="rewrite", tailAction={
+            "type": "rewriteLastUser", "targetMessageId": "target", "expectedTailMessageId": "tail",
+        })
+        self.assertEqual(rewrite.status_code, 409)
+        self.assertEqual(rewrite.json(), {"error": "chat_input_unsupported"})
+        self.assertIsNone(claim_workspace_run())
+        self.assertEqual(AgentRun.objects.count(), 1)
 
     def test_legacy_pending_files_block_next_turn(self):
         with override_settings(WORKSPACE_EXECUTOR="runtime"):

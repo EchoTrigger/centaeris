@@ -436,16 +436,37 @@ reverse proxy. Do not expose internal service tokens or database ports through i
 
 ## Web execution ownership
 
-Standalone API processes use `WORKSPACE_EXECUTOR=runtime` by default. The bundled
-Compose deployment keeps that default. Set `WORKSPACE_EXECUTOR=worker` only in an
-isolated deployment testing Web admission. Apply migrations before starting the
-API and use the same setting for every API and worker process in that deployment.
+The bundled Compose deployment and standalone API default to `WORKSPACE_EXECUTOR=runtime`.
+For an isolated Chat Completions deployment, apply migrations and set
+`WORKSPACE_EXECUTOR=worker` on every API and worker process. Drain pending runs
+before switching executors. Keep automatic titles disabled for this test.
 
-In worker mode, submitting a message creates a signed admission and returns the
-existing operation receipt. A worker can claim the run and renew its lease.
-Cancellation revokes the lease. This mode does not yet generate replies or run a
-background consumer. Existing transcript content still requires its projection
-service. Drain pending work before switching executors.
+From the repository root, install the pinned dependencies with `pnpm install
+--frozen-lockfile`, then run `pnpm --filter @centaeris/agent-worker run build`.
+Start the API and run the following command in the API environment with Node
+on the path.
+
+```sh
+python packages/workspace/api/manage.py run_chat_worker
+```
+
+The command starts one persistent Node process. The upstream gateway or
+provider controls model concurrency. The worker waits for the local pipe to
+drain before claiming more work. It can start other runs while the provider
+is responding. Workspace token quotas still apply to every request.
+
+Use `--no-tools` for text-only testing. Otherwise the only available
+tool is `count_words`, which counts whitespace-separated words in memory.
+Start a new Session with an enabled Workspace Chat Completions model and a
+configured HTTPS provider. Use plain text. Legacy history still needs its
+projection service. The worker cannot execute attachments or edit earlier turns.
+
+Each provider request, including a continuation after a tool, reserves the
+configured context limit as a conservative upper bound. A reported total
+replaces that hold. Unknown consumption retains the hold until its quota
+window expires. Cancellation ends publication rights immediately. Late usage
+can still settle the original request. A worker that takes over a started turn
+fails it without replaying the request.
 
 ## Storage and concurrency
 

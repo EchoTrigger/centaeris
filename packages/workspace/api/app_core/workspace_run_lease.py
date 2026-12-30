@@ -185,10 +185,11 @@ def cancel_workspace_run(run: AgentRun) -> AgentRun:
 
 
 def _cancel_locked(current):
-    if current.status == "cancelled" and current.preAdmissionCancelledAt is not None:
+    if current.status in ("cancelled", "completed", "failed"):
         return current
-    if current.status not in ("queued", "running") or current.events.filter(session_level=False).exists():
-        raise WorkspaceLeaseLost("workspace_run_not_pending")
+    if current.events.filter(session_level=False).exists():
+        from .workspace_chat import interrupt_chat_locked
+        return interrupt_chat_locked(current)
     AgentRun.objects.filter(pk=current.pk).update(
         lease_token=None, lease_expires_at=None,
         preAdmissionCancelledAt=Now(), transitionReason="workspace_run_cancelled",

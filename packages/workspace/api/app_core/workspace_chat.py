@@ -1,0 +1,138 @@
+"""Commit Web chat facts under the Session and Run locks held by the lease guard."""
+import hashlib
+
+from django.db import transaction
+from django.db.models import Max
+from django.utils import timezone
+
+from .models import AgentRun, SessionEvent
+from .session_event import project_committed_agent_run
+from .workspace_run_lease import WorkspaceRunLease, guard_workspace_run
+
+
+def _append(run, *facts):
+    # Both counters are gap-free while Session is locked. Progress batches are
+    # private to the Web projection. The original stream gets one sealed answer.
+    sequence = SessionEvent.objects.filter(session_id=run.session_id).aggregate(last=Max("sequence"))["last"] or 0
+    position = run.events.aggregate(last=Max("agent_run_sequence"))["last"] or 0
+    now = int(timezone.now().timestamp() * 1000)
+    events = []
+    for kind, data in facts:
+        sequence += 1
+        position += 1
+        event_id = f"event:{run.pk}:{position}"
+        event = {
+            "schemaVersion": "session.event.v1", "eventVersion": 1, "eventId": event_id,
+            "sessionId": run.session_id, "agentRunId": run.pk, "turnId": run.turn_id,
+            "sequence": sequence, "createdAtMs": now, "type": kind, "payload": data,
+        }
+        events.append(SessionEvent(
+            eventId=event_id, session_id=run.session_id, workspace_id=run.workspace_id,
+            agent_run=run, sequence=sequence, agent_run_sequence=position, createdAtMs=now,
+            projects_to_agent_run_stream=kind != "assistant_text_delta", payload=event,
+        ))
+    SessionEvent.objects.bulk_create(events)
+
+
+def _start(run):
+    _append(run,
+        ("agent_run_started", {"userObjective": run.prompt}),
+        ("user_message", {"messageId": f"message:{run.turn_id}:user", "text": run.prompt, "attachments": []}),
+    )
+    AgentRun.objects.filter(pk=run.pk).update(startedAt=timezone.now())
+
+
+def begin_chat(lease: WorkspaceRunLease) -> list[dict]:
+    with guard_workspace_run(lease) as run:
+        if run.events.exists():
+            raise ValueError("chat_already_started")
+        if run.tailPolicy != "append" or run.authorization.payload["messageAssetRefs"]:
+            raise ValueError("chat_input_unsupported")
+        history = SessionEvent.objects.filter(session_id=run.session_id)
+        if history.exclude(agent_run__allocation_state="neverAllocated").exists():
+            raise ValueError("chat_history_unsupported")
+        messages = []
+        for event in history.filter(
+            agent_run__status="completed", payload__type__in=("user_message", "assistant_message"),
+        ).order_by("sequence").values_list("payload", flat=True):
+            payload = event["payload"]
+            if event["type"] == "user_message":
+                messages.append({"role": "user", "content": payload["text"]})
+            else:
+                messages.append({"role": "assistant", "content": payload["modelMarkdown"]})
+        _start(run)
+        return [*messages, {"role": "user", "content": run.prompt}]
+
+
+def append_text(lease: WorkspaceRunLease, text: str):
+    with guard_workspace_run(lease) as run:
+        _append(run, ("assistant_text_delta", {"text": text}))
+
+
+def record_tool(lease: WorkspaceRunLease, call_id: str, name: str, arguments: dict, result: str):
+    with guard_workspace_run(lease) as run:
+        if (name != "count_words" or not call_id.strip() or not call_id.isprintable() or len(call_id.encode()) > 192
+                or set(arguments) != {"text"} or not isinstance(arguments["text"], str)):
+            raise ValueError("chat_tool_invalid")
+        # Operation detail lookup is Session-scoped. Bind the provider's call ID to this Run.
+        identity = {"toolName": name, "callId": f"{run.pk}:{call_id}"}
+        if run.events.filter(payload__type="tool_call", payload__payload__callId=identity["callId"]).exists():
+            raise ValueError("chat_tool_duplicate")
+        _append(run,
+            ("tool_call", {
+                **identity, "normalizedInput": arguments, "displayTarget": name, "providerId": "workspace",
+                "toolContractDigest": "sha256:" + hashlib.sha256(b"count_words(text:string)").hexdigest(),
+            }),
+            ("tool_result", {
+                **identity, "resultState": "successWithOutput", "modelContent": result,
+                "fullOutputPath": None, "outputStartByte": None, "outputByteLength": len(result.encode()),
+                "outputComplete": True, "summary": result, "operations": [], "modelInputImages": [], "latencyMs": 0,
+            }),
+        )
+
+
+def partial_answer(events):
+    return "".join(item["payload"]["text"] for item in events.filter(
+        payload__type="assistant_text_delta",
+    ).order_by("sequence").values_list("payload", flat=True))
+
+
+def _seal(run, terminal):
+    text = partial_answer(run.events)
+    facts = []
+    if terminal[0] == "agent_run_completed" and not text.strip():
+        raise ValueError("chat_answer_missing")
+    if text:
+        facts.append(("assistant_message", {
+            "messageId": f"message:{run.turn_id}:assistant", "modelMarkdown": text, "artifactRefs": [],
+            "status": "done" if terminal[0] == "agent_run_completed" else "error",
+        }))
+    _append(run, *facts, terminal)
+
+
+def _project_terminal(run, status):
+    AgentRun.objects.filter(pk=run.pk).update(
+        lease_token=None, lease_expires_at=None, transitionReason=f"workspace_run_{status}",
+    )
+    return project_committed_agent_run(run, expected_status=status)
+
+
+def interrupt_chat_locked(run):
+    _seal(run, ("agent_run_interrupted", {"reasonType": "cancelled", "message": "cancelled", "retryable": False}))
+    return _project_terminal(run, "cancelled")
+
+
+@transaction.atomic
+def finish_chat(lease: WorkspaceRunLease, success: bool):
+    with guard_workspace_run(lease) as run:
+        if not run.events.exists():
+            if success:
+                raise ValueError("chat_not_started")
+            _start(run)
+        if success:
+            _seal(run, ("agent_run_completed", {"doneReason": "finalized"}))
+        else:
+            _seal(run, ("agent_run_failed", {"reasonType": "model_error", "message": "model_request_failed"}))
+    # The guard rechecks the lease at database time after the append. Retire
+    # that lease before projecting terminal status, still under the same locks.
+    return _project_terminal(run, "completed" if success else "failed")

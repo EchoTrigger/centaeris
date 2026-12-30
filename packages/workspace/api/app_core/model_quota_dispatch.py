@@ -142,6 +142,15 @@ def reserve_model_attempt(
     attempt: ModelAttempt, *, request_fingerprint: str, estimated_tokens: int,
 ) -> ModelAttempt:
     """Return the committed identity, including the database admission time."""
+    with model_reservation(
+        attempt, request_fingerprint=request_fingerprint, estimated_tokens=estimated_tokens,
+    ) as admitted:
+        return admitted
+
+
+@contextmanager
+def model_reservation(attempt: ModelAttempt, *, request_fingerprint: str, estimated_tokens: int):
+    """Perform final local checks after quota locks. Only send once the context exits."""
     if (not isinstance(request_fingerprint, str) or not re.fullmatch(r"[0-9a-f]{64}", request_fingerprint)
             or type(estimated_tokens) is not int or not 0 < estimated_tokens < 2**63
             or type(attempt.user_id) is not int or not 0 < attempt.user_id < 2**63
@@ -172,7 +181,8 @@ def reserve_model_attempt(
                 raise ValueError("model_quota_exhausted")
             if not inserted:
                 raise ValueError("model_dispatch_conflict")
-            return replace(attempt, admitted_at=at)
+            yield replace(attempt, admitted_at=at)
+            return
     raise ValueError("model_quota_unavailable")
 
 

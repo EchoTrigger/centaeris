@@ -1,0 +1,147 @@
+"""Supervise one persistent Agents SDK process. Only business operations cross the pipe."""
+import asyncio
+import json
+import logging
+import os
+from pathlib import Path
+import shutil
+from time import monotonic
+
+from django.conf import settings
+from django.core.management.base import BaseCommand, CommandError
+from django.db import connections
+
+from app_core.chat_dispatch import ChatDispatch
+from app_core.workspace_run_lease import WorkspaceLeaseLost, claim_workspace_run, renew_workspace_run
+
+
+LOGGER = logging.getLogger(__name__)
+WORKER = Path(__file__).resolve().parents[4] / "agent-worker" / "dist" / "index.js"
+
+
+def _db(operation, *args):
+    try:
+        return operation(*args)
+    finally:
+        # Don't hold a pool slot across network waits. Outside a pool each executor
+        # thread reuses its own socket, including while polling an idle queue.
+        for connection in connections.all(initialized_only=True):
+            if connection.settings_dict["OPTIONS"].get("pool") or connection.errors_occurred:
+                connection.close()
+
+
+async def database(operation, *args):
+    return await asyncio.to_thread(_db, operation, *args)
+
+
+class Supervisor:
+    def __init__(self, process, tools):
+        self.process = process
+        self.tools = tools
+        self.inboxes = {}
+
+    async def send(self, job, **message):
+        data = json.dumps({"id": job, **message}, ensure_ascii=False, allow_nan=False)
+        self.process.stdin.write(data.encode() + b"\n")
+        await self.process.stdin.drain()
+
+    async def read(self):
+        while line := await self.process.stdout.readline():
+            message = json.loads(line)
+            inbox = self.inboxes.get(message.pop("id"))
+            if inbox is not None:
+                inbox.put_nowait(message)
+        raise CommandError("Chat worker disconnected")
+
+    async def execute(self, lease, inbox, started):
+        job = str(lease.token)
+        dispatch = ChatDispatch(lease)
+        success = False
+        aborted = False
+        try:
+            await self.send(job, **await database(dispatch.start, self.tools))
+            started.set()
+            heartbeat = monotonic() + 2
+            while True:
+                if not aborted and monotonic() >= heartbeat:
+                    try:
+                        await database(renew_workspace_run, lease)
+                    except WorkspaceLeaseLost:
+                        aborted = True
+                        await self.send(job, op="abort")
+                    heartbeat = monotonic() + 2
+                try:
+                    message = await asyncio.wait_for(inbox.get(), timeout=2)
+                except TimeoutError:
+                    continue
+                if message.get("op") == "done":
+                    success = not aborted and message == {"op": "done", "ok": True}
+                    break
+                try:
+                    if aborted and message.get("op") != "settle":
+                        raise WorkspaceLeaseLost()
+                    reply = await database(dispatch.receive, message)
+                except Exception as exc:
+                    # Never forward DB errors, prompt fragments or provider secrets.
+                    LOGGER.warning("Chat operation denied (%s)", type(exc).__name__)
+                    aborted = True
+                    await self.send(job, op="reply", ok=False)
+                else:
+                    await self.send(job, op="reply", ok=True, **reply)
+        except Exception as exc:
+            LOGGER.warning("Chat worker interrupted (%s)", type(exc).__name__)
+        finally:
+            started.set()
+            self.inboxes.pop(job)
+            try:
+                await database(dispatch.finish, success)
+            except WorkspaceLeaseLost:
+                pass
+
+    async def serve(self):
+        async with asyncio.TaskGroup() as tasks:
+            tasks.create_task(self.read())
+            while True:
+                lease = await database(claim_workspace_run)
+                if not lease:
+                    await asyncio.sleep(0.05)
+                    continue
+                inbox = asyncio.Queue(maxsize=2)
+                self.inboxes[str(lease.token)] = inbox
+                # Finish local preparation and drain the pipe before claiming
+                # again. Provider responses can remain in flight independently.
+                started = asyncio.Event()
+                tasks.create_task(self.execute(lease, inbox, started))
+                await started.wait()
+
+
+async def run(node, tools):
+    env = {k: v for k, v in os.environ.items() if k.upper() in {
+        "PATH", "SYSTEMROOT", "NODE_EXTRA_CA_CERTS", "SSL_CERT_FILE",
+    }}
+    env.update(OPENAI_AGENTS_DONT_LOG_MODEL_DATA="1", OPENAI_AGENTS_DONT_LOG_TOOL_DATA="1")
+    process = await asyncio.create_subprocess_exec(
+        node, str(WORKER), stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.DEVNULL, env=env, limit=4 * 1024 * 1024,
+    )
+    try:
+        await Supervisor(process, tools).serve()
+    finally:
+        if process.returncode is None:
+            process.kill()
+        await process.wait()
+
+
+class Command(BaseCommand):
+    help = "Process Web chat runs with the local TypeScript worker."
+
+    def add_arguments(self, parser):
+        parser.add_argument("--no-tools", action="store_true")
+
+    def handle(self, *, no_tools, **options):
+        if settings.WORKSPACE_EXECUTOR != "worker":
+            raise CommandError("Set WORKSPACE_EXECUTOR=worker before starting the chat worker")
+        node = shutil.which("node")
+        if not node or not WORKER.is_file():
+            raise CommandError("Install Node and build @centaeris/agent-worker")
+        asyncio.run(run(node, not no_tools))

@@ -80,6 +80,7 @@ def main(skip_frontend_tests=False, stage="All", api_part=None):
         ("First-party MCP Rust/Python client", [*api, "scripts/workspace/platform-mcp-client-gate.py"]),
         ("Node install", [pnpm, "install", "--frozen-lockfile"]),
         ("Performance artifact validation", ["node", "--test", "scripts/workspace/performance-eval-artifact.test.mjs"]),
+        ("Chat worker unit tests", [pnpm, "--filter", "@centaeris/agent-worker", "run", "test"]),
         ("Shared frontend types", [pnpm, "--filter", "@centaeris/ui", "run", "typecheck"]),
         ("Web production validation", [pnpm, "--filter", "web", "run", "build"]),
     ]
@@ -96,7 +97,7 @@ def main(skip_frontend_tests=False, stage="All", api_part=None):
                            (f"Rust tests {name}", ["cargo", "test", "--locked", "-p", name])])
     rust_labels = {"Core source resolution", "Monorepo Core source", "Rust toolchain consistency",
                    "Transcript exporter cache isolation", "Transcript generated contract"}
-    web_labels = {"Node install", "Shared frontend types", "Web production validation", "Web fixture toolchain", "Web fixture source", "Web unit tests", "Web component interactions"}
+    web_labels = {"Node install", "Chat worker unit tests", "Shared frontend types", "Web production validation", "Web fixture toolchain", "Web fixture source", "Web unit tests", "Web component interactions"}
     backend_labels = {
         "Contracts": {"Portable CI behavior", "Product version parity", "Outbox gate isolation and discovery guards",
                       "Authorization gate guards", "AgentRun authorization parity", "Deployment identity contracts",

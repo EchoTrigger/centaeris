@@ -1,0 +1,60 @@
+"""Exercise local pipe pressure independently of upstream response timing."""
+import asyncio
+import json
+from types import SimpleNamespace
+from unittest import IsolatedAsyncioTestCase
+from unittest.mock import Mock, patch
+
+from .management.commands import run_chat_worker as worker
+
+
+class ChatWorkerTests(IsolatedAsyncioTestCase):
+    async def test_drain_pauses_claims_but_pending_responses_do_not(self):
+        leases = [SimpleNamespace(token=str(i)) for i in range(33)]
+        claimed = iter(leases)
+        pipe_blocked = asyncio.Event()
+        writable = asyncio.Event()
+        all_sent = asyncio.Event()
+        finished = asyncio.Event()
+        requests = []
+        results = {}
+
+        async def drain():
+            pipe_blocked.set()
+            await writable.wait()
+            if len(requests) == len(leases):
+                all_sent.set()
+
+        def dispatch(lease):
+            def finish(success):
+                results[lease.token] = success
+                if len(results) == len(leases):
+                    finished.set()
+
+            return SimpleNamespace(start=lambda tools: {"op": "run"}, finish=finish)
+
+        async def database(operation, *args):
+            return operation(*args)
+
+        source = asyncio.StreamReader()
+        sink = SimpleNamespace(write=lambda data: requests.append(json.loads(data)["id"]), drain=drain)
+        supervisor = worker.Supervisor(SimpleNamespace(stdin=sink, stdout=source), tools=False)
+        claim = Mock(side_effect=lambda: next(claimed, None))
+        with patch.multiple(worker, claim_workspace_run=claim, ChatDispatch=dispatch, database=database):
+            task = asyncio.create_task(supervisor.serve())
+            try:
+                async with asyncio.timeout(5):
+                    await pipe_blocked.wait()
+                    self.assertEqual(claim.call_count, 1)
+                    writable.set()
+                    await all_sent.wait()
+                    self.assertEqual(requests, [lease.token for lease in leases])
+                    self.assertFalse(results)
+                    for job in reversed(requests):
+                        source.feed_data(json.dumps({"id": job, "op": "done", "ok": True}).encode() + b"\n")
+                    await finished.wait()
+                    self.assertEqual(results, dict.fromkeys(requests, True))
+            finally:
+                task.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await task

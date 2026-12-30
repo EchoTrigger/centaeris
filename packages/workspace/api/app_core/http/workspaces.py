@@ -48,7 +48,7 @@ from app_core.plugin_catalog import (
 )
 from app_core.agent_run_authorization_factory import create_agent_run_authorization
 from app_core.workspace_run_lease import cancel_workspace_run
-from app_core.workspace_transcript import read_transcript_page, read_transcript_patches
+from app_core.workspace_transcript import read_transcript_content, read_transcript_page, read_transcript_patches
 from app_core.session_model_settings import session_selection, SessionModelSettingsError
 from app_core.session_outputs import published_artifact_fields, published_artifacts, session_output_page
 from app_core.shared_source_scope import can_select_shared_sources
@@ -1055,7 +1055,7 @@ def session_transcript_content(request, session_id: str):
         )
     if ref_id.startswith("session-event:"):
         try:
-            return _transcript_json_response(request_transcript_content({
+            return _transcript_json_response(read_transcript_content({
                 "schema": "transcript.content.range.read.v1",
                 "sessionId": session.id,
                 "projectionVersion": TRANSCRIPT_PROJECTION_VERSION,
@@ -1065,7 +1065,7 @@ def session_transcript_content(request, session_id: str):
                 "byteLength": byte_length_raw,
                 "offset": offset_raw,
                 "maxBytes": 64 * 1024,
-            }))
+            }, request_transcript_content))
         except TranscriptRuntimeError as error:
             return _transcript_json_response(error.payload, status=409)
         except RuntimeError:
@@ -1647,6 +1647,11 @@ def create_session_message(
                     return Status(409, {"error": "session_workspace_preservation_blocked"})
                 if pending_preservation.exists():
                     return Status(409, {"error": "session_workspace_preservation_pending"})
+                if settings.WORKSPACE_EXECUTOR == "worker":
+                    if payload.tail_action is not None:
+                        return Status(409, {"error": "chat_input_unsupported"})
+                    if session.events.exclude(agent_run__allocation_state="neverAllocated").exists():
+                        return Status(409, {"error": "chat_history_unsupported"})
                 linked_attachment_refs = set(
                     session.assetLinks.filter(id__in=attachment_refs).values_list(
                         "id",
