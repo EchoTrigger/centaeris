@@ -4,13 +4,17 @@ from dataclasses import asdict, dataclass, field
 from hashlib import sha256
 import json
 
+from .chat_materials import ChatMaterials
 from .credentials import decrypt_credential_secret
 from .deferred_input import input_storage_batch
+from .material_receipts import CITABLE_TOOLS
+from .material_tool_catalog import VALIDATORS
 from .model_adapter.common import credential_for_model, provider_client_options, resolve_model_route
 from .model_adapter.images import MODEL_INPUT_IMAGE_MAX_BYTES, validate_image_bytes
 from .model_quota_dispatch import model_reservation, model_settlement, settle_model_attempt
 from .model_usage import ModelAttempt, model_attempt
 from .models import ModelRunLog
+from .shared_source_scope import render_shared_material_message
 from .supplement_inputs import verified_copy
 from .workspace_chat import append_text, begin_chat_locked, begin_tool, deliver_response, finish_chat, record_tool
 from .workspace_run_lease import WorkspaceLeaseLost, WorkspaceRunLease, guard_workspace_run
@@ -29,8 +33,13 @@ class ChatRoute:
     thinking_mode: str
     headers: dict
 
-    def digest(self):
-        return sha256(json.dumps(asdict(self), sort_keys=True).encode()).hexdigest()
+    def digest(self, materials):
+        # An accepted query can contain text derived from the previous context.
+        # A takeover may not resume that query after access has changed.
+        binding = asdict(self)
+        if materials.sources or materials.history_after:
+            binding["materials"] = asdict(materials)
+        return sha256(json.dumps(binding, sort_keys=True).encode()).hexdigest()
 
 
 def _route(run, *, lock=False):
@@ -77,11 +86,16 @@ def _batch(response):
             continue
         call_id = item["callId"]
         args = json.loads(item["arguments"])
-        if (item["name"] != "count_words" or not isinstance(call_id, str) or not call_id.strip()
-                or not call_id.isprintable() or len(call_id.encode()) > 192 or call_id in calls
-                or not isinstance(args, dict) or set(args) != {"text"} or not isinstance(args["text"], str)):
+        name = item["name"]
+        if (not isinstance(call_id, str) or not call_id.strip() or not call_id.isprintable()
+                or len(call_id.encode()) > 192 or call_id in calls or not isinstance(args, dict)):
             raise ValueError("chat_tool_invalid")
-        calls[call_id] = args
+        if name in CITABLE_TOOLS:
+            if "delivery" in args or not VALIDATORS[name].is_valid(args):
+                raise ValueError("chat_tool_invalid")
+        elif name != "count_words" or set(args) != {"text"} or not isinstance(args["text"], str):
+            raise ValueError("chat_tool_invalid")
+        calls[call_id] = (name, args)
     return calls
 
 
@@ -92,6 +106,8 @@ class ChatDispatch:
     pending: ModelAttempt | None = None
     calls: dict = field(default_factory=dict)
     completed: set = field(default_factory=set)
+    materials: ChatMaterials | None = None
+    tools: bool = False
     final: bool = False
     failure: str = "model_request_failed"
     retry_fingerprint: str = ""
@@ -121,7 +137,7 @@ class ChatDispatch:
         replay = []
         facts = run.events.filter(payload__type="model_response").order_by("sequence")
         for attempt_id, item in zip(delivered, facts.values_list("payload__payload", flat=True), strict=True):
-            if item["attemptId"] != attempt_id or item["routeDigest"] != route.digest():
+            if item["attemptId"] != attempt_id or item["routeDigest"] != route.digest(self.materials):
                 raise ValueError("chat_response_conflict")
             self._accept(item["response"])
             replay.append({"response": item["response"]})
@@ -129,7 +145,7 @@ class ChatDispatch:
 
     def _accept(self, response):
         calls = _batch(response)
-        if self.final or self.calls.keys() & calls.keys():
+        if self.final or (calls and not self.tools) or self.calls.keys() & calls.keys():
             raise ValueError("chat_response_conflict")
         self.calls.update(calls)
         self.final = not calls
@@ -143,8 +159,12 @@ class ChatDispatch:
             raise ValueError(self.failure)
         with guard_workspace_run(self.lease) as run:
             route, _ = _route(run)
+            self.tools = tools
+            self.materials = ChatMaterials.for_run(run)
             replay = self._recover(run, route) if run.startedAt is not None else []
-            messages = begin_chat_locked(run)
+            messages = begin_chat_locked(run, history_after=self.materials.history_after)
+            if tools and self.materials.sources:
+                messages.insert(-1, {"role": "user", "content": render_shared_material_message(self.materials.sources)})
         if images := _images(run):
             messages[-1]["images"] = images
         self.route = route
@@ -171,6 +191,7 @@ class ChatDispatch:
                 route, credential = _route(current, lock=True)
                 if route != self.route or current.user_id != attempt.user_id:
                     raise ValueError("chat_route_changed")
+                self.materials.recheck(current)
                 _images(current, check_only=True)
                 key = decrypt_credential_secret(credential.encryptedSecret)
         self.retry_used = bool(self.retry_fingerprint)
@@ -196,7 +217,10 @@ class ChatDispatch:
                     if response is not None:
                         try:
                             with guard_workspace_run(self.lease) as run:
-                                deliver_response(run, self.pending.id, response, self.route.digest())
+                                deliver_response(
+                                    run, self.pending.id, response, self.route.digest(self.materials),
+                                    history_after=self.materials.history_after,
+                                )
                         except WorkspaceLeaseLost:
                             # Cancellation revokes publication, not the original charge.
                             lost = True
@@ -223,22 +247,28 @@ class ChatDispatch:
                 self._settle(message)
             case {"op": "text", "text": str(text)} if len(message) == 2 and text:
                 append_text(self.lease, text)
-            case {"op": "beginTool" | "tool" as op, "callId": str(call_id), "name": "count_words",
-                  "arguments": {"text": str()} as args} if self.calls.get(call_id) == args:
-                if op == "beginTool" and len(message) == 4:
-                    try:
-                        result = begin_tool(self.lease, call_id, "count_words", args)
-                    except ValueError as exc:
-                        if str(exc) == "chat_tool_outcome_unknown":
-                            self.failure = str(exc)
-                        raise
-                    if result is None:
-                        return {}
-                    self.completed.add(call_id)
-                    return {"result": result}
-                result = message.get("result")
-                if op != "tool" or len(message) != 5 or not isinstance(result, str) or not result.isdecimal():
-                    raise ValueError("chat_worker_message_invalid")
+            case {"op": "beginTool", "callId": str(call_id), "name": str(name), "arguments": dict() as args} if (
+                len(message) == 4 and self.calls.get(call_id) == (name, args)
+            ):
+                # Execute the accepted arguments, never a worker-supplied replacement.
+                _, accepted = self.calls[call_id]
+                try:
+                    if name == "count_words":
+                        result = begin_tool(self.lease, call_id, name, accepted)
+                    else:
+                        result = self.materials.execute(self.lease, call_id, name, accepted)
+                except ValueError as exc:
+                    if str(exc) == "chat_tool_outcome_unknown":
+                        self.failure = str(exc)
+                    raise
+                if result is None:
+                    return {}
+                self.completed.add(call_id)
+                return {"result": result}
+            case {"op": "tool", "callId": str(call_id), "name": "count_words",
+                  "arguments": {"text": str()} as args, "result": str(result)} if (
+                len(message) == 5 and self.calls.get(call_id) == ("count_words", args) and result.isdecimal()
+            ):
                 record_tool(self.lease, call_id, "count_words", args, result)
                 self.completed.add(call_id)
             case _:

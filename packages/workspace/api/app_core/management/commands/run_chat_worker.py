@@ -5,13 +5,13 @@ import logging
 import os
 from pathlib import Path
 import shutil
-from time import monotonic
 
 from django.conf import settings
 from django.core.management.base import BaseCommand, CommandError
 from django.db import connections
 
 from app_core.chat_dispatch import ChatDispatch
+from app_core.material_contract import KnowledgeError
 from app_core.workspace_run_lease import WorkspaceLeaseLost, claim_workspace_run, renew_workspace_run
 
 
@@ -53,27 +53,34 @@ class Supervisor:
                 inbox.put_nowait(message)
         raise CommandError("Chat worker disconnected")
 
+    async def heartbeat(self, lease):
+        while True:
+            await asyncio.sleep(2)
+            try:
+                await database(renew_workspace_run, lease)
+            except Exception as error:
+                if not isinstance(error, WorkspaceLeaseLost):
+                    LOGGER.warning("Chat renewal failed (%s)", type(error).__name__)
+                await self.send(str(lease.token), op="abort")
+                return
+
     async def execute(self, lease, inbox, started):
         job = str(lease.token)
         dispatch = ChatDispatch(lease)
         success = None
         aborted = False
+        heartbeat = None
         try:
             await self.send(job, **await database(dispatch.start, self.tools))
             started.set()
-            heartbeat = monotonic() + 2
+            # Retrieval can wait on indexing or Jev. Renew independently of
+            # the request/reply pipe, even while dispatch.receive is blocked.
+            heartbeat = asyncio.create_task(self.heartbeat(lease))
             while True:
-                if not aborted and monotonic() >= heartbeat:
-                    try:
-                        await database(renew_workspace_run, lease)
-                    except WorkspaceLeaseLost:
-                        aborted = True
-                        await self.send(job, op="abort")
-                    heartbeat = monotonic() + 2
-                try:
-                    message = await asyncio.wait_for(inbox.get(), timeout=2)
-                except TimeoutError:
-                    continue
+                message = await inbox.get()
+                if heartbeat.done():
+                    heartbeat.result()
+                    aborted = True
                 if message.get("op") == "done":
                     success = not aborted and message == {"op": "done", "ok": True}
                     break
@@ -83,11 +90,15 @@ class Supervisor:
                     reply = await database(dispatch.receive, message)
                 except Exception as exc:
                     # Never forward DB errors, prompt fragments or provider secrets.
-                    LOGGER.warning("Chat operation denied (%s)", type(exc).__name__)
+                    code = exc.code if isinstance(exc, KnowledgeError) else type(exc).__name__
+                    LOGGER.warning("Chat operation denied (%s)", code)
                     aborted = True
                     await self.send(job, op="reply", ok=False)
                 else:
-                    await self.send(job, op="reply", ok=True, **reply)
+                    if heartbeat.done() and message.get("op") != "settle":
+                        await self.send(job, op="reply", ok=False)
+                    else:
+                        await self.send(job, op="reply", ok=True, **reply)
         except (BrokenPipeError, ConnectionResetError):
             # Leave the lease to expire. A replacement can resume a committed turn.
             raise
@@ -96,6 +107,9 @@ class Supervisor:
             success = False
         finally:
             started.set()
+            if heartbeat is not None:
+                heartbeat.cancel()
+                await asyncio.gather(heartbeat, return_exceptions=True)
             self.inboxes.pop(job)
             try:
                 if success is not None:

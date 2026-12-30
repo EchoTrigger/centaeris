@@ -9,6 +9,44 @@ from .management.commands import run_chat_worker as worker
 
 
 class ChatWorkerTests(IsolatedAsyncioTestCase):
+    async def test_lease_loss_during_retrieval_discards_the_late_result(self):
+        lease = SimpleNamespace(token="held")
+        inbox = asyncio.Queue()
+        inbox.put_nowait({"op": "beginTool"})
+        inbox.put_nowait({"op": "done", "ok": True})
+        started = asyncio.Event()
+        blocked = asyncio.Event()
+        revoked = asyncio.Event()
+        requests = []
+        dispatch = Mock()
+
+        async def send(job, **message):
+            requests.append(message)
+            if message["op"] == "abort":
+                revoked.set()
+
+        async def database(operation, *args):
+            if operation == worker.renew_workspace_run:
+                await blocked.wait()
+                raise worker.WorkspaceLeaseLost()
+            if operation == dispatch.receive:
+                blocked.set()
+                await revoked.wait()
+                return {"result": "private passage"}
+            if operation == dispatch.start:
+                return {"op": "run"}
+            return operation(*args)
+
+        supervisor = worker.Supervisor(None, tools=True)
+        supervisor.send = send
+        supervisor.inboxes["held"] = inbox
+        with patch.multiple(worker, ChatDispatch=lambda _: dispatch, database=database):
+            async with asyncio.timeout(6):
+                await supervisor.execute(lease, inbox, started)
+        self.assertEqual(requests, [{"op": "run"}, {"op": "abort"}, {"op": "reply", "ok": False}])
+        dispatch.finish.assert_called_once_with(False)
+        self.assertFalse(supervisor.inboxes)
+
     async def test_drain_pauses_claims_but_pending_responses_do_not(self):
         leases = [SimpleNamespace(token=str(i)) for i in range(33)]
         claimed = iter(leases)

@@ -15,14 +15,11 @@ from starlette.applications import Starlette
 from starlette.responses import JSONResponse
 from starlette.routing import Mount
 
-from .material_access import binding_requests_for_refs
-from .material_contract import KnowledgeError, MAX_READ_LINES
+from .material_contract import KnowledgeError
 from .material_tool_catalog import TOOLS, VALIDATORS
-from .material_reads import bind_read_window, read_bound_window
-from .material_delivery import (
-    continue_read, replay_response, save_pending_read_response, save_read_response, save_search_response,
-)
-from .material_operations import create_operations, operation_result
+from .material_delivery import replay_response
+from .material_operations import operation_result
+from .material_tools import dispatch_material
 from .material_receipts import CITABLE_TOOLS, authorize_call, persist_receipt, replay_receipt
 from .platform_mcp_auth import CredentialRejected, authorize_context, verify_credential
 
@@ -73,41 +70,7 @@ def _dispatch_tool(context, access, call_id, call, name, arguments):
         from .material_discovery import list_materials
         return list_materials(access, scope=arguments.get("scope", "all"), query=arguments.get("query"),
                               folder=arguments.get("folder"), cursor=arguments.get("cursor"), limit=arguments.get("limit", 50))
-    if name == "read_material" and arguments.get("delivery") == "execution_file":
-        # Only the Host can confirm installation in the execution environment.
-        raise KnowledgeError("material_execution_delivery_requires_host", 409)
-    if name == "search_materials":
-        from .material_library_search import search_library_materials
-
-        def refresh():
-            fresh = authorize_context(context)
-            if authorize_call(fresh, call_id, name, arguments).pk != call.pk:
-                raise KnowledgeError("material_search_refresh_required")
-            return fresh, call.pk
-
-        search = search_library_materials(access, refresh if call is not None else None, **arguments)
-        result = save_search_response(access, call, search)
-    elif name == "read_material":
-        result = _read_material(access, call, arguments)
-    else:
-        raise ValueError("unknown_tool")
-    return result
-
-
-def _read_material(access, call, arguments):
-    if "cursor" in arguments:
-        return continue_read(access, call, arguments["cursor"])
-    ref = arguments["input_ref"]
-    representation = arguments.get("representation_id")
-    binding = ({"inputRef": ref, "representationId": representation} if representation is not None
-               else binding_requests_for_refs(access, [ref])[0])
-    bound, representation = bind_read_window(access, binding)
-    if representation is None:
-        missing = [binding]
-        return save_pending_read_response(access, call, missing, create_operations(access, missing))
-    window = read_bound_window(access, bound, representation, arguments.get("start_line", 1) - 1,
-                               arguments.get("max_lines", MAX_READ_LINES))
-    return save_read_response(access, call, window)
+    return dispatch_material(lambda: authorize_context(context), access, call_id, call, name, arguments)
 
 
 async def _list_tools(context, params):

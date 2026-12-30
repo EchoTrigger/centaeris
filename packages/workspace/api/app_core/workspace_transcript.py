@@ -4,6 +4,7 @@ import json
 from django.conf import settings
 from django.db.models import Exists, OuterRef, Q
 
+from .material_receipts import CITABLE_TOOLS
 from .models import SessionEvent
 from .runtime_client import TranscriptRuntimeError, WORKSPACE_TRANSCRIPT_STREAM_ID
 from .workspace_chat import partial_answer
@@ -99,8 +100,11 @@ def _block(event):
         body = {
             "kind": "tool", "status": "completed", "callId": data["callId"],
             "toolName": data["toolName"], "summary": data["summary"], "summaryRef": None,
-            "outputRef": {"refId": "tool-output:" + data["callId"], "revision": "2",
-                          "byteLength": str(data["outputByteLength"])},
+            # Material text is opened via individually authorized citations.
+            "outputRef": None if data["toolName"] in CITABLE_TOOLS else {
+                "refId": "tool-output:" + data["callId"], "revision": "2",
+                "byteLength": str(data["outputByteLength"]),
+            },
         }
     else:
         key = "run-boundary:" + event.eventId

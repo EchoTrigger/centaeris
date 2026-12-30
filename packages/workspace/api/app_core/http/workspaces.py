@@ -16,6 +16,7 @@ from pydantic import Field, ValidationError, field_validator, model_validator
 
 from app_core.assets import captured_input_fields, DeferredInputResolutionError
 from app_core.feature_access import feature_allowed
+from app_core.material_receipts import CITABLE_TOOLS
 from app_core.supplement_inputs import capture_supplement_inputs, validate_attachment_only_images
 from app_core.app_delegations import require_delegated_session, require_request_delegation
 from app_core.hosted_operations import (
@@ -1077,6 +1078,7 @@ def session_transcript_content(request, session_id: str):
         SessionEvent.objects.filter(
             session=session,
         )
+        .exclude(agent_run__allocation_state="neverAllocated", payload__payload__toolName__in=CITABLE_TOOLS)
         .extra(
             where=[
                 "app_core_sessionevent.payload ->> 'type' = 'tool_result'",

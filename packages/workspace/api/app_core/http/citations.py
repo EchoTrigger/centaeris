@@ -1,3 +1,4 @@
+from django.db.models import Q
 from ninja import Router, Status
 from django.http import HttpResponse, JsonResponse
 
@@ -46,10 +47,11 @@ def transcript_citations(request, response: HttpResponse, session_id: str):
     if (set(request.GET) != {"sequence"} or not 1 <= len(values) <= 128
             or not all(_canonical_waterline(value) and int(value) <= 9_223_372_036_854_775_807 for value in values)):
         return Status(400, {"error": "transcript_citations_query_invalid"})
-    # Core keeps the original tool_call order key after a tool result. Resolve
-    # that Session sequence before consulting the existing run-scoped snapshot.
-    records = SessionEvent.objects.filter(session=session, agent_run__user=request.user,
-        sequence__in=[int(value) for value in values], payload__type="tool_call",
+    # Worker blocks first appear at tool_result. Core blocks keep the original
+    # tool_call sequence. Both identify the same run-bound evidence by call ID.
+    records = SessionEvent.objects.filter(
+        Q(payload__type="tool_call") | Q(payload__type="tool_result", agent_run__allocation_state="neverAllocated"),
+        session=session, agent_run__user=request.user, sequence__in=[int(value) for value in values],
     ).select_related("agent_run").order_by("sequence")
     snapshots = {}
     bindings = []
