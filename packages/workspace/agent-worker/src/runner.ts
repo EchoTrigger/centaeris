@@ -264,7 +264,8 @@ function materialTool(name: MaterialTool, description: string) {
 const workspaceTools = [
   countWords,
   materialTool('search_materials',
-    'Search authorized documents by query. Optionally narrow to scope or input_refs, never both. ' +
+    'Start with query alone to search all authorized documents. Use scope to narrow the search, ' +
+    'or input_refs only for exact document references from prior hits, never library names. ' +
     'Check coverage before concluding there are no matches. Continue with cursor alone from page.nextCursor ' +
     'or processing_cursor alone from preparation.nextCursor. Use a hit’s readMaterial arguments for more context.'),
   materialTool('read_material',
