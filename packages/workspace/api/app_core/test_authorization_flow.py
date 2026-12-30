@@ -2,7 +2,6 @@
 from types import SimpleNamespace
 from unittest.mock import patch
 from django.test import SimpleTestCase, override_settings
-from django.utils import timezone
 from . import deferred_input as inputs
 from .runtime_client import _validate_agent_run_binding
 from .runtime_contract import authorization_digest, authorization_signature
@@ -75,34 +74,6 @@ class AuthorizationFlowTests(SimpleTestCase):
             _validate_agent_run_binding(self.run)
         # Input authority does not depend on the current reasoning selection.
         self.test_valid_authorization_reaches_resource_scope_check()
-
-    def test_agent_run_api_start_and_cleanup_force_per_run_environment(self):
-        from .runtime_client import build_agent_run_start, build_agent_run_cleanup
-        self.run.pk = self.run.id
-        self.run.session.purpose = "agentRunApi"
-        self.run.membership_ref = "membership-test"
-        self.run.createdAt = timezone.now()
-        self.run.turn_id = "turn-test"
-        self.run.prompt = "Generate a document"
-        self.run.agent_instructions = ""
-        self.run.tailPolicy = "append"
-        self.run.modelConfig = SimpleNamespace(contextTokens=8192, maxOutputTokens=4096)
-        payload = self.run.authorization.payload
-        payload["schema"] = "workspace.agent_run_authorization.v3"
-        payload["executionPolicy"] = {"purpose": "agentRunApi", "deadlineAtMs": 1_800_000_000_000}
-        self.run.authorization.digest = authorization_digest(payload)
-        self.run.authorization.signature = authorization_signature(payload, KEY)
-        authority = {"environmentId": self.run.environment_id, "controllerId": self.run.id,
-            "controllerEpoch": 1, "controllerLeaseDigest": "sha256:" + "a" * 64,
-            "controllerPurpose": "execute"}
-        with patch("app_core.shared_source_scope.shared_source_ids_for_run", return_value=()), \
-                patch("app_core.model_access.run_model_allowed", return_value=True):
-            start = build_agent_run_start(self.run, controller_authority=authority, execution_mode="retained")
-        self.assertEqual(start["environmentAuthorization"]["payload"]["executionMode"], "perRun")
-        self.assertNotIn("sharedMaterialContext", start)
-        authority["controllerPurpose"] = "cleanup"
-        cleanup = build_agent_run_cleanup(self.run, authority, execution_mode="retained")
-        self.assertEqual(cleanup["environmentAuthorization"]["payload"]["executionMode"], "perRun")
 
     def test_revocation_blocks_execution_but_retains_immutable_cancel_control(self):
         from .runtime_client import build_agent_run_control

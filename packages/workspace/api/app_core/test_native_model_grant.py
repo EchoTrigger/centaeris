@@ -1,5 +1,4 @@
 from base64 import urlsafe_b64decode
-from datetime import timedelta
 import hashlib
 import hmac
 import json
@@ -12,13 +11,12 @@ from django.contrib.auth import get_user_model
 from django.db import connection
 from django.http import HttpResponse
 from django.test import SimpleTestCase, TransactionTestCase, override_settings
-from django.utils import timezone
 
 from .agent_run_authorization_factory import create_agent_run_authorization
 from .credentials import encrypt_credential_secret
 from .http import internal_model
 from .models import (
-    AgentRun, AgentRunApiCredential, AgentRunApiOperation, ModelConfig, ModelProvider,
+    AgentRun, ModelConfig, ModelProvider,
     ProviderCredential, SessionEvent, Workspace, WorkspaceGroup, WorkspaceMembership, WorkspaceModelAccess,
 )
 from .testing import create_session, leased_model_execution_fixture, leased_subagent_job_fixture
@@ -95,7 +93,6 @@ class NativeModelGrantRequestTests(SimpleTestCase):
 
 class NativeGrantFixture(TransactionTestCase):
     serialized_rollback = True
-    purpose = "interactive"
 
     def setUp(self):
         self.user = get_user_model().objects.create_user(username="native-model-fixture")
@@ -113,17 +110,14 @@ class NativeGrantFixture(TransactionTestCase):
         self.model = ModelConfig.objects.create(
             provider=self.provider, modelName="fixture-model", maxOutputTokens=1024,
         )
-        session = create_session(workspace=self.workspace, owner=self.user, purpose=self.purpose)
+        session = create_session(workspace=self.workspace, owner=self.user)
         self.run = AgentRun.objects.create(
             workspace=self.workspace, session=session, user=self.user, modelConfig=self.model, prompt="fixture",
         )
         self.authorization = create_agent_run_authorization(
-            self.run, image_digest="sha256:" + "0" * 64, execution_policy=self.execution_policy(),
+            self.run, image_digest="sha256:" + "0" * 64,
         )
         self.lease_owner = leased_model_execution_fixture(self, self.run)
-
-    def execution_policy(self):
-        return None
 
     def grant_request(self, **overrides):
         return signed_request(**({
@@ -332,32 +326,3 @@ class NativeModelGrantAuthorityTests(NativeGrantFixture):
         response = self.grant()
         self.assertEqual(response.status_code, 409)
         self.assertEqual(response.json(), {"error": "native_model_authority_denied"})
-
-
-class NativeApiGrantTests(NativeGrantFixture):
-    purpose = "agentRunApi"
-
-    def execution_policy(self):
-        WorkspaceMembership.objects.filter(pk=self.run.membership_ref).update(role="owner")
-        self.sponsor = AgentRunApiCredential.objects.create(
-            workspace=self.workspace, user=self.user, membership_ref=self.run.membership_ref,
-            name="Native API fixture", modelConfig=self.model, secretDigest="1" * 64,
-        )
-        deadline = timezone.now() + timedelta(minutes=10)
-        AgentRunApiOperation.objects.create(
-            credential=self.sponsor, operationId="fixture", requestDigest="2" * 64,
-            agentRunId=self.run.pk, sessionId=self.run.session_id, deadlineAt=deadline,
-            expiresAt=deadline + timedelta(hours=1),
-        )
-        return {"purpose": self.purpose, "deadlineAtMs": int(deadline.timestamp() * 1000)}
-
-    def test_api_grant_stops_at_credential_revocation(self):
-        response = self.grant()
-        self.assertEqual(response.status_code, 200)
-        request = self.grant_request()
-        values = [request[field] for field in internal_model.NATIVE_MODEL_GRANT_FIELDS]
-        self.sponsor.delete()
-        self.assertEqual(self.grant().status_code, 409)
-        with connection.cursor() as cursor:
-            cursor.execute(internal_model.NATIVE_MODEL_AUTHORITY_SQL, [*values, None, None])
-            self.assertIsNone(cursor.fetchone())

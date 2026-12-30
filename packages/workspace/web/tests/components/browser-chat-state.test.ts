@@ -5,7 +5,7 @@ import { clearBrowserChatState, createChatDraft, readChatLayout, writeChatLayout
 beforeEach(() => sessionStorage.clear());
 
 test("layout and composer drafts survive recreation within their user and workspace", () => {
-  const layout = { dockedSessionIds: ["one", "two"], activeSessionId: "two", floating: true, lastCatalog: "/w/work/work" };
+  const layout = { dockedSessionIds: ["one", "two"], activeSessionId: "two", floating: true, lastCatalog: "/w/work/library" };
   writeChatLayout("alice", "work", layout);
   expect(readChatLayout("alice", "work")).toEqual(layout);
   expect(readChatLayout("bob", "work").dockedSessionIds).toEqual([]);

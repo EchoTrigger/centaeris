@@ -51,13 +51,13 @@ test("scroll restoration waits for rows, ignores hidden layout and survives page
   expect(createWorkspaceNavigation("reader", "workspace").scrollTop("settings")).toBe(0);
 });
 
-test("settings and developer navigation keep independent positions", () => {
+test("settings and conversation navigation keep independent positions", () => {
   const state = createWorkspaceNavigation("settings-reader", null);
   state.rememberScroll("settings", 150);
-  state.rememberScroll("developerDocs", 270);
+  state.rememberScroll("conversations", 270);
   state.flushScroll();
   const reloaded = createWorkspaceNavigation("settings-reader", null);
   expect(reloaded.scrollTop("settings")).toBe(150);
-  expect(reloaded.scrollTop("developerDocs")).toBe(270);
+  expect(reloaded.scrollTop("conversations")).toBe(270);
   expect(createWorkspaceNavigation("settings-reader", "workspace").scrollTop("settings")).toBe(0);
 });

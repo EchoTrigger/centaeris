@@ -132,6 +132,6 @@ export default function WorkspaceChatLayout() {
     </div> : null}
     {notice ? <div className="shWorkspaceToast" role="status">{notice}</div> : null}
     {!isCatalogRoute ? <Outlet context={{ returnTo: chatLocation ? `${chatLocation.pathname}${chatLocation.search}${chatLocation.hash || ""}` : null, onModelsChanged }} /> : null}
-    <nav className="conversationDock" ref={setDockContainer} aria-label={t("work.conversation.toolbar")} />
+    <nav className="conversationDock" ref={setDockContainer} aria-label={t("conversation.toolbar")} />
   </div>;
 }

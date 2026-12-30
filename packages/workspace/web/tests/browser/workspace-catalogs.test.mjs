@@ -7,7 +7,7 @@ import { fileURLToPath } from "node:url";
 import { createServer } from "vite";
 import { runBrowser, waitFor } from "./browserHarness.mjs";
 
-test("Inbox and catalogs keep navigation, acknowledged state and usable controls across viewport sizes", async () => {
+test("Library and plugins keep navigation and usable controls across viewport sizes", async () => {
   const profile = await mkdtemp(join(tmpdir(), "centaeris-catalog-browser-"));
   const server = await createServer({ root: fileURLToPath(new URL("../..", import.meta.url)), server: { port: 0, host: "127.0.0.1" } });
   try {
@@ -22,7 +22,6 @@ test("Inbox and catalogs keep navigation, acknowledged state and usable controls
         const { data } = await send("Page.captureScreenshot", { format: "png" });
         await writeFile(join(process.env.CENTAERIS_CATALOG_SCREENSHOT_DIR, `${name}.png`), Buffer.from(data, "base64"));
       }
-      // Exercise the catalog before any prototype route loads its own styles.
       async function checkBreadcrumb() {
         const trail = await evaluate(`(() => {
           const items = [...document.querySelectorAll('nav[aria-label="Breadcrumb"] li')];
@@ -70,34 +69,7 @@ test("Inbox and catalogs keep navigation, acknowledged state and usable controls
       await waitFor(() => text("Research brief.pdf"), "source contents");
       await evaluate("catalogFixture.back()");
       await waitFor(() => text("Can view"), "source list history");
-      await evaluate("catalogFixture.navigate('work/inbox')");
-      await waitFor(() => text("Alex assigned this issue to you."), "Inbox items");
-      await evaluate("document.querySelector('.inboxItem').click()");
-      await waitFor(() => evaluate("Boolean(document.querySelector('[aria-label=\"Mark as unread\"]:not(:disabled)'))"), "notification detail acknowledged");
-      await capture("inbox");
-      await click("Open Issues");
-      await waitFor(() => text("Check the source permissions and record the result."), "linked Issue");
-      await evaluate("document.querySelector('.workBreadcrumb a').click()");
-      await waitFor(() => evaluate("Boolean(document.querySelector('[aria-label=\"Archive notification\"]:not(:disabled)'))"), "Inbox selection restored after Issue");
-      await evaluate("document.querySelector('[aria-label=\"Archive notification\"]').click()");
-      await waitFor(() => evaluate("!document.querySelector('[aria-label=\"Archive notification\"]')"), "archive acknowledged");
-      await click("Archived");
-      await evaluate("window.catalogFixture = undefined");
-      await send("Page.reload");
-      await waitFor(() => evaluate("Boolean(window.catalogFixture && document.querySelector('.inboxItem'))"), "reloaded Inbox");
-      await waitFor(() => text("Alex assigned this issue to you."), "archived notification after reload");
-      await evaluate("document.querySelector('.inboxItem').click()");
-      await waitFor(() => evaluate("Boolean(document.querySelector('[aria-label=\"Restore to inbox\"]'))"), "restorable archived notification");
-      await evaluate("document.querySelector('[aria-label=\"Restore to inbox\"]').click()");
-      await waitFor(() => evaluate(`Boolean(document.querySelector('[aria-label="Archive notification"]:not(:disabled)')) && document.querySelector('[aria-label="Notifications"]')?.getAttribute("aria-busy") === "false" && !document.querySelector(".inboxItem")`), "server-acknowledged empty archive after restore");
-      assert.ok(await evaluate(`[...document.querySelectorAll(".inboxTabs button")].some(button => button.textContent === "Archived" && button.getAttribute("aria-pressed") === "true")`), "archive filter retained");
-      await evaluate("catalogFixture.navigate('work/home')");
-      await waitFor(() => text("Workspace resources"), "Home resources");
-      await evaluate("window.catalogFixture = undefined");
-      await send("Page.reload");
-      await waitFor(() => text("Workspace resources"), "Home resources after reload");
-      await capture("home");
-      await evaluate("[...document.querySelectorAll('.catalogRows a')].find(a => a.textContent.includes('Manage connections')).click()");
+      await evaluate("catalogFixture.navigate('extensions?view=connections')");
       await waitFor(() => text("Credentials required"), "connection status");
       assert.equal(await evaluate("document.querySelectorAll('.connectionCatalog .catalogRows a').length"), 1, "one MCP entry for the plugin");
       await capture("connections");
@@ -124,14 +96,6 @@ test("Inbox and catalogs keep navigation, acknowledged state and usable controls
       assert.equal(await evaluate("document.querySelectorAll('.pluginSettings input[type=file]').length"), 1);
       await capture("plugins");
       await send("Emulation.setDeviceMetricsOverride", { width: 390, height: 844, deviceScaleFactor: 1, mobile: true });
-      await evaluate("catalogFixture.navigate('work/inbox')");
-      await waitFor(() => text("Alex assigned this issue to you."), "narrow Inbox");
-      await evaluate("document.querySelector('.inboxItem').click()");
-      await waitFor(() => evaluate("Boolean(document.querySelector('[aria-label=\"Close notification\"]'))"), "narrow notification detail");
-      await capture("inbox-mobile");
-      assert.ok(await evaluate("document.documentElement.scrollWidth <= innerWidth"), "no horizontal viewport overflow");
-      await evaluate("document.querySelector('[aria-label=\"Close notification\"]').click()");
-      await waitFor(() => evaluate("document.querySelector('.inboxItem').getBoundingClientRect().width > 0"), "return to narrow list");
       await evaluate("catalogFixture.language('zh-CN'); catalogFixture.navigate('extensions?view=connections')");
       await waitFor(() => text("需要凭证"), "translated connections");
       await capture("connections-mobile");
@@ -145,17 +109,6 @@ test("Inbox and catalogs keep navigation, acknowledged state and usable controls
       assert.ok(await evaluate("document.documentElement.scrollWidth <= innerWidth"), "shared library fits narrow viewport");
       assert.ok(await evaluate("[...document.querySelectorAll('[role=table][aria-label=\"共享资料库\"] [role=cell]')].length === 3 && [...document.querySelectorAll('[role=table][aria-label=\"共享资料库\"] [role=cell]')].every(cell => cell.getBoundingClientRect().width > 0 && cell.getBoundingClientRect().right <= innerWidth)"), "name, availability and access remain visible");
       await capture("shared-libraries-mobile");
-      await evaluate("catalogFixture.language('en'); catalogFixture.navigate('work/tasks')");
-      await waitFor(() => text("Review evidence for the connector integration"), "API-backed issue list");
-      await evaluate("document.querySelector('.issueRow').click()");
-      await waitFor(() => text("Check the source permissions and record the result."), "Issue detail");
-      assert.ok(await evaluate("document.documentElement.scrollWidth <= innerWidth"), "Issue detail fits narrow viewport");
-      await capture("issue-mobile");
-      await send("Page.reload");
-      await waitFor(() => evaluate("Boolean(window.catalogFixture && document.querySelector('.issueDetail'))"), "reloaded Issue URL");
-      await waitFor(() => text("Check the source permissions and record the result."), "Issue refetched after reload");
-      await evaluate("document.querySelector('.workBreadcrumb a').click()");
-      await waitFor(() => evaluate("Boolean(document.querySelector('.issueRow'))"), "returned to Issues list");
       assert.deepEqual(await evaluate("catalogFixture.failures"), []);
     });
   } finally {

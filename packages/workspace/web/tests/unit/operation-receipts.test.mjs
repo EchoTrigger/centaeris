@@ -50,22 +50,22 @@ test("changing selected sources is a change of pending message input", async () 
   assert.deepEqual(await receipt.submit("/submit", { ...input, sourceIds: ["source-a"] }), accepted(id));
 });
 
-for (const [status, code] of [[403, "issue_material_unavailable"], [409, "issue_material_version_changed"], [409, "issue_version_conflict"], [409, "issue_archived"]]) {
-  test(`a definite ${code} rejection permits a corrected Issue delegation`, async () => {
+for (const [status, code] of [[403, "forbidden"], [409, "session_has_active_agent_run"]]) {
+  test(`a definite ${code} rejection permits a corrected message submission`, async () => {
     const store = storage(); let rejectedId;
     const rejected = client(store, async (_path, options) => {
       rejectedId = JSON.parse(options.body).operationId;
       throw new ApiError(code, status);
     });
-    await assert.rejects(rejected.submit("/executions", { version: 1, modelConfigRef: "model" }));
+    await assert.rejects(rejected.submit("/submit", input));
     assert.equal(rejected.pending(), null);
     const corrected = client(store, async (_path, options) => {
       const body = JSON.parse(options.body);
       assert.notEqual(body.operationId, rejectedId);
-      assert.equal(body.version, 2);
+      assert.equal(body.text, "corrected");
       return accepted(body.operationId);
     });
-    assert.equal((await corrected.submit("/executions", { version: 2, modelConfigRef: "model" })).status, "accepted");
+    assert.equal((await corrected.submit("/submit", { ...input, text: "corrected" })).status, "accepted");
   });
 }
 

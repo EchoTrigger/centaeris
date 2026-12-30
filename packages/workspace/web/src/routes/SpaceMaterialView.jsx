@@ -38,7 +38,7 @@ export function SpaceMaterialView({ workspaceId, sourceId, objectId, representat
   return <CatalogDetailView backTo={renderBreadcrumb ? undefined : backTo} hideTitle={Boolean(renderBreadcrumb)}
     backLabel={t(kind === "sourceObject" ? "space.backToSources" : "libraryObjectRoute.library")} title={data?.material.displayName || t("space.fileDetails")}>
     {renderBreadcrumb?.(data?.material, error?.message === "material_representation_unavailable")}
-    {error ? <div role="alert" className="issueExecutionError"><span>{error.message}</span><Button variant="ghost" onClick={() => setRevision(value => value + 1)}>{t("issues.reload")}</Button></div> : null}
+    {error ? <div role="alert" className="spaceMaterialError"><span>{error.message}</span><Button variant="ghost" onClick={() => setRevision(value => value + 1)}>{t("space.reload")}</Button></div> : null}
     {data ? <TranscriptSearchQuery value={highlight || ""}><pre className="spaceMaterialText"><HighlightedTranscriptText text={data.content} /></pre></TranscriptSearchQuery> : null}
     {data?.nextOffset != null && (
       <Button type="button" variant="ghost" size="sm" className="spaceMaterialMore" disabled={loading} aria-busy={loading} onClick={() => void more()}>

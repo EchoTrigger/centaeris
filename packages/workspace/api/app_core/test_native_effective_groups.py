@@ -17,7 +17,6 @@ from .identity_contract import VerifiedIdentity
 from .identity_groups import reconcile_identity_groups, refresh_directory_groups
 from .identity_provisioning import subject_digest
 from .identity_sync import _disable
-from .agent_run_api_credentials import authority_is_current, create_credential
 from .migration_testing import isolated_migration_database
 from .model_access import run_model_allowed
 from .models import (
@@ -144,22 +143,16 @@ class NativeEffectiveGroupTests(NativeGrantFixture):
         member.role = "admin"
         member.save(update_fields=["role"])
         self.verify("staff")
-        credential, _ = create_credential(self.user, self.workspace.pk, self.model.pk, name="Service")
-        self.assertTrue(authority_is_current(credential))
         self.assert_dispatch(True)
         with transaction.atomic():
             _disable(self.identity, timezone.now())
         self.verify("staff")
         self.assertTrue(WorkspaceMembership.objects.filter(pk=member.pk, revoked_at__isnull=True).exists())
         self.assert_dispatch(False)
-        self.assertFalse(authority_is_current(credential))
-        fresh, _ = create_credential(self.user, self.workspace.pk, self.model.pk, name="New service")
-        self.assertTrue(authority_is_current(fresh))
         independent = WorkspaceGroup.objects.create(workspace=self.workspace, createdBy=self.user, name="team")
         self.policy.chat_groups.add(independent)
         independent.members.add(member)
         self.assert_dispatch(True)
-        self.assertTrue(authority_is_current(credential))
 
     def start_directory_access(self):
         self.enterContext(self.settings(SSO_PROVIDERS=[*settings.SSO_PROVIDERS, {
@@ -175,10 +168,8 @@ class NativeEffectiveGroupTests(NativeGrantFixture):
         )
         WorkspaceMembership.objects.filter(pk=self.run.membership_ref).update(role="admin")
         person = self.verify_directory_subject(team, "first")
-        credential, _ = create_credential(self.user, self.workspace.pk, self.model.pk, name="Service")
-        self.assertTrue(authority_is_current(credential))
         self.assert_dispatch(True)
-        return team, person, credential
+        return team, person
 
     @transaction.atomic
     def verify_directory_subject(self, team, subject):
@@ -198,8 +189,8 @@ class NativeEffectiveGroupTests(NativeGrantFixture):
                                   directory_user=person)
         return person
 
-    def test_switching_directory_subjects_does_not_reauthorize_an_earlier_job_or_credential(self):
-        team, person, credential = self.start_directory_access()
+    def test_switching_directory_subjects_does_not_reauthorize_an_earlier_job(self):
+        team, person = self.start_directory_access()
         # This member was invited independently. Only the directory grant should be revoked.
         password = "fixture-only-unlink"
         self.user.set_password(password)
@@ -217,16 +208,12 @@ class NativeEffectiveGroupTests(NativeGrantFixture):
         self.assert_dispatch(False)
         self.verify_directory_subject(team, "second")
         self.assert_dispatch(False)
-        self.assertFalse(authority_is_current(credential))
-        fresh, _ = create_credential(self.user, self.workspace.pk, self.model.pk, name="New service")
-        self.assertTrue(authority_is_current(fresh))
         # The same group can independently be granted by another provider.
         self.verify("staff")
         self.assert_dispatch(True)
-        self.assertTrue(authority_is_current(credential))
 
     def test_directory_revocation_reaches_dispatch_at_commit_and_rejoin_requires_fresh_authority(self):
-        team, person, credential = self.start_directory_access()
+        team, person = self.start_directory_access()
         directory = team.connection
 
         def dispatch_from_another_connection():
@@ -242,14 +229,10 @@ class NativeEffectiveGroupTests(NativeGrantFixture):
             with ThreadPoolExecutor(max_workers=1) as pool:
                 pool.submit(dispatch_from_another_connection).result(timeout=20)
         self.assert_dispatch(False)
-        self.assertFalse(authority_is_current(credential))
         with transaction.atomic():
             team.members.add(person)
             refresh_directory_groups(directory, {person.pk})
         self.assert_dispatch(False)
-        self.assertFalse(authority_is_current(credential))
-        fresh, _ = create_credential(self.user, self.workspace.pk, self.model.pk, name="New service")
-        self.assertTrue(authority_is_current(fresh))
 
     def test_relinking_a_restored_subject_cannot_reauthorize_a_queued_job(self):
         self.verify("staff")

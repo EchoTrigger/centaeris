@@ -2,7 +2,8 @@ import { createStore, useStore } from "@centaeris/ui/state";
 import { useLayoutEffect, useRef, useSyncExternalStore, type RefObject } from "react";
 
 type Preferences = Readonly<{ desktopOpen: boolean; collapsed: readonly string[] }>;
-type ScrollView = "conversations" | "settings" | "developerDocs";
+const scrollViews = ["conversations", "settings"] as const;
+type ScrollView = (typeof scrollViews)[number];
 type ScrollPositions = Partial<Record<ScrollView, number>>;
 const defaults: Preferences = { desktopOpen: true, collapsed: [] };
 
@@ -18,9 +19,12 @@ export function createWorkspaceNavigation(userId: string, workspaceId: string | 
       && typeof saved.desktopOpen === "boolean" && Array.isArray(saved.collapsed)
       && saved.collapsed.every((key: unknown) => typeof key === "string")) preferences = saved;
     const scroll = JSON.parse(sessionStorage.getItem(scrollKey) || "null");
-    if (scroll && typeof scroll === "object" && !Array.isArray(scroll)
-      && Object.entries(scroll).every(([key, value]) => ["conversations", "settings", "developerDocs"].includes(key)
-      && typeof value === "number" && Number.isFinite(value) && value >= 0)) positions = scroll;
+    if (scroll && typeof scroll === "object" && !Array.isArray(scroll)) {
+      for (const view of scrollViews) {
+        const top = scroll[view];
+        if (Number.isFinite(top) && top >= 0) positions[view] = top;
+      }
+    }
   } catch { /* Browser preferences are optional, as with the existing input preferences. */ }
   const store = createStore<Preferences>(() => preferences);
   function update(next: Preferences) {

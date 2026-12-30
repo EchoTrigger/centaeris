@@ -55,8 +55,7 @@ submitted Run. Each accepted Run freezes those choices. The Run's signed
 authorization supplies its allowed capabilities. Ordinary native Runs inherit
 the Workspace's enabled Plugins and freeze the activation in that authorization.
 Workspace-scoped MCP credentials resolve within the same Workspace against
-current enablement and credential bindings. The
-[Agent Run API](../architecture/AgentRunAPI.md) applies its credential's scope.
+current enablement and credential bindings.
 
 Before an upgrade that changes the resource contract, follow the writer and Run
 drain procedure in [Sandbox execution profile](#sandbox-execution-profile).
@@ -65,7 +64,7 @@ drain procedure in [Sandbox execution profile](#sandbox-execution-profile).
 
 Set `CENTAERIS_AGENT_PROMPT` in `.env` for Compose, or in the API process
 environment, to replace the default Agent Prompt for newly accepted Runs. The
-setting applies to Workspace conversations and the Agent Run API. Leave it
+setting applies to Workspace conversations. Leave it
 empty for the built-in prompt. The API normalizes line endings and Unicode,
 trims outer whitespace, and accepts up to 16,000 Unicode characters.
 
@@ -350,7 +349,7 @@ the workspace membership created through that identity. It preserves separate
 invitations and grants from other sources. For an invited member, the affected
 identity stops granting access to managed groups. Restoring the identity
 requires a newer observation. A new profile or sign-in must establish group
-eligibility again. Jobs and API credentials issued before suspension cannot
+eligibility again. Jobs accepted before suspension cannot
 reuse that restored grant. Independent permissions continue to apply.
 
 Workspace rechecks eligibility before the next model dispatch and when

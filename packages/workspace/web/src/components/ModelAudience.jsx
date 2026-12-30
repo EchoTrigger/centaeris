@@ -147,7 +147,7 @@ export function ModelPermissionsDialog({ workspaceId, onLostAccess, onClose, onS
     {!target && !error && <p role="status">{targets === null ? t("agentChat.loading") : t("models.count", { count: 0 })}</p>}
     <form onSubmit={save}>
       {target && <>
-        <label>{t("developer.model")}
+        <label>{t("models.model")}
           <select value={target.id} disabled={saving || needsReload || Boolean(changed)}
             onChange={event => { setSelected(event.target.value); setDraft(null); setError(""); }}>
             {targets.map(item => <option key={item.id} value={item.id}>{item.label}</option>)}

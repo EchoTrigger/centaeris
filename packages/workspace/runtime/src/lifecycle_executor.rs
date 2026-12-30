@@ -641,7 +641,6 @@ fn advance(
             "agent_run_lifecycle_resolve_response_invalid",
         ));
     }
-    let deadline = agent_run_start.authorization.deadline_at_ms();
     let request = AgentRunStepRequest {
         schema: contract::AGENT_RUN_STEP_SCHEMA.into(),
         job_id: job.job_id.clone(),
@@ -699,7 +698,7 @@ fn advance(
         }
         transition(platform, binding.run, "running", &outcome.transition_reason)?;
         return Ok(Next::Yield {
-            at: retry_at(&outcome, now_ms()?, config.recheck_ms, deadline),
+            at: retry_at(&outcome, now_ms()?, config.recheck_ms),
             reason: outcome.transition_reason,
         });
     }
@@ -831,16 +830,15 @@ fn terminal_state(state: &str) -> Result<TerminalState, Failure> {
     }
 }
 
-fn retry_at(outcome: &AgentRunStepOutcome, now: i64, recheck: i64, deadline: Option<i64>) -> i64 {
-    let at = match outcome.transition_reason.as_str() {
+fn retry_at(outcome: &AgentRunStepOutcome, now: i64, recheck: i64) -> i64 {
+    match outcome.transition_reason.as_str() {
         "execution_recovery_checkpoint_committed" => outcome.retry_at_ms.unwrap_or(now).max(now),
         "execution_host_admission_wait" | "session_workspace_resolve_contended" => {
             now.saturating_add(1000)
         }
         "runtime_job_wait" => now.saturating_add(5 * 60 * 1000),
         _ => now.saturating_add(recheck),
-    };
-    deadline.map_or(at, |deadline| at.min(deadline.max(now)))
+    }
 }
 
 fn cleanup_pending(error: Failure) -> Failure {
@@ -1122,17 +1120,15 @@ mod tests {
     }
 
     #[test]
-    fn waiting_uses_runtime_recovery_deadline_and_authorization_deadline() {
+    fn waiting_uses_runtime_recovery_deadline() {
         let outcome = AgentRunStepOutcome {
             disposition: "waiting",
             terminal_state: None,
             transition_reason: "execution_recovery_checkpoint_committed".into(),
             retry_at_ms: Some(8000),
         };
-        assert_eq!(retry_at(&outcome, 1000, 30000, None), 8000);
-        assert_eq!(retry_at(&outcome, 1000, 30000, Some(4000)), 4000);
-        assert_eq!(retry_at(&outcome, 9000, 30000, None), 9000);
-        assert_eq!(retry_at(&outcome, 9000, 30000, Some(4000)), 9000);
+        assert_eq!(retry_at(&outcome, 1000, 30000), 8000);
+        assert_eq!(retry_at(&outcome, 9000, 30000), 9000);
     }
     #[test]
     fn runtime_job_wait_retains_timed_compensation_and_host_admission_rechecks_promptly() {
@@ -1142,15 +1138,14 @@ mod tests {
             transition_reason: "runtime_job_wait".into(),
             retry_at_ms: None,
         };
-        assert_eq!(retry_at(&outcome, 1000, 30000, None), 301000);
+        assert_eq!(retry_at(&outcome, 1000, 30000), 301000);
         outcome.transition_reason = "execution_host_admission_wait".into();
-        assert_eq!(retry_at(&outcome, 1000, 30000, None), 2000);
+        assert_eq!(retry_at(&outcome, 1000, 30000), 2000);
         outcome.transition_reason = "session_workspace_resolve_contended".into();
-        assert_eq!(retry_at(&outcome, 1000, 30000, None), 2000);
-        assert_eq!(retry_at(&outcome, 1000, 30000, Some(1100)), 1100);
+        assert_eq!(retry_at(&outcome, 1000, 30000), 2000);
         outcome.transition_reason = "session_workspace_resolve_unavailable".into();
-        assert_eq!(retry_at(&outcome, 1000, 30000, None), 31000);
+        assert_eq!(retry_at(&outcome, 1000, 30000), 31000);
         outcome.transition_reason = "question_wait".into();
-        assert_eq!(retry_at(&outcome, 1000, 30000, None), 31000);
+        assert_eq!(retry_at(&outcome, 1000, 30000), 31000);
     }
 }

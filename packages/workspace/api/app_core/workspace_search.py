@@ -1,4 +1,4 @@
-"""Browser search over current authorized materials and explicitly shared results."""
+"""Browser search over currently authorized materials."""
 from urllib.parse import quote, urlencode
 
 from django.core import signing
@@ -94,17 +94,6 @@ def search_workspace(user, workspace_id, *, query, limit=20, cursor=None):
                 href = f"{base}/library?{urlencode(params)}"
             matches.append({"id": kind + ":" + row["id"], "kind": "material", "title": row["displayName"],
                             "snippet": row["_snippet"] or "", "href": href})
-    from .issue_access import visible_issues
-    from .models import IssueDeliverable
-    deliveries = IssueDeliverable.objects.filter(issue_id__in=visible_issues(user, workspace_id).filter(
-        archivedAt__isnull=True).values("pk")).filter(Q(author=user) | Q(recipient=user)).annotate(
-        _folded=Lower("summary")).filter(_folded__contains=query.lower()).annotate(
-        _start=Greatest(StrIndex("_folded", Value(query.lower())) - Value(70), Value(1)),
-    ).annotate(_snippet=Substr("summary", F("_start"), max(SNIPPET_LENGTH, len(query) + 140)))
-    for row in _after(deliveries, "deliverable:", after).order_by("pk").values(
-        "id", "issue_id", "issue__title", "revision", "_snippet")[:limit + 1]:
-        matches.append({"id": "deliverable:" + str(row["id"]), "kind": "deliverable", "title": row["issue__title"],
-                        "snippet": row["_snippet"], "href": f"{base}/work/tasks/{quote(row['issue_id'], safe='')}?{urlencode({'deliverable': str(row['id'])})}"})
     matches.sort(key=lambda item: item["id"])
     has_more = len(matches) > limit
     rows = matches[:limit]

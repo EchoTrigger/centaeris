@@ -14,7 +14,7 @@ import { createRouter } from "../../src/router";
 const sessions = ["first", "second"].map(id => ({ id, workspaceId: "demo", status: "active", title: `${id} favorite`, isPinned: true, origin: "user", projectId: null, currentEnvironmentId: null, executionMode: null, deletedAt: null, isUnread: false, updatedAt: "2026-11-12T00:00:00Z", hasActiveAgentRun: false, latestAttentionSequence: "0", readThroughSequence: "0", attentionRevision: "0", isManuallyUnread: false }));
 type Subscription = Parameters<typeof streamWorkspacePresentation>[0];
 const fixture = vi.hoisted(() => ({
-  subscriptions: [] as Subscription[], writes: [] as unknown[],
+  subscriptions: [] as Subscription[], writes: [] as unknown[], requests: [] as string[],
   workspace: {} as WorkspaceSummary,
   bootstrapSessions: [] as typeof sessions,
 }));
@@ -48,6 +48,7 @@ beforeEach(async () => {
   vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} disconnect() {} });
   vi.stubGlobal("fetch", async (url: string, options?: RequestInit) => {
     const path = new URL(url).pathname;
+    fixture.requests.push(path);
     if (path === "/api/me") return Response.json({ user: { id: "owner", email: "owner@example.com", displayName: "", canVerifyPassword: true, isStaff: false, isSuperuser: false, isExternalLogin: false } });
     if (path === "/api/workspaces") return Response.json({ workspaces: [fixture.workspace] });
     if (path === "/api/models") return Response.json({ models: [] });
@@ -77,6 +78,7 @@ afterEach(() => {
   vi.unstubAllGlobals();
   fixture.subscriptions.length = 0;
   fixture.writes.length = 0;
+  fixture.requests.length = 0;
 });
 async function hydrate(sessionId: string | null) {
   await waitFor(() => expect(fixture.subscriptions.some(item => item.sessionId === sessionId && !item.signal.aborted)).toBe(true));
@@ -90,13 +92,14 @@ async function hydrate(sessionId: string | null) {
   });
 }
 test("legacy placeholder links cannot open work pages for owners or reappear when a chat is pinned", async () => {
-  fixture.workspace = { ...fixture.workspace, navigationItems: ["myIssues", "favorites", "teamHome", "library", "extensions"] };
+  fixture.workspace = { ...fixture.workspace, navigationItems: ["library", "extensions"] };
   window.history.replaceState(null, "", "/w/demo/work/tasks/issue");
   const router = createRouter();
   const user = userEvent.setup();
   render(<FrontendProvider><RouterProvider router={router} /></FrontendProvider>);
   await hydrate(null);
   expect(router.state.location.pathname).toBe("/w/demo/app");
+  expect(fixture.requests.some(path => /\/(issues|notifications|issue-origin)(\/|$)/.test(path))).toBe(false);
   const rail = within(screen.getByRole("navigation", { name: "Main view" }));
   expect(rail.getAllByRole("link").map(link => link.textContent)).toEqual(["Agent", "Library", "Plugins"]);
   for (const id of ["first", "second"]) {
@@ -108,6 +111,22 @@ test("legacy placeholder links cannot open work pages for owners or reappear whe
   expect(screen.queryByText("Content of first")).toBeNull();
   await user.click(screen.getByRole("button", { name: "Unfavorite chat" }));
   await waitFor(() => expect(fixture.writes).toEqual([{ isPinned: false }]));
+  router.dispose();
+});
+
+test("retired developer settings and documentation return to Agent without requesting credentials", async () => {
+  window.history.replaceState(null, "", "/w/demo/settings/developer?view=docs&topic=quickstart");
+  const router = createRouter();
+  render(<FrontendProvider><RouterProvider router={router} /></FrontendProvider>);
+  await hydrate(null);
+  expect(router.state.location.pathname + router.state.location.search).toBe("/w/demo/app");
+  await act(async () => { await router.navigate("/w/demo/settings/preferences"); });
+  const settings = within(await screen.findByRole("navigation", { name: "Settings" }));
+  expect(settings.queryByRole("link", { name: "Developer" })).toBeNull();
+  expect(screen.queryByRole("option", { name: "Developer", hidden: true })).toBeNull();
+  await act(async () => { await router.navigate("/w/demo/settings/developer"); });
+  expect(router.state.location.pathname).toBe("/w/demo/app");
+  expect(fixture.requests.filter(path => path.includes("/api-credentials") || path.startsWith("/api/v1/agent/"))).toEqual([]);
   router.dispose();
 });
 
@@ -128,6 +147,16 @@ test("an unconfigured workspace keeps the default sidebar even after pinned sess
   router.dispose();
 });
 
+test("an explicitly empty sidebar keeps Agent without restoring the default Library link", async () => {
+  fixture.workspace = { ...fixture.workspace, navigationItems: [] };
+  window.history.replaceState(null, "", "/w/demo/app");
+  const router = createRouter();
+  render(<FrontendProvider><RouterProvider router={router} /></FrontendProvider>);
+  const rail = within(await screen.findByRole("navigation", { name: "Main view" }));
+  expect(rail.getAllByRole("link").map(link => link.textContent)).toEqual(["Agent"]);
+  router.dispose();
+});
+
 test("an Agent-only member cannot enter disabled catalogs from a saved URL or settings", async () => {
   fixture.workspace = { ...fixture.workspace, role: "member", navigationItems: ["agent"], featureItems: ["agent"] };
   window.history.replaceState(null, "", "/w/demo/library?view=knowledge");
@@ -137,7 +166,7 @@ test("an Agent-only member cannot enter disabled catalogs from a saved URL or se
   await waitFor(() => expect(router.state.location.pathname).toBe("/w/demo/app"));
   expect(rail.getAllByRole("link").map(link => link.textContent)).toEqual(["Agent"]);
   expect(rail.queryByRole("button", { name: "Favorites" })).toBeNull();
-  for (const path of ["library/file", "extensions", "work", "work/tasks/id", "settings/plugins"]) {
+  for (const path of ["library/file", "extensions", "work", "work/tasks/id", "settings/plugins", "settings/developer"]) {
     await act(async () => { await router.navigate("/w/demo/" + path); });
     await waitFor(() => expect(router.state.location.pathname).toBe("/w/demo/app"));
   }
@@ -224,7 +253,8 @@ test("workspace bootstrap distinguishes defaults from an explicitly empty list",
   for (const featureItems of [undefined, [], ["library"], ["agent", "unknown"], ["agent", "favorites"], ["agent", "agent"], "agent"]) {
     expect(() => requireWorkspaces([{ ...fixture.workspace, featureItems }])).toThrow("workspaces_invalid");
   }
-  for (const navigationItems of [undefined, ["unknown"], ["agent", "agent"], "agent"]) {
+  const retired = ["inbox", "myIssues", "reviews", "favorites", "teamHome", "teamIssues", "teamProjects", "teamViews", "teamLoops"];
+  for (const navigationItems of [...retired.map(id => ["agent", id]), undefined, ["unknown"], ["agent", "agent"], "agent"]) {
     expect(() => requireWorkspaces([{ ...fixture.workspace, navigationItems }])).toThrow("workspaces_invalid");
   }
 });

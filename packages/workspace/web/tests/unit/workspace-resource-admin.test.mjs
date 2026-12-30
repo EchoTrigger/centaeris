@@ -225,7 +225,6 @@ const routeStubs = ["ModelSettings", "PluginSettings", "WorkspaceGroupsRoute", "
 const routeLoad = subjectLoader({ extraOverrides: [
   ...routeStubs,
   ["./SessionArchive", module("export const SessionArchive=()=>null;")],
-  ["./DeveloperSettings", module("export const DEVELOPER_DOC_GROUPS=[];export const developerTopic=()=>null;export const developerDocSearch=()=>'';export const DeveloperSettings=()=>null;")],
   ["react-router", module(`import {context} from ${JSON.stringify(harnessUrl)};export const Link=()=>null;export const Navigate=()=>null;export const useRouteLoaderData=id=>id==="authenticated"?{user:context.user}:context.workspace?{workspace:context.workspace}:null;export const useLoaderData=()=>({workspace:context.workspace});export const useLocation=()=>context.location;export const useSearchParams=()=>[new URLSearchParams(context.location.search)];export const useNavigate=()=>context.navigate;export const useOutletContext=()=>({});export const useRevalidator=()=>context.revalidator;`)],
   ["../components/ExternalLogin", module("export const ExternalIdentitySettings=()=>null;export const SsoFeedback=()=>null;")],
   ["../components/LanguageSelector", module("export const LanguageSelector=()=>null;")],

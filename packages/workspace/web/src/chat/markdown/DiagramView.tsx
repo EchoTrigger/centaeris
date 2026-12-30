@@ -85,7 +85,7 @@ function DiagramViewer({ svg, size, onClose }: { svg: string; size: Size; onClos
       <button type="button" title={t("markdown.actualSize")} aria-label={t("markdown.actualSize")} onClick={() => zoom(1)}>{percent}%</button>
       <button type="button" aria-label={t("officePreview.zoomIn")} onClick={() => zoomBy(1.2)}><Plus /></button>
       <button type="button" title={t("markdown.fitDiagram")} aria-label={t("markdown.fitDiagram")} onClick={() => zoom("fit")}><Scan /></button>
-      <button type="button" aria-label={t("work.close")} onClick={onClose}><X /></button>
+      <button type="button" aria-label={t("workspaceContextPanel.close")} onClick={onClose}><X /></button>
     </div>
     <div className="diagramViewport" ref={viewport}
       onPointerDown={event => {

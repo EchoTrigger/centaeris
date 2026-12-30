@@ -8,7 +8,6 @@ import { i18n } from "../../src/i18n";
 import LibraryPage from "../../src/routes/LibraryRoute";
 
 vi.mock("../../src/api", async original => ({ ...await original<typeof import("../../src/api")>(), apiJson: vi.fn() }));
-vi.mock("../../src/work/WorkBreadcrumb", () => ({ WorkBreadcrumb: ({ current }: { current: string }) => <h1>{current}</h1> }));
 
 const endpoint = "/api/workspaces/one/sources";
 const sourceUrl = `${endpoint}/policies`;

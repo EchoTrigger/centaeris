@@ -85,7 +85,6 @@ impl Default for PostgresConnectionLimits {
     }
 }
 
-pub(crate) mod agent_run_api_purge;
 pub(crate) mod allocation_origin;
 mod capacity_wait;
 pub(crate) mod cleanup_preservation;

@@ -73,7 +73,7 @@ function SourceDirectory({ endpoint, catalogUrl, canCreate, showCreateForm, onCa
     {canCreate && showCreateForm && <CreateSourceForm endpoint={endpoint} onCreated={onCreated} onCancel={onCancelCreate} />}
     {directory.status === "error" ? <div className="catalogEmpty">
       <p role="alert">{t("space.loadFailed")}</p>
-      <button className="workspacePageSecondaryButton" type="button" onClick={() => setRevision(value => value + 1)}>{t("issues.reload")}</button>
+      <button className="workspacePageSecondaryButton" type="button" onClick={() => setRevision(value => value + 1)}>{t("space.reload")}</button>
     </div> : directory.status === "loading" ? <p className="catalogEmpty" role="status">{t("agentChat.loading")}</p> :
       directory.sources.length === 0 ? <p className="catalogEmpty">{t(canCreate ? "space.noSources" : "space.noGrantedSources")}</p> :
         <div className="libraryList spaceSourceList" role="table" aria-label={t("space.sources")}>

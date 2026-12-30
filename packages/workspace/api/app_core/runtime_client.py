@@ -140,8 +140,6 @@ def build_agent_run_start(agent_run, *, controller_authority, execution_mode="pe
     if not isinstance(controller_authority, dict) or controller_authority.get("controllerPurpose") != "execute":
         raise ValueError("agent_run_start_controller_purpose_invalid")
     authorization = _validate_agent_run_binding(agent_run, for_execution=True)
-    if authorization.payload.get("executionPolicy", {}).get("purpose") == "agentRunApi":
-        execution_mode = "perRun"
     start = {
         "schema": AGENT_RUN_START_SCHEMA,
         "agentRunId": agent_run.id,
@@ -179,8 +177,6 @@ def build_agent_run_cleanup(agent_run, controller_authority, *, execution_mode="
             or not agent_run_binding_matches(authorization.payload, agent_run)
             or controller_authority.get("controllerPurpose") != "cleanup"):
         raise ValueError("agent_run_cleanup_binding_invalid")
-    if authorization.payload.get("executionPolicy", {}).get("purpose") == "agentRunApi":
-        execution_mode = "perRun"
     return {"schema": "workspace.agent_run.cleanup.v1", "agentRunId": agent_run.pk,
         "authorizationDigest": authorization.digest, "authorizationSignature": authorization.signature,
         "authorization": authorization.payload,
@@ -242,8 +238,8 @@ def request_host_event_input(session_id, input_id, source, content):
     return result["input"]
 
 
-def schedule_agent_run_lifecycle(agent_run, *, require_current_authority=True) -> str:
-    authorization = _validate_agent_run_binding(agent_run, require_current_authority=require_current_authority)
+def schedule_agent_run_lifecycle(agent_run) -> str:
+    authorization = _validate_agent_run_binding(agent_run)
     job_id = agent_run_lifecycle_job_id(agent_run.id)
     body = {
         "schema": AGENT_RUN_LIFECYCLE_SCHEDULE_SCHEMA,

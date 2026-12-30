@@ -82,9 +82,6 @@ logger = logging.getLogger(__name__)
 router = Router(tags=["internal"], by_alias=True)
 AGENT_RUN_LIFECYCLE_RECONCILE_LIMIT = 100
 AGENT_RUN_LIFECYCLE_DEAD_LETTER_REASON = "agent_run_lifecycle_dead_lettered"
-AGENT_RUN_POLICY_TRANSITION_REASONS = frozenset({
-    "execution_queue_expired", "agent_run_api_deadline_expired", "agent_run_api_authority_revoked",
-})
 SESSION_WORKSPACE_RESOLVE_SCHEMA = "runtime.session_workspace.resolve.v1"
 SESSION_WORKSPACE_RESOLVED_SCHEMA = "runtime.session_workspace.resolved.v1"
 SESSION_WORKSPACE_DOWNLOAD_SCHEMA = "runtime.session_workspace.download.v1"
@@ -1396,7 +1393,7 @@ def _project_run_terminal_locked(run, digest, expected_terminal=None):
         raise ValueError("agent_run_semantic_terminal_mismatch")
     run = project_committed_agent_run(run, terminal)
     if (expected_terminal is not None
-            and run.transitionReason not in AGENT_RUN_POLICY_TRANSITION_REASONS
+            and run.transitionReason != "execution_queue_expired"
             and run.transitionReason != "runtime_session_terminal_committed"):
         run.transitionReason = "runtime_session_terminal_committed"
         run.save(update_fields=["transitionReason", "updatedAt"])
@@ -1517,30 +1514,12 @@ def _expire_queued_run_locked(agent_run):
     Logical waits remain running and never enter this policy. Cancellation is
     committed by Runtime; the API records the reason, not a fabricated terminal.
     """
-    if agent_run.session.purpose == "agentRunApi":
-        return _cancel_agent_run_api_run_if_required(agent_run)
     if (agent_run.status != "queued" or agent_run.startedAt is not None
             or (timezone.now() - agent_run.createdAt).total_seconds()
             < settings.EXECUTION_QUEUE_WAIT_SECONDS):
         return False
     request_agent_run_cancellation(agent_run)
     agent_run.transitionReason = "execution_queue_expired"
-    agent_run.save(update_fields=["transitionReason", "updatedAt"])
-    return True
-
-
-def _cancel_agent_run_api_run_if_required(agent_run):
-    if agent_run.status not in {"queued", "running"}:
-        return False
-    policy = agent_run.authorization.payload["executionPolicy"]
-    if timezone.now().timestamp() * 1000 >= policy["deadlineAtMs"]:
-        reason = "agent_run_api_deadline_expired"
-    elif not agent_run_membership_is_current(agent_run):
-        reason = "agent_run_api_authority_revoked"
-    else:
-        return False
-    request_agent_run_cancellation(agent_run, require_current_authority=False)
-    agent_run.transitionReason = reason
     agent_run.save(update_fields=["transitionReason", "updatedAt"])
     return True
 
@@ -1626,17 +1605,12 @@ def reconcile_agent_run_lifecycle(request):
                     )
                 terminalized += 1
                 continue
-            agent_run_api = agent_run.session.purpose == "agentRunApi"
             if job is None:
-                if agent_run_api:
-                    schedule_agent_run_lifecycle(agent_run, require_current_authority=False)
-                else:
-                    schedule_agent_run_lifecycle(agent_run)
+                schedule_agent_run_lifecycle(agent_run)
             else:
                 # Existing jobs already own their Runtime wakeups. Keep the
                 # same authority and binding checks without a no-op schedule RPC.
-                authorization = _validate_agent_run_binding(
-                    agent_run, require_current_authority=not agent_run_api)
+                authorization = _validate_agent_run_binding(agent_run)
                 if (
                     job.get("jobId") != agent_run_lifecycle_job_id(agent_run.id)
                     or job.get("jobKind") != AGENT_RUN_LIFECYCLE_JOB_KIND
@@ -1646,9 +1620,7 @@ def reconcile_agent_run_lifecycle(request):
                     or job.get("status") not in {"queued", "leased", "running"}
                 ):
                     raise RuntimeError("agent_run_lifecycle_job_binding_invalid")
-            if agent_run_api:
-                _cancel_agent_run_api_run_if_required(agent_run)
-            if agent_run.status == "queued" and not agent_run_api:
+            if agent_run.status == "queued":
                 with transaction.atomic():
                     current = (AgentRun.objects.select_for_update(of=("self",))
                                .select_related("authorization", "modelConfig", "session", "environment")
@@ -1664,7 +1636,7 @@ def reconcile_agent_run_lifecycle(request):
             )
             AgentRun.objects.filter(
                 id=agent_run.id, status__in={"queued", "running"}
-            ).exclude(transitionReason__in={"execution_queue_expired", "agent_run_api_deadline_expired", "agent_run_api_authority_revoked"}).update(
+            ).exclude(transitionReason="execution_queue_expired").update(
                 transitionReason="agent_run_lifecycle_reconcile_pending")
     return JsonResponse(
         {"scheduled": scheduled, "terminalized": terminalized, "pending": pending,
@@ -1701,10 +1673,6 @@ def reconcile_agent_run_cleanup(request):
             status = "unknown"
         pending.append({"agentRunId": run.pk, "authorizationDigest": run.authorization.digest,
             "terminalState": terminal, "jobStatus": status})
-    # The Worker visits this boundary every five seconds. Daily product GC also
-    # invokes this collector, while this bounded pass reclaims Agent Run API data promptly.
-    from app_core.agent_run_api_cleanup import collect_agent_run_api_cleanup
-    collect_agent_run_api_cleanup(limit=1)
     return JsonResponse({"schema": "runtime.agent_run_cleanup.reconciled.v1", "checked": len(runs),
         "pending": pending, "next": next_cursor})
 
@@ -1775,7 +1743,7 @@ def transition_agent_run(request):
                     response = JsonResponse({"error": "execution_queue_expiry_unavailable"}, status=503)
                     response["Retry-After"] = "5"
                     return response
-            if agent_run.transitionReason in AGENT_RUN_POLICY_TRANSITION_REASONS:
+            if agent_run.transitionReason == "execution_queue_expired":
                 reason = agent_run.transitionReason
             if state == "running":
                 if agent_run.status == "running":

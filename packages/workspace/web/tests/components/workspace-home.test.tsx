@@ -218,7 +218,7 @@ test("workspace search reports a failed source and can retry the same query", as
 
 test("workspace settings replace the catalog navigation and return to the same draft", async () => {
   const user = userEvent.setup();
-  const workspace = { id: "research", name: "Research", role: "owner", avatarUrl: null, featureItems: null, navigationItems: ["myIssues", "agent", "library", "extensions"] };
+  const workspace = { id: "research", name: "Research", role: "owner", avatarUrl: null, featureItems: null, navigationItems: ["agent", "library", "extensions"] };
   const anotherWorkspace = { ...workspace, id: "design", name: "Design" };
   vi.stubGlobal("fetch", async (url: string) => {
     if (url.endsWith("/archived-sessions")) return Response.json({ sessions: [{ id: "archived", title: "Archived conversation" }] });
@@ -228,7 +228,6 @@ test("workspace settings replace the catalog navigation and return to the same d
       filterOptions: { locations: [], deletedBy: [] },
     });
     if (url.endsWith("/session-projects")) return Response.json({ projects: [] });
-    if (url.endsWith("/api-credentials")) return Response.json({ credentials: [] });
     return Response.json({ objects: [], sessions: [] });
   });
   const router = createMemoryRouter([{
@@ -247,7 +246,6 @@ test("workspace settings replace the catalog navigation and return to the same d
         { path: "settings/preferences", Component: SettingsRoute },
         { path: "settings/general", Component: SettingsRoute },
         { path: "settings/archive", Component: SettingsRoute },
-        { path: "settings/developer", Component: SettingsRoute },
       ],
     }],
   }], { initialEntries: ["/w/research/app?projectId=example"] });
@@ -297,24 +295,6 @@ test("workspace settings replace the catalog navigation and return to the same d
   expect(screen.getByRole("heading", { name: "archive.title" })).toBeTruthy();
   expect(screen.queryByText("Archived conversation")).toBeNull();
 
-  await user.click(screen.getByRole("link", { name: "developer.title" }));
-  await user.click(await screen.findByRole("link", { name: "developer.docs" }));
-  await screen.findByRole("heading", { name: "developer.doc.quickstart.title" });
-  expect(screen.queryByRole("navigation", { name: "shellSidebar.settings" })).toBeNull();
-  await user.click(screen.getByRole("link", { name: "developer.doc.errors.title" }));
-  await screen.findByRole("heading", { name: "developer.doc.errors.title" });
-  expect(router.state.location.search).toBe("?view=docs&topic=errors");
-  await router.navigate(-1);
-  await screen.findByRole("heading", { name: "developer.doc.quickstart.title" });
-  const docs = screen.getByRole("navigation", { name: "developer.docs" });
-  await user.click(within(docs).getByRole("link", { name: "developer.doc.events.title" }));
-  expect(await screen.findByText("/api/v1/agent/operations/{operationId}")).toBeTruthy();
-  expect(screen.getByText("artifactCompleted")).toBeTruthy();
-  await user.click(within(docs).getByRole("link", { name: "developer.doc.artifacts.title" }));
-  await screen.findByRole("heading", { name: "developer.doc.artifacts.title" });
-  expect(router.state.location.search).toBe("?view=docs&topic=artifacts");
-  await user.click(screen.getByRole("link", { name: "developer.backToSettings" }));
-  await screen.findByRole("heading", { name: "developer.agentRunApi" });
   expect(screen.getByRole("navigation", { name: "shellSidebar.settings" })).toBeTruthy();
   await user.click(screen.getByRole("link", { name: "settingsRoute.backToApp" }));
 

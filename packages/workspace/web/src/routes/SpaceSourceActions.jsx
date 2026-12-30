@@ -117,7 +117,7 @@ export function SourceGroupAccess({ endpoint, workspaceEndpoint, onChange }) {
   return <section className="spaceSourceSection" aria-labelledby={headingId}>
     <header className="spaceSourceSectionHeading"><h3 id={headingId}>{t("space.grantHeading")}</h3></header>
     {view.status === "loading" && <p role="status">{t("agentChat.loading")}</p>}
-    {view.status === "error" && <><p className="spaceSourceError" role="alert">{t("space.grantLoadFailed")}</p><button className="workspacePageSecondaryButton" type="button" onClick={reload}>{t("issues.reload")}</button></>}
+    {view.status === "error" && <><p className="spaceSourceError" role="alert">{t("space.grantLoadFailed")}</p><button className="workspacePageSecondaryButton" type="button" onClick={reload}>{t("space.reload")}</button></>}
     {view.status === "loaded" && <>
       <SourceAudience audience={audience} busy={pending} groupName={groupName} reload={reload} />
       {view.grants.length ? <ul className="spaceSourceGrants">{view.grants.map(grant => <li key={grant.id}>
@@ -137,7 +137,7 @@ export function SourceGroupAccess({ endpoint, workspaceEndpoint, onChange }) {
         <button className="workspacePageSecondaryButton" type="submit" disabled={!selectedGroup || pending}>{t("space.grantSubmit")}</button>
       </form>}
       {!action && error && <p className="spaceSourceError" role="alert">{t(error.status === 409 ? "space.grantExists" : "space.grantFailed")}</p>}
-      {!action && error?.status === 409 && <button className="workspacePageSecondaryButton" type="button" onClick={reload}>{t("issues.reload")}</button>}
+      {!action && error?.status === 409 && <button className="workspacePageSecondaryButton" type="button" onClick={reload}>{t("space.reload")}</button>}
       {feedback && <p className="spaceSourceFeedback" role="status">{t(feedback)}</p>}
       {action?.kind === "edit" && <WorkspaceDialog title={t("space.grantEditGroup", { name: groupName(action.grant) })} busy={pending} onClose={closeAction}
         error={error ? t("space.grantUpdateFailed") : ""}>

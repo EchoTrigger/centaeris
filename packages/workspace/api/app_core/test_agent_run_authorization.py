@@ -95,28 +95,13 @@ class AgentRunAuthorizationContractTests(SimpleTestCase):
         with self.assertRaisesRegex(ValueError, "signature mismatch"):
             verify_agent_run_authorization_signature(payload, KEY, signature)
 
-    def test_agent_run_api_policy_is_required_signed_and_schema_specific(self):
+    def test_execution_policy_and_retired_schema_are_rejected(self):
         payload = fixture()
-        payload["schema"] = "workspace.agent_run_authorization.v3"
-        with self.assertRaises(ValueError):
-            authorization_signature(payload, KEY)
-        payload["executionPolicy"] = {"purpose": "agentRunApi", "deadlineAtMs": 1_800_000_000_000}
-        signature = authorization_signature(payload, KEY)
-        verify_agent_run_authorization_signature(payload, KEY, signature)
-        payload["executionPolicy"]["deadlineAtMs"] += 1
-        with self.assertRaisesRegex(ValueError, "signature mismatch"):
-            verify_agent_run_authorization_signature(payload, KEY, signature)
-        for policy in ({"purpose": "interactive", "deadlineAtMs": 1},
-                       {"purpose": "agentRunApi", "deadlineAtMs": 0},
-                       {"purpose": "agentRunApi", "deadlineAtMs": True},
-                       {"purpose": "agentRunApi", "deadlineAtMs": 2**63},
-                       {"purpose": "agentRunApi", "deadlineAtMs": 1, "unknown": True}):
-            payload["executionPolicy"] = policy
-            with self.subTest(policy=policy), self.assertRaises(ValueError):
-                authorization_signature(payload, KEY)
-        payload["schema"] = "workspace.agent_run_authorization.v2"
-        with self.assertRaises(ValueError):
-            authorization_signature(payload, KEY)
+        retired = {"schema": "workspace.agent_run_authorization.v3"}
+        policy = {"executionPolicy": {"purpose": "agentRunApi", "deadlineAtMs": 1_800_000_000_000}}
+        for extra in (retired, policy, retired | policy):
+            with self.subTest(extra=extra), self.assertRaises(ValueError):
+                authorization_signature(payload | extra, KEY)
 
     def test_profile_resources_enforce_transport_ranges(self):
         from .environment_profile import environment_profile_digest

@@ -1,21 +1,15 @@
 import copy
-from datetime import timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
 import json
 import os
 import threading
 import urllib.error
-import uuid
 from unittest.mock import patch
 
 from django.contrib.auth.models import User
 from django.test import SimpleTestCase, TestCase, override_settings
-from django.utils import timezone
 
-from .agent_run_api_credentials import create_credential
-from .agent_run_api_protocol import CreateRunRequest
-from .agent_run_api_runs import accept_run
 from .agent_run_authorization_factory import create_agent_run_authorization
 from .models import AgentRun, ModelConfig, Workspace, WorkspaceMembership
 from .platform_reconciler import InternalApi, Reconciler, run
@@ -35,16 +29,6 @@ class LifecycleReconciliationTests(TestCase):
         agent_run = AgentRun.objects.create(workspace=self.workspace, session=session,
             user=self.user, modelConfig=self.model, prompt="hello", status=status)
         create_agent_run_authorization(agent_run, image_digest="sha256:" + "a" * 64)
-        return agent_run
-
-    def api_run(self):
-        credential, _ = create_credential(self.user, self.workspace.pk, self.model.pk, name="Reconcile")
-        profile = {"schema": "runtime.execution_profile.v1", "imageDigest": "sha256:" + "a" * 64}
-        with patch("app_core.agent_run_api_runs.request_execution_profile", return_value=profile), patch(
-            "app_core.agent_run_api_runs.schedule_agent_run_lifecycle", return_value="inserted"
-        ):
-            _, agent_run = accept_run(credential,
-                f"{int(timezone.now().timestamp())}.{uuid.uuid4()}", CreateRunRequest(prompt="hello"))
         return agent_run
 
     @staticmethod
@@ -107,29 +91,6 @@ class LifecycleReconciliationTests(TestCase):
         agent_run.refresh_from_db()
         self.assertEqual(agent_run.status, "queued")
         self.assertEqual(agent_run.transitionReason, "execution_queue_expired")
-
-    def test_existing_api_job_still_cancels_after_authority_revocation(self):
-        agent_run = self.api_run()
-        self.membership.delete()
-        self.assert_api_cancellation(agent_run, "agent_run_api_authority_revoked")
-
-    def test_existing_api_job_still_cancels_at_its_deadline(self):
-        agent_run = self.api_run()
-        deadline = timezone.now() + timedelta(minutes=11)
-        with patch("app_core.http.internal.timezone.now", return_value=deadline):
-            self.assert_api_cancellation(agent_run, "agent_run_api_deadline_expired")
-
-    def assert_api_cancellation(self, agent_run, reason):
-        with patch("app_core.http.internal.request_agent_run_cancellation") as cancel:
-            result, schedule = self.reconcile(self.job(agent_run, status="queued"))
-        self.assertEqual(result["pending"], 0)
-        schedule.assert_not_called()
-        cancel.assert_called_once()
-        self.assertEqual(cancel.call_args.args[0].pk, agent_run.pk)
-        self.assertEqual(cancel.call_args.kwargs, {"require_current_authority": False})
-        agent_run.refresh_from_db()
-        self.assertEqual(agent_run.status, "queued")
-        self.assertEqual(agent_run.transitionReason, reason)
 
 
 class PlatformReconcilerTests(SimpleTestCase):

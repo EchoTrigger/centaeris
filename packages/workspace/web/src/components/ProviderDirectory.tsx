@@ -145,7 +145,7 @@ function DirectorySettings({ provider, callbackBaseUrl, busy, setBusy, redirect,
   const blocked = data.unmatchedCount > 0 || data.conflictCount > 0;
   const ready = provider.enabled && data.hasToken && data.userCount > 0 && !blocked;
   return <div className="directorySettings">
-    <CopyField label={t("directory.address")} value={data.baseUrl} copy={t("developer.copyAddress")} />
+    <CopyField label={t("directory.address")} value={data.baseUrl} copy={t("directory.copyAddress")} />
     {token && <CopyField label={t("directory.token")} value={token} copy={t("directory.copyToken")} />}
     <div className="directoryRow">
       {!provider.enabled && <span>{t("directory.disabled")}</span>}

@@ -9,7 +9,7 @@ from django.db.migrations.executor import MigrationExecutor
 from django.test import TestCase, TransactionTestCase, SimpleTestCase
 from .models import ModelConfig, Session, SessionProject, Workspace, WorkspaceMembership
 from .testing import create_session
-from .session_model_settings import selected_session_model, SessionModelSettingsError
+from .session_model_settings import session_selection, SessionModelSettingsError
 
 
 class SessionOwnershipTests(TestCase):
@@ -48,11 +48,11 @@ class SessionOwnershipTests(TestCase):
         self.assertEqual(result.status_code, 400)
         ModelConfig.objects.create(id="explicit-model")
         with self.assertRaises(SessionModelSettingsError):
-            selected_session_model(self.workspace.pk, "", None, user_id=self.user.pk)
-        model, mode = selected_session_model(self.workspace.pk, "explicit-model", None, user_id=self.user.pk)
+            session_selection(self.workspace.pk, "", None, user_id=self.user.pk)
+        model, mode, _ = session_selection(self.workspace.pk, "explicit-model", None, user_id=self.user.pk)
         self.assertEqual(model.pk, "explicit-model")
         with self.assertRaisesRegex(SessionModelSettingsError, "model_thinking_mode_unsupported"):
-            selected_session_model(self.workspace.pk, "explicit-model", "", user_id=self.user.pk)
+            session_selection(self.workspace.pk, "explicit-model", "", user_id=self.user.pk)
 
     def test_retired_storage_queue_protects_shared_library_and_reclaims_unreferenced_key(self):
         import hashlib

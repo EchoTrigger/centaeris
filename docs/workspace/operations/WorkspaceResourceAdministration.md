@@ -101,7 +101,7 @@ management. Audit records describe the action without secret values.
 ## Upgrade from shared platform configuration
 
 Migration `0046_workspace_owned_resources` preserves provider/model rows for
-historical references, disables the shared models and providers, revokes Agent Run API
+historical references, disables shared models and providers, revokes external
 credentials bound to those models, and deletes shared provider and MCP secrets.
 Workspace-local configuration and credentials remain scoped to their workspace.
 Preserving a historical identity does not preserve permission to execute with a
@@ -123,15 +123,23 @@ an unrelated package with the same name.
 The migration is explicitly irreversible. Deleted secrets cannot be recovered by
 a reverse migration. Rolling deployment code back alone does not restore the
 previous platform configuration; recovery requires a coordinated restoration of
-the pre-upgrade database and matching storage. Settle in-flight external work
-before a planned credential retirement, since the retired key cannot query or
-cancel its former Agent Run API operations. Emergency revocation still takes priority.
+the pre-upgrade database and matching storage.
 
 The release gate must use a database at migration `0045` with a historical Run,
 legacy plugin binding and both shared and workspace-local credentials, migrate
 forward, then exercise authorized history reads, current selection and secret
 isolation. Directly invoking the migration function on today's model registry
 does not establish historical-state migration compatibility.
-See [Agent Run API upgrade acceptance](../eval/AgentRunAPIUpgradeAcceptance.md) for the
-historical PostgreSQL fixture, executable commands, and the separately recorded
-completed and pending checks.
+
+## Retiring work pages and external agent access
+
+Before applying `0112` and `0113`, block new submissions on the old deployment.
+Drain executions, usage receipts, file writes, releases and deliveries. Stop
+the old writers and verify that retained sessions still have their original
+owners, files and usage records. Keep the database and matching storage together
+for recovery. The migrations remove work records and external credentials.
+They keep private session history inaccessible to interactive users.
+
+If a migration stops, resolve the reported ownership or pending work on the
+matching deployment before retrying. Do not mark the migration as applied or
+change a private session into an interactive one.

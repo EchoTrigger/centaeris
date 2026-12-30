@@ -1,7 +1,6 @@
-import { animate } from "@centaeris/ui/motion";
 import { useTranslation } from "../i18n";
-import { useLayoutEffect, useRef, useState } from "react";
-import { Archive, ArrowLeft, Building2, ChevronRight, Cpu, KeyRound, Network, Server, Settings, ShieldCheck, SlidersHorizontal, Terminal, Users } from "lucide-react";
+import { useRef, useState } from "react";
+import { Archive, ArrowLeft, Building2, ChevronRight, Cpu, KeyRound, Network, Server, Settings, ShieldCheck, SlidersHorizontal, Users } from "lucide-react";
 import { Link, Navigate, useLoaderData, useLocation, useNavigate, useOutletContext, useRouteLoaderData } from "react-router";
 import { ApiError, apiJson, jsonOptions } from "../api";
 import { LanguageSelector } from "../components/LanguageSelector";
@@ -18,7 +17,6 @@ import WorkspaceMembersRoute from "./WorkspaceMembersRoute";
 import EnvironmentSettings from "./EnvironmentSettings";
 import WorkspaceProfileSettings from "./WorkspaceProfileSettings";
 import { SessionArchive } from "./SessionArchive";
-import { DEVELOPER_DOC_GROUPS, developerDocSearch, developerTopic, DeveloperSettings } from "./DeveloperSettings";
 import { useNavigationScroll, useWorkspaceNavigation } from "../shell/workspaceNavigationState";
 import { canUseFeature, EXTENSIONS_NAVIGATION_ITEM, workspaceAgentPath } from "../shell/workspaceNavigationItems";
 import { WORKSPACE_NAVIGATION_ICONS } from "../shell/workspaceNavigationIcons";
@@ -39,7 +37,6 @@ const SECTIONS = (t) => ({
   archive: { label: t("archive.title"), title: t("archive.title"), icon: Archive, workspaceMember: true },
   groups: { label: t("settingsRoute.groups"), title: t("settingsRoute.groups"), icon: Network, group: t("settingsRoute.workspace"), hiddenInNav: true },
   models: { label: t("appRoute.models"), title: t("appRoute.models"), icon: Cpu, group: t("settingsRoute.workspace"), resourceManagement: true },
-  developer: { label: t("developer.title"), title: t("developer.title"), icon: Terminal, group: t("settingsRoute.workspace"), workspaceMember: true },
 });
 
 function Preferences({ userId }) {
@@ -203,26 +200,12 @@ export default function SettingsPage() {
   const chat = useOutletContext();
   const isAccountRoute = location.pathname.startsWith("/settings/");
   const section = location.pathname.split("/").at(-1);
-  const searchParams = new URLSearchParams(location.search);
-  const docTopic = section === "developer" && searchParams.get("view") === "docs" ? developerTopic(searchParams.get("topic")) : null;
-  const showingDocs = docTopic !== null;
   const navigationRef = useRef(null);
-  const previouslyShowingDocs = useRef(showingDocs);
-  useLayoutEffect(() => {
-    const changed = previouslyShowingDocs.current !== showingDocs;
-    previouslyShowingDocs.current = showingDocs;
-    const nav = navigationRef.current;
-    if (!changed || !nav || window.matchMedia?.("(prefers-reduced-motion: reduce)").matches) return;
-    const playback = animate(nav, { opacity: [0.65, 1] }, { duration: 0.12, ease: "easeOut" });
-    return () => playback.cancel();
-  }, [showingDocs]);
   const workspace = workspaceData?.workspace || (isAccountRoute ? accountData?.workspace : null);
   const navigation = useWorkspaceNavigation(user.id, workspace?.id ?? null);
-  useNavigationScroll(navigationRef, navigation, showingDocs ? "developerDocs" : "settings");
+  useNavigationScroll(navigationRef, navigation, "settings");
   const home = workspace ? workspaceAgentPath(workspace.id) : "/";
   const closeTo = safeReturnTo(location.state?.returnTo, workspace) || safeReturnTo(chat?.returnTo, workspace) || home;
-  const lastDocTopic = docTopic || developerTopic(location.state?.developerTopic);
-  const developerNavigation = { returnTo: closeTo, developerTopic: lastDocTopic };
   const canManageWorkspace = Boolean(workspace && ADMIN_ROLES.has(workspace.role));
   const canManageResources = Boolean(workspace && (canManageWorkspace || user?.isSuperuser));
   const sections = SECTIONS(t);
@@ -257,8 +240,6 @@ export default function SettingsPage() {
     : section === "plugins" ? <WorkspaceExtensions workspace={workspace} isSuperuser={user.isSuperuser} returnTo={closeTo} />
     : section === "members" ? <WorkspaceMembersRoute embedded />
     : section === "archive" ? <SessionArchive key={workspace.id} workspace={workspace} returnTo={closeTo} />
-    : section === "developer" ? <DeveloperSettings key={workspace.id} workspaceId={workspace.id} canManage={canManageWorkspace}
-      topic={docTopic} lastTopic={lastDocTopic} navigationState={developerNavigation} />
     : section === "environment" ? <EnvironmentSettings key={workspace.id} workspace={workspace} />
       : section === "groups" ? <WorkspaceGroupsRoute key={workspace.id} embedded onModelsChanged={chat?.onModelsChanged} />
         : section === "models" ? <ModelSettings key={workspace.id} workspace={workspace} onModelsChanged={() => chat?.onModelsChanged?.()} />
@@ -266,24 +247,9 @@ export default function SettingsPage() {
   return (
     <div className="workspaceSettingsPage">
       <aside className="workspaceSettingsNav">
-        <Link className="workspaceSettingsBack" to={docTopic ? sectionPath("developer") : closeTo} state={docTopic ? developerNavigation : undefined}>
-          <ArrowLeft aria-hidden="true" />{t(docTopic ? "developer.backToSettings" : "settingsRoute.backToApp")}
+        <Link className="workspaceSettingsBack" to={closeTo}>
+          <ArrowLeft aria-hidden="true" />{t("settingsRoute.backToApp")}
         </Link>
-        {docTopic ? <>
-          <nav ref={navigationRef} className="workspaceSettingsSections" aria-label={t("developer.docs")}>
-            {DEVELOPER_DOC_GROUPS.map(({ label, topics }) => <section key={label}>
-              <h2>{t(label)}</h2>
-              {topics.map(topic => <Link key={topic} aria-current={topic === docTopic ? "page" : undefined}
-                to={{ search: developerDocSearch(topic) }} state={developerNavigation}>{t(`developer.doc.${topic}.title`)}</Link>)}
-            </section>)}
-          </nav>
-          <select className="workspaceSettingsSectionPicker" aria-label={t("developer.docs")} value={docTopic}
-            onChange={event => navigate({ search: developerDocSearch(event.target.value) }, { state: developerNavigation })}>
-            {DEVELOPER_DOC_GROUPS.map(({ label, topics }) => <optgroup key={label} label={t(label)}>
-              {topics.map(topic => <option key={topic} value={topic}>{t(`developer.doc.${topic}.title`)}</option>)}
-            </optgroup>)}
-          </select>
-        </> : <>
         <nav ref={navigationRef} className="workspaceSettingsSections" aria-label={t("shellSidebar.settings")}>
           {groups.map(({ label, entries }) => <section key={label ?? "archive"}>
             {label && label !== t("settingsRoute.personal") ? <h2>{label}</h2> : null}
@@ -300,10 +266,9 @@ export default function SettingsPage() {
             {entries.map(([key, item]) => <option key={key} value={key}>{item.label}</option>)}
           </optgroup> : entries.map(([key, item]) => <option key={key} value={key}>{item.label}</option>))}
         </select>
-        </>}
       </aside>
-      <main className="workspaceSettingsContent" aria-label={docTopic ? t(`developer.doc.${docTopic}.title`) : selected.title}
-        ref={focusSettingsContent} tabIndex={-1} key={docTopic || section}>
+      <main className="workspaceSettingsContent" aria-label={selected.title}
+        ref={focusSettingsContent} tabIndex={-1} key={section}>
         <div className="workspaceSettingsScroll">{body}</div>
       </main>
     </div>

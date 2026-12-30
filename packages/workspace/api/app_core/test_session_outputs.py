@@ -88,11 +88,10 @@ class SessionOutputsTests(SessionRecordFixture, TestCase):
                 self.assertEqual(response.json(), {"error": "session_outputs_query_invalid"})
 
     def test_only_a_current_member_owning_an_interactive_unpurged_session_can_list(self):
-        api_session = Session.objects.create(workspace=self.workspace, owner=self.user, purpose="agentRunApi")
         purged = Session.objects.create(
             workspace=self.workspace, owner=self.user, status="deleted", deletedAt=self.now, purgedAt=self.now,
         )
-        for session_id in (api_session.id, purged.id, "missing"):
+        for session_id in (purged.id, "missing"):
             response = self.client.get(f"/api/sessions/{session_id}/outputs")
             self.assertEqual(response.status_code, 404)
             self.assertEqual(response.json(), {"error": "session_not_found"})

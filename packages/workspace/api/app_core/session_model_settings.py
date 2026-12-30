@@ -9,16 +9,9 @@ class SessionModelSettingsError(ValueError):
     pass
 
 
-def selected_session_model(workspace_id, model_config_ref, thinking_mode, *, user_id):
-    model, mode, _ = session_selection(
-        workspace_id, model_config_ref, thinking_mode, user_id=user_id, include_sources=False,
-    )
-    return model, mode
-
-
 def session_selection(workspace_id, model_config_ref, thinking_mode, *, user_id,
-                      source_ids=None, use_default_sources=False, allow_sole_model=False, include_sources=True):
-    policy = member_policy(workspace_id, user_id, include_sources=include_sources)
+                      source_ids=None, use_default_sources=False, allow_sole_model=False):
+    policy = member_policy(workspace_id, user_id)
     if policy:
         if policy.blocked and not (model_config_ref and policy.can_choose_alternative):
             raise SessionModelSettingsError("chat_policy_unavailable")

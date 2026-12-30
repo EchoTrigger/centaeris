@@ -177,14 +177,6 @@
 .shSearchButton[aria-pressed="true"], .shSearchFilters button[aria-pressed="true"], .shSearchResults button[aria-selected="true"] { font-weight: var(--navigation-selected-weight); }
 .workPrimaryNav { min-height:0; flex:1; grid-template-columns:minmax(0,1fr); grid-auto-rows:max-content; overflow-y:auto; align-content:start; gap:0; }
 .shNavGroup { display:grid; min-width:0; gap:var(--workspace-list-row-gap); }
-.shTeams { min-width:0; margin-top:18px; }
-.workPrimaryNav > .shFavorites { min-width:0; padding:0; overflow:hidden; }
-.shNavGroupToggle { display:flex; width:100%; align-items:center; gap:5px; height:30px; padding:0 8px; border:0; background:transparent; border-radius:6px; font:inherit; font-size:12px; color:var(--process-text); cursor:pointer; text-align:left; }
-.shNavGroupToggle:focus-visible { outline: 1px solid var(--outline); outline-offset:-2px; }
-.shNavGroupToggle > span:last-child { display:flex; }
-.shNavGroupToggle svg { width:10px; height:10px; }
-.shNavGroupContent { overflow:hidden; }
-.shNavGroupRows { display:grid; grid-template-columns:minmax(0,1fr); gap:var(--workspace-list-row-gap); }
 .shAgentGlyph {
   display: inline-grid;
   width: 20px;
@@ -698,10 +690,6 @@
   .shSidebar .shPrimaryNav { display: flex; grid-row: 2; align-items: center; gap: 4px; margin: 0 1px; }
   .shSidebar .workPrimaryNav { overflow-x:auto; }
   .shSidebar .shNavGroup { display:contents; margin-top:0; }
-  .shSidebar .shFavorites { display:none; }
-  .shSidebar .shTeams { display:flex; flex:none; align-items:center; margin-top:0; }
-  .shSidebar .shTeams > .shNavGroupToggle { width:auto; flex:none; }
-  .shSidebar .shTeams .shNavGroupRows { display:flex; }
   .shSidebar .shPrimaryNav .shRow { width: auto; min-height: var(--navigation-row-height); }
   .shSidebar .shScroll { display: none; }
   .workspaceDrawer { position: fixed; inset: 0 auto 0 0; width: min(300px, calc(100% - 40px)); max-width: none; height: 100dvh; max-height: none; margin: 0; padding: 0; border: 0; background: var(--workspace-rail); color: var(--on-surface); overflow: visible; }
@@ -711,11 +699,6 @@
   .workspaceDrawer .shPrimaryNav { display: grid; margin: 4px 0; }
   .workspaceDrawer .workPrimaryNav { align-content:start; gap:0; }
   .workspaceDrawer .shNavGroup { display:grid; }
-  .workspaceDrawer .shTeams { min-width:0; margin-top:18px; }
-  .workspaceDrawer .shFavorites { display:block; }
-  .workspaceDrawer .shTeams { display:block; margin-top:18px; }
-  .workspaceDrawer .shTeams > .shNavGroupToggle { width:100%; }
-  .workspaceDrawer .shTeams .shNavGroupRows { display:grid; }
   .workspaceDrawer .shScroll { display: block; }
   .workspaceDrawer .workspaceSessionList { display: grid; }
   .workspaceDrawer .workspaceSessionRow { width: 100%; }

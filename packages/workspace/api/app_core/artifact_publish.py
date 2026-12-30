@@ -67,9 +67,6 @@ ARTIFACT_PUBLICATION_STATUS_FIELDS = {
     "toolCallId",
 }
 MAX_METADATA_BYTES = 64 * 1024
-AGENT_RUN_API_ARTIFACT_BYTES = 8 * 1024 * 1024
-AGENT_RUN_API_TOTAL_ARTIFACT_BYTES = 16 * 1024 * 1024
-AGENT_RUN_API_ARTIFACT_COUNT = 4
 
 
 class ArtifactPublishError(Exception):
@@ -151,9 +148,8 @@ def _lock_publication(agent_run, metadata, expected):
     membership = shared_submission_membership_for(agent_run.user, agent_run.workspace_id)
     if membership is None or membership.pk != agent_run.membership_ref:
         raise ArtifactPublishError("artifact_scope_mismatch", 403)
-    api_run = agent_run.session.purpose == "agentRunApi"
     try:
-        session = Session.objects.select_for_update(no_key=not api_run).get(pk=agent_run.session_id)
+        session = Session.objects.select_for_update(no_key=True).get(pk=agent_run.session_id, purpose="interactive")
         run = AgentRun.objects.select_for_update().get(pk=agent_run.pk)
         publication = ArtifactPublication.objects.select_for_update().get(
             publicationId=metadata["publicationId"]
@@ -183,7 +179,6 @@ def _lock_publication(agent_run, metadata, expected):
         raise ArtifactPublishError("artifact_publish_state_conflict")
     if artifact.status == "staging" and publication.status == "published":
         raise ArtifactPublishError("artifact_publication_state_conflict")
-    _require_agent_run_api_authority(run)
     _require_child_execution(run, metadata)
     if artifact.status == "staging":
         if "subagentJobId" not in metadata and run.status not in {"queued", "running"}:
@@ -197,8 +192,7 @@ def _finish_publication(publication, artifact, agent_run, metadata, *, verified_
     if publication.status == "published":
         return publication, artifact
     if artifact.status == "staging":
-        if agent_run.session.purpose != "agentRunApi":
-            _ingest_artifact_library_copy(artifact, agent_run, metadata, verified_source=verified_source)
+        _ingest_artifact_library_copy(artifact, agent_run, metadata, verified_source=verified_source)
         artifact.status = "published"
         artifact.publishedAt = timezone.now()
         artifact.failureReason = ""
@@ -243,7 +237,7 @@ def _store_and_publish_artifact(request, agent_run, metadata, artifact):
                 # winner without dispatching a second conditional write.
                 locator = store.find_version(artifact)
             recovered_copy = None
-            if source is None and artifact.status == "staging" and agent_run.session.purpose != "agentRunApi":
+            if source is None and artifact.status == "staging":
                 os.makedirs(settings.MEDIA_ROOT, exist_ok=True)
                 recovered_copy = files.enter_context(TemporaryFile(dir=settings.MEDIA_ROOT))
             verify_artifact_bytes(locator, artifact.sizeBytes, artifact.sha256, copy_to=recovered_copy)
@@ -464,26 +458,14 @@ def _bound_agent_run(body: dict) -> AgentRun:
         raise ArtifactPublishError("artifact_agent_run_authorization_invalid")
     if body["authorizationDigest"] != frozen.digest:
         raise ArtifactPublishError("artifact_scope_mismatch", 403)
-    _require_agent_run_api_authority(frozen.agent_run)
     _require_child_execution(frozen.agent_run, body)
     return frozen.agent_run
-
-
-def _require_agent_run_api_authority(agent_run: AgentRun) -> None:
-    if agent_run.session.purpose == "agentRunApi":
-        from .agent_run_api_credentials import authority_is_current, credential_for_run
-
-        credential = credential_for_run(agent_run)
-        if credential is None or not authority_is_current(credential):
-            raise ArtifactPublishError("artifact_scope_mismatch", 403)
 
 
 def _prepare_publication(
     agent_run: AgentRun, metadata: dict
 ) -> tuple[ArtifactPublication, Artifact]:
     with transaction.atomic():
-        if agent_run.session.purpose == "agentRunApi":
-            Session.objects.select_for_update().get(pk=agent_run.session_id)
         locked_agent_run = AgentRun.objects.select_for_update(of=("self",)).select_related(
             "session",
         ).get(id=agent_run.id)
@@ -518,8 +500,6 @@ def _prepare_publication(
         if artifact is not None:
             _require_artifact_bytes(artifact, metadata, "artifact_filename_conflict")
         else:
-            if locked_agent_run.session.purpose == "agentRunApi":
-                _require_agent_run_api_artifact_budget(locked_agent_run, metadata["sizeBytes"])
             artifact_id = new_artifact_id()
             try:
                 stored_filename = safe_filename(metadata["filename"])
@@ -555,19 +535,6 @@ def _prepare_publication(
             artifact=artifact,
         )
         return publication, artifact
-
-
-def _require_agent_run_api_artifact_budget(agent_run: AgentRun, size_bytes: int) -> None:
-    # The Run row lock serializes reservations, including unfinished uploads.
-    if size_bytes > AGENT_RUN_API_ARTIFACT_BYTES:
-        raise ArtifactPublishError("artifact_size_limit_exceeded", 413)
-    reserved = list(Artifact.objects.filter(
-        agent_run=agent_run, status__in={"staging", "published"},
-    ).values_list("sizeBytes", flat=True))
-    if len(reserved) >= AGENT_RUN_API_ARTIFACT_COUNT:
-        raise ArtifactPublishError("artifact_count_limit_exceeded", 413)
-    if sum(reserved) + size_bytes > AGENT_RUN_API_TOTAL_ARTIFACT_BYTES:
-        raise ArtifactPublishError("artifact_total_size_limit_exceeded", 413)
 
 
 def _require_idempotent_publication(

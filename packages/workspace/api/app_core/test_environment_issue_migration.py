@@ -24,18 +24,25 @@ class EnvironmentIssueMigrationTests(TransactionTestCase):
                     session = manager("Session").create(workspace_id=workspace.pk, owner_id=user.pk)
                     environment = manager("SessionEnvironment").create(session_id=session.pk)
                     manager("Session").filter(pk=session.pk).update(current_environment_id=environment.pk)
-                names = ["Workspace", "Session", "SessionEnvironment"]
+                before = {name: list(manager(name).values()) for name in ("Workspace", "Session", "SessionEnvironment")}
                 if source == "0063_issue_deliverables_and_templates":
                     manager("Issue").create(workspace_id=workspace.pk, creator_id=user.pk, title="Retained issue")
-                    names.append("Issue")
-                before = {name: list(manager(name).order_by("pk").values()) for name in names}
+                    existing_issue = manager("Issue").values().get()
 
                 executor = MigrationExecutor(database)
                 self.assertNotIn("app_core", executor.loader.detect_conflicts())
                 targets = executor.loader.graph.leaf_nodes("app_core")
                 self.assertEqual(len(targets), 1)
-                executor.migrate(targets)
-                apps = executor.loader.project_state(targets).apps
+                merged = [("app_core", "0064_merge_environment_resources")]
+                apps = executor.migrate(merged).apps
+                if source == "0063_issue_deliverables_and_templates":
+                    self.assertEqual(manager("Issue").values().get(), existing_issue)
+                issue = manager("Issue").create(workspace_id=workspace.pk, creator_id=user.pk, title="New issue")
+                self.assertEqual(manager("Issue").get(pk=issue.pk).title, "New issue")
+
+                apps = MigrationExecutor(database).migrate(targets).apps
+                with self.assertRaises(LookupError):
+                    apps.get_model("app_core", "Issue")
                 for name, rows in before.items():
                     fields = tuple(rows[0])
                     self.assertEqual(list(manager(name).order_by("pk").values(*fields)), rows)
@@ -45,5 +52,3 @@ class EnvironmentIssueMigrationTests(TransactionTestCase):
                 added.refresh_from_db(using=database.alias)
                 self.assertEqual(added.resource_defaults, current.execution_resources)
                 self.assertEqual(added.resource_defaults_revision, 1)
-                issue = manager("Issue").create(workspace_id=workspace.pk, creator_id=user.pk, title="New issue")
-                self.assertEqual(manager("Issue").get(pk=issue.pk).title, "New issue")

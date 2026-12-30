@@ -529,6 +529,19 @@ class IdentityApplicationMigrationTests(TransactionTestCase):
                 provider_id=provider.pk, provider_revision=revision, provider_fingerprint=fingerprint,
                 state_digest="a" * 64, session_digest="b" * 64, purpose="login", return_to="/",
                 expires_at=timezone.now() + timedelta(minutes=5))
+            # Test the historical guards before the irreversible work retirement.
+            approval = MigrationExecutor(db).migrate([("app_core", "0095_identity_approval_time")]).apps
+            bindings = approval.get_model("app_core", "ExternalIdentity").objects
+            configs = approval.get_model("app_core", "IdentityProviderConfiguration").objects
+            bindings.update(approved_at=timezone.now())
+            with self.assertRaisesRegex(RuntimeError, "Cannot discard identity approval times"):
+                MigrationExecutor(db).migrate([("app_core", "0094_identity_applications")])
+            bindings.update(approved_at=None)
+            configs.update(configuration={**data, "provisioningMode": "approval", "targetWorkspaceId": "workspace"})
+            with self.assertRaisesRegex(RuntimeError, "Cannot discard identity applications"):
+                MigrationExecutor(db).migrate(previous)
+            configs.update(configuration=data)
+
             migrate_current(db)
             apps = migrate_current(db)
             source, config, _ = next(saved_configurations())
@@ -540,11 +553,3 @@ class IdentityApplicationMigrationTests(TransactionTestCase):
             self.assertEqual(apps.get_model("app_core", "SsoAuthorizationAttempt").objects.get().provider_revision,
                              revision)
             self.assertFalse(IdentityApplication.objects.exists())
-            ExternalIdentity.objects.update(approved_at=timezone.now())
-            with self.assertRaisesRegex(RuntimeError, "Cannot discard identity approval times"):
-                MigrationExecutor(db).migrate([("app_core", "0094_identity_applications")])
-            ExternalIdentity.objects.update(approved_at=None)
-            apps.get_model("app_core", "IdentityProviderConfiguration").objects.update(
-                configuration={**data, "provisioningMode": "approval", "targetWorkspaceId": "workspace"})
-            with self.assertRaisesRegex(RuntimeError, "Cannot discard identity applications"):
-                MigrationExecutor(db).migrate(previous)

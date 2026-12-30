@@ -6,7 +6,7 @@ from django.utils import timezone
 from ninja import Router, Status
 from pydantic import Field, model_validator
 
-from app_core.models import AgentRun, Issue, McpBearerCredential, SourceObject, UserLibraryObject, UserWorkspaceGuideState
+from app_core.models import AgentRun, McpBearerCredential, SourceObject, UserLibraryObject, UserWorkspaceGuideState
 from app_core.plugin_catalog import load_plugin_connector_resources, load_plugin_interfaces
 from app_core.workspace_access import (
     WORKSPACE_ADMIN_ROLES, locked_workspace_membership_for,
@@ -21,7 +21,7 @@ from .security import session_auth
 router = Router(tags=["workspace guide"], by_alias=True)
 
 
-GuideStepId = Literal["models", "materials", "plugins", "connections", "conversation", "issue"]
+GuideStepId = Literal["models", "materials", "plugins", "connections", "conversation"]
 
 
 class GuideStep(StrictSchema):
@@ -96,9 +96,8 @@ def _steps(user, membership):
         workspace=workspace, user=user, session__owner=user,
         session__purpose="interactive", session__status="active", acting_app__isnull=True,
     ).exists()
-    completed["issue"] = Issue.objects.filter(workspace=workspace, creator=user).exists()
     return [{"id": step, "completed": completed[step]}
-        for step in ("models", "materials", "plugins", "connections", "conversation", "issue")
+        for step in ("models", "materials", "plugins", "connections", "conversation")
         if step in completed]
 
 

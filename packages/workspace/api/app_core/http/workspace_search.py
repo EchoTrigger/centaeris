@@ -14,7 +14,7 @@ router = Router(tags=["workspace-search"], by_alias=True)
 
 class SearchMatch(StrictSchema):
     id: str
-    kind: Literal["material", "deliverable"]
+    kind: Literal["material"]
     title: str
     snippet: str
     href: str

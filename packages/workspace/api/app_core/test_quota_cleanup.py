@@ -107,7 +107,7 @@ class QuotaCleanupTests(TestCase):
         collect_due_quota_receipts(limit=1)
         self.assertEqual(ModelRunLog.objects.get().pk, live.pk)
 
-    def test_gc_command_rechecks_detached_receipts_without_retiring_api_operations(self):
+    def test_gc_command_rechecks_detached_receipts_independently(self):
         self.rule(durationSeconds=600)
         receipt = self.attempt()
         call_command("gc_deleted_resources", dry_run=True, stdout=StringIO())

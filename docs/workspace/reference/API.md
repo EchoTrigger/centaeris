@@ -219,149 +219,7 @@ explicitly before saving. A restricted group must leave the audience before
 its last rule can be removed. A stale revision or conflicting write returns
 HTTP 409 and leaves the saved configuration intact.
 
-## Agent Run API
-
-Workspace owners and administrators manage API credentials through
-session-authenticated `GET` and `POST /api/workspaces/{workspaceId}/api-credentials`
-and `DELETE /api/workspaces/{workspaceId}/api-credentials/{credentialId}`.
-Creation requires `name` and `modelConfigRef`. `pluginNames` and `sourceObjectRefs`
-are optional and default to empty scopes. Each credential binds the issuing
-membership, Workspace, model configuration and explicit plugin and material scopes.
-
-Lists return metadata and `canCopy`. The issuer can retrieve the secret through
-`GET /api/workspaces/{workspaceId}/api-credentials/{credentialId}/secret` when
-the credential still authorizes execution. The response uses `Cache-Control: no-store`.
-Secrets issued before this feature are available only to callers who saved them.
-If creation times out, check the list before trying again.
-
-Deletion returns `204`, permanently removes the credential and invalidates its
-secret. Active runs are cancelled through the lifecycle reconciler. Internal
-operations needed for cleanup are erased once cleanup completes. Routine
-rotation settles and saves results before deletion. Delete a compromised
-credential immediately.
-
-New API keys use the prefix `app-` and 24 random letters or digits.
-Previously issued keys continue to work. External callers send the complete key in `Authorization: Bearer <secret>`.
-`POST /api/v1/agent/execute` accepts a required `prompt` and optional sorted, unique
-`sourceObjectRefs` selected from the credential's current material scope. Its
-required `Idempotency-Key` has the form `<Unix-seconds>.<UUIDv4>`. The key is valid
-for 24 hours from its embedded timestamp, with at most five minutes of future clock
-skew. Unknown fields and query parameters are rejected. Acceptance atomically
-records the Run and receipt, then schedules the existing Runtime lifecycle.
-
-Inspect `Content-Type` before parsing: a new accepted POST returns
-`200 text/event-stream`; repeating an already accepted operation with the same
-credential, key and input returns `200 application/json` containing only its
-current receipt. A same-key retry after an uncommitted attempt can still be the
-first accepted call and return SSE.
-`Accept` does not select a response mode. HTTP `200` is not proof that the Run or
-delivery completed. An accepted new call streams the following sequence.
-
-1. `runAccepted` provides `operationId`, `runId`, `acceptedAt`, `deadlineAt`,
-   `expiresAt`, `runStatus`, and `cleanupStatus`.
-2. `runProgress` provides `runId` and a `stage` of `queued`, `running`, or
-   `delivering`. Comment frames keep idle connections active.
-3. `outputText` provides committed assistant text in ordered `text` chunks
-   after execution reaches a terminal state; it is not a live token stream.
-   A failed or cancelled Run may contain only the last partial assistant response.
-4. Each artifact starts with `artifactStarted`, followed by indexed
-   `artifactChunk` frames containing Base64 `data`, then `artifactCompleted` or
-   `artifactFailed`. Start and completion metadata include `artifactId`,
-   `filename`, `contentType`, `sizeBytes`, and `sha256`. Completion also includes
-   `chunkCount`. Artifact chunks are numbered from zero. Verify length and SHA-256
-   before publishing the received file locally. Completion metadata must match
-   the start event. Keep partial files separate and never replace an existing
-   caller file. A failed artifact can be followed by other valid artifacts;
-   retain verified files while reporting the overall delivery failure.
-5. `runFinished` separately reports `runStatus` and `deliveryStatus`. The Run may
-   succeed while file delivery fails. A lost terminal frame leaves the caller's
-   observation uncertain.
-
-Each file is limited to 8 MiB, each Run to 16 MiB of raw artifact bytes and four
-artifacts. Execution has a ten-minute deadline from acceptance, including queue
-time. Terminal output delivery is bounded to 60 seconds. Connection loss closes
-delivery while the original Run continues. Explicit cancellation uses
-`POST /api/v1/agent/executions/{runId}/cancel` with an empty body. A `202` response records
-the request, while a `200` response reports an existing terminal state. Query the
-original operation to confirm cancellation; completion may win the race.
-Cancellation does not undo external side effects.
-
-For an already accepted operation, the same key and input return its minimal
-JSON receipt. Changed input returns `409 operation_conflict`. Callers can inspect the original identity with
-`GET /api/v1/agent/operations/{operationId}`. This endpoint returns receipt and
-status fields, including a known terminal `reasonCode`. Text and files are
-delivered only through the original response. An expired key returns
-`410 operation_expired` even after its receipt has been erased. Timeouts, proxy
-failures, and response loss require checking or resubmitting the same identity.
-The Core tool-execution intent and receipt determine recovery of uncertain
-side effects. Deduplication applies to Run acceptance within one credential's
-scope, not exactly-once external plugin effects or identities across key rotation.
-The request fingerprint uses the trimmed prompt and validated material IDs.
-
-Persist the original endpoint, credential reference, operation ID and request
-body before POST, and retain the Run ID and receipt timestamps after acceptance.
-Use the same credential for lookup. A `404` immediately after a timed-out submit
-can precede acceptance and is not proof that retrying with a new key is safe.
-For an intentional submit retry, reuse the original key and request body. Never
-change a timestamp or generate a new key merely to recover a lost response.
-
-The client's wait, execution deadline, delivery lease and receipt expiry are
-separate boundaries. `expiresAt` is not a result-download deadline. Generate a
-key immediately before its first use: a nearly expired unused key can currently
-be accepted even when its lookup window ends before the Run's deadline. Proposed
-changes to this and to recoverable results are recorded separately in the
-[Agent Run API design](../architecture/AgentRunAPI.md).
-
-Agent Run API execution uses a private temporary Session, a signed v3 execution policy,
-`perRun` allocation, disabled human questions, and explicit credential scopes.
-Personal-library access is disabled. Artifact publication verifies the existing
-publication identity and bytes into temporary Run-owned storage. After terminal
-execution, settled physical cleanup and Host retirement, and closed or expired
-delivery, the collector erases execution content, temporary files, snapshots,
-authorization, and private Session records. The minimal receipt remains until
-its key expires. Immutable physical-cleanup provenance remains available to the
-Runtime's control contracts.
-
-Run the backend example with `CENTAERIS_RUN_KEY` set in the caller's environment.
-Save the operation identity printed before network access. The example verifies
-artifact bytes and atomically creates each destination file.
-
-```sh
-python scripts/workspace/agent_run_client.py \
-  --url https://workspace.example \
-  --prompt 'Generate an editable Word project brief and publish the final docx.' \
-  --output ./received
-```
-
-Inspect an uncertain call without submitting another Run:
-
-```sh
-python scripts/workspace/agent_run_client.py \
-  --url https://workspace.example \
-  --status --operation-id '<original-operation-id>'
-```
-
-Submission exits `0` only after complete successful delivery, `2` when it receives
-a JSON receipt without output, and `1` for transport, protocol or delivery
-failure. `--status` exits `0` for a successful lookup; inspect `runStatus`
-separately. If deliberately retrying a submit, use the original `--operation-id`,
-prompt and credential. No retry resumes a lost original stream.
-
-In Workspace Web, **Settings → Developer** provides the API address, credential
-management and a minimal request example in cURL and Node.js. Quickstart adds
-a saved first request and status lookup for both choices.
-The **Docs** tab bundles the integration guides and the generated request,
-response and event fields with that Web build. The quickstart explains the
-first-call and original-operation status examples. The first-call example saves
-request identity before sending and refuses to overwrite an existing request directory.
-The artifacts guide owns the Word example and file-verification instructions.
-Link directly to a page using its URL, for example
-`/w/{workspaceId}/settings/developer?view=docs&topic=events`.
-After changing the public wire definitions, regenerate the reference with
-`uv run --frozen --package api python scripts/workspace/agent-run-api-reference.py`.
-The generated reference includes required headers, response media types and the
-condition for each success response. Human guides explain recovery policy; they
-must not present a receipt as output or invent a result-replay endpoint.
+## Workspace transport contracts
 
 This document owns only Workspace transports. Exact fields are enforced by the
 Django and Rust definitions in this repository.
@@ -398,42 +256,6 @@ Historical Host details remain stored JSON facts; the durable tool error retains
 the canonical `sandbox_unavailable` category for receipt recovery. Old results
 are not replayed or rewritten. Container selection and authorization checks are
 unchanged; nono is not introduced into hosted execution.
-
-### Conversation messages and reset
-
-`POST /api/v1/agent/messages` accepts the same prompt, material references and
-headers as `/execute`, with an optional `conversationId`. The first message
-creates a credential-owned conversation. Save the ID from `runAccepted` or the
-operation receipt. Supply that ID to continue with a new operation key, or omit
-it to start a new conversation. Output uses the original SSE response.
-
-`POST /api/v1/agent/conversations/{conversationId}/close` takes an empty body
-and returns `conversationId` and `closedAt`. Repeating a close preserves the
-timestamp until the next accepted message. The run and delivery have their own
-lifecycles.
-
-Workspace owners and administrators can set `resetPolicy` when creating a key
-or by sending `PATCH /api/workspaces/{workspaceId}/api-credentials/{credentialId}`
-with `{"resetPolicy":"onReopen"}`. The supported values are `never` (the
-default), `onReopen`, `after10Minutes`, `after15Minutes`, `after30Minutes`,
-and `after60Minutes`. The current policy applies when a new message arrives after
-an explicit close. Before the threshold, the original conversation resumes. At
-or after the threshold, the accepted message starts a fresh conversation and
-returns its new ID. A competing request for the superseded ID receives
-`409 conversation_reset` with the replacement `conversationId`. An accepted
-operation replay returns the original IDs.
-
-Allow the preceding run and workspace release to finish before continuing the
-same conversation. On `session_has_active_agent_run` or
-`session_workspace_preservation_pending`, wait and retry the same request. Use
-the original credential for messages, close, receipt lookup and cancellation.
-An unrelated credential receives `404` for the conversation.
-
-The service keeps the private context for resumable conversations and reports
-`cleanupStatus: retained`. Context reclamation starts after replacement or
-credential deletion and waits for every run, release and delivery in that
-conversation. Operation lookup remains subject to the original key's expiry.
-Conversation IDs do not provide transcript or artifact retrieval.
 
 ## Workspace and Session resources
 
@@ -518,7 +340,7 @@ ID and an explicit empty list returns `409 operation_conflict`.
 Losing access to any fixed Source blocks submission with
 `400 chat_policy_unavailable`. Attachments remain available. App-delegated
 submissions cannot select shared Sources. For a nonempty fixed selection,
-delegated apps and API credentials receive `403 shared_source_scope_forbidden`.
+delegated apps receive `403 shared_source_scope_forbidden`.
 
 The receipt binds the request for defaults or the explicit set of IDs.
 Reordering IDs preserves the same identity. Changing the selection or the
@@ -699,96 +521,6 @@ Migration `0040_question_responses` enables the receipt command and rejects any
 remaining `runtime.await_question.v1` wait. Those old records have no authoritative
 question body to copy; they must be resolved or reconstructed from authoritative
 records before upgrading. New pending records use `runtime.await_question.v2`.
-
-## Workspace Issues
-
-Issues are durable Workspace business records. Django owns their fields and
-change history; Agent Run execution and Session events retain their separate
-contracts. Completing a Run does not complete an Issue. These routes do not
-create Runs, Reviews or business Projects. Assignment and status events create
-personal Inbox notifications in the same transaction.
-
-All Issue routes require a signed-in current member of an active Workspace.
-Owner, admin and member roles can create and edit records in that Workspace.
-An Issue identifier does not grant access across Workspaces. Mutation requests
-use the existing browser CSRF contract. Assignees must be current members of
-the same Workspace; `null` clears the assignment.
-
-| Action | Method and path | Input / response |
-| --- | --- | --- |
-| List Issues | `GET /api/workspaces/{workspaceId}/issues` | `mine`, `archived`, `limit`, `offset`; `{issues, total}` |
-| Create Issue | `POST /api/workspaces/{workspaceId}/issues` | `title`, optional `description`, `status`, `assigneeId`; HTTP 201 `{issue}` |
-| Read Issue | `GET /api/workspaces/{workspaceId}/issues/{issueId}` | `{issue}` |
-| Edit or archive Issue | `PATCH /api/workspaces/{workspaceId}/issues/{issueId}` | Required `version`; optional `title`, `description`, `status`, `assigneeId`, `archived`; `{issue}` |
-| Read activity | `GET /api/workspaces/{workspaceId}/issues/{issueId}/events` | `limit`, `offset`; `{events, total}` |
-| List assignees | `GET /api/workspaces/{workspaceId}/issues/assignees` | `{assignees: [{id, name}]}` |
-
-An Issue contains `id`, `workspaceId`, `title`, `description`, `status`,
-`assigneeId`, `creatorId`, `version`, `archivedAt`, `createdAt` and `updatedAt`.
-Timestamps use ISO 8601. `assigneeId` and `archivedAt` can be null. Status is one
-of `backlog`, `todo`, `inProgress`, `done`, `canceled`; creation defaults to
-`todo`, an empty description and no assignee. Titles must be nonblank after
-trimming and at most 240 characters. Unknown input fields are rejected.
-
-List requests default to unarchived records and 50 results from offset zero.
-`mine=true` selects records assigned to the signed-in user; `archived=true`
-selects archived records only. Lists sort by update time descending, then ID.
-Archive and restore retain the record and its history; there is no hard-delete
-endpoint.
-
-A successful change increments `version` and writes an immutable Issue event
-in the same database transaction. A stale version returns HTTP 409 without
-changing the record or history. A patch that changes no values creates no event
-and does not increment the version. Events carry `id`, `issueId`, `actor`
-(`id`, `name`), `type`, `changes` and `createdAt`. Types are `created`, `updated`,
-`archived`, `restored`; changes map each affected field to `{before, after}`.
-The activity endpoint returns chronological events with deterministic ordering.
-No API permits editing or deleting an event.
-
-Web Issues and My issues use these records and URL-selected details. Browser
-refresh and navigation reload authoritative records; local browser storage is
-not the business-data store.
-
-## Personal Inbox notifications
-
-Inbox notifications are durable per-recipient projections of Issue events.
-Creating an Issue with an assignee, or assigning an existing Issue, notifies the
-new assignee. Status changes notify the creator and current assignee. The actor
-and users without current Workspace membership are excluded. When both rules
-select the same recipient for the same event, one notification is stored, with
-assignment taking precedence. Title-only edits, archive/restore and no-op edits
-do not create notifications. Existing historical events are not backfilled.
-
-Issue changes, their event and recipient notifications commit together. Each
-notification retains the event reference and the Issue title at creation.
-The database enforces one notification per event and recipient. Notifications
-have independent read and archive timestamps; archiving a notification never
-archives its Issue or changes another recipient's Inbox.
-
-| Action | Method and path | Input / response |
-| --- | --- | --- |
-| List own notifications | `GET /api/workspaces/{workspaceId}/notifications` | `view`, `limit`, `offset`; `{notifications, total, unreadCount}` |
-| Read own notification | `GET /api/workspaces/{workspaceId}/notifications/{notificationId}` | `{notification}` |
-| Update receipt | `PATCH /api/workspaces/{workspaceId}/notifications/{notificationId}` | One or both of `read`, `archived` as booleans; `{notification}` |
-
-`view` accepts `inbox` (default, unarchived), `unread` (unarchived and unread),
-or `archived`. Lists sort newest first with an ID tiebreak. Pagination defaults
-to 50 rows and offset zero, with a maximum limit of 100. `unreadCount` counts all
-unarchived unread notifications for this recipient in this Workspace.
-
-A notification contains `id`, `workspaceId`, `issueId`, `issueTitle`, `kind`,
-`event`, `readAt`, `archivedAt` and `createdAt`. `kind` is `assigned` or
-`statusChanged`; `event` uses the existing Issue event representation.
-Receipt timestamps are generated by the server. Repeating an already-applied
-boolean state preserves its timestamp. Empty, null and unknown patch fields are
-rejected. All endpoints require current active Workspace membership and restrict
-records to the signed-in recipient, including for Workspace administrators.
-Mutations use the browser CSRF contract.
-
-Web Inbox replaces sample notifications with these records. Selection and
-filters live in the URL; acknowledgement changes appear after server acceptance.
-Reloading or returning focus fetches current notifications. The linked Issue
-keeps a return destination to the originating Inbox selection and filter.
 
 ## Hosted command acceptance
 
@@ -1482,8 +1214,8 @@ has a different publication identity. Only a verified receipt yields an
 `GET /api/workspaces/{workspaceId}/guide` returns
 `{ "guide": { "dismissed": false, "steps": [{ "id": "materials", "completed": false }] } }`.
 Owners and administrators receive steps in this order: `models`, `materials`,
-`plugins`, `connections`, `conversation`, `issue`. Members receive `materials`,
-`conversation`, `issue`. Both methods require browser session authentication and
+`plugins`, `connections`, `conversation`. Members receive `materials` and
+`conversation`. Both methods require browser session authentication and
 current membership in an active workspace; missing membership returns
 `404 workspace_not_found`, including for platform operators.
 
@@ -1509,49 +1241,12 @@ Completion is recomputed from authoritative records:
   or whose required credential is saved in this workspace. This indicates
   configuration only; no live service connection is tested.
 - `conversation`: an interactive AgentRun by the recipient in an active session
-  they own in this workspace. Empty sessions and Agent Run API sessions do not count.
-- `issue`: an issue created by the recipient in this workspace.
+  they own in this workspace. Empty sessions do not count.
 
 Invalid package metadata returns `503 plugin_catalog_invalid`; an enablement
 without an installation returns `409 workspace_plugin_enablement_invalid`.
 Failed completion checks or persistence do not acknowledge a dismissal.
 
-
-## Issue executions
-
-`POST /api/workspaces/{workspaceId}/issues/{issueId}/executions` accepts strict
-`{operationId, version, modelConfigRef, thinkingMode?, instructions?}` and returns the existing
-202 hosted operation receipt (`submitMessage`, `sessionId`, `agentRunId`, `turnId`).
-It requires browser authentication, CSRF and current workspace membership. Issue
-version conflicts and archived Issues reject new acceptance. Replaying accepted
-input returns its original receipt despite later Issue edits; changed input
-conflicts. The immutable Issue snapshot, caller-owned interactive Session,
-AgentRun, authorization and receipt commit together. The shared message admission
-path owns execution and lifecycle scheduling. Issue status is not completed by
-starting or finishing an AgentRun.
-
-`GET` on the same URL accepts `limit` and `offset`, returning `{executions,total}`.
-Each entry contains `id`, `sessionId`, `agentRunId`, `latestAgentRunId`, `title`,
-`status`, `waitingForInput`, `createdAt`. `agentRunId` identifies the immutable
-initial execution; status and `latestAgentRunId` describe the latest Run in the
-same conversation. `waitingForInput` reuses the current Runtime question authority
-and response receipt; a historical pause event does not establish a current wait.
-Only the requesting user's accessible active, unarchived linked conversations are
-returned. Issue visibility does not grant access to another member's transcript.
-
-Execution creation also accepts optional `instructions`, at most 8192 characters,
-appended to the accepted Issue context. Empty instructions preserve the existing
-operation identity. Ordinary follow-up messages and question responses use the
-existing conversation endpoints, retaining the same Session and Issue origin.
-Agent results are readable through the linked execution without submitting a
-deliverable. Sharing a selected result remains an optional separate action.
-
-`GET /api/workspaces/{workspaceId}/sessions/{sessionId}/issue-origin` returns
-`{origin:{issueId,executionId,title}}`, or `{origin:null}` for an unrelated or no
-longer visible Issue. It requires browser authentication, current membership and
-an owned active, unarchived interactive Session. The title is read from the
-currently visible Issue, not from an old snapshot. Web uses this origin to return
-to the Issue and expand the corresponding execution's results after refresh.
 
 ## Workspace model access
 
@@ -1666,10 +1361,7 @@ A single available model cannot satisfy that requirement.
 A Source lock needs an explicit list in the group or its workspace.
 The list can include several Sources. Use `[]` to prevent selection of any
 shared Sources. A lock takes precedence over adjustable defaults. A group
-cannot lift a workspace lock. Issue executions keep the explicit model
-requirement and obey model restrictions. They use the Issue's own
-attachments and never connect the group's chat Sources. API credentials
-cannot inherit shared Sources or override a model lock.
+cannot lift a workspace lock.
 
 A stale write or preview returns `409 chat_policy_changed`. Invalid targets,
 incompatible locks, and equal-priority disagreements for overlapping groups
@@ -1784,45 +1476,11 @@ Outcome logs include the job ID, status, reason, queue wait and processing time;
 failures include the exception class and HTTP status when available. Prompts,
 generated titles, credentials and raw provider errors are excluded.
 
-## Workspace work forms and submitted results
-
-`GET /api/workspaces/{workspaceId}/issue-templates` lists installed forms.
-Owner/admin members can install one with `POST`, supplying `key`, `name` and a
-strict `definition`. Definitions support text, textarea, date, decimal money and
-bounded item lists, required fields, money minima and date ordering. Business
-definitions are Workspace data, not built-in financial policy. Issue creation
-accepts `templateKey` and `properties`, captures the definition revision, validates
-the values and derives record visibility. Later edits use that captured definition.
-`participants` records are visible only to their creator and current assignee;
-ordinary records retain Workspace visibility. Listing, activity, notifications,
-material links and execution entry points use the same record visibility.
-Execution prompts include the captured form and its instructions.
-
-`GET /api/workspaces/{workspaceId}/issues/{issueId}/deliverables` lists submissions
-visible to the caller. `POST` accepts `version`, `executionId`, `agentRunId`,
-`summary`, selected `artifactIds`, `recipientId` and optional `replacesId`.
-The caller must own the linked execution and its Run; selected artifacts must be
-published current files from that Run. A submission captures immutable summary,
-file identities, recipient and revision. A replacement preserves author and
-recipient. Participants-only records restrict recipients to their participants.
-
-`POST .../deliverables/{deliverableId}/responses` accepts `version`, `action`
-(`feedback` or `accept`) and `text`. Feedback requires text; acceptance belongs
-to the recipient. Replaced submissions cannot receive new responses. These
-operations advance the Issue version and notify the other participant without
-marking the Issue done. Concurrent writes return a version conflict.
-
-`GET .../deliverables/{deliverableId}/artifacts/{artifactId}` checks current
-membership, record visibility, submission author/recipient and captured file
-identity before streaming. Sharing a submission grants no access to the private
-execution conversation or its unselected files. Deleted or changed files are
-unavailable. Artifact references do not create a new independent file copy.
-
 ## Authorized browser resource search
 
 `GET /api/workspaces/{workspaceId}/search?query=...&limit=20&cursor=...` searches
-current personal materials, granted Workspace source objects and summaries
-explicitly submitted to the caller. Responses contain `matches` (`id`, `kind`,
+current personal materials and granted Workspace source objects.
+Responses contain `matches` (`id`, `kind`,
 `title`, bounded `snippet`, `href`) and `nextCursor`. Cursors bind caller,
 Workspace, query and page size. Every page checks current authorization.
 Existing private conversation search remains a separate authorized endpoint.
@@ -1830,7 +1488,7 @@ Existing private conversation search remains a separate authorized endpoint.
 Body matches use existing `DerivedRepresentation` and `KnowledgeSegment` data
 bound to the owner's current content generation and hash. Unindexed objects can
 match names; search neither scans original files nor creates an Agent Run or a
-synchronous extraction task. Submitted summaries retain their explicit audience.
+synchronous extraction task.
 
 `GET /api/workspaces/{workspaceId}/search/materials/{kind}/{objectId}` accepts
 optional `representationId` and `offset`. It rechecks membership, ownership or

@@ -19,11 +19,8 @@ def create_agent_run_authorization(
     declared_inputs: list[dict] | None = None,
     personal_library: bool = False,
     shared_source_ids: tuple[str, ...] = (),
-    execution_policy: dict | None = None,
 ) -> AgentRunAuthorization:
     with plugin_lifecycle_lock():
-        if agent_run.session.purpose == "agentRunApi" and personal_library:
-            raise ValueError("agent_run_api_personal_library_forbidden")
         if shared_source_ids and (agent_run.session.purpose != "interactive" or agent_run.app_delegation_id):
             raise ValueError("shared_source_scope_forbidden")
         if not agent_run_membership_is_current(agent_run):
@@ -44,7 +41,6 @@ def create_agent_run_authorization(
             message_asset_refs,
             image_digest=image_digest,
             declared_inputs=declared_inputs,
-            execution_policy=execution_policy,
         )
         return AgentRunAuthorization.objects.create(
             id=authorization_id,

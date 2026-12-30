@@ -79,12 +79,11 @@ class SessionSearchTests(SessionRecordFixture, TestCase):
         self.assertEqual(len(rows), 1)
         self.assertEqual(rows[0]["match"]["eventId"], final.pk)
 
-    def test_other_users_archived_deleted_and_noninteractive_sessions_are_excluded(self):
+    def test_other_users_archived_and_deleted_sessions_are_excluded(self):
         for fields in (
             {"owner": self.other},
             {"archivedAt": timezone.now()},
             {"status": "deleted", "deletedAt": timezone.now(), "deletedBy": self.user},
-            {"purpose": "agentRunApi"},
         ):
             session = Session.objects.create(**{"workspace": self.workspace, "owner": self.user, "title": "私密权限", **fields})
             self.commit(self.message_run(session), "user_message", {"text": "私密权限"})

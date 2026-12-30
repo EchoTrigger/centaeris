@@ -205,7 +205,7 @@ function SourceFiles({ objects, index, canWrite, refreshing, indexReadFailed, en
             </button>}
             {t("libraryRoute.name")}
           </span>
-          <span role="columnheader">{t("work.status")}</span>
+          <span role="columnheader">{t("space.status")}</span>
         </div>
         {objects.map(item => <SourceFileRow key={`${item.id}/${item.sourceVersion}`} item={item} index={index} refreshing={refreshing}
           indexReadFailed={indexReadFailed} sourceUrl={sourceUrl} checked={isSelected(item)}
