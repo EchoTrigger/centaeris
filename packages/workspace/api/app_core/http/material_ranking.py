@@ -14,7 +14,7 @@ from app_core.decision_models import decision_routes, dispatch_authority, linked
 from app_core.material_contract import KnowledgeError
 from app_core.model_adapter.material_relevance import DispatchGrant, probe_inputs, score_passages
 from app_core.models import WorkspaceMaterialRanking
-from app_core.runtime_client import request_model_catalog
+from app_core.model_catalog import request_model_catalog
 from app_core.workspace_access import (
     WORKSPACE_ADMIN_ROLES, locked_workspace_membership_for, workspace_membership_for,
 )
@@ -63,7 +63,7 @@ class RankingInput(StrictSchema):
 
 def _routes():
     try:
-        return decision_routes(request_model_catalog(timeout=2.0))
+        return decision_routes(request_model_catalog())
     except (RuntimeError, OSError, HTTPException, UnicodeError):
         return []
 

@@ -21,7 +21,8 @@ from app_core.http.schema import ModelResponse
 from app_core.http.stream_response import OwnedAsyncStreamingHttpResponse
 from app_core.http.internal_model import model_runs
 from app_core.model_adapter import stream_model_async
-from app_core.runtime_client import request_execution_profile, request_model_catalog
+from app_core.runtime_client import request_execution_profile
+from app_core.model_catalog import _load_catalog, request_model_catalog
 from app_core.models import (
     HostedOperationReceipt,
     Session,
@@ -38,66 +39,26 @@ from app_core.agent_run_authorization_factory import create_agent_run_authorizat
 
 
 class ModelCatalogRuntimeClientTests(SimpleTestCase):
-    @patch("app_core.runtime_client.urllib.request.urlopen")
-    def test_model_catalog_requires_exact_runtime_v1_envelope(self, urlopen):
-        response = urlopen.return_value.__enter__.return_value
-        response.read.return_value = json.dumps(
-            {
-                "schema": "workspace.model_catalog.result.v1",
-                "catalog": {
-                    "schema": "centaeris.model_catalog.v1",
-                    "providers": [],
-                },
-            }
-        ).encode()
-        self.assertEqual(request_model_catalog()["providers"], [])
-        request = urlopen.call_args.args[0]
-        self.assertEqual(request.method, "GET")
-        self.assertEqual(request.get_header("X-internal-token"), settings.INTERNAL_API_TOKEN)
-
-        response.read.return_value = b'{"schema":"banana","catalog":{}}'
-        with self.assertRaisesRegex(RuntimeError, "workspace_model_catalog_response_invalid"):
-            request_model_catalog()
-
-    @patch("app_core.runtime_client.urllib.request.urlopen")
-    def test_chat_templates_ignore_unrelated_catalog_fields(self, urlopen):
+    def test_catalog_is_available_without_runtime(self):
         from .http.model_management import _catalog_templates
+        catalog = request_model_catalog()
+        templates, _ = _catalog_templates()
+        self.assertEqual(catalog["schema"], "centaeris.model_catalog.v1")
+        self.assertTrue(catalog["providers"])
+        for provider in catalog["providers"]:
+            template = templates[provider["catalogId"]]
+            self.assertIn("<svg", template["logoSvg"])
+            self.assertEqual([item["model"] for item in provider["models"]],
+                             [item["modelName"] for item in template["models"]])
 
-        response = urlopen.return_value.__enter__.return_value
-        catalog = {
-            "schema": "centaeris.model_catalog.v1",
-            "providers": [{
-                "catalogId": "chat",
-                "displayName": "Chat",
-                "api": "openai-responses",
-                "apiBase": "https://example.org/v1",
-                "models": [],
-            }],
-            "decisionModels": [{"providerId": "decision.default", "model": "jev-1.14.0"}],
-            "revision": 2,
-        }
-        result = {"schema": "workspace.model_catalog.result.v1", "catalog": catalog}
-        response.read.return_value = json.dumps(result).encode()
-        templates, overrides = _catalog_templates()
-        self.assertEqual(set(templates), {"chat"})
-        self.assertEqual(templates["chat"]["models"], [])
-        self.assertEqual(overrides, {})
-
-    @patch("app_core.runtime_client.urllib.request.urlopen")
-    def test_model_catalog_requires_supported_schema_and_provider_list(self, urlopen):
-        response = urlopen.return_value.__enter__.return_value
-        for catalog in (
-            None,
-            {"providers": []},
-            {"schema": "centaeris.model_catalog.v2", "providers": []},
-            {"schema": "centaeris.model_catalog.v1"},
-            {"schema": "centaeris.model_catalog.v1", "providers": {}},
-        ):
-            with self.subTest(catalog=catalog):
-                result = {"schema": "workspace.model_catalog.result.v1", "catalog": catalog}
-                response.read.return_value = json.dumps(result).encode()
+    def test_invalid_packaged_data_fails_closed(self):
+        from pathlib import Path
+        for catalog in (None, {"providers": []}, {"schema": "centaeris.model_catalog.v2", "providers": []},
+                        {"schema": "centaeris.model_catalog.v1", "providers": {}},
+                        {"schema": "centaeris.model_catalog.v1", "providers": [{"logoId": "../untrusted"}]}):
+            with self.subTest(catalog=catalog), patch.object(Path, "read_text", return_value=json.dumps(catalog)):
                 with self.assertRaisesRegex(RuntimeError, "workspace_model_catalog_response_invalid"):
-                    request_model_catalog()
+                    _load_catalog(Path("."))
 
     @patch("app_core.runtime_client.urllib.request.urlopen")
     def test_execution_profile_requires_exact_runtime_v1_envelope(self, urlopen):

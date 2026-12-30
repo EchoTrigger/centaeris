@@ -18,7 +18,7 @@ from .model_access import run_model_allowed
 from .model_adapter.common import release_model_connection
 from .model_adapter.material_relevance import DispatchGrant, score_passages
 from .models import DerivedRepresentation, MaterialResultSnapshot, ProviderCredential, WorkspaceMaterialRanking
-from .runtime_client import request_model_catalog
+from .model_catalog import request_model_catalog
 
 
 POOL = 50
@@ -33,7 +33,7 @@ def enabled(run):
 
 def _route(binding):
     try:
-        catalog = request_model_catalog(timeout=1.0)
+        catalog = request_model_catalog()
     except (RuntimeError, OSError, HTTPException, UnicodeError):
         return None
     return next((route for route in decision_routes(catalog)

@@ -1,6 +1,7 @@
 from time import perf_counter
 from functools import wraps
 
+from django.conf import settings
 from django.db import IntegrityError, transaction
 from django.utils import timezone
 from ninja import Status
@@ -24,7 +25,7 @@ from app_core.models import (
     ProviderCredential,
     model_endpoint_origin,
 )
-from app_core.runtime_client import request_model_catalog
+from app_core.model_catalog import request_model_catalog
 from app_core.workspace_resources import workspace_resource_admin
 
 from .model_access_schema import ChangeModelAccess, InitialModelAccess
@@ -435,7 +436,11 @@ def test_model(request, model_id: str, payload: EmptyRequest | None = None):
         model = ModelConfig.objects.select_related("provider").get(id=model_id, isCurrent=True, provider__workspace=getattr(request, "resource_workspace", None))
         locked_access(model)
         credential = credential_for_provider(model.provider)
-        http_status = test_model_config(model)
+        if settings.WORKSPACE_EXECUTOR == "worker":
+            from app_core.model_background import diagnose
+            http_status = diagnose(model)
+        else:
+            http_status = test_model_config(model)
     except AccessError:
         raise
     except ModelConfig.DoesNotExist:
