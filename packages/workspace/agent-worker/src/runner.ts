@@ -16,6 +16,7 @@ import {
 
 setTracingDisabled(true);
 
+const responseSchema = protocol.StreamEventResponseCompleted.shape.response;
 const errors = {
   success: '',
   not_sent: 'provider_unavailable',
@@ -146,7 +147,7 @@ function provider(input: RunInput, exchange: Exchange, signal: AbortSignal): Mod
       signal.throwIfAborted();
       const replay = input.replay[turn++];
       if (replay) {
-        const response = protocol.StreamEventResponseCompleted.shape.response.parse(replay.response);
+        const response = responseSchema.parse(replay.response);
         validateTurn(response, input.tools);
         return completed(response);
       }
@@ -189,7 +190,8 @@ function provider(input: RunInput, exchange: Exchange, signal: AbortSignal): Mod
           } else if (event.type === 'response_done') {
             if (response) throw Error('Multiple responses');
             // Drop request metadata (instructions, tools, etc.) from the replay.
-            response = { id: event.response.id, output: event.response.output, usage: event.response.usage };
+            const { id, output, usage } = event.response;
+            response = responseSchema.parse({ id, output, usage });
           }
         }
         if (!response || responses && !responses.complete) throw Error('Missing response');

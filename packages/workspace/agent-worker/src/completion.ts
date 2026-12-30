@@ -76,10 +76,8 @@ function usage(raw: unknown): Usage {
   return result;
 }
 
-function validId(id: string) {
-  return typeof id === 'string' && id.trim() && Buffer.byteLength(id) <= 192 &&
-    !/[^\p{L}\p{M}\p{N}\p{P}\p{S} ]/u.test(id);
-}
+const callId = z.string().regex(/^[\p{L}\p{M}\p{N}\p{P}\p{S} ]+$/u)
+  .refine(id => id.trim().length > 0 && Buffer.byteLength(id) <= 192);
 
 // Runner may execute several calls concurrently. Reject the entire batch
 // before publishing the first intent, including on a recovered turn.
@@ -96,7 +94,7 @@ export function validateTurn(turn: Turn, tools: boolean) {
       }
     } else if (tools && item.type === 'function_call' && isToolName(item.name) &&
         !item.namespace && (!item.status || item.status === 'completed') &&
-        validId(item.callId) && !ids.has(item.callId)) {
+        callId.safeParse(item.callId).success && !ids.has(item.callId)) {
       ids.add(item.callId);
       toolArgs[item.name].parse(JSON.parse(item.arguments));
     } else throw Error('Invalid output');
@@ -200,7 +198,7 @@ export class Completion {
       }
       seen.add(call.index);
       if (call.id != null) {
-        if (!validId(call.id)) this.invalid = true;
+        if (!callId.safeParse(call.id).success) this.invalid = true;
         if (this.calls.has(call.index) && this.calls.get(call.index) !== call.id) this.invalid = true;
         this.calls.set(call.index, call.id);
       }

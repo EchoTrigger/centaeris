@@ -1,18 +1,21 @@
 import { randomUUID } from 'node:crypto';
 import { createInterface } from 'node:readline';
+import Anthropic from '@anthropic-ai/sdk';
+import OpenAI from 'openai';
+import { runInput } from './protocol.js';
 import { z } from 'zod';
 import { anthropicClient, openaiClient, thinkingOptions } from './clients.js';
 
 const base = z.object({
-  api: z.enum(['openai-completions', 'openai-responses', 'anthropic-messages']),
+  api: runInput.shape.api,
   baseUrl: z.string().url(),
   apiKey: z.string().min(1),
   timeout: z.int().positive(),
 });
 const generation = base.extend({
   headers: z.record(z.string(), z.string()),
-  model: z.string().min(1),
-  maxOutputTokens: z.int().positive(),
+  model: runInput.shape.model,
+  maxOutputTokens: runInput.shape.maxOutputTokens,
 });
 const request = z.discriminatedUnion('operation', [
   base.omit({ api: true }).extend({
@@ -165,7 +168,7 @@ async function reply(line: string) {
   try {
     return await execute(input.data);
   } catch (cause) {
-    const status = (cause as { status?: number })?.status;
+    const status = cause instanceof OpenAI.APIError || cause instanceof Anthropic.APIError ? cause.status : undefined;
     const denied = status === 401 || status === 403;
     if (input.data.operation === 'discover') {
       if (denied) return { error: 'model_discovery_unauthorized' };
@@ -174,7 +177,8 @@ async function reply(line: string) {
     }
     if (denied) return { error: 'provider_authentication_failed', status };
     if (status === 429) return { error: 'provider_rate_limited', status };
-    if (status === 408 || cause instanceof Error && cause.name.includes('Timeout')) {
+    if (status === 408 || cause instanceof OpenAI.APIConnectionTimeoutError ||
+        cause instanceof Anthropic.APIConnectionTimeoutError || (cause instanceof DOMException && cause.name === 'TimeoutError')) {
       return { error: 'provider_timeout', status };
     }
     return { error: status && status < 500 ? 'provider_request_rejected' : 'provider_unavailable', status };

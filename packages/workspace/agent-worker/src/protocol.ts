@@ -30,6 +30,11 @@ export const runInput = z.strictObject({
   tools: z.boolean(),
 });
 
+export const reply = z.strictObject({
+  op: z.literal('reply'), id: z.string(), ok: z.boolean(), apiKey: z.string().optional(), result: z.string().optional(),
+});
+export type Reply = z.infer<typeof reply>;
+
 const text = z.string().refine(value => !/[\0\p{Cs}]/u.test(value));
 const inputRef = text.min(1).max(1024);
 const cursor = text.min(1).max(32768).optional();
@@ -71,4 +76,4 @@ export type Request =
   | { op: 'text'; text: string }
   | ((CountCall | MaterialCall) & { op: 'beginTool' })
   | (CountCall & { op: 'tool'; result: string });
-export type Exchange = (request: Request) => Promise<{ apiKey?: string; result?: string }>;
+export type Exchange = (request: Request) => Promise<Pick<Reply, 'apiKey' | 'result'>>;

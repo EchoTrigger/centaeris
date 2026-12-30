@@ -1,4 +1,5 @@
 import Anthropic from '@anthropic-ai/sdk';
+import type { RunInput } from './protocol.js';
 import { OpenAIClient } from './completion.js';
 
 type Route = {
@@ -42,7 +43,7 @@ export function anthropicClient(route: Route) {
   });
 }
 
-export function thinkingOptions(api: string, mode?: string): Record<string, unknown> {
+export function thinkingOptions(api: RunInput['api'], mode?: string): Record<string, unknown> {
   if (!mode) return {};
   switch (api) {
     case 'openai-completions': return { reasoning_effort: mode };

@@ -1,6 +1,6 @@
 import { createInterface } from 'node:readline';
 import { z } from 'zod';
-import { FrameTooLarge, maxFrameBytes, runInput, type Request } from './protocol.js';
+import { FrameTooLarge, maxFrameBytes, reply, runInput, type Reply, type Request } from './protocol.js';
 
 process.env.OPENAI_AGENTS_DONT_LOG_MODEL_DATA = '1';
 process.env.OPENAI_AGENTS_DONT_LOG_TOOL_DATA = '1';
@@ -9,9 +9,8 @@ const { execute } = await import('./runner.js');
 const command = z.discriminatedUnion('op', [
   runInput,
   z.strictObject({ op: z.literal('abort'), id: z.string() }),
-  z.strictObject({ op: z.literal('reply'), id: z.string(), ok: z.boolean(), apiKey: z.string().optional(), result: z.string().optional() }),
+  reply,
 ]);
-type Reply = Extract<z.infer<typeof command>, { op: 'reply' }>;
 
 function send(message: object) {
   const frame = JSON.stringify(message) + '\n';
