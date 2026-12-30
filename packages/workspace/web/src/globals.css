@@ -1357,6 +1357,22 @@ button.activityOperationSummary:hover { color: var(--on-surface); }
 .managementToolbar :is(h2, h3) { margin: 0; color: var(--on-surface); font-size: 13px; font-weight: 550; }
 .managementToolbar small { margin-inline-start: 4px; color: var(--process-text); font-size: 12px; font-weight: 400; }
 .managementModelList { margin-top: 16px; }
+.modelProviderActions, .discoverySearch { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.modelProviderActions button:disabled { opacity: .5; }
+.discoverySearch { padding: 2px; }
+.discoverySearch .workspaceModelsField { flex: 1 1 180px; margin: 0; }
+.discoverySearch small, .discoveryChoice small, .discoveryActions small { color: var(--process-text); font-size: 12px; }
+.discoveryModels { list-style: none; margin: 0; padding-block: 4px; }
+.discoveryModels li + li { border-top: 1px solid var(--outline-variant); }
+.discoveryChoice { display: flex; align-items: center; gap: 12px; min-height: 48px; padding-block: 8px; font-size: 14px; cursor: pointer; }
+.discoveryChoice input { flex: none; width: 16px; height: 16px; margin: 0; accent-color: var(--solid-surface); }
+.discoveryChoice span { flex: 1; overflow-wrap: anywhere; }
+.discoveryChoice small { display: block; }
+.discoveryChoice:has(:disabled) { cursor: default; color: var(--process-text); }
+.discoveryModels fieldset { min-inline-size: 0; padding: 0 0 16px 28px; margin: 0; border: 0; }
+.discoveryModels input[readonly] { color: var(--process-text); }
+.workspaceModelsActions.discoveryActions { flex-wrap: wrap; padding-inline: 0; }
+.discoveryActions small { margin-inline-end: auto; overflow-wrap: anywhere; }
 .managementSearch { width: 100%; margin-bottom: 8px; }
 .managementModelRow { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 8px; }
 .managementModelRow .managementRow { min-height: 48px; }

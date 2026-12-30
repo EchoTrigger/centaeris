@@ -1,13 +1,14 @@
 
 import { useTranslation } from "../i18n";
 import { recommendedEffort } from "../modelEffort.js";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { SettingsBack } from "../components/SettingsBack";
 import { ChevronRight, KeyRound, Plus } from "lucide-react";
 import { ApiError, apiJson as api } from "../api";
 import { ConfirmDialog } from "../components/ConfirmDialog";
 import { ProviderLogo } from "../components/ProviderLogo";
 import { MaterialRankingEditor, MaterialRankingRow } from "../components/MaterialRanking";
+import { ModelDiscoveryList } from "../components/ModelDiscoveryList";
 import { ModelDefaults } from "../components/ModelDefaults";
 import { localizedModelError, modelErrorText } from "../modelErrors";
 
@@ -103,8 +104,15 @@ export default function ModelSettings({ workspace, onModelsChanged }) {
     : null;
   const selectedProviderForm = selectedProvider ? providerForms[selectedProvider.id] : null;
   const canSaveProvider = writable(selectedProvider) && (!selectedProvider.isDraft || Boolean(selectedProviderForm?.secret.trim()));
+  const canDiscover = writable(selectedProvider) && !selectedProvider.isDraft
+    && selectedProvider.enabled !== false && selectedProvider.credentialVersion > 0;
+  const unsaved = selectedProviderForm && (selectedProviderForm.api !== selectedProvider.api
+    || selectedProviderForm.apiBase.trim() !== selectedProvider.apiBase || Boolean(selectedProviderForm.secret.trim()));
+  const fetchButton = useRef(null);
+  const catalogButton = useRef(null);
   const providerTitle = selectedProviderForm?.displayName || selectedProvider?.displayName;
   const providerKeyInputId = selectedProvider ? `model-provider-key-${selectedProvider.id}` : undefined;
+  const canEditModel = writable(selectedModel) && !selectedProvider?.templateId;
   const selectedModelForm = selectedModel ? modelForms[selectedModel.id] : null;
   const selectedTest = modelTest?.modelId === selectedModel?.id ? modelTest : null;
   const providerModels = selectedProvider ? allModels.filter(model => model.providerId === selectedProvider.id) : [];
@@ -158,6 +166,35 @@ export default function ModelSettings({ workspace, onModelsChanged }) {
     setSelection({ kind: "provider", providerId });
     setMessage("");
     setError("");
+  }
+
+  function openDiscovery(source) {
+    setSelection({ kind: "discovery", source, providerId: selectedProviderId });
+    setMessage("");
+    setError("");
+  }
+
+  function closeDiscovery() {
+    const trigger = selection.source === "catalog" ? catalogButton : fetchButton;
+    setSelection({ kind: "provider", providerId: selectedProviderId });
+    requestAnimationFrame(() => trigger.current?.focus({ preventScroll: true }));
+  }
+
+  async function modelsImported({ added, existing }) {
+    try {
+      const result = await api(apiBase + "/models");
+      const forms = Object.fromEntries(result.models.map(model => [model.id, modelValues(model)]));
+      setModels(result.models);
+      setModelForms(current => ({
+        ...forms,
+        ...current,
+      }));
+      await onModelsChanged();
+      setMessage(t("modelDiscovery.saved", { added: added.length, existing: existing.length }));
+    } catch {
+      setError(t("modelDiscovery.refreshFailed"));
+    }
+    closeDiscovery();
   }
 
   function discardProviderDraft() {
@@ -311,7 +348,7 @@ export default function ModelSettings({ workspace, onModelsChanged }) {
   }
 
   async function saveModel() {
-    if (!selectedModel || !selectedModelForm || !writable(selectedModel)) return;
+    if (!selectedModel || !selectedModelForm || !canEditModel) return;
     if (selectedProvider?.isDraft) {
       setError(t("modelSettings.saveProviderBeforeModel"));
       return;
@@ -419,7 +456,9 @@ export default function ModelSettings({ workspace, onModelsChanged }) {
 
   return <div className="workspaceModelsLayout">
     <section className="workspaceModelsEditor">
-      {selection.kind === "ranking" ? <MaterialRankingEditor apiBase={apiBase} config={selection.config}
+      {selection.kind === "discovery" && canDiscover ? <ModelDiscoveryList key={selectedProvider.id}
+        apiBase={apiBase} provider={selectedProvider} source={selection.source}
+        onClose={closeDiscovery} onSaved={modelsImported} /> : selection.kind === "ranking" ? <MaterialRankingEditor apiBase={apiBase} config={selection.config}
         onBack={() => setSelection({ kind: "empty", focusRanking: true })} /> : pickerOpen ? <section className="workspaceModelsPicker" aria-label={t("interface.addProvider")}>
         <header className="workspaceModelsHeading">
           <SettingsBack label={t("interface.backToModels")} onClick={() => setPickerOpen(false)} />
@@ -484,8 +523,17 @@ export default function ModelSettings({ workspace, onModelsChanged }) {
 
         {selection.kind === "provider" && selectedProvider ? <section className="settingsPanel managementModelList" aria-label={t("appRoute.models")}>
           <div className="managementToolbar"><h3>{t("appRoute.models")} <small>{providerModels.length}</small></h3>
-            {writable(selectedProvider) && !selectedProvider.templateId ? <button type="button" className="workspaceModelsAddProvider" disabled={Boolean(busyAction) || selectedProvider.isDraft} onClick={() => addModel(selectedProvider.id)}><Plus aria-hidden="true" />{t("models.addModel")}</button> : null}
+            {writable(selectedProvider) && <div className="modelProviderActions">
+              {canDiscover && <button type="button" ref={fetchButton} className="workspaceModelsAddProvider"
+                disabled={Boolean(busyAction) || unsaved} onClick={() => openDiscovery("upstream")}>{t("modelDiscovery.fetch")}</button>}
+              {canDiscover && selectedProvider.templateId && <button type="button" ref={catalogButton} className="workspaceModelsAddProvider"
+                disabled={Boolean(busyAction) || unsaved} onClick={() => openDiscovery("catalog")}>{t("modelDiscovery.builtIn")}</button>}
+              {!selectedProvider.templateId && <button type="button" className="workspaceModelsAddProvider"
+                disabled={Boolean(busyAction) || selectedProvider.isDraft} onClick={() => addModel(selectedProvider.id)}>
+                <Plus aria-hidden="true" />{t("models.addModel")}</button>}
+            </div>}
           </div>
+          {canDiscover && unsaved && <small>{t("modelDiscovery.saveConnection")}</small>}
           {providerModels.map(model => {
             const form = modelForms[model.id];
             const name = form?.displayName || form?.modelName || t("interface.newModel");
@@ -504,8 +552,9 @@ export default function ModelSettings({ workspace, onModelsChanged }) {
 
         {selection.kind === "model" && selectedModel && selectedModelForm ? <fieldset disabled={!writable(selectedModel)} className="settingsPanel workspaceModelsForm">
           {!writable(selectedModel) ? <p>{t("workspaceResources.sharedReadOnly")}</p> : null}
-          <div className="workspaceModelsSectionHeader"><span>{t("interface.model")}</span><span><button type="button" className="workspaceModelsTest" disabled={selectedModel.isDraft || Boolean(busyAction)} onClick={() => void testModel()}>{busyAction === "test-model" ? t("interface.testing") : t("interface.test")}</button><button type="button" className="workspaceModelsDanger" disabled={Boolean(busyAction)} onClick={() => { setError(""); setConfirmAction("model"); }}>{t("interface.remove")}</button></span></div>
+          <div className="workspaceModelsSectionHeader"><span>{t("interface.model")}</span><span><button type="button" className="workspaceModelsTest" disabled={selectedModel.isDraft || Boolean(busyAction)} onClick={() => void testModel()}>{busyAction === "test-model" ? t("interface.testing") : t("interface.test")}</button><button type="button" className="workspaceModelsDanger" disabled={!canEditModel || Boolean(busyAction)} onClick={() => { setError(""); setConfirmAction("model"); }}>{t("interface.remove")}</button></span></div>
           {selectedTest ? <div className={selectedTest.ok ? "workspaceModelsTestResult is-ok" : "workspaceModelsTestResult is-error"}>{testSummary(selectedTest, t)}</div> : null}
+          <fieldset className="workspaceModelsForm" disabled={!canEditModel} style={{ padding: 0 }}>
           <div className="workspaceModelsFormGrid">
             <label className="workspaceModelsField"><span>ID *</span><input value={selectedModelForm.modelName} onChange={(event) => updateModelForm(selectedModel.id, { modelName: event.target.value })} placeholder="model-id" /></label>
             <label className="workspaceModelsField"><span>{t("interface.name")}</span><input value={selectedModelForm.displayName} onChange={(event) => updateModelForm(selectedModel.id, { displayName: event.target.value })} placeholder={t("interface.displayName")} /></label>
@@ -513,11 +562,12 @@ export default function ModelSettings({ workspace, onModelsChanged }) {
           <div className="workspaceModelsField"><span>{t("interface.apiOverride")}</span><select aria-label={t("interface.apiOverride")} value={selectedModelForm.apiOverride} onChange={(event) => updateModelForm(selectedModel.id, { apiOverride: event.target.value })}><option value="">{t("interface.inheritNone")}</option>{API_OPTIONS.map((api) => <option key={api} value={api}>{api}</option>)}</select></div>
           <div className="workspaceModelsFormGrid"><label className="workspaceModelsField"><span>{t("interface.contextWindowTokens")}</span><input inputMode="numeric" value={selectedModelForm.contextTokens} onChange={(event) => updateModelForm(selectedModel.id, { contextTokens: event.target.value })} /></label><label className="workspaceModelsField"><span>{t("interface.maxOutputTokens")}</span><input inputMode="numeric" value={selectedModelForm.maxOutputTokens} onChange={(event) => updateModelForm(selectedModel.id, { maxOutputTokens: event.target.value })} /></label></div>
           <label className="workspaceModelsField"><span>{t("interface.supportedEfforts")}</span><input value={selectedModelForm.thinkingModes} onChange={(event) => updateModelForm(selectedModel.id, { thinkingModes: event.target.value })} placeholder="low, medium, high" /></label>
+          </fieldset>
         </fieldset> : null}
       </div>
       {selection.kind !== "empty" && !(selectedProvider?.templateId && selection.kind === "provider") ? <footer className="workspaceModelsActions">
         {!confirmAction && error ? <small className="error" role="alert">{error}</small> : message ? <small role="status">{message}</small> : null}
-        <button type="button" onClick={back} disabled={Boolean(busyAction)}>{t("agentRunRow.cancel")}</button><button type="button" className="is-primary" disabled={Boolean(busyAction) || !(selection.kind === "provider" ? canSaveProvider : writable(selectedModel))} onClick={() => void (selection.kind === "provider" ? saveProvider() : saveModel())}>{busyAction.startsWith("save") ? t("modelSettings.saving") : t("modelSettings.save")}</button></footer> : null}
+        <button type="button" onClick={back} disabled={Boolean(busyAction)}>{t("agentRunRow.cancel")}</button><button type="button" className="is-primary" disabled={Boolean(busyAction) || !(selection.kind === "provider" ? canSaveProvider : canEditModel)} onClick={() => void (selection.kind === "provider" ? saveProvider() : saveModel())}>{busyAction.startsWith("save") ? t("modelSettings.saving") : t("modelSettings.save")}</button></footer> : null}
       </>}
     </section>
     <ConfirmDialog

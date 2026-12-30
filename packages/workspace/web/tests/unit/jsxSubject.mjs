@@ -20,7 +20,7 @@ export function createJsxSubjectLoader(overrides = new Map()) {
     }
     const result = await transformWithOxc(source, file, { jsx: { runtime: "automatic" } });
     const replacements = new Map();
-    for (const match of result.code.matchAll(/(?:from\s*|import\s*)["']([^"']+)["']/g)) {
+    for (const match of result.code.matchAll(/(?:^|\s)(?:from|import)\s*["']([^"']+)["']/g)) {
       const specifier = match[1];
       if (replacements.has(specifier)) continue;
       let target;
