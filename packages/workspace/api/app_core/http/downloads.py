@@ -1,13 +1,17 @@
+from dataclasses import dataclass, field
+from functools import partial
 import json
 import logging
 from pathlib import Path
+from typing import Callable
 
 from asgiref.sync import sync_to_async
+from django.db.models import F
 from django.http import JsonResponse
 from ninja import Router
 
-from app_core.artifact_storage import ArtifactLocator
-from app_core.assets import DeferredInputResolutionError
+from app_core.artifact_storage import ArtifactLocator, ArtifactStorageError
+from app_core.assets import DeferredInputResolutionError, captured_version, library_version
 from app_core.citation_text import NATIVE_TEXT_TYPES, native_text_body_lines
 from app_core.deferred_input import DeferredInputBindingError
 from app_core.feature_checks import personal_library_allowed
@@ -20,14 +24,15 @@ from app_core.models import (
     SourceObject,
     UserLibraryObject,
 )
+from app_core.note_content import ArtifactContents, ContentSource, StoredObject, content_source
 from app_core.workspace_access import (
     source_access_is_at_least,
     workspace_membership_for,
 )
 
-from .attachment_access import can_read_source_file, personal_attachment
+from .attachment_access import can_read_source_file, personal_attachments, source_attachment
 from .security import usage_auth
-from .storage_stream import stored_file_response
+from .storage_stream import verified_file_response
 
 
 logger = logging.getLogger(__name__)
@@ -157,9 +162,30 @@ async def citation_download(request, citation_id: str):
     return await _stream_selected(selected)
 
 
+@dataclass(frozen=True)
+class OriginalDownload:
+    source: ContentSource
+    content_type: str
+    filename: str
+    as_attachment: bool
+    size: int
+    generation: int
+    sha256: str
+    reselect: Callable = field(compare=False)
+
+    async def still_authorized(self):
+        return await self.reselect() == self
+
+
 async def _stream_selected(selected):
     if isinstance(selected, JsonResponse):
         return selected
+    if isinstance(selected, OriginalDownload):
+        return await verified_file_response(
+            selected.source, selected.content_type, selected.filename,
+            as_attachment=selected.as_attachment, content_length=selected.size,
+            sha256=selected.sha256, still_authorized=selected.still_authorized,
+        )
     storage_key, content_type, filename, as_attachment, content_length = selected
     from app_core.note_content import content_response
     return await content_response(
@@ -180,18 +206,22 @@ def _select_artifact_download(user_id: int, artifact_id: str):
             agent_run__user_id=user_id,
             session__owner_id=user_id,
             session__purpose="interactive",
-            status="published",
+            session__status="active", session__purgeRequestedAt__isnull=True,
+            session__workspace_id=F("workspace_id"), agent_run__session_id=F("session_id"),
+            status="published", deletedAt__isnull=True,
         )
     except Artifact.DoesNotExist:
         return JsonResponse({"error": "artifact_not_found"}, status=404)
     if workspace_membership_for(user, artifact.workspace_id) is None:
         return JsonResponse({"error": "artifact_not_found"}, status=404)
-    return (
-        ArtifactLocator.from_artifact(artifact),
-        artifact.contentType,
-        artifact.safeFilename,
-        True,
-        artifact.sizeBytes,
+    try:
+        source = ArtifactContents(ArtifactLocator.from_artifact(artifact), artifact.sizeBytes)
+    except ArtifactStorageError:
+        return JsonResponse({"error": "stored_object_not_available"}, status=409)
+    return OriginalDownload(
+        source, artifact.contentType, artifact.safeFilename, True,
+        artifact.sizeBytes, artifact.contentGeneration, artifact.sha256,
+        partial(_select_artifact_download, user_id, artifact_id),
     )
 
 
@@ -202,15 +232,33 @@ def _select_source_object_download(user_id: int, source_object_id: str, attachme
         item = SourceObject.objects.select_related("source").get(
             id=source_object_id,
         )
-        if not can_read_source_file(user, item, attachment_id):
-            raise SourceObject.DoesNotExist
+        if attachment_id is not None:
+            link = source_attachment(user, item, attachment_id)
+            if link is None:
+                raise SourceObject.DoesNotExist
+            try:
+                version = captured_version(link, item)
+            except DeferredInputResolutionError:
+                return JsonResponse({"error": "attachment_source_stale"}, status=409)
+            filename, content_type = link.capturedDisplayName, link.capturedContentType
+        else:
+            if not can_read_source_file(user, item, None):
+                raise SourceObject.DoesNotExist
+            version = item
+            filename, content_type = item.displayName, item.contentType
     except SourceObject.DoesNotExist:
         return JsonResponse({"error": "source_object_not_found"}, status=404)
     if item.source.status == "deleted":
         return JsonResponse({"error": "source_deleted"}, status=410)
     if item.status not in {"processing", "ready", "failed"}:
         return JsonResponse({"error": "source_object_not_found"}, status=404)
-    return item.storageKey, item.contentType, item.displayName, True, item.sizeBytes
+    if not version.storageKey or version.sizeBytes is None or not version.sha256:
+        return JsonResponse({"error": "stored_object_not_available"}, status=409)
+    return OriginalDownload(
+        StoredObject(version.storageKey), content_type, filename, True,
+        version.sizeBytes, version.contentGeneration, version.sha256,
+        partial(_select_source_object_download, user_id, source_object_id, attachment_id),
+    )
 
 
 def _valid_attachment_query(request, attachment_id):
@@ -221,70 +269,43 @@ def _valid_attachment_query(request, attachment_id):
     )
 
 
-def _library_version(item, generation, sha256, *, metadata_only=False):
-    """Select only an identity captured by an already authorized link or citation."""
-    if generation == item.contentGeneration:
-        return item if item.sha256 == sha256 else None
-    if (item.objectKind not in {"file", "savedArtifact"} or not item.noteHead_id
-            or generation >= item.contentGeneration):
-        return None
-    revisions = item.noteRevisions.filter(generation=generation, sha256=sha256)
-    if metadata_only:
-        revisions = revisions.defer("markdown")
-    revision = revisions.first()
-    if revision is None:
-        return None
-    # This object is local to the read. content_source verifies the captured bytes.
-    item.noteHead = revision
-    item.contentGeneration = generation
-    item.sha256 = sha256
-    item.sizeBytes = revision.sizeBytes
-    item.displayName = revision.displayName
-    return item
-
-
 @sync_to_async(thread_sensitive=True)
 def _select_library_object(user_id: int, library_object_id: str, *, preview: bool, attachment_id=None):
-    filters = {
-        "id": library_object_id,
-        "owner_id": user_id,
-    }
-    if preview or attachment_id is not None:
-        filters |= {
-            "status": "ready",
-            "objectKind__in": {"file", "image", "note", "savedArtifact"},
-        }
-    else:
-        filters["status__in"] = {"processing", "ready", "failed"}
-    try:
-        item = UserLibraryObject.objects.select_related("noteHead").get(**filters)
-    except UserLibraryObject.DoesNotExist:
-        return JsonResponse({"error": "library_object_not_found"}, status=404)
-    filename = item.displayName
-    if attachment_id is not None:
-        link = personal_attachment(_user_for_id(user_id), item, attachment_id)
+    links = personal_attachments(user_id, library_object_id, attachment_id) if attachment_id is not None else None
+    return _library_download(user_id, library_object_id, preview, links)
+
+
+def _library_download(user_id, library_object_id, preview, links):
+    if links is not None:
+        link = next(iter(links.all()), None)
         if link is None:
             return JsonResponse({"error": "library_object_not_found"}, status=404)
-        item = _library_version(item, link.capturedContentGeneration, link.capturedSha256)
-        if not item or item.sizeBytes != link.capturedSizeBytes:
+        try:
+            item = captured_version(link, link.userLibraryObject)
+        except DeferredInputResolutionError:
             return JsonResponse({"error": "attachment_source_stale"}, status=409)
-        filename = link.capturedDisplayName
-    elif not personal_library_allowed(user_id):
-        return JsonResponse({"error": "library_object_not_found"}, status=404)
-    content_type = item.contentType
+        filename, content_type = link.capturedDisplayName, link.capturedContentType
+    else:
+        items = UserLibraryObject.objects.select_related("noteHead").filter(pk=library_object_id, owner_id=user_id)
+        if preview:
+            items = items.filter(status="ready", objectKind__in={"file", "image", "note", "savedArtifact"})
+        else:
+            items = items.filter(status__in={"processing", "ready", "failed"})
+        item = items.first()
+        if item is None or not personal_library_allowed(user_id):
+            return JsonResponse({"error": "library_object_not_found"}, status=404)
+        filename, content_type = item.displayName, item.contentType
     if preview and _is_code_preview(filename, content_type):
         content_type = "text/plain"
-    from app_core.note_content import content_source
     try:
         source = content_source(item)
     except (FileNotFoundError, ValueError):
         return JsonResponse({"error": "stored_object_not_available"}, status=409)
-    return (
-        source,
-        content_type,
-        filename,
-        not preview,
-        item.sizeBytes,
+    if item.sizeBytes is None or not item.sha256:
+        return JsonResponse({"error": "stored_object_not_available"}, status=409)
+    return OriginalDownload(
+        source, content_type, filename, not preview, item.sizeBytes, item.contentGeneration, item.sha256,
+        partial(sync_to_async(_library_download), user_id, library_object_id, preview, links),
     )
 
 
@@ -295,6 +316,8 @@ def resolve_citation_source(user_id: int, citation_id: str, *, download: bool, p
             citationId=citation_id, session__owner_id=user_id,
             agent_run__user_id=user_id,
             session__purpose="interactive",
+            session__status="active", session__purgeRequestedAt__isnull=True,
+            session__workspace_id=F("workspace_id"),
         )
     except SessionCitationProjection.DoesNotExist:
         return JsonResponse({"error": "citation_not_found"}, status=404)
@@ -359,7 +382,7 @@ def resolve_citation_source(user_id: int, citation_id: str, *, download: bool, p
                 {"error": "citation_source_not_available"},
                 status=404,
             )
-        item = _library_version(item, citation.ownerGeneration, citation.ownerSha256, metadata_only=passage)
+        item = library_version(item, citation.ownerGeneration, citation.ownerSha256, metadata_only=passage)
         if not item:
             return JsonResponse({"error": "citation_source_stale"}, status=409)
     elif citation.ownerKind == "artifact":
@@ -369,7 +392,7 @@ def resolve_citation_source(user_id: int, citation_id: str, *, download: bool, p
                 workspace=citation.workspace,
                 session=citation.session,
                 agent_run__user_id=user_id,
-                status="published",
+                status="published", deletedAt__isnull=True,
             )
         except Artifact.DoesNotExist:
             return JsonResponse(
@@ -439,7 +462,6 @@ def _select_citation_content(user_id: int, citation_id: str, *, download: bool):
                 representation.canonicalTextSizeBytes,
             )
     content_type = item.contentType.partition(";")[0].strip().lower()
-    from app_core.note_content import content_source
     try:
         source = content_source(item)
     except (FileNotFoundError, ValueError):

@@ -1,6 +1,7 @@
 import asyncio
 import logging
 from concurrent.futures import ThreadPoolExecutor
+from io import BytesIO
 from queue import Empty, Queue
 from threading import Lock
 from typing import Awaitable, BinaryIO, Callable, TypeVar
@@ -92,9 +93,12 @@ class AsyncStorageStream:
         if self._closed:
             raise StopAsyncIteration
         try:
-            chunk = await self._lane.run(
-                lambda: self._handle.read(self._chunk_bytes)
-            )
+            # The verified in-memory copy has no blocking I/O. Custom handles
+            # (including subclasses) keep their storage thread affinity.
+            if type(self._handle) is BytesIO:
+                chunk = self._handle.read(self._chunk_bytes)
+            else:
+                chunk = await self._lane.run(lambda: self._handle.read(self._chunk_bytes))
         except asyncio.CancelledError:
             await self.aclose()
             raise
@@ -252,3 +256,37 @@ async def stored_file_response(
     except BaseException:
         await stream.aclose()
         raise
+
+
+async def verified_file_response(
+    source, content_type, filename, *, as_attachment, content_length, sha256, still_authorized,
+):
+    """Acquire capacity before scanning, then dispatch only the verified copy."""
+    from asgiref.sync import sync_to_async
+    from ..assets import DeferredInputResolutionError
+    from ..note_content import NoteRevision
+    from ..supplement_inputs import verified_copy
+
+    async def open_verified():
+        if isinstance(source, NoteRevision):
+            # content_source already verified and captured these immutable bytes.
+            spool = source.open()
+        else:
+            try:
+                spool = await sync_to_async(verified_copy)(
+                    source, content_length, sha256,
+                )
+            except (ArtifactStorageError, DeferredInputResolutionError, OSError) as error:
+                raise StoredObjectUnavailable("stored_object_not_available") from error
+        try:
+            if not await still_authorized():
+                raise StoredObjectUnavailable("stored_object_not_available")
+            return spool
+        except BaseException:
+            spool.close()
+            raise
+
+    return await stored_file_response(
+        "", content_type, filename, as_attachment=as_attachment,
+        content_length=content_length, authorized_open=open_verified,
+    )

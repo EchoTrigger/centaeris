@@ -26,7 +26,7 @@ from app_core.models import (
 )
 from app_core.workspace_access import workspace_membership_for
 
-from .attachment_access import can_read_source_file, personal_attachment
+from .attachment_access import can_read_source_file, personal_attachments
 from .query import valid_query_fields
 from .security import session_auth
 from .storage_stream import stored_file_response
@@ -52,7 +52,7 @@ def _owner(user_id, kind, object_id, attachment_id):
             return None
         if attachment_id is None:
             return item if personal_library_allowed(user_id) else None
-        link = personal_attachment(user, item, attachment_id)
+        link = personal_attachments(user_id, item.pk, attachment_id).first()
         if (not link or link.capturedContentGeneration != item.contentGeneration
                 or link.capturedSha256 != item.sha256 or link.capturedSizeBytes != item.sizeBytes):
             return None
@@ -63,6 +63,7 @@ def _owner(user_id, kind, object_id, attachment_id):
             agent_run__user=user,
             session__owner=user,
             session__purpose="interactive",
+            session__status="active", session__purgeRequestedAt__isnull=True,
             status="published",
             deletedAt=None,
         ).first()

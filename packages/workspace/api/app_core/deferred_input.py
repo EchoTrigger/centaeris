@@ -5,7 +5,7 @@ from django.conf import settings
 from .assets import (
     DeferredInputResolutionError,
     allocated_virtual_paths,
-    resolved_input_for_link,
+    resolved_link_version,
 )
 from .models import SessionAssetLink
 from .note_content import ContentSource, note_revision_body_identity_is_enforced
@@ -120,7 +120,9 @@ def _current_input(
         link = links.get(
             id=input_ref,
             workspace_id=agent_run.workspace_id,
-            session_id=agent_run.session_id,
+            session_id=agent_run.session_id, session__owner_id=agent_run.user_id,
+            session__workspace_id=agent_run.workspace_id, session__status="active",
+            session__purgeRequestedAt__isnull=True,
             attachedBy_id=agent_run.user_id,
         )
     except SessionAssetLink.DoesNotExist as error:
@@ -134,10 +136,11 @@ def _current_input(
     if virtual_path is None:
         from .assets import _virtual_filename
         virtual_path = f"inputs/{input_ref}/" + _virtual_filename(declared["displayName"]).rsplit("/", 1)[-1]
-    resolved = resolved_input_for_link(
+    resolved, version = resolved_link_version(
         agent_run,
         link,
         virtual_path,
+        metadata_only=not include_note_body,
     )
     if (
         resolved["displayName"] != declared["displayName"]
@@ -151,10 +154,9 @@ def _current_input(
         raise DeferredInputBindingError(
             "resolved input identity changed after AgentRun authorization"
         )
-    owner = link.sourceObject or link.userLibraryObject or link.artifact
     from .note_content import content_source
     try:
-        storage_key = content_source(owner, include_note_body=include_note_body)
-    except FileNotFoundError:
-        raise DeferredInputResolutionError("asset_unavailable")
+        storage_key = content_source(version, include_note_body=include_note_body)
+    except (FileNotFoundError, ValueError):
+        raise DeferredInputResolutionError("asset_unavailable") from None
     return {"resolvedInput": resolved, "contentSource": storage_key}

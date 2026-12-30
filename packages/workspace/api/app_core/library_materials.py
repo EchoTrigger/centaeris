@@ -2,8 +2,8 @@
 import hashlib
 import json
 
-from .assets import DeferredInputResolutionError, allocated_virtual_paths, resolved_input, _virtual_filename
-from .models import RunMaterialScope, Session, SessionMaterialInput, UserLibraryObject
+from .assets import DeferredInputResolutionError, allocated_virtual_paths, captured_version, resolved_input, _virtual_filename
+from .models import RunMaterialScope, Session, SessionAssetLink, SessionMaterialInput, UserLibraryObject
 from .note_content import content_source
 from .workspace_access import agent_run_membership_is_current
 
@@ -73,7 +73,8 @@ def resolve_library_input(run, ref, *, require_admission=False, include_content=
     if record is None and not ref.startswith("library:"):
         return None
     if not agent_run_membership_is_current(run) or not Session.objects.filter(
-            pk=run.session_id, owner_id=run.user_id, owner__is_active=True, status="active").exists():
+            pk=run.session_id, owner_id=run.user_id, owner__is_active=True, workspace_id=run.workspace_id,
+            status="active", purgeRequestedAt__isnull=True).exists():
         raise DeferredInputResolutionError("access_revoked")
     if record is not None:
         resolved = record.resolved
@@ -103,6 +104,18 @@ def resolve_library_input(run, ref, *, require_admission=False, include_content=
         resolved = library_descriptor(run, owner)
         if resolved["inputRef"] != ref:
             raise DeferredInputResolutionError("stale_generation")
+    if declared is not None and str(owner.contentGeneration) != resolved["sourceVersion"]:
+        # A remapped inputRef can name a previous attachment. Discovery alone
+        # grants access only to the current version, never to arbitrary history.
+        link = SessionAssetLink.objects.filter(
+            session_id=run.session_id, workspace_id=run.workspace_id, attachedBy_id=run.user_id,
+            userLibraryObject=owner, capturedOwnerId=owner.pk, capturedOwnerKind="userLibraryObject",
+            capturedContentGeneration=declared["inputIdentity"]["generation"],
+            capturedSha256=declared["inputIdentity"]["sha256"], capturedSizeBytes=declared["sizeBytes"],
+        ).first()
+        if link is None:
+            raise DeferredInputResolutionError("stale_generation")
+        owner = captured_version(link, owner, metadata_only=not (include_content and include_note_body))
     if (str(owner.contentGeneration) != resolved["sourceVersion"] or owner.sha256 != resolved["sha256"]
             or owner.sizeBytes != resolved["sizeBytes"]):
         raise DeferredInputResolutionError("stale_generation")
@@ -114,6 +127,6 @@ def resolve_library_input(run, ref, *, require_admission=False, include_content=
     if include_content:
         try:
             source = content_source(owner, include_note_body=include_note_body)
-        except FileNotFoundError:
+        except (FileNotFoundError, ValueError):
             raise DeferredInputResolutionError("asset_unavailable") from None
     return resolved, source, owner
