@@ -5,12 +5,13 @@ from django.db import transaction
 from django.db.models import Max
 from django.utils import timezone
 
+from .material_receipts import CITABLE_TOOLS
 from .models import AgentRun, SessionEvent
 from .session_event import project_committed_agent_run
 from .workspace_run_lease import WorkspaceRunLease, guard_workspace_run
 
 
-def _append(run, *facts):
+def append_locked(run, *facts):
     # Both counters are gap-free while Session is locked. Progress batches are
     # private to the Web projection. The original stream gets one sealed answer.
     sequence = SessionEvent.objects.filter(session_id=run.session_id).aggregate(last=Max("sequence"))["last"] or 0
@@ -26,23 +27,27 @@ def _append(run, *facts):
             "sessionId": run.session_id, "agentRunId": run.pk, "turnId": run.turn_id,
             "sequence": sequence, "createdAtMs": now, "type": kind, "payload": data,
         }
+        # Material queries and hits are private to the runner. The Web
+        # transcript gets a summary and reauthorizes individual citations.
+        material = kind in ("tool_call", "tool_result") and data["toolName"] in CITABLE_TOOLS
         events.append(SessionEvent(
             eventId=event_id, session_id=run.session_id, workspace_id=run.workspace_id,
             agent_run=run, sequence=sequence, agent_run_sequence=position, createdAtMs=now,
-            projects_to_agent_run_stream=kind not in ("assistant_text_delta", "model_response"), payload=event,
+            projects_to_agent_run_stream=not material and kind not in ("assistant_text_delta", "model_response"),
+            payload=event,
         ))
     SessionEvent.objects.bulk_create(events)
 
 
 def _start(run):
-    _append(run,
+    append_locked(run,
         ("agent_run_started", {"userObjective": run.prompt}),
         ("user_message", {"messageId": f"message:{run.turn_id}:user", "text": run.prompt, "attachments": []}),
     )
     AgentRun.objects.filter(pk=run.pk).update(startedAt=timezone.now())
 
 
-def begin_chat_locked(run) -> list[dict]:
+def begin_chat_locked(run, *, history_after=0) -> list[dict]:
     if run.tailPolicy != "append":
         raise ValueError("chat_input_unsupported")
     history = SessionEvent.objects.filter(session_id=run.session_id)
@@ -50,7 +55,7 @@ def begin_chat_locked(run) -> list[dict]:
         raise ValueError("chat_history_unsupported")
     messages = []
     for event in history.filter(
-        agent_run__status="completed", payload__type__in=("user_message", "assistant_message"),
+        sequence__gt=history_after, agent_run__status="completed", payload__type__in=("user_message", "assistant_message"),
     ).order_by("sequence").values_list("payload", flat=True):
         payload = event["payload"]
         if event["type"] == "user_message":
@@ -64,18 +69,20 @@ def begin_chat_locked(run) -> list[dict]:
 
 def append_text(lease: WorkspaceRunLease, text: str):
     with guard_workspace_run(lease) as run:
-        _append(run, ("assistant_text_delta", {"text": text}))
+        append_locked(run, ("assistant_text_delta", {"text": text}))
 
 
-def deliver_response(run, attempt_id, response, route_digest):
+def deliver_response(run, attempt_id, response, route_digest, *, history_after):
     # The ModelRunLog row is locked. If COMMIT succeeded but the caller lost
     # its acknowledgement, retry the same delivery without appending twice.
     payload = {"attemptId": attempt_id, "response": response, "routeDigest": route_digest}
+    if history_after:
+        payload["historyAfter"] = history_after
     prior = run.events.filter(
         payload__type="model_response", payload__payload__attemptId=attempt_id,
     ).values_list("payload", flat=True).first()
     if prior is None:
-        _append(run, ("model_response", payload))
+        append_locked(run, ("model_response", payload))
     elif prior["payload"] != payload:
         raise ValueError("chat_response_conflict")
 
@@ -98,7 +105,7 @@ def begin_tool(lease: WorkspaceRunLease, call_id: str, name: str, arguments: dic
             raise ValueError("chat_tool_outcome_unknown")
         # This commit is the dispatch permission. A lost reply must not cause
         # a second execution, even for a tool that happens to be pure today.
-        _append(run, ("tool_call", {
+        append_locked(run, ("tool_call", {
             **identity, "normalizedInput": arguments, "displayTarget": name, "providerId": "workspace",
             "toolContractDigest": "sha256:" + hashlib.sha256(b"count_words(text:string)").hexdigest(),
         }))
@@ -111,11 +118,15 @@ def record_tool(lease: WorkspaceRunLease, call_id: str, name: str, arguments: di
         if (len(prior) != 1 or prior[0]["type"] != "tool_call"
                 or prior[0]["payload"]["toolName"] != name or prior[0]["payload"]["normalizedInput"] != arguments):
             raise ValueError("chat_tool_invalid")
-        _append(run, ("tool_result", {
-            **identity, "resultState": "successWithOutput", "modelContent": result,
-            "fullOutputPath": None, "outputStartByte": None, "outputByteLength": len(result.encode()),
-            "outputComplete": True, "summary": result, "operations": [], "modelInputImages": [], "latencyMs": 0,
-        }))
+        append_tool_result_locked(run, identity, result, summary=result)
+
+
+def append_tool_result_locked(run, identity, result, *, summary):
+    append_locked(run, ("tool_result", {
+        **identity, "resultState": "successWithOutput", "modelContent": result,
+        "fullOutputPath": None, "outputStartByte": None, "outputByteLength": len(result.encode()),
+        "outputComplete": True, "summary": summary, "operations": [], "modelInputImages": [], "latencyMs": 0,
+    }))
 
 
 def partial_answer(events):
@@ -134,7 +145,7 @@ def _seal(run, terminal):
             "messageId": f"message:{run.turn_id}:assistant", "modelMarkdown": text, "artifactRefs": [],
             "status": "done" if terminal[0] == "agent_run_completed" else "error",
         }))
-    _append(run, *facts, terminal)
+    append_locked(run, *facts, terminal)
 
 
 def _project_terminal(run, status):

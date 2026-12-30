@@ -7,7 +7,7 @@ import queue
 import shutil
 import subprocess
 from threading import Timer
-from time import monotonic
+from time import monotonic, time_ns
 
 from django.conf import settings
 from django.db import connection
@@ -93,6 +93,14 @@ def _call(operation, timeout, prepare):
         alarm.cancel()
         if child is not None:
             _close(child)
+
+
+def rerank(endpoint, body, timeout, authorize):
+    def prepare():
+        token = authorize()
+        return dict(baseUrl=endpoint, body=body, apiKey=token, issuedAtMs=time_ns() // 1_000_000)
+
+    return _call("rerank", timeout, prepare)["body"]
 
 
 def _key(credential):

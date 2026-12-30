@@ -103,7 +103,7 @@ def visible_citations_with_shared_owners(run, citations):
         try:
             verify_input_run(run, run.authorization.digest)
             owners = shared_material_objects(run).in_bulk(shared_ids)
-        except DeferredInputBindingError:
+        except (DeferredInputBindingError, DeferredInputResolutionError):
             pass
     for citation in citations:
         if citation.ownerKind != "sourceObject" or citation.ownerRef not in shared_ids:

@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { createInterface } from 'node:readline';
 import { z } from 'zod';
 import { anthropicClient, openaiClient, thinkingOptions } from './clients.js';
@@ -14,6 +15,10 @@ const generation = base.extend({
   maxOutputTokens: z.int().positive(),
 });
 const request = z.discriminatedUnion('operation', [
+  base.omit({ api: true }).extend({
+    operation: z.literal('rerank'), issuedAtMs: z.int().positive(),
+    body: z.string().min(1).refine(value => Buffer.byteLength(value) <= 96 * 1024),
+  }).strict(),
   base.extend({ operation: z.literal('discover'), cursor: z.string().nullable() }).strict(),
   generation.extend({ operation: z.literal('diagnostic') }).strict(),
   generation.extend({
@@ -38,7 +43,7 @@ const page = z.object({
   error: z.null().optional(),
 });
 
-function candidates(data: z.infer<typeof model>[], api: Request['api']) {
+function candidates(data: z.infer<typeof model>[], api: z.infer<typeof base>['api']) {
   return data.filter(item => !(
     item.lifecycle === 'retired' || item.capabilities?.completion_chat === false ||
     nonChat.has(item.object ?? '') || nonChat.has(item.type ?? '') ||
@@ -51,7 +56,7 @@ function candidates(data: z.infer<typeof model>[], api: Request['api']) {
   }));
 }
 
-async function readPage(response: Response) {
+async function readBody(response: Response, limit: number) {
   const reader = response.body?.getReader();
   if (!reader) return null;
   const chunks: Uint8Array[] = [];
@@ -60,13 +65,18 @@ async function readPage(response: Response) {
     const part = await reader.read();
     if (part.done) break;
     bytes += part.value.byteLength;
-    if (bytes > 16 * 1024 * 1024) {
+    if (bytes > limit) {
       await reader.cancel();
       return null;
     }
     chunks.push(part.value);
   }
-  return JSON.parse(Buffer.concat(chunks).toString('utf8'));
+  return Buffer.concat(chunks);
+}
+
+async function readPage(response: Response) {
+  const body = await readBody(response, 16 * 1024 * 1024);
+  return body && JSON.parse(body.toString('utf8'));
 }
 
 async function discover(input: Extract<Request, { operation: 'discover' }>) {
@@ -87,7 +97,34 @@ async function statusOnly(response: Response) {
   return { status: response.status };
 }
 
+async function rerank(input: Extract<Request, { operation: 'rerank' }>) {
+  const endpoint = new URL(input.baseUrl);
+  const age = Date.now() - input.issuedAtMs;
+  if (endpoint.protocol !== 'https:' || endpoint.username || endpoint.password || endpoint.search ||
+      endpoint.hash || age < 0 || age > 200 || input.timeout > 8000) {
+    return { error: 'provider_request_rejected' };
+  }
+  const response = await fetch(endpoint, {
+    method: 'POST', redirect: 'error', body: input.body, signal: AbortSignal.timeout(input.timeout),
+    headers: {
+      Authorization: 'Bearer ' + input.apiKey, 'Content-Type': 'application/json',
+      'Accept-Encoding': 'identity', 'X-Request-Id': randomUUID(),
+    },
+  });
+  if (response.status !== 200 || !response.body ||
+      (response.headers.get('content-encoding') ?? 'identity').toLowerCase() !== 'identity') {
+    await response.body?.cancel();
+    return { error: 'provider_unavailable' };
+  }
+  // Keep the raw JSON intact. Django rejects duplicate keys and checks every
+  // answer against the exact candidate set before it applies any score.
+  const bytes = await readBody(response, 32 * 1024);
+  if (!bytes) return { error: 'provider_unavailable' };
+  return { body: new TextDecoder('utf-8', { fatal: true }).decode(bytes) };
+}
+
 async function execute(input: Request) {
+  if (input.operation === 'rerank') return rerank(input);
   if (input.operation === 'discover') return discover(input);
   const { api, model, maxOutputTokens } = input;
   const diagnostic = input.operation === 'diagnostic';

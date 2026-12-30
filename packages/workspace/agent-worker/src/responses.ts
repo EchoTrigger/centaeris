@@ -7,6 +7,7 @@ export class Responses {
   private id?: string;
   private items = new Map<number, string>();
   private calls = new Map<number, string>();
+  private names = new Map<number, string>();
   complete = false;
 
   observe(event: OpenAI.Responses.ResponseStreamEvent, completion: Completion) {
@@ -35,8 +36,10 @@ export class Responses {
 
   private check(index: number, item: OpenAI.Responses.ResponseOutputItem) {
     this.record(this.items, index, item.id);
-    if (item.type === 'function_call') this.record(this.calls, index, item.call_id);
-    else if (this.calls.has(index)) throw Error('Changed response item');
+    if (item.type === 'function_call') {
+      this.record(this.calls, index, item.call_id);
+      this.record(this.names, index, item.name);
+    } else if (this.calls.has(index)) throw Error('Changed response item');
   }
 
   private record(ids: Map<number, string>, index: number, id?: string) {

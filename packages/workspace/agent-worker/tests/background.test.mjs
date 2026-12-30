@@ -65,6 +65,19 @@ async function fixture(t) {
   return { send, calls, origin };
 }
 
+test('Jev refuses insecure routes, stale dispatch and oversized bodies before network I/O', async t => {
+  const { send, calls } = await fixture(t);
+  for (const options of [
+    {}, { baseUrl: 'https://user@127.0.0.1' },
+    { baseUrl: 'https://127.0.0.1', issuedAtMs: Date.now() - 1000 },
+    { baseUrl: 'https://127.0.0.1', body: '大'.repeat(33 * 1024) },
+  ]) {
+    const result = await send({ operation: 'rerank', issuedAtMs: Date.now(), body: '{}', ...options });
+    assert.deepEqual(result, { error: 'provider_request_rejected' });
+  }
+  assert.equal(calls.length, 0);
+});
+
 test('SDK listing, diagnosis and title requests remain separate for each API', { timeout: 20000 }, async t => {
   const { send, calls } = await fixture(t);
   for (const api of ['openai-completions', 'openai-responses', 'anthropic-messages']) {

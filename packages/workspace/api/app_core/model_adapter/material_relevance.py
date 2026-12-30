@@ -1,4 +1,4 @@
-"""Build complete Jev batches and authorize their dispatch through Runtime."""
+"""Build complete Jev batches and authorize them at dispatch."""
 
 import asyncio
 from base64 import urlsafe_b64encode
@@ -17,8 +17,9 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from django.conf import settings
 
 from ..material_contract import KnowledgeError
+from ..model_background import rerank
 from ..models import validate_model_endpoint
-from .common import model_database_operation
+from .common import ModelProviderError, model_database_operation
 
 
 logger = logging.getLogger(__name__)
@@ -38,6 +39,7 @@ def probe_inputs() -> dict:
 class DispatchGrant:
     token: str = field(repr=False)
     authority: dict = field(repr=False)
+    via_worker: bool = False
 
 
 class _BatchTooLarge(ValueError):
@@ -129,6 +131,38 @@ def _scores(payload, model, refs):
     return [float(payload["scores"][ref]) for ref in refs]
 
 
+def _native_scores(body, model, refs):
+    payload = json.loads(body, object_pairs_hook=_unique_object, parse_constant=_invalid_constant)
+    if (
+        not isinstance(payload, dict) or payload.keys() - {"model", "answers", "usage", "id"}
+        or payload.get("model") != model
+        or payload.get("id") is not None and not isinstance(payload["id"], str)
+        or not isinstance(payload.get("answers"), dict) or payload["answers"].keys() != refs
+    ):
+        raise ValueError
+    scores = []
+    for ref in refs:
+        answer = payload["answers"][ref]
+        if (not isinstance(answer, dict) or answer.keys() != {"type", "noul"}
+                or answer["type"] != "noul" or type(answer["noul"]) not in (int, float)
+                or not 0 <= answer["noul"] <= 1):
+            raise ValueError
+        scores.append(float(answer["noul"]))
+
+    def count(field, alternate):
+        usage = payload.get("usage")
+        if isinstance(usage, dict):
+            value = usage.get(field, usage.get(alternate))
+            if type(value) is int and 0 <= value < 2**63:
+                return value
+        return None
+
+    return scores, {
+        "inputTokens": count("input_tokens", "prompt_tokens"),
+        "outputTokens": count("output_tokens", "completion_tokens"),
+    }
+
+
 def _seal(payload):
     schema = "workspace.material_rerank.sealed.v1"
     key = hmac.digest(settings.AGENT_RUN_AUTHORIZATION_SIGNING_KEY.encode(), schema.encode(), "sha256")
@@ -195,19 +229,18 @@ def score_passages(
                 or type(current.authority) is not dict or not current.authority):
             raise KnowledgeError("material_search_refresh_required")
         # All authority fields are scalars. Snapshot them even if a caller reuses its dict.
-        return DispatchGrant(current.token, current.authority.copy())
+        return DispatchGrant(current.token, current.authority.copy(), via_worker=current.via_worker)
 
     scores = []
-    # Close the worker's loop without waiting for cancelled DNS lookups.
-    loop = asyncio.new_event_loop()
-    client = None
+    loop = client = None
 
     def exchange(suffix, sealed):
-        nonlocal client
+        nonlocal client, loop
         try:
             # Reuse the prepared connection. The short-lived dispatch permit
             # must not spend its lifetime initializing another transport.
             if client is None:
+                loop = asyncio.new_event_loop()
                 client = httpx.AsyncClient(trust_env=False, follow_redirects=False, timeout=None)
             remaining = deadline - time.monotonic()
             if remaining <= 0:
@@ -239,6 +272,33 @@ def score_passages(
             if initial is None:
                 record("unavailable")
                 return None
+            if initial.via_worker:
+                # Wait for the SDK process to be ready before the final lookup.
+                # Only the token and the prepared batch cross this private pipe.
+                def permit():
+                    if grant() != initial:
+                        raise KnowledgeError("material_search_refresh_required")
+                    return initial.token
+
+                try:
+                    raw = rerank(endpoint, body.decode(), deadline - time.monotonic(), permit)
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError
+                except TimeoutError:
+                    record("timeout")
+                    return None
+                except ModelProviderError:
+                    record("transport_error")
+                    return None
+                try:
+                    batch_scores, usage = _native_scores(raw, model, refs)
+                except (ValueError, RecursionError):
+                    record("invalid_response")
+                    return None
+                scores.extend(batch_scores)
+                record("ok", usage)
+                continue
+
             now = time.time_ns() // 1_000_000
             deadline_ms = now + int((deadline - time.monotonic()) * 1000)
             batch = _seal({
@@ -272,10 +332,11 @@ def score_passages(
                 return None
             record("ok", result)
     finally:
-        try:
-            if client is not None:
-                loop.run_until_complete(client.aclose())
-            loop.run_until_complete(loop.shutdown_asyncgens())
-        finally:
-            loop.close()
+        if loop is not None:
+            try:
+                if client is not None:
+                    loop.run_until_complete(client.aclose())
+                loop.run_until_complete(loop.shutdown_asyncgens())
+            finally:
+                loop.close()
     return scores

@@ -7,10 +7,12 @@ from unittest.mock import patch
 from uuid import uuid4
 
 from django.db import connection
-from django.test import SimpleTestCase, TestCase, override_settings
+from django.test import SimpleTestCase, TestCase, TransactionTestCase, override_settings
 
 from . import material_rerank, test_shared_material_retrieval as shared
 from .delegated_execution import current_execution_lease
+from .test_chat_materials import ChatMaterialFixture
+from .workspace_run_lease import WorkspaceLeaseLost, cancel_workspace_run
 from .testing import leased_model_execution_fixture
 from .credentials import decrypt_credential_secret, encrypt_credential_secret
 from .material_rerank_config import material_rerank_config
@@ -30,6 +32,70 @@ CATALOG = json.loads((Path(__file__).resolve().parents[3] /
 BASE = "https://api.commandcode.ai/provider/v1"
 MODEL = "typesafe/jev-1.14.0"
 GOAT = "command-code-goat.default"
+
+
+@override_settings(WORKSPACE_EXECUTOR="worker", MATERIAL_BM25_ENABLED=True)
+class WebRankingTests(ChatMaterialFixture, TransactionTestCase):
+    serialized_rollback = True
+
+    def setUp(self):
+        super().setUp()
+        text = "Travel tickets."
+        self.index(self.file("Tickets.txt", text), text)
+        self.binding = WorkspaceMaterialRanking.objects.create(
+            workspace=self.workspace, enabled=True, providerId=GOAT, endpoint=BASE + "/systemone",
+            model=MODEL, encryptedSecret=encrypt_credential_secret("rank-only"),
+        )
+        self.enterContext(patch.object(material_rerank, "current_execution_lease",
+                                       side_effect=AssertionError("unexpected runtime lease")))
+        self.reserve = self.enterContext(patch.object(material_rerank, "reserve_dispatch"))
+        self.worker = self.enterContext(patch("app_core.model_background._call"))
+
+    def test_only_selected_candidates_are_reranked_and_replay_is_local(self):
+        sent = []
+
+        def dispatch(operation, timeout, prepare):
+            self.assertEqual(operation, "rerank")
+            payload = prepare()
+            self.assertEqual(payload["apiKey"], "rank-only")
+            self.assertEqual(payload["baseUrl"], self.binding.endpoint)
+            batch = json.loads(payload["body"])
+            self.assertEqual(batch["model"], MODEL)
+            sent.extend(item["text"] for item in json.loads(batch["state"])["candidates"])
+            return {"body": json.dumps({"model": MODEL, "answers": {
+                "c0": {"type": "noul", "noul": .1}, "c1": {"type": "noul", "noul": .9},
+            }})}
+
+        self.worker.side_effect = dispatch
+        intent = self.intent()
+        answer = self.dispatch.receive(intent)
+        self.assertCountEqual(sent, ["Travel limit is 543.", "Travel tickets."])
+        self.assertEqual([hit["content"] for hit in json.loads(answer["result"])["hits"]], sent[::-1])
+        self.assertEqual(self.dispatch.receive(intent), answer)
+        self.worker.assert_called_once()
+        self.reserve.assert_called_once()
+
+    def reject_before_send(self, change, error):
+        def dispatch(operation, timeout, prepare):
+            change()
+            prepare()
+            self.fail("revoked request obtained the credential")
+
+        self.worker.side_effect = dispatch
+        intent = self.intent()
+        with self.assertRaises(error):
+            self.dispatch.receive(intent)
+        self.worker.assert_called_once()
+        self.assertFalse(MaterialEvidenceReceipt.objects.exists())
+
+    def test_cancelled_web_run_cannot_dispatch(self):
+        self.reject_before_send(lambda: cancel_workspace_run(self.run_record), WorkspaceLeaseLost)
+
+    def test_changed_ranking_cannot_dispatch(self):
+        self.reject_before_send(lambda: WorkspaceMaterialRanking.objects.update(enabled=False), KnowledgeError)
+
+    def test_revoked_source_cannot_dispatch(self):
+        self.reject_before_send(self.grant.delete, KnowledgeError)
 
 
 class DecisionConfigurationTests(SimpleTestCase):

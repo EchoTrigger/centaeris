@@ -159,6 +159,7 @@ class MaterialRankingApiTests(TestCase):
             self.assertEqual(grant.token, "linked-secret")
             self.assertEqual(grant.authority["membershipId"], self.membership.pk)
             self.assertEqual(grant.authority["kind"], "probe")
+            self.assertTrue(grant.via_worker)
             self.assertIsNone(grant.authority["agentRunId"])
             self.assertEqual(kwargs["endpoint"], BASE + "/systemone")
             self.assertEqual(kwargs["query"], "Which fruit is yellow?")

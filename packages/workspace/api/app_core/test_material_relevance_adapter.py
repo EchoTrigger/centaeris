@@ -101,6 +101,77 @@ class PassageScoringTests(SimpleTestCase):
     def score(self, **changes):
         return adapter.score_passages(**(self.args | changes))
 
+    def test_web_batches_use_native_scores_with_late_authorization(self):
+        self.authorize.return_value = adapter.DispatchGrant(self.grant.token, self.grant.authority, via_worker=True)
+        sent = []
+
+        def worker(operation, timeout, prepare):
+            self.assertEqual(operation, "rerank")
+            self.assertTrue(0 < timeout <= 8)
+            payload = prepare()
+            self.assertEqual(set(payload), {"baseUrl", "apiKey", "body", "issuedAtMs"})
+            self.assertEqual(payload["apiKey"], self.grant.token)
+            self.assertEqual(payload["baseUrl"], self.args["endpoint"])
+            self.assertEqual(self.connection.close.call_count, self.authorize.call_count)
+            batch = json.loads(payload["body"])
+            sent.extend(json.loads(batch["state"])["candidates"])
+            return {"body": json.dumps({
+                "model": batch["model"], "usage": {"input_tokens": 7, "completion_tokens": 0},
+                "answers": {ref: {"type": "noul", "noul": int(ref[1:]) / 4}
+                            for ref in reversed(batch["questions"])},
+            })}
+
+        passages = ["漢" * 10500 + str(i) for i in range(4)]
+        with patch("app_core.model_background._call", side_effect=worker) as call, self.assertLogs(
+            adapter.logger, level="INFO"
+        ) as observed:
+            self.assertEqual(self.score(passages=passages), [0, .25, .5, .75])
+        self.assertGreater(call.call_count, 1)
+        self.assertEqual(self.authorize.call_count, call.call_count * 2)
+        self.assertEqual(sent, [{"ref": f"c{i}", "text": text} for i, text in enumerate(passages)])
+        self.assertIn("code=ok input_tokens=7 output_tokens=0", observed.output[0])
+        self.assertNotIn("private-", str(observed.output))
+        self.client.assert_not_called()
+
+    def test_web_revoked_during_worker_start_never_releases_credentials(self):
+        initial = adapter.DispatchGrant(self.grant.token, self.grant.authority, via_worker=True)
+        self.authorize.side_effect = [initial, adapter.DispatchGrant(
+            self.grant.token, self.grant.authority | {"credentialVersion": 3}, via_worker=True,
+        )]
+
+        def worker(operation, timeout, prepare):
+            prepare()
+            self.fail("revoked credential sent")
+
+        with patch("app_core.model_background._call", side_effect=worker), self.assertRaisesRegex(
+            KnowledgeError, "material_search_refresh_required"
+        ):
+            self.score()
+        self.client.assert_not_called()
+
+    def test_web_invalid_and_partial_results_do_not_change_bm25_order(self):
+        self.authorize.return_value = adapter.DispatchGrant(self.grant.token, self.grant.authority, via_worker=True)
+        answer = {"type": "noul", "noul": .7}
+        valid = {"model": "test-model", "answers": {"c0": answer}}
+        first = json.dumps(valid)
+        invalid = [
+            first.replace('"c0":', '"c0":{}, "c0":'), "{}",
+            json.dumps(valid | {"model": "wrong"}), json.dumps(valid | {"unexpected": True}),
+            json.dumps(valid | {"answers": {"c0": answer, "c1": answer}}),
+            *[json.dumps(valid | {"answers": {"c0": item}}) for item in [
+                answer | {"type": "choice"}, answer | {"extra": 1}, answer | {"noul": True},
+                answer | {"noul": 1.1}, answer | {"noul": float("nan")},
+            ]],
+        ]
+        with patch.object(adapter, "rerank", side_effect=invalid) as worker:
+            for _ in invalid:
+                self.assertIsNone(self.score())
+            self.assertEqual(worker.call_count, len(invalid))
+        with patch.object(adapter, "rerank", side_effect=[first, TimeoutError]) as worker:
+            self.assertIsNone(self.score(passages=["漢" * 20000] * 2))
+            self.assertEqual(worker.call_count, 2)
+        self.client.assert_not_called()
+
     def test_native_questions_dispatch_after_release_and_restore_order(self):
         passages = [f"private-text{i} 的资料" for i in range(11)]
 

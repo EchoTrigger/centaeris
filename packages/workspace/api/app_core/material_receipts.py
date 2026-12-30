@@ -70,7 +70,7 @@ def replay_receipt(access, call):
     return receipt.modelProjection
 
 
-def persist_receipt(access, call, name, result):
+def persist_receipt(access, call, name, result, *, include_ids=True):
     if name not in CITABLE_TOOLS:
         return result
     key = "items" if "items" in result else "hits"
@@ -91,8 +91,10 @@ def persist_receipt(access, call, name, result):
     if not evidence:
         return result
     identity = _identity("material.receipt:", call.pk)
-    output = {**result, key: items, "receiptId": identity,
-              "citationIds": [_identity("citation:", f"{identity}:{index}") for index in range(len(evidence))]}
+    output = {**result, key: items}
+    if include_ids:
+        output["receiptId"] = identity
+        output["citationIds"] = [_identity("citation:", f"{identity}:{index}") for index in range(len(evidence))]
     if any("citationRef" in row for row in evidence):
         pages = page_maps(items)
         budget = MAX_READ_BYTES - len(json.dumps(output, ensure_ascii=False).encode())
@@ -147,12 +149,12 @@ derive identical rows, requiring no ephemeral callback or extra success RPC.
         except (KeyError, TypeError, ValueError):
             continue
         # The MCP adapter projects structured-only results without duplicated text.
-        if actual != receipt.modelProjection:
+        if actual != receipt.modelProjection or actual != output:
             continue
         for index, stored in enumerate(receipt.evidence):
             evidence = dict(stored)
             sentences = evidence.pop("sentenceRefs", {})
-            base_id = output["citationIds"][index]
+            base_id = _identity("citation:", f"{receipt.pk}:{index}")
             base_ref = evidence.get("citationRef")
             common = dict(workspace=agent_run.workspace, session=agent_run.session, agent_run=agent_run,
                           sequence=result.sequence, sourceToolName=payload["toolName"], sourceToolCallId=payload["callId"])

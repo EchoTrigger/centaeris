@@ -7,6 +7,7 @@ Input resolution retains current permission, signature and source identity check
 """
 
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 from .assets import DeferredInputResolutionError
 from .delegated_execution import ChildExecution
@@ -17,6 +18,10 @@ from .models import AgentRun, SessionAssetLink
 from .runtime_contract import authorization_digest
 from .workspace_access import agent_run_membership_is_current
 from .shared_materials import SHARED_REF_PREFIX, resolve_shared_input, is_unavailable_attachment_from_selected_source
+
+
+if TYPE_CHECKING:
+    from .workspace_run_lease import WorkspaceRunLease
 
 
 @dataclass(frozen=True)
@@ -35,6 +40,7 @@ class MaterialAccess:
     spec_digest: str
     authorization_digest: str
     child: ChildExecution | None = None
+    workspace_lease: "WorkspaceRunLease | None" = None
 
 
 def authorize_material_access(context: MaterialAccessContext) -> MaterialAccess:

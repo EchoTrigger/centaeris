@@ -15,7 +15,7 @@ export const native = {
 const ids = ['call_1', 'call_2'];
 export function frames(api, tools = false) {
   const usage = native[api];
-  const calls = ids.map((id, index) => ({
+  const calls = Array.isArray(tools) ? tools : ids.map((id, index) => ({
     id, name: 'count_words', arguments: JSON.stringify({ text: index ? 'two words' : 'one' }),
   }));
   if (api === chat) {

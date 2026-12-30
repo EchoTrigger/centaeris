@@ -25,20 +25,7 @@ from .session_event import rebuild_agent_run_citation_projection
 from .test_personal_library_materials import PersonalLibraryMaterialFixture
 
 
-class SharedMaterialRetrievalTests(PersonalLibraryMaterialFixture, TestCase):
-    def setUp(self):
-        super().setUp()
-        self.membership = WorkspaceMembership.objects.get(workspace=self.workspace, user=self.user)
-        self.membership.role = "member"
-        self.membership.save(update_fields=["role"])
-        self.group = WorkspaceGroup.objects.create(workspace=self.workspace, name="Allowed", createdBy=self.user)
-        self.group.members.add(self.membership)
-        self.source = self.new_source("Selected")
-        self.grant = self.grant_source(self.source)
-        self.run = self.shared_run(self.source)
-        self.spec = ProcessingSpecification.objects.create(specDigest=self.access(self.run).spec_digest,
-                                                           payload=self.access(self.run).processing_specification)
-
+class SharedMaterialFixture:
     def new_source(self, name):
         return Source.objects.create(workspace=self.workspace, sourceType="fileTree", name=name,
                                      status="ready", createdBy=self.user)
@@ -46,14 +33,6 @@ class SharedMaterialRetrievalTests(PersonalLibraryMaterialFixture, TestCase):
     def grant_source(self, source):
         return SourceGrant.objects.create(workspace=self.workspace, source=source, workspaceGroup=self.group,
                                           accessLevel="read", createdBy=self.user)
-
-    def shared_run(self, *sources, personal=True):
-        run = AgentRun.objects.create(workspace=self.workspace, session=self.session, user=self.user,
-                                      modelConfig=self.model, prompt="Use selected sources")
-        with transaction.atomic():
-            create_agent_run_authorization(run, image_digest="sha256:" + "a" * 64, personal_library=personal,
-                                           shared_source_ids=[source.pk for source in sources])
-        return run
 
     def file(self, name, text="共享材料", source=None, mime="text/plain"):
         metadata = store_bytes(text.encode(), "sources", name, mime)
@@ -95,6 +74,29 @@ class SharedMaterialRetrievalTests(PersonalLibraryMaterialFixture, TestCase):
         if not legacy:
             mark_search_chunks_published(key)
         return representation
+
+
+class SharedMaterialRetrievalTests(SharedMaterialFixture, PersonalLibraryMaterialFixture, TestCase):
+    def setUp(self):
+        super().setUp()
+        self.membership = WorkspaceMembership.objects.get(workspace=self.workspace, user=self.user)
+        self.membership.role = "member"
+        self.membership.save(update_fields=["role"])
+        self.group = WorkspaceGroup.objects.create(workspace=self.workspace, name="Allowed", createdBy=self.user)
+        self.group.members.add(self.membership)
+        self.source = self.new_source("Selected")
+        self.grant = self.grant_source(self.source)
+        self.run = self.shared_run(self.source)
+        self.spec = ProcessingSpecification.objects.create(specDigest=self.access(self.run).spec_digest,
+                                                           payload=self.access(self.run).processing_specification)
+
+    def shared_run(self, *sources, personal=True):
+        run = AgentRun.objects.create(workspace=self.workspace, session=self.session, user=self.user,
+                                      modelConfig=self.model, prompt="Use selected sources")
+        with transaction.atomic():
+            create_agent_run_authorization(run, image_digest="sha256:" + "a" * 64, personal_library=personal,
+                                           shared_source_ids=[source.pk for source in sources])
+        return run
 
     def tool(self, name, args=None, *, run=None, save=False, call_id=None):
         run = run or self.run

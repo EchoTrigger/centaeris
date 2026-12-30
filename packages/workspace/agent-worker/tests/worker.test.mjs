@@ -106,6 +106,14 @@ for (const [name, frames] of Object.entries({
   missingType: [tools({ ...call, type: undefined }), finish],
   missingChoiceIndex: [{ ...first, choices: [{ ...first.choices[0], index: undefined }] }, finish],
   splitId: split,
+  batchedArgumentFragments: [
+    tools({ ...call, function: { name: 'count_words' } }),
+    chunk({ tool_calls: [
+      { index: 0, function: { arguments: '{"text":"one' } },
+      { index: 0, function: { arguments: '  two"}' } },
+    ] }),
+    finish,
+  ],
   continue: split,
   lateUsage: [first, finish, tail],
   lateUsageWithoutId: [first, finish, { ...tail, id: undefined }],

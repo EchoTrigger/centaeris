@@ -4,6 +4,7 @@ import json
 from django.db.models import JSONField
 from django.db.models.expressions import RawSQL
 
+from .material_receipts import CITABLE_TOOLS
 from .session_payload import decode_session_payload
 
 
@@ -53,7 +54,9 @@ def operation_detail(record, *, preview=True):
     call_id, tool_name = payload.get("callId"), payload.get("toolName")
     if event_type not in {"tool_call", "tool_result"} or not isinstance(call_id, str) or not call_id or not isinstance(tool_name, str) or not tool_name:
         raise ValueError("presentation_operation_identity_invalid")
-    normalized = payload.get("normalizedInput")
+    # Queries may quote a previous hit. Never expose them via operation previews
+    # or the operation download, which are not authorized document readers.
+    normalized = None if tool_name in CITABLE_TOOLS else payload.get("normalizedInput")
     operations = payload.get("operations")
     result = payload.get("resultState")
     if ((normalized is not None and not isinstance(normalized, dict))
