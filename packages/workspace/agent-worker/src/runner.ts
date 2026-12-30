@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { setTimeout as sleep } from 'node:timers/promises';
 import {
-  Agent, assistant, type Model, OpenAIChatCompletionsModel, OpenAIResponsesModel, protocol, Runner,
+  Agent, assistant, type Model, OpenAIChatCompletionsModel, OpenAIResponsesModel, protocol, Runner, Usage,
   setTracingDisabled, tool, user,
 } from '@openai/agents';
 import type OpenAI from 'openai';
@@ -131,23 +131,22 @@ function provider(input: RunInput, exchange: Exchange, signal: AbortSignal): Mod
   const model = !client ? undefined : input.api === 'openai-responses'
     ? new OpenAIResponsesModel(client, input.model) : new OpenAIChatCompletionsModel(client, input.model);
   const reasoning = new Map<string, string>();
-  function remember(response: Turn) {
+  function completed(response: Turn) {
     const first = response.output.find(i => i.type === 'function_call');
     const content = response.providerData?.reasoningContent;
     if (input.api === 'openai-completions' && first && content) reasoning.set(first.callId, content);
+    return { responseId: response.id, output: response.output, usage: new Usage(response.usage) };
   }
 
   return {
-    async getResponse() { throw Error('Streaming required'); },
-    async *getStreamedResponse(request) {
+    async *getStreamedResponse() { throw Error('Session owns streaming'); },
+    async getResponse(request) {
       signal.throwIfAborted();
       const replay = input.replay[turn++];
       if (replay) {
         const response = protocol.StreamEventResponseCompleted.shape.response.parse(replay.response);
         validateTurn(response, input.tools);
-        remember(response);
-        yield { type: 'response_done', response };
-        return;
+        return completed(response);
       }
 
       if (active) throw Error('Overlapping model turns');
@@ -178,7 +177,10 @@ function provider(input: RunInput, exchange: Exchange, signal: AbortSignal): Mod
         nextFlush = performance.now() + 100;
       }
       try {
+        // Deltas go directly to Session. Runner only consumes the validated
+        // turn after settlement, just as it does during replay.
         for await (const event of stream) {
+          signal.throwIfAborted();
           if (event.type === 'output_text_delta') {
             text += event.delta;
             if (performance.now() >= nextFlush) await flush();
@@ -186,10 +188,7 @@ function provider(input: RunInput, exchange: Exchange, signal: AbortSignal): Mod
             if (response) throw Error('Multiple responses');
             // Drop request metadata (instructions, tools, etc.) from the replay.
             response = { id: event.response.id, output: event.response.output, usage: event.response.usage };
-            continue;
           }
-          signal.throwIfAborted();
-          yield event;
         }
         if (!response || responses && !responses.complete) throw Error('Missing response');
         if (input.api === 'openai-completions') attempt.completion.validateChat(response);
@@ -201,8 +200,7 @@ function provider(input: RunInput, exchange: Exchange, signal: AbortSignal): Mod
         signal.throwIfAborted();
         await attempt.settle('success', response);
         signal.throwIfAborted();
-        remember(response);
-        yield { type: 'response_done', response };
+        return completed(response);
       } catch (error) {
         if (error instanceof ProviderFailure) attempt.completion.observeFailure(error.frame);
         throw error;
@@ -253,14 +251,9 @@ export async function execute(input: RunInput, exchange: Exchange, signal: Abort
       { type: 'input_text', text: m.content },
       ...m.images.map(image => ({ type: 'input_image' as const, image })),
     ]));
-  const stream = await runner.run(agent, messages, {
-    stream: true, signal, maxTurns: 8, context: { exchange, signal },
+  const result = await runner.run(agent, messages, {
+    signal, maxTurns: 8, context: { exchange, signal },
   });
-  const results = await Promise.allSettled([
-    (async () => { for await (const _ of stream) { /* drain SDK events */ } })(),
-    stream.completed,
-  ]);
   signal.throwIfAborted();
-  for (const result of results) if (result.status === 'rejected') throw result.reason;
-  if (!stream.finalOutput) throw Error('Incomplete response');
+  if (!result.finalOutput) throw Error('Incomplete response');
 }
