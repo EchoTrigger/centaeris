@@ -126,6 +126,7 @@ class PortableCITests(unittest.TestCase):
             calls = []
             with patch.object(ci, "run", side_effect=lambda label, args, **kw: calls.append(args) or json.dumps(config)):
                 ci.main(skip, stage="Web")
+            self.assertTrue(any("@centaeris/agent-worker" in command and "test" in command for command in calls))
             self.assertTrue(any("@centaeris/ui" in command and "typecheck" in command for command in calls))
             self.assertEqual(any("test:components" in command for command in calls), not skip)
 
