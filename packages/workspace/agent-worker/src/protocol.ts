@@ -3,7 +3,24 @@ import { z } from 'zod';
 
 // Matches the byte limit of the supervisor's shared stdout reader.
 export const maxFrameBytes = 4 * 1024 * 1024;
+export const maxTurns = 8;
 export class FrameTooLarge extends Error {}
+
+const userMessage = z.strictObject({
+  role: z.literal('user'), content: z.string(),
+  images: z.array(z.string().regex(/^data:image\/(?:png|jpeg|webp);base64,[a-zA-Z0-9+/]+=*$/)).optional(),
+});
+
+const remoteTool = z.strictObject({
+  name: z.string().regex(/^[a-z][a-z0-9]*(?:_[a-z0-9]+)*$/),
+  description: z.string(),
+  inputSchema: z.looseObject({
+    type: z.literal('object'),
+    properties: z.record(z.string(), z.record(z.string(), z.unknown())).default({}),
+    required: z.array(z.string()).default([]),
+  }),
+});
+export type RemoteTool = z.infer<typeof remoteTool>;
 
 export const runInput = z.strictObject({
   op: z.literal('run'),
@@ -17,20 +34,19 @@ export const runInput = z.strictObject({
     'User-Agent': z.string().optional(),
     'x-opencode-session': z.string().optional(),
   }),
-  replay: z.array(z.strictObject({ response: z.record(z.string(), z.unknown()) })).max(8),
+  replay: z.array(z.strictObject({ response: z.record(z.string(), z.unknown()) })).max(maxTurns),
   maxOutputTokens: z.int().positive(),
   messages: z.array(z.discriminatedUnion('role', [
     z.strictObject({ role: z.literal('assistant'), content: z.string() }),
-    z.strictObject({
-      role: z.literal('user'), content: z.string(),
-      images: z.array(z.string().regex(/^data:image\/(?:png|jpeg|webp);base64,[a-zA-Z0-9+/]+=*$/)).optional(),
-    }),
+    userMessage,
   ])).nonempty(),
   instructions: z.string(),
   tools: z.boolean(),
+  workspaceTools: z.array(remoteTool).optional(),
 });
 
 export const reply = z.strictObject({
+  messages: z.array(userMessage).nonempty().optional(), waiting: z.literal(true).optional(),
   op: z.literal('reply'), id: z.string(), ok: z.boolean(), apiKey: z.string().optional(), result: z.string().optional(),
 });
 export type Reply = z.infer<typeof reply>;
@@ -60,20 +76,48 @@ export const toolArgs = {
   }).refine(args => args.cursor ? Object.keys(args).length === 1 : args.input_ref !== undefined),
 };
 
-export function isToolName(name: string): name is keyof typeof toolArgs {
-  return typeof name === 'string' && Object.hasOwn(toolArgs, name);
+const nonblank = text.refine(value => !!value.trim());
+const task = z.strictObject({ task_id: text.regex(/^subagent\.run:[0-9a-f]{16}$/) });
+const spawn = z.strictObject({ description: nonblank, prompt: nonblank });
+export const interactiveArgs = {
+  request_user_input: z.strictObject({
+    question: nonblank.max(4096), options: z.array(nonblank.max(512)).max(8),
+  }),
+  spawn_agent: spawn,
+  followup_task: spawn.extend({ agent_id: text.regex(/^agent-[0-9a-f]{16}$/) }),
+  wait_agent: task,
+  interrupt_agent: task,
+  list_agents: z.strictObject({}),
+};
+
+export const remoteArgs = z.record(z.string(), z.unknown());
+
+export function toolSchemas(input: RunInput) {
+  const schemas = new Map<string, z.ZodType>();
+  if (!input.tools) return schemas;
+  for (const [name, schema] of Object.entries(toolArgs)) schemas.set(name, schema);
+  if (input.workspaceTools) {
+    for (const [name, schema] of Object.entries(interactiveArgs)) schemas.set(name, schema);
+    for (const { name } of input.workspaceTools) {
+      if (schemas.has(name)) throw Error('Duplicate tool');
+      // Workspace checks the full plugin contract before acknowledging a batch.
+      schemas.set(name, remoteArgs);
+    }
+  }
+  return schemas;
 }
+
 export type RunInput = z.infer<typeof runInput>;
 export type Usage = Record<string, number> | null;
 export type Status = 'success' | 'not_sent' | 'unmetered_rejection' | 'error' | 'cancelled';
 export type Turn = protocol.StreamEventResponseCompleted['response'];
 type CountCall = { name: 'count_words'; callId: string; arguments: z.infer<typeof toolArgs.count_words> };
 export type MaterialTool = Exclude<keyof typeof toolArgs, 'count_words'>;
-type MaterialCall = { name: MaterialTool; callId: string; arguments: z.infer<(typeof toolArgs)[MaterialTool]> };
 export type Request =
   | { op: 'reserve'; fingerprint: string }
   | { op: 'settle'; status: Status; usage: Usage; error: string; response?: Turn }
   | { op: 'text'; text: string }
-  | ((CountCall | MaterialCall) & { op: 'beginTool' })
+  | { op: 'continue' }
+  | { op: 'beginTool'; name: string; callId: string; arguments: Record<string, unknown> }
   | (CountCall & { op: 'tool'; result: string });
-export type Exchange = (request: Request) => Promise<Pick<Reply, 'apiKey' | 'result'>>;
+export type Exchange = (request: Request) => Promise<Omit<Reply, 'op' | 'id' | 'ok'>>;

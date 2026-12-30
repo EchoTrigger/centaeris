@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { createInterface } from 'node:readline';
 import Anthropic from '@anthropic-ai/sdk';
 import OpenAI from 'openai';
+import { mcp, mcpRequest } from './mcp.js';
 import { runInput } from './protocol.js';
 import { z } from 'zod';
 import { anthropicClient, openaiClient, thinkingOptions } from './clients.js';
@@ -18,6 +19,7 @@ const generation = base.extend({
   maxOutputTokens: runInput.shape.maxOutputTokens,
 });
 const request = z.discriminatedUnion('operation', [
+  mcpRequest,
   base.omit({ api: true }).extend({
     operation: z.literal('rerank'), issuedAtMs: z.int().positive(),
     body: z.string().min(1).refine(value => Buffer.byteLength(value) <= 96 * 1024),
@@ -127,6 +129,12 @@ async function rerank(input: Extract<Request, { operation: 'rerank' }>) {
 }
 
 async function execute(input: Request) {
+  if (input.operation === 'mcp') return mcp(input, async () => {
+    // A server may spend seconds initializing. Ask the supervisor to recheck
+    // authority just before a write, after validating the live directory.
+    process.stdout.write('dispatch\n');
+    if ((await lines.next()).value !== 'authorized') throw Error('MCP dispatch denied');
+  });
   if (input.operation === 'rerank') return rerank(input);
   if (input.operation === 'discover') return discover(input);
   const { api, model, maxOutputTokens } = input;
@@ -187,7 +195,8 @@ async function reply(line: string) {
 
 // Let the caller recheck mutable authority after cold-start SDK imports.
 process.stdout.write('ready\n');
-for await (const line of createInterface({ input: process.stdin })) {
+const lines = createInterface({ input: process.stdin })[Symbol.asyncIterator]();
+for await (const line of lines) {
   const result = await reply(line).catch(() => ({ error: 'provider_request_rejected' }));
   process.stdout.write(JSON.stringify(result) + '\n');
 }
