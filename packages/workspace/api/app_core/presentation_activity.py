@@ -17,7 +17,7 @@ QUESTION_FIELDS = {
 
 def pending_agent_run_supplements(run):
     """Project accepted inputs without claiming or acknowledging Runtime's queue."""
-    if run is None:
+    if run is None or run.allocation_state == "neverAllocated":
         return []
     with connection.cursor() as cursor:
         cursor.execute(
@@ -51,7 +51,7 @@ def pending_agent_run_supplements(run):
 
 
 def presentation_question(run):
-    if run is None or run.status != "running":
+    if run is None or run.status != "running" or run.allocation_state == "neverAllocated":
         return None, False
     # Scope by owner before decoding. Even valid Core text may contain escaped
     # nulls, which PostgreSQL cannot represent in jsonb.
@@ -113,7 +113,8 @@ def presentation_activity(run, source_high_water, *, question, response_accepted
     if run is None:
         return None
     if run.status in {"completed", "failed", "cancelled"}:
-        return "preserving" if (run.environment_id == run.session.current_environment_id
+        return "preserving" if (run.allocation_state != "neverAllocated"
+            and run.environment_id == run.session.current_environment_id
             and not AgentRunEnvironmentRelease.objects.filter(agent_run=run).exists()) else None
     if question is not None:
         return "waitingInput"

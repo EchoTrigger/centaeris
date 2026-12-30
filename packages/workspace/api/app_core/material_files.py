@@ -9,7 +9,7 @@ from .material_contract import KnowledgeError
 from .material_receipts import authorize_call, call_origin
 from .models import AgentRun, RunMaterialAdmission, Session, SessionMaterialInput, UserLibraryObject
 from .workspace_access import shared_submission_membership_for
-from .runtime_contract import MAX_PROJECTED_INPUTS
+from .runtime_contract import MAX_PROJECTED_INPUTS, WORKSPACE_ADMISSION_SCHEMA
 
 
 def lock_material_run(run_id, digest, child=None):
@@ -55,7 +55,9 @@ def check_original_budget(run):
     originals, retained_count = _original_budget(run)
     if retained_count > MAX_PROJECTED_INPUTS:
         raise KnowledgeError("material_execution_input_count_exceeded", 409)
-    capacity = run.authorization.payload["environmentProfile"]["resources"]["workspaceBytes"]
+    payload = run.authorization.payload
+    policy = "environmentPolicy" if payload["schema"] == WORKSPACE_ADMISSION_SCHEMA else "environmentProfile"
+    capacity = payload[policy]["resources"]["workspaceBytes"]
     if attached + originals > capacity // 2 or attached + originals + run.session.workspaceExpandedSizeBytes + 64 * 1024 > capacity:
         raise KnowledgeError("material_execution_input_budget_exceeded", 409)
 

@@ -434,6 +434,19 @@ explicit Compose override updating every affected consumer; the bundled topology
 gate does not certify those custom overrides. Production uses an external HTTPS
 reverse proxy. Do not expose internal service tokens or database ports through it.
 
+## Web execution ownership
+
+Standalone API processes use `WORKSPACE_EXECUTOR=runtime` by default. The bundled
+Compose deployment keeps that default. Set `WORKSPACE_EXECUTOR=worker` only in an
+isolated deployment testing Web admission. Apply migrations before starting the
+API and use the same setting for every API and worker process in that deployment.
+
+In worker mode, submitting a message creates a signed admission and returns the
+existing operation receipt. A worker can claim the run and renew its lease.
+Cancellation revokes the lease. This mode does not yet generate replies or run a
+background consumer. Existing transcript content still requires its projection
+service. Drain pending work before switching executors.
+
 ## Storage and concurrency
 
 - Compose shares one storage-root anchor between API/GC configuration and their

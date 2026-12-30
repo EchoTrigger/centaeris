@@ -11,7 +11,7 @@ from django.test import Client, TransactionTestCase
 from django.utils import timezone
 
 from .migration_authorization_fixtures import historical_digest, historical_signature
-from .migration_testing import isolated_migration_database
+from .migration_testing import isolated_migration_database, migrate_current
 
 
 PREVIOUS = [("app_core", "0111_workspace_model_quotas")]
@@ -146,6 +146,9 @@ class EntryRetirementMigrationTests(TransactionTestCase):
             guide = self.rows("UserWorkspaceGuideState").get()
             self.assertEqual((guide.manualSteps, guide.dismissedAt), ({"materials": False}, run.createdAt))
             self.assertFalse(any("issue" in table for table in self.db.introspection.table_names()))
+            self.apps = migrate_current(self.db)
+            for previous_run in before["AgentRun"]:
+                previous_run.update(allocation_state="legacy", lease_token=None, lease_expires_at=None)
             self.client.force_login(get_user_model().objects.get(pk=self.user.pk))
             search = f"/api/workspaces/{self.workspace.pk}/search"
             response = self.client.get(search, {"query": result.summary})
@@ -224,6 +227,9 @@ class EntryRetirementMigrationTests(TransactionTestCase):
             with self.assertRaises(IntegrityError):
                 self.rows("AgentRunEnvironmentRelease").filter(agent_run_id=run.pk).delete()
 
+            self.apps = migrate_current(self.db)
+            for previous_run in before["AgentRun"]:
+                previous_run.update(allocation_state="legacy", lease_token=None, lease_expires_at=None)
             self.client.force_login(get_user_model().objects.get(pk=self.user.pk))
             workspace_path = f"/api/workspaces/{self.workspace.pk}"
             sessions = self.client.get(f"{workspace_path}/sessions").json()["sessions"]

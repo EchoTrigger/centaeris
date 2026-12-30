@@ -1643,7 +1643,11 @@ class AgentRun(models.Model):
     transitionReason = models.CharField(max_length=160, default="agent_run_created")
     startedAt = models.DateTimeField(null=True, blank=True)
     completedAt = models.DateTimeField(null=True, blank=True)
-    # Runtime-owned receipt; cancellation requests alone are not terminal facts.
+    # Historical runs require positive release evidence before reuse of their files.
+    allocation_state = models.CharField(max_length=16, default="legacy", db_default="legacy", editable=False)
+    lease_token = models.UUIDField(null=True, editable=False)
+    lease_expires_at = models.DateTimeField(null=True, editable=False)
+    # Committed cancellation before the first Session event.
     preAdmissionCancelledAt = models.DateTimeField(null=True, blank=True, editable=False)
     createdAt = models.DateTimeField(auto_now_add=True)
     updatedAt = models.DateTimeField(auto_now=True)
@@ -1661,6 +1665,16 @@ class AgentRun(models.Model):
             models.CheckConstraint(
                 condition=~models.Q(membership_ref=""),
                 name="agent_run_membership_ref_required",
+            ),
+            models.CheckConstraint(
+                condition=(
+                    models.Q(allocation_state__in=["legacy", "neverAllocated"],
+                             lease_token__isnull=True, lease_expires_at__isnull=True)
+                    | models.Q(allocation_state="neverAllocated", status="running",
+                               preAdmissionCancelledAt__isnull=True,
+                               lease_token__isnull=False, lease_expires_at__isnull=False)
+                ),
+                name="agent_run_lease_valid",
             ),
             models.CheckConstraint(condition=(models.Q(acting_app__isnull=True, app_delegation__isnull=True)
                 | models.Q(acting_app__isnull=False, app_delegation__isnull=False)), name="agent_run_app_origin_valid"),
@@ -1939,8 +1953,13 @@ class AgentRunAuthorization(models.Model):
             session_workspace_for_session,
             validate_agent_run_authorization_payload,
             verify_agent_run_authorization_signature,
+            WORKSPACE_ADMISSION_SCHEMA,
+            validate_workspace_admission,
         )
 
+        if isinstance(self.payload, dict) and self.payload.get("schema") == WORKSPACE_ADMISSION_SCHEMA:
+            validate_workspace_admission(self.agent_run, authorization=self)
+            return super().save(*args, **kwargs)
         validate_agent_run_authorization_payload(self.payload)
         if authorization_digest(self.payload) != self.digest:
             raise ValueError("AgentRunAuthorization digest mismatch")

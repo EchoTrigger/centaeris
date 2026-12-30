@@ -10,6 +10,7 @@ from .plugin_catalog import plugin_activation_for_workspace, validate_plugin_act
 
 
 AGENT_RUN_AUTHORIZATION_SCHEMA = "workspace.agent_run_authorization.v2"
+WORKSPACE_ADMISSION_SCHEMA = "workspace.run_admission.v1"
 RESOLVED_INPUT_SCHEMA = "runtime.resolved_input.v1"
 DECLARED_INPUT_SCHEMA = "runtime.declared_input.v1"
 AGENT_RUN_START_SCHEMA = "workspace.agent_run.start.v1"
@@ -32,6 +33,9 @@ AGENT_RUN_AUTHORIZATION_FIELDS = {
     "environmentProfileDigest",
     "pluginActivation",
 }
+WORKSPACE_ADMISSION_FIELDS = (AGENT_RUN_AUTHORIZATION_FIELDS - {
+    "environmentProfile", "environmentProfileDigest",
+}) | {"turnId", "membershipRef", "environmentId", "environmentPolicy", "materialScope"}
 SESSION_WORKSPACE_FIELDS = {
     "generation",
     "snapshotSha256",
@@ -76,6 +80,17 @@ def build_agent_run_authorization_payload(
     image_digest: str,
     declared_inputs: list[dict] | None = None,
 ) -> dict:
+    payload = _authorization_claims(agent_run, authorization_id, message_asset_refs, declared_inputs)
+    payload.update(
+        schema=AGENT_RUN_AUTHORIZATION_SCHEMA,
+        environmentProfile=agent_run.environment.environment_profile,
+        environmentProfileDigest=agent_run.environment.environment_profile_digest,
+    )
+    validate_agent_run_authorization_payload(payload)
+    return payload
+
+
+def _authorization_claims(agent_run, authorization_id, message_asset_refs, declared_inputs):
     from .assets import deferred_input_refs
 
     if agent_run.session.purpose != "interactive":
@@ -92,8 +107,7 @@ def build_agent_run_authorization_payload(
     from .library_materials import personal_library_allowed, remap_library_attachments
     if personal_library_allowed(agent_run):
         asset_refs, normalized_message_asset_refs = remap_library_attachments(agent_run, asset_refs, normalized_message_asset_refs)
-    payload = {
-        "schema": AGENT_RUN_AUTHORIZATION_SCHEMA,
+    return {
         "id": authorization_id,
         "organizationId": "default_org",
         "workspaceId": agent_run.workspace_id,
@@ -106,12 +120,101 @@ def build_agent_run_authorization_payload(
         "artifactScopeRef": f"artifact_scope_{agent_run.id}",
         "assetRefs": asset_refs,
         "messageAssetRefs": normalized_message_asset_refs,
-        "environmentProfile": agent_run.environment.environment_profile,
-        "environmentProfileDigest": agent_run.environment.environment_profile_digest,
         "pluginActivation": plugin_activation_for_workspace(agent_run.workspace),
     }
-    validate_agent_run_authorization_payload(payload)
-    return payload
+
+
+def _workspace_bindings(run, scope):
+    from .session_environments import agent_run_environment_matches
+    session = run.session
+    if (
+        run.allocation_state != "neverAllocated"
+        or run.app_delegation_id or run.acting_app_id
+        or session.purpose != "interactive" or not session.workspaceBaselineKnown
+        or session.owner_id != run.user_id or session.workspace_id != run.workspace_id
+        or session.current_environment_id != run.environment_id
+        or not agent_run_environment_matches(run)
+    ):
+        raise ValueError("workspace_admission_binding_invalid")
+    environment = run.environment
+    profile = environment.environment_profile
+    resources = environment.resource_defaults if profile is None else profile["resources"]
+    return {
+        "turnId": run.turn_id,
+        "membershipRef": run.membership_ref,
+        "environmentId": run.environment_id,
+        "environmentPolicy": {"network": environment.network, "resources": dict(resources)},
+        "materialScope": {"personalLibrary": scope.personal_library, "sharedSourceIds": scope.shared_source_ids},
+    }
+
+
+def build_workspace_admission(run, authorization_id, message_asset_refs, declared_inputs, scope):
+    return {
+        "schema": WORKSPACE_ADMISSION_SCHEMA,
+        **_authorization_claims(run, authorization_id, message_asset_refs, declared_inputs),
+        **_workspace_bindings(run, scope),
+    }
+
+
+def workspace_admission_proof(payload):
+    """Sign only the right to accept work. No image or controller authority is issued."""
+    from .environment_resources import validate_environment_resources
+    require_exact_fields(payload, WORKSPACE_ADMISSION_FIELDS, "workspace admission")
+    if payload["schema"] != WORKSPACE_ADMISSION_SCHEMA:
+        raise ValueError("workspace_admission_schema_invalid")
+    for field in ("turnId", "membershipRef", "environmentId"):
+        require_opaque_ref(field, payload[field])
+    policy = payload["environmentPolicy"]
+    require_exact_fields(policy, {"network", "resources"}, "environment policy")
+    if policy["network"] not in ("disabled", "publicInternet"):
+        raise ValueError("workspace_admission_network_invalid")
+    validate_environment_resources(policy["resources"])
+    scope = payload["materialScope"]
+    require_exact_fields(scope, {"personalLibrary", "sharedSourceIds"}, "material scope")
+    ids = scope["sharedSourceIds"]
+    if type(scope["personalLibrary"]) is not bool or not isinstance(ids, list):
+        raise ValueError("workspace_admission_scope_invalid")
+    for source_id in ids:
+        require_opaque_ref("sharedSourceId", source_id)
+    if len(ids) != len(set(ids)):
+        raise ValueError("workspace_admission_scope_invalid")
+    _validate_authorization_contents(payload, policy["resources"])
+    digest = _validated_authorization_digest(payload)
+    key = settings.AGENT_RUN_AUTHORIZATION_SIGNING_KEY
+    if not key:
+        raise ValueError("AgentRun authorization signing key is required")
+    mac = hmac.new(key.encode(), b"workspace:run-admission:v1\0" + digest.encode(), hashlib.sha256)
+    return digest, "hmac-sha256:" + mac.hexdigest()
+
+
+def validate_workspace_admission(run, *, authorization=None):
+    """Use the locked Run at dispatch. Read the signed record and material scope anew."""
+    from .models import AgentRunAuthorization, RunMaterialScope
+    try:
+        if authorization is None:
+            authorization = AgentRunAuthorization.objects.get(agent_run_id=run.pk)
+        scope = RunMaterialScope.objects.get(agent_run_id=run.pk)
+    except (AgentRunAuthorization.DoesNotExist, RunMaterialScope.DoesNotExist) as exc:
+        raise ValueError("workspace_admission_missing") from exc
+    payload = authorization.payload
+    digest, signature = workspace_admission_proof(payload)
+    if digest != authorization.digest or not hmac.compare_digest(signature, authorization.signature):
+        raise ValueError("workspace_admission_proof_invalid")
+    expected = {
+        "id": authorization.pk,
+        "organizationId": "default_org",
+        "agentRunId": run.pk,
+        "workspaceId": run.workspace_id,
+        "sessionId": run.session_id,
+        "userId": str(run.user_id),
+        "sessionWorkspace": session_workspace_for_session(run.session),
+        "modelConfigRef": run.modelConfig_id,
+        "thinkingMode": run.thinkingMode or None,
+        "artifactScopeRef": f"artifact_scope_{run.pk}",
+        **_workspace_bindings(run, scope),
+    }
+    if any(payload[key] != value for key, value in expected.items()):
+        raise ValueError("workspace_admission_binding_invalid")
 
 
 def session_workspace_for_session(session) -> dict:
@@ -197,12 +300,19 @@ def validate_agent_run_authorization_payload(payload: dict) -> None:
     if payload.get("schema") != AGENT_RUN_AUTHORIZATION_SCHEMA:
         raise ValueError("agent_run_authorization_schema_mismatch")
     require_exact_fields(payload, AGENT_RUN_AUTHORIZATION_FIELDS, "AgentRun authorization")
+    from .environment_profile import environment_profile_digest
+    if environment_profile_digest(payload["environmentProfile"]) != payload["environmentProfileDigest"]:
+        raise ValueError("environment_profile_digest_invalid")
+    _validate_authorization_contents(payload, payload["environmentProfile"]["resources"])
+
+
+def _validate_authorization_contents(payload, resources):
     for name in [
         "id",
         "organizationId",
         "workspaceId",
         "userId",
-            "sessionId",
+        "sessionId",
         "agentRunId",
         "modelConfigRef",
         "artifactScopeRef",
@@ -230,10 +340,6 @@ def validate_agent_run_authorization_payload(payload: dict) -> None:
     ):
         raise ValueError("messageAssetRefs must be sorted unique authorized inputRefs")
     validate_plugin_activation(payload["pluginActivation"])
-    from .environment_profile import environment_profile_digest
-    if environment_profile_digest(payload["environmentProfile"]) != payload["environmentProfileDigest"]:
-        raise ValueError("environment_profile_digest_invalid")
-    resources = payload["environmentProfile"]["resources"]
     if sum(item["sizeBytes"] for item in asset_refs) > resources["workspaceBytes"] // 2:
         raise ValueError("declared inputs must fit within half of workspaceBytes")
 

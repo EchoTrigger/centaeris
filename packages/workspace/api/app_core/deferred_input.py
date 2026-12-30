@@ -13,6 +13,8 @@ from .runtime_contract import (
     authorization_digest,
     _verify_authorization_digest_signature,
     agent_run_binding_matches,
+    WORKSPACE_ADMISSION_SCHEMA,
+    validate_workspace_admission,
 )
 from .workspace_access import agent_run_actor_active
 
@@ -52,6 +54,16 @@ def verify_input_run(agent_run, expected_authorization_digest: str, verified=Non
     if actor_active is None:
         raise DeferredInputBindingError("AgentRun WorkspaceMembership is no longer current")
     authorization = agent_run.authorization
+    if authorization.payload.get("schema") == WORKSPACE_ADMISSION_SCHEMA:
+        try:
+            validate_workspace_admission(agent_run, authorization=authorization)
+        except ValueError as error:
+            raise DeferredInputBindingError("Workspace admission is invalid") from error
+        if authorization.digest != expected_authorization_digest:
+            raise DeferredInputBindingError("AgentRun authorization digest mismatch")
+        if not actor_active:
+            raise DeferredInputResolutionError("access_revoked")
+        return authorization
     # Cache only signed immutable facts, never membership or resource access.
     # Detect even in-place payload/signature changes before reusing the proof.
     candidate = (authorization.payload, authorization.digest, authorization.signature,
