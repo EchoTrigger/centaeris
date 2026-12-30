@@ -77,6 +77,32 @@ def _content(event):
     }}
 
 
+def _attachment_refs(event):
+    data = event.payload["payload"]
+    attachments = data["attachments"]
+    if all(isinstance(item, dict) for item in attachments):
+        return [item["inputRef"] for item in attachments]
+
+    # Earlier Worker supplements stored only refs. Recover the attachment list
+    # from the accepted continuation, without changing the immutable event.
+    prior = SessionEvent.objects.filter(agent_run_id=event.agent_run_id, sequence__lt=event.sequence)
+    continuation = prior.filter(payload__type="workspace_continue").order_by("-sequence").values_list(
+        "payload__payload", flat=True,
+    ).first()
+    if continuation and event.payload["type"] == "user_message":
+        for index, key in enumerate(continuation["supplementIds"]):
+            if data["messageId"] != f"message:{continuation['attemptId']}:user:{index}":
+                continue
+            item = prior.filter(payload__type="workspace_supplement", payload__payload__supplementId=key).values_list(
+                "payload__payload", flat=True,
+            ).first()
+            if item and item["message"] == data["text"]:
+                refs = [attachment["inputRef"] for attachment in item["attachments"]]
+                if refs == attachments:
+                    return refs
+    _invalid()
+
+
 def _block(event):
     kind = event.payload["type"]
     data = event.payload["payload"]
@@ -91,7 +117,7 @@ def _block(event):
         if kind == "turn_supplement":
             body.update(kind="notice", noticeType=kind, status="completed")
         if data.get("attachments"):
-            body["attachmentRefs"] = [item["inputRef"] for item in data["attachments"]]
+            body["attachmentRefs"] = _attachment_refs(event)
     elif kind == _DELTA:
         key = _draft_id(event)
         source = SessionEvent.objects.filter(

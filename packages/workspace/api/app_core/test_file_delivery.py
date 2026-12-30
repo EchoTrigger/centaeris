@@ -11,8 +11,12 @@ from .chat_dispatch import ChatDispatch
 from .models import AgentRun, ArtifactPublication, ModelRunLog, UserLibraryObject
 from .session_event import published_artifact_links
 from .test_input_publication import DATA, InputPublicationFixture
+from .test_supplement_inputs import image
 from .tests import streaming_response_bytes
-from .workspace_run_lease import WorkspaceLeaseLost, cancel_workspace_run, claim_workspace_run, renew_workspace_run
+from .workspace_chat import append_locked
+from .workspace_run_lease import (
+    WorkspaceLeaseLost, cancel_workspace_run, claim_workspace_run, guard_workspace_run, renew_workspace_run,
+)
 
 
 @override_settings(WORKSPACE_EXECUTOR="worker")
@@ -44,12 +48,12 @@ class FileDeliveryTests(InputPublicationFixture, TransactionTestCase):
         self.lease = claim_workspace_run(self.run_row.pk)
         self.assertEqual(len(self.start()["replay"]), 1)
 
-    def finish(self):
+    def finish(self, *, attempts=2):
         self.settle({"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "done"}]})
         self.dispatch.receive({"op": "continue"})
         self.run_row.refresh_from_db()
         self.assertEqual(self.run_row.status, "completed")
-        self.assertEqual(ModelRunLog.objects.count(), 2)
+        self.assertEqual(ModelRunLog.objects.count(), attempts)
 
     @patch("app_core.session_deletion.request_json", side_effect=AssertionError("unexpected Runtime purge"))
     def test_resume_redelivers_one_link_and_local_erasure_keeps_the_library_copy(self, runtime):
@@ -84,6 +88,30 @@ class FileDeliveryTests(InputPublicationFixture, TransactionTestCase):
         self.finish()
         self.assertEqual(len(published_artifact_links(self.run_row)), 1)
 
+    def test_distinct_calls_for_the_same_file_keep_both_receipts_but_one_card(self):
+        call = self.request_copy(self.ref)
+        self.assertIn("published", self.dispatch.receive(call)["result"])
+        self.settle({"type": "function_call", "callId": "second", "name": call["name"],
+                     "arguments": json.dumps(call["arguments"])})
+        self.assertIn("published", self.dispatch.receive({**call, "callId": "second"})["result"])
+        self.finish(attempts=3)
+        self.assertEqual(ArtifactPublication.objects.count(), 2)
+        self.assertEqual(len(published_artifact_links(self.run_row)), 1)
+
+    def test_supplement_image_has_a_reference_and_verified_bytes(self):
+        self.start()
+        base = f"/api/sessions/{self.run_row.session_id}"
+        upload = self.client.post(base + "/uploads", {"files": image()})
+        ref = upload.json()["assets"][0]["id"]
+        response = self.client.post(base + f"/agent-runs/{self.run_row.pk}/supplements", {
+            "supplementId": "more", "message": "copy this", "attachmentRefs": [ref],
+        }, content_type="application/json")
+        self.assertEqual(response.status_code, 202, response.content)
+        self.settle({"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "done"}]})
+        message, = self.dispatch.receive({"op": "continue"})["messages"]
+        self.assertIn(f"image.png (input_ref: {ref})", message["content"])
+        self.assertTrue(message["images"][0].startswith("data:image/png;base64,"))
+
     def test_forged_reference_is_denied_without_ending_chat(self):
         call = self.request_copy("not-selected")
         self.assertIn("denied", self.dispatch.receive(call)["result"])
@@ -103,6 +131,22 @@ class FileDeliveryTests(InputPublicationFixture, TransactionTestCase):
         self.assertEqual(self.run_row.status, "cancelled")
         self.assertEqual(self.run_row.prompt, "")
         self.assertIsNotNone(self.run_row.session.purgedAt)
+
+    def test_prior_supplement_reopens_from_the_accepted_continuation_on_page_and_patch(self):
+        self.start()
+        with guard_workspace_run(self.lease) as run:
+            append_locked(run, ("workspace_supplement", {
+                "supplementId": "more", "message": "extra", "attachments": run.authorization.payload["assetRefs"],
+            }), ("workspace_continue", {"attemptId": "first", "supplementIds": ["more"]}), ("user_message", {
+                "messageId": "message:first:user:0", "text": "extra", "attachments": [self.ref],
+            }))
+        url = f"/api/sessions/{self.run_row.session_id}/transcript"
+        page = self.client.get(url).json()
+        self.assertEqual(page["blocks"][-1]["body"]["attachmentRefs"], [self.ref])
+        patches = self.client.get(url + "/patches", {
+            "afterSourceHighWater": "0", "projectionGeneration": page["projectionGeneration"],
+        }).json()
+        self.assertEqual(patches["patches"][0]["upserts"], page["blocks"])
 
     def test_unknown_directory_cannot_be_erased_locally(self):
         session = self.run_row.session

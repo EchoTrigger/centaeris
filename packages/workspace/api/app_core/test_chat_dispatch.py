@@ -279,4 +279,6 @@ class ChatDispatchTests(WebRunFixture, TransactionTestCase):
             other = ChatDispatch(claim_workspace_run(accepted.json()["agentRunId"]))
             request = other.start(True)
             self.assertEqual(request["messages"][-1]["images"], ["data:image/png;base64," + encoded])
+            ref, = AgentRun.objects.get(pk=other.lease.run_id).authorization.payload["messageAssetRefs"]
+            self.assertIn(f"input.png (input_ref: {ref})", request["messages"][-1]["content"])
             self.assertEqual(other.reserve("c" * 64), {"apiKey": "synthetic"})

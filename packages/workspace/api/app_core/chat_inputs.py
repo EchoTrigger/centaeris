@@ -124,8 +124,8 @@ def input_messages(run, items, *, check_only=False):
                     data = verified.read()
                 validate_image_bytes(data, mime)
                 message.setdefault("images", []).append(f"data:{mime};base64," + base64.b64encode(data).decode("ascii"))
-            else:
-                message["content"] += f"\nAttached document: {attachment['displayName']} (input_ref: {ref})"
+            kind = "image" if mime.startswith("image/") else "document"
+            message["content"] += f"\nAttached {kind}: {attachment['displayName']} (input_ref: {ref})"
         messages.append(message)
     return messages
 

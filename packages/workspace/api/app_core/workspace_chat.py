@@ -245,9 +245,10 @@ def partial_answer(events):
 
 
 def published_refs(run):
-    return list(run.events.filter(payload__type="artifact_published").order_by("sequence").values_list(
+    refs = run.events.filter(payload__type="artifact_published").order_by("sequence").values_list(
         "payload__payload__artifactRef", flat=True,
-    ))
+    )
+    return list(dict.fromkeys(refs))
 
 
 def _seal(run, terminal):
