@@ -56,7 +56,8 @@ def operation_detail(record, *, preview=True):
         raise ValueError("presentation_operation_identity_invalid")
     # Queries may quote a previous hit. Never expose them via operation previews
     # or the operation download, which are not authorized document readers.
-    normalized = None if tool_name in CITABLE_TOOLS else payload.get("normalizedInput")
+    private = tool_name in CITABLE_TOOLS or call_id.startswith("workspace:")
+    normalized = None if private else payload.get("normalizedInput")
     operations = payload.get("operations")
     result = payload.get("resultState")
     if ((normalized is not None and not isinstance(normalized, dict))

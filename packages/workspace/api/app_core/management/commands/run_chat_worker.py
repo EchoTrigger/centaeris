@@ -53,29 +53,38 @@ class Supervisor:
                 inbox.put_nowait(message)
         raise CommandError("Chat worker disconnected")
 
-    async def heartbeat(self, lease):
+    async def heartbeat(self, lease, renew=renew_workspace_run):
         while True:
             await asyncio.sleep(2)
             try:
-                await database(renew_workspace_run, lease)
+                await database(renew, lease)
             except Exception as error:
                 if not isinstance(error, WorkspaceLeaseLost):
                     LOGGER.warning("Chat renewal failed (%s)", type(error).__name__)
                 await self.send(str(lease.token), op="abort")
                 return
 
-    async def execute(self, lease, inbox, started):
+    async def execute(self, lease, inbox, started, dispatch=None):
         job = str(lease.token)
-        dispatch = ChatDispatch(lease)
+        renew = renew_workspace_run if dispatch is None else dispatch.renew
+        if dispatch is None:
+            dispatch = ChatDispatch(lease)
+            if self.tools:
+                # Discovery may wait for a remote MCP server. Release the claim
+                # loop at that point, keeping stdin drain as normal backpressure.
+                loop = asyncio.get_running_loop()
+                dispatch.on_discovery = lambda: loop.call_soon_threadsafe(started.set)
         success = None
         aborted = False
         heartbeat = None
         try:
-            await self.send(job, **await database(dispatch.start, self.tools))
+            heartbeat = asyncio.create_task(self.heartbeat(lease, renew))
+            request = await database(dispatch.start, self.tools)
+            if heartbeat.done():
+                heartbeat.result()
+                return
+            await self.send(job, **request)
             started.set()
-            # Retrieval can wait on indexing or Jev. Renew independently of
-            # the request/reply pipe, even while dispatch.receive is blocked.
-            heartbeat = asyncio.create_task(self.heartbeat(lease))
             while True:
                 message = await inbox.get()
                 if heartbeat.done():
@@ -120,6 +129,9 @@ class Supervisor:
     async def serve(self):
         async with asyncio.TaskGroup() as tasks:
             tasks.create_task(self.read())
+            if self.tools:
+                from app_core.chat_children import serve_children
+                tasks.create_task(serve_children(self))
             while True:
                 lease = await database(claim_workspace_run)
                 if not lease:

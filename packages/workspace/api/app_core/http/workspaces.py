@@ -1079,6 +1079,7 @@ def session_transcript_content(request, session_id: str):
             session=session,
         )
         .exclude(agent_run__allocation_state="neverAllocated", payload__payload__toolName__in=CITABLE_TOOLS)
+        .exclude(agent_run__allocation_state="neverAllocated", payload__payload__callId__startswith="workspace:")
         .extra(
             where=[
                 "app_core_sessionevent.payload ->> 'type' = 'tool_result'",
@@ -1768,10 +1769,10 @@ def respond_question(request, session_id: str, agent_run_id: str, question_id: s
                 id=agent_run_id, session=session, workspace_id=session.workspace_id, user=request.user).first()
             if run is None or not agent_run_membership_is_current(run):
                 return Status(404, {"error": "agent_run_not_found"})
-            # Runtime atomically binds and records the response before waking the
-            # original lifecycle Job. Its receipt also recovers an uncertain HTTP
-            # result after the checkpoint has already been consumed.
-            request_agent_run_question_response(run, operation_id=payload.operation_id,
+            respond = request_agent_run_question_response
+            if settings.WORKSPACE_EXECUTOR == "worker":
+                from app_core.chat_inputs import respond
+            respond(run, operation_id=payload.operation_id,
                 continuation_id=payload.continuation_id, question_id=question_id,
                 action=payload.action, answer=payload.answer)
             receipt = accept_operation(request.user, membership.workspace, "respondQuestion", payload.operation_id,
@@ -1822,7 +1823,10 @@ def supplement_agent_run(
     except (DeferredInputResolutionError, ValueError, OSError):
         return Status(400, {"error": "invalid_attachment_refs"})
     try:
-        result = request_agent_run_supplement(agent_run, payload.supplement_id, payload.message, attachments)
+        supplement = request_agent_run_supplement
+        if settings.WORKSPACE_EXECUTOR == "worker":
+            from app_core.chat_inputs import supplement
+        result = supplement(agent_run, payload.supplement_id, payload.message, attachments)
     except ValueError as error:
         if str(error) == "turn_supplement_attachment_invalid":
             return Status(400, {"error": "invalid_attachment_refs"})
@@ -1931,6 +1935,9 @@ def _workspace_for_user(
 
 
 def _workspace_mcp_servers(catalog: dict) -> dict[str, list[dict]]:
+    if settings.WORKSPACE_EXECUTOR == "worker":
+        from ..chat_mcp import catalog_servers
+        return catalog_servers(catalog)
     result = request_workspace_mcp_catalog(catalog)
     plugins = result.get("plugins")
     if not isinstance(plugins, list):

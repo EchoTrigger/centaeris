@@ -1932,6 +1932,33 @@ class SessionCitationProjection(models.Model):
     locator = models.JSONField()
 
 
+class ChatChild(models.Model):
+    """One delegated message, bound to the initiating Web run and its existing quota."""
+    id = models.CharField(primary_key=True, max_length=64)
+    parent = models.ForeignKey(AgentRun, on_delete=models.CASCADE)
+    call_id = models.CharField(max_length=192)
+    agent_id = models.CharField(max_length=64)
+    prompt = models.TextField()
+    description = models.TextField()
+    route_digest = models.CharField(max_length=64)
+    status = models.CharField(max_length=16, default="queued")
+    lease_token = models.UUIDField(null=True)
+    lease_expires_at = models.DateTimeField(null=True)
+    attempt_id = models.CharField(max_length=64, unique=True, null=True)
+    result = models.TextField(default="")
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=["parent", "call_id"], name="chat_child_once"),
+        ]
+        indexes = [
+            models.Index(fields=["status", "created_at"], condition=models.Q(status__in=["queued", "running"]),
+                         name="chat_child_active"),
+        ]
+
+
 class AgentRunAuthorization(models.Model):
     id = models.CharField(
         primary_key=True, max_length=64, default=new_agent_run_authorization_id

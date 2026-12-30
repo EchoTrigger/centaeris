@@ -47,6 +47,40 @@ class ChatWorkerTests(IsolatedAsyncioTestCase):
         dispatch.finish.assert_called_once_with(False)
         self.assertFalse(supervisor.inboxes)
 
+    async def test_remote_discovery_releases_the_claim_loop_and_renews_before_send(self):
+        lease = SimpleNamespace(token="remote")
+        supervisor = worker.Supervisor(None, True)
+        started = asyncio.Event()
+        renewed = asyncio.Event()
+        dispatch = Mock()
+        inbox = asyncio.Queue()
+        supervisor.inboxes[lease.token] = inbox
+        inbox.put_nowait({"op": "done", "ok": True})
+
+        async def heartbeat(active, renew):
+            self.assertEqual(active, lease)
+            renewed.set()
+            await asyncio.Event().wait()
+
+        async def database(operation, *args):
+            if operation == dispatch.start:
+                dispatch.on_discovery()
+                await started.wait()
+                await renewed.wait()
+                return {"op": "run"}
+            return operation(*args)
+
+        async def send(job, **message):
+            self.assertTrue(started.is_set())
+            self.assertEqual(job, lease.token)
+
+        supervisor.send = send
+        supervisor.heartbeat = heartbeat
+        with patch.multiple(worker, ChatDispatch=lambda _: dispatch, database=database):
+            async with asyncio.timeout(3):
+                await supervisor.execute(lease, inbox, started)
+        dispatch.finish.assert_called_once_with(True)
+
     async def test_drain_pauses_claims_but_pending_responses_do_not(self):
         leases = [SimpleNamespace(token=str(i)) for i in range(33)]
         claimed = iter(leases)

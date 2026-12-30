@@ -27,13 +27,17 @@ def append_locked(run, *facts):
             "sessionId": run.session_id, "agentRunId": run.pk, "turnId": run.turn_id,
             "sequence": sequence, "createdAtMs": now, "type": kind, "payload": data,
         }
-        # Material queries and hits are private to the runner. The Web
-        # transcript gets a summary and reauthorizes individual citations.
-        material = kind in ("tool_call", "tool_result") and data["toolName"] in CITABLE_TOOLS
+        # The Web transcript gets a summary. Tool arguments, results and
+        # authorization decisions never stream as raw Session events.
+        private = kind.startswith("workspace_") or (
+            kind in ("tool_call", "tool_result") and (
+                data["toolName"] in CITABLE_TOOLS or data["callId"].startswith("workspace:")
+            )
+        )
         events.append(SessionEvent(
             eventId=event_id, session_id=run.session_id, workspace_id=run.workspace_id,
             agent_run=run, sequence=sequence, agent_run_sequence=position, createdAtMs=now,
-            projects_to_agent_run_stream=not material and kind not in ("assistant_text_delta", "model_response"),
+            projects_to_agent_run_stream=not private and kind not in ("assistant_text_delta", "model_response"),
             payload=event,
         ))
     SessionEvent.objects.bulk_create(events)
@@ -72,10 +76,15 @@ def append_text(lease: WorkspaceRunLease, text: str):
         append_locked(run, ("assistant_text_delta", {"text": text}))
 
 
-def deliver_response(run, attempt_id, response, route_digest, *, history_after):
+def deliver_response(run, attempt_id, response, route_digest, *, history_after, remote):
     # The ModelRunLog row is locked. If COMMIT succeeded but the caller lost
     # its acknowledgement, retry the same delivery without appending twice.
     payload = {"attemptId": attempt_id, "response": response, "routeDigest": route_digest}
+    if remote and not run.events.filter(payload__type="model_response").exclude(
+        payload__payload__attemptId=attempt_id,
+    ).exists():
+        # Only public contracts and credential references, never credentials.
+        payload["workspaceTools"] = remote
     if history_after:
         payload["historyAfter"] = history_after
     prior = run.events.filter(
@@ -121,17 +130,20 @@ def record_tool(lease: WorkspaceRunLease, call_id: str, name: str, arguments: di
         append_tool_result_locked(run, identity, result, summary=result)
 
 
-def append_tool_result_locked(run, identity, result, *, summary):
+def append_tool_result_locked(run, identity, result, *, summary, state="successWithOutput"):
     append_locked(run, ("tool_result", {
-        **identity, "resultState": "successWithOutput", "modelContent": result,
+        **identity, "resultState": state, "modelContent": result,
         "fullOutputPath": None, "outputStartByte": None, "outputByteLength": len(result.encode()),
         "outputComplete": True, "summary": summary, "operations": [], "modelInputImages": [], "latencyMs": 0,
     }))
 
 
 def partial_answer(events):
+    after = events.filter(payload__type="workspace_continue").order_by("-sequence").values_list(
+        "sequence", flat=True,
+    ).first() or 0
     return "".join(item["payload"]["text"] for item in events.filter(
-        payload__type="assistant_text_delta",
+        payload__type="assistant_text_delta", sequence__gt=after,
     ).order_by("sequence").values_list("payload", flat=True))
 
 
@@ -149,6 +161,8 @@ def _seal(run, terminal):
 
 
 def _project_terminal(run, status):
+    from .chat_children import cancel_children_locked
+    cancel_children_locked(run)
     AgentRun.objects.filter(pk=run.pk).update(
         lease_token=None, lease_expires_at=None, transitionReason=f"workspace_run_{status}",
     )

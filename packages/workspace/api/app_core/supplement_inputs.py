@@ -94,6 +94,15 @@ def admitted_supplement_input(run, ref, digest):
             or run.session.archivedAt or run.session.purgeRequestedAt or not run.user.is_active
             or run.session.owner_id != run.user_id or run.status not in {"queued", "running"}):
         raise DeferredInputResolutionError("access_revoked")
+    if run.allocation_state == "neverAllocated":
+        if digest != run.authorization.digest:
+            raise DeferredInputResolutionError("access_revoked")
+        for entry in run.events.filter(payload__type="workspace_supplement").order_by("sequence"):
+            for item in entry.payload["payload"]["attachments"]:
+                if item["inputRef"] == ref:
+                    validate_declared_input(item)
+                    return item
+        raise DeferredInputResolutionError("asset_unavailable")
     with connection.cursor() as cursor:
         cursor.execute(
             "SELECT i.declared_json FROM runtime.runtime_turn_supplement_inputs i "
