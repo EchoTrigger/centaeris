@@ -447,11 +447,15 @@ Start the API and run the following command in the API environment with Node
 on the path.
 
 ```sh
-python packages/workspace/api/manage.py run_chat_worker --concurrency 4
+python packages/workspace/api/manage.py run_chat_worker
 ```
 
-The command starts one persistent Node process. It accepts 1 to 32 concurrent
-Web runs. Use `--no-tools` for text-only testing. Otherwise the only available
+The command starts one persistent Node process. The upstream gateway or
+provider controls model concurrency. The worker waits for the local pipe to
+drain before claiming more work. It can start other runs while the provider
+is responding. Workspace token quotas still apply to every request.
+
+Use `--no-tools` for text-only testing. Otherwise the only available
 tool is `count_words`, which counts whitespace-separated words in memory.
 Start a new Session with an enabled Workspace Chat Completions model and a
 configured HTTPS provider. Use plain text. Legacy history still needs its

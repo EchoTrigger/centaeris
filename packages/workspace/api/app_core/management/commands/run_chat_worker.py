@@ -53,13 +53,14 @@ class Supervisor:
                 inbox.put_nowait(message)
         raise CommandError("Chat worker disconnected")
 
-    async def execute(self, lease, inbox):
+    async def execute(self, lease, inbox, started):
         job = str(lease.token)
         dispatch = ChatDispatch(lease)
         success = False
         aborted = False
         try:
             await self.send(job, **await database(dispatch.start, self.tools))
+            started.set()
             heartbeat = monotonic() + 2
             while True:
                 if not aborted and monotonic() >= heartbeat:
@@ -90,27 +91,31 @@ class Supervisor:
         except Exception as exc:
             LOGGER.warning("Chat worker interrupted (%s)", type(exc).__name__)
         finally:
+            started.set()
             self.inboxes.pop(job)
             try:
                 await database(dispatch.finish, success)
             except WorkspaceLeaseLost:
                 pass
 
-    async def serve(self, concurrency):
+    async def serve(self):
         async with asyncio.TaskGroup() as tasks:
             tasks.create_task(self.read())
             while True:
-                if len(self.inboxes) < concurrency:
-                    lease = await database(claim_workspace_run)
-                    if lease:
-                        inbox = asyncio.Queue(maxsize=2)
-                        self.inboxes[str(lease.token)] = inbox
-                        tasks.create_task(self.execute(lease, inbox))
-                        continue
-                await asyncio.sleep(0.05)
+                lease = await database(claim_workspace_run)
+                if not lease:
+                    await asyncio.sleep(0.05)
+                    continue
+                inbox = asyncio.Queue(maxsize=2)
+                self.inboxes[str(lease.token)] = inbox
+                # Finish local preparation and drain the pipe before claiming
+                # again. Provider responses can remain in flight independently.
+                started = asyncio.Event()
+                tasks.create_task(self.execute(lease, inbox, started))
+                await started.wait()
 
 
-async def run(node, concurrency, tools):
+async def run(node, tools):
     env = {k: v for k, v in os.environ.items() if k.upper() in {
         "PATH", "SYSTEMROOT", "NODE_EXTRA_CA_CERTS", "SSL_CERT_FILE",
     }}
@@ -120,7 +125,7 @@ async def run(node, concurrency, tools):
         stderr=asyncio.subprocess.DEVNULL, env=env, limit=4 * 1024 * 1024,
     )
     try:
-        await Supervisor(process, tools).serve(concurrency)
+        await Supervisor(process, tools).serve()
     finally:
         if process.returncode is None:
             process.kill()
@@ -131,13 +136,12 @@ class Command(BaseCommand):
     help = "Process Web chat runs with the local TypeScript worker."
 
     def add_arguments(self, parser):
-        parser.add_argument("--concurrency", type=int, default=4, choices=range(1, 33))
         parser.add_argument("--no-tools", action="store_true")
 
-    def handle(self, *, concurrency, no_tools, **options):
+    def handle(self, *, no_tools, **options):
         if settings.WORKSPACE_EXECUTOR != "worker":
             raise CommandError("Set WORKSPACE_EXECUTOR=worker before starting the chat worker")
         node = shutil.which("node")
         if not node or not WORKER.is_file():
             raise CommandError("Install Node and build @centaeris/agent-worker")
-        asyncio.run(run(node, concurrency, not no_tools))
+        asyncio.run(run(node, not no_tools))
