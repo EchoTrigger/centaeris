@@ -101,6 +101,15 @@ output. Show known limits as read-only token counts. Use a dash for each missing
 limit until the user selects the model. Then show an input for that limit only.
 Keep labels visible on narrow screens and keep selections across searches.
 
+Use neutral text for errors, failure states and failed tool output in both themes.
+Explain the failure in words and keep recovery actions and screen reader alerts
+available. Reserve red action text and icons for permanent deletion of saved
+content, including archived conversations and items purged from Recently Deleted.
+Confirmation dialogs use neutral buttons by default. The caller explicitly marks
+permanent deletion. Keep moves to Recently Deleted and all management actions
+neutral. Explain consequences in the confirmation even when a configuration
+change cannot be undone.
+
 This document defines the intended roles and host boundaries. Shared color defaults
 come from `packages/ui/src/theme.css`. Web overrides surface roles in its own
 `styles/theme.css`: rail, reading canvas, static cards, and raised/input surfaces
@@ -125,7 +134,8 @@ Web's settings and member-administration surfaces use these control roles:
 | Entry action | Outline | Invite and edit entry points |
 | Commit action | Neutral solid surface | Save, create and copy |
 | Secondary action | Ghost | Cancel, close and return |
-| Destructive action | Existing danger colors and explicit consequences | Member removal, ownership transfer, invitation replacement and revocation |
+| Management action | Neutral controls and explicit consequences | Member removal, ownership transfer, invitation replacement and revocation |
+| Permanent deletion | Danger color on the action and its confirmation | Delete archived conversations or permanently delete items from Recently Deleted |
 
 The page heading stays left aligned and entry actions share its header. Personal
 settings forms use a 720px maximum content column; member lists retain the wider

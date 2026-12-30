@@ -502,13 +502,13 @@ export default function ModelSettings({ workspace, onModelsChanged }) {
             <div className="workspaceModelsKeyLine"><div className="workspaceModelsKeyInput"><KeyRound aria-hidden="true" /><input id={providerKeyInputId} name="providerApiKey" aria-label={t("interface.apiKey")} type="password" autoComplete="new-password" spellCheck={false} value={selectedProviderForm.secret} onChange={(event) => updateProviderForm(selectedProvider.id, { secret: event.target.value })} placeholder={selectedProvider.credentialVersion ? t("modelSettings.enterANewKeyToReplaceIt") : t("modelSettings.enterApiKey")} /></div>
               {selectedProviderForm.secret.trim() || busyAction === "save-provider"
                 ? <button type="button" className="workspaceModelsInlineSave" disabled={Boolean(busyAction)} onClick={() => void saveProvider()}>{busyAction === "save-provider" ? t("modelSettings.saving") : t("modelSettings.save")}</button>
-                : selectedProvider.credentialVersion ? <button type="button" className="workspaceModelsDanger" onClick={() => { setError(""); setConfirmAction("provider"); }} disabled={Boolean(busyAction)}>{t("modelSettings.disconnect")}</button> : null}
+                : selectedProvider.credentialVersion ? <button type="button" className="workspaceModelsRemove" onClick={() => { setError(""); setConfirmAction("provider"); }} disabled={Boolean(busyAction)}>{t("modelSettings.disconnect")}</button> : null}
             </div>
           </div>
           {!confirmAction && error ? <small className="error" role="alert">{error}</small> : null}
           {message ? <small role="status">{message}</small> : null}
         </section> : <section className="settingsPanel">
-          <div className="workspaceModelsSectionHeader"><span>{t("interface.customProvider")}</span><button type="button" className="workspaceModelsDanger" onClick={() => { setError(""); setConfirmAction("provider"); }} disabled={Boolean(busyAction)}>{t("globalPluginSettings.remove")}</button></div>
+          <div className="workspaceModelsSectionHeader"><span>{t("interface.customProvider")}</span><button type="button" className="workspaceModelsRemove" onClick={() => { setError(""); setConfirmAction("provider"); }} disabled={Boolean(busyAction)}>{t("globalPluginSettings.remove")}</button></div>
           <label className="workspaceModelsField"><span>{t("modelSettings.providerName")}</span><input value={selectedProviderForm.nameInput} onChange={(event) => updateProviderForm(selectedProvider.id, { nameInput: event.target.value })} /></label>
           <button type="button" className="workspaceModelsRename" disabled={Boolean(busyAction)} onClick={() => void renameProvider()}>{busyAction === "rename" ? t("modelSettings.saving") : t("appRoute.rename")}</button>
           <label className="workspaceModelsField"><span>{t("interface.baseUrl")}</span><input type="url" value={selectedProviderForm.apiBase} onChange={(event) => updateProviderForm(selectedProvider.id, { apiBase: event.target.value })} placeholder="https://api.example.com/v1" /></label>
@@ -548,7 +548,7 @@ export default function ModelSettings({ workspace, onModelsChanged }) {
 
         {selection.kind === "model" && selectedModel && selectedModelForm ? <fieldset disabled={!writable(selectedModel)} className="settingsPanel workspaceModelsForm">
           {!writable(selectedModel) ? <p>{t("workspaceResources.sharedReadOnly")}</p> : null}
-          <div className="workspaceModelsSectionHeader"><span>{t("interface.model")}</span><span><button type="button" className="workspaceModelsTest" disabled={selectedModel.isDraft || Boolean(busyAction)} onClick={() => void testModel()}>{busyAction === "test-model" ? t("interface.testing") : t("interface.test")}</button><button type="button" className="workspaceModelsDanger" disabled={!canEditModel || Boolean(busyAction)} onClick={() => { setError(""); setConfirmAction("model"); }}>{t("interface.remove")}</button></span></div>
+          <div className="workspaceModelsSectionHeader"><span>{t("interface.model")}</span><span><button type="button" className="workspaceModelsTest" disabled={selectedModel.isDraft || Boolean(busyAction)} onClick={() => void testModel()}>{busyAction === "test-model" ? t("interface.testing") : t("interface.test")}</button><button type="button" className="workspaceModelsRemove" disabled={!canEditModel || Boolean(busyAction)} onClick={() => { setError(""); setConfirmAction("model"); }}>{t("interface.remove")}</button></span></div>
           {selectedTest ? <div className={selectedTest.ok ? "workspaceModelsTestResult is-ok" : "workspaceModelsTestResult is-error"}>{testSummary(selectedTest, t)}</div> : null}
           <fieldset className="workspaceModelsForm" disabled={!canEditModel} style={{ padding: 0 }}>
           <div className="workspaceModelsFormGrid">

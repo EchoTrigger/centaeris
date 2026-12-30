@@ -4,7 +4,7 @@
 .environmentSettingsResource > div { display: grid; width: min(180px, 45%); flex: none; gap: 5px; }
 .environmentSettingsResource input { min-width: 0; width: 100%; min-height: var(--control-height-compact); border: 0; border-radius: var(--control-radius); background: color-mix(in srgb, var(--surface-color) 80%, white); color: var(--on-surface); padding: 6px 10px; }
 .environmentSettingsResource input:disabled { opacity: .5; }
-.environmentSettingsResource small { color: var(--danger); font-size: 12px; line-height: 1.5; }
+.environmentSettingsResource small { color: var(--on-surface); font-size: 12px; line-height: 1.5; }
 .environmentSettingsForm > button { justify-self: start; margin-top: 4px; }
 :root .environmentSettings .environmentSettingsForm input:focus-visible { outline: 1px solid var(--outline); outline-offset: 2px; }
 .preferenceSettings:has(.environmentSettings) .settingsPageHeading h1 { white-space: nowrap; }

@@ -185,7 +185,7 @@ function SourceFiles({ objects, index, canWrite, refreshing, indexReadFailed, en
         <span aria-live="polite">{t("library.selected", { count: selected.length })}</span>
         <button type="button" disabled={busy} onClick={() => downloadFiles(selected)}><Download aria-hidden="true" /><span>{t("workspaceContextPanel.download")}</span></button>
         {indexable.length > 0 && <button type="button" disabled={busy} title={t("space.sourceReindex")} onClick={() => void applyToSelection("reindex")}><ListRestart aria-hidden="true" /><span>{t("space.sourceReindex")}</span></button>}
-        {canWrite && <button type="button" className="danger" disabled={busy} onClick={() => void applyToSelection("trash")}><Trash2 aria-hidden="true" /><span>{t("agentRoute.moveToTrash")}</span></button>}
+        {canWrite && <button type="button" disabled={busy} onClick={() => void applyToSelection("trash")}><Trash2 aria-hidden="true" /><span>{t("agentRoute.moveToTrash")}</span></button>}
       </div>}
       <button className="workspacePageSecondaryButton spaceSourceRefresh" type="button" title={t("space.sourceRefresh")} disabled={busy} onClick={refresh}><RefreshCw aria-hidden="true" /><span>{t("space.sourceRefresh")}</span></button>
     </header>

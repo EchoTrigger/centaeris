@@ -555,7 +555,7 @@ function LibraryPageContent({ embedded = false } = {}) {
                       <button className="primary" type="button" disabled={selectionContainsFolder || working} onClick={startChat}><MessageSquarePlus aria-hidden="true" />{t("libraryRoute.startChat")}</button>
                       <button type="button" disabled={selectionContainsFolder || working} onClick={downloadSelected}><Download aria-hidden="true" />{t("workspaceContextPanel.download")}</button>
                       <button type="button" disabled={working} onClick={openMoveDialog}><FolderInput aria-hidden="true" />{t("libraryRoute.move")}</button>
-                      <button className="danger" type="button" disabled={working} onClick={() => void deleteSelected()}><Trash2 aria-hidden="true" />{t("agentRoute.moveToTrash")}</button>
+                      <button type="button" disabled={working} onClick={() => void deleteSelected()}><Trash2 aria-hidden="true" />{t("agentRoute.moveToTrash")}</button>
                     </div>
                     <div className="libraryBrowseTools" inert={selectedItems.length > 0}>
                       <div className="libraryFilters" role="tablist" aria-label={t("libraryRoute.materialType")}>

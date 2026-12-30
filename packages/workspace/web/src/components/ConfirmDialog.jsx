@@ -11,6 +11,7 @@ export function ConfirmDialog({
   confirmLabel = t("confirmDialog.confirm"),
   cancelLabel = t("agentRunRow.cancel"),
   popupClassName = "",
+  permanentDelete = false,
   busy = false,
   onCancel,
   onConfirm,
@@ -32,7 +33,7 @@ export function ConfirmDialog({
           {error ? <p className="dialogError" role="alert">{error}</p> : null}
           <footer>
             <button type="button" ref={cancel} disabled={busy} onClick={onCancel}>{cancelLabel}</button>
-            <button type="button" className="isDanger" disabled={busy} onClick={onConfirm}>{busy ? t("confirmDialog.confirming") : confirmLabel}</button>
+            <button type="button" className={permanentDelete ? "isPermanentDelete" : "isPrimary"} disabled={busy} onClick={onConfirm}>{busy ? t("confirmDialog.confirming") : confirmLabel}</button>
           </footer>
         </Dialog.Popup>
       </Dialog.Backdrop>

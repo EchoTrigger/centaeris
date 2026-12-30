@@ -51,7 +51,7 @@
 .chatActionsMenu [role=menuitem][data-disabled] { opacity:.5; cursor:default; }
 .chatActionsMenu svg { width:14px; height:14px; color:var(--process-text); }
 .chatActionsMenu [role=separator] { height:1px; margin:5px 9px; background:color-mix(in srgb,var(--on-surface) 8%,transparent); }
-.chatActionsMenu p { margin:5px 9px; font-size:12px; color:var(--error); }
+.chatActionsMenu p { margin:5px 9px; font-size:12px; color:var(--on-surface); }
 @media(pointer:coarse) { .conversationHistoryNew,.conversationHistoryRow,.chatActionsMenu [role=menuitem] { min-height:44px; } }
 .conversationDock button:focus-visible,.conversationSwitcher:focus-visible,.conversationHistory button:focus-visible { outline: 1px solid var(--outline); outline-offset:1px; }
 @media(max-width:760px) {
