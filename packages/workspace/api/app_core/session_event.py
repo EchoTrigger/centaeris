@@ -41,7 +41,7 @@ def pre_admission_terminal_fact(agent_run: AgentRun) -> dict | None:
     not have that same owner. SQLite has no Runtime ledger.
     """
     failure = None
-    if connection.vendor == "postgresql":
+    if agent_run.allocation_state != "neverAllocated" and connection.vendor == "postgresql":
         event_id = "agent_run_pre_admission_failure:" + agent_run.id
         with connection.cursor() as cursor:
             cursor.execute("SELECT to_regclass('runtime.runtime_events')")

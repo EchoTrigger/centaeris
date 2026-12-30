@@ -128,6 +128,12 @@ def create_transcript_content_client():
 
 
 async def stream_transcript_content(session_id, projection_version, generation, references, max_display_bytes, *, client=None):
+    from .workspace_transcript import stream_worker_content, worker_generation
+
+    if settings.WORKSPACE_EXECUTOR == "worker" and generation == worker_generation(session_id):
+        async for item in stream_worker_content(session_id, projection_version, generation, references, max_display_bytes):
+            yield item
+        return
     body = {
         "schema": REQUEST_SCHEMA, "sessionId": session_id, "projectionVersion": projection_version,
         "projectionGeneration": generation, "references": references, "maxDisplayBytes": max_display_bytes,

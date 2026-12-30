@@ -7,6 +7,7 @@ from contextlib import aclosing, contextmanager
 from time import monotonic
 
 import redis
+from django.conf import settings
 from django.contrib.auth import get_user_model
 from django.db import DatabaseError, connection, transaction
 from django.db.models import Exists, OuterRef, QuerySet
@@ -147,6 +148,9 @@ class PresentationLoader:
             return operation_details(records, preview=True)
 
     async def live_signal_tail(self, run_id):
+        if settings.WORKSPACE_EXECUTOR == "worker":
+            # Progress is part of the Postgres log, with no transient overlay.
+            return None
         async with asyncio.timeout(5):
             return await _capture_signal_tail(run_id)
 
@@ -156,6 +160,8 @@ class PresentationLoader:
         return batches[-1][1][-1][0] if batches else cursor
 
     async def live(self, run_id, cursor=None):
+        if settings.WORKSPACE_EXECUTOR == "worker":
+            return LiveTextRead("live", None, None)
         try:
             # Ephemeral Redis loss must never prevent the next authoritative
             # Postgres observation. A hung read is treated as unavailable too.
