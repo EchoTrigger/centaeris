@@ -117,6 +117,19 @@ class Attempt {
 
 function provider(input: RunInput, exchange: Exchange, signal: AbortSignal): Model {
   let turn = 0;
+  // Reuse the SDK client within this run. Every turn still needs its own
+  // reservation, credential and usage observer, including tool continuations.
+  let active: Attempt | undefined;
+  const route = {
+    ...input, apiKey: 'pending',
+    fetch: (url: Parameters<typeof fetch>[0], init?: RequestInit) => {
+      if (!active) throw Error('Missing model turn');
+      return active.send(String(url), init, reasoning);
+    },
+  };
+  const client = input.api === 'anthropic-messages' ? undefined : openaiClient(route);
+  const model = !client ? undefined : input.api === 'openai-responses'
+    ? new OpenAIResponsesModel(client, input.model) : new OpenAIChatCompletionsModel(client, input.model);
   const reasoning = new Map<string, string>();
   function remember(response: Turn) {
     const first = response.output.find(i => i.type === 'function_call');
@@ -137,25 +150,15 @@ function provider(input: RunInput, exchange: Exchange, signal: AbortSignal): Mod
         return;
       }
 
-      const attempt = new Attempt(input, exchange, signal);
-      const route = {
-        ...input, apiKey: 'pending',
-        fetch: (url: Parameters<typeof fetch>[0], init?: RequestInit) => attempt.send(String(url), init, reasoning),
-      };
-      let stream;
-      const responses = new Responses();
-      if (input.api === 'anthropic-messages') {
-        stream = messages(route, request, attempt.completion);
-      } else {
-        const client = openaiClient(route);
-        if (input.api === 'openai-responses') {
-          client.observe = frame => responses.observe(frame as OpenAI.Responses.ResponseStreamEvent, attempt.completion);
-          stream = new OpenAIResponsesModel(client, input.model).getStreamedResponse(request);
-        } else {
-          client.observe = frame => attempt.completion.observe(frame as OpenAI.Chat.Completions.ChatCompletionChunk);
-          stream = new OpenAIChatCompletionsModel(client, input.model).getStreamedResponse(request);
-        }
+      if (active) throw Error('Overlapping model turns');
+      const attempt = active = new Attempt(input, exchange, signal);
+      const responses = input.api === 'openai-responses' ? new Responses() : undefined;
+      if (client) {
+        client.observe = responses
+          ? frame => responses.observe(frame as OpenAI.Responses.ResponseStreamEvent, attempt.completion)
+          : frame => attempt.completion.observe(frame as OpenAI.Chat.Completions.ChatCompletionChunk);
       }
+      const stream = model ? model.getStreamedResponse(request) : messages(route, request, attempt.completion);
       let response: Turn | undefined;
       let text = '';
       let sent = 0;
@@ -188,7 +191,7 @@ function provider(input: RunInput, exchange: Exchange, signal: AbortSignal): Mod
           signal.throwIfAborted();
           yield event;
         }
-        if (!response || input.api === 'openai-responses' && !responses.complete) throw Error('Missing response');
+        if (!response || responses && !responses.complete) throw Error('Missing response');
         if (input.api === 'openai-completions') attempt.completion.validateChat(response);
         const final = validateTurn(response, input.tools);
         if (!final.startsWith(text)) throw Error('Inconsistent output');
@@ -204,29 +207,37 @@ function provider(input: RunInput, exchange: Exchange, signal: AbortSignal): Mod
         if (error instanceof ProviderFailure) attempt.completion.observeFailure(error.frame);
         throw error;
       } finally {
+        active = undefined;
+        if (client) client.observe = undefined;
         await attempt.settle(signal.aborted ? 'cancelled' : 'error');
       }
     },
   };
 }
 
+// The tool schema and runner configuration are constant. The model, signal
+// and pipe reply channel belong to a single run, even for identical call IDs.
+type Context = { exchange: Exchange; signal: AbortSignal };
+const runner = new Runner({ tracingDisabled: true, traceIncludeSensitiveData: false });
+const countWords = tool<typeof countArgs, Context>({
+  name: 'count_words', description: 'Count whitespace-delimited words in text.',
+  parameters: countArgs, errorFunction: null,
+  async execute(args, ctx, details) {
+    if (!ctx || !details?.toolCall) throw Error('Missing call');
+    const { signal, exchange } = ctx.context;
+    signal.throwIfAborted();
+    const intent = { name: 'count_words' as const, arguments: args, callId: details.toolCall.callId };
+    const prior = await exchange({ op: 'beginTool', ...intent });
+    signal.throwIfAborted();
+    if (prior.result !== undefined) return prior.result;
+    const result = String(args.text.match(/\S+/gu)?.length ?? 0);
+    await exchange({ op: 'tool', ...intent, result });
+    return result;
+  },
+});
+
 export async function execute(input: RunInput, exchange: Exchange, signal: AbortSignal) {
-  const countWords = tool({
-    name: 'count_words', description: 'Count whitespace-delimited words in text.',
-    parameters: countArgs, errorFunction: null,
-    async execute(args, _ctx, details) {
-      signal.throwIfAborted();
-      if (!details?.toolCall) throw Error('Missing call');
-      const intent = { name: 'count_words' as const, arguments: args, callId: details.toolCall.callId };
-      const prior = await exchange({ op: 'beginTool', ...intent });
-      signal.throwIfAborted();
-      if (prior.result !== undefined) return prior.result;
-      const result = String(args.text.match(/\S+/gu)?.length ?? 0);
-      await exchange({ op: 'tool', ...intent, result });
-      return result;
-    },
-  });
-  const agent = new Agent({
+  const agent = new Agent<Context>({
     name: 'Workspace', instructions: input.instructions, model: provider(input, exchange, signal),
     tools: input.tools ? [countWords] : [],
     modelSettings: {
@@ -237,13 +248,14 @@ export async function execute(input: RunInput, exchange: Exchange, signal: Abort
       },
     },
   });
-  const runner = new Runner({ tracingDisabled: true, traceIncludeSensitiveData: false });
   const messages = input.messages.map(m => m.role === 'assistant' ? assistant(m.content)
     : !m.images?.length ? user(m.content) : user([
       { type: 'input_text', text: m.content },
       ...m.images.map(image => ({ type: 'input_image' as const, image })),
     ]));
-  const stream = await runner.run(agent, messages, { stream: true, signal, maxTurns: 8 });
+  const stream = await runner.run(agent, messages, {
+    stream: true, signal, maxTurns: 8, context: { exchange, signal },
+  });
   const results = await Promise.allSettled([
     (async () => { for await (const _ of stream) { /* drain SDK events */ } })(),
     stream.completed,

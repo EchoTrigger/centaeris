@@ -292,3 +292,14 @@ test('oversized tool settlement and text fail locally without disrupting a concu
     assert.deepEqual(r.receipts, [{ id: r.id, op: 'settle', status: 'error', usage, error: 'provider_response_invalid' }]);
   }
 });
+
+test('concurrent runs with the same tool ID use their own reply channels', async () => {
+  const second = tools({ ...call, function: { ...call.function, arguments: '{"text":"only"}' } });
+  const [a, b] = await Promise.all([
+    run('first-parallel', [first, finish, tail]),
+    run('second-parallel', [second, finish, tail]),
+  ]);
+  assert.ok(a.ok && b.ok);
+  assert.deepEqual(a.tools.map(item => [item.callId, item.result]), [['call_a', '2']]);
+  assert.deepEqual(b.tools.map(item => [item.callId, item.result]), [['call_a', '1']]);
+});
