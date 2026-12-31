@@ -8,10 +8,10 @@ from django.db import transaction
 from .chat_children import children_ready_to_park
 from .deferred_input import input_storage_batch
 from .model_adapter.common import release_model_connection
-from .model_adapter.images import validate_image_bytes
+from .model_adapter.images import MODEL_INPUT_IMAGE_MAX_BYTES, validate_image_bytes
 from .models import AgentRun
 from .supplement_inputs import verified_copy
-from .workspace_chat import append_locked, partial_answer
+from .workspace_chat import append_locked, attachment_payload, message_attachments, partial_answer, published_refs
 from .workspace_run_lease import guard_workspace_run, lock_active_input, park_workspace_run
 
 
@@ -94,7 +94,19 @@ def supplement(run, supplement_id, message, attachments):
     return {"disposition": "accepted", "queuedCount": len(queue) + 1}
 
 
-def supplement_messages(run, items, *, check_only=False):
+def admitted_attachment(run, input_ref, *, before_sequence=None):
+    for item in message_attachments(run):
+        if item["inputRef"] == input_ref:
+            return item
+    # Queued files are private until their continuation is committed.
+    for message in consumed_supplements(run, before_sequence=before_sequence):
+        for item in message["attachments"]:
+            if item["inputRef"] == input_ref:
+                return item
+    return None
+
+
+def input_messages(run, items, *, check_only=False):
     messages = []
     resolve = input_storage_batch(run, run.authorization.digest, authority_only=check_only)
     for item in items:
@@ -102,6 +114,8 @@ def supplement_messages(run, items, *, check_only=False):
         for attachment in item["attachments"]:
             ref = attachment["inputRef"]
             mime = attachment["contentType"]
+            if mime.startswith("image/") and attachment["sizeBytes"] > MODEL_INPUT_IMAGE_MAX_BYTES:
+                raise ValueError("chat_input_unsupported")
             _, source = resolve(ref)
             if check_only:
                 continue
@@ -110,21 +124,32 @@ def supplement_messages(run, items, *, check_only=False):
                     data = verified.read()
                 validate_image_bytes(data, mime)
                 message.setdefault("images", []).append(f"data:{mime};base64," + base64.b64encode(data).decode("ascii"))
-            else:
-                message["content"] += f"\nAttached document: {attachment['displayName']} (input_ref: {ref})"
+            kind = "image" if mime.startswith("image/") else "document"
+            message["content"] += f"\nAttached {kind}: {attachment['displayName']} (input_ref: {ref})"
         messages.append(message)
     return messages
 
 
-def recheck_inputs(run):
-    after = run.events.filter(payload__type="workspace_continue").order_by("-sequence").values_list(
-        "sequence", flat=True,
-    ).first()
+def consumed_supplements(run, *, before_sequence=None):
+    accepted = run.events.filter(payload__type="workspace_continue")
+    if before_sequence is not None:
+        accepted = accepted.filter(sequence__lt=before_sequence)
+    after = accepted.order_by("-sequence").values_list("sequence", flat=True).first()
     if after:
-        items = run.events.filter(payload__type="workspace_supplement", sequence__lt=after).values_list(
+        return run.events.filter(payload__type="workspace_supplement", sequence__lt=after).values_list(
             "payload__payload", flat=True,
         )
-        supplement_messages(run, items, check_only=True)
+    return ()
+
+
+def initial_message(run):
+    return {"message": run.prompt, "attachments": message_attachments(run)}
+
+
+def recheck_inputs(run, supplements=None):
+    if supplements is None:
+        supplements = consumed_supplements(run)
+    input_messages(run, [initial_message(run), *supplements], check_only=True)
 
 
 def accept_supplements(run, items):
@@ -136,8 +161,8 @@ def accept_supplements(run, items):
         raise ValueError("chat_answer_missing")
     ids = [item["supplementId"] for item in items]
     append_locked(run, ("assistant_message", {
-        "messageId": f"message:{identity}:assistant", "modelMarkdown": text, "artifactRefs": [], "status": "done",
+        "messageId": f"message:{identity}:assistant", "modelMarkdown": text, "artifactRefs": published_refs(run), "status": "done",
     }), ("workspace_continue", {"attemptId": identity, "supplementIds": ids}), *(("user_message", {
         "messageId": f"message:{identity}:user:{index}", "text": item["message"],
-        "attachments": [asset["inputRef"] for asset in item["attachments"]],
+        "attachments": attachment_payload(item["attachments"]),
     }) for index, item in enumerate(items)))

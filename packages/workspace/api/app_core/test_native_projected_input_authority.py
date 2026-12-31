@@ -212,6 +212,20 @@ class NativeProjectedInputAuthorityTests(PersonalLibraryMaterialFixture, Transac
         self.assertEqual(self.legacy([descriptor]).status_code, 400)
         self.assertEqual(self.native([descriptor]), [(descriptor["inputRef"], "invalid")])
 
+    def test_attached_note_rejects_another_notes_head_even_when_bytes_match(self):
+        link = self.attach(self.note)
+        run = self.new_run(personal=False, message_refs=[link.pk])
+        self.activate(run)
+        attachment = resolve_deferred_input(run, link.pk, run.authorization.digest)
+        descriptor = {field: attachment[field] for field in DESCRIPTOR_FIELDS}
+        self.assertEqual(self.legacy([descriptor]).json()["inputs"], [{"inputRef": link.pk, "state": "active"}])
+
+        foreign = self.new_note(self.note.displayName, self.note.noteHead.markdown)
+        UserLibraryObject.objects.filter(pk=self.note.pk).update(noteHead=foreign.noteHead)
+        response = self.legacy([descriptor])
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(response.json(), {"error": "projected_input_validation_invalid"})
+
     def test_mixed_batch_authority_does_not_materialize_validated_note_bodies(self):
         attached = self.new_note("Attachment", "original attachment")
         link = self.attach(attached)

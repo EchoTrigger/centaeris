@@ -68,11 +68,10 @@ def _summary(task):
 
 
 def _route_for_child(run, *, lock=False):
-    from .chat_dispatch import _images, _route
+    from .chat_dispatch import _route
     from .chat_inputs import recheck_inputs
 
     # The child prompt may quote earlier inputs even when it contains no attachments.
-    _images(run, check_only=True)
     recheck_inputs(run)
     materials = ChatMaterials.for_run(run)
     materials.recheck(run)

@@ -1,6 +1,7 @@
 """Authorize the accepted model call before crossing a tool boundary."""
 from hashlib import sha256
 
+from .artifact_publish import ArtifactPublishError, publish_input_artifact
 from .chat_children import CHILD_TOOLS, child_tool, validate_child
 from .chat_inputs import ask
 from .chat_mcp import McpToolError, invoke_mcp, recheck_mcp
@@ -11,6 +12,10 @@ from .workspace_run_lease import guard_workspace_run
 def validate_tool(name, args, remote):
     if name in CHILD_TOOLS:
         validate_child(name, args)
+    elif name == "publish_artifact":
+        ref = args.get("input_ref")
+        if set(args) != {"input_ref"} or not isinstance(ref, str) or not 0 < len(ref) <= 1024:
+            raise ValueError("chat_tool_invalid")
     elif name == "request_user_input":
         def valid(value, limit):
             return isinstance(value, str) and value.strip() and "\0" not in value and len(value) <= limit
@@ -69,14 +74,27 @@ def execute_tool(lease, call_id, name, arguments, remote, recheck):
                         return _ERRORS[str(exc)][1]
                 return receipt["modelContent"]
         else:
-            if tool and _unresolved(run, name, arguments):
+            if (tool or name == "publish_artifact") and _unresolved(run, name, arguments):
                 error = "chat_tool_outcome_unknown"
             append_locked(run, ("tool_call", {
                 **identity, "normalizedInput": arguments, "displayTarget": name,
                 "providerId": tool["plugin"] if tool else "workspace",
             }))
 
-    if tool:
+    publication = None
+    if name == "publish_artifact":
+        if not error:
+            try:
+                publication = publish_input_artifact(lease, key, arguments["input_ref"], recheck)
+                result = "Attachment published. The user can download it from this conversation."
+            except ArtifactPublishError as exc:
+                if exc.status == 403:
+                    error = "chat_tool_denied"
+                elif exc.status >= 500:
+                    error = "chat_tool_outcome_unknown"
+                else:
+                    error = "chat_tool_failed"
+    elif tool:
         if not error:
             try:
                 result = invoke_mcp(lease, tool, arguments, key.removeprefix("workspace:"),
@@ -97,6 +115,19 @@ def execute_tool(lease, call_id, name, arguments, remote, recheck):
 
     with guard_workspace_run(lease) as run:
         recheck(run)
+        if name == "publish_artifact":
+            # An acknowledgement can race a replay of the same accepted call.
+            saved = run.events.filter(payload__type="tool_result", payload__payload__callId=key).first()
+            if saved:
+                return saved.payload["payload"]["modelContent"]
+            if error == "chat_tool_outcome_unknown":
+                # The original PUT can still commit. Leave its intent open for same-call recovery.
+                return _ERRORS[error][1]
+            if publication:
+                fields = ("publicationId", "artifactRef", "filename", "sizeBytes", "sha256")
+                append_locked(run, ("artifact_published", {
+                    "toolCallId": key, **{field: publication[field] for field in fields},
+                }))
         if tool and not error:
             try:
                 recheck_mcp(run, tool)

@@ -111,7 +111,9 @@ class AuthorizationFlowTests(SimpleTestCase):
         link = SimpleNamespace(sourceObject=SimpleNamespace(storageKey="private/test"), userLibraryObject=None, artifact=None)
         query = self.enterContext(patch.object(inputs.SessionAssetLink.objects, "select_related"))
         query.return_value.get.return_value = link
-        self.resource = self.enterContext(patch.object(inputs, "resolved_input_for_link", return_value=self.resolved))
+        self.resource = self.enterContext(patch.object(
+            inputs, "resolved_link_version", return_value=(self.resolved, link.sourceObject),
+        ))
         self.enterContext(patch.object(inputs, "allocated_virtual_paths", return_value={"input_1": "/mnt/inputs/test"}))
         self.blob_exists = self.enterContext(patch("app_core.note_content.default_storage.exists", return_value=True))
         return inputs.input_storage_batch(self.run, self.digest)

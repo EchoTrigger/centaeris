@@ -80,6 +80,7 @@ const nonblank = text.refine(value => !!value.trim());
 const task = z.strictObject({ task_id: text.regex(/^subagent\.run:[0-9a-f]{16}$/) });
 const spawn = z.strictObject({ description: nonblank, prompt: nonblank });
 export const interactiveArgs = {
+  publish_artifact: z.strictObject({ input_ref: inputRef }),
   request_user_input: z.strictObject({
     question: nonblank.max(4096), options: z.array(nonblank.max(512)).max(8),
   }),

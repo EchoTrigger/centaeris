@@ -139,8 +139,15 @@ fn require_released_resources(tx: &mut impl GenericClient, session_id: &str) -> 
           EXISTS(SELECT 1 FROM public.app_core_agentrun r WHERE r.session_id=$1 AND r.status IN('queued','running'))
           OR EXISTS(SELECT 1 FROM public.app_core_sessionenvironment WHERE session_id=$1 AND NOT controller_released)
           OR EXISTS(SELECT 1 FROM public.app_core_agentrun r WHERE r.session_id=$1
-           AND NOT (r."preAdmissionCancelledAt" IS NOT NULL AND NOT EXISTS(
-            SELECT 1 FROM runtime.execution_instances i WHERE i.agent_run_id=r.id))
+           AND NOT (
+            NOT EXISTS(SELECT 1 FROM runtime.execution_instances i WHERE i.agent_run_id=r.id)
+            AND (r."preAdmissionCancelledAt" IS NOT NULL OR (
+             r.allocation_state='neverAllocated'
+             AND NOT EXISTS(SELECT 1 FROM runtime.agent_run_cleanup_receipts c WHERE c.agent_run_id=r.id)
+             AND EXISTS(SELECT 1 FROM public.app_core_agentrunauthorization g
+              WHERE g.agent_run_id=r.id AND g.payload->>'schema'='workspace.run_admission.v1'
+               AND g.payload->>'agentRunId'=r.id AND g.payload->>'sessionId'=r.session_id
+               AND g.payload->>'workspaceId'=r.workspace_id AND g.payload->>'environmentId'=r.environment_id))))
            AND NOT EXISTS(SELECT 1 FROM runtime.agent_run_cleanup_receipts c
             JOIN public.app_core_agentrunenvironmentrelease p
              ON p.agent_run_id=c.agent_run_id AND p.environment_id=c.environment_id
@@ -230,7 +237,7 @@ fn erase_platform_body(tx: &mut Transaction<'_>, session_id: &str) -> Result<(),
     // taking the Session publication lock. Retain the target and update only its
     // body, so that uploader can reach the final owner check and roll back.
     let captured = tx.query(
-        "SELECT e.\"eventId\",e.payload::text FROM public.app_core_sessionevent e WHERE e.session_id=$1 AND e.payload->>'type'='tool_result'",
+        "SELECT e.\"eventId\",e.payload::text FROM public.app_core_sessionevent e JOIN public.app_core_agentrun r ON r.id=e.agent_run_id WHERE e.session_id=$1 AND e.payload->>'type'='tool_result' AND r.allocation_state='legacy'",
         &[&session_id],
     ).map_err(|error| format!("lock Session capture tombstones failed: {error}"))?;
     for row in captured {
@@ -250,7 +257,8 @@ fn erase_platform_body(tx: &mut Transaction<'_>, session_id: &str) -> Result<(),
         "DELETE FROM public.app_core_materialevidencereceipt WHERE call_id IN(SELECT \"eventId\" FROM public.app_core_sessionevent WHERE session_id=$1)",
         "UPDATE public.app_core_runmaterialadmission SET origin_call_id=NULL WHERE origin_call_id IN(SELECT \"eventId\" FROM public.app_core_sessionevent WHERE session_id=$1)",
         "DELETE FROM public.app_core_sessioncitationprojection WHERE session_id=$1",
-        "DELETE FROM public.app_core_sessionevent e WHERE session_id=$1 AND payload->>'type' NOT IN('agent_run_completed','agent_run_failed','agent_run_interrupted','tool_result')",
+        "DELETE FROM public.app_core_sessionevent e WHERE session_id=$1 AND payload->>'type' NOT IN('agent_run_completed','agent_run_failed','agent_run_interrupted') AND (payload->>'type'<>'tool_result' OR EXISTS(SELECT 1 FROM public.app_core_agentrun r WHERE r.id=e.agent_run_id AND r.allocation_state='neverAllocated'))",
+        "UPDATE public.app_core_chatchild SET prompt='',description='',result='' WHERE parent_id IN(SELECT id FROM public.app_core_agentrun WHERE session_id=$1)",
         "UPDATE public.app_core_sessionevent SET payload=jsonb_set(payload-'__centaerisSessionStorage','{payload,message}','\"purged\"'::jsonb,false) WHERE session_id=$1 AND payload->>'type' IN('agent_run_failed','agent_run_interrupted')",
         "UPDATE public.app_core_agentrun SET prompt='',agent_instructions='' WHERE session_id=$1",
         "UPDATE public.app_core_modelrunlog SET error='' WHERE \"agentRunId\" IN(SELECT id FROM public.app_core_agentrun WHERE session_id=$1)",

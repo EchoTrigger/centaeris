@@ -268,6 +268,7 @@ function materialTool(name: MaterialTool, description: string) {
 }
 
 const descriptions = {
+  publish_artifact: 'Deliver an unchanged copy of a personal attachment from this turn when requested. Use its exact input_ref.',
   request_user_input: 'Ask a question when you need the user to decide. Use an empty options list for free text.',
   spawn_agent: 'Start an independent reasoning task. Supply all context it needs. Wait for its task ID before finishing.',
   followup_task: 'Send a follow-up to a previous agent, identified by its agent ID.',

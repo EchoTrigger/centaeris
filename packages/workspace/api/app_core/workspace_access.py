@@ -20,6 +20,12 @@ WORKSPACE_ADMIN_ROLES = frozenset({"owner", "admin"})
 SOURCE_ACCESS_RANK = {"read": 1, "write": 2, "control": 3}
 
 
+def active_workspace_memberships(user_id, *, roles=WORKSPACE_ROLES):
+    return WorkspaceMembership.objects.filter(
+        user_id=user_id, user__is_active=True, workspace__status="active", role__in=roles,
+    )
+
+
 def workspace_membership_for(
     user,
     workspace_id: str,
@@ -31,17 +37,9 @@ def workspace_membership_for(
         raise ValueError("unsupported workspace role set")
     if not user.is_authenticated:
         return None
-    return (
-        WorkspaceMembership.objects.select_related("workspace")
-        .filter(
-            workspace_id=workspace_id,
-            workspace__status="active",
-            user=user,
-            user__is_active=True,
-            role__in=roles,
-        )
-        .first()
-    )
+    return active_workspace_memberships(user.pk, roles=roles).select_related("workspace").filter(
+        workspace_id=workspace_id,
+    ).first()
 
 
 def locked_workspace_membership_for(

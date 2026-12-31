@@ -49,11 +49,12 @@ from app_core.plugin_catalog import (
 )
 from app_core.agent_run_authorization_factory import create_agent_run_authorization
 from app_core.workspace_run_lease import cancel_workspace_run
+from app_core.workspace_chat import sealed_chat_history
 from app_core.workspace_transcript import read_transcript_content, read_transcript_page, read_transcript_patches
 from app_core.session_model_settings import session_selection, SessionModelSettingsError
 from app_core.session_outputs import published_artifact_fields, published_artifacts, session_output_page
 from app_core.shared_source_scope import can_select_shared_sources
-from app_core.session_deletion import purge_session_runtime, record_session_purge_intent
+from app_core.session_deletion import purge_session_runtime, purge_worker_session_locked, record_session_purge_intent
 from app_core.agent_run_stream import encode_stream_cursor
 from app_core.presentation_activity import pending_agent_run_supplements
 from app_core.runtime_client import (
@@ -782,6 +783,8 @@ def delete_session(request, session_id: str):
                 ).update(transitionReason="agent_run_cancel_requested")
         if session.agent_runs.filter(status__in={"queued", "running"}).exists():
             return Status(503, {"error": "session_delete_cancel_pending"})
+        if purge_worker_session_locked(session):
+            return {"deleted": True}
     # Runtime revalidates the owner/workspace and commits tree erasure and its
     # tombstone atomically. Release the Session lock before crossing that boundary.
     try:
@@ -870,6 +873,8 @@ def permanently_delete_session(request, session_id: str):
             record_session_purge_intent(session)
         except RuntimeError:
             return Status(503, {"error": "session_delete_purge_unavailable"})
+        if purge_worker_session_locked(session):
+            return {"deleted": True}
     try:
         purge_session_runtime(session)
     except RuntimeError:
@@ -1653,7 +1658,7 @@ def create_session_message(
                 if settings.WORKSPACE_EXECUTOR == "worker":
                     if payload.tail_action is not None:
                         return Status(409, {"error": "chat_input_unsupported"})
-                    if session.events.exclude(agent_run__allocation_state="neverAllocated").exists():
+                    if not sealed_chat_history(session.pk):
                         return Status(409, {"error": "chat_history_unsupported"})
                 linked_attachment_refs = set(
                     session.assetLinks.filter(id__in=attachment_refs).values_list(

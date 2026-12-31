@@ -2,6 +2,8 @@
 from dataclasses import dataclass
 from hashlib import sha256
 
+from django.core.exceptions import ObjectDoesNotExist
+
 from .assets import DeferredInputResolutionError
 from .deferred_input import DeferredInputBindingError, verify_input_run
 from .material_access import MaterialAccess
@@ -39,19 +41,20 @@ def _history_after(run):
         payload__type="model_response", payload__payload__has_key="historyAfter",
     ).order_by("-sequence").values_list("payload__payload__historyAfter", flat=True).first() or 0
     calls = _material_calls(run).filter(
-        sequence__gt=after, agent_run__status="completed", agent_run__allocation_state="neverAllocated",
+        sequence__gt=after, agent_run__status="completed",
     ).select_related(
         "agent_run__session", "agent_run__authorization", "agent_run__environment", "agent_run__user",
+        "agent_run__runmaterialscope",
     ).order_by("sequence")
     selected = run.authorization.payload["materialScope"]["sharedSourceIds"]
     for call in calls:
         previous = call.agent_run
         try:
             verify_input_run(previous, previous.authorization.digest)
-            sources = previous.authorization.payload["materialScope"]["sharedSourceIds"]
+            sources = previous.runmaterialscope.shared_source_ids
             if set(sources).issubset(selected) and replay_response(_access(previous), call) is not None:
                 continue
-        except (DeferredInputBindingError, DeferredInputResolutionError, KnowledgeError, MaterialProcessor.DoesNotExist):
+        except (DeferredInputBindingError, DeferredInputResolutionError, KnowledgeError, ObjectDoesNotExist):
             pass
         # Any later answer may summarize this material. Start clean once,
         # then retain subsequent turns without resurrecting this prefix.

@@ -1,3 +1,4 @@
+from copy import copy
 import hashlib
 import os
 import re
@@ -433,55 +434,77 @@ def deferred_input_refs(agent_run) -> list[dict]:
     return sorted((declared_input_for_link(link) for link in links), key=lambda item: item["inputRef"])
 
 
+def library_version(item, generation, sha256, *, metadata_only=False):
+    """Select only an identity captured by an already authorized link or citation."""
+    if generation == item.contentGeneration:
+        return item if item.sha256 == sha256 else None
+    if (item.objectKind not in {"file", "savedArtifact"} or not item.noteHead_id
+            or generation >= item.contentGeneration):
+        return None
+    revisions = item.noteRevisions.filter(generation=generation, sha256=sha256)
+    if metadata_only:
+        revisions = revisions.defer("markdown")
+    revision = revisions.first()
+    if revision is None:
+        return None
+    # This object is local to the read. content_source verifies the captured bytes.
+    item = copy(item)
+    item.noteHead = revision
+    item.contentGeneration = generation
+    item.sha256 = sha256
+    item.sizeBytes = revision.sizeBytes
+    item.displayName = revision.displayName
+    return item
+
+
+def captured_version(link: SessionAssetLink, owner, *, metadata_only=False):
+    """Resolve a captured identity after checking the current owner's access."""
+    if (link.capturedOwnerKind, link.capturedOwnerId) != stored_object_identity(owner):
+        raise DeferredInputResolutionError("stale_generation")
+    generation = link.capturedContentGeneration
+    version = owner
+    if generation < owner.contentGeneration:
+        if isinstance(owner, SourceObject):
+            version = owner.revisions.filter(contentGeneration=generation).first()
+        elif isinstance(owner, UserLibraryObject):
+            version = library_version(owner, generation, link.capturedSha256, metadata_only=metadata_only)
+    if (version is None or version.contentGeneration != generation
+            or version.sizeBytes != link.capturedSizeBytes or version.sha256 != link.capturedSha256):
+        raise DeferredInputResolutionError("stale_generation")
+    return version
+
+
 def resolved_input_for_link(agent_run, link: SessionAssetLink, virtual_path: str):
-    if link.sourceObject:
-        owner = link.sourceObject
-        if owner.source.status == "deleted":
-            raise DeferredInputResolutionError("source_deleted")
-        if owner.status == "deleted":
-            raise DeferredInputResolutionError("asset_removed")
-        if owner.status != "ready" or not source_object_is_granted(agent_run.user, owner):
-            raise DeferredInputResolutionError("access_revoked")
-        _require_captured_identity(link, owner)
-        return resolved_input(
-            link.id,
-            link.capturedDisplayName,
-            link.capturedContentType,
-            link.capturedOwnerId,
-            link.capturedOwnerKind,
-            virtual_path,
-            link.capturedSizeBytes,
-            link.capturedSha256,
-            str(link.capturedContentGeneration),
-            "workspaceSource",
-        )
-    if link.userLibraryObject:
-        owner = link.userLibraryObject
-        if owner.status == "deleted":
-            raise DeferredInputResolutionError("asset_removed")
-        if owner.owner_id != agent_run.user_id or owner.status != "ready":
-            raise DeferredInputResolutionError("access_revoked")
-        _require_captured_identity(link, owner)
-        return resolved_input(
-            link.id,
-            link.capturedDisplayName,
-            link.capturedContentType,
-            link.capturedOwnerId,
-            link.capturedOwnerKind,
-            virtual_path,
-            link.capturedSizeBytes,
-            link.capturedSha256,
-            str(link.capturedContentGeneration),
-            "userProvided",
-        )
-    owner = link.artifact
+    resolved, _ = resolved_link_version(agent_run, link, virtual_path, metadata_only=True)
+    return resolved
+
+
+def resolved_link_version(agent_run, link: SessionAssetLink, virtual_path: str, *, metadata_only=False):
+    if (link.workspace_id != agent_run.workspace_id or link.session_id != agent_run.session_id
+            or link.attachedBy_id != agent_run.user_id):
+        raise DeferredInputResolutionError("access_revoked")
+    owner = link.sourceObject or link.userLibraryObject or link.artifact
     if owner is None:
         raise DeferredInputResolutionError("asset_unavailable")
-    if owner.status == "deleted":
+    if link.sourceObject and owner.source.status == "deleted":
+        raise DeferredInputResolutionError("source_deleted")
+    if owner.status == "deleted" or owner.deletedAt is not None:
         raise DeferredInputResolutionError("asset_removed")
-    if owner.session_id != agent_run.session_id or owner.status != "published":
-        raise DeferredInputResolutionError("access_revoked")
-    _require_captured_identity(link, owner)
+    if link.sourceObject:
+        if (owner.workspace_id != link.workspace_id or owner.status != "ready"
+                or not source_object_is_granted(agent_run.user, owner)):
+            raise DeferredInputResolutionError("access_revoked")
+        evidence = "workspaceSource"
+    elif link.userLibraryObject:
+        if owner.owner_id != agent_run.user_id or owner.status != "ready":
+            raise DeferredInputResolutionError("access_revoked")
+        evidence = "userProvided"
+    else:
+        if (owner.workspace_id != link.workspace_id or owner.session_id != agent_run.session_id
+                or owner.status != "published"):
+            raise DeferredInputResolutionError("access_revoked")
+        evidence = "generatedArtifact"
+    version = captured_version(link, owner, metadata_only=metadata_only)
     return resolved_input(
         link.id,
         link.capturedDisplayName,
@@ -492,20 +515,8 @@ def resolved_input_for_link(agent_run, link: SessionAssetLink, virtual_path: str
         link.capturedSizeBytes,
         link.capturedSha256,
         str(link.capturedContentGeneration),
-        "generatedArtifact",
-    )
-
-
-def _require_captured_identity(link: SessionAssetLink, owner) -> None:
-    owner_kind, owner_id = stored_object_identity(owner)
-    if (
-        link.capturedOwnerKind != owner_kind
-        or link.capturedOwnerId != owner_id
-        or link.capturedContentGeneration != owner.contentGeneration
-        or link.capturedSizeBytes != owner.sizeBytes
-        or link.capturedSha256 != owner.sha256
-    ):
-        raise DeferredInputResolutionError("stale_generation")
+        evidence,
+    ), version
 
 
 def resolved_input(
