@@ -1,49 +1,39 @@
-# Building
+# Build from source
 
-## Locked toolchains
+For a packaged installation, follow [Self-hosting](../workspace/operations/SelfHosting.md).
+The commands below run from a clean source checkout.
 
-Use the Rust version in `rust-toolchain.toml`, Python 3.12, Node.js `22.21.0`, and pnpm `12.10.1`. Commit and use
-`Cargo.lock` and `pnpm-lock.yaml`; do not replace locked installs with
-floating dependency resolution in release builds.
+Use the versions in [package.json](../../package.json),
+[.python-version](../../.python-version), [rust-toolchain.toml](../../rust-toolchain.toml)
+and the [CI workflow](../../.github/workflows/ci.yml). The JavaScript projects
+use pnpm. Python projects use uv. The installer builds from its own Cargo
+manifest. Docker Compose builds images from the repository root.
 
-```sh
-cargo fetch --locked
-npm install --global pnpm@12.10.1
-pnpm install --frozen-lockfile
-```
+## Build a component
 
-## Development targets
+~~~sh
+python3 scripts/products.py build agent-worker
+python3 scripts/products.py build web
+python3 scripts/products.py build api
+python3 scripts/products.py build document-processor
+python3 scripts/products.py build installer --release
+~~~
 
-```sh
-cargo check --locked
-pnpm run typecheck
-cargo run --locked -p centaeris-tui --bin cet -- --workspace .
-```
+The Python targets synchronize locked dependencies. The Agent Worker and
+Web targets compile their TypeScript packages. Pass `--dry-run` to inspect
+the commands for one target.
 
-## Portable source checks
+## Build images
 
-Run `python scripts/ci.py Source` on Windows, or
-`python3 scripts/ci.py Source` on macOS/Linux. `Rust` and `Node`
-select individual stages. The entry point resolves paths from the repository,
-uses the current Python interpreter, and stops at the first failed command.
-Windows Rust checks use Git Bash; Unix checks use native tools from PATH.
+~~~sh
+python3 scripts/products.py build workspace-images
+~~~
 
-CI runs the source gates on Windows, Linux and macOS. The additional macOS
-Runtime workflow retains native execution and DNS checks, including Intel.
-This source matrix does not produce installers or claim desktop packaging support.
+To build only one image, use `python3 scripts/workspace/build.py api`.
+The supported roles are `api`, `web`, `postgres` and `document-processor`.
+The helper checks the Git revision, uses the release template for build
+inputs and runs Compose serially. The chat worker uses the API image.
+Choose deployment secrets and capacity limits before starting any services.
 
-## Release targets
-
-```powershell
-.\scripts\build-tui.ps1
-```
-
-The TUI command packages `cet.exe` with its embedded Runtime, licenses, built-in
-System Skills and the package manifest.
-
-Do not advertise an artifact for a platform that is absent from this build
-matrix and its acceptance tests.
-
-## Hosted components
-
-Hosted gates are selected by `python scripts/workspace/ci.py --stage Rust`, `--stage Web`, `--stage Contracts`, `--stage RuntimePostgres`, `--stage ApiPostgres` and `--stage Support`. See [shared source boundaries](SourceUnification.md). Local builds use the root Cargo default members; full hosted validation additionally uses a disposable PostgreSQL endpoint.
+Run the [affected checks](Testing.md) and use the [candidate procedure](ReleaseProcess.md)
+for a signed bundle.

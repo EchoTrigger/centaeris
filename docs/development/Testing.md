@@ -1,52 +1,40 @@
 # Testing
 
-Package license scope is checked with `python -B scripts/test_product_licensing.py`:
-parsed TOML/JSON manifests must match `LICENSING.md`, and Apache packages must
-not depend on AGPL workspace packages. This check requires no Cargo installation
-or dependency cache and runs in both Node and Rust gates. After Rust dependencies
-are prepared, `python -B scripts/test_product_licensing.py --crate-payloads`
-also checks that independent crate payloads retain license and README files,
-including the model catalog's original logo notices.
-`node --test scripts/product-licenses.test.mjs` checks distribution license
-assembly and rejects missing or changed notices. TUI packaging uses
-the assembly and validation helper; container builds copy the same license
-texts and scope statement. A public release still requires the complete release
-gate and inspection of its final artifacts.
+Run commands from the repository root with the [locked toolchain](Building.md).
+Use isolated test inputs. Never point these checks at a deployed database,
+object store or Docker daemon.
 
-## Hosted subagent regression
+## Select a gate
 
-Run the Runtime PostgreSQL gate with the filter
-`postgres_subagent_` on an isolated test database. It checks
-child leases, scheduling order, result projection, terminal outbox entries and
-reuse of a simulated resident allocation. The SQLite concurrency test uses
-a barrier to detect serialization. Neither test calls a provider.
+| Change | Command |
+| --- | --- |
+| Documentation and layout | `python3 -B scripts/test_source_layout.py` |
+| TypeScript Worker and SDK dependencies | `python3 -B scripts/ci.py Worker` |
+| Shared JavaScript, components and visualization contracts | `python3 -B scripts/ci.py Node` |
+| Installer and generated contracts | `python3 -B scripts/workspace/ci.py --stage Rust` |
+| API and deployment contracts | `python3 -B scripts/workspace/ci.py --stage Contracts` |
+| Document processing and support tooling | `python3 -B scripts/workspace/ci.py --stage Support` |
+| PostgreSQL API suite | `python3 -B scripts/workspace/ci.py --stage ApiPostgres` |
+| Web production build, unit and component tests | `python3 -B scripts/workspace/ci.py --stage Web` |
 
-Run the Django suites `app_core.test_child_takeover` and
-`app_core.test_delegated_tools`. Verify that two children can use the same
-tool call ID. Replace the lease during a write and check that the old worker
-cannot publish the result. A retry under the current lease must reuse the
-original publication. Check the material receipt against the child's call.
+CI runs on Linux. The [workflow](../../.github/workflows/ci.yml) sets up
+the PostgreSQL image with pg_bigm and a dedicated Redis instance for live
+transport tests. Set `TEST_POSTGRES_*` and `TEST_REASONING_REDIS_URL` to
+matching disposable resources before running the database suite locally.
 
-For live acceptance, use four children in a single Session with three slots.
-Keep three children active while the fourth waits. Send each one a follow-up
-before the parent answers. Release one child and observe the fourth start
-while the other two remain active. Check all eight distinct job IDs, their
-terminal results and each child's follow-up order. Confirm that the parent
-has already committed its final answer before the last child finishes.
+Both API jobs discover the full Django suite. The migrations job runs tests
+whose module or class name contains `migration`. The regular job runs the
+remainder. The aggregate requires matching discovery digests. To reproduce
+one partition, append `--api-part migrations` or `--api-part regular` to
+the ApiPostgres command. Test historical data with
+`isolated_migration_database` and verify cleanup.
 
-Use a fresh marker file in the shared working directory. Verify that a child
-can read another child's update, that all jobs use the same sandbox instance
-and container, and that the next turn can read the marker after release.
-Disconnect and reconnect the original chat during execution. Check that the
-results arrive once without another parent model call. Separately verify that
-cancellation, membership revocation and lease replacement stop new dispatch.
-
-Repeat with a worker restart after the parent answer and before the last
-child finishes. Observe the replacement lease, unchanged sandbox identity,
-and one terminal event per job. Fail the last status request once. Verify
-that the collapsed summary recovers after reconnect and counts each job once.
-Keep fixture results separate from live runs. Do not edit job states or
-parent events to satisfy the live checks.
+Run `python3 -B scripts/ci.py Source` for both shared source gates and
+`python3 -B scripts/workspace/ci.py` for the Workspace stages. The separate
+Docker fresh-start gate requires a disposable runner and verifies document
+isolation, empty-volume startup, worker health and persistence after API
+replacement. See [release checks](../workspace/eval/ReleaseGate.md) for
+candidate verification and host acceptance.
 
 ## Test quality
 
@@ -58,43 +46,10 @@ Consolidate overlapping cases around their observable contract.
 During implementation, run directly affected tests and necessary compile or type
 checks. Reuse passing results while their relevant inputs remain unchanged. A
 commit, handoff or change of agent does not require another test run. The lead
-coordinates integrated validation at a stable candidate; full suites, query-loop
-gates and end-to-end acceptance run when affected semantics or the actual CI and
+coordinates integrated validation at a stable candidate; full suites and end-to-end acceptance run when affected semantics or the actual CI and
 release requirements call for them. Generic skill checklists do not expand the
 agreed scope. Sub-agents receive a bounded validation scope and report existing
 results for reuse instead of repeating each other's checks.
-
-Hosted Python CI runs Contracts, Support, RuntimePostgres, and two ApiPostgres
-jobs with fail-fast disabled. The runtime and API jobs each own a PostgreSQL
-service. Pure checks run without one.
-
-Both API jobs discover the full Django suite. Modules and classes whose names
-contain `migration` (case-insensitive) run in the `migrations` job. The `regular`
-job runs all other tests and the MCP client check. Each job reports a digest
-of the complete test ID to job mapping after its tests pass. The required
-check rejects missing or mismatched digests. To reproduce one job, append
-`--api-part regular` or `--api-part migrations` to
-`python scripts/workspace/ci.py --stage ApiPostgres`. Omit the flag to run both
-sets together.
-
-The aggregate check requires every selected job to pass. Each invocation owns
-its test database and temporary storage. Skipped tests and discovery/execution mismatches fail the
-discovery gate. The API suite creates and migrates a fresh PostgreSQL database;
-schema drift is checked separately without a running database. Each gate reports
-its elapsed time.
-
-Runtime PostgreSQL tests compile one test executable and reuse it for discovery
-and execution. The API PostgreSQL gate builds its Rust lifecycle fixture once
-and starts a fresh process from that executable for each scenario. Contract and
-support checks report independent failures together and return a failing exit
-status. Migration tests use
-`isolated_migration_database` instead of recreating the runner's shared schema.
-
-PR CI checks Rust formatting once on Linux when either Rust product is selected.
-The required aggregate check verifies this result and every affected product
-result. Hosted builds and deployment tests run on Linux. Local product checks
-retain platform-specific build and behavior coverage, including macOS host
-sandbox and DNS contracts.
 
 Frontend visual design uses manual appearance acceptance rather than TDD.
 Frontend browser end-to-end checks are not CI or release gates. The dormant
@@ -129,36 +84,9 @@ independent-connection contention; Chromium acceptance exercises actual IndexedD
 across reload. Failure injection must preserve previously acknowledged content
 and must not let an old response claim newer edits are saved.
 
-Storage contract consolidation and the file-backed asynchronous SQLite driver
-validation are described in [StorageExecution.md](StorageExecution.md). The narrow
-Job result and recovery contract is in [JobStorage.md](JobStorage.md). Its driver
-tests run in the ordinary `centaeris-runtime-sqlite` suite; the separately compiled
-`panic=abort` executable checks abrupt database-worker exit without relying on
-unwind cleanup. Both paths use the same adapter transaction implementations.
-
-Run failure presentation uses shared input/output cases in
-`tests/fixtures/run-error-display.json`. Web validates the complete mapping and
-localized English copy against the local presentation catalog. TUI tests cover
-rendered terminal notices, history replacement, plain-text wrapping, multi-page UTF-8 reads and
-stale/invalid reference rejection. Start/completion and existing tool/result
-coverage remain independent. Error UI tests assert visible content and behavior,
-not component or CSS names.
-
-Tests protect observable behavior and documented contracts, not the spelling of
-the current implementation. A refactor that preserves behavior should not need
-test changes merely because an internal function, type, variable, CSS class, or
-file was renamed, moved, or split.
-
-Removing an implementation is not a reason to add its names to a source
-blacklist. For example, replacing a history reader should be protected by the
-actual request sequence, pagination, reconnect, and failure behavior, rather
-than by searching source files for the former reader's name. Likewise, removing
-a UI component should be verified through the resulting interactions and
-visible output, not by requiring its old file to remain absent forever.
-
 Negative assertions remain appropriate for real contracts: unauthorized requests
 must fail, credentials must not appear in output, unsupported protocol fields
-must be rejected, and Core must not depend on a storage adapter. State the
+must be rejected, and chat workers must not have Docker access. State the
 contract being protected. Prefer dependency graphs, parsed structure, generated
 registries, and public protocol results over source text matching. A comment
 mentioning a prohibited dependency must not be mistaken for an actual import.
@@ -186,52 +114,6 @@ After closing a PostgreSQL client, observe backend and advisory-lock removal
 with a bounded deadline: client close does not synchronize `pg_stat_activity`.
 Continue asserting both counts reach zero, and use a retained-connection
 negative control to prove that a real leak still fails.
-
-Keep unrelated outbound calls outside controlled timeout fixtures. The real
-Core/HTTP admission-response tests isolate return-job scheduling, whose real
-HTTP/store recovery has separate coverage; a closed port's platform-dependent
-connection delay must not determine whether the response-loss window is reached.
-Upload alias tests retain their no-refund assertion on both platforms: Unix uses
-a dangling symlink, and Windows uses a dangling directory junction without
-requiring the symlink privilege. Neither case skips the resource-safety check.
-
-HTTP transport refactors reuse coverage of actual request dispatch, rejection
-order, response envelopes/headers and cancellation/timeout resource ownership;
-add characterization tests only for observable behavior not already covered.
-Protocol-function and storage tests remain necessary but do not substitute for
-the complete HTTP path. For hosted Runtime endpoints, use the protected
-behaviors and coverage gaps in [Runtime HTTP](../workspace/reference/RuntimeHTTP.md).
-
-For Django schema refactors, compare the generated OpenAPI and both validation
-and serialization schemas before and after, in addition to request tests.
-`test_schema_wire_contract.py` covers nested camelCase fields, strict types,
-exceptional aliases and unset/null/false distinctions. `test_http_error_contract.py`
-exercises shared-path method routing and public error statuses through Django
-and Ninja. `test_runtime_http_client.py` uses a loopback HTTP server to check
-request bytes, operation-specific errors and absence of automatic retries.
-Schema parity does not replace authorization, persistence or cancellation tests.
-`test_http_query_contract.py` protects scalar query multiplicity, required fields,
-framework validation precedence, authorization order and repeatable transcript
-sequences through real Django requests. Keep both valid and invalid repeated
-values: Ninja may reject a value before the route checks multiplicity.
-`test_transcript_runtime_client.py` exercises generated block samples through the
-page response boundary, rejects malformed nested types and separately protects
-integer representation/range and UTF-8 byte limits beyond schema validation.
-For loopback HTTP/HTTPS fixtures, isolate inherited proxy settings in the test
-process. `NO_PROXY` alone may not prevent HTTP clients from initializing optional
-proxy transports; do not change machine-wide proxy settings to run these tests.
-
-Keep domain effects under their existing real store/provider tests; add only the
-smallest observation seam needed for controlled blocking or write detection.
-
-Hosted model gateway tests exercise real SDK requests with synthetic HTTP
-responses: credentials work without an application quota binding, upstream
-429/503 metadata remains available, and subsequent requests are neither retried
-nor delayed by application-wide provider cooldown. The migration test preserves
-encrypted credentials, model configuration and application capacity records.
-Real HTTPS/ASGI tests retain coverage for ORM connection return, caller-owned
-transactions and stream cancellation. See the
-[hosted model gateway boundary](../workspace/architecture/HostedModelAdmission.md).
 
 ## Web presentation delivery
 
@@ -294,85 +176,17 @@ uv run --frozen --package api python packages/workspace/api/manage.py test \
   --settings=api.test_settings --noinput
 ```
 
-## Session workspace authority and stopped-instance preservation
+## Worker recovery and accounting
 
-Use the isolated synthetic PostgreSQL configuration through `TEST_POSTGRES_*`:
+Verify that only the current lease owner can publish. Cover lost delivery
+acknowledgements, cancellation and late provider usage. A refused tool call
+must leave the agent able to continue. An unknown write outcome must never
+trigger a second write. Check the original operation identity on recovery.
+See [ownership and invariants](Invariants.md).
 
-```sh
-uv run --frozen --package api python packages/workspace/api/manage.py test \
-  app_core.test_session_workspace_authority \
-  app_core.test_session_workspace_authority_migration \
-  app_core.test_session_workspace_retention \
-  app_core.test_session_workspace_preservation \
-  app_core.test_workspace_snapshot_publication \
-  app_core.test_workspace_snapshot_publication_migration \
-  app_core.test_workspace_snapshot_reachability app_core.test_workspace_snapshot_roots \
-  app_core.test_workspace_snapshot_download_roots app_core.test_gc_failure_control \
-  app_core.test_workspace_snapshot_download_encoding \
-  app_core.test_execution_publication_fencing app_core.test_environment_lifecycle \
-  --settings=api.test_settings --noinput
-```
-
-The migration distinguishes a committed baseline from missing legacy evidence;
-new Sessions explicitly start with an empty baseline. Unknown legacy state must
-not produce signed empty-workspace authority. The idle-time test commits real
-snapshot bytes, advances the fixture by 35 days, runs GC, and admits a continuation
-of the original Session while preserving its history, attachment identities,
-membership, profile and prior signature.
-
-Preservation tests exercise terminal cleanup authority, exact allocation and
-original grant bindings, lease replacement during streaming, empty captures,
-atomic immutable receipts, lost acknowledgements and newer-head CAS conflicts.
-Legacy archive fixtures also verify that nonempty and explicit-empty frame
-publication update the head encoding atomically and preserve the old archive.
-These tests use synthetic physical records. Physical stopped-state inspection, bounded
-export without starting the guest, actual restore into a replacement instance,
-and deployed original-Session continuation remain separate acceptance gates.
-
-Reachability fixtures preserve heads, protected frozen baselines and selected
-Runtime roots while reclaiming old generations and unselected checkpoint bytes.
-They check unknown baselines, witness changes, grace, dry-run, an old open stream
-with a valid lease, outstanding preservation ownership and metadata retirement.
-Publication tests cover GC followed by legitimate identical-content reuse,
-rejection of the older upload/GC token, retry rearming, and a second successful
-collection. Download tests reject a historical checkpoint which Core no longer
-selects. Encoding tests require the exact `X-Workspace-Snapshot-Encoding` header
-from the locked Session head or immutable frame-stage contract, preserving stored
-bytes, SHA-256 and size. Runtime's separate gates validate Core root selection and the shared
-SQL witness; these API fixtures isolate that dependency and exercise its fences.
-
-## Focused Core gate
-
-Rust implementation changes run at least:
-
-```powershell
-cargo test --locked -p centaeris-core query_loop
-```
-
-Add the smallest focused test owned by the changed contract or adapter. Core
-tests runtime semantics; adapter tests cover storage, transport, and platform
-integration.
-Configuration-only changes, including updates to existing Rust test expectations,
-use the configuration validation scope above and do not trigger this broader gate.
-
-Hosted Redis live-stream changes also run the ignored `transient_stream` Redis
-tests against a disposable loopback Redis service with `MEMORY USAGE`, a 32 MiB
-`maxmemory` limit, `maxmemory-policy noeviction`, and persistence disabled:
-
-```powershell
-$env:TEST_REASONING_REDIS_URL = 'redis://127.0.0.1:<disposable-port>/0'
-cargo test --locked -p runtime_server transient_stream::tests::redis_ -- --ignored --nocapture --test-threads=1
-```
-
-Never point this fixture at a deployed Redis service. The tests protect exact
-wake retention, latest complete text/reasoning recovery, revision identity,
-expiry and sealing, and two active streams whose retained memory remains
-proportional to their latest snapshots. The shared
-`tests/fixtures/agent-run-transient-signals.json` corpus checks Rust producer/API
-decoder parity. API `test_transient_stream.py` and the existing Session stream,
-reasoning, and authority suites protect SSE snapshots, reconnect, committed
-cursors and durable terminal reconciliation during Redis failure. These bounded
-regressions do not establish a production concurrency limit or benchmark result.
+[PostgreSQL performance evaluation](../workspace/eval/PerformanceEvaluation.md)
+measures committed responses and receipts after replay. Keep latency,
+resource samples and provider usage separate.
 
 ## Product acceptance
 
@@ -381,9 +195,8 @@ expected evidence, diagnostics, and fixture cleanup.
 
 ## Stacked pull requests
 
-CI and macOS Runtime each group runs by PR number. A new run cancels
-the previous run for that PR in the same workflow. Different layers run
-independently. Manual macOS Runtime runs have their own groups.
+CI groups runs by pull request. A newer run for the same PR cancels the
+earlier one. Different layers run independently.
 
 GitHub accepts a skipped required check. When a cancelled run has a
 cancelled dependency and no failed dependencies, the skipped job is named
@@ -427,52 +240,9 @@ It does not validate heading anchors, external URLs, or semantic correctness.
 Review changed claims against their owners and existing checks in the
 [invariant index](Invariants.md). A passing path check is not behavioral evidence.
 
-## Full local gate
-
-```sh
-python3 scripts/ci.py Source
-```
-
-On Windows use `python`. Windows distribution acceptance additionally runs
-`pwsh -File scripts/ci.ps1 Release`.
-
-The gate checks formatting, local Rust products selected by `scripts/products.py`,
-Clippy with warnings denied, Core and SQLite integration, protocol generation,
-and shared frontend types and lint. It also runs SDK and distribution-content
-tests. The Windows release stage runs the Rust and Node gates and builds the
-TUI archive. It does not run Desktop packaging or installer lifecycle acceptance.
-
-Hosted Runtime, API, Web, and deployment checks use the separate
-[Workspace product gates](SourceUnification.md#product-gates) and
-[hosted release gate](../workspace/eval/ReleaseGate.md). `scripts/ci.py Source`
-does not run those hosted suites.
-
-Shared frontend primitive changes also run `pnpm --filter web run test:components`.
-These mounted React tests protect controlled model/effort choices, focus,
-dismissal, confirmation and drafts. After an asynchronous interaction, wait for
-the destination view or the expected state before acting on it. If views reuse
-a link label, check the link destination before clicking. Drive delayed results
-with a fixture response or event, not a sleep. Use fake timers for behavior
-that depends on the clock. To check an intermittent failure, repeat the full
-`test:components` command with its configured two workers and without retries.
-
-Web retains its own page and transcript interaction policy. For optional local
-investigation, with `CHROME_BIN` pointing to a local Chromium executable,
-`pnpm --filter web run test:chat-ui` can help diagnose browser behavior. Web
-visual and interaction acceptance is performed manually by the maintainer.
-The shared package has its own `typecheck` script, run by both frontend product gates.
-
 ## Test data
 
-Tests must use temporary roots and synthetic credentials. They must not read a
-developer's real `~/.centaeris`, production data, private extension content, or
-customer files. A test result is evidence for the exact tested source tree; it
-is not a source artifact and should not be committed.
-
-## Clean-clone gate
-
-Before release, run the same gate from a clean clone of the exact candidate
-revision. A passing dirty working tree does not prove that ignored files,
-adjacent repositories, or previously built binaries are unnecessary.
-
-Work-return publication changes protect three behavior boundaries: history-independent normal job traffic; shared audit leasing, restart cursors and stale-owner rejection; and omitted/unknown schedule repair without losing source records. The immutable previous publisher characterization and history-count RED establish the replaced behavior; worker/API tests cover deadlines, partial progress, cancellation and transport outcomes. No source-name absence checks enforce this change.
+Use generated files and synthetic accounts. Redact secrets and document
+contents from logs. For an authorized provider run, record the provider,
+model, input class, outcome and reported usage. Preserve missing counters
+as unknown. Keep raw evidence outside the checkout.

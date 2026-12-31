@@ -1,52 +1,26 @@
 # Centaeris documentation
 
-This index covers the Runtime Framework, local CLI, shared frontend packages,
-and hosted Workspace product. The linked contracts describe current behavior.
-Frozen source snapshots record provenance rather than current requirements.
+## Install and use Workspace
 
-## Get started
+- [Verify a release and install it on Debian 13 amd64](workspace/operations/SelfHosting.md).
+- [Sign in, choose a language and connect a model](workspace/Product.md).
+- [Manage access to resources](workspace/operations/WorkspaceResourceAdministration.md).
+- [Configure identity providers, model access and storage](workspace/reference/Configuration.md).
+- [Review the upgrade and recovery steps](workspace/operations/SelfHosting.md#upgrade-an-existing-installation--升级已有实例).
 
-- [Windows setup](getting-started/Windows.md): build and run the CLI.
-- [Local configuration](getting-started/Configuration.md): user data, working
-  directories, model credentials, Plugins, and System Skills.
-- [Troubleshooting](Troubleshooting.md): common startup and build failures.
+## Develop and verify a change
 
-## Concepts and contracts
+- [Architecture](workspace/architecture/Architecture.md) follows a chat request
+  from the browser to the API and Worker.
+- [Source layout](development/SourceUnification.md) identifies code owners and dependencies.
+- [Building](development/Building.md) lists the toolchain and image targets.
+- [Testing](development/Testing.md) covers focused checks, CI routing and integration tests.
+- [Frontend foundations](development/FrontendFoundations.md) covers layout,
+  input, motion and copy.
+- [Acceptance](development/Acceptance.md) describes end-to-end evidence.
+- [Release process](development/ReleaseProcess.md) covers candidate verification
+  and publication.
 
-- [Architecture](architecture/Architecture.md): ownership and request flow.
-- [Ownership and invariants](development/Invariants.md): contract owners,
-  existing checks, and validation limits.
-- [Public API index](reference/API.md): where public contracts live.
-- [Runtime protocol](reference/RuntimeProtocol.md): Local Runtime host boundary.
-- [Model HTTP](reference/ModelHTTP.md): response budgets, credential isolation and SSE contracts.
-- [Runtime boundary maintenance](development/RuntimeBoundaries.md): atomic file ownership and replacement acceptance.
-- [Session events](reference/SessionEvents.md): durable and live projections.
-- [Extensions](reference/Extensions.md): Plugin, Skill, MCP, CLI, and Hook boundary.
-- [Plugin and Skill package spec](reference/SkillPackageSpec.md): package layout
-  and strict manifest shape.
-- [Provider catalog](reference/ProviderCatalog.md): model identities, routes, and reasoning preferences.
-- [Versioning](reference/Versioning.md): clean-slate v1 and release versions.
-
-## Development and release
-
-- [Building](development/Building.md): toolchains and artifact commands.
-- [Testing](development/Testing.md): focused and full local gates.
-- [Frontend foundations](development/FrontendFoundations.md): mature component,
-  animation, layout, sorting and state implementations.
-- [Inline visualizations](development/InlineVisualizations.md): React and TUI
-  content contract, implementation boundaries and acceptance requirements.
-- [ExecutionHost contract](architecture/ExecutionHostContract.md):
-  execution semantics and Host boundaries for the native local Host.
-- [Release process](development/ReleaseProcess.md): source freeze, clean-clone
-  verification, artifacts, and publication boundary.
-- [Release gate](eval/ReleaseGate.md): the current executable release gate.
-- [Persistence acceptance](eval/PersistenceAcceptance.md): schema validation, restart recovery, and history reconstruction.
-
-Hosted identity, workspace access control, deployment templates, and operations
-guides live in this repository. Credentials, customer data, concrete commercial
-extensions, and private deployment configuration remain outside it.
-
-## Hosted product and shared source
-
-- [Workspace documentation](workspace/README.md)
-- [Source unification and product gates](development/SourceUnification.md)
+The [Workspace index](workspace/README.md) lists operational references.
+Historical pages identify their source revision. The frozen
+[import manifest](workspace/source-snapshot/manifest.json) records provenance.

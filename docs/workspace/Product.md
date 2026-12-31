@@ -2,15 +2,9 @@
 
 English | [简体中文](Product.zh-CN.md)
 
-Hosted product for running Centaeris agents with workspace membership, durable
-jobs, managed execution, document processing, a Django control plane, and a web
-client. The public source is developed under `AGPL-3.0-only`.
-
-The host-agnostic Runtime Framework is an external Rust Git dependency pinned to
-one public commit. Cargo and Docker builds use the same locked source without
-requiring a sibling checkout. There are no npm or Python cross-repository source
-dependencies. See [Core development](development/CoreDependency.md) for
-portable setup, pin updates and explicit local co-development.
+Use the browser to ask questions, search authorized documents, inspect
+citations and call tools. Workspace administrators manage model access and
+membership.
 
 Superusers install Plugins from validated ZIP files. Extension source repositories
 are not included in Workspace image contexts.
@@ -32,34 +26,13 @@ Translation resources live in `packages/workspace/web/src/locales/`. Run
 The main browser regression suite explicitly selects English; dedicated language
 tests cover the Chinese default, switching, and persistence.
 
-## Develop
+## Install and develop
 
-```sh
-cp .env.example .env
-# Fill every blank secret.
-uv sync --locked
-pnpm install --frozen-lockfile
-cargo check --workspace --locked
-docker compose config --quiet
-```
-
-Start the complete local stack:
-
-```sh
-docker compose build && docker compose up -d
-```
-
-The build command prepares required execution and document-processor images before
-starting persistent services. These images are part of normal operation, not
-optional development extras. Runtime resolves the configured execution image to
-an immutable Docker identity before authorizing an AgentRun.
-
-Run all local gates with `python scripts/workspace/ci.py` (Python 3.12). Start documentation at
-[docs/README.md](README.md).
-
-Bundled web font copyright, source, and license records are indexed in
-[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md); the linked license files are
-included in the deployed web artifact.
+See [Installation and upgrades](operations/SelfHosting.md) and
+[Building from source](../development/Building.md). The API and chat worker
+handle conversations. Enable local tools separately to execute commands.
+[Document processing](operations/DocumentProcessing.md) has its own image
+and isolation settings.
 
 ## Contributing
 
@@ -75,7 +48,7 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for the contribution policy and license.
 
 Except where a file or notice says otherwise, this repository's original source
 code and documentation are licensed under the
-[GNU Affero General Public License v3.0 only](source-snapshot/LICENSE).
+[GNU Affero General Public License v3.0 only](../../LICENSE).
 
 The Centaeris name, logo, and official visual identity are not licensed under
 the AGPL, and the software license grants no trademark rights. Third-party
