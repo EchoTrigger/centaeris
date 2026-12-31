@@ -1,4 +1,4 @@
-"""Authenticated, bounded Web delivery adapter for Runtime transcript reads."""
+"""Authenticated, bounded Web delivery from the committed Session log."""
 import asyncio
 import copy
 import hashlib
@@ -6,15 +6,13 @@ import json
 from contextlib import aclosing, contextmanager
 from time import monotonic
 
-import redis
-from django.conf import settings
 from django.contrib.auth import get_user_model
 from django.db import DatabaseError, connection, transaction
 from django.db.models import Exists, OuterRef, QuerySet
 from django.http import JsonResponse, QueryDict
 from ninja import Router
 
-from app_core.agent_run_stream import LiveTextRead, load_live_text_update, _capture_signal_tail, _redis_stream_client, agent_run_signal_key
+from app_core.agent_run_stream import LiveTextRead
 from app_core.app_delegations import session_authority_is_current
 from app_core.models import AgentRun, Session, SessionEvent, WorkspaceMembership
 from app_core.operation_presentation import operation_details
@@ -146,27 +144,11 @@ class PresentationLoader:
             return operation_details(records, preview=True)
 
     async def live_signal_tail(self, run_id):
-        if settings.WORKSPACE_EXECUTOR == "worker":
-            # Progress is part of the Postgres log, with no transient overlay.
-            return None
-        async with asyncio.timeout(5):
-            return await _capture_signal_tail(run_id)
-
-    async def wait_live_signal(self, run_id, cursor):
-        async with asyncio.timeout(35):
-            batches = await _redis_stream_client.xread({agent_run_signal_key(run_id): cursor}, count=100, block=30000)
-        return batches[-1][1][-1][0] if batches else cursor
+        # Progress is already part of the Postgres log.
+        return None
 
     async def live(self, run_id, cursor=None):
-        if settings.WORKSPACE_EXECUTOR == "worker":
-            return LiveTextRead("live", None, None)
-        try:
-            # Ephemeral Redis loss must never prevent the next authoritative
-            # Postgres observation. A hung read is treated as unavailable too.
-            async with asyncio.timeout(.5):
-                return await load_live_text_update(run_id, cursor)
-        except (redis.RedisError, TimeoutError):
-            return LiveTextRead("live", None, None)
+        return LiveTextRead("live", None, None)
 
 
 @router.get("/workspaces/{workspace_id}/presentation/events", auth=usage_auth("sessions:read"),

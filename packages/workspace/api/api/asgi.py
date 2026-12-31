@@ -1,6 +1,8 @@
 import os
 from contextlib import AsyncExitStack
 import django
+from asgiref.sync import sync_to_async
+from django.db import connection
 
 
 os.environ.setdefault("DJANGO_SETTINGS_MODULE", "api.settings")
@@ -13,10 +15,20 @@ from app_core.presentation_service import create_presentation_hub
 from app_core.workspace_transcript import stream_transcript_content
 from app_core.upload_ingress import ManagedUploadASGIHandler, StorageIngressApplication
 
+
+@sync_to_async(thread_sensitive=True)
+def release_stream_connection():
+    # SessionMiddleware can acquire a fresh lease after the view returns.
+    # Release it on its ORM thread before waiting on storage or a slow reader.
+    if not connection.in_atomic_block:
+        connection.close()
+
+
 class ObservedUploadASGIHandler(ManagedUploadASGIHandler):
     async def send_response(self, response, send):
         if response.streaming:
             mark_response_stream()
+            await release_stream_connection()
         return await super().send_response(response, send)
 
 

@@ -5,7 +5,7 @@ import json
 from unittest.mock import patch
 
 from asgiref.sync import async_to_sync
-from django.test import TransactionTestCase, override_settings
+from django.test import TransactionTestCase
 from django.utils import timezone
 
 from .chat_tools import execute_tool
@@ -24,7 +24,6 @@ def begin_chat(lease):
         return begin_chat_locked(run)
 
 
-@override_settings(WORKSPACE_EXECUTOR="worker")
 class WorkspaceRunPresentationTests(OperationFixture, TransactionTestCase):
     serialized_rollback = True
 
