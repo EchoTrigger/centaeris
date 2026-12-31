@@ -482,6 +482,35 @@ settle the original request. A replacement worker resumes from recorded
 responses and tool results. If the outcome of a write is unknown, the
 worker looks up the original operation and never repeats the write.
 
+### On-demand local commands
+
+Leave `WORKSPACE_LOCAL_IMAGE` unset to run without local commands. To enable
+them on an isolated Linux Worker host, pin a trusted local image by its
+`sha256:` image ID. The Worker requires `/usr/bin/docker`, a dedicated
+Docker daemon with runsc registered, and cgroup v2. Access to that daemon
+is privileged. Keep its socket off the public API and out of the guest.
+The image must provide Bash and Python 3 and contain no credentials.
+
+A chat, a material search or a download can complete without a guest.
+`exec_command` starts one on first use. It has a read-only root, no network,
+a private memory-backed workspace and the admitted CPU, memory and process
+limits. The workspace is capped by the smaller storage and workspace limit.
+The chat worker runs commands serially within a Run. It releases the guest
+when the Run ends. Only published files survive. To continue in a new
+Run, attach the saved version.
+
+A command can stage one authorized personal attachment as `input` plus
+its extension and publish one named output from the workspace root.
+The Worker pipe accepts up to 2 MiB each way for these files. Direct
+attachment delivery through `publish_artifact` keeps its existing limits.
+
+Local plugins use a static stdio MCP tool directory or a matching
+`PreToolUse` or `PostToolUse` handler for a local tool. Use self-contained
+Python or Bash scripts from the enabled package. Discovery never starts
+an untrusted process. The Worker checks the live MCP contract and asks
+the host to authorize the call again before execution. Denied or failed
+tools return control to the Agent. An unresolved write cannot be retried.
+
 ## Storage and concurrency
 
 - Compose shares one storage-root anchor between API/GC configuration and their

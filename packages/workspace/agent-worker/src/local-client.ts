@@ -14,7 +14,7 @@ function filename(path: string) {
 export function localClient(
   backend: () => LocalBackend, signal: AbortSignal, observe?: Observe,
 ) {
-  async function open(): Promise<SandboxSession> {
+  async function open(): Promise<SandboxSession & { prepareExecution(): Promise<LocalBackend> }> {
     const manifest = new Manifest({ root: '/workspace' });
     const pending = new Map<string, Uint8Array>();
     let active: LocalBackend | undefined;
@@ -73,6 +73,7 @@ export function localClient(
 
     return {
       state: { manifest, workspaceReady: true }, supportsPty: () => false,
+      prepareExecution: () => ready ??= allocate(),
       exec: execute,
       execCommand: async args => JSON.stringify(await execute(args)),
       async materializeEntry({ path, entry, runAs }) {

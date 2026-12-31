@@ -1,4 +1,8 @@
 import assert from 'node:assert/strict';
+import { execFile, spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { setTimeout as delay } from 'node:timers/promises';
+import { promisify } from 'node:util';
 import { existsSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { test } from 'node:test';
@@ -43,6 +47,67 @@ if (runscImage) {
     return guest;
   }
 
+  const runDocker = (...args) => promisify(execFile)('/usr/bin/docker', args, { timeout: 10_000 });
+  async function guestId(name) {
+    const { stdout } = await runDocker('ps', '-aq', '--no-trunc', '--filter', 'label=centaeris.session=' + name);
+    return stdout.trim();
+  }
+
+  test('a failed launch or concurrent close cannot strand a guest', async () => {
+    const missing = new RunscBackend(image, limits);
+    await assert.rejects(missing.start(AbortSignal.timeout(10_000)));
+    await missing.close();
+    assert.equal(await guestId(missing.name), '');
+    const guest = new RunscBackend(runscImage, limits);
+    const starting = guest.start(AbortSignal.timeout(10_000));
+    await Promise.all([assert.rejects(starting, /inactive/), guest.close(), guest.close()]);
+    assert.equal(await guestId(guest.name), '');
+  });
+
+  test('timing out a command hook also reaps its sleeping child', async t => {
+    const guest = await allocate(t);
+    const group = guest.cgroupPath;
+    await assert.rejects(
+      guest.hook('bash', ['-c', 'cat >/dev/null; sleep 120 & wait'], '{}', AbortSignal.timeout(1_000)),
+      { name: 'TimeoutError' },
+    );
+    assert.equal(existsSync(group), false);
+    assert.equal(await guestId(guest.name), '');
+  });
+
+  test('SIGKILL of the owning Worker reaps the guest and its command tree', async t => {
+    const module = new URL('../dist/runsc.js', import.meta.url);
+    const script = `
+      import { RunscBackend } from ${JSON.stringify(module.href)};
+      const guest = new RunscBackend(process.env.CENTAERIS_RUNSC_TEST_IMAGE, ${JSON.stringify(limits)});
+      const signal = AbortSignal.timeout(60_000);
+      await guest.start(signal);
+      await guest.exec('sleep 120 & echo running; wait', signal, () => {
+        process.send({ name: guest.name, group: guest.cgroupPath });
+      });
+    `;
+    const worker = spawn(process.execPath, ['--input-type=module', '-e', script], {
+      env: { CENTAERIS_RUNSC_TEST_IMAGE: runscImage }, stdio: ['ignore', 'ignore', 'inherit', 'ipc'],
+    });
+    t.after(() => worker.kill('SIGKILL'));
+    const [{ name, group }] = await once(worker, 'message', { signal: AbortSignal.timeout(15_000) });
+    const id = await guestId(name);
+    assert.match(id, /^[0-9a-f]{64}$/);
+    t.after(async () => {
+      if (await guestId(name) === id) await runDocker('rm', '--force', id);
+    });
+    const pids = (await readFile(group + '/cgroup.procs', 'utf8')).trim().split(/\s+/);
+    assert.ok(pids.length > 0);
+    const exited = once(worker, 'exit');
+    worker.kill('SIGKILL');
+    assert.deepEqual(await exited, [null, 'SIGKILL']);
+    const deadline = performance.now() + 5_000;
+    while (performance.now() < deadline && (existsSync(group) || await guestId(name))) await delay(50);
+    assert.equal(existsSync(group), false);
+    assert.equal(await guestId(name), '');
+    for (const pid of pids) assert.equal(existsSync('/proc/' + pid), false);
+  });
+
   test('runsc confines files, limits the guest, and reaps all children on cancellation', async t => {
     const guest = await allocate(t);
     const control = new AbortController();
@@ -52,6 +117,8 @@ if (runscImage) {
     const input = Buffer.from([0, 255, 127, 10, 0]);
     await guest.put('one file.bin', input);
     assert.deepEqual(await guest.get('one file.bin'), input);
+    await guest.put('one file.bin', Buffer.from('new version'));
+    assert.deepEqual(await guest.get('one file.bin'), Buffer.from('new version'));
     assert.deepEqual(await guest.list(), ['one file.bin']);
     for (const name of ['..', '../other', '/other', 'sub/file', 'x\\file', 'x\n']) {
       await assert.rejects(guest.put(name, input));

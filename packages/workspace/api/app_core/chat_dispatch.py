@@ -9,8 +9,9 @@ from django.db import transaction
 from .chat_children import child_attempts
 from .chat_inputs import accept_supplements, initial_message, input_messages, queued, recheck_inputs
 from .chat_materials import ChatMaterials
-from .chat_mcp import load_mcp_tools
-from .chat_tools import execute_tool, validate_tool
+from .chat_local import add_local_tools, local_actions
+from .chat_mcp import McpToolError, load_mcp_tools
+from .chat_tools import _key, execute_tool, validate_tool
 from .credentials import decrypt_credential_secret
 from .material_receipts import CITABLE_TOOLS
 from .material_tool_catalog import VALIDATORS
@@ -98,6 +99,8 @@ class ChatDispatch:
     remote: dict = field(default_factory=dict)
     replay_inputs: list = field(default_factory=list)
     delivered_inputs: list = field(default_factory=list)
+    local_call: str | None = None
+    local_authorized: bool = False
     released: bool = False
     on_discovery: Callable[[], None] | None = None
 
@@ -173,6 +176,8 @@ class ChatDispatch:
         with guard_workspace_run(self.lease) as run:
             route, _ = _route(run)
             self.tools = tools
+            if tools and not first:
+                add_local_tools(run, self.remote)
             self.materials = ChatMaterials.for_run(run)
             replay = self._recover(run, route) if run.startedAt is not None else []
             messages = begin_chat_locked(run, history_after=self.materials.history_after)
@@ -286,9 +291,34 @@ class ChatDispatch:
             if (message["usage"] or {}).get("total_tokens") is None:
                 self.failure = "provider_outcome_unknown"
 
+    def _authorize_local(self, call_id):
+        name, args = self.calls[call_id]
+        try:
+            with guard_workspace_run(self.lease) as run:
+                self._recheck(run)
+                local_actions(run, self.remote[name], args, _key(self.lease, call_id))
+        except McpToolError:
+            return False
+        return True
+
     def receive(self, message):
         if self.released:
             raise WorkspaceLeaseLost()
+        if self.local_call is not None:
+            call_id = self.local_call
+            if message == {"op": "authorizeLocal", "callId": call_id}:
+                self.local_authorized = self._authorize_local(call_id)
+                return {"authorized": self.local_authorized}
+            outcome = message.get("outcome")
+            if (set(message) != {"op", "callId", "outcome"} or message["op"] != "finishLocal"
+                    or message["callId"] != call_id or not isinstance(outcome, dict)
+                    or (not self.local_authorized and outcome.get("status") == "success")):
+                raise ValueError("chat_worker_message_invalid")
+            name, args = self.calls[call_id]
+            result = execute_tool(self.lease, call_id, name, args, self.remote, self._recheck, outcome=outcome)
+            self.local_call = None
+            self.completed.add(call_id)
+            return {"result": result}
         match message:
             case {"op": "continue", "finalOutput": str(output)} if len(message) == 2:
                 return self._continue(output)
@@ -308,6 +338,10 @@ class ChatDispatch:
                         result = self.materials.execute(self.lease, call_id, name, accepted)
                     else:
                         result = execute_tool(self.lease, call_id, name, accepted, self.remote, self._recheck)
+                        if isinstance(result, dict):
+                            self.local_call = call_id
+                            self.local_authorized = False
+                            return result
                         if result is None:
                             self.released = True
                             return {"waiting": True}

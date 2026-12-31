@@ -43,7 +43,16 @@ Run the isolation test separately to avoid interfering with timing. The empty so
 
 ```bash
 "$root/deps/usr/bin/node" --test scripts/workspace/local-compute/srt.test.mjs
-"$root/deps/usr/bin/node" scripts/workspace/local-compute/measure.mjs "$image" '' 30
+"$root/deps/usr/bin/node" scripts/workspace/local-compute/measure.mjs "$image" '' 30 > pairs.jsonl
+"$root/deps/usr/bin/node" scripts/workspace/local-compute/summarize.mjs pairs.jsonl
 ```
 
 Check that the first record lists both `runsc` and `srt`. The SRT cgroup includes the helper process and network relay for that session. The test checks cancellation of the command tree, disk capacity, cgroup limits and separation between simultaneous sessions. Each service exits when its input pipe closes. Once all runs finish, discard only the dedicated dependency directory created above.
+
+Timing starts at the SDK call. The first download uses an authenticated
+loopback fixture. Verify Workspace publication separately. A pair uses
+one cold and one warm command per backend, then closes each guest.
+The release time belongs to that single close. The warm memory value
+includes the cold peak. Each value comes from the Linux service or container
+cgroup and excludes shared Docker services and the calling client.
+A missing whole-tree measurement leaves that gate unverified.

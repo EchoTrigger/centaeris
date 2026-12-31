@@ -193,10 +193,14 @@ def deliver_response(run, attempt_id, response, route_digest, *, history_after, 
 
 
 def append_tool_result_locked(run, identity, result, *, summary, state="successWithOutput"):
+    started = run.events.values_list("createdAtMs", flat=True).get(
+        payload__type="tool_call", payload__payload__callId=identity["callId"],
+    )
+    latency = max(0, int(timezone.now().timestamp() * 1000) - started)
     append_locked(run, ("tool_result", {
         **identity, "resultState": state, "modelContent": result,
         "fullOutputPath": None, "outputStartByte": None, "outputByteLength": len(result.encode()),
-        "outputComplete": True, "summary": summary, "operations": [], "modelInputImages": [], "latencyMs": 0,
+        "outputComplete": True, "summary": summary, "operations": [], "modelInputImages": [], "latencyMs": latency,
     }))
 
 
@@ -276,6 +280,14 @@ def _project_terminal(run, status):
 
 
 def interrupt_chat_locked(run):
+    # The cancellation transaction owns the last write. Never ask a fenced Worker to acknowledge it.
+    finished = run.events.filter(payload__type="tool_result").values("payload__payload__callId")
+    pending = run.events.filter(
+        payload__type="tool_call", payload__payload__callId__startswith="workspace:",
+    ).exclude(payload__payload__callId__in=finished)
+    for call in pending.values_list("payload__payload", flat=True):
+        identity = {"callId": call["callId"], "toolName": call["toolName"]}
+        append_tool_result_locked(run, identity, "Cancelled.", summary="cancelled", state="failed")
     _seal(run, ("agent_run_interrupted", {"reasonType": "cancelled", "message": "cancelled", "retryable": False}))
     return _project_terminal(run, "cancelled")
 

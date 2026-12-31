@@ -1,5 +1,6 @@
 import type { protocol } from '@openai/agents';
 import { z } from 'zod';
+import { localGrant, type Outcome } from './local-execution.js';
 
 // Matches the byte limit of the supervisor's shared stdout reader.
 export const maxFrameBytes = 4 * 1024 * 1024;
@@ -46,6 +47,7 @@ export const runInput = z.strictObject({
 });
 
 export const reply = z.strictObject({
+  local: localGrant.optional(), authorized: z.boolean().optional(),
   messages: z.array(userMessage).nonempty().optional(), waiting: z.literal(true).optional(),
   op: z.literal('reply'), id: z.string(), ok: z.boolean(), apiKey: z.string().optional(), result: z.string().optional(),
 });
@@ -117,5 +119,7 @@ export type Request =
   | { op: 'settle'; status: Status; usage: Usage; error: string; response?: Turn }
   | { op: 'text'; text: string }
   | { op: 'continue'; finalOutput: string }
+  | { op: 'authorizeLocal'; callId: string }
+  | { op: 'finishLocal'; callId: string; outcome: Outcome }
   | { op: 'beginTool'; name: string; callId: string; arguments: Record<string, unknown> };
 export type Exchange = (request: Request, signal?: AbortSignal) => Promise<Omit<Reply, 'op' | 'id' | 'ok'>>;
