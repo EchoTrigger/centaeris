@@ -1,5 +1,6 @@
 import type { protocol } from '@openai/agents';
 import { z } from 'zod';
+import { modelFields } from './clients.js';
 import { localGrant, type Outcome } from './local-execution.js';
 
 // Matches the byte limit of the supervisor's shared stdout reader.
@@ -29,9 +30,8 @@ export type RemoteTool = z.infer<typeof remoteTool>;
 export const runInput = z.strictObject({
   op: z.literal('run'),
   id: z.string().min(1),
-  model: z.string().min(1),
+  ...modelFields,
   baseUrl: z.url({ protocol: /^https?$/ }),
-  api: z.enum(['openai-completions', 'openai-responses', 'anthropic-messages']),
   thinkingMode: z.string(),
   headers: z.strictObject({
     'CommandCode-Session-Id': z.string().optional(),
@@ -39,7 +39,6 @@ export const runInput = z.strictObject({
     'x-opencode-session': z.string().optional(),
   }),
   replay: z.array(z.strictObject({ response: z.record(z.string(), z.unknown()) })).max(maxTurns),
-  maxOutputTokens: z.int().positive(),
   messages: z.array(z.discriminatedUnion('role', [
     z.strictObject({ role: z.literal('assistant'), content: z.string() }),
     userMessage,
@@ -132,10 +131,16 @@ export type Usage = Record<string, number> | null;
 export type Status = 'success' | 'not_sent' | 'unmetered_rejection' | 'error' | 'cancelled';
 export type Turn = protocol.StreamEventResponseCompleted['response'];
 export type MaterialTool = Exclude<keyof typeof toolArgs, 'count_words'>;
+export type ContextEstimate = {
+  messageTokens: number;
+  systemPromptTokens: number;
+  systemToolTokens: number;
+  workspaceTools: { name: string; tokens: number }[];
+};
 export type Request =
   | { op: 'reserve'; fingerprint: string; summaryThrough?: number }
   | { op: 'contextExceeded' }
-  | { op: 'settle'; status: Status; usage: Usage; error: string; response?: Turn }
+  | { op: 'settle'; status: Status; usage: Usage; error: string; response?: Turn; contextEstimate?: ContextEstimate }
   | { op: 'text'; text: string }
   | { op: 'continue'; finalOutput: string }
   | { op: 'authorizeLocal'; callId: string }

@@ -329,7 +329,12 @@ test("a presentation permission denial clears the accepted cancellation target a
   const feedback=()=>nodes(f.subject.tree,n=>n.type.name==="ConversationReadFeedback")[0].props;
   await f.send("snapshot",{page});await startSend(f,()=>feedback().error==="operations.acceptedReadFailed");
   assert.equal(composer(f).hasActiveAgentRun,true);
+  const info=()=>nodes(f.subject.tree,n=>n.props["aria-label"]==="sessionInfo.title")[0];
+  info().props.onClick();
+  await f.subject.settle();
+  assert.equal(info().props["aria-expanded"],true);
   deny();await tick();await f.subject.settle();
+  assert.equal(info().props["aria-expanded"],false);
   assert.equal(composer(f).hasActiveAgentRun,false);
   assert.equal(feedback().error,"appRoute.conversationAccessLost");
 });

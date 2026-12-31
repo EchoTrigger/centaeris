@@ -8,7 +8,7 @@ from django.db import transaction
 from django.db.models import Q
 
 from .chat_children import child_attempts
-from .chat_compaction import ChatCompaction, ChatRequest, RetryGate
+from .chat_compaction import ChatCompaction, ChatRequest, PendingRequest, RetryGate
 from .chat_inputs import accept_supplements, initial_message, input_messages, queued, recheck_inputs
 from .chat_materials import ChatMaterials
 from .chat_local import add_local_tools, local_actions
@@ -18,8 +18,8 @@ from .credentials import decrypt_credential_secret
 from .material_receipts import CITABLE_TOOLS
 from .material_tool_catalog import VALIDATORS
 from .model_adapter.common import credential_for_model, provider_client_options, resolve_model_route
-from .model_quota_dispatch import model_reservation, model_settlement, settle_model_attempt
-from .model_usage import ModelAttempt, model_attempt
+from .model_quota_dispatch import attempt_status, model_reservation, model_settlement, settle_model_attempt
+from .model_usage import model_attempt
 from .models import ModelRunLog
 from .shared_source_scope import render_shared_material_message
 from .workspace_chat import (
@@ -81,17 +81,43 @@ def _batch(response, remote=None):
         if name in CITABLE_TOOLS:
             if "delivery" in args or not VALIDATORS[name].is_valid(args):
                 raise ValueError("chat_tool_invalid")
+            query = args.get("query")
+            if query is not None and (not query.strip() or len(query.encode()) > 2048):
+                raise ValueError("chat_tool_invalid")
+            if any("\0" in value for value in (*args.values(), *args.get("input_refs", [])) if isinstance(value, str)):
+                raise ValueError("chat_tool_invalid")
         else:
             validate_tool(name, args, remote or {})
         calls[call_id] = (name, args)
     return calls
 
 
-@dataclass
-class PendingRequest:
-    attempt: ModelAttempt
-    request: ChatRequest
-    sent_text: bool = False
+def _context_breakdown(estimate, remote):
+    fields = {"messageTokens", "systemPromptTokens", "systemToolTokens"}
+    if (not isinstance(estimate, dict) or estimate.keys() != fields | {"workspaceTools"}
+            or any(type(estimate[k]) is not int or estimate[k] < 0 for k in fields)
+            or not isinstance(estimate["workspaceTools"], list)):
+        raise ValueError("chat_worker_message_invalid")
+    system = estimate["systemToolTokens"]
+    tools = []
+    seen = set()
+    for tool in estimate["workspaceTools"]:
+        if (not isinstance(tool, dict) or tool.keys() != {"name", "tokens"}
+                or type(tool["tokens"]) is not int or tool["tokens"] <= 0
+                or not isinstance(tool["name"], str) or tool["name"] not in remote or tool["name"] in seen):
+            raise ValueError("chat_worker_message_invalid")
+        seen.add(tool["name"])
+        binding = remote[tool["name"]]
+        if binding.get("local"):
+            system += tool["tokens"]
+        else:
+            tools.append({"providerId": binding["plugin"], **tool})
+    if seen != remote.keys():
+        raise ValueError("chat_worker_message_invalid")
+    return {
+        "messageTokens": estimate["messageTokens"], "systemPromptTokens": estimate["systemPromptTokens"],
+        "systemToolTokens": system, "mcpToolTokens": sum(t["tokens"] for t in tools), "mcpTools": tools,
+    }
 
 
 @dataclass
@@ -134,18 +160,19 @@ class ChatDispatch:
         supplements = {p["supplementId"]: p for p in run.events.filter(
             payload__type="workspace_supplement",
         ).values_list("payload__payload", flat=True)} if continuations else {}
-        status = None
-        for row in attempts.only("status", "requestFingerprint", "estimatedTokens", "error", "promptTokens"):
+        legacy_limit = False
+        for row in attempts.only("status", "requestFingerprint", "receiptDigest", "error", "promptTokens"):
             binding = requests.pop(row.pk, None)
             through = binding["through"] if binding else None
             if binding and binding != self.compaction.binding(row.pk, through):
                 raise ValueError("chat_response_conflict")
             request = ChatRequest(row.requestFingerprint, through)
             self.retries.check(request, has_summary=bool(self.compaction.summary))
-            status = row.status
-            if status == "error" and row.estimatedTokens == 0:
-                status = "unmetered_rejection"
-            self.retries.settled(request, status, row.error)
+            status = attempt_status(row)
+            # Older releases may have already retried an ambiguous 429. Match
+            # that committed attempt, but never issue a fresh permit from it.
+            legacy_limit = status == "unmetered_rejection" and row.error == "rate_limited"
+            self.retries.settled(request, status, "rate_limited_without_retry_after" if legacy_limit else row.error)
             if status != "success":
                 if self.retries.context_retry == "shorten" and self.compaction.rejected_turn is None:
                     # Neither the rejection nor a private summary occupies a replay slot.
@@ -176,7 +203,7 @@ class ChatDispatch:
                 self.final_output = None
         if requests or next(facts, None):
             raise ValueError("chat_response_conflict")
-        if self.retries.blocked or (self.retries.repeat and status != "not_sent"):
+        if self.retries.blocked or legacy_limit:
             raise ValueError("chat_retry_denied")
         return replay
 
@@ -196,12 +223,13 @@ class ChatDispatch:
     def start(self, tools):
         # A known truncation still holds quota if the provider omitted its
         # total. Neither that failure nor an unknown send may reopen a route.
-        stopped = ModelRunLog.objects.filter(
-            Q(status="pending") | Q(status__in=("error", "cancelled"), estimatedTokens__gt=0, totalTokens=None)
+        incomplete = ModelRunLog.objects.filter(
+            Q(status="pending") | Q(status__in=("error", "cancelled"), totalTokens=None)
             | Q(status="error", error="summary_truncated"), agentRunId=self.lease.run_id,
-        ).exclude(pk__in=child_attempts(self.lease.run_id)).values_list("status", "error")
+        ).exclude(pk__in=child_attempts(self.lease.run_id)).only("status", "error", "receiptDigest")
+        stopped = {(row.status, row.error) for row in incomplete if attempt_status(row) != "unmetered_rejection"}
         if stopped:
-            self.failure = ("incomplete_output_token_limit" if set(stopped) == {("error", "summary_truncated")}
+            self.failure = ("incomplete_output_token_limit" if stopped == {("error", "summary_truncated")}
                             else "provider_outcome_unknown")
             raise ValueError(self.failure)
         if tools:
@@ -295,17 +323,22 @@ class ChatDispatch:
                 if binding:
                     append_locked(current, ("workspace_compaction_requested", binding))
                 key = decrypt_credential_secret(credential.encryptedSecret)
-        self.pending = PendingRequest(admitted, request)
+        self.pending = PendingRequest(admitted, request, self.route.api)
         return {"apiKey": key}
 
     def _settle(self, message):
         attempt, request = self.pending.attempt, self.pending.request
         response = message.get("response")
         status, error, usage = message["status"], message["error"], message["usage"]
-        if ((status == "success") != isinstance(response, dict)
-                or (error == "summary_truncated" and (status != "error" or not request.summary_through))
-                or set(message) != ({"op", "status", "usage", "error", "response"} if status == "success"
-                                    else {"op", "status", "usage", "error"})):
+        expected = {"op", "status", "usage", "error"}
+        breakdown = None
+        if status == "success":
+            expected.add("response")
+            if not request.summary_through and "contextEstimate" in message:
+                expected.add("contextEstimate")
+                breakdown = _context_breakdown(message["contextEstimate"], self.remote)
+        if ((status == "success") != isinstance(response, dict) or message.keys() != expected
+                or (error == "summary_truncated" and (status != "error" or not request.summary_through))):
             raise ValueError("chat_worker_message_invalid")
         summary = None
         invalid = None
@@ -318,14 +351,13 @@ class ChatDispatch:
                 # summary. A tool call or partial message cannot advance history.
                 status, error, response = "error", "provider_response_invalid", None
                 invalid = exc
-        if status in ("not_sent", "unmetered_rejection") and (self.pending.sent_text or usage is not None):
-            status, error = "error", "provider_response_invalid"
+        status, error = self.pending.outcome(status, error, usage)
         # If acknowledgement of COMMIT is lost, repeat this same receipt and
         # delivery. Never generate another attempt or recalculate usage.
         lost = False
         for retry in (False, True):
             try:
-                with model_settlement(attempt, status=status, usage=usage, error=error):
+                with model_settlement(attempt, status=status, usage=usage, error=error, api=self.pending.api):
                     if response is not None:
                         try:
                             with guard_workspace_run(self.lease) as run:
@@ -337,6 +369,7 @@ class ChatDispatch:
                                     deliver_response(
                                         run, attempt.id, response, self.route.digest(self.materials, self.remote),
                                         history_after=self.materials.history_after, remote=self.remote,
+                                        context_tokens=self.route.context_tokens, breakdown=breakdown,
                                     )
                         except WorkspaceLeaseLost:
                             # Cancellation revokes publication, not the original charge.

@@ -8,13 +8,14 @@ from django.conf import settings
 from django.core import signing
 from django.db import DatabaseError, transaction
 from django.http import HttpResponse, JsonResponse
-from django.db.models import Max
+from django.db.models import F, Max
 from django.utils import timezone
 from ninja import Router, Status
 from ninja.responses import codes_4xx
 from pydantic import Field, ValidationError, field_validator, model_validator
 
 from app_core.assets import captured_input_fields, DeferredInputResolutionError
+from app_core.chat_children import child_attempts
 from app_core.feature_access import feature_allowed
 from app_core.material_receipts import CITABLE_TOOLS
 from app_core.supplement_inputs import capture_supplement_inputs, validate_attachment_only_images
@@ -35,6 +36,7 @@ from app_core.models import (
     SessionEvent,
     AgentRun,
     McpBearerCredential,
+    ModelRunLog,
     Workspace,
     WorkspacePluginEnablement,
 )
@@ -79,6 +81,7 @@ from .response_schema import (
     SessionEnvelope,
     SessionProjectEnvelope,
     SessionProjectsEnvelope,
+    ContextUsageResponse,
     SessionContextUsageEnvelope,
     SessionOutputsEnvelope,
     TranscriptContentRangeResponse,
@@ -120,7 +123,6 @@ logger = logging.getLogger(__name__)
 router = Router(tags=["workspaces-sessions"], by_alias=True)
 TRANSCRIPT_PROJECTION_VERSION = "transcript.projection.v1"
 TRANSCRIPT_CONTENT_RANGE_BYTES = 64 * 1024
-CONTEXT_COMPACTION_HEADROOM_TOKENS = 32_768
 
 
 class AgentSessionCreationError(Exception):
@@ -1268,29 +1270,31 @@ def session_transcript_active_agent_run(request, session_id: str):
     auth=usage_auth("sessions:read"),
     response={200: SessionContextUsageEnvelope} | COMMON_ERROR_RESPONSES,
 )
-def session_context_usage(request, session_id: str):
+def session_context_usage(request, response: HttpResponse, session_id: str):
+    response["Cache-Control"] = "no-store"
     session = _session_for_update(request.user, session_id, lock=False)
     if session is None:
         return Status(404, {"error": "session_not_found"})
-    boundaries = (
-        SessionEvent.objects.filter(
-            session=session,
-            payload__type="model_request_started",
-        )
-        .select_related("agent_run__modelConfig")
-    )
-    event = boundaries.filter(payload__payload__purpose="main").order_by("-sequence").first()
-    latest_boundary = boundaries.order_by("-sequence").first()
-    try:
-        is_compacting = bool(
-            latest_boundary
-            and latest_boundary.payload["payload"]["purpose"] == "compaction"
-            and latest_boundary.agent_run.status == "running"
-        )
-        context_usage = None if event is None else _context_usage(event, is_compacting)
-    except (KeyError, TypeError, ValueError):
-        logger.exception("Session context usage is invalid", extra={"sessionId": session_id})
-        return Status(409, {"error": "session_context_usage_invalid"})
+    require_request_delegation(request, "sessions:read", session_id=session_id)
+    event = session.events.filter(payload__type="model_response").select_related("agent_run__session").only(
+        "workspace_id", "agent_run__workspace_id", "agent_run__user_id", "agent_run__session__purpose",
+        "agent_run__modelConfig_id", "agent_run__membership_ref", "agent_run__createdAt",
+    ).annotate(
+        wire_session=F("payload__sessionId"), wire_run=F("payload__agentRunId"),
+        attempt=F("payload__payload__attemptId"), window=F("payload__payload__maxContextTokens"),
+        breakdown=F("payload__payload__contextTokenBreakdown"),
+    ).order_by("-sequence").first()
+    context_usage = None
+    if event:
+        run = event.agent_run
+        if (run.session_id != session.pk or run.user_id != request.user.pk
+                or run.workspace_id != session.workspace_id or event.workspace_id != session.workspace_id
+                or not agent_run_membership_is_current(run)):
+            return Status(404, {"error": "session_not_found"})
+        try:
+            context_usage = _context_usage(event)
+        except (ValueError, ModelRunLog.DoesNotExist):
+            return Status(409, {"error": "session_context_usage_invalid"})
     return {
         "schema": "session.context_usage.v1",
         "sessionId": session.id,
@@ -2007,70 +2011,21 @@ def _serialize_workspace_plugin(
     }
 
 
-def _context_usage(event: SessionEvent, is_compacting: bool) -> dict:
-    payload = event.payload["payload"]
-    purpose = payload["purpose"]
-    estimate = payload["contextTokenEstimate"]
-    breakdown = payload["contextTokenBreakdown"]
-    expected_breakdown_fields = {
-        "systemPromptTokens",
-        "systemToolTokens",
-        "mcpToolTokens",
-        "skillsTokens",
-        "messageTokens",
-        "mcpTools",
-    }
-    if (
-        purpose != "main"
-        or type(estimate) is not int
-        or estimate < 0
-        or not isinstance(breakdown, dict)
-        or set(breakdown) != expected_breakdown_fields
-    ):
-        raise ValueError("session_context_usage_payload_invalid")
-    token_fields = expected_breakdown_fields - {"mcpTools"}
-    if any(type(breakdown[field]) is not int or breakdown[field] < 0 for field in token_fields):
-        raise ValueError("session_context_usage_breakdown_invalid")
-    if sum(breakdown[field] for field in token_fields) != estimate:
-        raise ValueError("session_context_usage_total_mismatch")
-    mcp_tools = breakdown["mcpTools"]
-    if not isinstance(mcp_tools, list) or any(
-        not isinstance(tool, dict)
-        or set(tool) != {"providerId", "name", "tokens"}
-        or not isinstance(tool["providerId"], str)
-        or not tool["providerId"].strip()
-        or not isinstance(tool["name"], str)
-        or not tool["name"].strip()
-        or type(tool["tokens"]) is not int
-        or tool["tokens"] < 0
-        for tool in mcp_tools
-    ):
-        raise ValueError("session_context_usage_mcp_tools_invalid")
-    if len({(tool["providerId"], tool["name"]) for tool in mcp_tools}) != len(mcp_tools):
-        raise ValueError("session_context_usage_mcp_tool_identity_duplicate")
-    if sum(tool["tokens"] for tool in mcp_tools) != breakdown["mcpToolTokens"]:
-        raise ValueError("session_context_usage_mcp_total_mismatch")
-    max_context_tokens = event.agent_run.modelConfig.contextTokens
-    auto_compact_buffer_tokens = min(
-        max(max_context_tokens - estimate, 0),
-        CONTEXT_COMPACTION_HEADROOM_TOKENS,
-    )
-    used_tokens = min(estimate + auto_compact_buffer_tokens, max_context_tokens)
-    return {
-        "usedTokens": used_tokens,
-        "maxContextTokens": max_context_tokens,
-        "usedPercentage": min(
-            (used_tokens * 100 + max_context_tokens // 2) // max_context_tokens,
-            100,
-        ),
-        "updatedAt": event.createdAtMs,
-        "isCompacting": is_compacting,
-        "breakdown": {
-            **breakdown,
-            "autoCompactBufferTokens": auto_compact_buffer_tokens,
-            "freeSpaceTokens": max(max_context_tokens - used_tokens, 0),
-        },
-    }
+def _context_usage(event: SessionEvent):
+    run = event.agent_run
+    if (event.wire_session != run.session_id or event.wire_run != run.pk
+            or not isinstance(event.attempt, str) or not event.attempt
+            or run.events.filter(payload__type="workspace_compaction_requested",
+                                 payload__payload__attemptId=event.attempt).exists()):
+        raise ValueError("session_context_usage_binding_invalid")
+    receipt = ModelRunLog.objects.filter(
+        pk=event.attempt, agentRunId=run.pk, workspaceId=run.workspace_id, userId=run.user_id,
+        modelConfig_id=run.modelConfig_id, status="success",
+    ).exclude(pk__in=child_attempts(run)).only("promptTokens").get()
+    # Older deliveries did not capture the window. Today's config cannot reconstruct it.
+    return ContextUsageResponse.model_validate({
+        "usedTokens": receipt.promptTokens, "maxContextTokens": event.window, "breakdown": event.breakdown,
+    }).model_dump(by_alias=True)
 
 
 def _transcript_utf8_range(content: str, offset: int) -> tuple[str, int]:

@@ -9,12 +9,12 @@ import type OpenAI from 'openai';
 import { z } from 'zod';
 import { openaiClient, modelSettings } from './clients.js';
 import { messages } from './messages.js';
-import { ContextWindow } from './context.js';
+import { ContextWindow, contextEstimate } from './context.js';
 import { ResponsesObserver } from './responses.js';
 import { CompletionObserver, ProviderFailure, validateTurn } from './completion.js';
 import {
   FrameTooLarge, interactiveArgs, maxTurns, remoteArgs, toolArgs, toolSchemas,
-  type Exchange, type MaterialTool, type RemoteTool, type RunInput, type Status, type Turn,
+  type ContextEstimate, type Exchange, type MaterialTool, type RemoteTool, type RunInput, type Status, type Turn,
 } from './protocol.js';
 
 setSensitiveDataLoggingEnabled(false);
@@ -59,6 +59,7 @@ function contextRejection(error: z.infer<typeof unmetered>['error']) {
 
 class Attempt {
   private pending = false;
+  private estimate?: ContextEstimate;
   contextRejected = false;
   readonly completion: CompletionObserver;
 
@@ -72,7 +73,10 @@ class Attempt {
     if (!this.pending) return;
     this.pending = false;
     try {
-      await this.exchange({ op: 'settle', status, error, usage: this.completion.usage, response });
+      await this.exchange({
+        op: 'settle', status, error, usage: this.completion.usage, response,
+        contextEstimate: status === 'success' ? this.estimate : undefined,
+      });
     } catch (error) {
       // Only a local frame rejection proves no bytes were sent. The finally
       // block can then settle an error with usage but without the response.
@@ -96,6 +100,9 @@ class Attempt {
         const content = reasoning.get(message.tool_calls?.[0]?.id);
         if (content) message.reasoning_content = content;
       }
+    }
+    if (input.context && typeof this.purpose !== 'object') {
+      this.estimate = contextEstimate(payload, input.workspaceTools);
     }
     const body = reasoning.size ? JSON.stringify(payload) : init.body;
     const fingerprint = createHash('sha256').update(body).digest('hex');
@@ -130,8 +137,9 @@ class Attempt {
       this.completion.observeUsage(rejection?.error?.usage);
       const denied = unmetered.safeParse(rejection).data?.error;
       if (response.status === 429 && denied) {
-        await this.settle('unmetered_rejection');
-        if (retryable && !response.headers.has('retry-after')) continue;
+        const wait = response.headers.has('retry-after');
+        await this.settle('unmetered_rejection', undefined, wait ? 'rate_limited_retry_after' : 'rate_limited');
+        if (retryable && !wait) continue;
       }
       if (input.context && !summary && response.status === 400 && denied && contextRejection(denied)) {
         await this.settle('unmetered_rejection', undefined, 'context_length_exceeded');

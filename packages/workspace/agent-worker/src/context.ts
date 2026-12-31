@@ -1,5 +1,5 @@
 import { user, type AgentInputItem, type CallModelInputFilterArgs } from '@openai/agents';
-import type { Exchange, RunInput } from './protocol.js';
+import type { ContextEstimate, Exchange, RunInput } from './protocol.js';
 import {
   COMPACTION_SUMMARY_PREFIX, COMPACTION_SUMMARY_SUFFIX, SUMMARIZATION_PROMPT,
   SUMMARIZATION_SYSTEM_PROMPT, UPDATE_SUMMARIZATION_PROMPT,
@@ -9,9 +9,47 @@ type Context = NonNullable<RunInput['context']>;
 type Summarize = (through: number, instructions: string, prompt: string, maxTokens: number) => Promise<string>;
 
 const charsPerToken = 3.5;
+const imageChars = 4800;
 
 function tokens(text: string) {
   return Math.ceil(text.length / charsPerToken);
+}
+
+type ProjectedRequest = {
+  instructions?: string;
+  system?: string;
+  messages?: { role?: string }[];
+  input?: { role?: string }[];
+  tools?: { name?: string; function?: { name: string } }[];
+};
+
+// Measure the final provider projection, including restored turns and tool results.
+// Image transport bytes are not prompt text. Use the same allowance as the budget.
+export function contextEstimate(body: ProjectedRequest, bindings: RunInput['workspaceTools']): ContextEstimate {
+  const workspace = new Set(bindings?.map(tool => tool.name));
+  const estimate: ContextEstimate = {
+    messageTokens: 0, systemPromptTokens: tokens(body.instructions ?? body.system ?? ''),
+    systemToolTokens: 0, workspaceTools: [],
+  };
+  for (const message of body.messages ?? body.input ?? []) {
+    let images = 0;
+    const text = JSON.stringify(message, (_, value) => {
+      if (value?.type === 'input_image' || value?.type === 'image_url' || value?.type === 'image') {
+        images++;
+        return undefined;
+      }
+      return value;
+    });
+    if (message.role === 'system' || message.role === 'developer') estimate.systemPromptTokens += tokens(text);
+    else estimate.messageTokens += Math.ceil((text.length + images * imageChars) / charsPerToken);
+  }
+  for (const tool of body.tools ?? []) {
+    const name = tool.function?.name ?? tool.name;
+    const count = tokens(JSON.stringify(tool));
+    if (name && workspace.has(name)) estimate.workspaceTools.push({ name, tokens: count });
+    else estimate.systemToolTokens += count;
+  }
+  return estimate;
 }
 
 function itemTokens(item: AgentInputItem, reasoning: Map<string, string>) {
@@ -19,7 +57,7 @@ function itemTokens(item: AgentInputItem, reasoning: Map<string, string>) {
     if (typeof item.content === 'string') return tokens(item.content);
     let chars = 0;
     for (const part of item.content) {
-      if (part.type === 'input_image') chars += 4800;
+      if (part.type === 'input_image') chars += imageChars;
       else if ('text' in part) chars += part.text.length;
     }
     return Math.ceil(chars / charsPerToken);

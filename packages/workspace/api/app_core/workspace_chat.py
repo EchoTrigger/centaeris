@@ -2,12 +2,13 @@
 from itertools import groupby
 from operator import attrgetter
 
-from django.db import transaction
+from django.db import connection, transaction
 from django.db.models import Case, F, Max, When
 from django.utils import timezone
 
 from .material_receipts import CITABLE_TOOLS
 from .models import AgentRun, SessionEvent
+from .presentation_changes import session_change_key
 from .session_event import TERMINAL_STATES, project_committed_agent_run
 from .workspace_run_lease import WorkspaceRunLease, guard_workspace_run
 
@@ -178,10 +179,13 @@ def append_text(lease: WorkspaceRunLease, text: str):
         append_locked(run, ("assistant_text_delta", {"text": text}))
 
 
-def deliver_response(run, attempt_id, response, route_digest, *, history_after, remote):
+def deliver_response(run, attempt_id, response, route_digest, *, history_after, remote, context_tokens, breakdown):
     # The ModelRunLog row is locked. If COMMIT succeeded but the caller lost
     # its acknowledgement, retry the same delivery without appending twice.
-    payload = {"attemptId": attempt_id, "response": response, "routeDigest": route_digest}
+    payload = {
+        "attemptId": attempt_id, "response": response, "routeDigest": route_digest,
+        "maxContextTokens": context_tokens, "contextTokenBreakdown": breakdown,
+    }
     if remote and not run.events.filter(payload__type="model_response").exclude(
         payload__payload__attemptId=attempt_id,
     ).exists():
@@ -189,7 +193,9 @@ def deliver_response(run, attempt_id, response, route_digest, *, history_after, 
         payload["workspaceTools"] = remote
     if history_after:
         payload["historyAfter"] = history_after
-    deliver_attempt(run, "model_response", payload)
+    if deliver_attempt(run, "model_response", payload):
+        with connection.cursor() as cursor:
+            cursor.execute("SELECT public.workspace_presentation_bump_v1(%s)", [session_change_key(run.session_id, "context")])
 
 
 def deliver_attempt(run, kind, payload):
@@ -198,8 +204,10 @@ def deliver_attempt(run, kind, payload):
     ).values_list("payload", flat=True).first()
     if prior is None:
         append_locked(run, (kind, payload))
-    elif prior["payload"] != payload:
+        return True
+    if prior["payload"] != payload:
         raise ValueError("chat_response_conflict")
+    return False
 
 
 def append_tool_result_locked(run, identity, result, *, summary, state="successWithOutput"):

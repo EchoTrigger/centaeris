@@ -5,14 +5,13 @@ import { ContextUsage, SessionInfo } from "../../src/components/SessionInfo";
 import { apiJson } from "../../src/api";
 
 vi.mock("../../src/i18n", () => ({ useTranslation: () => ({
-  t: (key: string, data?: { percent?: string | number; time?: string }) =>
-    data?.time ? "Updated " + data.time : data ? String(data.percent) + "% used" : key,
+  t: (key: string, data?: { percent: number }) => data ? String(data.percent) + "% used" : key,
 }) }));
 vi.mock("../../src/api", () => ({ apiJson: vi.fn() }));
 const request = vi.mocked(apiJson);
 const response = (sessionId = "session", usedTokens = 1) => ({
   schema: "session.context_usage.v1", sessionId,
-  contextUsage: { usedTokens, maxContextTokens: 100, usedPercentage: usedTokens },
+  contextUsage: { usedTokens, maxContextTokens: 100, breakdown: null },
 });
 beforeEach(() => {
   vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");
@@ -56,17 +55,49 @@ test.each([undefined, "2026-11-07", "not a time"])("outputs reject missing or in
   expect(screen.queryByText("bad.txt")).toBeNull();
 });
 
-test("context feedback uses the model request timestamp, tracks compaction, and clears on idle", async () => {
-  const date = new Date(2026, 10, 7, 19, 32);
-  const data = { ...response().contextUsage, updatedAt: date.getTime() };
-  request.mockResolvedValueOnce({ ...response(), contextUsage: { ...data, isCompacting: false } })
-    .mockResolvedValueOnce({ ...response(), contextUsage: { ...data, isCompacting: true } });
-  const view = render(<ContextUsage sessionId="session" contextRevision="1" activeRunId="run" />);
-  await screen.findByText("Updated 19:32 sessionInfo.refresh");
-  view.rerender(<ContextUsage sessionId="session" contextRevision="2" activeRunId="run" />);
-  await screen.findByText("Updated 19:32 sessionInfo.compacting");
+test("the meter uses native input while estimates retain their own values and disappear on revocation", async () => {
+  const breakdown = {
+    messageTokens: 21, systemToolTokens: 14, systemPromptTokens: 0, mcpToolTokens: 9,
+    mcpTools: [{ name: "lookup", providerId: "docs", tokens: 9 }],
+  };
+  request.mockResolvedValueOnce({ ...response(), contextUsage: { ...response("session", 12).contextUsage, breakdown } })
+    .mockRejectedValueOnce(new Error("session_not_found"));
+  const view = render(<ContextUsage sessionId="session" contextRevision="1" />);
+  const meter = await screen.findByRole("meter", { name: "sessionInfo.context" });
+  expect(meter.getAttribute("aria-valuenow")).toBe("12");
+  expect(meter.getAttribute("aria-valuemax")).toBe("100");
+  expect(screen.getByText("12% used")).toBeTruthy();
+  expect(screen.getByText("≈21")).toBeTruthy();
+  expect(screen.getByText("≈14.0%")).toBeTruthy();
+  expect(screen.getByText("context.Messages")).toBeTruthy();
+  expect(screen.queryByText("context.System prompt")).toBeNull();
+  expect(screen.queryByText(/Free space|buffer|refresh|updated|compacting/i)).toBeNull();
+  fireEvent.click(screen.getByText("context.MCP tools", { selector: "summary" }));
+  expect(screen.getByText("lookup")).toBeTruthy();
+  expect(screen.getAllByText("≈9")).toHaveLength(2);
   view.rerender(<ContextUsage sessionId="session" contextRevision="2" />);
-  expect(screen.queryByText(/Updated/)).toBeNull();
+  await screen.findByRole("alert");
+  expect(screen.queryByRole("meter")).toBeNull();
+  expect(screen.queryByText("lookup")).toBeNull();
+  expect(screen.queryByText("12 / 100")).toBeNull();
+});
+
+test("no delivery, missing input and a historical window stay distinct from zero", async () => {
+  request.mockResolvedValueOnce({ ...response(), contextUsage: null })
+    .mockResolvedValueOnce({ ...response(), contextUsage: { ...response().contextUsage, usedTokens: null } })
+    .mockResolvedValueOnce({ ...response(), contextUsage: { ...response().contextUsage, maxContextTokens: null } })
+    .mockResolvedValueOnce(response("session", 0));
+  const view = render(<ContextUsage sessionId="session" contextRevision="1" />);
+  await screen.findByText("contextUsagePicker.waitingForTheFirstRequest");
+  view.rerender(<ContextUsage sessionId="session" contextRevision="2" />);
+  await screen.findByText("— / 100");
+  expect(screen.queryByRole("meter")).toBeNull();
+  view.rerender(<ContextUsage sessionId="session" contextRevision="3" />);
+  await screen.findByText("1 / —");
+  expect(screen.queryByRole("meter")).toBeNull();
+  view.rerender(<ContextUsage sessionId="session" contextRevision="4" />);
+  await screen.findByText("0 / 100");
+  expect(screen.getByRole("meter").getAttribute("aria-valuenow")).toBe("0");
 });
 
 test("output refresh rejects mismatched sessions and invalid file URLs", async () => {
@@ -89,7 +120,6 @@ test.each([
 ] as const)("context usage displays %i of 10K as %s without changing the token count", async (tokens, expected) => {
   const sample = response("session", tokens);
   sample.contextUsage.maxContextTokens = 10000;
-  sample.contextUsage.usedPercentage = tokens / 100;
   request.mockResolvedValueOnce(sample);
   render(<ContextUsage sessionId="session" contextRevision="1" />);
   await screen.findByText(expected + " used");

@@ -136,6 +136,14 @@ for (const api of [chat, responses, messages]) {
     assert.doesNotMatch(JSON.stringify(requests[1]), /compute|call_1|call_2|rrrr/);
     assert.ok(requests[2].tools.length > 0);
     const last = requests[2];
+    const [first, summary, continuation] = events('settle').map(m => m.contextEstimate);
+    assert.equal(summary, undefined);
+    assert.ok(first.messageTokens > 10_000 && first.messageTokens < 11_000);
+    assert.ok(continuation.messageTokens > 20_000 && continuation.messageTokens < 21_000);
+    assert.ok(continuation.systemPromptTokens > 0);
+    assert.equal(continuation.systemToolTokens, last.tools.reduce(
+      (tokens, tool) => tokens + Math.ceil(JSON.stringify(tool).length / 3.5), 0));
+    assert.deepEqual(continuation.workspaceTools, []);
     if (api === messages) {
       assert.equal(last.messages.at(-2).content[0].signature, 'sig');
       assert.deepEqual(last.messages.at(-1).content.map(m => m.tool_use_id), ['call_1', 'call_2']);
@@ -152,6 +160,20 @@ for (const api of [chat, responses, messages]) {
     assert.deepEqual(resumed.requests, [last]);
     replay.push({ response: events('settle')[2].response });
     await run({ ...options, replay, context: { turnEnds: [2], window: 1 } }, [], { result: 'r'.repeat(35_000) });
+  });
+
+  test(api + ' sends only estimates and bound tool names, excluding image transport bytes', async () => {
+    const tool = { name: 'lookup', description: 'private schema', inputSchema: { type: 'object' } };
+    const { requests, events } = await run({
+      api, tools: true, workspaceTools: [tool], context: { turnEnds: [], window: 40_000 },
+      messages: [{ ...user('private text'), images: ['data:image/png;base64,' + 'YWFh'.repeat(5000)] }],
+    }, [answer(api)]);
+    const estimate = events('settle')[0].contextEstimate;
+    const sent = requests[0].tools.find(t => (t.function ?? t).name === 'lookup');
+    assert.deepEqual(estimate.workspaceTools, [{ name: 'lookup', tokens: Math.ceil(JSON.stringify(sent).length / 3.5) }]);
+    assert.ok(estimate.systemToolTokens > 0 && estimate.systemPromptTokens > 0);
+    assert.ok(estimate.messageTokens > 1_300 && estimate.messageTokens < 1_500);
+    assert.doesNotMatch(JSON.stringify(estimate), /private|YWFh/);
   });
 
   test(api + ' clamps only the summary output and settles explicit truncation without continuing', async () => {

@@ -600,6 +600,7 @@ export function AppPageContent({ initialSession = null, dockContainer = null, do
       resumedViewRef.current = null;
       navigationSnapshotRef.current.sessions = [];
       setSessions([]); setProjects([]); setReadableThrough("0");
+      setInfoSessionId(null);
       clearConversationProjection(); clearRunControl(); setWorkTime(null);
       setSending(false);
     }

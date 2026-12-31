@@ -2,6 +2,7 @@
 from dataclasses import dataclass, field
 from typing import Literal
 
+from .model_usage import ModelAttempt
 from .models import ModelRunLog, SessionEvent
 
 
@@ -9,6 +10,23 @@ from .models import ModelRunLog, SessionEvent
 class ChatRequest:
     fingerprint: str
     summary_through: int | None = None
+
+
+@dataclass
+class PendingRequest:
+    attempt: ModelAttempt
+    request: ChatRequest
+    api: str
+    sent_text: bool = False
+
+    def outcome(self, status, error, usage):
+        if status in ("not_sent", "unmetered_rejection") and (self.sent_text or usage is not None):
+            return "error", "provider_response_invalid"
+        if status == "unmetered_rejection" and error == "rate_limited":
+            # Older stored 429s did not distinguish Retry-After. Keep explicit
+            # evidence for a new worker while leaving old receipts untouched.
+            return status, "rate_limited_without_retry_after"
+        return status, error
 
 
 @dataclass
@@ -40,7 +58,7 @@ class RetryGate:
                     self.rejected = ""
         elif self.repeat or self.rejected:
             self.blocked = True
-        elif status == "not_sent" or (status == "unmetered_rejection" and error == "rate_limited"):
+        elif status == "not_sent" or (status == "unmetered_rejection" and error == "rate_limited_without_retry_after"):
             self.repeat = request
         elif (status == "unmetered_rejection" and error == "context_length_exceeded"
               and not request.summary_through and not self.context_retry):

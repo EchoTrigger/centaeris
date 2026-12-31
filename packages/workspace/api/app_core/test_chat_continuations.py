@@ -5,10 +5,10 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
-from django.test import TransactionTestCase, override_settings
+from django.test import SimpleTestCase, TransactionTestCase, override_settings
 from django.utils import timezone
 
-from .chat_dispatch import ChatDispatch
+from .chat_dispatch import ChatDispatch, _batch
 from .chat_mcp import McpToolError
 from .models import AgentRun, ModelRunLog, WorkspacePluginEnablement
 from .presentation_activity import pending_agent_run_supplements, presentation_question
@@ -290,3 +290,19 @@ class ChatContinuationTests(WebRunFixture, TransactionTestCase):
             with self.assertRaises(ValueError):
                 self.settle({"name": "notes_write", "callId": "write", "arguments": {"text": "note"}})
             send.assert_not_called()
+
+
+class ToolContractTests(SimpleTestCase):
+    def test_builtin_arguments(self):
+        fixture = Path(__file__).resolve().parents[2] / "agent-worker/tests/tool-contracts.json"
+        cases = json.loads(fixture.read_text(encoding="utf-8"))
+        cases.append(("search_materials", {"query": "文" * 683}, False))
+        for name, args, accepted in cases:
+            with self.subTest(name=name, arguments=args):
+                response = {"output": [{"type": "function_call", "callId": "call",
+                                        "name": name, "arguments": json.dumps(args)}]}
+                if accepted:
+                    self.assertEqual(_batch(response), {"call": (name, args)})
+                else:
+                    with self.assertRaisesRegex(ValueError, "chat_tool_invalid"):
+                        _batch(response)

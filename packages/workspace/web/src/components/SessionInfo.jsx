@@ -8,6 +8,7 @@ import { useRevisionRefresh } from "../chat/useRevisionRefresh";
 import { isPublishedArtifact } from "../chat/useTranscriptTurnMetadata";
 
 function formatTokens(value) {
+  if (value == null) return "—";
   if (value < 1000) return String(value);
   return Number((value / 1000).toFixed(value >= 100000 ? 0 : 1)) + "K";
 }
@@ -27,7 +28,7 @@ function LoadError({ retry }) {
   return <div role="alert">{t("sessionInfo.failed")} <button type="button" onClick={retry}>{t("agentChat.retry")}</button></div>;
 }
 
-export function ContextUsage({ sessionId, contextRevision, activeRunId = null }) {
+export function ContextUsage({ sessionId, contextRevision }) {
   const { t } = useTranslation();
   const [snapshot, setSnapshot] = useState(null);
   const [failed, setFailed] = useState(false);
@@ -41,53 +42,50 @@ export function ContextUsage({ sessionId, contextRevision, activeRunId = null })
       setSnapshot(result);
       setFailed(false);
     } catch {
-      if (!signal.aborted) setFailed(true);
+      if (!signal.aborted) {
+        setSnapshot(null);
+        setFailed(true);
+      }
     }
   });
   const current = snapshot?.sessionId === sessionId ? snapshot : null;
   const usage = current?.contextUsage;
   const breakdown = usage?.breakdown;
-  const updated = activeRunId && Number.isSafeInteger(usage?.updatedAt) ? new Date(usage.updatedAt) : null;
-  // The API includes reserved headroom in usedTokens. Show that reservation separately.
-  const used = usage ? usage.usedTokens - (breakdown?.autoCompactBufferTokens ?? 0) : 0;
-  const percentage = tokens => usage.maxContextTokens ? 100 * tokens / usage.maxContextTokens : 0;
-  const usedPercent = usage ? percentage(used) : 0;
+  const limit = usage?.maxContextTokens;
+  const used = usage?.usedTokens;
+  const percent = limit && used != null ? 100 * used / limit : null;
   const segments = breakdown ? [
     [t("context.Messages"), breakdown.messageTokens, "messages"],
     [t("context.System tools"), breakdown.systemToolTokens, "system-tools"],
     [t("context.MCP tools"), breakdown.mcpToolTokens, "mcp-tools"],
     [t("context.System prompt"), breakdown.systemPromptTokens, "system-prompt"],
-    [t("context.Skills"), breakdown.skillsTokens, "skills"],
-    [t("sessionInfo.buffer"), breakdown.autoCompactBufferTokens, "buffer"],
-    [t("context.Free space"), breakdown.freeSpaceTokens, "free"],
-  ] : [];
+  ].filter(([, tokens]) => tokens > 0) : [];
   return <section className="workspaceContextUsagePanel">
     <h3>{t("sessionInfo.context")}</h3>
     {failed && <LoadError retry={retry} />}
     {!usage && !failed && <span>{current ? t("contextUsagePicker.waitingForTheFirstRequest") : t("agentChat.loading")}</span>}
     {usage && <>
-      <header><strong>{t("sessionInfo.used", { percent: usedPercent < 1 ? 0 : Math.round(usedPercent) })}</strong>
-        <span>{formatTokens(used)} / {formatTokens(usage.maxContextTokens)}</span>
+      <header>
+        <strong>{percent != null && t("sessionInfo.used", { percent: percent < 1 ? 0 : Math.round(percent) })}</strong>
+        <span>{formatTokens(used)} / {formatTokens(limit)}</span>
       </header>
-      <div className="workspaceContextUsageBar" aria-hidden="true">
-        {segments.map(([, tokens, kind]) => tokens > 0 && <i key={kind} className={`is-${kind}`} style={{ flexGrow: tokens }} />)}
-      </div>
-      <div className="workspaceContextUsageRows">
+      {percent != null && <div className="workspaceContextUsageBar" role="meter" aria-label={t("sessionInfo.context")}
+        aria-valuemin={0} aria-valuemax={limit} aria-valuenow={Math.min(used, limit)}>
+        <i style={{ width: `${Math.min(100, percent)}%` }} />
+      </div>}
+      {segments.length > 0 && <div className="workspaceContextUsageRows">
         {segments.map(([label, tokens, kind]) => <div key={kind}>
           <i className={`is-${kind}`} /><span>{label}</span>
-          <span>{formatTokens(tokens)}</span><strong>{percentage(tokens).toFixed(1)}%</strong>
+          <span>≈{formatTokens(tokens)}</span>
+          {limit && <strong>≈{(100 * tokens / limit).toFixed(1)}%</strong>}
         </div>)}
-      </div>
+      </div>}
       {breakdown?.mcpTools.length > 0 && <details className="workspaceContextMcpTools">
         <summary><ChevronRight aria-hidden="true" />{t("context.MCP tools")}<span>{breakdown.mcpTools.length}</span></summary>
         {breakdown.mcpTools.map(tool => <p key={JSON.stringify([tool.providerId, tool.name])}>
-          <span><span>{tool.providerId} · </span>{tool.name}</span><strong>{formatTokens(tool.tokens)}</strong>
+          <span><span>{tool.providerId} · </span>{tool.name}</span><strong>≈{formatTokens(tool.tokens)}</strong>
         </p>)}
       </details>}
-      {!failed && updated && <p className="workspaceContextUpdate" title={updated.toLocaleString()}>
-        {t("sessionInfo.updated", { time: localTime.format(updated) })} {usage.isCompacting
-          ? t("sessionInfo.compacting") : t("sessionInfo.refresh")}
-      </p>}
     </>}
   </section>;
 }
@@ -176,7 +174,7 @@ function SessionOutputs({ sessionId, activeRunId, onShowArtifact }) {
 export function SessionInfo({ id, sessionId, floating, contextRevision, activeRunId, onShowArtifact }) {
   const { t } = useTranslation();
   return <aside id={id} aria-label={t("sessionInfo.title")} className={`workspaceSessionInfo ${floating ? "isFloating" : "isDocked"}`}>
-    <ContextUsage sessionId={sessionId} contextRevision={contextRevision} activeRunId={activeRunId} />
+    <ContextUsage sessionId={sessionId} contextRevision={contextRevision} />
     <SessionOutputs sessionId={sessionId} activeRunId={activeRunId} onShowArtifact={onShowArtifact} />
   </aside>;
 }

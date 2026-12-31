@@ -15,11 +15,11 @@ def validate_tool(name, args, remote):
     if name in CHILD_TOOLS:
         validate_child(name, args)
     elif name == "count_words":
-        if set(args) != {"text"} or not isinstance(args["text"], str):
+        if set(args) != {"text"} or not isinstance(args["text"], str) or "\0" in args["text"]:
             raise ValueError("chat_tool_invalid")
     elif name == "publish_artifact":
         ref = args.get("input_ref")
-        if set(args) != {"input_ref"} or not isinstance(ref, str) or not 0 < len(ref) <= 1024:
+        if set(args) != {"input_ref"} or not isinstance(ref, str) or not 0 < len(ref) <= 1024 or "\0" in ref:
             raise ValueError("chat_tool_invalid")
     elif name == "request_user_input":
         def valid(value, limit):

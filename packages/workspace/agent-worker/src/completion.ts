@@ -123,9 +123,13 @@ export class CompletionObserver {
   observeUsage(raw: unknown) {
     if (raw == null) return;
     if (this.api === 'anthropic-messages') {
-      // Messages reports cumulative output and separate cache counts.
-      // Only a provider-reported total may release the Workspace quota hold.
-      this.native = { ...this.native, ...nativeCounts.parse(raw) };
+      // Messages deltas report cumulative counts. A null or omitted component
+      // leaves the earlier snapshot intact, while an explicit zero replaces it.
+      const delta = nativeCounts.parse(raw);
+      for (const key of ['input_tokens', 'output_tokens', 'cache_read_input_tokens',
+        'cache_creation_input_tokens', 'total_tokens'] as const) {
+        if (delta[key] != null) this.native[key] = delta[key];
+      }
       const { input_tokens: input, output_tokens: output, cache_read_input_tokens: hit,
         cache_creation_input_tokens: write, total_tokens: total } = this.native;
       const prompt = input == null ? null : input + (write ?? 0) + (hit ?? 0);
