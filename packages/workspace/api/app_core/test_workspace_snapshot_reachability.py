@@ -98,13 +98,16 @@ class WorkspaceSnapshotReachabilityTests(TransactionTestCase):
         head = self.snapshot(generation=2, content=b"current head", current=True)
         selected = self.checkpoint(content=b"selected recovery")
         orphan = self.checkpoint(content=b"unselected historical recovery", checkpoint_id="checkpoint:old")
-        for known in (True, False):
-            Session.objects.filter(pk=self.session.pk).update(workspaceBaselineKnown=known)
-            for dry_run in (True, False):
-                report = self.collect(dry_run=dry_run)
-                self.assertEqual((report.cleaned, report.planned, report.failures), ([], [], []))
-                for key in (old, head, selected, orphan):
-                    self.assertTrue((self.root / key).exists())
+        # A legacy unknown baseline cannot have a committed head. Its media
+        # can still contain bytes from an interrupted upload.
+        unknown, run = self.create_owner()
+        Session.objects.filter(pk=unknown.pk).update(workspaceBaselineKnown=False)
+        unresolved = self.snapshot(session=unknown, run=run, content=b"uncommitted generation")
+        for dry_run in (True, False):
+            report = self.collect(dry_run=dry_run)
+            self.assertEqual((report.cleaned, report.planned, report.failures), ([], [], []))
+            for key in (old, head, selected, orphan, unresolved):
+                self.assertTrue((self.root / key).exists())
         self.assertFalse(WorkspaceSnapshotObject.objects.filter(state="collected").exists())
 
     def test_frozen_run_baseline_survives_even_after_the_lease_is_released(self):
