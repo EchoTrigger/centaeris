@@ -23,7 +23,7 @@ test('session, authorized bytes and resume do not allocate or revive compute', a
   const bytes = Uint8Array.of(0, 255);
   await session.materializeEntry({ path: 'book.xlsx', entry: { type: 'file', content: bytes } });
   bytes.fill(9);
-  assert.deepEqual(await session.readFile({ path: '/workspace/book.xlsx' }), Uint8Array.of(0, 255));
+  assert.deepEqual(await session.readFile({ path: session.state.manifest.root + '/book.xlsx' }), Uint8Array.of(0, 255));
   const resumed = await client.resume(session.state);
   assert.deepEqual(await resumed.listDir({ path: '.' }), []);
   await resumed.close();
@@ -40,7 +40,7 @@ test('unsupported host file references, workspace escapes and user switches fail
   const { client, counts } = setup();
   const session = await client.create();
   await assert.rejects(session.materializeEntry({ path: 'x', entry: { type: 'local_file', src: 'host' } }));
-  await assert.rejects(session.readFile({ path: '/workspace/../x' }));
+  await assert.rejects(session.readFile({ path: session.state.manifest.root + '/../x' }));
   await assert.rejects(session.exec({ cmd: 'test', runAs: 'other' }));
   assert.deepEqual(counts(), [0, 0]);
 });

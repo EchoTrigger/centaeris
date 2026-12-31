@@ -27,7 +27,7 @@ _COMMAND = {
 
 
 def add_local_tools(run, tools):
-    if not settings.WORKSPACE_LOCAL_IMAGE:
+    if not settings.WORKSPACE_LOCAL_ROOT:
         return
     try:
         plugins = local_plugins(run)
@@ -51,7 +51,7 @@ def _command(args):
 
 
 def local_actions(run, tool, args, key):
-    if not settings.WORKSPACE_LOCAL_IMAGE:
+    if not settings.WORKSPACE_LOCAL_ROOT:
         raise McpToolError("chat_tool_denied")
     if tool == _COMMAND:
         action, inputs = _command(args), []
@@ -67,7 +67,6 @@ def grant_local(run, tool, args, key):
         spec["inputs"].append(input_file(run, args["input_ref"]))
     resources = run.authorization.payload["environmentPolicy"]["resources"]
     grant = {
-        "image": settings.WORKSPACE_LOCAL_IMAGE,
         "limits": {
             "cpuMillis": resources["cpuMilli"], "memoryBytes": resources["memoryBytes"],
             "pidsLimit": resources["pidsLimit"], "workspaceBytes": min(resources["workspaceBytes"], resources["storageBytes"]),

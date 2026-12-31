@@ -107,7 +107,7 @@ class LocalPluginTests(WebRunFixture, TestCase):
         with self.assertRaisesRegex(McpToolError, "chat_tool_denied"):
             command_hooks(run, "exec_command", args)
 
-    @override_settings(WORKSPACE_LOCAL_IMAGE="sha256:" + "c" * 64)
+    @override_settings(WORKSPACE_LOCAL_ROOT="/opt/centaeris/local")
     def test_worker_grant_only_includes_scripts_for_the_requested_action(self):
         run = self.install()
         directory = {}

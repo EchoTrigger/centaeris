@@ -484,15 +484,22 @@ worker looks up the original operation and never repeats the write.
 
 ### On-demand local commands
 
-Leave `WORKSPACE_LOCAL_IMAGE` unset to run without local commands. To enable
-them on an isolated Linux Worker host, pin a trusted local image by its
-`sha256:` image ID. The Worker requires `/usr/bin/docker`, a dedicated
-Docker daemon with runsc registered, and cgroup v2. Access to that daemon
-is privileged. Keep its socket off the public API and out of the guest.
-The image must provide Bash and Python 3 and contain no credentials.
+Leave `WORKSPACE_LOCAL_ROOT` unset to disable local tools. To enable
+them, set it on the Worker host to the absolute path of a trusted,
+read-only [toolchain](../../../scripts/workspace/local-compute/Srt.md).
+Use a dedicated, unprivileged Linux x86-64 account with a systemd user
+manager, delegated cgroup v2 CPU, memory and PID controllers, and
+unprivileged user namespaces. The chat Worker needs no Docker socket.
+Keep the Worker, its dependencies and the toolchain outside `/tmp` and
+outside locations writable by the account or guest.
+
+The Worker uses Anthropic sandbox-runtime with bubblewrap and seccomp.
+Commands share the Linux kernel. Use a separate compute host or VM for
+workloads that require an independent kernel boundary. The document
+processor retains its own isolation settings.
 
 A chat, a material search or a download can complete without a guest.
-`exec_command` starts one on first use. It has a read-only root, no network,
+`exec_command` starts one on first use. It has no external network,
 a private memory-backed workspace and the admitted CPU, memory and process
 limits. The workspace is capped by the smaller storage and workspace limit.
 The chat worker runs commands serially within a Run. It releases the guest

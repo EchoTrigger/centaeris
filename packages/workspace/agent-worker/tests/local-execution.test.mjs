@@ -2,19 +2,20 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { LocalExecution, localGrant } from '../dist/local-execution.js';
 
-const image = process.env.CENTAERIS_RUNSC_TEST_IMAGE;
 const limits = { cpuMillis: 1000, memoryBytes: 536870912, pidsLimit: 256, workspaceBytes: 33554432 };
 const action = { kind: 'command', cmd: 'echo data > output.txt', outputFile: 'output.txt' };
 const program = code => ({ program: 'python3', args: ['-I', '-c', code], timeoutMs: 5000 });
 const allow = async () => true;
 const invoke = (execution, options, authorize = allow) =>
-  execution.perform(localGrant.parse({ image, limits, inputs: [], hooks: [], action, ...options }), authorize);
+  execution.perform(localGrant.parse({ limits, inputs: [], hooks: [], action, ...options }), authorize);
 
-test('no image or grant means no local work', async t => {
+test('local grants cannot choose a host toolchain or bypass authorization', async t => {
   const execution = new LocalExecution(new AbortController().signal);
   t.after(() => execution.close());
-  assert.throws(() => localGrant.parse({ action, limits, inputs: [], hooks: [] }));
-  const result = await invoke(execution, { image: 'sha256:' + '0'.repeat(64) }, async () => false);
+  for (const override of [{ image: 'sha256:' + '0'.repeat(64) }, { root: '/opt/tools' }]) {
+    assert.throws(() => localGrant.parse({ action, limits, inputs: [], hooks: [], ...override }));
+  }
+  const result = await invoke(execution, {}, async () => false);
   assert.equal(result.status, 'denied');
 });
 
@@ -30,18 +31,20 @@ for line in sys.stdin:
         result={"tools":[{"name":"identity","description":"Identity","inputSchema":{"type":"object","properties":{}}}]}
     elif method=="tools/call":
         assert msg["params"]["_meta"]["centaeris.dev/operationId"]=="a"*64
+        assert os.getcwd()=="/tmp/workspace"
+        open("called", "w").close()
         result={"content":[{"type":"text","text":str(os.getuid())}]}
     else:
         raise RuntimeError(method)
     print(json.dumps({"jsonrpc":"2.0","id":msg["id"],"result":result}),flush=True)
 `;
 
-if (image) {
+if (process.env.WORKSPACE_LOCAL_ROOT) {
   test('commands, hooks and SDK stdio stay inside the guest and return checked outputs', async t => {
     const execution = new LocalExecution(AbortSignal.timeout(30_000));
     t.after(() => execution.close());
     const hooks = ['PreToolUse', 'PostToolUse'].map(event => ({
-      ...program('import json,sys,os; obj=json.load(sys.stdin); assert os.getuid()==1000; assert obj["event"]=="' + event + '"'),
+      ...program('import json,sys,os; obj=json.load(sys.stdin); assert os.getuid()==' + process.getuid() + '; assert obj["event"]=="' + event + '"'),
       event, stdin: JSON.stringify({ event, payload: {} }),
     }));
     const blocked = { ...hooks[0], ...program('print(\'{"schema":"lifecycle_hook_result_v1","permissionDecision":"deny"}\')') };
@@ -65,7 +68,11 @@ if (image) {
     assert.equal((await invoke(execution, { action: { ...noFile, cmd: 'test ! -e pre-ran && test ! -e post-ran' } })).status, 'success');
     const stdio = { kind: 'stdio', ...program(mcp), name: 'identity', description: 'Identity',
       inputSchema: { type: 'object', properties: {} }, operationId: 'a'.repeat(64), arguments: {} };
-    assert.deepEqual(await invoke(execution, { action: stdio, hooks }), { status: 'success', text: '1000' });
     assert.equal((await invoke(execution, { action: { ...stdio, description: 'Changed' } })).status, 'denied');
+    calls = 0;
+    assert.equal((await invoke(execution, { action: stdio }, async () => ++calls < 3)).status, 'denied');
+    assert.equal((await invoke(execution, { action: { ...noFile, cmd: 'test ! -e called' } })).status, 'success');
+    assert.deepEqual(await invoke(execution, { action: stdio, hooks }), { status: 'success', text: String(process.getuid()) });
+    assert.equal((await invoke(execution, { action: { ...noFile, cmd: 'test -f called' } })).status, 'success');
   });
 }

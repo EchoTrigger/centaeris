@@ -1,7 +1,7 @@
 import { execFileSync } from 'node:child_process';
 import { deepStrictEqual, ok } from 'node:assert/strict';
 
-export const calculateCommand = String.raw`python3 -I -S - <<'PY'
+export const calculateCommand = temperature => String.raw`python3 -I -S - <<'PY'
 import csv, json, zipfile
 from pathlib import Path
 from xml.etree import ElementTree
@@ -20,9 +20,9 @@ with zipfile.ZipFile(source) as book:
         )
 
 first, second = amounts.values()
-with open("report.csv", "w", encoding="utf-8", newline="") as report:
+with open("report-${temperature}.csv", "x", encoding="utf-8", newline="") as report:
     csv.writer(report, lineterminator="\n").writerows([["类别", "金额"], *amounts.items()])
-Path("result.bin").write_bytes(source.read_bytes())
+Path("result-${temperature}.bin").write_bytes(source.read_bytes())
 print(json.dumps(dict(amounts=amounts, total=first+second, difference=second-first)))
 PY`;
 

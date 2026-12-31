@@ -1,13 +1,10 @@
-import { MCPServerStdio } from '@openai/agents';
 import { isDeepStrictEqual } from 'node:util';
 import { z } from 'zod';
 import { localClient } from './local-client.js';
-import { RunscBackend, resources } from './runsc.js';
+import { SrtBackend } from './srt.js';
+import { resources } from './local-backend.js';
+import { program, stdio } from './srt-protocol.js';
 
-const program = z.strictObject({
-  program: z.enum(['python3', 'bash']), args: z.array(z.string().max(65536)),
-  timeoutMs: z.int().positive().max(300_000),
-});
 const hook = program.extend({
   event: z.enum(['PreToolUse', 'PostToolUse']), stdin: z.string(),
 });
@@ -16,13 +13,8 @@ const hookResult = z.strictObject({
   permissionDecision: z.literal('deny').optional(), blockReason: z.string().optional(),
   diagnostic: z.string().optional(), additionalContext: z.array(z.strictObject({ text: z.string() })).optional(),
 });
-const stdio = program.extend({
-  kind: z.literal('stdio'), name: z.string(), description: z.string(),
-  inputSchema: z.record(z.string(), z.unknown()), arguments: z.record(z.string(), z.unknown()),
-  operationId: z.string().regex(/^[0-9a-f]{64}$/),
-});
 export const localGrant = z.strictObject({
-  image: z.string().regex(/^sha256:[0-9a-f]{64}$/), limits: resources,
+  limits: resources,
   inputs: z.array(z.strictObject({ name: z.string(), data: z.base64() })),
   hooks: z.array(hook),
   action: z.discriminatedUnion('kind', [
@@ -35,33 +27,7 @@ type Authorize = () => Promise<boolean>;
 export type Outcome = { status: 'success' | 'failed' | 'denied' | 'unknown'; text: string; output?: string };
 const denial = { status: 'denied', text: '' } as const;
 
-async function invoke(guest: RunscBackend, action: z.infer<typeof stdio>, authorize: Authorize, signal: AbortSignal): Promise<Outcome> {
-  const server = new MCPServerStdio({
-    ...guest.transport(action.program, action.args), timeout: action.timeoutMs, errorFunction: null,
-  });
-  const stop = () => { void guest.close().catch(() => undefined); };
-  const deadline = AbortSignal.any([signal, AbortSignal.timeout(action.timeoutMs)]);
-  deadline.addEventListener('abort', stop, { once: true });
-  try {
-    deadline.throwIfAborted();
-    await server.connect();
-    const matches = (await server.listTools()).filter(tool => tool.name === action.name);
-    if (matches.length !== 1 || !isDeepStrictEqual(matches[0].inputSchema, action.inputSchema)
-        || matches[0].description?.trim() !== action.description.trim() || !await authorize()) return denial;
-    deadline.throwIfAborted();
-    const result = await server.callToolResult(action.name, action.arguments, {
-      'centaeris.dev/operationId': action.operationId,
-    });
-    const text = result.structuredContent !== undefined ? JSON.stringify(result.structuredContent)
-      : result.content.filter(c => c.type === 'text').map(c => c.text).join('\n');
-    return { status: result.isError ? 'failed' : 'success', text };
-  } finally {
-    deadline.removeEventListener('abort', stop);
-    await server.close();
-  }
-}
-
-async function checkHooks(guest: RunscBackend, hooks: Grant['hooks'], signal: AbortSignal, authorize: Authorize, result?: Outcome) {
+async function checkHooks(guest: SrtBackend, hooks: Grant['hooks'], signal: AbortSignal, authorize: Authorize, result?: Outcome) {
   for (const item of hooks) {
     if (item.event !== (result ? 'PostToolUse' : 'PreToolUse')) continue;
     const input = JSON.parse(item.stdin);
@@ -79,22 +45,20 @@ async function checkHooks(guest: RunscBackend, hooks: Grant['hooks'], signal: Ab
 
 // The Worker channel serializes grants. Only the live Run holds a process handle.
 export class LocalExecution {
-  private binding?: { image: string; limits: Grant['limits'] };
   private session?: Awaited<ReturnType<ReturnType<typeof localClient>['create']>>;
-  private guest?: RunscBackend;
+  private guest?: SrtBackend;
 
   constructor(private signal: AbortSignal) {}
 
   async perform(grant: Grant, authorize: Authorize): Promise<Outcome> {
-    const { image, limits, action, inputs, hooks } = grant;
+    const { limits, action, inputs, hooks } = grant;
     let dispatched = false;
     try {
       this.signal.throwIfAborted();
-      if (this.binding && !isDeepStrictEqual(this.binding, { image, limits })) return denial;
+      if (this.guest && !isDeepStrictEqual(this.guest.limits, limits)) return denial;
       if (!await authorize()) return denial;
       if (!this.guest) {
-        this.binding = { image, limits };
-        const guest = this.guest = new RunscBackend(image, limits);
+        const guest = this.guest = new SrtBackend(limits);
         this.session = await localClient(() => guest, this.signal).create();
         await this.session.prepareExecution();
       }
@@ -109,7 +73,7 @@ export class LocalExecution {
       dispatched = true;
       let outcome: Outcome;
       if (action.kind === 'stdio') {
-        outcome = await invoke(guest, action, authorize, this.signal);
+        outcome = await guest.invoke(action, authorize, this.signal);
       } else {
         const command = await session.exec!({ cmd: action.cmd });
         outcome = { status: command.exitCode === 0 ? 'success' : 'failed',

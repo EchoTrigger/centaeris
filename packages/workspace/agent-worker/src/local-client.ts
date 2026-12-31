@@ -1,11 +1,11 @@
 import { Manifest, type ExecCommandArgs, type SandboxClient, type SandboxSession } from '@openai/agents/sandbox';
-import type { LocalBackend } from './local-backend.js';
+import { workspace, type LocalBackend } from './local-backend.js';
 
 export type Stage = 'allocation' | 'inputs' | 'firstByte' | 'command' | 'release';
 type Observe = (stage: Stage, elapsedMs: number) => void;
 
 function filename(path: string) {
-  const name = path.replace(/^\/workspace\//, '');
+  const name = path.startsWith(workspace + '/') ? path.slice(workspace.length + 1) : path;
   if (!name || name === '.' || name === '..' || /[/\\\0]/.test(name)) throw Error('Invalid workspace file');
   return name;
 }
@@ -15,7 +15,7 @@ export function localClient(
   backend: () => LocalBackend, signal: AbortSignal, observe?: Observe,
 ) {
   async function open(): Promise<SandboxSession & { prepareExecution(): Promise<LocalBackend> }> {
-    const manifest = new Manifest({ root: '/workspace' });
+    const manifest = new Manifest({ root: workspace });
     const pending = new Map<string, Uint8Array>();
     let active: LocalBackend | undefined;
     let ready: Promise<LocalBackend> | undefined;

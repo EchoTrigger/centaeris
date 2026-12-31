@@ -12,10 +12,10 @@ from .test_workspace_run_lease import WebRunFixture
 from .workspace_run_lease import WorkspaceLeaseLost, cancel_workspace_run, claim_workspace_run
 
 
-_IMAGE = "sha256:" + "a" * 64
+_ROOT = "/opt/centaeris/local"
 
 
-@override_settings(WORKSPACE_EXECUTOR="worker", WORKSPACE_LOCAL_IMAGE=_IMAGE)
+@override_settings(WORKSPACE_EXECUTOR="worker", WORKSPACE_LOCAL_ROOT=_ROOT)
 class LocalDispatchTests(WebRunFixture, TransactionTestCase):
     serialized_rollback = True
 
@@ -62,11 +62,12 @@ class LocalDispatchTests(WebRunFixture, TransactionTestCase):
         return self.run_record.events.filter(payload__type="tool_result")
 
     def test_command_replay_uses_one_receipt_and_signed_limits(self):
-        self.assertNotIn(_IMAGE, str(self.initial))
+        self.assertNotIn(_ROOT, str(self.initial))
         self.accept("local")
         grant = self.begin()["local"]
         resources = self.run_record.authorization.payload["environmentPolicy"]["resources"]
-        self.assertEqual(grant["image"], _IMAGE)
+        self.assertEqual(set(grant), {"limits", "inputs", "action", "hooks"})
+        self.assertNotIn(_ROOT, str(grant))
         self.assertEqual(grant["limits"]["cpuMillis"], resources["cpuMilli"])
         self.assertEqual(grant["action"], {"kind": "command", "cmd": "echo hi", "outputFile": ""})
         self.assertEqual(grant["inputs"], [])
@@ -111,7 +112,7 @@ class LocalDispatchTests(WebRunFixture, TransactionTestCase):
     def test_explicit_disable_during_execution_denies_without_finishing_run(self):
         self.accept("local")
         self.begin()
-        with override_settings(WORKSPACE_LOCAL_IMAGE=""):
+        with override_settings(WORKSPACE_LOCAL_ROOT=""):
             self.assertFalse(self.authorize())
             self.assertIn("denied", self.finish("denied")["result"])
         self.assertEqual(self.dispatch.reserve("e" * 64), {"apiKey": "synthetic"})
@@ -140,7 +141,7 @@ class LocalDispatchTests(WebRunFixture, TransactionTestCase):
         self.accept("local")
         self.assertIn("failed", self.begin()["result"])
 
-    @override_settings(WORKSPACE_LOCAL_IMAGE="")
+    @override_settings(WORKSPACE_LOCAL_ROOT="")
     def test_disabled_backend_never_offers_a_local_tool(self):
         disabled = ChatDispatch(self.dispatch.lease)
         self.assertEqual(disabled.start(True)["workspaceTools"], [])
