@@ -149,19 +149,25 @@ def sealed_chat_history(session_id):
     return sealed and not required
 
 
-def begin_chat_locked(run, *, history_after=0) -> list[dict]:
+def begin_chat_locked(run, *, history_after=0, turn_ends=None) -> list[dict]:
     if run.tailPolicy != "append":
         raise ValueError("chat_input_unsupported")
     history = SessionEvent.objects.filter(session_id=run.session_id)
     if not sealed_chat_history(run.session_id):
         raise ValueError("chat_history_unsupported")
     messages = []
-    for event in history.filter(
+    events = history.filter(
         sequence__gt=history_after, agent_run__status="completed", payload__type__in=MESSAGE_FIELDS,
-    ).order_by("sequence").values_list("payload", flat=True):
-        kind = event["type"]
-        role = "assistant" if kind == "assistant_message" else "user"
-        messages.append({"role": role, "content": event["payload"][MESSAGE_FIELDS[kind]]})
+    ).order_by("sequence").values_list("agent_run_id", "sequence", "payload")
+    # A Run can have several answers separated by accepted supplements.
+    # Only its last message seals a prefix that can be summarized.
+    for _, turn in groupby(events, key=lambda row: row[0]):
+        for _, sequence, event in turn:
+            kind = event["type"]
+            role = "assistant" if kind == "assistant_message" else "user"
+            messages.append({"role": role, "content": event["payload"][MESSAGE_FIELDS[kind]]})
+        if turn_ends is not None:
+            turn_ends[len(messages)] = sequence
     if run.startedAt is None:
         _start(run)
     return [*messages, {"role": "user", "content": run.prompt}]
@@ -183,11 +189,15 @@ def deliver_response(run, attempt_id, response, route_digest, *, history_after, 
         payload["workspaceTools"] = remote
     if history_after:
         payload["historyAfter"] = history_after
+    deliver_attempt(run, "model_response", payload)
+
+
+def deliver_attempt(run, kind, payload):
     prior = run.events.filter(
-        payload__type="model_response", payload__payload__attemptId=attempt_id,
+        payload__type=kind, payload__payload__attemptId=payload["attemptId"],
     ).values_list("payload", flat=True).first()
     if prior is None:
-        append_locked(run, ("model_response", payload))
+        append_locked(run, (kind, payload))
     elif prior["payload"] != payload:
         raise ValueError("chat_response_conflict")
 
@@ -204,8 +214,8 @@ def append_tool_result_locked(run, identity, result, *, summary, state="successW
     }))
 
 
-def response_text(response):
-    """Match getOutputText for the SDK's text agent and supported response items."""
+def response_text(response, *, summary=False):
+    """Summary calls join every text block. Final answers follow SDK getOutputText."""
     if not isinstance(response, dict) or not isinstance(response.get("output"), list):
         raise ValueError("chat_response_invalid")
     messages = []
@@ -227,7 +237,7 @@ def response_text(response):
                 messages.append("".join(blocks))
             case _:
                 raise ValueError("chat_response_invalid")
-    text = "".join(messages if segmented else messages[-1:])
+    text = "".join(messages if summary or segmented else messages[-1:])
     if not text.strip() or "\0" in text:
         raise ValueError("chat_answer_missing")
     return text

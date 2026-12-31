@@ -118,6 +118,9 @@ class ChatContinuationTests(WebRunFixture, TransactionTestCase):
 
     def test_unsettled_draft_cannot_be_sealed_as_success(self):
         self.start()
+        with self.assertRaisesRegex(ValueError, "chat_worker_message_invalid"):
+            self.dispatch.receive({"op": "text", "text": "unreserved"})
+        self.dispatch.reserve("b" * 64)
         self.dispatch.receive({"op": "text", "text": "Checking"})
         with self.assertRaisesRegex(ValueError, "chat_answer_missing"):
             finish_chat(self.dispatch.lease, True)
