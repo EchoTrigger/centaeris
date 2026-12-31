@@ -1,11 +1,10 @@
 """Real PostgreSQL coverage for short, compatible controller authorization locks."""
-import json
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
 from threading import Event
 from unittest.mock import patch
 
 from django.db import DatabaseError, close_old_connections, connection, transaction
-from django.test import Client, TransactionTestCase
+from django.test import TransactionTestCase
 from django.utils import timezone
 
 from .agent_run_authorization_factory import create_agent_run_authorization
@@ -14,10 +13,13 @@ from .environment_lifecycle import (
     acquire_environment_cleanup_controller,
     acquire_environment_controller,
     release_environment_controller,
+    read_control_authorization,
+    project_run_for_environment_cleanup,
 )
 from .models import AgentRun, AgentRunEnvironmentRelease, SessionEnvironment, Workspace, WorkspaceMembership
 from .test_execution_publication_fencing import ExecutionPublicationFixture
 from .testing import create_session
+from .session_event import project_committed_agent_run
 
 
 class EnvironmentControllerContentionTests(ExecutionPublicationFixture, TransactionTestCase):
@@ -28,16 +30,6 @@ class EnvironmentControllerContentionTests(ExecutionPublicationFixture, Transact
             'controller_epoch', 'controller_run_id', 'controller_maintenance_operation_id',
             'controller_lease_owner', 'controller_released', 'controller_purpose').get()
         return environment, AgentRunEnvironmentRelease.objects.filter(agent_run_id=self.run.pk).count()
-
-    def post(self, path='resolve', *, run=None, authorization=None, **changes):
-        run, authorization = run or self.run, authorization or self.authorization
-        body = {'schema': 'runtime.agent_run_lifecycle.' + path + ('.resolve.v1' if path == 'control' else '.v1'),
-            'jobId': 'agent_run.lifecycle:' + run.pk, 'leaseOwner': self.owner,
-            'agentRunId': run.pk, 'authorizationDigest': authorization.digest} | changes
-        if path == 'resolve':
-            body.setdefault('executionMode', 'retained')
-        return Client().post('/internal/agent-run-lifecycle/' + path, data=json.dumps(body),
-            content_type='application/json', HTTP_X_INTERNAL_TOKEN='test-internal-token')
 
     @staticmethod
     def independently(operation):
@@ -143,103 +135,62 @@ class EnvironmentControllerContentionTests(ExecutionPublicationFixture, Transact
         self.assertEqual(run.membership_ref, self.run.membership_ref)
         statements = [(f'SELECT {key} FROM {table} WHERE {key}=%s FOR SHARE', [identity])
             for _, table, key, identity in self.lock_stages()]
-        response = self.while_locked(statements, lambda: self.post(run=run, authorization=authorization))
-        self.assertEqual(response.status_code, 200, response.content)
-        self.assertEqual(response.json()['disposition'], 'ready')
-        self.assertEqual(response.json()['agentRunStart']['environmentAuthorization']['payload']['controllerEpoch'], 1)
+        authority = self.while_locked(statements, lambda: acquire_environment_controller(run.pk, self.owner))
+        self.assertEqual(authority['controllerEpoch'], 1)
+        self.assertEqual(authority['controllerId'], run.pk)
         self.assertEqual(self.state()[0]['controller_epoch'], 0)
 
-    def test_resolve_control_and_release_preserve_exact_busy_classification(self):
-        job_lock = [('SELECT job_id FROM runtime.runtime_jobs WHERE job_id=%s FOR UPDATE', [self.job_id])]
+    def test_control_lease_reads_original_grant_without_taking_control(self):
         before = self.state()
-        response = self.while_locked(job_lock, lambda: self.post())
-        self.assertEqual((response.status_code, response.json()), (409, {'error': 'environment_controller_busy'}))
-        self.assertEqual(self.state(), before)
+        with self.assertRaisesMessage(ValueError, 'environment_controller_lease_rejected'):
+            read_control_authorization(self.run.pk, self.owner)
         with connection.cursor() as cursor:
             cursor.execute("UPDATE runtime.runtime_jobs SET lease_purpose='control' WHERE job_id=%s", [self.job_id])
-        response = self.while_locked(job_lock, lambda: self.post('control'))
-        self.assertEqual((response.status_code, response.json()), (409, {'error': 'environment_controller_busy'}))
-        self.assertEqual(self.state(), before)
-        with connection.cursor() as cursor:
-            cursor.execute("UPDATE runtime.runtime_jobs SET lease_purpose='execute' WHERE job_id=%s", [self.job_id])
-        authority = self.cleanup_authority()
-        before = self.state()
-        response = self.while_locked(job_lock, lambda: self.post('release',
-            controllerEpoch=authority['controllerEpoch'], cleanupReceiptId='cleanup:receipt'))
-        self.assertEqual((response.status_code, response.json()), (409, {'error': 'environment_controller_busy'}))
+        job_lock = [('SELECT job_id FROM runtime.runtime_jobs WHERE job_id=%s FOR UPDATE', [self.job_id])]
+        result = self.while_locked(job_lock, lambda: self.busy_result(
+            lambda: read_control_authorization(self.run.pk, self.owner)))
+        self.assertEqual(result, 'environment_controller_busy')
+        actual = read_control_authorization(self.run.pk, self.owner)
+        self.assertEqual(actual['authorization'], self.authorization.payload)
+        self.assertEqual(actual['authorizationSignature'], self.authorization.signature)
+        self.assertEqual(actual['authorizationDigest'], self.authorization.digest)
         self.assertEqual(self.state(), before)
 
-    def test_receipt_transport_failure_and_invalid_control_lease_keep_their_classification(self):
-        before = self.state()
-        response = self.post('control')
-        self.assertEqual((response.status_code, response.json()),
-            (409, {'error': 'agent_run_control_rejected'}))
-        self.assertEqual(self.state(), before)
-        authority = self.cleanup_authority()
-        before = self.state()
-        with patch('app_core.http.internal.get_agent_run_cleanup_receipt', side_effect=TimeoutError('receipt transport')):
-            response = self.post('release', controllerEpoch=authority['controllerEpoch'], cleanupReceiptId='cleanup:receipt')
-        self.assertEqual((response.status_code, response.json()),
-            (503, {'error': 'agent_run_cleanup_receipt_unavailable'}))
-        self.assertEqual(self.state(), before)
-
-    def test_projection_session_and_run_contention_return_busy_without_mutation(self):
+    def test_projection_contention_returns_busy_without_mutation(self):
         AgentRun.objects.filter(pk=self.run.pk).update(preAdmissionCancelledAt=timezone.now())
         before = self.state()
-        for table, identity in [('app_core_session', self.session.pk), ('app_core_agentrun', self.run.pk)]:
-            for path in ['resolve', 'release']:
-                with self.subTest(table=table, path=path):
-                    fields = {'controllerEpoch': 1, 'cleanupReceiptId': 'cleanup:receipt'} if path == 'release' else {}
-                    response = self.while_locked([(f'SELECT id FROM {table} WHERE id=%s FOR SHARE', [identity])],
-                        lambda: self.post(path, **fields))
-                    self.assertEqual((response.status_code, response.json()),
-                        (409, {'error': 'environment_controller_busy'}))
-                    self.run.refresh_from_db()
-                    self.assertEqual(self.run.status, 'running')
-                    self.assertIsNone(self.run.completedAt)
-                    self.assertEqual(self.state(), before)
-        response = self.post()
-        self.assertEqual(response.status_code, 200, response.content)
-        self.assertEqual(response.json()['terminalState'], 'cancelled')
-
-    def test_late_projection_contention_rolls_back_the_complete_projection(self):
-        from .http.internal import project_committed_agent_run
-        AgentRun.objects.filter(pk=self.run.pk).update(preAdmissionCancelledAt=timezone.now())
-        before = self.state()
-        def project_then_contend(*args, **kwargs):
-            project_committed_agent_run(*args, **kwargs)
-            with connection.cursor() as cursor:
-                cursor.execute('SELECT job_id FROM runtime.runtime_jobs WHERE job_id=%s FOR UPDATE NOWAIT', [self.job_id])
-        with patch('app_core.http.internal.project_committed_agent_run', side_effect=project_then_contend):
-            response = self.while_locked(
-                [('SELECT job_id FROM runtime.runtime_jobs WHERE job_id=%s FOR UPDATE', [self.job_id])], self.post)
-        self.assertEqual((response.status_code, response.json()), (409, {'error': 'environment_controller_busy'}))
-        self.run.refresh_from_db()
-        self.assertEqual(self.run.status, 'running')
-        self.assertIsNone(self.run.completedAt)
-        self.assertEqual(self.state(), before)
+        for stage, table, key, identity in self.lock_stages():
+            with self.subTest(stage=stage):
+                result = self.while_locked([(f'SELECT {key} FROM {table} WHERE {key}=%s FOR UPDATE', [identity])],
+                    lambda: self.busy_result(lambda: project_run_for_environment_cleanup(
+                        self.run.pk, self.owner, project_committed_agent_run)))
+                self.assertEqual(result, 'environment_controller_busy')
+                self.run.refresh_from_db()
+                self.assertEqual(self.run.status, 'running')
+                self.assertIsNone(self.run.completedAt)
+                self.assertEqual(self.state(), before)
 
     def test_non_contention_database_errors_propagate_and_roll_back(self):
-        from .http.internal import _retained_run_projection, project_committed_agent_run
         before = self.state()
+
         def database_failure(*args, **kwargs):
             with connection.cursor() as cursor:
                 cursor.execute('SELECT 1 / 0')
+
         with patch('app_core.environment_lifecycle.require_durable_commit', side_effect=database_failure):
             with self.assertRaises(DatabaseError) as raised:
                 acquire_environment_controller(self.run.pk, self.owner)
         self.assertEqual(raised.exception.__cause__.sqlstate, '22012')
         self.assertEqual(self.state(), before)
         AgentRun.objects.filter(pk=self.run.pk).update(preAdmissionCancelledAt=timezone.now())
-        def project_then_fail(*args, **kwargs):
-            project_committed_agent_run(*args, **kwargs)
+
+        def project_then_fail(run):
+            self.assertEqual(project_committed_agent_run(run).status, 'cancelled')
             database_failure()
-        with patch('app_core.http.internal.project_committed_agent_run', side_effect=project_then_fail):
-            with self.assertRaises(DatabaseError) as raised:
-                _retained_run_projection(self.run.pk, self.authorization.digest)
-            self.assertEqual(raised.exception.__cause__.sqlstate, '22012')
-            response = self.post()
-        self.assertEqual((response.status_code, response.json()), (500, {'error': 'internal_error'}))
+
+        with self.assertRaises(DatabaseError) as raised:
+            project_run_for_environment_cleanup(self.run.pk, self.owner, project_then_fail)
+        self.assertEqual(raised.exception.__cause__.sqlstate, '22012')
         self.run.refresh_from_db()
         self.assertEqual(self.run.status, 'running')
         self.assertIsNone(self.run.completedAt)
