@@ -5,11 +5,6 @@ const SUPERVISOR: &str = "/usr/local/libexec/centaeris/environment_host_supervis
 const UNIT: &str = "/etc/systemd/system/environment-host-supervisor.service";
 const CONFIG: &str = "/etc/centaeris/host-supervisor.json";
 const TMPFILES: &str = "/etc/tmpfiles.d/centaeris-host.conf";
-// Docker may restart Runtime before the supervisor. Pre-create only its bind
-// directory at boot. Colon-prefixed fields preserve existing permissions.
-const SOCKET_RULE: &str = "d /run/centaeris-host :0700 :root :root -\n";
-const SOCKET: &str = "/run/centaeris-host/control.sock";
-
 pub fn protected(path: &Path, mode: Option<u32>) -> Result<()> {
     for parent in path.ancestors() {
         let meta =
@@ -225,62 +220,7 @@ fn daemon(root: &str) -> Result<()> {
     protected(Path::new("/run/docker"), None)
 }
 
-fn check_socket_rules(rules: &str, installed: bool) -> Result<()> {
-    let entries: Vec<_> = rules
-        .lines()
-        .map(str::trim)
-        .filter(|s| {
-            !s.starts_with('#')
-                && s.split_whitespace().nth(1).is_some_and(|p| {
-                    let path = p.trim_matches(['"', '\'']).replace("%t/", "/run/");
-                    path == "/run/centaeris-host" || path.starts_with("/run/centaeris-host/")
-                })
-        })
-        .collect();
-    require(
-        if installed {
-            entries == [SOCKET_RULE.trim()]
-        } else {
-            entries.is_empty()
-        },
-        "conflicting tmpfiles rule for /run/centaeris-host",
-    )
-}
-
-fn check_boot_directory() -> Result<()> {
-    run(
-        "systemctl",
-        &["is-active", "systemd-tmpfiles-setup.service"],
-    )?;
-    for path in [
-        "/run/tmpfiles.d/centaeris-host.conf",
-        "/usr/lib/tmpfiles.d/centaeris-host.conf",
-        "/usr/local/lib/tmpfiles.d/centaeris-host.conf",
-    ] {
-        require(
-            !Path::new(path).try_exists()?,
-            &format!("existing tmpfiles configuration: {path}"),
-        )?;
-    }
-    let path = Path::new(TMPFILES);
-    if path.try_exists()? {
-        protected(path, Some(0o644))?;
-        require(
-            fs::read_to_string(path)? == SOCKET_RULE,
-            "conflicting tmpfiles configuration",
-        )?;
-    }
-    let dir = Path::new("/run/centaeris-host");
-    if dir.try_exists()? {
-        protected(dir, Some(0o700))?
-    }
-    check_socket_rules(
-        &run("systemd-tmpfiles", &["--cat-config"])?,
-        path.try_exists()?,
-    )
-}
-
-pub fn doctor(repair: bool) -> Result<Value> {
+pub fn doctor() -> Result<Value> {
     require(
         cfg!(all(target_os = "linux", target_arch = "x86_64")),
         "requires Linux amd64",
@@ -324,7 +264,6 @@ pub fn doctor(repair: bool) -> Result<Value> {
         .as_str()
         .ok_or("missing Docker data root")?;
     daemon(root)?;
-    check_boot_directory()?;
     storage(root)?;
     let leftovers = docker(&["ps", "-aq", "--filter", "name=^/centaeris-quota-"])?;
     require(
@@ -346,11 +285,6 @@ pub fn doctor(repair: bool) -> Result<Value> {
         "PASS runsc --overlay2=none --in-sandbox-cgroup=v2: {}",
         run(runtime, &["--version"])?
     );
-    if !repair && Path::new(UNIT).try_exists()? {
-        verify(&info)?
-    } else {
-        println!("PENDING native supervisor and helper (init)");
-    }
     println!("PENDING active storage and runsc probes require authorized init");
     Ok(info)
 }
@@ -369,62 +303,21 @@ fn runtime_files(runtime: &Path) -> Result<Vec<std::path::PathBuf>> {
     Ok(files)
 }
 
-fn static_helper(bytes: &[u8]) -> Result<()> {
-    require(
-        bytes.len() >= 64
-            && bytes.starts_with(b"\x7fELF\x02\x01")
-            && bytes[16..18] == 2u16.to_le_bytes()
-            && bytes[18..20] == 62u16.to_le_bytes(),
-        "execution_agent must be an ELF64 amd64 executable",
-    )?;
-    let offset = usize::try_from(u64::from_le_bytes(bytes[32..40].try_into()?))?;
-    let stride = usize::from(u16::from_le_bytes(bytes[54..56].try_into()?));
-    let count = usize::from(u16::from_le_bytes(bytes[56..58].try_into()?));
-    require(
-        stride == 56
-            && count > 0
-            && offset
-                .checked_add(count * stride)
-                .is_some_and(|end| end <= bytes.len()),
-        "invalid ELF program headers",
-    )?;
-    let mut load = false;
-    for entry in bytes[offset..].chunks_exact(stride).take(count) {
-        let kind = u32::from_le_bytes(entry[..4].try_into()?);
-        require(
-            kind != 3 && kind != 2,
-            "execution_agent must be static (PT_INTERP or PT_DYNAMIC present)",
-        )?;
-        load |= kind == 1;
-    }
-    require(load, "ELF has no loadable segments")
-}
-
-fn files(info: &Value) -> Result<Vec<(&'static str, Vec<u8>, u32)>> {
-    let helper = fs::read("host/execution_agent")?;
-    static_helper(&helper)?;
-    let mut config: Value =
-        serde_json::from_slice(&fs::read("host/host-supervisor.example.json")?)?;
-    config["ociRuntime"] = "runsc".into();
-    config["runtimePath"] = runtime_path(info)?.into();
-    config["helperPath"] = HELPER.into();
-    Ok(vec![
-        (
-            SUPERVISOR,
-            fs::read("host/environment_host_supervisor")?,
-            0o500,
-        ),
-        (HELPER, helper, 0o555),
-        (CONFIG, serde_json::to_vec_pretty(&config)?, 0o600),
-        (TMPFILES, SOCKET_RULE.as_bytes().to_vec(), 0o644),
-        (UNIT, fs::read(format!("host/{SERVICE}"))?, 0o644),
-    ])
+pub fn legacy_stopped() -> Result<()> {
+    upgrade::require_stopped(&run(
+        "systemctl",
+        &[
+            "show",
+            "environment-host-supervisor.service",
+            "--property=ActiveState,UnitFileState",
+        ],
+    )?)
 }
 
 pub fn fresh() -> Result<()> {
     for path in [
         SUPERVISOR,
-        HELPER,
+        "/opt/centaeris/host/execution_agent",
         CONFIG,
         UNIT,
         TMPFILES,
@@ -438,70 +331,6 @@ pub fn fresh() -> Result<()> {
             &format!("existing host installation: {path}"),
         )?;
     }
-    Ok(())
-}
-
-pub fn install(info: &Value) -> Result<()> {
-    for (name, data, mode) in files(info)? {
-        let path = Path::new(name);
-        let parent = path.parent().ok_or("invalid target")?;
-        if !parent.try_exists()? {
-            mkdir(parent, 0o755)?
-        }
-        publish(path, &data, mode)?;
-    }
-    check_boot_directory()?;
-    run("systemctl", &["daemon-reload"])?;
-    verify_unit()?;
-    run("systemctl", &["enable", "--now", SERVICE])?;
-    for _ in 0..100 {
-        if Path::new(SOCKET).try_exists()? {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(100));
-    }
-    verify(info)
-}
-
-fn verify_unit() -> Result<()> {
-    require(
-        run(
-            "systemctl",
-            &["show", SERVICE, "-p", "FragmentPath", "--value"],
-        )? == UNIT
-            && run(
-                "systemctl",
-                &["show", SERVICE, "-p", "DropInPaths", "--value"],
-            )?
-            .is_empty(),
-        "unexpected supervisor unit or drop-ins",
-    )
-}
-
-pub fn verify(info: &Value) -> Result<()> {
-    verify_unit()?;
-    for (path, data, mode) in files(info)? {
-        protected(Path::new(path), Some(mode))?;
-        require(fs::read(path)? == data, "supervisor package mismatch")?;
-    }
-    run("systemctl", &["is-enabled", SERVICE])?;
-    run("systemctl", &["is-active", SERVICE])?;
-    let pid = run("systemctl", &["show", SERVICE, "-p", "MainPID", "--value"])?.parse::<u32>()?;
-    require(
-        fs::read_link(format!("/proc/{pid}/exe"))? == Path::new(SUPERVISOR),
-        "unexpected supervisor executable",
-    )?;
-    for dir in [
-        "/run/centaeris-host",
-        "/var/lib/centaeris-host/control",
-        "/var/lib/centaeris-host/output",
-    ] {
-        protected(Path::new(dir), Some(0o700))?
-    }
-    protected(Path::new(SOCKET), None)?;
-    #[cfg(unix)]
-    std::os::unix::net::UnixStream::connect(SOCKET)?;
-    println!("PASS native supervisor, helper and protected control socket");
     Ok(())
 }
 
@@ -549,36 +378,6 @@ mod tests {
             assert!(files.contains(&file));
         }
         fs::remove_dir_all(root).unwrap();
-    }
-    #[test]
-    fn tmpfiles_must_preserve_private_control_directories() {
-        let base = "# Root-only directories\nd /run/unrelated 0755 root root -\n";
-        assert!(check_socket_rules(base, false).is_ok());
-        assert!(check_socket_rules(base, true).is_err());
-        assert!(check_socket_rules(SOCKET_RULE, false).is_err());
-        assert!(check_socket_rules(&format!("{base}{SOCKET_RULE}"), true).is_ok());
-        for extra in [
-            "d %t/centaeris-host 0777 root root -",
-            "r /run/centaeris-host/control.sock",
-            SOCKET_RULE,
-        ] {
-            assert!(check_socket_rules(&format!("{SOCKET_RULE}{extra}"), true).is_err());
-        }
-    }
-    #[test]
-    fn reject_dynamic_or_truncated_helper() {
-        let mut bytes = [0u8; 176];
-        bytes[..6].copy_from_slice(b"\x7fELF\x02\x01");
-        bytes[16] = 2;
-        bytes[18] = 62;
-        bytes[32] = 64;
-        bytes[54] = 56;
-        bytes[56] = 2;
-        bytes[64] = 1;
-        assert!(static_helper(&bytes).is_ok());
-        assert!(static_helper(&bytes[..175]).is_err());
-        bytes[120] = 3;
-        assert!(static_helper(&bytes).is_err());
     }
     #[test]
     #[cfg(target_os = "linux")]

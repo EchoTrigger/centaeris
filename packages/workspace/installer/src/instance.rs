@@ -7,6 +7,26 @@ use std::collections::{BTreeMap, BTreeSet};
 
 const RECORD: &str = "/etc/centaeris/installation.json";
 const VOLUMES: &str = "/etc/centaeris/volumes.json";
+const STARTED: &str = "/etc/centaeris/started";
+const PENDING: &str = "/etc/centaeris/upgrade.json";
+const RELEASE_FILES: &[&str] = &[
+    "compose.yaml",
+    "docker-compose.local.yml",
+    ".env.example",
+    "host/rc",
+    "LICENSE",
+    "centaeris",
+];
+const PREVIOUS_FILES: &[&str] = &[
+    "compose.yaml",
+    ".env.example",
+    "host/environment_host_supervisor",
+    "host/execution_agent",
+    "host/rc",
+    "host/host-supervisor.example.json",
+    "host/environment-host-supervisor.service",
+    "centaeris",
+];
 const REQUIRED: [&str; 10] = [
     "DJANGO_SECRET_KEY",
     "INTERNAL_API_TOKEN",
@@ -54,18 +74,9 @@ fn generate(template: &str) -> Result<String> {
     Ok(env)
 }
 
-fn identity(info: &Value, dir: &Path) -> Result<Value> {
+fn identity(info: &Value, dir: &Path, components: &[&str]) -> Result<Value> {
     let mut files = BTreeMap::new();
-    for file in [
-        "compose.yaml",
-        ".env.example",
-        "host/environment_host_supervisor",
-        "host/execution_agent",
-        "host/rc",
-        "host/host-supervisor.example.json",
-        "host/environment-host-supervisor.service",
-        "centaeris",
-    ] {
+    for file in components {
         let path = dir.join(file);
         host::protected(&path, None)?;
         files.insert(file, hash(fs::read(path)?));
@@ -114,11 +125,65 @@ fn fresh(env: &Path) -> Result<()> {
     )
 }
 
-fn configuration(info: &Value) -> Result<String> {
+fn upgrade_configuration(info: &Value, package: &Value, env: &Path) -> Result<String> {
+    host::legacy_stopped()?;
+    host::protected(Path::new(STATE), Some(0o700))?;
+    for file in [RECORD, VOLUMES, STARTED] {
+        host::protected(Path::new(file), Some(0o600))?;
+    }
+    let bytes = fs::read(RECORD)?;
+    let saved: Value = serde_json::from_slice(&bytes)?;
+    let source = Path::new(
+        saved["package"]["directory"]
+            .as_str()
+            .ok_or("missing original release directory")?,
+    );
+    host::protected(source, Some(0o700))?;
+    let previous = identity(info, source, PREVIOUS_FILES)?;
+    let original = source.join(".env");
+    host::protected(&original, Some(0o600))?;
+    let contents = fs::read_to_string(original)?;
+    let id = fs::read_to_string(STARTED)?;
+    upgrade::validate_source(&saved, &previous, package, &contents, &id)?;
+
+    let root = info["DockerRootDir"].as_str().ok_or("missing data root")?;
+    require(
+        fs::read(VOLUMES)? == volume_snapshot(&id, root, false)?,
+        "restore matching volumes before upgrading",
+    )?;
+    let pending = Path::new(PENDING);
+    if !pending.try_exists()? {
+        require(
+            project_containers()?.is_empty() && !env.try_exists()?,
+            "take the old project down without deleting volumes and use a clean release directory",
+        )?;
+        let generated = generate(&fs::read_to_string(".env.example")?)?;
+        let next = upgrade::carry_forward(&contents, &generated)?;
+        let plan = serde_json::json!({"package":package, "env":next, "previous":hash(&bytes)});
+        host::publish(pending, &serde_json::to_vec(&plan)?, 0o600)?;
+    }
+    host::protected(pending, Some(0o600))?;
+    let plan: Value = serde_json::from_slice(&fs::read(pending)?)?;
+    require(
+        plan["package"] == *package && plan["previous"] == hash(&bytes),
+        "another upgrade is pending",
+    )?;
+    let next = plan["env"]
+        .as_str()
+        .ok_or("missing upgrade configuration")?;
+    require(
+        upgrade::carry_forward(&contents, next)? == next,
+        "upgrade configuration mismatch",
+    )?;
+    host::publish(env, next.as_bytes(), 0o600)?;
+    Ok(id)
+}
+
+fn configuration(info: &Value, upgrade: bool) -> Result<String> {
     let dir = std::env::current_dir()?;
     host::protected(&dir, Some(0o700))?;
     let env = dir.join(".env");
-    let package = identity(info, &dir)?;
+    let package = identity(info, &dir, RELEASE_FILES)?;
     for name in [
         "compose.override.yaml",
         "compose.override.yml",
@@ -127,6 +192,13 @@ fn configuration(info: &Value) -> Result<String> {
     ] {
         require(!dir.join(name).try_exists()?, "unexpected Compose override")?;
     }
+    if upgrade {
+        return upgrade_configuration(info, &package, &env);
+    }
+    require(
+        !Path::new(PENDING).try_exists()?,
+        "resume the pending upgrade first",
+    )?;
     let record = Path::new(RECORD);
     if !record.try_exists()? {
         fresh(&env)?;
@@ -149,12 +221,7 @@ fn configuration(info: &Value) -> Result<String> {
         fresh(&env)?;
     }
     host::publish(&env, contents.as_bytes(), 0o600)?;
-    Ok(contents
-        .lines()
-        .find_map(|s| s.strip_prefix("CENTAERIS_INSTALLATION_ID="))
-        .filter(|v| v.len() == 64)
-        .ok_or("missing instance identifier")?
-        .to_owned())
+    Ok(upgrade::installation_id(contents)?.to_owned())
 }
 
 fn validate_owner(volume: &Value, id: &str) -> Result<()> {
@@ -251,14 +318,14 @@ fn pull() -> Result<String> {
             "local Docker image digest mismatch",
         )?;
     }
-    Ok(config["services"]["workspace-general"]["image"]
+    Ok(config["services"]["document-processor"]["image"]
         .as_str()
-        .ok_or("missing sandbox image")?
+        .ok_or("missing document processor image")?
         .to_owned())
 }
 
-pub fn prepare(info: &Value) -> Result<()> {
-    let id = configuration(info)?;
+pub fn prepare(info: &Value, upgrade: bool) -> Result<()> {
+    let id = configuration(info, upgrade)?;
     let root = info["DockerRootDir"].as_str().ok_or("missing data root")?;
     let record = Path::new(VOLUMES);
     let before = volume_snapshot(&id, root, false)?;
@@ -280,15 +347,29 @@ pub fn prepare(info: &Value) -> Result<()> {
             Path::new(&path) == std::env::current_dir()?,
             "container belongs to another deployment",
         )?;
+        if upgrade {
+            let name = docker(&[
+                "inspect",
+                "--format",
+                r#"{{index .Config.Labels "com.docker.compose.service"}}"#,
+                cid,
+            ])?;
+            require(
+                matches!(
+                    name.as_str(),
+                    "postgres" | "redis" | "material-broker" | "rustfs" | "api-init"
+                ),
+                "stop all consumers before resuming the upgrade",
+            )?;
+        }
     }
     require(
-        !Path::new("/etc/centaeris/started").try_exists()? || record.try_exists()?,
+        !Path::new(STARTED).try_exists()? || record.try_exists()?,
         "missing volume identity, restore the matching state",
     )?;
     println!("Pulling pinned images");
-    let sandbox = pull()?;
-    probe::quota(&sandbox, root)?;
-    host::install(info)?;
+    let processor = pull()?;
+    probe::quota(&processor, root)?;
     if !record.try_exists()? {
         compose(&[
             "create",
@@ -298,12 +379,16 @@ pub fn prepare(info: &Value) -> Result<()> {
             "material-broker",
             "rustfs",
             "api-init",
-            "runtime",
+            "api",
         ])?;
     }
     let snapshot = volume_snapshot(&id, root, true)?;
     host::publish(record, &snapshot, 0o600)?;
-    host::publish(Path::new("/etc/centaeris/started"), id.as_bytes(), 0o600)?;
+    host::publish(Path::new(STARTED), id.as_bytes(), 0o600)?;
+    if upgrade {
+        host::legacy_stopped()?;
+        upgrade::rotate_database_password()?;
+    }
     println!("Starting PostgreSQL, Redis, broker and RustFS");
     compose(&["up", "-d", "postgres", "redis", "material-broker", "rustfs"])?;
     println!("Initializing versioned artifact storage");
@@ -325,6 +410,11 @@ pub fn prepare(info: &Value) -> Result<()> {
         "invalid document processor registration receipt",
     )?;
     println!("PASS document processor specification {digest}");
+    if upgrade {
+        // Keep the old installation record authoritative until all probes succeed.
+        fs::rename(PENDING, RECORD)?;
+        fs::File::open(STATE)?.sync_all()?;
+    }
     Ok(())
 }
 
@@ -355,6 +445,45 @@ mod tests {
         );
         assert!(generate("").is_err());
     }
+    #[test]
+    fn upgrade_rotates_only_transient_credentials_from_the_installation_template() {
+        let template = REQUIRED
+            .iter()
+            .map(|name| format!("{name}=\n"))
+            .collect::<String>();
+        let source = generate(&format!("{template}RUNTIME_PORT=9000\n")).unwrap();
+        let candidate = generate(&template).unwrap();
+        let upgraded = upgrade::carry_forward(&source, &candidate).unwrap();
+        let settings = |value: &str| {
+            value
+                .lines()
+                .map(|line| {
+                    let (k, v) = line.split_once('=').unwrap();
+                    (k.to_owned(), v.to_owned())
+                })
+                .collect::<BTreeMap<_, _>>()
+        };
+        let old = settings(&source);
+        let fresh = settings(&candidate);
+        let next = settings(&upgraded);
+        assert_eq!(next.len(), REQUIRED.len());
+        for key in REQUIRED {
+            if matches!(
+                key,
+                "POSTGRES_PASSWORD" | "AGENT_RUN_AUTHORIZATION_SIGNING_KEY" | "INTERNAL_API_TOKEN"
+            ) {
+                assert_eq!(next[key], fresh[key]);
+                assert_ne!(next[key], old[key]);
+            } else {
+                assert_eq!(next[key], old[key]);
+            }
+        }
+        assert_eq!(
+            upgrade::carry_forward(&source, &upgraded).unwrap(),
+            upgraded
+        );
+    }
+
     #[test]
     fn foreign_volumes_block_resume() {
         let v = serde_json::json!({"Driver":"local","Labels":{"centaeris.installation":"own","com.docker.compose.project":PROJECT}});

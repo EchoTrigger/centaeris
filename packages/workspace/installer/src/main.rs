@@ -1,10 +1,8 @@
 //! Local single-host installation. Only the verified, root-owned release is executable input.
-#[path = "../../runtime/src/docker_storage.rs"]
 mod docker_storage;
 mod host;
 mod instance;
 mod probe;
-#[cfg(test)]
 mod upgrade;
 
 use serde_json::Value;
@@ -20,9 +18,6 @@ use std::{
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 const PROJECT: &str = "centaeris-workspace";
 const STATE: &str = "/etc/centaeris";
-const SERVICE: &str = "environment-host-supervisor.service";
-const HELPER: &str = "/opt/centaeris/host/execution_agent";
-
 fn require(ok: bool, message: &str) -> Result<()> {
     if !ok {
         return Err(message.to_owned().into());
@@ -98,21 +93,24 @@ fn install() -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     let command = args.join(" ");
     require(
-        matches!(command.as_str(), "doctor" | "init"),
-        "usage: centaeris doctor | init",
+        matches!(command.as_str(), "doctor" | "init" | "upgrade"),
+        "usage: centaeris doctor | init | upgrade",
     )?;
-    let info = host::doctor(command == "init")?;
+    let info = host::doctor()?;
     if command == "doctor" {
         return Ok(());
     }
-    confirm(
-        "Write .env and /etc/centaeris, install /usr/local/libexec/centaeris/environment_host_supervisor and /opt/centaeris/host/execution_agent, write /etc/tmpfiles.d/centaeris-host.conf for the private /run/centaeris-host boot directory, enable /etc/systemd/system/environment-host-supervisor.service (creates missing /run/docker/runtime-runc/moby), pull images, run temporary quota and reflink probes, create volumes, start dependencies, initialize storage, migrate the database and register the document processor."
-    )?;
+    let upgrade = command == "upgrade";
+    if upgrade {
+        println!("Confirm a matched backup of PostgreSQL, versioned objects, volumes and installation records. Drain work, disable the legacy supervisor and take the old Compose project down without removing volumes. Upgrade rotates this installation's database password and execution secrets and restarts only its database.");
+    }
+    confirm("Write .env and installation records, pull pinned images, probe document isolation and storage, start dependencies, initialize storage, migrate the database and register the document processor.")?;
     let lock = fs::File::open("/etc")?;
     lock.try_lock()
         .map_err(|_| "another installation in progress")?;
-    instance::prepare(&info)?;
+    instance::prepare(&info, upgrade)?;
     println!("Run docker compose up -d from this directory as root with a clean environment. After startup open http://localhost:6767/install (remote: ssh -L 6767:127.0.0.1:6767 user@host).");
+    println!("For local tools on a prepared host, use docker compose -f compose.yaml -f docker-compose.local.yml up -d instead.");
     Ok(())
 }
 fn main() {

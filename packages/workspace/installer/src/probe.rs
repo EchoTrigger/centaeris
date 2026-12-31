@@ -66,23 +66,28 @@ pub fn quota(image: &str, root: &str) -> Result<()> {
 set -eu
 test ! -e /var/run/docker.sock
 test ! -e /run/centaeris-host/control.sock
+test ! -e /run/centaeris-local/worker.sock
 grep -Eq '^CapEff:[[:space:]]+0+$' /proc/self/status
 grep -q ' /sys/fs/cgroup cgroup2 ro[, ]' /proc/mounts
-test -x /opt/centaeris/bin/execution_agent
-cmp /tmp/.centaeris-rootfs /opt/centaeris/bin/execution_agent
+test ! -w /data/input
+test "$(sha256sum /tmp/.centaeris-rootfs | cut -d ' ' -f 1)" = "$2"
 grep -q ' /tmp/.centaeris-rootfs [^ ]* ro[, ]' /proc/mounts
-printf '%s' "$1" >/home/agent/marker
-dd if=/dev/zero of=/home/agent/data bs=1048576 count=60 conv=fsync status=none
-if error=$(LC_ALL=C dd if=/dev/zero of=/home/agent/extra bs=1048576 count=10 conv=fsync status=none 2>&1); then exit 1; fi
+printf '%s' "$1" >/data/output/marker
+dd if=/dev/zero of=/data/output/data bs=1048576 count=60 conv=fsync status=none
+if error=$(LC_ALL=C dd if=/dev/zero of=/data/output/extra bs=1048576 count=10 conv=fsync status=none 2>&1); then exit 1; fi
 case "$error" in *"Disk quota exceeded"|*"No space left on device") ;; *) exit 1;; esac
-extra=$(stat -c %s /home/agent/extra)
+extra=$(stat -c %s /data/output/extra)
 # Docker must be able to recreate the merged mount for the archive read.
-rm /home/agent/extra
+rm /data/output/extra
 printf 'verified %s' "$extra"
 "#;
+    // Exercise the read-only bind with public bytes and the processor's own output directory.
+    let source = std::env::current_dir()?.join("LICENSE");
+    host::protected(&source, None)?;
+    let digest = hash(fs::read(&source)?);
     let mount = format!(
         "type=bind,src={},dst=/tmp/.centaeris-rootfs,readonly",
-        fs::canonicalize("host/execution_agent")?.display()
+        source.display()
     );
     let id = docker(&[
         "create",
@@ -108,6 +113,7 @@ printf 'verified %s' "$extra"
         code,
         "probe",
         &nonce,
+        &digest,
     ])?;
     require(
         id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit()),
@@ -127,7 +133,7 @@ printf 'verified %s' "$extra"
         let receipt = docker(&["start", "-a", &id])?;
         space(root)?;
         check_project(&id, root, &receipt)?;
-        docker(&["cp", &format!("{id}:/home/agent/marker"), &marker])?;
+        docker(&["cp", &format!("{id}:/data/output/marker"), &marker])?;
         require(
             fs::read_to_string(&marker)? == nonce,
             "runsc guest write not visible through Docker archive",

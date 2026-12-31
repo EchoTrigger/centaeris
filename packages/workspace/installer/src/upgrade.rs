@@ -88,6 +88,45 @@ pub fn carry_forward(original: &str, generated: &str) -> Result<String> {
     Ok(output)
 }
 
+/// Use only the installation's local database socket. The new secret stays in the
+/// container environment and psql reads it twice from stdin, never from argv.
+pub fn rotate_database_password() -> Result<()> {
+    // Never let the PostgreSQL entrypoint initialize a blank replacement cluster.
+    compose(&[
+        "run",
+        "--rm",
+        "--no-deps",
+        "-T",
+        "--entrypoint",
+        "sh",
+        "postgres",
+        "-eu",
+        "-c",
+        r#"test -s "$PGDATA/PG_VERSION" && test "$(cat "$PGDATA/PG_VERSION")" = "$PG_MAJOR""#,
+    ])
+    .map_err(|_| "restore the original PostgreSQL data before upgrading")?;
+    compose(&["up", "-d", "--wait", "postgres"])?;
+    compose(&[
+        "exec",
+        "-T",
+        "postgres",
+        "sh",
+        "-eu",
+        "-c",
+        r#"
+set -- -Xw -U "$POSTGRES_USER" -d "$POSTGRES_DB" -v ON_ERROR_STOP=1
+test "$(psql "$@" -Atc 'SELECT 1 FROM django_migrations LIMIT 1')" = 1
+printf '%s\n%s\n' "$POSTGRES_PASSWORD" "$POSTGRES_PASSWORD" | psql "$@" -c '\password'
+PGPASSWORD="$POSTGRES_PASSWORD" psql "$@" -h postgres -c 'SELECT 1'
+"#,
+    ])
+    .map_err(|_| "unable to rotate and verify the installation database password")?;
+    // Invalidate sessions opened before the credential change before any migration runs.
+    compose(&["restart", "--no-deps", "postgres"])?;
+    compose(&["up", "-d", "--wait", "postgres"])?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
