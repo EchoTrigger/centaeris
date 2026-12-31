@@ -79,8 +79,14 @@ def _batch(response, remote=None):
                 or len(call_id.encode()) > 192 or call_id in calls or not isinstance(args, dict)):
             raise ValueError("chat_tool_invalid")
         if name in CITABLE_TOOLS:
-            if "delivery" in args or not VALIDATORS[name].is_valid(args):
+            if ("delivery" in args or not VALIDATORS[name].is_valid(args)
+                    or args.get("start_line", 1) > 2**53 - 1):
                 raise ValueError("chat_tool_invalid")
+            # JSON Schema and the SDK accept 1.0 as an integer. Use the same
+            # representation for the host operation and the durable receipt.
+            for key in ("start_line", "max_lines", "limit"):
+                if key in args:
+                    args[key] = int(args[key])
             query = args.get("query")
             if query is not None and (not query.strip() or len(query.encode()) > 2048):
                 raise ValueError("chat_tool_invalid")

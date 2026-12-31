@@ -302,7 +302,10 @@ class ToolContractTests(SimpleTestCase):
                 response = {"output": [{"type": "function_call", "callId": "call",
                                         "name": name, "arguments": json.dumps(args)}]}
                 if accepted:
-                    self.assertEqual(_batch(response), {"call": (name, args)})
+                    calls = _batch(response)
+                    self.assertEqual(calls, {"call": (name, args)})
+                    if "start_line" in args:
+                        self.assertIs(type(calls["call"][1]["start_line"]), int)
                 else:
                     with self.assertRaisesRegex(ValueError, "chat_tool_invalid"):
                         _batch(response)

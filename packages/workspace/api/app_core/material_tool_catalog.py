@@ -3,7 +3,7 @@
 import hashlib
 import json
 
-from jsonschema import Draft202012Validator, validators
+from jsonschema import Draft202012Validator
 import mcp_types as types
 
 from .material_contract import MATERIAL_SCOPES
@@ -78,10 +78,7 @@ TOOLS = (
     types.Tool(name="get_operation", description="Get the durable status of a material operation owned by this run. Completed means read/search can be retried.", inputSchema=_schema({"operation_id": {"type": "string", "minLength": 1, "maxLength": 96}}, ("operation_id",))),
     types.Tool(name="cancel_operation", description="Cancel this run's material operation. This detaches its wait and does not stop shared background processing or delete its result.", inputSchema=_schema({"operation_id": {"type": "string", "minLength": 1, "maxLength": 96}}, ("operation_id",))),
 )
-_ToolValidator = validators.extend(Draft202012Validator, type_checker=Draft202012Validator.TYPE_CHECKER.redefine(
-    "integer", lambda _checker, value: type(value) is int,
-))
-VALIDATORS = {tool.name: _ToolValidator(tool.input_schema) for tool in TOOLS}
+VALIDATORS = {tool.name: Draft202012Validator(tool.input_schema) for tool in TOOLS}
 
 MATERIAL_TOOL_CATALOG_HEADER = "X-Workspace-Material-Catalog"
 MATERIAL_TOOL_CATALOG_DIGEST = "sha256:" + hashlib.sha256(json.dumps(
