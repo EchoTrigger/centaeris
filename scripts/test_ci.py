@@ -59,7 +59,7 @@ class PortableGateTests(unittest.TestCase):
             return self.tree() if "--json" in args else ""
         ci.run_gate("Source", record, platform="linux")
         for script in ("scripts/test_product_licensing.py", "scripts/test_product_version.py",
-                       "scripts/test_products.py", "test_runner.py"):
+                       "scripts/test_products.py"):
             self.assertTrue(any(script in cmd for cmd in calls), script)
         self.assertIn(["pnpm", "--filter", "@centaeris/agent-worker", "run", "test"], calls)
         self.assertIn(["node", "scripts/visualization-contract.mjs", "--check"], calls)

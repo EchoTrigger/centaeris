@@ -22,9 +22,9 @@ for resource units. The disk setting populates the workspace data budget and
 the per-sandbox writable-layer quota; the host's shared XFS capacity is separate.
 
 The current `workspace.agent_run_authorization.v2` signs the network value inside
-`environmentProfile` and binds the complete `environmentProfileDigest`. Ordinary
-and Harbor execution use this same policy. Enabling the network does not alter
-the profile's user or the model tool's filesystem permissions.
+`environmentProfile` and binds the complete `environmentProfileDigest`.
+Enabling the network does not alter the profile's user or the model tool's
+filesystem permissions.
 
 Docker uses `none` for disabled and `bridge` for public Internet. Configured
 execution proxies apply only to enabled environments. Container adoption checks

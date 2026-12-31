@@ -118,9 +118,9 @@ To upgrade or disable retained admission:
    old consumers until it is. Changing to `perRun` alone does not clean an instance
    and cannot process an existing retained binding through the legacy path.
 
-See [the final-tree acceptance checklist](RetainedCloseout.md). Run destruction
-and environment destruction have separate authority; Run cleanup does not grant
-permission to destroy arbitrary environments.
+The [archived acceptance checklist](https://github.com/EchoTrigger/centaeris/blob/c306564ab97a3f02417230ab156855dc10220f73/docs/workspace/eval/RetainedCloseout.md)
+distinguishes permission to clean up a Run from permission to destroy its
+environment.
 
 ## Historical Docker observations
 

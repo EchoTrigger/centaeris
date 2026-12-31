@@ -18,10 +18,8 @@ def select_products(paths):
     rules = [
         (("packages/model-catalog/", "tests/fixtures/"), PRODUCTS),
         (("packages/workspace/agent-worker/",), ("worker", "workspaceRust", "workspacePython", "docker")),
-        (("scripts/harbor/workspace", "scripts/harbor/test_workspace", "scripts/harbor/benchmark-transport.json",
-          "scripts/harbor/full-tasks.json"), ("worker", "localNode", "workspacePython")),
         (("system-skills/inline-visualizations/",), ("worker", "localNode", "docker")),
-        (("system-skills/", "scripts/harbor/"), ("worker", "localNode")),
+        (("system-skills/",), ("worker", "localNode")),
         (("packages/visuals/",), ("localNode", "web", "docker")),
         (("packages/ui/",), ("localNode", "web", "docker")),
         (("packages/electron-shell/",), ()),

@@ -7,19 +7,10 @@ import unicodedata
 
 from django.db import transaction
 from django.utils import timezone
-from .environment_resources import RESOURCE_FIELDS, validate_environment_resources
+from .environment_resources import validate_environment_resources
 
 PROFILE_SCHEMA = 'runtime.environment_profile.v1'
-BIND_SCHEMA = 'workspace.environment_profile.bind.v1'
-BOUND_SCHEMA = 'workspace.environment_profile.bound.v1'
 PROFILE_FIELDS = {'schema', 'imageDigest', 'workspaceRoot', 'user', 'network', 'resources'}
-
-
-class EnvironmentProfileError(ValueError):
-    def __init__(self, code, status=409):
-        super().__init__(code)
-        self.code = code
-        self.status = status
 
 
 def validate_environment_profile(value):
@@ -51,12 +42,6 @@ def environment_profile_digest(value):
         separators=(',', ':')).encode('utf-8')).hexdigest()
 
 
-def _receipt(environment):
-    return {'schema': BOUND_SCHEMA, 'operationId': environment.environment_profile_operation_id,
-            'sessionId': environment.session_id, 'environmentId': environment.pk,
-            'profileDigest': environment.environment_profile_digest, 'profile': environment.environment_profile}
-
-
 def freeze_run_environment_profile(agent_run, image_digest):
     """First use freezes a new environment; history is never guessed from defaults."""
     from .models import AgentRun, Session, SessionEnvironment
@@ -85,39 +70,3 @@ def freeze_run_environment_profile(agent_run, image_digest):
         if agent_run.session.current_environment_id == environment.pk:
             agent_run.session.current_environment = environment
         return environment
-
-
-def bind_environment_profile(environment_id, body):
-    from .models import AgentRun, Session, SessionEnvironment
-    if (not isinstance(body, dict) or set(body) != {'schema', 'operationId', 'sessionId', 'profile'}
-            or body['schema'] != BIND_SCHEMA):
-        raise EnvironmentProfileError('environment_profile_request_invalid', 400)
-    for field in ('operationId', 'sessionId'):
-        if not isinstance(body[field], str) or not re.fullmatch(r'[A-Za-z0-9_.-]{1,128}', body[field]):
-            raise EnvironmentProfileError('environment_profile_request_invalid', 400)
-    try:
-        digest = environment_profile_digest(body['profile'])
-    except (ValueError, TypeError, OverflowError) as error:
-        raise EnvironmentProfileError('environment_profile_request_invalid', 400) from error
-    with transaction.atomic():
-        # AgentRun.save() takes this same lock before allocating its environment.
-        session = Session.objects.select_for_update().filter(pk=body['sessionId'], status='active').first()
-        if session is None or session.current_environment_id != environment_id:
-            raise EnvironmentProfileError('environment_profile_environment_not_found', 404)
-        environment = SessionEnvironment.objects.select_for_update().get(pk=environment_id, session=session)
-        if environment.environment_profile is not None:
-            if (environment.environment_profile_operation_id != body['operationId']
-                    or environment.environment_profile_digest != digest
-                    or environment.environment_profile != body['profile']):
-                raise EnvironmentProfileError('environment_profile_binding_immutable')
-            return _receipt(environment)
-        if AgentRun.objects.filter(session=session).exists() or session.events.exists():
-            raise EnvironmentProfileError('environment_profile_requires_unused_session')
-        environment.environment_profile = body['profile']
-        environment.network = body['profile']['network']
-        environment.environment_profile_digest = digest
-        environment.environment_profile_operation_id = body['operationId']
-        environment.environment_profile_bound_at = timezone.now()
-        environment.save(update_fields=['network', 'environment_profile', 'environment_profile_digest',
-            'environment_profile_operation_id', 'environment_profile_bound_at'])
-        return _receipt(environment)

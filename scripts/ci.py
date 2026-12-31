@@ -54,8 +54,6 @@ def run_gate(stage, run=run_command, platform=sys.platform):
         check_worker_dependencies(run([*worker, "list", "--prod", "--depth", "Infinity", "--json"], capture=True))
         run([*worker, "run", "typecheck"])
         run([*worker, "run", "test"])
-        run([sys.executable, "-B", "-m", "unittest", "discover", "-s",
-             "scripts/harbor", "-p", "test_runner.py"])
     if stage in ("Node", "Source"):
         run([sys.executable, "-B", "scripts/test_system_skills.py"])
         run(["node", "--test", "scripts/system-skills.test.mjs", "scripts/product-licenses.test.mjs"])

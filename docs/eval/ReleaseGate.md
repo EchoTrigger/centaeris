@@ -39,10 +39,6 @@ The portable source gate checks formatting, compilation, Clippy, Core and
 SQLite contracts, the local Runtime, and the shared frontend packages. The
 Windows release gate additionally builds the TUI archive.
 
-The portable Rust gate also runs the headless benchmark client's standard-library
-behavior tests without external model requests. The Linux mock-model acceptance
-and Harbor adapter checks are described in [the adapter guide](https://github.com/EchoTrigger/centaeris/blob/c306564ab97a3f02417230ab156855dc10220f73/scripts/harbor/README.md).
-
 Runtime process, terminal and scheduler coverage is in the
 `centaeris-cli-runtime` test targets. The CLI integration target
 `local_execution_sandbox` checks native execution with the shipped entry point.

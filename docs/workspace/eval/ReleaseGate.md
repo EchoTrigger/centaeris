@@ -93,11 +93,6 @@ signature vectors, migration reconstruction and direct-write protection.
 Docker creation/adoption covers both network values. See
 [environment network policy](../architecture/EnvironmentNetwork.md).
 
-A full Harbor pass is one native task through profile binding, provision, setup,
-the public AgentRun, native verification and confirmed retirement. Focused
-boundary tests and mock transports are recorded separately from that integrated
-result. See [benchmark execution](../architecture/BenchmarkExecution.md).
-
 Ordinary Session input acceptance must preserve the admitted user message and
 attachments, durable supplement claim/ack and original Run identity through
 restart. Ordinary text cannot approve, answer or release a special wait. Core

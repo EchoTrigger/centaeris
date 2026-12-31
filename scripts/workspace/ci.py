@@ -47,8 +47,6 @@ def main(skip_frontend_tests=False, stage="All", api_part=None):
         django.extend(["--api-part", api_part])
     gates = [
         ("Portable CI behavior", [py, "-B", "scripts/workspace/test_ci.py"]),
-        ("Workspace Harbor adapter regressions", ["uv", "run", "--no-project", "--with", "harbor==0.21.0", "python", "-B",
-            "-m", "unittest", "discover", "-s", "scripts/harbor", "-p", "test_workspace*.py"]),
         ("Product version parity", [py, "-B", "scripts/workspace/test_product_version.py"]),
         ("Workspace source revision", ["node", "--test", "scripts/workspace/source-revision.test.mjs"]),
         ("Rust toolchain consistency", ["node", "--test", "scripts/workspace/rust-toolchain.test.mjs"]),
@@ -89,7 +87,7 @@ def main(skip_frontend_tests=False, stage="All", api_part=None):
         "Contracts": {"Portable CI behavior", "Product version parity", "Deployment identity contracts",
                       "Django migration drift", "Retired Workspace routes"},
         "ApiPostgres": {"Django PostgreSQL suite"},
-        "Support": {"Workspace Harbor adapter regressions", "Python discovery gate regressions",
+        "Support": {"Python discovery gate regressions",
                     "Historical workload evidence", "Performance harness isolation", "Performance workload metrics",
                     "Presentation delivery scenario",
                     "Document processor tests", "Performance artifact validation"},
@@ -101,7 +99,7 @@ def main(skip_frontend_tests=False, stage="All", api_part=None):
     elif stage in BACKEND_STAGES:
         gates = [gate for gate in gates if gate[0] in backend_labels[stage]]
     else:
-        gates = gates[:5] + rust_gates + gates[5:]
+        gates = gates[:4] + rust_gates + gates[4:]
     failures = []
     for label, args in gates:
         started = time.monotonic()

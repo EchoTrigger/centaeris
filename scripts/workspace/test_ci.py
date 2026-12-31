@@ -14,40 +14,18 @@ spec.loader.exec_module(ci)
 
 
 class PortableCITests(unittest.TestCase):
-    def test_workspace_harbor_runs_with_pinned_dependency_early_in_support_stage(self):
-        harbor = ["uv", "run", "--no-project", "--with", "harbor==0.21.0", "python", "-B",
-                  "-m", "unittest", "discover", "-s", "scripts/harbor", "-p", "test_workspace*.py"]
-        config = {"services": {"document-processor": {}, "api-init": {},
-                  "chat-worker": {"depends_on": {"api-init": {"condition": "service_completed_successfully"}}},
-                  "material-worker": {"depends_on": {"document-processor": {"condition": "service_completed_successfully"}}}}}
-        for stage in ci.STAGES:
-            with self.subTest(stage=stage):
-                calls = []
-                def record(label, args, **kwargs):
-                    calls.append(args)
-                    return json.dumps(config)
-                with patch.object(ci, "run", record):
-                    ci.main(stage=stage)
-                self.assertEqual(calls.count(harbor), 1 if stage in ("Support", "All") else 0)
-                if stage in ("Support", "All"):
-                    adapter = calls.index(harbor)
-                    self.assertLess(adapter, next(i for i, command in enumerate(calls)
-                                                  if "scripts/workspace/python_test_gate.py" in command))
-
     def test_support_failure_reports_failure_after_other_independent_checks(self):
         calls = []
-        def fail_adapter(label, args, **kwargs):
+        def fail_discovery(label, args, **kwargs):
             calls.append(args)
-            if "harbor==0.21.0" in args:
+            if args[-2:] == ["scripts/workspace/python_test_gate.py", "gate"]:
                 raise subprocess.CalledProcessError(1, args)
-            return json.dumps({"services": {"document-processor": {}, "api-init": {},
-                "chat-worker": {"depends_on": {"api-init": {"condition": "service_completed_successfully"}}},
-                "material-worker": {"depends_on": {"document-processor": {"condition": "service_completed_successfully"}}}}})
-        with patch.object(ci, "run", fail_adapter):
-            with self.assertRaisesRegex(RuntimeError, "Workspace Harbor adapter regressions"):
+        with patch.object(ci, "run", fail_discovery):
+            with self.assertRaisesRegex(RuntimeError, "Python discovery gate regressions"):
                 ci.main(stage="Support")
-        self.assertTrue(any("scripts/workspace/python_test_gate.py" in command for command in calls))
-        self.assertFalse(any("scripts/workspace/runtime_outbox_gate.py" in command for command in calls))
+        self.assertTrue(any(command[-2:] == ["scripts/workspace/python_test_gate.py", "document_processor"]
+                            for command in calls))
+        self.assertFalse(any(command[-2:] == ["scripts/workspace/python_test_gate.py", "api"] for command in calls))
 
     def test_compose_structure_chooses_isolated_capacity_inputs_without_changing_host_environment(self):
         host_environment = {key: value for key, value in os.environ.items()
