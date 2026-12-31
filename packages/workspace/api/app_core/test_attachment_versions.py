@@ -3,7 +3,6 @@ from tempfile import TemporaryDirectory
 from uuid import uuid4
 
 from asgiref.sync import async_to_sync
-from django.conf import settings
 from django.core.files.storage import default_storage
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.test import TestCase, override_settings
@@ -15,14 +14,13 @@ from .deferred_input import resolved_input_storage
 from .http.downloads import _select_source_object_download, _stream_selected
 from .library_text import save_text
 from .models import AgentRun, Artifact, ModelConfig, Session, SessionAssetLink, SourceObject, Workspace, WorkspaceMembership
-from .supplement_inputs import capture_supplement_inputs
+from .supplement_inputs import capture_supplement_inputs, verified_copy
 from .test_personal_library_materials import PersonalLibraryMaterialFixture
 from .test_source_word_ingestion import WordSourceFixture
 from .testing import create_session
 from .tests import streaming_response_bytes
 
 
-@override_settings(WORKSPACE_EXECUTOR="worker")
 class SourceAttachmentTests(WordSourceFixture, TestCase):
     def setUp(self):
         super().setUp()
@@ -162,17 +160,14 @@ class PersonalAttachmentTests(PersonalLibraryMaterialFixture, TestCase):
         with self.assertRaisesRegex(DeferredInputResolutionError, "asset_unavailable"):
             resolved_input_storage(run, link.pk, run.authorization.digest)
 
-    def test_same_size_corruption_is_rejected_on_initial_internal_read(self):
+    def test_same_size_corruption_is_rejected_when_staging_accepted_input(self):
         link = self.upload("data.bin", b"exact")
         run = self.new_run(message_refs=[link.pk])
         with default_storage.open(link.userLibraryObject.storageKey, "wb") as handle:
             handle.write(b"wrong")
-        response = self.client.post("/internal/agent-runs/read-input", {
-            "schema": "runtime.deferred_input.read.v1", "agentRunId": run.pk,
-            "authorizationDigest": run.authorization.digest, "inputRef": link.pk,
-            "sourceVersion": "1", "sha256": link.capturedSha256,
-        }, content_type="application/json", HTTP_X_INTERNAL_TOKEN=settings.INTERNAL_API_TOKEN)
-        self.assertEqual(response.status_code, 409)
+        resolved, source = resolved_input_storage(run, link.pk, run.authorization.digest)
+        with self.assertRaisesRegex(DeferredInputResolutionError, "stale_generation"):
+            verified_copy(source, resolved["sizeBytes"], link.capturedSha256)
 
     def test_remapped_attachment_retains_only_the_accepted_file_revision(self):
         link = self.upload("raw.txt", b"first")

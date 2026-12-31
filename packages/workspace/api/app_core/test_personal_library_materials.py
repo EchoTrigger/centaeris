@@ -14,7 +14,6 @@ from django.core.files.storage import default_storage
 from django.db import IntegrityError, transaction, close_old_connections
 from django.test import TestCase, TransactionTestCase, override_settings
 from django.db.migrations.executor import MigrationExecutor
-from asgiref.sync import async_to_sync
 
 from .agent_run_authorization_factory import create_agent_run_authorization
 from .assets import captured_input_fields, DeferredInputResolutionError, store_bytes, tombstone_stored_object
@@ -28,7 +27,8 @@ from .material_identity import processing_spec_digest
 from .models import (AgentRun, LibraryNoteRevision, ModelConfig, RunMaterialAdmission,
                      SessionAssetLink, SessionEvent, SessionMaterialInput, Workspace, WorkspaceMembership, UserLibraryObject)
 from .test_platform_mcp import processing_specification
-from .testing import create_session, leased_lifecycle_job_fixture
+from .supplement_inputs import verified_copy
+from .testing import create_session
 from .migration_testing import isolated_migration_database
 
 
@@ -81,11 +81,6 @@ class PersonalLibraryMaterialFixture:
         call_id = self.call(run, ref)
         result = prepare_original(run.pk, run.authorization.digest, ref, call_id)
         return result["resolvedInput"], call_id
-
-    def internal(self, path, body):
-        return self.client.post("/internal/agent-runs/materials/" + path,
-            data=json.dumps(body), content_type="application/json", HTTP_X_INTERNAL_TOKEN=settings.INTERNAL_API_TOKEN)
-
 
 class PersonalLibraryMaterialTests(PersonalLibraryMaterialFixture, TestCase):
     def test_discovery_is_read_only_metadata_paginated_and_owner_scoped(self):
@@ -212,15 +207,12 @@ class PersonalLibraryMaterialTests(PersonalLibraryMaterialFixture, TestCase):
         context = material_context(run.pk, run.authorization.digest)
         self.assertIsNone(context["pendingInputs"][0]["reservations"][0]["callId"])
 
-    def test_download_requires_preparation_and_fresh_version_and_membership(self):
+    def test_file_confirmation_requires_preparation_fresh_version_and_membership(self):
         run = self.new_run()
         ref = library_descriptor(run, self.note)["inputRef"]
-        request = {"schema": "runtime.deferred_input.read.v1", "agentRunId": run.pk,
-            "authorizationDigest": run.authorization.digest, "inputRef": ref,
-            "sourceVersion": "1", "sha256": self.note.sha256}
-        response = self.client.post("/internal/agent-runs/read-input", data=json.dumps(request),
-            content_type="application/json", HTTP_X_INTERNAL_TOKEN=settings.INTERNAL_API_TOKEN)
-        self.assertEqual(response.status_code, 409)
+        unprepared = self.call(run, ref)
+        with self.assertRaisesRegex(KnowledgeError, "material_execution_admission_missing"):
+            confirm_original(run.pk, run.authorization.digest, ref, "1", self.note.sha256, unprepared)
         original, call_id = self.prepare(run)
         save_note(self.user, self.note.pk, save_id=uuid4().hex, base_generation=1, display_name="Report", markdown="updated")
         with self.assertRaises(DeferredInputResolutionError) as stale:
@@ -235,19 +227,11 @@ class PersonalLibraryMaterialTests(PersonalLibraryMaterialFixture, TestCase):
     def test_download_streams_original_bytes_and_does_not_create_citations(self):
         run = self.new_run()
         original, _call_id = self.prepare(run)
-        response = self.client.post("/internal/agent-runs/read-input", data=json.dumps({
-            "schema": "runtime.deferred_input.read.v1", "agentRunId": run.pk,
-            "authorizationDigest": run.authorization.digest, "inputRef": original["inputRef"],
-            "sourceVersion": original["sourceVersion"], "sha256": original["sha256"]}),
-            content_type="application/json", HTTP_X_INTERNAL_TOKEN=settings.INTERNAL_API_TOKEN)
-        self.assertEqual(response.status_code, 200)
-        self.assertEqual(response["X-Content-Sha256"], original["sha256"])
-        self.assertEqual(response["X-Source-Version"], "1")
-
-        async def consume():
-            return b"".join([chunk async for chunk in response.streaming_content])
-
-        self.assertEqual(async_to_sync(consume)(), "exact original\r\n正文".encode())
+        resolved, source = resolved_input_storage(run, original["inputRef"], run.authorization.digest)
+        self.assertEqual(resolved, original)
+        self.assertEqual(resolved["sourceVersion"], "1")
+        with verified_copy(source, resolved["sizeBytes"], original["sha256"]) as data:
+            self.assertEqual(data.read(), "exact original\r\n正文".encode())
         from .models import MaterialEvidenceReceipt, SessionCitationProjection
         self.assertFalse(MaterialEvidenceReceipt.objects.exists())
         self.assertFalse(SessionCitationProjection.objects.exists())
@@ -305,58 +289,45 @@ class PersonalLibraryMaterialTests(PersonalLibraryMaterialFixture, TestCase):
         self.note.refresh_from_db()
         self.assertNotEqual(library_descriptor(run, self.note)["inputRef"], original["inputRef"])
 
-    def test_reconcile_requires_live_execute_lease_and_settles_only_observed_admission(self):
+    def test_historical_absence_does_not_release_a_later_reservation(self):
         run = self.new_run()
-        original, _call = self.prepare(run)
+        original, previous_call = self.prepare(run)
         pending = material_context(run.pk, run.authorization.digest)["pendingInputs"][0]
-        owner = leased_lifecycle_job_fixture(self, run)
-        body = {"schema": "workspace.material.reconcile.v1", "agentRunId": run.pk,
-                "authorizationDigest": run.authorization.digest, "jobId": "agent_run.lifecycle:" + run.pk,
-                "leaseOwner": owner, "inputs": [{"inputRef": original["inputRef"],
-                    "sourceVersion": original["sourceVersion"], "sha256": original["sha256"], "state": "absent",
-                    "admissionIds": [item["admissionId"] for item in pending["reservations"]]}]}
+        previous = pending["reservations"][0]["admissionId"]
         other_call = self.call(run, original["inputRef"])
         prepare_original(run.pk, run.authorization.digest, original["inputRef"], other_call)
-        rejected = self.internal("reconcile", {**body, "leaseOwner": "worker:wrong-owner"})
-        self.assertEqual(rejected.status_code, 409)
-        self.assertFalse(RunMaterialAdmission.objects.filter(settled_absent=True).exists())
-        settled = self.internal("reconcile", body)
-        self.assertEqual(settled.status_code, 200, settled.content)
+        # A historical absence applies only to the recorded admission.
+        RunMaterialAdmission.objects.filter(pk=previous).update(settled_absent=True)
+        with self.assertRaisesRegex(KnowledgeError, "material_execution_admission_missing"):
+            confirm_original(run.pk, run.authorization.digest, original["inputRef"],
+                             original["sourceVersion"], original["sha256"], previous_call)
+        remaining = material_context(run.pk, run.authorization.digest)["pendingInputs"][0]["reservations"]
+        self.assertEqual([item["callId"] for item in remaining], [other_call])
         self.assertEqual(RunMaterialAdmission.objects.filter(settled_absent=True).count(), 1)
         self.assertEqual(RunMaterialAdmission.objects.filter(settled_absent=False).count(), 1)
         self.assertEqual(reserved_original_bytes(run), original["sizeBytes"])
 
-    def test_invalid_confirmed_input_is_settled_without_pending_reservations_or_new_evidence(self):
+    def test_stale_confirmed_input_retains_budget_until_historical_absence_without_creating_evidence(self):
         run = self.new_run()
         original, call_id = self.prepare(run)
-        confirmed = self.internal("confirm", {
-            "schema": "workspace.material.confirm.v1", "agentRunId": run.pk,
-            "authorizationDigest": run.authorization.digest, "inputRef": original["inputRef"],
-            "sourceVersion": original["sourceVersion"], "sha256": original["sha256"], "callId": call_id})
-        self.assertEqual(confirmed.status_code, 200, confirmed.content)
-        self.assertEqual(confirmed.json()["resolvedInput"], original)
+        confirmed = confirm_original(run.pk, run.authorization.digest, original["inputRef"],
+                                     original["sourceVersion"], original["sha256"], call_id)
+        self.assertEqual(confirmed["resolvedInput"], original)
         save_note(self.user, self.note.pk, save_id=uuid4().hex, base_generation=1,
                   display_name="Report", markdown="new version")
         run.status = "completed"
         run.save(update_fields=["status"])
         current = self.new_run()
-        context = self.internal("context", {"schema": "workspace.material.context.read.v1",
-            "agentRunId": current.pk, "authorizationDigest": current.authorization.digest})
-        self.assertEqual(context.status_code, 200, context.content)
-        self.assertEqual(context.json()["inputs"], [])
-        self.assertEqual(context.json()["pendingInputs"], [{
+        context = material_context(current.pk, current.authorization.digest)
+        self.assertEqual(context["inputs"], [])
+        self.assertEqual(context["pendingInputs"], [{
             "resolvedInput": original, "state": "stale_generation", "reservations": []}])
         self.assertEqual(reserved_original_bytes(current), original["sizeBytes"])
         event_count = SessionEvent.objects.count()
-        owner = leased_lifecycle_job_fixture(self, current)
-        settled = self.internal("reconcile", {
-            "schema": "workspace.material.reconcile.v1", "agentRunId": current.pk,
-            "authorizationDigest": current.authorization.digest,
-            "jobId": "agent_run.lifecycle:" + current.pk, "leaseOwner": owner,
-            "inputs": [{"inputRef": original["inputRef"], "sourceVersion": original["sourceVersion"],
-                        "sha256": original["sha256"], "state": "absent", "admissionIds": []}]})
-        self.assertEqual(settled.status_code, 200, settled.content)
-        self.assertFalse(SessionMaterialInput.objects.get().confirmed)
+        self.assertTrue(SessionMaterialInput.objects.get().confirmed)
+        # Historical reconciliation removed the confirmation. It did not create new evidence.
+        SessionMaterialInput.objects.update(confirmed=False)
+        self.assertEqual(material_context(current.pk, current.authorization.digest)["pendingInputs"], [])
         self.assertEqual(reserved_original_bytes(current), 0)
         self.assertEqual(SessionEvent.objects.count(), event_count)
         self.assertFalse(SessionEvent.objects.filter(payload__type="tool_result").exists())
@@ -461,7 +432,18 @@ class PersonalLibraryAdmissionTests(PersonalLibraryMaterialFixture, TransactionT
     serialized_rollback = True
 
     def test_new_run_acceptance_rejects_new_129th_attachment_but_allows_retained_identity(self):
-        run = self.new_run()
+        from .chat_dispatch import ChatDispatch
+        from .test_quota_dispatch import create_model
+        from .workspace_run_lease import cancel_workspace_run, claim_workspace_run
+
+        model = create_model(self.workspace)
+        self.client.force_login(self.user)
+        url = f"/api/workspaces/{self.workspace.pk}/sessions/{self.session.pk}/messages"
+        response = self.client.post(url, {"operationId": "retain-originals", "text": "Retain files",
+                                          "modelConfigRef": model.pk}, content_type="application/json")
+        self.assertEqual(response.status_code, 202, response.content)
+        run = AgentRun.objects.get(pk=response.json()["agentRunId"])
+        ChatDispatch(claim_workspace_run(run.pk)).start(tools=True)
         first = None
         for index in range(128):
             original, call_id = self.prepare(run, self.note if index == 0 else self.new_note(f"Retained {index}", ""))
@@ -469,32 +451,25 @@ class PersonalLibraryAdmissionTests(PersonalLibraryMaterialFixture, TransactionT
                              original["sourceVersion"], original["sha256"], call_id)
             if first is None:
                 first = original
-        from .testing import release_simulated_run
-        release_simulated_run(self, run)
+        cancel_workspace_run(run)
         overflow = self.new_note("Extra attachment", "")
         link = self.attach(overflow)
-        self.client.force_login(self.user)
-        url = f"/api/workspaces/{self.workspace.pk}/sessions/{self.session.pk}/messages"
-        body = {"operationId": "reject-input-overflow", "text": "Use the new file", "modelConfigRef": self.model.pk,
+        body = {"operationId": "reject-input-overflow", "text": "Use the new file", "modelConfigRef": model.pk,
                 "attachmentRefs": [link.pk]}
         from .models import HostedOperationReceipt, AgentRunAuthorization, RunMaterialScope
         before = (AgentRun.objects.count(), AgentRunAuthorization.objects.count(), RunMaterialScope.objects.count())
-        with patch("app_core.http.workspaces.request_execution_profile", return_value={
-                "schema": "runtime.execution_profile.v1", "imageDigest": "sha256:" + "a" * 64}), \
-                patch("app_core.http.workspaces.schedule_agent_run_lifecycle", return_value="inserted") as schedule:
-            rejected = self.client.post(url, json.dumps(body), content_type="application/json")
-            self.assertEqual(rejected.status_code, 409, rejected.content)
-            self.assertEqual(rejected.json(), {"error": "material_execution_input_count_exceeded"})
-            self.assertEqual((AgentRun.objects.count(), AgentRunAuthorization.objects.count(), RunMaterialScope.objects.count()), before)
-            self.assertFalse(HostedOperationReceipt.objects.filter(operationId=body["operationId"]).exists())
-            schedule.assert_not_called()
-            link.delete()
-            same = self.attach(self.note)
-            accepted = self.client.post(url, json.dumps({**body, "operationId": "accept-retained-input",
-                "attachmentRefs": [same.pk]}), content_type="application/json")
-            self.assertEqual(accepted.status_code, 202, accepted.content)
-            accepted_run = AgentRun.objects.get(pk=accepted.json()["agentRunId"])
-            self.assertEqual(accepted_run.authorization.payload["assetRefs"][0]["inputRef"], first["inputRef"])
-            self.assertEqual(accepted_run.authorization.payload["messageAssetRefs"], [first["inputRef"]])
-            self.assertEqual(SessionMaterialInput.objects.count(), 128)
-            schedule.assert_called_once()
+        rejected = self.client.post(url, json.dumps(body), content_type="application/json")
+        self.assertEqual(rejected.status_code, 409, rejected.content)
+        self.assertEqual(rejected.json(), {"error": "material_execution_input_count_exceeded"})
+        self.assertEqual((AgentRun.objects.count(), AgentRunAuthorization.objects.count(), RunMaterialScope.objects.count()), before)
+        self.assertFalse(HostedOperationReceipt.objects.filter(operationId=body["operationId"]).exists())
+        link.delete()
+        same = self.attach(self.note)
+        accepted = self.client.post(url, json.dumps({**body, "operationId": "accept-retained-input",
+            "attachmentRefs": [same.pk]}), content_type="application/json")
+        self.assertEqual(accepted.status_code, 202, accepted.content)
+        accepted_run = AgentRun.objects.get(pk=accepted.json()["agentRunId"])
+        self.assertEqual(accepted_run.authorization.payload["assetRefs"][0]["inputRef"], first["inputRef"])
+        self.assertEqual(accepted_run.authorization.payload["messageAssetRefs"], [first["inputRef"]])
+        self.assertEqual(SessionMaterialInput.objects.count(), 128)
+        self.assertIsNotNone(claim_workspace_run(accepted_run.pk))
