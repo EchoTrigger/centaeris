@@ -1,4 +1,6 @@
 """Historical upgrades preserve links without applying stale manual grants."""
+from datetime import timedelta
+
 from django.db.migrations.exceptions import IrreversibleError
 from django.db.migrations.executor import MigrationExecutor
 from django.test import TransactionTestCase

@@ -455,10 +455,9 @@ citation projection handle citations. Runtime's first-party integration is in
 Run the [release gate](../eval/ReleaseGate.md) for integration validation.
 The audited API suite covers authorization, cancellation, leases, lifecycle
 locks, storage recovery and successful-call binding.
-`scripts/workspace/platform-mcp-client-gate.py` exercises real Rust/Python transport and
-citation contracts against an isolated database. Its `--shared-source` option
-exercises Search and content reads without attachments, including incomplete
-coverage, a complete miss, version changes and revocation.
+`test_chat_materials.py` exercises search, content reads, citation binding,
+version changes and revocation through the worker. `test_chat_mcp.py` verifies
+plugin permissions, credential rotation and dispatch results.
 
 The opt-in isolated Docker probes are
 `scripts/workspace/platform-material-processing-gate.py`,

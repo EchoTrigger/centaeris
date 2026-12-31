@@ -46,15 +46,22 @@ class SessionPayloadCodecTests(unittest.TestCase):
 
     def test_ordered_observation_storage_matches_rust_fixture(self):
         from pathlib import Path
-        from app_core.http import internal_model
+        import hashlib
 
         fixture = Path(__file__).resolve().parents[4] / "tests/workspace/fixtures/model_observation_record.json"
         source = json.loads(fixture.read_text(encoding="utf-8"))
         stored = source["encoded"]
         messages = [value["message"] for value in source["wire"]["payload"]["observations"] if value["kind"] == "message"]
-        self.assertEqual(internal_model._dispatch_message_digest(messages), stored["dispatchMessageDigest"])
+        encoded = json.dumps(messages, ensure_ascii=False, separators=(",", ":"), sort_keys=True).encode()
+        self.assertEqual("sha256:" + hashlib.sha256(b"workspace.model_dispatch_messages.v1\0" + encoded).hexdigest(),
+                         stored["dispatchMessageDigest"])
+        wire = source["wire"]
+        fields = [wire.get("sessionId"), wire.get("agentRunId"), wire.get("eventId"), wire["payload"].get("purpose"),
+                  source["sequence"], stored["baseSequence"], stored["previousSequence"],
+                  stored["observationCount"], stored["changes"], stored["dispatchMessageDigest"]]
+        encoded = json.dumps(fields, ensure_ascii=False, separators=(",", ":")).encode()
         self.assertEqual(
-            internal_model._observation_record_digest(source["sequence"], source["wire"], stored),
+            "sha256:" + hashlib.sha256(b"centaeris.model_observation_record.v1\0" + encoded).hexdigest(),
             stored["observationDigest"],
         )
 

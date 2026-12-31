@@ -146,7 +146,6 @@ def mcp_fixture(case, *, dynamic=False):
             thread.join()
 
 
-@override_settings(WORKSPACE_EXECUTOR="worker")
 class WebMcpTests(WebRunFixture, TransactionTestCase):
     serialized_rollback = True
 

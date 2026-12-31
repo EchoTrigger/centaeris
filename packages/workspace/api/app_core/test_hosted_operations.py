@@ -7,11 +7,11 @@ from unittest.mock import Mock, patch
 
 from django.contrib.auth.models import User
 from django.core.files.uploadedfile import SimpleUploadedFile
-from django.db import close_old_connections, connection
+from django.db import close_old_connections
 from django.test import Client, TestCase, TransactionTestCase, override_settings
 from django.utils import timezone
 
-from app_core.models import AgentRun, HostedOperationReceipt, ModelConfig, Session, Workspace, WorkspaceMembership
+from app_core.models import AgentRun, ModelConfig, Session, Workspace, WorkspaceMembership
 
 
 PROFILE = {"schema": "runtime.execution_profile.v1",

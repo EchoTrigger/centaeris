@@ -9,7 +9,7 @@ from django.conf import settings
 from django.http import JsonResponse
 from django.db import connection, connections, transaction
 from django.db.backends.postgresql.base import DatabaseWrapper
-from django.test import TransactionTestCase, override_settings
+from django.test import TransactionTestCase
 
 from . import model_background
 from .chat_dispatch import ChatDispatch
@@ -33,7 +33,6 @@ def database_probe(request):
     return JsonResponse({"value": value, "pid": os.getpid()})
 
 
-@override_settings(WORKSPACE_EXECUTOR="worker")
 class ModelDatabaseLeaseTests(WebRunFixture, TransactionTestCase):
     serialized_rollback = True
 

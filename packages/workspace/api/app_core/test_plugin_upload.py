@@ -164,7 +164,6 @@ class PluginUploadLifecycleTests(TestCase):
         self.base = f"/api/workspaces/{self.workspace.id}/plugins"
         self.client.force_login(self.admin)
 
-    @override_settings(WORKSPACE_EXECUTOR="worker")
     def test_worker_installs_projects_and_rechecks_bytes_without_starting_a_tool(self):
         manifest = {"name": "banana", "version": "1.0.0", "paths": {
             "skills": ["skills"], "hooks": ["guard.json"], "mcpServers": ["tools.json"],

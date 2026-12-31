@@ -3,7 +3,7 @@ import base64
 from hashlib import sha256
 from unittest.mock import patch
 
-from django.test import TransactionTestCase, override_settings
+from django.test import TransactionTestCase
 from django.utils import timezone
 
 from .artifact_publish import ArtifactPublishError
@@ -18,7 +18,6 @@ from .workspace_run_lease import WorkspaceLeaseLost, cancel_workspace_run, claim
 RESULT = DATA[::-1]
 
 
-@override_settings(WORKSPACE_EXECUTOR="worker")
 class LocalFileTests(InputPublicationFixture, TransactionTestCase):
     serialized_rollback = True
 

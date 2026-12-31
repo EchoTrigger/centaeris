@@ -50,7 +50,6 @@ class InputPublicationFixture(WebRunFixture):
         self.ref, = self.run_row.authorization.payload["messageAssetRefs"]
 
 
-@override_settings(WORKSPACE_EXECUTOR="worker")
 class InputPublicationTests(SharedMaterialFixture, InputPublicationFixture, TransactionTestCase):
     serialized_rollback = True
 

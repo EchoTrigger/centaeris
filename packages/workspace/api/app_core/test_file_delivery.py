@@ -3,7 +3,7 @@ from datetime import timedelta
 import json
 from unittest.mock import patch
 
-from django.test import TransactionTestCase, override_settings
+from django.test import TransactionTestCase
 from django.utils import timezone
 
 from .artifact_publish import ArtifactPublishError
@@ -19,7 +19,6 @@ from .workspace_run_lease import (
 )
 
 
-@override_settings(WORKSPACE_EXECUTOR="worker")
 class FileDeliveryTests(InputPublicationFixture, TransactionTestCase):
     serialized_rollback = True
 

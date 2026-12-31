@@ -10,7 +10,6 @@ from django.contrib.auth import get_user_model
 from django.core.handlers.asgi import ASGIHandler
 from django.test import Client, SimpleTestCase, TestCase, override_settings
 from django.urls import Resolver404, resolve
-from django.utils import timezone
 from pydantic import ValidationError
 from jsonschema import Draft202012Validator
 
@@ -18,21 +17,16 @@ from api.ninja_api import api
 from app_core import agent_run_stream
 from app_core.http import storage_stream
 from app_core.http.schema import ModelResponse
-from app_core.http.stream_response import OwnedAsyncStreamingHttpResponse
 from app_core.model_catalog import _load_catalog, request_model_catalog
 from app_core.models import (
     HostedOperationReceipt,
     Session,
     ModelConfig,
     ModelRunLog,
-    ModelProvider,
-    ProviderCredential,
     AgentRun,
-    SessionEvent,
     Workspace,
 )
 from app_core.testing import create_session
-from app_core.agent_run_authorization_factory import create_agent_run_authorization
 
 
 class ModelCatalogTests(SimpleTestCase):

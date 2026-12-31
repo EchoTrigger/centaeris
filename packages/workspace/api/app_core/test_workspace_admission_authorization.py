@@ -45,7 +45,6 @@ class WorkspaceAdmissionContractTests(SimpleTestCase):
                 workspace_admission_proof(payload | change)
 
 
-@override_settings(WORKSPACE_EXECUTOR="worker")
 class WorkspaceAdmissionAuthorizationTests(OperationFixture, TestCase):
     def setUp(self):
         super().setUp()
@@ -100,7 +99,6 @@ class WorkspaceAdmissionAuthorizationTests(OperationFixture, TestCase):
             validate_workspace_admission(self.run)
 
 
-@override_settings(WORKSPACE_EXECUTOR="worker")
 class WorkspaceAdmissionInputTests(OperationFixture, TestCase):
     def test_workspace_can_verify_an_attachment_but_runtime_cannot_access_it(self):
         with TemporaryDirectory() as storage, override_settings(MEDIA_ROOT=storage):

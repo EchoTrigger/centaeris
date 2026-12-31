@@ -23,7 +23,6 @@ from .workspace_run_lease import (
 )
 
 
-@override_settings(WORKSPACE_EXECUTOR="worker")
 class ChatDispatchTests(WebRunFixture, TransactionTestCase):
     serialized_rollback = True
 

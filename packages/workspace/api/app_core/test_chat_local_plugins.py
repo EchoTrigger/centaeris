@@ -22,7 +22,6 @@ def tree(files):
     return "sha256:" + digest.hexdigest()
 
 
-@override_settings(WORKSPACE_EXECUTOR="worker")
 class LocalPluginTests(WebRunFixture, TestCase):
     def install(self, *, program="bin/words.py", handler=None):
         root = Path(self.enterContext(TemporaryDirectory()))

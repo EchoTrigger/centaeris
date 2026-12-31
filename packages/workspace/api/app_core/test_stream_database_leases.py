@@ -14,7 +14,7 @@ from unittest.mock import patch
 import weakref
 
 from asgiref.sync import ThreadSensitiveContext, sync_to_async
-from django.db import connection, connections
+from django.db import connections
 from django.db.backends.postgresql.base import DatabaseWrapper
 from django.conf import settings
 from django.contrib.auth import get_user_model

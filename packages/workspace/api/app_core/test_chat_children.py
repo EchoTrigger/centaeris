@@ -6,7 +6,7 @@ from threading import Event
 from unittest.mock import patch
 
 from django.db import connections
-from django.test import TransactionTestCase, override_settings
+from django.test import TransactionTestCase
 from django.utils import timezone
 
 from .chat_children import _claim, child_attempts, child_tool, children_ready_to_park, validate_child
@@ -18,7 +18,6 @@ from .test_workspace_run_lease import WebRunFixture
 from .workspace_run_lease import WorkspaceLeaseLost, cancel_workspace_run, claim_workspace_run
 
 
-@override_settings(WORKSPACE_EXECUTOR="worker")
 class ChatChildTests(WebRunFixture, TransactionTestCase):
     serialized_rollback = True
 

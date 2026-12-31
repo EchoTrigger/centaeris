@@ -20,7 +20,6 @@ from .workspace_transcript import read_transcript_patches, worker_generation
 from .workspace_run_lease import claim_workspace_run
 
 
-@override_settings(WORKSPACE_EXECUTOR="worker")
 class ChatContinuationTests(WebRunFixture, TransactionTestCase):
     serialized_rollback = True
 

@@ -31,14 +31,12 @@ from app_core.hosted_operations import (
 from app_core.models import (
     Session,
     SessionProject,
-    ModelConfig,
     SessionAssetLink,
     SessionEvent,
     AgentRun,
     McpBearerCredential,
     Workspace,
     WorkspacePluginEnablement,
-    validate_thinking_mode,
 )
 from app_core.plugin_catalog import (
     activation_digest,
@@ -110,7 +108,6 @@ from .library import (
 from .schema import ErrorResponse, SourceId, StrictSchema
 from .security import session_auth, usage_auth
 from .serialization import (
-    serialize_model,
     serialize_session,
     serialize_session_project,
     serialize_workspace,

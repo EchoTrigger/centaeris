@@ -60,7 +60,7 @@ class ChatMaterialFixture(SharedMaterialFixture, WebRunFixture):
         return {"op": "beginTool", "name": name, "callId": call_id, "arguments": args}
 
 
-@override_settings(WORKSPACE_EXECUTOR="worker", MATERIAL_BM25_ENABLED=True)
+@override_settings(MATERIAL_BM25_ENABLED=True)
 class ChatMaterialTests(ChatMaterialFixture, TransactionTestCase):
     serialized_rollback = True
 

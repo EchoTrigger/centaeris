@@ -6,6 +6,7 @@ from django.contrib.auth.models import User
 from django.db import connection
 from django.test import TransactionTestCase, override_settings
 
+from .environment_maintenance import MaintenanceError
 from .environment_profile import bind_environment_profile
 from .models import AgentRun, EnvironmentMaintenanceOperation, Workspace
 from .test_unified_environment_profile import profile
@@ -44,20 +45,19 @@ class EnvironmentProvisionTests(TransactionTestCase):
             cursor.execute('DROP TABLE runtime.execution_instances')
 
     def issue(self, body=None):
-        return self.client.post(self.url, json.dumps(self.body if body is None else body),
-            content_type='application/json', HTTP_X_ENVIRONMENT_MAINTENANCE_TOKEN=TOKEN)
+        from .environment_provision import issue_provision_authorization
+        return issue_provision_authorization(self.environment.pk, self.body if body is None else body)
 
     def release(self, grant):
-        return self.client.post(f'/internal/environments/{self.environment.pk}/maintenance-operations/provision-one/release',
-            json.dumps({'schema': 'workspace.environment_maintenance.release.v1',
-                'controllerEpoch': grant['payload']['controllerEpoch'],
-                'controllerLeaseDigest': grant['payload']['controllerLeaseDigest']}),
-            content_type='application/json', HTTP_X_ENVIRONMENT_MAINTENANCE_TOKEN=TOKEN)
+        from .environment_maintenance import release_maintenance_operation
+        return release_maintenance_operation(self.environment.pk, "provision-one", {
+            'schema': 'workspace.environment_maintenance.release.v1',
+            'controllerEpoch': grant['payload']['controllerEpoch'],
+            'controllerLeaseDigest': grant['payload']['controllerLeaseDigest'],
+        })
 
     def test_provision_derives_the_owner_and_profile_without_a_run_or_invented_target(self):
-        response = self.issue()
-        self.assertEqual(response.status_code, 200, response.content)
-        grant = response.json()
+        grant = self.issue()
         payload = grant['payload']
         self.assertEqual(payload['operationKind'], 'provision')
         self.assertEqual(payload['userId'], str(self.session.owner_id))
@@ -72,15 +72,19 @@ class EnvironmentProvisionTests(TransactionTestCase):
         self.assertIsNone(operation.container_id)
         self.assertEqual(operation.request['kind'], 'provisionEnvironment')
         with patch('app_core.environment_maintenance._now_ms', return_value=payload['expiresAtMs'] + 1):
-            self.assertEqual(self.issue().json(), grant)
-        self.assertEqual(self.issue(self.body | {'operationId': 'competing'}).status_code, 409)
-        self.assertEqual(self.issue(self.body | {'userId': 'caller'}).status_code, 400)
+            self.assertEqual(self.issue(), grant)
+        with self.assertRaises(MaintenanceError) as failure:
+            self.issue(self.body | {'operationId': 'competing'})
+        self.assertEqual(failure.exception.status, 409)
+        with self.assertRaises(MaintenanceError) as failure:
+            self.issue(self.body | {'userId': 'caller'})
+        self.assertEqual(failure.exception.status, 400)
 
     def test_release_requires_an_exact_immutable_runtime_provision_receipt(self):
-        response = self.issue()
-        self.assertEqual(response.status_code, 200, response.content)
-        grant = response.json()
-        self.assertEqual(self.release(grant).status_code, 409)
+        grant = self.issue()
+        with self.assertRaises(MaintenanceError) as failure:
+            self.release(grant)
+        self.assertEqual(failure.exception.status, 409)
         payload = grant['payload']
         instance, container = 'instance_' + 'a' * 64, 'b' * 64
         with connection.cursor() as cursor:
@@ -91,9 +95,8 @@ class EnvironmentProvisionTests(TransactionTestCase):
                     json.dumps({'kind': 'provisioned', 'instanceId': instance, 'containerId': container,
                         'profileDigest': payload['environmentProfileDigest']}), 1])
         released = self.release(grant)
-        self.assertEqual(released.status_code, 200, released.content)
-        self.assertTrue(released.json()['released'])
-        self.assertEqual(self.release(grant).json(), released.json())
+        self.assertTrue(released['released'])
+        self.assertEqual(self.release(grant), released)
         self.environment.refresh_from_db()
         self.assertTrue(self.environment.controller_released)
 
@@ -103,6 +106,5 @@ class EnvironmentProvisionTests(TransactionTestCase):
         with patch('app_core.environment_provision.plugin_activation_for_workspace',
                 return_value=snapshot) as activation:
             response = self.issue()
-        self.assertEqual(response.status_code, 200, response.content)
         activation.assert_called_once_with(self.workspace)
-        self.assertEqual(response.json()['payload']['pluginActivation'], snapshot)
+        self.assertEqual(response['payload']['pluginActivation'], snapshot)

@@ -7,7 +7,7 @@ from unittest.mock import patch
 from django.core.management import call_command
 from django.core.management.base import CommandError
 from django.db import IntegrityError, connection, transaction
-from django.test import TestCase, override_settings
+from django.test import TestCase
 
 from .agent_run_authorization_factory import create_agent_run_authorization
 from .models import AgentRun, AgentRunEnvironmentRelease, ModelRunLog, Session
@@ -47,7 +47,6 @@ def prepare():
     return output.getvalue().strip()
 
 
-@override_settings(WORKSPACE_EXECUTOR="worker")
 class WorkerUpgradeTests(OperationFixture, TestCase):
     def setUp(self):
         super().setUp()

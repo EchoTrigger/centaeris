@@ -3,7 +3,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 from django.test import SimpleTestCase, override_settings
 from . import deferred_input as inputs
-from .runtime_client import _validate_agent_run_binding
+from .runtime_contract import agent_run_binding_matches
 from .runtime_contract import authorization_digest, authorization_signature
 from .test_agent_run_authorization import fixture, KEY
 
@@ -21,7 +21,6 @@ class AuthorizationFlowTests(SimpleTestCase):
             signature=authorization_signature(payload, KEY))
         self.digest = self.run.authorization.digest
         self.membership = self.enterContext(patch.object(inputs, "agent_run_actor_active", return_value=True))
-        self.enterContext(patch("app_core.runtime_client.agent_run_membership_is_current", return_value=True))
         self.resource_lookup = self.enterContext(patch("app_core.library_materials.resolve_library_input", return_value=None))
 
     def resolve(self):
@@ -67,37 +66,28 @@ class AuthorizationFlowTests(SimpleTestCase):
                     self.resolve()
                 setattr(self.run, field, original)
 
-    def test_startup_also_binds_thinking_mode(self):
-        self.assertIs(_validate_agent_run_binding(self.run), self.run.authorization)
-        self.run.thinkingMode = None
-        with self.assertRaisesRegex(RuntimeError, "binding mismatch"):
-            _validate_agent_run_binding(self.run)
-        # Input authority does not depend on the current reasoning selection.
-        self.test_valid_authorization_reaches_resource_scope_check()
 
-    def test_revocation_blocks_execution_but_retains_immutable_cancel_control(self):
-        from .runtime_client import build_agent_run_control
-        self.run.pk = self.run.id
-        with patch("app_core.runtime_client.agent_run_membership_is_current", return_value=False):
-            with self.assertRaisesRegex(RuntimeError, "no longer current"):
-                build_agent_run_control(self.run)
-            control = build_agent_run_control(self.run, require_current_authority=False)
-        self.assertEqual(control["authorizationDigest"], self.run.authorization.digest)
-        self.assertEqual(control["authorizationSignature"], self.run.authorization.signature)
+
+    def test_revoked_actor_cannot_use_an_intact_historical_signature(self):
+        signed = self.run.authorization
+        self.membership.return_value = False
+        with self.assertRaisesRegex(inputs.DeferredInputResolutionError, "^access_revoked$"):
+            self.resolve()
+        self.assertEqual(authorization_digest(signed.payload), signed.digest)
+        self.assertEqual(authorization_signature(signed.payload, KEY), signed.signature)
+        self.resource_lookup.assert_not_called()
 
     def test_environment_must_belong_to_the_signed_session_before_startup_or_input_access(self):
         for attribute, value in (("environment_id", None), ("environment_id", "different-environment")):
             with self.subTest(attribute=attribute, value=value):
                 original = getattr(self.run, attribute)
                 setattr(self.run, attribute, value)
-                with self.assertRaisesRegex(RuntimeError, "binding mismatch"):
-                    _validate_agent_run_binding(self.run)
+                self.assertFalse(agent_run_binding_matches(self.run.authorization.payload, self.run))
                 with self.assertRaisesRegex(inputs.DeferredInputBindingError, "binding mismatch"):
                     self.resolve()
                 setattr(self.run, attribute, original)
         self.run.environment.session_id = "another-session"
-        with self.assertRaisesRegex(RuntimeError, "binding mismatch"):
-            _validate_agent_run_binding(self.run)
+        self.assertFalse(agent_run_binding_matches(self.run.authorization.payload, self.run))
         with self.assertRaisesRegex(inputs.DeferredInputBindingError, "binding mismatch"):
             self.resolve()
 

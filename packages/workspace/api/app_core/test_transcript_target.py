@@ -17,19 +17,19 @@ class TranscriptTargetTests(SessionRecordFixture, TestCase):
             event = self.commit(run, event_type, {"messageId": f"message-{event_type}", **payload})
             block_id = "notice:" + event.pk if event_type == "phase_event" else event.payload["payload"]["messageId"]
             page = {"schema": "transcript.page.v1", "blocks": [{"blockId": block_id, "orderKey": {"sourceSequence": str(event.sequence), "ordinal": 0}}]}
-            with patch("app_core.http.workspaces.request_transcript_page", return_value=page) as read:
+            with patch("app_core.http.workspaces.read_transcript_page", return_value=page) as read:
                 response = self.client.get(f"/api/sessions/{self.session.pk}/transcript", {"anchorEventId": event.pk})
                 self.assertEqual(response.status_code, 200)
                 self.assertEqual(response.json(), {"schema": "workspace.transcript.target.v1", "targetBlockId": block_id, "page": page})
                 self.assertEqual(read.call_args.args[0]["anchorSequence"], str(event.sequence))
                 self.assertIsNone(read.call_args.args[0]["olderCursor"])
 
-    def test_target_scope_and_query_contract_are_enforced_before_runtime_reads(self):
+    def test_target_scope_and_query_contract_are_enforced_before_history_reads(self):
         run = self.message_run(self.session)
         event = self.commit(run, "user_message", {"text": "权限"})
         hidden = self.commit(run, "phase_event", {"stage": "model_process_state", "message": "隐藏状态"})
         other_session = Session.objects.create(workspace=self.workspace, owner=self.user)
-        with patch("app_core.http.workspaces.request_transcript_page") as read:
+        with patch("app_core.http.workspaces.read_transcript_page") as read:
             for session_id, params, status in (
                 (other_session.pk, {"anchorEventId": event.pk}, 404),
                 (self.session.pk, {"anchorEventId": hidden.pk}, 404),

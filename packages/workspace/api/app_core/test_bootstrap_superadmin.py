@@ -1,4 +1,3 @@
-from .testing import fenced_start_fixture
 import os
 from unittest.mock import patch
 
@@ -19,7 +18,6 @@ from app_core.models import (
 )
 from app_core.testing import create_session
 from app_core.agent_run_authorization_factory import create_agent_run_authorization
-from app_core.runtime_client import build_agent_run_start
 from app_core.workspace_access import (
     WORKSPACE_ADMIN_ROLES,
     agent_run_membership_is_current,
@@ -266,8 +264,9 @@ class WorkspaceAccessTests(TestCase):
         )
 
         self.assertFalse(agent_run_membership_is_current(agent_run))
-        with self.assertRaisesRegex(RuntimeError, "no longer current"):
-            fenced_start_fixture(agent_run)
+        from .deferred_input import DeferredInputBindingError, resolved_input_storage
+        with self.assertRaisesRegex(DeferredInputBindingError, "Membership"):
+            resolved_input_storage(agent_run, "undeclared", agent_run.authorization.digest)
 
     def test_membership_role_and_single_owner_are_database_invariants(self):
         invalid = WorkspaceMembership(

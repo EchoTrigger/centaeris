@@ -5,10 +5,10 @@ from tempfile import TemporaryDirectory
 from importlib import import_module
 from unittest.mock import patch
 from django.contrib.auth import get_user_model
-from django.db import DatabaseError, connection, transaction
+from django.db import DatabaseError, transaction
 from django.db.migrations.executor import MigrationExecutor
-from django.test import TestCase, TransactionTestCase, SimpleTestCase, override_settings
-from .models import ModelConfig, Session, SessionProject, Workspace, WorkspaceMembership
+from django.test import TestCase, TransactionTestCase, override_settings
+from .models import ModelConfig, Session, Workspace, WorkspaceMembership
 from .session_model_settings import session_selection, SessionModelSettingsError
 
 

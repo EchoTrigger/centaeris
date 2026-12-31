@@ -1,14 +1,10 @@
 import hashlib
 import json
-from unittest.mock import patch
 from xml.etree import ElementTree
 
-from asgiref.sync import async_to_sync, sync_to_async
 
-from django.conf import settings
-from django.contrib.auth.models import User
 from django.core.files.uploadedfile import SimpleUploadedFile
-from django.db import connection, transaction
+from django.db import transaction
 from django.db.migrations.executor import MigrationExecutor
 from django.test import Client, SimpleTestCase, TestCase, TransactionTestCase
 from django.utils import timezone
@@ -21,10 +17,8 @@ from .models import (
     AgentRun,
     AgentRunAuthorization,
     HostedOperationReceipt,
-    ModelRunLog,
     RunMaterialScope,
     Session,
-    SessionEvent,
     Source,
     SourceGrant,
     SourceObject,
@@ -37,7 +31,7 @@ from .models import (
 )
 from .shared_source_scope import (
     authorized_shared_objects, authorized_shared_sources, render_shared_material_message,
-    shared_material_context_digest, shared_source_ids_for_run,
+    shared_source_ids_for_run,
 )
 from .shared_source_scope import shared_material_context
 from .test_hosted_operations import OperationFixture

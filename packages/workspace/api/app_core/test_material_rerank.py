@@ -37,7 +37,7 @@ MODEL = "typesafe/jev-1.14.0"
 GOAT = "command-code-goat.default"
 
 
-@override_settings(WORKSPACE_EXECUTOR="worker", MATERIAL_BM25_ENABLED=True)
+@override_settings(MATERIAL_BM25_ENABLED=True)
 class WebRankingTests(ChatMaterialFixture, TransactionTestCase):
     serialized_rollback = True
 
@@ -126,7 +126,7 @@ class DecisionConfigurationTests(SimpleTestCase):
             material_rerank_config(json.dumps({"a": dedicated}), bm25=False)
 
 
-@override_settings(MATERIAL_BM25_ENABLED=True, WORKSPACE_EXECUTOR="worker")
+@override_settings(MATERIAL_BM25_ENABLED=True)
 class MaterialRerankTests(TestCase):
     def setUp(self):
         fixture = self.fixture = shared.SharedMaterialRetrievalTests()

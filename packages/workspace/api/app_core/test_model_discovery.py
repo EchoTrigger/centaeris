@@ -12,7 +12,7 @@ from .credentials import encrypt_credential_secret
 from .model_adapter.common import ModelProviderError
 from .model_access import selectable_models
 from .models import (
-    BrowserLoginSession, ModelAccessEvent, ModelConfig, ModelProvider, ProviderCredential,
+    BrowserLoginSession, ModelAccessEvent, ModelProvider, ProviderCredential,
     Workspace, WorkspaceMembership, WorkspaceModelAccess, WorkspaceModelDefaults,
 )
 

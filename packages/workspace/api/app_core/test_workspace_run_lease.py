@@ -5,7 +5,7 @@ from threading import Barrier
 from unittest.mock import patch
 
 from django.db import DatabaseError, IntegrityError, connections, transaction
-from django.test import TestCase, TransactionTestCase, override_settings
+from django.test import TestCase, TransactionTestCase
 from django.utils import timezone
 
 from .models import AgentRun, HostedOperationReceipt, WorkspaceMembership
@@ -32,7 +32,6 @@ class WebRunFixture(OperationFixture):
                 self.fail("a stale worker entered the write transaction")
 
 
-@override_settings(WORKSPACE_EXECUTOR="worker")
 class WorkspaceRunLeaseTests(WebRunFixture, TestCase):
     def test_membership_replacement_fences_execution_and_preserves_signed_cancellation(self):
         run = self.submit("membership-replacement")
@@ -207,7 +206,6 @@ class WorkspaceRunLeaseTests(WebRunFixture, TestCase):
         self.assert_fenced(lease)
 
 
-@override_settings(WORKSPACE_EXECUTOR="worker")
 class WorkspaceRunConcurrencyTests(WebRunFixture, TransactionTestCase):
     serialized_rollback = True
 

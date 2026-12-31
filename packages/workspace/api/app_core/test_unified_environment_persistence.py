@@ -1,9 +1,8 @@
 """Persisted profile authority and forward reconstruction on PostgreSQL."""
 from django.db.migrations.executor import MigrationExecutor
-from django.test import TestCase, TransactionTestCase, override_settings
+from django.test import TransactionTestCase, override_settings
 
 from .agent_run_authorization_factory import create_agent_run_authorization
-from .environment_profile import environment_profile_digest
 from .migration_testing import isolated_migration_database
 from .models import AgentRun
 from .runtime_contract import authorization_digest
@@ -17,19 +16,15 @@ class EnvironmentProfilePersistenceTests(OperationFixture, TransactionTestCase):
         first = self.post()
         self.assertEqual(first.status_code, 202, first.content)
         run = AgentRun.objects.get(pk=first.json()['agentRunId'])
-        frozen = run.authorization.payload['environmentProfile']
-        self.assertEqual(frozen['workspaceRoot'], '/mnt/data')
-        self.assertEqual(frozen['user'], '10001:10001')
-        run.environment.refresh_from_db()
-        self.assertEqual(run.environment.environment_profile, frozen)
-        self.assertEqual(run.environment.environment_profile_digest, environment_profile_digest(frozen))
-        from .testing import release_simulated_run
-        release_simulated_run(self, run)
-        self.profile.return_value = {'schema': 'runtime.execution_profile.v1', 'imageDigest': 'sha256:' + 'b' * 64}
+        frozen = run.authorization.payload["environmentPolicy"]
+        self.assertEqual(frozen, {"resources": run.environment.resource_defaults, "network": run.environment.network})
+        self.assertIsNone(run.environment.environment_profile)
+        from .workspace_run_lease import cancel_workspace_run
+        cancel_workspace_run(run)
         with override_settings(SANDBOX_CPU_MILLI=9999):
             second = self.post(self.create_url + f'/{run.session_id}/messages', operationId='second')
         self.assertEqual(second.status_code, 202, second.content)
-        self.assertEqual(AgentRun.objects.get(pk=second.json()['agentRunId']).authorization.payload['environmentProfile'], frozen)
+        self.assertEqual(AgentRun.objects.get(pk=second.json()['agentRunId']).authorization.payload['environmentPolicy'], frozen)
 
     def test_unprofiled_environment_with_run_history_is_not_filled_from_current_defaults(self):
         from .models import Session
