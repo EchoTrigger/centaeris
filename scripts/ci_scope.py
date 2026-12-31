@@ -22,7 +22,6 @@ def select_products(paths):
         (("system-skills/",), ("worker", "localNode")),
         (("packages/visuals/",), ("localNode", "web", "docker")),
         (("packages/ui/",), ("localNode", "web", "docker")),
-        (("packages/electron-shell/",), ()),
         (("packages/workspace/web/",), ("web", "docker")),
         (("packages/workspace/api/",), ("worker", "workspaceRust", "workspacePython", "docker")),
         (("packages/workspace/postgres/",), ("workspacePython", "docker")),

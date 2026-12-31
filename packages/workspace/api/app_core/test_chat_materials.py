@@ -13,7 +13,7 @@ from .models import (
     WorkspaceGroup, WorkspaceMembership,
 )
 from .session_event import citation_snapshot
-from .test_platform_mcp import processing_specification
+from .material_test_support import processing_specification
 from .test_quota_dispatch import create_model
 from .test_shared_material_retrieval import SharedMaterialFixture
 from .test_workspace_run_lease import WebRunFixture

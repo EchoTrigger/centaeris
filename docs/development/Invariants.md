@@ -37,7 +37,7 @@ Never repeat a write with an unknown outcome.
 
 Model requests do not allocate a local command environment. A prepared
 Linux host can accept tool requests through the chat worker's private socket.
-Document processing has a separate image and uses runsc. Keep Docker access
+Document processing has a separate image and uses `runc`. Keep Docker access
 out of the chat worker. Verify the [deployment contract](../../scripts/workspace/deployment-contract.test.py)
 and follow [installation and recovery](../workspace/operations/SelfHosting.md).
 

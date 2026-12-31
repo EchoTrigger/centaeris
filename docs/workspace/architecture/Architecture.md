@@ -39,7 +39,7 @@ still settle against the original attempt.
 | --- | --- |
 | Chat, title generation and model discovery | API image with Node SDK clients |
 | Local command | On-demand private workspace on a prepared Linux host |
-| Document conversion and OCR | Isolated document processor under runsc |
+| Document conversion and OCR | Separate `runc` container without network access |
 | Uploads and generated files | Authorized file metadata and versioned object storage |
 
 The chat worker has no Docker socket. Only an explicitly enabled local

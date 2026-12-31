@@ -13,7 +13,7 @@ from .material_search_index import store_search_segments
 from .models import (DerivedRepresentation, ProcessingSpecification, Source, SourceGrant,
                      SourceObject, UserLibraryObject, Workspace, WorkspaceGroup, WorkspaceMembership)
 from .session_record_test_fixtures import SessionRecordFixture
-from .test_platform_mcp import processing_specification
+from .material_test_support import processing_specification
 
 
 class WorkspaceSearchTests(SessionRecordFixture, TestCase):

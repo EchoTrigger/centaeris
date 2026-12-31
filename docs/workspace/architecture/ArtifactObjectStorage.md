@@ -141,6 +141,6 @@ Vendor compatibility claims do not replace the pinned-image experiment.
 
 The initial installation uses a fresh database and versioned bucket. The
 forward migration detects earlier local Artifact records before adding version
-constraints. Validate the target XFS mount and capacity, outage recovery, and
+constraints. Validate the target volume and capacity, outage recovery, and
 restoration of a matching PostgreSQL backup and versioned object store. Other
 file types retain their own lifecycle and retention requirements.

@@ -115,8 +115,6 @@ class ScopeTests(unittest.TestCase):
     def test_api_and_skill_changes_include_their_contract_consumers(self):
         api = select_products(["packages/workspace/api/app_core/http/messages.py"])
         self.assertTrue(api["workspacePython"] and api["workspaceRust"] and api["docker"])
-        ui = select_products(["packages/electron-shell/windowShell.mjs"])
-        self.assertEqual({key for key, value in ui.items() if value}, set())
         for path in ("system-skills/example/README.md", r"system-skills\example\README.md"):
             services = select_products([path])
             self.assertEqual({key for key, value in services.items() if value}, {"worker", "localNode"})

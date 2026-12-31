@@ -11,7 +11,8 @@ def deliver_chat_answer(lease, text):
 
     message = {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": text}]}
     with guard_workspace_run(lease) as run:
-        deliver_response(run, "answer", {"output": [message]}, "route", history_after=0, remote={})
+        deliver_response(run, "answer", {"output": [message]}, "route", history_after=0, remote={},
+                         context_tokens=run.modelConfig.contextTokens, breakdown=None)
 
 
 def leased_lifecycle_job_fixture(test_case, agent_run, *, isolate_schema=True):

@@ -12,7 +12,7 @@ from django.db import transaction
 from django.db.models import Max
 from django.test import TestCase, override_settings
 
-from . import material_leases, platform_mcp
+from . import material_leases, material_tool_catalog, material_test_support
 from .agent_run_authorization_factory import create_agent_run_authorization
 from .assets import tombstone_stored_object
 from .library_materials import library_descriptor
@@ -49,7 +49,7 @@ class PersonalLibraryContentTests(PersonalLibraryMaterialFixture, TestCase):
         )
 
     def invoke(self, run, name, arguments):
-        platform_mcp.VALIDATORS[name].validate(arguments)
+        material_tool_catalog.VALIDATORS[name].validate(arguments)
         call = self.event(run, "tool_call", {
             "providerId": "workspace.materials", "toolName": name,
             "callId": uuid4().hex, "normalizedInput": arguments,
@@ -61,11 +61,8 @@ class PersonalLibraryContentTests(PersonalLibraryMaterialFixture, TestCase):
         context = MaterialAccessContext(run.pk, access.authorization_digest,
                                        access.processing_specification, access.spec_digest)
         payload = call.payload["payload"]
-        marker = platform_mcp.request_call_id.set(payload["callId"])
-        try:
-            return platform_mcp.execute_tool(context, payload["toolName"], payload["normalizedInput"])
-        finally:
-            platform_mcp.request_call_id.reset(marker)
+        return material_test_support.execute_tool(context, payload["toolName"], payload["normalizedInput"], payload["callId"])
+
 
     def finish(self, run, call, output):
         return self.event(run, "tool_result", {
@@ -442,5 +439,5 @@ class PersonalLibraryContentTests(PersonalLibraryMaterialFixture, TestCase):
         self.client.force_login(self.other)
         self.assertEqual(self.client.get(f"/api/sessions/{run.session_id}/agent-runs/{run.pk}/citations").status_code, 404)
         WorkspaceMembership.objects.filter(workspace=self.workspace, user=self.user).delete()
-        with self.assertRaises(platform_mcp.CredentialRejected):
+        with self.assertRaises(KnowledgeError):
             self.invoke(run, "read_material", continuation)

@@ -10,7 +10,7 @@ from django.utils import timezone
 from django.test import SimpleTestCase, TestCase, TransactionTestCase, override_settings
 
 from . import material_rerank, test_shared_material_retrieval as shared
-from . import platform_mcp
+from . import material_test_support
 from .test_quota_dispatch import create_model
 from .test_chat_materials import ChatMaterialFixture
 from .workspace_run_lease import WorkspaceLeaseLost, cancel_workspace_run
@@ -160,7 +160,7 @@ class MaterialRerankTests(TestCase):
 
         fixture.event = worker_event
         # Reuse the material call recorder, with Worker authorization on every refresh.
-        self.enterContext(patch.object(platform_mcp, "authorize_context", side_effect=worker_access))
+        self.enterContext(patch.object(material_test_support, "authorize_context", side_effect=worker_access))
         self.provider = ModelProvider.objects.create(
             workspace=fixture.workspace, displayName="Reranker", template_id="command_code_goat",
             api="openai-completions", apiBase=BASE,

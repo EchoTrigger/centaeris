@@ -26,7 +26,7 @@ from .material_files import material_context, prepare_original, confirm_original
 from .material_identity import processing_spec_digest
 from .models import (AgentRun, LibraryNoteRevision, ModelConfig, RunMaterialAdmission,
                      SessionAssetLink, SessionEvent, SessionMaterialInput, Workspace, WorkspaceMembership, UserLibraryObject)
-from .test_platform_mcp import processing_specification
+from .material_test_support import processing_specification
 from .supplement_inputs import verified_copy
 from .testing import create_session
 from .migration_testing import isolated_migration_database

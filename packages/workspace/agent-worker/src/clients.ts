@@ -1,8 +1,14 @@
 import Anthropic from '@anthropic-ai/sdk';
 import type { ModelSettings } from '@openai/agents';
 import { z } from 'zod';
-import type { RunInput } from './protocol.js';
 import { ObservedOpenAIClient } from './completion.js';
+
+export const modelFields = {
+  api: z.enum(['openai-completions', 'openai-responses', 'anthropic-messages']),
+  model: z.string().min(1),
+  maxOutputTokens: z.int().positive(),
+};
+type Api = z.infer<typeof modelFields.api>;
 
 type Route = {
   baseUrl: string;
@@ -47,11 +53,11 @@ export function anthropicClient(route: Route) {
 
 const reasoningEffort = z.enum(['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']);
 
-function reasoning<T extends string>(api: RunInput['api'], effort: T) {
+function reasoning<T extends string>(api: Api, effort: T) {
   return { effort, ...(api === 'openai-responses' && effort !== 'none' && { summary: 'auto' as const }) };
 }
 
-export function modelSettings(api: RunInput['api'], mode: string): ModelSettings {
+export function modelSettings(api: Api, mode: string): ModelSettings {
   if (api === 'anthropic-messages') return {};
   const effort = reasoningEffort.safeParse(mode);
   const providerData = api === 'openai-responses' ? { include: ['reasoning.encrypted_content'] } : {};
@@ -59,7 +65,7 @@ export function modelSettings(api: RunInput['api'], mode: string): ModelSettings
   return { providerData: { ...providerData, ...thinkingOptions(api, mode) } };
 }
 
-export function thinkingOptions(api: RunInput['api'], mode?: string): Record<string, unknown> {
+export function thinkingOptions(api: Api, mode?: string): Record<string, unknown> {
   if (!mode) return {};
   switch (api) {
     case 'openai-completions': return { reasoning_effort: mode };

@@ -1628,7 +1628,6 @@ class ApiVerticalSliceTests(TransactionTestCase):
         )
 
     def test_failed_unadmitted_run_has_no_endless_event_stream(self):
-        from asgiref.sync import async_to_sync
         owner = User.objects.create_user(username="unadmitted@example.com", password="password")
         workspace = Workspace.objects.create(name="Unadmitted", createdBy=owner)
         workspace.members.add(owner)
@@ -2029,91 +2028,6 @@ class ApiVerticalSliceTests(TransactionTestCase):
         ])
         self.assertNotIn("program", response.content.decode("utf-8"))
         self.assertNotIn("args", response.content.decode("utf-8"))
-
-    def test_session_context_usage_projects_latest_main_request_and_live_compaction(self):
-        user = User.objects.create_user(
-            username="context-member@example.com", password="password"
-        )
-        workspace = Workspace.objects.create(name="Context workspace", createdBy=user)
-        workspace.members.add(user)
-        model = ModelConfig.objects.create(
-            id="context-model",
-            displayName="Context Model",
-            contextTokens=200000,
-            maxOutputTokens=8192,
-        )
-        session = create_session(workspace=workspace, owner=user)
-        agent_run = AgentRun.objects.create(
-            workspace=workspace,
-            session=session,
-            user=user,
-            modelConfig=model,
-            prompt="compare authorities",
-            status="running",
-        )
-        main_breakdown = {
-            "systemPromptTokens": 2600,
-            "systemToolTokens": 18900,
-            "mcpToolTokens": 5700,
-            "skillsTokens": 2000,
-            "messageTokens": 27300,
-            "mcpTools": [
-                {
-                    "providerId": "mcp:banana:banana-source",
-                    "name": "banana_search",
-                    "tokens": 5700,
-                }
-            ],
-        }
-        append_session_records(
-            agent_run,
-            [
-                session_record(
-                    agent_run,
-                    1,
-                    "model_request_started",
-                    {
-                        "purpose": "main",
-                        "contextTokenEstimate": 56500,
-                        "contextTokenBreakdown": main_breakdown,
-                    },
-                ),
-                session_record(
-                    agent_run,
-                    2,
-                    "model_request_started",
-                    {
-                        "purpose": "compaction",
-                        "contextTokenEstimate": 100,
-                        "contextTokenBreakdown": {
-                            "systemPromptTokens": 100,
-                            "systemToolTokens": 0,
-                            "mcpToolTokens": 0,
-                            "skillsTokens": 0,
-                            "messageTokens": 0,
-                            "mcpTools": [],
-                        },
-                    },
-                ),
-            ],
-        )
-        self.client.force_login(user)
-
-        response = self.client.get(f"/api/sessions/{session.id}/context-usage")
-
-        self.assertEqual(response.status_code, 200, response.content)
-        usage = response.json()["contextUsage"]
-        self.assertEqual(usage["usedTokens"], 89268)
-        self.assertEqual(usage["breakdown"]["messageTokens"], 27300)
-        self.assertEqual(usage["breakdown"]["mcpTools"], main_breakdown["mcpTools"])
-        self.assertTrue(usage["isCompacting"])
-
-        agent_run.status = "completed"
-        agent_run.transitionReason = "agent_run_completed"
-        agent_run.completedAt = timezone.now()
-        agent_run.save()
-        settled = self.client.get(f"/api/sessions/{session.id}/context-usage")
-        self.assertFalse(settled.json()["contextUsage"]["isCompacting"])
 
     def test_workspace_skills_do_not_expose_plugin_paths(self):
         user = User.objects.create_user(
@@ -5073,43 +4987,39 @@ class WorkspaceAssetAcceptanceTests(WorkspaceAssetFixture, TestCase):
             with self.assertRaisesRegex(ValueError, "unsupported Source.status"):
                 self.source.save()
 
-    def test_platform_mcp_scoped_credentials_and_current_source_revocation(self):
-        from asgiref.sync import async_to_sync
-        from .test_platform_mcp import call_material_tool, processing_specification
+    def test_signed_material_access_and_current_source_revocation(self):
+        from .material_test_support import execute_tool, processing_specification
 
         link = self.prepare_allowed_source_input()
         run = AgentRun.objects.create(workspace=self.workspace, session=self.session, user=self.member, modelConfig=self.model, prompt="read")
         authorization = create_agent_run_authorization(run)
         specification = processing_specification()
         from .material_access import MaterialAccessContext
-        from .platform_mcp_auth import CredentialRejected, issue_credential
+        from .material_access import authorize_context
 
-        with self.assertRaises(CredentialRejected):
-            issue_credential(MaterialAccessContext(run.pk, "sha256:" + "0" * 64,
+        with self.assertRaises(KnowledgeError):
+            authorize_context(MaterialAccessContext(run.pk, "sha256:" + "0" * 64,
                                                    specification, processing_spec_digest(specification)))
-        token = issue_credential(MaterialAccessContext(run.pk, authorization.digest,
-                                                       specification, processing_spec_digest(specification)))["accessToken"]
-        listed = async_to_sync(call_material_tool)(token, "list_materials", {})
-        self.assertEqual(listed.status_code, 200, listed.text)
-        self.assertEqual([item["inputRef"] for item in listed.json()["result"]["structuredContent"]["items"]], [link.id])
-        pending = async_to_sync(call_material_tool)(token, "read_material", {"input_ref": link.id})
-        self.assertEqual(pending.json()["result"]["structuredContent"]["disposition"], "pending")
-        denied = async_to_sync(call_material_tool)(token, "read_material", {"input_ref": "foreign"})
-        self.assertTrue(denied.json()["result"]["isError"])
-        self.assertEqual(denied.json()["result"]["content"][0]["text"], "knowledge_input_not_authorized")
+        context = MaterialAccessContext(run.pk, authorization.digest, specification, processing_spec_digest(specification))
+        listed = execute_tool(context, "list_materials", {})
+        self.assertEqual([item["inputRef"] for item in listed["items"]], [link.id])
+        pending = execute_tool(context, "read_material", {"input_ref": link.id})
+        self.assertEqual(pending["disposition"], "pending")
+        with self.assertRaisesRegex(KnowledgeError, "knowledge_input_not_authorized"):
+            execute_tool(context, "read_material", {"input_ref": "foreign"})
         SourceGrant.objects.filter(source=self.source).delete()
-        revoked = async_to_sync(call_material_tool)(token, "list_materials", {})
-        self.assertTrue(revoked.json()["result"]["isError"])
+        with self.assertRaises(KnowledgeError):
+            execute_tool(context, "list_materials", {})
         self.member_membership.delete()
-        revoked = async_to_sync(call_material_tool)(token, "list_materials", {})
-        self.assertEqual(revoked.status_code, 401)
+        with self.assertRaisesRegex(KnowledgeError, "knowledge_authorization_mismatch"):
+            execute_tool(context, "list_materials", {})
 
     def test_platform_task_survives_waiter_cancel_and_revocation_but_not_source_loss(self):
         from .material_access import MaterialAccessContext, bind_inputs
         from .material_operations import create_operations, operation_result
         from .material_task_source import admit_task, resolve_task_source
-        from .platform_mcp_auth import authorize_context
-        from .test_platform_mcp import processing_specification
+        from .material_access import authorize_context
+        from .material_test_support import processing_specification
 
         link = self.prepare_allowed_source_input()
         spec = processing_specification()
@@ -5144,8 +5054,8 @@ class WorkspaceAssetAcceptanceTests(WorkspaceAssetFixture, TestCase):
     def test_platform_task_resolves_published_artifact_but_rejects_tombstone(self):
         from .material_access import MaterialAccessContext
         from .material_task_source import admit_task, resolve_task_source
-        from .platform_mcp_auth import authorize_context
-        from .test_platform_mcp import processing_specification
+        from .material_access import authorize_context
+        from .material_test_support import processing_specification
 
         producer = AgentRun.objects.create(workspace=self.workspace, session=self.session, user=self.member, modelConfig=self.model, prompt="produce")
         create_agent_run_authorization(producer)
@@ -5204,69 +5114,62 @@ class WorkspaceAssetAcceptanceTests(WorkspaceAssetFixture, TestCase):
             self.assertEqual(stored.read(), b"independent local object")
 
     def test_material_operations_are_durable_scoped_and_cancel_only_one_waiter(self):
-        from asgiref.sync import async_to_sync
         from .material_access import MaterialAccessContext
         from .material_leases import claim
         from .models import MaterialOperation, MaterialProcessingTask
-        from .platform_mcp_auth import issue_credential
-        from .test_platform_mcp import call_material_tool, processing_specification
+        from .material_test_support import execute_tool, processing_specification
 
         link = self.prepare_allowed_source_input()
-        tokens = []
+        contexts = []
         for _ in range(2):
             run = AgentRun.objects.create(workspace=self.workspace, session=self.session, user=self.member, modelConfig=self.model, prompt="read")
             authorization = create_agent_run_authorization(run)
             specification = processing_specification()
-            tokens.append(issue_credential(MaterialAccessContext(run.id, authorization.digest, specification, processing_spec_digest(specification)))["accessToken"])
-        def call(token, name, args):
-            response = async_to_sync(call_material_tool)(token, name, args)
-            self.assertEqual(response.status_code, 200, response.text)
-            return response.json()["result"]
-        first = call(tokens[0], "read_material", {"input_ref": link.id})["structuredContent"]["operations"][0]
-        replay = call(tokens[0], "read_material", {"input_ref": link.id})["structuredContent"]["operations"][0]
-        second = call(tokens[1], "read_material", {"input_ref": link.id})["structuredContent"]["operations"][0]
+            contexts.append(MaterialAccessContext(run.id, authorization.digest, specification, processing_spec_digest(specification)))
+        first = execute_tool(contexts[0], "read_material", {"input_ref": link.id})["operations"][0]
+        replay = execute_tool(contexts[0], "read_material", {"input_ref": link.id})["operations"][0]
+        second = execute_tool(contexts[1], "read_material", {"input_ref": link.id})["operations"][0]
         self.assertEqual(first, replay)
         self.assertNotEqual(first["operationId"], second["operationId"])
         self.assertEqual(MaterialProcessingTask.objects.count(), 1)
         self.assertEqual(MaterialOperation.objects.count(), 2)
-        self.assertTrue(call(tokens[1], "get_operation", {"operation_id": first["operationId"]})["isError"])
+        with self.assertRaisesRegex(KnowledgeError, "material_operation_not_found"):
+            execute_tool(contexts[1], "get_operation", {"operation_id": first["operationId"]})
         for _ in range(2):
-            self.assertEqual(call(tokens[0], "cancel_operation", {"operation_id": first["operationId"]})["structuredContent"]["status"], "cancelled")
+            self.assertEqual(execute_tool(contexts[0], "cancel_operation", {"operation_id": first["operationId"]})["status"], "cancelled")
         task = MaterialProcessingTask.objects.get()
         self.assertEqual(set(task.payload), {"schema", "inputIdentity", "specDigest", "sizeBytes"})
         self.assertEqual(task.executionBackend, "platform")
         self.assertIsNotNone(claim(task.pk, "acceptance-worker", 300))
-        self.assertEqual(call(tokens[1], "get_operation", {"operation_id": second["operationId"]})["structuredContent"]["status"], "running")
-        self.assertEqual(call(tokens[0], "get_operation", {"operation_id": first["operationId"]})["structuredContent"]["status"], "cancelled")
+        self.assertEqual(execute_tool(contexts[1], "get_operation", {"operation_id": second["operationId"]})["status"], "running")
+        self.assertEqual(execute_tool(contexts[0], "get_operation", {"operation_id": first["operationId"]})["status"], "cancelled")
         MaterialProcessingTask.objects.filter(pk=task.pk).update(status="failed", errorCode="processor_failed")
-        self.assertEqual(call(tokens[1], "get_operation", {"operation_id": second["operationId"]})["structuredContent"]["status"], "failed")
+        self.assertEqual(execute_tool(contexts[1], "get_operation", {"operation_id": second["operationId"]})["status"], "failed")
 
-    def test_platform_mcp_empty_scope_still_verifies_signature_and_run_binding(self):
+    def test_empty_material_scope_still_verifies_signature_and_run_binding(self):
         from .material_access import MaterialAccessContext
-        from .platform_mcp_auth import CredentialRejected, issue_credential, verify_credential
-        from .test_platform_mcp import processing_specification
+        from .material_access import authorize_context
+        from .material_test_support import processing_specification
 
         run = AgentRun.objects.create(workspace=self.workspace, session=self.session, user=self.member, modelConfig=self.model, prompt="read")
         authorization = create_agent_run_authorization(run)
         specification = processing_specification()
         context = MaterialAccessContext(run.id, authorization.digest, specification, processing_spec_digest(specification))
-        token = issue_credential(context)["accessToken"]
-        self.assertEqual(verify_credential(token), context)
+        self.assertEqual(authorize_context(context).agent_run, run)
         original_signature = authorization.signature
         type(authorization).objects.filter(pk=authorization.pk).update(signature="invalid")
-        with self.assertRaises(CredentialRejected):
-            verify_credential(token)
+        with self.assertRaises(KnowledgeError):
+            authorize_context(context)
         type(authorization).objects.filter(pk=authorization.pk).update(signature=original_signature)
         # Inject inconsistent persisted state to exercise defense in depth.
         AgentRun.objects.filter(pk=run.pk).update(user=self.admin)
-        with self.assertRaises(CredentialRejected):
-            verify_credential(token)
+        with self.assertRaises(KnowledgeError):
+            authorize_context(context)
 
 
 class WorkspaceMaterialTransportTests(WorkspaceAssetFixture, TransactionTestCase):
     serialized_rollback = True
 
-    # The MCP search worker uses a separate connection and must see committed fixtures.
     def test_platform_commit_read_and_search_use_one_derived_representation(self):
         link = self.prepare_allowed_source_input(b"policy source")
         agent_run = AgentRun.objects.create(
@@ -5400,18 +5303,15 @@ class WorkspaceMaterialTransportTests(WorkspaceAssetFixture, TransactionTestCase
             "kind": "textSpan", "startByte": startByte, "endByte": endByte,
             "startLine": 5, "endLine": 9, "pageStart": 1, "pageEnd": 2,
         })
-        # The real MCP transport must produce exactly the shared service evidence.
-        from asgiref.sync import async_to_sync
         from .material_access import MaterialAccessContext
-        from .platform_mcp_auth import issue_credential
-        from .test_platform_mcp import call_material_tool
-        token = issue_credential(MaterialAccessContext(agent_run.id, authorization.digest, specification, specDigest))["accessToken"]
-        mcp_read = async_to_sync(call_material_tool)(token, "read_material", {"input_ref": link.id, "start_line": 1, "max_lines": 20})
-        item, = mcp_read.json()["result"]["structuredContent"]["items"]
+        from .material_test_support import execute_tool
+        context = MaterialAccessContext(agent_run.id, authorization.digest, specification, specDigest)
+        recorded_read = execute_tool(context, "read_material", {"input_ref": link.id, "start_line": 1, "max_lines": 20})
+        item, = recorded_read["items"]
         for key in ("content", "representationId", "locator", "evidenceSha256", "citationAllowed"):
             self.assertEqual(item[key], ready["items"][0][key])
-        mcp_search = async_to_sync(call_material_tool)(token, "search_materials", {"query": "policy", "limit": 8})
-        self.assertEqual(mcp_search.json()["result"]["structuredContent"]["hits"], searched["hits"])
+        recorded_search = execute_tool(context, "search_materials", {"query": "policy", "limit": 8})
+        self.assertEqual(recorded_search["hits"], searched["hits"])
         self.assertEqual(
             hit["evidenceSha256"],
             f"sha256:{hashlib.sha256(hit['content'].encode()).hexdigest()}",
@@ -5450,7 +5350,7 @@ class WorkspaceMaterialTransportTests(WorkspaceAssetFixture, TransactionTestCase
         )
         self.assertEqual(streaming_response_bytes(derivedPreview), canonical)
 
-        # Real authorization, ASGI MCP, durable evidence, Session success, then preview.
+        # Real authorization, recorded tool call, durable evidence, Session success, then preview.
         from .material_receipts import PROVIDER_ID, MaterialEvidenceReceipt
         call_arguments = {"query": "policy", "limit": 8}
         append_session_records(agent_run, [session_record(agent_run, 1, "tool_call", {
@@ -5458,10 +5358,7 @@ class WorkspaceMaterialTransportTests(WorkspaceAssetFixture, TransactionTestCase
             "normalizedInput": call_arguments, "toolContractDigest": "sha256:" + "f" * 64,
             "displayTarget": "policy",
         })])
-        bound_response = async_to_sync(call_material_tool)(token, "search_materials", call_arguments, call_id="material-call")
-        bound_result = bound_response.json()["result"]
-        self.assertFalse(bound_result.get("isError", False))
-        receipt_output = bound_result["structuredContent"]
+        receipt_output = execute_tool(context, "search_materials", call_arguments, call_id="material-call")
         self.assertEqual(MaterialEvidenceReceipt.objects.count(), 1)
         self.assertEqual(list(rebuild_agent_run_citation_projection(agent_run)), [])
         model_content = json.dumps(receipt_output)

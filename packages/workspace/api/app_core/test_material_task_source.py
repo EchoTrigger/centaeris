@@ -13,7 +13,7 @@ from . import material_task_source as sources
 from .material_contract import BoundInput, KnowledgeError, sha256_bytes
 from .material_identity import processing_spec_digest, representation_id
 from .models import MaterialProcessingTask, UserLibraryObject
-from .test_platform_mcp import processing_specification
+from .material_test_support import processing_specification
 
 
 class PlatformTaskSourceTests(TestCase):

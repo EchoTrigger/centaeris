@@ -31,7 +31,7 @@ from .models import (
     WorkspaceGroup,
     WorkspaceMembership,
 )
-from .test_platform_mcp import processing_specification
+from .material_test_support import processing_specification
 
 
 class WordSourceFixture:

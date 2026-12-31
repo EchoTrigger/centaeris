@@ -233,6 +233,35 @@ class WebMcpTests(WebRunFixture, TransactionTestCase):
         event = deliveries.get()
         self.assertEqual((event.actor, event.plugin_name, event.credential_ref), (self.user, "notes", "writer"))
 
+    def test_independent_directories_overlap_and_keep_binding_order(self):
+        from threading import Barrier, Event
+        from unittest.mock import Mock
+
+        lease = self.lease(dynamic=True)
+        from . import chat_mcp
+        names = ("first", "second")
+        bindings = [
+            ({"server": name}, {"startupTimeoutMs": 15000, "toolTimeoutMs": 15000,
+             "toolDiscovery": {"namePrefix": name, "scopes": ["notes:write"], "concurrencySafe": False}}, None)
+            for name in names
+        ]
+        started = Mock()
+        waiting = Barrier(2, timeout=5)
+        finished = Event()
+
+        def directory(_lease, binding, action, timeout):
+            started.assert_called_once()
+            waiting.wait()
+            if binding["server"] == "first":
+                self.assertTrue(finished.wait(5))
+            else:
+                finished.set()
+            return [WRITE]
+
+        with patch.object(chat_mcp, "_bindings", return_value=bindings), patch.object(chat_mcp, "_request", directory):
+            self.assertEqual(list(load_mcp_tools(lease, started)), ["first_write", "second_write"])
+        started.assert_called_once()
+
     def test_dynamic_policy_is_checked_before_discovery_and_remote_errors_stay_local(self):
         policy = {"namePrefix": "other", "scopes": ["other:read"], "concurrencySafe": True}
         extra = {

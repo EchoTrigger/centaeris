@@ -3,20 +3,19 @@ import { createInterface } from 'node:readline';
 import Anthropic from '@anthropic-ai/sdk';
 import OpenAI from 'openai';
 import { mcp, mcpRequest } from './mcp.js';
-import { runInput } from './protocol.js';
 import { z } from 'zod';
-import { anthropicClient, openaiClient, thinkingOptions } from './clients.js';
+import { modelFields, anthropicClient, openaiClient, thinkingOptions } from './clients.js';
 
 const base = z.object({
-  api: runInput.shape.api,
+  api: modelFields.api,
   baseUrl: z.string().url(),
   apiKey: z.string().min(1),
   timeout: z.int().positive(),
 });
 const generation = base.extend({
   headers: z.record(z.string(), z.string()),
-  model: runInput.shape.model,
-  maxOutputTokens: runInput.shape.maxOutputTokens,
+  model: modelFields.model,
+  maxOutputTokens: modelFields.maxOutputTokens,
 });
 const request = z.discriminatedUnion('operation', [
   mcpRequest,

@@ -146,7 +146,7 @@ class NoteContentTests(TestCase):
         from .material_contract import KnowledgeError
         from .material_identity import processing_spec_digest, representation_id
         from .material_task_source import resolve_task_source
-        from .test_platform_mcp import processing_specification
+        from .material_test_support import processing_specification
         self.install_revision()
         identity = {"ownerKind": "userLibraryObject", "ownerId": self.note.id,
                     "generation": 7, "sha256": self.note.sha256}

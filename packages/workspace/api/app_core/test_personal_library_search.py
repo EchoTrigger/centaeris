@@ -378,7 +378,7 @@ class PersonalLibrarySearchTests(PersonalLibraryMaterialFixture, TestCase):
         self.assertEqual(refreshed["hits"][0]["ownerRef"], later.pk)
 
     def test_ready_call_replay_reuses_saved_result_cursors_and_receipt_without_new_operations(self):
-        from . import platform_mcp
+        from . import material_test_support
         from .material_access import MaterialAccessContext
         arguments = {"query": "exact", "scope": "library", "limit": 1}
         call_id = "search-replay"
@@ -388,17 +388,14 @@ class PersonalLibrarySearchTests(PersonalLibraryMaterialFixture, TestCase):
                 "providerId": "workspace.materials", "toolName": "search_materials", "callId": call_id, "normalizedInput": arguments}})
         context = MaterialAccessContext(self.agent_run.pk, self.agent_run.authorization.digest,
                                        self.search_access.processing_specification, self.search_access.spec_digest)
-        marker = platform_mcp.request_call_id.set(call_id)
-        try:
-            first = platform_mcp.execute_tool(context, "search_materials", arguments)
-            added = self.new_note("New index", "exact exact")
-            self.index(added, ["exact exact"])
-            with patch.object(search, "search_library_materials", side_effect=AssertionError("replay searched again")), \
-                    patch.object(search, "create_operations", side_effect=AssertionError("replay enqueued work")):
-                second = platform_mcp.execute_tool(context, "search_materials", arguments)
-            self.assertEqual(second, first)
-        finally:
-            platform_mcp.request_call_id.reset(marker)
+        first = material_test_support.execute_tool(context, "search_materials", arguments, call_id)
+        added = self.new_note("New index", "exact exact")
+        self.index(added, ["exact exact"])
+        with patch.object(search, "search_library_materials", side_effect=AssertionError("replay searched again")), \
+                patch.object(search, "create_operations", side_effect=AssertionError("replay enqueued work")):
+            second = material_test_support.execute_tool(context, "search_materials", arguments, call_id)
+        self.assertEqual(second, first)
+
         self.assertEqual(MaterialResultSnapshot.objects.count(), 1)
         self.assertEqual(MaterialEvidenceReceipt.objects.count(), 1)
         self.assertEqual(MaterialOperation.objects.count(), 0)

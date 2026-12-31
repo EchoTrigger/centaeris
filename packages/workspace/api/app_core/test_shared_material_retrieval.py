@@ -10,7 +10,7 @@ from django.db import connection, transaction
 from django.test import TestCase, override_settings
 from django.test.utils import CaptureQueriesContext
 
-from . import platform_mcp
+from . import material_test_support
 from .agent_run_authorization_factory import create_agent_run_authorization
 from .assets import captured_input_fields, store_bytes, tombstone_stored_object
 from .material_access import MaterialAccessContext
@@ -107,11 +107,8 @@ class SharedMaterialRetrievalTests(SharedMaterialFixture, PersonalLibraryMateria
             call_id = uuid4().hex
             self.event(run, "tool_call", {"providerId": "workspace.materials", "toolName": name,
                                           "callId": call_id, "normalizedInput": args})
-        marker = platform_mcp.request_call_id.set(call_id)
-        try:
-            return platform_mcp.execute_tool(context, name, args), call_id
-        finally:
-            platform_mcp.request_call_id.reset(marker)
+        return material_test_support.execute_tool(context, name, args, call_id), call_id
+
 
     def event(self, run, event_type, payload):
         sequence = SessionEvent.objects.filter(session=self.session).count() + 1
@@ -308,8 +305,6 @@ class SharedMaterialRetrievalTests(SharedMaterialFixture, PersonalLibraryMateria
         self.assertNotIn("precision", projected.locator)
 
     def test_shared_list_only_returns_selected_files_and_preserves_attachment_refs(self):
-        from .platform_mcp_auth import issue_credential
-        from .test_platform_mcp import call_material_tool
 
         selected = self.file("Selected.txt")
         link = self.attach_source(selected)
@@ -320,14 +315,10 @@ class SharedMaterialRetrievalTests(SharedMaterialFixture, PersonalLibraryMateria
         run = self.shared_run(self.source)
         access = self.access(run)
         context = MaterialAccessContext(run.pk, access.authorization_digest, access.processing_specification, access.spec_digest)
-        token = issue_credential(context)["accessToken"]
         args = {"scope": "shared"}
         self.event(run, "tool_call", {"providerId": "workspace.materials", "toolName": "list_materials",
                                       "callId": "list-shared", "normalizedInput": args})
-        response = async_to_sync(call_material_tool)(token, "list_materials", args, call_id="list-shared")
-        result = response.json()["result"]
-        self.assertFalse(result.get("isError"), result)
-        listing = result["structuredContent"]
+        listing = material_test_support.execute_tool(context, "list_materials", args, "list-shared")
         self.assertEqual(listing["scope"], "shared")
         item, = listing["items"]
         self.assertEqual((item["objectRef"], item["inputRef"]), (selected.pk, link.pk))

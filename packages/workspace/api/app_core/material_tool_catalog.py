@@ -4,7 +4,7 @@ import hashlib
 import json
 
 from jsonschema import Draft202012Validator, validators
-from mcp import types
+import mcp_types as types
 
 from .material_contract import MATERIAL_SCOPES
 

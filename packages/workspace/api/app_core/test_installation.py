@@ -75,6 +75,15 @@ class InstallationTests(TransactionTestCase):
                 self.assertEqual((await client.post("/api/library", files={"file": b"test"})).status_code, 403)
                 reserve.assert_not_called()
 
+    async def test_installed_api_has_no_internal_mcp_route(self):
+        import httpx
+        from asgiref.sync import sync_to_async
+        from api.asgi import WorkspaceApplication
+
+        self.assertEqual((await sync_to_async(post)()).status_code, 200)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=WorkspaceApplication()), base_url=ORIGIN) as client:
+            self.assertEqual((await client.post("/internal/mcp", json={})).status_code, 404)
+
     def test_background_wait_and_automation_restart(self):
         service = ["celery", "-A", "api.material_queue:app", "worker", "--loglevel=WARNING"]
 

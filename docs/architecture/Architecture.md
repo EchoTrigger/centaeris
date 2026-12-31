@@ -18,7 +18,6 @@ Hosts and adapters translate external systems into Core contracts:
 | `packages/mcp` | Lazy MCP connection, discovery validation, and call translation |
 | `packages/agent` | Rust Agent SDK, Session host interface and local execution adapters |
 | `packages/cli/runtime` | In-process local Runtime and JSON-RPC transport |
-| `packages/electron-shell` | Dormant window, renderer isolation and packaging infrastructure |
 | `packages/cli` | Interactive terminal, Print, JSON and RPC mode entry points |
 | `packages/ui` | Shared frontend primitives and theme foundations |
 | `packages/visuals` | Shared inline visualization rendering |

@@ -1,4 +1,5 @@
 """Remote plugin tools for Web runs. Only identity and contract data cross a replay."""
+from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha256
 import json
 import re
@@ -243,34 +244,45 @@ def _request(lease, binding, action, timeout, before_dispatch=None):
 def load_mcp_tools(lease, on_discovery=None):
     with guard_workspace_run(lease) as run:
         bindings = [(b, server) for b, server, _ in _bindings(run)]
+    dynamic = [(binding, server) for binding, server in bindings if server.get("toolDiscovery")]
+    if dynamic:
+        if on_discovery is not None:
+            on_discovery()
+        release_model_connection()
+    if len(dynamic) > 1:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            catalogs = list(pool.map(lambda pair: _discover(lease, *pair), dynamic))
+    else:
+        catalogs = [_discover(lease, *pair) for pair in dynamic]
+
+    discovered = iter(catalogs)
     result = {}
     for binding, server in bindings:
-        if discovery := server.get("toolDiscovery"):
-            if on_discovery is not None:
-                on_discovery()
-                on_discovery = None
-            try:
-                items = _request(lease, binding, {"kind": "list"}, server["startupTimeoutMs"])
-            except McpToolError:
-                continue
-            try:
-                tools = [
-                    {"name": discovery["namePrefix"] + "_" + item["name"], "sourceName": item["name"],
-                     "inputSchema": item["inputSchema"], "description": item["description"],
-                     "scopes": discovery["scopes"], "concurrencySafe": discovery["concurrencySafe"]}
-                    for item in sorted(items, key=lambda t: t["name"])
-                ]
-                _validate_tools(tools)
-            except (KeyError, TypeError, ValueError):
-                # Reject the entire malformed upstream directory, not unrelated plugins.
-                continue
-        else:
-            tools = server["tools"]
+        tools = next(discovered) if server.get("toolDiscovery") else server["tools"]
         for tool in tools:
             if tool["name"] in result:
                 raise ValueError("mcp_tool_collision")
             result[tool["name"]] = {**binding, **tool, "timeout": server["toolTimeoutMs"]}
     return result
+
+
+def _discover(lease, binding, server):
+    policy = server["toolDiscovery"]
+    try:
+        items = _request(lease, binding, {"kind": "list"}, server["startupTimeoutMs"])
+    except McpToolError:
+        return []
+    try:
+        tools = [
+            {"name": policy["namePrefix"] + "_" + item["name"], "sourceName": item["name"],
+             "inputSchema": item["inputSchema"], "description": item["description"],
+             "scopes": policy["scopes"], "concurrencySafe": policy["concurrencySafe"]}
+            for item in sorted(items, key=lambda t: t["name"])
+        ]
+        _validate_tools(tools)
+    except (KeyError, TypeError, ValueError):
+        return []
+    return tools
 
 
 def invoke_mcp(lease, tool, args, operation_id, *, recover=False, before_dispatch=None):

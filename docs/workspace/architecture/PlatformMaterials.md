@@ -1,11 +1,11 @@
-# Platform materials and MCP
+# Platform materials
 
 > Use [Workspace architecture](Architecture.md) for current service ownership.
 > References to retired terminal clients and the former runtime describe
 > [the earlier implementation](https://github.com/EchoTrigger/centaeris/blob/c306564ab97a3f02417230ab156855dc10220f73/docs/workspace/architecture/PlatformMaterials.md).
 
 Workspace owns material authorization, document processing, search, evidence
-receipts and citation presentation. Core owns generic runtime and tool semantics.
+receipts and citation presentation. The Agent Worker runs the conversation and its tools.
 A Run can read its signed attached inputs. Native Session submissions also
 receive a personal Library grant and can select shared Sources for that Run.
 Existing Runs keep their accepted scope. Every access checks current membership,
@@ -17,11 +17,9 @@ Material processing follows API admission -> durable platform task -> Celery
 delivery -> dedicated material Worker -> isolated document processor -> atomic
 platform publication.
 
-Model access follows Runtime's generic MCP client -> Workspace material MCP
-tools. Runtime registers the first-party provider when the Run has attached
-inputs or its accepted personal-library grant. The native Run path already
-registers it when a shared Source is selected. Normal sandbox file reads,
-image inputs and artifact publication use their respective execution contracts.
+The Agent Worker calls the material tools through its active Web run. Django
+binds each call to the session and checks current access before retrieval,
+reranking and delivery. Remote plugin MCP servers are independent of this path.
 
 The API owns access decisions, task admission, material storage and database
 records. After admission commits, the API sends the task identity through the
@@ -29,54 +27,18 @@ dedicated Redis broker. The material Worker claims the corresponding PostgreSQL
 lease before processing. PostgreSQL records ownership, attempt limits and final
 publication. A single Celery Beat scheduler asks the Worker to recover older
 pending tasks, expired leases and abandoned processor containers. This also
-recovers admissions that committed while the broker was unavailable. Runtime and
-the lifecycle Worker do not orchestrate document processing.
+recovers admissions that committed while the broker was unavailable.
 
-Only Runtime and the material Worker receive the Docker socket in bundled
-Compose. Both are trusted infrastructure components: Runtime controls generic
-execution; the material Worker controls isolated document containers. API and
-lifecycle Worker containers do not receive the socket. See
-[Architecture](Architecture.md#deployment-trust-boundary) for credential and
-host trust boundaries.
+Only the trusted material worker and its initialization job need Docker access
+to launch document containers. The parser receives the input and its processing
+specification. It has no Docker socket, network access or service credentials.
 
-## MCP connection and authorization
+## Authorization
 
-The API serves stateless Streamable HTTP at `/internal/mcp` through the official
-Python MCP SDK. This is an internal service-to-service endpoint. It rejects
-browser Origin headers, duplicate Authorization headers and hosts outside the
-exact `PLATFORM_MCP_ALLOWED_HOSTS` allowlist. Request bodies are limited to
-64 KiB. Use a private network and protected transport; do not expose this
-endpoint through the browser proxy.
-
-The material Worker inspects its configured image, checks its processor
-specification and registers the document processor in `MaterialProcessor`.
-Runtime obtains that specification from `POST /internal/materials/processor`,
-then obtains a five-minute run-scoped bearer credential from
-`POST /internal/mcp/credential`. Both endpoints require the internal token.
-Credential claims bind the run, authorization digest and processing specification.
-The MCP endpoint accepts the scoped bearer credential, not the internal token.
-
-Every MCP request verifies the signed run binding and current membership.
-Material access additionally resolves current input permissions and source
-generation. Credentials are not cached authorization decisions.
-`MaterialAccessContext` is trusted internal context, never a model-supplied
-credential. Request-local context is isolated and cleared after dispatch.
-
-Runtime owns the reserved provider identity `workspace.materials`. It
-initializes the MCP client and discovers the catalog once per Run. Each
-invocation obtains a fresh credential bound to that catalog and attaches the
-actual tool-call ID to its own request. A catalog change rejects dispatch,
-including when the issuer and MCP endpoint serve different catalog revisions.
-The original-file path uses the Host delivery operation after credential
-issuance. A whole-invocation deadline and cancellation cover queued and active
-content calls. An original-file transfer that has begun admission finishes its
-bounded Host operation and confirmation before reporting cancellation. Ambiguous
-calls require reconciliation under the original identity.
-Credentials and trusted headers do not enter model arguments or
-history. Credential and material responses use `Cache-Control: no-store`.
-
-Exact HTTP fields and citation response schemas are documented in
-[API](../reference/API.md).
+The API checks signed admission, current membership, the selected sources
+and input identities. Each recorded tool request keeps its call ID and contract
+digest. Recovery reads an already delivered result only under current access.
+If a source is revoked, its earlier contents must not re-enter the prompt.
 
 ## Material tools
 
@@ -192,11 +154,7 @@ character and one per four ASCII characters. The request uses temporary
 ordinal references. It omits owner, file, Run and citation metadata. Review the
 provider's data handling terms before enabling it for a Workspace.
 
-Each material provider can run two `search_materials` calls at once, with
-or without reranking. It opens a second MCP connection only when searches
-overlap. Waiting for a connection counts toward the 30-second tool timeout.
-Each search gets its own credential, call ID and evidence receipt when it
-returns citable hits. Other material tools run serially.
+Each search has its own call ID and evidence receipt when it returns citable hits.
 
 Only a bound `search_materials` relevance call can request scores. The API
 checks the signed Run, tool call, execution lease, provider and candidate set
@@ -443,14 +401,13 @@ their source cards without changes to their recorded messages or receipts.
 ## Code and verification
 
 API modules under `packages/workspace/api/app_core` own the implementation:
-`platform_mcp.py` and `platform_mcp_auth.py` handle transport/authentication;
+`chat_materials.py` binds material calls to the active run.
 `material_access.py`, `material_reads.py` and `material_evidence.py` handle
 authorized evidence; `material_operations.py`, `material_task_source.py`,
 `material_leases.py` and `material_processor.py` handle processing;
 `platform_material_commit.py`, `material_commit.py` and
 `material_staging.py` handle publication; `material_receipts.py` and the
-citation projection handle citations. Runtime's first-party integration is in
-`packages/workspace/runtime/src/platform_materials.rs`.
+citation projection handle citations.
 
 Run the [release gate](../eval/ReleaseGate.md) for integration validation.
 The audited API suite covers authorization, cancellation, leases, lifecycle

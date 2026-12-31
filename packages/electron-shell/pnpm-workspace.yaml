@@ -1,4 +1,0 @@
-packages: []
-allowBuilds:
-  electron: true
-  electron-winstaller: false

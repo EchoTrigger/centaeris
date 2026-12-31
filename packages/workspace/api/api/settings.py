@@ -192,7 +192,6 @@ CORS_EXPOSE_HEADERS = ["X-Centaeris-Expired-Provider"]
 CORS_ALLOW_HEADERS = ["Content-Type", "Last-Event-ID", "X-CSRFToken"]
 CORS_ALLOW_METHODS = ["DELETE", "GET", "PATCH", "POST", "PUT", "OPTIONS"]
 INTERNAL_API_TOKEN = required_env("INTERNAL_API_TOKEN")
-PLATFORM_MCP_ALLOWED_HOSTS = os.environ.get("PLATFORM_MCP_ALLOWED_HOSTS", "localhost,127.0.0.1").split(",")
 AGENT_RUN_AUTHORIZATION_SIGNING_KEY = required_env("AGENT_RUN_AUTHORIZATION_SIGNING_KEY")
 try:
     AGENT_PROMPT = normalize_agent_instructions(os.environ.get("CENTAERIS_AGENT_PROMPT", ""))
