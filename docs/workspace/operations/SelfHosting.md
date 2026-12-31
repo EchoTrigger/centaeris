@@ -136,9 +136,17 @@ This upgrade applies to a matching installation managed by the earlier installer
 
 此升级路径适用于原安装器创建、带有 `environment-host-supervisor.service` 的实例。保留原 Docker 守护进程、数据目录和卷。按前述步骤验证新包，另建权限为 `0700` 的 root 专属目录解压，原目录保持不变。
 
-1. Block new requests and wait for current work to finish. Verify a matched backup of both the original installation and `/etc/centaeris`, PostgreSQL, exact object versions, keys and application volumes. 暂停新请求并等待在途任务完成。核验原安装目录、`/etc/centaeris`、数据库、对象版本、密钥和应用卷的同一恢复点备份。
+1. Block new requests and wait for current work to finish. In the original directory, check for standby containers. An idle deployment can still have one. 暂停新请求并等待在途任务完成。在旧目录检查待机容器，即使所有任务已结束也可能仍有预热实例。
+
+   ```sh
+   docker compose exec -T postgres sh -ec 'psql -X -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "SELECT count(*) FROM runtime.prewarm_slots"'
+   ```
+
+   If the count is positive, run `docker compose restart runtime` on the original Docker daemon. The old service reconciles its containers on startup. Wait for startup and repeat the query. Stop the upgrade if the query fails or the count stays above zero. Leave the records intact for recovery. 若计数大于零，在原 Docker 守护进程上重启旧 runtime，由它在启动时回收待机容器。等启动完成后复查。查询失败或计数未归零时停止升级，保留记录以便恢复。
+
+   Verify a matched backup of the original installation, `/etc/centaeris`, PostgreSQL, exact object versions, keys and application volumes. 核验原安装目录、`/etc/centaeris`、数据库、对象版本、密钥和应用卷的同一恢复点备份。
 2. In the original installation directory, run `docker compose down` without `--volumes`. Stop and disable the old service with `systemctl disable --now environment-host-supervisor.service`. 在旧目录停止原编排并保留所有卷，停用旧宿主服务。
-3. In the new directory, run `./centaeris doctor` and `./centaeris upgrade`. Confirm only after reviewing the plan. The installer verifies ownership, rotates database and execution credentials, restarts the database and runs migrations. 在新目录核对升级计划。安装器验证实例身份，更新数据库密码和执行密钥，重启数据库并执行迁移。
+3. In the new directory, run `./centaeris doctor` and `./centaeris upgrade`. Review the plan before confirming. The installer verifies ownership, rotates the database password and internal API token, restarts the database and runs migrations. It retains the authorization signing key to verify historical citations. 在新目录核对升级计划。安装器验证实例身份，更新数据库密码和内部 API 令牌，保留历史引用验签需要的授权签名密钥，重启数据库并执行迁移。
 4. After success, start the new services with `docker compose up -d`. Verify sign-in, chat history, model access, files and citations before restoring traffic. 升级成功后启动服务，核验账号、对话历史、模型、文件及引用，再恢复流量。
 
 If interrupted, keep the previous installation stopped. Retry `./centaeris upgrade` in the same new directory using the same verified bundle. To roll back, restore the entire matching backup before starting the old services. 升级中断时保持旧服务停用，在新目录使用同一安装包重试升级。回退前必须完整恢复同一备份。

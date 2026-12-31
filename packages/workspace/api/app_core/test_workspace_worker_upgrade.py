@@ -83,6 +83,18 @@ class WorkerUpgradeTests(OperationFixture, TestCase):
             self.assertEqual(cursor.rowcount, 1)
         self.assertIsNone(claim_workspace_run())
 
+    def test_idle_runtime_must_reconcile_its_own_standby_before_upgrade(self):
+        with connection.cursor() as cursor:
+            cursor.execute(_RUNTIME)
+            cursor.execute("INSERT INTO runtime.prewarm_slots VALUES ('old-host')")
+            with self.assertRaisesRegex(CommandError, "prewarm=1"):
+                prepare()
+            cursor.execute("SELECT host_id FROM runtime.prewarm_slots")
+            self.assertEqual(cursor.fetchall(), [("old-host",)])
+            # Simulate the old host completing its own reconciliation.
+            cursor.execute("DELETE FROM runtime.prewarm_slots WHERE host_id='old-host'")
+            self.assertEqual(prepare(), "workspace_worker_ready")
+
     def test_sealed_history_is_preserved_and_old_claims_cannot_resume(self):
         session = create_session(workspace=self.workspace, owner=self.user)
         run = AgentRun.objects.create(workspace=self.workspace, session=session, user=self.user,
@@ -97,6 +109,9 @@ class WorkerUpgradeTests(OperationFixture, TestCase):
             append_locked(run,
                 ("agent_run_started", {"userObjective": run.prompt}),
                 ("user_message", {"messageId": "before", "text": run.prompt}),
+                ("tool_call", {"callId": "past", "toolName": "read_material"}),
+                ("tool_result", {"callId": "past", "toolName": "read_material",
+                                 "summary": "Read", "outputByteLength": 0, "resultState": "successWithOutput"}),
                 ("assistant_message", {"messageId": "answer", "modelMarkdown": answer, "status": "done"}),
                 ("agent_run_completed", {"doneReason": "finalized"}))
             project_committed_agent_run(run, expected_status="completed")
@@ -130,6 +145,11 @@ class WorkerUpgradeTests(OperationFixture, TestCase):
         path = f"/api/sessions/{session.pk}/transcript"
         with patch("urllib.request.urlopen", side_effect=AssertionError("old executor")):
             page = self.client.get(path).json()
+            tool, = (block for block in page["blocks"] if block["body"]["kind"] == "tool")
+            sequence = tool["orderKey"]["sourceSequence"]
+            binding, = self.client.get(path + "/citations", {"sequence": sequence}).json()["bindings"]
+            self.assertEqual(binding["sourceToolCallId"], "past")
+            self.assertEqual(binding["snapshot"]["agentRunId"], run.pk)
             ref = page["blocks"][-1]["body"]["content"]["sourceRef"]
             content = self.client.get(path + "/content", {
                 **ref, "offset": "0", "projectionGeneration": page["projectionGeneration"],

@@ -516,14 +516,14 @@ class SharedMaterialRetrievalTests(SharedMaterialFixture, PersonalLibraryMateria
         segment.save(update_fields=["locator"])
         result, call_id = self.tool("search_materials", {"query": "引用"}, save=True)
         self.assertTrue(result["hits"][0]["citationAllowed"])
-        self.event(self.run, "tool_result", {"toolName": "search_materials", "callId": call_id,
+        event = self.event(self.run, "tool_result", {"toolName": "search_materials", "callId": call_id,
             "resultState": "successWithOutput", "outputComplete": True, "modelContent": json.dumps(result)})
         self.assertEqual(len(rebuild_agent_run_citation_projection(self.run)), 1)
         citation_id = result["citationIds"][0]
         detail_url = f"/api/citations/{citation_id}"
         url = f"{detail_url}/preview"
         run_url = f"/api/sessions/{self.session.pk}/agent-runs/{self.run.pk}/citations"
-        transcript_url = f"/api/sessions/{self.session.pk}/transcript/citations?sequence=1"
+        transcript_url = f"/api/sessions/{self.session.pk}/transcript/citations?sequence={event.sequence}"
         final = self.event(self.run, "assistant_message", {"modelMarkdown": "引用[[cite:S101]]", "status": "done"})
         expected = {"sourceSequence": str(final.sequence),
                     "references": [{"ref": "S101", "citationId": citation_id, "number": 1}]}
@@ -550,6 +550,8 @@ class SharedMaterialRetrievalTests(SharedMaterialFixture, PersonalLibraryMateria
         self.assertEqual(passage.json()["lines"][4],
                          {"number": 5, "text": text, "highlightStart": 0, "highlightEnd": len(text)})
         self.assertEqual(self.client.get(run_url).json()["answer"], expected)
+        call_url = f"/api/sessions/{self.session.pk}/transcript/citations?sequence=1"
+        self.assertEqual(self.client.get(call_url).json()["bindings"][0]["snapshot"]["answer"], expected)
         self.assertEqual(self.client.get(transcript_url).json()["bindings"][0]["snapshot"]["answer"], expected)
         self.assertEqual(self.client.get(transcript_url).json()["bindings"][0]["snapshot"]["citations"][0]["citationId"], citation_id)
         with CaptureQueriesContext(connection) as queries:
