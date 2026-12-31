@@ -7,6 +7,9 @@ export const maxFrameBytes = 4 * 1024 * 1024;
 export const maxTurns = 8;
 export class FrameTooLarge extends Error {}
 
+const text = z.string().refine(value => !/[\0\p{Cs}]/u.test(value));
+const nonblank = text.refine(value => !!value.trim());
+
 const userMessage = z.strictObject({
   role: z.literal('user'), content: z.string(),
   images: z.array(z.string().regex(/^data:image\/(?:png|jpeg|webp);base64,[a-zA-Z0-9+/]+=*$/)).optional(),
@@ -44,7 +47,24 @@ export const runInput = z.strictObject({
   instructions: z.string(),
   tools: z.boolean(),
   workspaceTools: z.array(remoteTool).optional(),
-});
+  context: z.strictObject({
+    window: z.int().positive(),
+    retry: z.enum(['shorten', 'resume', 'used']).optional(),
+    rejectedTurn: z.int().nonnegative().optional(),
+    replayInputTokens: z.int().nonnegative().optional(),
+    turnEnds: z.array(z.int().positive()),
+    summary: z.strictObject({ through: z.int().positive(), text: nonblank }).optional(),
+  }).optional(),
+}).refine(({ context, messages, replay }) => !context || (
+  context.turnEnds.every((end, i, ends) =>
+    end > (ends[i - 1] ?? 0) && end < messages.length && messages[end - 1].role === 'assistant') &&
+  (context.retry !== 'resume' || context.summary !== undefined) &&
+  (context.retry === 'used'
+    ? context.rejectedTurn !== undefined && context.rejectedTurn < replay.length
+    : context.rejectedTurn === undefined) &&
+  (context.replayInputTokens === undefined || (replay.length > 0 && context.retry !== 'resume')) &&
+  (!context.summary || context.turnEnds.includes(context.summary.through))
+));
 
 export const reply = z.strictObject({
   local: localGrant.optional(), authorized: z.boolean().optional(),
@@ -53,7 +73,6 @@ export const reply = z.strictObject({
 });
 export type Reply = z.infer<typeof reply>;
 
-const text = z.string().refine(value => !/[\0\p{Cs}]/u.test(value));
 const inputRef = text.min(1).max(1024);
 const cursor = text.min(1).max(32768).optional();
 
@@ -78,7 +97,6 @@ export const toolArgs = {
   }).refine(args => args.cursor ? Object.keys(args).length === 1 : args.input_ref !== undefined),
 };
 
-const nonblank = text.refine(value => !!value.trim());
 const task = z.strictObject({ task_id: text.regex(/^subagent\.run:[0-9a-f]{16}$/) });
 const spawn = z.strictObject({ description: nonblank, prompt: nonblank });
 export const interactiveArgs = {
@@ -115,7 +133,8 @@ export type Status = 'success' | 'not_sent' | 'unmetered_rejection' | 'error' | 
 export type Turn = protocol.StreamEventResponseCompleted['response'];
 export type MaterialTool = Exclude<keyof typeof toolArgs, 'count_words'>;
 export type Request =
-  | { op: 'reserve'; fingerprint: string }
+  | { op: 'reserve'; fingerprint: string; summaryThrough?: number }
+  | { op: 'contextExceeded' }
   | { op: 'settle'; status: Status; usage: Usage; error: string; response?: Turn }
   | { op: 'text'; text: string }
   | { op: 'continue'; finalOutput: string }

@@ -19,6 +19,7 @@ export class ResponsesObserver {
       if (event.type === 'response.failed' || event.type === 'response.incomplete' ||
           event.type === 'response.completed') {
         completion.observeUsage(usage);
+        if (event.response.incomplete_details?.reason === 'max_output_tokens') completion.truncated = true;
         if (event.type !== 'response.completed') return; // OpenAIResponsesModel rejects the failure.
         if (status !== 'completed' || event.response.error) throw Error('Unsuccessful response');
         for (const [index, item] of output.entries()) this.check(index, item);

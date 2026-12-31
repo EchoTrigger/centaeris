@@ -108,6 +108,7 @@ export function validateTurn(turn: Turn, schemas: ReadonlyMap<string, z.ZodType>
 // expose a response_done to Runner until every call in the batch is valid.
 export class CompletionObserver {
   usage: Usage = null;
+  truncated = false;
   private id?: string;
   private finish?: string;
   private invalid = false;
@@ -174,6 +175,7 @@ export class CompletionObserver {
     }
     const { delta, finish_reason } = chunk.choices[0];
     this.finish = finish_reason ?? undefined;
+    if (finish_reason === 'length') this.truncated = true;
     if ('reasoning_content' in delta && typeof delta.reasoning_content === 'string') {
       this.reasoning += delta.reasoning_content;
     }
