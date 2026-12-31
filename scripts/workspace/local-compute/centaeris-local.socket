@@ -1,0 +1,12 @@
+[Unit]
+Description=Workspace local compute
+
+[Socket]
+ListenStream=/run/centaeris-local/worker.sock
+Accept=yes
+DirectoryMode=0750
+SocketMode=0660
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

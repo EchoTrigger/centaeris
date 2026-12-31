@@ -152,6 +152,8 @@ async def run(node, tools):
     }}
     if settings.WORKSPACE_LOCAL_ROOT:
         env["WORKSPACE_LOCAL_ROOT"] = settings.WORKSPACE_LOCAL_ROOT
+    if settings.WORKSPACE_LOCAL_SOCKET:
+        env["WORKSPACE_LOCAL_SOCKET"] = settings.WORKSPACE_LOCAL_SOCKET
     env.update(OPENAI_AGENTS_DONT_LOG_MODEL_DATA="1", OPENAI_AGENTS_DONT_LOG_TOOL_DATA="1")
     process = await asyncio.create_subprocess_exec(
         node, str(WORKER), stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,

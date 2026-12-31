@@ -23,6 +23,8 @@ COPY packages/workspace/documents/pyproject.toml packages/workspace/documents/py
 COPY --from=worker /usr/local/bin/node /usr/local/bin/node
 COPY --from=worker /worker packages/workspace/agent-worker
 COPY packages/model-catalog/centaeris_model_catalog packages/model-catalog/centaeris_model_catalog
+COPY skills/system /opt/centaeris/system-skills
+COPY system-skills/inline-visualizations /opt/centaeris/system-skills/inline-visualizations
 COPY packages/workspace/api packages/workspace/api
 COPY packages/code_preview_languages.json packages/code_preview_languages.json
 COPY scripts/workspace scripts/workspace

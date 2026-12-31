@@ -3,7 +3,9 @@ import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { setTimeout as delay } from 'node:timers/promises';
 import { existsSync } from 'node:fs';
-import { readFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { describe, test } from 'node:test';
 import { SrtBackend } from '../dist/srt.js';
 
@@ -26,7 +28,55 @@ test('a cancelled allocation neither starts a guest nor enables host execution',
 });
 
 const root = process.env.WORKSPACE_LOCAL_ROOT;
+async function withSocket(t) {
+  const dir = await mkdtemp(join(tmpdir(), 'local-'));
+  const socket = join(dir, 'worker.sock');
+  const previous = process.env.WORKSPACE_LOCAL_SOCKET;
+  delete process.env.WORKSPACE_LOCAL_ROOT;
+  process.env.WORKSPACE_LOCAL_SOCKET = socket;
+  t.after(async () => {
+    if (root) process.env.WORKSPACE_LOCAL_ROOT = root;
+    if (previous) process.env.WORKSPACE_LOCAL_SOCKET = previous;
+    else delete process.env.WORKSPACE_LOCAL_SOCKET;
+    await rm(dir, { recursive: true, force: true });
+  });
+  return socket;
+}
+
+test('an unavailable host never falls back to execution in the Worker', async t => {
+  await withSocket(t);
+  const guest = new SrtBackend(limits);
+  await assert.rejects(guest.start(AbortSignal.timeout(3000)));
+  await guest.close();
+  await assert.rejects(guest.list());
+});
+
 describe('Linux SRT', { skip: root ? false : 'Requires a Linux sandbox host and WORKSPACE_LOCAL_ROOT' }, () => {
+  test('a socket-activated manager serves a single isolated Run', async t => {
+    const path = await withSocket(t);
+    const host = spawn('/usr/bin/systemd-socket-activate', [
+      '--listen=' + path, '--inetd', '--accept', '--setenv=WORKSPACE_LOCAL_ROOT=' + root,
+      process.execPath, new URL('../dist/srt-host.js', import.meta.url).pathname,
+    ], { stdio: ['ignore', 'ignore', 'pipe'] });
+    const guest = new SrtBackend(limits);
+    try {
+      await once(host.stderr, 'data');
+      const signal = AbortSignal.timeout(15_000);
+      await guest.start(signal);
+      await guest.put('input', Buffer.from('abc'));
+      const result = await guest.exec('cat input > copy', signal);
+      assert.equal(result.exitCode, 0);
+      assert.equal((await guest.get('copy')).toString(), 'abc');
+      const abort = new AbortController();
+      await assert.rejects(guest.exec('echo started; sleep 60',
+        AbortSignal.any([signal, abort.signal]), () => abort.abort()), { name: 'AbortError' });
+      assert.equal(signal.aborted, false);
+    } finally {
+      await guest.close();
+      host.kill();
+    }
+  });
+
   async function allocate(t, limitsOverride = {}) {
     const bounds = { ...limits, ...limitsOverride };
     const guest = new SrtBackend(bounds);

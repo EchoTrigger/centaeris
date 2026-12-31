@@ -24,6 +24,27 @@ Each Run gets a new bounded tmpfs. Only the command, plugin and hook
 processes run under sandbox-runtime. This design shares the Linux kernel.
 Keep it on a host with an isolation boundary appropriate for the workload.
 
+## Enable local tools for Compose
+
+Leave the local overlay out for a chat-only deployment. To enable it, create
+a dedicated unprivileged Linux account and group named `centaeris-local`.
+Use `loginctl enable-linger centaeris-local` and verify the user's systemd
+manager has the CPU, memory and PID controllers. Store the toolchain above in
+`/opt/centaeris-local/tools`. Copy `/usr/local/bin/node` and
+`/app/packages/workspace/agent-worker` from the verified API image for this
+release to `/opt/centaeris-local/node` and `/opt/centaeris-local/worker`.
+Keep the installation root-owned. Preserve the deployed dependency symlinks
+and executable modes.
+
+Install the adjacent `centaeris-local.socket` and `centaeris-local@.service`
+files in `/etc/systemd/system`. Run `systemctl daemon-reload` and
+`systemctl enable --now centaeris-local.socket`. Add `-f docker-compose.local.yml`
+after the main Compose files. Only the chat worker mounts the socket directory.
+The host starts one process on the first local action in a Run. Closing the
+connection releases the private scope. Drain active Runs before replacing
+the image and host files together. Remove the overlay and stop the socket
+to disable local tools.
+
 ## Reproduce the comparison
 
 Use a disposable Linux machine with Node 22 and a running systemd user

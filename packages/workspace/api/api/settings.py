@@ -166,7 +166,10 @@ if WORKSPACE_EXECUTOR not in {"runtime", "worker"}:
 WORKSPACE_LOCAL_ROOT = os.environ.get("WORKSPACE_LOCAL_ROOT", "")
 if WORKSPACE_LOCAL_ROOT and not re.fullmatch(r"(?:/[A-Za-z0-9_-][A-Za-z0-9_.-]*)+", WORKSPACE_LOCAL_ROOT):
     raise RuntimeError("WORKSPACE_LOCAL_ROOT must be an absolute Linux toolchain path")
-RUNTIME_URL = required_env("RUNTIME_URL")
+WORKSPACE_LOCAL_SOCKET = os.environ.get("WORKSPACE_LOCAL_SOCKET", "")
+if WORKSPACE_LOCAL_SOCKET and (WORKSPACE_LOCAL_ROOT or not WORKSPACE_LOCAL_SOCKET.startswith("/")):
+    raise RuntimeError("Use exactly one local toolchain or absolute local socket path")
+RUNTIME_URL = required_env("RUNTIME_URL") if WORKSPACE_EXECUTOR == "runtime" else ""
 WEB_ORIGIN = required_env("WEB_ORIGIN")
 _extra_web_origins = os.environ.get("WEB_EXTRA_ORIGINS", "")
 _web_origins = [WEB_ORIGIN, *(_extra_web_origins.split(",") if _extra_web_origins else [])]
