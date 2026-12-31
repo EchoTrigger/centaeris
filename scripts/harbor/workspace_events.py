@@ -1,4 +1,4 @@
-"""Single-controller, append-only monitor projection. Never an execution ledger.
+"""Append-only benchmark events for one controller.
 
 Restart must reconcile Workspace/Harbor first and create a new projection job.
 This file deliberately cannot be used as authority to rerun model work.
@@ -12,7 +12,7 @@ import queue
 from pathlib import Path
 import threading
 
-from workspace_monitor import JobProjection, LINE_LIMIT, MANIFEST_LIMIT, redact
+from workspace_projection import JobProjection, LINE_LIMIT, MANIFEST_LIMIT, redact
 
 
 class ProjectionConflict(ValueError):

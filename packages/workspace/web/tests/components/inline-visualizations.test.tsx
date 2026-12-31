@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 import { readFileSync } from 'node:fs';
+import { parseVisual, visualText } from '@centaeris/visuals/contract';
 import { URL as FileURL } from 'node:url';
 import { act, cleanup, render, screen, within } from '@testing-library/react';
 import { afterEach, expect, test, vi } from 'vitest';
@@ -9,11 +10,22 @@ import { createTranscriptViewStore } from '../../src/chat/transcriptViewStore';
 import { WorkspacePresentationController } from '../../src/chat/workspacePresentationController';
 
 vi.mock('../../src/i18n', () => ({ useTranslation: () => ({ t: (key: string) => key }) }));
-const cases = JSON.parse(readFileSync(new FileURL('../../../../core/tests/fixtures/visualizations.json', import.meta.url), 'utf8'));
+const cases = JSON.parse(readFileSync(new FileURL('../../../../visuals/tests/fixtures/visualizations.json', import.meta.url), 'utf8'));
 const fence = '`'.repeat(3);
 const source = `Before\n\n${fence}centaeris_visual\n${cases[0].source}\n${fence}\n\nAfter`;
 const pending = source.slice(0, source.lastIndexOf(fence));
 afterEach(cleanup);
+
+for (const entry of cases) {
+  test("visual contract " + entry.name, () => {
+    if (!entry.valid) {
+      expect(() => parseVisual(entry.source)).toThrow();
+      return;
+    }
+    const text = visualText(parseVisual(entry.source));
+    for (const expected of entry.contains ?? []) expect(text).toContain(expected);
+  });
+}
 
 test('assistant visuals preserve surrounding Web Markdown and use the accepted ordered presentation', async () => {
   const view = render(<MarkdownContent text={source} allowVisuals />);

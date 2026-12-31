@@ -1,8 +1,8 @@
 import { parser } from "@lezer/markdown";
 import { getNodeValue, parseTree, type Node } from "jsonc-parser";
-import generated from "./generated.json" with { type: "json" };
+import definition from "./catalog.json" with { type: "json" };
 
-export const catalog = generated;
+export const catalog = definition;
 export type VisualElement = {
 	type: string;
 	props: Record<string, string>;

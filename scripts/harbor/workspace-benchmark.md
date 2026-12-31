@@ -282,7 +282,7 @@ Verifier outcomes use exact `notStarted`, `running`, `completed`, `failed` and
 establishes `notStarted`; its start hook projects `running`. Final `completed`
 requires a valid native reward, including zero; an observed verifier error is
 `failed`. Entry without a reward or phase error ends as `unknown`, not a guessed
-failure or a zero score. The terminal monitor fact uses the same verifier outcome.
+failure or a zero score. The final event records the same verifier outcome.
 Agent failure and confirmed cleanup remain independent of these verifier facts.
 
 Historical `completed`, `failed` and `unknown` outcomes retain their exact meaning
@@ -293,12 +293,11 @@ result alone remain `unknown`. Reading or reviewing evidence never rewrites the
 original result files. Every outcome except a completed verifier with a valid
 reward still blocks pilot readiness and the reviewed full-run gate.
 
-## Monitoring and evidence
+## Events and evidence
 
-Each batch creates its own read-only projection directory. `batch_started` exposes
-`projectionDir` before image/model admission so the launcher can rebind only the
-monitor service. The normal viewer uses port 9000 over the local SSH tunnel.
-Telemetry queues are bounded and fail open; a stale monitor cannot cancel work.
+Each batch exposes its projection directory as the `projectionDir` field of
+`batch_started`. Read it using `workspace_projection.JobProjection(path).snapshot()`.
+Event queues are bounded. A projection failure leaves the trial running.
 
 Agent completion and cleanup completion do not imply a verifier reward. Final
 trial status combines the native Harbor result and confirmed cleanup. Retain

@@ -20,11 +20,9 @@ Push-Location $repoRoot
 try {
     $env:PYTHONIOENCODING = 'utf-8'
     $env:PYTHONUTF8 = '1'
-    if (-not $env:CENTAERIS_RUNTIME_BINARY) {
-        $env:CENTAERIS_RUNTIME_BINARY = Join-Path $repoRoot 'target/harbor-bookworm/debug/cet'
-    }
-    if (-not (Test-Path -LiteralPath $env:CENTAERIS_RUNTIME_BINARY -PathType Leaf)) {
-        throw 'Build the Bookworm Linux runtime first; see scripts/harbor/README.md.'
+    if (-not $env:CENTAERIS_RUNTIME_BINARY -or
+        -not (Test-Path -LiteralPath $env:CENTAERIS_RUNTIME_BINARY -PathType Leaf)) {
+        throw 'Set CENTAERIS_RUNTIME_BINARY to a prebuilt Linux cet binary for the historical adapter.'
     }
     Get-Command harbor -ErrorAction Stop | Out-Null
     $dockerKind = docker info --format '{{.OSType}}'

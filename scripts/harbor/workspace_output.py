@@ -16,7 +16,7 @@ import tempfile
 import time
 
 from workspace_client import WorkspaceClient, WorkspaceError, _segment
-from workspace_monitor import JobProjection, redact_output
+from workspace_projection import JobProjection, redact_output
 
 OUTPUT_SCHEMA = "centaeris.workspaceBenchmarkOutput.v1"
 ENTRY_LIMIT = 40

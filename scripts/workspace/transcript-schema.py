@@ -1,53 +1,31 @@
-"""Export Core blocks and Workspace transcript envelopes from their owning types."""
+"""Verify the frozen transcript schema and samples independently of build tools."""
 import argparse
-import json
-import os
+from hashlib import sha256
 from pathlib import Path
-import subprocess
+
 
 ROOT = Path(__file__).resolve().parents[2]
-OUTPUT = ROOT / "packages/workspace/api/app_core/generated/transcript_block.schema.json"
+FIXTURES = ROOT / "packages/workspace/api/app_core/generated"
+# These are the wire contracts used by stored v1 transcripts.
+FROZEN = {
+    "transcript_block.samples.json": "2bb5107c6c7307ce571691c45ab124ef4062fbea98d57a4f4d53d9d1cd7ee320",
+    "transcript_block.schema.json": "02971c8b3c5a093c9b9650294cfde918e24bc7cdbe8925bb9beeeb5e2f67f21a",
+    "transcript_envelopes.samples.json": "78548c93f0413043837467c134c815ed4928569c277a40df447bc7412dfd0f2b",
+    "transcript_envelopes.schema.json": "b6ad1b4d0c95c4ea74c9b82c1b6d4c9e02f099c6005c88c38dcd403a5cf3cc60"
+}
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--check", action="store_true")
-    args = parser.parse_args()
-    target = Path(os.environ.get("CARGO_TARGET_DIR", str(ROOT / "target")))
-    if not target.is_absolute():
-        target = ROOT / target
-
-    def capture(command, owner=None):
-        # Cargo caches each package separately but both examples install the
-        # same executable name. Isolate their output directories so a warm
-        # build cannot run the other owner's exporter.
-        output_target = target / "transcript-schema" / owner if owner else target
-        return subprocess.run(command, cwd=ROOT, check=True, capture_output=True,
-                              encoding="utf-8", env={**os.environ,
-                              "CARGO_TARGET_DIR": str(output_target)}).stdout
-    core = Path(capture(["node", "scripts/workspace/core-source.mjs"]).strip())
-    command = [
-        "cargo", "run", "--quiet", "--locked", "--manifest-path", str(core / "packages/core/Cargo.toml"),
-        "--example", "transcript_schema", "--features", "contract-schema",
-    ]
-    artifacts = [(OUTPUT, json.loads(capture(command, "core"))),
-                 (OUTPUT.with_name("transcript_block.samples.json"),
-                  json.loads(capture(command + ["--", "--samples"], "core")))]
-    envelopes = json.loads(capture([
-        "cargo", "run", "--quiet", "--locked", "-p", "runtime_server",
-        "--example", "transcript_schema", "--features", "contract-schema",
-    ], "workspace"))
-    artifacts.extend((OUTPUT.with_name(f"transcript_envelopes.{suffix}.json"), envelopes[key])
-                     for suffix, key in [("schema", "schemas"), ("samples", "samples")])
-    for output, value in artifacts:
-        generated = json.dumps(value, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
-        if args.check:
-            if output.read_text(encoding="utf-8") != generated:
-                raise SystemExit(f"{output.name} is stale; run python scripts/workspace/transcript-schema.py")
-        else:
-            output.parent.mkdir(parents=True, exist_ok=True)
-            output.write_text(generated, encoding="utf-8", newline="\n")
+def check(directory=FIXTURES):
+    for name, expected in FROZEN.items():
+        if sha256((directory / name).read_bytes()).hexdigest() != expected:
+            raise ValueError(f"Frozen transcript contract changed: {name}")
 
 
 if __name__ == "__main__":
-    main()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--check", required=True, action="store_true")
+    parser.parse_args()
+    try:
+        check()
+    except (ValueError, OSError) as error:
+        parser.error(str(error))

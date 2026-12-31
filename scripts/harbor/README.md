@@ -1,12 +1,11 @@
 # Terminal-Bench adapter
 
 For the Workspace-backed controller, use [workspace-benchmark.md](workspace-benchmark.md).
-It creates a Session, freezes the common environment profile, provisions the
-instance through independent maintenance authority, and performs Harbor setup
-before its one public AgentRun submission. Commands and binary file transfers use
-the common Core task/filesystem protocols; no setup Run or readiness schema is
-required. The direct Runtime client instructions below describe the standalone
-adapter and its focused native tests.
+The controller submits tasks through Workspace and exports bounded, redacted
+[benchmark events](workspace_events.py). Open an existing job directory with
+[JobProjection](workspace_projection.py) to inspect progress and completed results.
+
+## Historical standalone adapter
 
 This adapter requires Harbor 0.21.0, a Linux x86-64 Docker engine, and a prebuilt
 Linux Centaeris Runtime. The adapter submits the task through the existing Runtime
@@ -36,30 +35,21 @@ Unset variables preserve catalog defaults. Invalid, zero or excessive budgets,
 and output budgets at least as large as context, fail loudly. These variables
 apply to all model selections in that Runtime process.
 
-## Build and validate
+## Validate a prebuilt binary
 
-Build for the oldest libc required by the selected task images. The Debian
-Bookworm example below targets glibc 2.36 and does not cover older images such as
-Bullseye. A normal Ubuntu 24.04 build can require an even newer glibc.
-From the repository root on Linux or WSL with Docker enabled:
+Supply the Linux cet binary from the release under comparison. Match its libc
+requirements to the task image. Workspace installation and evaluation do not
+build this binary. On Windows, set the variable to the absolute host path of
+the Linux ELF file.
 
 ```bash
-mkdir -p target
-docker run --rm \
-  --mount "type=bind,source=$PWD,target=/source,readonly" \
-  --mount "type=bind,source=$PWD/target,target=/build" \
-  -e CARGO_TARGET_DIR=/build/harbor-bookworm -e CARGO_BUILD_JOBS=2 \
-  -w /source rust:1.95.0-bookworm \
-  /usr/local/cargo/bin/cargo build --locked -p centaeris-tui --bin cet
-export CENTAERIS_RUNTIME_BINARY="$PWD/target/harbor-bookworm/debug/cet"
+export CENTAERIS_RUNTIME_BINARY=/absolute/path/to/cet
 python3 -B -m unittest discover -s scripts/harbor -p 'test_*.py'
 ```
 
 The supervisor starts `cet --mode rpc` over stdio. Its private, per-trial
 control socket lets Harbor request cancellation from the separate teardown process.
 
-Windows Docker Desktop can also build this Linux binary. Use absolute Windows
-bind paths for the two mounts above. The output is still a Linux ELF, not `.exe`.
 After installation, the adapter runs the installed binary's endpoint command
 with an empty environment and a separate temporary profile, before submitting
 model credentials. Dynamic-loader errors fail installation with their original

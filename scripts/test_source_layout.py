@@ -67,14 +67,18 @@ class SourceLayoutTests(unittest.TestCase):
                 "nested/source.md -> missing.md", "nested/source.md -> missing-reference.md",
             ])
 
-    def test_hosted_rust_products_use_this_workspace(self):
-        workspace = tomllib.loads((ROOT / "Cargo.toml").read_text())["workspace"]
-        self.assertTrue({"packages/workspace/runtime", "packages/workspace/executor"}.issubset(workspace["members"]))
-        for name, folder in (("centaeris-core", "core"), ("centaeris-model-catalog", "model-catalog"),
-                             ("centaeris-mcp", "mcp"), ("centaeris-runtime-sqlite", "sqlite")):
-            dependency = workspace["dependencies"][name]
-            self.assertEqual(dependency["path"], "packages/" + folder)
-            self.assertFalse({"git", "rev", "branch"}.intersection(dependency))
+    def test_installer_builds_from_its_own_manifest_and_registry_dependencies(self):
+        installer = ROOT / "packages/workspace/installer"
+        project = tomllib.loads((installer / "Cargo.toml").read_text(encoding="utf-8"))
+        self.assertEqual(project["package"]["name"], "workspace-installer")
+        self.assertEqual(project["workspace"], {})
+        lock = tomllib.loads((installer / "Cargo.lock").read_text(encoding="utf-8"))
+        local = [item["name"] for item in lock["package"] if "source" not in item]
+        self.assertEqual(local, ["workspace-installer"])
+        for item in lock["package"]:
+            if "source" in item:
+                self.assertTrue(item["source"].startswith("registry+"), item["name"])
+                self.assertIn("checksum", item)
 
     def test_all_node_products_share_the_root_lock(self):
         self.assertTrue((ROOT / "pnpm-lock.yaml").is_file())
@@ -96,22 +100,18 @@ class SourceLayoutTests(unittest.TestCase):
         self.assertEqual(manifest["packageManager"], f"pnpm@{version}")
 
     def test_relocated_python_tools_find_the_product_root(self):
-        for name in ("ci.py", "test_product_version.py", "transcript-schema.py", "agent-run-authorization-gate.py"):
+        for name in ("ci.py", "test_product_version.py", "transcript-schema.py"):
             with self.subTest(tool=name):
                 spec = importlib.util.spec_from_file_location("layout_" + name, ROOT / "scripts/workspace" / name)
                 module = importlib.util.module_from_spec(spec)
                 spec.loader.exec_module(module)
                 self.assertEqual(module.ROOT, ROOT)
 
-    def test_core_packages_are_not_remote_git_dependencies(self):
-        lock = tomllib.loads((ROOT / "Cargo.lock").read_text())
-        for package in lock["package"]:
-            self.assertNotIn("git+https://github.com/EchoTrigger/centaeris", package.get("source", ""))
-
     def test_python_workspace_and_database_migrations_are_retained(self):
         project = tomllib.loads((ROOT / "pyproject.toml").read_text())
-        self.assertEqual(project["tool"]["uv"]["workspace"]["members"],
-                         ["packages/workspace/api", "packages/workspace/documents", "packages/workspace/executor"])
+        self.assertCountEqual(project["tool"]["uv"]["workspace"]["members"], [
+            "packages/workspace/api", "packages/workspace/documents", "packages/workspace/local-compute",
+        ])
         manifest = json.loads((ROOT / "docs/workspace/source-snapshot/manifest.json").read_text())
         import hashlib
         for entry in manifest["files"]:

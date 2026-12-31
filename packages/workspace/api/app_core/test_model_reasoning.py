@@ -1,13 +1,13 @@
-"""Run the same provider reasoning corpus as the public Core, without services."""
+"""Validate the shared provider reasoning corpus without services."""
 
 import json
+from pathlib import Path
 from unittest.mock import AsyncMock, Mock, patch
 
 from django.test import SimpleTestCase
 
 from .model_adapter import anthropic_messages, openai_completions, openai_responses
 from . import model_adapter
-from .core_test_fixtures import core_fixture
 from .model_adapter.common import ModelProviderError
 
 
@@ -124,7 +124,7 @@ class ModelReasoningTests(SimpleTestCase):
         from types import SimpleNamespace
         from . import agent_run_stream
 
-        reasoning = json.loads(core_fixture("live_reasoning.json").read_text(encoding="utf-8"))
+        reasoning = json.loads((Path(__file__).resolve().parents[4] / "tests/fixtures/live_reasoning.json").read_text(encoding="utf-8"))
         identity = {key: reasoning[key] for key in ("blockId", "requestId")}
         meta = {"messageId": "message:turn-1:assistant", "turnId": "turn-1", "afterSequence": "4", "revision": "2",
             "textResetRevision": "0", "reasoningResetRevision": "1", "reasoning": json.dumps(identity)}
@@ -163,7 +163,7 @@ class ModelReasoningTests(SimpleTestCase):
             "responses": (openai_responses, "open_ai_responses", "parse_open_ai_responses_response", "responses"),
             "compatible": (openai_completions, "open_ai_completions", "parse_open_ai_completions_response", "chat.completions"),
         }
-        for case in json.loads(core_fixture("model_reasoning.json").read_text(encoding="utf-8")):
+        for case in json.loads((Path(__file__).resolve().parents[4] / "tests/fixtures/model_reasoning.json").read_text(encoding="utf-8")):
             module, name, parser, endpoint = adapters[case["protocol"]]
             for mode in ("json", "stream", "interrupted"):
                 streaming = mode != "json"

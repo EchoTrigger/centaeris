@@ -1,5 +1,4 @@
 packages:
-  - packages/sdk
   - packages/ui
   - packages/visuals
   - packages/workspace/agent-worker

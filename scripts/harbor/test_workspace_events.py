@@ -6,7 +6,7 @@ import threading
 import unittest
 
 from workspace_events import JobEvents, ProjectionConflict, FailOpenProjection
-from workspace_monitor import JobProjection
+from workspace_projection import JobProjection
 
 
 def manifest():
