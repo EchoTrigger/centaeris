@@ -1,9 +1,8 @@
-# 性能环境专用 compose 覆盖。只做三件事：
-# 1) 注入 mock 模型服务；2) 把 mock CA 挂进 api/runtime 并指到系统证书路径；
-# 3) 不改任何生产镜像构建逻辑。与 docker-compose.yml 通过 -f 叠加使用。
+# Isolated mock provider and service images. Overlay on docker-compose.yml.
 services:
   postgres:
-    command: ["postgres", "-c", "shared_preload_libraries=pg_stat_statements", "-c", "log_connections=${PERF_POSTGRES_LOG_CONNECTIONS:-off}"]
+    image: centaeris-perf-postgres:local
+    command: ["postgres", "-c", "shared_preload_libraries=pg_bigm,pg_stat_statements", "-c", "log_connections=${PERF_POSTGRES_LOG_CONNECTIONS:-off}"]
 
   postgres-test:
     ports: !override ["127.0.0.1:55433:5432"]
@@ -11,7 +10,10 @@ services:
   redis-test:
     ports: !override ["127.0.0.1:16379:6379"]
 
-  platform-reconciler:
+  title-worker:
+    image: centaeris-perf-api:local
+
+  material-scheduler:
     image: centaeris-perf-api:local
 
   material-worker:
@@ -33,9 +35,6 @@ services:
   mail-sender:
     image: centaeris-perf-api:local
     profiles: ["disabled-mail"]
-
-  workspace-general:
-    image: centaeris-perf-general:local
 
   web:
     image: centaeris-perf-web:local
@@ -70,15 +69,14 @@ services:
       SSL_CERT_FILE: /perf-certs/mock-ca.crt
       REQUESTS_CA_BUNDLE: /perf-certs/mock-ca.crt
 
-  runtime:
-    image: centaeris-perf-runtime:local
+  chat-worker:
+    image: centaeris-perf-api:local
     depends_on:
       mock-model:
         condition: service_healthy
     volumes:
       - ./perf/certs/out/isolated/mock-ca.crt:/perf-certs/mock-ca.crt:ro
     environment:
-      WORKSPACE_GENERAL_IMAGE: centaeris-perf-general:local
-      DOCKER_CREATE_CONCURRENCY: ${PERF_DOCKER_CREATE_CONCURRENCY:-2}
+      NODE_EXTRA_CA_CERTS: /perf-certs/mock-ca.crt
       WORKSPACE_PERF_OBSERVATIONS: "1"
       SSL_CERT_FILE: /perf-certs/mock-ca.crt

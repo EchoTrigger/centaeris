@@ -6,7 +6,6 @@ from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import patch
-from config_fixtures import configure_execution_host
 
 SOURCE = Path(__file__).resolve().parents[1] / 'harness' / 'control.py'
 spec = importlib.util.spec_from_file_location('perf_control', SOURCE)
@@ -15,30 +14,23 @@ spec.loader.exec_module(control)
 
 
 class IsolationTests(unittest.TestCase):
-    def test_execution_host_inputs_belong_to_the_performance_project(self):
+    def test_isolated_worker_cannot_inherit_host_access(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             (root / '.env.example').write_bytes((control.ROOT / '.env.example').read_bytes())
-            with patch.dict(os.environ, {
-                    'ENVIRONMENT_EXECUTION_HELPER': '/opt/production/execution_agent',
-                    'ENVIRONMENT_HOST_SOCKET_DIRECTORY': '/run/production-host'}):
+            with patch.dict(os.environ, {'WORKSPACE_LOCAL_SOCKET': '/run/production/worker.sock',
+                                         'ARTIFACT_S3_SECRET_ACCESS_KEY': 'private'}):
                 env_file = control.initialize(root)
                 values = control.read_env(env_file)
                 command, env = control.compose_command(control.ROOT, env_file, ['config', '--format', 'json'])
                 config = json.loads(control.run(command, env=env))
-            helper = '/var/lib/centaeris-perf/host/execution_agent'
-            self.assertEqual(values['ENVIRONMENT_EXECUTION_HELPER'], helper)
-            self.assertEqual(values['ENVIRONMENT_HOST_SOCKET_DIRECTORY'], '/run/centaeris-perf-host')
-            self.assertNotIn('ENVIRONMENT_EXECUTION_HELPER', env)
-            self.assertNotIn('ENVIRONMENT_HOST_SOCKET_DIRECTORY', env)
-            runtime = config['services']['runtime']
-            self.assertEqual(runtime['environment']['ENVIRONMENT_EXECUTION_HELPER'], helper)
-            mounts = {mount['target']: mount for mount in runtime['volumes']}
-            self.assertEqual(mounts[helper]['source'], helper)
-            self.assertTrue(mounts[helper]['read_only'])
-            self.assertEqual(mounts['/run/centaeris-host']['source'], '/run/centaeris-perf-host')
-            self.assertTrue(mounts['/run/centaeris-host']['read_only'])
             control.validate_config(config, control.ROOT)
+            worker = config['services']['chat-worker']
+            self.assertNotIn('WORKSPACE_LOCAL_SOCKET', worker['environment'])
+            self.assertNotEqual(values['ARTIFACT_S3_SECRET_ACCESS_KEY'], 'private')
+            self.assertEqual(values['ARTIFACT_S3_SECRET_ACCESS_KEY'], values['RUSTFS_ROOT_SECRET_KEY'])
+            self.assertEqual([m['target'] for m in worker['volumes'] if m['type'] == 'bind'],
+                             ['/perf-certs/mock-ca.crt'])
 
     def test_manifest_records_gc_identity_for_attributed_reclamation_samples(self):
         stack = object.__new__(control.Stack)
@@ -80,7 +72,7 @@ class IsolationTests(unittest.TestCase):
                 patch.object(stack, 'container', return_value=container):
             manifest = stack.manifest()
         self.assertEqual(manifest['workspaceSha'], revision)
-        self.assertEqual(manifest['coreSha'], revision)
+        self.assertRegex(manifest['chatWorkerSourceSha256'], r'^[0-9a-f]{64}$')
         self.assertEqual(manifest['dirtyFiles'], dirty)
         self.assertEqual(set(manifest['containers']), set(control.SERVICES))
 
@@ -115,7 +107,7 @@ class IsolationTests(unittest.TestCase):
             self.assertEqual(config['services']['material-worker']['image'], 'centaeris-perf-api:local')
             self.assertEqual(config['services']['material-worker']['environment']['MATERIAL_PROCESSOR_IMAGE'],
                              config['services']['document-processor']['image'])
-            self.assertEqual(config['services']['runtime']['environment']['PLUGIN_VOLUME_NAME'], 'centaeris-perf_plugin-data')
+            self.assertEqual(config['services']['postgres']['image'], 'centaeris-perf-postgres:local')
 
     def test_smoke_reads_replayed_terminal_and_has_a_process_deadline(self):
         spec = importlib.util.spec_from_file_location('perf_bootstrap', SOURCE.parent / 'bootstrap.py')
@@ -192,44 +184,6 @@ class IsolationTests(unittest.TestCase):
             with self.assertRaises(FileExistsError):
                 control.initialize(root)
 
-    def test_init_uses_runsc_and_requires_an_explicit_runc_override(self):
-        for override, expected in ((None, 'runsc'), ('runsc', 'runsc'), ('runc', 'runc')):
-            with self.subTest(override=override), tempfile.TemporaryDirectory() as tmp:
-                root = Path(tmp)
-                (root / '.env.example').write_text((control.ROOT / '.env.example').read_text())
-                path = control.initialize(root, oci_runtime=override)
-                values = control.read_env(path)
-                self.assertEqual(values['OCI_RUNTIME'], expected)
-                self.assertEqual(values['RUNTIME_NATIVE_SHARED_ADMISSION'], '0' if expected == 'runc' else '1')
-                self.assertEqual(values.get('RUNTIME_RUNSC_MAX_RUNNING_ENVIRONMENTS'), '' if expected == 'runc' else None)
-                self.assertEqual(values['RUNTIME_RUNSC_IDLE_PAUSE_MS'], '' if expected == 'runc' else '3000')
-                command, env = control.compose_command(control.ROOT, path, ['config', '--format', 'json'])
-                services = json.loads(control.run(command, env=env))['services']
-                self.assertEqual(services['runtime']['environment']['OCI_RUNTIME'], expected)
-                self.assertEqual(services['material-worker']['environment']['MATERIAL_PROCESSOR_RUNTIME'],
-                                 values['MATERIAL_PROCESSOR_RUNTIME'])
-
-    def test_init_rejects_invalid_runtime_without_creating_an_environment(self):
-        for value in ('', 'RUNSC', ' runsc ', 'unknown'):
-            with self.subTest(value=value), tempfile.TemporaryDirectory() as tmp:
-                root = Path(tmp)
-                (root / '.env.example').write_text((control.ROOT / '.env.example').read_text())
-                with self.assertRaisesRegex(ValueError, 'oci_runtime must be exactly runc or runsc'):
-                    control.initialize(root, oci_runtime=value)
-                self.assertFalse((root / 'perf/.state/test.env').exists())
-
-    def test_init_cli_passes_the_explicit_runtime(self):
-        with patch.object(sys, 'argv', ['control.py', 'init', '--oci-runtime', 'runc']), \
-                patch.object(control, 'initialize') as initialize:
-            control.main()
-        initialize.assert_called_once_with(control.ROOT, oci_runtime='runc')
-
-    def test_runtime_option_is_rejected_outside_initialization(self):
-        with patch.object(sys, 'argv', ['control.py', 'check', '--oci-runtime', 'runc']), \
-                patch.object(control, 'Stack') as stack, self.assertRaises(SystemExit):
-            control.main()
-        stack.assert_not_called()
-
     def test_compose_command_pins_every_input_and_clears_ambient_overrides(self):
         with patch.dict('os.environ', {'COMPOSE_FILE': 'production.yml', 'POSTGRES_PASSWORD': 'secret', 'API_WORKERS': '16'}):
             command, env = control.compose_command(Path('/repo'), Path('/repo/perf/.state/test.env'), ['config'])
@@ -245,11 +199,13 @@ class IsolationTests(unittest.TestCase):
             'name': 'centaeris-perf',
             'volumes': {'data': {'name': 'centaeris-perf_data'}},
             'networks': {'default': {'name': 'centaeris-perf_default'}},
-            'services': {name: {'environment': {'SSL_CERT_FILE': '/perf-certs/mock-ca.crt'},
+            'services': {name: {'image': 'centaeris-perf-api:local', 'environment': {'SSL_CERT_FILE': '/perf-certs/mock-ca.crt'},
                 'volumes': [{'type': 'bind', 'source': '/repo/perf/certs/out/isolated/mock-ca.crt', 'target': '/perf-certs/mock-ca.crt', 'read_only': True}]}
-                for name in ('api', 'runtime')},
+                for name in ('api', 'chat-worker')},
         }
-        configure_execution_host(valid['services']['runtime'])
+        worker = valid['services']['chat-worker']
+        worker['cap_drop'] = ['ALL']
+        worker['environment']['NODE_EXTRA_CA_CERTS'] = '/perf-certs/mock-ca.crt'
         control.validate_config(valid, Path('/repo'))
         for mutate in (
             lambda c: c.update(name='centaeris-workspace'),
@@ -258,16 +214,13 @@ class IsolationTests(unittest.TestCase):
             lambda c: c['services']['api']['environment'].clear(),
             lambda c: c['services']['api']['volumes'].clear(),
             lambda c: c['services']['api'].update(container_name='production-api'),
-            lambda c: c['services']['runtime']['volumes'][1].update(source='/run/centaeris-host'),
-            lambda c: c['services']['runtime']['volumes'][1].update(read_only=False),
-            lambda c: c['services']['runtime']['volumes'][2].update(source='/opt/production/execution_agent'),
-            lambda c: c['services']['runtime']['volumes'][2].update(target='/elsewhere/execution_agent'),
-            lambda c: c['services']['runtime']['volumes'][2].update(read_only=False),
-            lambda c: c['services']['runtime']['volumes'].append({'type': 'bind', 'source': '/opt/production', 'read_only': True}),
-            lambda c: c['services']['runtime']['volumes'].pop(),
-            lambda c: c['services']['runtime']['environment'].update(ENVIRONMENT_EXECUTION_HELPER='/opt/production/execution_agent'),
-            lambda c: c['services']['runtime']['environment'].update(ENVIRONMENT_HOST_SOCKET='/run/production-host/control.sock'),
-            lambda c: c['services'].update({'platform-reconciler': {'volumes': [c['services']['runtime']['volumes'][2]]}}),
+            lambda c: c['services']['chat-worker']['volumes'][0].update(source='/var/run/docker.sock'),
+            lambda c: c['services']['chat-worker']['volumes'][0].update(read_only=False),
+            lambda c: c['services']['chat-worker'].update(privileged=True),
+            lambda c: c['services']['chat-worker'].update(image='other-api'),
+            lambda c: c['services']['chat-worker']['environment'].update(WORKSPACE_LOCAL_SOCKET='/run/local'),
+            lambda c: c['services']['chat-worker']['environment'].pop('NODE_EXTRA_CA_CERTS'),
+            lambda c: c['services'].update({'runtime': {}}),
         ):
             config = json.loads(json.dumps(valid))
             mutate(config)

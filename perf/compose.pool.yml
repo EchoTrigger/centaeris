@@ -13,13 +13,10 @@ services:
   postgres:
     cpus: 2
     mem_limit: 1g
-    command: ["postgres", "-c", "shared_preload_libraries=pg_stat_statements", "-c", "log_connections=on"]
-  runtime:
+    command: ["postgres", "-c", "shared_preload_libraries=pg_bigm,pg_stat_statements", "-c", "log_connections=on"]
+  chat-worker:
     cpus: 2
     mem_limit: 2g
-  platform-reconciler:
-    cpus: 1
-    mem_limit: 512m
   redis:
     cpus: 0.5
     mem_limit: 256m

@@ -14,11 +14,7 @@ import time
 
 PROJECT = 'centaeris-perf'
 ROOT = Path(__file__).resolve().parents[2]
-SERVICES = ('api', 'runtime', 'platform-reconciler', 'gc', 'postgres', 'redis')
-HOST_ROOT = f'/var/lib/{PROJECT}/host'
-HOST_SOCKET_DIRECTORY = f'/run/{PROJECT}-host'
-EXECUTION_HELPER = f'{HOST_ROOT}/execution_agent'
-HOST_MOUNTS = {HOST_SOCKET_DIRECTORY: '/run/centaeris-host', EXECUTION_HELPER: EXECUTION_HELPER}
+SERVICES = ('api', 'chat-worker', 'gc', 'postgres', 'redis', 'rustfs')
 
 
 def read_env(path):
@@ -26,15 +22,11 @@ def read_env(path):
                 if line and not line.startswith('#') and '=' in line)
 
 
-def initialize(root, oci_runtime=None):
-    if oci_runtime is not None and oci_runtime not in {'runc', 'runsc'}:
-        raise ValueError('oci_runtime must be exactly runc or runsc')
+def initialize(root):
     values = read_env(root / '.env.example')
-    if oci_runtime is not None:
-        values['OCI_RUNTIME'] = oci_runtime
-    if values.get('OCI_RUNTIME') == 'runc':
-        values.update(RUNTIME_NATIVE_SHARED_ADMISSION='0',
-                      RUNTIME_RUNSC_MAX_RUNNING_ENVIRONMENTS='', RUNTIME_RUNSC_IDLE_PAUSE_MS='')
+    # The mock deployment owns an empty, disposable object store.
+    values['ARTIFACT_S3_ACCESS_KEY_ID'] = values['RUSTFS_ROOT_ACCESS_KEY'] = secrets.token_hex(10)
+    values['ARTIFACT_S3_SECRET_ACCESS_KEY'] = values['RUSTFS_ROOT_SECRET_KEY'] = secrets.token_hex(20)
     for key in ('DJANGO_SECRET_KEY', 'INTERNAL_API_TOKEN', 'AGENT_RUN_AUTHORIZATION_SIGNING_KEY',
                 'POSTGRES_PASSWORD', 'BOOTSTRAP_SUPERADMIN_PASSWORD'):
         values[key] = secrets.token_hex(32)
@@ -47,9 +39,7 @@ def initialize(root, oci_runtime=None):
                   DJANGO_DEBUG='0', PASSWORD_RESET_ENABLED='0', PASSWORD_RESET_MAIL_SENDER='0',
                   # Two overlapping spool copies per 1 MiB upload fit the temporary budget.
                   UPLOAD_BODY_MAX_BYTES='1048576', UPLOAD_TEMP_MAX_BYTES='4194304',
-                  UPLOAD_MAX_CONCURRENT='2',
-                  ENVIRONMENT_EXECUTION_HELPER=EXECUTION_HELPER,
-                  ENVIRONMENT_HOST_SOCKET_DIRECTORY=HOST_SOCKET_DIRECTORY)
+                  UPLOAD_MAX_CONCURRENT='2')
     path = root / 'perf/.state/test.env'
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open('x', encoding='utf-8') as output:
@@ -88,10 +78,7 @@ def validate_config(config, root):
                 raise ValueError('unowned volume mount')
             if mount['type'] == 'bind':
                 source = mount['source'].replace('\\', '/')
-                if source == '/var/run/docker.sock' and name in {'runtime', 'material-worker'}:
-                    continue
-                if (name == 'runtime' and source in HOST_MOUNTS and HOST_MOUNTS[source] == mount.get('target')
-                        and mount.get('read_only')):
+                if source == '/var/run/docker.sock' and name == 'material-worker':
                     continue
                 permitted = {ca, (root / 'perf/certs/out/isolated/mock-model-bundle.pem').as_posix()}
                 if source not in permitted or not mount.get('read_only'):
@@ -99,26 +86,20 @@ def validate_config(config, root):
         for port in service.get('ports', []):
             if port.get('host_ip') != '127.0.0.1' or str(port.get('published')) not in {'18000', '13000', '55433', '16379'}:
                 raise ValueError('unexpected published port')
-    for name in ('api', 'runtime'):
+    if {'runtime', 'workspace-general', 'platform-reconciler'} & config['services'].keys():
+        raise ValueError('retired execution services are unavailable')
+    for name in ('api', 'chat-worker'):
         service = config['services'][name]
         if service.get('environment', {}).get('SSL_CERT_FILE') != '/perf-certs/mock-ca.crt':
             raise ValueError('mock TLS trust configuration missing')
         if not any(m.get('target') == '/perf-certs/mock-ca.crt' for m in service.get('volumes', [])):
             raise ValueError('mock CA mount missing')
-    runtime_env = config['services']['runtime'].get('environment', {})
-    if (runtime_env.get('ENVIRONMENT_EXECUTION_HELPER') != EXECUTION_HELPER
-            or runtime_env.get('ENVIRONMENT_HOST_SOCKET') != '/run/centaeris-host/control.sock'):
-        raise ValueError('performance execution host configuration mismatch')
-    runtime_mounts = config['services']['runtime'].get('volumes', [])
-    for source, target in HOST_MOUNTS.items():
-        matches = [mount for mount in runtime_mounts if mount.get('target') == target]
-        if (len(matches) != 1 or matches[0].get('type') != 'bind'
-                or matches[0].get('source', '').replace('\\', '/') != source
-                or not matches[0].get('read_only')):
-            raise ValueError('performance execution host mount missing or invalid')
-    for key in ('PLUGIN_VOLUME_NAME', 'AGENT_MEMORY_VOLUME_NAME'):
-        if key in runtime_env and not runtime_env[key].startswith(PROJECT + '_'):
-            raise ValueError('runtime references a foreign volume')
+    worker = config['services']['chat-worker']
+    if (worker.get('privileged') or worker.get('cap_add') or worker.get('cap_drop') != ['ALL']
+            or worker['image'] != 'centaeris-perf-api:local'
+            or worker['environment'].get('NODE_EXTRA_CA_CERTS') != '/perf-certs/mock-ca.crt'
+            or 'WORKSPACE_LOCAL_SOCKET' in worker['environment']):
+        raise ValueError('invalid isolated chat worker configuration')
 
 
 def run(command, **kwargs):
@@ -284,8 +265,7 @@ class Stack:
     def identities(self):
         ids = self.compose(['ps', '--all', '-q']).split()
         containers = json.loads(run(['docker', 'inspect', *ids])) if ids else []
-        return {c['Name']: c['Id'] for c in containers
-                if c['Config']['Labels'].get('com.docker.compose.service') != 'platform-reconciler'}
+        return {c['Name']: c['Id'] for c in containers}
 
     def sql(self, statement):
         return self.compose(['exec', '-T', 'postgres', 'psql', '-v', 'ON_ERROR_STOP=1',
@@ -294,6 +274,12 @@ class Stack:
     def quiet(self):
         return self.sql("SELECT count(*) FROM app_core_agentrun WHERE status IN ('queued','running')").strip() == '0'
 
+
+    def start(self):
+        self.compose(['up', '-d', '--no-build', 'rustfs'])
+        self.compose(['run', '--rm', '--no-deps', '--entrypoint', 'python', 'api-init',
+                      '/app/scripts/workspace/verify-api-deployment.py', 'prepare-artifact-bucket'])
+        self.compose(['up', '-d', '--no-build', '--wait', *SERVICES], timeout=600)
 
     def preflight(self):
         for service in SERVICES:
@@ -314,55 +300,31 @@ class Stack:
     def manifest(self):
         revision = run(['git', 'rev-parse', 'HEAD'], cwd=ROOT).strip()
         return {'project': PROJECT, 'workspaceSha': revision,
-                'coreSha': revision,
                 'dirtyFiles': run(['git', 'status', '--porcelain'], cwd=ROOT).splitlines(),
                 'workspaceDiffSha256': hashlib.sha256(run(['git', 'diff', 'HEAD'], cwd=ROOT).encode()).hexdigest(),
-                'runtimeLifecycleSourceSha256': hashlib.sha256((ROOT / 'packages/workspace/runtime/src/lifecycle_executor.rs').read_bytes()).hexdigest(),
+                'chatWorkerSourceSha256': hashlib.sha256((ROOT / 'packages/workspace/api/app_core/management/commands/run_chat_worker.py').read_bytes()).hexdigest(),
                 'containers': {s: {'id': (c := self.container(s))['Id'], 'image': c['Image'],
                                    'startedAt': c['State']['StartedAt']} for s in SERVICES}}
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('action', choices=['init', 'check', 'build', 'up', 'smoke', 'sample', 'load', 'stop', 'workload'])
-    parser.add_argument('--fixture', type=Path, help='Prepared owned native perf fixture outside source; workload mode only')
-    parser.add_argument('--output', type=Path, help='New external workload result directory')
-    parser.add_argument('--k6-binary', type=Path, help='Existing pinned Linux K6 binary')
-    parser.add_argument('--environments', type=int, default=4)
-    parser.add_argument('--iterations', type=int, default=3)
-    parser.add_argument('--timeout', type=int, default=900)
-    parser.add_argument('--between-run-ms', type=int, default=0)
-    parser.add_argument('--initial-stagger-ms', type=int, default=0)
-    parser.add_argument('--run-terminal-timeout-seconds', type=int, default=120)
+    parser.add_argument('action', choices=['init', 'check', 'build', 'up', 'smoke', 'sample', 'load', 'stop'])
     parser.add_argument('--experiment-id')
     parser.add_argument('--seconds', type=int, default=1)
     parser.add_argument('--rate', type=int, default=60)
-    parser.add_argument('--oci-runtime', choices=['runsc', 'runc'],
-                        help='Explicit sandbox runtime for init; runc supports hosts without runsc.')
     args = parser.parse_args()
-    if args.action == 'workload':
-        if not args.fixture or not args.output or not args.k6_binary:
-            parser.error('workload requires --fixture, --output and --k6-binary')
-        if __package__:
-            from .fixture_workload import run as run_workload
-        else:
-            from fixture_workload import run as run_workload
-        report = run_workload(args.fixture, args.output, args.k6_binary, environments=args.environments, iterations=args.iterations, timeout=args.timeout, between_run_ms=args.between_run_ms, initial_stagger_ms=args.initial_stagger_ms, run_terminal_timeout_seconds=args.run_terminal_timeout_seconds)
-        print(json.dumps(report))
-        return
-    if args.oci_runtime is not None and args.action != 'init':
-        parser.error('--oci-runtime only applies to init; it does not change an existing stack')
     if args.action == 'init':
-        initialize(ROOT, oci_runtime=args.oci_runtime)
+        initialize(ROOT)
         print('Created perf/.state/test.env; root .env was not read or changed.')
         return
     stack = Stack()
     if args.action == 'check':
         print('Isolated Compose configuration verified.')
     elif args.action == 'build':
-        stack.compose(['build', 'api', 'runtime', 'workspace-general', 'mock-model'], timeout=3600)
+        stack.compose(['build', 'postgres', 'api', 'mock-model'], timeout=3600)
     elif args.action == 'up':
-        stack.compose(['up', '-d', 'platform-reconciler'], timeout=600)
+        stack.start()
         stack.sql('CREATE EXTENSION IF NOT EXISTS pg_stat_statements;')
         stack.preflight()
     elif args.action == 'stop':

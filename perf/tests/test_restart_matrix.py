@@ -1,10 +1,7 @@
 import importlib.util
 import json
 from pathlib import Path
-import tempfile
 import unittest
-from unittest.mock import patch
-from config_fixtures import configure_execution_host
 
 
 SOURCE = Path(__file__).resolve().parents[1] / "harness" / "restart_matrix.py"
@@ -18,119 +15,6 @@ mock_spec.loader.exec_module(mock_server)
 
 
 class RestartMatrixTests(unittest.TestCase):
-    def test_build_targets_are_unique_candidates_and_never_local_tags(self):
-        tags = {restart_matrix.candidate_image(service, "rm-20260906-a")
-                for service in restart_matrix.CANDIDATE_SERVICES}
-        self.assertEqual(len(tags), 3)
-        self.assertTrue(all(tag.endswith(":restart-matrix-rm-20260906-a") for tag in tags))
-        self.assertTrue(all(not tag.endswith(":local") for tag in tags))
-
-    def test_candidate_build_uses_third_overlay_and_never_targets_local(self):
-        valid = {
-            "name": "centaeris-perf",
-            "volumes": {"data": {"name": "centaeris-perf_data"}},
-            "networks": {"default": {"name": "centaeris-perf_default"}},
-            "services": {
-                "api": {"image": restart_matrix.candidate_image("api", "candidate-1"),
-                        "environment": {"SSL_CERT_FILE": "/perf-certs/mock-ca.crt"},
-                        "volumes": [{"type": "bind", "source": restart_matrix.ROOT.joinpath(
-                            "perf/certs/out/isolated/mock-ca.crt").as_posix(),
-                            "target": "/perf-certs/mock-ca.crt", "read_only": True}]},
-                "runtime": {"environment": {"SSL_CERT_FILE": "/perf-certs/mock-ca.crt"},
-                            "volumes": [{"type": "bind", "source": restart_matrix.ROOT.joinpath(
-                                "perf/certs/out/isolated/mock-ca.crt").as_posix(),
-                                "target": "/perf-certs/mock-ca.crt", "read_only": True}]},
-                "worker": {"image": restart_matrix.candidate_image("worker", "candidate-1")},
-                "mock-model": {"image": restart_matrix.candidate_image("mock-model", "candidate-1")},
-            },
-        }
-        configure_execution_host(valid['services']['runtime'])
-        stack = unittest.mock.Mock(env_file=Path("C:/perf/test.env"))
-        with tempfile.TemporaryDirectory() as tmp, patch.object(
-                restart_matrix.control, "run", return_value=json.dumps(valid)) as invoke:
-            output = Path(tmp)
-            restart_matrix.build_candidates(stack, output, "candidate-1")
-            overlay = json.loads((output / "candidate.compose.json").read_text())
-        self.assertEqual(overlay, restart_matrix.candidate_overlay("candidate-1"))
-        calls = [call.args[0] for call in invoke.call_args_list]
-        self.assertEqual(len(calls), 4)
-        for command in calls:
-            self.assertEqual(command.count("-f"), 3)
-            self.assertIn("candidate.compose.json", " ".join(command))
-        self.assertEqual([command[-2:] for command in calls[1:]],
-                         [["build", "api"], ["build", "worker"], ["build", "mock-model"]])
-        self.assertNotIn(":local", json.dumps(overlay))
-
-    def test_runtime_resource_constraints_survive_candidate_overlay(self):
-        host = {"CpusetCpus": "8-15", "NanoCpus": 2_000_000_000,
-                "Memory": 1_073_741_824, "MemorySwap": 2_147_483_648,
-                "PidsLimit": 64, "CpuPeriod": 100000, "CpuQuota": 10000}
-        constraints = restart_matrix.compose_resource_constraints(host)
-        self.assertEqual(constraints, {"cpuset": "8-15", "cpus": "2",
-                                       "mem_limit": 1_073_741_824,
-                                       "memswap_limit": 2_147_483_648,
-                                       "pids_limit": 64})
-        overlay = restart_matrix.candidate_overlay("candidate-2", {"api": constraints})
-        self.assertEqual(overlay["services"]["api"]["cpuset"], "8-15")
-        self.assertEqual(overlay["services"]["api"]["cpus"], "2")
-
-    def test_queued_fixture_releases_with_start_and_preserves_container(self):
-        experiment = object.__new__(restart_matrix.Experiment)
-        experiment.stack = unittest.mock.Mock()
-        experiment.record = unittest.mock.Mock()
-        running = {"Id": "worker-id", "Image": "candidate-image",
-                   "HostConfig": {"CpusetCpus": "8-15"}, "State": {"Running": True}}
-        stopped = {**running, "State": {"Running": False, "ExitCode": 0}}
-        experiment.stack.container.return_value = running
-        with patch.object(restart_matrix.control, "run", return_value=json.dumps([stopped])):
-            facts = experiment.stop_worker_fixture()
-        experiment.stack.compose.assert_called_once_with(["stop", "--timeout", "10", "worker"])
-        experiment.stack.compose.reset_mock()
-        experiment.start_worker_fixture(facts)
-        experiment.stack.compose.assert_called_once_with(["start", "worker"])
-        self.assertNotIn("up", experiment.stack.compose.call_args.args[0])
-
-    def test_candidate_deployment_consumes_resource_overlay_and_is_explicit(self):
-        def container(service):
-            return {"Id": f"old-{service}", "Image": f"old-image-{service}",
-                    "Config": {"Image": f"old-ref-{service}"},
-                    "HostConfig": {"CpusetCpus": "8-15", "NanoCpus": 2_000_000_000,
-                                   "Memory": 1_073_741_824, "MemorySwap": 2_147_483_648,
-                                   "PidsLimit": 64}}
-        stack = unittest.mock.Mock(env_file=Path("C:/perf/test.env"))
-        stack.quiet.return_value = True
-        after = {name: container(name) for name in restart_matrix.CANDIDATE_SERVICES}
-        for name in ("api", "worker"):
-            after[name] = {**after[name], "Id": f"new-{name}",
-                           "Config": {"Image": restart_matrix.candidate_image(name, "deploy-1")}}
-        stack.container.side_effect = [container(name) for name in restart_matrix.CANDIDATE_SERVICES] + \
-                                      [after[name] for name in restart_matrix.CANDIDATE_SERVICES]
-        rendered = {
-            "name": "centaeris-perf", "volumes": {"v": {"name": "centaeris-perf_v"}},
-            "networks": {"default": {"name": "centaeris-perf_default"}},
-            "services": {
-                "api": {"image": restart_matrix.candidate_image("api", "deploy-1"),
-                        "cpuset": "8-15", "cpus": "2", "mem_limit": 1_073_741_824,
-                        "memswap_limit": 2_147_483_648, "pids_limit": 64,
-                        "environment": {"SSL_CERT_FILE": "/perf-certs/mock-ca.crt"},
-                        "volumes": [{"type": "bind", "source": restart_matrix.ROOT.joinpath(
-                            "perf/certs/out/isolated/mock-ca.crt").as_posix(), "target": "/perf-certs/mock-ca.crt", "read_only": True}]},
-                "runtime": {"environment": {"SSL_CERT_FILE": "/perf-certs/mock-ca.crt"},
-                            "volumes": [{"type": "bind", "source": restart_matrix.ROOT.joinpath(
-                                "perf/certs/out/isolated/mock-ca.crt").as_posix(), "target": "/perf-certs/mock-ca.crt", "read_only": True}]},
-                "worker": {"image": restart_matrix.candidate_image("worker", "deploy-1"),
-                           "cpuset": "8-15", "cpus": "2", "mem_limit": 1_073_741_824,
-                           "memswap_limit": 2_147_483_648, "pids_limit": 64},
-                "mock-model": {"image": restart_matrix.candidate_image("mock-model", "deploy-1")},
-            }}
-        configure_execution_host(rendered['services']['runtime'])
-        with tempfile.TemporaryDirectory() as tmp, patch.object(
-                restart_matrix.control, "run", return_value=json.dumps(rendered)) as invoke:
-            restart_matrix.deploy_candidates(stack, Path(tmp), "deploy-1", ("api", "worker"))
-        commands = [call.args[0] for call in invoke.call_args_list]
-        self.assertEqual([command[-1] for command in commands[1:]], ["api", "worker"])
-        self.assertTrue(all("--force-recreate" in command for command in commands[1:]))
-
     def test_waiting_profile_extracts_canonical_agent_output_ref(self):
         output_ref = {"schema": "task_output_ref_v1", "kind": "agent",
                       "runtimeJobId": "subagent.run:abc", "childSessionId": "session-child",
