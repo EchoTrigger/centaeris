@@ -1,11 +1,14 @@
 # Retained final-tree acceptance
 
+> Historical reference for [revision c306564a](https://github.com/EchoTrigger/centaeris/blob/c306564ab97a3f02417230ab156855dc10220f73/docs/workspace/eval/RetainedCloseout.md).
+> For current setup and contracts, use the [Workspace documentation](../../README.md).
+
 This is an execution checklist and evidence contract, not an observed pass.
 The `a168010` continuity record remains historical evidence. Acceptance needs
 the final candidate's source tree, API/Worker code, Runtime binary and tools
 image; complete remote CI for the exact published head is a separate condition.
 
-[The executable owned-fixture harness](../../../scripts/workspace/retained_acceptance/README.md)
+[The executable owned-fixture harness](https://github.com/EchoTrigger/centaeris/blob/c306564ab97a3f02417230ab156855dc10220f73/scripts/workspace/retained_acceptance/README.md)
 prepares fresh synthetic business inputs, exercises A/B, Runtime restart, 100
 uses/releases, same-Run history, stale controls and maintenance reconciliation.
 It preserves the foreign-managed-instance guard and reports remaining fault and

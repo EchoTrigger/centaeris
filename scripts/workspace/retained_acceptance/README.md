@@ -1,3 +1,16 @@
+# Historical workload evidence
+
+This directory retains the offline checks for command records, instructions
+and ordered model observations. Run them from the repository root.
+
+~~~sh
+python3 -B -m unittest discover -s scripts/workspace/retained_acceptance -p 'test_*.py'
+~~~
+
+The following instructions document the [previous test fixture](https://github.com/EchoTrigger/centaeris/blob/c306564ab97a3f02417230ab156855dc10220f73/scripts/workspace/retained_acceptance/README.md).
+They refer to binaries and services from that revision. For the current
+distribution, use the [Workspace release gate](../../../docs/workspace/eval/ReleaseGate.md).
+
 # Owned retained acceptance fixture
 
 These executable tools adapt the historical deterministic model and actual
