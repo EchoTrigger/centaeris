@@ -3139,6 +3139,24 @@ class IdentityGroup(models.Model):
     exclusive_set = models.CharField(max_length=64, blank=True)
 
 
+class IdentityGroupRuleReceipt(models.Model):
+    """Committed administration result, independent of the continued existence of the rule."""
+    workspace = models.ForeignKey(Workspace, on_delete=models.CASCADE)
+    actor = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE)
+    request_id = models.UUIDField()
+    action = models.CharField(max_length=32)
+    request_digest = models.CharField(max_length=64)
+    rule_id = models.UUIDField(null=True)
+    revision = models.CharField(max_length=64)
+    impact = models.JSONField(null=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=["workspace", "actor", "request_id"], name="identity_rule_request"),
+        ]
+
+
 class IdentityGroupRuleDefinition(models.Model):
     """A draft never grants access. Only its published execution rows can have matches."""
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)

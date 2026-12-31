@@ -133,6 +133,36 @@ client sends the identical service URL when redeeming the ticket at
 XML response with a single user and optional flat, repeated attributes.
 Keep callback and logout query strings out of reverse proxy logs.
 
+### Sign-in group rules
+
+Owners and administrators manage rules under **Workspace settings → Groups →
+Rules**. Allow only the attributes needed by the workspace. Changing a rule
+cannot expand the provider's `allowedAttributes` or grant administrator roles.
+
+For CAS, include `"user"` in `allowedAttributes` to use the verified top-level
+user identifier. A nested attribute of the same name cannot override it.
+Keep identifiers as strings so leading zeros count. In basic mode choose
+`user`, **Text length is at most**, and `8`. The equivalent advanced condition
+is `size(attributes["user"]) <= 8`. The synthetic value `00000001` matches,
+while `000000001`, a number, an array or an absent value does not. A match
+establishes only the length of this identifier. Confirm any classification
+policy and its exceptions with the provider before enabling a rule.
+
+Advanced expressions must return a boolean and use literal keys from the
+allowlist. They support string comparisons, boolean operators, `size`,
+`startsWith`, `endsWith`, `contains` and `matches`. Every referenced attribute
+must be a valid nonempty string. Check active rules before narrowing an
+allowlist. An invalid expression or an unavailable evaluator can block the
+affected sign-in. Deactivation and revocation remain available without CEL.
+
+Saving a draft leaves existing assignments unchanged. Activate it separately.
+Sign-in conditions need a fresh verified observation when the condition
+changes. A managed directory can reconcile current, verified links when the
+rule activates or the directory changes. Directory sync cannot renew an expired
+login. A deactivated rule stops receiving new evidence. Use **Revoke assignments**
+to withdraw retained access immediately. Independent sources of access still
+apply. See [Sign-in groups and library access](API.md#sign-in-groups-and-library-access).
+
 ### OAuth 2.0 settings
 
 Each OAuth provider requires `providerId`, `displayName`, `clientId`, `clientSecret`,

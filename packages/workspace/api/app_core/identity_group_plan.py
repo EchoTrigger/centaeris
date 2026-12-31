@@ -105,6 +105,11 @@ def evaluate_batch(batch: CelBatch, *, deadline=None) -> tuple[bool, ...]:
     return pool.evaluate(batch, timeout=deadline - monotonic())
 
 
+def referenced_fields(batch: CelBatch, *, deadline) -> frozenset[str]:
+    pool = _evaluator(deadline)
+    return pool.referenced_fields(batch, timeout=deadline - monotonic())
+
+
 class PlanChanged(Exception):
     """Retry the optimistic read only after releasing the write locks."""
 
@@ -220,8 +225,7 @@ def prepare_plan(principal, provider, user_id, *, restore_identity=None, deadlin
             advanced = tuple(p for p in predicates if isinstance(p, str))
             if advanced:
                 request = CelBatch(advanced, (), provider.allowed_attributes, provider.revision)
-                pool = _evaluator(deadline)
-                fields |= pool.referenced_fields(request, timeout=deadline - monotonic())
+                fields |= referenced_fields(request, deadline=deadline)
             projected = replace(
                 principal, attributes=tuple(pair for pair in principal.attributes if pair[0] in fields),
                 invalid_attributes=principal.invalid_attributes & fields,

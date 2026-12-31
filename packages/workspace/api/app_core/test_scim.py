@@ -16,6 +16,7 @@ from .models import (
 )
 from .scim_storage import DirectoryStorage
 from .sso_logging import OAuthCallbackFilter
+from .test_identity_group_http import RuleHttp
 from .test_sso import BrowserFlow
 
 
@@ -38,7 +39,7 @@ def patch(*operations):
 
 
 @override_settings(WEB_ORIGIN=ORIGIN, SSO_PROVIDERS=[provider("entra", ENTRA), provider("okta", "https://org.example.com")])
-class ScimTests(BrowserFlow, TestCase):
+class ScimTests(RuleHttp, BrowserFlow, TestCase):
     @classmethod
     def setUpClass(cls):
         super().setUpClass()
@@ -586,12 +587,11 @@ class ScimTests(BrowserFlow, TestCase):
         self.assertEqual(self.manage("okta")["linkedCount"], 1)
         self.manage("okta", "enable")
         target = WorkspaceGroup.objects.create(workspace=self.workspace, createdBy=self.user, name="Class")
-        rules_path = f"/api/workspaces/{self.workspace.pk}/identity-groups"
-        rule = {"providerId": "okta", "groupId": target.pk, "directoryGroupId": group["id"], "exclusiveSet": ""}
-        saved = self.browser.put(rules_path, {"revision": self.browser.get(rules_path).json()["revision"],
-                                 "rules": [rule]}, content_type="application/json",
-                                 HTTP_X_CSRFTOKEN=self.browser.get("/api/csrf").json()["csrfToken"])
-        self.assertEqual(saved.status_code, 200, saved.content)
+        self.publish_rule({
+            "name": "Class", "providerId": "okta", "excludedUserIds": [],
+            "condition": {"mode": "directory", "directoryGroupId": group["id"]},
+            "targets": [{"groupId": target.pk, "exclusiveSet": ""}],
+        })
         self.assertEqual(active_group_matches(self.workspace.pk).get().rule.target_id, target.pk)
         admitted = timezone.now()
         empty = {"schemas": [CORE + "Group"], "displayName": "Class", "members": []}

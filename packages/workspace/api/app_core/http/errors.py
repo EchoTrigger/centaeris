@@ -15,6 +15,13 @@ logger = logging.getLogger(__name__)
 
 VALIDATION_ERROR_CODES = {
     "update_workspace_member_identity_groups": "workspace_member_identity_groups_invalid",
+    "create_identity_group_rule": "identity_groups_invalid",
+    "update_identity_group_rule": "identity_groups_invalid",
+    "activate_identity_group_rule": "identity_groups_invalid",
+    "deactivate_identity_group_rule": "identity_groups_invalid",
+    "revoke_identity_group_rule": "identity_groups_invalid",
+    "delete_identity_group_rule": "identity_groups_invalid",
+    "change_identity_group_exclusive_set": "identity_groups_invalid",
     "preview_identity_groups": "identity_groups_invalid",
     "install_workspace": "installation_invalid",
     "update_workspace_profile": "workspace_profile_invalid",
@@ -72,7 +79,7 @@ VALIDATION_ERROR_CODES = {
 # errors retain the public protocol code owned by the selected operation.
 VALIDATION_ERROR_CODE_OVERRIDES = {
     ("PUT", "read_workspace_features"): "feature_policy_invalid",
-    ("PUT", "workspace_identity_groups"): "identity_groups_invalid",
+    ("PUT", "identity_group_rule"): "identity_groups_invalid",
     ("PUT", "source_audience"): "source_audience_invalid",
     ("POST", "list_registered_business_apps"): "business_app_request_invalid",
     ("POST", "list_sources"): "invalid_source",

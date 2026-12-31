@@ -19,6 +19,7 @@ from .models import (
 )
 from .sso_config import provider_for
 from .test_directory_groups import DirectoryGroupFixture, login_provider
+from .test_identity_group_http import RULE
 
 
 class PublicationFixture(DirectoryGroupFixture):
@@ -93,7 +94,8 @@ class RuleLifecycleTests(PublicationFixture, TestCase):
 
     def test_later_observation_is_not_reused_when_a_frozen_rule_is_enabled(self):
         active = self.change(activate_rule, self.save(self.advanced))
-        self.request("get", status=409)
+        condition = self.rule_request()["rules"][0]["rule"]["condition"]
+        self.assertEqual(condition, {"mode": "advanced", "expression": self.advanced["conditions"]["expression"]})
         self.verify(("user", "00000001"))
         frozen = IdentityGroupMatch.objects.get()
         paused = self.change(deactivate_rule, active)
@@ -276,22 +278,22 @@ class RuleLifecycleTests(PublicationFixture, TestCase):
             self.change(activate_rule, other)
         self.assertEqual(IdentityGroupRule.objects.count(), 1)
 
-    def test_original_editor_mirrors_definitions_and_rejects_unrepresentable_states(self):
-        config = self.request("put", self.update(self.rule))
-        original = IdentityGroupRuleDefinition.objects.get()
+    def test_exclusive_set_is_group_metadata_and_preserves_the_rule_execution_version(self):
+        rule_id = self.publish_rule(self.rule)
+        original = IdentityGroupRuleDefinition.objects.get(pk=rule_id)
         self.assertEqual(original.draft, self.directory_draft)
-        self.assertEqual(original.rules.get().version, 1)
-        updated = self.request("put", {"revision": config["revision"], "rules": [
-            {**self.rule, "exclusiveSet": "group"},
-        ]})
+        execution = original.rules.get()
+        self.assertEqual(execution.version, 1)
+        self.set_exclusive(self.group.pk, "group")
         original.refresh_from_db()
-        self.assertEqual(original.rules.get().version, 2)
-        self.assertEqual(original.version, 2)
+        self.assertEqual(original.rules.get().pk, execution.pk)
+        self.assertEqual(original.rules.get().version, 1)
+        self.assertEqual(original.version, 1)
         self.change(deactivate_rule, original)
-        payload = {"revision": updated["revision"], "rules": []}
-        self.request("get", status=409)
-        self.request("post", payload, status=409)
-        self.request("put", payload, status=409)
+        detail = self.rule_request("get", RULE, rule_id=rule_id)
+        self.assertEqual(detail["item"]["state"], "inactive")
+        self.assertEqual(detail["published"]["targets"], [{"groupId": self.group.pk, "exclusiveSet": "group"}])
+        self.assertEqual(detail["item"]["rule"], detail["published"])
         self.assertTrue(original.rules.exists())
 
 

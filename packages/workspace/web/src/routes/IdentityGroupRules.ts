@@ -1,126 +1,151 @@
-type Condition = {
-  attribute: string;
-  operator: "equals" | "in" | "contains" | "exists";
-  values: string[] | number[];
-};
+import { z } from "zod";
+import { memberLabel } from "../memberLabel";
 
-type Target = { groupId: string; providerId: string; exclusiveSet: string };
-type Attributes<T> = { match: "all" | "any"; conditions: T[] };
-type Directory = { directoryGroupId: string };
-type Rule = Target & (Attributes<Condition> | Directory);
-type DirectoryGroup = { id: string; name: string };
+export const exclusionLimit = 100;
 
-export type Configuration = {
-  revision: string;
-  providers: { id: string; displayName: string; attributes: string[]; directoryGroups: DirectoryGroup[] }[];
-  groups: { id: string; name: string; manualCount: number }[];
-  rules: Rule[];
-};
-
-const reasons = ["manual_members", "restricted_source", "attribute_unavailable", "exclusive_set", "duplicate_rule"] as const;
-export type Preview = {
-  affectedGroupIds: string[];
-  conflicts: { groupId: string; reason: typeof reasons[number] }[];
-};
-
-function exact(value: unknown, keys: string[]) {
-  return !!value && typeof value === "object" && !Array.isArray(value)
-    && Object.keys(value).length === keys.length && keys.every(key => Object.hasOwn(value, key));
+export function canExclude(rule: Rule, userId: string) {
+  return rule.excludedUserIds.length < exclusionLimit || rule.excludedUserIds.includes(userId);
 }
 
-const text = (value: unknown) => typeof value === "string" && !!value.trim();
-
-function validCondition(item: Condition) {
-  return exact(item, ["attribute", "operator", "values"]) && text(item.attribute)
-    && Array.isArray(item.values) && (item.values.every(text) || item.values.every(Number.isSafeInteger))
-    && (item.operator === "exists" ? item.values.length === 0
-      : item.operator === "in" ? item.values.length > 0 && item.values.length <= 64
-        : ["contains", "equals"].includes(item.operator) && item.values.length === 1);
-}
-
-const directoryId = (id: unknown) => typeof id === "string"
-  && /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/.test(id);
-
-function validDirectory(groups: DirectoryGroup[]) {
-  return Array.isArray(groups)
-    && groups.every(g => exact(g, ["id", "name"]) && directoryId(g.id) && text(g.name))
-    && new Set(groups.map(g => g.id)).size === groups.length
-    && new Set(groups.map(g => g.name)).size === groups.length;
-}
-
-function validRule(rule: Rule) {
-  const keys = ["groupId", "providerId", "exclusiveSet"];
-  if (!rule || typeof rule !== "object" || !text(rule.providerId) || typeof rule.exclusiveSet !== "string") return false;
-  if ("directoryGroupId" in rule) return exact(rule, [...keys, "directoryGroupId"]) && directoryId(rule.directoryGroupId);
-  return exact(rule, [...keys, "match", "conditions"]) && ["all", "any"].includes(rule.match)
-    && Array.isArray(rule.conditions) && rule.conditions.length > 0
-    && rule.conditions.length <= 16 && rule.conditions.every(validCondition);
-}
-
-export function configuration(data: Configuration) {
-  if (!exact(data, ["revision", "providers", "groups", "rules"]) || !text(data.revision)
-    || !Array.isArray(data.providers) || !data.providers.every(p => exact(p, ["id", "displayName", "attributes", "directoryGroups"])
-      && text(p.id) && text(p.displayName) && Array.isArray(p.attributes) && p.attributes.every(text)
-      && validDirectory(p.directoryGroups))
-    || new Set(data.providers.map(p => p.id)).size !== data.providers.length
-    || !Array.isArray(data.groups) || !data.groups.every(g => exact(g, ["id", "name", "manualCount"])
-      && text(g.id) && text(g.name) && Number.isSafeInteger(g.manualCount) && g.manualCount >= 0)
-    || !Array.isArray(data.rules) || !data.rules.every(r => validRule(r) && data.groups.some(g => g.id === r.groupId))) {
-    throw new Error("identity_groups_invalid");
+// Provisioned accounts may share a display name and have no email address.
+// Show the stable account ID only where the usual label is ambiguous.
+export function withRuleLabels<T extends Parameters<typeof memberLabel>[0]>(members: T[]) {
+  const counts = new Map<string, number>();
+  for (const member of members) {
+    const label = memberLabel(member);
+    counts.set(label, (counts.get(label) ?? 0) + 1);
   }
-  return data;
+  return members.map(member => {
+    const label = memberLabel(member);
+    return { ...member, ruleLabel: counts.get(label) === 1 ? label : label + " · " + member.userId };
+  });
 }
 
-export function preview(data: Preview, groups: Configuration["groups"]) {
-  const known = (id: string) => groups.some(group => group.id === id);
-  if (!exact(data, ["affectedGroupIds", "conflicts"])
-    || !Array.isArray(data.affectedGroupIds) || !data.affectedGroupIds.every(known)
-    || !Array.isArray(data.conflicts) || !data.conflicts.every(c =>
-      exact(c, ["groupId", "reason"]) && known(c.groupId) && reasons.includes(c.reason))) {
-    throw new Error("identity_group_preview_invalid");
-  }
-  return data;
-}
+const text = z.string().refine(s => Boolean(s.trim()) && !s.includes("\0"));
+const revision = z.string().regex(/^[a-f0-9]{64}$/);
+const count = z.int().nonnegative();
+const date = z.iso.datetime({ offset: true }).nullable();
+const attribute = z.string().max(128).regex(/^[A-Za-z_][A-Za-z0-9_-]*(\.[A-Za-z_][A-Za-z0-9_-]*){0,7}$/);
+const id = z.guid().lowercase();
+const option = z.strictObject({ id: text, name: text });
+const source = z.strictObject({
+  id: text, displayName: text, attributes: z.array(attribute).max(32), directoryGroups: z.array(option.extend({ id })),
+});
+const group = option.extend({
+  manualCount: count, managed: z.boolean(), exclusiveSet: z.string(), restrictedCount: count,
+  retainedRules: z.array(z.strictObject({ ruleId: id, name: text, count })),
+});
+const userId = z.string().regex(/^[1-9]\d{0,18}$/).refine(value => value.length < 19 || value <= "9223372036854775807");
+const value = text.max(256);
+export const operators = ["equals", "in", "contains", "exists", "lengthAtMost"] as const;
+const clause = z.strictObject({
+  attribute, operator: z.enum(operators),
+  values: z.union([z.array(value).max(64), z.array(z.int()).max(64)]),
+}).refine(({ operator, values }) => {
+  if (operator === "exists") return values.length === 0;
+  if (operator === "in") return values.length > 0 && new Set<number | string>(values).size === values.length;
+  if (operator === "lengthAtMost") return values.length === 1 && typeof values[0] === "number" && values[0] > 0;
+  return values.length === 1;
+});
+const condition = z.discriminatedUnion("mode", [
+  z.strictObject({ mode: z.literal("basic"), match: z.enum(["all", "any"]), conditions: z.array(clause).min(1).max(16) }),
+  z.strictObject({ mode: z.literal("advanced"), expression: text.max(2048) }),
+  z.strictObject({ mode: z.literal("directory"), directoryGroupId: id }),
+]);
+export const exclusiveSet = z.string().max(64).refine(s => [...s].every(c => c.charCodeAt(0) >= 32));
+export const ruleSchema = z.strictObject({
+  name: text.max(100), providerId: text, condition,
+  targets: z.array(z.strictObject({ groupId: text, exclusiveSet })).min(1).max(100)
+    .refine(items => new Set(items.map(item => item.groupId)).size === items.length),
+  excludedUserIds: z.array(userId).max(exclusionLimit).refine(ids => new Set(ids).size === ids.length),
+});
+const summary = z.strictObject({
+  ruleId: id, state: z.enum(["active", "inactive"]), version: count, hasChanges: z.boolean(),
+  sourceAvailable: z.boolean(), retained: z.strictObject({ count, earliest: date, latest: date }), rule: ruleSchema,
+});
+const uniqueIds = (items: { id: string }[]) => new Set(items.map(i => i.id)).size === items.length;
+export const catalogSchema = z.strictObject({
+  revision, providers: z.array(source).refine(uniqueIds), groups: z.array(group).refine(uniqueIds),
+  rules: z.array(summary).refine(items => new Set(items.map(i => i.ruleId)).size === items.length),
+});
+export const detailSchema = z.strictObject({ revision, item: summary, published: ruleSchema.nullable() });
+export const memberSchema = z.strictObject({ members: z.array(z.strictObject({
+  membershipId: text, userId, email: z.string(), displayName: z.string(),
+  role: z.enum(["owner", "admin", "member"]), createdAt: text, identityGroupsPaused: z.boolean().nullish(),
+})).transform(members => withRuleLabels(members)) });
+export const contributorSchema = z.strictObject({ ruleIds: z.array(id) });
+const changes = z.strictObject({ added: count, retained: count, removed: count, pending: count.nullable() });
+const impact = changes.extend({
+  members: count, assignments: count, conflicts: count, resolved: count, independent: count,
+  groups: z.array(changes.extend({ groupId: text })),
+});
+const test = z.strictObject({
+  matched: z.boolean().nullable(),
+  reason: z.enum(["matched", "not_matched", "missing", "invalid_type", "needs_verification", "directory_unavailable"]),
+  paused: z.boolean(), excluded: z.boolean(), effectiveGroupIds: z.array(text),
+  conflictingGroupIds: z.array(text), verifiedAt: date,
+});
+export const previewSchema = z.strictObject({
+  affectedGroupIds: z.array(text),
+  conflicts: z.array(z.strictObject({
+    groupId: z.string(), reason: z.enum(["manual_members", "restricted_source", "attribute_unavailable",
+      "exclusive_set", "duplicate_rule", "target_limit", "duplicate_name"]),
+  })),
+  test: test.nullable(), impact: impact.nullable(), confirmation: text.nullable(),
+});
+export const receiptSchema = z.strictObject({ revision, ruleId: id.nullable(), impact: impact.nullable() });
 
-export type Field = Omit<Condition, "values"> & { values: string[]; numeric: boolean };
-export type Draft = Target & (Attributes<Field> | (Directory & { search?: string }));
-
-export function draft(rule: Rule): Draft {
-  if ("directoryGroupId" in rule) return { ...rule };
-  return { ...rule, conditions: rule.conditions.map(c => ({
-    ...c, values: c.values.map(String), numeric: typeof c.values[0] === "number",
-  })) };
-}
+export type Catalog = z.infer<typeof catalogSchema>;
+export type Provider = z.infer<typeof source>;
+export type Rule = z.infer<typeof ruleSchema>;
+export type Item = z.infer<typeof summary>;
+export type Preview = z.infer<typeof previewSchema>;
+export type Member = z.infer<typeof memberSchema>["members"][number];
+export type Action = { intent: "activate" | "deactivate" | "revoke" | "delete"; ruleId: string }
+  | { intent: "changeExclusiveSet"; groupId: string; exclusiveSet: string };
+export type Field = Omit<z.infer<typeof clause>, "values"> & { values: string[]; numeric: boolean };
+export type Draft = Omit<Rule, "condition"> & {
+  mode: Rule["condition"]["mode"]; match: "all" | "any"; fields: Field[];
+  expression: string; directoryGroupId: string;
+};
 
 export function blankField(): Field {
   return { attribute: "", operator: "equals", values: [""], numeric: false };
 }
 
-function values(field: Field) {
-  return field.numeric
-    ? field.values.map(v => /^-?(0|[1-9][0-9]*)$/.test(v) ? Number(v) : NaN)
-    : field.values;
+export function draft(rule?: Rule): Draft {
+  const c = rule?.condition;
+  return {
+    name: rule?.name ?? "", providerId: rule?.providerId ?? "", targets: rule?.targets ?? [],
+    excludedUserIds: rule?.excludedUserIds ?? [], mode: c?.mode ?? "basic",
+    match: c?.mode === "basic" ? c.match : "all",
+    fields: c?.mode === "basic" ? c.conditions.map(row => ({
+      ...row, values: row.values.map(String), numeric: typeof row.values[0] === "number",
+    })) : [blankField()],
+    expression: c?.mode === "advanced" ? c.expression : "",
+    directoryGroupId: c?.mode === "directory" ? c.directoryGroupId : "",
+  };
 }
 
+const integer = z.string().regex(/^-?(0|[1-9]\d*)$/).transform(Number).pipe(z.int());
+export function numericValue(input: string) {
+  return integer.safeParse(input).data ?? NaN;
+}
+function toClause(field: Field) {
+  return { attribute: field.attribute, operator: field.operator, values: field.numeric ? field.values.map(numericValue) : field.values };
+}
 export function invalid(field: Field) {
-  const result = values(field);
-  return result.some(v => typeof v === "number" && !Number.isSafeInteger(v))
-    || new Set<string | number>(result).size !== result.length;
+  return !clause.safeParse(toClause(field)).success;
+}
+export function candidate(d: Draft) {
+  return ruleSchema.safeParse({
+    name: d.name.trim(), providerId: d.providerId, targets: d.targets, excludedUserIds: d.excludedUserIds,
+    condition: d.mode === "basic" ? { mode: d.mode, match: d.match, conditions: d.fields.map(toClause) }
+      : d.mode === "advanced" ? { mode: d.mode, expression: d.expression }
+        : { mode: d.mode, directoryGroupId: d.directoryGroupId },
+  }).data;
 }
 
-export function complete(rule: Draft) {
-  if (!rule.groupId || !rule.providerId) return false;
-  if ("directoryGroupId" in rule) return !!rule.directoryGroupId;
-  return rule.conditions.every(c =>
-    c.attribute && c.values.every(text) && !invalid(c));
-}
-
-export function serialize(rule: Draft): Rule {
-  if ("directoryGroupId" in rule) {
-    const { groupId, providerId, exclusiveSet, directoryGroupId } = rule;
-    return { groupId, providerId, exclusiveSet, directoryGroupId };
-  }
-  return { ...rule, conditions: rule.conditions.map(c => ({
-    attribute: c.attribute, operator: c.operator, values: values(c),
-  })) };
+export function groupName(catalog: Catalog, id: string) {
+  return catalog.groups.find(group => group.id === id)?.name ?? id;
 }

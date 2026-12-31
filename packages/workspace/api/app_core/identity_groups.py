@@ -24,7 +24,7 @@ def retained_only_groups(workspace_id):
     return IdentityGroup.objects.filter(group__workspace_id=workspace_id).exclude(pk__in=live)
 
 
-def _directory_members():
+def directory_members():
     return DirectoryGroup.members.through.objects.filter(
         directorygroup__deleted_at__isnull=True,
         directorygroup__connection__managed=True,
@@ -36,7 +36,8 @@ def _directory_members():
     )
 
 
-def active_group_matches(workspace_id, *, issued_at=None):
+def eligible_group_matches(workspace_id):
+    """Verified contributions before resolving conflicting targets."""
     # Deployment providers can disappear without a database write. Database changes
     # additionally invalidate the generation in the same query that grants access.
     sources = [
@@ -47,7 +48,7 @@ def active_group_matches(workspace_id, *, issued_at=None):
     paused = IdentityGroupPause.objects.filter(
         workspace_id=workspace_id, user_id=OuterRef("verification__membership__user_id"),
     )
-    directory = _directory_members().filter(
+    directory = directory_members().filter(
         directorygroup_id=OuterRef("rule__directory_group_id"),
         directorygroup__connection_id=OuterRef("rule__provider_id"),
         directoryuser__identity_id=OuterRef("verification__identity_id"),
@@ -57,15 +58,19 @@ def active_group_matches(workspace_id, *, issued_at=None):
     )
     # Check ownership and the live provider generation once per execution. Keeping
     # this a scalar lookup bounds the join search in both arms of the conflict check.
+    # Correlate both workspace joins by their keys. A planner that estimates a
+    # new workspace at one row otherwise scans its groups × definitions per match.
     owner = IdentityGroupRule.objects.filter(
-        pk=OuterRef("rule_id"), target__group__workspace_id=workspace_id, target__group__kind="custom",
+        pk=OuterRef("rule_id"), target_id=OuterRef("rule__target_id"),
+        definition_id=OuterRef("rule__definition_id"),
+        target__group__workspace_id=workspace_id, target__group__kind="custom",
         definition__workspace_id=workspace_id, definition__provider_id=F("provider_id"),
         definition__version__gte=F("version"), provider__enabled=True,
         provider__active_revision=OuterRef("source_revision"), provider__access_revision=OuterRef("access_revision"),
         provider__fingerprint=OuterRef("verification__identity__provider_fingerprint"),
         provider__identityproviderrevision__pk=OuterRef("source_revision"),
     )
-    eligible = IdentityGroupMatch.objects.filter(
+    return IdentityGroupMatch.objects.filter(
         valid_until__gt=Now(), source_revision=F("verification__revision_id"),
         access_revision=F("verification__access_revision"),
         verification__membership__workspace_id=workspace_id,
@@ -78,6 +83,10 @@ def active_group_matches(workspace_id, *, issued_at=None):
         Q(rule__directory_group_id=None, verification__revision_id__in=profiles)
         | (Q(verification__directory_verified=True) & Exists(directory))
     )
+
+
+def active_group_matches(workspace_id, *, issued_at=None):
+    eligible = eligible_group_matches(workspace_id)
     other = eligible.filter(
         verification__membership_id=OuterRef("verification__membership_id"),
         rule__target__exclusive_set=OuterRef("rule__target__exclusive_set"),
@@ -169,13 +178,13 @@ def _replace_matches(matches, wanted, *, request_id, actor_id, expired=False, re
     IdentityAuditEvent.objects.bulk_create(events)
 
 
-def revoke_matches(matches, actor_id):
-    _replace_matches(matches, set(), request_id=uuid4(), actor_id=actor_id)
+def revoke_matches(matches, actor_id, *, request_id=None):
+    _replace_matches(matches, set(), request_id=request_id or uuid4(), actor_id=actor_id)
 
 
-def expire_matches(matches, actor_id):
+def expire_matches(matches, actor_id, *, request_id=None):
     due = matches.filter(Q(valid_until__lte=Now()) | Q(verification__expires_at__lte=Now()))
-    _replace_matches(due, set(), request_id=uuid4(), actor_id=actor_id, expired=True)
+    _replace_matches(due, set(), request_id=request_id or uuid4(), actor_id=actor_id, expired=True)
 
 
 def revoke_identity_matches(identity, actor_id):
@@ -183,38 +192,47 @@ def revoke_identity_matches(identity, actor_id):
     revoke_matches(IdentityGroupMatch.objects.filter(verification__identity=identity), actor_id)
 
 
-def revoke_rule_matches(rule_ids, actor_id):
+def revoke_rule_matches(rule_ids, actor_id, *, request_id=None):
     """Keep the cutoff even when an edit replaces a rule with a new identifier."""
-    revoke_matches(IdentityGroupMatch.objects.filter(rule_id__in=rule_ids), actor_id)
+    revoke_matches(IdentityGroupMatch.objects.filter(rule_id__in=rule_ids), actor_id, request_id=request_id)
 
 
-def _directory_pairs(provider_id, *, user_ids=None, verification_id=None, rule_ids=None):
-    members = _directory_members().filter(directorygroup__connection_id=provider_id)
+def verified_directory_edges(provider_id, user_ids=None):
+    members = directory_members().filter(directorygroup__connection_id=provider_id)
     if user_ids is not None:
         members = members.filter(directoryuser_id__in=user_ids)
-    # Join the edge to its execution row and to the login that proved the binding.
-    rule = "directorygroup__identitygrouprule__"
     proof = "directoryuser__identity__identitygroupverification__"
-    pairs = members.annotate(
-        grant=F(rule + "pk"), source=F(rule + "provider_id"), scope=F(rule + "target__group__workspace_id"),
-        definition=F(rule + "definition_id"), state=F(rule + "definition__state"),
-        owner=F(rule + "definition__provider_id"), workspace=F(rule + "definition__workspace_id"),
-        version=F(rule + "version"), published=F(rule + "definition__version"),
+    return members.annotate(
         verification=F(proof + "pk"), verified=F(proof + "directory_verified"), expiry=F(proof + "expires_at"),
         member=F(proof + "membership__user_id"), origin=F(proof + "membership__workspace_id"),
         revision=F(proof + "revision_id"), access=F(proof + "access_revision"),
     ).filter(
-        source=provider_id, owner=provider_id, verified=True, expiry__gt=Now(), workspace=F("scope"),
-        origin=F("scope"), member=F("directoryuser__linked_user_id"), published__gte=F("version"),
+        verified=True, expiry__gt=Now(), member=F("directoryuser__linked_user_id"),
         directorygroup__connection__provider__enabled=True,
         directorygroup__connection__provider__active_revision=F("revision"),
         directorygroup__connection__provider__access_revision=F("access"),
         directoryuser__identity__provider_fingerprint=F("directorygroup__connection__provider__fingerprint"),
     )
+
+
+def _directory_pairs(provider_id, *, user_ids=None, verification_id=None, rule_ids=None, target_ids=None):
+    rule = "directorygroup__identitygrouprule__"
+    pairs = verified_directory_edges(provider_id, user_ids).annotate(
+        grant=F(rule + "pk"), source=F(rule + "provider_id"), scope=F(rule + "target__group__workspace_id"),
+        definition=F(rule + "definition_id"), state=F(rule + "definition__state"),
+        owner=F(rule + "definition__provider_id"), workspace=F(rule + "definition__workspace_id"),
+        version=F(rule + "version"), published=F(rule + "definition__version"),
+    ).filter(
+        source=provider_id, owner=provider_id, workspace=F("scope"), origin=F("scope"), published__gte=F("version"),
+    )
     if verification_id is not None:
         pairs = pairs.filter(verification=verification_id)
     if rule_ids is not None:
         pairs = pairs.filter(grant__in=rule_ids)
+    if target_ids is not None:
+        # Bound the group side of the join during publication as well as the
+        # execution side. A large workspace may have hundreds of other groups.
+        pairs = pairs.annotate(target=F(rule + "target_id")).filter(target__in=target_ids)
     excluded = IdentityGroupRuleExclusion.objects.filter(
         definition_id=OuterRef("definition"), user_id=OuterRef("member"),
     )
@@ -228,15 +246,16 @@ def _directory_pairs(provider_id, *, user_ids=None, verification_id=None, rule_i
     ).values_list("verification", "grant"))
 
 
-def refresh_directory_groups(connection, user_ids=None, *, rule_ids=None, actor_id=None, request_id=None):
+def refresh_directory_groups(connection, user_ids=None, *, rule_ids=None, actor_id=None, request_id=None,
+                             target_ids=None):
     """Reconcile only directory rules inside the caller's provider transaction. Never extend a sign-in."""
     matches = IdentityGroupMatch.objects.filter(rule__provider_id=connection.pk, rule__directory_group__isnull=False)
     if user_ids is not None:
         matches = matches.filter(verification__identity__directory_user__pk__in=user_ids)
     if rule_ids is not None:
         matches = matches.filter(rule_id__in=rule_ids)
-    expire_matches(matches, actor_id)
-    wanted = _directory_pairs(connection.pk, user_ids=user_ids, rule_ids=rule_ids)
+    expire_matches(matches, actor_id, request_id=request_id)
+    wanted = _directory_pairs(connection.pk, user_ids=user_ids, rule_ids=rule_ids, target_ids=target_ids)
     _replace_matches(matches, wanted, request_id=request_id or uuid4(), actor_id=actor_id)
 
 

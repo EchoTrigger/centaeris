@@ -1,4 +1,5 @@
 import json
+from uuid import uuid4
 
 from django.test import TestCase, override_settings
 from django.utils import timezone
@@ -9,12 +10,13 @@ from .identity_groups import active_group_matches
 from .models import (
     IdentityAuditEvent, IdentityGroup, IdentityGroupRule, Source, SourceGrant, Workspace, WorkspaceGroup,
 )
+from .test_identity_group_http import RuleHttp
 from .test_identity_provisioning import ProvisioningFlow
 from .test_managed_identity_providers import ORIGIN
 
 
 @override_settings(WEB_ORIGIN=ORIGIN)
-class GroupManagementTests(ProvisioningFlow, TestCase):
+class GroupManagementTests(RuleHttp, ProvisioningFlow, TestCase):
     def setUp(self):
         super().setUp()
         self.version = self.enable(allowedAttributes=["category"])
@@ -24,11 +26,13 @@ class GroupManagementTests(ProvisioningFlow, TestCase):
             workspace=self.workspace, name="Library", sourceType="fileTree", createdBy=self.user, status="ready",
         )
         self.prefix = f"/api/workspaces/{self.workspace.pk}"
-        self.path = self.prefix + "/identity-groups"
         self.library = self.prefix + f"/sources/{self.source.pk}/audience"
         self.rule = {
-            "groupId": self.group.pk, "providerId": "campus", "exclusiveSet": "role", "match": "all",
-            "conditions": [{"attribute": "category", "operator": "equals", "values": ["student"]}],
+            "name": "Students", "providerId": "campus", "excludedUserIds": [],
+            "targets": [{"groupId": self.group.pk, "exclusiveSet": "role"}],
+            "condition": {"mode": "basic", "match": "all", "conditions": [
+                {"attribute": "category", "operator": "equals", "values": ["student"]},
+            ]},
         }
 
     def operation(self, method, url, data=None, status=200, browser=None):
@@ -46,49 +50,58 @@ class GroupManagementTests(ProvisioningFlow, TestCase):
         self.assertNotIn(b"private-value", response.content)
         return response.json()
 
-    def initial(self):
-        config = self.operation("get", self.path)
-        self.assertEqual(config["providers"], [{
-            "id": "campus", "displayName": "Campus", "attributes": ["category"], "directoryGroups": [],
-        }])
-        return {"revision": config["revision"], "rules": [self.rule]}
-
     def test_mutually_exclusive_groups_cannot_share_the_same_provider_condition(self):
         other = WorkspaceGroup.objects.create(workspace=self.workspace, name="Staff", createdBy=self.user)
-        payload = self.initial()
-        payload["rules"].append({**self.rule, "match": "any", "groupId": other.pk})
-        preview = self.operation("post", self.path + "/preview", payload)
+        self.publish_rule(self.rule)
+        second = {
+            **self.rule, "name": "Staff", "condition": {**self.rule["condition"], "match": "any"},
+            "targets": [{"groupId": other.pk, "exclusiveSet": "role"}],
+        }
+        preview = self.preview_rule("save", rule=second)
         self.assertCountEqual(preview["conflicts"], [
             {"groupId": group.pk, "reason": "exclusive_set"} for group in (self.group, other)
         ])
-        self.operation("put", self.path, payload, 409)
-        self.assertFalse(IdentityGroup.objects.exists())
-        payload["rules"][1]["exclusiveSet"] = ""
-        self.assertEqual(self.operation("post", self.path + "/preview", payload)["conflicts"], [])
-        self.operation("put", self.path, payload)
+        self.save_candidate(second, status=409)
+        self.assertFalse(IdentityGroup.objects.filter(group=other).exists())
+        second["targets"][0]["exclusiveSet"] = ""
+        self.assertEqual(self.preview_rule("save", rule=second)["conflicts"], [])
+        self.publish_rule(second)
 
     def test_preview_then_save_and_replace_revokes_old_result_without_affecting_an_unchanged_rule(self):
-        payload = self.initial()
-        preview = self.operation("post", self.path + "/preview", payload)
-        self.assertEqual(preview, {"conflicts": [], "affectedGroupIds": [self.group.pk]})
+        config = self.rule_request()
+        self.assertEqual(config["providers"], [{
+            "id": "campus", "displayName": "Campus", "attributes": ["category"], "directoryGroups": [],
+        }])
+        preview = self.preview_rule("save", rule=self.rule)
+        self.assertEqual(preview["conflicts"], [])
+        self.assertEqual(preview["affectedGroupIds"], [self.group.pk])
         self.assertFalse(IdentityGroup.objects.exists())
-        config = self.operation("put", self.path, payload)
-        self.assertEqual(config["rules"], [self.rule])
-        self.operation("put", self.path, payload, 409)
+        draft = self.save_candidate(self.rule)
+        rule_id = draft["ruleId"]
+        self.assertEqual(self.rule_request()["rules"][0]["rule"], self.rule)
+        self.assertFalse(IdentityGroup.objects.exists())
+        self.rule_request("post", "/rules", {
+            "revision": config["revision"], "requestId": str(uuid4()), "rule": self.rule,
+        }, status=409)
+        self.rule_action("activate", rule_id)
         member = self.sign_in()
         path = self.prefix + f"/groups/{self.group.pk}/members"
         self.assertEqual(len(self.browser.get(path).json()["members"]), 1)
-        payload["revision"] = config["revision"]
-        self.operation("put", self.path, payload)
+        execution = IdentityGroupRule.objects.get()
+        self.rule_action("deactivate", rule_id)
+        self.save_candidate(self.rule, rule_id)
+        self.assertEqual(IdentityGroupRule.objects.get().pk, execution.pk)
         self.assertEqual(len(self.browser.get(path).json()["members"]), 1)
-        self.rule["conditions"][0]["values"] = ["staff"]
-        self.operation("put", self.path, payload)
+        self.rule["condition"]["conditions"][0]["values"] = ["staff"]
+        self.save_candidate(self.rule, rule_id)
+        self.assertEqual(len(self.browser.get(path).json()["members"]), 1)
+        self.rule_action("activate", rule_id)
         self.assertEqual(self.browser.get(path).json()["members"], [])
         self.assertEqual(member.get("/api/me").status_code, 200)
-        self.assertEqual(IdentityAuditEvent.objects.filter(action="identity_group_rules_saved").count(), 2)
+        self.assertEqual(IdentityAuditEvent.objects.filter(action="identity_group_rule_saved").count(), 2)
 
     def test_recreating_a_profile_rule_does_not_reauthorize_earlier_work(self):
-        config = self.operation("put", self.path, self.initial())
+        rule_id = self.publish_rule(self.rule)
         self.sign_in()
         issued = timezone.now()
 
@@ -96,60 +109,63 @@ class GroupManagementTests(ProvisioningFlow, TestCase):
             return active_group_matches(self.workspace.pk, issued_at=at).filter(rule__target_id=self.group.pk).exists()
 
         self.assertTrue(authorized(issued))
-        self.operation("put", self.path, {"revision": config["revision"], "rules": []})
+        self.rule_action("deactivate", rule_id)
+        self.rule_action("delete", rule_id, removeAssignments=True)
         self.assertFalse(authorized(issued))
-        self.operation("put", self.path, self.initial())
+        self.publish_rule(self.rule)
         self.sign_in()
         self.assertFalse(authorized(issued))
         self.assertTrue(authorized(timezone.now()))
 
     def test_nonadmin_manual_members_cross_workspace_and_unapproved_fields(self):
         guest = self.sign_in()
-        data = self.initial()
-        self.operation("get", self.path, status=404, browser=guest)
-        self.operation("put", self.path, data, 404, guest)
-        self.operation("post", self.path + "/preview", data, 404, guest)
-        self.operation("put", self.path, {**data, "other": True}, 400)
-        self.assertEqual(self.browser.put(self.path, json.dumps(data), content_type="application/json").status_code, 403)
+        data = {"revision": self.rule_request()["revision"], "requestId": str(uuid4()), "rule": self.rule}
+        self.rule_request(browser=guest, status=404)
+        self.rule_request("post", "/rules", data, browser=guest, status=404)
+        self.rule_request("post", "/preview", {
+            "revision": data["revision"], "intent": "save", "rule": self.rule,
+        }, browser=guest, status=404)
+        self.rule_request("post", "/rules", {**data, "other": True}, status=400)
+        self.rule_request("post", "/rules", data, csrf=False, status=403)
         second = Workspace.objects.create(name="Other", createdBy=self.user)
         foreign = WorkspaceGroup.objects.create(workspace=second, createdBy=self.user, name="Other")
-        self.operation("put", self.path, {**data, "rules": [{**self.rule, "groupId": foreign.pk}]}, 400)
+        self.save_candidate({**self.rule, "targets": [{"groupId": foreign.pk, "exclusiveSet": ""}]}, status=400)
         self.group.members.add(self.membership)
-        self.operation("put", self.path, data, 409)
-        current = self.initial()
-        self.rule["conditions"][0]["attribute"] = "privateField"
-        preview = self.operation("post", self.path + "/preview", current)
+        self.rule_request("post", "/rules", data, status=409)
+        self.rule["condition"]["conditions"][0]["attribute"] = "privateField"
+        preview = self.preview_rule("save", rule=self.rule)
         self.assertEqual({c["reason"] for c in preview["conflicts"]}, {"manual_members", "attribute_unavailable"})
-        self.operation("put", self.path, current, 409)
+        self.save_candidate(self.rule, status=409)
         self.assertTrue(self.group.members.filter(pk=self.membership.pk).exists())
         self.assertFalse(IdentityGroupRule.objects.exists())
 
     def test_disabled_source_allows_retaining_unchanged_rules_but_no_new_assignments(self):
-        data = self.initial()
         other = WorkspaceGroup.objects.create(workspace=self.workspace, createdBy=self.user, name="Other")
-        data["revision"] = self.operation("get", self.path)["revision"]
-        data["rules"].append({
-            **self.rule, "groupId": other.pk,
-            "conditions": [{"attribute": "category", "operator": "equals", "values": ["staff"]}],
-        })
-        self.operation("put", self.path, data)
+        self.publish_rule(self.rule)
+        second = {
+            **self.rule, "name": "Staff", "targets": [{"groupId": other.pk, "exclusiveSet": ""}],
+            "condition": {"mode": "basic", "match": "all", "conditions": [
+                {"attribute": "category", "operator": "equals", "values": ["staff"]},
+            ]},
+        }
+        rule_id = self.publish_rule(second)
         self.toggle(self.version, False)
-        disabled = self.operation("get", self.path)
+        disabled = self.rule_request()
         self.assertEqual(disabled["providers"], [])
-        payload = {"revision": disabled["revision"], "rules": [self.rule]}
-        saved = self.operation("put", self.path, payload)
-        self.assertEqual(saved["rules"], [self.rule])
-        self.operation("put", self.path, {**data, "revision": saved["revision"]}, 409)
+        self.assertFalse(any(item["sourceAvailable"] for item in disabled["rules"]))
+        self.rule_action("deactivate", rule_id)
+        self.rule_action("delete", rule_id, removeAssignments=True)
+        self.assertEqual([item["rule"] for item in self.rule_request()["rules"]], [self.rule])
+        self.save_candidate(second, status=409)
 
     def check_trash(self, *, expire):
-        config = self.operation("put", self.path, self.initial())
+        rule_id = self.publish_rule(self.rule)
         data = {"revision": self.operation("get", self.library)["revision"], "groupIds": [self.group.pk]}
         self.operation("put", self.library, data)
         path = self.prefix + f"/sources/{self.source.pk}"
         csrf = self.browser.get("/api/csrf").json()["csrfToken"]
         self.assertEqual(self.browser.delete(path, HTTP_X_CSRFTOKEN=csrf).status_code, 200)
-        removal = {"revision": config["revision"], "rules": []}
-        self.operation("put", self.path, removal, 409)
+        self.assert_restricted_removal(rule_id, self.group.pk)
         self.assertTrue(self.source.audience.exists())
         if expire:
             expire_trash(timezone.now(), dry_run=True)
@@ -158,7 +174,7 @@ class GroupManagementTests(ProvisioningFlow, TestCase):
         else:
             self.assertEqual(self.browser.delete(path + "/trash", HTTP_X_CSRFTOKEN=csrf).status_code, 200)
         self.assertFalse(self.source.audience.exists())
-        self.operation("put", self.path, removal)
+        self.rule_action("delete", rule_id, removeAssignments=True)
 
     def test_purge_releases_audience_only_after_permanent_deletion(self):
         self.check_trash(expire=False)
@@ -167,7 +183,7 @@ class GroupManagementTests(ProvisioningFlow, TestCase):
         self.check_trash(expire=True)
 
     def test_restricted_library_requires_both_a_grant_and_a_group_and_blocks_rule_removal(self):
-        config = self.operation("put", self.path, self.initial())
+        rule_id = self.publish_rule(self.rule)
         guest = self.sign_in()
         read = self.operation("get", self.library)
         data = {"revision": read["revision"], "groupIds": [self.group.pk]}
@@ -192,11 +208,8 @@ class GroupManagementTests(ProvisioningFlow, TestCase):
         self.operation("get", self.library, status=404, browser=guest)
         data = {"revision": self.operation("get", self.library)["revision"], "groupIds": []}
         self.operation("put", self.library, data, 404, guest)
-        delete = {"revision": self.operation("get", self.path)["revision"], "rules": []}
-        preview = self.operation("post", self.path + "/preview", delete)
-        self.assertEqual(preview["conflicts"], [{"groupId": self.group.pk, "reason": "restricted_source"}])
-        self.operation("put", self.path, delete, 409)
+        self.assertEqual(self.rule_request()["rules"][0]["rule"], self.rule)
+        self.assert_restricted_removal(rule_id, self.group.pk)
         self.operation("put", self.library, data)
-        self.operation("put", self.path, delete)
+        self.rule_action("delete", rule_id, removeAssignments=True)
         self.assertEqual(guest.get(self.prefix + "/sources").json()["sources"], [])
-        self.assertEqual(config["rules"], [self.rule])
