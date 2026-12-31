@@ -33,7 +33,6 @@ def positive_capacity_env(name, default):
 
 
 EXECUTION_QUEUE_WAIT_SECONDS = positive_capacity_env("EXECUTION_QUEUE_WAIT_SECONDS", 300)
-RUNTIME_CONTROL_TIMEOUT_SECONDS = positive_capacity_env("RUNTIME_HTTP_CONTROL_TIMEOUT_SECONDS", 5)
 WORK_RETURN_AUDIT_INTERVAL_SECONDS = positive_capacity_env(
     "WORK_RETURN_AUDIT_INTERVAL_SECONDS", required_env("WORK_RETURN_AUDIT_INTERVAL_SECONDS"))
 
@@ -159,17 +158,12 @@ SESSION_SAVE_EVERY_REQUEST = True
 CSRF_COOKIE_HTTPONLY = False
 CSRF_COOKIE_SECURE = not DEBUG
 SECURE_PROXY_SSL_HEADER = ("HTTP_X_FORWARDED_PROTO", "https")
-WORKSPACE_EXECUTOR = os.environ.get("WORKSPACE_EXECUTOR", "runtime")
-if WORKSPACE_EXECUTOR not in {"runtime", "worker"}:
-    raise RuntimeError("WORKSPACE_EXECUTOR must be runtime or worker")
-
 WORKSPACE_LOCAL_ROOT = os.environ.get("WORKSPACE_LOCAL_ROOT", "")
 if WORKSPACE_LOCAL_ROOT and not re.fullmatch(r"(?:/[A-Za-z0-9_-][A-Za-z0-9_.-]*)+", WORKSPACE_LOCAL_ROOT):
     raise RuntimeError("WORKSPACE_LOCAL_ROOT must be an absolute Linux toolchain path")
 WORKSPACE_LOCAL_SOCKET = os.environ.get("WORKSPACE_LOCAL_SOCKET", "")
 if WORKSPACE_LOCAL_SOCKET and (WORKSPACE_LOCAL_ROOT or not WORKSPACE_LOCAL_SOCKET.startswith("/")):
     raise RuntimeError("Use exactly one local toolchain or absolute local socket path")
-RUNTIME_URL = required_env("RUNTIME_URL") if WORKSPACE_EXECUTOR == "runtime" else ""
 WEB_ORIGIN = required_env("WEB_ORIGIN")
 _extra_web_origins = os.environ.get("WEB_EXTRA_ORIGINS", "")
 _web_origins = [WEB_ORIGIN, *(_extra_web_origins.split(",") if _extra_web_origins else [])]
@@ -208,7 +202,6 @@ SANDBOX_MEMORY_BYTES = int(required_env("SANDBOX_MEMORY_BYTES"))
 SANDBOX_CPU_MILLI = int(required_env("SANDBOX_CPU_MILLI"))
 SANDBOX_PIDS_LIMIT = int(required_env("SANDBOX_PIDS_LIMIT"))
 SANDBOX_WORKSPACE_BYTES = int(required_env("SANDBOX_WORKSPACE_BYTES"))
-RUNTIME_START_TIMEOUT_SECONDS = int(required_env("RUNTIME_START_TIMEOUT_SECONDS"))
 MODEL_PROVIDER_TIMEOUT_SECONDS = int(os.environ.get("MODEL_PROVIDER_TIMEOUT_SECONDS", "120"))
 SESSION_TITLE_TIMEOUT_SECONDS = float(os.environ.get("SESSION_TITLE_TIMEOUT_SECONDS", "10"))
 CREDENTIAL_ENCRYPTION_KEY = required_env("CREDENTIAL_ENCRYPTION_KEY")

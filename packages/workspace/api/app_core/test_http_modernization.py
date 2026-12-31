@@ -19,9 +19,6 @@ from app_core import agent_run_stream
 from app_core.http import storage_stream
 from app_core.http.schema import ModelResponse
 from app_core.http.stream_response import OwnedAsyncStreamingHttpResponse
-from app_core.http.internal_model import model_runs
-from app_core.model_adapter import stream_model_async
-from app_core.runtime_client import request_execution_profile
 from app_core.model_catalog import _load_catalog, request_model_catalog
 from app_core.models import (
     HostedOperationReceipt,
@@ -38,7 +35,7 @@ from app_core.testing import create_session
 from app_core.agent_run_authorization_factory import create_agent_run_authorization
 
 
-class ModelCatalogRuntimeClientTests(SimpleTestCase):
+class ModelCatalogTests(SimpleTestCase):
     def test_catalog_is_available_without_runtime(self):
         from .http.model_management import _catalog_templates
         catalog = request_model_catalog()
@@ -60,31 +57,9 @@ class ModelCatalogRuntimeClientTests(SimpleTestCase):
                 with self.assertRaisesRegex(RuntimeError, "workspace_model_catalog_response_invalid"):
                     _load_catalog(Path("."))
 
-    @patch("app_core.runtime_client.urllib.request.urlopen")
-    def test_execution_profile_requires_exact_runtime_v1_envelope(self, urlopen):
-        response = urlopen.return_value.__enter__.return_value
-        digest = f"sha256:{'a' * 64}"
-        response.read.return_value = json.dumps(
-            {
-                "schema": "runtime.execution_profile.v1",
-                "imageDigest": digest,
-            }
-        ).encode()
-
-        self.assertEqual(request_execution_profile()["imageDigest"], digest)
-        request = urlopen.call_args.args[0]
-        self.assertEqual(request.method, "GET")
-        self.assertEqual(request.full_url, f"{settings.RUNTIME_URL}/internal/execution-profile")
-        self.assertEqual(request.get_header("X-internal-token"), settings.INTERNAL_API_TOKEN)
-
-        response.read.return_value = json.dumps(
-            {
-                "schema": "runtime.execution_profile.v1",
-                "imageDigest": f"sha256:{'A' * 64}",
-            }
-        ).encode()
-        with self.assertRaisesRegex(RuntimeError, "runtime_execution_profile_response_invalid"):
-            request_execution_profile()
+    def test_removed_execution_profile_is_not_reachable(self):
+        with self.assertRaises(Resolver404):
+            resolve("/internal/execution-profile")
 
 
 class _RecordingHandle:
@@ -583,48 +558,16 @@ class NinjaContractTests(TestCase):
         client.force_login(user)
         token = client.get("/api/csrf").json()["csrfToken"]
 
-        with patch("app_core.session_deletion.request_json") as runtime:
-            rejected = client.delete(f"/api/sessions/{session.id}")
+        rejected = client.delete(f"/api/sessions/{session.id}")
         self.assertEqual(rejected.status_code, 403)
         self.assertEqual(rejected.json(), {"error": "csrf_failed"})
-        runtime.assert_not_called()
-
-        with patch("app_core.session_deletion.request_json", side_effect=TimeoutError):
-            pending = client.delete(
-                f"/api/sessions/{session.id}",
-                HTTP_X_CSRFTOKEN=token,
-            )
-        self.assertEqual(pending.status_code, 503)
-        self.assertEqual(pending.json(), {"error": "session_delete_purge_unavailable"})
         session.refresh_from_db()
         self.assertEqual(session.status, "active")
         self.assertIsNone(session.purgedAt)
-        self.assertIsNotNone(session.purgeRequestedAt)
-
-        def runtime_commits_purge(*args, **kwargs):
-            at = timezone.now()
-            Session.objects.filter(pk=session.pk).update(
-                status="deleted", deletedAt=at, deletedBy=user, purgedAt=at,
-            )
-            return {
-                "schema": "runtime.session.purged.v1", "sessionId": session.id,
-                "workspaceId": workspace.id, "purged": True,
-            }
-
-        with patch("app_core.session_deletion.request_json", side_effect=runtime_commits_purge) as runtime:
-            response = client.delete(
-                f"/api/sessions/{session.id}",
-                HTTP_X_CSRFTOKEN=token,
-            )
-
+        self.assertIsNone(session.purgeRequestedAt)
+        response = client.delete(f"/api/sessions/{session.id}", HTTP_X_CSRFTOKEN=token)
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json(), {"deleted": True})
-        self.assertEqual(runtime.call_args.args, (
-            "/internal/sessions/purge", {
-                "schema": "runtime.session.purge.v1", "sessionId": session.id,
-                "workspaceId": workspace.id, "ownerId": user.id,
-            },
-        ))
         session.refresh_from_db()
         self.assertEqual(session.status, "deleted")
         self.assertEqual(session.purgedAt, session.deletedAt)
@@ -1268,237 +1211,14 @@ class AsyncStorageStreamTests(TestCase):
         self.assertEqual(recovered_body, b"second")
 
 
-class ModelRunQueueCancellationTests(SimpleTestCase):
-    def test_dropped_sync_proxy_request_signals_queued_provider_work(self):
-        started = threading.Event()
-        observed_cancel = threading.Event()
-
-        def blocked_run_model(*, cancel_event, **_kwargs):
-            started.set()
-            if cancel_event.wait(2):
-                observed_cancel.set()
-            return {}
-
-        request = SimpleNamespace(
-            read=lambda _limit: b'{"agentRunId":"run"}', headers={}
-        )
-
-        async def exercise():
-            task = asyncio.create_task(model_runs(request))
-            self.assertTrue(await asyncio.to_thread(started.wait, 2))
-            task.cancel()
-            with self.assertRaises(asyncio.CancelledError):
-                await task
-
-        with patch(
-            "app_core.http.internal_model._validate_model_run",
-            new=AsyncMock(return_value="model"),
-        ), patch(
-            "app_core.http.internal_model.run_model", side_effect=blocked_run_model
-        ):
-            async_to_sync(exercise)()
-        self.assertTrue(observed_cancel.is_set())
-
-
-class AsyncProviderStreamTests(TestCase):
-    def create_run(self, model, run_id):
-        user = get_user_model().objects.create_user(username="stream-owner")
-        workspace = Workspace.objects.create(name="Stream test", createdBy=user)
-        workspace.members.add(user)
-        return AgentRun.objects.create(
-            id=run_id, user=user, workspace=workspace, modelConfig=model,
-            session=create_session(workspace=workspace, owner=user), prompt="hello",
-        )
-
-    def test_disconnect_closes_without_success_audit(self):
-        model = ModelConfig.objects.create(
-            displayName="Streaming fake",
-            modelName="fake-streaming",
-        )
-        prepared_prompt = {
-            "schema": "prepared_prompt.v1",
-            "messages": [
-                {
-                    "messageId": "message_user",
-                    "role": "user",
-                    "content": "hello",
-                }
-            ],
-            "toolDefinitions": [],
-            "toolChoice": {"type": "none"},
-            "maxOutputTokens": model.maxOutputTokens,
-        }
-
-        self.create_run(model, "agent_run_cancelled")
-
-        async def disconnect():
-            stream = stream_model_async(
-                "agent_run_cancelled",
-                model.id,
-                {"preparedPrompt": prepared_prompt},
-            )
-            await anext(stream)
-            await stream.aclose()
-
-        async_to_sync(disconnect)()
-
-        audit = ModelRunLog.objects.get(agentRunId="agent_run_cancelled")
-        self.assertEqual(audit.status, "error")
-        self.assertEqual(audit.error, "provider_stream_cancelled")
-        self.assertIsNone(audit.totalTokens)
-
-    def test_terminal_send_cancellation_records_one_error_outcome(self):
-        model = ModelConfig.objects.create(
-            displayName="Terminal boundary fake",
-            modelName="fake-terminal-boundary",
-        )
-        prepared_prompt = {
-            "schema": "prepared_prompt.v1",
-            "messages": [
-                {
-                    "messageId": "message_user",
-                    "role": "user",
-                    "content": "hello",
-                }
-            ],
-            "toolDefinitions": [],
-            "toolChoice": {"type": "none"},
-            "maxOutputTokens": model.maxOutputTokens,
-        }
-
-        self.create_run(model, "agent_run_terminal_cancelled")
-
-        async def cancel_terminal_send():
-            response = OwnedAsyncStreamingHttpResponse(
-                stream_model_async(
-                    "agent_run_terminal_cancelled",
-                    model.id,
-                    {"preparedPrompt": prepared_prompt},
-                ),
-                content_type="text/event-stream",
-            )
-
-            async def send(message):
-                if (
-                    message["type"] == "http.response.body"
-                    and b"event: result" in message.get("body", b"")
-                ):
-                    raise asyncio.CancelledError
-
-            try:
-                await ASGIHandler().send_response(response, send)
-            except asyncio.CancelledError:
-                pass
-
-        async_to_sync(cancel_terminal_send)()
-
-        audits = list(ModelRunLog.objects.filter(agentRunId="agent_run_terminal_cancelled"))
-        self.assertEqual(len(audits), 1)
-        self.assertEqual(audits[0].status, "error")
-        self.assertEqual(audits[0].error, "provider_stream_cancelled")
-        self.assertEqual((audits[0].promptTokens, audits[0].completionTokens, audits[0].totalTokens), (0, 0, 0))
-
-    def test_provider_disconnect_closes_sdk_client_exactly_once(self):
-        admin = get_user_model().objects.create_superuser(
-            username="provider-admin@example.com",
-            password="password",
-        )
-        credential = ProviderCredential.objects.create(
-            provider=ModelProvider.objects.create(
-                displayName="Provider cancellation",
-                api="openai-completions",
-                apiBase="https://api.deepseek.com",
-            ),
-            displayName="Provider cancellation credential",
-            encryptedSecret="unused-by-patched-client",
-            createdBy=admin,
-            updatedBy=admin,
-        )
-        model = ModelConfig.objects.create(
-            displayName="Provider cancellation boundary",
-            provider=credential.provider,
-            modelName="provider-cancellation-boundary",
-            resolvedApi="openai-completions",
-            resolvedApiBase=credential.provider.apiBase,
-        )
-        prepared_prompt = {
-            "schema": "prepared_prompt.v1",
-            "messages": [
-                {
-                    "messageId": "message_user",
-                    "role": "user",
-                    "content": "hello",
-                }
-            ],
-            "toolDefinitions": [],
-            "toolChoice": {"type": "none"},
-            "maxOutputTokens": model.maxOutputTokens,
-        }
-
-        async def provider_events():
-            yield {
-                "choices": [
-                    {
-                        "delta": {"content": "provider delta"},
-                        "finish_reason": None,
-                    }
-                ]
-            }
-            yield {
-                "choices": [
-                    {
-                        "delta": {},
-                        "finish_reason": "stop",
-                    }
-                ],
-                "usage": {
-                    "prompt_tokens": 1,
-                    "completion_tokens": 1,
-                    "total_tokens": 2,
-                },
-            }
-
-        client = SimpleNamespace(
-            chat=SimpleNamespace(
-                completions=SimpleNamespace(
-                    create=AsyncMock(return_value=provider_events()),
-                ),
-            ),
-            close=AsyncMock(),
-        )
-
-        self.create_run(model, "agent_run_provider_cancelled")
-
-        async def cancel_provider_send():
-            response = OwnedAsyncStreamingHttpResponse(
-                stream_model_async(
-                    "agent_run_provider_cancelled",
-                    model.id,
-                    {"preparedPrompt": prepared_prompt},
-                ),
-                content_type="text/event-stream",
-            )
-
-            async def send(message):
-                if (
-                    message["type"] == "http.response.body"
-                    and b"event: delta" in message.get("body", b"")
-                ):
-                    raise asyncio.CancelledError
-
-            try:
-                await ASGIHandler().send_response(response, send)
-            except asyncio.CancelledError:
-                pass
-
-        with patch(
-            "app_core.model_adapter.openai_completions.async_open_ai_completions_client",
-            new=AsyncMock(return_value=client),
-        ):
-            async_to_sync(cancel_provider_send)()
-
-        self.assertEqual(client.close.await_count, 1)
-        audit = ModelRunLog.objects.get(agentRunId="agent_run_provider_cancelled")
-        self.assertEqual(audit.status, "error")
-        self.assertEqual(audit.error, "provider_stream_cancelled")
-        self.assertIsNone(audit.totalTokens)
+class RetiredModelDispatchTests(TestCase):
+    def test_removed_dispatch_cannot_start_or_charge_a_stream(self):
+        for stream in (True, False):
+            with self.subTest(stream=stream):
+                response = self.client.post(
+                    "/internal/model-runs", {"stream": stream},
+                    content_type="application/json", HTTP_X_INTERNAL_TOKEN=settings.INTERNAL_API_TOKEN,
+                )
+                self.assertEqual(response.status_code, 404)
+                self.assertFalse(response.streaming)
+                self.assertFalse(ModelRunLog.objects.exists())

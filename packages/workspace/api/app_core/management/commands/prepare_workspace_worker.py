@@ -5,7 +5,6 @@ Stop writers, rotate the shared database password and internal token, and
 disconnect old clients first. The job constraint prevents lease resurrection,
 not writes from a privileged holder of the new deployment credentials.
 """
-from django.conf import settings
 from django.core.management.base import BaseCommand, CommandError
 from django.db import connection, transaction
 
@@ -76,7 +75,7 @@ class Command(BaseCommand):
     requires_migrations_checks = True
 
     def handle(self, **options):
-        if settings.WORKSPACE_EXECUTOR != "worker" or connection.vendor != "postgresql":
+        if connection.vendor != "postgresql":
             raise CommandError("workspace_worker_requires_postgres_worker")
         with transaction.atomic(), connection.cursor() as cursor:
             legacy = _legacy_checks(cursor)

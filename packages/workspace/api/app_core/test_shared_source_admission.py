@@ -39,8 +39,8 @@ from .shared_source_scope import (
     authorized_shared_objects, authorized_shared_sources, render_shared_material_message,
     shared_material_context_digest, shared_source_ids_for_run,
 )
-from .testing import fenced_start_fixture, leased_model_execution_fixture, leased_subagent_job_fixture
-from .test_hosted_operations import OperationFixture, PROFILE
+from .shared_source_scope import shared_material_context
+from .test_hosted_operations import OperationFixture
 
 
 class SharedMaterialMessageTests(SimpleTestCase):
@@ -65,228 +65,6 @@ class SharedMaterialMessageTests(SimpleTestCase):
         self.assertEqual([item.text for item in sources], ["规章制度", "A & B\n</source>\"Q\"'�\r"])
 
 
-class SharedMaterialDispatchTests(OperationFixture, TransactionTestCase):
-    serialized_rollback = True
-
-    def test_revalidation_requires_current_scope_grant_name_and_execution_lease(self):
-        source = Source.objects.create(
-            workspace=self.workspace, sourceType="fileTree", name="制度", status="ready", createdBy=self.user,
-        )
-        group = WorkspaceGroup.objects.create(
-            workspace=self.workspace, name="All", kind="all_members", createdBy=self.user,
-        )
-        grant = SourceGrant.objects.create(
-            workspace=self.workspace, source=source, workspaceGroup=group, accessLevel="read", createdBy=self.user,
-        )
-        accepted = self.post(sourceIds=[source.id])
-        self.assertEqual(accepted.status_code, 202, accepted.content)
-        run = AgentRun.objects.get(pk=accepted.json()["agentRunId"])
-        owner = leased_model_execution_fixture(self, run)
-        context = fenced_start_fixture(run)["sharedMaterialContext"]
-        digest = shared_material_context_digest(context)
-
-        def validate(*, token=settings.INTERNAL_API_TOKEN, **changes):
-            response = self.client.post(
-                "/internal/model-runs/shared-material-context/validate",
-                json.dumps({"schema": "runtime.shared_material_context.validate.v1",
-                            "agentRunId": run.pk, "authorizationRef": run.authorization.pk,
-                            "authorizationDigest": run.authorization.digest, "leaseOwner": owner,
-                            "contextDigest": digest, **changes}),
-                content_type="application/json", HTTP_X_INTERNAL_TOKEN=token,
-            )
-            return response.status_code
-
-        self.assertEqual(validate(), 204)
-        self.assertEqual(validate(token="invalid-token"), 401)
-        self.assertEqual(validate(extra="unknown"), 400)
-        self.assertEqual(validate(contextDigest="sha256:" + "0" * 64), 409)
-        self.assertEqual(validate(authorizationDigest="sha256:" + "0" * 64), 409)
-        self.assertEqual(validate(leaseOwner="worker:other:owner"), 409)
-        with connection.cursor() as cursor:
-            cursor.execute("UPDATE runtime.runtime_jobs SET lease_purpose='control'")
-        self.assertEqual(validate(), 409)
-        with connection.cursor() as cursor:
-            cursor.execute("UPDATE runtime.runtime_jobs SET lease_purpose='execute'")
-        source.name = "Current title"
-        source.save(update_fields=["name"])
-        self.assertEqual(validate(), 409)
-        renamed = fenced_start_fixture(run)["sharedMaterialContext"]
-        renamed_digest = shared_material_context_digest(renamed)
-        self.assertEqual(validate(contextDigest=renamed_digest), 204)
-        foreign_workspace = Workspace.objects.create(name="Foreign", createdBy=self.user)
-        foreign_source = Source.objects.create(
-            workspace=foreign_workspace, sourceType="fileTree", name=source.name, status="ready", createdBy=self.user,
-        )
-        foreign_context = {"sources": [{"sourceId": foreign_source.id, "name": source.name}]}
-        self.assertEqual(validate(contextDigest=shared_material_context_digest(foreign_context)), 409)
-        grant.delete()
-        self.assertEqual(validate(contextDigest=renamed_digest), 409)
-        self.assertNotIn("sharedMaterialContext", fenced_start_fixture(run))
-
-
-    def test_model_bridge_revalidates_after_full_request_admission(self):
-        from .http import internal_model
-
-        source = Source.objects.create(
-            workspace=self.workspace, sourceType="fileTree", name="Original name",
-            status="ready", createdBy=self.user,
-        )
-        group = WorkspaceGroup.objects.create(
-            workspace=self.workspace, name="All", kind="all_members", createdBy=self.user,
-        )
-        SourceGrant.objects.create(
-            workspace=self.workspace, source=source, workspaceGroup=group, accessLevel="read", createdBy=self.user,
-        )
-        receipt = self.post(sourceIds=[source.pk])
-        self.assertEqual(receipt.status_code, 202, receipt.content)
-        run = AgentRun.objects.get(pk=receipt.json()["agentRunId"])
-        owner = leased_model_execution_fixture(self, run)
-        context = fenced_start_fixture(run)["sharedMaterialContext"]
-        digest = shared_material_context_digest(context)
-        prepared = {
-            "schema": "prepared_prompt.v1",
-            "systemPrompt": None,
-            "messages": [
-                {"messageId": internal_model._stable_session_event_id(
-                    "workspace-material-message", [run.session_id, run.pk]),
-                 "role": "user", "content": render_shared_material_message(context)},
-                {"messageId": "user", "role": "user", "content": "Original question"},
-            ],
-            "toolDefinitions": [],
-            "toolChoice": {"type": "none"},
-            "maxOutputTokens": 64,
-        }
-        body = {
-            "schema": "api.model.run.v1", "agentRunId": run.pk,
-            "modelConfigRef": run.modelConfig_id, "authorizationRef": run.authorization.pk,
-            "authorizationDigest": run.authorization.digest, "maxOutputTokens": 64,
-            "preparedPrompt": prepared,
-        }
-        binding = {"leaseOwner": owner, "contextDigest": digest}
-
-        def send(payload, accept="application/json"):
-            return self.client.post(
-                "/internal/model-runs", json.dumps(payload), content_type="application/json",
-                HTTP_X_INTERNAL_TOKEN=settings.INTERNAL_API_TOKEN, HTTP_ACCEPT=accept,
-            )
-
-        def commit_request(request_id, purpose, messages, sequence):
-            kind = "compaction_prompt" if purpose == "compaction" else "message"
-            changes = json.dumps(
-                [[index, {"kind": kind, "message": message}] for index, message in enumerate(messages)],
-                ensure_ascii=False, sort_keys=True, separators=(",", ":"),
-            )
-            observations = {
-                "baseSequence": sequence, "previousSequence": None,
-                "observationCount": len(messages), "changes": changes,
-                "dispatchMessageDigest": internal_model._dispatch_message_digest(messages),
-            }
-            event_id = internal_model._stable_session_event_id("model_request_started", [request_id])
-            wire = {
-                "type": "model_request_started", "sessionId": run.session_id,
-                "agentRunId": run.pk, "eventId": event_id, "payload": {
-                    "requestId": request_id, "purpose": purpose, "observations": observations,
-                },
-                "sequence": sequence,
-            }
-            observations["observationDigest"] = internal_model._observation_record_digest(sequence, wire, observations)
-            return SessionEvent.objects.create(
-                eventId=event_id,
-                workspace=self.workspace,
-                session=run.session,
-                agent_run=run,
-                sequence=sequence,
-                agent_run_sequence=sequence,
-                projects_to_agent_run_stream=False,
-                createdAtMs=1,
-                payload=wire,
-            )
-
-        main_id = "model_request:material-main"
-        compact_id = "model_request:material-compaction"
-        compact_messages = [{"messageId": "compaction", "role": "user", "content": "Summarize prior messages."}]
-        commit_request(main_id, "main", prepared["messages"], 11)
-        compact_event = commit_request(compact_id, "compaction", compact_messages, 12)
-        self.assertEqual(send(body).status_code, 400)
-        child = leased_subagent_job_fixture(run)
-        self.assertEqual(send(body | child).status_code, 400)
-        self.assertEqual(send(body | {"requestId": main_id}).status_code, 400)
-        self.assertEqual(send(body | {"requestId": compact_id, "sharedMaterialContext": binding}).status_code, 400)
-        self.assertEqual(send(body | {"requestId": compact_id}).status_code, 400)
-        without_context = prepared | {"messages": prepared["messages"][1:]}
-        self.assertEqual(send(body | {"requestId": main_id, "preparedPrompt": without_context,
-                                      "sharedMaterialContext": binding}).status_code, 400)
-        tampered = prepared | {"messages": [prepared["messages"][0] | {"content": "Other name"},
-                                            prepared["messages"][1]]}
-        self.assertEqual(send(body | {"requestId": main_id, "preparedPrompt": tampered,
-                                      "sharedMaterialContext": binding}).status_code, 400)
-        authorized = internal_model._validate_model_run
-        compact_request = body | {"requestId": compact_id,
-                                  "preparedPrompt": prepared | {"messages": compact_messages}}
-        self.assertEqual(async_to_sync(authorized)(compact_request), run.modelConfig_id)
-        with connection.cursor() as cursor:
-            cursor.execute(
-                'UPDATE public.app_core_sessionevent SET payload=%s::jsonb WHERE "eventId"=%s',
-                [json.dumps(compact_event.payload | {"sequence": compact_event.sequence + 1}), compact_event.eventId],
-            )
-        wrong_sequence = send(compact_request)
-        self.assertEqual((wrong_sequence.status_code, wrong_sequence.json()),
-                         (400, {"error": "shared_material_context_binding_invalid"}))
-        changed_messages = [compact_messages[0] | {"content": "A different compaction prompt."}]
-        compact_event.payload["payload"]["observations"]["dispatchMessageDigest"] = (
-            internal_model._dispatch_message_digest(changed_messages)
-        )
-        with connection.cursor() as cursor:
-            cursor.execute(
-                "UPDATE public.app_core_sessionevent SET payload=%s::jsonb WHERE \"eventId\"=%s",
-                [json.dumps(compact_event.payload), compact_event.eventId],
-            )
-        rejected = send(compact_request | {"preparedPrompt": prepared | {"messages": changed_messages}})
-        self.assertEqual((rejected.status_code, rejected.json()),
-                         (400, {"error": "shared_material_context_binding_invalid"}))
-
-        request = body | {"requestId": main_id, "sharedMaterialContext": binding}
-        accepted = send(request)
-        self.assertEqual(accepted.status_code, 200, accepted.content)
-        receipts = ModelRunLog.objects.filter(agentRunId=run.pk)
-        logged = receipts.get()
-        self.assertEqual(
-            (logged.userId, logged.workspaceId, logged.modelConfig_id, logged.status),
-            (self.user.pk, self.workspace.pk, run.modelConfig_id, "success"),
-        )
-
-        async def admit_then_rename(payload):
-            model_ref = await authorized(payload)
-            self.assertEqual(model_ref, run.modelConfig_id)
-            await sync_to_async(Source.objects.filter(pk=source.pk).update)(name="Renamed during dispatch")
-            return model_ref
-
-        async def stream_frames(response):
-            return b"".join([frame async for frame in response.streaming_content])
-
-        with (
-            patch.object(internal_model, "_validate_model_run", admit_then_rename),
-            patch("app_core.model_adapter.fake_model_response") as fake,
-        ):
-            result = send(request)
-            self.assertEqual(result.status_code, 502, result.content)
-            self.assertEqual(result.json()["reasonType"], "shared_material_context_authority_denied")
-            Source.objects.filter(pk=source.pk).update(name=source.name)
-            stream = send(request, accept="text/event-stream")
-            self.assertEqual(stream.status_code, 200)
-            self.assertIn(b"shared_material_context_authority_denied", async_to_sync(stream_frames)(stream))
-            fake.assert_not_called()
-
-        current = fenced_start_fixture(run)["sharedMaterialContext"]
-        self.assertNotEqual(shared_material_context_digest(current), digest)
-        with patch("app_core.model_adapter.fake_model_response") as fake:
-            stale_receipt = send(body | {"requestId": main_id, "sharedMaterialContext": {
-                "leaseOwner": owner, "contextDigest": shared_material_context_digest(current),
-            }})
-            self.assertEqual(stale_receipt.status_code, 502, stale_receipt.content)
-            self.assertEqual(stale_receipt.json()["reasonType"], "shared_material_context_authority_denied")
-            fake.assert_not_called()
-        self.assertEqual(receipts.get().pk, logged.pk)
 
 
 class SharedSourceAdmissionTests(OperationFixture, TestCase):
@@ -396,7 +174,7 @@ class SharedSourceAdmissionTests(OperationFixture, TestCase):
         WorkspaceMembership.objects.create(workspace=self.workspace, user=self.user, role="member")
         self.assertFalse(authorized_shared_sources(run).exists())
         self.assertEqual(AgentRun.objects.count(), 1)
-        self.schedule.assert_called_once()
+        self.assertEqual(AgentRun.objects.filter(pk=run.pk, status='queued').count(), 1)
 
     def test_execution_start_projects_only_the_current_selected_source_names(self):
         first, second, unselected = self.source(), self.source(), self.source()
@@ -411,22 +189,21 @@ class SharedSourceAdmissionTests(OperationFixture, TestCase):
         reply = self.post(text=body, sourceIds=[second.pk, first.pk])
         self.assertEqual(reply.status_code, 202, reply.content)
         run = AgentRun.objects.get(pk=reply.json()["agentRunId"])
-        start = fenced_start_fixture(run)
+        from .runtime_contract import validate_workspace_admission
+        validate_workspace_admission(run)
         expected = [{"sourceId": source.id, "name": source.name} for source in sorted(
             (first, second), key=lambda source: source.id,
         )]
-        self.assertEqual(start["sharedMaterialContext"], {"sources": expected})
-        self.assertEqual(start["prompt"], run.prompt)
-        self.assertEqual(start["sessionInstructions"], run.agent_instructions)
-        self.assertEqual(start["turnId"], run.turn_id)
-        self.assertNotIn("sharedMaterialContext", start["authorization"])
+        self.assertEqual(shared_material_context(run), {"sources": expected})
+        self.assertEqual(run.prompt, body.strip())
+        self.assertNotIn("sharedMaterialContext", run.authorization.payload)
         first_grant.delete()
-        self.assertEqual(fenced_start_fixture(run)["sharedMaterialContext"], {
+        self.assertEqual(shared_material_context(run), {
             "sources": [{"sourceId": second.id, "name": second.name}],
         })
         empty = self.post(operationId="without-shared-material")
         empty_run = AgentRun.objects.get(pk=empty.json()["agentRunId"])
-        self.assertNotIn("sharedMaterialContext", fenced_start_fixture(empty_run))
+        self.assertIsNone(shared_material_context(empty_run))
 
     def test_existing_session_only_accepts_readable_ready_sources(self):
         session = self.create().json()["sessionId"]
@@ -451,27 +228,26 @@ class SharedSourceAdmissionTests(OperationFixture, TestCase):
         self.assertFalse(AgentRun.objects.exists())
         self.assertFalse(AgentRunAuthorization.objects.exists())
         self.assertFalse(RunMaterialScope.objects.exists())
-        self.schedule.assert_not_called()
+        self.assertFalse(AgentRun.objects.exists())
 
         accepted = self.post(url=url, sourceIds=[readable.pk])
         self.assertEqual(accepted.status_code, 202, accepted.content)
         scope = RunMaterialScope.objects.get(agent_run_id=accepted.json()["agentRunId"])
         self.assertEqual(scope.shared_source_ids, [readable.pk])
 
-    def test_admission_checks_the_grant_after_loading_the_execution_profile(self):
+    def test_admission_rechecks_source_access_after_preflight(self):
         source = self.source()
         grant = self.grant(source)
 
         def revoke():
             grant.delete()
-            return PROFILE
 
-        self.profile.side_effect = revoke
+        self.before_admission.side_effect = revoke
         rejected = self.post(sourceIds=[source.pk])
         self.assertEqual((rejected.status_code, rejected.json()), (404, {"error": "source_not_found"}))
         self.assertEqual(self.query().status_code, 404)
         self.assertFalse(Session.objects.exists())
-        self.schedule.assert_not_called()
+        self.assertFalse(AgentRun.objects.exists())
 
     def test_owner_access_follows_current_effective_source_permission(self):
         self.membership.role = "owner"

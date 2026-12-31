@@ -9,8 +9,6 @@ os.environ.setdefault("POSTGRES_USER", "test")
 os.environ.setdefault("POSTGRES_PASSWORD", "test")
 os.environ.setdefault("POSTGRES_HOST", "localhost")
 os.environ.setdefault("POSTGRES_PORT", "5432")
-os.environ.setdefault("RUNTIME_URL", "http://runtime:9000")
-os.environ.setdefault("RUNTIME_START_TIMEOUT_SECONDS", "10")
 os.environ.setdefault("WEB_ORIGIN", "http://localhost:3000")
 os.environ["PASSWORD_RESET_ENABLED"] = "0"
 os.environ["PASSWORD_RESET_MAIL_SENDER"] = "0"

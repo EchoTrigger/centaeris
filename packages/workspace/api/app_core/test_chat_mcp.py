@@ -163,7 +163,7 @@ class WebMcpTests(WebRunFixture, TransactionTestCase):
     def test_settings_inspects_installed_contracts_without_runtime_or_remote_calls(self):
         self.lease()
         WorkspaceMembership.objects.filter(workspace=self.workspace, user=self.user).update(role="owner")
-        with patch("app_core.http.workspaces.request_workspace_mcp_catalog", side_effect=AssertionError("runtime")), \
+        with patch("socket.create_connection", side_effect=AssertionError("network access")), \
                 patch.object(model_background, "_call", side_effect=AssertionError("remote call")):
             response = self.client.get(f"/api/workspaces/{self.workspace.pk}/plugins/notes")
         self.assertEqual(response.status_code, 200, response.content)

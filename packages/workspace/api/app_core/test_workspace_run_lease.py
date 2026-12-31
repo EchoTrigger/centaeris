@@ -34,6 +34,31 @@ class WebRunFixture(OperationFixture):
 
 @override_settings(WORKSPACE_EXECUTOR="worker")
 class WorkspaceRunLeaseTests(WebRunFixture, TestCase):
+    def test_membership_replacement_fences_execution_and_preserves_signed_cancellation(self):
+        run = self.submit("membership-replacement")
+        lease = claim_workspace_run(run.pk)
+        self.assertIsNotNone(lease)
+        proof = run.authorization.digest, run.authorization.signature
+        membership = WorkspaceMembership.objects.get(pk=run.membership_ref)
+        role = membership.role
+        membership.delete()
+        WorkspaceMembership.objects.create(workspace=self.workspace, user=self.user, role=role)
+        self.assert_fenced(lease)
+        self.assertIsNone(claim_workspace_run(run.pk))
+        run.refresh_from_db()
+        self.assertEqual(run.status, "cancelled")
+        self.assertEqual(committed_session_terminal_state(run), "cancelled")
+        self.assertEqual((run.authorization.digest, run.authorization.signature), proof)
+
+    def test_changed_thinking_mode_cannot_use_a_signed_admission(self):
+        run = self.submit("thinking-mode")
+        lease = claim_workspace_run(run.pk)
+        self.assertIsNotNone(lease)
+        AgentRun.objects.filter(pk=run.pk).update(
+            thinkingMode="medium" if run.thinkingMode != "medium" else "high",
+        )
+        self.assert_fenced(lease)
+
     def test_expired_worker_cannot_write_before_or_after_takeover(self):
         run = self.submit()
         first = claim_workspace_run()

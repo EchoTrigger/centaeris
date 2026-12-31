@@ -174,8 +174,6 @@ class Command(BaseCommand):
         parser.add_argument("--no-tools", action="store_true")
 
     def handle(self, *, no_tools, **options):
-        if settings.WORKSPACE_EXECUTOR != "worker":
-            raise CommandError("Set WORKSPACE_EXECUTOR=worker before starting the chat worker")
         node = shutil.which("node")
         if not node or not WORKER.is_file():
             raise CommandError("Install Node and build @centaeris/agent-worker")

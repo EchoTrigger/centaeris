@@ -100,7 +100,6 @@ def main():
         os.environ.update(
             DJANGO_SETTINGS_MODULE="api.test_settings",
             STORAGE_ROOT=storage,
-            WORKSPACE_EXECUTOR="worker",
             REDIS_URL="redis://127.0.0.1:1/15",
         )
         import django
