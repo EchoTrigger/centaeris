@@ -4,7 +4,8 @@ from contextlib import nullcontext
 from django.contrib.auth.models import User
 from django.test import Client, TestCase
 from api.ninja_api import api
-from app_core.model_adapter import ModelProviderError, resolve_model_secret
+from app_core.model_adapter.common import ModelProviderError
+from app_core.model_background import _route
 from app_core.models import (
     Workspace,
     WorkspaceMembership,
@@ -105,7 +106,7 @@ class WorkspaceResourceAdminTests(TestCase):
         response = self.call(self.admin, "patch", path, {"apiBase": same_origin})
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json()["provider"]["credentialVersion"], 1)
-        self.assertEqual(resolve_model_secret(pinned), "new-local-secret")
+        self.assertEqual(_route(pinned)["apiKey"], "new-local-secret")
 
         change = {"apiBase": "https://other.invalid/v2", "secret": "fresh-key", "expectedApiBase": same_origin}
         with patch("app_core.http.model_management._replace_provider_model_revisions", side_effect=ValueError):
@@ -114,7 +115,7 @@ class WorkspaceResourceAdminTests(TestCase):
         provider.refresh_from_db()
         self.assertEqual(provider.apiBase, same_origin)
         self.assertEqual(provider.credential.version, 1)
-        self.assertEqual(resolve_model_secret(pinned), "new-local-secret")
+        self.assertEqual(_route(pinned)["apiKey"], "new-local-secret")
         audit = CredentialAuditEvent.objects.filter(provider=provider.id, action="rotated")
         self.assertFalse(audit.exists())
 
@@ -125,16 +126,16 @@ class WorkspaceResourceAdminTests(TestCase):
         self.assertEqual(audit.get().actor, self.admin)
         current = ModelConfig.objects.get(provider=provider, isCurrent=True)
         self.assertEqual(current.resolvedApiBase, change["apiBase"])
-        self.assertEqual(resolve_model_secret(current), "fresh-key")
+        self.assertEqual(_route(current)["apiKey"], "fresh-key")
         with self.assertRaises(ModelProviderError):
-            resolve_model_secret(pinned)
+            _route(pinned)
         for method, url in (("patch", path), ("post", path + "/credential/rotate")):
             response = self.call(self.admin, method, url, {
                 "secret": "stale-key", "expectedApiBase": same_origin,
             })
             self.assertEqual(response.status_code, 409)
             self.assertEqual(response.json(), {"error": "provider_address_changed"})
-        self.assertEqual(resolve_model_secret(current), "fresh-key")
+        self.assertEqual(_route(current)["apiKey"], "fresh-key")
 
     def test_provider_patch_protects_write_only_key(self):
         source = self.provider()
