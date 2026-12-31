@@ -26,7 +26,7 @@ jobs:
     name: Affected products and structural checks
     runs-on: ubuntu-24.04
     outputs:
-      coreRust: ${{ steps.scope.outputs.coreRust }}
+      worker: ${{ steps.scope.outputs.worker }}
       localNode: ${{ steps.scope.outputs.localNode }}
       workspaceRust: ${{ steps.scope.outputs.workspaceRust }}
       workspacePython: ${{ steps.scope.outputs.workspacePython }}
@@ -41,7 +41,6 @@ jobs:
         with:
           python-version: 3.12.10
       - run: python -B scripts/test_ci_scope.py
-      - run: python -B scripts/test_tui_releases.py
       - run: python -B scripts/test_source_layout.py
       - run: python -B scripts/test_products.py
       - name: Verify build-free Workspace distribution
@@ -56,22 +55,18 @@ jobs:
 
   rust-format:
     needs: scope
-    if: ${{ needs.scope.outputs.coreRust == 'true' || needs.scope.outputs.workspaceRust == 'true' }}
+    if: ${{ needs.scope.outputs.workspaceRust == 'true' }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - run: cargo fmt --all -- --check
+      - run: cargo fmt --manifest-path packages/workspace/installer/Cargo.toml -- --check
 
-  core-rust:
-    needs: [scope, rust-format]
-    if: ${{ needs.scope.outputs.coreRust == 'true' }}
-    strategy:
-      fail-fast: false
-      matrix:
-        runner: [windows-2022, ubuntu-24.04, macos-15]
-    runs-on: ${{ matrix.runner }}
+  agent-worker:
+    needs: scope
+    if: ${{ needs.scope.outputs.worker == 'true' }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -85,26 +80,12 @@ jobs:
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
         with:
           node-version: 22.21.0
-      - run: rustup show active-toolchain
-      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-rust-${{ hashFiles('rust-toolchain.toml') }}-core-rust-${{ hashFiles('Cargo.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-rust-${{ hashFiles('rust-toolchain.toml') }}-core-rust-
-      - run: python scripts/ci.py Rust --format-checked
+      - run: python scripts/ci.py Worker
 
   local-node:
     needs: scope
     if: ${{ needs.scope.outputs.localNode == 'true' }}
-    strategy:
-      fail-fast: false
-      matrix:
-        runner: [windows-2022, ubuntu-24.04, macos-15]
-    runs-on: ${{ matrix.runner }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -144,8 +125,8 @@ jobs:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
-            target
-          key: ${{ runner.os }}-rust-${{ hashFiles('rust-toolchain.toml') }}-workspace-rust-${{ hashFiles('Cargo.lock') }}
+            packages/workspace/installer/target
+          key: ${{ runner.os }}-rust-${{ hashFiles('rust-toolchain.toml') }}-workspace-rust-${{ hashFiles('packages/workspace/installer/Cargo.lock') }}
           restore-keys: |
             ${{ runner.os }}-rust-${{ hashFiles('rust-toolchain.toml') }}-workspace-rust-
       - run: python scripts/workspace/ci.py --stage Rust
@@ -161,7 +142,6 @@ jobs:
         include:
           - stage: Contracts
           - stage: Support
-          - stage: RuntimePostgres
           - stage: ApiPostgres
             part: regular
           - stage: ApiPostgres
@@ -186,18 +166,8 @@ jobs:
           version: 0.11.6
           enable-cache: true
           cache-dependency-glob: uv.lock
-      - run: rustup show active-toolchain
-      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-rust-${{ hashFiles('rust-toolchain.toml') }}-workspace-python-${{ matrix.stage }}-${{ matrix.part || 'all' }}-${{ hashFiles('Cargo.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-rust-${{ hashFiles('rust-toolchain.toml') }}-workspace-python-
       - name: Start PostgreSQL with the search extension
-        if: ${{ contains(fromJSON('["RuntimePostgres", "ApiPostgres"]'), matrix.stage) }}
+        if: ${{ matrix.stage == 'ApiPostgres' }}
         run: |
           docker build -t centaeris-postgres:ci -f packages/workspace/postgres/Dockerfile .
           docker run --detach --name postgres-test -p 55432:5432 \
@@ -311,7 +281,7 @@ jobs:
     if: >-
       ${{ !cancelled() || contains(needs.*.result, 'failure') ||
           !contains(needs.*.result, 'cancelled') }}
-    needs: [scope, rust-format, core-rust, local-node, workspace-rust, workspace-python, web, docker-fresh-start]
+    needs: [scope, rust-format, agent-worker, local-node, workspace-rust, workspace-python, web, docker-fresh-start]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1

@@ -6,8 +6,8 @@ from pathlib import Path
 import subprocess
 
 ROOT = Path(__file__).resolve().parents[1]
-PRODUCTS = ("coreRust", "localNode", "workspaceRust", "workspacePython", "web", "docker")
-JOBS = {"coreRust": "core-rust", "localNode": "local-node", "workspaceRust": "workspace-rust",
+PRODUCTS = ("worker", "localNode", "workspaceRust", "workspacePython", "web", "docker")
+JOBS = {"worker": "agent-worker", "localNode": "local-node", "workspaceRust": "workspace-rust",
         "workspacePython": "workspace-python", "web": "web", "docker": "docker-fresh-start"}
 
 
@@ -16,32 +16,30 @@ def select_products(paths):
     shared = {"Cargo.toml", "Cargo.lock", "package.json", "pnpm-lock.yaml", "pnpm-workspace.yaml", "pyproject.toml", "uv.lock",
               "rust-toolchain.toml", ".node-version", ".python-version", ".gitignore", ".dockerignore", "biome.json"}
     rules = [
-        (("packages/core/", "packages/model-catalog/", "packages/mcp/", "packages/sqlite/"), PRODUCTS),
-        (("packages/model-http/",), ("coreRust", "workspaceRust", "workspacePython", "docker")),
+        (("packages/model-catalog/", "tests/fixtures/"), PRODUCTS),
+        (("packages/workspace/agent-worker/",), ("worker", "workspaceRust", "workspacePython", "docker")),
         (("scripts/harbor/workspace", "scripts/harbor/test_workspace", "scripts/harbor/benchmark-transport.json",
-          "scripts/harbor/full-tasks.json"), ("coreRust", "localNode", "workspacePython")),
-        (("system-skills/inline-visualizations/",), ("coreRust", "localNode", "docker")),
-        (("packages/agent/", "packages/cli/", "system-skills/", "scripts/harbor/"), ("coreRust", "localNode")),
+          "scripts/harbor/full-tasks.json"), ("worker", "localNode", "workspacePython")),
+        (("system-skills/inline-visualizations/",), ("worker", "localNode", "docker")),
+        (("system-skills/", "scripts/harbor/"), ("worker", "localNode")),
         (("packages/visuals/",), ("localNode", "web", "docker")),
         (("packages/ui/",), ("localNode", "web", "docker")),
         (("packages/electron-shell/",), ()),
-        (("packages/sdk/",), ("localNode",)),
         (("packages/workspace/web/",), ("web", "docker")),
-        (("packages/workspace/api/",), ("workspaceRust", "workspacePython", "docker")),
+        (("packages/workspace/api/",), ("worker", "workspaceRust", "workspacePython", "docker")),
         (("packages/workspace/postgres/",), ("workspacePython", "docker")),
-        (("packages/workspace/runtime/",), ("workspaceRust", "workspacePython", "web", "docker")),
-        (("packages/workspace/executor/",), ("workspaceRust", "workspacePython", "docker")),
-        (("packages/workspace/worker/", "packages/workspace/documents/"), ("workspacePython", "docker")),
+        (("packages/workspace/installer/",), ("workspaceRust", "workspacePython", "web", "docker")),
+        (("packages/workspace/local-compute/",), ("workspaceRust", "workspacePython", "docker")),
+        (("packages/workspace/documents/",), ("workspacePython", "docker")),
         (("packages/code_preview_languages.json",), ("workspacePython", "web", "docker")),
         (("skills/system/",), ("workspaceRust", "workspacePython", "docker")),
-        (("scripts/workspace/", "tests/workspace/", "perf/"), ("workspaceRust", "workspacePython", "web", "docker")),
+        (("scripts/workspace/", "tests/workspace/", "perf/"), ("worker", "workspaceRust", "workspacePython", "web", "docker")),
         (("docker-compose", ".env.example"), ("workspacePython", "docker")),
     ]
     for path in paths:
         path = path.replace("\\", "/")
-        # These documents are inputs to Rust protocol generation/parity checks.
         if path in {"docs/reference/RuntimeProtocol.md", "docs/reference/SessionEvents.md"}:
-            selected.add("coreRust")
+            selected.add("worker")
             continue
         if path in shared or path.startswith(".github/workflows/"):
             selected.update(PRODUCTS)
@@ -74,7 +72,7 @@ def aggregate_result(needs):
         if not plans.get("regular") or plans["regular"] != plans.get("migrations"):
             return False
     checks = [(outputs.get(product), job) for product, job in JOBS.items()]
-    rust_selected = any(outputs.get(product) == "true" for product in ("coreRust", "workspaceRust"))
+    rust_selected = outputs.get("workspaceRust") == "true"
     checks.append(("true" if rust_selected else "false", "rust-format"))
     for selected, job in checks:
         result = needs.get(job, {}).get("result")

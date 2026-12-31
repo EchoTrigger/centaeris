@@ -53,7 +53,7 @@ class EventScopeTests(unittest.TestCase):
 
     def test_updated_parent_expands_checks_after_replaying_child(self):
         self.git("checkout", "-q", "--detach", self.parent)
-        updated = self.commit("packages/sdk/index.ts")
+        updated = self.commit("packages/ui/index.ts")
         self.git("cherry-pick", self.top)
         pr = {"base": {"ref": "feat/api", "sha": updated},
               "stack": {"base": {"ref": "main", "sha": self.trunk}}}
@@ -61,9 +61,9 @@ class EventScopeTests(unittest.TestCase):
                          {"workspacePython", "web", "docker", "localNode"})
 
     def test_stack_routes_both_paths_when_a_file_moves_between_products(self):
-        base = self.commit("packages/sdk/index.ts")
+        base = self.commit("packages/ui/index.ts")
         parent = self.commit("docs/example.md")
-        self.git("mv", "packages/sdk/index.ts", "packages/workspace/web/src/moved.ts")
+        self.git("mv", "packages/ui/index.ts", "packages/workspace/web/src/moved.ts")
         self.git("commit", "-qm", "Move SDK code to the web app")
         pr = {"base": {"ref": "feat/docs", "sha": parent},
               "stack": {"base": {"ref": "main", "sha": base}}}
@@ -104,40 +104,40 @@ class ScopeTests(unittest.TestCase):
             with self.subTest(path=path):
                 selected = select_products([path])
                 self.assertEqual({key for key, value in selected.items() if value},
-                                 {"coreRust", "localNode", "workspacePython"})
+                                 {"worker", "localNode", "workspacePython"})
 
     def test_legacy_harbor_runner_keeps_its_existing_product_selection(self):
         for path in ("scripts/harbor/runner.py", "scripts/harbor/test_runner.py", "scripts/harbor/run.ps1"):
             with self.subTest(path=path):
                 selected = select_products([path])
-                self.assertEqual({key for key, value in selected.items() if value}, {"coreRust", "localNode"})
+                self.assertEqual({key for key, value in selected.items() if value}, {"worker", "localNode"})
 
     def test_shared_core_locks_and_unknown_inputs_expand_to_all_products(self):
-        for path in ("packages/core/src/lib.rs", "Cargo.lock", "pnpm-lock.yaml", "pnpm-workspace.yaml", "uv.lock", "new-build-input"):
+        for path in ("tests/fixtures/example.json", "Cargo.lock", "pnpm-lock.yaml", "pnpm-workspace.yaml", "uv.lock", "new-build-input"):
             self.assertTrue(all(select_products([path]).values()), path)
 
     def test_web_only_changes_keep_local_and_core_gates_out_of_scope(self):
         result = select_products(["packages/workspace/web/src/routes/App.jsx"])
         self.assertTrue(result["web"] and result["docker"])
-        self.assertFalse(result["coreRust"] or result["localNode"] or result["workspaceRust"])
+        self.assertFalse(result["worker"] or result["localNode"] or result["workspaceRust"])
 
-    def test_model_http_checks_both_rust_consumers_and_hosted_integration(self):
-        selected = select_products(["packages/model-http/src/lib.rs"])
+    def test_agent_worker_checks_both_rust_consumers_and_hosted_integration(self):
+        selected = select_products(["packages/workspace/agent-worker/src/runner.ts"])
         self.assertEqual({key for key, value in selected.items() if value},
-                         {"coreRust", "workspaceRust", "workspacePython", "docker"})
+                         {"worker", "workspaceRust", "workspacePython", "docker"})
 
     def test_api_test_only_changes_use_the_python_gate(self):
         for path in ("packages/workspace/api/app_core/test_native_model_grant.py", "packages/workspace/api/app_core/tests.py"):
             selected = select_products([path])
             self.assertEqual({key for key, value in selected.items() if value}, {"workspacePython"})
 
-    def test_api_and_cli_changes_include_their_contract_consumers(self):
+    def test_api_and_skill_changes_include_their_contract_consumers(self):
         api = select_products(["packages/workspace/api/app_core/http/messages.py"])
         self.assertTrue(api["workspacePython"] and api["workspaceRust"] and api["docker"])
         ui = select_products(["packages/electron-shell/windowShell.mjs"])
         self.assertEqual({key for key, value in ui.items() if value}, set())
-        services = select_products(["packages/cli/runtime/src/schedules.rs"])
-        self.assertEqual({key for key, value in services.items() if value}, {"coreRust", "localNode"})
+        services = select_products(["system-skills/example/README.md"])
+        self.assertEqual({key for key, value in services.items() if value}, {"worker", "localNode"})
 
     def test_visualization_changes_check_both_consumers_and_web_image(self):
         selected = select_products(["packages/visuals/src/Renderer.tsx"])
@@ -150,7 +150,7 @@ class ScopeTests(unittest.TestCase):
             with self.subTest(path=path):
                 selected = select_products([path])
                 self.assertEqual({key for key, value in selected.items() if value},
-                                 {"coreRust", "localNode", "docker"})
+                                 {"worker", "localNode", "docker"})
 
     def test_shared_ui_checks_both_consumers_and_web_image(self):
         for path in ("packages/ui/src/theme-store.ts",
@@ -162,18 +162,18 @@ class ScopeTests(unittest.TestCase):
     def test_documentation_can_return_a_result_without_product_builds(self):
         self.assertFalse(any(select_products(["docs/workspace/Product.md"]).values()))
 
-    def test_protocol_documentation_runs_its_rust_contract_checks(self):
+    def test_protocol_documentation_runs_worker_checks(self):
         for path in ("docs/reference/RuntimeProtocol.md", "docs/reference/SessionEvents.md"):
             with self.subTest(path=path):
                 selected = select_products([path])
-                self.assertTrue(selected["coreRust"])
-                self.assertEqual({key for key, value in selected.items() if value}, {"coreRust"})
+                self.assertTrue(selected["worker"])
+                self.assertEqual({key for key, value in selected.items() if value}, {"worker"})
                 needs = {"scope": {"result": "success", "outputs": {
                     key: str(value).lower() for key, value in selected.items()}}}
                 needs.update({job: {"result": "skipped"} for job in JOBS.values()})
                 needs["rust-format"] = {"result": "success"}
                 self.assertFalse(aggregate_result(needs))
-                needs["core-rust"]["result"] = "success"
+                needs["agent-worker"]["result"] = "success"
                 self.assertTrue(aggregate_result(needs))
 
     def test_selected_skipped_failed_cancelled_and_missing_jobs_fail_the_aggregate(self):
@@ -204,8 +204,8 @@ class ScopeTests(unittest.TestCase):
         job["outputs"]["migrations"] = job["outputs"]["regular"]
         self.assertTrue(aggregate_result(needs))
 
-    def test_rust_format_is_required_when_either_rust_product_is_selected(self):
-        for product in ("coreRust", "workspaceRust"):
+    def test_rust_format_is_required_for_installer(self):
+        for product in ("workspaceRust",):
             with self.subTest(product=product):
                 selected = dict.fromkeys(PRODUCTS, "false")
                 selected[product] = "true"
