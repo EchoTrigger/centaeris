@@ -1,5 +1,6 @@
 """Durable exact-key fences shared by snapshot publishers and collectors."""
 import hashlib
+import json
 from pathlib import Path
 import uuid
 
@@ -9,7 +10,70 @@ from django.utils import timezone
 
 from .models import Session, StorageCleanupRetry, WorkspaceSnapshotObject, WorkspaceSnapshotUpload, new_workspace_publication_token
 from .resource_commit import require_durable_commit
+from . import workspace_directory
+from .runtime_contract import require_opaque_ref, require_sha256, session_workspace_for_session, validate_session_workspace
+from .workspace_snapshot import MAX_WORKSPACE_SNAPSHOT_BYTES, SnapshotValidationError, validate_snapshot_stream
 from .storage_gc_retry import rearm_storage_key
+
+
+class SessionWorkspaceError(RuntimeError):
+    """An archived publication cannot safely be changed."""
+
+
+
+def _read_exact(source, size):
+    result = bytearray()
+    while len(result) < size:
+        chunk = source.read(size - len(result))
+        if not chunk:
+            raise SessionWorkspaceError("session_workspace_upload_truncated")
+        result.extend(chunk)
+    return bytes(result)
+
+
+def validate_archived_upload(source, length, run):
+    """Verify a historical upload in isolation. Its lease conveys no write authority."""
+    fields = {"snapshotSha256", "snapshotSizeBytes", "expandedSizeBytes", "fileCount"}
+    expected = fields | {"schema", "snapshotEncoding", "jobId", "agentRunId", "leaseOwner", "authorizationDigest"}
+    try:
+        size = int.from_bytes(_read_exact(source, 4), "big")
+        if not 0 < size <= 64 * 1024 or length < 4 + size:
+            raise ValueError
+        body = json.loads(_read_exact(source, size).decode("utf-8"))
+        if body["schema"] == "runtime.execution_workspace.stage.v2":
+            expected.add("checkpointId")
+            require_opaque_ref("checkpointId", body["checkpointId"])
+        elif body["schema"] != "runtime.session_workspace.commit.v2":
+            raise ValueError
+        require_opaque_ref("agentRunId", body["agentRunId"])
+        require_sha256("authorizationDigest", body["authorizationDigest"])
+        owner = body["leaseOwner"]
+        if (set(body) != expected or body["agentRunId"] != run.pk
+                or body["authorizationDigest"] != run.authorization.digest
+                or body["jobId"] != f"agent_run.lifecycle:{run.pk}"
+                or not isinstance(owner, str) or not 16 <= len(owner.encode()) <= 160
+                or any(ord(c) < 32 or 127 <= ord(c) < 160 for c in owner)):
+            raise ValueError
+        descriptor = {field: body[field] for field in fields}
+        validate_session_workspace({"generation": 1, **descriptor})
+        stored = descriptor["snapshotSizeBytes"]
+        allowed = {"tarZstdV1", workspace_directory.ENCODING} if stored else {"frameV1"}
+        if (body["snapshotEncoding"] not in allowed or stored > MAX_WORKSPACE_SNAPSHOT_BYTES
+                or body["fileCount"] > 2_147_483_647 or length != 4 + size + stored):
+            raise ValueError
+    except (KeyError, TypeError, ValueError):
+        raise SessionWorkspaceError("session_workspace_upload_invalid") from None
+    descriptor["encoding"] = body["snapshotEncoding"]
+    if descriptor["encoding"] == workspace_directory.ENCODING:
+        if stored > workspace_directory.RECEIPT_LIMIT:
+            raise SnapshotValidationError("workspace directory receipt exceeds its budget")
+        data = _read_exact(source, stored)
+        if source.read(1):
+            raise SnapshotValidationError("trailing workspace directory bytes")
+        workspace_directory.verify_receipt(data, descriptor)
+    else:
+        validate_snapshot_stream(source, descriptor)
+    return body
 
 
 def key_digest(key):
@@ -17,7 +81,6 @@ def key_digest(key):
 
 
 def _object(session, run, key, kind):
-    from .http.internal import SessionWorkspaceError
     digest = key_digest(key)
     previous = StorageCleanupRetry.objects.filter(pk=digest, collector="workspaceSnapshot", state="cleaned").first()
     object, _ = WorkspaceSnapshotObject.objects.get_or_create(keyDigest=digest,
@@ -25,8 +88,9 @@ def _object(session, run, key, kind):
     if object.storageKey != key or object.session_id != session.pk or object.kind != kind:
         raise SessionWorkspaceError("session_workspace_publication_identity_invalid")
     if object.state != "live" or previous is not None:
-        from .http.internal import _require_workspace_baseline
-        _require_workspace_baseline(session,run.authorization.payload["sessionWorkspace"])
+        if (not session.workspaceBaselineKnown
+                or session_workspace_for_session(session) != run.authorization.payload["sessionWorkspace"]):
+            raise SessionWorkspaceError("session_workspace_baseline_conflict")
         object.publicationToken = new_workspace_publication_token()
         object.state, object.collectedAt = "live", None
         object.save(update_fields=["publicationToken","state","collectedAt","updatedAt"])
@@ -39,8 +103,12 @@ def _object(session, run, key, kind):
 
 def register_upload(session, run, body, final_key, temporary_path):
     """The caller owns Session ownership locks before either namespace can be used."""
-    from .http.internal import SessionWorkspaceError
     require_durable_commit(connection, SessionWorkspaceError("session_workspace_durability_required"))
+    if (run.session_id != session.pk or run.workspace_id != session.workspace_id
+            or body["jobId"] != f"agent_run.lifecycle:{run.pk}"
+            or body["authorizationDigest"] != run.authorization.digest
+            or session.status == "deleted" or session.purgedAt is not None):
+        raise SessionWorkspaceError("session_workspace_publication_identity_invalid")
     temporary_key = Path(temporary_path).relative_to(Path(default_storage.path(""))).as_posix()
     final = _object(session, run, final_key, "snapshot")
     if (body.get("snapshotEncoding") == "directoryV1" and final.snapshotEncoding != "directoryV1"
@@ -55,7 +123,6 @@ def register_upload(session, run, body, final_key, temporary_path):
 
 
 def require_upload_live(upload_id, final_key):
-    from .http.internal import SessionWorkspaceError
     upload = WorkspaceSnapshotUpload.objects.select_related("finalObject", "temporaryObject").filter(pk=upload_id).first()
     if upload is None:
         raise SessionWorkspaceError("session_workspace_publication_expired")
@@ -89,53 +156,15 @@ def finish_upload(upload_id):
 
 
 def live_upload_keys(session):
-    """A canonical currently leased Job protects all its staged request keys."""
-    with connection.cursor() as cursor:
-        cursor.execute('SELECT u.id,u."finalObject_id",u."temporaryObject_id" '
-            'FROM public.app_core_workspacesnapshotupload u '
-            'JOIN public.app_core_workspacesnapshotobject o ON o."keyDigest"=u."finalObject_id" '
-            'JOIN runtime.runtime_jobs j ON j.job_id=u."jobId" '
-            'WHERE o.session_id=%s AND u.state IN (\'streaming\',\'staged\') AND j.job_kind=\'agent_run.lifecycle\' '
-            "AND j.status IN ('leased','running') AND j.lease_owner IS NOT NULL "
-            "AND j.lease_expires_at_ms>(EXTRACT(EPOCH FROM clock_timestamp())*1000)::bigint "
-            "AND j.session_id=%s AND j.payload_ref='record:agent_run:'||u.agent_run_id "
-            'AND j.idempotency_key=j.job_id||\':\'||u."authorizationDigest"', [session.pk, session.pk])
-        digests = {digest for row in cursor.fetchall() for digest in row[1:]}
-    return set(WorkspaceSnapshotObject.objects.filter(pk__in=digests).values_list("storageKey", flat=True))
-
-
-def pin_job_ownership(session):
-    # Lease renewal/handoff cannot race the final current-ownership observation
-    # and exact unlink. New publishers additionally require the held Session lock.
-    with connection.cursor() as cursor:
-        cursor.execute("SELECT job_id FROM runtime.runtime_jobs WHERE session_id=%s "
-            "AND job_kind='agent_run.lifecycle' FOR SHARE NOWAIT", [session.pk])
-        cursor.fetchall()
-
-
-def unregistered_key_has_live_owner(session, key):
-    digest = key_digest(key)
-    if WorkspaceSnapshotObject.objects.filter(pk=digest,registered=True).exists():
-        return False
-    if WorkspaceSnapshotUpload.objects.filter(finalObject_id=digest).exists() or WorkspaceSnapshotUpload.objects.filter(temporaryObject_id=digest).exists():
-        return False
-    with connection.cursor() as cursor:
-        cursor.execute("SELECT r.id FROM public.app_core_agentrun r "
-            "JOIN public.app_core_agentrunauthorization a ON a.agent_run_id=r.id "
-            "JOIN runtime.runtime_jobs j ON j.job_id='agent_run.lifecycle:'||r.id "
-            "WHERE r.session_id=%s AND j.session_id=r.session_id AND j.job_kind='agent_run.lifecycle' "
-            "AND j.status IN ('leased','running') AND j.lease_owner IS NOT NULL "
-            "AND j.lease_expires_at_ms>(EXTRACT(EPOCH FROM clock_timestamp())*1000)::bigint "
-            "AND j.payload_ref='record:agent_run:'||r.id AND j.idempotency_key=j.job_id||':'||a.digest", [session.pk])
-        runs = [row[0] for row in cursor.fetchall()]
-    prefix = f"workspaces/{session.workspace_id}/sessions/{session.pk}/"
-    return bool(runs) and (key.startswith(prefix + "snapshots/") or any(
-        key.startswith(prefix + f"agent-runs/{run}/execution-checkpoints/") for run in runs))
+    """A missing historical lease never establishes that an upload is safe to drop."""
+    uploads = WorkspaceSnapshotUpload.objects.filter(
+        finalObject__session=session, state__in=("streaming", "staged"),
+    ).values_list("finalObject__storageKey", "temporaryObject__storageKey")
+    return {key for pair in uploads for key in pair}
 
 
 def collect_key(session, key, *, kind):
     """Invalidate the current incarnation under the caller's owner lock."""
-    from .http.internal import SessionWorkspaceError
     require_durable_commit(connection, SessionWorkspaceError("session_workspace_durability_required"))
     object, _ = WorkspaceSnapshotObject.objects.get_or_create(keyDigest=key_digest(key),
         defaults={"storageKey": key, "session": session, "kind": kind})

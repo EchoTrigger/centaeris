@@ -158,13 +158,12 @@ class WorkspaceSnapshotGcTests(TestCase):
         )]
 
 
-    @override_settings(WORKSPACE_EXECUTOR="worker")
     def test_worker_retains_live_roots_without_asking_the_retired_service(self):
         active, active_run = self.create_owner()
         retained = self.snapshot(session=active, run=active_run, current=True)
         deleted, run = self.create_owner(purged=True)
         purged = self.snapshot(session=deleted, run=run, current=True)
-        with patch("app_core.workspace_snapshot_roots.request_json") as request:
+        with patch("urllib.request.urlopen") as request:
             self.collect()
             request.assert_not_called()
         self.assertTrue(default_storage.exists(retained))

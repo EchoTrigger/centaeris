@@ -1,12 +1,8 @@
-"""Reclaim unreachable Session bytes and permanently purged-owner payloads.
+"""Reclaim only expired objects of permanently purged Session owners.
 
-The upload and download paths take the same Session owner locks while creating a local
-temporary file, publishing its immutable name, or opening an authorized reader.
-Snapshot payload copying stays outside those transactions. Permanent deletion
-therefore prevents new names from appearing after a GC pass has enumerated them;
-an interrupted upload can leave only a temporary file for a later pass to reclaim.
-Retained owners use Runtime-selected recovery roots and a shared relational witness;
-purged owners retain their existing cutoff and exact-prefix cleanup policy.
+Retain every generation for surviving owners. Historical root manifests cannot
+prove that a version is safe to delete. Recheck the local owner and publication
+identity before unlinking, including when retrying an interrupted collection.
 """
 
 from dataclasses import dataclass
@@ -16,7 +12,6 @@ import os
 import re
 import stat
 
-from django.conf import settings
 from django.core.files.storage import default_storage
 from django.db import transaction
 from django.db.models import Q
@@ -52,19 +47,9 @@ class WorkspaceSnapshotGcReport:
 
 def collect_workspace_snapshot_gc(cutoff, dry_run: bool, *, legacy_files_only=False) -> WorkspaceSnapshotGcReport:
     report = _collect_purged_workspace_snapshot_gc(cutoff, dry_run, legacy_files_only=legacy_files_only)
-    # The retired executor cannot attest to live roots. Retain every version
-    # for surviving owners. Only a committed purge authorizes reclamation.
-    worker = settings.WORKSPACE_EXECUTOR == "worker"
     root = _local_storage_root()
-    if root is not None:
-        if not worker:
-            from .workspace_snapshot_reachability_gc import collect_reachable_workspace_gc
-            collect_reachable_workspace_gc(root, cutoff, dry_run, report, legacy_files_only=legacy_files_only)
-        if not dry_run and not legacy_files_only:
-            _settle_unlinked_claims(root, report)
-    if not legacy_files_only and not worker:
-        from .workspace_directory import collect_unregistered_directories
-        collect_unregistered_directories(cutoff, dry_run, report)
+    if root is not None and not dry_run and not legacy_files_only:
+        _settle_unlinked_claims(root, report)
     return report
 
 
@@ -134,11 +119,10 @@ def _collect_purged_workspace_snapshot_gc(cutoff, dry_run: bool, *, legacy_files
             if not dry_run and not legacy_files_only and WorkspaceSnapshotUpload.objects.filter(
                 finalObject__session=session, updatedAt__lte=cutoff,
             ).exists():
-                from .workspace_snapshot_publication import pin_job_ownership, retire_upload_metadata
+                from .workspace_snapshot_publication import retire_upload_metadata
                 with transaction.atomic():
                     owner = Session.objects.select_for_update().get(pk=session.pk)
                     if _owner_reclaimable(owner, session, cutoff):
-                        pin_job_ownership(owner)
                         retire_upload_metadata(owner, cutoff)
         except Exception as error:
             report.failures.append(f"session:{session.id}: {error}")
@@ -259,6 +243,10 @@ def _owner_reclaimable(owner, session, cutoff):
     return (
         owner.workspace_id == session.workspace_id
         and session_purged
+        and not WorkspaceSnapshotUpload.objects.filter(
+            Q(finalObject__session=owner) | Q(temporaryObject__session=owner),
+            state__in=("streaming", "staged"),
+        ).exists()
     )
 
 

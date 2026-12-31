@@ -1,14 +1,12 @@
 """An absent legacy workspace descriptor does not prove an empty workspace."""
-import json
 from types import SimpleNamespace
 
-from django.conf import settings
 from django.test import SimpleTestCase, TestCase
 
 from .agent_run_authorization_factory import create_agent_run_authorization
 from .models import AgentRun, Session
 from .test_hosted_operations import OperationFixture
-from .testing import leased_lifecycle_job_fixture
+from .runtime_contract import session_workspace_for_session
 
 
 class SessionWorkspaceAuthorityContractTests(SimpleTestCase):
@@ -47,37 +45,17 @@ class SessionWorkspaceAuthorityTests(OperationFixture, TestCase):
         self.assertFalse(hasattr(run, "authorization"))
         self.assertEqual(session.workspaceGeneration, 0)
 
-    def test_resolve_rejects_unknown_baseline_even_for_preexisting_signed_authorization(self):
-        response = self.post()
-        self.assertEqual(response.status_code, 202, response.content)
-        run = AgentRun.objects.get(pk=response.json()["agentRunId"])
-        owner = leased_lifecycle_job_fixture(self, run)
-        Session.objects.filter(pk=run.session_id).update(workspaceBaselineKnown=False)
-        resolved = self.client.post("/internal/agent-runs/session-workspace/resolve",
-            data=json.dumps({"schema": "runtime.session_workspace.resolve.v1",
-                "jobId": f"agent_run.lifecycle:{run.pk}", "leaseOwner": owner,
-                "agentRunId": run.pk, "authorizationDigest": run.authorization.digest}),
-            content_type="application/json", HTTP_X_INTERNAL_TOKEN=settings.INTERNAL_API_TOKEN)
-        self.assertEqual(resolved.status_code, 409, resolved.content)
-        self.assertEqual(resolved.json(), {"error": "session_workspace_baseline_unavailable"})
-
-    def test_explicit_empty_commit_records_authority_and_is_idempotent(self):
-        response = self.post()
-        run = AgentRun.objects.get(pk=response.json()["agentRunId"])
-        owner = leased_lifecycle_job_fixture(self, run)
-        Session.objects.filter(pk=run.session_id).update(workspaceBaselineKnown=False)
-        metadata = json.dumps({"schema": "runtime.session_workspace.commit.v2",
-            "jobId": f"agent_run.lifecycle:{run.pk}", "leaseOwner": owner,
-            "agentRunId": run.pk, "authorizationDigest": run.authorization.digest,
-            "snapshotEncoding": "frameV1", "snapshotSha256": "", "snapshotSizeBytes": 0, "expandedSizeBytes": 0, "fileCount": 0},
-            separators=(",", ":")).encode()
-        body = len(metadata).to_bytes(4, "big") + metadata
-        for disposition in ("committed", "idempotent"):
-            committed = self.client.post("/internal/agent-runs/session-workspace/commit", data=body,
-                content_type="application/octet-stream", HTTP_X_INTERNAL_TOKEN=settings.INTERNAL_API_TOKEN)
-            self.assertEqual(committed.status_code, 201 if disposition == "committed" else 200, committed.content)
-            self.assertEqual(committed.json()["disposition"], disposition)
-        run.session.refresh_from_db()
-        self.assertTrue(run.session.workspaceBaselineKnown)
-        self.assertEqual(run.session.workspaceGeneration, 1)
-        self.assertEqual(run.session.workspaceLastAdvancedAgentRun_id, run.pk)
+    def test_explicit_empty_generation_remains_distinct_from_a_new_session(self):
+        session = Session.objects.get(pk=self.create().json()["sessionId"])
+        run = AgentRun.objects.create(session=session, workspace=self.workspace, user=self.user,
+                                     modelConfig=self.model, prompt="prior commit")
+        Session.objects.filter(pk=session.pk).update(
+            workspaceBaselineKnown=True, workspaceGeneration=1, workspaceLastAdvancedAgentRun=run,
+        )
+        session.refresh_from_db()
+        expected = {"generation": 1, "snapshotSha256": "", "snapshotSizeBytes": 0,
+                    "expandedSizeBytes": 0, "fileCount": 0}
+        self.assertEqual(session_workspace_for_session(session), expected)
+        session.refresh_from_db()
+        self.assertEqual(session_workspace_for_session(session), expected)
+        self.assertEqual(session.workspaceLastAdvancedAgentRun_id, run.pk)
