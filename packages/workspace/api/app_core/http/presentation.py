@@ -132,7 +132,8 @@ class PresentationLoader:
             "projectionGeneration": generation, "afterSourceHighWater": after, "throughSourceHighWater": through})
 
     def content_stream(self, generation, references, max_display_bytes):
-        return stream_transcript_content(
+        reader = getattr(self.request, "scope", {}).get("centaeris.transcriptContentReader", stream_transcript_content)
+        return reader(
             self.scope.session_id, PROJECTION_VERSION, generation, references, max_display_bytes,
         )
 

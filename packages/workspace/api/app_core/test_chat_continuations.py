@@ -175,13 +175,13 @@ class ChatContinuationTests(WebRunFixture, TransactionTestCase):
         events = self.run_row.events
         request = {"sessionId": session, "projectionVersion": 1, "projectionGeneration": worker_generation(session),
                    "afterSourceHighWater": "0", "throughSourceHighWater": str(events.latest("sequence").sequence)}
-        page = read_transcript_patches(request, self.fail)
+        page = read_transcript_patches(request)
         patch_row, = page["patches"]
         removed = [row["blockId"] for row in patch_row["removals"]]
         self.assertEqual(len(set(removed)), 2)
         last_delta = events.filter(payload__type="assistant_text_delta").latest("sequence")
         request["throughSourceHighWater"] = str(last_delta.sequence)
-        draft_page = read_transcript_patches(request, self.fail)["patches"][0]
+        draft_page = read_transcript_patches(request)["patches"][0]
         self.assertEqual(draft_page["upserts"][-1]["orderKey"]["sourceSequence"], str(last_delta.sequence))
         self.assertNotEqual(draft_page["upserts"][-1]["blockId"], draft_page["removals"][0]["blockId"])
 
@@ -222,7 +222,7 @@ class ChatContinuationTests(WebRunFixture, TransactionTestCase):
         page = read_transcript_patches({
             "sessionId": session, "projectionVersion": 1, "projectionGeneration": worker_generation(session),
             "afterSourceHighWater": "0", "throughSourceHighWater": str(self.run_row.events.latest("sequence").sequence),
-        }, self.fail)
+        })
         tools = [row["body"] for patch_row in page["patches"] for row in patch_row["upserts"]
                  if row["body"]["kind"] == "tool"]
         self.assertEqual([(t["status"], t["summary"], t["outputRef"]) for t in tools], [("failed", "notes_write", None)])

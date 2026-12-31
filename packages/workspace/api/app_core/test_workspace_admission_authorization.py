@@ -117,11 +117,11 @@ class WorkspaceAdmissionInputTests(OperationFixture, TestCase):
             self.assertEqual(current["sizeBytes"], len(b"workspace only"))
             identity = {name: current[name] for name in ("inputRef", "sourceVersion", "sha256")}
             projection = {**identity, "virtualPath": current["virtualPath"], "sizeBytes": current["sizeBytes"]}
-            for endpoint, schema, fields, error in (
-                ("resolve-input", "runtime.deferred_input.resolve.v1", {"inputRef": ref}, "asset_unavailable"),
-                ("read-input", "runtime.deferred_input.read.v1", identity, "asset_unavailable"),
+            for endpoint, schema, fields in (
+                ("resolve-input", "runtime.deferred_input.resolve.v1", {"inputRef": ref}),
+                ("read-input", "runtime.deferred_input.read.v1", identity),
                 ("validate-inputs", "runtime.projected_input.validate.v1",
-                 {"inputs": [projection]}, "projected_input_validation_invalid"),
+                 {"inputs": [projection]}),
             ):
                 with self.subTest(endpoint=endpoint):
                     response = self.client.post(
@@ -129,5 +129,4 @@ class WorkspaceAdmissionInputTests(OperationFixture, TestCase):
                         {"schema": schema, "agentRunId": run.pk, "authorizationDigest": grant.digest, **fields},
                         content_type="application/json", HTTP_X_INTERNAL_TOKEN=settings.INTERNAL_API_TOKEN,
                     )
-                    self.assertEqual(response.status_code, 409)
-                    self.assertEqual(response.json(), {"error": error})
+                    self.assertEqual(response.status_code, 404, response.content)

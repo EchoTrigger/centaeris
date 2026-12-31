@@ -218,7 +218,7 @@ async def _produce(scope, loader, cursor, read_timeout):
                     except StopAsyncIteration:
                         break
                     yield _encode(scope, "content", range=item)
-            # A batch can only end cleanly after its completion marker and EOF.
+            # Remember a batch only after every local range has been delivered.
             for identity, _ in batch:
                 if len(sent_references) >= 2048:
                     sent_references.clear()
