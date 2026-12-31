@@ -6,6 +6,7 @@ from threading import Event
 from unittest.mock import patch
 
 from django.conf import settings
+from django.contrib.auth import get_user_model
 from django.db import connection, transaction
 from django.test import TransactionTestCase, override_settings
 from django.utils import timezone
@@ -14,13 +15,16 @@ from .chat_children import _claim, child_tool
 from .chat_dispatch import ChatDispatch
 from .identity import register_provider
 from .identity_contract import VerifiedIdentity
+from .identity_group_fixtures import published_rule
+from .identity_group_lifecycle import activate_rule, deactivate_rule, revoke_assignments
+from .identity_group_plan import prepare_plan
 from .identity_groups import reconcile_identity_groups, refresh_directory_groups
 from .identity_provisioning import subject_digest
 from .identity_sync import _disable
 from .model_access import run_model_allowed
 from .models import (
     DirectoryConnection, DirectoryGroup, DirectoryUser, ExternalIdentity, IdentityGroup,
-    IdentityGroupPause, IdentityGroupRule, Installation, IdentityGroupVerification,
+    IdentityGroupPause, Installation, IdentityGroupVerification,
     IdentityProviderRegistration, IdentitySubjectState, SsoAuthorizationAttempt,
     WorkspaceGroup, WorkspaceMembership, WorkspaceModelAccess,
 )
@@ -61,7 +65,7 @@ class GroupDispatchTests(WebRunFixture, TransactionTestCase):
 
     def managed_group(self, role):
         group = WorkspaceGroup.objects.create(workspace=self.workspace, createdBy=self.user, name=role)
-        IdentityGroupRule.objects.create(
+        published_rule(
             target=IdentityGroup.objects.create(group=group, exclusive_set="role"), provider=self.registration,
             conditions={"match": "all", "conditions": [
                 {"attribute": "role", "operator": "contains", "values": [role]},
@@ -75,7 +79,10 @@ class GroupDispatchTests(WebRunFixture, TransactionTestCase):
             "campus", self.identity.subject, "Teacher", frozenset({"login"}),
             attributes=(("role", roles),) if roles else (),
         )
-        reconcile_identity_groups(self.identity, self.source, self.registration, principal, SsoAuthorizationAttempt())
+        reconcile_identity_groups(
+            self.identity, self.source, self.registration, principal, SsoAuthorizationAttempt(),
+            plan=prepare_plan(principal, self.source, self.identity.user_id),
+        )
 
     def assert_dispatch(self, allowed):
         self.assertEqual(run_model_allowed(self.run), allowed)
@@ -89,6 +96,21 @@ class GroupDispatchTests(WebRunFixture, TransactionTestCase):
             with self.assertRaises(WorkspaceLeaseLost):
                 self.admitted.reserve("a" * 64)
             decrypt.assert_not_called()
+
+    def test_deactivation_retains_dispatch_until_revoke_and_regrant_cannot_revive_the_job(self):
+        admin = get_user_model().objects.create_user(username="policy-admin")
+        WorkspaceMembership.objects.create(workspace=self.workspace, user=admin, role="admin")
+        rule = self.staff.identity_group.rules.get().definition
+        self.verify("staff")
+        self.assert_dispatch(True)
+        deactivate_rule(admin, self.workspace.pk, rule.pk)
+        self.assert_dispatch(True)
+        revoke_assignments(admin, self.workspace.pk, rule.pk)
+        self.assert_dispatch(False)
+        activate_rule(admin, self.workspace.pk, rule.pk)
+        self.verify("staff")
+        self.assertTrue(rule.rules.get().matches.exists())
+        self.assert_dispatch(False)
 
     def test_permitted_group_can_obtain_the_credential_only_at_send(self):
         self.verify("staff")
@@ -164,7 +186,7 @@ class GroupDispatchTests(WebRunFixture, TransactionTestCase):
         register_provider(provider)
         directory = DirectoryConnection.objects.create(provider_id=provider.provider_id, managed=True)
         team = DirectoryGroup.objects.create(connection=directory, display_name="Faculty")
-        IdentityGroupRule.objects.create(
+        published_rule(
             target=self.staff.identity_group, provider=directory.provider, directory_group=team, conditions={},
         )
         WorkspaceMembership.objects.filter(pk=self.run.membership_ref).update(role="admin")
@@ -186,8 +208,10 @@ class GroupDispatchTests(WebRunFixture, TransactionTestCase):
         team.members.add(person)
         principal = VerifiedIdentity(provider.provider_id, identity.subject, "", frozenset({"login"}),
                                      directory_id=person.external_id)
-        reconcile_identity_groups(identity, provider, registration, principal, SsoAuthorizationAttempt(),
-                                  directory_user=person)
+        reconcile_identity_groups(
+            identity, provider, registration, principal, SsoAuthorizationAttempt(),
+            plan=prepare_plan(principal, provider, identity.user_id), directory_user=person,
+        )
         return person
 
     def test_switching_directory_subjects_does_not_reauthorize_an_earlier_job(self):

@@ -5,6 +5,7 @@ from ninja import Router, Status
 from pydantic import Field, field_validator
 
 from app_core.feature_access import initial_items
+from app_core.identity_groups import retained_only_groups
 from app_core.models import WorkspaceFeaturePolicy, WorkspaceGroup
 from app_core.workspace_access import (
     WORKSPACE_ADMIN_ROLES, locked_workspace_membership_for, workspace_membership_for,
@@ -49,6 +50,9 @@ def _policy(request, workspace_id, group_id, payload=None):
             items = initial_items(actor.workspace)
         return {"items": items, "revision": revision}
 
+    if (payload.items is not None and (policy is None or policy.items is None)
+            and retained_only_groups(workspace_id).filter(pk=group_id).exists()):
+        return Status(400, {"error": "feature_policy_invalid"})
     if payload.items is None and group.kind == "all_members":
         return Status(400, {"error": "feature_policy_invalid"})
     if payload.revision != revision:

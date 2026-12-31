@@ -5,9 +5,10 @@ from django.test import TestCase, override_settings
 from django.utils import timezone
 
 from .identity import register_provider
+from .identity_group_fixtures import published_rule
 from .model_access import run_model_allowed, title_model_allowed
 from .models import (
-    AgentRun, ExternalIdentity, IdentityGroup, IdentityGroupMatch, IdentityGroupPause, IdentityGroupRule,
+    AgentRun, ExternalIdentity, IdentityGroup, IdentityGroupMatch, IdentityGroupPause,
     IdentityGroupVerification, SourceAudience, WorkspaceMembership, WorkspaceModelAccess,
 )
 from .shared_source_scope import authorized_shared_sources, shared_source_ids_for_run
@@ -42,12 +43,16 @@ class EffectiveGroupModelTests(PolicyFixture, TestCase):
 
     def match(self, group):
         target = IdentityGroup.objects.create(group=group, exclusive_set="category")
-        rule = IdentityGroupRule.objects.create(
+        rule = published_rule(
             target=target, provider_id="campus", conditions={"match": "all", "conditions": [
                 {"attribute": "role", "operator": "equals", "values": [group.name]},
             ]},
         )
-        IdentityGroupMatch.objects.create(verification=self.verification, rule=rule)
+        IdentityGroupMatch.objects.create(
+            verification=self.verification, rule=rule, evidence_started_at=self.verification.started_at,
+            source_revision=self.verification.revision_id, access_revision=self.verification.access_revision,
+            valid_until=self.verification.expires_at,
+        )
         return target
 
     def listed(self):

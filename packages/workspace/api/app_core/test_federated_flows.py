@@ -13,9 +13,10 @@ from onelogin.saml2.xml_utils import OneLogin_Saml2_XML as XML
 
 from .identity_contract import SsoRejected
 from .identity import register_provider
+from .identity_group_fixtures import published_rule
 from .login_sessions import revoke_provider_sessions
 from .models import (
-    ExternalIdentity, IdentityApplication, IdentityGroup, IdentityGroupRule, IdentityGroupVerification,
+    ExternalIdentity, IdentityApplication, IdentityGroup, IdentityGroupVerification,
     SamlExchange, Source, SourceAudience, SourceGrant, SsoAuthorizationAttempt, WorkspaceGroup, WorkspaceMembership,
 )
 from .oauth_adapter import probe_provider
@@ -100,7 +101,7 @@ class FederatedFlows(BrowserFlow, TestCase):
         common = {"workspace": self.workspace, "createdBy": self.user, "name": name}
         group = WorkspaceGroup.objects.create(**common, kind="custom")
         target = IdentityGroup.objects.create(group=group, exclusive_set="category")
-        IdentityGroupRule.objects.create(
+        published_rule(
             target=target, provider_id="campus", conditions={"match": "all", "conditions": [
                 {"attribute": attribute, "operator": "contains", "values": [value]},
             ]},

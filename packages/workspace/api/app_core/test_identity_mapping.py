@@ -2,6 +2,7 @@ from unittest import TestCase
 
 from pydantic import ValidationError
 
+from .identity_cel_basic import BasicRule, evaluate_basic
 from .identity_contract import VerifiedIdentity
 from .identity_mapping import GroupConditions
 
@@ -18,6 +19,10 @@ class GroupConditionTests(TestCase):
             attributes=(("person.category", "student"), ("level", 7), ("units", ("sales", "arts"))),
         )
 
+    def matches(self, rule, allowed, principal=None):
+        principal = principal or self.principal
+        return evaluate_basic(rule, dict(principal.attributes), allowed, principal.invalid_attributes)
+
     def test_only_distinctly_typed_values_can_match(self):
         for item, expected in [
             (condition("person.category", "equals", "student"), True),
@@ -33,20 +38,20 @@ class GroupConditionTests(TestCase):
             (condition("missing", "in", "anyone"), False),
         ]:
             with self.subTest(item=item):
-                rule = GroupConditions(match="all", conditions=[item])
-                self.assertEqual(rule.matches(self.principal, self.allowed), expected)
+                rule = BasicRule(match="all", conditions=[item])
+                self.assertEqual(self.matches(rule, self.allowed), expected)
 
     def test_allowed_missing_and_malformed_are_different(self):
         items = [condition("level", "equals", 7), condition("missing", "exists")]
-        rule = GroupConditions(match="any", conditions=items)
-        self.assertTrue(rule.matches(self.principal, self.allowed))
-        self.assertFalse(GroupConditions(match="all", conditions=items).matches(self.principal, self.allowed))
-        self.assertFalse(rule.matches(self.principal, self.allowed - {"missing"}))
+        rule = BasicRule(match="any", conditions=items)
+        self.assertTrue(self.matches(rule, self.allowed))
+        self.assertFalse(self.matches(BasicRule(match="all", conditions=items), self.allowed))
+        self.assertFalse(self.matches(rule, self.allowed - {"missing"}))
         invalid = VerifiedIdentity(
             "campus", "opaque", "", frozenset({"login"}),
             attributes=(("level", 7),), invalid_attributes=frozenset({"missing"}),
         )
-        self.assertFalse(rule.matches(invalid, self.allowed))
+        self.assertFalse(self.matches(rule, self.allowed, invalid))
 
     def test_invalid_rules_cannot_become_fallback_grants(self):
         for item in [

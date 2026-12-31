@@ -9,6 +9,7 @@ from pydantic import Field, field_validator
 from app_core.chat_policy import ChatSelection, member_policy, policy_rows
 from app_core.chat_policy_admin import clears_stale_target, inspect_policy, save_policy, serialize_policy
 from app_core.effective_groups import active_members, group_assignments
+from app_core.identity_groups import retained_only_groups
 from app_core.models import WorkspaceChatPolicy, WorkspaceGroup, validate_thinking_mode
 from app_core.workspace_access import (
     WORKSPACE_ADMIN_ROLES, locked_workspace_membership_for, shared_submission_membership_for,
@@ -135,6 +136,10 @@ def _admin_policy(request, workspace_id, group_id, payload=None, *, preview=Fals
     if payload is not None:
         if payload.revision != row.revision:
             return Status(409, {"error": "chat_policy_changed", "issues": []})
+        if (retained_only_groups(workspace_id).filter(pk=group_id).exists()
+                and (not previous or (payload.model_config_ref and payload.model_config_ref != previous.model_config_id)
+                     or set(payload.source_ids or ()) - set(previous.source_ids or ()))):
+            return Status(409, {"error": "chat_policy_invalid", "issues": []})
         row = WorkspaceChatPolicy(
             group=group, revision=payload.revision, priority=payload.priority, model_config_id=payload.model_config_ref,
             allow_model_switch=payload.allow_model_switch, allow_source_switch=payload.allow_source_switch,

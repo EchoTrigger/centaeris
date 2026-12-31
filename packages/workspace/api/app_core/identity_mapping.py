@@ -1,10 +1,9 @@
-"""Evaluate administrator-selected conditions against verified, allowlisted values."""
+"""Validate the existing group editor's structured condition contract."""
 from typing import Annotated, Literal
 
-from jsonschema import Draft202012Validator
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from .identity_contract import AttributePath, VerifiedIdentity
+from .identity_contract import AttributePath
 
 
 Text = Annotated[str, Field(min_length=1, max_length=256)]
@@ -32,17 +31,6 @@ class AttributeCondition(BaseModel):
             raise ValueError("Invalid comparison text")
         return self
 
-    def schema_fragment(self):
-        if self.operator == "equals":
-            constraint = {"const": self.values[0]}
-        elif self.operator == "in":
-            constraint = {"enum": self.values}
-        elif self.operator == "contains":
-            constraint = {"type": "array", "contains": {"const": self.values[0]}}
-        else:
-            return {"required": [self.attribute]}
-        return {"required": [self.attribute], "properties": {self.attribute: constraint}}
-
 
 class GroupConditions(BaseModel):
     model_config = ConfigDict(strict=True, extra="forbid", hide_input_in_errors=True)
@@ -59,15 +47,3 @@ class GroupConditions(BaseModel):
             (item.attribute, item.operator, frozenset(item.values)) for item in self.conditions
         )
         return (self.match if len(tests) > 1 else None, tests)
-
-    def matches(self, principal: VerifiedIdentity, allowed: frozenset[str]) -> bool:
-        fields = self.attributes
-        if not fields <= allowed or fields & principal.invalid_attributes:
-            return False
-        # Only generate a closed set of JSON Schema keywords. Never accept a schema from a request.
-        keyword = "allOf" if self.match == "all" else "anyOf"
-        validator = Draft202012Validator({keyword: [item.schema_fragment() for item in self.conditions]})
-        return validator.is_valid({
-            name: list(value) if isinstance(value, tuple) else value
-            for name, value in principal.attributes if name in fields
-        })

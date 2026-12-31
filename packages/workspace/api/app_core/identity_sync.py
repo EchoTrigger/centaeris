@@ -11,8 +11,9 @@ from django.utils.crypto import constant_time_compare
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
 from pydantic.alias_generators import to_camel
 
-from .identity_contract import SsoRejected, VerifiedIdentity, attribute_value, check_registration
-from .identity_groups import reconcile_identity_groups
+from .identity_contract import IdentitySource, SsoRejected, VerifiedIdentity, attribute_value, check_registration
+from .identity_group_plan import PlanChanged, prepare_plan
+from .identity_groups import reconcile_identity_groups, revoke_identity_matches
 from .identity_provisioning import subject_digest
 from .login_sessions import absolute_deadline, digest
 from .models import (
@@ -87,6 +88,7 @@ def _disable(identity, now):
     WorkspaceMembership.all_objects.filter(
         user_id=identity.user_id, provisioned_by=identity.pk, suspended_at__isnull=True,
     ).update(suspended_at=now, revoked_at=now)
+    revoke_identity_matches(identity, None)
     IdentityGroupVerification.objects.filter(identity=identity).update(expires_at=now, revoked_at=now)
 
 
@@ -111,13 +113,13 @@ def apply_subject_status(registration, key, identity, state, *, enabled, observe
     return changed
 
 
-def _apply(source, registration, item, observation, now):
+def _apply(source, registration, item, observation, now, plan):
     key, person, identity, state = item
     changed = apply_subject_status(registration, key, identity, state, enabled=person.enabled,
                                    observed_at=observation.started_at, now=now)
     if identity and person.attributes is not None:
         principal = _profile(source, person, observation.started_at)
-        reconcile_identity_groups(identity, source, registration, principal, observation)
+        reconcile_identity_groups(identity, source, registration, principal, observation, plan=plan)
     if changed:
         IdentityAuditEvent.objects.create(
             action="identity_enabled" if person.enabled else "identity_disabled",
@@ -127,11 +129,13 @@ def _apply(source, registration, item, observation, now):
         )
 
 
-def _plan(batch, source, registration):
+def _plan(batch, source, registration, *, lock):
     people = {p.subject: p for p in batch.people}
-    linked = ExternalIdentity.objects.select_for_update().filter(
+    linked = ExternalIdentity.objects.filter(
         provider_id=source.provider_id, provider_fingerprint=source.fingerprint,
     )
+    if lock:
+        linked = linked.select_for_update()
     if batch.kind != "snapshot":
         linked = linked.filter(subject__in=people)
     identities = {item.subject: item for item in linked.order_by("pk")}
@@ -172,7 +176,13 @@ def _plan(batch, source, registration):
         else:
             counts["refresh"] += 1
         pending.append((key, person, identity, state))
-    return counts, pending
+    # Keep ignored subjects in the binding snapshot. A newer status may make a
+    # pending item disappear without authorizing a change to the identity it targets.
+    bindings = {
+        key: (identity.pk, identity.user_id)
+        for key, person in subjects.items() if (identity := identities.get(person.subject))
+    }
+    return counts, pending, bindings
 
 
 def _preview_id(source, registration, fingerprint, pending):
@@ -180,7 +190,7 @@ def _preview_id(source, registration, fingerprint, pending):
     # different set of users with the same count must not inherit approval.
     # A same-time suspension can change the plan without advancing observed_at.
     rows = [
-        (key, identity.pk if identity else "", str(state.observed_at) if state else "",
+        (key, identity.pk if identity else "", identity.user_id if identity else None, str(state.observed_at) if state else "",
          state.enabled if state else None)
         for key, _, identity, state in pending
     ]
@@ -205,12 +215,29 @@ def reconcile_people(batch: PersonnelBatch, *, apply=False, confirmation=None):
         raise
 
 
-@transaction.atomic
-def _reconcile(batch, apply, confirmation):
+@dataclass(frozen=True, slots=True, repr=False)
+class _BatchPlan:
+    source: IdentitySource
+    registration: IdentityProviderRegistration
+    fingerprint: str
+    pending: list
+    preview: str
+    counts: dict[str, int]
+    now: datetime
+    bindings: dict[str, tuple[str, int]]
+
+    def check_scope(self, original):
+        if (self.source != original.source or self.registration.access_revision != original.registration.access_revision
+                or self.bindings != original.bindings):
+            raise SsoRejected("identity_sync_preview_changed", 409)
+
+
+def _read_batch(batch, apply, confirmation, *, lock):
     from .identity import require_installation
 
     require_installation()
-    registration = IdentityProviderRegistration.objects.select_for_update().filter(pk=batch.provider_id).first()
+    registrations = IdentityProviderRegistration.objects.filter(pk=batch.provider_id)
+    registration = (registrations.select_for_update() if lock else registrations).first()
     source = provider_for(batch.provider_id).source
     check_registration(registration, source)
     if registration.active_revision != source.revision:
@@ -234,21 +261,62 @@ def _reconcile(batch, apply, confirmation):
     if ((batch.kind == "snapshot" or (batch.kind == "delta" and any(item.enabled for item in batch.people)))
             and absolute_deadline(source, batch.observed_at) <= now):
         raise SsoRejected("identity_sync_expired")
-    counts, pending = _plan(batch, source, registration)
+    counts, pending, bindings = _plan(batch, source, registration, lock=lock)
     preview = _preview_id(source, registration, fingerprint, pending)
     result = {"requestId": str(batch.request_id), "counts": counts}
     if not apply:
         return {**result, "status": "preview", "confirmation": preview}
     if (batch.kind == "snapshot" or confirmation is not None) and not constant_time_compare(confirmation or "", preview):
         raise SsoRejected("identity_sync_preview_changed", 409)
+    return _BatchPlan(source, registration, fingerprint, pending, preview, counts, now, bindings)
+
+
+def _reconcile(batch, apply, confirmation):
+    # Status-only and partial updates never require a working CEL runtime.
+    if not apply or batch.kind == "partial" or not any(p.attributes is not None for p in batch.people):
+        return _commit(batch, apply, confirmation, None, {})
+    original = None
+    for _ in range(2):
+        candidate = _read_batch(batch, apply, confirmation, lock=False)
+        if not isinstance(candidate, _BatchPlan):
+            return candidate
+        if original is None:
+            original = candidate
+        else:
+            candidate.check_scope(original)
+        plans = {}
+        for key, person, identity, state in candidate.pending:
+            if identity and person.attributes is not None:
+                principal = _profile(candidate.source, person, batch.observed_at)
+                plans[key] = prepare_plan(
+                    principal, candidate.source, identity.user_id,
+                    restore_identity=identity.pk if state and not state.enabled else None,
+                )
+        try:
+            return _commit(batch, apply, confirmation, candidate, plans)
+        except PlanChanged:
+            continue
+    raise SsoRejected("identity_sync_preview_changed", 409)
+
+
+@transaction.atomic
+def _commit(batch, apply, confirmation, candidate, plans):
+    current = _read_batch(batch, apply, confirmation, lock=True)
+    if not isinstance(current, _BatchPlan):
+        return current
+    if candidate is not None:
+        current.check_scope(candidate)
+        if candidate.preview != current.preview:
+            raise PlanChanged()
+    source, registration = current.source, current.registration
     observation = _Observation(batch.request_id, batch.observed_at)
-    for item in pending:
-        _apply(source, registration, item, observation, now)
+    for item in current.pending:
+        _apply(source, registration, item, observation, current.now, plans.get(item[0]))
     _, created = IdentitySyncReceipt.objects.get_or_create(
         request_id=batch.request_id,
         defaults={
             "provider": registration, "revision": source.revision, "observed_at": batch.observed_at,
-            "kind": batch.kind, "payload_digest": fingerprint, "counts": counts,
+            "kind": batch.kind, "payload_digest": current.fingerprint, "counts": current.counts,
         },
     )
     if not created:
@@ -259,4 +327,4 @@ def _reconcile(batch, apply, confirmation):
         provider_id=source.provider_id, revision=source.revision, resource_type="identity_sync",
         resource_id=str(batch.request_id),
     )
-    return {**result, "status": "completed"}
+    return {"requestId": str(batch.request_id), "counts": current.counts, "status": "completed"}

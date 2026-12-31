@@ -10,6 +10,7 @@ os.environ.setdefault("DJANGO_SETTINGS_MODULE", "api.settings")
 django.setup(set_prefix=False)
 
 from app_core.api_memory import ApiMemoryObservations, mark_response_stream
+from app_core.identity_group_plan import close_evaluator, warm_evaluator
 from app_core.presentation_service import create_presentation_hub
 from app_core.workspace_transcript import stream_transcript_content
 from app_core.upload_ingress import ManagedUploadASGIHandler, StorageIngressApplication
@@ -43,10 +44,12 @@ class WorkspaceApplication:
     async def __call__(self, scope, receive, send):
         if scope["type"] == "lifespan":
             async with AsyncExitStack() as resources:
+                resources.push_async_callback(sync_to_async(close_evaluator))
                 resources.push_async_callback(self.presentation_hub.aclose)
                 resources.push_async_callback(self.memory_observations.aclose)
                 if (await receive())["type"] != "lifespan.startup":
                     raise RuntimeError("Expected ASGI startup")
+                await sync_to_async(warm_evaluator)()
                 self.memory_observations.start()
                 await send({"type": "lifespan.startup.complete"})
                 if (await receive())["type"] != "lifespan.shutdown":

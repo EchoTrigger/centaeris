@@ -5,7 +5,7 @@ from typing import Annotated, Literal
 from pydantic import BaseModel, ConfigDict, Field
 
 from .identity_contract import AttributePath, attribute_value
-from .identity_mapping import AttributeCondition, Code
+from .identity_mapping import AttributeCondition, Code, GroupConditions
 
 
 class LengthAtMost(BaseModel):
@@ -19,10 +19,7 @@ class LengthAtMost(BaseModel):
 Condition = Annotated[AttributeCondition | LengthAtMost, Field(discriminator="operator")]
 
 
-class BasicRule(BaseModel):
-    model_config = ConfigDict(strict=True, extra="forbid", hide_input_in_errors=True)
-
-    match: Literal["all", "any"]
+class BasicRule(GroupConditions):
     conditions: list[Condition] = Field(min_length=1, max_length=16)
 
 

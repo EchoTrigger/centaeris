@@ -3139,6 +3139,46 @@ class IdentityGroup(models.Model):
     exclusive_set = models.CharField(max_length=64, blank=True)
 
 
+class IdentityGroupRuleDefinition(models.Model):
+    """A draft never grants access. Only its published execution rows can have matches."""
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    workspace = models.ForeignKey(Workspace, on_delete=models.CASCADE)
+    provider = models.ForeignKey(IdentityProviderRegistration, on_delete=models.PROTECT)
+    name = models.CharField(max_length=100)
+    published_name = models.CharField(max_length=100, blank=True)
+    state = models.CharField(max_length=8, default="inactive")
+    draft = models.JSONField()
+    version = models.PositiveBigIntegerField(default=0)
+    published_at = models.DateTimeField(null=True)
+    revoked_at = models.DateTimeField(null=True)
+    deleted_at = models.DateTimeField(null=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=["workspace", "name"], condition=models.Q(deleted_at__isnull=True),
+                name="identity_rule_name",
+            ),
+            models.CheckConstraint(
+                condition=models.Q(state="inactive")
+                | models.Q(state="active", version__gt=0, deleted_at__isnull=True),
+                name="identity_rule_state",
+            ),
+        ]
+
+
+class IdentityGroupRuleExclusion(models.Model):
+    """Published exclusions survive removal and readmission of a workspace member."""
+    definition = models.ForeignKey(IdentityGroupRuleDefinition, on_delete=models.CASCADE, related_name="exclusions")
+    user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=["definition", "user"], name="identity_rule_exclusion"),
+        ]
+
+
 class IdentityGroupRuleQuerySet(models.QuerySet):
     def update(self, **kwargs):
         raise ValueError("identity_group_rule_immutable")
@@ -3154,6 +3194,10 @@ class IdentityGroupRule(models.Model):
     # Replace a changed rule so CASCADE discards the previous sign-in matches.
     objects = IdentityGroupRuleQuerySet.as_manager()
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    definition = models.ForeignKey(IdentityGroupRuleDefinition, on_delete=models.RESTRICT, related_name="rules")
+    version = models.PositiveBigIntegerField()
+    mode = models.CharField(max_length=9)
+    published_at = models.DateTimeField(null=True)
     target = models.ForeignKey(IdentityGroup, on_delete=models.CASCADE, related_name="rules")
     provider = models.ForeignKey(IdentityProviderRegistration, on_delete=models.PROTECT)
     directory_group = models.ForeignKey("DirectoryGroup", null=True, on_delete=models.PROTECT)
@@ -3169,9 +3213,17 @@ class IdentityGroupRule(models.Model):
         base_manager_name = "objects"
         constraints = [
             models.UniqueConstraint(fields=["target", "provider"], name="unique_identity_group_provider"),
+            models.CheckConstraint(condition=models.Q(version__gt=0), name="identity_rule_version"),
             models.CheckConstraint(
-                condition=models.Q(directory_group__isnull=True) | models.Q(conditions={}),
-                name="identity_rule_single_source",
+                condition=(
+                    models.Q(mode="directory", directory_group__isnull=False, conditions={})
+                    | (models.Q(mode="basic", directory_group__isnull=True, conditions__has_keys=["match", "conditions"])
+                       & ~models.Q(conditions__has_any_keys=["expression", "policyVersion"]))
+                    | (models.Q(mode="advanced", directory_group__isnull=True, conditions__policyVersion=1,
+                                conditions__has_keys=["expression", "policyVersion"])
+                       & ~models.Q(conditions__has_any_keys=["match", "conditions"]))
+                ),
+                name="identity_rule_mode",
             ),
         ]
 
@@ -3197,6 +3249,10 @@ class IdentityGroupVerification(models.Model):
 class IdentityGroupMatch(models.Model):
     verification = models.ForeignKey(IdentityGroupVerification, on_delete=models.CASCADE, related_name="matches")
     rule = models.ForeignKey(IdentityGroupRule, on_delete=models.CASCADE, related_name="matches")
+    evidence_started_at = models.DateTimeField()
+    source_revision = models.CharField(max_length=64)
+    access_revision = models.PositiveBigIntegerField()
+    valid_until = models.DateTimeField()
 
     class Meta:
         constraints = [

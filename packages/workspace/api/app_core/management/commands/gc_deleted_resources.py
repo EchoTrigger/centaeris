@@ -16,6 +16,7 @@ from app_core.superseded_index_gc import collect_superseded_indexes
 from app_core.trash_retention import trash_cutoff
 from app_core.workspace_snapshot_gc import collect_workspace_snapshot_gc
 from app_core.note_history import collect_note_history_gc
+from app_core.identity_group_lifecycle import cleanup_retained_rules
 from app_core.source_word_upload_cleanup import collect_source_word_uploads
 
 
@@ -39,6 +40,7 @@ class Command(BaseCommand):
         cutoff = timezone.now() - timedelta(seconds=older_than_seconds)
         collectors = [
             ("Quota receipt expiry", lambda: self.quota_receipts(dry_run)),
+            ("Identity group retention", lambda: self.identity_groups(dry_run)),
             ("Trash expiration", lambda: self.expire(dry_run)),
             ("Note history GC", lambda: self.note_history(dry_run)),
             ("Retired Session storage GC", lambda: self.retired(dry_run)),
@@ -61,6 +63,11 @@ class Command(BaseCommand):
                     failures.append(f"{label} failed for {count} resources")
         if failures:
             raise CommandError("; ".join(failures))
+
+    def identity_groups(self, dry_run):
+        if not dry_run:
+            count = cleanup_retained_rules()
+            self.stdout.write(f"Released {count} expired identity group rule targets")
 
     def indexes(self, dry_run):
         count, failures = collect_superseded_indexes(dry_run)

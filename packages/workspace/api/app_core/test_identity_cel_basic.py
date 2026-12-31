@@ -2,11 +2,42 @@ import random
 from itertools import product
 from unittest import TestCase
 
+from jsonschema import Draft202012Validator
 from pydantic import ValidationError
 
 from .identity_cel_basic import BasicRule, evaluate_basic
 from .identity_contract import VerifiedIdentity, attribute_value
-from .identity_mapping import GroupConditions
+from .identity_mapping import AttributeCondition, GroupConditions
+
+
+# Frozen oracle for comparing CEL with the pre-migration membership contract.
+class HistoricalCondition(AttributeCondition):
+    def schema_fragment(self):
+        if self.operator == "equals":
+            constraint = {"const": self.values[0]}
+        elif self.operator == "in":
+            constraint = {"enum": self.values}
+        elif self.operator == "contains":
+            constraint = {"type": "array", "contains": {"const": self.values[0]}}
+        else:
+            return {"required": [self.attribute]}
+        return {"required": [self.attribute], "properties": {self.attribute: constraint}}
+
+
+class HistoricalRule(GroupConditions):
+    conditions: list[HistoricalCondition]
+
+    def matches(self, principal: VerifiedIdentity, allowed: frozenset[str]) -> bool:
+        fields = self.attributes
+        if not fields <= allowed or fields & principal.invalid_attributes:
+            return False
+        # Only generate a closed set of JSON Schema keywords. Never accept a schema from a request.
+        keyword = "allOf" if self.match == "all" else "anyOf"
+        validator = Draft202012Validator({keyword: [item.schema_fragment() for item in self.conditions]})
+        return validator.is_valid({
+            name: list(value) if isinstance(value, tuple) else value
+            for name, value in principal.attributes if name in fields
+        })
 
 
 def condition(name, operator, *values):
@@ -81,7 +112,7 @@ class BasicRuleTests(TestCase):
 
         def compare(match, items, examples):
             nonlocal comparisons, matches
-            old = GroupConditions(match=match, conditions=items)
+            old = HistoricalRule(match=match, conditions=items)
             rule = BasicRule(match=match, conditions=items)
             for principal, allowed in examples:
                 expected = old.matches(principal, allowed)

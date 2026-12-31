@@ -15,6 +15,7 @@ from jsonschema import Draft202012Validator
 from .effective_groups import effective_group_ids
 from .identity import register_provider
 from .identity_contract import VerifiedIdentity
+from .identity_group_plan import prepare_plan
 from .identity_groups import active_group_matches, reconcile_identity_groups, refresh_directory_groups
 from .identity_provisioning import subject_digest
 from .migration_testing import isolated_migration_database
@@ -85,8 +86,10 @@ class DirectoryGroupFixture(BrowserFlow):
     def verify(self, *attributes):
         principal = VerifiedIdentity("main", self.identity.subject, "", frozenset({"login"}), attributes=attributes,
                                      directory_id=self.person.external_id)
-        reconcile_identity_groups(self.identity, self.provider, self.registration, principal, SsoAuthorizationAttempt(),
-                                  directory_user=self.person)
+        reconcile_identity_groups(
+            self.identity, self.provider, self.registration, principal, SsoAuthorizationAttempt(),
+            plan=prepare_plan(principal, self.provider, self.identity.user_id), directory_user=self.person,
+        )
 
     def request(self, method="get", payload=None, *, status=200, browser=None, csrf=True):
         client = browser or self.browser
@@ -188,7 +191,10 @@ class DirectoryGroupTests(DirectoryGroupFixture, TestCase):
         self.directory.save()
         self.request("put", self.update(self.rule))
         principal = VerifiedIdentity("main", self.identity.subject, "", frozenset())
-        reconcile_identity_groups(self.identity, self.provider, self.registration, principal, SsoAuthorizationAttempt())
+        reconcile_identity_groups(
+            self.identity, self.provider, self.registration, principal, SsoAuthorizationAttempt(),
+            plan=prepare_plan(principal, self.provider, self.identity.user_id),
+        )
         refresh_directory_groups(self.directory)
         self.assert_groups()
         self.verify()
@@ -295,8 +301,10 @@ class DirectoryGroupTests(DirectoryGroupFixture, TestCase):
         refresh_directory_groups(self.directory, {item.pk for item in [assigned, *unlinked]})
         self.assertEqual(IdentityGroupMatch.objects.count(), 1)
         login = VerifiedIdentity("main", owner.subject, "", frozenset({"login"}), directory_id=assigned.external_id)
-        reconcile_identity_groups(owner, self.provider, self.registration, login, SsoAuthorizationAttempt(),
-                                  directory_user=assigned)
+        reconcile_identity_groups(
+            owner, self.provider, self.registration, login, SsoAuthorizationAttempt(),
+            plan=prepare_plan(login, self.provider, owner.user_id), directory_user=assigned,
+        )
         self.assertEqual(IdentityGroupMatch.objects.count(), 2)
         issued = timezone.now()
         self.team.members.remove(assigned)

@@ -7,15 +7,17 @@ from uuid import UUID
 
 from django.db import transaction
 from django.db.models import Count
+from django.utils import timezone
 from ninja import Router, Status
 from pydantic import Field
 
 from app_core.identity import configured_sources, register_provider
-from app_core.identity_groups import refresh_directory_groups, revoke_rule_matches
+from app_core.identity_group_lifecycle import release_targets
+from app_core.identity_groups import refresh_directory_groups, retained_only_groups, revoke_rule_matches
 from app_core.identity_mapping import GroupConditions
 from app_core.models import (
     DirectoryConnection, DirectoryGroup, IdentityAuditEvent, IdentityGroup, IdentityGroupRule,
-    IdentityProviderRegistration, Source, SourceAudience, WorkspaceGroup,
+    IdentityGroupRuleDefinition, IdentityProviderRegistration, Source, SourceAudience, WorkspaceGroup,
 )
 from app_core.workspace_access import WORKSPACE_ADMIN_ROLES, locked_workspace_membership_for, workspace_membership_for
 
@@ -112,7 +114,18 @@ def _catalog(workspace_id):
         connection_id__in=sources, connection__managed=True, deleted_at__isnull=True,
     ).order_by("display_name", "pk").values_list("connection_id", "pk", "display_name"):
         directories[provider_id].append({"id": str(group_id), "name": name})
-    rules = IdentityGroupRule.objects.filter(target__group__workspace_id=workspace_id).select_related("target")
+    rules = list(IdentityGroupRule.objects.filter(
+        target__group__workspace_id=workspace_id,
+    ).select_related("target", "definition"))
+    # A whole-editor replacement must never flatten a draft, frozen row or multi-target rule.
+    live = IdentityGroupRuleDefinition.objects.filter(workspace_id=workspace_id, deleted_at=None)
+    if (len(rules) != live.count() or len({r.definition_id for r in rules}) != len(rules)
+            or live.filter(exclusions__isnull=False).exists()
+            or any(r.definition.state != "active" or r.definition.workspace_id != workspace_id
+                   or r.mode == "advanced" or any(
+                       c["operator"] == "lengthAtMost" for c in r.conditions.get("conditions", [])
+                   ) for r in rules)):
+        return None
     existing = {(rule.target_id, rule.provider_id): rule for rule in rules}
     config = {
         "providers": [
@@ -128,8 +141,8 @@ def _catalog(workspace_id):
             for _, rule in sorted(existing.items())
         ],
     }
-    config["revision"] = _revision([config, [str(existing[k].pk) for k in sorted(existing)],
-                                    {key: source.revision for key, source in sources.items()}])
+    versions = [(str(existing[k].pk), existing[k].definition.version) for k in sorted(existing)]
+    config["revision"] = _revision([config, versions, {key: source.revision for key, source in sources.items()}])
     return config, existing, sources, {(pid, option["id"]) for pid, options in directories.items() for option in options}
 
 
@@ -137,7 +150,10 @@ def _catalog(workspace_id):
 def workspace_identity_groups(request, workspace_id: str):
     if not _admin(request, workspace_id):
         return Status(404, {"error": "workspace_not_found"})
-    return _catalog(workspace_id)[0]
+    catalog = _catalog(workspace_id)
+    if catalog is None:
+        return Status(409, {"error": "identity_groups_conflict"})
+    return catalog[0]
 
 
 def _diff(payload, current, groups, sources, directories):
@@ -185,6 +201,50 @@ def _diff(payload, current, groups, sources, directories):
     return preview, changes, desired, targets, removed
 
 
+def _publish_replacements(workspace_id, group_names, changes, current, desired, sources):
+    """Mirror a whole-editor write into single-target definitions in the same transaction."""
+    now = timezone.now()
+    deleted = [current[key].definition_id for key in changes if key not in desired]
+    IdentityGroupRuleDefinition.objects.filter(pk__in=deleted).update(
+        state="inactive", deleted_at=now, revoked_at=now, updated_at=now,
+    )
+    names = set(IdentityGroupRuleDefinition.objects.filter(
+        workspace_id=workspace_id, deleted_at=None,
+    ).values_list("name", flat=True))
+    created, updated, executions = [], [], []
+    for key in sorted(changes & desired.keys()):
+        gid, pid = key
+        row = desired[key]
+        if key in current:
+            rule = current[key].definition
+            updated.append(rule)
+        else:
+            name = f"{group_names[gid]} · {sources[pid].display_name or pid}"
+            if len(name) > 100 or name in names:
+                name = f"{name[:61]} · {row.pk}"
+            names.add(name)
+            rule = IdentityGroupRuleDefinition(
+                pk=row.pk, workspace_id=workspace_id, provider_id=pid,
+                name=name, published_name=name, state="active",
+            )
+            created.append(rule)
+        rule.version += 1
+        rule.published_at = rule.updated_at = now
+        row.definition = rule
+        row.version = rule.version
+        row.published_at = now
+        row.mode = "directory" if row.directory_group_id else "basic"
+        rule.draft = {
+            "mode": row.mode, "conditions": row.conditions,
+            "directoryGroupId": str(row.directory_group_id) if row.directory_group_id else None,
+            "groupIds": [gid], "excludedUserIds": [],
+        }
+        executions.append(row)
+    IdentityGroupRuleDefinition.objects.bulk_create(created)
+    IdentityGroupRuleDefinition.objects.bulk_update(updated, ["version", "published_at", "updated_at", "draft"])
+    return IdentityGroupRule.objects.bulk_create(executions)
+
+
 def _edit(request, workspace_id, payload, *, save):
     if not _admin(request, workspace_id):
         return Status(404, {"error": "workspace_not_found"})
@@ -197,7 +257,10 @@ def _edit(request, workspace_id, payload, *, save):
         list(IdentityProviderRegistration.objects.select_for_update().filter(pk__in=provider_ids).order_by("pk"))
         if not _admin(request, workspace_id, lock=True):
             return Status(404, {"error": "workspace_not_found"})
-    config, current, sources, directories = _catalog(workspace_id)
+    catalog = _catalog(workspace_id)
+    if catalog is None:
+        return Status(409, {"error": "identity_groups_conflict"})
+    config, current, sources, directories = catalog
     if payload.revision != config["revision"]:
         return Status(409, {"error": "identity_groups_changed"})
     groups = {g["id"]: g["manualCount"] for g in config["groups"]}
@@ -215,11 +278,12 @@ def _edit(request, workspace_id, payload, *, save):
     replaced = [current[k].pk for k in changes if k in current]
     revoke_rule_matches(replaced, request.user.pk)
     IdentityGroupRule.objects.filter(pk__in=replaced).delete()
-    IdentityGroup.objects.filter(pk__in=removed).delete()
+    release_targets(removed)
     for gid in preview["affectedGroupIds"]:
         if gid in targets:
             IdentityGroup.objects.update_or_create(group_id=gid, defaults={"exclusive_set": targets[gid]})
-    created = IdentityGroupRule.objects.bulk_create([desired[key] for key in sorted(changes) if key in desired])
+    created = _publish_replacements(workspace_id, {g["id"]: g["name"] for g in config["groups"]},
+                                    changes, current, desired, sources)
     directory_rules = defaultdict(set)
     for rule in created:
         if rule.directory_group_id:
@@ -248,10 +312,11 @@ def save_identity_groups(request, workspace_id: str, payload: RuleUpdate):
 
 
 def _audience(source):
+    selected = list(source.audience.order_by("group_id").values_list("group_id", flat=True))
+    unavailable = retained_only_groups(source.workspace_id).exclude(pk__in=selected)
     groups = list(WorkspaceGroup.objects.filter(
         workspace_id=source.workspace_id, kind="custom", identity_group__isnull=False,
-    ).order_by("pk").values("id", "name"))
-    selected = list(source.audience.order_by("group_id").values_list("group_id", flat=True))
+    ).exclude(pk__in=unavailable).order_by("pk").values("id", "name"))
     grants = set(source.grants.values_list("workspaceGroup_id", flat=True))
     revision = _revision([source.pk, groups, selected, sorted(grants)])
     return {"groups": groups, "groupIds": selected, "revision": revision}, grants

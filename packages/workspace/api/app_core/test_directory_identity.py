@@ -12,11 +12,12 @@ from onelogin.saml2.xml_utils import OneLogin_Saml2_XML as XML
 from .directory_identity import apply_directory_status
 from .identity import register_provider
 from .identity_contract import SsoRejected
+from .identity_group_fixtures import published_rule
 from .identity_groups import active_group_matches
 from .identity_sync import PersonnelBatch, reconcile_people
 from .models import (
     DirectoryConnection, DirectoryGroup, DirectoryUser, ExternalIdentity, IdentityApplication, IdentityAuditEvent,
-    IdentityGroup, IdentityGroupRule, IdentityProviderRegistration, IdentitySubjectState, IdentitySyncReceipt,
+    IdentityGroup, IdentityProviderRegistration, IdentitySubjectState, IdentitySyncReceipt,
     Workspace, WorkspaceGroup, WorkspaceMembership,
 )
 from .sso_config import provider_for
@@ -173,8 +174,9 @@ class DirectorySignInTests(BrowserFlow, TestCase):
         team = DirectoryGroup.objects.create(connection=self.directory, display_name="Directory team")
         team.members.add(self.person)
         group = WorkspaceGroup.objects.create(workspace=self.workspace, createdBy=self.user, name="Readers")
-        IdentityGroupRule.objects.create(target=IdentityGroup.objects.create(group=group), provider_id="campus",
-                                         directory_group=team, conditions={})
+        published_rule(
+            target=IdentityGroup.objects.create(group=group), provider_id="campus", directory_group=team, conditions={},
+        )
         guest = self.sign_in()
         self.assertEqual(active_group_matches(self.workspace.pk).get().rule.target_id, group.pk)
         person = ExternalIdentity.objects.get()
@@ -346,7 +348,7 @@ class DirectorySignInTests(BrowserFlow, TestCase):
     def test_unlink_in_setup_keeps_the_group_cutoff_after_a_new_login(self):
         self.oidc(managed=False, allowedAttributes=["groups"])
         group = WorkspaceGroup.objects.create(workspace=self.workspace, createdBy=self.user, name="Readers")
-        IdentityGroupRule.objects.create(
+        published_rule(
             target=IdentityGroup.objects.create(group=group), provider_id="campus",
             conditions={"match": "all", "conditions": [
                 {"attribute": "groups", "operator": "contains", "values": ["readers"]},

@@ -37,6 +37,16 @@ class ChatChildMigrationTests(TransactionTestCase):
             current = MigrationExecutor(db).migrate(target).apps
             after = current.get_model("app_core", "ChatChild").objects.values().get(pk=child.pk)
             self.assertEqual(after, {**before, "rejected_attempt_id": None})
+
+            current.get_model("app_core", "ChatChild").objects.filter(pk=child.pk).update(rejected_attempt_id="denied")
+            merged = [("app_core", "0118_merge_chat_retry_identity_rules")]
+            apps = MigrationExecutor(db).migrate(merged).apps
+            upgraded = apps.get_model("app_core", "ChatChild").objects.values().get(pk=child.pk)
+            self.assertEqual(upgraded, {**before, "rejected_attempt_id": "denied"})
+            self.assertFalse(apps.get_model("app_core", "IdentityGroupRuleDefinition").objects.exists())
+            executor = MigrationExecutor(db)
+            self.assertEqual(len(executor.loader.graph.leaf_nodes("app_core")), 1)
+            self.assertEqual(executor.migration_plan(merged), [])
         with connection.cursor() as cursor:
             cursor.execute("SELECT 1 FROM pg_database WHERE datname = %s", [alias])
             self.assertIsNone(cursor.fetchone())

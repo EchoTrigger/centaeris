@@ -27,6 +27,8 @@ class PresentationApplicationTests(SimpleTestCase):
         hub = SimpleNamespace(aclose=AsyncMock())
         django_app = AsyncMock()
         with (patch.object(module, "create_presentation_hub", return_value=hub),
+              patch.object(module, "warm_evaluator") as warm,
+              patch.object(module, "close_evaluator") as close,
               patch.object(module, "django_application", django_app)):
             owner = module.WorkspaceApplication()
             messages = iter(["lifespan.startup", "lifespan.shutdown"])
@@ -38,6 +40,8 @@ class PresentationApplicationTests(SimpleTestCase):
             async def send(event):
                 events.append(event["type"])
                 if event["type"] == "lifespan.startup.complete":
+                    warm.assert_called_once_with()
+                    close.assert_not_called()
                     self.assertFalse(owner.memory_observations._task.done())
                     for path in ("/api/first", "/api/second"):
                         await owner({"type": "http", "path": path}, AsyncMock(), AsyncMock())
@@ -45,11 +49,27 @@ class PresentationApplicationTests(SimpleTestCase):
                     for call in django_app.await_args_list:
                         self.assertIs(call.args[0]["centaeris.transcriptContentReader"], module.stream_transcript_content)
                 else:
+                    close.assert_called_once_with()
                     hub.aclose.assert_awaited_once()
                     self.assertIsNone(owner.memory_observations._task)
 
             await owner({"type": "lifespan"}, receive, send)
         self.assertEqual(events, ["lifespan.startup.complete", "lifespan.shutdown.complete"])
+
+    async def test_failed_evaluator_startup_releases_lifespan_resources(self):
+        module = import_module("api.asgi")
+        hub = SimpleNamespace(aclose=AsyncMock())
+        send = AsyncMock()
+        with (patch.object(module, "create_presentation_hub", return_value=hub),
+              patch.object(module, "warm_evaluator", side_effect=RuntimeError("startup failed")),
+              patch.object(module, "close_evaluator") as close):
+            owner = module.WorkspaceApplication()
+            with self.assertRaisesRegex(RuntimeError, "startup failed"):
+                await owner({"type": "lifespan"}, AsyncMock(return_value={"type": "lifespan.startup"}), send)
+        send.assert_not_awaited()
+        close.assert_called_once_with()
+        hub.aclose.assert_awaited_once()
+        self.assertIsNone(owner.memory_observations._task)
 
 
 class PresentationServiceTests(SimpleTestCase):

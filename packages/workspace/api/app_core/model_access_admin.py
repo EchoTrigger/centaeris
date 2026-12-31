@@ -2,6 +2,7 @@
 
 from django.db.models import Q
 
+from .identity_groups import retained_only_groups
 from .models import ModelAccessEvent, WorkspaceGroup, WorkspaceModelAccess
 
 
@@ -17,9 +18,13 @@ def group_choices(workspace_id):
                 .order_by("name", "id").values("id", "name"))
 
 
-def validate_audience(workspace_id, audience):
+def validate_audience(workspace_id, audience, current):
     ids = audience.group_ids
     if (audience.all_members and ids) or len(ids) != len(set(ids)):
+        raise AccessError()
+    if ids and retained_only_groups(workspace_id).filter(pk__in=ids).exclude(
+        pk__in=current.values("pk"),
+    ).exists():
         raise AccessError()
     if ids and WorkspaceGroup.objects.filter(
         workspace_id=workspace_id, kind="custom", pk__in=ids,
@@ -76,8 +81,8 @@ def save_model_access(model, actor, value, *, initial=False):
     if value is not None:
         if not initial and value.revision != access.revision:
             raise AccessError("model_access_changed", 409)
-        validate_audience(access.workspace_id, value.chat)
-        validate_audience(access.workspace_id, value.title)
+        validate_audience(access.workspace_id, value.chat, access.chat_groups)
+        validate_audience(access.workspace_id, value.title, access.title_groups)
         access.chat_all_members = value.chat.all_members
         access.title_all_members = value.title.all_members
         access.chat_groups.set(value.chat.group_ids)

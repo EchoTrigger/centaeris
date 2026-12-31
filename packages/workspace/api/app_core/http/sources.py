@@ -17,6 +17,7 @@ from app_core.assets import (
 )
 from app_core.chat_policy import member_policy, member_sources
 from app_core.feature_access import feature_allowed
+from app_core.identity_groups import retained_only_groups
 from app_core.material_contract import KnowledgeError
 from app_core.models import (
     DerivedResource,
@@ -814,7 +815,7 @@ def create_source_grant(
             id=workspace_group_id,
             workspace_id=membership.workspace_id,
         ).first()
-        if workspace_group is None or (
+        if workspace_group is None or retained_only_groups(workspace_id).filter(pk=workspace_group_id).exists() or (
             source.audience.exists() and not source.audience.filter(group_id=workspace_group_id).exists()
         ):
             return Status(400, {"error": "invalid_source_grant"})
