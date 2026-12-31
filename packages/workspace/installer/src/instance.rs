@@ -217,11 +217,12 @@ fn configuration(info: &Value, upgrade: bool) -> Result<String> {
     let contents = saved["env"]
         .as_str()
         .ok_or("missing original configuration")?;
+    let id = upgrade::installation_id(contents)?;
     if !env.try_exists()? {
         fresh(&env)?;
     }
     host::publish(&env, contents.as_bytes(), 0o600)?;
-    Ok(upgrade::installation_id(contents)?.to_owned())
+    Ok(id.to_owned())
 }
 
 fn validate_owner(volume: &Value, id: &str) -> Result<()> {
@@ -468,10 +469,7 @@ mod tests {
         let next = settings(&upgraded);
         assert_eq!(next.len(), REQUIRED.len());
         for key in REQUIRED {
-            if matches!(
-                key,
-                "POSTGRES_PASSWORD" | "AGENT_RUN_AUTHORIZATION_SIGNING_KEY" | "INTERNAL_API_TOKEN"
-            ) {
+            if matches!(key, "POSTGRES_PASSWORD" | "INTERNAL_API_TOKEN") {
                 assert_eq!(next[key], fresh[key]);
                 assert_ne!(next[key], old[key]);
             } else {
@@ -482,6 +480,33 @@ mod tests {
             upgrade::carry_forward(&source, &upgraded).unwrap(),
             upgraded
         );
+    }
+
+    #[test]
+    fn restored_and_pending_installations_require_the_original_data_keys() {
+        let template = REQUIRED
+            .iter()
+            .map(|name| format!("{name}=\n"))
+            .collect::<String>();
+        let source = generate(&template).unwrap();
+        let pending = upgrade::carry_forward(&source, &generate(&template).unwrap()).unwrap();
+        for key in [
+            "AGENT_RUN_AUTHORIZATION_SIGNING_KEY",
+            "CREDENTIAL_ENCRYPTION_KEY",
+        ] {
+            let line = source
+                .lines()
+                .find(|line| line.starts_with(&format!("{key}=")))
+                .unwrap();
+            for invalid in [String::new(), format!("{key}="), format!("{key}=   ")] {
+                let damaged = source.replace(line, &invalid);
+                assert!(upgrade::installation_id(&damaged).is_err());
+                assert!(upgrade::carry_forward(&damaged, &pending).is_err());
+            }
+            assert!(upgrade::carry_forward(&source, &pending.replace(line, "")).is_err());
+            let changed = pending.replace(line, &format!("{key}=changed"));
+            assert_ne!(upgrade::carry_forward(&source, &changed).unwrap(), changed);
+        }
     }
 
     #[test]

@@ -15,11 +15,26 @@ fn variables(env: &str) -> Result<BTreeMap<&str, &str>> {
 }
 
 pub fn installation_id(env: &str) -> Result<&str> {
-    variables(env)?
+    let fields = variables(env)?;
+    let id = fields
         .get("CENTAERIS_INSTALLATION_ID")
         .copied()
         .filter(|id| id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit()))
-        .ok_or_else(|| "invalid installation identity".into())
+        .ok_or("invalid installation identity")?;
+    for key in [
+        "AGENT_RUN_AUTHORIZATION_SIGNING_KEY",
+        "CREDENTIAL_ENCRYPTION_KEY",
+        "POSTGRES_PASSWORD",
+        "INTERNAL_API_TOKEN",
+    ] {
+        require(
+            fields
+                .get(key)
+                .is_some_and(|value| !value.trim().is_empty()),
+            "missing installation credential",
+        )?;
+    }
+    Ok(id)
 }
 
 pub fn validate_source(
@@ -60,16 +75,17 @@ pub fn require_stopped(unit: &str) -> Result<()> {
     )
 }
 
-/// Keep durable application identities while dropping settings absent from the new release.
+/// Historical authorizations and stored credentials depend on the original signing
+/// and encryption keys. Rotate only the credentials used to connect to services.
 pub fn carry_forward(original: &str, generated: &str) -> Result<String> {
     let saved = variables(original)?;
     let next = variables(generated)?;
     let mut output = String::new();
     for (name, value) in next {
         let value = match name {
-            "POSTGRES_PASSWORD" | "AGENT_RUN_AUTHORIZATION_SIGNING_KEY" | "INTERNAL_API_TOKEN" => {
+            "POSTGRES_PASSWORD" | "INTERNAL_API_TOKEN" => {
                 require(
-                    !value.is_empty() && saved.get(name) != Some(&value),
+                    saved.get(name) != Some(&value),
                     "expected new execution credentials",
                 )?;
                 value
@@ -141,7 +157,10 @@ mod tests {
         let mut next = old.clone();
         next["directory"] = "/new".into();
         let id = "a".repeat(64);
-        let env = format!("CENTAERIS_INSTALLATION_ID={id}\n");
+        let env = format!(
+            "CENTAERIS_INSTALLATION_ID={id}\nPOSTGRES_PASSWORD=db\nINTERNAL_API_TOKEN=token\n\
+             AGENT_RUN_AUTHORIZATION_SIGNING_KEY=signing\nCREDENTIAL_ENCRYPTION_KEY=padded=\n"
+        );
         let saved = json!({"package":old,"env":env});
         let check = |source: &Value, candidate: &Value, contents: &str, started: &str| {
             validate_source(&saved, source, candidate, contents, started)
@@ -161,7 +180,7 @@ mod tests {
     }
 
     #[test]
-    fn upgrade_preserves_encrypted_data_keys_and_drops_retired_settings() {
+    fn upgrade_preserves_signature_and_encryption_keys_and_drops_retired_settings() {
         let original = format!(
             "CENTAERIS_INSTALLATION_ID={}\nRUNTIME_PORT=9000\nPOSTGRES_PASSWORD=old\nINTERNAL_API_TOKEN=old\nAGENT_RUN_AUTHORIZATION_SIGNING_KEY=old\nCREDENTIAL_ENCRYPTION_KEY=padded=\nARTIFACT_S3_SECRET_ACCESS_KEY=durable\n",
             "a".repeat(64)
@@ -176,12 +195,16 @@ mod tests {
         let fields = variables(&merged).unwrap();
         assert_eq!(fields["CREDENTIAL_ENCRYPTION_KEY"], "padded=");
         assert_eq!(fields["ARTIFACT_S3_SECRET_ACCESS_KEY"], "durable");
-        for key in [
-            "POSTGRES_PASSWORD",
-            "INTERNAL_API_TOKEN",
-            "AGENT_RUN_AUTHORIZATION_SIGNING_KEY",
-        ] {
+        assert_eq!(fields["AGENT_RUN_AUTHORIZATION_SIGNING_KEY"], "old");
+        for key in ["POSTGRES_PASSWORD", "INTERNAL_API_TOKEN"] {
             assert_eq!(fields[key], "fresh");
+            for invalid in ["old", "", " "] {
+                let stale = template.replace(&format!("{key}=fresh"), &format!("{key}={invalid}"));
+                assert!(carry_forward(&original, &stale).is_err());
+            }
+            assert!(
+                carry_forward(&original, &template.replace(&format!("{key}=fresh\n"), "")).is_err()
+            );
         }
         assert!(!fields.contains_key("RUNTIME_PORT"));
         assert_eq!(fields["CENTAERIS_INSTALLATION_ID"], "a".repeat(64));
