@@ -127,6 +127,6 @@ def resolve_library_input(run, ref, *, require_admission=False, include_content=
     if include_content:
         try:
             source = content_source(owner, include_note_body=include_note_body)
-        except (FileNotFoundError, ValueError):
+        except FileNotFoundError:
             raise DeferredInputResolutionError("asset_unavailable") from None
     return resolved, source, owner

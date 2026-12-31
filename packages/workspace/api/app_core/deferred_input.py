@@ -157,6 +157,6 @@ def _current_input(
     from .note_content import content_source
     try:
         storage_key = content_source(version, include_note_body=include_note_body)
-    except (FileNotFoundError, ValueError):
+    except FileNotFoundError:
         raise DeferredInputResolutionError("asset_unavailable") from None
     return {"resolvedInput": resolved, "contentSource": storage_key}
