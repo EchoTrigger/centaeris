@@ -520,7 +520,8 @@ sys.stdout.write(re.sub(pattern,replace,text))
         for name in ("api", "chat-worker"):
             env = services[name]["environment"]
             self.assertNotIn("API_INTERNAL_URL", env)
-            self.assertNotIn("RUNTIME_URL", env)
+            self.assertNotIn("WORKSPACE_EXECUTOR", env)
+            self.assertFalse(any(key.startswith("RUNTIME_") for key in env))
             self.assertEqual(env["REDIS_URL"], "redis://redis:6379/0")
             self.assertEqual(env["POSTGRES_HOST"], "postgres")
             self.assertEqual(env["POSTGRES_PORT"], "5432")

@@ -74,10 +74,8 @@ def verify(folder, repo, ref, revision, run, version, *, archives=None, accepted
                    for s in services.values())
             or services["api"]["environment"]["CENTAERIS_SOURCE_REVISION"] != revision
             or any(name in services for name in ("runtime", "workspace-general", "platform-reconciler"))
-            or any(services[name]["environment"].get("WORKSPACE_EXECUTOR") != "worker"
-                   or "RUNTIME_URL" in services[name]["environment"]
-                   or "WORKSPACE_LOCAL_SOCKET" in services[name]["environment"]
-                   for name in ("api-init", "api", "chat-worker"))
+            or any(key in {"WORKSPACE_EXECUTOR", "WORKSPACE_LOCAL_SOCKET"} or key.startswith("RUNTIME_")
+                   for service in services.values() for key in service.get("environment", {}))
             or services["chat-worker"]["image"] != images["api"]
             or services["chat-worker"]["entrypoint"] != [
                 "python", "manage.py", "wait_for_installation", "--", "python", "manage.py", "run_chat_worker",

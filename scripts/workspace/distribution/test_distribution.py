@@ -172,8 +172,8 @@ class DistributionTests(unittest.TestCase):
                 self.assertFalse(any(m["type"] == "bind" for m in worker["volumes"]))
                 for name in ("api-init", "api", "chat-worker"):
                     settings = services[name]["environment"]
-                    self.assertEqual(settings["WORKSPACE_EXECUTOR"], "worker")
-                    self.assertNotIn("RUNTIME_URL", settings)
+                    self.assertNotIn("WORKSPACE_EXECUTOR", settings)
+                    self.assertFalse(any(key.startswith("RUNTIME_") for key in settings))
                     self.assertNotIn("WORKSPACE_LOCAL_SOCKET", settings)
                 self.assertEqual(services["material-worker"]["environment"]["MATERIAL_PROCESSOR_IMAGE"], self.images["document-processor"])
                 probe = services["material-init"]
