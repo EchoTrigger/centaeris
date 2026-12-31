@@ -75,11 +75,13 @@ createInterface({ input: child.stdout }).on('line', line => {
   else if (op === 'text') {
     r.text.push(msg.text);
     if (r.cancel) send({ id, op: 'abort' });
-  } else if (op === 'beginTool') r.begun.push(msg);
-  else if (op === 'tool') r.tools.push(msg);
+  } else if (op === 'beginTool') {
+    r.begun.push(msg);
+    if (r.cancelTool) send({ id, op: 'abort' });
+  }
   else assert.fail('Unexpected event: ' + op);
   const ok = !(r.rejectSettlement && op === 'settle') && !(op === 'reserve' && r.revoke && r.reserves.length === 2);
-  send({ id, op: 'reply', ok, apiKey: ok && op === 'reserve' ? 'local-only' : undefined });
+  send({ id, op: 'reply', ok, result: op === 'beginTool' ? (r.toolResult ?? '2') : undefined, apiKey: ok && op === 'reserve' ? 'local-only' : undefined });
 });
 after(async () => {
   child.stdin.end();
@@ -91,7 +93,7 @@ after(async () => {
 
 async function run(id, frames, settings = {}) {
   const { promise, resolve } = Promise.withResolvers();
-  const r = { id, frames, received: [], reserves: [], receipts: [], begun: [], tools: [], text: [], done: resolve, ...settings };
+  const r = { id, frames, received: [], reserves: [], receipts: [], begun: [], text: [], done: resolve, ...settings };
   runs.set(id, r);
   send({ id, op: 'run', baseUrl, api: 'openai-completions', thinkingMode: '', headers: {}, replay: [], model: id, instructions: 'Answer.', tools: true,
     maxOutputTokens: 512, messages: [{ role: 'user', content: 'count' }] });
@@ -121,8 +123,9 @@ for (const [name, frames] of Object.entries({
   test(name, async () => {
     const r = await run(name, frames);
     assert.equal(r.ok, true);
-    assert.deepEqual(r.tools, [{ id: name, op: 'tool', name: 'count_words', arguments: { text: 'one  two' },
-      callId: 'call_a', result: '2' }]);
+    assert.deepEqual(r.begun, [{ id: name, op: 'beginTool', name: 'count_words', arguments: { text: 'one  two' },
+      callId: 'call_a' }]);
+    assert.equal(r.received[1].messages.at(-1).content, '2');
     assert.equal(r.received.length, 2);
     assert.equal(r.received[1].messages.at(-1).tool_call_id, 'call_a');
     assert.deepEqual(r.receipts.map(m => m.usage), [name.startsWith('late') ? usage : null, usage]);
@@ -160,7 +163,7 @@ for (const [name, frames] of Object.entries({
   test(name, async () => {
     const r = await run(name, frames);
     assert.equal(r.ok, false);
-    assert.equal(r.tools.length, 0);
+    assert.equal(r.begun.length, 0);
     assert.equal(r.received.length, 1);
     assert.equal(r.receipts[0].status, 'error');
     assert.equal(r.receipts[0].usage, null);
@@ -183,7 +186,7 @@ test('failedUsage', async () => {
     { choices: [], usage: { total_tokens: 12 } }]);
   assert.equal(r.ok, false);
   assert.deepEqual(r.receipts[0].usage, { prompt_tokens: 8, total_tokens: 12 });
-  assert.equal(r.tools.length, 0);
+  assert.equal(r.begun.length, 0);
 });
 
 test('parallel runs retain partial, zero and reasoning counts', async () => {
@@ -204,7 +207,7 @@ test('parallel runs retain partial, zero and reasoning counts', async () => {
 test('revoke before continuation', async () => {
   const r = await run('revoke', split, { revoke: true });
   assert.equal(r.ok, false);
-  assert.equal(r.tools.length, 1);
+  assert.equal(r.begun.length, 1);
   assert.equal(r.reserves.length, 2);
   assert.equal(r.received.length, 1);
 });
@@ -249,7 +252,7 @@ test('orderly EOF needs an explicit completion', async () => {
   assert.equal(valid.ok, true);
   const truncated = await run('truncated', [first], { eof: true });
   assert.equal(truncated.ok, false);
-  assert.equal(truncated.tools.length, 0);
+  assert.equal(truncated.begun.length, 0);
 });
 
 test('cancellation at reservation releases without a send', async () => {
@@ -263,7 +266,7 @@ test('denied settlement prevents tools and continuation', async () => {
   const r = await run('denied', [first, finish, tail], { rejectSettlement: true });
   assert.equal(r.ok, false);
   assert.equal(r.received.length, 1);
-  assert.equal(r.tools.length, 0);
+  assert.equal(r.begun.length, 0);
 });
 
 test('ambiguous 429 bodies are never replayed', async () => {
@@ -305,9 +308,18 @@ test('concurrent runs with the same tool ID use their own reply channels', async
   const second = tools({ ...call, function: { ...call.function, arguments: '{"text":"only"}' } });
   const [a, b] = await Promise.all([
     run('first-parallel', [first, finish, tail]),
-    run('second-parallel', [second, finish, tail]),
+    run('second-parallel', [second, finish, tail], { toolResult: '1' }),
   ]);
   assert.ok(a.ok && b.ok);
-  assert.deepEqual(a.tools.map(item => [item.callId, item.result]), [['call_a', '2']]);
-  assert.deepEqual(b.tools.map(item => [item.callId, item.result]), [['call_a', '1']]);
+  assert.equal(a.received[1].messages.at(-1).content, '2');
+  assert.equal(b.received[1].messages.at(-1).content, '1');
+});
+
+test('cancelling a batch stops queued tools without losing the settled usage', async () => {
+  const batch = tools(call, { ...call, index: 1, id: 'call_b' });
+  const r = await run('abort-queued', [batch, finish, tail], { cancelTool: true });
+  assert.equal(r.ok, false);
+  assert.deepEqual(r.begun.map(item => item.callId), ['call_a']);
+  assert.deepEqual(r.receipts.map(item => item.usage), [usage]);
+  assert.equal(r.received.length, 1);
 });

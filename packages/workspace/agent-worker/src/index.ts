@@ -1,10 +1,7 @@
 import { createInterface } from 'node:readline';
 import { z } from 'zod';
 import { FrameTooLarge, maxFrameBytes, reply, runInput, type Reply, type Request } from './protocol.js';
-
-process.env.OPENAI_AGENTS_DONT_LOG_MODEL_DATA = '1';
-process.env.OPENAI_AGENTS_DONT_LOG_TOOL_DATA = '1';
-const { execute } = await import('./runner.js');
+import { runAgent } from './runner.js';
 
 const command = z.discriminatedUnion('op', [
   runInput,
@@ -18,14 +15,15 @@ function send(message: object) {
   process.stdout.write(frame);
 }
 
-class Run {
+class WorkerChannel {
   readonly controller = new AbortController();
+  readonly signal = AbortSignal.any([this.controller.signal, AbortSignal.timeout(120_000)]);
   reply?: (reply: Reply) => void;
   private tail = Promise.resolve();
 
-  exchange(id: string, request: Request) {
+  exchange(id: string, request: Request, signal = this.signal) {
     const result = this.tail.then(() => new Promise<Reply>((resolve, reject) => {
-      if (this.controller.signal.aborted && request.op !== 'settle') {
+      if (signal.aborted && request.op !== 'settle') {
         reject(Error('Cancelled'));
         return;
       }
@@ -41,7 +39,7 @@ class Run {
   }
 }
 
-const runs = new Map<string, Run>();
+const runs = new Map<string, WorkerChannel>();
 const lines = createInterface({ input: process.stdin, crlfDelay: Infinity });
 try {
   for await (const line of lines) {
@@ -49,10 +47,9 @@ try {
     const { id } = message;
     const current = runs.get(id);
     if (message.op === 'run' && !current) {
-      const run = new Run();
+      const run = new WorkerChannel();
       runs.set(id, run);
-      const signal = AbortSignal.any([run.controller.signal, AbortSignal.timeout(120_000)]);
-      execute(message, request => run.exchange(id, request), signal).then(
+      runAgent(message, (request, signal) => run.exchange(id, request, signal), run.signal).then(
         () => send({ id, op: 'done', ok: true }),
         () => send({ id, op: 'done', ok: false }),
       ).finally(() => runs.delete(id));

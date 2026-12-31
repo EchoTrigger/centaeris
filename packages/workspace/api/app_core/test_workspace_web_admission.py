@@ -14,7 +14,7 @@ from .runtime_client import _valid_transcript_page_content
 from .session_event import project_committed_agent_run
 from .test_hosted_operations import OperationFixture
 from .test_workspace_snapshot_archive import canonical, compress, manifest_for, sha, tar_bytes
-from .testing import leased_lifecycle_job_fixture
+from .testing import deliver_chat_answer, leased_lifecycle_job_fixture
 from .tests import streaming_response_bytes
 from .workspace_chat import append_locked, append_text, begin_chat_locked, finish_chat
 from .workspace_run_lease import claim_workspace_run, guard_workspace_run
@@ -178,6 +178,7 @@ class WorkspaceWebAdmissionTests(OperationFixture, TestCase):
                 history.append({"role": "user", "content": prompt})
                 self.assertEqual(begin_chat_locked(current), history)
             append_text(lease, prompt + " answer")
+            deliver_chat_answer(lease, prompt + " answer")
             finish_chat(lease, True)
             history.append({"role": "assistant", "content": prompt + " answer"})
             reopened = self.client.get(base + "/transcript").json()
@@ -240,6 +241,7 @@ class WorkspaceWebAdmissionTests(OperationFixture, TestCase):
                 _api_roots(current.session, {"roots": [], "protectedAgentRunIds": [current.pk]}, None)
             self.assertEqual(begin_chat_locked(current)[-2], {"role": "assistant", "content": "original"})
         append_text(lease, "done")
+        deliver_chat_answer(lease, "done")
         finish_chat(lease, True)
         run.session.refresh_from_db()
         self.assertFalse(run.session.workspaceBaselineKnown)

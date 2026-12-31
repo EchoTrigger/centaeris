@@ -15,6 +15,7 @@ from .presentation_activity import pending_agent_run_supplements, presentation_q
 from .test_chat_mcp import install_notes
 from .test_quota_dispatch import create_model
 from .test_workspace_run_lease import WebRunFixture
+from .workspace_chat import finish_chat
 from .workspace_transcript import read_transcript_patches, worker_generation
 from .workspace_run_lease import claim_workspace_run
 
@@ -46,13 +47,15 @@ class ChatContinuationTests(WebRunFixture, TransactionTestCase):
         AgentRun.objects.filter(pk=self.run_row.pk).update(lease_expires_at=timezone.now() - timedelta(seconds=1))
         return self.start_worker()
 
-    def settle(self, *calls, text="done"):
+    def settle(self, *calls, text=None):
         self.dispatch.reserve("a" * 64)
-        if not calls:
+        output = []
+        if not calls or text is not None:
+            text = "done" if text is None else text
             self.dispatch.receive({"op": "text", "text": text})
-        output = [{"type": "function_call", "name": c["name"], "arguments": json.dumps(c["arguments"]),
-                   "callId": c["callId"]} for c in calls]
-        output = output or [{"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": text}]}]
+            output.append({"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": text}]})
+        output.extend({"type": "function_call", "name": c["name"], "arguments": json.dumps(c["arguments"]),
+                       "callId": c["callId"]} for c in calls)
         self.dispatch.receive({"op": "settle", "status": "success", "error": "",
                                "usage": {"total_tokens": 12}, "response": {"output": output}})
 
@@ -72,6 +75,58 @@ class ChatContinuationTests(WebRunFixture, TransactionTestCase):
         self.assertEqual(result.status_code, 409)
         return question
 
+    def test_success_replays_only_the_answer_into_the_next_turn(self):
+        self.start()
+        call = {"op": "beginTool", "name": "list_agents", "callId": "list", "arguments": {}}
+        self.settle(call, text="Checking. ")
+        result = self.dispatch.receive(call)
+        self.settle(text="No agents.")
+        self.assertEqual(len(self.takeover()["replay"]), 2)
+        self.assertEqual(self.dispatch.receive(call), result)
+        with self.assertRaisesRegex(ValueError, "chat_response_conflict"):
+            self.dispatch.receive({"op": "continue", "finalOutput": "Checking. No agents."})
+        self.dispatch.receive({"op": "continue", "finalOutput": "No agents."})
+        self.assertEqual(ModelRunLog.objects.count(), 2)
+        answer = self.run_row.events.get(payload__type="assistant_message")
+        self.assertEqual(answer.payload["payload"]["modelMarkdown"], "No agents.")
+        response = self.post(f"{self.create_url}/{self.run_row.session_id}/messages", operationId="next", text="Again")
+        self.assertEqual(response.status_code, 202, response.content)
+        self.run_row = AgentRun.objects.get(pk=response.json()["agentRunId"])
+        self.assertEqual(self.start_worker()["messages"][-2], {"role": "assistant", "content": "No agents."})
+
+    def test_final_output_follows_sdk_message_and_reasoning_boundaries(self):
+        first = {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "First. "}]}
+        last = {**first, "content": [{"type": "output_text", "text": text} for text in ["Sec", "ond."]]}
+        for output, expected in (([first, last], "Second."), ([first, {"type": "reasoning"}, last], "First. Second.")):
+            self.run_row = self.submit(f"messages-{len(output)}")
+            self.start_worker()
+            self.dispatch.reserve("b" * 64)
+            self.dispatch.receive({"op": "settle", "status": "success", "error": "",
+                                   "usage": {"total_tokens": 12}, "response": {"output": output}})
+            self.dispatch.receive({"op": "continue", "finalOutput": expected})
+            answer = self.run_row.events.get(payload__type="assistant_message")
+            self.assertEqual(answer.payload["payload"]["modelMarkdown"], expected)
+
+    def test_invalid_final_message_cannot_turn_a_draft_into_an_answer(self):
+        self.start()
+        self.dispatch.reserve("b" * 64)
+        self.dispatch.receive({"op": "text", "text": "Draft"})
+        invalid = {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": 42}]}
+        with self.assertRaisesRegex(ValueError, "chat_response_invalid"):
+            self.dispatch.receive({"op": "settle", "status": "success", "error": "",
+                                   "usage": {"total_tokens": 12}, "response": {"output": [invalid]}})
+        self.assertFalse(self.run_row.events.filter(payload__type="assistant_message").exists())
+
+    def test_unsettled_draft_cannot_be_sealed_as_success(self):
+        self.start()
+        self.dispatch.receive({"op": "text", "text": "Checking"})
+        with self.assertRaisesRegex(ValueError, "chat_answer_missing"):
+            finish_chat(self.dispatch.lease, True)
+        self.assertFalse(self.run_row.events.filter(payload__type="assistant_message").exists())
+        self.dispatch.finish(False)
+        draft = self.run_row.events.get(payload__type="assistant_message").payload["payload"]
+        self.assertEqual((draft["status"], draft["modelMarkdown"]), ("error", "Checking"))
+
     def test_question_resume_without_repeating_model_or_tool(self):
         self.start()
         call = {"op": "beginTool", "name": "request_user_input", "callId": "q",
@@ -85,7 +140,7 @@ class ChatContinuationTests(WebRunFixture, TransactionTestCase):
         self.takeover()
         self.assertEqual(self.dispatch.receive(call), {"result": "Tuesday"})
         self.settle()
-        self.assertEqual(self.dispatch.receive({"op": "continue"}), {})
+        self.assertEqual(self.dispatch.receive({"op": "continue", "finalOutput": "done"}), {})
         self.run_row.refresh_from_db()
         self.assertEqual(self.run_row.status, "completed")
         self.assertEqual(ModelRunLog.objects.count(), 2)
@@ -99,17 +154,23 @@ class ChatContinuationTests(WebRunFixture, TransactionTestCase):
             self.assertEqual(result.status_code, 202, result.content)
             self.assertEqual(result.json()["disposition"], disposition)
         self.assertEqual(pending_agent_run_supplements(self.run_row), [data | {"attachmentRefs": []}])
+        call = {"op": "beginTool", "name": "list_agents", "callId": "list", "arguments": {}}
+        self.settle(call, text="Checking. ")
+        result = self.dispatch.receive(call)
         self.settle(text="First")
         continuation = {"messages": [{"role": "user", "content": "Use English"}]}
-        self.assertEqual(self.dispatch.receive({"op": "continue"}), continuation)
+        self.assertEqual(self.dispatch.receive({"op": "continue", "finalOutput": "First"}), continuation)
         self.assertEqual(pending_agent_run_supplements(self.run_row), [])
-        self.assertEqual(len(self.takeover()["replay"]), 1)
-        self.assertEqual(self.dispatch.receive({"op": "continue"}), continuation)
+        self.assertEqual(len(self.takeover()["replay"]), 2)
+        self.assertEqual(self.dispatch.receive(call), result)
+        with self.assertRaisesRegex(ValueError, "chat_response_conflict"):
+            self.dispatch.receive({"op": "continue", "finalOutput": "Checking. First"})
+        self.assertEqual(self.dispatch.receive({"op": "continue", "finalOutput": "First"}), continuation)
         self.settle(text="Second")
-        self.dispatch.receive({"op": "continue"})
+        self.dispatch.receive({"op": "continue", "finalOutput": "Second"})
         self.assertEqual(list(self.run_row.events.filter(payload__type="assistant_message").order_by(
             "sequence").values_list("payload__payload__modelMarkdown", flat=True)), ["First", "Second"])
-        self.assertEqual(ModelRunLog.objects.count(), 2)
+        self.assertEqual(ModelRunLog.objects.count(), 3)
         session = self.run_row.session_id
         events = self.run_row.events
         request = {"sessionId": session, "projectionVersion": 1, "projectionGeneration": worker_generation(session),
@@ -168,7 +229,7 @@ class ChatContinuationTests(WebRunFixture, TransactionTestCase):
 
     def complete_after_tool(self):
         self.settle(text="Remaining work completed")
-        self.assertEqual(self.dispatch.receive({"op": "continue"}), {})
+        self.assertEqual(self.dispatch.receive({"op": "continue", "finalOutput": "Remaining work completed"}), {})
         self.run_row.refresh_from_db()
         self.assertEqual(self.run_row.status, "completed")
 

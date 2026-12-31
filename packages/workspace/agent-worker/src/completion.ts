@@ -21,7 +21,7 @@ class ObservedStream<Item> extends Stream<Item> {
     const stream = Stream.fromSSEResponse<{ event: string | null; data: T }>(
       args[0], args[1], args[2], true, 'events',
     );
-    const observe = args[2] instanceof OpenAIClient ? args[2].observe : undefined;
+    const observe = args[2] instanceof ObservedOpenAIClient ? args[2].observe : undefined;
     return new Stream<T>(async function* () {
       for await (const { event, data: chunk } of stream) {
         const frame = chunk as ErrorFrame;
@@ -35,7 +35,7 @@ class ObservedStream<Item> extends Stream<Item> {
   }
 }
 
-export class OpenAIClient extends OpenAI {
+export class ObservedOpenAIClient extends OpenAI {
   observe?: (frame: unknown) => void;
 
   protected override async prepareOptions(options: Parameters<OpenAI['buildRequest']>[0]) {
@@ -64,8 +64,7 @@ const nativeCounts = z.object({
   output_tokens_details: z.object({ reasoning_tokens: count }).nullish(),
 });
 
-function usage(raw: unknown): Usage {
-  if (raw == null) return null;
+function usage(raw: unknown) {
   const { prompt_tokens_details, completion_tokens_details, ...fields } = counts.parse(raw);
   fields.prompt_cache_hit_tokens ??= prompt_tokens_details?.cached_tokens;
   fields.reasoning_tokens ??= completion_tokens_details?.reasoning_tokens;
@@ -107,14 +106,13 @@ export function validateTurn(turn: Turn, schemas: ReadonlyMap<string, z.ZodType>
 
 // Keep reading a malformed tool batch for the provider's final usage. Never
 // expose a response_done to Runner until every call in the batch is valid.
-export class Completion {
+export class CompletionObserver {
   usage: Usage = null;
   private id?: string;
   private finish?: string;
   private invalid = false;
   private calls = new Map<number, string>();
   private names = new Map<number, string>();
-  private hasText = false;
 
   private native: z.infer<typeof nativeCounts> = {};
   reasoning = '';
@@ -124,15 +122,14 @@ export class Completion {
   observeUsage(raw: unknown) {
     if (raw == null) return;
     if (this.api === 'anthropic-messages') {
-      // Messages reports cumulative output, and reports input and cache
-      // separately. Never fill a missing count with the SDK's default zero.
+      // Messages reports cumulative output and separate cache counts.
+      // Only a provider-reported total may release the Workspace quota hold.
       this.native = { ...this.native, ...nativeCounts.parse(raw) };
       const { input_tokens: input, output_tokens: output, cache_read_input_tokens: hit,
         cache_creation_input_tokens: write, total_tokens: total } = this.native;
       const prompt = input == null ? null : input + (write ?? 0) + (hit ?? 0);
       this.usage = usage({
-        prompt_tokens: prompt, completion_tokens: output,
-        total_tokens: total ?? (prompt != null && output != null ? prompt + output : null),
+        prompt_tokens: prompt, completion_tokens: output, total_tokens: total,
         prompt_cache_hit_tokens: hit, cache_creation_input_tokens: write,
         prompt_cache_miss_tokens: input != null && (hit != null || write != null) ? input + (write ?? 0) : null,
       });
@@ -147,7 +144,6 @@ export class Completion {
       };
     }
     const incoming = usage(raw);
-    if (!incoming) return;
     if (this.usage && Object.entries(incoming).some(([field, n]) =>
         this.usage?.[field] != null && this.usage[field] !== n)) {
       this.usage = null;
@@ -183,7 +179,6 @@ export class Completion {
     }
     if (delta.role != null && delta.role !== 'assistant') this.invalid = true;
     if (delta.content != null && typeof delta.content !== 'string') this.invalid = true;
-    if (delta.content?.trim()) this.hasText = true;
     const seen = new Set<number>();
     for (const call of delta.tool_calls ?? []) {
       // Some relays coalesce several argument fragments for the same call
@@ -210,7 +205,7 @@ export class Completion {
   validateChat(turn: Turn) {
     const calls = turn.output.filter(i => i.type === 'function_call');
     if (this.invalid || this.finish !== (calls.length ? 'tool_calls' : 'stop')
-        || this.calls.size !== calls.length || (!calls.length && !this.hasText)
+        || this.calls.size !== calls.length
         || calls.some((call, index) => this.calls.get(index) !== call.callId || this.names.get(index) !== call.name)) {
       throw Error('Invalid completion');
     }

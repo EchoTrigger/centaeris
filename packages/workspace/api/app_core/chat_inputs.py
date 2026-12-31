@@ -11,7 +11,7 @@ from .model_adapter.common import release_model_connection
 from .model_adapter.images import MODEL_INPUT_IMAGE_MAX_BYTES, validate_image_bytes
 from .models import AgentRun
 from .supplement_inputs import verified_copy
-from .workspace_chat import append_locked, attachment_payload, message_attachments, partial_answer, published_refs
+from .workspace_chat import append_locked, attachment_payload, committed_answer, message_attachments, published_refs
 from .workspace_run_lease import guard_workspace_run, lock_active_input, park_workspace_run
 
 
@@ -154,11 +154,7 @@ def recheck_inputs(run, supplements=None):
 
 def accept_supplements(run, items):
     # Bind the continuation to the completed request before releasing its next turn.
-    response = run.events.filter(payload__type="model_response").latest("sequence")
-    identity = response.payload["payload"]["attemptId"]
-    text = partial_answer(run.events)
-    if not text.strip():
-        raise ValueError("chat_answer_missing")
+    identity, text = committed_answer(run)
     ids = [item["supplementId"] for item in items]
     append_locked(run, ("assistant_message", {
         "messageId": f"message:{identity}:assistant", "modelMarkdown": text, "artifactRefs": published_refs(run), "status": "done",

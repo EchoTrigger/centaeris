@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { after, test } from 'node:test';
 import { runInput, reply } from '../dist/protocol.js';
-import { execute } from '../dist/runner.js';
+import { runAgent } from '../dist/runner.js';
 import { chat, responses, messages, frames, sse, upstream } from './upstream.mjs';
 
 const write = {
@@ -13,27 +13,30 @@ let send;
 const server = await upstream((req, res, raw) => send(res, JSON.parse(raw)));
 after(() => server.close());
 
-async function run(api, { calls = [], replay = [], additions = [], controls = {},
+async function run(api, { calls = [], replay = [], additions = [], controls = {}, onTool, replyFrames,
   workspaceTools = [write], tools = true, failed = false } = {}) {
   const requests = [], log = [];
   send = (res, body) => {
     requests.push(body);
-    sse(res, frames(api, calls.shift()));
+    sse(res, replyFrames ?? frames(api, calls.shift()));
   };
   const input = runInput.parse({
     op: 'run', id: 'example', api, model: 'fixture', headers: {}, baseUrl: server.direct + '/v1',
     thinkingMode: 'high', instructions: '', messages: [{ role: 'user', content: 'start' }],
     replay, tools, workspaceTools, maxOutputTokens: 512,
   });
-  const exchange = async request => {
+  const exchange = async (request, signal) => {
     log.push(request);
     const response = { op: 'reply', id: input.id, ok: true };
     if (request.op === 'reserve') response.apiKey = 'local-only';
-    if (request.op === 'beginTool') Object.assign(response, controls[request.name] ?? { result: 'saved' });
+    if (request.op === 'beginTool') {
+      if (onTool) await onTool(request, signal);
+      Object.assign(response, controls[request.name] ?? { result: 'saved' });
+    }
     if (request.op === 'continue') response.messages = additions.shift();
     return reply.parse(response);
   };
-  const execution = execute(input, exchange, new AbortController().signal);
+  const execution = runAgent(input, exchange, new AbortController().signal);
   if (failed) await assert.rejects(execution);
   else await execution;
   const events = op => log.filter(item => item.op === op);
@@ -116,4 +119,39 @@ test('a tools-disabled parent still consumes queued input once', async () => {
   const result = await run(chat, { tools: false, workspaceTools: [], additions: [extra] });
   assert.equal(result.requests.length, 2);
   assert.equal(JSON.stringify(result.requests[1]).split('addendum').length, 2);
+});
+
+test('Messages keeps adjacent text blocks together in the final answer and on replay', async () => {
+  const replyFrames = frames(messages);
+  replyFrames.splice(-2, 0,
+    { type: 'content_block_start', index: 1, content_block: { type: 'text', text: '' } },
+    { type: 'content_block_delta', index: 1, delta: { type: 'text_delta', text: ' answer' } },
+    { type: 'content_block_stop', index: 1 },
+  );
+  const original = await run(messages, { replyFrames });
+  const resumed = await run(messages, { replay: original.accepted });
+  assert.equal(resumed.requests.length, 0);
+  for (const turn of [original, resumed]) {
+    assert.deepEqual(turn.events('continue'), [{ op: 'continue', finalOutput: 'final answer' }]);
+  }
+});
+
+test('a transport failure cancels sibling dispatch without a run-level abort', { timeout: 5000 }, async () => {
+  const pending = Promise.withResolvers();
+  let sibling;
+  const result = await run(chat, {
+    calls: [[save, { ...save, id: 'queued' }]], failed: true,
+    async onTool(call, signal) {
+      if (call.callId === save.id) {
+        await pending.promise;
+        throw Error('Host channel closed');
+      }
+      sibling = signal;
+      pending.resolve();
+      await new Promise(resolve => setImmediate(resolve));
+    },
+  });
+  assert.equal(sibling.aborted, true);
+  assert.equal(result.requests.length, 1);
+  assert.equal(result.events('settle').length, 1);
 });

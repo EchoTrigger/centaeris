@@ -16,6 +16,7 @@ from .credentials import decrypt_credential_secret
 from .model_quota_dispatch import model_reservation, model_settlement, settle_model_attempt
 from .model_usage import ModelAttempt, model_attempt
 from .models import ChatChild
+from .workspace_chat import response_text
 from .workspace_run_lease import WorkspaceLeaseLost, WorkspaceRunLease, _LEASE_DURATION, guard_workspace_run
 
 
@@ -200,15 +201,7 @@ class ChildDispatch:
                 # A child has no user-facing draft. Publish only the committed response.
                 return {}
             case {"op": "settle", "status": status, "usage": usage, "error": error} if self.pending:
-                result = ""
-                if status == "success":
-                    output = message["response"]["output"]
-                    if any(part["type"] not in ("message", "reasoning") for part in output):
-                        raise ValueError("chat_child_response_invalid")
-                    result = "".join(block["text"] for part in output if part["type"] == "message"
-                                     for block in part["content"] if block["type"] == "output_text")
-                    if not result.strip() or "\0" in result:
-                        raise ValueError("chat_child_response_invalid")
+                result = response_text(message["response"]) if status == "success" else ""
                 with model_settlement(self.pending, status=status, usage=usage, error=error):
                     try:
                         with guard_workspace_run(self.parent):

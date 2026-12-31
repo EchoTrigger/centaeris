@@ -1,20 +1,21 @@
 import { createHash } from 'node:crypto';
 import { setTimeout as sleep } from 'node:timers/promises';
 import {
-  Agent, assistant, type Model, OpenAIChatCompletionsModel, OpenAIResponsesModel, protocol, Runner, Usage,
-  setTracingDisabled, tool, user,
+  Agent, assistant, type FunctionTool, type Model, OpenAIChatCompletionsModel, OpenAIResponsesModel, protocol, Runner, Usage,
+  setSensitiveDataLoggingEnabled, setTracingDisabled, tool, user,
 } from '@openai/agents';
 import type OpenAI from 'openai';
 import { z } from 'zod';
-import { openaiClient, thinkingOptions } from './clients.js';
+import { openaiClient, modelSettings } from './clients.js';
 import { messages } from './messages.js';
-import { Responses } from './responses.js';
-import { Completion, ProviderFailure, validateTurn } from './completion.js';
+import { ResponsesObserver } from './responses.js';
+import { CompletionObserver, ProviderFailure, validateTurn } from './completion.js';
 import {
   FrameTooLarge, interactiveArgs, maxTurns, remoteArgs, toolArgs, toolSchemas,
   type Exchange, type MaterialTool, type RemoteTool, type RunInput, type Status, type Turn,
 } from './protocol.js';
 
+setSensitiveDataLoggingEnabled(false);
 setTracingDisabled(true);
 
 const responseSchema = protocol.StreamEventResponseCompleted.shape.response;
@@ -46,10 +47,10 @@ function connectionRefused(error: unknown) {
 
 class Attempt {
   private pending = false;
-  readonly completion: Completion;
+  readonly completion: CompletionObserver;
 
   constructor(private input: RunInput, private exchange: Exchange, private signal: AbortSignal) {
-    this.completion = new Completion(input.api);
+    this.completion = new CompletionObserver(input.api);
   }
 
   async settle(status: Status, response?: Turn) {
@@ -119,7 +120,7 @@ class Attempt {
   }
 }
 
-function provider(input: RunInput, exchange: Exchange, signal: AbortSignal): Model {
+function createWorkspaceModel(input: RunInput, exchange: Exchange, signal: AbortSignal): Model {
   let turn = 0;
   const schemas = toolSchemas(input);
   // Reuse the SDK client within this run. Every turn still needs its own
@@ -158,7 +159,7 @@ function provider(input: RunInput, exchange: Exchange, signal: AbortSignal): Mod
 
       if (active) throw Error('Overlapping model turns');
       const attempt = active = new Attempt(input, exchange, signal);
-      const responses = input.api === 'openai-responses' ? new Responses() : undefined;
+      const responses = input.api === 'openai-responses' ? new ResponsesObserver() : undefined;
       if (client) {
         client.observe = responses
           ? frame => responses.observe(frame as OpenAI.Responses.ResponseStreamEvent, attempt.completion)
@@ -223,31 +224,24 @@ function provider(input: RunInput, exchange: Exchange, signal: AbortSignal): Mod
 
 // The model, tool bindings and pipe reply channel belong to a single run.
 type Context = { exchange: Exchange; signal: AbortSignal };
-const runner = new Runner({ tracingDisabled: true, traceIncludeSensitiveData: false });
+const runner = new Runner({ tracingDisabled: true, traceIncludeSensitiveData: false, toolNameCollisionPolicy: 'error' });
 const countWords = tool<typeof toolArgs.count_words, Context>({
   name: 'count_words', description: 'Count whitespace-delimited words in text.',
   parameters: toolArgs.count_words, errorFunction: null,
-  async execute(args, ctx, details) {
-    if (!ctx || !details?.toolCall) throw Error('Missing call');
-    const { signal, exchange } = ctx.context;
-    signal.throwIfAborted();
-    const intent = { name: 'count_words' as const, arguments: args, callId: details.toolCall.callId };
-    const prior = await exchange({ op: 'beginTool', ...intent });
-    signal.throwIfAborted();
-    if (prior.result !== undefined) return prior.result;
-    const result = String(args.text.match(/\S+/gu)?.length ?? 0);
-    await exchange({ op: 'tool', ...intent, result });
-    return result;
-  },
+  execute: (args, ctx, details) => dispatch(ctx?.context, details, args),
 });
 
-async function dispatch(ctx: Context | undefined, call: protocol.FunctionCallItem | undefined, args: Record<string, unknown>) {
+async function dispatch(
+  ctx: Context | undefined, details: Parameters<FunctionTool['invoke']>[2], args: Record<string, unknown>,
+) {
+  const call = details?.toolCall;
   if (!ctx || !call) throw Error('Missing call');
-  ctx.signal.throwIfAborted();
+  const signal = details.signal ? AbortSignal.any([ctx.signal, details.signal]) : ctx.signal;
+  signal.throwIfAborted();
   const { result, waiting } = await ctx.exchange({
     op: 'beginTool', name: call.name, callId: call.callId, arguments: args,
-  });
-  ctx.signal.throwIfAborted();
+  }, signal);
+  signal.throwIfAborted();
   if (waiting || result === undefined) throw Error('Tool result unavailable');
   return result;
 }
@@ -263,7 +257,7 @@ function materialTool(name: MaterialTool, description: string) {
   };
   return tool<typeof parameters, Context>({
     name, description, parameters, strict: false, errorFunction: null,
-    execute: (args, ctx, details) => dispatch(ctx?.context, details?.toolCall, schema.parse(args)),
+    execute: (args, ctx, details) => dispatch(ctx?.context, details, schema.parse(args)),
   });
 }
 
@@ -281,7 +275,7 @@ function interactiveTool(name: keyof typeof interactiveArgs) {
   const parameters = interactiveArgs[name];
   return tool<typeof parameters, Context>({
     name, parameters, description: descriptions[name], errorFunction: null,
-    execute: (args, ctx, details) => dispatch(ctx?.context, details?.toolCall, args),
+    execute: (args, ctx, details) => dispatch(ctx?.context, details, args),
   });
 }
 
@@ -289,7 +283,7 @@ function remoteTool({ name, description, inputSchema }: RemoteTool) {
   const parameters = { ...inputSchema, additionalProperties: true as const };
   return tool<typeof parameters, Context>({
     name, description, parameters, strict: false, errorFunction: null,
-    execute: (args, ctx, details) => dispatch(ctx?.context, details?.toolCall, remoteArgs.parse(args)),
+    execute: (args, ctx, details) => dispatch(ctx?.context, details, remoteArgs.parse(args)),
   });
 }
 
@@ -314,27 +308,24 @@ const citationInstructions =
   'Never copy a bare [S401] into the answer. For plain content use its citationRef. ' +
   'Never invent references or expose internal IDs.';
 
-export async function execute(input: RunInput, exchange: Exchange, signal: AbortSignal) {
+export async function runAgent(input: RunInput, exchange: Exchange, signal: AbortSignal) {
   const agent = new Agent<Context>({
-    name: 'Workspace', model: provider(input, exchange, signal),
+    name: 'Workspace', model: createWorkspaceModel(input, exchange, signal),
     instructions: input.tools ? [input.instructions, citationInstructions].filter(Boolean).join('\n\n') : input.instructions,
     tools: !input.tools ? [] : input.workspaceTools
       ? [...workspaceTools, ...interactiveTools, ...input.workspaceTools.map(remoteTool)] : workspaceTools,
     modelSettings: {
       maxTokens: input.maxOutputTokens, store: false, retry: { maxRetries: 0 },
-      providerData: {
-        ...thinkingOptions(input.api, input.thinkingMode),
-        ...(input.api === 'openai-responses' && { include: ['reasoning.encrypted_content'] }),
-      },
+      ...modelSettings(input.api, input.thinkingMode),
     },
   });
   const options = { signal, maxTurns, context: { exchange, signal } };
   let result = await runner.run(agent, input.messages.map(messageItem), options);
   for (;;) {
     signal.throwIfAborted();
-    if (!result.finalOutput) throw Error('Incomplete response');
+    if (!result.finalOutput?.trim()) throw Error('Incomplete response');
     if (!input.workspaceTools) return;
-    const { messages } = await exchange({ op: 'continue' });
+    const { messages } = await exchange({ op: 'continue', finalOutput: result.finalOutput });
     if (!messages) return;
     result = await runner.run(agent, [...result.history, ...messages.map(messageItem)], options);
   }

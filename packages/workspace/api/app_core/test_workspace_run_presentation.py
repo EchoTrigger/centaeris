@@ -8,12 +8,14 @@ from asgiref.sync import async_to_sync
 from django.test import TransactionTestCase, override_settings
 from django.utils import timezone
 
+from .chat_tools import execute_tool
 from .models import AgentRun, SessionEvent
 from .test_hosted_operations import OperationFixture
+from .testing import deliver_chat_answer
 from .transcript_contract import valid_transcript_structure
 from .presentation_stream import PresentationScope, parse_cursor
 from .runtime_client import _valid_transcript_page_content, _valid_transcript_patch_content
-from .workspace_chat import append_text, begin_chat_locked, begin_tool, finish_chat, record_tool
+from .workspace_chat import append_text, begin_chat_locked, finish_chat
 from .workspace_run_lease import WorkspaceLeaseLost, claim_workspace_run, guard_workspace_run
 
 
@@ -41,9 +43,9 @@ class WorkspaceRunPresentationTests(OperationFixture, TransactionTestCase):
                         frame = raw.decode()
                         if frame.startswith(":"):
                             continue
-                        frames.append(json.loads(next(line[6:] for line in frame.splitlines() if line.startswith("data: "))))
+                        frames.append(json.loads(next(line[6:] for line in frame.split("\n") if line.startswith("data: "))))
                         if frame.startswith("id: "):
-                            return frames, frame.splitlines()[0][4:]
+                            return frames, frame.split("\n")[0][4:]
                 self.fail("no committed checkpoint")
             finally:
                 await response.aclose()
@@ -81,6 +83,7 @@ class WorkspaceRunPresentationTests(OperationFixture, TransactionTestCase):
             self.assertEqual(changed["orderKey"], draft["orderKey"])
             self.assertEqual(changed["blockId"], draft["blockId"])
             self.assertEqual(changed["body"]["content"]["inlineContent"], "你好")
+            deliver_chat_answer(lease, "你好")
             self.assertEqual(finish_chat(lease, True).status, "completed")
             frames, updates, _ = self._messages(session, cursor)
             self.assertEqual(frames[-1]["agentRun"]["status"], "completed")
@@ -97,11 +100,14 @@ class WorkspaceRunPresentationTests(OperationFixture, TransactionTestCase):
                 {"role": "user", "content": "hello"}, {"role": "assistant", "content": "你好"},
                 {"role": "user", "content": "count"},
             ])
-            self.assertIsNone(begin_tool(other, "op", "count_words", {"text": "one two"}))
-            record_tool(other, "op", "count_words", {"text": "one two"}, "2")
+            args = {"text": "one\ufefftwo\u0085three"}
+            for _ in range(2):
+                result = execute_tool(other, "op", "count_words", args, {}, lambda run: None)
+                self.assertEqual(result, "2")
             with self.assertRaises(ValueError):
-                record_tool(other, "op", "count_words", {"text": "one two"}, "2")
+                execute_tool(other, "op", "count_words", {"text": "changed"}, {}, lambda run: None)
             append_text(other, "two")
+            deliver_chat_answer(other, "two")
             finish_chat(other, True)
             frames, snapshot, _ = self._messages(session)
             self.assertEqual([block["body"]["kind"] for block in snapshot["blocks"]],
@@ -159,6 +165,7 @@ class WorkspaceRunPresentationTests(OperationFixture, TransactionTestCase):
         begin_chat(lease)
         text = "中" * 25000
         append_text(lease, text)
+        deliver_chat_answer(lease, text)
         finish_chat(lease, True)
         with patch("app_core.runtime_client._request_transcript_read", side_effect=AssertionError("unexpected Runtime")):
             frames, page, _ = self._messages(session)
