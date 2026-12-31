@@ -739,8 +739,10 @@ def delete_session(request, session_id: str):
         agent, session = _locked_owned_session(request.user, session_id)
         if session is None:
             return Status(404, {"error": "session_not_found"})
+        if session.purgedAt is not None:
+            return {"deleted": True}
         try:
-            record_session_purge_intent(session)
+            archive = record_session_purge_intent(session)
         except RuntimeError:
             return Status(503, {"error": "session_delete_purge_unavailable"})
         active_agent_runs = list(
@@ -756,10 +758,20 @@ def delete_session(request, session_id: str):
                     "Session deletion could not stop AgentRun",
                     extra={"agentRunId": agent_run.id, "sessionId": session.id},
                 )
+                transaction.set_rollback(True)
                 return Status(503, {"error": "session_delete_cancel_unavailable"})
         if session.agent_runs.filter(status__in={"queued", "running"}).exists():
+            transaction.set_rollback(True)
             return Status(503, {"error": "session_delete_cancel_pending"})
-        purge_worker_session_locked(session)
+        return _finish_delete(session, archive)
+
+
+def _finish_delete(session, archive):
+    try:
+        purge_worker_session_locked(session, archive)
+    except (DatabaseError, RuntimeError, ValueError):
+        transaction.set_rollback(True)
+        return Status(503, {"error": "session_delete_purge_unavailable"})
     return {"deleted": True}
 
 
@@ -838,11 +850,10 @@ def permanently_delete_session(request, session_id: str):
         if session.purgedAt is not None:
             return Status(410, {"error": "session_purged"})
         try:
-            record_session_purge_intent(session)
+            archive = record_session_purge_intent(session)
         except RuntimeError:
             return Status(503, {"error": "session_delete_purge_unavailable"})
-        purge_worker_session_locked(session)
-    return {"deleted": True}
+        return _finish_delete(session, archive)
 
 
 @router.get(

@@ -2,7 +2,7 @@
 import hashlib
 import json
 
-from django.db import connection
+from django.db import DatabaseError, connection
 
 
 FENCE = "workspace_runtime_jobs_retired"
@@ -30,6 +30,84 @@ def fence_state(cursor):
 def _require(condition):
     if not condition:
         raise ValueError("retired_session_scope_invalid")
+
+
+def verified_retired_scope(session, runs):
+    """Resolve the exact archive named by an owner DELETE while the Session is locked."""
+    from .models import EnvironmentMaintenanceOperation, ModelRunLog, WorkspaceSnapshotUpload
+    from .workspace_chat import sealed_chat_history
+
+    try:
+        _require(not runs.exclude(status__in=("completed", "failed", "cancelled")).exists())
+        _require(not session.environments.filter(controller_released=False).exists())
+        _require(not EnvironmentMaintenanceOperation.objects.filter(session=session, state="active").exists())
+        _require(not WorkspaceSnapshotUpload.objects.filter(
+            agent_run__session=session, state__in=("streaming", "staged"),
+        ).exists())
+        _require(not ModelRunLog.objects.filter(agentRunId__in=runs, status="pending").exists())
+        _require(sealed_chat_history(session.pk))
+        with connection.cursor() as cursor:
+            _require(fence_state(cursor))
+            cursor.execute("SELECT EXISTS(SELECT FROM " + UNRELEASED + " AND r.session_id=%s)", [session.pk])
+            _require(not cursor.fetchone()[0])
+            cursor.execute("""
+                SELECT EXISTS(SELECT FROM runtime.subagent_job_bindings WHERE child_session_id=%s)
+                    OR EXISTS(SELECT FROM runtime.agent_run_cleanup_receipts c
+                              JOIN public.app_core_agentrun r ON r.id=c.agent_run_id
+                              WHERE r.session_id=%s AND c.instance_id IS NOT NULL AND NOT c.physical_removed
+                              AND NOT EXISTS(SELECT FROM runtime.environment_retirements t
+                                             WHERE t.instance_id=c.instance_id AND t.environment_id=c.environment_id
+                                               AND t.state='destroyed'))
+            """, [session.pk, session.pk])
+            _require(not cursor.fetchone()[0])
+            parents = set(runs.values_list("pk", flat=True))
+            scope = {session.pk}
+            for agent, _ in _children(cursor, session.pk):
+                _require(agent["parentAgentRunId"] in parents)
+                scope.add(agent["childSessionId"])
+            # The archived bindings prove direct children only. Never follow
+            # an unverified nested packet or a still unsettled lifecycle job.
+            cursor.execute("""
+                SELECT job_kind, status, session_id FROM runtime.runtime_jobs
+                WHERE session_id=ANY(%s) ORDER BY job_id FOR UPDATE
+            """, [sorted(scope)])
+            for kind, status, owner in cursor.fetchall():
+                _require(status in ("succeeded", "failed", "dead_lettered", "cancelled"))
+                _require(kind != "agent_run.lifecycle" or status == "succeeded")
+                _require(kind != "subagent.run" or owner == session.pk)
+            return sorted(scope)
+    except (AttributeError, DatabaseError, KeyError, TypeError, ValueError) as error:
+        raise RuntimeError("session_delete_scope_unverified") from error
+
+
+def erase_retired_scope(session, scope):
+    """Remove archive bodies for the locked owner request, preserving shared objects."""
+    _require(connection.in_atomic_block and session.purgeRequestedAt and session.pk in scope)
+    with connection.cursor() as cursor:
+        # These are the v30 body tables. Execution, release and billing
+        # receipts stay in place, as do snapshots managed by storage GC.
+        cursor.execute("""
+            SELECT object_id FROM runtime.external_context_links WHERE session_id=ANY(%s)
+            UNION SELECT payload_ref FROM runtime.runtime_jobs
+                  WHERE session_id=ANY(%s) AND job_kind='subagent.run'
+            UNION SELECT jsonb_array_elements_text(output_refs_json::jsonb) FROM runtime.runtime_jobs
+                  WHERE session_id=ANY(%s)
+        """, [scope, scope, scope])
+        objects = [row[0] for row in cursor.fetchall()]
+        for table in (
+            "transcript_projection_heads", "runtime_events", "session_message_history_heads",
+            "session_message_history_entries", "session_runtime_snapshots", "session_model_input_images",
+            "checkpoints", "dead_letters", "resource_claims", "runtime_jobs", "external_context_links",
+            "session_source_checkpoints", "session_source_mutations",
+        ):
+            cursor.execute(f"DELETE FROM runtime.{table} WHERE session_id=ANY(%s)", [scope])
+        if objects:
+            cursor.execute("""
+                DELETE FROM runtime.external_context_objects o WHERE o.object_id=ANY(%s)
+                AND NOT EXISTS(SELECT FROM runtime.external_context_links l WHERE l.object_id=o.object_id)
+                AND NOT EXISTS(SELECT FROM runtime.runtime_jobs j
+                               WHERE j.payload_ref=o.object_id OR j.output_refs_json::jsonb ? o.object_id)
+            """, [objects])
 
 
 def _children(cursor, root):

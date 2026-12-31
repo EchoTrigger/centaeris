@@ -142,6 +142,7 @@ class WorkerUpgradeTests(OperationFixture, TestCase):
             self.assertEqual(self.client.get(path).status_code, 503)
 
     def test_historical_child_scope_content_and_retention(self):
+        from .models import TranscriptOutputCapture, TranscriptOutputChunk
         session = create_session(workspace=self.workspace, owner=self.user)
         run = AgentRun.objects.create(workspace=self.workspace, session=session, user=self.user,
                                       modelConfig=self.model, prompt="before", status="running")
@@ -149,6 +150,9 @@ class WorkerUpgradeTests(OperationFixture, TestCase):
         append_locked(run,
             ("agent_run_started", {"userObjective": run.prompt}),
             ("user_message", {"messageId": "before", "text": run.prompt}),
+            ("tool_result", {"callId": "capture", "toolName": "shell", "resultState": "successWithOutput",
+                             "modelContent": "private\0body", "fullOutputPath": "old.log", "outputStartByte": 0,
+                             "outputByteLength": 7, "summary": "private", "outputComplete": True}),
             ("assistant_message", {"messageId": "answer", "modelMarkdown": "ok", "status": "done"}),
             ("agent_run_completed", {"doneReason": "finalized"}))
         project_committed_agent_run(run, expected_status="completed")
@@ -156,6 +160,11 @@ class WorkerUpgradeTests(OperationFixture, TestCase):
             agent_run=run, environment=run.environment, controller_epoch=1,
             controller_lease_digest="sha256:" + "0" * 64, authorization_digest=run.authorization.digest,
         )
+        capture = TranscriptOutputCapture.objects.create(
+            event=run.events.get(payload__type="tool_result"), executionId="execution",
+            sha256="sha256:" + hashlib.sha256(b"private").hexdigest(), byteLength=7, chunkSize=65536,
+        )
+        TranscriptOutputChunk.objects.create(capture=capture, index=0, data=b"private", sha256=capture.sha256)
         packet = {
             "run_context": {"sessionId": session.pk, "branchId": "child", "turnId": "first",
                             "parentTurnId": run.turn_id, "parentAgentRef": {"agentRunId": run.pk},
@@ -170,7 +179,9 @@ class WorkerUpgradeTests(OperationFixture, TestCase):
             cursor.execute("""
                 ALTER TABLE runtime.runtime_jobs ADD session_id text, ADD job_kind text,
                     ADD payload_ref text, ADD branch_id text, ADD created_at_ms bigint, ADD updated_at_ms bigint;
-                CREATE TABLE runtime.subagent_job_bindings(job_id text, parent_agent_run_id text, child_session_id text);
+                CREATE TABLE runtime.subagent_job_bindings(
+                    job_id text REFERENCES runtime.runtime_jobs(job_id) ON DELETE CASCADE,
+                    parent_agent_run_id text, child_session_id text);
                 CREATE TABLE runtime.external_context_objects(object_id text, schema_version text, object_kind text,
                     source_provider_id text, source_tool_name text, content text, metadata_json text);
                 CREATE TABLE runtime.session_message_history_heads(session_id text, message_id text, position bigint,
@@ -218,7 +229,69 @@ class WorkerUpgradeTests(OperationFixture, TestCase):
                 old.assert_not_called()
             self.assertIsNone(Session.objects.get(pk=session.pk).purgedAt)
             self.assertIsNone(Session.objects.get(pk=session.pk).purgeRequestedAt)
-            self.assertEqual(run.events.count(), 4)
+            self.assertEqual(run.events.count(), 5)
+
+            # A partially restored archive must roll back even if the owner and
+            # release checks passed and the public erase had already started.
+            cursor.execute("UPDATE runtime.subagent_job_bindings SET child_session_id='child'")
+            cursor.execute("UPDATE runtime.session_message_history_entries "
+                           "SET entry_json=replace(entry_json,'tampered','Result')")
+            self.assertEqual(self.client.delete(base).status_code, 503)
+            self.assertIsNone(Session.objects.get(pk=session.pk).purgeRequestedAt)
+            capture.refresh_from_db()
+            self.assertIsNone(capture.purgedAt)
+            self.assertTrue(capture.chunks.exists())
+            self.assertEqual(self.client.get(detail).status_code, 200)
+
+            # Complete the synthetic archive and repair its deliberately broken
+            # ownership. Only the explicit owner request may now erase it.
+            cursor.execute("""
+                ALTER TABLE runtime.runtime_jobs ADD output_refs_json text NOT NULL DEFAULT '[]';
+                ALTER TABLE runtime.resource_claims ADD session_id text;
+                CREATE TABLE runtime.transcript_projection_heads(session_id text);
+                CREATE TABLE runtime.runtime_events(session_id text);
+                CREATE TABLE runtime.session_runtime_snapshots(session_id text);
+                CREATE TABLE runtime.session_model_input_images(session_id text);
+                CREATE TABLE runtime.checkpoints(session_id text);
+                CREATE TABLE runtime.dead_letters(session_id text);
+                CREATE TABLE runtime.external_context_links(session_id text, object_id text);
+                CREATE TABLE runtime.session_source_checkpoints(session_id text);
+                CREATE TABLE runtime.session_source_mutations(session_id text);
+                INSERT INTO runtime.external_context_links VALUES ('child','shared'), ('other','shared');
+                INSERT INTO runtime.external_context_objects(object_id) VALUES ('shared');
+                INSERT INTO runtime.session_message_history_entries VALUES ('other','keep','private');
+            """)
+            self.assertEqual(self.client.get(detail).status_code, 200)
+            cursor.execute("UPDATE runtime.agent_run_cleanup_receipts SET cleanup_complete=false")
+            self.assertEqual(self.client.delete(base).status_code, 503)
+            self.assertIsNone(Session.objects.get(pk=session.pk).purgeRequestedAt)
+            self.assertEqual(self.client.get(detail).status_code, 200)
+            cursor.execute("UPDATE runtime.agent_run_cleanup_receipts SET cleanup_complete=true")
+            receipt = ModelRunLog.objects.create(agentRunId=run.pk, modelConfig=self.model, status="success",
+                                                 promptTokens=8, completionTokens=2, totalTokens=12)
+            self.assertEqual(self.client.delete(base).json(), {"deleted": True})
+            self.assertEqual(self.client.delete(base).json(), {"deleted": True})
+            session.refresh_from_db()
+            run.refresh_from_db()
+            receipt.refresh_from_db()
+            self.assertEqual((session.status, session.title, run.prompt), ("deleted", "", ""))
+            self.assertIsNotNone(session.purgedAt)
+            self.assertEqual(run.events.filter(projects_to_agent_run_stream=True).get().payload["type"], "agent_run_completed")
+            capture.refresh_from_db()
+            self.assertIsNotNone(capture.purgedAt)
+            self.assertFalse(capture.chunks.exists())
+            self.assertNotIn("private", str(capture.event.payload))
+            self.assertEqual((receipt.promptTokens, receipt.completionTokens, receipt.totalTokens), (8, 2, 12))
+            self.assertTrue(AgentRunEnvironmentRelease.objects.filter(agent_run=run).exists())
+            cursor.execute("SELECT session_id,entry_json FROM runtime.session_message_history_entries")
+            self.assertEqual(cursor.fetchall(), [("other", "private")])
+            cursor.execute("SELECT object_id FROM runtime.external_context_objects")
+            self.assertEqual(cursor.fetchall(), [("shared",)])
+            cursor.execute("SELECT session_id,object_id FROM runtime.external_context_links")
+            self.assertEqual(cursor.fetchall(), [("other", "shared")])
+            cursor.execute("SELECT count(*) FROM runtime.subagent_job_bindings")
+            self.assertEqual(cursor.fetchone(), (0,))
+            self.assertEqual(prepare(), "workspace_worker_ready")
 
     async def test_stale_generation_never_opens_a_legacy_stream(self):
         with patch("httpx.AsyncClient") as legacy:
